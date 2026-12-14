@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use zenui_css::lexer::{CssToken, SpannedToken, needs_token_comment_separator, tokenize};
+use zenui_css::lexer::{
+    CssToken, SpannedToken, needs_token_comment_separator, token_ends_with_eof_backslash_escape,
+    tokenize,
+};
 use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{CssValue, CssWideKeyword, validate_declaration_value_str};
 
@@ -550,9 +553,17 @@ impl TokenSafeWriter {
                 .last_emitted
                 .as_ref()
                 .is_some_and(|prev| needs_css_comment_separator(prev, tok));
+        let norm_eof_bs = matches!(
+            tok,
+            CssToken::Ident(_)
+                | CssToken::Hash { .. }
+                | CssToken::AtKeyword(_)
+                | CssToken::Dimension { .. }
+        ) && slice.ends_with('\\')
+            && slice.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
         let sep_len = usize::from(need_sep) * 4;
         let gap_len = sanitized_css_nul_len(gap);
-        let clean_len = sanitized_css_nul_len(slice);
+        let clean_len = sanitized_css_nul_len(slice).saturating_add(usize::from(norm_eof_bs) * 2);
         if self
             .out
             .len()
@@ -570,7 +581,13 @@ impl TokenSafeWriter {
         if !gap.is_empty() {
             self.out.push_str(&sanitize_css_nul(gap));
         }
-        self.out.push_str(&sanitize_css_nul(slice));
+        let clean = sanitize_css_nul(slice);
+        if norm_eof_bs && clean.ends_with('\\') {
+            self.out.push_str(&clean[..clean.len() - 1]);
+            self.out.push('\u{FFFD}');
+        } else {
+            self.out.push_str(&clean);
+        }
         self.last_emitted = Some(tok.clone());
         self.last_was_subst = false;
     }
@@ -607,13 +624,17 @@ impl TokenSafeWriter {
             .last_emitted
             .as_ref()
             .is_some_and(|prev| needs_css_comment_separator(prev, &ts[0].token));
-        if needs_sep
-            && self
-                .out
-                .len()
-                .saturating_add(4)
-                .saturating_add(sub.text.len())
-                > MAX_VAR_EXPANDED_BYTES
+        let norm_eof_bs = ts.last().is_some_and(|l| {
+            l.span.offset + l.span.len == sub.text.len()
+                && token_ends_with_eof_backslash_escape(&sub.text, l)
+        }) && sub.text.ends_with('\\');
+        let extra_bytes = usize::from(needs_sep) * 4 + usize::from(norm_eof_bs) * 2;
+        if self
+            .out
+            .len()
+            .saturating_add(extra_bytes)
+            .saturating_add(sub.text.len())
+            > MAX_VAR_EXPANDED_BYTES
         {
             self.overflowed = true;
             return;
@@ -622,9 +643,19 @@ impl TokenSafeWriter {
             self.out.push_str("/**/");
         }
         let shift = self.out.len();
-        self.out.push_str(&sub.text);
+        if norm_eof_bs {
+            self.out.push_str(&sub.text[..sub.text.len() - 1]);
+            self.out.push('\u{FFFD}');
+        } else {
+            self.out.push_str(&sub.text);
+        }
         for &(s, e) in &sub.tainted_spans {
-            self.tainted_spans.push((s + shift, e + shift));
+            let adj_e = if norm_eof_bs && e == sub.text.len() {
+                e + 2
+            } else {
+                e
+            };
+            self.tainted_spans.push((s + shift, adj_e + shift));
         }
         self.last_emitted = Some(ts[ts.len() - 1].token.clone());
         self.last_was_subst = true;
@@ -657,8 +688,17 @@ impl TokenSafeWriter {
             .last_emitted
             .as_ref()
             .is_some_and(|prev| needs_css_comment_separator(prev, &ts[0].token));
-        if needs_sep
-            && self.out.len().saturating_add(4).saturating_add(text.len()) > MAX_VAR_EXPANDED_BYTES
+        let norm_eof_bs = ts.last().is_some_and(|l| {
+            l.span.offset + l.span.len == text.len()
+                && token_ends_with_eof_backslash_escape(text, l)
+        }) && text.ends_with('\\');
+        let extra_bytes = usize::from(needs_sep) * 4 + usize::from(norm_eof_bs) * 2;
+        if self
+            .out
+            .len()
+            .saturating_add(extra_bytes)
+            .saturating_add(text.len())
+            > MAX_VAR_EXPANDED_BYTES
         {
             self.overflowed = true;
             return;
@@ -667,7 +707,12 @@ impl TokenSafeWriter {
             self.out.push_str("/**/");
         }
         let start = self.out.len();
-        self.out.push_str(text);
+        if norm_eof_bs {
+            self.out.push_str(&text[..text.len() - 1]);
+            self.out.push('\u{FFFD}');
+        } else {
+            self.out.push_str(text);
+        }
         if tainted && self.out.len() > start {
             self.tainted_spans.push((start, self.out.len()));
         }

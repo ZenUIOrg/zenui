@@ -984,18 +984,26 @@ impl<'a> CustomResolver<'a> {
                                 &mut nested_spans,
                             );
                             active_attrs.pop();
-                            if let Some((sub, nested_hit_deferred)) = expanded_opt
-                                && (nested_hit_deferred
-                                    || finish_attr_type_syntax(&sub, parsed_syntax.as_ref())
-                                        .is_some())
-                            {
-                                use_fallback = false;
-                                writer.push_substituted(&sub);
-                                if nested_hit_deferred {
-                                    hit_deferred = true;
-                                    let shift = writer.len().saturating_sub(sub.len());
-                                    for (nid, a, b) in nested_spans {
-                                        spans.push((nid, a + shift, b + shift));
+                            if let Some((sub, nested_hit_deferred)) = expanded_opt {
+                                let converted = if nested_hit_deferred {
+                                    Some(
+                                        zenui_css::lexer::normalize_eof_trailing_backslash_escape(
+                                            &sub,
+                                        )
+                                        .into_owned(),
+                                    )
+                                } else {
+                                    finish_attr_type_syntax(&sub, parsed_syntax.as_ref())
+                                };
+                                if let Some(converted) = converted {
+                                    use_fallback = false;
+                                    writer.push_substituted(&converted);
+                                    if nested_hit_deferred {
+                                        hit_deferred = true;
+                                        let shift = writer.len().saturating_sub(converted.len());
+                                        for (nid, a, b) in nested_spans {
+                                            spans.push((nid, a + shift, b + shift));
+                                        }
                                     }
                                 }
                             }

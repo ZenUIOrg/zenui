@@ -325,3 +325,137 @@ fn container_style_general_enclosed_and_font_small_caps_lower_and_conflict() {
         lowered_conflict.conflicts
     );
 }
+
+#[test]
+fn not_compound_variants_preserve_unforgiving_selector_list_parity() {
+    use zenui_style::cascade::CapabilityMatrix;
+
+    let env = tailwind_theme_env(Environment::full_cascade());
+    let mut ds = DesignSystem::new();
+
+    // 1. 含组合器的 `not-[...]` 保持 Selectors 4 不可宽恕 `:not(<complex-selector-list>)` 语义：
+    //    任意无效分支（`:unknown-pseudo` 或空逗号分支）使整条选择器失效，不得被合成 `:is(...)` 宽恕。
+    for invalid_cls in [
+        "not-[&_.a,_:unknown-pseudo]:p-4",
+        "not-[&>.a,]:p-4",
+        "not-not-[&_.a,_:unknown-pseudo]:p-4",
+        "not-*:p-4",
+        "not-[&::before]:p-4",
+    ] {
+        let lowered = ds.lower_candidates(&[invalid_cls]).unwrap();
+        assert_eq!(
+            lowered.sheet.rule_count(),
+            0,
+            "`{invalid_cls}` must be pruned under unforgiving :not()"
+        );
+        let tr = resolve_lowered_classes(
+            &[invalid_cls],
+            &Facts::standalone(NodeFacts::new("div").with_class(invalid_cls)),
+            &env,
+        );
+        assert_eq!(tr.computed_value("padding-top"), "0px", "`{invalid_cls}`");
+    }
+
+    // 2. 不含 `&` 的 `not-[.a,:unknown-pseudo]` 本身由 Tailwind 包裹 `&:is(...)`，保持宽恕语义。
+    for forgiving_cls in [
+        "not-[.a,:unknown-pseudo]:p-4",
+        "not-[:hover,:unknown-pseudo]:p-4",
+    ] {
+        let tr = resolve_lowered_classes(
+            &[forgiving_cls],
+            &Facts::standalone(NodeFacts::new("div").with_class(forgiving_cls)),
+            &env,
+        );
+        assert_eq!(
+            tr.computed_value("padding-top"),
+            "16px",
+            "`{forgiving_cls}`"
+        );
+    }
+
+    // 3. 合法复杂组合器 `not-*` 端到端求值命中/未命中与 `not-in-*` / `not-group-*` / `not-has-*` 一致。
+    let mut tree = ElementTree::new();
+    let ancestor_a = tree
+        .add_node(None, NodeFacts::new("div").with_class("a"))
+        .unwrap();
+    let inside_a = tree
+        .add_node(
+            Some(ancestor_a),
+            NodeFacts::new("div")
+                .with_class("not-[.a_&]:p-4")
+                .with_class("not-[.a_>_&]:p-4")
+                .with_class("not-in-[.a]:p-4")
+                .with_class("not-[&_.a]:p-4")
+                .with_class("not-[&>.a]:p-4"),
+        )
+        .unwrap();
+    let outside_a = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_class("not-[.a_&]:p-4")
+                .with_class("not-[.a_>_&]:p-4")
+                .with_class("not-in-[.a]:p-4")
+                .with_class("not-[&_.a]:p-4")
+                .with_class("not-[&>.a]:p-4"),
+        )
+        .unwrap();
+    let tree_arc = Arc::new(tree);
+
+    for cls in ["not-[.a_&]:p-4", "not-[.a_>_&]:p-4", "not-in-[.a]:p-4"] {
+        let tr_in = resolve_lowered_classes(
+            &[cls],
+            &Facts::in_tree(Arc::clone(&tree_arc), inside_a),
+            &env,
+        );
+        assert_eq!(
+            tr_in.computed_value("padding-top"),
+            "0px",
+            "inside .a `{cls}`"
+        );
+        let tr_out = resolve_lowered_classes(
+            &[cls],
+            &Facts::in_tree(Arc::clone(&tree_arc), outside_a),
+            &env,
+        );
+        assert_eq!(
+            tr_out.computed_value("padding-top"),
+            "16px",
+            "outside .a `{cls}`"
+        );
+    }
+
+    // `not-[&_.a]` 对应 `:not(* .a)`（匹配非 `.a` 元素）；带 `.a` 类的元素被排除。
+    let tr_non_a = resolve_lowered_classes(
+        &["not-[&_.a]:p-4"],
+        &Facts::in_tree(Arc::clone(&tree_arc), inside_a),
+        &env,
+    );
+    assert_eq!(tr_non_a.computed_value("padding-top"), "16px");
+    let mut tree_a_child = ElementTree::new();
+    let p_div = tree_a_child.add_node(None, NodeFacts::new("div")).unwrap();
+    let c_is_a = tree_a_child
+        .add_node(
+            Some(p_div),
+            NodeFacts::new("div")
+                .with_class("a")
+                .with_class("not-[&_.a]:p-4")
+                .with_class("not-[&>.a]:p-4"),
+        )
+        .unwrap();
+    let a_child_arc = Arc::new(tree_a_child);
+    for cls in ["not-[&_.a]:p-4", "not-[&>.a]:p-4"] {
+        let tr = resolve_lowered_classes(
+            &[cls],
+            &Facts::in_tree(Arc::clone(&a_child_arc), c_is_a),
+            &env,
+        );
+        assert_eq!(tr.computed_value("padding-top"), "0px", "child .a `{cls}`");
+    }
+
+    // 4. `CapabilityMatrix::CURRENT` 仍严格拒绝 `:not(...)` 内的复杂组合器选择器。
+    assert!(
+        ds.lower_candidates_checked(&["not-[&_.a]:p-4"], CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+}

@@ -531,3 +531,478 @@ fn property_syntax_eof_escapes_dash_rules_and_attr_type_parity() {
     assert_eq!(tr_bad.computed_value("--bad-eof-dash"), "bad");
     assert_eq!(tr_bad.computed_value("--bad-default"), "bad");
 }
+
+#[test]
+fn name_only_container_queries_match_normal_ancestors_without_hijacking_size_or_cq_units() {
+    use super::{CascadePseudoElement, ContainerTypeFact, FixedPx, ZIndexVal};
+
+    let env = Environment::full_cascade();
+    let css = r#"
+        .p-implicit { container-name: foo; }
+        .p-normal   { container-name: foo; container-type: normal; }
+        .p-short1   { container: foo / normal; }
+        .p-short2   { container: foo; }
+        .p-esc      { container-name: foo\/bar a\ b; container-type: normal; }
+        .outer-sz   { container-name: foo; container-type: inline-size; --x: 1; }
+        .inner-norm { container-name: foo; container-type: normal; --x: 2; }
+        .outer-cq   { container-name: bar; container-type: inline-size; }
+        .inner-cq   { container-name: foo; container-type: normal; }
+        .child      { color: rgb(255, 0, 0); }
+
+        @container foo {
+            .child  { color: rgb(0, 0, 255); }
+            .p-self { color: rgb(0, 0, 255); }
+            .p-self::before { color: rgb(0, 0, 255); }
+            .c-cq   { width: 10cqw; }
+        }
+        @container foo (min-width: 100px) {
+            .c-shadow { z-index: 10; }
+        }
+        @container foo (min-width: 100px) and style(--x: 1) {
+            .c-shadow { min-width: 11px; }
+        }
+        @container foo (min-width: 100px) and style(--x: 2) {
+            .c-shadow { min-height: 99px; }
+        }
+        @container foo style(--x: 2) {
+            .c-shadow { max-width: 13px; }
+        }
+        @container foo style(--x: 1) {
+            .c-shadow { max-height: 99px; }
+        }
+        @container foo not (min-width: 9999px) {
+            .c-neg { order: 99; }
+        }
+        @container foo (unknown-fn(1)) {
+            .c-neg { z-index: 99; }
+        }
+        @container foo not (unknown-fn(1)) {
+            .c-neg { min-width: 99px; }
+        }
+        @container foo (min-width: 10px) or style(--a: 1) {
+            .c-neg { max-width: 99px; }
+        }
+        @container foo not style(--missing: 1) {
+            .c-neg { padding-right: 4px; }
+        }
+        @container bar, foo {
+            .c-list { order: 1; }
+        }
+        @container (unknown-fn(1)), foo {
+            .c-list { padding-left: 2px; }
+        }
+        @container foo\/bar {
+            .c-esc { order: 3; }
+        }
+        @container a\ b {
+            .c-esc { z-index: 4; }
+        }
+        @container foo {
+            .c-esc { min-width: 99px; }
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 1. `ElementTree` 上显式 `ContainerTypeFact::Normal`（即使传入 `Inherited::root`）与纯 CSS `container-name` 均命中 `@container foo`。
+    let mut tree = ElementTree::new();
+    let n_parent = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_class("p-self").with_container(
+                ContainerTypeFact::Normal,
+                vec!["foo".to_owned()],
+                None,
+            ),
+        )
+        .unwrap();
+    let n_child = tree
+        .add_node(Some(n_parent), NodeFacts::new("div").with_class("child"))
+        .unwrap();
+    let n_unmeasured_inline = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ContainerTypeFact::InlineSize,
+                vec!["foo".to_owned()],
+                None,
+            ),
+        )
+        .unwrap();
+    let n_unmeasured_child = tree
+        .add_node(
+            Some(n_unmeasured_inline),
+            NodeFacts::new("div").with_class("child"),
+        )
+        .unwrap();
+    let tree_arc = Arc::new(tree);
+
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), n_child),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(child_tr.computed_value("color"), "rgb(0, 0, 255)");
+
+    let unmeasured_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), n_unmeasured_child),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(unmeasured_tr.computed_value("color"), "rgb(0, 0, 255)");
+
+    // 容器自身永不命中 `@container foo`，而宿主伪元素 `::before` 命中。
+    let self_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), n_parent),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(self_tr.computed_value("color"), "rgb(0, 0, 0)");
+
+    let before_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), n_parent)
+            .with_pseudo_element(Some(CascadePseudoElement::Before)),
+        &Inherited::from_parent(&self_tr.style),
+        Some(&self_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(before_tr.computed_value("color"), "rgb(0, 0, 255)");
+
+    // 2. 纯 CSS 声明（隐式 normal / 显式 normal / `container` 简写）经 `Inherited::from_parent` 在 standalone 子节点上也命中。
+    for cls in ["p-implicit", "p-normal", "p-short1", "p-short2"] {
+        let ps = Resolve::resolve_layers(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        let cs = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class("child")),
+            &Inherited::from_parent(&ps),
+            Some(&ps),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            cs.computed_value("color"),
+            "rgb(0, 0, 255)",
+            "parent `{cls}`"
+        );
+    }
+
+    // 3. 遮蔽与尺寸回跳：`outer(foo, inline-size, 400px, --x:1) > inner(foo, normal, --x:2) > c-shadow`。
+    let mut shadow_tree = ElementTree::new();
+    let outer = shadow_tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_class("outer-sz").with_container(
+                ContainerTypeFact::InlineSize,
+                vec!["foo".to_owned()],
+                Some((FixedPx::from_f64_px(400.0), FixedPx::from_f64_px(300.0))),
+            ),
+        )
+        .unwrap();
+    let inner = shadow_tree
+        .add_node(
+            Some(outer),
+            NodeFacts::new("div")
+                .with_class("inner-norm")
+                .with_container(ContainerTypeFact::Normal, vec!["foo".to_owned()], None),
+        )
+        .unwrap();
+    let leaf = shadow_tree
+        .add_node(
+            Some(inner),
+            NodeFacts::new("div")
+                .with_class("c-shadow")
+                .with_class("c-list"),
+        )
+        .unwrap();
+    let shadow_arc = Arc::new(shadow_tree);
+    let outer_st = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&shadow_arc), outer),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let inner_st = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&shadow_arc), inner),
+        &Inherited::from_parent(&outer_st),
+        Some(&outer_st),
+        &env,
+    )
+    .unwrap();
+    let leaf_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&shadow_arc), leaf),
+        &Inherited::from_parent(&inner_st),
+        Some(&inner_st),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(leaf_tr.style.layout.z_index, ZIndexVal::Integer(10));
+    assert_eq!(leaf_tr.computed_value("min-width"), "11px");
+    assert_eq!(leaf_tr.computed_value("min-height"), "auto");
+    assert_eq!(leaf_tr.computed_value("max-width"), "13px");
+    assert_eq!(leaf_tr.computed_value("max-height"), "none");
+    assert_eq!(leaf_tr.style.layout.order, 1);
+    assert_eq!(leaf_tr.computed_value("padding-left"), "2px");
+
+    // 4. `normal` 容器上的否定/未知/混合尺寸查询均不匹配，仅纯 `not style(...)` 匹配；转义名称精确匹配。
+    let mut neg_tree = ElementTree::new();
+    let np = neg_tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_class("p-normal").with_container(
+                ContainerTypeFact::Normal,
+                vec!["foo".to_owned()],
+                None,
+            ),
+        )
+        .unwrap();
+    let nc = neg_tree
+        .add_node(Some(np), NodeFacts::new("div").with_class("c-neg"))
+        .unwrap();
+    let neg_arc = Arc::new(neg_tree);
+    let np_st = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&neg_arc), np),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let nc_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&neg_arc), nc),
+        &Inherited::from_parent(&np_st),
+        Some(&np_st),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(nc_tr.style.layout.order, 0);
+    assert_eq!(nc_tr.style.layout.z_index, ZIndexVal::Auto);
+    assert_eq!(nc_tr.computed_value("min-width"), "auto");
+    assert_eq!(nc_tr.computed_value("max-width"), "none");
+    assert_eq!(nc_tr.computed_value("padding-right"), "4px");
+
+    let esc_p = Resolve::resolve_layers(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("p-esc")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let esc_c = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("c-esc")),
+        &Inherited::from_parent(&esc_p),
+        Some(&esc_p),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(esc_c.style.layout.order, 3);
+    assert_eq!(esc_c.style.layout.z_index, ZIndexVal::Integer(4));
+    assert_eq!(esc_c.computed_value("min-width"), "auto");
+
+    // 5. `normal` 容器绝不劫持 `cqw` 单位基准：外层 400px `inline-size` > 内层 100px `normal` -> `10cqw == 40px`。
+    let mut cq_tree = ElementTree::new();
+    let cq_outer = cq_tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_class("outer-cq").with_container(
+                ContainerTypeFact::InlineSize,
+                vec!["bar".to_owned()],
+                Some((FixedPx::from_f64_px(400.0), FixedPx::from_f64_px(200.0))),
+            ),
+        )
+        .unwrap();
+    let cq_inner = cq_tree
+        .add_node(
+            Some(cq_outer),
+            NodeFacts::new("div").with_class("inner-cq").with_container(
+                ContainerTypeFact::Normal,
+                vec!["foo".to_owned()],
+                Some((FixedPx::from_f64_px(100.0), FixedPx::from_f64_px(100.0))),
+            ),
+        )
+        .unwrap();
+    let cq_leaf = cq_tree
+        .add_node(Some(cq_inner), NodeFacts::new("div").with_class("c-cq"))
+        .unwrap();
+    let cq_arc = Arc::new(cq_tree);
+    let cq_outer_st = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&cq_arc), cq_outer),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let cq_inner_st = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&cq_arc), cq_inner),
+        &Inherited::from_parent(&cq_outer_st),
+        Some(&cq_outer_st),
+        &env,
+    )
+    .unwrap();
+    let cq_leaf_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(cq_arc, cq_leaf),
+        &Inherited::from_parent(&cq_inner_st),
+        Some(&cq_inner_st),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(cq_leaf_tr.computed_value("width"), "40px");
+}
+
+#[test]
+fn eof_trailing_backslash_resolves_cleanly_across_vars_property_attr_and_theme() {
+    use super::ThemeVars;
+
+    let mut theme = ThemeVars::new();
+    theme.insert("--th", r"foo\").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+
+    // 1. 样式表 EOF 闭合 `var(--missing, foo\` 与 `font-family: var(--missing, foo\` 不把 `)` 转义。
+    let tr_var_odd = resolve_css_trace(
+        r"#e { --x: var(--missing, foo\",
+        "",
+        &Facts::standalone(NodeFacts::new("div").with_id("e")),
+        &env,
+    );
+    assert_eq!(tr_var_odd.computed_value("--x"), "foo\u{FFFD}");
+
+    let tr_ff_odd = resolve_css_trace(
+        r"#e { font-family: var(--missing, foo\",
+        "",
+        &Facts::standalone(NodeFacts::new("div").with_id("e")),
+        &env,
+    );
+    assert_eq!(tr_ff_odd.computed_value("font-family"), "foo\u{FFFD}");
+
+    let tr_ff_even = resolve_css_trace(
+        r"#e { font-family: var(--missing, foo\\",
+        "",
+        &Facts::standalone(NodeFacts::new("div").with_id("e")),
+        &env,
+    );
+    assert_eq!(tr_ff_even.computed_value("font-family"), r#""foo\\""#);
+
+    // 2. 跨样式表 `var(--x), serif` 与 `@property initial-value: foo\` 均不转义后续 `,`。
+    let s_odd =
+        CompiledSheet::parse_css(r"#e { --x: foo /*c*/ bar\", CapabilityMatrix::FULL_CASCADE)
+            .unwrap();
+    let s_even =
+        CompiledSheet::parse_css(r"#e { --x2: foo\\", CapabilityMatrix::FULL_CASCADE).unwrap();
+    let s_triple =
+        CompiledSheet::parse_css(r"#e { --x3: foo\\\", CapabilityMatrix::FULL_CASCADE).unwrap();
+    let s_prop = CompiledSheet::parse_css(
+        r#"@property --px { syntax: "*"; inherits: false; initial-value: foo\"#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let s_use = CompiledSheet::parse_css(
+        r#"
+        #e {
+            --y1: var(--x), serif;
+            --y2: var(--x2), serif;
+            --y3: var(--x3), serif;
+            --yp: var(--px), serif;
+            --yt: var(--th), serif;
+            --a1: attr(data-odd type(*));
+            --a2: attr(data-even type(*));
+            --a3: attr(data-triple type(*));
+            --ac: attr(data-odd type(<custom-ident>));
+            --ay1: var(--a1), serif;
+            font-family: var(--a1), serif;
+            --fsize: attr(data-odd type(*));
+            font-size: 16px;
+        }
+        @container style(--a1: attr(data-odd type(*))) {
+            #c { order: 7; }
+        }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&s_odd, &s_even, &s_triple, &s_prop, &s_use],
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_id("e")
+                .with_attr("data-odd", r"foo\")
+                .with_attr("data-even", r"foo\\")
+                .with_attr("data-triple", r"foo\\\"),
+        )
+        .unwrap();
+    let child = tree
+        .add_node(Some(parent), NodeFacts::new("div").with_id("c"))
+        .unwrap();
+    let tree_arc = Arc::new(tree);
+
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), parent),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(p_tr.computed_value("--x"), "foo /*c*/ bar\u{FFFD}");
+    assert_eq!(p_tr.computed_value("--y1"), "foo /*c*/ bar\u{FFFD}, serif");
+    assert_eq!(p_tr.computed_value("--y2"), r"foo\\, serif");
+    assert_eq!(p_tr.computed_value("--y3"), "foo\\\\\u{FFFD}, serif");
+    assert_eq!(p_tr.computed_value("--px"), "foo\u{FFFD}");
+    assert_eq!(p_tr.computed_value("--yp"), "foo\u{FFFD}, serif");
+    assert_eq!(p_tr.computed_value("--yt"), "foo\u{FFFD}, serif");
+    assert_eq!(p_tr.computed_value("--a1"), "foo\u{FFFD}");
+    assert_eq!(p_tr.computed_value("--a2"), r"foo\\");
+    assert_eq!(p_tr.computed_value("--a3"), "foo\\\\\u{FFFD}");
+    assert_eq!(p_tr.computed_value("--ac"), "foo\u{FFFD}");
+    assert_eq!(p_tr.computed_value("--ay1"), "foo\u{FFFD}, serif");
+    assert_eq!(p_tr.computed_value("font-family"), "foo\u{FFFD}, serif");
+    assert_eq!(p_tr.computed_value("--fsize"), "foo\u{FFFD}");
+
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree_arc, child),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_tr.style.layout.order, 7);
+}

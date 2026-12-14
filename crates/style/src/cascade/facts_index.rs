@@ -50,8 +50,10 @@ pub(crate) struct TreeIndex {
     nearest_block_container: Vec<Option<NodeId>>,
     /// 最近严格祖先中的任意非 `Normal` 容器节点。
     nearest_any_container: Vec<Option<NodeId>>,
-    /// 最近严格祖先中带非空 `container_names` 的非 `Normal` 容器节点（用于跳过所有非具名祖先）。
+    /// 最近严格祖先中带非空 `container_names` 的非 `Normal` 容器节点（用于跳过所有非具名或仅样式祖先）。
     nearest_named_container: Vec<Option<NodeId>>,
+    /// 最近严格祖先中带非空 `container_names` 的任意容器节点（含 `Normal`，用于纯具名 `@container foo` 查询）。
+    nearest_named_any_container: Vec<Option<NodeId>>,
     /// 每个大 class 列表节点的排序下标索引（低于阈值保持 `None`）。
     class_indices: Vec<Option<Vec<usize>>>,
 }
@@ -86,6 +88,7 @@ impl TreeIndex {
         let mut nearest_block_container = vec![None; len];
         let mut nearest_any_container = vec![None; len];
         let mut nearest_named_container = vec![None; len];
+        let mut nearest_named_any_container = vec![None; len];
         let mut class_indices = Vec::with_capacity(len);
 
         let mut tag_counts: HashMap<String, usize> = HashMap::new();
@@ -135,6 +138,11 @@ impl TreeIndex {
                     } else {
                         nearest_named_container[p]
                     };
+                nearest_named_any_container[i] = if !pf.container_names.is_empty() {
+                    Some(p_id)
+                } else {
+                    nearest_named_any_container[p]
+                };
             }
 
             // 为每个父节点的直接子集一次性计算同标签兄弟的 `(1-based idx, total)`。
@@ -175,6 +183,7 @@ impl TreeIndex {
             nearest_block_container,
             nearest_any_container,
             nearest_named_container,
+            nearest_named_any_container,
             class_indices,
         }
     }
@@ -229,6 +238,13 @@ impl TreeIndex {
 
     pub(crate) fn nearest_named_container(&self, id: NodeId) -> Option<NodeId> {
         self.nearest_named_container
+            .get(id.index())
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn nearest_named_any_container(&self, id: NodeId) -> Option<NodeId> {
+        self.nearest_named_any_container
             .get(id.index())
             .copied()
             .flatten()

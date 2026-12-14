@@ -819,6 +819,9 @@ impl ThemeVars {
         if val.contains('\0') {
             val = val.replace('\0', "\u{FFFD}");
         }
+        if val.ends_with('\\') {
+            val = zenui_css::lexer::normalize_eof_trailing_backslash_escape(&val).into_owned();
+        }
         self.vars.insert(id, val);
         self.revert_fallbacks.remove(&id);
         Ok(())

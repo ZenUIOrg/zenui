@@ -27,9 +27,8 @@ use crate::lower_at_rules::{
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
     MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, desugar_nested_parent_for_amp,
-    has_empty_top_level_comma_branch, has_top_level_combinator, has_top_level_comma,
-    has_unquoted_double_colon, prune_dead_selector_branches, strip_amp_for_compound,
-    substitute_amp_checked,
+    has_empty_top_level_comma_branch, has_top_level_comma, has_unquoted_double_colon,
+    prune_dead_selector_branches, strip_amp_for_compound, substitute_amp_checked,
 };
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, Variant, VariantRegistry,
@@ -1255,18 +1254,6 @@ fn apply_compound_variant(
     }
 }
 
-fn format_not_inner_cond(selector: &str) -> String {
-    let stripped = strip_amp_for_compound(selector);
-    let needs_is = !stripped.starts_with(":is(")
-        && !stripped.starts_with(":has(")
-        && has_top_level_combinator(&stripped);
-    if needs_is {
-        format!(":is({stripped})")
-    } else {
-        stripped
-    }
-}
-
 fn apply_not_compound(
     wrapper: RuleWrapper,
     inner_wrappers: &[RuleWrapper],
@@ -1301,7 +1288,7 @@ fn apply_not_compound(
                     other_at.push(at.clone());
                 }
             }
-            let inner_cond = format_not_inner_cond(&iw.selector);
+            let inner_cond = strip_amp_for_compound(&iw.selector);
             out.push(RuleWrapper {
                 selector: substitute_amp_checked(
                     &format!("&:not({inner_cond})"),
@@ -1343,7 +1330,7 @@ fn apply_not_compound(
             }
         }
         // 常规选择器取反（如 `not-disabled:`、`not-[.foo]:`、`not-open:`、`not-[&]:`）。
-        let inner_cond = format_not_inner_cond(&iw.selector);
+        let inner_cond = strip_amp_for_compound(&iw.selector);
         let combined = substitute_amp_checked(&format!("&:not({inner_cond})"), &wrapper.selector)?;
         let mut at_rules = wrapper.at_rules.clone();
         at_rules.extend(iw.at_rules.clone());

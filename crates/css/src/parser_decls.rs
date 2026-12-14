@@ -466,7 +466,22 @@ fn parse_single_declaration(
         if has_eof_unclosed_trailing_leaf(src, orig_tokens) {
             crate::at_rule::render_tokens_raw(value_tokens)
         } else {
-            let mut s = slice_source(src, orig_tokens);
+            // 若原始片段以未转义换行终止的反斜杠收尾（如 `var(--missing, foo\\\n`），保留其后的空白记号，
+            // 防止直接拼接合成闭合定界符 `suffix` 时把 `)` 误转义为 `\)`。
+            let preserve_ws_after_backslash = orig_tokens.len() >= 2
+                && matches!(
+                    orig_tokens[orig_tokens.len() - 1].token,
+                    CssToken::Whitespace
+                )
+                && matches!(
+                    orig_tokens[orig_tokens.len() - 2].token,
+                    CssToken::Delim('\\')
+                );
+            let mut s = if preserve_ws_after_backslash {
+                crate::lexer::normalize_token_slice(src, orig_tokens)
+            } else {
+                slice_source(src, orig_tokens)
+            };
             s.push_str(suffix);
             s
         }
@@ -561,12 +576,7 @@ fn has_eof_unclosed_trailing_leaf(src: &str, tokens: &[SpannedToken]) -> bool {
 }
 
 pub(crate) fn slice_source(src: &str, tokens: &[SpannedToken]) -> String {
-    let slice = slice_source_ref(src, tokens).trim_ascii();
-    if slice.contains('\0') {
-        slice.replace('\0', "\u{FFFD}")
-    } else {
-        slice.to_owned()
-    }
+    crate::lexer::normalize_token_slice(src, trim_ws(tokens))
 }
 
 pub(crate) fn slice_source_ref<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {

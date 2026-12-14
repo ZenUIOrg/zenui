@@ -395,6 +395,56 @@ fn style_condition_has_unsupported(root: &StyleCondition) -> bool {
     false
 }
 
+/// 判断是否存在匹配 `target_name` 的具名容器祖先（含 `container-type: normal`），供纯具名 `@container <name>` 使用。
+///
+/// 按 CSS Conditional Rules Level 5：伪元素可匹配其宿主元素，常规元素仅检查严格祖先；
+/// 同时查询 `Inherited.ancestor_style_containers`（涵盖纯 CSS `container-name` 与独立节点）与 `ElementTree` 索引。
+fn has_named_container_ancestor(facts: &Facts, inherited: &Inherited, target_name: &str) -> bool {
+    if facts.pseudo_element.is_some()
+        && facts.subject().is_some_and(|s| {
+            s.container_names
+                .iter()
+                .any(|entry| container_name_entry_matches(entry, target_name))
+        })
+    {
+        return true;
+    }
+    if inherited
+        .ancestor_style_containers
+        .iter()
+        .take(MAX_NAMED_CONTAINER_HOPS)
+        .any(|entry| {
+            entry
+                .names
+                .as_deref()
+                .is_some_and(|n| container_name_entry_matches(n, target_name))
+        })
+    {
+        return true;
+    }
+    if let FactsInner::InTree { tree, node } = &facts.inner {
+        let index = tree.tree_index();
+        let mut cursor = index.nearest_named_any_container(*node);
+        let mut hops = 0usize;
+        while let Some(ancestor_id) = cursor {
+            if hops >= MAX_NAMED_CONTAINER_HOPS {
+                break;
+            }
+            hops += 1;
+            if let Some(ancestor) = tree.node(ancestor_id)
+                && ancestor
+                    .container_names
+                    .iter()
+                    .any(|entry| container_name_entry_matches(entry, target_name))
+            {
+                return true;
+            }
+            cursor = index.nearest_named_any_container(ancestor_id);
+        }
+    }
+    false
+}
+
 fn eval_container_query(
     query: &ContainerQuery,
     facts: &Facts,
@@ -411,6 +461,12 @@ fn eval_container_query(
         _ => false,
     }) {
         return false;
+    }
+    if query.condition.is_none() {
+        let Some(target_name) = query.name.as_deref() else {
+            return false;
+        };
+        return !query.negated && has_named_container_ancestor(facts, inherited, target_name);
     }
     let needs_block = query.features.iter().any(|f| {
         matches!(

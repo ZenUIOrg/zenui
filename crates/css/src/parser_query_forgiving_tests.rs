@@ -678,3 +678,96 @@ fn token_comment_separator_matches_css_syntax_3_table() {
         );
     }
 }
+
+#[test]
+fn eof_trailing_backslash_normalization_preserves_parity_and_comments() {
+    use crate::parser::{
+        parse_inline_style_full_cascade, parse_property_descriptors_full_cascade,
+        parse_single_lowered_declaration,
+    };
+
+    // 1. 奇数连续反斜杠归一最后一枚为 U+FFFD；偶数保持转义反斜杠不动；字符串/URL/注释/转义空格按规范保留。
+    for (css, want_raw) in [
+        (r"#e { --x: foo\", "foo\u{FFFD}"),
+        (r"#e { --x: foo\\", r"foo\\"),
+        (r"#e { --x: foo\\\", "foo\\\\\u{FFFD}"),
+        (r"#e { --x: \", "\u{FFFD}"),
+        (r"#e { --x: \\", r"\\"),
+        (r"#e { --x: -\", "-\u{FFFD}"),
+        (r"#e { --x: --\", "--\u{FFFD}"),
+        (r"#e { --x: #foo\", "#foo\u{FFFD}"),
+        (r"#e { --x: #\", "#\u{FFFD}"),
+        (r"#e { --x: @foo\", "@foo\u{FFFD}"),
+        (r"#e { --x: @\", "@\u{FFFD}"),
+        (r"#e { --x: 10px\", "10px\u{FFFD}"),
+        (r"#e { --x: 10\", "10\u{FFFD}"),
+        (r"#e { --x: 10px\\", r"10px\\"),
+        (r#"#e { --x: "foo\"#, r#""foo""#),
+        (r#"#e { --x: "foo\\"#, r#""foo\\""#),
+        (r"#e { --x: url(foo\", "url(\"foo\u{FFFD}\")"),
+        (r"#e { --x: foo /*c*/ bar\", "foo /*c*/ bar\u{FFFD}"),
+        (r"#e { --x: foo /* \", "foo"),
+        (r"#e { --x: foo +\", "foo +\u{FFFD}"),
+        (
+            r"#e { --x: var(--missing, foo\",
+            "var(--missing, foo\u{FFFD})",
+        ),
+        (r"#e { --x: var(--missing, foo\\", r"var(--missing, foo\\)"),
+        (
+            r"#e { --x: var(--missing, foo\\\",
+            "var(--missing, foo\\\\\u{FFFD})",
+        ),
+        (r"#e { --x: (foo\", "(foo\u{FFFD})"),
+        (r"#e { --x: [foo\", "[foo\u{FFFD}]"),
+        (r"#e { --x: {foo\", "{foo\u{FFFD}}"),
+        (
+            "#e { --x: var(--missing, foo\\\n",
+            "var(--missing, foo\\\n)",
+        ),
+        (r"#e { --x: foo\ ; }", r"foo\ "),
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).expect("full cascade");
+        let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
+            panic!("expected style rule for `{css}`");
+        };
+        assert_eq!(declarations[0].raw_value, want_raw, "sheet `{css}`");
+    }
+
+    // 2. inline、结构化下沉声明与 `@property` 描述符同步归一尾部悬空反斜杠。
+    let inline = parse_inline_style_full_cascade(r"--x: var(--missing, foo\").unwrap();
+    assert_eq!(inline[0].raw_value, "var(--missing, foo\u{FFFD})");
+
+    let lowered_odd = parse_single_lowered_declaration("--x", r"foo\", false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lowered_odd.raw_value, "foo\u{FFFD}");
+    let lowered_even = parse_single_lowered_declaration("--x", r"foo\\", false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lowered_even.raw_value, r"foo\\");
+
+    let prop_sheet = parse_stylesheet(
+        r#"@property --px { syntax: "*"; inherits: false; initial-value: foo\"#,
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    let ParsedRule::Property {
+        rule: prop_rule, ..
+    } = &prop_sheet.rules[0]
+    else {
+        panic!("expected property rule");
+    };
+    assert_eq!(prop_rule.initial_value.as_deref(), Some("foo\u{FFFD}"));
+
+    let desc_rule = parse_property_descriptors_full_cascade(
+        "--px2",
+        &[
+            ("syntax".to_owned(), r#""*""#.to_owned()),
+            ("inherits".to_owned(), "false".to_owned()),
+            ("initial-value".to_owned(), r"foo\".to_owned()),
+        ],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(desc_rule.initial_value.as_deref(), Some("foo\u{FFFD}"));
+}

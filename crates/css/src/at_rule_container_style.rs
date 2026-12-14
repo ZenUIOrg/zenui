@@ -462,14 +462,5 @@ fn parse_style_feature(
 }
 
 fn preserve_style_value_raw(src: &str, tokens: &[SpannedToken]) -> String {
-    let trimmed = trim_ws(tokens);
-    let (Some(first), Some(last)) = (trimmed.first(), trimmed.last()) else {
-        return String::new();
-    };
-    let slice = &src[first.span.offset..last.span.offset + last.span.len];
-    if slice.contains('\0') {
-        slice.replace('\0', "\u{FFFD}")
-    } else {
-        slice.to_owned()
-    }
+    crate::parser_decls::slice_source(src, trim_ws(tokens))
 }

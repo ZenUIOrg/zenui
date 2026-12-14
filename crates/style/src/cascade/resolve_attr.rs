@@ -322,11 +322,12 @@ pub(crate) fn finish_attr_type_syntax(
         // 触发回退或 guaranteed-invalid，避免属性值伪造级联回滚指令。
         return None;
     }
+    let normalized = zenui_css::lexer::normalize_eof_trailing_backslash_escape(trimmed);
     let Some(syntax) = syntax else {
-        return Some(trimmed.to_owned());
+        return Some(normalized.into_owned());
     };
-    let parsed = parse_value(trimmed).ok()?;
-    matches_public_syntax_runtime(syntax, &parsed, trimmed).then(|| trimmed.to_owned())
+    let parsed = parse_value(&normalized).ok()?;
+    matches_public_syntax_runtime(syntax, &parsed, &normalized).then(|| normalized.into_owned())
 }
 
 /// 在标准属性 `var()`/`attr()` 替换期求值单个 `attr(...)` 调用：

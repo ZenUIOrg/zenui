@@ -193,6 +193,72 @@ pub(crate) fn tokenize_tolerant_checked(input: &str) -> (Vec<SpannedToken>, bool
     (tokens, lexer.eof_unclosed)
 }
 
+/// 判断给定记号在源码切片末尾是否以悬空 EOF 反斜杠转义结束（仅检查标识符类记号且要求连续尾部 `\` 为奇数个）。
+///
+/// 偶数个连续 `\`（如 `foo\\`）表示完整的已转义反斜杠字面量，返回 `false`；奇数个（如 `foo\`、`foo\\\`）
+/// 仅最后一枚 `\` 属于 CSS Syntax Level 3 EOF 转义，应归一为 `U+FFFD`。
+#[must_use]
+pub fn token_ends_with_eof_backslash_escape(src: &str, tok: &SpannedToken) -> bool {
+    if !matches!(
+        tok.token,
+        CssToken::Ident(_)
+            | CssToken::Hash { .. }
+            | CssToken::AtKeyword(_)
+            | CssToken::Dimension { .. }
+    ) {
+        return false;
+    }
+    let Some(slice) = src.get(tok.span.offset..tok.span.offset + tok.span.len) else {
+        return false;
+    };
+    slice.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// 按记号跨度提取原始源码片段（不做原始 `.trim_ascii()`，保留如 `foo\ ` 的转义空白），
+/// 同步将 NUL (`\0`) 与尾部悬空 EOF 反斜杠转义归一为 `U+FFFD`。
+#[must_use]
+pub fn normalize_token_slice(src: &str, tokens: &[SpannedToken]) -> String {
+    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
+        return String::new();
+    };
+    let slice = src
+        .get(first.span.offset..last.span.offset + last.span.len)
+        .unwrap_or("");
+    let mut out = if slice.contains('\0') {
+        slice.replace('\0', "\u{FFFD}")
+    } else {
+        slice.to_owned()
+    };
+    if token_ends_with_eof_backslash_escape(src, last) && out.ends_with('\\') {
+        out.pop();
+        out.push('\u{FFFD}');
+    }
+    out
+}
+
+/// 若原始 CSS 文本末尾存在标识符类记号的悬空 EOF 反斜杠转义，仅把最后一枚 `\` 归一为 `U+FFFD`；
+/// 否则零拷贝借用原串返回（不改动已转义的双反斜杠 `foo\\`、字符串、URL 或注释）。
+#[must_use]
+pub fn normalize_eof_trailing_backslash_escape(input: &str) -> Cow<'_, str> {
+    if !input.ends_with('\\') {
+        return Cow::Borrowed(input);
+    }
+    let tokens = tokenize_tolerant(input);
+    let Some(last) = tokens.last() else {
+        return Cow::Borrowed(input);
+    };
+    if last.span.offset + last.span.len == input.len()
+        && token_ends_with_eof_backslash_escape(input, last)
+    {
+        let mut out = String::with_capacity(input.len() + 2);
+        out.push_str(&input[..input.len() - 1]);
+        out.push('\u{FFFD}');
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
 /// 按 CSS Values 5 `attr(<name> number | <unit>)` 语义消费首个 CSS 记号：
 /// 仅跳过前导 `/*…*/` 注释（绝不跳过前导空白），紧接首个记号须为有限 `<number-token>`
 /// （拒绝 `<dimension-token>` 与 `<percentage-token>`），并立即停止解析而不校验后续任意文本。
