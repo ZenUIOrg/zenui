@@ -495,8 +495,11 @@ fn full_cascade_recovers_braces_in_parens_and_stray_delims_in_keyframes_property
         )
         .is_err()
     );
+    let eof_block =
+        parse_stylesheet(".a { color: red;", SelectorProfile::FullCascade).expect("EOF auto-close");
+    assert_eq!(eof_block.rules.len(), 1);
     assert!(
-        parse_stylesheet(".a { color: red;", SelectorProfile::FullCascade)
+        parse_stylesheet(".a { color: red;", SelectorProfile::Restricted)
             .unwrap_err()
             .message()
             .contains("unterminated")
@@ -959,4 +962,132 @@ fn full_cascade_prelude_tracks_nested_braces_and_degrades_media_query_lists_per_
         )
         .is_err()
     );
+}
+
+#[test]
+fn full_cascade_auto_closes_eof_blocks_and_declarations() {
+    use crate::parser::{parse_inline_style, parse_inline_style_full_cascade};
+
+    // 1. 各类 EOF 未闭合 `{` 块在 FullCascade 下按 CSS Syntax 3 自动补齐闭合，保留有效规则/定义。
+    let media_eof = parse_stylesheet(
+        "@media screen { .box { color: blue; }",
+        SelectorProfile::FullCascade,
+    )
+    .expect("@media EOF auto-close");
+    assert_eq!(media_eof.rules.len(), 1);
+
+    let unclosed_str_eof = parse_stylesheet(
+        r#".box{color:red} .x{content:"unterminated}"#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("EOF unclosed string + block auto-close");
+    assert_eq!(unclosed_str_eof.rules.len(), 2);
+    let ParsedRule::Style { declarations, .. } = &unclosed_str_eof.rules[1] else {
+        panic!("expected style rule");
+    };
+    assert_eq!(declarations[0].property, "content");
+    assert_eq!(declarations[0].raw_value, r#""unterminated}""#);
+
+    let layer_eof = parse_stylesheet("@layer a { .x { color: red", SelectorProfile::FullCascade)
+        .expect("@layer EOF auto-close");
+    assert_eq!(layer_eof.rules.len(), 1);
+    assert_eq!(layer_eof.layer_order, vec!["a"]);
+
+    let prop_eof = parse_stylesheet(
+        r#"@property --peof { syntax: "<length>"; inherits: false; initial-value: 17px"#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("@property EOF auto-close");
+    assert_eq!(prop_eof.rules.len(), 1);
+    assert!(matches!(
+        &prop_eof.rules[0],
+        ParsedRule::Property { rule: p, .. } if p.name == "--peof"
+    ));
+
+    let kf_eof = parse_stylesheet(
+        "@keyframes k { from { opacity: 0",
+        SelectorProfile::FullCascade,
+    )
+    .expect("@keyframes EOF auto-close");
+    assert_eq!(kf_eof.rules.len(), 1);
+    assert!(matches!(
+        &kf_eof.rules[0],
+        ParsedRule::Keyframes { rule: k, .. } if k.stops.len() == 1
+    ));
+
+    let nested_eof = parse_stylesheet(
+        ".a { color: rgb(1, 2, 3); .b { height: 25px",
+        SelectorProfile::FullCascade,
+    )
+    .expect("nested style rule EOF auto-close");
+    assert_eq!(nested_eof.rules.len(), 2);
+
+    let supports_eof = parse_stylesheet(
+        "@supports (display: block) { .box { color: rgb(1, 2, 3)",
+        SelectorProfile::FullCascade,
+    )
+    .expect("@supports EOF auto-close");
+    assert_eq!(supports_eof.rules.len(), 1);
+
+    // 2. 样式表与内联样式中 EOF 未闭合 `calc(`/`var(` 自动收口，先前与尾部声明均存活；
+    //    单条畸形声明（缺冒号、`url(foo bar)`、`width: calc(10px; height: 10px;`）仅丢弃坏声明。
+    let inline_calc = parse_inline_style_full_cascade("color: rgb(1,2,3); width: calc(10px + 20px")
+        .expect("inline EOF calc auto-close");
+    assert_eq!(inline_calc.len(), 2);
+    assert_eq!(inline_calc[1].property, "width");
+    assert_eq!(inline_calc[1].raw_value, "calc(10px + 20px)");
+
+    let inline_var = parse_inline_style_full_cascade("--a: 15px; width: var(--a")
+        .expect("inline EOF var auto-close");
+    assert_eq!(inline_var.len(), 2);
+    assert_eq!(inline_var[1].raw_value, "var(--a)");
+
+    let inline_bad_tail =
+        parse_inline_style_full_cascade("color: rgb(1,2,3); width: calc(10px; height: 10px;")
+            .expect("inline unclosed bad calc preserves prior decl");
+    assert_eq!(inline_bad_tail.len(), 1);
+    assert_eq!(inline_bad_tail[0].property, "color");
+
+    let inline_ordinary = parse_inline_style_full_cascade(
+        "color: red; bogus; background: url(foo bar); height: 10px;",
+    )
+    .expect("inline ordinary malformed decl recovery");
+    assert_eq!(inline_ordinary.len(), 2);
+    assert_eq!(inline_ordinary[0].property, "color");
+    assert_eq!(inline_ordinary[1].property, "height");
+
+    // 3. 反向对照：前奏未闭合 `(`/ `[` 吞掉整条规则（0 条规则）；值内未闭合 `(` 吞掉后续规则但保留先前声明。
+    for bad_prelude in [
+        "@media (min-width: 1px { .box { color: red; } }",
+        r#"div[a="1" { color: red; }"#,
+    ] {
+        let s = parse_stylesheet(bad_prelude, SelectorProfile::FullCascade).unwrap();
+        assert_eq!(
+            s.rules.len(),
+            0,
+            "unclosed prelude `{bad_prelude}` must yield 0 rules"
+        );
+    }
+    let swallowed = parse_stylesheet(
+        ".a { color: rgb(1,2,3); width: (10px; height: 20px; } .b { color: rgb(4,5,6); }",
+        SelectorProfile::FullCascade,
+    )
+    .expect("unclosed paren in value swallows trailing block");
+    assert_eq!(swallowed.rules.len(), 1);
+    let ParsedRule::Style { declarations, .. } = &swallowed.rules[0] else {
+        panic!("expected style rule");
+    };
+    assert_eq!(declarations.len(), 1);
+    assert_eq!(declarations[0].property, "color");
+
+    // 4. Restricted 样式表与严格 `parse_inline_style` 保持 fail-closed。
+    assert!(
+        parse_stylesheet(
+            "@media screen { .box { color: blue; }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(parse_inline_style("color: red; width: calc(10px + 20px").is_err());
+    assert!(parse_inline_style("color: red; bogus; height: 10px;").is_err());
 }

@@ -44,6 +44,7 @@ mod value_subst;
 pub mod at_rule;
 pub mod lexer;
 pub mod parser;
+pub mod property_syntax;
 pub mod selector;
 pub mod syntax;
 pub mod value;

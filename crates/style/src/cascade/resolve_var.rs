@@ -431,18 +431,29 @@ fn collect_active_var_ids(
 
 /// 统一复解析代换后的声明值：拒绝顶层 `;`（含尾部 `;`）与 `!important` 注入，要求恰好产出单条声明。
 pub(crate) fn reparse_substituted_value(prop_name: &str, substituted: &str) -> Option<CssValue> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Delim {
+        Paren,
+        Bracket,
+        Brace,
+    }
     let tokens = tokenize(substituted).ok()?;
-    let mut depth = 0usize;
+    let mut stack: Vec<Delim> = Vec::new();
     for tok in &tokens {
         match tok.token {
-            CssToken::Function(_)
-            | CssToken::LeftParen
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                depth = depth.saturating_sub(1);
+            CssToken::Function(_) | CssToken::LeftParen => stack.push(Delim::Paren),
+            CssToken::LeftBracket => stack.push(Delim::Bracket),
+            CssToken::LeftBrace => stack.push(Delim::Brace),
+            CssToken::RightParen if stack.last() == Some(&Delim::Paren) => {
+                stack.pop();
             }
-            CssToken::Semicolon if depth == 0 => return None,
+            CssToken::RightBracket if stack.last() == Some(&Delim::Bracket) => {
+                stack.pop();
+            }
+            CssToken::RightBrace if stack.last() == Some(&Delim::Brace) => {
+                stack.pop();
+            }
+            CssToken::Semicolon if stack.is_empty() => return None,
             _ => {}
         }
     }
@@ -584,6 +595,7 @@ impl TokenSafeWriter {
                 self.tainted_spans.push((s + shift, e + shift));
             }
             self.last_emitted = None;
+            self.last_was_subst = true;
             return;
         };
         if ts.is_empty() {
@@ -877,12 +889,25 @@ pub(crate) fn split_var_args<'a>(
     if !matches!(inner[i].token, CssToken::Comma) {
         return None;
     }
-    let after_comma = inner[i].span.offset + inner[i].span.len;
-    let end = inner
-        .last()
-        .map(|t| t.span.offset + t.span.len)
-        .unwrap_or(after_comma);
-    Some((name.clone(), Some(&src[after_comma..end])))
+    // 跳过逗号后前导空白与闭合括号前尾部空白，与 Blink `var()` 回退解析一致：
+    // 仅含空白或注释的回退视作空串，非空回退起止于首尾非空白记号。
+    let mut fb_start = i + 1;
+    while fb_start < inner.len() && matches!(inner[fb_start].token, CssToken::Whitespace) {
+        fb_start += 1;
+    }
+    let mut fb_end = inner.len();
+    while fb_end > fb_start && matches!(inner[fb_end - 1].token, CssToken::Whitespace) {
+        fb_end -= 1;
+    }
+    let fb_slice = if fb_start < fb_end {
+        let start = inner[fb_start].span.offset;
+        let last = &inner[fb_end - 1];
+        let end = last.span.offset + last.span.len;
+        &src[start..end]
+    } else {
+        ""
+    };
+    Some((name.clone(), Some(fb_slice)))
 }
 
 /// 优先求值 `direction` 并同时返回追踪记录（支持 `var()` 展开为 `revert`/`revert-layer`、
@@ -1224,7 +1249,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
             )? {
                 StandardAttrOutcome::Present(rep) => writer.push_substituted_tainted(&rep),
                 StandardAttrOutcome::EmptyString => writer.push_substituted_tainted("\"\""),
-                StandardAttrOutcome::EmptyFallback => {}
+                StandardAttrOutcome::EmptyFallback => writer.push_substituted(""),
                 StandardAttrOutcome::Fallback(fb_raw) => {
                     // W3C CSS Values 5：`attr()` 非空回退产出带有 `attr()` 污点；展开为空则不染污。
                     match substitute_resolved_vars_with_attrs(
@@ -1240,7 +1265,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                         StandardSubOutcome::Value(sub_fb) => {
                             if !sub_fb.text.trim_ascii().is_empty() {
                                 writer.push_substituted_tainted(&sub_fb.text);
-                            } else if !sub_fb.text.is_empty() {
+                            } else {
                                 writer.push_substituted(&sub_fb.text);
                             }
                         }

@@ -13,7 +13,7 @@ pub use crate::value_color::{
 };
 pub use crate::value_subst::validate_declaration_value_str;
 pub(crate) use crate::value_subst::{
-    is_recoverable_subst_error, parse_attr_depth, parse_var_depth, tokens_contain_var_or_attr,
+    parse_attr_depth, parse_var_depth, tokens_contain_var_or_attr,
     validate_declaration_value_tokens,
 };
 

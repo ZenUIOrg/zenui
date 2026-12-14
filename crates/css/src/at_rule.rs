@@ -6,8 +6,8 @@
 //! `@media` 与 `@container` 的查询条件保持符号值（含 `rem` 与单位），不读取主题
 //! 或环境；`@supports` 提供展开期静态求值入口。
 
-use crate::at_rule_container_style::parse_style_query_condition;
 pub use crate::at_rule_container_style::{StyleCondition, StyleFeature};
+use crate::at_rule_container_style::{StyleParseErr, parse_style_query_condition};
 pub use crate::at_rule_media::{parse_media_query_list, parse_media_query_list_full_cascade};
 use crate::at_rule_supports::parse_supports_root;
 use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
@@ -702,7 +702,16 @@ fn parse_container_in_parens(
             ));
         }
         let feat = if fn_name.eq_ignore_ascii_case("style") {
-            ContainerFeature::Style(parse_style_query_condition(src, inner, depth + 1, ops)?)
+            match parse_style_query_condition(src, inner, depth + 1, ops) {
+                Ok(sc) => ContainerFeature::Style(sc),
+                Err(StyleParseErr::GeneralEnclosed(_)) => {
+                    validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
+                    ContainerFeature::Other("general-enclosed".to_owned())
+                }
+                Err(err @ (StyleParseErr::Hard(_) | StyleParseErr::TrailingTokens(_))) => {
+                    return Err(err.into_parse_error());
+                }
+            }
         } else {
             validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
             ContainerFeature::Other(fn_name.to_ascii_lowercase())

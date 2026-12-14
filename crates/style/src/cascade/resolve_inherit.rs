@@ -208,6 +208,10 @@ pub(crate) fn copy_property_from_parent(
             style.text.font_stretch = inherited.font_stretch;
             return;
         }
+        P::FontVariantCaps => {
+            style.text.font_variant_caps = inherited.font_variant_caps;
+            return;
+        }
         P::FontVariantNumeric => {
             style.text.font_variant_numeric = inherited.font_variant_numeric;
             return;
@@ -863,6 +867,7 @@ pub(crate) fn copy_property_from_parent(
         | P::FontWeight
         | P::FontStyle
         | P::FontStretch
+        | P::FontVariantCaps
         | P::FontVariantNumeric
         | P::FontFeatureSettings
         | P::FontVariationSettings

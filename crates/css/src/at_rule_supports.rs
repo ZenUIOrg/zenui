@@ -3,6 +3,7 @@
 use crate::at_rule::{MAX_QUERY_DEPTH, SupportsCondition};
 use crate::at_rule_tokens::{
     find_top_level_colon, render_tokens, render_tokens_raw, skip_ws, take_paren, trim_ws,
+    validate_general_enclosed_tokens,
 };
 use crate::lexer::{CssToken, ParseError, SpannedToken, step_delim};
 use crate::selector::SelectorProfile;
@@ -16,23 +17,6 @@ pub(crate) fn parse_supports_root(
 ) -> Result<SupportsCondition, ParseError> {
     let mut ops = 0usize;
     parse_supports_condition_depth(tokens, pos, profile, 0, &mut ops)
-}
-
-fn verify_balanced_general_enclosed(
-    tokens: &[SpannedToken],
-    offset: usize,
-) -> Result<(), ParseError> {
-    let mut stack = Vec::new();
-    for tok in tokens {
-        step_delim(&mut stack, &tok.token).map_err(|msg| ParseError::new(msg, tok.span.offset))?;
-    }
-    if !stack.is_empty() {
-        return Err(ParseError::new(
-            "unterminated delimiter inside `@supports` general-enclosed condition",
-            offset,
-        ));
-    }
-    Ok(())
 }
 
 fn is_budget_limit_error(err: &ParseError) -> bool {
@@ -149,7 +133,7 @@ fn parse_supports_in_parens_depth(
         CssToken::Function(_) if profile == SelectorProfile::FullCascade => {
             *pos += 1;
             let inner = take_paren(tokens, pos, offset)?;
-            verify_balanced_general_enclosed(inner, offset)?;
+            validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
             Ok(SupportsCondition::GeneralEnclosed)
         }
         CssToken::LeftParen => {
@@ -160,7 +144,7 @@ fn parse_supports_in_parens_depth(
                 Err(err)
                     if profile == SelectorProfile::FullCascade && !is_budget_limit_error(&err) =>
                 {
-                    verify_balanced_general_enclosed(inner, offset)?;
+                    validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
                     Ok(SupportsCondition::GeneralEnclosed)
                 }
                 Err(err) => Err(err),

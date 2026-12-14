@@ -262,6 +262,7 @@ pub(crate) fn reset_property_to_initial(
         }
         P::FontStyle => style.text.font_style = init.text.font_style,
         P::FontStretch => style.text.font_stretch = init.text.font_stretch,
+        P::FontVariantCaps => style.text.font_variant_caps = init.text.font_variant_caps,
         P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
         P::LineHeight => {
             style.text.line_height = init.text.line_height;

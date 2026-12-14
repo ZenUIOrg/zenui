@@ -253,3 +253,75 @@ fn conflict_detector_scales_linearly_on_ten_thousand_same_slot_candidates() {
             .all(|w| w.property == "--shared" && w.winner == "[--shared:9999px]")
     );
 }
+
+#[test]
+fn container_style_general_enclosed_and_font_small_caps_lower_and_conflict() {
+    let env = tailwind_theme_env(Environment::full_cascade());
+
+    // 1. 合法 `@container` 逗号列表含 `<general-enclosed>` `style(...)` 降级分支，同行 `(width>100px)` 正常命中。
+    for cls in [
+        "[@container_style(),_(width>100px)]:z-10",
+        "[@container_style(not_foo),_(width>100px)]:z-10",
+        "[@container_style((--x:1)_or_()),_(width>100px)]:z-10",
+    ] {
+        let mut tree = ElementTree::new();
+        let host = tree
+            .add_node(
+                None,
+                NodeFacts::new("div").with_container(
+                    ContainerTypeFact::InlineSize,
+                    Vec::new(),
+                    Some((FixedPx::from_px_i32(200), FixedPx::from_px_i32(100))),
+                ),
+            )
+            .unwrap();
+        let child = tree
+            .add_node(Some(host), NodeFacts::new("div").with_class(cls))
+            .unwrap();
+        let tr = resolve_lowered_classes(&[cls], &Facts::in_tree(Arc::new(tree), child), &env);
+        assert_eq!(
+            tr.style.layout.z_index,
+            ZIndexVal::Integer(10),
+            "expected `{cls}` to match via `(width>100px)` branch"
+        );
+    }
+
+    // 2. 含 `<bad-url>` 的 `@container style(foo(url(a b))), (width>100px)` 整条裁剪为 0 规则。
+    let mut ds = DesignSystem::new();
+    let bad_url_cq = ds
+        .lower_candidates(&["[@container_style(foo(url(a_b))),_(width>100px)]:z-10"])
+        .unwrap();
+    // 注意：Tailwind 的 `decode_arbitrary_value` 保留 `url(...)` 内下划线，故同时构造带真实空格的 `AstNode`。
+    let _ = bad_url_cq;
+    ds.register_static_utility(
+        "probe-bad-style-url",
+        vec![AstNode::at_rule(
+            "@container",
+            "style(foo(url(a b))), (width > 100px)",
+            vec![AstNode::decl("z-index", "10")],
+        )],
+    );
+    let pruned = ds.lower_candidates(&["probe-bad-style-url"]).unwrap();
+    assert_eq!(pruned.sheet.rule_count(), 0);
+
+    // 3. `[font:small-caps_16px_serif]` 产出 `font-variant-caps: small-caps` 并与 `[font-variant-caps:normal]` 检出冲突。
+    let font_cls = "[font:small-caps_16px_serif]";
+    let font_tr = resolve_lowered_classes(
+        &[font_cls],
+        &Facts::standalone(NodeFacts::new("div").with_class(font_cls)),
+        &env,
+    );
+    assert_eq!(font_tr.computed_value("font-variant-caps"), "small-caps");
+
+    let lowered_conflict = ds
+        .lower_candidates(&[font_cls, "[font-variant-caps:normal]"])
+        .unwrap();
+    assert!(
+        lowered_conflict
+            .conflicts
+            .iter()
+            .any(|w| w.property == "font-variant-caps"),
+        "expected conflict on `font-variant-caps`, got {:?}",
+        lowered_conflict.conflicts
+    );
+}

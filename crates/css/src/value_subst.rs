@@ -51,107 +51,7 @@ fn push_delim_bounded(
 }
 
 fn is_valid_attr_type_syntax(tokens: &[SpannedToken]) -> bool {
-    let trimmed = trim_ws(tokens);
-    if trimmed.is_empty() {
-        return false;
-    }
-    if matches!(
-        trimmed,
-        [SpannedToken {
-            token: CssToken::Delim('*'),
-            ..
-        }]
-    ) {
-        return true;
-    }
-    for branch in trimmed.split(|t| matches!(t.token, CssToken::Delim('|'))) {
-        let b = trim_ws(branch);
-        if b.is_empty() {
-            return false;
-        }
-        let ok = match b {
-            [
-                SpannedToken {
-                    token: CssToken::Delim('<'),
-                    ..
-                },
-                SpannedToken {
-                    token: CssToken::Ident(ty),
-                    ..
-                },
-                SpannedToken {
-                    token: CssToken::Delim('>'),
-                    ..
-                },
-            ] => is_known_attr_syntax_type(ty, false),
-            [
-                SpannedToken {
-                    token: CssToken::Delim('<'),
-                    ..
-                },
-                SpannedToken {
-                    token: CssToken::Ident(ty),
-                    ..
-                },
-                SpannedToken {
-                    token: CssToken::Delim('>'),
-                    ..
-                },
-                SpannedToken {
-                    token: CssToken::Delim('+' | '#'),
-                    ..
-                },
-            ] => is_known_attr_syntax_type(ty, true),
-            [
-                SpannedToken {
-                    token: CssToken::Ident(kw),
-                    ..
-                },
-            ]
-            | [
-                SpannedToken {
-                    token: CssToken::Ident(kw),
-                    ..
-                },
-                SpannedToken {
-                    token: CssToken::Delim('+' | '#'),
-                    ..
-                },
-            ] => !matches!(
-                kw.to_ascii_lowercase().as_str(),
-                "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-            ),
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_known_attr_syntax_type(ty: &str, has_multiplier: bool) -> bool {
-    // CSS Properties & Values Level 1 `<syntax>` 数据类型名区分大小写，仅接受小写规范名；
-    // CSS Values Level 5 出于安全边界禁止在 `attr(... type(...))` 中使用 `<url>`。
-    if ty == "transform-list" {
-        return !has_multiplier;
-    }
-    matches!(
-        ty,
-        "length"
-            | "number"
-            | "percentage"
-            | "length-percentage"
-            | "color"
-            | "image"
-            | "integer"
-            | "angle"
-            | "time"
-            | "resolution"
-            | "transform-function"
-            | "custom-ident"
-            | "string"
-    )
+    crate::property_syntax::parse_syntax_tokens(tokens, false).is_some()
 }
 
 fn find_first_top_level_comma(
@@ -261,20 +161,6 @@ fn validate_attr_inner_tokens(
         validate_declaration_value_tokens(fb_tokens, next_depth, allow_subst)?;
     }
     Ok((header, fallback))
-}
-
-/// 判断解析错误是否属于可按单条声明丢弃的畸形 `var()` / `attr()` 替换语法错误
-///（与嵌套深度超限、未闭合分隔符、顶层 `!` 等硬结构错误区分）。
-pub(crate) fn is_recoverable_subst_error(err: &ParseError) -> bool {
-    let msg = err.message();
-    msg.starts_with("`var()` expects")
-        || msg.starts_with("invalid custom property name `")
-        || msg.starts_with("expected `,` or `)` after custom property name in `var()`")
-        || msg.starts_with("`attr()` expects")
-        || msg.starts_with("invalid type specifier in `attr()`")
-        || msg.starts_with("unexpected token in `attr()` type specifier")
-        || msg.starts_with("invalid `type(...)` syntax in `attr()`")
-        || msg.starts_with("disallowed `")
 }
 
 /// 检查记号切片中是否存在真实 `var(` 或 `attr(` 替换函数记号。

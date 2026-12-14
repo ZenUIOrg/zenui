@@ -380,9 +380,9 @@ fn eval_container_attr(
             }
             eval_fallback(fallback_raw, active_attrs, remaining_steps)
         }
-        AttrKind::TypeSyntax(syntax_str) => {
-            let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str) else {
-                return eval_fallback(fallback_raw, active_attrs, remaining_steps);
+        AttrKind::TypeSyntax(syntax_tokens) => {
+            let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_tokens) else {
+                return StyleSubstOutcome::GuaranteedInvalid;
             };
             let Some(attr_val) = present else {
                 return eval_fallback(fallback_raw, active_attrs, remaining_steps);

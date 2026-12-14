@@ -440,6 +440,7 @@ fn expand_shorthand_conflict_slots(prop: &str) -> Option<&'static [&'static str]
         ],
         "font" => &[
             "font-style",
+            "font-variant-caps",
             "font-variant-numeric",
             "font-weight",
             "font-stretch",

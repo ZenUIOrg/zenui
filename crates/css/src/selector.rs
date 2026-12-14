@@ -1400,9 +1400,60 @@ impl<'a> SelectorParser<'a> {
     ) -> Result<&'a [SpannedToken], ParseError> {
         let start = self.pos;
         let mut stack = vec![DelimKind::Paren];
+        let max_delims = crate::value::MAX_VALUE_DEPTH;
         while let Some(tok) = self.peek() {
-            step_delim(&mut stack, &tok.token)
-                .map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+            if self.forgiving {
+                // CSS Syntax Level 3 简单块消费：在容错解析模式下，函数体 `(...)` 内孤立的 `]`/`}`
+                // 或嵌套 `[...]`/`{...}` 内错配的 `)` 不提前中断消费，留待内层容错/严格分支分别校验。
+                match tok.token {
+                    CssToken::LeftParen | CssToken::Function(_) => {
+                        if stack.len() >= max_delims {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                tok.span.offset,
+                            ));
+                        }
+                        stack.push(DelimKind::Paren);
+                    }
+                    CssToken::LeftBracket => {
+                        if stack.len() >= max_delims {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                tok.span.offset,
+                            ));
+                        }
+                        stack.push(DelimKind::Bracket);
+                    }
+                    CssToken::LeftBrace => {
+                        if stack.len() >= max_delims {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                tok.span.offset,
+                            ));
+                        }
+                        stack.push(DelimKind::Brace);
+                    }
+                    CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                        stack.pop();
+                    }
+                    CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                        stack.pop();
+                    }
+                    CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            } else {
+                step_delim(&mut stack, &tok.token)
+                    .map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+                if stack.len() > max_delims {
+                    return Err(ParseError::new(
+                        "selector nesting exceeds maximum depth",
+                        tok.span.offset,
+                    ));
+                }
+            }
             if stack.is_empty() {
                 let slice = &self.tokens[start..self.pos];
                 self.pos += 1;

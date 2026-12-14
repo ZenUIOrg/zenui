@@ -6,7 +6,8 @@
 //! 3. `resolve_custom` 运行期对元素级已注册自定义属性值的全语法校验。
 
 use zenui_css::at_rule::PropertyRule;
-use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css::property_syntax::{CssSyntaxDef, parse_syntax_string, parse_syntax_tokens};
 use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value};
 
 use super::calc_eval::{
@@ -33,121 +34,18 @@ use super::sheet::PropertySyntax;
 use super::shorthand::serialize_css_value_raw;
 use super::value::{css_value_contains_attr, css_value_contains_var};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SyntaxMultiplier {
-    Single,
-    Plus,
-    Hash,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum SyntaxDataType {
-    Length,
-    Number,
-    Percentage,
-    LengthPercentage,
-    Color,
-    Image,
-    Url,
-    Integer,
-    Angle,
-    Time,
-    Resolution,
-    TransformFunction,
-    TransformList,
-    String,
-    CustomIdent,
-    LiteralIdent(String),
-}
-
-pub(crate) struct SyntaxComponent {
-    pub(crate) data_type: SyntaxDataType,
-    pub(crate) multiplier: SyntaxMultiplier,
-}
-
-pub(crate) enum ParsedPropertySyntax {
-    Universal,
-    Components(Vec<SyntaxComponent>),
-}
+pub(crate) use zenui_css::property_syntax::{
+    CssSyntaxDef as ParsedPropertySyntax, SyntaxComponent, SyntaxDataType, SyntaxMultiplier,
+};
 
 /// 按 CSS Properties & Values API Level 1 解析 `@property` `syntax` 描述串。
-/// 拒绝 `*` 与其他分支联合、拒绝非法/保留关键字、拒绝 `<transform-list>+` / `<transform-list>#`。
+/// 拒绝 `*` 与其他分支联合、拒绝注释、拒绝非法/保留关键字、拒绝 `<transform-list>+` / `<transform-list>#`。
 pub(crate) fn parse_property_syntax(raw: &str) -> Option<ParsedPropertySyntax> {
-    let trimmed = raw.trim_ascii();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed == "*" {
-        return Some(ParsedPropertySyntax::Universal);
-    }
-    let mut components = Vec::new();
-    for segment in trimmed.split('|') {
-        let comp = segment.trim_ascii();
-        if comp.is_empty() {
-            return None;
-        }
-        let (base, multiplier) = if let Some(rest) = comp.strip_suffix('+') {
-            (rest, SyntaxMultiplier::Plus)
-        } else if let Some(rest) = comp.strip_suffix('#') {
-            (rest, SyntaxMultiplier::Hash)
-        } else {
-            (comp, SyntaxMultiplier::Single)
-        };
-        if base.is_empty() || base != base.trim_ascii() {
-            return None;
-        }
-        let data_type = if base.starts_with('<') && base.ends_with('>') {
-            match base {
-                "<length>" => SyntaxDataType::Length,
-                "<number>" => SyntaxDataType::Number,
-                "<percentage>" => SyntaxDataType::Percentage,
-                "<length-percentage>" => SyntaxDataType::LengthPercentage,
-                "<color>" => SyntaxDataType::Color,
-                "<image>" => SyntaxDataType::Image,
-                "<url>" => SyntaxDataType::Url,
-                "<integer>" => SyntaxDataType::Integer,
-                "<angle>" => SyntaxDataType::Angle,
-                "<time>" => SyntaxDataType::Time,
-                "<resolution>" => SyntaxDataType::Resolution,
-                "<transform-function>" => SyntaxDataType::TransformFunction,
-                "<transform-list>" => {
-                    if multiplier != SyntaxMultiplier::Single {
-                        return None;
-                    }
-                    SyntaxDataType::TransformList
-                }
-                "<string>" => SyntaxDataType::String,
-                "<custom-ident>" => SyntaxDataType::CustomIdent,
-                _ => return None,
-            }
-        } else {
-            let tokens = tokenize(base).ok()?;
-            let [tok] = tokens.as_slice() else {
-                return None;
-            };
-            let CssToken::Ident(ident) = &tok.token else {
-                return None;
-            };
-            if matches!(
-                ident.to_ascii_lowercase().as_str(),
-                "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-            ) {
-                return None;
-            }
-            SyntaxDataType::LiteralIdent(ident.clone())
-        };
-        components.push(SyntaxComponent {
-            data_type,
-            multiplier,
-        });
-    }
-    (!components.is_empty()).then_some(ParsedPropertySyntax::Components(components))
+    parse_syntax_string(raw, true)
 }
 
-/// 将解析结果转换为对外 [`PropertySyntax`] 表示。
-pub(crate) fn parse_public_property_syntax(raw: &str) -> Option<PropertySyntax> {
-    let parsed = parse_property_syntax(raw)?;
-    Some(match parsed {
+fn syntax_def_to_public(parsed: CssSyntaxDef) -> PropertySyntax {
+    match parsed {
         ParsedPropertySyntax::Universal => PropertySyntax::Universal,
         ParsedPropertySyntax::Components(comps) => {
             let mut branches = Vec::with_capacity(comps.len());
@@ -183,7 +81,22 @@ pub(crate) fn parse_public_property_syntax(raw: &str) -> Option<PropertySyntax> 
                 PropertySyntax::Union(branches)
             }
         }
-    })
+    }
+}
+
+/// 将解析结果转换为对外 [`PropertySyntax`] 表示。
+pub(crate) fn parse_public_property_syntax(raw: &str) -> Option<PropertySyntax> {
+    parse_property_syntax(raw).map(syntax_def_to_public)
+}
+
+/// 从 `attr(... type(<syntax>))` 的已词法化记号流解析受允许的语法定义（禁止 `<url>`；`type(*)` 返回 `Some(None)`）。
+pub(crate) fn parse_attr_type_syntax_tokens(
+    tokens: &[SpannedToken],
+) -> Option<Option<PropertySyntax>> {
+    match parse_syntax_tokens(tokens, false)? {
+        CssSyntaxDef::Universal => Some(None),
+        other @ CssSyntaxDef::Components(_) => Some(Some(syntax_def_to_public(other))),
+    }
 }
 
 fn is_absolute_length_unit(unit: &Unit) -> bool {

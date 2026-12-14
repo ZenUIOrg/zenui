@@ -12,8 +12,9 @@ use zenui_css::at_rule::{
 use zenui_css::parser::{
     LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedRule, ParsedSheet, RuleCondition,
     desugar_top_level_selector, is_hard_resource_limit_error,
-    parse_property_descriptors_full_cascade, parse_single_layer_name,
-    parse_single_lowered_declaration,
+    parse_property_descriptors_full_cascade, parse_property_descriptors_strict,
+    parse_single_layer_name, parse_single_lowered_declaration,
+    parse_single_lowered_declaration_strict,
 };
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 
@@ -229,11 +230,18 @@ impl SheetBuilder {
         let mut parsed_decls = Vec::with_capacity(decls.len());
         let mut parsed_indices = Vec::with_capacity(decls.len());
         for (idx, (prop, val, important)) in decls.iter().enumerate() {
-            let parsed = parse_single_lowered_declaration(prop, val, *important)
-                .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-            if let Some(decl) = parsed {
+            if is_current {
+                let decl = parse_single_lowered_declaration_strict(prop, val, *important)
+                    .map_err(|e| SheetParseError::Parse(e.to_string()))?;
                 parsed_decls.push(decl);
                 parsed_indices.push(idx);
+            } else {
+                let parsed = parse_single_lowered_declaration(prop, val, *important)
+                    .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+                if let Some(decl) = parsed {
+                    parsed_decls.push(decl);
+                    parsed_indices.push(idx);
+                }
             }
         }
 
@@ -333,12 +341,19 @@ impl SheetBuilder {
         name: &str,
         descriptors: &[(String, String)],
     ) -> Result<&mut Self, SheetParseError> {
-        let Some(rule) = parse_property_descriptors_full_cascade(name, descriptors)
-            .map_err(|e| SheetParseError::Parse(e.to_string()))?
-        else {
-            return Ok(self);
+        let is_current = self.matrix.profile() == CapabilityProfile::Current;
+        let rule = if is_current {
+            parse_property_descriptors_strict(name, descriptors)
+                .map_err(|e| SheetParseError::Parse(e.to_string()))?
+        } else {
+            let Some(rule) = parse_property_descriptors_full_cascade(name, descriptors)
+                .map_err(|e| SheetParseError::Parse(e.to_string()))?
+            else {
+                return Ok(self);
+            };
+            rule
         };
-        if self.matrix.profile() == CapabilityProfile::Current {
+        if is_current {
             let mut probe = ParsedSheet {
                 rules: vec![ParsedRule::Property {
                     rule: rule.clone(),

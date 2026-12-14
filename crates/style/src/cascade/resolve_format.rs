@@ -204,6 +204,7 @@ pub(crate) fn format_computed_property_typed(
             "{}%",
             format_css_number(style.text.font_stretch.to_f64_percent())
         ),
+        P::FontVariantCaps => style.text.font_variant_caps.as_css_str().to_owned(),
         P::FontVariantNumeric => fmt_font_variant_numeric(style.text.font_variant_numeric),
         P::LineHeight => {
             if let Some(exact) = style.line_height_exact {

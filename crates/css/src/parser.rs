@@ -21,7 +21,10 @@ use crate::parser_decls::{
     DeclListMode, is_hard_budget_error, is_hard_parse_limit_error, is_raw_decl_start,
     parse_declaration_list, parse_property_block,
     parse_property_descriptors_full_cascade as parse_property_descs_impl,
-    parse_single_lowered_declaration as parse_single_lowered_decl_impl, slice_source_ref,
+    parse_property_descriptors_strict as parse_property_descs_strict_impl,
+    parse_single_lowered_declaration as parse_single_lowered_decl_impl,
+    parse_single_lowered_declaration_strict as parse_single_lowered_decl_strict_impl,
+    slice_source_ref,
 };
 pub use crate::parser_nesting::desugar_top_level_selector;
 use crate::parser_nesting::{
@@ -1238,6 +1241,10 @@ pub(crate) fn take_prelude_and_block<'a>(
                         }
                         *pos += 1;
                     }
+                    if tolerant {
+                        // CSS Syntax Level 3：样式表在 EOF 遇到未闭合 `{` 块时自动收口，保留已解析内容。
+                        return Ok((prelude_tokens, prelude, Some(&tokens[body_start..])));
+                    }
                     return Err(ParseError::new("unterminated `{` block", brace_offset));
                 }
                 _ => {}
@@ -1354,12 +1361,29 @@ pub fn parse_single_lowered_declaration(
     parse_single_lowered_decl_impl(property, value, force_important)
 }
 
+/// 在严格单声明边界内按 `Restricted` 语义解析一条结构化下沉声明，任何畸形输入均返回显式 `Err`。
+pub fn parse_single_lowered_declaration_strict(
+    property: &str,
+    value: &str,
+    force_important: bool,
+) -> Result<ParsedDeclaration, ParseError> {
+    parse_single_lowered_decl_strict_impl(property, value, force_important)
+}
+
 /// 按 `FullCascade` 描述符容错语义解析结构化下沉的 `@property` 规则。
 pub fn parse_property_descriptors_full_cascade(
     name: &str,
     descriptors: &[(String, String)],
 ) -> Result<Option<PropertyRule>, ParseError> {
     parse_property_descs_impl(name, descriptors)
+}
+
+/// 按 `Restricted` 严格语义解析结构化下沉的 `@property` 规则，任何畸形或缺失项均返回显式 `Err`。
+pub fn parse_property_descriptors_strict(
+    name: &str,
+    descriptors: &[(String, String)],
+) -> Result<PropertyRule, ParseError> {
+    parse_property_descs_strict_impl(name, descriptors)
 }
 
 #[cfg(test)]

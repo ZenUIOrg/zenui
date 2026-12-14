@@ -360,3 +360,229 @@ fn typed_property_attr_taint_matches_chrome_158_parse_drop_and_downstream_iacvt(
     .unwrap();
     assert_eq!(child.layout.order, 7);
 }
+
+#[test]
+fn container_style_general_enclosed_branch_evaluation_matches_chrome() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        .host {
+            container-type: inline-size;
+            --x: 1;
+        }
+        @container style(), (width > 10px) { .c1 { order: 1; } }
+        @container style(not foo), (width > 10px) { .c2 { order: 2; } }
+        @container (width > 10px), style(not foo) { .c3 { order: 3; } }
+        @container style((--x: 1) or ()), (width > 10px) { .c4 { order: 4; } }
+        @container style(not foo) or (width > 10px) { .p1 { order: 91; } }
+        @container (width > 10px) or style() { .p2 { order: 92; } }
+        @container style((--x: 1) or ()) { .p3 { order: 93; } }
+        @container style((--x: 1) or (color: red)) { .p4 { order: 94; } }
+        @container style(--x: 1) or style(color: red) { .p5 { order: 95; } }
+        @container style(foo(url(a b))), (width > 10px) { .bad { order: 96; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let host_id = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_class("host").with_container(
+                ContainerTypeFact::InlineSize,
+                Vec::new(),
+                Some((FixedPx::from_px_i32(200), FixedPx::from_px_i32(100))),
+            ),
+        )
+        .unwrap();
+    let child_id = tree
+        .add_node(
+            Some(host_id),
+            NodeFacts::new("div")
+                .with_class("c1")
+                .with_class("c2")
+                .with_class("c3")
+                .with_class("c4")
+                .with_class("p1")
+                .with_class("p2")
+                .with_class("p3")
+                .with_class("p4")
+                .with_class("p5")
+                .with_class("bad"),
+        )
+        .unwrap();
+    let tree = Arc::new(tree);
+    let host_res = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), host_id),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let inherited = Inherited::from_parent(&host_res);
+
+    let eval_cls = |cls: &str| -> i32 {
+        let mut t = ElementTree::new();
+        let h = t
+            .add_node(
+                None,
+                NodeFacts::new("div").with_class("host").with_container(
+                    ContainerTypeFact::InlineSize,
+                    Vec::new(),
+                    Some((FixedPx::from_px_i32(200), FixedPx::from_px_i32(100))),
+                ),
+            )
+            .unwrap();
+        let c = t
+            .add_node(Some(h), NodeFacts::new("div").with_class(cls))
+            .unwrap();
+        Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::new(t), c),
+            &inherited,
+            Some(&host_res),
+            &env,
+        )
+        .unwrap()
+        .layout
+        .order
+    };
+    let _ = child_id;
+    assert_eq!(eval_cls("c1"), 1);
+    assert_eq!(eval_cls("c2"), 2);
+    assert_eq!(eval_cls("c3"), 3);
+    assert_eq!(eval_cls("c4"), 4);
+    assert_eq!(eval_cls("p1"), 0);
+    assert_eq!(eval_cls("p2"), 0);
+    assert_eq!(eval_cls("p3"), 0);
+    assert_eq!(eval_cls("p4"), 0);
+    assert_eq!(eval_cls("p5"), 0);
+    assert_eq!(eval_cls("bad"), 0);
+}
+
+#[test]
+fn attr_type_comments_and_empty_substitution_comment_gaps() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        .t {
+            --a: 15px;
+            --c1: attr(data-v /*c*/ type(/*c*/ <length> /*c*/), 20px);
+            --c2: attr(data-v type(<length> /*c*/ | <percentage>), 20px);
+            --c3: attr(data-v type(/*c*/ * /*c*/), fallback);
+            --c4: attr(data-list type(<length>/*c*/+), 20px);
+            --c5: attr(data-miss type(/*c*/ <length> /*c*/), 20px);
+            --bad: attr(data-v type(<length> +), 20px);
+            width: attr(data-outer type(*));
+            padding-top: attr(/*c*/ data-num /*c*/ px /*c*/ , /*c*/ 9px /*c*/);
+            margin-top: var(/*c*/ --a /*c*/ , /*c*/ 9px /*c*/);
+            --g1: foo/*before*/var(--missing, )/*after*/bar;
+            --g2: foo/*before*/attr(data-m type(*), )/*after*/bar;
+            --g3: attr(data-gap-var type(*));
+            --g4: attr(data-gap-attr type(*));
+            --g5: attr(data-gap-nested type(*));
+            --g6: foo var(--missing, )/*after*/bar;
+            --g7: foo/*before*/var(--missing, /*c*/)/*after*/bar;
+            --g8: foo/*before*/var(--missing,  mid )/*after*/bar;
+            --font-gap: attr(data-font-gap type(*));
+            font-size: 16px;
+        }
+        .cq-host { --x: 10px; }
+        .cq-host-wrong { --x: 99px; }
+        @container style(--x: attr(data-v type(/*c*/ <length> /*c*/), 99px)) {
+            .cq-child { order: 11; }
+        }
+        @container style(--x: attr(data-v type(<url>), 99px)) {
+            .cq-child { z-index: 99; }
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_class("t")
+            .with_attr("data-v", "10px")
+            .with_attr("data-list", "10px 20px")
+            .with_attr("data-num", "15")
+            .with_attr(
+                "data-outer",
+                "attr(data-v type(/*c*/ <length> /*c*/), 20px)",
+            )
+            .with_attr("data-gap-var", "foo/*before*/var(--missing, )/*after*/bar")
+            .with_attr(
+                "data-gap-attr",
+                "foo/*before*/attr(data-m type(*), )/*after*/bar",
+            )
+            .with_attr(
+                "data-gap-nested",
+                "foo/*before*/attr(data-m type(*), var(--missing, ))/*after*/bar",
+            )
+            .with_attr(
+                "data-font-gap",
+                "foo/*before*/attr(data-m type(*), )/*after*/bar",
+            ),
+    );
+    let tr =
+        Resolve::resolve_layers_with_trace(&layers, &facts, &Inherited::root(&env), None, &env)
+            .unwrap();
+    assert_eq!(tr.computed_value("--c1"), "10px");
+    assert_eq!(tr.computed_value("--c2"), "10px");
+    assert_eq!(tr.computed_value("--c3"), "10px");
+    assert_eq!(tr.computed_value("--c4"), "10px 20px");
+    assert_eq!(tr.computed_value("--c5"), "20px");
+    assert_eq!(tr.computed_value("--bad"), "");
+    assert_eq!(tr.computed_value("width"), "10px");
+    assert_eq!(tr.computed_value("padding-top"), "15px");
+    assert_eq!(tr.computed_value("margin-top"), "15px");
+
+    assert_eq!(tr.computed_value("--g1"), "foo/**//*after*/bar");
+    assert_eq!(tr.computed_value("--g2"), "foo/**//*after*/bar");
+    assert_eq!(tr.computed_value("--g3"), "foo/**//*after*/bar");
+    assert_eq!(tr.computed_value("--g4"), "foo/**//*after*/bar");
+    assert_eq!(tr.computed_value("--g5"), "foo/**//*after*/bar");
+    assert_eq!(tr.computed_value("--g6"), "foo /*after*/bar");
+    assert_eq!(tr.computed_value("--g7"), "foo/**//*after*/bar");
+    assert_eq!(tr.computed_value("--g8"), "foo/**/mid/**//*after*/bar");
+    assert_eq!(tr.computed_value("--font-gap"), "foo/**//*after*/bar");
+
+    // `@container style(...)` 中带注释的 `attr(type(/*c*/ <length> /*c*/))` 正常命中且 `<url>` 不会回退误匹配。
+    let check_cq = |host_cls: &str| -> (i32, ZIndexVal) {
+        let mut tree = ElementTree::new();
+        let h = tree
+            .add_node(
+                None,
+                NodeFacts::new("div")
+                    .with_class(host_cls)
+                    .with_attr("data-v", "10px"),
+            )
+            .unwrap();
+        let c = tree
+            .add_node(Some(h), NodeFacts::new("div").with_class("cq-child"))
+            .unwrap();
+        let tree = Arc::new(tree);
+        let hs = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&tree), h),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        let cs = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(tree, c),
+            &Inherited::from_parent(&hs),
+            Some(&hs),
+            &env,
+        )
+        .unwrap();
+        (cs.layout.order, cs.layout.z_index)
+    };
+    assert_eq!(check_cq("cq-host"), (11, ZIndexVal::Auto));
+    assert_eq!(check_cq("cq-host-wrong"), (0, ZIndexVal::Auto));
+}

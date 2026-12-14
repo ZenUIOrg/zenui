@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use zenui_css::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
-    MediaQueryList, MediaType, RangeOp, SupportsCondition,
+    MediaQueryList, MediaType, RangeOp, StyleCondition, StyleFeature, SupportsCondition,
 };
 use zenui_css::parser::{RuleCondition, parse_inline_style_full_cascade};
 use zenui_css::value::{CssValue, validate_declaration_value_str};
@@ -380,6 +380,21 @@ fn container_style_snapshot_matches(
     axis_ok && name_ok
 }
 
+fn style_condition_has_unsupported(root: &StyleCondition) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            StyleCondition::Feature(StyleFeature::Unsupported) => return true,
+            StyleCondition::Feature(StyleFeature::CustomProp { .. }) => {}
+            StyleCondition::Not(inner) => stack.push(inner),
+            StyleCondition::And(items) | StyleCondition::Or(items) => {
+                stack.extend(items.iter());
+            }
+        }
+    }
+    false
+}
+
 fn eval_container_query(
     query: &ContainerQuery,
     facts: &Facts,
@@ -387,13 +402,14 @@ fn eval_container_query(
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     env: &Environment,
 ) -> bool {
-    // 无头样式引擎不含滚动状态源（`scroll-state(...)` 等查询函数无可用容器，按 CSS Containment 3
-    // 多类型容器选择规则直接无匹配，不因 `or` 旁路退化为仅尺寸匹配）。
-    if query
-        .features
-        .iter()
-        .any(|f| matches!(f, ContainerFeature::Other(_)))
-    {
+    // 含 `<general-enclosed>`、`scroll-state(...)` 或不支持的样式特征（含 `style(...)` 内嵌
+    // 畸形/标准属性项）时，对齐 Blink 使当前单条容器查询分支直接不匹配，不因 `or` 旁路退化，
+    // 同时不影响逗号列表中的其余合法容器查询分支。
+    if query.features.iter().any(|f| match f {
+        ContainerFeature::Other(_) => true,
+        ContainerFeature::Style(sc) => style_condition_has_unsupported(sc),
+        _ => false,
+    }) {
         return false;
     }
     let needs_block = query.features.iter().any(|f| {

@@ -532,6 +532,7 @@ define_standard_properties! {
     TextShadow => ("text-shadow", inherited: true, shorthand: false, logical: false),
     FontStyle => ("font-style", inherited: true, shorthand: false, logical: false),
     FontStretch => ("font-stretch", inherited: true, shorthand: false, logical: false),
+    FontVariantCaps => ("font-variant-caps", inherited: true, shorthand: false, logical: false),
     FontVariantNumeric => ("font-variant-numeric", inherited: true, shorthand: false, logical: false),
     TextDecoration => ("text-decoration", inherited: false, shorthand: true, logical: false),
     TextDecorationLine => ("text-decoration-line", inherited: false, shorthand: false, logical: false),

@@ -1,6 +1,6 @@
 //! 选择器内的微语法辅助解析（`:dir(...)`、`:nth-*(An+B)` 与顶层逗号切分）。
 
-use crate::lexer::{CssToken, ParseError, SpannedToken};
+use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken};
 use crate::selector::{
     AnPlusB, ComplexSelector, PseudoClass, PseudoElement, SelectorProfile, SimpleSelector,
     Specificity, TextDirection,
@@ -61,17 +61,22 @@ pub(crate) fn parse_dir(
 pub(crate) fn split_nth_of_clause(
     tokens: &[SpannedToken],
 ) -> Option<(&[SpannedToken], &[SpannedToken])> {
-    let mut depth = 0usize;
+    let mut stack: Vec<DelimKind> = Vec::new();
     for (i, tok) in tokens.iter().enumerate() {
         match &tok.token {
-            CssToken::Function(_)
-            | CssToken::LeftParen
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                depth = depth.saturating_sub(1);
+            CssToken::Function(_) | CssToken::LeftParen => stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => stack.push(DelimKind::Bracket),
+            CssToken::LeftBrace => stack.push(DelimKind::Brace),
+            CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                stack.pop();
             }
-            CssToken::Ident(s) if depth == 0 && s.eq_ignore_ascii_case("of") => {
+            CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                stack.pop();
+            }
+            CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
+                stack.pop();
+            }
+            CssToken::Ident(s) if stack.is_empty() && s.eq_ignore_ascii_case("of") => {
                 return Some((&tokens[..i], &tokens[i + 1..]));
             }
             _ => {}
@@ -819,17 +824,22 @@ pub(crate) fn parse_an_plus_b(
 pub(crate) fn split_top_level_commas(tokens: &[SpannedToken]) -> Vec<&[SpannedToken]> {
     let mut parts = Vec::new();
     let mut start = 0usize;
-    let mut depth = 0usize;
+    let mut stack: Vec<DelimKind> = Vec::new();
     for (i, tok) in tokens.iter().enumerate() {
         match tok.token {
-            CssToken::Function(_)
-            | CssToken::LeftParen
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                depth = depth.saturating_sub(1);
+            CssToken::Function(_) | CssToken::LeftParen => stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => stack.push(DelimKind::Bracket),
+            CssToken::LeftBrace => stack.push(DelimKind::Brace),
+            CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                stack.pop();
             }
-            CssToken::Comma if depth == 0 => {
+            CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                stack.pop();
+            }
+            CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
+                stack.pop();
+            }
+            CssToken::Comma if stack.is_empty() => {
                 parts.push(&tokens[start..i]);
                 start = i + 1;
             }

@@ -246,26 +246,32 @@ pub fn has_top_level_semicolon_or_unclosed(input: &str) -> bool {
     if eof_unclosed {
         return true;
     }
-    let mut depth = 0usize;
+    let mut stack: Vec<DelimKind> = Vec::new();
     for tok in &tokens {
         match tok.token {
-            CssToken::LeftParen | CssToken::Function(_) | CssToken::LeftBracket => depth += 1,
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => stack.push(DelimKind::Bracket),
             CssToken::LeftBrace => {
-                if depth == 0 {
+                if stack.is_empty() {
                     return true;
                 }
-                depth += 1;
+                stack.push(DelimKind::Brace);
             }
-            CssToken::RightParen | CssToken::RightBracket => {
-                depth = depth.saturating_sub(1);
+            CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                stack.pop();
+            }
+            CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                stack.pop();
             }
             CssToken::RightBrace => {
-                if depth == 0 {
+                if stack.is_empty() {
                     return true;
                 }
-                depth -= 1;
+                if stack.last() == Some(&DelimKind::Brace) {
+                    stack.pop();
+                }
             }
-            CssToken::Semicolon if depth == 0 => return true,
+            CssToken::Semicolon if stack.is_empty() => return true,
             _ => {}
         }
     }

@@ -989,9 +989,7 @@ impl<'a> CustomResolver<'a> {
                                         .is_some())
                             {
                                 use_fallback = false;
-                                if !sub.is_empty() {
-                                    writer.push_substituted(&sub);
-                                }
+                                writer.push_substituted(&sub);
                                 if nested_hit_deferred {
                                     hit_deferred = true;
                                     let shift = writer.len().saturating_sub(sub.len());
@@ -1004,7 +1002,9 @@ impl<'a> CustomResolver<'a> {
                     }
                     if use_fallback {
                         let fb = fb_raw?;
-                        if !fb.is_empty() {
+                        if fb.is_empty() {
+                            writer.push_substituted("");
+                        } else {
                             let mut nested_spans = Vec::new();
                             let (sub, nested_hit_deferred) = self.expand_non_deferred_for_font(
                                 fb,
@@ -1015,9 +1015,7 @@ impl<'a> CustomResolver<'a> {
                                 remaining_steps,
                                 &mut nested_spans,
                             )?;
-                            if !sub.is_empty() {
-                                writer.push_substituted(&sub);
-                            }
+                            writer.push_substituted(&sub);
                             if nested_hit_deferred {
                                 hit_deferred = true;
                                 let shift = writer.len().saturating_sub(sub.len());

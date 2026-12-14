@@ -8,7 +8,7 @@ use zenui_css::value::{parse_value, validate_declaration_value_str};
 use super::calc_eval::format_css_number;
 use super::facts::{Facts, ResolveError};
 use super::property::CustomPropId;
-use super::property_syntax::matches_public_syntax_runtime;
+use super::property_syntax::{matches_public_syntax_runtime, parse_attr_type_syntax_tokens};
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver};
 use super::resolve_var::{
@@ -31,7 +31,7 @@ pub(crate) enum AttrKind<'a> {
     RawString,
     Number,
     Unit(&'a str),
-    TypeSyntax(&'a str),
+    TypeSyntax(&'a [SpannedToken]),
     UnknownUnit,
 }
 
@@ -198,14 +198,12 @@ pub(crate) fn parse_attr_header<'a>(
         }
         Some(CssToken::Function(f)) if f.eq_ignore_ascii_case("type") => {
             let close_idx = find_matching_paren(inner, i)?;
-            let start = inner[i].span.offset + inner[i].span.len;
-            let end = inner[close_idx].span.offset;
-            let syntax_str = src.get(start..end)?.trim_ascii();
+            let syntax_tokens = &inner[i + 1..close_idx];
             i = close_idx + 1;
             while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
                 i += 1;
             }
-            AttrKind::TypeSyntax(syntax_str)
+            AttrKind::TypeSyntax(syntax_tokens)
         }
         _ => AttrKind::Legacy,
     };
@@ -281,28 +279,10 @@ fn is_single_css_wide_keyword(raw: &str) -> bool {
     )
 }
 
-fn syntax_contains_url(root: &PropertySyntax) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node {
-            PropertySyntax::Url => return true,
-            PropertySyntax::Union(items) => stack.extend(items.iter()),
-            PropertySyntax::Multiplier(inner, _) => stack.push(inner),
-            _ => {}
-        }
-    }
-    false
-}
-
-pub(crate) fn parse_allowed_attr_syntax(syntax_str: &str) -> Option<Option<PropertySyntax>> {
-    if syntax_str == "*" {
-        return Some(None);
-    }
-    let syntax = PropertySyntax::parse(syntax_str)?;
-    if syntax_contains_url(&syntax) {
-        return None;
-    }
-    Some(Some(syntax))
+pub(crate) fn parse_allowed_attr_syntax(
+    syntax_tokens: &[SpannedToken],
+) -> Option<Option<PropertySyntax>> {
+    parse_attr_type_syntax_tokens(syntax_tokens)
 }
 
 pub(crate) fn finish_attr_type_syntax(
@@ -568,7 +548,7 @@ fn substitute_inside_attr_custom(
                             } => {
                                 saw_tainted |= attr_tainted;
                                 emitted_literal |= sub_lit;
-                                if pending_deps.is_empty() && !text.is_empty() {
+                                if pending_deps.is_empty() {
                                     writer.push_substituted(&text);
                                 }
                             }
@@ -631,7 +611,7 @@ fn substitute_inside_attr_custom(
                     attr_tainted,
                 } => {
                     saw_tainted |= attr_tainted;
-                    if pending_deps.is_empty() && !value.is_empty() {
+                    if pending_deps.is_empty() {
                         writer.push_substituted(&value);
                     }
                 }

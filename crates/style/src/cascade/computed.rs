@@ -162,6 +162,8 @@ pub struct TextStyle {
     pub font_style: FontStyleVal,
     /// `font-stretch`
     pub font_stretch: FixedPercent,
+    /// `font-variant-caps`
+    pub font_variant_caps: FontVariantCapsVal,
     /// `font-variant-numeric`
     pub font_variant_numeric: FontVariantNumericFlags,
     /// `line-height`
@@ -217,6 +219,7 @@ impl Default for TextStyle {
             font_weight: 400,
             font_style: FontStyleVal::Normal,
             font_stretch: FixedPercent::HUNDRED,
+            font_variant_caps: FontVariantCapsVal::Normal,
             font_variant_numeric: FontVariantNumericFlags::NORMAL,
             line_height: ComputedLineHeight::Normal,
             letter_spacing: SpacingVal::Normal,
@@ -945,6 +948,8 @@ pub struct Inherited {
     pub font_style: FontStyleVal,
     /// `font-stretch`
     pub font_stretch: FixedPercent,
+    /// `font-variant-caps`
+    pub font_variant_caps: FontVariantCapsVal,
     /// `font-variant-numeric`
     pub font_variant_numeric: FontVariantNumericFlags,
     /// `font-feature-settings`
@@ -1088,6 +1093,7 @@ impl Inherited {
             font_weight: text.font_weight,
             font_style: text.font_style,
             font_stretch: text.font_stretch,
+            font_variant_caps: text.font_variant_caps,
             font_variant_numeric: text.font_variant_numeric,
             font_feature_settings: props.font_feature_settings,
             font_variation_settings: props.font_variation_settings,
@@ -1298,6 +1304,7 @@ impl Inherited {
             font_weight: parent.text.font_weight,
             font_style: parent.text.font_style,
             font_stretch: parent.text.font_stretch,
+            font_variant_caps: parent.text.font_variant_caps,
             font_variant_numeric: parent.text.font_variant_numeric,
             font_feature_settings: parent.props.font_feature_settings.clone(),
             font_variation_settings: parent.props.font_variation_settings.clone(),

@@ -10,11 +10,11 @@ use super::calc_eval::{
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
-    ComputedStyle, ContainerTypeVal, FontSmoothingVal, HyphensVal, ImageRenderingVal, Inherited,
-    ListStylePositionVal, ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal,
-    ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationStyleVal,
-    TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
-    WhiteSpaceCollapseVal, WordBreakVal,
+    ComputedStyle, ContainerTypeVal, FontSmoothingVal, FontVariantCapsVal, HyphensVal,
+    ImageRenderingVal, Inherited, ListStylePositionVal, ObjectFitVal, OverflowWrapVal,
+    PointerEventsVal, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal,
+    TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
+    UserSelectVal, WhiteSpaceCollapseVal, WordBreakVal,
 };
 use super::decl_validate_fn::{eval_color_scheme, is_valid_timing_fn};
 use super::facts::{Environment, Facts, ResolveError};
@@ -179,6 +179,19 @@ pub(crate) fn apply_typography_and_effects(
             AppliedOutcome {
                 color: None,
                 css_text: val.as_deref().unwrap_or("normal").to_owned(),
+            }
+        }
+        P::FontVariantCaps => {
+            let CssValue::Ident(kw) = value else {
+                return Ok(None);
+            };
+            let Some(val) = FontVariantCapsVal::from_css(kw) else {
+                return Ok(None);
+            };
+            style.text.font_variant_caps = val;
+            AppliedOutcome {
+                color: None,
+                css_text: val.as_css_str().to_owned(),
             }
         }
         P::FontVariantNumeric => {

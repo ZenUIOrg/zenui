@@ -587,6 +587,7 @@ pub(crate) fn shorthand_targets(
         P::BackgroundPosition => vec![P::BackgroundPositionX, P::BackgroundPositionY],
         P::Font => vec![
             P::FontStyle,
+            P::FontVariantCaps,
             P::FontVariantNumeric,
             P::FontWeight,
             P::FontStretch,

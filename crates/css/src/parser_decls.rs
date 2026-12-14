@@ -5,12 +5,12 @@
 //! 贴合浏览器的单条声明/描述符丢弃语义。
 
 use crate::at_rule::PropertyRule;
-use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, tokenize};
+use crate::lexer::{CssToken, DelimKind, ParseError, Span, SpannedToken, tokenize};
 use crate::parser::{ParsedDeclaration, trim_ws};
 use crate::selector::SelectorProfile;
 use crate::value::{
-    CssValue, ListSeparator, MAX_VALUE_DEPTH, is_recoverable_subst_error, parse_value_tokens,
-    tokens_contain_var_or_attr, validate_declaration_value_tokens,
+    CssValue, ListSeparator, MAX_VALUE_DEPTH, parse_value_tokens, tokens_contain_var_or_attr,
+    validate_declaration_value_tokens,
 };
 
 /// 声明列表解析模式（控制 `!important`、`FullCascade` 容错与 `@property initial-value` 的记号流准入）。
@@ -37,12 +37,11 @@ impl DeclListMode {
     }
 }
 
-/// 识别必须在所有模式下向上传播的结构性/容量上限解析错误（避免 `FullCascade` 吞掉 DoS 上限或未闭合块）。
+/// 识别必须在所有模式下向上传播的结构性/容量上限解析错误（避免 `FullCascade` 吞掉 DoS 上限或非法嵌套）。
 pub(crate) fn is_hard_parse_limit_error(err: &ParseError) -> bool {
     let msg = err.message();
     msg.contains("exceeds maximum")
         || msg.contains("maximum node budget")
-        || msg.contains("unterminated")
         || msg.contains("nested rules are not allowed")
 }
 
@@ -71,68 +70,7 @@ pub fn is_hard_resource_limit_error(err: &ParseError) -> bool {
 /// 在 `FullCascade` 下用于判定后续无效 `syntax` 描述符（如 `syntax: "<bogus>"`）应被忽略、
 /// 不覆盖同一 `@property` 块内先前有效的 `syntax` 描述符。
 pub(crate) fn is_valid_property_syntax_string(raw: &str) -> bool {
-    let trimmed = raw.trim_ascii();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed == "*" {
-        return true;
-    }
-    let mut count = 0usize;
-    for segment in trimmed.split('|') {
-        let comp = segment.trim_ascii();
-        if comp.is_empty() {
-            return false;
-        }
-        let (base, has_multiplier) = if let Some(rest) = comp.strip_suffix('+') {
-            (rest, true)
-        } else if let Some(rest) = comp.strip_suffix('#') {
-            (rest, true)
-        } else {
-            (comp, false)
-        };
-        if base.is_empty() || base != base.trim_ascii() {
-            return false;
-        }
-        if base.starts_with('<') && base.ends_with('>') {
-            match base {
-                "<length>"
-                | "<number>"
-                | "<percentage>"
-                | "<length-percentage>"
-                | "<color>"
-                | "<image>"
-                | "<url>"
-                | "<integer>"
-                | "<angle>"
-                | "<time>"
-                | "<resolution>"
-                | "<transform-function>"
-                | "<string>"
-                | "<custom-ident>" => {}
-                "<transform-list>" if !has_multiplier => {}
-                _ => return false,
-            }
-        } else {
-            let Ok(tokens) = tokenize(base) else {
-                return false;
-            };
-            let [tok] = tokens.as_slice() else {
-                return false;
-            };
-            let CssToken::Ident(ident) = &tok.token else {
-                return false;
-            };
-            if matches!(
-                ident.to_ascii_lowercase().as_str(),
-                "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-            ) {
-                return false;
-            }
-        }
-        count += 1;
-    }
-    count > 0
+    crate::property_syntax::parse_syntax_string(raw, true).is_some()
 }
 
 pub(crate) fn parse_property_block(
@@ -290,9 +228,9 @@ pub(crate) fn parse_declaration_list(
                 }
                 CssToken::LeftBrace => {
                     // 自定义属性、`@property initial-value` 与函数/括号内部（如 `var(--x, {color:red;})`）
-                    // 允许配对 `{ ... }` 块；`FullCascade` 容错块（`@property`/`@keyframes`）按
+                    // 允许配对 `{ ... }` 块；`FullCascade` 容错块（样式/内联/`@property`/`@keyframes`）按
                     // CSS Syntax 3 吞掉含顶层 `{ ... }` 的畸形语句并继续恢复其余声明；
-                    // 仅受限/样式块在顶层出现 `{` 时按非法嵌套规则拒绝。
+                    // 仅受限块在顶层出现 `{` 时按非法嵌套规则拒绝。
                     if stmt_is_raw || !stack.is_empty() || mode.is_tolerant_block() {
                         if stack.len() >= MAX_VALUE_DEPTH {
                             return Err(ParseError::new(
@@ -321,8 +259,8 @@ pub(crate) fn parse_declaration_list(
                     if stack.last().map(|(k, _)| *k) == Some(expected) {
                         stack.pop();
                     } else if mode.is_tolerant_block() {
-                        // `FullCascade` 的 `@property`/`@keyframes` 块按浏览器单声明容错语义丢弃
-                        // 含孤立闭括号的当前声明，不中止同一块内其余合法声明或描述符。
+                        // `FullCascade` 容错块按浏览器单声明容错语义丢弃含孤立闭括号的当前声明，
+                        // 不中止同一块内其余合法声明或描述符。
                         stmt_malformed = true;
                     } else {
                         return Err(ParseError::new(
@@ -335,17 +273,58 @@ pub(crate) fn parse_declaration_list(
             }
             continue;
         }
-        if let Some((_, open_offset)) = stack.last() {
-            return Err(ParseError::new(
-                "unterminated delimiter in declaration value",
-                *open_offset,
-            ));
-        }
         let was_malformed = stmt_malformed;
         stmt_malformed = false;
         let raw_slice = &tokens[start..idx];
         start = idx + 1;
         stmt_is_raw = is_raw_decl_start(tokens.get(start..).unwrap_or(&[]), mode);
+        if !stack.is_empty() {
+            if !mode.is_tolerant_block() {
+                let open_offset = stack.last().expect("non-empty stack").1;
+                return Err(ParseError::new(
+                    "unterminated delimiter in declaration value",
+                    open_offset,
+                ));
+            }
+            if was_malformed {
+                stack.clear();
+                continue;
+            }
+            let Some(first_non_ws) = raw_slice
+                .iter()
+                .position(|t| !matches!(t.token, CssToken::Whitespace))
+            else {
+                stack.clear();
+                continue;
+            };
+            // CSS Syntax Level 3：容错声明列表在 EOF 遇到未闭合 `(`/`[`/`{` 时自动按逆序补齐闭合分隔符，
+            // 使先前合法声明全部存活且尾部 `calc(`/`var(` 表达式可按浏览器规则完成解析。
+            let eof_offset = raw_slice
+                .last()
+                .map_or(src.len(), |t| t.span.offset + t.span.len);
+            let mut closed_tokens =
+                Vec::with_capacity(raw_slice.len() - first_non_ws + stack.len());
+            closed_tokens.extend_from_slice(&raw_slice[first_non_ws..]);
+            let mut closer_suffix = String::with_capacity(stack.len());
+            for (kind, _) in stack.drain(..).rev() {
+                let (tok, ch) = match kind {
+                    DelimKind::Paren => (CssToken::RightParen, ')'),
+                    DelimKind::Bracket => (CssToken::RightBracket, ']'),
+                    DelimKind::Brace => (CssToken::RightBrace, '}'),
+                };
+                closed_tokens.push(SpannedToken {
+                    token: tok,
+                    span: Span::new(eof_offset, 0),
+                });
+                closer_suffix.push(ch);
+            }
+            match parse_single_declaration(src, &closed_tokens, mode, Some(&closer_suffix)) {
+                Ok(decl) => out.push(decl),
+                Err(err) if !is_hard_parse_limit_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+            continue;
+        }
         if was_malformed {
             continue;
         }
@@ -356,10 +335,8 @@ pub(crate) fn parse_declaration_list(
             continue;
         };
         // 保留尾部空白供自定义属性区分 `--x:;`（空）与 `--x: ;`（单空格记号）。
-        match parse_single_declaration(src, &raw_slice[first_non_ws..], mode) {
+        match parse_single_declaration(src, &raw_slice[first_non_ws..], mode, None) {
             Ok(decl) => out.push(decl),
-            Err(err)
-                if mode == DeclListMode::StyleFullCascade && is_recoverable_subst_error(&err) => {}
             Err(err) if mode.is_tolerant_block() && !is_hard_parse_limit_error(&err) => {}
             Err(err) => return Err(err),
         }
@@ -371,6 +348,7 @@ fn parse_single_declaration(
     src: &str,
     tokens: &[SpannedToken],
     mode: DeclListMode,
+    eof_closer_suffix: Option<&str>,
 ) -> Result<ParsedDeclaration, ParseError> {
     let allow_important = matches!(mode, DeclListMode::Style | DeclListMode::StyleFullCascade);
     let Some(SpannedToken {
@@ -438,7 +416,7 @@ fn parse_single_declaration(
         }
     }
     // CSS Syntax Level 3 `<declaration-value>` 禁止任意深度的 `bad-string`/`bad-url` 与尾部 `!important` 之外的顶层 `!`。
-    let mut bang_depth = 0usize;
+    let mut bang_stack: Vec<DelimKind> = Vec::new();
     for tok in value_tokens {
         match tok.token {
             CssToken::BadString => {
@@ -453,14 +431,19 @@ fn parse_single_declaration(
                     tok.span.offset,
                 ));
             }
-            CssToken::LeftParen
-            | CssToken::Function(_)
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => bang_depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                bang_depth = bang_depth.saturating_sub(1);
+            CssToken::LeftParen | CssToken::Function(_) => bang_stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => bang_stack.push(DelimKind::Bracket),
+            CssToken::LeftBrace => bang_stack.push(DelimKind::Brace),
+            CssToken::RightParen if bang_stack.last() == Some(&DelimKind::Paren) => {
+                bang_stack.pop();
             }
-            CssToken::Delim('!') if bang_depth == 0 => {
+            CssToken::RightBracket if bang_stack.last() == Some(&DelimKind::Bracket) => {
+                bang_stack.pop();
+            }
+            CssToken::RightBrace if bang_stack.last() == Some(&DelimKind::Brace) => {
+                bang_stack.pop();
+            }
+            CssToken::Delim('!') if bang_stack.is_empty() => {
                 return Err(ParseError::new(
                     "unexpected top-level `!` in declaration value",
                     tok.span.offset,
@@ -477,7 +460,7 @@ fn parse_single_declaration(
     }
     // 自定义属性中 `--x: ;`（含空白且未携带 `!important`）是合法单空格记号，
     // 与完全空的 `--x:;` 及剥离 `!important` 后为空的 `--x: !important` 区分；
-    // 若容错词法器在 EOF 自动收口了未闭合字符串或 `url(`，经 `render_tokens_raw` 规范化补齐闭合符。
+    // 若容错词法器在 EOF 自动收口了未闭合字符串、`url(` 或定界符，补齐对应闭合符以保持下游可重解析。
     let raw_value = if property.starts_with("--")
         && !important
         && value_tokens.is_empty()
@@ -486,6 +469,16 @@ fn parse_single_declaration(
             .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
     {
         " ".to_owned()
+    } else if let Some(suffix) = eof_closer_suffix {
+        let orig_len = value_tokens.len().saturating_sub(suffix.len());
+        let orig_tokens = &value_tokens[..orig_len];
+        if has_eof_unclosed_trailing_leaf(src, orig_tokens) {
+            crate::at_rule::render_tokens_raw(value_tokens)
+        } else {
+            let mut s = slice_source(src, orig_tokens);
+            s.push_str(suffix);
+            s
+        }
     } else if has_eof_unclosed_trailing_leaf(src, value_tokens) {
         crate::at_rule::render_tokens_raw(value_tokens)
     } else {
@@ -656,17 +649,22 @@ fn validate_isolated_value_tokens(
 }
 
 fn has_top_level_bang(tokens: &[SpannedToken]) -> bool {
-    let mut depth = 0usize;
+    let mut stack: Vec<DelimKind> = Vec::new();
     for tok in tokens {
         match tok.token {
-            CssToken::LeftParen
-            | CssToken::Function(_)
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                depth = depth.saturating_sub(1);
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => stack.push(DelimKind::Bracket),
+            CssToken::LeftBrace => stack.push(DelimKind::Brace),
+            CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                stack.pop();
             }
-            CssToken::Delim('!') if depth == 0 => return true,
+            CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                stack.pop();
+            }
+            CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
+                stack.pop();
+            }
+            CssToken::Delim('!') if stack.is_empty() => return true,
             _ => {}
         }
     }
@@ -890,4 +888,242 @@ pub(crate) fn parse_property_descriptors_full_cascade(
         }
     }
     Ok(Some(rule))
+}
+
+/// 在严格单声明边界内按 `Restricted` 语义解析一条结构化下沉声明，任何畸形输入均返回显式 `Err`。
+pub(crate) fn parse_single_lowered_declaration_strict(
+    property: &str,
+    value: &str,
+    force_important: bool,
+) -> Result<ParsedDeclaration, ParseError> {
+    let prop_tokens = tokenize(property)?;
+    let trimmed_prop = trim_ws(&prop_tokens);
+    let [
+        SpannedToken {
+            token: CssToken::Ident(raw_prop),
+            span: prop_span,
+        },
+    ] = trimmed_prop
+    else {
+        return Err(ParseError::new(
+            format!("invalid CSS property name `{property}`"),
+            0,
+        ));
+    };
+    if raw_prop == "--" {
+        return Err(ParseError::new(
+            "custom property name must contain at least one character after `--`",
+            prop_span.offset,
+        ));
+    }
+    let is_custom = raw_prop.starts_with("--");
+    let prop_name = if is_custom {
+        raw_prop.clone()
+    } else {
+        raw_prop.to_ascii_lowercase()
+    };
+    let val_tokens = tokenize(value)?;
+    if !validate_isolated_value_tokens(&val_tokens, is_custom)? {
+        return Err(ParseError::new(
+            format!("malformed or unbalanced declaration value for `{prop_name}`"),
+            0,
+        ));
+    }
+    let mut value_tokens = trim_ws(&val_tokens);
+    let mut parsed_important = false;
+    if value_tokens.len() >= 2 {
+        let len = value_tokens.len();
+        if let CssToken::Ident(kw) = &value_tokens[len - 1].token
+            && kw.eq_ignore_ascii_case("important")
+        {
+            let mut bang_idx = len - 2;
+            while bang_idx > 0 && matches!(value_tokens[bang_idx].token, CssToken::Whitespace) {
+                bang_idx -= 1;
+            }
+            if matches!(value_tokens[bang_idx].token, CssToken::Delim('!')) {
+                parsed_important = true;
+                value_tokens = trim_ws(&value_tokens[..bang_idx]);
+            }
+        }
+    }
+    if parsed_important && force_important {
+        return Err(ParseError::new(
+            format!("duplicate `!important` in `{prop_name}` declaration"),
+            0,
+        ));
+    }
+    let important = parsed_important || force_important;
+    if has_top_level_bang(value_tokens) {
+        return Err(ParseError::new(
+            format!("unexpected top-level `!` in `{prop_name}` declaration"),
+            0,
+        ));
+    }
+    if value_tokens.is_empty() && !is_custom {
+        return Err(ParseError::new(
+            format!("missing value for property `{prop_name}`"),
+            0,
+        ));
+    }
+    let raw_value = if is_custom
+        && !important
+        && value_tokens.is_empty()
+        && val_tokens
+            .first()
+            .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
+    {
+        " ".to_owned()
+    } else {
+        slice_source(value, value_tokens)
+    };
+    if is_custom {
+        validate_declaration_value_tokens(value_tokens, 0, true)?;
+    }
+    let parsed_value = match parse_value_tokens(value_tokens) {
+        Ok(v) => v,
+        Err(_) if is_custom => CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens)),
+        Err(err) => return Err(err),
+    };
+    if !is_custom
+        && matches!(
+            &parsed_value,
+            CssValue::List {
+                separator: ListSeparator::Comma,
+                items,
+            } if items.iter().any(|item| matches!(item, CssValue::Empty))
+        )
+    {
+        return Err(ParseError::new(
+            format!("empty comma-separated item in `{prop_name}` value"),
+            0,
+        ));
+    }
+    Ok(ParsedDeclaration {
+        property: prop_name,
+        raw_value,
+        value: parsed_value,
+        important,
+    })
+}
+
+/// 按 `Restricted` 严格语义解析结构化下沉的 `@property` 注册，任何无效名/描述符/缺失项均返回 `Err`。
+pub(crate) fn parse_property_descriptors_strict(
+    name: &str,
+    descriptors: &[(String, String)],
+) -> Result<PropertyRule, ParseError> {
+    let name_tokens = tokenize(name)?;
+    let trimmed_name = trim_ws(&name_tokens);
+    let [
+        SpannedToken {
+            token: CssToken::Ident(prop_name),
+            ..
+        },
+    ] = trimmed_name
+    else {
+        return Err(ParseError::new(
+            format!("invalid `@property` name `{name}`"),
+            0,
+        ));
+    };
+    if !prop_name.starts_with("--") || prop_name.len() <= 2 {
+        return Err(ParseError::new(
+            "`@property` name must be a valid custom property (`--*`)",
+            0,
+        ));
+    }
+    let mut rule = PropertyRule {
+        name: prop_name.clone(),
+        syntax: None,
+        inherits: None,
+        initial_value: None,
+    };
+    for (desc_prop, desc_val) in descriptors {
+        let dp_tokens = tokenize(desc_prop)?;
+        let [
+            SpannedToken {
+                token: CssToken::Ident(raw_dp),
+                ..
+            },
+        ] = trim_ws(&dp_tokens)
+        else {
+            return Err(ParseError::new(
+                format!("invalid `@property` descriptor name `{desc_prop}`"),
+                0,
+            ));
+        };
+        let dp = raw_dp.to_ascii_lowercase();
+        let val_tokens = tokenize(desc_val)?;
+        if !validate_isolated_value_tokens(&val_tokens, dp == "initial-value")? {
+            return Err(ParseError::new(
+                format!("malformed `@property` `{dp}` descriptor value"),
+                0,
+            ));
+        }
+        let trimmed = trim_ws(&val_tokens);
+        if has_top_level_bang(trimmed) {
+            return Err(ParseError::new(
+                "`!important` is not allowed in `@property`",
+                0,
+            ));
+        }
+        match dp.as_str() {
+            "syntax" => match parse_value_tokens(trimmed)? {
+                CssValue::String(ref s) if is_valid_property_syntax_string(s) => {
+                    rule.syntax = Some(s.clone());
+                }
+                _ => {
+                    return Err(ParseError::new(
+                        "invalid `@property` `syntax` descriptor",
+                        0,
+                    ));
+                }
+            },
+            "inherits" => match parse_value_tokens(trimmed)? {
+                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("true") => {
+                    rule.inherits = Some(true);
+                }
+                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("false") => {
+                    rule.inherits = Some(false);
+                }
+                _ => {
+                    return Err(ParseError::new(
+                        "invalid `@property` `inherits` descriptor (expected `true` or `false`)",
+                        0,
+                    ));
+                }
+            },
+            "initial-value" => {
+                validate_declaration_value_tokens(trimmed, 0, false)?;
+                rule.initial_value = Some(slice_source(desc_val, trimmed));
+            }
+            _ => {
+                return Err(ParseError::new(
+                    format!("unknown `@property` descriptor `{dp}`"),
+                    0,
+                ));
+            }
+        }
+    }
+    if rule.syntax.is_none() || rule.inherits.is_none() {
+        return Err(ParseError::new(
+            "`@property` requires both `syntax` and `inherits` descriptors",
+            0,
+        ));
+    }
+    if let Some(ref syntax) = rule.syntax {
+        let trimmed_syntax = syntax.trim_ascii();
+        if trimmed_syntax.is_empty()
+            || (trimmed_syntax != "*"
+                && rule
+                    .initial_value
+                    .as_deref()
+                    .is_none_or(|v| v.trim_ascii().is_empty()))
+        {
+            return Err(ParseError::new(
+                "`@property` with non-universal `syntax` requires a non-empty `initial-value`",
+                0,
+            ));
+        }
+    }
+    Ok(rule)
 }

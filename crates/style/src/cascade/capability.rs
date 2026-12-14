@@ -9,7 +9,8 @@
 use std::fmt;
 
 use zenui_css::at_rule::{
-    SupportsCondition, parse_container_query_list, parse_media_query_list, parse_supports_condition,
+    SupportsCondition, parse_container_query_list, parse_media_query_list,
+    parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::parser::{
     ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
@@ -430,11 +431,7 @@ impl CapabilityMatrix {
     ///
     /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
     pub fn check_media_query_css(self, query: &str) -> Result<(), CapabilityError> {
-        let profile = match self.profile {
-            CapabilityProfile::Current => SelectorProfile::Restricted,
-            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
-        };
-        let list = parse_media_query_list(query, profile).map_err(|_| {
+        let err = || {
             CapabilityError::new(
                 query,
                 CapabilityStatus::Unsupported {
@@ -442,7 +439,15 @@ impl CapabilityMatrix {
                     suggestion: "use supported `@media` range or preference features",
                 },
             )
-        })?;
+        };
+        let list = match self.profile {
+            CapabilityProfile::Current => {
+                parse_media_query_list(query, SelectorProfile::Restricted).map_err(|_| err())?
+            }
+            CapabilityProfile::FullCascade => parse_media_query_list_full_cascade(query)
+                .map_err(|_| err())?
+                .ok_or_else(err)?,
+        };
         self.check_rule_condition(&RuleCondition::Media(list))
     }
 
@@ -1280,6 +1285,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::FontVariationSettings
         | P::FontStyle
         | P::FontStretch
+        | P::FontVariantCaps
         | P::FontVariantNumeric
         | P::TextTransform
         | P::TextShadow

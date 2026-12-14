@@ -643,6 +643,7 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
         if let Some(px) = sys_size_px {
             return Some(vec![
                 (P::FontStyle, CssValue::Ident("normal".to_owned())),
+                (P::FontVariantCaps, CssValue::Ident("normal".to_owned())),
                 (P::FontVariantNumeric, CssValue::Ident("normal".to_owned())),
                 (P::FontWeight, CssValue::Number(400.0)),
                 (P::FontStretch, CssValue::Percentage(100.0)),
@@ -666,6 +667,7 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
 
     let size_idx = first_items.iter().position(is_font_size_token)?;
     let mut style = CssValue::Ident("normal".to_owned());
+    let mut variant_caps = CssValue::Ident("normal".to_owned());
     let mut weight = CssValue::Number(400.0);
     let mut stretch = CssValue::Percentage(100.0);
     let mut seen_style = false;
@@ -719,6 +721,7 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
                         return None;
                     }
                     seen_variant = true;
+                    variant_caps = CssValue::Ident("small-caps".to_owned());
                 }
                 "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
                 | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => {
@@ -785,6 +788,7 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
 
     Some(vec![
         (P::FontStyle, style),
+        (P::FontVariantCaps, variant_caps),
         (P::FontVariantNumeric, CssValue::Ident("normal".to_owned())),
         (P::FontWeight, weight),
         (P::FontStretch, stretch),

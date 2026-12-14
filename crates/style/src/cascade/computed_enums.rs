@@ -1428,6 +1428,56 @@ pub struct TextShadowLayer {
     pub color: ColorRgba,
 }
 
+/// `font-variant-caps` 计算值。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontVariantCapsVal {
+    /// `normal`
+    #[default]
+    Normal,
+    /// `small-caps`
+    SmallCaps,
+    /// `all-small-caps`
+    AllSmallCaps,
+    /// `petite-caps`
+    PetiteCaps,
+    /// `all-petite-caps`
+    AllPetiteCaps,
+    /// `unicase`
+    Unicase,
+    /// `titling-caps`
+    TitlingCaps,
+}
+
+impl FontVariantCapsVal {
+    /// 从 ASCII 大小写无关的 CSS 关键字解析。
+    pub(crate) fn from_css(kw: &str) -> Option<Self> {
+        match kw.to_ascii_lowercase().as_str() {
+            "normal" => Some(Self::Normal),
+            "small-caps" => Some(Self::SmallCaps),
+            "all-small-caps" => Some(Self::AllSmallCaps),
+            "petite-caps" => Some(Self::PetiteCaps),
+            "all-petite-caps" => Some(Self::AllPetiteCaps),
+            "unicase" => Some(Self::Unicase),
+            "titling-caps" => Some(Self::TitlingCaps),
+            _ => None,
+        }
+    }
+
+    /// 规范 CSS 关键字串。
+    pub(crate) const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::SmallCaps => "small-caps",
+            Self::AllSmallCaps => "all-small-caps",
+            Self::PetiteCaps => "petite-caps",
+            Self::AllPetiteCaps => "all-petite-caps",
+            Self::Unicase => "unicase",
+            Self::TitlingCaps => "titling-caps",
+        }
+    }
+}
+
 /// 自定义属性在计算值阶段的状态：区分合法值（含合法空串）与 guaranteed-invalid。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CustomPropValue {

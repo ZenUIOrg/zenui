@@ -73,7 +73,7 @@ pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal,
     BlendModeVal, BorderStyleVal, BoxShadowLayer, ClearVal, ComputedLineHeight, ComputedStyle,
     ContainerTypeVal, CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects,
-    FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal,
+    FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal, FontVariantCapsVal,
     FontVariantNumericFlags, GridAutoFlowVal, GridTracks, HyphensVal, ImageRenderingVal, Inherited,
     IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps, ObjectFitVal, OverflowVal,
     OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal, PositionVal, RegisteredProps,
@@ -922,6 +922,8 @@ mod resolve_parity_extra_tests;
 mod resolve_query_comment_parity_tests;
 #[cfg(test)]
 mod resolve_root_cause_tests;
+#[cfg(test)]
+mod resolve_syntax_recovery_font_tests;
 #[cfg(test)]
 mod resolve_tests;
 #[cfg(test)]

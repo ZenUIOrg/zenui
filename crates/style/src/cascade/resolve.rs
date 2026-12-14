@@ -1433,6 +1433,7 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.font_weight_exact = inherited.font_weight_exact;
     style.text.font_style = inherited.font_style;
     style.text.font_stretch = inherited.font_stretch;
+    style.text.font_variant_caps = inherited.font_variant_caps;
     style.text.font_variant_numeric = inherited.font_variant_numeric;
     style.text.line_height = inherited.line_height;
     style.line_height_exact = inherited.line_height_exact;

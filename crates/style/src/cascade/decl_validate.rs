@@ -1054,6 +1054,18 @@ pub(crate) fn is_valid_physical_longhand(
                     && eval_css_qty(v, &dummy_calc_ctx())
                         .is_some_and(|q| matches!(q, EvalQty::Percent(_)))
         }
+        P::FontVariantCaps => kw(
+            v,
+            &[
+                "normal",
+                "small-caps",
+                "all-small-caps",
+                "petite-caps",
+                "all-petite-caps",
+                "unicase",
+                "titling-caps",
+            ],
+        ),
         P::FontVariantNumeric => eval_font_variant_numeric(v).is_some(),
         P::TextDecorationLine => eval_text_decoration_line(v).is_some(),
         P::TextDecorationStyle => kw(v, &["solid", "double", "dotted", "dashed", "wavy"]),
