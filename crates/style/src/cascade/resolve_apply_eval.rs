@@ -147,6 +147,7 @@ pub(crate) fn eval_size(
     value: &CssValue,
     ctx: &CalcContext,
     is_max: bool,
+    allow_webkit_fill_available: bool,
 ) -> Option<(SizeValue, String)> {
     if let CssValue::Ident(s) = value {
         let lower = s.to_ascii_lowercase();
@@ -156,6 +157,10 @@ pub(crate) fn eval_size(
             "min-content" => Some((SizeValue::MinContent, lower)),
             "max-content" => Some((SizeValue::MaxContent, lower)),
             "fit-content" => Some((SizeValue::FitContent, lower)),
+            "stretch" => Some((SizeValue::Stretch, lower)),
+            "-webkit-fill-available" if allow_webkit_fill_available => {
+                Some((SizeValue::Stretch, "stretch".to_owned()))
+            }
             _ => None,
         };
     }
@@ -474,7 +479,6 @@ pub(crate) fn eval_font_variant_numeric(
     value: &CssValue,
 ) -> Option<(FontVariantNumericFlags, String)> {
     let mut flags = FontVariantNumericFlags::NORMAL;
-    let mut parts = Vec::new();
     let items = match value {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -530,9 +534,11 @@ pub(crate) fn eval_font_variant_numeric(
             }
             _ => return None,
         }
-        parts.push(lower);
     }
-    Some((flags, parts.join(" ")))
+    Some((
+        flags,
+        super::resolve_format::fmt_font_variant_numeric(flags),
+    ))
 }
 
 pub(crate) fn eval_line_height(
@@ -616,7 +622,6 @@ pub(crate) fn eval_text_decoration_line(
         return None;
     }
     let mut flags = TextDecorationLineFlags::NONE;
-    let mut parts = Vec::new();
     let (mut seen_u, mut seen_o, mut seen_lt, mut seen_b) = (false, false, false, false);
     for item in items {
         let CssValue::Ident(s) = item else {
@@ -644,7 +649,19 @@ pub(crate) fn eval_text_decoration_line(
             }
             _ => return None,
         }
-        parts.push(lower);
+    }
+    let mut parts = Vec::with_capacity(4);
+    if seen_u {
+        parts.push("underline");
+    }
+    if seen_o {
+        parts.push("overline");
+    }
+    if seen_lt {
+        parts.push("line-through");
+    }
+    if seen_b {
+        parts.push("blink");
     }
     Some((flags, parts.join(" ")))
 }

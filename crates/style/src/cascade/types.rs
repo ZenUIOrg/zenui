@@ -411,6 +411,8 @@ pub enum SizeValue {
     MaxContent,
     /// `fit-content`
     FitContent,
+    /// `stretch`
+    Stretch,
     /// 定点长度、百分比或线性 `calc()`。
     Length(LengthPercentage),
 }

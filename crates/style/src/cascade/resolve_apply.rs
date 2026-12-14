@@ -14,6 +14,7 @@ use super::computed::{
     GridTracks, Inherited, IsolationVal, LegacyJustifyItems, OverflowVal, OverscrollVal,
     PositionVal, VisibilityVal, ZIndexVal,
 };
+use super::decl_validate_fn::is_single_string_url_fn;
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{
@@ -262,7 +263,7 @@ pub(crate) fn apply_standard_longhand(
             {
                 (SizeValue::Auto, "content".to_owned())
             } else {
-                let Some(pair) = eval_size(value, calc_ctx, false) else {
+                let Some(pair) = eval_size(value, calc_ctx, false, prop != P::FlexBasis) else {
                     return Ok(None);
                 };
                 pair
@@ -281,7 +282,7 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::MaxWidth | P::MaxHeight => {
-            let Some((sz, txt)) = eval_size(value, calc_ctx, true) else {
+            let Some((sz, txt)) = eval_size(value, calc_ctx, true, true) else {
                 return Ok(None);
             };
             match prop {
@@ -741,31 +742,56 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::Fill | P::Stroke => {
+            let clear_paint = |st: &mut ComputedStyle| {
+                if prop == P::Fill {
+                    st.paint.fill = None;
+                } else {
+                    st.paint.stroke = None;
+                }
+            };
             if let CssValue::Ident(s) = value
                 && matches!(
                     s.to_ascii_lowercase().as_str(),
                     "none" | "context-fill" | "context-stroke"
                 )
             {
-                if prop == P::Fill {
-                    style.paint.fill = None;
-                } else {
-                    style.paint.stroke = None;
-                }
+                clear_paint(style);
                 AppliedOutcome {
                     color: None,
                     css_text: s.to_ascii_lowercase(),
                 }
-            } else if matches!(value, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url"))
-            {
-                if prop == P::Fill {
-                    style.paint.fill = None;
-                } else {
-                    style.paint.stroke = None;
-                }
+            } else if is_single_string_url_fn(value) {
+                clear_paint(style);
                 AppliedOutcome {
                     color: None,
                     css_text: serialize_css_value_raw(value),
+                }
+            } else if let CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } = value
+                && let [u, fb] = items.as_slice()
+                && is_single_string_url_fn(u)
+            {
+                // 含 `<url>` 绘制服务器时保持 `style.paint.fill/stroke = None` 与 `outcome.color = None`，
+                // 让完整计算串走 `computed_text_overrides` 与 `current_color_template`，避免破坏继承与 `forced-colors`。
+                clear_paint(style);
+                let url_txt = serialize_css_value_raw(u);
+                if matches!(fb, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+                    AppliedOutcome {
+                        color: None,
+                        css_text: format!("{url_txt} none"),
+                    }
+                } else if let Some(c) = eval_css_color(fb, color_ctx) {
+                    if let Some(color_tmpl) = single_color_current_color_template(fb, color_ctx) {
+                        current_color_template = Some(format!("{url_txt} {color_tmpl}"));
+                    }
+                    AppliedOutcome {
+                        color: None,
+                        css_text: format!("{url_txt} {}", c.to_css_string()),
+                    }
+                } else {
+                    return Ok(None);
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
                 current_color_template = single_color_current_color_template(value, color_ctx);

@@ -20,8 +20,9 @@ use super::decl_validate_fn::{
     is_full_cascade_transform_fn, is_full_number, is_valid_animation_timeline, is_valid_clip_path,
     is_valid_color_scheme, is_valid_cursor, is_valid_custom_ident_excluding, is_valid_filter_list,
     is_valid_font_family, is_valid_grid_line, is_valid_grid_tracks, is_valid_position_value,
-    is_valid_shadow_list, is_valid_timing_fn, repeat_counts_have_strict_ints,
-    steps_args_have_strict_ints, top_level_non_zero_numbers_are_ints,
+    is_valid_shadow_list, is_valid_svg_paint, is_valid_text_indent, is_valid_timing_fn,
+    repeat_counts_have_strict_ints, steps_args_have_strict_ints,
+    top_level_non_zero_numbers_are_ints,
 };
 use super::facts::SystemColorPalette;
 use super::property::StandardProperty;
@@ -33,7 +34,7 @@ use super::resolve_apply_eval::{
 use super::resolve_apply_fx::is_opentype_tag;
 use super::shorthand::{expand_concrete_shorthand, logical_to_physical};
 use super::shorthand_bg_font::normalize_position_1_or_2;
-use super::shorthand_grid_flex::parse_and_format_grid_template_areas;
+use super::shorthand_grid_flex::{is_animation_range_name, parse_and_format_grid_template_areas};
 use super::types::{CascadeDirection, ColorRgba, ColorSchemePref};
 
 pub(super) fn dummy_calc_ctx() -> CalcContext {
@@ -258,11 +259,19 @@ pub(super) fn is_angle_full(v: &CssValue) -> bool {
     is_angle_value(v)
 }
 
-fn is_size_val(v: &CssValue, allow_auto: bool, allow_none: bool) -> bool {
+fn is_size_val(
+    v: &CssValue,
+    allow_auto: bool,
+    allow_none: bool,
+    allow_webkit_fill_available: bool,
+) -> bool {
     if allow_auto && kw(v, &["auto"]) {
         return true;
     }
-    if kw(v, &["min-content", "max-content", "fit-content"]) {
+    if kw(v, &["min-content", "max-content", "fit-content", "stretch"]) {
+        return true;
+    }
+    if allow_webkit_fill_available && kw(v, &["-webkit-fill-available"]) {
         return true;
     }
     if allow_none && kw(v, &["none"]) {
@@ -429,10 +438,10 @@ pub(crate) fn is_valid_physical_longhand(
                 _ => false,
             }
         }
-        P::Width | P::Height | P::MinWidth | P::MinHeight => is_size_val(v, true, false),
-        P::MaxWidth | P::MaxHeight => is_size_val(v, false, true),
+        P::Width | P::Height | P::MinWidth | P::MinHeight => is_size_val(v, true, false, true),
+        P::MaxWidth | P::MaxHeight => is_size_val(v, false, true, true),
         P::FlexGrow | P::FlexShrink => is_non_neg_num(v),
-        P::FlexBasis => kw(v, &["content"]) || is_size_val(v, true, false),
+        P::FlexBasis => kw(v, &["content"]) || is_size_val(v, true, false, false),
         P::TableLayout => kw(v, &["auto", "fixed"]),
         P::CaptionSide => kw(v, &["top", "bottom"]),
         P::BorderCollapse => kw(v, &["separate", "collapse"]),
@@ -553,27 +562,14 @@ pub(crate) fn is_valid_physical_longhand(
         }
         P::AnimationTimeline => is_valid_animation_timeline(v),
         P::AnimationRangeStart | P::AnimationRangeEnd => {
-            let is_range_name = |i: &CssValue| {
-                kw(
-                    i,
-                    &[
-                        "cover",
-                        "contain",
-                        "entry",
-                        "exit",
-                        "entry-crossing",
-                        "exit-crossing",
-                    ],
-                )
-            };
             let layers = comma_items(v);
             !layers.is_empty()
                 && layers.into_iter().all(|layer| {
                     kw(layer, &["normal"])
                         || is_lp(layer, false)
                         || space_items(layer).is_some_and(|items| match items {
-                            [name] => is_range_name(name),
-                            [name, off] => is_range_name(name) && is_lp(off, false),
+                            [name] => is_animation_range_name(name),
+                            [name, off] => is_animation_range_name(name) && is_lp(off, false),
                             _ => false,
                         })
                 })
@@ -881,11 +877,7 @@ pub(crate) fn is_valid_physical_longhand(
             !items.is_empty() && items.into_iter().all(is_valid_position_value)
         }
         P::ClipPath => is_valid_clip_path(v),
-        P::Fill | P::Stroke => {
-            kw(v, &["none", "context-fill", "context-stroke"])
-                || matches!(v, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url"))
-                || is_color(v)
-        }
+        P::Fill | P::Stroke => is_valid_svg_paint(v),
         P::StrokeWidth => is_non_neg_num_lp(v) || is_lp(v, true),
         P::ObjectFit => kw(v, &["fill", "contain", "cover", "none", "scale-down"]),
         P::ImageRendering => kw(
@@ -912,7 +904,7 @@ pub(crate) fn is_valid_physical_longhand(
                 "match-parent",
             ],
         ),
-        P::TextIndent => is_lp(v, false),
+        P::TextIndent => is_valid_text_indent(v),
         P::VerticalAlign => {
             kw(
                 v,
@@ -1003,7 +995,7 @@ pub(crate) fn is_valid_physical_longhand(
                 "break-word",
             ],
         ),
-        P::TextOverflow => kw(v, &["clip", "ellipsis"]),
+        P::TextOverflow => kw(v, &["clip", "ellipsis"]) || matches!(v, CssValue::String(_)),
         P::Hyphens | P::WebkitHyphens => kw(v, &["none", "manual", "auto"]),
         P::WhiteSpaceCollapse => kw(
             v,

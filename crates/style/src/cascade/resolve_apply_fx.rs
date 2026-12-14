@@ -1,5 +1,6 @@
 //! 阴影、滤镜与字体特性长手求值辅助（带 `currentColor` 符号继承模板保留）。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator};
@@ -10,11 +11,11 @@ use super::calc_eval::{
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{BoxShadowLayer, TextShadowLayer};
-use super::resolve_apply_eval::eval_integer;
+use super::resolve_apply_eval::{eval_integer, eval_lp};
 use super::resolve_current_color::single_color_current_color_template;
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
-use super::types::FixedPx;
+use super::types::{FixedPx, LengthPercentage};
 
 pub(crate) type EvaluatedBoxShadow = (Option<Arc<[BoxShadowLayer]>>, String, Option<String>);
 pub(crate) type EvaluatedTextShadow = (Option<Arc<[TextShadowLayer]>>, String, Option<String>);
@@ -486,7 +487,8 @@ pub(crate) fn eval_font_feature_settings(
     if entries.is_empty() {
         return None;
     }
-    let mut rendered = Vec::with_capacity(entries.len());
+    // CSS Fonts 4：重复 OpenType 特性标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。
+    let mut rendered: BTreeMap<&str, String> = BTreeMap::new();
     for entry in entries {
         let parts = match entry {
             CssValue::List {
@@ -502,15 +504,11 @@ pub(crate) fn eval_font_feature_settings(
             return None;
         }
         let quoted = escape_css_string_literal(tag);
-        match parts.len() {
-            1 => rendered.push(quoted),
+        let formatted = match parts.len() {
+            1 => quoted,
             2 => match &parts[1] {
-                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => {
-                    rendered.push(quoted);
-                }
-                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => {
-                    rendered.push(format!("{quoted} 0"));
-                }
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => quoted,
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => format!("{quoted} 0"),
                 other => {
                     let is_calc = matches!(other, CssValue::Calc(_));
                     let n = eval_integer(other, calc_ctx)?;
@@ -519,16 +517,18 @@ pub(crate) fn eval_font_feature_settings(
                     }
                     let n = n.max(0);
                     if n == 1 {
-                        rendered.push(quoted);
+                        quoted
                     } else {
-                        rendered.push(format!("{quoted} {n}"));
+                        format!("{quoted} {n}")
                     }
                 }
             },
             _ => return None,
-        }
+        };
+        rendered.insert(tag.as_str(), formatted);
     }
-    Some(Some(Arc::from(rendered.join(", ").as_str())))
+    let joined: Vec<String> = rendered.into_values().collect();
+    Some(Some(Arc::from(joined.join(", ").as_str())))
 }
 
 pub(crate) fn eval_font_variation_settings(
@@ -548,7 +548,8 @@ pub(crate) fn eval_font_variation_settings(
     if entries.is_empty() {
         return None;
     }
-    let mut rendered = Vec::with_capacity(entries.len());
+    // CSS Fonts 4：重复变体轴标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。
+    let mut rendered: BTreeMap<&str, String> = BTreeMap::new();
     for entry in entries {
         let CssValue::List {
             separator: ListSeparator::Space,
@@ -570,13 +571,120 @@ pub(crate) fn eval_font_variation_settings(
         if !num.is_finite() && !matches!(items[1], CssValue::Calc(_)) {
             return None;
         }
-        rendered.push(format!(
-            "{} {}",
-            escape_css_string_literal(tag),
-            format_css_number(num)
-        ));
+        rendered.insert(
+            tag.as_str(),
+            format!(
+                "{} {}",
+                escape_css_string_literal(tag),
+                format_css_number(num)
+            ),
+        );
     }
-    Some(Some(Arc::from(rendered.join(", ").as_str())))
+    let joined: Vec<String> = rendered.into_values().collect();
+    Some(Some(Arc::from(joined.join(", ").as_str())))
+}
+
+/// 求值并按 Chrome 规范顺序序列化 `text-indent`：`<length-percentage> [hanging] [each-line]`。
+pub(crate) fn eval_text_indent(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<(LengthPercentage, String)> {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() || items.len() > 3 {
+        return None;
+    }
+    let mut lp_pair: Option<(LengthPercentage, String)> = None;
+    let mut hanging = false;
+    let mut each_line = false;
+    for item in items {
+        if let CssValue::Ident(s) = item {
+            if s.eq_ignore_ascii_case("hanging") {
+                if hanging {
+                    return None;
+                }
+                hanging = true;
+                continue;
+            }
+            if s.eq_ignore_ascii_case("each-line") {
+                if each_line {
+                    return None;
+                }
+                each_line = true;
+                continue;
+            }
+            return None;
+        }
+        if lp_pair.is_some() {
+            return None;
+        }
+        lp_pair = Some(eval_lp(item, calc_ctx, false)?);
+    }
+    let (lp, mut txt) = lp_pair?;
+    if hanging {
+        txt.push_str(" hanging");
+    }
+    if each_line {
+        txt.push_str(" each-line");
+    }
+    Some((lp, txt))
+}
+
+/// 求值并规范序列化 `touch-action`（轴序 `x -> y -> pinch-zoom`，`pan-x pan-y pinch-zoom` 归约为 `manipulation`）。
+pub(crate) fn eval_touch_action(value: &CssValue) -> Option<String> {
+    if let CssValue::Ident(s) = value {
+        let lower = s.to_ascii_lowercase();
+        if matches!(lower.as_str(), "auto" | "none" | "manipulation") {
+            return Some(lower);
+        }
+    }
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let mut pan_x: Option<&'static str> = None;
+    let mut pan_y: Option<&'static str> = None;
+    let mut pinch_zoom = false;
+    for item in items {
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "pan-x" if pan_x.is_none() => pan_x = Some("pan-x"),
+            "pan-left" if pan_x.is_none() => pan_x = Some("pan-left"),
+            "pan-right" if pan_x.is_none() => pan_x = Some("pan-right"),
+            "pan-y" if pan_y.is_none() => pan_y = Some("pan-y"),
+            "pan-up" if pan_y.is_none() => pan_y = Some("pan-up"),
+            "pan-down" if pan_y.is_none() => pan_y = Some("pan-down"),
+            "pinch-zoom" if !pinch_zoom => pinch_zoom = true,
+            _ => return None,
+        }
+    }
+    if pan_x == Some("pan-x") && pan_y == Some("pan-y") && pinch_zoom {
+        return Some("manipulation".to_owned());
+    }
+    let mut parts = Vec::with_capacity(3);
+    if let Some(x) = pan_x {
+        parts.push(x);
+    }
+    if let Some(y) = pan_y {
+        parts.push(y);
+    }
+    if pinch_zoom {
+        parts.push("pinch-zoom");
+    }
+    Some(parts.join(" "))
 }
 
 /// 校验并规范化 CSS Counter Styles 3 `symbols()` 函数（匹配 Chrome 158 规则）：

@@ -453,7 +453,7 @@ pub(crate) fn expand_grid_shorthand(
     None
 }
 
-fn is_animation_range_name(v: &CssValue) -> bool {
+pub(crate) fn is_animation_range_name(v: &CssValue) -> bool {
     kw(
         v,
         &[
@@ -463,6 +463,7 @@ fn is_animation_range_name(v: &CssValue) -> bool {
             "exit",
             "entry-crossing",
             "exit-crossing",
+            "scroll",
         ],
     )
 }

@@ -397,39 +397,6 @@ fn apply_non_negated_display_expansion(
     }
 }
 
-fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) -> bool {
-    fn compound_has_pe(c: &zenui_css::selector::CompoundSelector) -> bool {
-        if c.pseudo_element.is_some() {
-            return true;
-        }
-        c.simples.iter().any(|s| match s {
-            zenui_css::selector::SimpleSelector::PseudoClass(
-                zenui_css::selector::PseudoClass::Is(items)
-                | zenui_css::selector::PseudoClass::Where(items)
-                | zenui_css::selector::PseudoClass::Not(items)
-                | zenui_css::selector::PseudoClass::NthChildOf(_, items)
-                | zenui_css::selector::PseudoClass::NthLastChildOf(_, items),
-            ) => items.iter().any(|sel| {
-                compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c))
-            }),
-            zenui_css::selector::SimpleSelector::PseudoClass(
-                zenui_css::selector::PseudoClass::Has(items),
-            ) => items.iter().any(|rel| {
-                compound_has_pe(&rel.selector.head)
-                    || rel.selector.tail.iter().any(|(_, c)| compound_has_pe(c))
-            }),
-            zenui_css::selector::SimpleSelector::PseudoClass(
-                zenui_css::selector::PseudoClass::HostSelector(inner)
-                | zenui_css::selector::PseudoClass::HostContext(inner),
-            ) => compound_has_pe(inner),
-            _ => false,
-        })
-    }
-    list.selectors
-        .iter()
-        .any(|sel| compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c)))
-}
-
 fn selector_tokens_have_pseudo_element(selector: &str) -> bool {
     zenui_css::lexer::tokenize(selector).is_ok_and(|tokens| {
         tokens.windows(2).any(|w| {
@@ -529,12 +496,10 @@ pub(crate) fn variant_cannot_compound(mut v: &Variant, lookup: VariantThresholdL
             if selector.starts_with('@') {
                 return compoundable_at_rule_params(selector).is_none();
             }
+            // Tailwind 4.3.5 `Compounds.Never` 只检测双冒号 `::` 伪元素；遗留单冒号伪元素
+            //（如 `not-[&:before]`、`group-[&:before]`）在 Tailwind 词法层保持可复合，并在
+            // `CapabilityMatrix::CURRENT` 阶段统一按受限选择器/伪元素门禁拒绝。
             selector_tokens_have_pseudo_element(selector)
-                || zenui_css::selector::parse_selector_list(
-                    selector,
-                    zenui_css::selector::SelectorProfile::FullCascade,
-                )
-                .is_ok_and(|list| selector_list_has_pseudo_element(&list))
         }
         Variant::Compound { .. } | Variant::Functional { .. } => false,
     }

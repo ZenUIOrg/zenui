@@ -37,8 +37,8 @@ use super::resolve_apply_eval::{
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
-    eval_text_shadow, extract_font_family_name, is_generic_font_family,
-    is_predefined_list_style_keyword,
+    eval_text_indent, eval_text_shadow, eval_touch_action, extract_font_family_name,
+    is_generic_font_family, is_predefined_list_style_keyword,
 };
 use super::resolve_current_color::scrollbar_color_template;
 use super::resolve_format::format_timing_fn;
@@ -281,7 +281,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TextIndent => {
-            let Some((lp, txt)) = eval_lp(value, calc_ctx, false) else {
+            let Some((lp, txt)) = eval_text_indent(value, calc_ctx) else {
                 return Ok(None);
             };
             style.text.text_indent = lp;
@@ -308,21 +308,28 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
-        P::TextOverflow => {
-            let CssValue::Ident(s) = value else {
-                return Ok(None);
-            };
-            let lower = s.to_ascii_lowercase();
-            style.text.text_overflow = match lower.as_str() {
-                "clip" => TextOverflowVal::Clip,
-                "ellipsis" => TextOverflowVal::Ellipsis,
-                _ => return Ok(None),
-            };
-            AppliedOutcome {
-                color: None,
-                css_text: lower,
+        P::TextOverflow => match value {
+            CssValue::Ident(s) => {
+                let lower = s.to_ascii_lowercase();
+                style.text.text_overflow = match lower.as_str() {
+                    "clip" => TextOverflowVal::Clip,
+                    "ellipsis" => TextOverflowVal::Ellipsis,
+                    _ => return Ok(None),
+                };
+                AppliedOutcome {
+                    color: None,
+                    css_text: lower,
+                }
             }
-        }
+            CssValue::String(s) => {
+                style.text.text_overflow = TextOverflowVal::Clip;
+                AppliedOutcome {
+                    color: None,
+                    css_text: super::resolve_custom::escape_css_string_literal(s),
+                }
+            }
+            _ => return Ok(None),
+        },
         P::TextDecorationLine => {
             let Some((flags, txt)) = eval_text_decoration_line(value) else {
                 return Ok(None);
@@ -1032,10 +1039,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TouchAction => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+            let Some(txt) = eval_touch_action(value) else {
                 return Ok(None);
-            }
-            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            };
             style.props.touch_action = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,

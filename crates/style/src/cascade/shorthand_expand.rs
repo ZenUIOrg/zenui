@@ -89,7 +89,7 @@ fn is_valid_flex_basis(v: &CssValue, allow_unitless_zero: bool) -> bool {
         CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.is_length_percentage()),
         CssValue::Ident(s) => matches!(
             s.to_ascii_lowercase().as_str(),
-            "auto" | "content" | "min-content" | "max-content" | "fit-content"
+            "auto" | "content" | "min-content" | "max-content" | "fit-content" | "stretch"
         ),
         _ => false,
     }

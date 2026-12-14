@@ -2,8 +2,8 @@
 
 use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken};
 use crate::selector::{
-    AnPlusB, ComplexSelector, PseudoClass, PseudoElement, SelectorProfile, SimpleSelector,
-    Specificity, TextDirection,
+    AnPlusB, ComplexSelector, MAX_SELECTOR_DEPTH, PseudoClass, PseudoElement, SelectorProfile,
+    SimpleSelector, Specificity, TextDirection,
 };
 
 impl SimpleSelector {
@@ -526,6 +526,46 @@ pub(crate) fn parse_ident_pseudo_element(
                 )
             }
         }
+    }
+}
+
+pub(crate) fn parse_legacy_single_colon_pseudo_element(name: &str) -> Option<PseudoElement> {
+    match name.to_ascii_lowercase().as_str() {
+        "before" => Some(PseudoElement::Before),
+        "after" => Some(PseudoElement::After),
+        "first-line" => Some(PseudoElement::Other("first-line".to_owned())),
+        "first-letter" => Some(PseudoElement::Other("first-letter".to_owned())),
+        _ => None,
+    }
+}
+
+pub(crate) fn attach_pseudo_element(
+    slot: &mut Option<PseudoElement>,
+    chain_depth: &mut usize,
+    next_pe: PseudoElement,
+    profile: SelectorProfile,
+    offset: usize,
+) -> Result<(), ParseError> {
+    if let Some(prev_pe) = slot.take() {
+        if profile == SelectorProfile::FullCascade && can_chain_pseudo_element(&prev_pe, &next_pe) {
+            *chain_depth += 1;
+            if *chain_depth >= MAX_SELECTOR_DEPTH {
+                return Err(ParseError::new(
+                    "selector nesting exceeds maximum depth",
+                    offset,
+                ));
+            }
+            *slot = Some(PseudoElement::Chained(Box::new(prev_pe), Box::new(next_pe)));
+            Ok(())
+        } else {
+            Err(ParseError::new(
+                "only one pseudo-element is allowed per compound selector",
+                offset,
+            ))
+        }
+    } else {
+        *slot = Some(next_pe);
+        Ok(())
     }
 }
 

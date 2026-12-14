@@ -745,3 +745,122 @@ fn pseudo_element_grammars_chaining_trailing_policies_and_nth_child_scope_propag
         "`[lang|=\"en\"]` must remain rejected in Restricted profile"
     );
 }
+
+#[test]
+fn legacy_single_colon_pseudo_elements_match_chrome_158() {
+    for (src, expected_pe) in [
+        (":before", PseudoElement::Before),
+        (":BEFORE", PseudoElement::Before),
+        (":after", PseudoElement::After),
+        (":AfTeR", PseudoElement::After),
+        (":first-line", PseudoElement::Other("first-line".to_owned())),
+        (":FIRST-LINE", PseudoElement::Other("first-line".to_owned())),
+        (
+            ":first-letter",
+            PseudoElement::Other("first-letter".to_owned()),
+        ),
+        (
+            ":First-Letter",
+            PseudoElement::Other("first-letter".to_owned()),
+        ),
+    ] {
+        let sel = parse_complex_selector_unforgiving(src, SelectorProfile::FullCascade)
+            .unwrap_or_else(|err| panic!("expected `{src}` to parse in FullCascade: {err}"));
+        assert_eq!(
+            sel.head.pseudo_element,
+            Some(expected_pe),
+            "selector `{src}`"
+        );
+        assert_eq!(
+            sel.specificity().as_array(),
+            [0, 0, 1],
+            "specificity `{src}`"
+        );
+        assert!(
+            parse_complex_selector_unforgiving(src, SelectorProfile::Restricted).is_err(),
+            "Restricted profile must reject legacy single-colon `{src}`"
+        );
+    }
+
+    for accepted in [
+        "div:before",
+        ".a:after",
+        "p:first-line",
+        "p:first-letter",
+        ":hover:before",
+        ":focus:after",
+        ":hover:first-line",
+        ":hover:first-letter",
+        ":before::marker",
+        ":after::marker",
+        "::part(x):before",
+        "::part(x):after",
+        "::part(x):first-line",
+        "::part(x):first-letter",
+        "::part(x):hover:before",
+        "::part(x):is(:hover):before",
+        "::slotted(div):before",
+        "::slotted(div):after",
+        "::details-content:before",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(accepted, SelectorProfile::FullCascade).is_ok(),
+            "expected `{accepted}` to be accepted in FullCascade"
+        );
+    }
+
+    for rejected in [
+        ":first-line::marker",
+        ":first-letter::marker",
+        "::part(x):before:hover",
+        "::slotted(div):first-line",
+        "::slotted(div):first-letter",
+        ":before:hover",
+        ":after:hover",
+        ":first-line:hover",
+        ":first-letter:hover",
+        ":before:is(:hover)",
+        ":before:after",
+        "::before:after",
+        ":before::after",
+        "::before:before",
+        ":before:first-line",
+        ":before::first-line",
+        ":is(:before)",
+        ":where(:before)",
+        ":not(:before)",
+        ":has(:before)",
+        ":is(div:before)",
+        ":not(div:before)",
+        ":has(> :before)",
+        ":placeholder",
+        ":selection",
+        ":marker",
+        ":backdrop",
+        ":file-selector-button",
+        ":cue",
+        ":part(x)",
+        ":slotted(div)",
+        ":details-content",
+        ":view-transition",
+        ":-webkit-scrollbar",
+        ": before",
+        ":before()",
+        ":first-line()",
+        ":before.cls",
+        ":before#id",
+        ":before[a]",
+        ":before div",
+        ":before > div",
+        ":before + div",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(rejected, SelectorProfile::FullCascade).is_err(),
+            "expected `{rejected}` to be rejected in unforgiving FullCascade"
+        );
+    }
+
+    let forgiving = parse_complex_selector(".f:is(.f, :before)", SelectorProfile::FullCascade)
+        .expect("forgiving `:is(.f, :before)` keeps `.f` and drops `:before`");
+    assert_eq!(forgiving.specificity().as_array(), [0, 2, 0]);
+}

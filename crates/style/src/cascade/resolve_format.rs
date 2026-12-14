@@ -758,6 +758,7 @@ fn fmt_size(v: SizeValue) -> String {
         SizeValue::MinContent => "min-content".to_owned(),
         SizeValue::MaxContent => "max-content".to_owned(),
         SizeValue::FitContent => "fit-content".to_owned(),
+        SizeValue::Stretch => "stretch".to_owned(),
         SizeValue::Length(lp) => format_length_percentage(lp),
     }
 }
@@ -782,14 +783,12 @@ fn fmt_ms_as_s(ms: i32) -> String {
     format!("{}s", format_css_number(f64::from(ms) / 1000.0))
 }
 
-fn fmt_font_variant_numeric(flags: FontVariantNumericFlags) -> String {
+pub(crate) fn fmt_font_variant_numeric(flags: FontVariantNumericFlags) -> String {
     if flags == FontVariantNumericFlags::NORMAL {
         return "normal".to_owned();
     }
     let mut parts = Vec::new();
     for (bit, name) in [
-        (FontVariantNumericFlags::ORDINAL, "ordinal"),
-        (FontVariantNumericFlags::SLASHED_ZERO, "slashed-zero"),
         (FontVariantNumericFlags::LINING_NUMS, "lining-nums"),
         (FontVariantNumericFlags::OLDSTYLE_NUMS, "oldstyle-nums"),
         (
@@ -805,6 +804,8 @@ fn fmt_font_variant_numeric(flags: FontVariantNumericFlags) -> String {
             FontVariantNumericFlags::STACKED_FRACTIONS,
             "stacked-fractions",
         ),
+        (FontVariantNumericFlags::ORDINAL, "ordinal"),
+        (FontVariantNumericFlags::SLASHED_ZERO, "slashed-zero"),
     ] {
         if flags.contains(bit) {
             parts.push(name);

@@ -837,30 +837,28 @@ impl<'a> SelectorParser<'a> {
                     ) {
                         self.pos += 1;
                         let next_pe = self.parse_pseudo_element()?;
-                        if let Some(prev_pe) = pseudo_element.take() {
-                            if self.profile == SelectorProfile::FullCascade
-                                && can_chain_pseudo_element(&prev_pe, &next_pe)
-                            {
-                                pseudo_chain_depth += 1;
-                                if pseudo_chain_depth >= MAX_SELECTOR_DEPTH {
-                                    return Err(ParseError::new(
-                                        "selector nesting exceeds maximum depth",
-                                        tok.span.offset,
-                                    ));
-                                }
-                                pseudo_element = Some(PseudoElement::Chained(
-                                    Box::new(prev_pe),
-                                    Box::new(next_pe),
-                                ));
-                            } else {
-                                return Err(ParseError::new(
-                                    "only one pseudo-element is allowed per compound selector",
-                                    tok.span.offset,
-                                ));
-                            }
-                        } else {
-                            pseudo_element = Some(next_pe);
-                        }
+                        attach_pseudo_element(
+                            &mut pseudo_element,
+                            &mut pseudo_chain_depth,
+                            next_pe,
+                            self.profile,
+                            tok.span.offset,
+                        )?;
+                    } else if self.profile == SelectorProfile::FullCascade
+                        && let Some(SpannedToken {
+                            token: CssToken::Ident(name),
+                            ..
+                        }) = self.peek()
+                        && let Some(next_pe) = parse_legacy_single_colon_pseudo_element(name)
+                    {
+                        self.pos += 1;
+                        attach_pseudo_element(
+                            &mut pseudo_element,
+                            &mut pseudo_chain_depth,
+                            next_pe,
+                            self.profile,
+                            tok.span.offset,
+                        )?;
                     } else if let Some(ref pe) = pseudo_element {
                         let policy = if self.profile == SelectorProfile::FullCascade {
                             trailing_policy_for_pseudo_element(pe)
@@ -1469,11 +1467,11 @@ impl<'a> SelectorParser<'a> {
 }
 
 use crate::selector_an_plus_b::{
-    TrailingPseudoPolicy, can_chain_pseudo_element, is_complex_allowed_after_pseudo,
+    TrailingPseudoPolicy, attach_pseudo_element, is_complex_allowed_after_pseudo,
     is_pseudo_allowed_after, is_valid_functional_pseudo_element_args, is_valid_state_pseudo_args,
     parse_an_plus_b, parse_dir, parse_ident_pseudo_class, parse_ident_pseudo_element,
-    parse_lang_pseudo_args, split_nth_of_clause, split_top_level_commas,
-    trailing_policy_for_pseudo_element,
+    parse_lang_pseudo_args, parse_legacy_single_colon_pseudo_element, split_nth_of_clause,
+    split_top_level_commas, trailing_policy_for_pseudo_element,
 };
 
 pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {

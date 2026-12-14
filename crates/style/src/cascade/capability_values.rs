@@ -206,14 +206,25 @@ pub(super) fn check_property_value(
             )
         }
         P::TextWrap | P::TextWrapMode => check_s01_text_wrap(prop_name, value, raw_value),
-        P::TextOverflow => check_keyword_allowlist(
-            prop_name,
-            value,
-            raw_value,
-            &["clip", "ellipsis"],
-            "`text-overflow` only accepts `clip` or `ellipsis`",
-            "use `clip` or `ellipsis`",
-        ),
+        P::TextOverflow => {
+            if matches!(value, CssValue::String(_)) {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S03",
+                    "custom `text-overflow` string rendering lands in step S03",
+                    Some("use `clip` or `ellipsis` in S01"),
+                ));
+            }
+            check_keyword_allowlist(
+                prop_name,
+                value,
+                raw_value,
+                &["clip", "ellipsis"],
+                "`text-overflow` only accepts `clip`, `ellipsis`, or a string",
+                "use `clip` or `ellipsis`",
+            )
+        }
         P::WhiteSpace => check_s01_white_space(value, raw_value),
         P::WordBreak => check_keyword_allowlist(
             prop_name,
@@ -1160,12 +1171,15 @@ fn check_s01_size(
         if kw == "none" && allow_none {
             return Ok(());
         }
-        if matches!(kw.as_str(), "min-content" | "max-content" | "fit-content") {
+        if matches!(
+            kw.as_str(),
+            "min-content" | "max-content" | "fit-content" | "stretch"
+        ) {
             return Err(deferred(
                 prop_name,
                 raw_value,
                 "S02",
-                "intrinsic sizing keywords (`min-content`, `max-content`, `fit-content`) land in step S02",
+                "intrinsic sizing keywords (`min-content`, `max-content`, `fit-content`, `stretch`) land in step S02",
                 Some("use an explicit length, percentage, `calc(...)`, or `auto` in S01"),
             ));
         }
@@ -1225,7 +1239,14 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
             is_non_negative_length_percentage(v)
                 || matches!(
                     as_ident_lower(v).as_deref(),
-                    Some("auto" | "content" | "min-content" | "max-content" | "fit-content")
+                    Some(
+                        "auto"
+                            | "content"
+                            | "min-content"
+                            | "max-content"
+                            | "fit-content"
+                            | "stretch"
+                    )
                 )
         };
         // CSS Flexbox 1：前置 `<flex-basis>` 不允许无单位数字（如 `flex: 0 1 1` 非法）；

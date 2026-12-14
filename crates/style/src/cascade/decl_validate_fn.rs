@@ -1377,3 +1377,54 @@ pub(crate) fn is_full_cascade_transform_fn(v: &CssValue) -> bool {
         _ => false,
     }
 }
+
+pub(crate) fn is_single_string_url_fn(v: &CssValue) -> bool {
+    matches!(
+        v,
+        CssValue::Function { name, args }
+            if name.eq_ignore_ascii_case("url") && matches!(args.as_slice(), [CssValue::String(_)])
+    )
+}
+
+/// SVG 2 `<paint>` 文法校验：`none | <color> | <url> [none | <color>]? | context-fill | context-stroke`。
+pub(super) fn is_valid_svg_paint(v: &CssValue) -> bool {
+    if kw(v, &["none", "context-fill", "context-stroke"])
+        || is_single_string_url_fn(v)
+        || is_color(v)
+    {
+        return true;
+    }
+    space_items(v).is_some_and(|items| match items {
+        [u, fb] => is_single_string_url_fn(u) && (kw(fb, &["none"]) || is_color(fb)),
+        _ => false,
+    })
+}
+
+/// CSS Text 3 `text-indent` 文法校验：`<length-percentage> && hanging? && each-line?`。
+pub(super) fn is_valid_text_indent(v: &CssValue) -> bool {
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    if items.is_empty() || items.len() > 3 {
+        return false;
+    }
+    let (mut seen_lp, mut seen_hanging, mut seen_each_line) = (false, false, false);
+    for item in items {
+        if kw(item, &["hanging"]) {
+            if seen_hanging {
+                return false;
+            }
+            seen_hanging = true;
+        } else if kw(item, &["each-line"]) {
+            if seen_each_line {
+                return false;
+            }
+            seen_each_line = true;
+        } else if !seen_lp && is_lp(item, false) {
+            seen_lp = true;
+        } else {
+            return false;
+        }
+    }
+    seen_lp
+}
