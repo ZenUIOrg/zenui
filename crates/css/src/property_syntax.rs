@@ -261,13 +261,6 @@ impl<'a> SyntaxStrCursor<'a> {
             .map(|c| if c == '\0' { '\u{FFFD}' } else { c })
     }
 
-    fn peek_at(&self, n: usize) -> Option<char> {
-        self.src[self.pos..]
-            .chars()
-            .nth(n)
-            .map(|c| if c == '\0' { '\u{FFFD}' } else { c })
-    }
-
     fn bump(&mut self) -> Option<char> {
         let raw = self.src[self.pos..].chars().next()?;
         self.pos += raw.len_utf8();
@@ -286,17 +279,14 @@ impl<'a> SyntaxStrCursor<'a> {
         if chars.next() != Some('\\') {
             return false;
         }
-        !matches!(chars.next(), None | Some('\n' | '\r' | '\x0C'))
+        // CSS Syntax Level 3：反斜杠紧接 EOF 属于合法转义，消费为 `U+FFFD`；仅换行不可转义。
+        !matches!(chars.next(), Some('\n' | '\r' | '\x0C'))
     }
 
     fn starts_ident(&self) -> bool {
+        // CSS Properties & Values Level 1 语法字符串按码点解析：仅 `ident-start` 或 `\` 开启字面标识符，
+        // 拒绝未转义前导 `-`（如 `-x`、`--x`、`--`、`-\`），而 `\-x` / `\--x` / `\` 合法。
         match self.peek() {
-            Some('-') => match self.peek_at(1) {
-                Some('-') => true,
-                Some(c) if is_ident_start_char(c) => true,
-                Some('\\') => self.is_valid_escape_at(self.pos + 1),
-                _ => false,
-            },
             Some('\\') => self.is_valid_escape_at(self.pos),
             Some(c) => is_ident_start_char(c),
             None => false,
@@ -304,7 +294,9 @@ impl<'a> SyntaxStrCursor<'a> {
     }
 
     fn consume_escape(&mut self) -> Option<char> {
-        let first = self.bump()?;
+        let Some(first) = self.bump() else {
+            return Some('\u{FFFD}');
+        };
         if matches!(first, '\n' | '\r' | '\x0C') {
             return None;
         }

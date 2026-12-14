@@ -22,7 +22,7 @@ use super::property_syntax::validate_syntax_value;
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_attr::{
     AttrKind, eval_attr_number_value, eval_attr_unit_value, finish_attr_type_syntax,
-    parse_allowed_attr_syntax, parse_attr_header,
+    parse_allowed_attr_syntax, parse_attr_header, trim_end_css_ws,
 };
 use super::resolve_reset::{compute_used_color_scheme, evaluated_color_from_parts};
 use super::resolve_var::{
@@ -309,9 +309,10 @@ fn eval_container_attr(
     depth: usize,
     remaining_steps: &mut usize,
 ) -> StyleSubstOutcome {
-    let Some((attr_name, kind, fallback_raw)) = parse_attr_header(src, inner) else {
+    let Some((attr_name, kind, fallback_meta)) = parse_attr_header(src, inner) else {
         return StyleSubstOutcome::GuaranteedInvalid;
     };
+    let fallback_raw = fallback_meta.map(|fb| fb.text);
     if let Some(fb) = fallback_raw
         && let Err(err) = validate_declaration_value_str(fb, false, true)
     {
@@ -325,7 +326,7 @@ fn eval_container_attr(
         |fb: Option<&str>, active: &mut Vec<String>, steps: &mut usize| -> StyleSubstOutcome {
             match fb {
                 Some("") => StyleSubstOutcome::Value(String::new()),
-                Some(raw_fb) => substitute_container_vars_and_attrs(
+                Some(raw_fb) => match substitute_container_vars_and_attrs(
                     raw_fb,
                     ctx,
                     prop_defs,
@@ -334,7 +335,12 @@ fn eval_container_attr(
                     active,
                     depth + 1,
                     steps,
-                ),
+                ) {
+                    StyleSubstOutcome::Value(s) => {
+                        StyleSubstOutcome::Value(trim_end_css_ws(&s).to_owned())
+                    }
+                    other => other,
+                },
                 None => StyleSubstOutcome::GuaranteedInvalid,
             }
         };

@@ -399,3 +399,282 @@ fn property_syntax_string_and_attr_type_tokens_escape_and_comment_parity() {
         assert_eq!(parse_syntax_tokens(&toks, false), None, "tokens `{bad}`");
     }
 }
+
+#[test]
+fn empty_and_comment_only_custom_declarations_normalize_to_empty() {
+    use crate::parser::{
+        parse_inline_style, parse_single_lowered_declaration,
+        parse_single_lowered_declaration_strict,
+    };
+    use crate::value::CssValue;
+
+    for snippet in [
+        "--e: ;",
+        "--s:   ;",
+        "--c1:/*only*/;",
+        "--c2: /*only*/;",
+        "--empty:;",
+        "--imp: !important;",
+    ] {
+        let inline = parse_inline_style(snippet).expect("inline parse");
+        assert_eq!(inline.len(), 1, "inline `{snippet}`");
+        assert_eq!(inline[0].raw_value, "", "inline raw `{snippet}`");
+        assert_eq!(inline[0].value, CssValue::Empty, "inline val `{snippet}`");
+
+        let sheet = parse_stylesheet(&format!(".t {{ {snippet} }}"), SelectorProfile::FullCascade)
+            .expect("sheet parse");
+        let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
+            panic!("expected style rule");
+        };
+        assert_eq!(declarations[0].raw_value, "", "sheet raw `{snippet}`");
+        assert_eq!(
+            declarations[0].value,
+            CssValue::Empty,
+            "sheet val `{snippet}`"
+        );
+    }
+
+    for raw in ["", " ", "   ", "/*only*/", " /*only*/ ", " !important"] {
+        let lowered = parse_single_lowered_declaration("--e", raw, false)
+            .expect("lowered ok")
+            .expect("lowered some");
+        assert_eq!(lowered.raw_value, "", "lowered `{raw}`");
+        assert_eq!(lowered.value, CssValue::Empty, "lowered val `{raw}`");
+
+        let strict = parse_single_lowered_declaration_strict("--e", raw, false).expect("strict ok");
+        assert_eq!(strict.raw_value, "", "strict `{raw}`");
+        assert_eq!(strict.value, CssValue::Empty, "strict val `{raw}`");
+    }
+}
+
+#[test]
+fn syntax_string_eof_escapes_dash_rules_and_lexer_eof_escapes() {
+    use crate::lexer::{CssToken, tokenize, tokenize_tolerant};
+    use crate::property_syntax::{
+        CssSyntaxDef, SyntaxComponent, SyntaxDataType, SyntaxMultiplier, parse_syntax_string,
+        parse_syntax_tokens,
+    };
+
+    // `@property` 语法字符串支持 EOF 反斜杠转义（消费为 U+FFFD），并接受转义后的前导 `-`/`--` 与数字。
+    assert_eq!(
+        parse_syntax_string(r"a | foo\", true),
+        Some(CssSyntaxDef::Components(vec![
+            SyntaxComponent {
+                data_type: SyntaxDataType::LiteralIdent("a".to_owned()),
+                multiplier: SyntaxMultiplier::Single,
+            },
+            SyntaxComponent {
+                data_type: SyntaxDataType::LiteralIdent("foo\u{FFFD}".to_owned()),
+                multiplier: SyntaxMultiplier::Single,
+            },
+        ]))
+    );
+    assert_eq!(
+        parse_syntax_string(r"a | \", true),
+        Some(CssSyntaxDef::Components(vec![
+            SyntaxComponent {
+                data_type: SyntaxDataType::LiteralIdent("a".to_owned()),
+                multiplier: SyntaxMultiplier::Single,
+            },
+            SyntaxComponent {
+                data_type: SyntaxDataType::LiteralIdent("\u{FFFD}".to_owned()),
+                multiplier: SyntaxMultiplier::Single,
+            },
+        ]))
+    );
+    for (raw, want) in [
+        (r"foo\0", "foo\u{FFFD}"),
+        (r"foo\110000", "foo\u{FFFD}"),
+        (r"foo\d800", "foo\u{FFFD}"),
+        (r"\-x", "-x"),
+        (r"\--x", "--x"),
+        (r"\31 a", "1a"),
+    ] {
+        assert_eq!(
+            parse_syntax_string(raw, true),
+            Some(CssSyntaxDef::Components(vec![SyntaxComponent {
+                data_type: SyntaxDataType::LiteralIdent(want.to_owned()),
+                multiplier: SyntaxMultiplier::Single,
+            }])),
+            "syntax string `{raw}`"
+        );
+    }
+
+    // CSS Properties & Values Level 1 语法字符串拒绝未转义前导 `-`、换行转义、畸形 `<length\>` 与保留关键字。
+    for bad in [
+        "-x",
+        "--x",
+        "--",
+        r"a | -\",
+        r"a | --\",
+        "a | foo\\\n",
+        r"<length\>",
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+        "default",
+        "DEFAULT",
+        r"\64 efault",
+    ] {
+        assert_eq!(
+            parse_syntax_string(bad, true),
+            None,
+            "@property syntax string must reject `{bad}`"
+        );
+    }
+
+    // `attr(type(...))` 记号流接受未转义 `-x`/`--x`/`--` 与 `\31 a`，但仍拒绝保留关键字。
+    for (raw, want) in [("-x", "-x"), ("--x", "--x"), ("--", "--"), (r"\31 a", "1a")] {
+        let toks = tokenize(raw).expect("tokenize attr type");
+        assert_eq!(
+            parse_syntax_tokens(&toks, false),
+            Some(CssSyntaxDef::Components(vec![SyntaxComponent {
+                data_type: SyntaxDataType::LiteralIdent(want.to_owned()),
+                multiplier: SyntaxMultiplier::Single,
+            }])),
+            "attr(type(...)) `{raw}`"
+        );
+    }
+    for bad in [
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+        "default",
+        r"\64 efault",
+    ] {
+        let toks = tokenize(bad).expect("tokenize forbidden attr ident");
+        assert_eq!(
+            parse_syntax_tokens(&toks, false),
+            None,
+            "attr(type(...)) must reject `{bad}`"
+        );
+    }
+
+    // 词法器同源修复：EOF 反斜杠按 CSS Syntax Level 3 消费为 `U+FFFD`。
+    for (src, want) in [
+        (r"foo\", "foo\u{FFFD}"),
+        (r"\", "\u{FFFD}"),
+        (r"-\", "-\u{FFFD}"),
+        (r"--\", "--\u{FFFD}"),
+    ] {
+        let toks = tokenize(src).expect("tokenize eof escape");
+        assert_eq!(toks.len(), 1, "src `{src}`");
+        assert_eq!(toks[0].token, CssToken::Ident(want.to_owned()), "`{src}`");
+    }
+    let url_toks = tokenize_tolerant(r"url(foo\");
+    assert_eq!(url_toks.len(), 1);
+    assert_eq!(url_toks[0].token, CssToken::Url("foo\u{FFFD}".to_owned()));
+}
+
+#[test]
+fn token_comment_separator_matches_css_syntax_3_table() {
+    use crate::lexer::{CssToken, needs_token_comment_separator};
+
+    let id = CssToken::Ident("foo".to_owned());
+    let dd = CssToken::Ident("--".to_owned());
+    let atkw = CssToken::AtKeyword("foo".to_owned());
+    let hash = CssToken::Hash {
+        value: "abc".to_owned(),
+        is_id: true,
+    };
+    let func = CssToken::Function("fn".to_owned());
+    let num = CssToken::Number {
+        raw: "1".to_owned(),
+        value: 1.0,
+        is_int: true,
+    };
+    let pct = CssToken::Percentage {
+        raw: "50%".to_owned(),
+        value: 50.0,
+    };
+    let dim = CssToken::Dimension {
+        raw: "1px".to_owned(),
+        value: 1.0,
+        unit: "px".to_owned(),
+    };
+    let url = CssToken::Url("x".to_owned());
+    let bad_url = CssToken::BadUrl;
+    let cdc = CssToken::Cdc;
+    let lparen = CssToken::LeftParen;
+    let minus = CssToken::Delim('-');
+    let plus = CssToken::Delim('+');
+    let dot = CssToken::Delim('.');
+    let pct_delim = CssToken::Delim('%');
+    let hash_delim = CssToken::Delim('#');
+    let at_delim = CssToken::Delim('@');
+    let slash = CssToken::Delim('/');
+    let star = CssToken::Delim('*');
+    let lt = CssToken::Delim('<');
+    let gt = CssToken::Delim('>');
+    let bang = CssToken::Delim('!');
+    let pipe = CssToken::Delim('|');
+    let eq = CssToken::Delim('=');
+
+    // 必须插入 `/**/` 的代表性正例（覆盖规范 10 行）。
+    for (l, r) in [
+        (&id, &id),
+        (&id, &lparen),
+        (&id, &bad_url),
+        (&id, &minus),
+        (&atkw, &id),
+        (&atkw, &num),
+        (&hash, &dim),
+        (&dim, &minus),
+        (&dim, &dim),
+        (&hash_delim, &func),
+        (&minus, &num),
+        (&num, &id),
+        (&num, &pct_delim),
+        (&num, &cdc),
+        (&num, &bad_url),
+        (&at_delim, &url),
+        (&at_delim, &minus),
+        (&dot, &num),
+        (&plus, &dim),
+        (&slash, &star),
+    ] {
+        assert!(
+            needs_token_comment_separator(l, r),
+            "expected separator between {l:?} and {r:?}"
+        );
+    }
+
+    // 严禁过度插入 `/**/` 的代表性反例（与 Chrome 158 逐对核验）。
+    for (l, r) in [
+        (&atkw, &lparen),
+        (&hash, &lparen),
+        (&dim, &lparen),
+        (&num, &lparen),
+        (&id, &plus),
+        (&id, &dot),
+        (&id, &pct_delim),
+        (&dd, &gt),
+        (&dim, &plus),
+        (&dim, &dot),
+        (&dim, &pct_delim),
+        (&num, &minus),
+        (&num, &plus),
+        (&num, &dot),
+        (&at_delim, &num),
+        (&at_delim, &pct),
+        (&at_delim, &dim),
+        (&minus, &dot),
+        (&plus, &dot),
+        (&dot, &dot),
+        (&lt, &bang),
+        (&bang, &id),
+        (&pipe, &pipe),
+        (&pipe, &eq),
+        (&CssToken::Whitespace, &id),
+        (&id, &CssToken::Whitespace),
+    ] {
+        assert!(
+            !needs_token_comment_separator(l, r),
+            "unexpected separator between {l:?} and {r:?}"
+        );
+    }
+}

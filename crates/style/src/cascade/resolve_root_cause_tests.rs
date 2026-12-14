@@ -500,7 +500,7 @@ fn var_token_boundary_serialization_and_escapes() {
         &env,
     );
     assert_eq!(tr_tok.computed_value("--joined"), "//**/*");
-    assert_eq!(tr_tok.computed_value("--space-bridge"), "/ *");
+    assert_eq!(tr_tok.computed_value("--space-bridge"), "//**/*");
     assert_eq!(tr_tok.computed_value("--empty-bridge"), "//**/*");
     assert_eq!(
         tr_tok.style.layout.padding.top,

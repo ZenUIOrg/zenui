@@ -569,7 +569,7 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
     assert_ne!(custom_unspaced, custom_commented);
     assert_ne!(custom_commented, custom_spaced);
     assert_ne!(custom_unspaced, custom_spaced);
-    assert_ne!(custom_empty, custom_space);
+    assert_eq!(custom_empty, custom_space);
     assert_eq!(
         custom_commented.value.author_custom_text().as_deref(),
         Some("1px/*c*/+2px")
@@ -777,7 +777,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     let space_only = Decl::try_from_parsed(&parse_inline_style("--x: ;").unwrap()[0]).unwrap();
     assert_eq!(empty_imp.value, empty_plain.value);
     assert_eq!(empty_imp.value, Value::Empty);
-    assert_ne!(empty_imp.value, space_only.value);
+    assert_eq!(empty_imp.value, space_only.value);
     assert!(empty_imp.important);
 
     let nonempty_imp =

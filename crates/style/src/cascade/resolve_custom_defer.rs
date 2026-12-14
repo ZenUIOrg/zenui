@@ -18,7 +18,7 @@ use super::property_syntax::{
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace};
 use super::resolve_attr::{
     AttrKind, eval_attr_number_value, eval_attr_unit_value, extract_active_pending_targets,
-    finish_attr_type_syntax, parse_allowed_attr_syntax, parse_attr_header,
+    finish_attr_type_syntax, parse_allowed_attr_syntax, parse_attr_header, trim_end_css_ws,
 };
 use super::resolve_custom::{
     CustomLookup, CustomResolver, SlotState, WinningSource, is_typed_registration,
@@ -942,7 +942,8 @@ impl<'a> CustomResolver<'a> {
                 }
                 *remaining_steps -= 1;
                 let inner = &tokens[i + 1..close_idx];
-                let (attr_name, kind, fb_raw) = parse_attr_header(raw, inner)?;
+                let (attr_name, kind, fb_meta) = parse_attr_header(raw, inner)?;
+                let fb_raw = fb_meta.map(|f| f.text);
                 if let Some(fb) = fb_raw
                     && validate_declaration_value_str(fb, false, true).is_err()
                 {
@@ -1015,10 +1016,11 @@ impl<'a> CustomResolver<'a> {
                                 remaining_steps,
                                 &mut nested_spans,
                             )?;
-                            writer.push_substituted(&sub);
+                            let trimmed_sub = trim_end_css_ws(&sub);
+                            writer.push_substituted(trimmed_sub);
                             if nested_hit_deferred {
                                 hit_deferred = true;
-                                let shift = writer.len().saturating_sub(sub.len());
+                                let shift = writer.len().saturating_sub(trimmed_sub.len());
                                 for (nid, a, b) in nested_spans {
                                     spans.push((nid, a + shift, b + shift));
                                 }

@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+pub use crate::at_rule_tokens::needs_comment_separator as needs_token_comment_separator;
 use crate::syntax::Delimiter;
 
 /// 源文本中的字节位置区间。
@@ -1041,7 +1042,7 @@ impl<'a> Lexer<'a> {
                 return Ok(CssToken::BadUrl);
             }
             if ch == '\\' {
-                if matches!(self.peek(), None | Some('\n' | '\r' | '\x0C')) {
+                if matches!(self.peek(), Some('\n' | '\r' | '\x0C')) {
                     if self.strict {
                         return Err(ParseError::new("invalid escape in unquoted `url()`", start));
                     }
@@ -1101,9 +1102,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_escape(&mut self) -> Result<char, ParseError> {
-        let start = self.pos;
         let Some(first) = self.bump() else {
-            return Err(ParseError::new("unexpected EOF after `\\`", start));
+            return Ok('\u{FFFD}');
         };
         if !first.is_ascii_hexdigit() {
             return Ok(first);
@@ -1139,7 +1139,7 @@ impl<'a> Lexer<'a> {
         let Some('\\') = self.peek_at(offset) else {
             return false;
         };
-        !matches!(self.peek_at(offset + 1), None | Some('\n' | '\r' | '\x0C'))
+        !matches!(self.peek_at(offset + 1), Some('\n' | '\r' | '\x0C'))
     }
 
     fn starts_ident_sequence(&self) -> bool {

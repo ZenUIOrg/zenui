@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css::lexer::{CssToken, SpannedToken, needs_token_comment_separator, tokenize};
 use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{CssValue, CssWideKeyword, validate_declaration_value_str};
 
@@ -19,7 +19,7 @@ use super::resolve_attr::{
     AttrActiveProbe, AttrKind, StandardAttrOutcome, StandardSubOutcome, consume_subst_step,
     contains_attr_call_ascii, eval_attr_in_standard_prop, eval_attr_number_value,
     eval_attr_unit_value, parse_allowed_attr_syntax, parse_attr_header,
-    probe_attr_type_syntax_active,
+    probe_attr_type_syntax_active, trim_end_css_ws,
 };
 use super::resolve_custom::{CustomLookup, CustomResolver, VarLookup};
 use super::shorthand::serialize_css_value_raw;
@@ -182,7 +182,7 @@ fn collect_all_var_ids(
                 }
                 if let Some(fb_raw) = fb {
                     collect_all_var_ids(
-                        fb_raw,
+                        fb_raw.text,
                         facts,
                         visited_attrs,
                         out,
@@ -281,7 +281,8 @@ fn collect_active_var_ids(
         {
             *remaining_steps = remaining_steps.saturating_sub(1);
             let inner = &tokens[i + 1..close_idx];
-            if let Some((attr_name, kind, fb_raw)) = parse_attr_header(raw, inner) {
+            if let Some((attr_name, kind, fb_meta)) = parse_attr_header(raw, inner) {
+                let fb_raw = fb_meta.map(|fb| fb.text);
                 let present = facts.subject().and_then(|n| n.attr(attr_name));
                 match kind {
                     AttrKind::Legacy | AttrKind::RawString => {
@@ -679,91 +680,9 @@ impl TokenSafeWriter {
     }
 }
 
-/// 判定两个紧邻 CSS 记号直接文本拼接时是否会发生记号黏连（CSS Syntax 3 序列化分隔表）。
+/// 判定两个紧邻 CSS 记号直接文本拼接时是否会发生记号黏连（复用 `zenui_css` CSS Syntax Level 3 序列化分隔表）。
 pub(crate) fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> bool {
-    if matches!(left, CssToken::Whitespace) || matches!(right, CssToken::Whitespace) {
-        return false;
-    }
-    let left_word_like = matches!(
-        left,
-        CssToken::Ident(_)
-            | CssToken::Hash { .. }
-            | CssToken::Number { .. }
-            | CssToken::Dimension { .. }
-            | CssToken::AtKeyword(_)
-    );
-    let right_merges_with_word = matches!(
-        right,
-        CssToken::Ident(_)
-            | CssToken::Function(_)
-            | CssToken::Url(_)
-            | CssToken::Cdc
-            | CssToken::Number { .. }
-            | CssToken::Dimension { .. }
-            | CssToken::Percentage { .. }
-            | CssToken::LeftParen
-            | CssToken::Delim('-' | '+' | '.' | '%')
-    );
-    if left_word_like && right_merges_with_word {
-        return true;
-    }
-    matches!(
-        (left, right),
-        (CssToken::Ident(s), CssToken::Delim('>')) if s == "--"
-    ) || matches!(
-        (left, right),
-        (
-            CssToken::Delim('#'),
-            CssToken::Ident(_)
-                | CssToken::Function(_)
-                | CssToken::Url(_)
-                | CssToken::Cdc
-                | CssToken::Number { .. }
-                | CssToken::Dimension { .. }
-                | CssToken::Percentage { .. }
-                | CssToken::Delim('-'),
-        ) | (
-            CssToken::Delim('@'),
-            CssToken::Ident(_)
-                | CssToken::Function(_)
-                | CssToken::Url(_)
-                | CssToken::Cdc
-                | CssToken::Delim('-'),
-        ) | (CssToken::Delim('/'), CssToken::Delim('*'))
-            | (CssToken::Delim('<'), CssToken::Delim('!'))
-            | (
-                CssToken::Delim('-'),
-                CssToken::Ident(_)
-                    | CssToken::Function(_)
-                    | CssToken::Url(_)
-                    | CssToken::Cdc
-                    | CssToken::Number { .. }
-                    | CssToken::Dimension { .. }
-                    | CssToken::Percentage { .. }
-                    | CssToken::Delim('-' | '.'),
-            )
-            | (
-                CssToken::Delim('+'),
-                CssToken::Number { .. }
-                    | CssToken::Dimension { .. }
-                    | CssToken::Percentage { .. }
-                    | CssToken::Delim('.'),
-            )
-            | (
-                CssToken::Delim('.'),
-                CssToken::Number { .. } | CssToken::Dimension { .. } | CssToken::Percentage { .. },
-            )
-            | (
-                CssToken::Delim('!'),
-                CssToken::Ident(_) | CssToken::Function(_)
-            )
-            | (
-                CssToken::Delim('$' | '*' | '^' | '|' | '~'),
-                CssToken::Delim('=')
-            )
-            | (CssToken::Delim('|'), CssToken::Delim('|'))
-            | (CssToken::Delim('\\'), _)
-    )
+    needs_token_comment_separator(left, right)
 }
 
 /// 将已含系统 `text_scale` 的自定义属性代换文本中的 `px` 维度除回 `text_scale`，
@@ -1263,10 +1182,11 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                         remaining_steps,
                     )? {
                         StandardSubOutcome::Value(sub_fb) => {
-                            if !sub_fb.text.trim_ascii().is_empty() {
-                                writer.push_substituted_tainted(&sub_fb.text);
+                            let trimmed = trim_end_css_ws(&sub_fb.text);
+                            if !trimmed.trim_ascii().is_empty() {
+                                writer.push_substituted_tainted(trimmed);
                             } else {
-                                writer.push_substituted(&sub_fb.text);
+                                writer.push_substituted(trimmed);
                             }
                         }
                         other => return Ok(other),

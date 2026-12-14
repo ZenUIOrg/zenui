@@ -670,8 +670,8 @@ fn theme_vars_parse_css_unwinds_revert_layer_important_and_indirect_var() {
     let PropertyId::Custom(x_id) = PropertyId::try_from_css_name("--x").unwrap() else {
         panic!("expected custom prop");
     };
-    // CSS Custom Properties Level 1：`--x: ;` 包含单空白 token（合法非保证无效值），`--x:;` 为空串。
-    assert_eq!(ws_theme.get(x_id), Some(" "));
+    // CSS Custom Properties Level 1：`--x: ;` 与 `--x:;` 均为空值 `""`（均合法且非保证无效值）。
+    assert_eq!(ws_theme.get(x_id), Some(""));
     let empty_theme = ThemeVars::parse_theme_css(
         "@layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x:; } }",
     )

@@ -586,3 +586,456 @@ fn attr_type_comments_and_empty_substitution_comment_gaps() {
     assert_eq!(check_cq("cq-host"), (11, ZIndexVal::Auto));
     assert_eq!(check_cq("cq-host-wrong"), (0, ZIndexVal::Auto));
 }
+
+#[test]
+fn empty_whitespace_and_comment_custom_properties_match_chrome_158() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --u {
+            syntax: "*";
+            inherits: false;
+            initial-value: ;
+        }
+        #p {
+            --e: ;
+            --s:   ;
+            --c1:/*only*/;
+            --c2: /*only*/;
+            --empty:;
+            --on: ;
+            --off: initial;
+            --br-e: [var(--e)];
+            --br-s: [var(--s)];
+            --br-c1: [var(--c1)];
+            --br-c2: [var(--c2)];
+            --br-empty: [var(--empty)];
+            --br-u: [var(--u, FB)];
+            --bridge: /var(--e)*;
+            --sp: a var(--e) b;
+            --gap: foo/*a*/var(--e)/*b*/bar;
+            --gap-c2: foo/*a*/var(--c2)/*b*/bar;
+            width: 99px;
+            width: calc(10px +var(--e)5px);
+            min-width: calc(10px + var(--e) 5px);
+            color: var(--on) rgb(1, 2, 3);
+            border: var(--e) 1px solid rgb(4, 5, 6);
+        }
+        #p-off {
+            --off: initial;
+            color: rgb(9, 8, 7);
+            color: var(--off) rgb(1, 2, 3);
+        }
+        @container style(--br-e: [])   { #c { order: 1; } }
+        @container style(--br-e: [ ])  { #c { order: 2; } }
+        @container style(--e: )        { #c { z-index: 10; } }
+        @container style(--e: /*c*/)   { #c { min-height: 11px; } }
+        @container style(--e)          { #c { max-height: 12px; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(None, NodeFacts::new("div").with_id("p"))
+        .unwrap();
+    let child = tree
+        .add_node(Some(parent), NodeFacts::new("div").with_id("c"))
+        .unwrap();
+    let off = tree
+        .add_node(None, NodeFacts::new("div").with_id("p-off"))
+        .unwrap();
+    let tree = Arc::new(tree);
+
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), parent),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    for name in ["--e", "--s", "--c1", "--c2", "--empty", "--u"] {
+        assert_eq!(p_tr.computed_value(name), "", "prop `{name}`");
+    }
+    for name in [
+        "--br-e",
+        "--br-s",
+        "--br-c1",
+        "--br-c2",
+        "--br-empty",
+        "--br-u",
+    ] {
+        assert_eq!(p_tr.computed_value(name), "[]", "bracket `{name}`");
+    }
+    assert_eq!(p_tr.computed_value("--bridge"), "//**/*");
+    assert_eq!(p_tr.computed_value("--sp"), "a  b");
+    assert_eq!(p_tr.computed_value("--gap"), "foo/**//*b*/bar");
+    assert_eq!(p_tr.computed_value("--gap-c2"), "foo/**//*b*/bar");
+    assert_eq!(p_tr.computed_value("width"), "auto");
+    assert_eq!(p_tr.computed_value("min-width"), "15px");
+    assert_eq!(p_tr.computed_value("color"), "rgb(1, 2, 3)");
+    assert_eq!(p_tr.computed_value("border-top-width"), "1px");
+    assert_eq!(p_tr.computed_value("border-top-color"), "rgb(4, 5, 6)");
+
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), child),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_tr.style.layout.order, 1);
+    assert_eq!(c_tr.style.layout.z_index, ZIndexVal::Integer(10));
+    assert_eq!(c_tr.computed_value("min-height"), "11px");
+    assert_eq!(c_tr.computed_value("max-height"), "12px");
+
+    let off_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, off),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(off_tr.computed_value("color"), "rgb(0, 0, 0)");
+}
+
+#[test]
+fn attr_fallback_trims_trailing_whitespace_while_preserving_url_taint_parity() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        #p {
+            --empty: ;
+            --sp-lead: var(--empty) foo;
+            --sp-trail: foo var(--empty);
+            --a1: [attr(data-m type(*), foo )];
+            --a2: [attr(data-m type(*),  foo  )];
+            --a3: [attr(data-m type(*), /*c*/ foo /*d*/ )];
+            --a4: [attr(data-m type(*), var(--empty) )];
+            --a5: [attr(data-m type(*),  var(--empty)  )];
+            --a6: [attr(data-m type(*), var(--empty) var(--empty))];
+            --a7: [attr(data-m type(*), var(--sp-lead))];
+            --a8: [attr(data-m type(*), var(--sp-trail))];
+            --a9: foo/*a*/attr(data-m type(*), foo )/*b*/bar;
+            width: 99px;
+            width: calc(10px +attr(data-m type(*), var(--empty) )5px);
+        }
+        @container style(--a1: [foo])  { #c1 { order: 1; } }
+        @container style(--a1: [foo ]) { #c2 { order: 2; } }
+        @container style(--a4: [])     { #c3 { order: 3; } }
+        @container style(--a1: [attr(data-m type(*), foo )]) { #c4 { order: 4; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let p = tree
+        .add_node(None, NodeFacts::new("div").with_id("p"))
+        .unwrap();
+    let c1 = tree
+        .add_node(Some(p), NodeFacts::new("div").with_id("c1"))
+        .unwrap();
+    let c2 = tree
+        .add_node(Some(p), NodeFacts::new("div").with_id("c2"))
+        .unwrap();
+    let c3 = tree
+        .add_node(Some(p), NodeFacts::new("div").with_id("c3"))
+        .unwrap();
+    let c4 = tree
+        .add_node(Some(p), NodeFacts::new("div").with_id("c4"))
+        .unwrap();
+    let tree = Arc::new(tree);
+
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), p),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(p_tr.computed_value("--a1"), "[foo]");
+    assert_eq!(p_tr.computed_value("--a2"), "[foo]");
+    assert_eq!(p_tr.computed_value("--a3"), "[foo]");
+    assert_eq!(p_tr.computed_value("--a4"), "[]");
+    assert_eq!(p_tr.computed_value("--a5"), "[]");
+    assert_eq!(p_tr.computed_value("--a6"), "[]");
+    assert_eq!(p_tr.computed_value("--a7"), "[ foo]");
+    assert_eq!(p_tr.computed_value("--a8"), "[foo]");
+    assert_eq!(p_tr.computed_value("--a9"), "foo/**/foo/**//*b*/bar");
+    assert_eq!(p_tr.computed_value("width"), "auto");
+
+    for (cid, want) in [(c1, 1), (c2, 0), (c3, 3), (c4, 4)] {
+        let cs = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&tree), cid),
+            &Inherited::from_parent(&p_tr.style),
+            Some(&p_tr.style),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(cs.layout.order, want);
+    }
+
+    // 污点矩阵：前导空白/注释不染污；首个非空白记号后的尾部或中间空白对间接自定义属性染污，直接属性放行。
+    for (label, rule_body, want_bg) in [
+        (
+            "direct trailing ws",
+            r#"--empty: ; background-image: url("https://example.com/x.png" attr(data-m type(*), var(--empty) ));"#,
+            r#"url("https://example.com/x.png")"#,
+        ),
+        (
+            "direct middle ws",
+            r#"--empty: ; background-image: url("https://example.com/x.png" attr(data-m type(*), var(--empty) var(--empty)));"#,
+            r#"url("https://example.com/x.png")"#,
+        ),
+        (
+            "indirect leading ws only",
+            r#"--empty: ; --e: attr(data-m type(*),  var(--empty)); --bg: var(--e) url("https://example.com/x.png"); background-image: var(--bg);"#,
+            r#"url("https://example.com/x.png")"#,
+        ),
+        (
+            "indirect leading comment + ws",
+            r#"--empty: ; --e: attr(data-m type(*), /*c*/ var(--empty)); --bg: url("https://example.com/x.png" var(--e)); background-image: var(--bg);"#,
+            r#"url("https://example.com/x.png")"#,
+        ),
+        (
+            "indirect adjacent comment no ws",
+            r#"--empty: ; --e: attr(data-m type(*), var(--empty)/*c*/); --bg: var(--e) url("https://example.com/x.png"); background-image: var(--bg);"#,
+            r#"url("https://example.com/x.png")"#,
+        ),
+        (
+            "indirect trailing ws",
+            r#"--empty: ; --e: attr(data-m type(*), var(--empty) ); --bg: var(--e) url("https://example.com/x.png"); background-image: var(--bg);"#,
+            "none",
+        ),
+        (
+            "indirect trailing ws before comment",
+            r#"--empty: ; --e: attr(data-m type(*), var(--empty) /*c*/); --bg: var(--e) url("https://example.com/x.png"); background-image: var(--bg);"#,
+            "none",
+        ),
+        (
+            "indirect middle ws",
+            r#"--empty: ; --e: attr(data-m type(*), var(--empty) var(--empty)); --bg: url("https://example.com/x.png" var(--e)); background-image: var(--bg);"#,
+            "none",
+        ),
+        (
+            "indirect chained empty tainted",
+            r#"--empty: ; --e: attr(data-m type(*), var(--empty) ); --e2: var(--e); --bg: url("https://example.com/x.png" var(--e2)); background-image: var(--bg);"#,
+            "none",
+        ),
+    ] {
+        let s = CompiledSheet::parse_css(
+            &format!(".box {{ {rule_body} }}"),
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .unwrap();
+        let tr = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&s],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("div").with_class("box")),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(tr.computed_value("background-image"), want_bg, "{label}");
+    }
+}
+
+#[test]
+fn lang_pseudo_class_rejects_malformed_bcp47_ranges_and_tags() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        :lang(åå) { order: 1; }
+        :lang("-") { order: 2; }
+        :lang("-en") { order: 3; }
+        :lang("en-") { order: 4; }
+        :lang("en--us") { order: 5; }
+        :lang("123") { order: 6; }
+        :lang("en_US") { order: 7; }
+        :lang("abcdefghi") { order: 8; }
+        :lang("en-123456789") { order: 9; }
+        :lang("*-123456789") { order: 10; }
+        :lang("*") { z-index: 100; }
+        :lang(en) { min-width: 5px; }
+        :lang("*-Latn") { min-height: 6px; }
+        :lang("*-CH") { max-width: 7px; }
+        [lang|="åå"] { max-height: 8px; }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 畸形 BCP 47 范围与元素 lang 均合法解析但永不匹配（含 `:lang("*")` 与 `:lang(en)`）。
+    for bad_lang in [
+        "åå",
+        "-",
+        "-en",
+        "en-",
+        "en--us",
+        "123",
+        "en_US",
+        "abcdefghi",
+        "en-123456789",
+        "",
+        "   ",
+        "  en  ",
+        "*",
+    ] {
+        let tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_attr("lang", bad_lang)),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(tr.style.layout.order, 0, "malformed lang `{bad_lang}`");
+        assert_eq!(
+            tr.style.layout.z_index,
+            ZIndexVal::Auto,
+            "malformed lang `{bad_lang}` must not match :lang(*)"
+        );
+        assert_eq!(
+            tr.computed_value("min-width"),
+            "auto",
+            "malformed lang `{bad_lang}` must not match :lang(en)"
+        );
+    }
+
+    // 良构 BCP 47 标签仍按 RFC 4647 扩展范围过滤正常匹配。
+    let valid_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_attr("lang", "en-Latn-CH")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(valid_tr.style.layout.z_index, ZIndexVal::Integer(100));
+    assert_eq!(valid_tr.computed_value("min-width"), "5px");
+    assert_eq!(valid_tr.computed_value("min-height"), "6px");
+    assert_eq!(valid_tr.computed_value("max-width"), "7px");
+
+    let long_valid_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_attr("lang", "abcdefgh-12345678")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(long_valid_tr.style.layout.z_index, ZIndexVal::Integer(100));
+
+    // 子元素畸形 `lang="åå"` 遮蔽父元素 `lang="en"`，且字符串匹配 `[lang|="åå"]` 不受 BCP 47 限制。
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(None, NodeFacts::new("div").with_attr("lang", "en"))
+        .unwrap();
+    let child = tree
+        .add_node(
+            Some(parent),
+            NodeFacts::new("div").with_attr("lang", "åå-bar"),
+        )
+        .unwrap();
+    let tree = Arc::new(tree);
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, child),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_tr.computed_value("min-width"), "auto");
+    assert_eq!(c_tr.style.layout.z_index, ZIndexVal::Auto);
+    assert_eq!(c_tr.computed_value("max-height"), "8px");
+}
+
+#[test]
+fn var_substitution_token_separators_match_chrome_158_matrix() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        .t {
+            --e: ;
+            --id: foo;
+            --num: 1;
+            --dim: 1px;
+            --hash: #abc;
+            --atkw: @foo;
+            --minus: -;
+            --plus: +;
+            --dot: .;
+            --p-num-lp: var(--num)(x);
+            --p-dim-lp: var(--dim)(x);
+            --p-hash-lp: var(--hash)(x);
+            --p-atkw-lp: var(--atkw)(x);
+            --p-id-lp: var(--id)(x);
+            --p-num-minus: var(--num)var(--minus);
+            --p-num-neg2: var(--num)-2;
+            --p-num-pos2: var(--num)+2;
+            --p-num-pt5: var(--num).5;
+            --p-num-dot: var(--num)var(--dot);
+            --p-num-plus: var(--num)var(--plus);
+            --p-num-pct: var(--num)%;
+            --p-num-cdc: var(--num)-->;
+            --p-dim-plus: var(--dim)var(--plus);
+            --p-dim-dot: var(--dim)var(--dot);
+            --p-dim-pct: var(--dim)%;
+            --p-dim-minus: var(--dim)var(--minus);
+            --p-id-c-plus: var(--id)/*c*/+;
+            --p-num-c-lp: var(--num)/*c*/(x);
+            --p-id-c-lp: var(--id)/*c*/(x);
+            --p-trail-e: foo/*a*/var(--e);
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("div").with_class("t")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    for (prop, want) in [
+        ("--p-num-lp", "1(x)"),
+        ("--p-dim-lp", "1px(x)"),
+        ("--p-hash-lp", "#abc(x)"),
+        ("--p-atkw-lp", "@foo(x)"),
+        ("--p-id-lp", "foo/**/(x)"),
+        ("--p-num-minus", "1-"),
+        ("--p-num-neg2", "1/**/-2"),
+        ("--p-num-pos2", "1/**/+2"),
+        ("--p-num-pt5", "1/**/.5"),
+        ("--p-num-dot", "1."),
+        ("--p-num-plus", "1+"),
+        ("--p-num-pct", "1/**/%"),
+        ("--p-num-cdc", "1/**/-->"),
+        ("--p-dim-plus", "1px+"),
+        ("--p-dim-dot", "1px."),
+        ("--p-dim-pct", "1px%"),
+        ("--p-dim-minus", "1px/**/-"),
+        ("--p-id-c-plus", "foo/*c*/+"),
+        ("--p-num-c-lp", "1/*c*/(x)"),
+        ("--p-id-c-lp", "foo/**//*c*/(x)"),
+        ("--p-trail-e", "foo"),
+    ] {
+        assert_eq!(tr.computed_value(prop), want, "prop `{prop}`");
+    }
+}

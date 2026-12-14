@@ -1024,7 +1024,8 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
     assert_eq!(empty_imp[0].value, CssValue::Empty);
 
     let space_only = parse_inline_style("--x: ;").unwrap();
-    assert_eq!(space_only[0].raw_value, " ");
+    assert_eq!(space_only[0].raw_value, "");
+    assert_eq!(space_only[0].value, CssValue::Empty);
     let nonempty_imp = parse_inline_style("--x: 1px !important").unwrap();
     assert_eq!(nonempty_imp[0].raw_value, "1px");
     assert!(nonempty_imp[0].important);

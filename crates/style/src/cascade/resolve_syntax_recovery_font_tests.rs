@@ -419,3 +419,115 @@ fn eof_recovery_and_forgiving_simple_block_selectors_resolve_end_to_end() {
     assert_eq!(eval_cls("b1"), 5);
     assert_eq!(eval_id("s6"), 0);
 }
+
+#[test]
+fn property_syntax_eof_escapes_dash_rules_and_attr_type_parity() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --eof1 {
+            syntax: "a | foo\\";
+            inherits: false;
+            initial-value: a;
+        }
+        @property --eof2 {
+            syntax: "\\";
+            inherits: false;
+            initial-value: \fffd;
+        }
+        @property --esc-dd {
+            syntax: "\\--x";
+            inherits: false;
+            initial-value: --x;
+        }
+        @property --bad-dash {
+            syntax: "-x";
+            inherits: false;
+            initial-value: -x;
+        }
+        @property --bad-dd {
+            syntax: "--x";
+            inherits: false;
+            initial-value: --x;
+        }
+        @property --bad-dd2 {
+            syntax: "--";
+            inherits: false;
+            initial-value: --;
+        }
+        @property --bad-eof-dash {
+            syntax: "a | -\\";
+            inherits: false;
+            initial-value: a;
+        }
+        @property --bad-default {
+            syntax: "a | default";
+            inherits: false;
+            initial-value: a;
+        }
+        #valid {
+            --eof1: foo\fffd;
+            --eof2: \fffd;
+            --esc-dd: --x;
+            --a1: attr(data-d type(--x), fb);
+            --a2: attr(data-d2 type(--), fb);
+            --a3: attr(data-n type(\31 a), fb);
+            --a4: attr(data-raw-n type(\31 a), fb);
+            --a-bad-def: attr(data-x type(default), fb);
+            --a-bad-init: attr(data-x type(initial), fb);
+        }
+        #bad {
+            --eof1: bad;
+            --esc-dd: bad;
+            --bad-dash: bad;
+            --bad-dd: bad;
+            --bad-dd2: bad;
+            --bad-eof-dash: bad;
+            --bad-default: bad;
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let valid_facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_id("valid")
+            .with_attr("data-d", "--x")
+            .with_attr("data-d2", "--")
+            .with_attr("data-n", r"\31 a")
+            .with_attr("data-raw-n", "1a")
+            .with_attr("data-x", "default"),
+    );
+    let tr_valid = Resolve::resolve_layers_with_trace(
+        &layers,
+        &valid_facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_valid.computed_value("--eof1"), "foo\u{FFFD}");
+    assert_eq!(tr_valid.computed_value("--eof2"), "\u{FFFD}");
+    assert_eq!(tr_valid.computed_value("--esc-dd"), "--x");
+    assert_eq!(tr_valid.computed_value("--a1"), "--x");
+    assert_eq!(tr_valid.computed_value("--a2"), "--");
+    assert_eq!(tr_valid.computed_value("--a3"), r"\31 a");
+    assert_eq!(tr_valid.computed_value("--a4"), "fb");
+    assert_eq!(tr_valid.computed_value("--a-bad-def"), "");
+    assert_eq!(tr_valid.computed_value("--a-bad-init"), "");
+
+    let bad_facts = Facts::standalone(NodeFacts::new("div").with_id("bad"));
+    let tr_bad =
+        Resolve::resolve_layers_with_trace(&layers, &bad_facts, &Inherited::root(&env), None, &env)
+            .unwrap();
+    assert_eq!(tr_bad.computed_value("--eof1"), "a");
+    assert_eq!(tr_bad.computed_value("--esc-dd"), "--x");
+    // 非法 `@property` 未注册，因此按普通自定义属性保留原文本。
+    assert_eq!(tr_bad.computed_value("--bad-dash"), "bad");
+    assert_eq!(tr_bad.computed_value("--bad-dd"), "bad");
+    assert_eq!(tr_bad.computed_value("--bad-dd2"), "bad");
+    assert_eq!(tr_bad.computed_value("--bad-eof-dash"), "bad");
+    assert_eq!(tr_bad.computed_value("--bad-default"), "bad");
+}

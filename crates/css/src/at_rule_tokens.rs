@@ -43,46 +43,49 @@ fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
     }
 }
 
-pub(crate) fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
-    let is_ident_like_start = |tok: &CssToken| {
-        matches!(
-            tok,
-            CssToken::Ident(_)
-                | CssToken::Function(_)
-                | CssToken::Url(_)
-                | CssToken::Cdc
-                | CssToken::Number { .. }
-                | CssToken::Percentage { .. }
-                | CssToken::Dimension { .. }
-        ) || matches!(tok, CssToken::Delim(c) if *c == '-' || *c == '\\' || c.is_ascii_alphanumeric() || *c == '_' || !c.is_ascii())
-    };
+/// 按 CSS Syntax Level 3 记号序列化规范判断两个相邻词法记号直接拼接时是否必须插入 `/**/` 分隔。
+pub fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
+    if matches!(prev, CssToken::Whitespace) || matches!(next, CssToken::Whitespace) {
+        return false;
+    }
+    let right_ident_url_cdc_dash = matches!(
+        next,
+        CssToken::Ident(_)
+            | CssToken::Function(_)
+            | CssToken::Url(_)
+            | CssToken::BadUrl
+            | CssToken::Cdc
+            | CssToken::Delim('-')
+    );
+    let right_numeric = matches!(
+        next,
+        CssToken::Number { .. } | CssToken::Percentage { .. } | CssToken::Dimension { .. }
+    );
     match prev {
-        CssToken::Ident(s) => {
-            is_ident_like_start(next)
-                || matches!(next, CssToken::LeftParen)
-                || (s == "--" && matches!(next, CssToken::Delim('>')))
+        CssToken::Ident(_) => {
+            right_ident_url_cdc_dash || right_numeric || matches!(next, CssToken::LeftParen)
         }
-        CssToken::AtKeyword(_) | CssToken::Hash { .. } | CssToken::Dimension { .. } => {
-            is_ident_like_start(next) || matches!(next, CssToken::LeftParen)
-        }
+        CssToken::AtKeyword(_)
+        | CssToken::Hash { .. }
+        | CssToken::Dimension { .. }
+        | CssToken::Delim('#' | '-') => right_ident_url_cdc_dash || right_numeric,
         CssToken::Number { .. } => {
-            is_ident_like_start(next) || matches!(next, CssToken::Delim('%' | '.'))
+            matches!(
+                next,
+                CssToken::Ident(_)
+                    | CssToken::Function(_)
+                    | CssToken::Url(_)
+                    | CssToken::BadUrl
+                    | CssToken::Number { .. }
+                    | CssToken::Percentage { .. }
+                    | CssToken::Dimension { .. }
+                    | CssToken::Cdc
+                    | CssToken::Delim('%')
+            )
         }
+        CssToken::Delim('@') => right_ident_url_cdc_dash,
+        CssToken::Delim('.' | '+') => right_numeric,
         CssToken::Delim('/') => matches!(next, CssToken::Delim('*')),
-        CssToken::Delim('<') => matches!(next, CssToken::Delim('!')),
-        CssToken::Delim('#' | '@') => is_ident_like_start(next),
-        CssToken::Delim('-') => is_ident_like_start(next) || matches!(next, CssToken::Delim('.')),
-        CssToken::Delim('+') => matches!(
-            next,
-            CssToken::Number { .. }
-                | CssToken::Percentage { .. }
-                | CssToken::Dimension { .. }
-                | CssToken::Delim('.')
-        ),
-        CssToken::Delim('.') => matches!(
-            next,
-            CssToken::Number { .. } | CssToken::Percentage { .. } | CssToken::Dimension { .. }
-        ),
         _ => false,
     }
 }

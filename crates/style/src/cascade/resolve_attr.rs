@@ -155,10 +155,26 @@ fn is_known_attr_unit(lower: &str) -> bool {
     )
 }
 
+/// `attr(..., <fallback>)` 拆分出的回退文本与尾部空白标记。
+///
+/// 产出文本同时剥离前导与尾部 CSS 空白（与 Chrome 158 计算值/替换流一致），
+/// 而 `has_trailing_ws_after_token` 独立记录首个非空白记号之后是否存在尾部空白记号，
+/// 供自定义属性路径维持 Blink 对 `attr(data-m type(*), var(--empty) )` 的污点语义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttrFallback<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) has_trailing_ws_after_token: bool,
+}
+
+/// 剥离字符串末尾的 CSS Syntax Level 3 空白字符（空格、制表、LF、CR、FF）。
+pub(crate) fn trim_end_css_ws(s: &str) -> &str {
+    s.trim_end_matches([' ', '\t', '\n', '\r', '\x0C'])
+}
+
 pub(crate) fn parse_attr_header<'a>(
     src: &'a str,
     inner: &'a [SpannedToken],
-) -> Option<(&'a str, AttrKind<'a>, Option<&'a str>)> {
+) -> Option<(&'a str, AttrKind<'a>, Option<AttrFallback<'a>>)> {
     let mut i = 0;
     while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
         i += 1;
@@ -211,25 +227,34 @@ pub(crate) fn parse_attr_header<'a>(
         if !matches!(inner[i].token, CssToken::Comma) {
             return None;
         }
-        // 跳过逗号后紧跟的前导空白记号，但若后续存在真实记号则保留其后的尾部空白记号
-        //（如 `attr(data-m type(*), var(--empty) )` 展开后留存的单个空白记号仍视作非空回退）。
+        // 剥离逗号后的前导空白与闭合括号前的尾部空白，并独立记录是否存在尾部空白记号供污点判定使用。
         let mut fb_start_idx = i + 1;
         while fb_start_idx < inner.len()
             && matches!(inner[fb_start_idx].token, CssToken::Whitespace)
         {
             fb_start_idx += 1;
         }
-        let fb_slice = if fb_start_idx < inner.len() {
+        let mut fb_end_idx = inner.len();
+        while fb_end_idx > fb_start_idx
+            && matches!(inner[fb_end_idx - 1].token, CssToken::Whitespace)
+        {
+            fb_end_idx -= 1;
+        }
+        let fb = if fb_start_idx < fb_end_idx {
             let start = inner[fb_start_idx].span.offset;
-            let end = inner
-                .last()
-                .map(|t| t.span.offset + t.span.len)
-                .unwrap_or(start);
-            &src[start..end]
+            let last = &inner[fb_end_idx - 1];
+            let end = last.span.offset + last.span.len;
+            AttrFallback {
+                text: &src[start..end],
+                has_trailing_ws_after_token: fb_end_idx < inner.len(),
+            }
         } else {
-            ""
+            AttrFallback {
+                text: "",
+                has_trailing_ws_after_token: false,
+            }
         };
-        Some(fb_slice)
+        Some(fb)
     } else {
         None
     };
@@ -319,9 +344,10 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
     remaining_steps: &mut usize,
 ) -> Result<StandardAttrOutcome<'a>, ResolveError> {
     consume_subst_step(remaining_steps, "attr()")?;
-    let Some((attr_name, kind, fallback_raw)) = parse_attr_header(src, inner) else {
+    let Some((attr_name, kind, fallback_meta)) = parse_attr_header(src, inner) else {
         return Ok(StandardAttrOutcome::Invalid);
     };
+    let fallback_raw = fallback_meta.map(|fb| fb.text);
     if let Some(fb) = fallback_raw
         && validate_declaration_value_str(fb, false, true).is_err()
     {
@@ -677,7 +703,7 @@ enum CustomInnerAttr {
 
 #[allow(clippy::too_many_arguments)]
 fn eval_custom_attr_fallback(
-    fallback_raw: Option<&str>,
+    fallback: Option<AttrFallback<'_>>,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
     strict_missing: bool,
@@ -686,17 +712,17 @@ fn eval_custom_attr_fallback(
     depth: usize,
     remaining_steps: &mut usize,
 ) -> Result<CustomInnerAttr, ResolveError> {
-    let Some(fb_raw) = fallback_raw else {
+    let Some(fb) = fallback else {
         return Ok(CustomInnerAttr::Invalid);
     };
-    if fb_raw.is_empty() {
+    if fb.text.is_empty() {
         return Ok(CustomInnerAttr::Resolved {
             value: String::new(),
             attr_tainted: false,
         });
     }
     match substitute_inside_attr_custom(
-        fb_raw,
+        fb.text,
         facts,
         lookup_var,
         strict_missing,
@@ -710,12 +736,18 @@ fn eval_custom_attr_fallback(
             text,
             attr_tainted,
             emitted_literal,
-        } => Ok(CustomInnerAttr::Resolved {
-            // W3C / Chrome 158 规则：回退仅展开出空白/空串（如 `var(--empty)`）且回退自身无字面记号、
-            // 未继承污点时不施加 `attr()` 污点；若回退含字面记号（含尾部/中间空白）或非空记号则施加污点。
-            attr_tainted: !text.trim_ascii().is_empty() || emitted_literal || attr_tainted,
-            value: text,
-        }),
+        } => {
+            let trimmed = trim_end_css_ws(&text);
+            Ok(CustomInnerAttr::Resolved {
+                // W3C / Chrome 158 规则：产出文本剥离尾部空白；回退若含非空文本、字面记号、
+                // 尾部空白记号或继承污点则对自定义属性施加 `attr()` 污点。
+                attr_tainted: !trimmed.is_empty()
+                    || emitted_literal
+                    || attr_tainted
+                    || fb.has_trailing_ws_after_token,
+                value: trimmed.to_owned(),
+            })
+        }
         CustomInnerSub::MissingTheme(m) => Ok(CustomInnerAttr::MissingTheme(m)),
         CustomInnerSub::Invalid => Ok(CustomInnerAttr::Invalid),
         CustomInnerSub::Cycle(entry) => Ok(CustomInnerAttr::Cycle(entry)),
@@ -739,7 +771,7 @@ fn eval_attr_in_custom_step_inner(
         return Ok(CustomInnerAttr::Invalid);
     };
     if let Some(fb) = fallback_raw
-        && validate_declaration_value_str(fb, false, true).is_err()
+        && validate_declaration_value_str(fb.text, false, true).is_err()
     {
         return Ok(CustomInnerAttr::Invalid);
     }

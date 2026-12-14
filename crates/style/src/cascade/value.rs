@@ -737,8 +737,8 @@ impl Value {
     }
 
     /// 把自定义属性的 [`CssValue`] 与规范化后的声明文本一起驻留，保留内部记号邻接边界
-    /// （如 `1px+2px` 与 `1px + 2px`）及纯空白值 `" "`（非纯空白值的首尾空白按 CSS Syntax 3
-    /// 声明消费规则剥离）。
+    /// （如 `1px+2px` 与 `1px + 2px`），同时按 CSS Syntax Level 3 声明消费规则剥离首尾空白，
+    /// 使纯空白或纯注释声明统一落为 [`Self::Empty`]。
     ///
     /// # Errors
     ///
@@ -753,7 +753,7 @@ impl Value {
         if let Some(kw) = parse_custom_css_wide_keyword(raw_value) {
             return Ok(Self::Wide(kw));
         }
-        if matches!(css, CssValue::Empty) && raw_value.is_empty() {
+        if matches!(css, CssValue::Empty) {
             return Ok(Self::Empty);
         }
         Ok(Self::CustomRaw(intern_custom_value(css, raw_value)?))
@@ -1044,7 +1044,7 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
         .iter()
         .position(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace));
     let Some(first) = start else {
-        return " ".to_owned();
+        return String::new();
     };
     let last = tokens
         .iter()

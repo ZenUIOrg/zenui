@@ -334,7 +334,7 @@ pub(crate) fn parse_declaration_list(
         else {
             continue;
         };
-        // 保留尾部空白供自定义属性区分 `--x:;`（空）与 `--x: ;`（单空格记号）。
+        // 空白或纯注释自定义属性声明（如 `--x: ;`、`--x: /*c*/;`）统一在 `parse_single_declaration` 内归一为空值 `""`。
         match parse_single_declaration(src, &raw_slice[first_non_ws..], mode, None) {
             Ok(decl) => out.push(decl),
             Err(err) if mode.is_tolerant_block() && !is_hard_parse_limit_error(&err) => {}
@@ -458,18 +458,9 @@ fn parse_single_declaration(
             prop_span.offset,
         ));
     }
-    // 自定义属性中 `--x: ;`（含空白且未携带 `!important`）是合法单空格记号，
-    // 与完全空的 `--x:;` 及剥离 `!important` 后为空的 `--x: !important` 区分；
+    // 空白或纯注释自定义属性声明（`--x: ;`、`--x: /*c*/;`、`--x: !important`）均归一为空值 `""`；
     // 若容错词法器在 EOF 自动收口了未闭合字符串、`url(` 或定界符，补齐对应闭合符以保持下游可重解析。
-    let raw_value = if property.starts_with("--")
-        && !important
-        && value_tokens.is_empty()
-        && raw_after_colon
-            .first()
-            .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
-    {
-        " ".to_owned()
-    } else if let Some(suffix) = eof_closer_suffix {
+    let raw_value = if let Some(suffix) = eof_closer_suffix {
         let orig_len = value_tokens.len().saturating_sub(suffix.len());
         let orig_tokens = &value_tokens[..orig_len];
         if has_eof_unclosed_trailing_leaf(src, orig_tokens) {
@@ -747,17 +738,7 @@ pub(crate) fn parse_single_lowered_declaration(
     if value_tokens.is_empty() && !is_custom {
         return Ok(None);
     }
-    let raw_value = if is_custom
-        && !important
-        && value_tokens.is_empty()
-        && val_tokens
-            .first()
-            .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
-    {
-        " ".to_owned()
-    } else {
-        slice_source(value, value_tokens)
-    };
+    let raw_value = slice_source(value, value_tokens);
     if is_custom {
         match validate_declaration_value_tokens(value_tokens, 0, true) {
             Ok(()) => {}
@@ -965,17 +946,7 @@ pub(crate) fn parse_single_lowered_declaration_strict(
             0,
         ));
     }
-    let raw_value = if is_custom
-        && !important
-        && value_tokens.is_empty()
-        && val_tokens
-            .first()
-            .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
-    {
-        " ".to_owned()
-    } else {
-        slice_source(value, value_tokens)
-    };
+    let raw_value = slice_source(value, value_tokens);
     if is_custom {
         validate_declaration_value_tokens(value_tokens, 0, true)?;
     }
