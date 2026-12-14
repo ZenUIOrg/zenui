@@ -666,12 +666,6 @@ pub(crate) fn reset_property_to_initial(
         | P::OverscrollBehaviorBlock
         | P::ScrollBehavior
         | P::BorderRadius
-        | P::BorderStartRadius
-        | P::BorderEndRadius
-        | P::BorderTopRadius
-        | P::BorderRightRadius
-        | P::BorderBottomRadius
-        | P::BorderLeftRadius
         | P::BorderStartStartRadius
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius

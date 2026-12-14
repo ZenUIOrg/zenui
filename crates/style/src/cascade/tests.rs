@@ -402,7 +402,7 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Some("\u{00A0}foo")
     );
 
-    // CSS 数学常量 `calc(NaN)` 规范驻留等价；语法合法的大字面量 `1e999`/`1e400` 在词法期饱和为有限 `f64::MAX`
+    // CSS 数学常量 `calc(NaN)` 规范驻留等价；语法合法的大字面量 `1e999`/`1e400` 在词法期饱和为有限 `f32::MAX`
     // 并正常驻留，而合成的非有限 `CalcExpr::Number(f64::INFINITY)` 仍拒绝为 `NonFiniteNumber`；
     // `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
     let parsed_nan =
@@ -534,8 +534,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("display: flow-root;", "S02"),
         ("font-family: sans-serif;", "S02"),
         ("color-scheme: dark;", "S02"),
-        ("border-top-radius: 8px;", "S03"),
-        ("border-start-radius: 8px;", "S03"),
+        ("border-start-start-radius: 8px;", "S03"),
         ("pointer-events: none;", "S04"),
         ("border-style: dashed;", "S03"),
         ("border: 2px dashed red;", "S03"),

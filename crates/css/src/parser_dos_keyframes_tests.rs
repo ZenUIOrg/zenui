@@ -155,7 +155,8 @@ fn consume_first_attr_number_matches_single_token_semantics() {
 }
 
 #[test]
-fn numeric_literals_overflowing_f64_saturate_to_finite_max_preserving_raw_and_is_int() {
+fn numeric_literals_exceeding_f32_max_saturate_preserving_raw_is_int_and_f64_precision() {
+    let max_literal = f64::from(f32::MAX);
     let big_int = "9".repeat(310);
     let neg_big_int = format!("-{big_int}");
 
@@ -163,45 +164,76 @@ fn numeric_literals_overflowing_f64_saturate_to_finite_max_preserving_raw_and_is
     assert!(matches!(
         &t_pos[0].token,
         CssToken::Number { raw, value, is_int: false }
-            if raw == "1e400" && *value == f64::MAX
+            if raw == "1e400" && *value == max_literal
     ));
 
     let t_neg = tokenize("-1e400").unwrap();
     assert!(matches!(
         &t_neg[0].token,
         CssToken::Number { raw, value, is_int: false }
-            if raw == "-1e400" && *value == -f64::MAX
+            if raw == "-1e400" && *value == -max_literal
     ));
 
     let t_dim = tokenize("1e400px").unwrap();
     assert!(matches!(
         &t_dim[0].token,
         CssToken::Dimension { raw, value, unit }
-            if raw == "1e400" && *value == f64::MAX && unit == "px"
+            if raw == "1e400" && *value == max_literal && unit == "px"
     ));
 
     let t_pct = tokenize("1e400%").unwrap();
     assert!(matches!(
         &t_pct[0].token,
         CssToken::Percentage { raw, value }
-            if raw == "1e400" && *value == f64::MAX
+            if raw == "1e400" && *value == max_literal
     ));
 
     let t_int = tokenize(&big_int).unwrap();
     assert!(matches!(
         &t_int[0].token,
         CssToken::Number { raw, value, is_int: true }
-            if raw == &big_int && *value == f64::MAX
+            if raw == &big_int && *value == max_literal
     ));
 
     let t_neg_int = tokenize(&neg_big_int).unwrap();
     assert!(matches!(
         &t_neg_int[0].token,
         CssToken::Number { raw, value, is_int: true }
-            if raw == &neg_big_int && *value == -f64::MAX
+            if raw == &neg_big_int && *value == -max_literal
     ));
 
-    assert_eq!(consume_first_attr_number("1e400"), Some(f64::MAX));
-    assert_eq!(consume_first_attr_number("-1e400"), Some(-f64::MAX));
-    assert_eq!(consume_first_attr_number(&big_int), Some(f64::MAX));
+    // Exact clamp boundary: `1e38` stays exact, while `1e39`, `-1e39`, `1e50`, `1e308` saturate to `±f32::MAX`.
+    let t_in_range = tokenize("1e38").unwrap();
+    assert!(matches!(
+        &t_in_range[0].token,
+        CssToken::Number { raw, value, is_int: false }
+            if raw == "1e38" && *value == 1e38
+    ));
+    for (src, expected) in [
+        ("1e39", max_literal),
+        ("-1e39", -max_literal),
+        ("1e50", max_literal),
+        ("1e308", max_literal),
+    ] {
+        let toks = tokenize(src).unwrap();
+        assert!(matches!(
+            &toks[0].token,
+            CssToken::Number { raw, value, is_int: false }
+                if raw == src && *value == expected
+        ));
+    }
+
+    // Full `f64` significand precision is preserved inside `[-f32::MAX, +f32::MAX]`.
+    let t_precise = tokenize("1000000000000050").unwrap();
+    assert!(matches!(
+        &t_precise[0].token,
+        CssToken::Number { raw, value, is_int: true }
+            if raw == "1000000000000050" && *value == 1_000_000_000_000_050.0
+    ));
+
+    assert_eq!(consume_first_attr_number("1e400"), Some(max_literal));
+    assert_eq!(consume_first_attr_number("-1e400"), Some(-max_literal));
+    assert_eq!(consume_first_attr_number("1e39"), Some(max_literal));
+    assert_eq!(consume_first_attr_number("1e38"), Some(1e38));
+    assert_eq!(consume_first_attr_number(&big_int), Some(max_literal));
 }

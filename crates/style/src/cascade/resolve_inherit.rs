@@ -989,12 +989,6 @@ pub(crate) fn copy_property_from_parent(
         | P::OverscrollBehaviorBlock
         | P::ScrollBehavior
         | P::BorderRadius
-        | P::BorderStartRadius
-        | P::BorderEndRadius
-        | P::BorderTopRadius
-        | P::BorderRightRadius
-        | P::BorderBottomRadius
-        | P::BorderLeftRadius
         | P::BorderStartStartRadius
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius

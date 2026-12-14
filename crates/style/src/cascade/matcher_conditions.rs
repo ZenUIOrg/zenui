@@ -1219,8 +1219,8 @@ fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, mut num: f64, den: f64) -> 
     }
     let lhs = w * den;
     let rhs = h * num;
-    // 当正有限操作数交叉相乘同时溢出 `+inf`（如 `800 / 600` 对比 `1e400 / 1e400` 饱和后的
-    // `f64::MAX / f64::MAX`）时，退回比值比较以保留精确不等关系。
+    // 当正有限操作数交叉相乘同时溢出 `+inf`（例如 `calc()` 中间值接近 `f64::MAX`）时，
+    // 退回比值比较以保留精确不等关系。
     if lhs.is_infinite()
         && rhs.is_infinite()
         && w.is_finite()

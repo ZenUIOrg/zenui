@@ -672,11 +672,8 @@ pub(crate) fn is_valid_physical_longhand(
                 "menulist",
                 "meter",
                 "progress-bar",
-                "push-button",
                 "radio",
                 "searchfield",
-                "slider-horizontal",
-                "square-button",
                 "textarea",
                 "base-select",
             ],
@@ -689,7 +686,6 @@ pub(crate) fn is_valid_physical_longhand(
             &[
                 "auto",
                 "avoid",
-                "all",
                 "avoid-page",
                 "page",
                 "left",
@@ -1232,12 +1228,6 @@ pub(crate) fn is_valid_physical_longhand(
         | P::OverscrollBehaviorInline
         | P::OverscrollBehaviorBlock
         | P::BorderRadius
-        | P::BorderStartRadius
-        | P::BorderEndRadius
-        | P::BorderTopRadius
-        | P::BorderRightRadius
-        | P::BorderBottomRadius
-        | P::BorderLeftRadius
         | P::BorderStartStartRadius
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius

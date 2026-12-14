@@ -1397,15 +1397,14 @@ impl<'a> Lexer<'a> {
         let parsed: f64 = raw
             .parse()
             .map_err(|_| ParseError::new(format!("invalid CSS number `{raw}`"), start))?;
-        // CSS Values 4：语法层面对数值字面量不设上界；溢出 `f64` 范围的合法字面量（如 `1e400`、
-        // `-1e400` 或 310 位整数）按符号饱和到最大有限实数 `±f64::MAX`，保留原始 `raw` 与 `is_int`
-        // 语义，避免把合法字面量误归类为非有限浮点而中断整表或下沉批次。
-        let value = if parsed.is_infinite() {
-            if parsed.is_sign_negative() {
-                -f64::MAX
-            } else {
-                f64::MAX
-            }
+        // 词法数值字面量按单精度有限上界 `±f32::MAX` 饱和，并在该范围内保留完整 `f64` 精度与
+        // 原始 `raw`/`is_int`：`f32::MAX` 既能被 `360` 整除（防止超大角度色相偏移），又为
+        // `in`/`em`/`turn`/`s` 等单位换算与 `calc()` 中间值保留充足的 `f64` 有限余量。
+        let max_literal = f64::from(f32::MAX);
+        let value = if parsed > max_literal {
+            max_literal
+        } else if parsed < -max_literal {
+            -max_literal
         } else {
             parsed
         };

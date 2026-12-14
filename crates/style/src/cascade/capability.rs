@@ -1212,13 +1212,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         },
 
         // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
-        P::BorderStartRadius
-        | P::BorderEndRadius
-        | P::BorderTopRadius
-        | P::BorderRightRadius
-        | P::BorderBottomRadius
-        | P::BorderLeftRadius
-        | P::BorderStartStartRadius
+        P::BorderStartStartRadius
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
         | P::BorderEndStartRadius
@@ -1227,7 +1221,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius => CapabilityStatus::Deferred {
             step: "S03",
-            reason: "per-corner and per-side border radii land in step S03",
+            reason: "per-corner border radii land in step S03",
             suggestion: Some("use uniform `border-radius` in S01"),
         },
         P::BorderInline

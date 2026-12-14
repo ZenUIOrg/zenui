@@ -557,15 +557,18 @@ fn overflowing_literals_and_new_grid_flex_mask_range_shorthands_lower_and_detect
     let big_int = "9".repeat(310);
     let z_cls = format!("z-[{big_int}]");
 
-    // 1. 合法大数值字面量任意值候选正常下沉，不中断下沉批次。
+    // 1. 合法大数值字面量任意值候选正常下沉，不中断下沉批次，并保留非规范单位与角度余量。
     let big_candidates = [
         "[--big:1e400]",
         "w-[1e400px]",
         "min-w-[calc(1e400*1px)]",
         "max-w-[min(1e400px,10px)]",
+        "h-[calc(1e400in-1e400in+50px)]",
         "opacity-[1e400]",
         z_cls.as_str(),
-        "bg-[rgb(1e400_0_0)]",
+        "bg-[hsl(1e400deg_50%_50%)]",
+        "text-[rgb(1e400_0_0)]",
+        "duration-[1e400s]",
     ];
     let mut big_node = NodeFacts::new("div");
     for c in &big_candidates {
@@ -576,9 +579,43 @@ fn overflowing_literals_and_new_grid_flex_mask_range_shorthands_lower_and_detect
     assert_eq!(big_tr.computed_value("width"), "3.35544e+07px");
     assert_eq!(big_tr.computed_value("min-width"), "3.35544e+07px");
     assert_eq!(big_tr.computed_value("max-width"), "10px");
+    assert_eq!(big_tr.computed_value("height"), "50px");
     assert_eq!(big_tr.computed_value("opacity"), "1");
     assert_eq!(big_tr.style.layout.z_index, ZIndexVal::Integer(i32::MAX));
-    assert_eq!(big_tr.computed_value("background-color"), "rgb(255, 0, 0)");
+    assert_eq!(
+        big_tr.computed_value("background-color"),
+        "rgb(191, 64, 64)"
+    );
+    assert_eq!(big_tr.computed_value("color"), "rgb(255, 0, 0)");
+    assert_eq!(big_tr.computed_value("transition-duration"), "3.40282e+38s");
+
+    // 侧边圆角工具类直接下沉为真实逐角长手，不依赖非标准侧边圆角属性（`rounded-t-*` 在属性排序上晚于 `rounded-s-*`）。
+    let mut rounded_theme = ThemeVars::new();
+    rounded_theme.insert("--radius-sm", "0.25rem").unwrap();
+    rounded_theme.insert("--radius-lg", "0.5rem").unwrap();
+    let rounded_env = Environment {
+        theme_vars: Arc::new(rounded_theme),
+        ..Environment::full_cascade()
+    };
+    let rounded_candidates = ["rounded-t-lg", "rounded-s-sm"];
+    let rounded_node = NodeFacts::new("div")
+        .with_class("rounded-t-lg")
+        .with_class("rounded-s-sm");
+    let rounded_tr = resolve_lowered_classes(
+        &rounded_candidates,
+        &Facts::standalone(rounded_node),
+        &rounded_env,
+    );
+    assert_eq!(rounded_tr.computed_value("border-top-left-radius"), "8px");
+    assert_eq!(rounded_tr.computed_value("border-top-right-radius"), "8px");
+    assert_eq!(
+        rounded_tr.computed_value("border-bottom-left-radius"),
+        "4px"
+    );
+    assert_eq!(
+        rounded_tr.computed_value("border-bottom-right-radius"),
+        "0px"
+    );
 
     // 2. 新注册标准简写经 Tailwind 任意属性下沉并正确展开长手。
     let sh_candidates = [

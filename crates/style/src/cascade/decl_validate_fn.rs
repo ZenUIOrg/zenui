@@ -686,7 +686,7 @@ pub(super) fn is_valid_grid_tracks(
     {
         return false;
     }
-    if kw(v, &["none", "subgrid", "masonry"]) {
+    if kw(v, &["none", "subgrid"]) {
         return true;
     }
     let Some(items) = space_items(v) else {

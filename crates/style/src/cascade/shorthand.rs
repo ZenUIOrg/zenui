@@ -558,24 +558,6 @@ pub(crate) fn shorthand_targets(
             P::BorderBottomRightRadius,
             P::BorderBottomLeftRadius,
         ],
-        P::BorderTopRadius => vec![P::BorderTopLeftRadius, P::BorderTopRightRadius],
-        P::BorderRightRadius => vec![P::BorderTopRightRadius, P::BorderBottomRightRadius],
-        P::BorderBottomRadius => vec![P::BorderBottomRightRadius, P::BorderBottomLeftRadius],
-        P::BorderLeftRadius => vec![P::BorderTopLeftRadius, P::BorderBottomLeftRadius],
-        P::BorderStartRadius => {
-            if is_rtl {
-                vec![P::BorderTopRightRadius, P::BorderBottomRightRadius]
-            } else {
-                vec![P::BorderTopLeftRadius, P::BorderBottomLeftRadius]
-            }
-        }
-        P::BorderEndRadius => {
-            if is_rtl {
-                vec![P::BorderTopLeftRadius, P::BorderBottomLeftRadius]
-            } else {
-                vec![P::BorderTopRightRadius, P::BorderBottomRightRadius]
-            }
-        }
 
         P::Gap => vec![P::RowGap, P::ColumnGap],
         P::Overflow => vec![P::OverflowX, P::OverflowY],
@@ -974,19 +956,6 @@ pub(crate) fn expand_concrete_shorthand(
                 }
                 expand_four_sides(&items, corners)
             }
-        }
-        P::BorderTopRadius
-        | P::BorderRightRadius
-        | P::BorderBottomRadius
-        | P::BorderLeftRadius
-        | P::BorderStartRadius
-        | P::BorderEndRadius => {
-            if items.len() != 1 || !is_valid_radius_item(&items[0]) {
-                return None;
-            }
-            let targets = shorthand_targets(prop, dir);
-            let first = items[0].clone();
-            Some(targets.into_iter().map(|t| (t, first.clone())).collect())
         }
 
         P::Gap => expand_two_sides(&items, P::RowGap, P::ColumnGap),

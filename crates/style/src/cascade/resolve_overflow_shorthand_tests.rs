@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use super::{
-    CapabilityMatrix, CompiledSheet, ContainerTypeFact, Decl, ElementTree, Environment, Facts,
-    FixedPx, Inherited, InlineDecl, NodeFacts, Resolve, StyleLayers, ZIndexVal,
+    CapabilityError, CapabilityMatrix, CapabilityStatus, CompiledSheet, ContainerTypeFact, Decl,
+    ElementTree, Environment, Facts, FixedFactor, FixedPx, Inherited, InlineDecl, NodeFacts,
+    PropertyId, PropertyInternError, Resolve, StandardProperty, StyleLayers, ZIndexVal,
 };
 
 fn resolve_full_standalone(css: &str, node: NodeFacts, env: &Environment) -> super::ResolveTrace {
@@ -127,13 +128,15 @@ fn f64_overflowing_css_numeric_literals_never_abort_and_match_chrome_158() {
         "3.40282e+38"
     );
     assert_eq!(tr.computed_value("tab-size"), "3.35544e+07px");
-    assert!(!tr.computed_value("transition-duration").contains("NaN"));
-    assert_ne!(tr.computed_value("transition-duration"), "0s");
+    assert_eq!(
+        tr.computed_value("transition-duration"),
+        "3.40282e+35s, 3.40282e+38s"
+    );
     assert_eq!(tr.computed_value("aspect-ratio"), "3.40282e+38 / 1");
     assert_eq!(tr.computed_value("rotate"), "2.86708e+15deg");
     assert_eq!(tr.computed_value("color"), "rgb(255, 0, 0)");
     assert_eq!(tr.computed_value("background-color"), "rgb(0, 0, 0)");
-    assert!(!tr.computed_value("border-top-color").contains("NaN"));
+    assert_eq!(tr.computed_value("border-top-color"), "rgb(191, 64, 64)");
 
     // 负整数与非法字面量边界（`width: -1e400px`、`z-index: 1e400`、`font-weight: 1e400` 丢弃而不破坏同块声明）。
     let neg_tr = resolve_full_standalone(
@@ -188,7 +191,7 @@ fn f64_overflowing_css_numeric_literals_never_abort_and_match_chrome_158() {
     assert_eq!(prop_tr.style.layout.z_index, ZIndexVal::Integer(i32::MAX));
     assert_eq!(prop_tr.computed_value("--bad-check"), "missing");
     assert_eq!(prop_tr.computed_value("--pa"), "2.86708e+15deg");
-    assert_ne!(prop_tr.computed_value("--pt"), "");
+    assert_eq!(prop_tr.computed_value("--pt"), "3.40282e+38s");
     assert_eq!(prop_tr.computed_value("min-width"), "3.35544e+07px");
     assert_eq!(prop_tr.computed_value("max-width"), "3.35544e+07px");
     assert_eq!(prop_tr.computed_value("margin-left"), "-3.35544e+07px");
@@ -250,6 +253,311 @@ fn f64_overflowing_css_numeric_literals_never_abort_and_match_chrome_158() {
     assert_eq!(mq_tr.computed_value("margin-bottom"), "6px");
     assert_eq!(mq_tr.computed_value("margin-left"), "7px");
     assert_eq!(mq_tr.computed_value("margin-right"), "0px");
+}
+
+#[test]
+fn f32_max_literal_headroom_covers_non_canonical_units_angles_queries_attr_and_current_matrix() {
+    let env = Environment {
+        viewport_width: FixedPx::from_px_i32(800),
+        viewport_height: FixedPx::from_px_i32(600),
+        ..Environment::full_cascade()
+    };
+
+    // 1. 非规范单位（`in`/`cm`/`em`/`vw`/`cqw`/`s`/`turn`）在 `f32::MAX` 饱和后仍有充裕 `f64` 余量，
+    //    `calc()` 抵消、比值、零乘积与三角函数不会溢出为 `Inf`/`NaN`。
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ContainerTypeFact::InlineSize,
+                Vec::new(),
+                Some((FixedPx::from_px_i32(400), FixedPx::from_px_i32(300))),
+            ),
+        )
+        .unwrap();
+    let child = tree
+        .add_node(
+            Some(parent),
+            NodeFacts::new("div")
+                .with_id("e")
+                .with_attr("data-n", "1e400")
+                .with_attr("data-a", "1e50")
+                .with_attr("data-b", "1e308"),
+        )
+        .unwrap();
+    let sheet = CompiledSheet::parse_css(
+        "@property --ptms { syntax: \"<time>\"; inherits: false; initial-value: 1e400ms; }\n\
+         @property --pr { syntax: \"<resolution>\"; inherits: false; initial-value: 1e400dpi; }\n\
+         @property --prcm { syntax: \"<resolution>\"; inherits: false; initial-value: 1e400dpcm; }\n\
+         @property --pn { syntax: \"<number>\"; inherits: false; initial-value: 1e50; }\n\
+         #e {\n\
+           width: calc(1e400in - 1e400in + 50px);\n\
+           min-width: calc(1e308in - 1e308in + 50px);\n\
+           max-width: calc(1e400in / 1e400in * 50px);\n\
+           height: calc(0 * 1e400in + 50px);\n\
+           padding-top: calc(1e400cm - 1e400cm + 20px);\n\
+           padding-right: calc(1e400em - 1e400em + 20px);\n\
+           padding-bottom: calc(1e400vw - 1e400vw + 20px);\n\
+           padding-left: calc(1e400cqw - 1e400cqw + 20px);\n\
+           margin-top: calc(attr(data-n in) - attr(data-n in) + 50px);\n\
+           transition-duration: calc(1e400s - 1e400s + 2s);\n\
+           rotate: calc(1e400turn - 1e400turn + 45deg);\n\
+           color: hsl(calc(1e400turn - 1e400turn + 120deg) 50% 50%);\n\
+           opacity: calc(cos(1e400turn - 1e400turn));\n\
+           scale: 1e400;\n\
+           flex-grow: calc(attr(data-a number) - attr(data-b number) + 0.5);\n\
+           flex-shrink: calc(1e39 - 1e38);\n\
+           line-height: calc(1e40 - 1e39);\n\
+           min-height: 1e50%;\n\
+         }\n\
+         @media (min-width: 1e400in) { #e { order: 1; } }\n\
+         @media (max-width: 1e400in) { #e { margin-right: 1px; } }\n\
+         @media (width < 1e400in) { #e { margin-bottom: 2px; } }\n\
+         @media (width > -1e400in) { #e { margin-left: 3px; } }\n\
+         @media (width < calc(1e400in - 1e400in + 9999px)) { #e { border-top-width: 4px; border-top-style: solid; } }\n\
+         @media (height > 1e400cm) { #e { order: 2; } }\n\
+         @media (height < 1e400cm) { #e { border-bottom-width: 6px; border-bottom-style: solid; } }\n\
+         @container (width < 1e400in) { #e { border-right-width: 5px; border-right-style: solid; } }\n\
+         @container (width > 1e400in) { #e { order: 3; } }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::in_tree(Arc::new(tree), child),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr.computed_value("width"), "50px");
+    assert_eq!(tr.computed_value("min-width"), "50px");
+    assert_eq!(tr.computed_value("max-width"), "50px");
+    assert_eq!(tr.computed_value("height"), "50px");
+    assert_eq!(tr.computed_value("padding-top"), "20px");
+    assert_eq!(tr.computed_value("padding-right"), "20px");
+    assert_eq!(tr.computed_value("padding-bottom"), "20px");
+    assert_eq!(tr.computed_value("padding-left"), "20px");
+    assert_eq!(tr.computed_value("margin-top"), "50px");
+    assert_eq!(tr.computed_value("transition-duration"), "2s");
+    assert_eq!(tr.computed_value("rotate"), "45deg");
+    assert_eq!(tr.computed_value("color"), "rgb(64, 191, 64)");
+    assert_eq!(tr.computed_value("opacity"), "1");
+    assert_eq!(tr.computed_value("scale"), "3.40282e+38");
+    assert_eq!(tr.computed_value("flex-grow"), "0.5");
+    assert_eq!(tr.computed_value("flex-shrink"), "2.40282e+38");
+    assert_eq!(tr.computed_value("line-height"), "0px");
+    assert_eq!(tr.computed_value("min-height"), "3.40282e+38%");
+    assert_eq!(tr.computed_value("--ptms"), "3.40282e+35s");
+    assert_eq!(tr.computed_value("--pr"), "3.54461e+36dppx");
+    assert_eq!(tr.computed_value("--prcm"), "9.0033e+36dppx");
+    assert_eq!(tr.computed_value("--pn"), "3.40282e+38");
+    assert_eq!(tr.style.layout.order, 0);
+    assert_eq!(tr.computed_value("margin-right"), "1px");
+    assert_eq!(tr.computed_value("margin-bottom"), "2px");
+    assert_eq!(tr.computed_value("margin-left"), "3px");
+    assert_eq!(tr.computed_value("border-top-width"), "4px");
+    assert_eq!(tr.computed_value("border-bottom-width"), "6px");
+    assert_eq!(tr.computed_value("border-right-width"), "5px");
+
+    // 2. 系统文本缩放（`text_scale > 1.0`）与 `calc()` 绝对长度缩放同样不会因 `f32::MAX` 溢出。
+    let scaled_env = Environment {
+        text_scale: FixedFactor::from_f64(2.0),
+        ..Environment::full_cascade()
+    };
+    let scaled_tr = resolve_full_standalone(
+        "#e { font-size: calc(1e400px - 1e400px + 10px); }",
+        NodeFacts::new("div").with_id("e"),
+        &scaled_env,
+    );
+    assert_eq!(scaled_tr.computed_value("font-size"), "20px");
+
+    // 3. `hsl()` / `hwb()` / `oklch()` 在 `deg`/`turn`/`grad`/`rad` 及正负溢出角度上与 Chrome 158 一致。
+    for (decl, expected) in [
+        ("hsl(1e400deg 50% 50%)", "rgb(191, 64, 64)"),
+        ("hsl(-1e400deg 50% 50%)", "rgb(191, 64, 64)"),
+        ("hsl(1e50deg 50% 50%)", "rgb(191, 64, 64)"),
+        ("hsl(1e400turn 50% 50%)", "rgb(191, 64, 64)"),
+        ("hsl(1e400grad 50% 50%)", "rgb(64, 115, 191)"),
+        ("hsl(-1e400grad 50% 50%)", "rgb(64, 191, 115)"),
+        ("hsl(1e400rad 50% 50%)", "rgb(64, 64, 191)"),
+        ("hsl(-1e400rad 50% 50%)", "rgb(64, 191, 64)"),
+        ("hwb(1e400deg 0% 0%)", "rgb(255, 0, 0)"),
+        ("hwb(1e400turn 0% 0%)", "rgb(255, 0, 0)"),
+        ("hwb(1e400grad 0% 0%)", "rgb(0, 102, 255)"),
+        ("hwb(1e400rad 0% 0%)", "rgb(0, 0, 255)"),
+        ("oklch(50% 0.2 1e400deg)", "oklch(0.5 0.2 0)"),
+        ("oklch(50% 0.2 -1e400deg)", "oklch(0.5 0.2 0)"),
+        ("oklch(50% 0.2 1e50deg)", "oklch(0.5 0.2 0)"),
+        ("oklch(50% 0.2 1e400turn)", "oklch(0.5 0.2 0)"),
+        ("oklch(50% 0.2 1e400grad)", "oklch(0.5 0.2 216)"),
+        ("oklch(50% 0.2 -1e400grad)", "oklch(0.5 0.2 144)"),
+        ("oklch(50% 0.2 1e400rad)", "oklch(0.5 0.2 240)"),
+        ("oklch(50% 0.2 -1e400rad)", "oklch(0.5 0.2 120)"),
+        ("oklch(50% 0.2 1e38rad)", "oklch(0.5 0.2 0)"),
+        ("oklch(50% 0.2 1e39rad)", "oklch(0.5 0.2 240)"),
+    ] {
+        let color_tr = resolve_full_standalone(
+            &format!("#e {{ color: {decl}; }}"),
+            NodeFacts::new("div").with_id("e"),
+            &env,
+        );
+        assert_eq!(color_tr.computed_value("color"), expected, "color `{decl}`");
+    }
+
+    let grad_tr = resolve_full_standalone(
+        "#e {\n\
+           background-image: linear-gradient(1e400deg, red, blue);\n\
+           mask-image: conic-gradient(from 1e400turn, red 1e400%, blue);\n\
+         }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(
+        grad_tr.computed_value("background-image"),
+        "linear-gradient(2.86708e+15deg, rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
+    assert_eq!(
+        grad_tr.computed_value("mask-image"),
+        "conic-gradient(from 2.86708e+15deg, rgb(255, 0, 0) 3.40282e+38%, rgb(0, 0, 255))"
+    );
+
+    // 4. `CapabilityMatrix::CURRENT` 不再把非规范大单位 `calc()` 误判为不可求值。
+    for inline in [
+        "transition-duration: calc(1e400s)",
+        "width: calc(1e400in - 1e400in + 50px)",
+        "rotate: calc(1e400turn)",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_inline_style_css(inline)
+                .is_ok(),
+            "CURRENT must accept `{inline}`"
+        );
+    }
+}
+
+#[test]
+fn non_css_side_radius_properties_and_invalid_keywords_are_rejected() {
+    let env = Environment::full_cascade();
+
+    // 1. 6 个非标准侧边圆角名不在 CSS 规范与 Chrome 158 中：必须从标准属性注册表彻底排除。
+    for synthetic in [
+        "border-start-radius",
+        "border-end-radius",
+        "border-top-radius",
+        "border-right-radius",
+        "border-bottom-radius",
+        "border-left-radius",
+    ] {
+        assert_eq!(
+            StandardProperty::from_css_name(synthetic),
+            None,
+            "StandardProperty must reject `{synthetic}`"
+        );
+        assert!(
+            matches!(
+                PropertyId::try_from_css_name(synthetic),
+                Err(PropertyInternError::UnknownProperty(_))
+            ),
+            "PropertyId must reject `{synthetic}`"
+        );
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE.evaluate_supports_css(&format!("({synthetic}: 8px)")),
+            Ok(false),
+            "@supports must reject `{synthetic}`"
+        );
+        assert!(
+            matches!(
+                CapabilityMatrix::CURRENT.check_inline_style_css(&format!("{synthetic}: 8px")),
+                Err(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
+            ),
+            "CURRENT must report Unsupported for `{synthetic}`"
+        );
+    }
+
+    // 非标准声明在完整样式表中静默丢弃，不影响兄弟声明与真正的逐角长手。
+    let radius_tr = resolve_full_standalone(
+        "#e {\n\
+           border-top-radius: 12px;\n\
+           border-start-radius: 12px;\n\
+           border-top-left-radius: 6px;\n\
+           border-end-start-radius: 4px;\n\
+           color: rgb(1, 2, 3);\n\
+         }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(radius_tr.computed_value("border-top-left-radius"), "6px");
+    assert_eq!(radius_tr.computed_value("border-top-right-radius"), "0px");
+    assert_eq!(radius_tr.computed_value("border-bottom-left-radius"), "4px");
+    assert_eq!(
+        radius_tr.computed_value("border-bottom-right-radius"),
+        "0px"
+    );
+    assert_eq!(radius_tr.computed_value("color"), "rgb(1, 2, 3)");
+
+    // 2. Chrome 158 与 W3C 现行规范拒绝的关键字必须被 `@supports` 与声明解析丢弃，保留前序合法回退。
+    for rejected in [
+        "(break-before: all)",
+        "(break-after: all)",
+        "(appearance: push-button)",
+        "(appearance: slider-horizontal)",
+        "(appearance: square-button)",
+        "(grid-template-columns: masonry)",
+        "(grid-template-rows: masonry)",
+    ] {
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE.evaluate_supports_css(rejected),
+            Ok(false),
+            "@supports must reject `{rejected}`"
+        );
+    }
+    for accepted in [
+        "(break-before: page)",
+        "(break-after: column)",
+        "(appearance: button)",
+        "(appearance: base-select)",
+        "(grid-template-columns: subgrid)",
+        "(grid-template-rows: subgrid)",
+    ] {
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE.evaluate_supports_css(accepted),
+            Ok(true),
+            "@supports must accept `{accepted}`"
+        );
+    }
+
+    let kw_tr = resolve_full_standalone(
+        "#e {\n\
+           break-before: page;\n\
+           break-before: all;\n\
+           break-after: column;\n\
+           break-after: all;\n\
+           appearance: button;\n\
+           appearance: push-button;\n\
+           appearance: slider-horizontal;\n\
+           appearance: square-button;\n\
+           grid-template-columns: subgrid;\n\
+           grid-template-columns: masonry;\n\
+           grid-template-rows: 100px;\n\
+           grid-template-rows: masonry;\n\
+         }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(kw_tr.computed_value("break-before"), "page");
+    assert_eq!(kw_tr.computed_value("break-after"), "column");
+    assert_eq!(kw_tr.computed_value("appearance"), "button");
+    assert_eq!(kw_tr.computed_value("grid-template-columns"), "subgrid");
+    assert_eq!(kw_tr.computed_value("grid-template-rows"), "100px");
 }
 
 #[test]

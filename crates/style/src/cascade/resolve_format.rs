@@ -690,12 +690,6 @@ pub(crate) fn format_computed_property_typed(
         | P::OverscrollBehaviorInline
         | P::OverscrollBehaviorBlock
         | P::BorderRadius
-        | P::BorderStartRadius
-        | P::BorderEndRadius
-        | P::BorderTopRadius
-        | P::BorderRightRadius
-        | P::BorderBottomRadius
-        | P::BorderLeftRadius
         | P::BorderStartStartRadius
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
