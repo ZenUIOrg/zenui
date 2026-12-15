@@ -244,6 +244,12 @@ impl CapabilityMatrix {
             };
         }
         if PropertyId::is_valid_custom_name(decoded) {
+            if decoded.len() > super::property::MAX_INTERNED_NAME_BYTES {
+                return CapabilityStatus::Unsupported {
+                    reason: "custom property name exceeds maximum byte length (1024 bytes)",
+                    suggestion: "shorten the custom property name within ZenUI's size limits",
+                };
+            }
             return CapabilityStatus::Supported;
         }
         let lower = if decoded.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -602,6 +608,16 @@ impl CapabilityMatrix {
         // 与单槽 `var()` 引用；跨声明 `var()` 展开后的能力重检在 resolve 阶段执行，
         // Tailwind 候选侧的 127 个 `--tw-*` 槽位门禁由 `zenui-tailwind` 前端层独立把关。
         if PropertyId::is_valid_custom_name(property) {
+            super::value::check_decl_deterministic_intern_limits(property, None, value, raw_value)
+                .map_err(|reason| {
+                    CapabilityError::new(
+                        property,
+                        CapabilityStatus::Unsupported {
+                            reason,
+                            suggestion: "shorten the custom property name or value within ZenUI's size limits",
+                        },
+                    )
+                })?;
             zenui_css::value::validate_declaration_value_str(raw_value, false, true).map_err(
                 |_| {
                     CapabilityError::new(
@@ -633,7 +649,22 @@ impl CapabilityMatrix {
         if !status.is_supported() {
             return Err(CapabilityError::new(property, status));
         }
-        check_property_value(std_prop, value, raw_value)
+        check_property_value(std_prop, value, raw_value)?;
+        super::value::check_decl_deterministic_intern_limits(
+            property,
+            Some(std_prop),
+            value,
+            raw_value,
+        )
+        .map_err(|reason| {
+            CapabilityError::new(
+                property,
+                CapabilityStatus::Unsupported {
+                    reason,
+                    suggestion: "shorten the declaration value within ZenUI's size limits",
+                },
+            )
+        })
     }
 
     /// 在 `resolve` 阶段对完成 `var()` 代换后的标准声明执行能力矩阵重检。

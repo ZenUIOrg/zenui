@@ -963,10 +963,10 @@ fn value_pool() -> std::sync::MutexGuard<'static, ValuePool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn intern_css_value(
+fn build_css_value_pool_key(
     value: &CssValue,
     raw_value: Option<&str>,
-) -> Result<ValuePoolId, DeclInternError> {
+) -> Result<(String, Option<String>), DeclInternError> {
     if raw_value.is_some_and(|r| r.len() > MAX_INTERNED_VALUE_BYTES) {
         return Err(DeclInternError::ValueCapacity);
     }
@@ -986,6 +986,14 @@ fn intern_css_value(
     if key.len() > MAX_INTERNED_VALUE_BYTES * 4 {
         return Err(DeclInternError::ValueCapacity);
     }
+    Ok((key, canon_raw))
+}
+
+fn intern_css_value(
+    value: &CssValue,
+    raw_value: Option<&str>,
+) -> Result<ValuePoolId, DeclInternError> {
+    let (key, canon_raw) = build_css_value_pool_key(value, raw_value)?;
     let mut pool = value_pool();
     if let Some(&id) = pool.by_key.get(&key) {
         return Ok(ValuePoolId(id));
@@ -1002,7 +1010,10 @@ fn intern_css_value(
     Ok(ValuePoolId(id))
 }
 
-fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId, DeclInternError> {
+fn build_custom_value_pool_key(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(String, String, String), DeclInternError> {
     use std::fmt::Write;
     if raw_value.len() > MAX_INTERNED_VALUE_BYTES {
         return Err(DeclInternError::ValueCapacity);
@@ -1026,6 +1037,11 @@ fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId,
         canonical_raw.len(),
         author_raw.len()
     );
+    Ok((key, canonical_raw, author_raw))
+}
+
+fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId, DeclInternError> {
+    let (key, canonical_raw, author_raw) = build_custom_value_pool_key(value, raw_value)?;
     let mut pool = value_pool();
     if let Some(&id) = pool.by_key.get(&key) {
         return Ok(ValuePoolId(id));
@@ -1041,6 +1057,118 @@ fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId,
     });
     pool.by_key.insert(key, id);
     Ok(ValuePoolId(id))
+}
+
+/// 零副作用预检单条声明的确定性名称与驻留值字节/编码键上限，确保 `CapabilityMatrix::check_*`
+/// 与 `CompiledSheet::parse_css` / `SheetBuilder::push_lowered_rule` 对超长输入判定一致。
+pub(crate) fn check_decl_deterministic_intern_limits(
+    property: &str,
+    std_prop: Option<StandardProperty>,
+    css: &CssValue,
+    raw_value: &str,
+) -> Result<(), &'static str> {
+    let Some(prop) = std_prop else {
+        if property.len() > super::property::MAX_INTERNED_NAME_BYTES {
+            return Err("custom property name exceeds maximum byte length (1024 bytes)");
+        }
+        if raw_value.len() <= 512
+            || matches!(css, CssValue::Wide(_) | CssValue::Empty)
+            || parse_custom_css_wide_keyword(raw_value).is_some()
+        {
+            return Ok(());
+        }
+        return build_custom_value_pool_key(css, raw_value)
+            .map(|_| ())
+            .map_err(|_| {
+                "CSS custom property value exceeds maximum byte or encoded-key budget (65536 bytes)"
+            });
+    };
+    if raw_value.len() <= 512 {
+        return Ok(());
+    }
+    let err_msg = "CSS declaration value exceeds maximum byte or encoded-key budget (65536 bytes)";
+    if super::value_helpers::needs_raw_lexeme_preservation(prop, raw_value) {
+        return build_css_value_pool_key(css, Some(raw_value))
+            .map(|_| ())
+            .map_err(|_| err_msg);
+    }
+    if is_color_only_property(prop) {
+        let compact = match css {
+            CssValue::Color(CssColor::Named { name, .. }) => {
+                NamedColorId::from_name(name).is_some()
+            }
+            CssValue::Color(CssColor::CurrentColor(_)) => true,
+            CssValue::Color(CssColor::System { color, raw })
+                if !color.is_deprecated_css_name(raw.as_deref()) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if compact {
+            return Ok(());
+        }
+    }
+    let raw_opt =
+        (css_value_contains_var(css) || css_value_contains_attr(css)).then_some(raw_value);
+    let (needs_intern, raw_for_intern) = match css {
+        CssValue::Var { .. }
+        | CssValue::Calc(_)
+        | CssValue::Function { .. }
+        | CssValue::ParenBlock(_)
+        | CssValue::BracketBlock(_)
+        | CssValue::RawTokens(_)
+        | CssValue::List { .. } => (true, raw_opt),
+        CssValue::Color(c)
+            if raw_opt.is_some()
+                && !matches!(
+                    c,
+                    CssColor::Hex(_)
+                        | CssColor::Named { .. }
+                        | CssColor::CurrentColor(_)
+                        | CssColor::System { .. }
+                        | CssColor::WebkitLink { .. }
+                ) =>
+        {
+            (true, raw_opt)
+        }
+        CssValue::Empty | CssValue::Wide(_) | CssValue::Color(CssColor::Hex(_)) => (false, None),
+        CssValue::Color(CssColor::Named {
+            name, raw: None, ..
+        }) => (NamedColorId::from_name(name).is_none(), None),
+        CssValue::Color(CssColor::CurrentColor(None))
+        | CssValue::Color(CssColor::System { raw: None, .. }) => (false, None),
+        CssValue::Number(v) | CssValue::Percentage(v) => {
+            (v.is_finite() && F32Bits::from_f64_exact(*v).is_none(), None)
+        }
+        CssValue::Dimension { value, unit } => (
+            value.is_finite()
+                && (CompactUnit::from_css(unit).is_none()
+                    || F32Bits::from_f64_exact(*value).is_none()),
+            None,
+        ),
+        CssValue::Ratio {
+            numerator,
+            denominator,
+        } => (
+            numerator.is_finite()
+                && denominator.is_finite()
+                && (F32Bits::from_f64_exact(*numerator).is_none()
+                    || F32Bits::from_f64_exact(*denominator).is_none()),
+            None,
+        ),
+        CssValue::Color(_)
+        | CssValue::Ident(_)
+        | CssValue::String(_)
+        | CssValue::Delim(_)
+        | CssValue::Hash(_) => (true, None),
+    };
+    if needs_intern {
+        build_css_value_pool_key(css, raw_for_intern)
+            .map(|_| ())
+            .map_err(|_| err_msg)?;
+    }
+    Ok(())
 }
 
 fn preserve_custom_author_raw(raw_value: &str) -> String {

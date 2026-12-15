@@ -1018,6 +1018,28 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
             },
         ));
     }
+    if rule.name.len() > super::property::MAX_INTERNED_NAME_BYTES {
+        return Err(CapabilityError::new(
+            target,
+            CapabilityStatus::Unsupported {
+                reason: "`@property` name exceeds maximum byte length (1024 bytes)",
+                suggestion: "shorten the custom property name within ZenUI's size limits",
+            },
+        ));
+    }
+    if rule
+        .initial_value
+        .as_deref()
+        .is_some_and(|v| v.len() > super::value::MAX_INTERNED_VALUE_BYTES)
+    {
+        return Err(CapabilityError::new(
+            target,
+            CapabilityStatus::Unsupported {
+                reason: "`@property` `initial-value` exceeds maximum byte length (65536 bytes)",
+                suggestion: "shorten the `@property` `initial-value` within ZenUI's size limits",
+            },
+        ));
+    }
     if rule.inherits.is_none() {
         return Err(CapabilityError::new(
             target,

@@ -14,9 +14,10 @@ use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityStatus, SheetBuilder, SheetParseError,
 };
 
-use crate::lower::MAX_LOWER_AST_DEPTH;
+use crate::lower::{LowerError, MAX_LOWER_AST_DEPTH};
 use crate::order::AstNode;
-use crate::utility_capability::check_extracted_at_rule_prelude;
+use crate::utility_capability::{check_extracted_at_rule_prelude, decode_single_property_ident};
+use crate::utility_capability_slots::has_unbalanced_or_top_level_semi;
 
 /// 待提交到 [`SheetBuilder::push_lowered_property`] 的提升 `@property` 记录。
 pub(crate) type HoistedProperty = (String, Vec<(String, String)>);
@@ -408,11 +409,170 @@ pub(crate) fn dead_selector_capability_error(target: &str) -> CapabilityError {
     )
 }
 
-/// 在 `CURRENT` 下严格校验下沉规则的全部外层 at-rule，拒绝静默裁剪、空 `@media` 省略或非法前奏。
+/// 校验单个 `@property` `AstNode::AtRule` 节点的名称、描述符与边界，再经 Tier-1 样式表门禁完成完整校验。
+pub(crate) fn check_at_property_ast_node(
+    name: &str,
+    params: &str,
+    nodes: &[AstNode],
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let target = format!("{name} {params}");
+    let params_trimmed = trim_css_ascii_ws(params);
+    let decoded_name = decode_single_property_ident(params_trimmed)?;
+    let params_boundary_ok = tokenize(&format!("{params_trimmed}  {{")).is_ok_and(|toks| {
+        matches!(
+            toks.iter().map(|t| &t.token).collect::<Vec<_>>().as_slice(),
+            [
+                CssToken::Ident(id),
+                CssToken::Whitespace,
+                CssToken::LeftBrace
+            ] if id == &decoded_name
+        )
+    });
+    if !decoded_name.starts_with("--") || !params_boundary_ok {
+        return Err(CapabilityError::new(
+            target,
+            CapabilityStatus::Unsupported {
+                reason: "`@property` name must be a single valid custom property identifier starting with `--`",
+                suggestion: "use a custom property name such as `--my-token`",
+            },
+        ));
+    }
+    let mut body = String::new();
+    for child in nodes {
+        match child {
+            AstNode::Declaration {
+                property,
+                value: Some(val),
+                important,
+            } => {
+                if *important {
+                    return Err(CapabilityError::new(
+                        target,
+                        CapabilityStatus::Unsupported {
+                            reason: "`@property` descriptors must not use `!important`",
+                            suggestion: "remove `!important` from `@property` descriptors",
+                        },
+                    ));
+                }
+                let prop_trimmed = trim_css_ascii_ws(property);
+                let decoded_prop = decode_single_property_ident(prop_trimmed)?;
+                let prop_boundary_ok = tokenize(&format!("{prop_trimmed}:")).is_ok_and(|toks| {
+                    matches!(
+                        toks.iter().map(|t| &t.token).collect::<Vec<_>>().as_slice(),
+                        [CssToken::Ident(id), CssToken::Colon] if id == &decoded_prop
+                    )
+                });
+                let val_tokens = tokenize(val).map_err(|_| {
+                    CapabilityError::new(
+                        target.clone(),
+                        CapabilityStatus::Unsupported {
+                            reason: "malformed `@property` descriptor value",
+                            suggestion: "provide a valid CSS value for each `@property` descriptor",
+                        },
+                    )
+                })?;
+                let val_boundary_ok = tokenize(&format!("{val};")).is_ok_and(|toks| {
+                    toks.len() == val_tokens.len() + 1
+                        && matches!(toks.last().map(|t| &t.token), Some(CssToken::Semicolon))
+                });
+                if !prop_boundary_ok
+                    || !val_boundary_ok
+                    || has_unbalanced_or_top_level_semi(&val_tokens)
+                {
+                    return Err(CapabilityError::new(
+                        target,
+                        CapabilityStatus::Unsupported {
+                            reason: "`@property` descriptor must be a single balanced declaration without top-level `;` or unclosed tokens",
+                            suggestion: "declare each `@property` descriptor as a clean single declaration",
+                        },
+                    ));
+                }
+                body.push_str(prop_trimmed);
+                body.push_str(": ");
+                body.push_str(val);
+                body.push_str("; ");
+            }
+            _ => {
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "`@property` rule may only contain descriptor declarations",
+                        suggestion: "declare `syntax`, `inherits`, and optional `initial-value` inside `@property`",
+                    },
+                ));
+            }
+        }
+    }
+    let css = format!("@property {params_trimmed}  {{ {body}}}");
+    matrix.check_stylesheet_css(&css)
+}
+
+/// 在 `CURRENT` 下严格校验 `AstNode::AtRoot` 子节点：仅允许提升 `@property` 规则与非空嵌套 `AtRoot`，
+/// 对 `@keyframes` 保留 `S06` 延后诊断，拒绝其余会在下沉阶段被丢弃的规则/声明/条件块。
+pub(crate) fn check_at_root_nodes_capability(
+    nodes: &[AstNode],
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    if nodes.is_empty() {
+        return Err(CapabilityError::new(
+            "@root",
+            CapabilityStatus::Unsupported {
+                reason: "`AstNode::AtRoot` must contain at least one `@property` rule under `CapabilityMatrix::CURRENT`",
+                suggestion: "remove empty `AstNode::AtRoot` containers or emit `@property` rules inside them",
+            },
+        ));
+    }
+    for child in nodes {
+        match child {
+            AstNode::AtRule {
+                name,
+                params,
+                nodes,
+            } if name.eq_ignore_ascii_case("@property") => {
+                check_at_property_ast_node(name, params, nodes, matrix)?;
+            }
+            AstNode::AtRule { name, .. } if name.eq_ignore_ascii_case("@keyframes") => {
+                return Err(CapabilityError::new(
+                    "@keyframes",
+                    CapabilityStatus::Deferred {
+                        step: "S06",
+                        reason: "`@keyframes` animations land in step S06",
+                        suggestion: Some(
+                            "use `animate-none`, `animate-spin`, or `animate-pulse` in S01",
+                        ),
+                    },
+                ));
+            }
+            AstNode::AtRoot { nodes: inner } => {
+                check_at_root_nodes_capability(inner, matrix)?;
+            }
+            _ => {
+                return Err(CapabilityError::new(
+                    "@root",
+                    CapabilityStatus::Unsupported {
+                        reason: "`AstNode::AtRoot` only supports hoisted `@property` rules under `CapabilityMatrix::CURRENT`",
+                        suggestion: "place style rules, declarations, and conditional at-rules outside `AstNode::AtRoot`",
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 在 `CURRENT` 下严格校验下沉规则的全部外层 at-rule，拒绝静默裁剪、空 `@media` 省略、非法前奏与超深嵌套。
 pub(crate) fn validate_lowered_at_rules_for_current(
     at_rules: &[(String, String)],
     current: CapabilityMatrix,
-) -> Result<Vec<(String, String)>, CapabilityError> {
+) -> Result<Vec<(String, String)>, LowerError> {
+    if at_rules.len() > zenui_css::parser::MAX_BLOCK_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "CSS at-rule nesting exceeds maximum depth ({})",
+            zenui_css::parser::MAX_BLOCK_DEPTH
+        ))
+        .into());
+    }
     for (raw_name, raw_params) in at_rules {
         let Some((lower, trimmed)) = parse_at_rule_header(raw_name, raw_params) else {
             return Err(CapabilityError::new(
@@ -421,7 +581,8 @@ pub(crate) fn validate_lowered_at_rules_for_current(
                     reason: "malformed CSS at-rule emitted by Tailwind candidate",
                     suggestion: "use supported `@media`, `@container`, or `@supports` variants",
                 },
-            ));
+            )
+            .into());
         };
         let param_tokens = tokenize(&trimmed).map_err(|_| {
             CapabilityError::new(
@@ -439,7 +600,8 @@ pub(crate) fn validate_lowered_at_rules_for_current(
                     reason: "at-rule prelude contains forbidden tokens or unbalanced delimiters",
                     suggestion: "use supported `@media`, `@container`, or `@supports` variants",
                 },
-            ));
+            )
+            .into());
         }
         check_extracted_at_rule_prelude(
             &lower,
@@ -458,6 +620,75 @@ pub(crate) fn validate_lowered_at_rules_for_current(
                 reason: "malformed or pruned CSS at-rule is not allowed under `CapabilityMatrix::CURRENT`",
                 suggestion: "use supported `@media`, `@container`, or `@supports` variants",
             },
-        )),
+        )
+        .into()),
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FlattenedCssRule {
+    pub(crate) selector: String,
+    pub(crate) selector_pattern: String,
+    pub(crate) at_rules: Vec<(String, String)>,
+    pub(crate) decls: Vec<(String, String, bool)>,
+}
+
+pub(crate) enum LoweredEmissionItem {
+    Rule(FlattenedCssRule),
+    EmptyBranch {
+        selector: String,
+        at_rules: Vec<(String, String)>,
+    },
+    PrunedLayers(Vec<(String, String)>),
+    DeadSelector {
+        selector: String,
+    },
+}
+
+pub(crate) enum CandidateLoweringOutcome {
+    Rejected,
+    Emitted(Vec<LoweredEmissionItem>),
+}
+
+/// 在 `CURRENT` 下校验单候选下沉产出的全部规则、空分支与死选择器标记（单一真值源）。
+pub(crate) fn validate_lowered_items_for_current(
+    raw_candidate: &str,
+    outcome: &CandidateLoweringOutcome,
+    current: CapabilityMatrix,
+) -> Result<(), LowerError> {
+    let CandidateLoweringOutcome::Emitted(items) = outcome else {
+        return Err(dead_selector_capability_error(raw_candidate).into());
+    };
+    for item in items {
+        match item {
+            LoweredEmissionItem::DeadSelector { selector } => {
+                let target = if selector.is_empty() {
+                    raw_candidate
+                } else {
+                    selector.as_str()
+                };
+                return Err(dead_selector_capability_error(target).into());
+            }
+            LoweredEmissionItem::PrunedLayers(at_rules) => {
+                if has_layer_at_rule(at_rules) {
+                    return Err(CapabilityError::new(
+                        "@layer",
+                        CapabilityStatus::Unsupported {
+                            reason: "`@layer` cascade layers require the full cascade profile",
+                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                        },
+                    )
+                    .into());
+                }
+            }
+            LoweredEmissionItem::Rule(FlattenedCssRule {
+                selector, at_rules, ..
+            })
+            | LoweredEmissionItem::EmptyBranch { selector, at_rules } => {
+                current.check_lowered_selector_css(selector)?;
+                let _ = validate_lowered_at_rules_for_current(at_rules, current)?;
+            }
+        }
+    }
+    Ok(())
 }

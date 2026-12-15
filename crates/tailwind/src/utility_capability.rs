@@ -20,8 +20,8 @@ use crate::order::{
 };
 use crate::utility_capability_slots::{
     AtRuleVariantSource, check_tailwind_internal_prop, format_arbitrary_at_rule_qe,
-    has_forbidden_prelude_tokens, has_unbalanced_or_top_level_semi,
-    normalize_arbitrary_variant_for_check, unwrap_compound_arbitrary_selector,
+    has_forbidden_prelude_tokens, normalize_arbitrary_variant_for_check,
+    unwrap_compound_arbitrary_selector,
 };
 pub(crate) use crate::utility_capability_slots::{
     LoweredVariantAtRule, check_utility_data_type_hints, format_data_or_aria_attr_selector,
@@ -617,15 +617,17 @@ pub(crate) fn prune_inactive_supports_ast(nodes: &mut Vec<AstNode>, matrix: Capa
                     return false;
                 }
             }
+            let was_non_empty = !children.is_empty();
             prune_inactive_supports_ast(children, matrix);
-            true
+            !(was_non_empty && children.is_empty())
         }
         AstNode::Rule {
             nodes: children, ..
         }
         | AstNode::AtRoot { nodes: children } => {
+            let was_non_empty = !children.is_empty();
             prune_inactive_supports_ast(children, matrix);
-            true
+            !(was_non_empty && children.is_empty())
         }
         AstNode::Declaration { .. } => true,
     });
@@ -1228,7 +1230,7 @@ fn compound_contains_has(compound: &CompoundSelector) -> bool {
 }
 
 /// 将任意声明属性名经 CSS 词法解码为单个标识符，拒绝空白/多 token/非法字符与裸 `--`。
-fn decode_single_property_ident(property: &str) -> Result<String, CapabilityError> {
+pub(crate) fn decode_single_property_ident(property: &str) -> Result<String, CapabilityError> {
     let tokens = tokenize(property).map_err(|_| {
         CapabilityError::new(
             property.to_owned(),
@@ -1291,7 +1293,11 @@ pub(crate) fn check_ast_nodes_capability(
                 property, value, ..
             } => {
                 let Some(val) = value else {
-                    continue;
+                    return Err(unsupported(
+                        property.clone(),
+                        "declarations with `value: None` have no CSS output and are not allowed under `CapabilityMatrix::CURRENT`",
+                        "provide a concrete CSS declaration value or omit the empty declaration",
+                    ));
                 };
                 // 先按 CSS 词法解码单个属性标识符，防止十六进制转义或注释拼写变体绕过
                 // `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时使合法转义标准属性按真实属性名校验。
@@ -1309,6 +1315,7 @@ pub(crate) fn check_ast_nodes_capability(
                     ));
                 }
                 if check_tailwind_internal_prop(&decoded_prop, val, matrix)? {
+                    matrix.check_declaration_css(property, val)?;
                     continue;
                 }
                 // 传递原始属性名给 Tier-1 `property_name_status`，保证 CSS 转义/注释只解码一次
@@ -1380,107 +1387,7 @@ pub(crate) fn check_ast_nodes_capability(
                     )?;
                     true
                 } else if lower == "@property" {
-                    // `@property` 内部是描述符（`syntax`/`inherits`/`initial-value`）而非常规样式声明：
-                    // 先校验单标识符前奏/描述符名、禁止 `!important`、拒绝未闭合注释/尾反斜杠/顶层 `;`/失衡括号，
-                    // 再交给 Tier-1 样式表门禁校验完整 `@property` 规则，杜绝字符串拼接逃逸。
-                    let target = format!("{name} {params}");
-                    let params_trimmed = trim_css_ascii_ws(params);
-                    let decoded_name = decode_single_property_ident(params_trimmed)?;
-                    let params_boundary_ok =
-                        tokenize(&format!("{params_trimmed}  {{")).is_ok_and(|toks| {
-                            matches!(
-                                toks.iter().map(|t| &t.token).collect::<Vec<_>>().as_slice(),
-                                [
-                                    CssToken::Ident(id),
-                                    CssToken::Whitespace,
-                                    CssToken::LeftBrace
-                                ] if id == &decoded_name
-                            )
-                        });
-                    if !decoded_name.starts_with("--") || !params_boundary_ok {
-                        return Err(CapabilityError::new(
-                            target,
-                            CapabilityStatus::Unsupported {
-                                reason: "`@property` name must be a single valid custom property identifier starting with `--`",
-                                suggestion: "use a custom property name such as `--my-token`",
-                            },
-                        ));
-                    }
-                    let mut body = String::new();
-                    for child in nodes {
-                        match child {
-                            AstNode::Declaration {
-                                property,
-                                value: Some(val),
-                                important,
-                            } => {
-                                if *important {
-                                    return Err(CapabilityError::new(
-                                        target,
-                                        CapabilityStatus::Unsupported {
-                                            reason: "`@property` descriptors must not use `!important`",
-                                            suggestion: "remove `!important` from `@property` descriptors",
-                                        },
-                                    ));
-                                }
-                                let prop_trimmed = trim_css_ascii_ws(property);
-                                let decoded_prop = decode_single_property_ident(prop_trimmed)?;
-                                let prop_boundary_ok = tokenize(&format!("{prop_trimmed}:"))
-                                    .is_ok_and(|toks| {
-                                        matches!(
-                                            toks.iter()
-                                                .map(|t| &t.token)
-                                                .collect::<Vec<_>>()
-                                                .as_slice(),
-                                            [CssToken::Ident(id), CssToken::Colon]
-                                                if id == &decoded_prop
-                                        )
-                                    });
-                                let val_tokens = tokenize(val).map_err(|_| {
-                                    CapabilityError::new(
-                                        target.clone(),
-                                        CapabilityStatus::Unsupported {
-                                            reason: "malformed `@property` descriptor value",
-                                            suggestion: "provide a valid CSS value for each `@property` descriptor",
-                                        },
-                                    )
-                                })?;
-                                let val_boundary_ok =
-                                    tokenize(&format!("{val};")).is_ok_and(|toks| {
-                                        toks.len() == val_tokens.len() + 1
-                                            && matches!(
-                                                toks.last().map(|t| &t.token),
-                                                Some(CssToken::Semicolon)
-                                            )
-                                    });
-                                if !prop_boundary_ok
-                                    || !val_boundary_ok
-                                    || has_unbalanced_or_top_level_semi(&val_tokens)
-                                {
-                                    return Err(CapabilityError::new(
-                                        target,
-                                        CapabilityStatus::Unsupported {
-                                            reason: "`@property` descriptor must be a single balanced declaration without top-level `;` or unclosed tokens",
-                                            suggestion: "declare each `@property` descriptor as a clean single declaration",
-                                        },
-                                    ));
-                                }
-                                body.push_str(prop_trimmed);
-                                body.push_str(": ");
-                                body.push_str(val);
-                                body.push_str("; ");
-                            }
-                            _ => {
-                                return Err(unsupported(
-                                    target,
-                                    "`@property` rule may only contain descriptor declarations",
-                                    "declare `syntax`, `inherits`, and optional `initial-value` inside `@property`",
-                                ));
-                            }
-                        }
-                    }
-                    let css = format!("@property {params_trimmed}  {{ {body}}}");
-                    matrix.check_stylesheet_css(&css)?;
+                    crate::lower_at_rules::check_at_property_ast_node(name, params, nodes, matrix)?;
                     continue;
                 } else {
                     return Err(unsupported(
@@ -1492,7 +1399,7 @@ pub(crate) fn check_ast_nodes_capability(
                 check_ast_nodes_capability(nodes, matrix, child_forbid)?;
             }
             AstNode::AtRoot { nodes } => {
-                check_ast_nodes_capability(nodes, matrix, forbid_container_type)?;
+                crate::lower_at_rules::check_at_root_nodes_capability(nodes, matrix)?;
             }
         }
     }

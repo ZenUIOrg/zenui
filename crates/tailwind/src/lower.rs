@@ -16,15 +16,16 @@ use std::fmt;
 
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus, CompiledSheet,
-    SheetBuilder, SheetParseError,
+    CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledSheet, SheetBuilder,
+    SheetParseError,
 };
 
 use crate::compile_util::ThemeLookup;
 use crate::lower_at_rules::{
-    HoistedProperty, LowerNode, NormalizedAtRules, ast_contains_rule_or_at_rule, convert_ast_nodes,
-    dead_selector_capability_error, has_layer_at_rule, normalize_or_prune_at_rules,
-    record_outer_layers, record_pruned_outer_layers, validate_lowered_at_rules_for_current,
+    CandidateLoweringOutcome, FlattenedCssRule, HoistedProperty, LowerNode, LoweredEmissionItem,
+    NormalizedAtRules, ast_contains_rule_or_at_rule, convert_ast_nodes, has_layer_at_rule,
+    normalize_or_prune_at_rules, record_outer_layers, record_pruned_outer_layers,
+    validate_lowered_at_rules_for_current, validate_lowered_items_for_current,
 };
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
@@ -322,65 +323,8 @@ impl RuleWrapper {
 /// 单次下沉允许处理的最大 AST 嵌套深度（纵深防御）。
 pub(crate) const MAX_LOWER_AST_DEPTH: usize = 64;
 
-#[derive(Clone, Debug)]
-struct FlattenedCssRule {
-    selector: String,
-    selector_pattern: String,
-    at_rules: Vec<(String, String)>,
-    decls: Vec<(String, String, bool)>,
-}
-
-enum LoweredEmissionItem {
-    Rule(FlattenedCssRule),
-    PrunedLayers(Vec<(String, String)>),
-    DeadSelector { selector: String },
-}
-
-enum CandidateLoweringOutcome {
-    Rejected,
-    Emitted(Vec<LoweredEmissionItem>),
-}
-
 /// 单次下沉允许产出的 CSS 规则总上限（防止跨大量候选与变体分支线性放大耗尽内存）。
 const MAX_LOWERED_RULES_TOTAL: usize = 65_536;
-
-fn validate_lowered_items_for_current(
-    raw_candidate: &str,
-    outcome: &CandidateLoweringOutcome,
-    current: CapabilityMatrix,
-) -> Result<(), CapabilityError> {
-    let CandidateLoweringOutcome::Emitted(items) = outcome else {
-        return Err(dead_selector_capability_error(raw_candidate));
-    };
-    for item in items {
-        match item {
-            LoweredEmissionItem::DeadSelector { selector } => {
-                let target = if selector.is_empty() {
-                    raw_candidate
-                } else {
-                    selector.as_str()
-                };
-                return Err(dead_selector_capability_error(target));
-            }
-            LoweredEmissionItem::PrunedLayers(at_rules) => {
-                if has_layer_at_rule(at_rules) {
-                    return Err(CapabilityError::new(
-                        "@layer",
-                        CapabilityStatus::Unsupported {
-                            reason: "`@layer` cascade layers require the full cascade profile",
-                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
-                        },
-                    ));
-                }
-            }
-            LoweredEmissionItem::Rule(rule) => {
-                current.check_lowered_selector_css(&rule.selector)?;
-                let _ = validate_lowered_at_rules_for_current(&rule.at_rules, current)?;
-            }
-        }
-    }
-    Ok(())
-}
 
 /// 供 `CompiledCandidate::check_capability` 与 `compile_checked` 复用的单一真值源下沉校验：
 /// 执行与 `lower_candidates_checked` 相同的 `lower_candidate_top_down` 与 `CURRENT` 闭默认门禁，
@@ -406,7 +350,6 @@ pub(crate) fn check_lowered_candidate_for_current(
     }
     let base_selector = format!(".{}", css_escape_ident(raw));
     let lookup = VariantThresholdLookup::Snapshot(thresholds);
-    let mut checked_any = false;
     for (idx, emission) in emissions.iter().enumerate() {
         let mut strip_once = injected_flags.get(idx).copied().unwrap_or(false);
         let mut pending_props = Vec::new();
@@ -417,30 +360,9 @@ pub(crate) fn check_lowered_candidate_for_current(
             Some(matrix),
             0,
         )?;
-        if base_nodes.is_empty() {
-            continue;
-        }
-        checked_any = true;
         let outcome = lower_candidate_top_down(
             raw,
             base_nodes,
-            variants,
-            &base_selector,
-            Some(thresholds),
-            lookup,
-            None,
-        )?;
-        validate_lowered_items_for_current(raw, &outcome, matrix)?;
-    }
-    if !checked_any && !variants.is_empty() {
-        let synthetic = vec![LowerNode::Decl {
-            property: "display".to_owned(),
-            value: "flex".to_owned(),
-            important: false,
-        }];
-        let outcome = lower_candidate_top_down(
-            raw,
-            synthetic,
             variants,
             &base_selector,
             Some(thresholds),
@@ -507,7 +429,8 @@ fn lower_ordered_emissions(
 
         for item in items {
             let mut rule = match item {
-                LoweredEmissionItem::DeadSelector { .. } => continue,
+                LoweredEmissionItem::DeadSelector { .. }
+                | LoweredEmissionItem::EmptyBranch { .. } => continue,
                 LoweredEmissionItem::PrunedLayers(at_rules) => {
                     if enforce_current.is_none() {
                         record_pruned_outer_layers(&mut builder, at_rules)?;
@@ -932,6 +855,19 @@ fn flatten_lower_nodes(
         return Err(SheetParseError::Parse(format!(
             "candidate `{raw_candidate}` exceeds maximum AST nesting depth ({MAX_LOWER_AST_DEPTH})"
         )));
+    }
+    if nodes.is_empty() {
+        if *emitted_rules >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+            return Err(SheetParseError::Parse(format!(
+                "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
+            )));
+        }
+        *emitted_rules += 1;
+        items.push(LoweredEmissionItem::EmptyBranch {
+            selector: selector.to_owned(),
+            at_rules: at_rules.to_vec(),
+        });
+        return Ok(());
     }
     let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
     let flush_pending = |pending: &mut Vec<(String, String, bool)>,

@@ -178,7 +178,7 @@ impl CompiledCandidate {
                 LowerError::Parse(_) => CapabilityError::new(
                     &self.raw,
                     CapabilityStatus::Unsupported {
-                        reason: "lowered selector or variant expansion exceeds resource budget",
+                        reason: "lowered candidate exceeds selector, at-rule nesting, or branch resource budget",
                         suggestion: "simplify chained or recursive variants",
                     },
                 ),
@@ -1142,6 +1142,17 @@ impl DesignSystem {
         raw: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Option<CompiledCandidate>, CapabilityError> {
+        if matrix.profile() == CapabilityProfile::Current
+            && self.find_over_budget_candidate(&[raw]).is_some()
+        {
+            return Err(CapabilityError::new(
+                raw,
+                CapabilityStatus::Unsupported {
+                    reason: "custom utility exceeds AST depth or node resource budget",
+                    suggestion: "simplify the custom utility AST within ZenUI's depth and node limits",
+                },
+            ));
+        }
         let Some(mut compiled) = self.compile_candidate(raw) else {
             return Ok(None);
         };

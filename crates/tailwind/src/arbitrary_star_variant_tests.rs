@@ -613,3 +613,466 @@ fn current_single_source_lowering_enforces_three_way_parity_and_zero_silent_drop
         assert!(matches!(low_err, crate::lower::LowerError::Parse(_)));
     }
 }
+
+#[test]
+fn current_enforces_at_root_empty_branch_and_per_candidate_resource_budget_parity() {
+    use zenui_style::cascade::{
+        CapabilityError, CapabilityStatus, Environment, Facts, Inherited, NodeFacts, Resolve,
+        StyleLayers,
+    };
+
+    use crate::order::AstNode;
+
+    let assert_all_four_unsupported = |ds: &mut DesignSystem, cand: &str| {
+        let compiled = ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("`{cand}` should compile in FULL_CASCADE"));
+        assert!(
+            matches!(
+                compiled
+                    .check_capability(CapabilityMatrix::CURRENT)
+                    .expect_err("check_capability must reject")
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "check_capability(`{cand}`) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                ds.compile_checked(cand, CapabilityMatrix::CURRENT)
+                    .expect_err("compile_checked must reject")
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "compile_checked(`{cand}`) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                ds.compile_candidates_checked(&[cand], CapabilityMatrix::CURRENT)
+                    .expect_err("compile_candidates_checked must reject")
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "compile_candidates_checked(`{cand}`) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                ds.lower_candidates_checked(&[cand], CapabilityMatrix::CURRENT)
+                    .expect_err("lower_candidates_checked must reject"),
+                crate::lower::LowerError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
+            ),
+            "lower_candidates_checked(`{cand}`) must return Capability(Unsupported)"
+        );
+    };
+
+    // 1. `AstNode::AtRoot` rejects non-`@property` / empty children while preserving `@keyframes` S06
+    //    and allowing nested `AtRoot([AtRoot([@property])])`.
+    let mut ds = DesignSystem::new();
+    let prop_ok = AstNode::at_rule(
+        "@property",
+        "--ok-root-color",
+        vec![
+            AstNode::decl("syntax", "\"<color>\""),
+            AstNode::decl("inherits", "false"),
+            AstNode::decl("initial-value", "#ff0000"),
+        ],
+    );
+    ds.register_static_utility(
+        "atroot-rule",
+        vec![AstNode::at_root(vec![AstNode::rule(
+            "view",
+            vec![AstNode::decl("display", "flex")],
+        )])],
+    );
+    ds.register_static_utility(
+        "atroot-decl",
+        vec![AstNode::at_root(vec![AstNode::decl("display", "flex")])],
+    );
+    ds.register_static_utility(
+        "atroot-media",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@media",
+            "(width >= 1px)",
+            vec![AstNode::rule(
+                ".foo",
+                vec![AstNode::decl("display", "flex")],
+            )],
+        )])],
+    );
+    ds.register_static_utility(
+        "atroot-supports",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@supports",
+            "(display: flex)",
+            vec![AstNode::decl("display", "flex")],
+        )])],
+    );
+    ds.register_static_utility("atroot-empty", vec![AstNode::at_root(vec![])]);
+    ds.register_static_utility(
+        "atroot-nested-empty",
+        vec![AstNode::at_root(vec![AstNode::at_root(vec![])])],
+    );
+    ds.register_static_utility(
+        "atroot-mixed-prop-media",
+        vec![AstNode::at_root(vec![
+            prop_ok.clone(),
+            AstNode::at_rule(
+                "@media",
+                "(width >= 1px)",
+                vec![AstNode::rule(
+                    ".foo",
+                    vec![AstNode::decl("display", "flex")],
+                )],
+            ),
+        ])],
+    );
+    ds.register_static_utility(
+        "atroot-keyframes",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@keyframes",
+            "spin2",
+            vec![],
+        )])],
+    );
+    ds.register_static_utility(
+        "atroot-nested-prop",
+        vec![AstNode::at_root(vec![AstNode::at_root(vec![
+            prop_ok.clone(),
+        ])])],
+    );
+    for bad in [
+        "atroot-rule",
+        "atroot-decl",
+        "atroot-media",
+        "atroot-supports",
+        "atroot-empty",
+        "atroot-nested-empty",
+        "atroot-mixed-prop-media",
+    ] {
+        assert_all_four_unsupported(&mut ds, bad);
+    }
+    let kf_err = ds
+        .compile_checked("atroot-keyframes", CapabilityMatrix::CURRENT)
+        .expect_err("@keyframes in AtRoot must remain Deferred S06");
+    assert!(matches!(
+        kf_err.status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    let kf_low = ds
+        .lower_candidates_checked(&["atroot-keyframes"], CapabilityMatrix::CURRENT)
+        .expect_err("@keyframes in AtRoot must fail lower_candidates_checked");
+    assert!(matches!(
+        kf_low,
+        crate::lower::LowerError::Capability(CapabilityError {
+            status: CapabilityStatus::Deferred { step: "S06", .. },
+            ..
+        })
+    ));
+    assert!(
+        ds.compile_checked("atroot-nested-prop", CapabilityMatrix::CURRENT)
+            .expect("nested AtRoot @property passes")
+            .is_some()
+    );
+    let nested_prop_lowered = ds
+        .lower_candidates_checked(&["atroot-nested-prop"], CapabilityMatrix::CURRENT)
+        .expect("nested AtRoot @property lowers");
+    assert_eq!(nested_prop_lowered.sheet.property_count(), 1);
+
+    // 2. `Declaration { value: None }`, `--tw-sort`-only rules, and oversized `--tw-*` internal slot values.
+    ds.register_static_utility("u-empty-decl", vec![AstNode::empty_decl("color")]);
+    ds.register_static_utility(
+        "u-empty-decl-deferred",
+        vec![AstNode::empty_decl("backdrop-filter")],
+    );
+    ds.register_static_utility(
+        "u-rule-empty-decl",
+        vec![AstNode::rule(
+            "view:has(&)",
+            vec![AstNode::empty_decl("color")],
+        )],
+    );
+    ds.register_static_utility("u-only-sort", vec![AstNode::decl("--tw-sort", "0")]);
+    ds.register_static_utility(
+        "u-rule-only-sort",
+        vec![AstNode::rule(
+            "view:has(&)",
+            vec![AstNode::decl("--tw-sort", "0")],
+        )],
+    );
+    ds.register_static_utility(
+        "u-huge-tw-ease",
+        vec![AstNode::decl(
+            "--tw-ease",
+            format!("cubic-bezier(0.1, 0.2, 0.3, 0.4{})", " ".repeat(66_000)),
+        )],
+    );
+    for bad in [
+        "u-empty-decl",
+        "u-empty-decl-deferred",
+        "u-rule-empty-decl",
+        "[&_>_text]:u-rule-only-sort",
+        "u-huge-tw-ease",
+    ] {
+        assert_all_four_unsupported(&mut ds, bad);
+    }
+    assert!(
+        !ds.compile_candidates(&["u-empty-decl"]).is_empty(),
+        "FULL_CASCADE compile_candidates keeps property-sort empty_decl fixture support"
+    );
+
+    // 3. Declaration-less `Rule`/`AtRule` custom utilities validate outer selectors/at-rules before
+    //    committing hoisted `@property`, and dead `@supports` containers prune cleanly.
+    let prop_root = AstNode::at_root(vec![prop_ok]);
+    ds.register_static_utility(
+        "u-rule-prop",
+        vec![AstNode::rule("&", vec![prop_root.clone()])],
+    );
+    ds.register_static_utility(
+        "u-has-rule-prop",
+        vec![AstNode::rule("view:has(&)", vec![prop_root.clone()])],
+    );
+    ds.register_static_utility(
+        "u-media-prop",
+        vec![AstNode::at_rule(
+            "@media",
+            "(width >= 10px)",
+            vec![prop_root],
+        )],
+    );
+    ds.register_static_utility("u-empty-rule", vec![AstNode::rule("&", vec![])]);
+    ds.register_static_utility(
+        "u-empty-rule-dead-supports",
+        vec![AstNode::rule(
+            "view:has(&)",
+            vec![AstNode::at_rule(
+                "@supports",
+                "(display: block)",
+                vec![AstNode::decl("display", "flex")],
+            )],
+        )],
+    );
+    ds.register_static_utility(
+        "u-media-empty-rule-dead-supports",
+        vec![AstNode::at_rule(
+            "@media",
+            "(width >= 10px)",
+            vec![AstNode::rule(
+                "view:has(&)",
+                vec![AstNode::at_rule(
+                    "@supports",
+                    "(display: block)",
+                    vec![AstNode::decl("display", "flex")],
+                )],
+            )],
+        )],
+    );
+    for bad in [
+        "[&_>_view]:[view:has(:is(&))]:u-rule-prop",
+        "[&_>_view]:[view:not(:is(&))]:u-rule-prop",
+        "group-hover:[*view:has(&)]:u-rule-prop",
+        "[view&]:[view&]:u-rule-prop",
+        "[&_>_view,&.b]:[view:has(&)]:u-rule-prop",
+        "[&_>_text]:u-has-rule-prop",
+        "[&_>_text]:u-empty-rule-dead-supports",
+    ] {
+        assert_all_four_unsupported(&mut ds, bad);
+    }
+    for ok_prop_cand in [
+        "hover:u-rule-prop",
+        "hover:u-has-rule-prop",
+        "hover:u-media-prop",
+    ] {
+        assert!(
+            ds.compile_checked(ok_prop_cand, CapabilityMatrix::CURRENT)
+                .expect("valid variant + hoisted @property passes")
+                .is_some()
+        );
+        let lowered = ds
+            .lower_candidates_checked(&[ok_prop_cand], CapabilityMatrix::CURRENT)
+            .expect("valid variant + hoisted @property lowers");
+        assert_eq!(lowered.sheet.rule_count(), 0);
+        assert_eq!(lowered.sheet.property_count(), 1);
+    }
+    for dead_container in [
+        "u-empty-rule-dead-supports",
+        "u-media-empty-rule-dead-supports",
+    ] {
+        let compiled = ds
+            .compile_checked(dead_container, CapabilityMatrix::CURRENT)
+            .expect("dead @supports container passes")
+            .expect("known utility");
+        assert!(
+            compiled.is_empty(),
+            "`{dead_container}` must prune empty containers after removing inactive @supports"
+        );
+        assert!(
+            ds.compile_candidates_checked(&[dead_container], CapabilityMatrix::CURRENT)
+                .expect("batch checked")
+                .is_empty()
+        );
+        let lowered = ds
+            .lower_candidates_checked(&[dead_container], CapabilityMatrix::CURRENT)
+            .expect("lowered dead container");
+        assert_eq!(
+            (lowered.sheet.rule_count(), lowered.sheet.property_count()),
+            (0, 0)
+        );
+    }
+    let fc_prop = ds
+        .lower_candidates(&["[&_>_text]:u-has-rule-prop"])
+        .expect("FULL_CASCADE continues hoisting @property");
+    assert_eq!(fc_prop.sheet.property_count(), 1);
+
+    // 4. Per-candidate resource-budget parity (`MAX_BLOCK_DEPTH = 32`, interner byte caps,
+    //    `MAX_LOWERED_SELECTOR_BYTES`, and over-budget custom utility ASTs).
+    let mut deep_media = vec![AstNode::decl("display", "flex")];
+    for _ in 0..33 {
+        deep_media = vec![AstNode::at_rule("@media", "(width >= 1px)", deep_media)];
+    }
+    ds.register_static_utility("u-media-33", deep_media);
+    let sm33_flex = format!("{}flex", "sm:".repeat(33));
+    let sm32_container = format!("{}container", "sm:".repeat(32));
+    let hover33_flex = format!("{}flex", "hover:".repeat(33));
+    let sm32_media_prop = format!("{}u-media-prop", "sm:".repeat(32));
+    let sm33_empty_rule = format!("{}u-empty-rule", "sm:".repeat(33));
+    let sm33_only_sort = format!("{}u-only-sort", "sm:".repeat(33));
+    let long_tw_sort = format!("[--tw-sort:{}]", "a".repeat(17_000));
+    for over_budget in [
+        sm33_flex.as_str(),
+        sm32_container.as_str(),
+        hover33_flex.as_str(),
+        "u-media-33",
+        sm32_media_prop.as_str(),
+        sm33_empty_rule.as_str(),
+        sm33_only_sort.as_str(),
+        long_tw_sort.as_str(),
+    ] {
+        let compiled = ds
+            .compile_candidate(over_budget)
+            .unwrap_or_else(|| panic!("`{over_budget}` should compile"));
+        assert!(matches!(
+            compiled
+                .check_capability(CapabilityMatrix::CURRENT)
+                .expect_err("check_capability must reject over-budget candidate")
+                .status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+        assert!(matches!(
+            ds.compile_checked(over_budget, CapabilityMatrix::CURRENT)
+                .expect_err("compile_checked must reject over-budget candidate")
+                .status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+        assert!(matches!(
+            ds.compile_candidates_checked(&[over_budget], CapabilityMatrix::CURRENT)
+                .expect_err("compile_candidates_checked must reject over-budget candidate")
+                .status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+        assert!(matches!(
+            ds.lower_candidates_checked(&[over_budget], CapabilityMatrix::CURRENT)
+                .expect_err("lower_candidates_checked must preserve LowerError::Parse"),
+            crate::lower::LowerError::Parse(_)
+        ));
+    }
+
+    // Exact boundary `sm:`×32 + `flex` passes all 4 entry points and resolves under `Environment::new()`.
+    let sm32_flex = format!("{}flex", "sm:".repeat(32));
+    assert!(
+        ds.compile_checked(&sm32_flex, CapabilityMatrix::CURRENT)
+            .expect("32 nested @media meets MAX_BLOCK_DEPTH")
+            .is_some()
+    );
+    let sm32_lowered = ds
+        .lower_candidates_checked(&[sm32_flex.as_str()], CapabilityMatrix::CURRENT)
+        .expect("32 nested @media lowers");
+    assert_eq!(sm32_lowered.sheet.rule_count(), 1);
+    let env = Environment::new();
+    let tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&sm32_lowered.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class(&sm32_flex)),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("32 nested @media resolves under CURRENT");
+    assert_eq!(tr.computed_value("display"), "flex");
+
+    // Interner name/value/encoded-key byte limits fail consistently across all 4 Tailwind entry points.
+    let long_custom_cand = format!("[--{}:1px]", "a".repeat(1_100));
+    let huge_var_cand = format!("w-[var(--x,{})]", "y".repeat(66_000));
+    ds.register_static_utility(
+        "u-huge-custom-val",
+        vec![AstNode::decl("--x", "z".repeat(66_000))],
+    );
+    ds.register_static_utility(
+        "u-encoded-overflow",
+        vec![AstNode::decl("--x", "1 ".repeat(15_000))],
+    );
+    ds.register_static_utility(
+        "u-at-prop-long-name",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            format!("--{}", "a".repeat(1_100)),
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "1px"),
+            ],
+        )])],
+    );
+    ds.register_static_utility(
+        "u-at-prop-huge-init",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            "--huge-init",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "x".repeat(66_000)),
+            ],
+        )])],
+    );
+    for bad in [
+        long_custom_cand.as_str(),
+        huge_var_cand.as_str(),
+        "u-huge-custom-val",
+        "u-encoded-overflow",
+        "u-at-prop-long-name",
+        "u-at-prop-huge-init",
+    ] {
+        assert_all_four_unsupported(&mut ds, bad);
+    }
+
+    // Over-budget custom utility AST fails closed in `compile_checked` / `compile_candidates_checked`
+    // while preserving `LowerError::Parse` in `lower_candidates_checked`.
+    let mut deep_ast = vec![AstNode::decl("display", "flex")];
+    for _ in 0..65 {
+        deep_ast = vec![AstNode::rule("&", deep_ast)];
+    }
+    ds.register_static_utility("u-ast-depth-65", deep_ast);
+    assert!(ds.compile_candidate("u-ast-depth-65").is_none());
+    assert!(matches!(
+        ds.compile_checked("u-ast-depth-65", CapabilityMatrix::CURRENT)
+            .expect_err("compile_checked must reject over-budget custom utility AST")
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        ds.compile_candidates_checked(&["u-ast-depth-65"], CapabilityMatrix::CURRENT)
+            .expect_err("compile_candidates_checked must reject over-budget custom utility AST")
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        ds.lower_candidates_checked(&["u-ast-depth-65"], CapabilityMatrix::CURRENT)
+            .expect_err("lower_candidates_checked must preserve LowerError::Parse"),
+        crate::lower::LowerError::Parse(_)
+    ));
+}

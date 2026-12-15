@@ -211,3 +211,153 @@ fn lowered_selector_gate_accepts_positive_top_level_and_closed_primitives_while_
         })
     ));
 }
+
+#[test]
+fn deterministic_intern_limits_stay_consistent_across_capability_checks_and_parse_apis() {
+    use super::InlineDecl;
+
+    let long_name = format!("--{}", "a".repeat(1_100));
+    let exact_name = format!("--{}", "a".repeat(1_022));
+    let huge_val = "x".repeat(66_000);
+    let encoded_overflow_val = "1 ".repeat(15_000);
+    let huge_var_val = format!("var(--x, {})", "y".repeat(66_000));
+
+    // 1. Exact boundary 1,024-byte custom property name passes across all entry points.
+    assert_eq!(exact_name.len(), 1_024);
+    assert!(
+        CapabilityMatrix::CURRENT
+            .property_name_status(&exact_name)
+            .is_supported()
+    );
+    CapabilityMatrix::CURRENT
+        .check_declaration_css(&exact_name, "1px")
+        .expect("1024-byte custom name passes check_declaration_css");
+    CompiledSheet::parse_css(
+        &format!("view {{ {exact_name}: 1px; }}"),
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("1024-byte custom name passes parse_css");
+
+    // 2. Oversized custom property name (> 1,024 bytes) fails consistently across all entry points.
+    assert!(matches!(
+        CapabilityMatrix::CURRENT.property_name_status(&long_name),
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_declaration_css(&long_name, "1px")
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css(&long_name, "1px")
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css(&format!("{long_name}: 1px"))
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(&format!("view {{ {long_name}: 1px; }}"))
+            .is_err()
+    );
+    assert!(
+        CompiledSheet::parse_css(
+            &format!("view {{ {long_name}: 1px; }}"),
+            CapabilityMatrix::CURRENT,
+        )
+        .is_err()
+    );
+    assert!(
+        InlineDecl::parse_css(&format!("{long_name}: 1px"), CapabilityMatrix::CURRENT).is_err()
+    );
+    assert!(
+        !CapabilityMatrix::CURRENT
+            .evaluate_supports_css(&format!("({long_name}: 1px)"))
+            .expect("valid supports syntax")
+    );
+
+    // 3. Oversized custom/standard/encoded-key values fail consistently across all entry points.
+    for (prop, val) in [
+        ("--ok", huge_val.as_str()),
+        ("--ok", encoded_overflow_val.as_str()),
+        ("width", huge_var_val.as_str()),
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_declaration_css(prop, val)
+                .is_err(),
+            "check_declaration_css(`{prop}`, len={}) must reject",
+            val.len()
+        );
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .check_declaration_css(prop, val)
+                .is_err(),
+            "FULL_CASCADE check_declaration_css(`{prop}`, len={}) must reject",
+            val.len()
+        );
+        let inline = format!("{prop}: {val}");
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_inline_style_css(&inline)
+                .is_err()
+        );
+        assert!(InlineDecl::parse_css(&inline, CapabilityMatrix::CURRENT).is_err());
+        let sheet_css = format!("view {{ {prop}: {val}; }}");
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(&sheet_css)
+                .is_err()
+        );
+        assert!(CompiledSheet::parse_css(&sheet_css, CapabilityMatrix::CURRENT).is_err());
+        assert!(
+            !CapabilityMatrix::CURRENT
+                .evaluate_supports_css(&format!("({prop}: {val})"))
+                .expect("valid supports syntax")
+        );
+    }
+
+    // 4. `@property` oversized name and oversized initial-value fail consistently.
+    let prop_long_name_css =
+        format!("@property {long_name} {{ syntax: \"*\"; inherits: false; initial-value: 1px; }}");
+    let prop_huge_init_css = format!(
+        "@property --huge-init {{ syntax: \"*\"; inherits: false; initial-value: {huge_val}; }}"
+    );
+    for css in [&prop_long_name_css, &prop_huge_init_css] {
+        assert!(
+            CapabilityMatrix::CURRENT.check_stylesheet_css(css).is_err(),
+            "check_stylesheet_css must reject oversized @property"
+        );
+        assert!(
+            CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).is_err(),
+            "parse_css(CURRENT) must reject oversized @property"
+        );
+    }
+    let mut b1 = SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+    assert!(
+        b1.push_lowered_property(
+            &long_name,
+            &[
+                ("syntax".to_owned(), "\"*\"".to_owned()),
+                ("inherits".to_owned(), "false".to_owned()),
+                ("initial-value".to_owned(), "1px".to_owned()),
+            ],
+        )
+        .is_err()
+    );
+    let mut b2 = SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+    assert!(
+        b2.push_lowered_property(
+            "--huge-init",
+            &[
+                ("syntax".to_owned(), "\"*\"".to_owned()),
+                ("inherits".to_owned(), "false".to_owned()),
+                ("initial-value".to_owned(), huge_val),
+            ],
+        )
+        .is_err()
+    );
+}

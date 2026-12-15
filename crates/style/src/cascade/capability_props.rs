@@ -28,6 +28,16 @@ pub(crate) fn check_full_cascade_property_and_value(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     if PropertyId::is_valid_custom_name(property) {
+        super::value::check_decl_deterministic_intern_limits(property, None, value, raw_value)
+            .map_err(|reason| {
+                CapabilityError::new(
+                    property,
+                    CapabilityStatus::Unsupported {
+                        reason,
+                        suggestion: "shorten the custom property name or value within ZenUI's size limits",
+                    },
+                )
+            })?;
         zenui_css::value::validate_declaration_value_str(raw_value, false, true).map_err(|_| {
             CapabilityError::new(
                 property,
@@ -66,7 +76,16 @@ pub(crate) fn check_full_cascade_property_and_value(
             },
         ));
     }
-    Ok(())
+    super::value::check_decl_deterministic_intern_limits(property, Some(std_prop), value, raw_value)
+        .map_err(|reason| {
+            CapabilityError::new(
+                property,
+                CapabilityStatus::Unsupported {
+                    reason,
+                    suggestion: "shorten the declaration value within ZenUI's size limits",
+                },
+            )
+        })
 }
 
 /// 标准属性在 S01 生产档位下的静态能力映射（严格对齐 S01 引擎核心与 ADR 0073–0079 路线图）。
