@@ -10,7 +10,7 @@ use super::calc_eval_ops::{
     EXP_DEG, EXP_ZERO, HINT_PX, add_qty, combine_deferred_final_args, div_qty, eval_atan2_deferred,
     is_valid_category, is_valid_final_exps, linear_compound_to_deferred, linear_to_deferred,
     mul_qty, neg_qty, normalize_deferred_dims, normalize_final_qty, pct_unit_node, px_unit_node,
-    scalar_compound_to_deferred,
+    scalar_compound_to_deferred, sub_qty,
 };
 use super::computed::{ComputedLineHeight, LineHeightExact};
 use super::types::{
@@ -134,8 +134,22 @@ pub(crate) fn css_sin_deg(d: f64) -> f64 {
         1.0
     } else if rem == 270.0 {
         -1.0
-    } else {
+    } else if rem <= 45.0 {
         rem.to_radians().sin()
+    } else if rem < 90.0 {
+        (90.0 - rem).to_radians().cos()
+    } else if rem <= 135.0 {
+        (rem - 90.0).to_radians().cos()
+    } else if rem < 180.0 {
+        (180.0 - rem).to_radians().sin()
+    } else if rem <= 225.0 {
+        -((rem - 180.0).to_radians().sin())
+    } else if rem < 270.0 {
+        -((270.0 - rem).to_radians().cos())
+    } else if rem <= 315.0 {
+        -((rem - 270.0).to_radians().cos())
+    } else {
+        -((360.0 - rem).to_radians().sin())
     }
 }
 
@@ -143,35 +157,35 @@ pub(crate) fn css_cos_deg(d: f64) -> f64 {
     if !d.is_finite() {
         return f64::NAN;
     }
-    let rem = d.rem_euclid(360.0);
-    if rem == 0.0 || rem == 360.0 {
-        1.0
-    } else if rem == 90.0 || rem == 270.0 {
-        0.0
-    } else if rem == 180.0 {
-        -1.0
-    } else {
-        rem.to_radians().cos()
-    }
+    css_sin_deg(d + 90.0)
 }
 
 pub(crate) fn css_tan_deg(d: f64) -> f64 {
     if !d.is_finite() {
         return f64::NAN;
     }
-    let rem = d.rem_euclid(360.0);
-    if rem == 0.0 || rem == 180.0 || rem == 360.0 {
+    let rem = d.rem_euclid(180.0);
+    if rem == 0.0 || rem == 180.0 {
         0.0
-    } else if rem == 45.0 || rem == 225.0 {
+    } else if rem == 45.0 {
         1.0
-    } else if rem == 135.0 || rem == 315.0 {
+    } else if rem == 135.0 {
         -1.0
     } else if rem == 90.0 {
-        f64::INFINITY
-    } else if rem == 270.0 {
-        f64::NEG_INFINITY
-    } else {
+        let full = d.rem_euclid(360.0);
+        if full == 270.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    } else if rem < 45.0 {
         rem.to_radians().tan()
+    } else if rem < 90.0 {
+        1.0 / (90.0 - rem).to_radians().tan()
+    } else if rem < 135.0 {
+        -1.0 / (rem - 90.0).to_radians().tan()
+    } else {
+        -((180.0 - rem).to_radians().tan())
     }
 }
 
@@ -594,9 +608,9 @@ fn eval_calc_expr_inner(
             eval_calc_expr_inner(a, ctx, percent_as_deg, next_depth)?,
             eval_calc_expr_inner(b, ctx, percent_as_deg, next_depth)?,
         ),
-        CalcExpr::Sub(a, b) => add_qty(
+        CalcExpr::Sub(a, b) => sub_qty(
             eval_calc_expr_inner(a, ctx, percent_as_deg, next_depth)?,
-            neg_qty(eval_calc_expr_inner(b, ctx, percent_as_deg, next_depth)?),
+            eval_calc_expr_inner(b, ctx, percent_as_deg, next_depth)?,
         ),
         CalcExpr::Mul(a, b) => mul_qty(
             eval_calc_expr_inner(a, ctx, percent_as_deg, next_depth)?,

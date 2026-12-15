@@ -155,6 +155,14 @@ pub enum ElementSelector {
     Universal,
     /// 元素标签名（特异性 `(0, 0, 1)`）。
     Tag(String),
+    /// 任意命名空间通配符 `*|*`（特异性 0，匹配全部元素）。
+    AnyNamespaceUniversal,
+    /// 任意命名空间元素标签 `*|tag`（特异性 `(0, 0, 1)`，按标签名匹配）。
+    AnyNamespaceTag(String),
+    /// 空命名空间通配符 `|*`（特异性 0，永不匹配 HTML 元素）。
+    NoNamespaceUniversal,
+    /// 空命名空间元素标签 `|tag`（特异性 `(0, 0, 1)`，永不匹配 HTML 元素）。
+    NoNamespaceTag(String),
 }
 
 /// 复合选择器内的简单选择器。
@@ -184,9 +192,23 @@ pub enum AttrCaseSensitivity {
     Sensitive,
 }
 
+/// 属性选择器的命名空间前缀（CSS Selectors Level 4）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttrNamespace {
+    /// 未写前缀 `[attr]`（匹配无命名空间属性，包含全部 HTML 属性）。
+    #[default]
+    Default,
+    /// 任意命名空间前缀 `[*|attr]`（匹配任意命名空间与无命名空间属性）。
+    Any,
+    /// 显式空命名空间前缀 `[|attr]`（匹配无命名空间属性，包含全部 HTML 属性）。
+    None,
+}
+
 /// 属性选择器。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AttributeSelector {
+    /// 命名空间前缀（默认、`*|` 或 `|`）。
+    pub namespace: AttrNamespace,
     /// 属性名。
     pub name: String,
     /// 可选值匹配器；`None` 表示仅检查属性存在。
@@ -549,10 +571,10 @@ pub(crate) fn parse_nested_selector_list_tokens(
     Ok(out)
 }
 
-struct SelectorParser<'a> {
-    tokens: &'a [SpannedToken],
-    pos: usize,
-    profile: SelectorProfile,
+pub(crate) struct SelectorParser<'a> {
+    pub(crate) tokens: &'a [SpannedToken],
+    pub(crate) pos: usize,
+    pub(crate) profile: SelectorProfile,
     disallow_has: bool,
     compound_only: bool,
     depth: usize,
@@ -636,24 +658,24 @@ impl<'a> SelectorParser<'a> {
         }
     }
 
-    fn peek(&self) -> Option<&'a SpannedToken> {
+    pub(crate) fn peek(&self) -> Option<&'a SpannedToken> {
         self.tokens.get(self.pos)
     }
 
-    fn current_offset(&self) -> usize {
+    pub(crate) fn current_offset(&self) -> usize {
         self.peek()
             .map(|t| t.span.offset)
             .or_else(|| self.tokens.last().map(|t| t.span.offset + t.span.len))
             .unwrap_or(0)
     }
 
-    fn bump(&mut self) -> Option<&'a SpannedToken> {
+    pub(crate) fn bump(&mut self) -> Option<&'a SpannedToken> {
         let tok = self.tokens.get(self.pos)?;
         self.pos += 1;
         Some(tok)
     }
 
-    fn skip_ws(&mut self) -> bool {
+    pub(crate) fn skip_ws(&mut self) -> bool {
         let mut skipped = false;
         while matches!(
             self.peek(),
@@ -748,38 +770,11 @@ impl<'a> SelectorParser<'a> {
 
     fn parse_compound(&mut self) -> Result<CompoundSelector, ParseError> {
         let start = self.current_offset();
-        let mut element = None;
+        // 可选前导元素类型、`*` 或命名空间前缀（不能出现在 `&` 或其他简单选择器之后）。
+        let element = self.parse_leading_element_selector()?;
         let mut simples = Vec::new();
         let mut pseudo_element = None;
         let mut pseudo_chain_depth = 0usize;
-
-        // 可选前导元素类型或 `*`（不能出现在 `&` 或其他简单选择器之后）。
-        if let Some(tok) = self.peek() {
-            match &tok.token {
-                CssToken::Delim('*') => {
-                    self.pos += 1;
-                    element = Some(ElementSelector::Universal);
-                }
-                CssToken::Ident(tag) => {
-                    let lower = tag.to_ascii_lowercase();
-                    if self.profile == SelectorProfile::Restricted
-                        && !ZENUI_ELEMENTS.contains(&lower.as_str())
-                    {
-                        return Err(ParseError::new(
-                            format!("unsupported element selector `{tag}`"),
-                            tok.span.offset,
-                        )
-                        .with_suggestion(
-                            "use a ZenUI intrinsic (`view`, `text`, `button`, `checkbox`, \
-                             `text-input`, `icon`, `image`, `overlay`, `form`) or a class/data selector",
-                        ));
-                    }
-                    self.pos += 1;
-                    element = Some(ElementSelector::Tag(lower));
-                }
-                _ => {}
-            }
-        }
 
         while let Some(tok) = self.peek() {
             match &tok.token {
@@ -911,130 +906,6 @@ impl<'a> SelectorParser<'a> {
             element,
             simples,
             pseudo_element,
-        })
-    }
-
-    fn parse_attribute(&mut self) -> Result<AttributeSelector, ParseError> {
-        let start = self.current_offset();
-        self.pos += 1; // `[`
-        self.skip_ws();
-        let Some(SpannedToken {
-            token: CssToken::Ident(name),
-            ..
-        }) = self.bump()
-        else {
-            return Err(ParseError::new(
-                "expected attribute name after `[`",
-                self.current_offset(),
-            ));
-        };
-        let name = name.clone();
-        self.skip_ws();
-        if matches!(
-            self.peek(),
-            Some(SpannedToken {
-                token: CssToken::RightBracket,
-                ..
-            })
-        ) {
-            self.pos += 1;
-            return Ok(AttributeSelector {
-                name,
-                matcher: None,
-                case_sensitivity: AttrCaseSensitivity::Default,
-            });
-        }
-        let op_offset = self.current_offset();
-        let op = match self.bump().map(|t| &t.token) {
-            Some(CssToken::Delim('=')) => "=",
-            Some(CssToken::Delim(c @ ('~' | '^' | '$' | '*'))) => {
-                if !matches!(self.bump().map(|t| &t.token), Some(CssToken::Delim('='))) {
-                    return Err(ParseError::new(
-                        format!("expected `=` after `{c}` in attribute selector"),
-                        op_offset,
-                    ));
-                }
-                match c {
-                    '~' => "~=",
-                    '^' => "^=",
-                    '$' => "$=",
-                    '*' => "*=",
-                    _ => unreachable!(),
-                }
-            }
-            Some(CssToken::Delim('|')) => {
-                if self.profile == SelectorProfile::Restricted {
-                    return Err(ParseError::new(
-                        "attribute matcher `|=` is not supported",
-                        op_offset,
-                    )
-                    .with_suggestion("use exact `=` or prefix `^=` matching"));
-                }
-                if !matches!(self.bump().map(|t| &t.token), Some(CssToken::Delim('='))) {
-                    return Err(ParseError::new(
-                        "expected `=` after `|` in attribute selector",
-                        op_offset,
-                    ));
-                }
-                "|="
-            }
-            _ => {
-                return Err(ParseError::new(
-                    "expected attribute matcher (`=`, `~=`, `^=`, `$=`, `*=`) or `]`",
-                    op_offset,
-                ));
-            }
-        };
-        self.skip_ws();
-        let val = match self.bump().map(|t| &t.token) {
-            Some(CssToken::String(s) | CssToken::Ident(s)) => s.clone(),
-            _ => {
-                return Err(ParseError::new(
-                    "expected attribute value string or identifier",
-                    self.current_offset(),
-                ));
-            }
-        };
-        self.skip_ws();
-        let mut case_sensitivity = AttrCaseSensitivity::Default;
-        if let Some(SpannedToken {
-            token: CssToken::Ident(flag),
-            span,
-        }) = self.peek()
-        {
-            if flag.eq_ignore_ascii_case("i") {
-                case_sensitivity = AttrCaseSensitivity::Insensitive;
-                self.pos += 1;
-            } else if flag.eq_ignore_ascii_case("s") {
-                case_sensitivity = AttrCaseSensitivity::Sensitive;
-                self.pos += 1;
-            } else {
-                return Err(ParseError::new(
-                    format!("unknown attribute selector flag `{flag}`"),
-                    span.offset,
-                ));
-            }
-            self.skip_ws();
-        }
-        if !matches!(self.bump().map(|t| &t.token), Some(CssToken::RightBracket)) {
-            return Err(ParseError::new(
-                "unterminated attribute selector: expected `]`",
-                start,
-            ));
-        }
-        let matcher = Some(match op {
-            "=" => AttrMatcher::Exact(val),
-            "~=" => AttrMatcher::Includes(val),
-            "^=" => AttrMatcher::Prefix(val),
-            "$=" => AttrMatcher::Suffix(val),
-            "*=" => AttrMatcher::Substring(val),
-            "|=" => AttrMatcher::DashMatch(val),
-            _ => unreachable!(),
-        });
-        Ok(AttributeSelector {
-            name,
-            matcher,
-            case_sensitivity,
         })
     }
 

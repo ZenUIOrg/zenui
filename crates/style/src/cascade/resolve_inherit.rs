@@ -1057,6 +1057,12 @@ pub(crate) fn copy_property_from_parent(
         | P::BorderBlockEndColor
         | P::Background
         | P::BoxDecorationBreak
+        | P::WebkitBoxDecorationBreak
+        | P::Perspective
+        | P::PerspectiveOrigin
+        | P::TransformStyle
+        | P::TransformBox
+        | P::BackfaceVisibility
         | P::BackgroundPosition
         | P::MaskImage
         | P::MaskComposite

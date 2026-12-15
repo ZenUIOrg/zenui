@@ -57,6 +57,16 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
             let cs = CascadeSystemColor::from_css(*sys);
             Some(EvaluatedColor::System(cs, ctx.system_colors.get(cs)))
         }
+        CssColor::WebkitLink { active, .. } => {
+            let is_dark = ctx.used_color_scheme == ColorSchemePref::Dark;
+            let rgba = match (*active, is_dark) {
+                (false, false) => ColorRgba::new(0, 0, 238, 255),
+                (false, true) => ColorRgba::new(158, 158, 255, 255),
+                (true, false) => ColorRgba::new(255, 0, 0, 255),
+                (true, true) => ColorRgba::new(255, 158, 158, 255),
+            };
+            Some(EvaluatedColor::from_rgba8(rgba))
+        }
         CssColor::Rgb { r, g, b, alpha } => {
             let rv = eval_channel_01(r, 255.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
             let gv = eval_channel_01(g, 255.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
@@ -968,6 +978,7 @@ fn eval_color_mix(
         Some((interp_alpha * alpha_mult).clamp(0.0, 1.0))
     };
 
+    let (p1_eff, p2_eff) = if sum == 0.0 { (0.5, 0.5) } else { (p1, p2) };
     let mut out = [None; 3];
     for i in 0..3 {
         if both_missing[i] {
@@ -978,6 +989,20 @@ fn eval_color_mix(
         let v2 = comps2[i].unwrap_or(0.0);
         let val = if Some(i) == hue_idx {
             interpolate_hue(v1, v2, w2, method)
+        } else if space == ColorSpace::Srgb {
+            // sRGB 在 255 尺度按未归一化权重做精确有理插值，避免 `18/255` 等分数双舍入导致中点 `.5` 下偏 1 字节。
+            let b1 = v1 * 255.0;
+            let b2 = v2 * 255.0;
+            if alpha_both_missing {
+                ((p1_eff * b1 + p2_eff * b2) / (p1_eff + p2_eff)) / 255.0
+            } else {
+                let denom = p1_eff * a1 + p2_eff * a2;
+                if denom <= 1e-12 {
+                    0.0
+                } else {
+                    ((p1_eff * a1 * b1 + p2_eff * a2 * b2) / denom) / 255.0
+                }
+            }
         } else if alpha_both_missing {
             w1 * v1 + w2 * v2
         } else if interp_alpha <= 1e-12 {

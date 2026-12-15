@@ -255,6 +255,7 @@ pub(crate) fn canonical_physical_prop(
 ) -> StandardProperty {
     match map_logical_longhand(prop, dir) {
         StandardProperty::WebkitUserSelect => StandardProperty::UserSelect,
+        StandardProperty::WebkitBoxDecorationBreak => StandardProperty::BoxDecorationBreak,
         other => other,
     }
 }
@@ -384,7 +385,10 @@ pub(crate) fn shorthand_targets(
                 !p.is_shorthand()
                     && !p.is_logical()
                     && !p.is_rejected_in_full_cascade()
-                    && !matches!(*p, P::Direction | P::WebkitUserSelect)
+                    && !matches!(
+                        *p,
+                        P::Direction | P::WebkitUserSelect | P::WebkitBoxDecorationBreak
+                    )
             })
             .collect(),
         P::Padding => vec![

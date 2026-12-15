@@ -471,6 +471,20 @@ pub(crate) fn is_valid_physical_longhand(
             3 => normalize_position_1_or_2(&items[..2]).is_some() && is_len(&items[2], false),
             _ => false,
         }),
+        P::Perspective => kw(v, &["none"]) || is_len(v, true),
+        P::PerspectiveOrigin => is_valid_position_value(v),
+        P::TransformStyle => kw(v, &["flat", "preserve-3d"]),
+        P::TransformBox => kw(
+            v,
+            &[
+                "content-box",
+                "border-box",
+                "fill-box",
+                "stroke-box",
+                "view-box",
+            ],
+        ),
+        P::BackfaceVisibility => kw(v, &["visible", "hidden"]),
         P::Translate => {
             kw(v, &["none"])
                 || space_items(v).is_some_and(|items| {
@@ -767,7 +781,7 @@ pub(crate) fn is_valid_physical_longhand(
                     .into_iter()
                     .all(|i| kw(i, &["none"]) || is_full_cascade_image_value(i))
         }
-        P::BoxDecorationBreak => kw(v, &["slice", "clone"]),
+        P::BoxDecorationBreak | P::WebkitBoxDecorationBreak => kw(v, &["slice", "clone"]),
         P::BackgroundSize | P::MaskSize => {
             let layers = comma_items(v);
             !layers.is_empty()

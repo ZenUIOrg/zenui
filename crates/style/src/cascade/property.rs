@@ -299,6 +299,11 @@ define_standard_properties! {
 
     // 变换与动画
     TransformOrigin => ("transform-origin", inherited: false, shorthand: false, logical: false),
+    Perspective => ("perspective", inherited: false, shorthand: false, logical: false),
+    PerspectiveOrigin => ("perspective-origin", inherited: false, shorthand: false, logical: false),
+    TransformStyle => ("transform-style", inherited: false, shorthand: false, logical: false),
+    TransformBox => ("transform-box", inherited: false, shorthand: false, logical: false),
+    BackfaceVisibility => ("backface-visibility", inherited: false, shorthand: false, logical: false),
     Translate => ("translate", inherited: false, shorthand: false, logical: false),
     Scale => ("scale", inherited: false, shorthand: false, logical: false),
     Rotate => ("rotate", inherited: false, shorthand: false, logical: false),
@@ -464,6 +469,7 @@ define_standard_properties! {
     BackgroundColor => ("background-color", inherited: false, shorthand: false, logical: false),
     BackgroundImage => ("background-image", inherited: false, shorthand: false, logical: false),
     BoxDecorationBreak => ("box-decoration-break", inherited: false, shorthand: false, logical: false),
+    WebkitBoxDecorationBreak => ("-webkit-box-decoration-break", inherited: false, shorthand: false, logical: false),
     BackgroundSize => ("background-size", inherited: false, shorthand: false, logical: false),
     BackgroundAttachment => ("background-attachment", inherited: false, shorthand: false, logical: false),
     BackgroundClip => ("background-clip", inherited: false, shorthand: false, logical: false),

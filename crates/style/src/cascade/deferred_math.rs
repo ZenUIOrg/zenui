@@ -1047,6 +1047,10 @@ impl DeferredMathNode {
 
     /// 迭代格式化为 CSS 字符串；若长度超过 `max_bytes` 立即早停返回 `None`。
     pub(crate) fn try_to_css_string_bounded(&self, max_bytes: usize) -> Option<String> {
+        if let Some(canon) = super::math_canonical::CanonMathNode::from_deferred(self) {
+            let s = canon.format_standalone();
+            return (s.len() <= max_bytes).then_some(s);
+        }
         let mut out = String::new();
         let mut stack = vec![FmtTask::Node(self)];
         while let Some(task) = stack.pop() {
@@ -1308,6 +1312,7 @@ pub struct MathLengthId(u32);
 
 struct MathLengthTable {
     by_node: HashMap<Arc<DeferredMathNode>, u32>,
+    by_canon: HashMap<(bool, super::math_canonical::CanonMathNode), u32>,
     nodes: Vec<Arc<DeferredMathNode>>,
 }
 
@@ -1318,6 +1323,7 @@ fn math_length_table() -> std::sync::MutexGuard<'static, MathLengthTable> {
         .get_or_init(|| {
             Mutex::new(MathLengthTable {
                 by_node: HashMap::new(),
+                by_canon: HashMap::new(),
                 nodes: Vec::new(),
             })
         })
@@ -1331,9 +1337,17 @@ impl MathLengthId {
             return None;
         }
         node.try_to_css_string_bounded(MAX_MATH_LENGTH_CSS_BYTES)?;
+        let is_clamped = matches!(node, DeferredMathNode::ClampNonNegative(_));
+        let canon_key =
+            super::math_canonical::CanonMathNode::from_deferred(&node).map(|c| (is_clamped, c));
         let arc = Arc::new(node);
         let mut table = math_length_table();
         if let Some(&id) = table.by_node.get(&arc) {
+            return Some(Self(id));
+        }
+        if let Some(ref key) = canon_key
+            && let Some(&id) = table.by_canon.get(key)
+        {
             return Some(Self(id));
         }
         if table.nodes.len() >= MAX_INTERNED_MATH_LENGTHS {
@@ -1342,6 +1356,9 @@ impl MathLengthId {
         let id = table.nodes.len() as u32;
         table.nodes.push(Arc::clone(&arc));
         table.by_node.insert(arc, id);
+        if let Some(key) = canon_key {
+            table.by_canon.insert(key, id);
+        }
         Some(Self(id))
     }
 

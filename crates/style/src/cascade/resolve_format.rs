@@ -18,7 +18,7 @@ use super::computed::{
 };
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{eval_integer, format_lp_text, format_value_with_lengths};
-use super::shorthand::{logical_to_physical, serialize_css_value_raw};
+use super::shorthand::{canonical_physical_prop, serialize_css_value_raw};
 use super::types::{
     CascadeDirection, ForcedColorAdjust, GapVal, LengthPercentageOrAuto, SizeValue,
 };
@@ -29,11 +29,7 @@ pub(crate) fn format_computed_property_default(
     style: &ComputedStyle,
     exact_color: Option<EvaluatedColor>,
 ) -> String {
-    let prop = if prop.is_logical() {
-        logical_to_physical(prop, style.props.direction)
-    } else {
-        prop
-    };
+    let prop = canonical_physical_prop(prop, style.props.direction);
     if exact_color.is_none()
         && let Some(ov) = style
             .computed_text_overrides
@@ -52,11 +48,7 @@ pub(crate) fn format_computed_property_typed(
     exact_color: Option<EvaluatedColor>,
 ) -> String {
     use StandardProperty as P;
-    let prop = if prop.is_logical() {
-        logical_to_physical(prop, style.props.direction)
-    } else {
-        prop
-    };
+    let prop = canonical_physical_prop(prop, style.props.direction);
     match prop {
         // --- 方向 ---
         P::Direction => match style.props.direction {
@@ -616,7 +608,12 @@ pub(crate) fn format_computed_property_typed(
         P::ColumnCount | P::ColumnWidth | P::ColumnHeight | P::ColumnWrap => "auto".to_owned(),
         P::BreakBefore | P::BreakInside | P::BreakAfter => "auto".to_owned(),
         P::ScrollBehavior => "auto".to_owned(),
-        P::BoxDecorationBreak => "slice".to_owned(),
+        P::BoxDecorationBreak | P::WebkitBoxDecorationBreak => "slice".to_owned(),
+        P::Perspective => "none".to_owned(),
+        P::PerspectiveOrigin => "50% 50%".to_owned(),
+        P::TransformStyle => "flat".to_owned(),
+        P::TransformBox => "view-box".to_owned(),
+        P::BackfaceVisibility => "visible".to_owned(),
         P::MaskImage => "none".to_owned(),
         P::MaskComposite => "add".to_owned(),
         P::MaskMode => "match-source".to_owned(),

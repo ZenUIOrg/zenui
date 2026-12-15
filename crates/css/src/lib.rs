@@ -36,6 +36,7 @@ mod parser_query_forgiving_tests;
 mod parser_recovery_dos_tests;
 mod selector_an_plus_b;
 mod selector_iter;
+mod selector_ns;
 mod value_calc;
 mod value_calc_type;
 mod value_color;

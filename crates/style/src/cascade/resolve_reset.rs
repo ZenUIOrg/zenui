@@ -757,6 +757,12 @@ pub(crate) fn reset_property_to_initial(
         | P::BorderBlockEndColor
         | P::Background
         | P::BoxDecorationBreak
+        | P::WebkitBoxDecorationBreak
+        | P::Perspective
+        | P::PerspectiveOrigin
+        | P::TransformStyle
+        | P::TransformBox
+        | P::BackfaceVisibility
         | P::BackgroundPosition
         | P::MaskImage
         | P::MaskComposite
@@ -925,8 +931,8 @@ pub(crate) fn apply_forced_colors(
         }
     }
 
-    // 边框、轮廓与文字装饰色：未显式声明或显式/简写来自 `currentColor`（如 `border: 1px solid`）时
-    // 同步到最终前景色（确保 `preserve-parent-color` 生效）；显式作者非系统色覆盖为 `CanvasText`。
+    // CSS Color Adjust 1：非背景颜色槽（边框、轮廓、文字装饰）除显式系统色外一律回退为不透明 `currentColor`
+    // （同步到最终前景色 `final_fg_rgba` 与 `fg_sys`，不保留作者 alpha，确保透明边框在强制配色下仍可见）。
     let saved_sys_props = style.system_color_props.clone();
     let has_saved_sys =
         |p: StandardProperty| saved_sys_props.as_ref().is_some_and(|m| m.contains_key(&p));
@@ -961,41 +967,20 @@ pub(crate) fn apply_forced_colors(
     for (prop, field) in border_slots {
         let is_current_color = current_color_props.contains(&prop);
         match exact_colors.get(&prop).copied() {
-            None => {
+            Some(eval) if !is_current_color && (eval.is_system() || has_saved_sys(prop)) => {}
+            _ => {
                 *field = final_fg_rgba;
                 cleared_overrides.push(prop);
                 sys_updates.push((prop, Some(fg_sys)));
                 exact_colors.insert(prop, final_fg_eval);
                 if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
                     tr.value = final_fg_eval.to_css_string();
-                }
-            }
-            Some(_) if is_current_color => {
-                *field = final_fg_rgba;
-                cleared_overrides.push(prop);
-                sys_updates.push((prop, Some(fg_sys)));
-                exact_colors.insert(prop, final_fg_eval);
-                if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                    tr.value = final_fg_eval.to_css_string();
-                }
-            }
-            Some(eval) if eval.is_system() || has_saved_sys(prop) => {}
-            Some(_) => {
-                let alpha = field.alpha();
-                let forced_rgba = palette.canvas_text.with_alpha(alpha);
-                *field = forced_rgba;
-                cleared_overrides.push(prop);
-                sys_updates.push((prop, None));
-                let forced = EvaluatedColor::from_rgba8(forced_rgba);
-                exact_colors.insert(prop, forced);
-                if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                    tr.value = forced.to_css_string();
                 }
             }
         }
     }
 
-    // SVG 与光标颜色（`fill`、`stroke`、`caret-color`）同样遵循强制配色调整。
+    // SVG 与光标颜色（`fill`、`stroke`、`caret-color`）同样回退为不透明 `currentColor`（仅显式系统色保留）。
     let optional_color_slots = [
         (StandardProperty::Fill, &mut style.paint.fill),
         (StandardProperty::Stroke, &mut style.paint.stroke),
@@ -1011,33 +996,21 @@ pub(crate) fn apply_forced_colors(
             }
             continue;
         };
-        if current_color_props.contains(&prop) {
-            *field = final_fg_rgba;
-            cleared_overrides.push(prop);
-            sys_updates.push((prop, Some(fg_sys)));
-            exact_colors.insert(prop, final_fg_eval);
-            if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                tr.value = final_fg_eval.to_css_string();
-            }
-            continue;
-        }
-        if exact_colors
-            .get(&prop)
-            .copied()
-            .is_some_and(EvaluatedColor::is_system)
-            || has_saved_sys(prop)
+        if !current_color_props.contains(&prop)
+            && (exact_colors
+                .get(&prop)
+                .copied()
+                .is_some_and(EvaluatedColor::is_system)
+                || has_saved_sys(prop))
         {
             continue;
         }
-        let alpha = field.alpha();
-        let forced_rgba = palette.canvas_text.with_alpha(alpha);
-        *field = forced_rgba;
+        *field = final_fg_rgba;
         cleared_overrides.push(prop);
-        sys_updates.push((prop, None));
-        let forced = EvaluatedColor::from_rgba8(forced_rgba);
-        exact_colors.insert(prop, forced);
+        sys_updates.push((prop, Some(fg_sys)));
+        exact_colors.insert(prop, final_fg_eval);
         if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-            tr.value = forced.to_css_string();
+            tr.value = final_fg_eval.to_css_string();
         }
     }
     for prop in cleared_overrides {

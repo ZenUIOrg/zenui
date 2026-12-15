@@ -403,17 +403,19 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
             | "dynamic-range"
             | "scripting"
             | "overflow-block"
-            | "overflow-inline"
-            | "display-mode" => TriBool::True,
+            | "display-mode"
+            | "device-posture" => TriBool::True,
             "width" => TriBool::from_bool(env.viewport_width.to_f64_px() > 0.0),
             "height" => TriBool::from_bool(env.viewport_height.to_f64_px() > 0.0),
             "resolution" | "-webkit-device-pixel-ratio" => {
                 TriBool::from_bool(env.device_pixel_ratio.to_f64() > 0.0)
             }
-            "monochrome" | "grid" | "color-index" | "prefers-reduced-transparency" => {
+            "monochrome" | "grid" | "color-index" | "prefers-reduced-transparency" | "scan" => {
                 TriBool::False
             }
-            "update" => TriBool::from_bool(env.media_type != CascadeMediaType::Print),
+            "update" | "overflow-inline" => {
+                TriBool::from_bool(env.media_type != CascadeMediaType::Print)
+            }
             _ => TriBool::Unknown,
         },
         MediaFeature::Other {
@@ -480,7 +482,17 @@ fn eval_other_valued_media_feature(name: &str, val: &CssValue, env: &Environment
             | "standalone"
             | "minimal-ui"
             | "window-controls-overlay"
-            | "picture-in-picture" => TriBool::False,
+            | "picture-in-picture"
+            | "tabbed" => TriBool::False,
+            _ => TriBool::Unknown,
+        },
+        "scan" => match lower.as_str() {
+            "progressive" | "interlace" => TriBool::False,
+            _ => TriBool::Unknown,
+        },
+        "device-posture" => match lower.as_str() {
+            "continuous" => TriBool::True,
+            "folded" => TriBool::False,
             _ => TriBool::Unknown,
         },
         _ => TriBool::Unknown,

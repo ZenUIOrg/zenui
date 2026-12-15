@@ -633,7 +633,7 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
     // 重置全部 `font-*` 与 `line-height` 长手并使用通用 `system-ui` 字体族，保证跨平台确定性且不触发注册字体报错。
     if first_items.len() == 1
         && fallback_families.is_empty()
-        && let CssValue::Ident(kw) = &first_items[0]
+        && let Some(kw) = super::value::extract_ident_text(&first_items[0])
     {
         let sys_size_px = match kw.to_ascii_lowercase().as_str() {
             "caption" | "icon" | "message-box" => Some(16.0),

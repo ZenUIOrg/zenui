@@ -17,9 +17,9 @@ use zenui_css::parser::{
     parse_inline_style_full_cascade_strict, parse_stylesheet,
 };
 use zenui_css::selector::{
-    Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
-    SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
-    parse_selector_list_unforgiving,
+    AttrNamespace, Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass,
+    PseudoElement, SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS,
+    parse_selector_list, parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
 
@@ -954,18 +954,44 @@ fn check_restricted_compound_structure(
     raw_label: &str,
     in_has: bool,
 ) -> Result<(), CapabilityError> {
-    if let Some(ElementSelector::Tag(tag)) = &compound.element
-        && !ZENUI_ELEMENTS.contains(&tag.as_str())
-    {
-        return Err(CapabilityError::new(
-            raw_label,
-            CapabilityStatus::Unsupported {
-                reason: "selector references an HTML tag outside ZenUI's element vocabulary",
-                suggestion: "use a ZenUI element (`view`, `text`, `button`, `checkbox`, `text-input`, `icon`, `image`, `overlay`, `form`) or a class/data selector",
-            },
-        ));
+    match &compound.element {
+        Some(ElementSelector::Tag(tag)) if !ZENUI_ELEMENTS.contains(&tag.as_str()) => {
+            return Err(CapabilityError::new(
+                raw_label,
+                CapabilityStatus::Unsupported {
+                    reason: "selector references an HTML tag outside ZenUI's element vocabulary",
+                    suggestion: "use a ZenUI element (`view`, `text`, `button`, `checkbox`, `text-input`, `icon`, `image`, `overlay`, `form`) or a class/data selector",
+                },
+            ));
+        }
+        Some(
+            ElementSelector::AnyNamespaceUniversal
+            | ElementSelector::AnyNamespaceTag(_)
+            | ElementSelector::NoNamespaceUniversal
+            | ElementSelector::NoNamespaceTag(_),
+        ) => {
+            return Err(CapabilityError::new(
+                raw_label,
+                CapabilityStatus::Unsupported {
+                    reason: "CSS namespace selectors (`*|` / `|`) are not supported in ZenUI's restricted selector profile",
+                    suggestion: "omit the namespace prefix in ZenUI's restricted selector profile",
+                },
+            ));
+        }
+        _ => {}
     }
     for simple in &compound.simples {
+        if let SimpleSelector::Attribute(attr) = simple
+            && attr.namespace != AttrNamespace::Default
+        {
+            return Err(CapabilityError::new(
+                raw_label,
+                CapabilityStatus::Unsupported {
+                    reason: "CSS attribute namespace prefixes (`*|` / `|`) are not supported in ZenUI's restricted selector profile",
+                    suggestion: "omit the namespace prefix in ZenUI's restricted selector profile",
+                },
+            ));
+        }
         if let SimpleSelector::PseudoClass(pc) = simple {
             match pc {
                 PseudoClass::Not(items) | PseudoClass::Is(items) | PseudoClass::Where(items) => {

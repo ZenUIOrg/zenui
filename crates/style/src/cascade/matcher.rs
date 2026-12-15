@@ -956,8 +956,11 @@ pub(crate) fn resolve_facts_direction_hint(
 
 fn element_matches(sel: Option<&ElementSelector>, tag: &str) -> bool {
     match sel {
-        None | Some(ElementSelector::Universal) => true,
-        Some(ElementSelector::Tag(t)) => t.eq_ignore_ascii_case(tag),
+        None | Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal) => true,
+        Some(ElementSelector::Tag(t) | ElementSelector::AnyNamespaceTag(t)) => {
+            t.eq_ignore_ascii_case(tag)
+        }
+        Some(ElementSelector::NoNamespaceUniversal | ElementSelector::NoNamespaceTag(_)) => false,
     }
 }
 

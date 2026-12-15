@@ -1009,8 +1009,17 @@ fn eval_specificity(initial: SpecFrame<'_>) -> Specificity {
             }
             SpecFrame::Compound(comp) => {
                 let mut base = match &comp.element {
-                    Some(ElementSelector::Tag(_)) => Specificity::ELEMENT,
-                    Some(ElementSelector::Universal) | None => Specificity::ZERO,
+                    Some(
+                        ElementSelector::Tag(_)
+                        | ElementSelector::AnyNamespaceTag(_)
+                        | ElementSelector::NoNamespaceTag(_),
+                    ) => Specificity::ELEMENT,
+                    Some(
+                        ElementSelector::Universal
+                        | ElementSelector::AnyNamespaceUniversal
+                        | ElementSelector::NoNamespaceUniversal,
+                    )
+                    | None => Specificity::ZERO,
                 };
                 let mut child_count = 0usize;
                 for simple in &comp.simples {

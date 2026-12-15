@@ -6,13 +6,12 @@
 
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
-use super::calc_eval::{
-    CalcContext, EvalQty, eval_calc_expr, format_calc_number, format_css_number,
-};
+use super::calc_eval::{CalcContext, EvalQty, eval_calc_expr};
+use super::math_canonical::{CanonMathNode, MAX_CANON_MATH_DEPTH};
 use super::types::SizeValue;
 
-/// 允许的最大嵌套 `calc-size()` 与表达式求值深度。
-const MAX_CALC_SIZE_DEPTH: usize = 32;
+/// 嵌套 `calc-size(calc-size(...), ...)` 基值链的最大嵌套深度。
+const MAX_CALC_SIZE_NESTING: usize = 32;
 
 fn dummy_calc_ctx() -> CalcContext {
     CalcContext {
@@ -71,7 +70,7 @@ fn scan_calc_expr(expr: &CalcExpr) -> (bool, bool) {
 
 /// 将 `size` 关键字临时替换为探测长度 `100px`，复用 `eval_calc_expr` 校验最终量纲是否为 `<length-percentage>`。
 fn replace_size_with_probe_px(expr: &CalcExpr, depth: usize) -> Option<CalcExpr> {
-    if depth > MAX_CALC_SIZE_DEPTH {
+    if depth > MAX_CANON_MATH_DEPTH {
         return None;
     }
     let next = depth + 1;
@@ -173,7 +172,7 @@ pub(crate) fn is_valid_calc_size_for_prop(
     allow_webkit_fill_available: bool,
 ) -> bool {
     let mut current = value;
-    for _ in 0..=MAX_CALC_SIZE_DEPTH {
+    for _ in 0..=MAX_CALC_SIZE_NESTING {
         let CssValue::Function { name, args } = current else {
             return false;
         };
@@ -208,244 +207,30 @@ pub(crate) fn is_valid_calc_size_for_prop(
     false
 }
 
-/// 符号化规约树，用于 `calc-size()` 相对单位求值、常量折叠与规范序列化。
-#[derive(Clone, Debug)]
-enum SymNode {
-    Num(f64),
-    Px(f64),
-    Pct(f64),
-    UnitVal(f64, &'static str),
-    Size,
-    /// `(negated, term)` 规范化求和，按 `%` -> `px` -> 其它项保序排列。
-    Sum(Vec<(bool, SymNode)>),
-    /// 规范化乘积：`scalar` 在 `has_scalar` 为真时置于最左（保留 `0 * size`、消除 `1 * x`）。
-    Prod {
-        scalar: f64,
-        has_scalar: bool,
-        factors: Vec<SymNode>,
-    },
-    Div(Box<SymNode>, Box<SymNode>),
-    FnCall {
-        name: String,
-        keyword: Option<String>,
-        args: Vec<SymNode>,
-    },
-    Deferred(String),
-}
-
-fn strip_outer_calc(css: &str) -> String {
-    if let Some(inner) = css.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
-        inner.to_owned()
-    } else {
-        css.to_owned()
-    }
-}
-
-fn negate_sym(node: SymNode) -> SymNode {
-    match node {
-        SymNode::Num(n) => SymNode::Num(-n),
-        SymNode::Px(v) => SymNode::Px(-v),
-        SymNode::Pct(v) => SymNode::Pct(-v),
-        SymNode::UnitVal(v, u) => SymNode::UnitVal(-v, u),
-        SymNode::Sum(terms) => make_sum(terms.into_iter().map(|(neg, t)| (!neg, t)).collect()),
-        SymNode::Prod {
-            scalar,
-            has_scalar,
-            factors,
-        } => {
-            if has_scalar {
-                SymNode::Prod {
-                    scalar: -scalar,
-                    has_scalar: true,
-                    factors,
-                }
-            } else {
-                make_prod(
-                    SymNode::Num(-1.0),
-                    SymNode::Prod {
-                        scalar,
-                        has_scalar,
-                        factors,
-                    },
-                )
-            }
-        }
-        other => SymNode::Prod {
-            scalar: -1.0,
-            has_scalar: true,
-            factors: vec![other],
-        },
-    }
-}
-
-fn push_sum_term(
-    pct_sum: &mut Option<f64>,
-    px_sum: &mut Option<f64>,
-    num_sum: &mut Option<f64>,
-    others: &mut Vec<(bool, SymNode)>,
-    negated: bool,
-    node: SymNode,
-) {
-    match node {
-        SymNode::Sum(inner) => {
-            for (inner_neg, inner_node) in inner {
-                push_sum_term(
-                    pct_sum,
-                    px_sum,
-                    num_sum,
-                    others,
-                    negated ^ inner_neg,
-                    inner_node,
-                );
-            }
-        }
-        SymNode::Pct(v) => {
-            let signed = if negated { -v } else { v };
-            *pct_sum = Some(pct_sum.map_or(signed, |acc| acc + signed));
-        }
-        SymNode::Px(v) => {
-            let signed = if negated { -v } else { v };
-            *px_sum = Some(px_sum.map_or(signed, |acc| acc + signed));
-        }
-        SymNode::Num(v) => {
-            let signed = if negated { -v } else { v };
-            *num_sum = Some(num_sum.map_or(signed, |acc| acc + signed));
-        }
-        other => others.push((negated, other)),
-    }
-}
-
-fn make_sum(raw_terms: Vec<(bool, SymNode)>) -> SymNode {
-    let mut pct_sum: Option<f64> = None;
-    let mut px_sum: Option<f64> = None;
-    let mut num_sum: Option<f64> = None;
-    let mut others: Vec<(bool, SymNode)> = Vec::new();
-    for (neg, node) in raw_terms {
-        push_sum_term(
-            &mut pct_sum,
-            &mut px_sum,
-            &mut num_sum,
-            &mut others,
-            neg,
-            node,
-        );
-    }
-    let mut out = Vec::with_capacity(
-        usize::from(pct_sum.is_some())
-            + usize::from(px_sum.is_some())
-            + usize::from(num_sum.is_some())
-            + others.len(),
-    );
-    if let Some(p) = pct_sum {
-        out.push((false, SymNode::Pct(p)));
-    }
-    if let Some(px) = px_sum {
-        out.push((false, SymNode::Px(px)));
-    }
-    if let Some(n) = num_sum {
-        out.push((false, SymNode::Num(n)));
-    }
-    out.extend(others);
-    if out.len() == 1 {
-        let (neg, single) = out.pop().expect("len checked");
-        return if neg { negate_sym(single) } else { single };
-    }
-    SymNode::Sum(out)
-}
-
-fn push_prod_factor(
-    scalar: &mut f64,
-    has_scalar: &mut bool,
-    factors: &mut Vec<SymNode>,
-    node: SymNode,
-) {
-    match node {
-        SymNode::Num(n) => {
-            *scalar = if *has_scalar { *scalar * n } else { n };
-            *has_scalar = true;
-        }
-        SymNode::Prod {
-            scalar: s,
-            has_scalar: hs,
-            factors: inner,
-        } => {
-            if hs {
-                *scalar = if *has_scalar { *scalar * s } else { s };
-                *has_scalar = true;
-            }
-            for f in inner {
-                push_prod_factor(scalar, has_scalar, factors, f);
-            }
-        }
-        other => factors.push(other),
-    }
-}
-
-fn factor_sort_rank(node: &SymNode) -> u8 {
-    match node {
-        SymNode::Num(_) => 0,
-        SymNode::Pct(_) => 1,
-        SymNode::Px(_) | SymNode::UnitVal(_, _) => 2,
-        _ => 3,
-    }
-}
-
-fn make_prod(a: SymNode, b: SymNode) -> SymNode {
-    let mut scalar = 1.0;
-    let mut has_scalar = false;
-    let mut factors = Vec::new();
-    push_prod_factor(&mut scalar, &mut has_scalar, &mut factors, a);
-    push_prod_factor(&mut scalar, &mut has_scalar, &mut factors, b);
-    if factors.is_empty() {
-        return SymNode::Num(scalar);
-    }
-    if has_scalar
-        && let Some(idx) = factors
-            .iter()
-            .position(|f| matches!(f, SymNode::Px(_) | SymNode::Pct(_) | SymNode::UnitVal(_, _)))
-    {
-        match &mut factors[idx] {
-            SymNode::Px(v) | SymNode::Pct(v) | SymNode::UnitVal(v, _) => *v *= scalar,
-            _ => {}
-        }
-        has_scalar = false;
-        scalar = 1.0;
-    }
-    factors.sort_by_key(factor_sort_rank);
-    if factors.len() == 1 && (!has_scalar || (scalar == 1.0 && !scalar.is_sign_negative())) {
-        return factors.pop().expect("len checked");
-    }
-    SymNode::Prod {
-        scalar,
-        has_scalar,
-        factors,
-    }
-}
-
-fn qty_to_sym(qty: EvalQty) -> Option<SymNode> {
+fn qty_to_canon(qty: EvalQty) -> Option<CanonMathNode> {
     match qty {
-        EvalQty::Number(n) => Some(SymNode::Num(n)),
-        EvalQty::Px(px) => Some(SymNode::Px(px)),
-        EvalQty::Percent(pct) => Some(SymNode::Pct(pct)),
-        EvalQty::PxPercent { px, pct } => Some(make_sum(vec![
-            (false, SymNode::Pct(pct)),
-            (false, SymNode::Px(px)),
+        EvalQty::Number(n) => Some(CanonMathNode::num(n)),
+        EvalQty::Px(px) => Some(CanonMathNode::px(px)),
+        EvalQty::Percent(pct) => Some(CanonMathNode::pct(pct)),
+        EvalQty::PxPercent { px, pct } => Some(CanonMathNode::sum(vec![
+            (false, CanonMathNode::pct(pct)),
+            (false, CanonMathNode::px(px)),
         ])),
         EvalQty::DeferredMath(node) | EvalQty::DeferredNumber(node) => {
-            Some(SymNode::Deferred(strip_outer_calc(&node.to_css_string())))
+            CanonMathNode::from_deferred(&node)
         }
-        EvalQty::Deg(d) => Some(SymNode::UnitVal(d, "deg")),
-        EvalQty::Ms(m) => Some(SymNode::UnitVal(m, "ms")),
-        EvalQty::Hz(h) => Some(SymNode::UnitVal(h, "hz")),
-        EvalQty::Dppx(r) => Some(SymNode::UnitVal(r, "dppx")),
+        EvalQty::Deg(d) => Some(CanonMathNode::unit_val(d, "deg")),
+        EvalQty::Ms(m) => Some(CanonMathNode::unit_val(m, "ms")),
+        EvalQty::Hz(h) => Some(CanonMathNode::unit_val(h, "hz")),
+        EvalQty::Dppx(r) => Some(CanonMathNode::unit_val(r, "dppx")),
         EvalQty::Compound { .. }
         | EvalQty::LinearCompound { .. }
         | EvalQty::DeferredCompound { .. } => None,
     }
 }
 
-fn reduce_expr(expr: &CalcExpr, ctx: &CalcContext, depth: usize) -> Option<SymNode> {
-    if depth > MAX_CALC_SIZE_DEPTH {
+fn reduce_expr(expr: &CalcExpr, ctx: &CalcContext, depth: usize) -> Option<CanonMathNode> {
+    if depth > MAX_CANON_MATH_DEPTH {
         return None;
     }
     let (has_size, has_var) = scan_calc_expr(expr);
@@ -454,40 +239,36 @@ fn reduce_expr(expr: &CalcExpr, ctx: &CalcContext, depth: usize) -> Option<SymNo
     }
     if !has_size
         && let Some(qty) = eval_calc_expr(expr, ctx)
-        && let Some(sym) = qty_to_sym(qty)
+        && let Some(canon) = qty_to_canon(qty)
     {
-        return Some(sym);
+        return Some(canon);
     }
     let next = depth + 1;
     match expr {
-        CalcExpr::SizeKeyword => Some(SymNode::Size),
-        CalcExpr::Number(n) => Some(SymNode::Num(*n)),
-        CalcExpr::Const(c) => Some(SymNode::Num(c.value())),
-        CalcExpr::Percentage(p) => Some(SymNode::Pct(*p)),
-        CalcExpr::Dimension { .. } => qty_to_sym(eval_calc_expr(expr, ctx)?),
+        CalcExpr::SizeKeyword => Some(CanonMathNode::Size),
+        CalcExpr::Number(n) => Some(CanonMathNode::num(*n)),
+        CalcExpr::Const(c) => Some(CanonMathNode::num(c.value())),
+        CalcExpr::Percentage(p) => Some(CanonMathNode::pct(*p)),
+        CalcExpr::Dimension { .. } => qty_to_canon(eval_calc_expr(expr, ctx)?),
         CalcExpr::Var { .. } => None,
-        CalcExpr::Neg(inner) => Some(negate_sym(reduce_expr(inner, ctx, next)?)),
-        CalcExpr::Add(a, b) => Some(make_sum(vec![
+        CalcExpr::Neg(inner) => Some(reduce_expr(inner, ctx, next)?.negate()),
+        CalcExpr::Add(a, b) => Some(CanonMathNode::sum(vec![
             (false, reduce_expr(a, ctx, next)?),
             (false, reduce_expr(b, ctx, next)?),
         ])),
-        CalcExpr::Sub(a, b) => Some(make_sum(vec![
+        CalcExpr::Sub(a, b) => Some(CanonMathNode::sum(vec![
             (false, reduce_expr(a, ctx, next)?),
             (true, reduce_expr(b, ctx, next)?),
         ])),
-        CalcExpr::Mul(a, b) => Some(make_prod(
+        CalcExpr::Mul(a, b) => Some(CanonMathNode::prod(
             reduce_expr(a, ctx, next)?,
             reduce_expr(b, ctx, next)?,
         )),
-        CalcExpr::Div(a, b) => {
-            let lhs = reduce_expr(a, ctx, next)?;
-            let rhs = reduce_expr(b, ctx, next)?;
-            match rhs {
-                SymNode::Num(d) => Some(make_prod(lhs, SymNode::Num(1.0 / d))),
-                other => Some(SymNode::Div(Box::new(lhs), Box::new(other))),
-            }
-        }
-        CalcExpr::Min(items) => Some(SymNode::FnCall {
+        CalcExpr::Div(a, b) => Some(CanonMathNode::div(
+            reduce_expr(a, ctx, next)?,
+            reduce_expr(b, ctx, next)?,
+        )),
+        CalcExpr::Min(items) => Some(CanonMathNode::FnCall {
             name: "min".to_owned(),
             keyword: None,
             args: items
@@ -495,7 +276,7 @@ fn reduce_expr(expr: &CalcExpr, ctx: &CalcContext, depth: usize) -> Option<SymNo
                 .map(|x| reduce_expr(x, ctx, next))
                 .collect::<Option<Vec<_>>>()?,
         }),
-        CalcExpr::Max(items) => Some(SymNode::FnCall {
+        CalcExpr::Max(items) => Some(CanonMathNode::FnCall {
             name: "max".to_owned(),
             keyword: None,
             args: items
@@ -503,7 +284,7 @@ fn reduce_expr(expr: &CalcExpr, ctx: &CalcContext, depth: usize) -> Option<SymNo
                 .map(|x| reduce_expr(x, ctx, next))
                 .collect::<Option<Vec<_>>>()?,
         }),
-        CalcExpr::Clamp(a, b, c) => Some(SymNode::FnCall {
+        CalcExpr::Clamp(a, b, c) => Some(CanonMathNode::FnCall {
             name: "clamp".to_owned(),
             keyword: None,
             args: vec![
@@ -521,120 +302,19 @@ fn reduce_expr(expr: &CalcExpr, ctx: &CalcContext, depth: usize) -> Option<SymNo
                     CalcMathArg::Expr(e) => out.push(reduce_expr(e, ctx, next)?),
                 }
             }
-            Some(SymNode::FnCall {
+            if name.eq_ignore_ascii_case("round") {
+                let mut iter = out.into_iter();
+                let val = iter.next()?;
+                let step = iter.next();
+                return Some(CanonMathNode::round(keyword, val, step));
+            }
+            Some(CanonMathNode::FnCall {
                 name: name.clone(),
                 keyword,
                 args: out,
             })
         }
     }
-}
-
-fn needs_parens_in_sum(node: &SymNode) -> bool {
-    match node {
-        SymNode::Prod { .. } | SymNode::Div(_, _) => true,
-        SymNode::Px(v) | SymNode::Pct(v) | SymNode::UnitVal(v, _) => !v.is_finite(),
-        _ => false,
-    }
-}
-
-fn needs_parens_in_prod(node: &SymNode) -> bool {
-    match node {
-        SymNode::Sum(_) | SymNode::Prod { .. } | SymNode::Div(_, _) => true,
-        SymNode::Px(v) | SymNode::Pct(v) | SymNode::UnitVal(v, _) => !v.is_finite(),
-        _ => false,
-    }
-}
-
-fn format_unit_val(v: f64, unit: &str) -> String {
-    if !v.is_finite() {
-        format!("{} * 1{unit}", format_calc_number(v))
-    } else {
-        format!("{}{unit}", format_css_number(v))
-    }
-}
-
-fn format_sym(node: &SymNode, in_sum: bool, in_prod: bool) -> String {
-    let wrap = (in_sum && needs_parens_in_sum(node)) || (in_prod && needs_parens_in_prod(node));
-    let inner = match node {
-        SymNode::Num(n) => format_calc_number(*n),
-        SymNode::Px(v) => format_unit_val(*v, "px"),
-        SymNode::Pct(v) => format_unit_val(*v, "%"),
-        SymNode::UnitVal(v, u) => format_unit_val(*v, u),
-        SymNode::Size => "size".to_owned(),
-        SymNode::Deferred(s) => s.clone(),
-        SymNode::Sum(terms) => {
-            let mut out = String::new();
-            for (idx, (neg, term)) in terms.iter().enumerate() {
-                if idx == 0 {
-                    if *neg {
-                        out.push_str(&format_sym(&negate_sym(term.clone()), true, false));
-                    } else {
-                        out.push_str(&format_sym(term, true, false));
-                    }
-                    continue;
-                }
-                if *neg {
-                    out.push_str(" - ");
-                    out.push_str(&format_sym(term, true, false));
-                } else {
-                    match term {
-                        SymNode::Px(v) if v.is_finite() && *v < 0.0 => {
-                            out.push_str(" - ");
-                            out.push_str(&format_unit_val(-*v, "px"));
-                        }
-                        SymNode::Pct(v) if v.is_finite() && *v < 0.0 => {
-                            out.push_str(" - ");
-                            out.push_str(&format_unit_val(-*v, "%"));
-                        }
-                        SymNode::Num(v) if v.is_finite() && *v < 0.0 => {
-                            out.push_str(" - ");
-                            out.push_str(&format_css_number(-*v));
-                        }
-                        _ => {
-                            out.push_str(" + ");
-                            out.push_str(&format_sym(term, true, false));
-                        }
-                    }
-                }
-            }
-            out
-        }
-        SymNode::Prod {
-            scalar,
-            has_scalar,
-            factors,
-        } => {
-            let mut parts = Vec::with_capacity(factors.len() + usize::from(*has_scalar));
-            if *has_scalar && !(*scalar == 1.0 && !scalar.is_sign_negative()) {
-                parts.push(format_calc_number(*scalar));
-            }
-            for factor in factors {
-                parts.push(format_sym(factor, false, true));
-            }
-            parts.join(" * ")
-        }
-        SymNode::Div(a, b) => format!(
-            "{} / {}",
-            format_sym(a, false, true),
-            format_sym(b, false, true)
-        ),
-        SymNode::FnCall {
-            name,
-            keyword,
-            args,
-        } => {
-            let mut rendered = Vec::with_capacity(args.len() + usize::from(keyword.is_some()));
-            if let Some(kw) = keyword {
-                rendered.push(kw.clone());
-            }
-            for arg in args {
-                rendered.push(format_sym(arg, false, false));
-            }
-            format!("{name}({})", rendered.join(", "))
-        }
-    };
-    if wrap { format!("({inner})") } else { inner }
 }
 
 fn format_calc_size_inner(
@@ -645,7 +325,7 @@ fn format_calc_size_inner(
     allow_webkit_fill_available: bool,
     depth: usize,
 ) -> Option<String> {
-    if depth > MAX_CALC_SIZE_DEPTH {
+    if depth > MAX_CALC_SIZE_NESTING {
         return None;
     }
     let CssValue::Function { name, args } = value else {
@@ -675,8 +355,8 @@ fn format_calc_size_inner(
             if !is_valid_calc_size_expr(basis_expr, false) {
                 return None;
             }
-            let sym = reduce_expr(basis_expr, ctx, 0)?;
-            (format_sym(&sym, false, false), false)
+            let canon = reduce_expr(basis_expr, ctx, 0)?;
+            (canon.format_inner(), false)
         }
         nested @ CssValue::Function { name, .. } if name.eq_ignore_ascii_case("calc-size") => {
             let txt = format_calc_size_inner(
@@ -694,8 +374,8 @@ fn format_calc_size_inner(
     if !is_valid_calc_size_expr(expr, !is_any) {
         return None;
     }
-    let sym = reduce_expr(expr, ctx, 0)?;
-    let expr_txt = format_sym(&sym, false, false);
+    let canon = reduce_expr(expr, ctx, 0)?;
+    let expr_txt = canon.format_inner();
     Some(format!("calc-size({basis_txt}, {expr_txt})"))
 }
 

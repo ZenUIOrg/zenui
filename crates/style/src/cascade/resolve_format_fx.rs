@@ -8,8 +8,8 @@
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, clamp_css_percent, eval_angle_deg_f64, eval_css_qty, format_css_number,
-    format_px_percent_text,
+    CalcContext, EvalQty, clamp_css_percent, css_clamp_non_neg_unbounded, eval_angle_deg_f64,
+    eval_css_qty, format_css_number, format_css_px, format_px_percent_text,
 };
 use super::resolve_apply_bg::format_single_bg_position_axis;
 use super::resolve_apply_eval::{format_lp_text, format_value_with_lengths};
@@ -945,4 +945,20 @@ pub(crate) fn format_transform_list(value: &CssValue, ctx: &CalcContext) -> Stri
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// 求值 CSS Transforms 2 `perspective: none | <length [0,∞]>`。
+pub(crate) fn eval_perspective_value(value: &CssValue, calc_ctx: &CalcContext) -> Option<String> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some("none".to_owned());
+    }
+    match value {
+        CssValue::Number(n) if *n == 0.0 => return Some("0px".to_owned()),
+        CssValue::Number(_) | CssValue::Percentage(_) => return None,
+        CssValue::Dimension { value: n, .. } if !n.is_finite() || *n < 0.0 => return None,
+        CssValue::Calc(e) if super::capability_calc::calc_contains_percentage(e) => return None,
+        _ => {}
+    }
+    let px = eval_css_qty(value, calc_ctx)?.to_px()?;
+    Some(format_css_px(css_clamp_non_neg_unbounded(px)))
 }

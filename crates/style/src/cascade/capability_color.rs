@@ -504,6 +504,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 && is_color_angle_num_channel(h)
                 && check_opt_alpha(alpha.as_deref())
         }
+        CssValue::Color(CssColor::WebkitLink { .. }) => false,
         CssValue::Color(_) | CssValue::Var { .. } => true,
         CssValue::Function { name, args } => {
             let lower = name.to_ascii_lowercase();

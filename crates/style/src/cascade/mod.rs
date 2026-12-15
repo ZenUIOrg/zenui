@@ -44,6 +44,7 @@ mod matcher;
 mod matcher_conditions;
 mod matcher_media_supports;
 mod matcher_style_query;
+mod math_canonical;
 pub mod property;
 mod property_syntax;
 mod property_syntax_traits;
@@ -931,11 +932,15 @@ mod resolve_layer_cq_attr_cap_tests;
 #[cfg(test)]
 mod resolve_math_anim_pseudo_parity_tests;
 #[cfg(test)]
+mod resolve_math_canon_and_trig_tests;
+#[cfg(test)]
 mod resolve_overflow_shorthand_tests;
 #[cfg(test)]
 mod resolve_parity_deep_tests;
 #[cfg(test)]
 mod resolve_parity_extra_tests;
+#[cfg(test)]
+mod resolve_props_media_syscolor_ns_tests;
 #[cfg(test)]
 mod resolve_pseudo_paint_text_size_tests;
 #[cfg(test)]

@@ -604,11 +604,13 @@ pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow:
     } else {
         selector
     };
-    if !body.contains('&') {
+    if !body.contains('&') && !body.contains('*') {
         return std::borrow::Cow::Borrowed(body);
     }
     std::borrow::Cow::Owned(crate::lower_selector::strip_amp_for_compound(body))
 }
+
+pub(crate) use crate::lower_selector::normalize_arbitrary_variant_for_check;
 
 /// 对应 Tailwind 4.3.5 `Qe(e)`：从 UTF-16 码元偏移 5 起扫描首个 `' '` / `'\t'` / `'('` 拆分
 /// `(name, params)` 并对两侧执行 ECMA-262 `trim_js`，同时返回原始 UTF-8 拆分偏移供主题函数展开重建。

@@ -799,6 +799,123 @@ pub(crate) fn strip_amp_for_compound(selector: &str) -> String {
     out
 }
 
+/// 剥离任意变体选择器中各复合选择器段开头的冗余前导 `*`（如 `&:is(*view)` → `&:is(view)`、
+/// `&>*view` → `&>view`、`&:is(**)` → `&:is(*)`），同时保留命名空间前缀 `*|...`、
+/// 独立通配符 `*` 以及非选择器函数括号与属性方括号内的字面 `*`，与下沉管线 [`substitute_amp_checked`] 保持一致。
+pub(crate) fn normalize_arbitrary_variant_for_check(selector: &str) -> std::borrow::Cow<'_, str> {
+    if !selector.contains('*') || selector.starts_with('@') {
+        return std::borrow::Cow::Borrowed(selector);
+    }
+    let mut out = String::with_capacity(selector.len());
+    let mut frames = vec![ParenFrame {
+        is_selector_fn: true,
+        awaiting_nth_of: false,
+        at_branch_start: true,
+        seen_comma: false,
+        stripped_leading_star: false,
+    }];
+    let mut bracket_depth = 0usize;
+    let mut prev_was_compound_boundary = true;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = selector.chars();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            prev_was_compound_boundary = false;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            prev_was_compound_boundary = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if ch == q {
+                in_quote = None;
+            }
+            prev_was_compound_boundary = false;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            out.push(ch);
+            prev_was_compound_boundary = false;
+            continue;
+        }
+        let active_sel = bracket_depth == 0 && frames.last().is_some_and(|f| f.is_selector_fn);
+        if ch == '*' && active_sel && prev_was_compound_boundary {
+            let next_in_same_compound = chars.as_str().chars().next().is_some_and(|nc| {
+                !nc.is_ascii_whitespace() && !matches!(nc, '|' | ',' | '>' | '+' | '~' | ')' | ']')
+            });
+            if next_in_same_compound {
+                continue;
+            }
+        }
+        match ch {
+            '(' => {
+                if bracket_depth == 0 {
+                    let parent_active = frames.last().is_some_and(|f| f.is_selector_fn);
+                    let (is_sel, await_of) = if parent_active {
+                        classify_paren_fn(&out)
+                    } else {
+                        (false, false)
+                    };
+                    frames.push(ParenFrame {
+                        is_selector_fn: is_sel,
+                        awaiting_nth_of: await_of,
+                        at_branch_start: true,
+                        seen_comma: false,
+                        stripped_leading_star: false,
+                    });
+                    prev_was_compound_boundary = true;
+                } else {
+                    prev_was_compound_boundary = false;
+                }
+            }
+            '[' => {
+                bracket_depth += 1;
+                prev_was_compound_boundary = false;
+            }
+            ')' => {
+                if bracket_depth == 0 && frames.len() > 1 {
+                    frames.pop();
+                }
+                prev_was_compound_boundary = false;
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                prev_was_compound_boundary = false;
+            }
+            ',' | '>' | '+' | '~' if bracket_depth == 0 => {
+                prev_was_compound_boundary = true;
+            }
+            c if c.is_ascii_whitespace() && bracket_depth == 0 => {
+                if frames.last().is_some_and(|f| f.awaiting_nth_of)
+                    && out.ends_with("of")
+                    && out
+                        .as_bytes()
+                        .get(out.len().wrapping_sub(3))
+                        .is_some_and(u8::is_ascii_whitespace)
+                    && let Some(f) = frames.last_mut()
+                {
+                    f.awaiting_nth_of = false;
+                    f.is_selector_fn = true;
+                }
+                prev_was_compound_boundary = true;
+            }
+            _ => {
+                prev_was_compound_boundary = false;
+            }
+        }
+        out.push(ch);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn complex_has_pseudo_element(sel: &ComplexSelector) -> bool {
     sel.head.pseudo_element.is_some() || sel.tail.iter().any(|(_, c)| c.pseudo_element.is_some())
 }

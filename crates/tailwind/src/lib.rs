@@ -44,6 +44,9 @@ pub(crate) mod digest;
 mod corpus;
 
 #[cfg(test)]
+mod arbitrary_star_variant_tests;
+
+#[cfg(test)]
 mod cascade_corpus_tests;
 
 #[cfg(test)]

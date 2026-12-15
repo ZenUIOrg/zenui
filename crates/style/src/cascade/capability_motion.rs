@@ -600,7 +600,10 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
         if matches!(
             item,
             CssValue::Color(
-                CssColor::Named { .. } | CssColor::System { .. } | CssColor::CurrentColor(_),
+                CssColor::Named { .. }
+                    | CssColor::System { .. }
+                    | CssColor::WebkitLink { .. }
+                    | CssColor::CurrentColor(_),
             )
         ) || matches!(item, CssValue::String(s) if !s.is_empty())
         {

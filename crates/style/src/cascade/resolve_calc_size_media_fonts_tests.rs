@@ -214,7 +214,8 @@ fn forced_colors_active_substitutes_rgb_on_zero_alpha_background_and_sibling_slo
         ColorRgba::new(255, 255, 255, 128)
     );
 
-    // Sibling zero-alpha color slots replace RGB with CanvasText and clear wide-gamut overrides.
+    // Sibling non-background color slots revert to opaque currentColor (CanvasText here, or
+    // explicit system color such as LinkText when declared on `color`), never preserving author alpha.
     let siblings = resolve_full(
         r#"
             div {
@@ -222,7 +223,7 @@ fn forced_colors_active_substitutes_rgb_on_zero_alpha_background_and_sibling_slo
                 outline: 2px solid rgba(10, 20, 30, 0);
                 text-decoration-color: oklch(0.6 0.2 120 / 0);
                 fill: oklch(0.6 0.2 120 / 0);
-                stroke: rgba(10, 20, 30, 0);
+                stroke: rgba(10, 20, 30, 0.5);
                 caret-color: oklch(0.6 0.2 120 / 0);
             }
         "#,
@@ -241,8 +242,31 @@ fn forced_colors_active_substitutes_rgb_on_zero_alpha_background_and_sibling_slo
     ] {
         assert_eq!(
             siblings.computed_value(prop),
-            "rgba(0, 0, 0, 0)",
+            "rgb(0, 0, 0)",
             "sibling prop={prop}"
+        );
+    }
+
+    // Explicit `color: LinkText` propagates opaque `LinkText` (`rgb(0, 102, 204)`) to forced sibling slots.
+    let link_siblings = resolve_full(
+        r#"
+            div {
+                color: LinkText;
+                border-top: 2px solid transparent;
+                outline: 2px solid rgba(255, 0, 0, 0.5);
+                caret-color: blue;
+            }
+        "#,
+        NodeFacts::new("div"),
+        &Inherited::default(),
+        None,
+        &env,
+    );
+    for prop in ["border-top-color", "outline-color", "caret-color"] {
+        assert_eq!(
+            link_siblings.computed_value(prop),
+            "rgb(0, 102, 204)",
+            "link currentColor sibling prop={prop}"
         );
     }
 }

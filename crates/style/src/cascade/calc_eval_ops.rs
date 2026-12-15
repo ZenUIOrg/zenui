@@ -557,6 +557,38 @@ pub(super) fn add_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     }
 }
 
+pub(super) fn sub_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
+    if !matches!(
+        b,
+        EvalQty::DeferredMath(_) | EvalQty::DeferredNumber(_) | EvalQty::DeferredCompound { .. }
+    ) {
+        return add_qty(a, neg_qty(b));
+    }
+    if a.is_number_like() && b.is_number_like() {
+        let hint = (a.preserves_length_hint() || b.preserves_length_hint()).then_some(0);
+        return EvalQty::from_deferred_compound(
+            DeferredMathNode::Sub(
+                Box::new(a.to_deferred_node()?),
+                Box::new(b.to_deferred_node()?),
+            ),
+            EXP_ZERO,
+            hint,
+        );
+    }
+    let (na, ea, ha) = a.to_deferred_with_dims()?;
+    let (nb, eb, hb) = b.to_deferred_with_dims()?;
+    let (mut ea, mut eb, mut hint) = align_percent_hints((ea, ha), (eb, hb))?;
+    if ea != eb && hint.is_none() && synthesize_percent_hint(ea, eb) == Some(0) {
+        (ea, _) = apply_percent_hint(ea, None, 0)?;
+        (eb, _) = apply_percent_hint(eb, None, 0)?;
+        hint = HINT_PX;
+    }
+    if ea != eb || !matches!(hint, None | Some(0)) {
+        return None;
+    }
+    EvalQty::from_deferred_compound(DeferredMathNode::Sub(Box::new(na), Box::new(nb)), ea, hint)
+}
+
 pub(super) fn mul_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     match (a, b) {
         (EvalQty::Number(x), EvalQty::Number(y)) => Some(EvalQty::Number(x * y)),

@@ -21,7 +21,7 @@ use crate::order::{
 use crate::utility_capability_slots::{
     AtRuleVariantSource, check_tailwind_internal_prop, format_arbitrary_at_rule_qe,
     has_forbidden_prelude_tokens, has_unbalanced_or_top_level_semi,
-    unwrap_compound_arbitrary_selector,
+    normalize_arbitrary_variant_for_check, unwrap_compound_arbitrary_selector,
 };
 pub(crate) use crate::utility_capability_slots::{
     LoweredVariantAtRule, check_utility_data_type_hints, format_data_or_aria_attr_selector,
@@ -1151,7 +1151,7 @@ fn check_arbitrary_variant(
     matrix: CapabilityMatrix,
     in_has: bool,
 ) -> Result<(), CapabilityError> {
-    let trimmed = trim_css_ascii_ws(selector);
+    let trimmed = normalize_arbitrary_variant_for_check(trim_css_ascii_ws(selector));
     if trimmed.is_empty() {
         return Err(CapabilityError::new(
             format!("[{selector}]"),
@@ -1171,12 +1171,12 @@ fn check_arbitrary_variant(
         );
     }
 
-    matrix.check_selector_css(trimmed, true)?;
+    matrix.check_selector_css(&trimmed, true)?;
     if in_has {
         let list = if matrix.profile() == CapabilityProfile::Current {
-            parse_selector_list_unforgiving(trimmed, SelectorProfile::FullCascade)
+            parse_selector_list_unforgiving(&trimmed, SelectorProfile::FullCascade)
         } else {
-            parse_selector_list(trimmed, SelectorProfile::FullCascade)
+            parse_selector_list(&trimmed, SelectorProfile::FullCascade)
         }
         .map_err(|_| {
             CapabilityError::new(

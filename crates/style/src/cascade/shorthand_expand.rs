@@ -1213,7 +1213,8 @@ pub(crate) fn serialize_css_value_raw(val: &CssValue) -> String {
             }
             zenui_css::value::CssColor::Named { .. }
             | zenui_css::value::CssColor::CurrentColor(_)
-            | zenui_css::value::CssColor::System { .. } => {
+            | zenui_css::value::CssColor::System { .. }
+            | zenui_css::value::CssColor::WebkitLink { .. } => {
                 c.ident_text().unwrap_or_default().to_owned()
             }
             zenui_css::value::CssColor::Rgb { r, g, b, alpha } => {

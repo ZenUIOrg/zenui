@@ -635,6 +635,7 @@ impl Value {
                             | CssColor::Named { .. }
                             | CssColor::CurrentColor(_)
                             | CssColor::System { .. }
+                            | CssColor::WebkitLink { .. }
                     ) =>
             {
                 Ok(Self::Complex(intern_css_value(css, raw_opt)?))

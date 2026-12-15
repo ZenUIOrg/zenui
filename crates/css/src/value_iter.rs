@@ -410,6 +410,10 @@ fn run_clone(initial: CloneFrame<'_>) -> (Vec<CssValue>, Vec<CalcExpr>, Vec<CssC
                     color: *color,
                     raw: raw.clone(),
                 }),
+                CssColor::WebkitLink { active, raw } => colors.push(CssColor::WebkitLink {
+                    active: *active,
+                    raw: raw.clone(),
+                }),
                 CssColor::Rgb { r, g, b, alpha } => {
                     frames.push(CloneFrame::BuildColorTri {
                         kind: 0,
@@ -895,6 +899,20 @@ fn run_eq(initial: EqPair<'_>) -> bool {
                     }
                 }
                 (
+                    CssColor::WebkitLink {
+                        active: aa,
+                        raw: wa,
+                    },
+                    CssColor::WebkitLink {
+                        active: ab,
+                        raw: wb,
+                    },
+                ) => {
+                    if aa != ab || wa != wb {
+                        return false;
+                    }
+                }
+                (
                     CssColor::Hsl {
                         h: a1,
                         s: a2,
@@ -1231,6 +1249,9 @@ fn run_dbg(initial: DbgOp<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 CssColor::CurrentColor(raw) => write!(f, "CurrentColor({raw:?})")?,
                 CssColor::System { color, raw } => {
                     write!(f, "System {{ color: {color:?}, raw: {raw:?} }}")?
+                }
+                CssColor::WebkitLink { active, raw } => {
+                    write!(f, "WebkitLink {{ active: {active:?}, raw: {raw:?} }}")?
                 }
                 CssColor::Rgb { r, g, b, alpha } => {
                     f.write_str("Rgb { r: ")?;

@@ -335,6 +335,11 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::BackgroundRepeat
         | P::BackgroundOrigin
         | P::TransformOrigin
+        | P::Perspective
+        | P::PerspectiveOrigin
+        | P::TransformStyle
+        | P::TransformBox
+        | P::BackfaceVisibility
         | P::Fill
         | P::Stroke
         | P::ImageRendering => CapabilityStatus::Deferred {
@@ -498,7 +503,8 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::BreakBefore
         | P::BreakInside
         | P::BreakAfter
-        | P::BoxDecorationBreak => CapabilityStatus::Unsupported {
+        | P::BoxDecorationBreak
+        | P::WebkitBoxDecorationBreak => CapabilityStatus::Unsupported {
             reason: "CSS multi-column fragmentation is not supported",
             suggestion: "use `display: grid` with explicit columns",
         },

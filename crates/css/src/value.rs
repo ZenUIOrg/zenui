@@ -223,15 +223,20 @@ pub enum SystemColor {
 }
 
 impl SystemColor {
-    /// 按大小写不敏感匹配 CSS Color 4 系统色名。
+    /// 按大小写不敏感匹配 CSS Color 4 系统色名（含 Appendix A 规定的 23 个已弃用系统色别名）。
     pub fn from_css(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
-            "canvas" => Some(Self::Canvas),
-            "canvastext" => Some(Self::CanvasText),
+            "canvas" | "activecaption" | "appworkspace" | "background" | "inactivecaption"
+            | "infobackground" | "menu" | "scrollbar" | "window" => Some(Self::Canvas),
+            "canvastext" | "activeborder" | "captiontext" | "inactiveborder" | "infotext"
+            | "menutext" | "threeddarkshadow" | "threedhighlight" | "threedlightshadow"
+            | "threedshadow" | "windowframe" | "windowtext" => Some(Self::CanvasText),
             "linktext" => Some(Self::LinkText),
             "visitedtext" => Some(Self::VisitedText),
             "activetext" => Some(Self::ActiveText),
-            "buttonface" => Some(Self::ButtonFace),
+            "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface" => {
+                Some(Self::ButtonFace)
+            }
             "buttontext" => Some(Self::ButtonText),
             "buttonborder" => Some(Self::ButtonBorder),
             "field" => Some(Self::Field),
@@ -242,7 +247,7 @@ impl SystemColor {
             "selecteditemtext" => Some(Self::SelectedItemText),
             "mark" => Some(Self::Mark),
             "marktext" => Some(Self::MarkText),
-            "graytext" => Some(Self::GrayText),
+            "graytext" | "inactivecaptiontext" => Some(Self::GrayText),
             "accentcolor" => Some(Self::AccentColor),
             "accentcolortext" => Some(Self::AccentColorText),
             _ => None,
@@ -395,6 +400,14 @@ pub enum CssColor {
         /// 当原始拼写与规范小写名不同时保留原始 ASCII 大小写。
         raw: Option<Box<str>>,
     },
+    /// Chrome/WebKit 遗留链接色关键字（`-webkit-link` / `-webkit-activelink`，随 `color-scheme` 变化，
+    /// 不属于强制配色保留的系统色）。
+    WebkitLink {
+        /// `false` 表示 `-webkit-link`，`true` 表示 `-webkit-activelink`。
+        active: bool,
+        /// 当原始拼写与规范小写名不同时保留原始 ASCII 大小写。
+        raw: Option<Box<str>>,
+    },
     /// `rgb(...)` / `rgba(...)`。
     Rgb {
         /// 红色分量（数字或百分比或符号表达式）。
@@ -452,6 +465,11 @@ impl CssColor {
             Self::System { color, raw } => {
                 Some(raw.as_deref().unwrap_or_else(|| color.canonical_lower()))
             }
+            Self::WebkitLink { active, raw } => Some(raw.as_deref().unwrap_or(if *active {
+                "-webkit-activelink"
+            } else {
+                "-webkit-link"
+            })),
             _ => None,
         }
     }
@@ -899,6 +917,14 @@ fn classify_ident(name: &str) -> CssValue {
         "currentcolor" => {
             let raw = (name != "currentcolor").then(|| Box::from(name));
             CssValue::Color(CssColor::CurrentColor(raw))
+        }
+        "-webkit-link" => {
+            let raw = (name != "-webkit-link").then(|| Box::from(name));
+            CssValue::Color(CssColor::WebkitLink { active: false, raw })
+        }
+        "-webkit-activelink" => {
+            let raw = (name != "-webkit-activelink").then(|| Box::from(name));
+            CssValue::Color(CssColor::WebkitLink { active: true, raw })
         }
         _ => {
             if let Some(color) = SystemColor::from_css(&lower) {

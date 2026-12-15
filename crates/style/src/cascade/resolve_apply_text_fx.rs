@@ -44,8 +44,8 @@ use super::resolve_apply_fx::{
 use super::resolve_current_color::scrollbar_color_template;
 use super::resolve_format::format_timing_fn;
 use super::resolve_format_fx::{
-    format_animation_range, format_animation_timeline, format_clip_path, format_contain_value,
-    format_keyword_value, format_vertical_align,
+    eval_perspective_value, format_animation_range, format_animation_timeline, format_clip_path,
+    format_contain_value, format_keyword_value, format_vertical_align,
 };
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
@@ -1409,9 +1409,29 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
+        P::Perspective => {
+            let Some(txt) = eval_perspective_value(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::PerspectiveOrigin => {
+            let Some(txt) = eval_object_position_value(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
         P::Appearance
+        | P::BackfaceVisibility
         | P::BorderCollapse
         | P::BoxDecorationBreak
+        | P::WebkitBoxDecorationBreak
         | P::BreakAfter
         | P::BreakBefore
         | P::BreakInside
@@ -1427,6 +1447,8 @@ pub(crate) fn apply_typography_and_effects(
         | P::ScrollBehavior
         | P::ScrollSnapStop
         | P::TableLayout
+        | P::TransformBox
+        | P::TransformStyle
         | P::TransitionBehavior
         | P::WebkitBoxOrient => {
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {

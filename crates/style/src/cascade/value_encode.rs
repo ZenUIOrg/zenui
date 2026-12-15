@@ -206,6 +206,13 @@ fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<
             }
             out.push(';');
         }
+        CssColor::WebkitLink { active, raw } => {
+            out.push_str(if *active { "KWL1" } else { "KWL0" });
+            if let Some(r) = raw {
+                let _ = write!(out, "~{}:{r}", r.len());
+            }
+            out.push(';');
+        }
         CssColor::Rgb { r, g, b, alpha } => {
             out.push_str("KR(");
             stack.push(EncodeTask::Char(')'));

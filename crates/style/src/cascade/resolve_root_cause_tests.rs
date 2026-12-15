@@ -1263,8 +1263,8 @@ fn forced_colors_preserves_inherited_system_colors_and_wide_gamut_alpha_with_tra
     };
     let pal = env.system_colors;
 
-    // 1. 宽色域边框继承在 `forced-colors: active` 下保留 alpha=0 透明、保留半透明 alpha，
-    //    且 `ResolveTrace::computed_value` 与 `ComputedStyle` 严格同步。
+    // 1. 宽色域边框继承在 `forced-colors: active` 下统一回退为不透明 `currentColor`（即 `CanvasText`），
+    //    不保留作者 alpha，且 `ResolveTrace::computed_value` 与 `ComputedStyle` 严格同步。
     let wg_sheet = CompiledSheet::parse_css(
         ".parent {
             forced-color-adjust: none;
@@ -1303,9 +1303,14 @@ fn forced_colors_preserves_inherited_system_colors_and_wide_gamut_alpha_with_tra
         &env,
     )
     .unwrap();
-    assert_eq!(wg_child.style.paint.border_color.top.alpha(), 0);
-    assert_eq!(wg_child.style.paint.border_color.right.alpha(), 128);
+    assert_eq!(wg_child.style.paint.border_color.top, pal.canvas_text);
+    assert_eq!(wg_child.style.paint.border_color.right, pal.canvas_text);
     assert_eq!(wg_child.style.paint.border_color.bottom, pal.canvas_text);
+    assert_eq!(wg_child.computed_value("border-top-color"), "rgb(0, 0, 0)");
+    assert_eq!(
+        wg_child.computed_value("border-right-color"),
+        "rgb(0, 0, 0)"
+    );
     assert_eq!(
         wg_child.computed_value("border-bottom-color"),
         "rgb(0, 0, 0)"
