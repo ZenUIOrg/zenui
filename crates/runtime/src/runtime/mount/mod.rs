@@ -508,7 +508,12 @@ impl Runtime {
                 let style_set = zenui_style::cascade::Compose::run(std::mem::take(
                     &mut plan.compose,
                 ))
-                .map_err(|_| MountError::Setup("style set registry reached its capacity limit"))?;
+                .map_err(|err| match err {
+                    zenui_style::cascade::StyleSetInternError::ClassSheetCapacity { .. } => {
+                        MountError::Setup("class token sheet interner reached its capacity limit")
+                    }
+                    _ => MountError::Setup("style set registry reached its capacity limit"),
+                })?;
                 let owner = with_state(|state| state.create_owner(Some(parent)));
                 let element_node = with_state(|state| {
                     state.register_node(NodeKindTag::Element, owner, parent_node)

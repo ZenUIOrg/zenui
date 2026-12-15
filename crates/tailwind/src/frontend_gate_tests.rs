@@ -433,6 +433,54 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "saturated cache must still report CapabilityError rather than Ok(None)"
     );
 
+    // 饱和缓存批内排位必须与未饱和实例保持完全一致的右到左解析身份序、复合内层身份序与共享内层修饰符比较：
+    for batch in [
+        vec![
+            "supports-[width:calc(1px+2px)]:supports-[width:calc(1px_+_2px)]:flex",
+            "supports-[width:calc(1px+2px)]:flex",
+            "supports-[width:calc(1px_+_2px)]:flex",
+        ],
+        vec![
+            "not-supports-[width:calc(1px+2px)]:not-supports-[width:calc(1px_+_2px)]:flex",
+            "not-supports-[width:calc(1px+2px)]:flex",
+            "not-supports-[width:calc(1px_+_2px)]:flex",
+        ],
+        vec!["group-[.a]/b:flex", "group-[.a]/a:flex", "group-[.a]:flex"],
+    ] {
+        let mut fresh = DesignSystem::new();
+        let expected = fresh.get_class_order(&batch);
+        let mut sat = DesignSystem::new();
+        sat.set_variant_cache_limit_for_test(1);
+        assert!(sat.parse_variant("hover").is_some());
+        let actual = sat.get_class_order(&batch);
+        assert_eq!(
+            actual, expected,
+            "saturated order must match unsaturated for {batch:?}"
+        );
+        assert_eq!(sat.get_variant_order_by_raw().1.len(), 1);
+    }
+    // 混合已缓存 + 溢出变体时仍与未饱和实例保持一致：
+    let mixed_batch = [
+        "supports-[width:calc(1px+2px)]:supports-[width:calc(1px_+_2px)]:flex",
+        "supports-[width:calc(1px+2px)]:flex",
+        "supports-[width:calc(1px_+_2px)]:flex",
+    ];
+    let mut fresh_mixed = DesignSystem::new();
+    assert!(
+        fresh_mixed
+            .parse_variant("supports-[width:calc(1px+2px)]")
+            .is_some()
+    );
+    let expected_mixed = fresh_mixed.get_class_order(&mixed_batch);
+    let mut sat_mixed = DesignSystem::new();
+    sat_mixed.set_variant_cache_limit_for_test(1);
+    assert!(
+        sat_mixed
+            .parse_variant("supports-[width:calc(1px+2px)]")
+            .is_some()
+    );
+    assert_eq!(sat_mixed.get_class_order(&mixed_batch), expected_mixed);
+
     // 9. `--tw-sort` 不再绕过分号/`!important` 门禁；`aspect-*`/`flex-*` 放行 `var()`/`calc()`；
     // `<integer>` 严格记号校验；`--tw-scale-z` 与自定义属性任意 `<declaration-value>` 边界覆盖。
     for bad_sort in ["[--tw-sort:1!important]", "z-[2.0]", "[--tw-scale-z:bogus]"] {

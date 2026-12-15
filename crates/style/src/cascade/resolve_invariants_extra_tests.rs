@@ -576,7 +576,7 @@ fn legacy_typed_inline_decls_lower_honestly_without_silent_drops() {
             Property::TextColor,
             StyleValue::Color(Color::Token(ColorToken::Foreground)),
         ),
-        InlineDecl::parse_css("object-position: 0% 100%", CapabilityMatrix::FULL_CASCADE)
+        InlineDecl::parse_css("object-position: left bottom", CapabilityMatrix::CURRENT)
             .unwrap()
             .remove(0),
         InlineDecl::new(

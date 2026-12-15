@@ -131,26 +131,71 @@ pub(super) fn check_property_value(
     if matches!(prop, StandardProperty::Animation) {
         return check_s01_animation(value, raw_value);
     }
-    // CSS Display 3 规定 `display` 初始值为 `inline`，在 S01 中明确不受支持；
-    // 禁止 `display: initial` / `display: unset` 借宽关键字快路径绕过 S01 `display` 准入门禁。
-    if prop == StandardProperty::Display
-        && matches!(
-            value,
-            CssValue::Wide(CssWideKeyword::Initial | CssWideKeyword::Unset)
-        )
-    {
-        return Err(CapabilityError {
-            target: prop_name.to_owned(),
-            status: CapabilityStatus::Unsupported {
-                reason: "CSS initial `display` is `inline`, which is unsupported in ZenUI S01; `display: initial` and `display: unset` cannot bypass the S01 display gate",
-                suggestion: "use `display: flex`, `display: grid`, or `display: none`",
-            },
-        });
+    // 在 S01 中，若 CSS 初始值本身被门禁排除（`Unsupported` 或 `Deferred`），
+    // 则会回落到初始值的 CSS-wide 关键字不得借宽关键字快路径绕过 S01 准入门禁。
+    if let CssValue::Wide(kw) = value {
+        let resets_to_initial = matches!(
+            kw,
+            CssWideKeyword::Initial
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Revert
+                | CssWideKeyword::RevertLayer
+        );
+        match prop {
+            StandardProperty::Display if resets_to_initial => {
+                return Err(unsupported(
+                    prop_name,
+                    raw_value,
+                    "CSS initial `display` is `inline`, which is unsupported in ZenUI S01; `initial`, `unset`, `revert`, and `revert-layer` cannot bypass the S01 display gate",
+                    "use `display: flex`, `display: grid`, or `display: none`",
+                ));
+            }
+            StandardProperty::ContainerType | StandardProperty::Container if resets_to_initial => {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S02",
+                    "resetting `container-type` to CSS initial `normal` lands in step S02 (S01 supports `inline-size` and `size`)",
+                    Some("use `inline-size`, `size`, or `inherit` in S01"),
+                ));
+            }
+            StandardProperty::Flex if resets_to_initial => {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S02",
+                    "resetting `flex` to CSS initial `0 1 auto` sets `flex-basis: auto`, which lands in step S02",
+                    Some("use `flex: 1`, `flex: none`, or `flex-grow`/`flex-shrink` in S01"),
+                ));
+            }
+            StandardProperty::Cursor if *kw == CssWideKeyword::Initial => {
+                return Err(unsupported(
+                    prop_name,
+                    raw_value,
+                    "CSS initial `cursor` is `auto`, which is outside ZenUI's closed S01 `Cursor` vocabulary",
+                    "use `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`, or `inherit`",
+                ));
+            }
+            StandardProperty::TransitionProperty | StandardProperty::Transition
+                if resets_to_initial =>
+            {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S06",
+                    "resetting `transition-property` to CSS initial `all` lands in step S06",
+                    Some(
+                        "use `transition-property: none`, explicit S01 paint properties, or `inherit` in S01",
+                    ),
+                ));
+            }
+            _ => return Ok(()),
+        }
     }
     // 按 CSS Custom Properties 1 与 parse/resolve 阶段分离契约：
     // 任意 `var(--name[, fallback])` 在解析期均保留为符号引用（即使 fallback 为任意 `<declaration-value>`），
     // 代入后值域校验与计算值阶段失效（IACVT）归属 resolve 阶段。
-    if matches!(value, CssValue::Wide(_) | CssValue::Var { .. }) {
+    if matches!(value, CssValue::Var { .. }) {
         return Ok(());
     }
 

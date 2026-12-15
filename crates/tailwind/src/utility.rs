@@ -69,8 +69,8 @@ pub struct CompiledCandidate {
     /// 编译期从设计系统主题与下沉管线快照的命名断点、容器查询阈值与按 `Variant` 键控的 at-rule 快照，
     /// 供 `check_capability` / `supports_active` 闭默认校验。
     resolved_thresholds: ResolvedVariantThresholds,
-    /// 变体缓存满载时按需临时解析的未入池变体（不参与 `PartialEq`，仅用于保持排序完整且零丢弃）。
-    overflow_variants: Vec<(String, Arc<Variant>)>,
+    /// 标记本候选包含缓存满载后按需临时解析的变体（不参与 `PartialEq`，仅用于切换批内排位）。
+    has_overflow_variant: bool,
 }
 
 impl PartialEq for CompiledCandidate {
@@ -545,6 +545,7 @@ fn variant_uses_root(mut v: &Variant, name: &str) -> bool {
 struct VariantCache {
     entries: Vec<(String, Option<Arc<Variant>>)>,
     index: HashMap<String, usize>,
+    ptr_index: HashMap<usize, usize>,
     invalid_count: usize,
     max_entries: usize,
 }
@@ -554,6 +555,7 @@ impl VariantCache {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            ptr_index: HashMap::new(),
             invalid_count: 0,
             max_entries: MAX_CACHED_VARIANTS,
         }
@@ -584,8 +586,12 @@ impl VariantCache {
         });
         self.invalid_count = 0;
         self.index.clear();
-        for (i, (k, _)) in self.entries.iter().enumerate() {
+        self.ptr_index.clear();
+        for (i, (k, v)) in self.entries.iter().enumerate() {
             self.index.insert(k.clone(), i);
+            if let Some(arc) = v {
+                self.ptr_index.insert(Arc::as_ptr(arc) as usize, i);
+            }
         }
     }
 
@@ -617,11 +623,12 @@ impl VariantCache {
         )
         .map(Arc::new);
         match &parsed {
-            Some(_) => {
+            Some(arc) => {
                 // 缓存达到容量上限后不再继续入池（守住内存上界），但仍返回解析结果，
                 // 避免把合法变体误判为 `unknown` 造成静默丢失。
                 if self.entries.len() < self.max_entries {
                     let idx = self.entries.len();
+                    self.ptr_index.insert(Arc::as_ptr(arc) as usize, idx);
                     self.entries.push((raw.to_owned(), parsed.clone()));
                     self.index.insert(raw.to_owned(), idx);
                 }
@@ -644,6 +651,12 @@ impl VariantCache {
     fn get_arc(&self, raw: &str) -> Option<(usize, Arc<Variant>)> {
         let &idx = self.index.get(raw)?;
         Some((idx, Arc::clone(self.entries[idx].1.as_ref()?)))
+    }
+
+    fn ptr_id(&self, v: &Variant) -> Option<usize> {
+        self.ptr_index
+            .get(&(std::ptr::from_ref(v) as usize))
+            .copied()
     }
 }
 
@@ -978,20 +991,15 @@ impl DesignSystem {
         {
             return None;
         }
-        let mut overflow_variants = Vec::new();
-        if self.variant_cache.entries.len() >= self.variant_cache.max_entries
+        let has_overflow_variant = self.variant_cache.entries.len()
+            >= self.variant_cache.max_entries
             && !candidate.variants.is_empty()
-        {
-            let parts = split_top_level(raw, ':');
-            let variant_strs = &parts[..parts.len().saturating_sub(1)];
-            for (&v_raw, v) in variant_strs.iter().zip(&candidate.variants) {
-                if !self.variant_cache.index.contains_key(v_raw)
-                    && !overflow_variants.iter().any(|(k, _)| k == v_raw)
-                {
-                    overflow_variants.push((v_raw.to_owned(), Arc::new(v.clone())));
-                }
-            }
-        }
+            && {
+                let parts = split_top_level(raw, ':');
+                parts[..parts.len().saturating_sub(1)]
+                    .iter()
+                    .any(|&v_raw| !self.variant_cache.index.contains_key(v_raw))
+            };
         let mut expanded_variants = Vec::with_capacity(candidate.variants.len());
         let mut lowered_at_rules = Vec::with_capacity(candidate.variants.len());
         let reg_lookup = VariantThresholdLookup::Registry(&self.variants);
@@ -1061,7 +1069,7 @@ impl DesignSystem {
             emissions,
             injected_pseudo_content,
             resolved_thresholds,
-            overflow_variants,
+            has_overflow_variant,
         })
     }
 
@@ -1113,35 +1121,86 @@ impl DesignSystem {
         &self,
         compiled_list: &[CompiledCandidate],
     ) -> HashMap<String, usize> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut items: Vec<(String, Arc<Variant>, usize)> = Vec::new();
-        let mut next_overflow_id = self.variant_cache.entries.len();
+        struct BatchPool<'a> {
+            registry: &'a VariantRegistry,
+            cache: &'a VariantCache,
+            entries: Vec<(String, Arc<Variant>)>,
+            index: HashMap<String, usize>,
+            ptr_ids: HashMap<*const Variant, usize>,
+        }
+        impl BatchPool<'_> {
+            fn record_cached_chain(&mut self, mut cur: &Variant) {
+                loop {
+                    if let Some(id) = self.cache.ptr_id(cur) {
+                        self.ptr_ids.insert(std::ptr::from_ref(cur), id);
+                    }
+                    match cur {
+                        Variant::Compound { variant, .. } => cur = variant.as_ref(),
+                        _ => break,
+                    }
+                }
+            }
+
+            fn resolve(&mut self, raw: &str, depth: usize) -> Option<Arc<Variant>> {
+                if depth > MAX_COMPOUND_DEPTH {
+                    return None;
+                }
+                if let Some((_, arc)) = self.cache.get_arc(raw) {
+                    if depth + variant_compound_depth(&arc) > MAX_COMPOUND_DEPTH {
+                        return None;
+                    }
+                    self.record_cached_chain(&arc);
+                    return Some(arc);
+                }
+                if let Some(&b_idx) = self.index.get(raw) {
+                    let arc = Arc::clone(&self.entries[b_idx].1);
+                    if depth + variant_compound_depth(&arc) > MAX_COMPOUND_DEPTH {
+                        return None;
+                    }
+                    return Some(arc);
+                }
+                let parsed = parse_variant_with_resolver(
+                    self.registry,
+                    raw,
+                    depth,
+                    &mut |_, inner_raw, inner_depth| self.resolve(inner_raw, inner_depth),
+                )
+                .map(Arc::new)?;
+                let id = self.cache.entries.len() + self.entries.len();
+                self.ptr_ids.insert(Arc::as_ptr(&parsed), id);
+                let b_idx = self.entries.len();
+                self.entries.push((raw.to_owned(), Arc::clone(&parsed)));
+                self.index.insert(raw.to_owned(), b_idx);
+                Some(parsed)
+            }
+        }
+
+        let mut pool = BatchPool {
+            registry: &self.variants,
+            cache: &self.variant_cache,
+            entries: Vec::new(),
+            index: HashMap::new(),
+            ptr_ids: HashMap::new(),
+        };
+        let mut top_seen: HashSet<String> = HashSet::new();
+        let mut top_items: Vec<(String, Arc<Variant>)> = Vec::new();
         for compiled in compiled_list {
             let parts = split_top_level(&compiled.raw, ':');
-            for &raw_v in &parts[..parts.len().saturating_sub(1)] {
-                if !seen.insert(raw_v.to_owned()) {
-                    continue;
-                }
-                if let Some((idx, arc)) = self.variant_cache.get_arc(raw_v) {
-                    items.push((raw_v.to_owned(), arc, idx));
-                } else if let Some((_, arc)) =
-                    compiled.overflow_variants.iter().find(|(k, _)| k == raw_v)
+            // 与 Tailwind 4.3.5 `fi()` 及 `parse_candidate` 对齐：从右向左记录解析身份顺序。
+            for &raw_v in parts[..parts.len().saturating_sub(1)].iter().rev() {
+                if let Some(arc) = pool.resolve(raw_v, 0)
+                    && top_seen.insert(raw_v.to_owned())
                 {
-                    let id = next_overflow_id;
-                    next_overflow_id += 1;
-                    items.push((raw_v.to_owned(), Arc::clone(arc), id));
+                    top_items.push((raw_v.to_owned(), arc));
                 }
             }
         }
-        let mut ptr_ids = HashMap::with_capacity(items.len());
-        let mut ptrs: Vec<(&str, Option<&Variant>)> = Vec::with_capacity(items.len());
-        for (raw_v, arc, id) in &items {
-            let v_ref = arc.as_ref();
-            ptr_ids.insert(std::ptr::from_ref(v_ref), *id);
-            ptrs.push((raw_v.as_str(), Some(v_ref)));
+        let mut ptrs: Vec<(&str, Option<&Variant>)> = Vec::with_capacity(top_items.len());
+        for (raw_v, arc) in &top_items {
+            ptrs.push((raw_v.as_str(), Some(arc.as_ref())));
         }
         let registry = &self.variants;
-        ptrs.sort_by(|&(_, a), &(_, z)| registry.total_cmp_for_sort(a, z, &ptr_ids));
+        ptrs.sort_by(|&(_, a), &(_, z)| registry.total_cmp_for_sort(a, z, &pool.ptr_ids));
         let mut raw_order = HashMap::with_capacity(ptrs.len());
         let mut prev: Option<&Variant> = None;
         let mut index = 0usize;
@@ -1168,9 +1227,7 @@ impl DesignSystem {
     ) -> (Vec<OrderedEmission>, Vec<bool>) {
         // 与 `variant-mask` 判定表一致：仅当有效去重候选数 > 1 时查 variantOrderMap。
         let variant_order_map: Option<HashMap<String, usize>> = if compiled_list.len() > 1 {
-            let has_overflow = compiled_list
-                .iter()
-                .any(|c| !c.overflow_variants.is_empty());
+            let has_overflow = compiled_list.iter().any(|c| c.has_overflow_variant);
             if has_overflow {
                 Some(self.compute_batch_variant_order(&compiled_list))
             } else {

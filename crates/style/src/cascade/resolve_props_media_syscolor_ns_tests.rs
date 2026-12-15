@@ -944,3 +944,267 @@ fn class_token_sheet_saturation_surfaces_explicit_compose_capacity_error() {
         }
     );
 }
+
+#[test]
+fn current_blocks_full_cascade_length_units_in_runtime_property_and_attr_syntax() {
+    let css = r#"
+        @property --l { syntax: "<length>"; inherits: false; initial-value: 2px; }
+        @property --lp { syntax: "<length-percentage>"; inherits: false; initial-value: 3px; }
+        @property --ok { syntax: "<length>"; inherits: false; initial-value: 1px; }
+        @property --list { syntax: "<length>+"; inherits: false; initial-value: 4px; }
+        view {
+            --l: 10ch;
+            --lp: 5cqw;
+            --ok: 2rem;
+            --list: 10px 2ch;
+            --a: attr(data-w type(<length>), 7px);
+            width: var(--l);
+            height: var(--lp);
+            min-width: var(--ok);
+            max-width: var(--a);
+            padding-left: var(--list);
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)
+        .expect("CURRENT sheet with var()/attr() parses");
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let facts = Facts::standalone(NodeFacts::new("view").with_attr("data-w", "10lh"));
+
+    let cur_env = Environment::new();
+    let cur_trace = Resolve::resolve_layers_with_trace(
+        &layers,
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("resolve CURRENT");
+    assert_eq!(cur_trace.computed_value("width"), "2px");
+    assert_eq!(cur_trace.computed_value("height"), "3px");
+    assert_eq!(cur_trace.computed_value("min-width"), "32px");
+    assert_eq!(cur_trace.computed_value("max-width"), "7px");
+    assert_eq!(cur_trace.computed_value("padding-left"), "4px");
+
+    // Same sheet under FULL_CASCADE accepts `ch`, `cqw`, `lh`, and `<length>+`.
+    let full_env = Environment::full_cascade();
+    let full_trace = Resolve::resolve_layers_with_trace(
+        &layers,
+        &facts,
+        &Inherited::root(&full_env),
+        None,
+        &full_env,
+    )
+    .expect("resolve FULL_CASCADE");
+    assert_eq!(full_trace.computed_value("width"), "80px");
+    assert_eq!(full_trace.computed_value("height"), "51.2px");
+    assert_eq!(full_trace.computed_value("min-width"), "32px");
+    assert_eq!(full_trace.computed_value("max-width"), "192px");
+}
+
+#[test]
+fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initials() {
+    for kw in ["initial", "unset", "revert", "revert-layer"] {
+        let disp_err = CapabilityMatrix::CURRENT
+            .check_declaration_css("display", kw)
+            .expect_err("display wide reset must fail CURRENT");
+        assert!(
+            matches!(disp_err.status, CapabilityStatus::Unsupported { .. }),
+            "`display: {kw}` expected Unsupported, got {disp_err:?}"
+        );
+        assert!(
+            !CapabilityMatrix::CURRENT
+                .evaluate_supports_css(&format!("(display: {kw})"))
+                .expect("supports")
+        );
+
+        for prop in ["container-type", "container", "flex"] {
+            let err = CapabilityMatrix::CURRENT
+                .check_declaration_css(prop, kw)
+                .expect_err("S02-initial wide reset must fail CURRENT");
+            assert!(
+                matches!(err.status, CapabilityStatus::Deferred { step: "S02", .. }),
+                "`{prop}: {kw}` expected Deferred(S02), got {err:?}"
+            );
+        }
+
+        for prop in ["transition-property", "transition"] {
+            let err = CapabilityMatrix::CURRENT
+                .check_declaration_css(prop, kw)
+                .expect_err("S06-initial wide reset must fail CURRENT");
+            assert!(
+                matches!(err.status, CapabilityStatus::Deferred { step: "S06", .. }),
+                "`{prop}: {kw}` expected Deferred(S06), got {err:?}"
+            );
+        }
+
+        // FULL_CASCADE continues to accept all CSS-wide keywords.
+        for prop in [
+            "display",
+            "container-type",
+            "container",
+            "flex",
+            "transition-property",
+            "transition",
+        ] {
+            assert!(
+                CapabilityMatrix::FULL_CASCADE
+                    .check_declaration_css(prop, kw)
+                    .is_ok(),
+                "`{prop}: {kw}` must remain valid in FULL_CASCADE"
+            );
+        }
+    }
+
+    // `inherit` remains valid on all 7 properties; for inherited `cursor`, only `initial` is blocked.
+    for prop in [
+        "display",
+        "container-type",
+        "container",
+        "flex",
+        "cursor",
+        "transition-property",
+        "transition",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_declaration_css(prop, "inherit")
+                .is_ok(),
+            "`{prop}: inherit` must pass CURRENT"
+        );
+    }
+    assert!(matches!(
+        CapabilityMatrix::CURRENT
+            .check_declaration_css("cursor", "initial")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    for ok_cursor in ["unset", "revert", "revert-layer"] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_declaration_css("cursor", ok_cursor)
+                .is_ok(),
+            "inherited `cursor: {ok_cursor}` must pass CURRENT"
+        );
+    }
+
+    // Post-`var()` substitution under CURRENT triggers IACVT instead of resetting to blocked initial values.
+    let env = Environment::new();
+    let var_sheet = CompiledSheet::parse_css(
+        r#"
+            view {
+                --d: revert;
+                --ct: initial;
+                --f: revert;
+                --cur: initial;
+                --tp: unset;
+                display: flex;
+                display: var(--d);
+                container-type: inline-size;
+                container-type: var(--ct);
+                flex: 1;
+                flex: var(--f);
+                cursor: pointer;
+                cursor: var(--cur);
+                transition-property: none;
+                transition-property: var(--tp);
+            }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("var() sheet parses under CURRENT");
+    let layers = StyleLayers {
+        utilities: &[&var_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let trace = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("view")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve var() under CURRENT");
+    for prop in [
+        "display",
+        "container-type",
+        "flex-grow",
+        "cursor",
+        "transition-property",
+    ] {
+        assert!(
+            trace
+                .properties
+                .get(prop)
+                .is_some_and(|t| t.invalid_at_computed_value_time),
+            "`{prop}` should be marked IACVT when substituted with blocked CSS-wide keyword"
+        );
+    }
+}
+
+#[test]
+fn current_resolve_rejects_unchecked_direct_decls_from_decl_parse_inline_and_full_sheets() {
+    let base_sheet = CompiledSheet::parse_css(
+        "view { color: rgb(0, 128, 0); display: flex; container-type: inline-size; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("base sheet");
+    let unchecked_full_sheet = CompiledSheet::parse_css(
+        "view { color: ActiveBorder; margin-top: 10px; display: inline; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("full sheet");
+    let unchecked_inline: Vec<super::InlineDecl> = super::Decl::parse_inline(
+        "color: ActiveBorder; display: inline; display: revert; margin-top: 10px; width: 10cqw; container-type: initial; flex: initial; direction: rtl;",
+    )
+    .expect("parse unchecked inline decls")
+    .into_iter()
+    .map(super::InlineDecl::from_decl)
+    .collect();
+
+    let layers = StyleLayers {
+        base: &[&base_sheet],
+        utilities: &[&unchecked_full_sheet],
+        inline: &unchecked_inline,
+        ..StyleLayers::EMPTY
+    };
+    let facts = Facts::standalone(NodeFacts::new("view"));
+
+    let cur_env = Environment::new();
+    let cur_trace = Resolve::resolve_layers_with_trace(
+        &layers,
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("resolve under CURRENT");
+    assert_eq!(cur_trace.style.text.color, ColorRgba::new(0, 128, 0, 255));
+    assert_eq!(cur_trace.computed_value("display"), "flex");
+    assert_eq!(cur_trace.computed_value("container-type"), "inline-size");
+    assert_eq!(cur_trace.computed_value("margin-top"), "0px");
+    assert_eq!(cur_trace.computed_value("width"), "auto");
+    assert_eq!(cur_trace.computed_value("direction"), "ltr");
+
+    // Same layers under FULL_CASCADE apply the unchecked declarations.
+    let full_env = Environment::full_cascade();
+    let full_trace = Resolve::resolve_layers_with_trace(
+        &layers,
+        &facts,
+        &Inherited::root(&full_env),
+        None,
+        &full_env,
+    )
+    .expect("resolve under FULL_CASCADE");
+    assert_eq!(
+        full_trace.style.text.color,
+        SystemColorPalette::light().canvas_text
+    );
+    assert_eq!(full_trace.computed_value("margin-top"), "10px");
+    assert_eq!(full_trace.computed_value("width"), "102.4px");
+    assert_eq!(full_trace.computed_value("container-type"), "normal");
+    assert_eq!(full_trace.computed_value("direction"), "rtl");
+}

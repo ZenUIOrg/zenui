@@ -267,7 +267,13 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         );
     }
     assert!(check_decl("transition-property: none").is_ok());
-    assert!(check_decl("transition-property: initial").is_ok());
+    assert!(check_decl("transition-property: inherit").is_ok());
+    assert!(matches!(
+        check_decl("transition-property: initial")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
     assert!(check_decl("transition: none 150ms").is_ok());
     assert!(check_decl("transition-duration: 0ms").is_ok());
     assert!(check_decl("rotate: 0deg").is_ok());

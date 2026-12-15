@@ -213,7 +213,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
     let inline_ll = layer_table.inline_logical_layer();
     let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline)?;
-    for (order, decl) in lowered_inline {
+    for (order, decl, is_legacy) in lowered_inline {
         if let PropertyId::Standard(std_prop) = decl.property {
             if std_prop.is_rejected_in_full_cascade() {
                 continue;
@@ -228,6 +228,12 @@ pub(crate) fn resolve_layers_with_trace_inner(
                 ) {
                     continue;
                 }
+            }
+            if !env
+                .capability
+                .allows_direct_decl_in_resolve(std_prop, decl.value, is_legacy)
+            {
+                continue;
             }
         }
         let importance = if decl.important {
@@ -995,7 +1001,15 @@ fn collect_origin_sheets(
                 };
                 match decl.property {
                     PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
-                    PropertyId::Standard(_) => raw_standard.push(cand),
+                    PropertyId::Standard(std_prop) => {
+                        if sheet.data.checked_current
+                            || env
+                                .capability
+                                .allows_direct_decl_in_resolve(std_prop, decl.value, false)
+                        {
+                            raw_standard.push(cand);
+                        }
+                    }
                 }
             }
         }

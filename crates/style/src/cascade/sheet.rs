@@ -515,6 +515,7 @@ pub(crate) struct CompiledSheetData {
     pub(crate) keyframes: Vec<KeyframesDef>,
     pub(crate) hooks: Vec<String>,
     pub(crate) layer_order: Vec<LayerOrderDecl>,
+    pub(crate) checked_current: bool,
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -533,6 +534,7 @@ impl CompiledSheet {
                 keyframes: Vec::new(),
                 hooks: Vec::new(),
                 layer_order: Vec::new(),
+                checked_current: true,
             }),
         }
     }
@@ -654,6 +656,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             keyframes: Vec::new(),
             hooks: Vec::new(),
             layer_order: Vec::new(),
+            checked_current: matrix.profile() == CapabilityProfile::Current,
         }),
     })
 }
@@ -985,6 +988,7 @@ impl SheetBuilder {
                 keyframes: self.keyframes,
                 hooks: self.hooks,
                 layer_order: self.layer_order,
+                checked_current: self.matrix.profile() == CapabilityProfile::Current,
             }),
         }
     }

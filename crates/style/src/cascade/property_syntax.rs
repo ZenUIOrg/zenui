@@ -483,7 +483,11 @@ fn matches_single_syntax_type(
             CssValue::Dimension { value, unit } => {
                 value.is_finite()
                     && (if allow_relative_lengths {
-                        super::capability_calc::is_full_cascade_length_unit(unit)
+                        if full_cascade {
+                            super::capability_calc::is_full_cascade_length_unit(unit)
+                        } else {
+                            super::capability_calc::is_length_unit(unit)
+                        }
                     } else {
                         is_computationally_independent_length_unit(unit)
                     })
@@ -738,6 +742,12 @@ pub(crate) fn matches_public_syntax_runtime(
     raw: &str,
     full_cascade: bool,
 ) -> bool {
+    if *syntax == PropertySyntax::Universal {
+        return true;
+    }
+    if css_value_contains_var(val) || css_value_contains_attr(val) {
+        return false;
+    }
     let mut stack = vec![syntax];
     while let Some(node) = stack.pop() {
         match node {

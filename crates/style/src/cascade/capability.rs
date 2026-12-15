@@ -645,6 +645,40 @@ impl CapabilityMatrix {
         check_property_value(prop, value, raw_value)
     }
 
+    /// 在 `resolve` 简写展开前校验未经 `CURRENT` 审核的直接标准声明（例如经公开低层
+    /// `Decl::parse_inline` + `InlineDecl::from_decl` 或 `FULL_CASCADE` 样式表进入
+    /// `Environment::new()` 的静态声明）。
+    ///
+    /// 含 `var()` / `attr()` 的声明放行给后续替换阶段以保持 IACVT 语义；
+    /// 旧类型化 `InlineDecl::new(Property::Animation, ..)` 沿代换后动画白名单校验。
+    pub(crate) fn allows_direct_decl_in_resolve(
+        self,
+        prop: StandardProperty,
+        value: super::value::Value,
+        from_legacy_inline: bool,
+    ) -> bool {
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return true;
+        }
+        let css_val = value.to_css_value();
+        if super::value::css_value_contains_var(&css_val)
+            || super::value::css_value_contains_attr(&css_val)
+        {
+            return true;
+        }
+        if !standard_property_status(prop).is_supported() {
+            return false;
+        }
+        let raw = value
+            .raw_var_text()
+            .unwrap_or_else(|| super::shorthand::serialize_css_value_raw(&css_val));
+        if from_legacy_inline && prop == StandardProperty::Animation {
+            return super::capability_motion::check_substituted_s01_animation(&css_val, &raw)
+                .is_ok();
+        }
+        check_property_value(prop, &css_val, &raw).is_ok()
+    }
+
     /// 校验选择器列表中的所有伪元素与伪类。
     ///
     /// # Errors

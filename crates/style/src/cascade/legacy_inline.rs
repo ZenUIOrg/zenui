@@ -18,14 +18,16 @@ use super::InlineDecl;
 use super::facts::ResolveError;
 use super::value::Decl;
 
-/// 将 `layers.inline` 全部声明（含统一 [`Decl`] 与旧类型化声明）降级为带单调顺序键的级联 [`Decl`] 列表。
-pub(crate) fn lower_inline_batch(inline: &[InlineDecl]) -> Result<Vec<(u32, Decl)>, ResolveError> {
+/// 将 `layers.inline` 全部声明（含统一 [`Decl`] 与旧类型化声明）降级为带单调顺序键与来源标志的级联 [`Decl`] 列表。
+pub(crate) fn lower_inline_batch(
+    inline: &[InlineDecl],
+) -> Result<Vec<(u32, Decl, bool)>, ResolveError> {
     let mut out = Vec::with_capacity(inline.len());
 
     for (idx, item) in inline.iter().enumerate() {
         let base_order = u32::try_from(idx).unwrap_or(u32::MAX / 4).saturating_mul(4);
         if let Some(decl) = item.as_decl() {
-            out.push((base_order, decl));
+            out.push((base_order, decl, false));
             continue;
         }
         let Some(property) = item.property() else {
@@ -41,7 +43,7 @@ pub(crate) fn lower_inline_batch(inline: &[InlineDecl]) -> Result<Vec<(u32, Decl
         for (sub_idx, (css_prop, css_val)) in pairs.into_iter().enumerate() {
             let decl = parse_single_decl(css_prop, &css_val, important, property)?;
             let order = base_order.saturating_add(u32::try_from(sub_idx).unwrap_or(3));
-            out.push((order, decl));
+            out.push((order, decl, true));
         }
     }
 
@@ -305,11 +307,7 @@ fn lower_legacy_pair(
             "aspect-ratio",
             format!("{} / {}", r.numerator(), r.denominator()),
         )]),
-        (Property::FlexGrow, StyleValue::Grow) => Ok(vec![
-            ("flex-grow", "1".to_owned()),
-            ("flex-shrink", "1".to_owned()),
-            ("flex-basis", "0px".to_owned()),
-        ]),
+        (Property::FlexGrow, StyleValue::Grow) => Ok(vec![("flex", "1 1 0px".to_owned())]),
         (Property::FlexShrink, StyleValue::Shrink) => Ok(vec![("flex-shrink", "0".to_owned())]),
         (Property::Background, StyleValue::Color(c)) => {
             Ok(vec![("background-color", format_legacy_color(c))])
