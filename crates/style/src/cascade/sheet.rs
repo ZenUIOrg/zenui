@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use zenui_css::at_rule::PropertyRule;
 use zenui_css::parser::{
-    LayerOrderDecl, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
-    parse_inline_style_full_cascade, parse_stylesheet,
+    LayerOrderDecl, RuleCondition, parse_inline_style, parse_inline_style_full_cascade,
+    parse_stylesheet,
 };
 use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_selector_list};
 use zenui_css::value::validate_declaration_value_str;
@@ -22,7 +22,9 @@ use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 use super::decl_validate::is_valid_full_cascade_decl;
 use super::facts::Environment;
 use super::matcher_conditions::document_conditions_active;
-use super::property::{CustomPropId, PropertyId, StandardProperty};
+use super::property::{
+    CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
+};
 use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
 use super::value::{Decl, DeclInternError};
 use super::{Importance, InlineDecl, Origin};
@@ -604,7 +606,7 @@ pub(crate) fn parse_inline_decls(
         parse_inline_style(inline)
     }
     .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-    let mut decls = Vec::with_capacity(parsed.len());
+    let mut prepared = Vec::with_capacity(parsed.len());
     for decl in &parsed {
         if is_full {
             if PropertyId::is_valid_custom_name(&decl.property) {
@@ -617,16 +619,17 @@ pub(crate) fn parse_inline_decls(
             {
                 continue;
             }
-            match Decl::try_from_parsed(decl) {
-                Ok(d) => decls.push(d),
+            match Decl::prepare_from_parsed(decl) {
+                Ok(p) => prepared.push(p),
                 Err(DeclInternError::UnknownProperty(_)) => {}
                 Err(e) => return Err(SheetParseError::Intern(e)),
             }
         } else {
             matrix.check_declaration(decl)?;
-            decls.push(Decl::try_from_parsed(decl)?);
+            prepared.push(Decl::prepare_from_parsed(decl)?);
         }
     }
+    let (decls, _) = Decl::commit_prepared_batch(prepared, &[])?;
     Ok(decls)
 }
 
@@ -784,210 +787,6 @@ impl SheetBuilder {
         self.push_stylesheet(css)
     }
 
-    fn ingest_parsed_sheet(
-        &mut self,
-        parsed: ParsedSheet,
-        explicit_order: Option<u32>,
-        label: Option<&str>,
-    ) -> Result<(), SheetParseError> {
-        let max_rules = zenui_css::at_rule::MAX_PARSED_RULES_PER_SHEET;
-        let batch_id = self.anon_batch_seq;
-        self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
-        for decl in parsed.layer_decls {
-            let qualified = qualify_builder_anon_layer(&decl.name, batch_id);
-            let seen = self.layer_order_seen.entry(qualified.clone()).or_default();
-            if seen.unconditional {
-                continue;
-            }
-            if decl.conditions.is_empty() {
-                seen.unconditional = true;
-            } else {
-                let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
-                if !seen.cond_slice_ptrs.insert(ptr) {
-                    continue;
-                }
-            }
-            if self.layer_order.len() >= max_rules {
-                return Err(SheetParseError::Parse(format!(
-                    "stylesheet exceeds maximum `@layer` declaration count ({max_rules})"
-                )));
-            }
-            self.layer_order.push(LayerOrderDecl {
-                name: qualified,
-                conditions: decl.conditions,
-            });
-        }
-        for hook in parsed.hooks {
-            if self.hooks_seen.insert(hook.clone()) {
-                self.hooks.push(hook);
-            }
-        }
-        let mut qual_layer_cache: HashMap<String, Arc<str>> = HashMap::new();
-        let mut qualify_shared_layer = |layer: Arc<str>| -> Arc<str> {
-            if !layer.contains("(anonymous#") {
-                return layer;
-            }
-            if let Some(cached) = qual_layer_cache.get(layer.as_ref()) {
-                return Arc::clone(cached);
-            }
-            let qualified: Arc<str> = Arc::from(qualify_builder_anon_layer(&layer, batch_id));
-            qual_layer_cache.insert(layer.to_string(), Arc::clone(&qualified));
-            qualified
-        };
-        for rule in parsed.rules {
-            match rule {
-                ParsedRule::Style {
-                    selector,
-                    declarations,
-                    conditions,
-                    layer,
-                } => {
-                    let decls = self.convert_declarations(&declarations)?;
-                    if decls.is_empty() {
-                        continue;
-                    }
-                    let primary_order = match explicit_order {
-                        Some(base) => {
-                            self.next_auto_order = self.next_auto_order.max(base.saturating_add(1));
-                            base
-                        }
-                        None => {
-                            let assigned = self.next_auto_order;
-                            self.next_auto_order = self.next_auto_order.saturating_add(1);
-                            assigned
-                        }
-                    };
-                    let seq = self.next_insertion_seq;
-                    self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
-                    if self.pending_rules.len() >= max_rules {
-                        return Err(SheetParseError::Parse(format!(
-                            "stylesheet exceeds maximum rule count ({max_rules})"
-                        )));
-                    }
-                    self.pending_rules.push((
-                        primary_order,
-                        seq,
-                        CompiledRule {
-                            selector,
-                            conditions,
-                            decls: Arc::from(decls),
-                            rule_order: primary_order,
-                            layer: layer.map(&mut qualify_shared_layer),
-                            label: label.map(str::to_owned),
-                            match_subject_directly: false,
-                        },
-                    ));
-                }
-                ParsedRule::Property {
-                    rule,
-                    conditions,
-                    layer,
-                } => {
-                    if let Some(prop) =
-                        convert_property_rule(&rule, self.ignore_unknown_standard_props)?
-                    {
-                        self.latest_unlayered_prop_slot.remove(&prop.name);
-                        if self.properties.len() >= max_rules {
-                            return Err(SheetParseError::Parse(format!(
-                                "stylesheet exceeds maximum `@property` count ({max_rules})"
-                            )));
-                        }
-                        self.properties.push(CompiledPropertyRule {
-                            prop,
-                            conditions,
-                            layer: layer.map(&mut qualify_shared_layer),
-                        });
-                    }
-                }
-                ParsedRule::Keyframes { rule, conditions } => {
-                    let mut stops = Vec::with_capacity(rule.stops.len());
-                    let mut total_kf_decls = 0usize;
-                    for stop in &rule.stops {
-                        let parsed_decls: Vec<ParsedDeclaration> = stop
-                            .declarations
-                            .iter()
-                            .map(|(property, raw_value, value)| ParsedDeclaration {
-                                property: property.clone(),
-                                raw_value: raw_value.clone(),
-                                value: value.clone(),
-                                important: false,
-                            })
-                            .collect();
-                        let decls = self.convert_declarations(&parsed_decls)?;
-                        total_kf_decls = total_kf_decls.saturating_add(decls.len());
-                        if total_kf_decls > zenui_css::at_rule::MAX_KEYFRAME_DECLS_PER_RULE {
-                            return Err(SheetParseError::Parse(format!(
-                                "`@keyframes` exceeds maximum total declaration count ({})",
-                                zenui_css::at_rule::MAX_KEYFRAME_DECLS_PER_RULE
-                            )));
-                        }
-                        let offsets_bp: Vec<u32> = stop
-                            .offsets
-                            .iter()
-                            .map(|&offset| {
-                                (offset * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32
-                            })
-                            .collect();
-                        stops.push(KeyframeStopDef {
-                            offsets_bp,
-                            decls: Arc::from(decls),
-                        });
-                    }
-                    if self.keyframes.len() >= max_rules {
-                        return Err(SheetParseError::Parse(format!(
-                            "stylesheet exceeds maximum `@keyframes` count ({max_rules})"
-                        )));
-                    }
-                    self.keyframes.push(KeyframesDef {
-                        name: rule.name,
-                        stops,
-                    });
-                    self.keyframe_conditions.push(conditions);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn convert_declarations(
-        &self,
-        parsed: &[ParsedDeclaration],
-    ) -> Result<Vec<Decl>, SheetParseError> {
-        let mut out = Vec::with_capacity(parsed.len());
-        for decl in parsed {
-            if self.ignore_unknown_standard_props {
-                if PropertyId::is_valid_custom_name(&decl.property) {
-                    if zenui_css::value::validate_declaration_value_str(
-                        &decl.raw_value,
-                        false,
-                        true,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                } else {
-                    let lower = decl.property.to_ascii_lowercase();
-                    if let Some(std_prop) = StandardProperty::from_css_name(&lower)
-                        && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
-                    {
-                        // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
-                        // 避免其遮蔽低优先级合法声明或误走 IACVT。
-                        continue;
-                    }
-                }
-            }
-            match Decl::try_from_parsed(decl) {
-                Ok(d) => out.push(d),
-                Err(DeclInternError::UnknownProperty(_)) if self.ignore_unknown_standard_props => {
-                    // FullCascade 模式下按 CSS Syntax 3 丢弃未收录的供应商前缀属性（如 `-webkit-tap-highlight-color`）。
-                }
-                Err(e) => return Err(SheetParseError::Intern(e)),
-            }
-        }
-        Ok(out)
-    }
-
     /// 完成构建并按 `(rule_order, insertion_seq)` 稳定分配无碰撞稠密排序位产出 [`CompiledSheet`]。
     pub fn build(mut self) -> CompiledSheet {
         self.pending_rules.sort_by_key(|(ord, seq, _)| (*ord, *seq));
@@ -1014,10 +813,22 @@ impl SheetBuilder {
     }
 }
 
-fn convert_property_rule(
+pub(super) struct PreparedPropertyRule {
+    pub(super) name: String,
+    pub(super) syntax: PropertySyntax,
+    pub(super) inherits: bool,
+    pub(super) initial_value: Option<String>,
+}
+
+fn prepare_property_rule(
     rule: &PropertyRule,
     validate_full_cascade: bool,
-) -> Result<Option<RegisteredProperty>, SheetParseError> {
+) -> Result<Option<PreparedPropertyRule>, SheetParseError> {
+    if rule.name.len() > MAX_INTERNED_NAME_BYTES {
+        return Err(SheetParseError::Intern(DeclInternError::PropertyCapacity(
+            InternCapacityError,
+        )));
+    }
     if rule
         .initial_value
         .as_deref()
@@ -1043,13 +854,10 @@ fn convert_property_rule(
     if syntax != PropertySyntax::Universal && rule.initial_value.is_none() {
         return Ok(None);
     }
-    let PropertyId::Custom(name) = PropertyId::try_from_css_name(&rule.name)
-        .map_err(|e| SheetParseError::Intern(DeclInternError::from(e)))?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(RegisteredProperty {
-        name,
+    CustomPropId::check_capacity_for(&rule.name)
+        .map_err(|e| SheetParseError::Intern(DeclInternError::PropertyCapacity(e)))?;
+    Ok(Some(PreparedPropertyRule {
+        name: rule.name.clone(),
         syntax,
         inherits,
         initial_value: rule.initial_value.clone(),

@@ -1283,6 +1283,7 @@ pub(crate) fn check_ast_nodes_capability(
     nodes: &[AstNode],
     matrix: CapabilityMatrix,
     forbid_container_type: bool,
+    allow_bare_property: bool,
 ) -> Result<(), CapabilityError> {
     if matrix.profile() == CapabilityProfile::FullCascade {
         return Ok(());
@@ -1329,7 +1330,7 @@ pub(crate) fn check_ast_nodes_capability(
             }
             AstNode::Rule { selector, nodes } => {
                 matrix.check_selector_css(selector, true)?;
-                check_ast_nodes_capability(nodes, matrix, true)?;
+                check_ast_nodes_capability(nodes, matrix, true, false)?;
             }
             AstNode::AtRule {
                 name,
@@ -1387,6 +1388,13 @@ pub(crate) fn check_ast_nodes_capability(
                     )?;
                     true
                 } else if lower == "@property" {
+                    if !allow_bare_property {
+                        return Err(unsupported(
+                            format!("{name} {params}"),
+                            "non-`@at-root` `@property` cannot be nested inside selector rules, variants, or conditional at-rules",
+                            "wrap global `@property` definitions in `AstNode::AtRoot` or place `@property` at top level without variants",
+                        ));
+                    }
                     crate::lower_at_rules::check_at_property_ast_node(name, params, nodes, matrix)?;
                     continue;
                 } else {
@@ -1396,7 +1404,7 @@ pub(crate) fn check_ast_nodes_capability(
                         "use supported `@media`, `@container`, `@supports`, or `@property`",
                     ));
                 };
-                check_ast_nodes_capability(nodes, matrix, child_forbid)?;
+                check_ast_nodes_capability(nodes, matrix, child_forbid, false)?;
             }
             AstNode::AtRoot { nodes } => {
                 crate::lower_at_rules::check_at_root_nodes_capability(nodes, matrix)?;

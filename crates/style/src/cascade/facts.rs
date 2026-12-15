@@ -989,22 +989,19 @@ impl ThemeVars {
                 }
             }
         }
-        let mut out = Self::new();
+        let mut staged: Vec<(String, String, Vec<String>)> = Vec::with_capacity(by_prop.len());
         for (property, mut cands) in by_prop {
             cands.sort_by_key(|c| (c.important, c.cascade_rank, c.rule_idx, c.decl_idx));
             let mut max_ll: Option<u32> = None;
             let Some(mut cur) = unwind_theme_winner(&mut cands, &mut max_ll) else {
                 continue;
             };
-            let PropertyId::Custom(id) =
-                PropertyId::try_from_css_name(&property).map_err(|e| e.to_string())?
-            else {
+            if !PropertyId::is_valid_custom_name(&property) {
                 continue;
-            };
+            }
             let top_raw = cur.raw_value.clone();
-            out.vars.insert(id, top_raw);
+            let mut chain = Vec::new();
             if has_real_var_or_attr_token(&cur.raw_value) {
-                let mut chain = Vec::new();
                 while has_real_var_or_attr_token(&cur.raw_value) {
                     max_ll = Some(cur.logical_layer);
                     let Some(next_win) = unwind_theme_winner(&mut cands, &mut max_ll) else {
@@ -1013,9 +1010,16 @@ impl ThemeVars {
                     chain.push(next_win.raw_value.clone());
                     cur = next_win;
                 }
-                if !chain.is_empty() {
-                    out.revert_fallbacks.insert(id, chain);
-                }
+            }
+            staged.push((property, top_raw, chain));
+        }
+        let names: Vec<&str> = staged.iter().map(|(prop, _, _)| prop.as_str()).collect();
+        let ids = CustomPropId::try_intern_batch(&names).map_err(|e| e.to_string())?;
+        let mut out = Self::new();
+        for (id, (_, top_raw, chain)) in ids.into_iter().zip(staged) {
+            out.vars.insert(id, top_raw);
+            if !chain.is_empty() {
+                out.revert_fallbacks.insert(id, chain);
             }
         }
         Ok(out)

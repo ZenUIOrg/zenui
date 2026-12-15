@@ -237,3 +237,171 @@ fn numeric_literals_exceeding_f32_max_saturate_preserving_raw_is_int_and_f64_pre
     assert_eq!(consume_first_attr_number("1e38"), Some(1e38));
     assert_eq!(consume_first_attr_number(&big_int), Some(max_literal));
 }
+
+#[test]
+fn property_duplicate_syntax_descriptor_strict_and_tolerant_parity() {
+    use crate::parser::{
+        parse_property_descriptors_full_cascade, parse_property_descriptors_strict,
+    };
+
+    type DescSlice<'a> = &'a [(&'a str, &'a str)];
+
+    let invalid_cases: &[(&str, DescSlice<'_>)] = &[
+        (
+            "@property --p { syntax: \"<bogus>\"; syntax: \"*\"; inherits: false; }",
+            &[
+                ("syntax", "\"<bogus>\""),
+                ("syntax", "\"*\""),
+                ("inherits", "false"),
+            ],
+        ),
+        (
+            "@property --p { syntax: \"*\"; syntax: \"<bogus>\"; inherits: false; }",
+            &[
+                ("syntax", "\"*\""),
+                ("syntax", "\"<bogus>\""),
+                ("inherits", "false"),
+            ],
+        ),
+        (
+            "@property --p { syntax: \"\"; syntax: \"*\"; inherits: false; }",
+            &[
+                ("syntax", "\"\""),
+                ("syntax", "\"*\""),
+                ("inherits", "false"),
+            ],
+        ),
+    ];
+    for (css, descs) in invalid_cases {
+        let owned: Vec<(String, String)> = descs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        assert!(
+            parse_stylesheet(css, SelectorProfile::Restricted).is_err(),
+            "Restricted stylesheet parser must reject invalid duplicate syntax: {css}"
+        );
+        assert!(
+            parse_property_descriptors_strict("--p", &owned).is_err(),
+            "strict descriptor parser must reject invalid duplicate syntax: {css}"
+        );
+    }
+
+    let valid_cases: &[(&str, DescSlice<'_>, &str)] = &[
+        (
+            "@property --p { syntax: \"<length>\"; syntax: \"*\"; inherits: false; }",
+            &[
+                ("syntax", "\"<length>\""),
+                ("syntax", "\"*\""),
+                ("inherits", "false"),
+            ],
+            "*",
+        ),
+        (
+            "@property --p { syntax: \"<length>\"; inherits: false; initial-value: 1rem; initial-value: 0px; }",
+            &[
+                ("syntax", "\"<length>\""),
+                ("inherits", "false"),
+                ("initial-value", "1rem"),
+                ("initial-value", "0px"),
+            ],
+            "<length>",
+        ),
+    ];
+    for (css, descs, expected_syntax) in valid_cases {
+        let owned: Vec<(String, String)> = descs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let sheet = parse_stylesheet(css, SelectorProfile::Restricted)
+            .expect("valid duplicate property descriptors must parse");
+        let [ParsedRule::Property { rule, .. }] = sheet.rules.as_slice() else {
+            panic!("expected single @property rule");
+        };
+        let strict =
+            parse_property_descriptors_strict("--p", &owned).expect("strict descriptors match");
+        assert_eq!(rule.syntax.as_deref(), Some(*expected_syntax));
+        assert_eq!(strict.syntax.as_deref(), Some(*expected_syntax));
+    }
+
+    // FullCascade tolerant recovery must preserve the valid `syntax` in both descriptor orders.
+    let recovery_cases: &[(&str, DescSlice<'_>)] = &[
+        (
+            "@property --p { syntax: \"<bogus>\"; syntax: \"<color>\"; inherits: false; initial-value: green; }",
+            &[
+                ("syntax", "\"<bogus>\""),
+                ("syntax", "\"<color>\""),
+                ("inherits", "false"),
+                ("initial-value", "green"),
+            ],
+        ),
+        (
+            "@property --p { syntax: \"<color>\"; syntax: \"<bogus>\"; inherits: false; initial-value: green; }",
+            &[
+                ("syntax", "\"<color>\""),
+                ("syntax", "\"<bogus>\""),
+                ("inherits", "false"),
+                ("initial-value", "green"),
+            ],
+        ),
+    ];
+    for (css, descs) in recovery_cases {
+        let owned: Vec<(String, String)> = descs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+            .expect("FullCascade recovery must keep valid syntax");
+        let [ParsedRule::Property { rule, .. }] = sheet.rules.as_slice() else {
+            panic!("expected single @property rule");
+        };
+        let full = parse_property_descriptors_full_cascade("--p", &owned)
+            .expect("full cascade parse")
+            .expect("valid syntax recovered");
+        assert_eq!(rule.syntax.as_deref(), Some("<color>"));
+        assert_eq!(full.syntax.as_deref(), Some("<color>"));
+    }
+}
+
+#[test]
+fn supports_preserves_long_whitespace_and_comment_spans_without_breaking_short_comments() {
+    use crate::at_rule::{SupportsCondition, parse_supports_condition};
+
+    let spaces = " ".repeat(66_000);
+    let comment = format!("/*{}*/", "a".repeat(66_000));
+    let long_queries = [
+        format!("(transition-timing-function: cubic-bezier(0.1, 0.2, 0.3, 0.4{spaces}))"),
+        format!("(width: var(--x,{spaces}1px))"),
+        format!("(width: var(--x, {comment} 1px))"),
+        format!("(--x: 1px{spaces}2px)"),
+        format!("(--x: 1px {comment} 2px)"),
+    ];
+    for profile in [SelectorProfile::Restricted, SelectorProfile::FullCascade] {
+        for q in &long_queries {
+            let cond = parse_supports_condition(q, profile).expect("supports query must parse");
+            let SupportsCondition::Declaration { ref value, .. } = cond else {
+                panic!("expected declaration condition");
+            };
+            assert!(
+                value.len() > 65_536,
+                "long @supports value must retain raw byte length > 65536 (got {})",
+                value.len()
+            );
+        }
+    }
+
+    // Leading spaces before a short token still trim to a short value, and short comment separation stays intact.
+    let leading = format!("(--x:{spaces}1px)");
+    let leading_cond = parse_supports_condition(&leading, SelectorProfile::Restricted).unwrap();
+    let SupportsCondition::Declaration { ref value, .. } = leading_cond else {
+        panic!("expected declaration");
+    };
+    assert!(value.len() <= 512);
+    assert_eq!(
+        parse_supports_condition("(display: fl/*x*/ex)", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Declaration {
+            property: "display".to_owned(),
+            value: "fl/**/ex".to_owned(),
+        }
+    );
+}

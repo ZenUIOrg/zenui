@@ -19,7 +19,9 @@ use crate::compile_util::{
     ThemeLookup, compile_utility_emissions, contains_theme_function,
     expand_theme_functions_in_at_rule,
 };
-use crate::lower::{LowerError, check_lowered_candidate_for_current};
+use crate::lower::{
+    LowerError, check_lowered_candidate_for_current, check_lowered_candidate_for_full_cascade,
+};
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, PropertySort, RuleSortKey,
     Variant, VariantMask, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
@@ -190,7 +192,13 @@ impl CompiledCandidate {
         matrix: CapabilityMatrix,
     ) -> Result<(), LowerError> {
         if matrix.profile() == CapabilityProfile::FullCascade {
-            return Ok(());
+            return check_lowered_candidate_for_full_cascade(
+                &self.raw,
+                &self.candidate.variants,
+                &self.emissions,
+                &self.injected_pseudo_content,
+                &self.resolved_thresholds,
+            );
         }
         let mut all_supports_active = true;
         let mut has_dynamic_variant = false;
@@ -217,8 +225,14 @@ impl CompiledCandidate {
                 check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
             }
         }
+        let allow_bare_property = self.candidate.variants.is_empty();
         for emission in &self.emissions {
-            check_ast_nodes_capability(&emission.nodes, matrix, has_dynamic_variant)?;
+            check_ast_nodes_capability(
+                &emission.nodes,
+                matrix,
+                has_dynamic_variant,
+                allow_bare_property,
+            )?;
             check_utility_data_type_hints(&self.candidate.utility, &emission.nodes)?;
         }
         check_lowered_candidate_for_current(
@@ -1142,9 +1156,7 @@ impl DesignSystem {
         raw: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Option<CompiledCandidate>, CapabilityError> {
-        if matrix.profile() == CapabilityProfile::Current
-            && self.find_over_budget_candidate(&[raw]).is_some()
-        {
+        if self.find_over_budget_candidate(&[raw]).is_some() {
             return Err(CapabilityError::new(
                 raw,
                 CapabilityStatus::Unsupported {

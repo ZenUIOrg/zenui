@@ -3,29 +3,377 @@
 //! 隔离选择器、外层 at-rule 列表与单条 `(property, value, important)` 声明的解析边界，
 //! 避免字符串拼接重解析导致的注释隐藏花括号注入与整批中止，同时向调用方返回实际存活声明索引。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use zenui_css::at_rule::{
-    MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET, parse_container_query_list,
-    parse_media_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
+    MAX_KEYFRAME_DECLS_PER_RULE, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET,
+    parse_container_query_list, parse_media_query_list, parse_media_query_list_full_cascade,
+    parse_supports_condition,
 };
 use zenui_css::parser::{
-    LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedRule, ParsedSheet, RuleCondition,
+    LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition,
     desugar_top_level_selector, is_hard_resource_limit_error,
     parse_property_descriptors_full_cascade, parse_property_descriptors_strict,
     parse_single_layer_name, parse_single_lowered_declaration,
     parse_single_lowered_declaration_strict,
 };
-use zenui_css::selector::{SelectorProfile, parse_selector_list, parse_selector_list_unforgiving};
+use zenui_css::selector::{
+    SelectorList, SelectorProfile, parse_selector_list, parse_selector_list_unforgiving,
+};
+use zenui_css::value::CssValue;
 
 use super::super::CapabilityStatus;
 use super::super::capability::SelectorCheckMode;
+use super::super::decl_validate::is_valid_full_cascade_decl;
+use super::super::property::{CustomPropId, PropertyId, StandardProperty};
+use super::super::value::{Decl, DeclInternError, PreparedDecl};
 use super::{
-    CapabilityError, CapabilityProfile, CompiledPropertyRule, CompiledRule, SheetBuilder,
-    SheetParseError, convert_property_rule,
+    BuilderLayerSeen, CapabilityError, CapabilityProfile, CompiledPropertyRule, CompiledRule,
+    KeyframeStopDef, KeyframesDef, PreparedPropertyRule, RegisteredProperty, SheetBuilder,
+    SheetParseError, prepare_property_rule, qualify_builder_anon_layer,
 };
 
+struct StagedStyleRule {
+    primary_order: u32,
+    seq: u32,
+    selector: SelectorList,
+    conditions: Arc<[Arc<RuleCondition>]>,
+    decl_start: usize,
+    decl_len: usize,
+    layer: Option<Arc<str>>,
+    label: Option<String>,
+}
+
+struct StagedPropertyRule {
+    prop_idx: usize,
+    prep: PreparedPropertyRule,
+    conditions: Arc<[Arc<RuleCondition>]>,
+    layer: Option<Arc<str>>,
+}
+
+struct StagedKeyframeStop {
+    offsets_bp: Vec<u32>,
+    decl_start: usize,
+    decl_len: usize,
+}
+
+struct StagedKeyframesRule {
+    name: String,
+    stops: Vec<StagedKeyframeStop>,
+    conditions: Arc<[Arc<RuleCondition>]>,
+}
+
 impl SheetBuilder {
+    /// 两阶段事务性吸收整张已解析样式表：先校验全部层、规则、`@property`、`@keyframes` 与声明上限，
+    /// 再一次性原子提交全局驻留表与构造器状态，保证任一错误发生时既不泄漏全局驻留条目也不半截修改 `self`。
+    pub(super) fn ingest_parsed_sheet(
+        &mut self,
+        parsed: ParsedSheet,
+        explicit_order: Option<u32>,
+        label: Option<&str>,
+    ) -> Result<(), SheetParseError> {
+        let max_rules = MAX_PARSED_RULES_PER_SHEET;
+        let batch_id = self.anon_batch_seq;
+
+        let mut staged_layer_order: Vec<LayerOrderDecl> = Vec::new();
+        let mut staged_layer_seen: HashMap<String, BuilderLayerSeen> = HashMap::new();
+        for decl in parsed.layer_decls {
+            let qualified = qualify_builder_anon_layer(&decl.name, batch_id);
+            let existing = self.layer_order_seen.get(&qualified);
+            let staged = staged_layer_seen.entry(qualified.clone()).or_default();
+            if existing.is_some_and(|e| e.unconditional) || staged.unconditional {
+                continue;
+            }
+            if decl.conditions.is_empty() {
+                staged.unconditional = true;
+            } else {
+                let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
+                if existing.is_some_and(|e| e.cond_slice_ptrs.contains(&ptr))
+                    || !staged.cond_slice_ptrs.insert(ptr)
+                {
+                    continue;
+                }
+            }
+            if self
+                .layer_order
+                .len()
+                .saturating_add(staged_layer_order.len())
+                >= max_rules
+            {
+                return Err(SheetParseError::Parse(format!(
+                    "stylesheet exceeds maximum `@layer` declaration count ({max_rules})"
+                )));
+            }
+            staged_layer_order.push(LayerOrderDecl {
+                name: qualified,
+                conditions: decl.conditions,
+            });
+        }
+
+        let mut qual_layer_cache: HashMap<String, Arc<str>> = HashMap::new();
+        let mut qualify_shared_layer = |layer: Arc<str>| -> Arc<str> {
+            if !layer.contains("(anonymous#") {
+                return layer;
+            }
+            if let Some(cached) = qual_layer_cache.get(layer.as_ref()) {
+                return Arc::clone(cached);
+            }
+            let qualified: Arc<str> = Arc::from(qualify_builder_anon_layer(&layer, batch_id));
+            qual_layer_cache.insert(layer.to_string(), Arc::clone(&qualified));
+            qualified
+        };
+
+        let mut next_auto_order = self.next_auto_order;
+        let mut next_insertion_seq = self.next_insertion_seq;
+        let mut all_prepared_decls: Vec<PreparedDecl> = Vec::new();
+        let mut all_prop_names: Vec<String> = Vec::new();
+        let mut staged_rules: Vec<StagedStyleRule> = Vec::new();
+        let mut staged_props: Vec<StagedPropertyRule> = Vec::new();
+        let mut staged_keyframes: Vec<StagedKeyframesRule> = Vec::new();
+
+        for rule in parsed.rules {
+            match rule {
+                ParsedRule::Style {
+                    selector,
+                    declarations,
+                    conditions,
+                    layer,
+                } => {
+                    let decl_start = all_prepared_decls.len();
+                    self.prepare_declarations_into(&declarations, &mut all_prepared_decls)?;
+                    let decl_len = all_prepared_decls.len() - decl_start;
+                    if decl_len == 0 {
+                        continue;
+                    }
+                    let primary_order = match explicit_order {
+                        Some(base) => {
+                            next_auto_order = next_auto_order.max(base.saturating_add(1));
+                            base
+                        }
+                        None => {
+                            let assigned = next_auto_order;
+                            next_auto_order = next_auto_order.saturating_add(1);
+                            assigned
+                        }
+                    };
+                    let seq = next_insertion_seq;
+                    next_insertion_seq = next_insertion_seq.saturating_add(1);
+                    if self.pending_rules.len().saturating_add(staged_rules.len()) >= max_rules {
+                        return Err(SheetParseError::Parse(format!(
+                            "stylesheet exceeds maximum rule count ({max_rules})"
+                        )));
+                    }
+                    staged_rules.push(StagedStyleRule {
+                        primary_order,
+                        seq,
+                        selector,
+                        conditions,
+                        decl_start,
+                        decl_len,
+                        layer: layer.map(&mut qualify_shared_layer),
+                        label: label.map(str::to_owned),
+                    });
+                }
+                ParsedRule::Property {
+                    rule,
+                    conditions,
+                    layer,
+                } => {
+                    if let Some(prep) =
+                        prepare_property_rule(&rule, self.ignore_unknown_standard_props)?
+                    {
+                        if self.properties.len().saturating_add(staged_props.len()) >= max_rules {
+                            return Err(SheetParseError::Parse(format!(
+                                "stylesheet exceeds maximum `@property` count ({max_rules})"
+                            )));
+                        }
+                        let prop_idx = all_prop_names.len();
+                        all_prop_names.push(prep.name.clone());
+                        staged_props.push(StagedPropertyRule {
+                            prop_idx,
+                            prep,
+                            conditions,
+                            layer: layer.map(&mut qualify_shared_layer),
+                        });
+                    }
+                }
+                ParsedRule::Keyframes { rule, conditions } => {
+                    let mut stops = Vec::with_capacity(rule.stops.len());
+                    let mut total_kf_decls = 0usize;
+                    for stop in &rule.stops {
+                        let decl_start = all_prepared_decls.len();
+                        for (property, raw_value, value) in &stop.declarations {
+                            self.prepare_decl_parts_into(
+                                property,
+                                value,
+                                raw_value,
+                                false,
+                                &mut all_prepared_decls,
+                            )?;
+                        }
+                        let decl_len = all_prepared_decls.len() - decl_start;
+                        total_kf_decls = total_kf_decls.saturating_add(decl_len);
+                        if total_kf_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                            return Err(SheetParseError::Parse(format!(
+                                "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
+                            )));
+                        }
+                        let offsets_bp: Vec<u32> = stop
+                            .offsets
+                            .iter()
+                            .map(|&offset| {
+                                (offset * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32
+                            })
+                            .collect();
+                        stops.push(StagedKeyframeStop {
+                            offsets_bp,
+                            decl_start,
+                            decl_len,
+                        });
+                    }
+                    if self.keyframes.len().saturating_add(staged_keyframes.len()) >= max_rules {
+                        return Err(SheetParseError::Parse(format!(
+                            "stylesheet exceeds maximum `@keyframes` count ({max_rules})"
+                        )));
+                    }
+                    staged_keyframes.push(StagedKeyframesRule {
+                        name: rule.name,
+                        stops,
+                        conditions,
+                    });
+                }
+            }
+        }
+
+        let prop_name_refs: Vec<&str> = all_prop_names.iter().map(String::as_str).collect();
+        let (committed_decls, committed_prop_ids) =
+            Decl::commit_prepared_batch(all_prepared_decls, &prop_name_refs)?;
+
+        // 以下阶段全部不可失败，安全写入构造器状态。
+        self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
+        self.next_auto_order = next_auto_order;
+        self.next_insertion_seq = next_insertion_seq;
+        for decl in staged_layer_order {
+            let seen = self.layer_order_seen.entry(decl.name.clone()).or_default();
+            if decl.conditions.is_empty() {
+                seen.unconditional = true;
+            } else {
+                let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
+                seen.cond_slice_ptrs.insert(ptr);
+            }
+            self.layer_order.push(decl);
+        }
+        for hook in parsed.hooks {
+            if self.hooks_seen.insert(hook.clone()) {
+                self.hooks.push(hook);
+            }
+        }
+        for staged in staged_rules {
+            let decls = &committed_decls[staged.decl_start..staged.decl_start + staged.decl_len];
+            self.pending_rules.push((
+                staged.primary_order,
+                staged.seq,
+                CompiledRule {
+                    selector: staged.selector,
+                    conditions: staged.conditions,
+                    decls: Arc::from(decls),
+                    rule_order: staged.primary_order,
+                    layer: staged.layer,
+                    label: staged.label,
+                    match_subject_directly: false,
+                },
+            ));
+        }
+        for staged in staged_props {
+            let prop_id = committed_prop_ids[staged.prop_idx];
+            self.latest_unlayered_prop_slot.remove(&prop_id);
+            self.properties.push(CompiledPropertyRule {
+                prop: RegisteredProperty {
+                    name: prop_id,
+                    syntax: staged.prep.syntax,
+                    inherits: staged.prep.inherits,
+                    initial_value: staged.prep.initial_value,
+                },
+                conditions: staged.conditions,
+                layer: staged.layer,
+            });
+        }
+        for staged in staged_keyframes {
+            let stops = staged
+                .stops
+                .into_iter()
+                .map(|stop| KeyframeStopDef {
+                    offsets_bp: stop.offsets_bp,
+                    decls: Arc::from(
+                        &committed_decls[stop.decl_start..stop.decl_start + stop.decl_len],
+                    ),
+                })
+                .collect();
+            self.keyframes.push(KeyframesDef {
+                name: staged.name,
+                stops,
+            });
+            self.keyframe_conditions.push(staged.conditions);
+        }
+        Ok(())
+    }
+
+    fn prepare_declarations_into(
+        &self,
+        parsed: &[ParsedDeclaration],
+        out: &mut Vec<PreparedDecl>,
+    ) -> Result<(), SheetParseError> {
+        for decl in parsed {
+            self.prepare_decl_parts_into(
+                &decl.property,
+                &decl.value,
+                &decl.raw_value,
+                decl.important,
+                out,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn prepare_decl_parts_into(
+        &self,
+        property: &str,
+        value: &CssValue,
+        raw_value: &str,
+        important: bool,
+        out: &mut Vec<PreparedDecl>,
+    ) -> Result<bool, SheetParseError> {
+        if self.ignore_unknown_standard_props {
+            if PropertyId::is_valid_custom_name(property) {
+                if zenui_css::value::validate_declaration_value_str(raw_value, false, true).is_err()
+                {
+                    return Ok(false);
+                }
+            } else {
+                let lower = property.to_ascii_lowercase();
+                if let Some(std_prop) = StandardProperty::from_css_name(&lower)
+                    && !is_valid_full_cascade_decl(std_prop, value, Some(raw_value))
+                {
+                    // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
+                    // 避免其遮蔽低优先级合法声明或误走 IACVT。
+                    return Ok(false);
+                }
+            }
+        }
+        match Decl::prepare_from_parts(property, value, raw_value, important) {
+            Ok(p) => {
+                out.push(p);
+                Ok(true)
+            }
+            Err(DeclInternError::UnknownProperty(_)) if self.ignore_unknown_standard_props => {
+                // FullCascade 模式下按 CSS Syntax 3 丢弃未收录的供应商前缀属性（如 `-webkit-tap-highlight-color`）。
+                Ok(false)
+            }
+            Err(e) => Err(SheetParseError::Intern(e)),
+        }
+    }
+
     /// 结构化追加一条由前端下沉的样式规则，返回实际通过校验并写入样式表的声明索引列表。
     ///
     /// 与把原始文本拼回 CSS 字符串再重解析不同，本方法分别解析 `selector`、每层 `at_rules`
@@ -118,10 +466,8 @@ impl SheetBuilder {
                         self.record_pending_layers(pending_layer_decls)?;
                         return Ok(Vec::new());
                     }
-                    let cq = match parse_container_query_list(
-                        trimmed_params,
-                        SelectorProfile::FullCascade,
-                    ) {
+                    let cq = match parse_container_query_list(trimmed_params, self.selector_profile)
+                    {
                         Ok(cq) => cq,
                         Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
@@ -277,17 +623,29 @@ impl SheetBuilder {
             }
         }
 
-        let mut accepted_decls = Vec::with_capacity(parsed_decls.len());
+        let mut prepared_decls = Vec::with_capacity(parsed_decls.len());
         let mut surviving_indices = Vec::with_capacity(parsed_decls.len());
         for (decl, orig_idx) in parsed_decls.into_iter().zip(parsed_indices) {
-            let converted = self.convert_declarations(std::slice::from_ref(&decl))?;
-            if let Some(d) = converted.into_iter().next() {
-                accepted_decls.push(d);
+            if self.prepare_decl_parts_into(
+                &decl.property,
+                &decl.value,
+                &decl.raw_value,
+                decl.important,
+                &mut prepared_decls,
+            )? {
                 surviving_indices.push(orig_idx);
             }
         }
 
-        self.record_pending_layers(pending_layer_decls)?;
+        let staged_layers = self.stage_pending_layers(pending_layer_decls)?;
+        if !prepared_decls.is_empty() && self.pending_rules.len() >= MAX_PARSED_RULES_PER_SHEET {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+
+        let (accepted_decls, _) = Decl::commit_prepared_batch(prepared_decls, &[])?;
+        self.apply_staged_layers(staged_layers);
 
         if accepted_decls.is_empty() {
             return Ok(Vec::new());
@@ -297,11 +655,6 @@ impl SheetBuilder {
         self.next_auto_order = self.next_auto_order.max(rule_order.saturating_add(1));
         let seq = self.next_insertion_seq;
         self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
-        if self.pending_rules.len() >= MAX_PARSED_RULES_PER_SHEET {
-            return Err(SheetParseError::Parse(format!(
-                "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
-            )));
-        }
         self.pending_rules.push((
             rule_order,
             seq,
@@ -318,30 +671,57 @@ impl SheetBuilder {
         Ok(surviving_indices)
     }
 
-    fn record_pending_layers(
-        &mut self,
+    fn stage_pending_layers(
+        &self,
         pending: Vec<LayerOrderDecl>,
-    ) -> Result<(), SheetParseError> {
+    ) -> Result<Vec<LayerOrderDecl>, SheetParseError> {
+        let mut staged: Vec<LayerOrderDecl> = Vec::new();
+        let mut staged_seen: HashMap<String, BuilderLayerSeen> = HashMap::new();
         for decl in pending {
-            let seen = self.layer_order_seen.entry(decl.name.clone()).or_default();
-            if seen.unconditional {
+            let existing = self.layer_order_seen.get(&decl.name);
+            let local = staged_seen.entry(decl.name.clone()).or_default();
+            if existing.is_some_and(|e| e.unconditional) || local.unconditional {
                 continue;
             }
             if decl.conditions.is_empty() {
-                seen.unconditional = true;
+                local.unconditional = true;
             } else {
                 let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
-                if !seen.cond_slice_ptrs.insert(ptr) {
+                if existing.is_some_and(|e| e.cond_slice_ptrs.contains(&ptr))
+                    || !local.cond_slice_ptrs.insert(ptr)
+                {
                     continue;
                 }
             }
-            if self.layer_order.len() >= MAX_PARSED_RULES_PER_SHEET {
+            if self.layer_order.len().saturating_add(staged.len()) >= MAX_PARSED_RULES_PER_SHEET {
                 return Err(SheetParseError::Parse(format!(
                     "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
                 )));
             }
+            staged.push(decl);
+        }
+        Ok(staged)
+    }
+
+    fn apply_staged_layers(&mut self, staged: Vec<LayerOrderDecl>) {
+        for decl in staged {
+            let seen = self.layer_order_seen.entry(decl.name.clone()).or_default();
+            if decl.conditions.is_empty() {
+                seen.unconditional = true;
+            } else {
+                let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
+                seen.cond_slice_ptrs.insert(ptr);
+            }
             self.layer_order.push(decl);
         }
+    }
+
+    fn record_pending_layers(
+        &mut self,
+        pending: Vec<LayerOrderDecl>,
+    ) -> Result<(), SheetParseError> {
+        let staged = self.stage_pending_layers(pending)?;
+        self.apply_staged_layers(staged);
         Ok(())
     }
 
@@ -383,18 +763,27 @@ impl SheetBuilder {
                 return Ok(self);
             }
         }
-        if let Some(prop) = convert_property_rule(&rule, self.ignore_unknown_standard_props)? {
-            // 仅在语义与初始值校验全部通过后再按属性名就地更新无层槽位：
+        if let Some(prep) = prepare_property_rule(&rule, self.ignore_unknown_standard_props)? {
+            let existing_slot = CustomPropId::lookup_existing(&prep.name)
+                .and_then(|id| self.latest_unlayered_prop_slot.get(&id).copied());
+            if existing_slot.is_none() && self.properties.len() >= MAX_PARSED_RULES_PER_SHEET {
+                return Err(SheetParseError::Parse(format!(
+                    "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
+                )));
+            }
+            let (_, prop_ids) = Decl::commit_prepared_batch(Vec::new(), &[prep.name.as_str()])?;
+            let prop_name = prop_ids[0];
+            let prop = RegisteredProperty {
+                name: prop_name,
+                syntax: prep.syntax,
+                inherits: prep.inherits,
+                initial_value: prep.initial_value,
+            };
+            // 仅在语义、初始值与容量校验全部通过后再按属性名就地更新无层槽位：
             // 后续无效重复 `@property` 绝不覆盖先前有效注册，而合法重复注册保持 O(1) 槽位复用。
-            let prop_name = prop.name;
-            if let Some(&slot) = self.latest_unlayered_prop_slot.get(&prop_name) {
+            if let Some(slot) = existing_slot {
                 self.properties[slot].prop = prop;
             } else {
-                if self.properties.len() >= MAX_PARSED_RULES_PER_SHEET {
-                    return Err(SheetParseError::Parse(format!(
-                        "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
-                    )));
-                }
                 let slot = self.properties.len();
                 self.properties.push(CompiledPropertyRule {
                     prop,

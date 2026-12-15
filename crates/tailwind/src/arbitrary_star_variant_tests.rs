@@ -1076,3 +1076,389 @@ fn current_enforces_at_root_empty_branch_and_per_candidate_resource_budget_parit
         crate::lower::LowerError::Parse(_)
     ));
 }
+
+#[test]
+fn property_descriptor_parity_and_non_at_root_property_scoping() {
+    use crate::order::AstNode;
+
+    let assert_all_four_unsupported = |ds: &mut DesignSystem, cand: &str| {
+        let compiled = ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("expected `{cand}` to compile"));
+        assert!(
+            matches!(
+                compiled
+                    .check_capability(CapabilityMatrix::CURRENT)
+                    .expect_err("check_capability must reject")
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "check_capability failed to reject `{cand}`"
+        );
+        assert!(
+            ds.compile_checked(cand, CapabilityMatrix::CURRENT).is_err(),
+            "compile_checked failed to reject `{cand}`"
+        );
+        assert!(
+            ds.compile_candidates_checked(&[cand], CapabilityMatrix::CURRENT)
+                .is_err(),
+            "compile_candidates_checked failed to reject `{cand}`"
+        );
+        assert!(
+            ds.lower_candidates_checked(&[cand], CapabilityMatrix::CURRENT)
+                .is_err(),
+            "lower_candidates_checked failed to reject `{cand}`"
+        );
+    };
+
+    let mut ds = DesignSystem::new();
+    // 1. Duplicate invalid-then-valid `@property` `syntax` fails all 4 `CURRENT` entry points.
+    ds.register_static_utility(
+        "u-dup-bad-prop",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            "--dup-bad",
+            vec![
+                AstNode::decl("syntax", "\"<bogus>\""),
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false"),
+            ],
+        )])],
+    );
+    assert_all_four_unsupported(&mut ds, "u-dup-bad-prop");
+
+    // 2. Bare (non-`AtRoot`) `@property` definitions.
+    let prop_node = || {
+        AstNode::at_rule(
+            "@property",
+            "--scoped-prop",
+            vec![
+                AstNode::decl("syntax", "\"<color>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "rgb(1, 2, 3)"),
+            ],
+        )
+    };
+    ds.register_static_utility("u-bare-top-prop", vec![prop_node()]);
+    ds.register_static_utility(
+        "u-bare-media-prop",
+        vec![AstNode::at_rule(
+            "@media",
+            "(width >= 10000px)",
+            vec![prop_node()],
+        )],
+    );
+    ds.register_static_utility(
+        "u-bare-active-sup-prop",
+        vec![AstNode::at_rule(
+            "@supports",
+            "(display: flex)",
+            vec![prop_node()],
+        )],
+    );
+    ds.register_static_utility(
+        "u-bare-dead-sup-prop",
+        vec![AstNode::at_rule(
+            "@supports",
+            "(display: block)",
+            vec![prop_node()],
+        )],
+    );
+    ds.register_static_utility(
+        "u-bare-container-prop",
+        vec![AstNode::at_rule(
+            "@container",
+            "(width >= 1px)",
+            vec![prop_node()],
+        )],
+    );
+    ds.register_static_utility(
+        "u-bare-rule-prop",
+        vec![AstNode::rule("&:hover", vec![prop_node()])],
+    );
+    ds.register_static_utility("u-atroot-prop", vec![AstNode::at_root(vec![prop_node()])]);
+
+    // Nested or variant-wrapped bare `@property` must be rejected in `CURRENT` and never hoisted in `FULL_CASCADE`.
+    let forbidden_bare = [
+        "u-bare-media-prop",
+        "u-bare-active-sup-prop",
+        "u-bare-container-prop",
+        "u-bare-rule-prop",
+        "dark:u-bare-top-prop",
+        "hover:u-bare-top-prop",
+        "md:u-bare-top-prop",
+        "supports-[display:flex]:u-bare-top-prop",
+        "@md:u-bare-top-prop",
+    ];
+    let env_full = Environment::full_cascade();
+    for cand in forbidden_bare {
+        assert_all_four_unsupported(&mut ds, cand);
+        let lowered_full = ds
+            .lower_candidates(&[cand])
+            .expect("FULL_CASCADE lower_candidates must not fail on dropped nested @property");
+        assert_eq!(
+            lowered_full.sheet.property_count(),
+            0,
+            "FULL_CASCADE must not unconditionally hoist nested/variant bare `@property` for `{cand}`"
+        );
+        let lowered_checked = ds
+            .lower_candidates_checked(&[cand], CapabilityMatrix::FULL_CASCADE)
+            .expect("FULL_CASCADE lower_candidates_checked");
+        assert_eq!(lowered_checked.sheet.property_count(), 0);
+        // Verify computed style does not observe a silently hoisted initial value.
+        let use_sheet = zenui_style::cascade::CompiledSheet::parse_css(
+            "view { color: var(--scoped-prop, rgb(9, 8, 7)); }",
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .unwrap();
+        let tr = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&lowered_full.sheet, &use_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("view").with_class(cand)),
+            &Inherited::root(&env_full),
+            None,
+            &env_full,
+        )
+        .unwrap();
+        assert_eq!(tr.computed_value("color"), "rgb(9, 8, 7)");
+    }
+
+    // Positive controls: unnested bare `@property` (no variants) and `AtRoot` (even under variants) still hoist.
+    for ok_cand in [
+        "u-bare-top-prop",
+        "dark:u-atroot-prop",
+        "hover:u-atroot-prop",
+        "dark:border",
+    ] {
+        assert!(
+            ds.compile_checked(ok_cand, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_cand}` must remain allowed under CURRENT"
+        );
+        let lowered = ds
+            .lower_candidates_checked(&[ok_cand], CapabilityMatrix::CURRENT)
+            .unwrap();
+        assert!(
+            lowered.sheet.property_count() >= 1,
+            "`{ok_cand}` must hoist its `@property`"
+        );
+    }
+    let dark_shadow = ds
+        .lower_candidates_checked(&["dark:shadow-md"], CapabilityMatrix::FULL_CASCADE)
+        .unwrap();
+    assert!(dark_shadow.sheet.property_count() >= 1);
+
+    // Dead `@supports` wrapping bare `@property` prunes cleanly to `(0, 0)` under `CURRENT`.
+    for dead_cand in [
+        "u-bare-dead-sup-prop",
+        "supports-[display:block]:u-bare-top-prop",
+    ] {
+        assert!(
+            ds.compile_checked(dead_cand, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some()
+        );
+        let lowered = ds
+            .lower_candidates_checked(&[dead_cand], CapabilityMatrix::CURRENT)
+            .unwrap();
+        assert_eq!(lowered.sheet.rule_count(), 0);
+        assert_eq!(lowered.sheet.property_count(), 0);
+    }
+
+    // Confirm `CapabilityStatus::Unsupported` diagnostic specifically for nested bare `@property`.
+    assert!(matches!(
+        ds.compile_checked("dark:u-bare-top-prop", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn full_cascade_tailwind_resource_budget_parity_across_all_five_entry_points() {
+    use crate::order::AstNode;
+
+    let mut ds = DesignSystem::new();
+    let mut deep_ast = vec![AstNode::decl("display", "flex")];
+    for _ in 0..65 {
+        deep_ast = vec![AstNode::rule("&", deep_ast)];
+    }
+    ds.register_static_utility("u-ast-depth-65", deep_ast);
+
+    let mut media_33 = vec![AstNode::decl("display", "flex")];
+    for _ in 0..33 {
+        media_33 = vec![AstNode::at_rule("@media", "(width >= 1px)", media_33)];
+    }
+    ds.register_static_utility("u-media-33", media_33);
+    ds.register_static_utility("u-empty-rule", vec![AstNode::rule("&", vec![])]);
+    ds.register_static_utility(
+        "u-media-prop",
+        vec![AstNode::at_rule(
+            "@media",
+            "(width >= 1px)",
+            vec![AstNode::at_root(vec![AstNode::at_rule(
+                "@property",
+                "--p-ok",
+                vec![
+                    AstNode::decl("syntax", "\"*\""),
+                    AstNode::decl("inherits", "false"),
+                ],
+            )])],
+        )],
+    );
+    ds.register_static_utility(
+        "u-huge-custom-val",
+        vec![AstNode::decl("--x", "z".repeat(66_000))],
+    );
+    ds.register_static_utility(
+        "u-encoded-overflow",
+        vec![AstNode::decl("--x", "1 ".repeat(13_500))],
+    );
+    ds.register_static_utility(
+        "u-huge-tw-ease",
+        vec![AstNode::decl(
+            "transition-timing-function",
+            format!("cubic-bezier(0.1, 0.2, 0.3, 0.4{})", " ".repeat(66_000)),
+        )],
+    );
+    ds.register_static_utility(
+        "u-at-prop-long-name",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            format!("--{}", "a".repeat(1_100)),
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "1px"),
+            ],
+        )])],
+    );
+    ds.register_static_utility(
+        "u-at-prop-huge-init",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            "--huge-init",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "x".repeat(66_000)),
+            ],
+        )])],
+    );
+    ds.register_static_utility(
+        "u-empty-decl",
+        vec![AstNode::Declaration {
+            property: "display".to_owned(),
+            value: None,
+            important: false,
+        }],
+    );
+
+    let sm33_flex = format!("{}flex", "sm:".repeat(33));
+    let hover33_flex = format!("{}flex", "hover:".repeat(33));
+    let sm33_empty = format!("{}u-empty-rule", "sm:".repeat(33));
+    let sm32_media_prop = format!("{}u-media-prop", "sm:".repeat(32));
+    let huge_sel = format!("group-[{}]:z-10", "&".repeat(5_000));
+    let long_custom = format!("[--{}:1px]", "a".repeat(1_100));
+    let huge_var = format!("w-[var(--x,{})]", "y".repeat(66_000));
+
+    // Over-budget AST candidate fails compile_checked / compile_candidates_checked / lower_candidates* in FULL_CASCADE.
+    assert!(matches!(
+        ds.compile_checked("u-ast-depth-65", CapabilityMatrix::FULL_CASCADE)
+            .expect_err("compile_checked(FULL_CASCADE) must reject over-budget AST")
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(
+        ds.compile_candidates_checked(&["u-ast-depth-65"], CapabilityMatrix::FULL_CASCADE)
+            .is_err()
+    );
+    assert!(matches!(
+        ds.lower_candidates_checked(&["u-ast-depth-65"], CapabilityMatrix::FULL_CASCADE)
+            .expect_err("lower_candidates_checked(FULL_CASCADE) must preserve LowerError::Parse"),
+        crate::lower::LowerError::Parse(_)
+    ));
+    assert!(ds.lower_candidates(&["u-ast-depth-65"]).is_err());
+
+    let over_budget_compilable = [
+        sm33_flex.as_str(),
+        hover33_flex.as_str(),
+        "u-media-33",
+        sm33_empty.as_str(),
+        sm32_media_prop.as_str(),
+        huge_sel.as_str(),
+        long_custom.as_str(),
+        huge_var.as_str(),
+        "u-huge-custom-val",
+        "u-encoded-overflow",
+        "u-huge-tw-ease",
+        "u-at-prop-long-name",
+        "u-at-prop-huge-init",
+    ];
+    for cand in over_budget_compilable {
+        let compiled = ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("expected `{cand}` to compile"));
+        assert!(
+            matches!(
+                compiled
+                    .check_capability(CapabilityMatrix::FULL_CASCADE)
+                    .expect_err("check_capability(FULL_CASCADE) must reject over-budget candidate")
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "check_capability(FULL_CASCADE) failed to reject `{cand}`"
+        );
+        assert!(
+            ds.compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+                .is_err(),
+            "compile_checked(FULL_CASCADE) must reject `{cand}`"
+        );
+        assert!(
+            ds.compile_candidates_checked(&[cand], CapabilityMatrix::FULL_CASCADE)
+                .is_err(),
+            "compile_candidates_checked(FULL_CASCADE) must reject `{cand}`"
+        );
+        assert!(
+            matches!(
+                ds.lower_candidates_checked(&[cand], CapabilityMatrix::FULL_CASCADE)
+                    .expect_err("lower_candidates_checked(FULL_CASCADE) must reject"),
+                crate::lower::LowerError::Parse(_)
+            ),
+            "lower_candidates_checked(FULL_CASCADE) must preserve LowerError::Parse for `{cand}`"
+        );
+        assert!(
+            ds.lower_candidates(&[cand]).is_err(),
+            "lower_candidates must reject `{cand}`"
+        );
+    }
+
+    // Positive controls: within-budget and tolerant FULL_CASCADE candidates pass all 5 entry points.
+    let sm32_flex = format!("{}flex", "sm:".repeat(32));
+    for ok_cand in [sm32_flex.as_str(), "in-[>p]:p-4", "u-empty-decl"] {
+        let compiled = ds.compile_candidate(ok_cand).expect("compiles");
+        assert!(
+            compiled
+                .check_capability(CapabilityMatrix::FULL_CASCADE)
+                .is_ok(),
+            "check_capability(FULL_CASCADE) must accept `{ok_cand}`"
+        );
+        assert!(
+            ds.compile_checked(ok_cand, CapabilityMatrix::FULL_CASCADE)
+                .expect("compile_checked")
+                .is_some()
+        );
+        assert!(
+            ds.compile_candidates_checked(&[ok_cand], CapabilityMatrix::FULL_CASCADE)
+                .is_ok()
+        );
+        assert!(
+            ds.lower_candidates_checked(&[ok_cand], CapabilityMatrix::FULL_CASCADE)
+                .is_ok()
+        );
+        assert!(ds.lower_candidates(&[ok_cand]).is_ok());
+    }
+}

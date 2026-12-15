@@ -11,12 +11,13 @@ use crate::selector::SelectorProfile;
 const MAX_SUPPORTS_OPS: usize = 64;
 
 pub(crate) fn parse_supports_root(
+    src: &str,
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
 ) -> Result<SupportsCondition, ParseError> {
     let mut ops = 0usize;
-    parse_supports_condition_depth(tokens, pos, profile, 0, &mut ops)
+    parse_supports_condition_depth(src, tokens, pos, profile, 0, &mut ops)
 }
 
 fn is_budget_limit_error(err: &ParseError) -> bool {
@@ -28,6 +29,7 @@ fn is_budget_limit_error(err: &ParseError) -> bool {
 /// 要么是单个 `not <supports-in-parens>`，要么是同质 `and` 链或同质 `or` 链；
 /// 混用 `and`/`or` 或在 `and`/`or` 后直接写未加括号的 `not` 必须显式加括号。
 fn parse_supports_condition_depth(
+    src: &str,
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
@@ -55,10 +57,10 @@ fn parse_supports_condition_depth(
             ));
         }
         *pos += 1;
-        let inner = parse_supports_in_parens_depth(tokens, pos, profile, depth + 1, ops)?;
+        let inner = parse_supports_in_parens_depth(src, tokens, pos, profile, depth + 1, ops)?;
         return Ok(SupportsCondition::Not(Box::new(inner)));
     }
-    let mut lhs = parse_supports_in_parens_depth(tokens, pos, profile, depth, ops)?;
+    let mut lhs = parse_supports_in_parens_depth(src, tokens, pos, profile, depth, ops)?;
     let mut chain_is_and: Option<bool> = None;
     loop {
         skip_ws(tokens, pos);
@@ -93,7 +95,7 @@ fn parse_supports_condition_depth(
             ));
         }
         *pos += 1;
-        let rhs = parse_supports_in_parens_depth(tokens, pos, profile, depth, ops)?;
+        let rhs = parse_supports_in_parens_depth(src, tokens, pos, profile, depth, ops)?;
         lhs = if is_and {
             SupportsCondition::And(Box::new(lhs), Box::new(rhs))
         } else {
@@ -104,6 +106,7 @@ fn parse_supports_condition_depth(
 }
 
 fn parse_supports_in_parens_depth(
+    src: &str,
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
@@ -168,7 +171,7 @@ fn parse_supports_in_parens_depth(
         CssToken::LeftParen => {
             *pos += 1;
             let inner = take_paren(tokens, pos, offset)?;
-            match parse_supports_paren_inner(inner, offset, profile, depth, ops) {
+            match parse_supports_paren_inner(src, inner, offset, profile, depth, ops) {
                 Ok(cond) => Ok(cond),
                 Err(err)
                     if profile == SelectorProfile::FullCascade && !is_budget_limit_error(&err) =>
@@ -187,6 +190,7 @@ fn parse_supports_in_parens_depth(
 }
 
 fn parse_supports_paren_inner(
+    src: &str,
     inner: &[SpannedToken],
     offset: usize,
     profile: SelectorProfile,
@@ -213,7 +217,8 @@ fn parse_supports_paren_inner(
         );
     if is_nested_cond {
         let mut sub_pos = 0;
-        let cond = parse_supports_condition_depth(trimmed, &mut sub_pos, profile, depth + 1, ops)?;
+        let cond =
+            parse_supports_condition_depth(src, trimmed, &mut sub_pos, profile, depth + 1, ops)?;
         skip_ws(trimmed, &mut sub_pos);
         if let Some(extra) = trimmed.get(sub_pos) {
             return Err(ParseError::new(
@@ -271,7 +276,17 @@ fn parse_supports_paren_inner(
         } else {
             prop.to_ascii_lowercase()
         };
-        let value = if property.starts_with("--") {
+        // 长值（含大量填充空白或长内部注释）保留原始源码跨度，避免词法重渲染折叠后绕过下游字节预算；
+        // 短值继续走记号渲染以保持既有注释分隔与转义规范化行为不变。
+        let raw_trimmed_len = crate::lexer::slice_trimmed_tokens(src, right).len();
+        let value = if raw_trimmed_len > 512 {
+            let slice_tokens = if property.starts_with("--") {
+                raw_right
+            } else {
+                right
+            };
+            crate::lexer::normalize_token_slice(src, slice_tokens)
+        } else if property.starts_with("--") {
             render_tokens_raw(raw_right)
         } else {
             render_tokens(right)

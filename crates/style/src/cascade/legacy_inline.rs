@@ -16,18 +16,24 @@ use crate::{
 
 use super::InlineDecl;
 use super::facts::ResolveError;
-use super::value::Decl;
+use super::value::{Decl, PreparedDecl};
+
+enum StagedInline {
+    Direct(u32, Decl),
+    Legacy { order: u32, decl_idx: usize },
+}
 
 /// 将 `layers.inline` 全部声明（含统一 [`Decl`] 与旧类型化声明）降级为带单调顺序键与来源标志的级联 [`Decl`] 列表。
 pub(crate) fn lower_inline_batch(
     inline: &[InlineDecl],
 ) -> Result<Vec<(u32, Decl, bool)>, ResolveError> {
-    let mut out = Vec::with_capacity(inline.len());
+    let mut staged = Vec::with_capacity(inline.len());
+    let mut prepared: Vec<PreparedDecl> = Vec::new();
 
     for (idx, item) in inline.iter().enumerate() {
         let base_order = u32::try_from(idx).unwrap_or(u32::MAX / 4).saturating_mul(4);
         if let Some(decl) = item.as_decl() {
-            out.push((base_order, decl, false));
+            staged.push(StagedInline::Direct(base_order, decl));
             continue;
         }
         let Some(property) = item.property() else {
@@ -41,9 +47,23 @@ pub(crate) fn lower_inline_batch(
 
         let pairs = lower_legacy_pair(property, value)?;
         for (sub_idx, (css_prop, css_val)) in pairs.into_iter().enumerate() {
-            let decl = parse_single_decl(css_prop, &css_val, important, property)?;
+            let prep = prepare_single_decl(css_prop, &css_val, important, property)?;
+            let decl_idx = prepared.len();
+            prepared.push(prep);
             let order = base_order.saturating_add(u32::try_from(sub_idx).unwrap_or(3));
-            out.push((order, decl, true));
+            staged.push(StagedInline::Legacy { order, decl_idx });
+        }
+    }
+
+    let (committed, _) = Decl::commit_prepared_batch(prepared, &[])
+        .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+    let mut out = Vec::with_capacity(staged.len());
+    for entry in staged {
+        match entry {
+            StagedInline::Direct(order, decl) => out.push((order, decl, false)),
+            StagedInline::Legacy { order, decl_idx } => {
+                out.push((order, committed[decl_idx], true));
+            }
         }
     }
 
@@ -57,12 +77,12 @@ fn unsupported(property: Property, detail: impl Into<String>) -> ResolveError {
     }
 }
 
-fn parse_single_decl(
+fn prepare_single_decl(
     css_prop: &str,
     css_val: &str,
     important: bool,
     source_prop: Property,
-) -> Result<Decl, ResolveError> {
+) -> Result<PreparedDecl, ResolveError> {
     let text = if important {
         format!("{css_prop}: {css_val} !important")
     } else {
@@ -76,7 +96,7 @@ fn parse_single_decl(
             format!("expected single declaration for `{text}`"),
         ));
     };
-    Decl::try_from_parsed(decl).map_err(|e| ResolveError::InternCapacity(e.to_string()))
+    Decl::prepare_from_parsed(decl).map_err(|e| ResolveError::InternCapacity(e.to_string()))
 }
 
 fn unwrap_token(property: Property, value: StyleValue) -> Result<StyleValue, ResolveError> {

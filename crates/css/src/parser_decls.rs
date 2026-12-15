@@ -74,67 +74,53 @@ pub(crate) fn is_valid_property_syntax_string(raw: &str) -> bool {
     crate::property_syntax::parse_syntax_string(raw, true).is_some()
 }
 
-pub(crate) fn parse_property_block(
-    src: &str,
-    name: &str,
-    block: &[SpannedToken],
+fn apply_property_syntax_value(
+    rule: &mut PropertyRule,
+    value: &CssValue,
+    tolerant: bool,
     offset: usize,
-    profile: SelectorProfile,
-) -> Result<PropertyRule, ParseError> {
-    let tolerant = profile == SelectorProfile::FullCascade;
-    let decl_mode = if tolerant {
-        DeclListMode::PropertyRuleFullCascade
-    } else {
-        DeclListMode::PropertyRule
-    };
-    let decls = parse_declaration_list(src, block, decl_mode)?;
-    let mut rule = PropertyRule {
-        name: name.to_owned(),
-        syntax: None,
-        inherits: None,
-        initial_value: None,
-    };
-    for decl in decls {
-        match decl.property.as_str() {
-            "syntax" => match &decl.value {
-                CssValue::String(s) => {
-                    if !tolerant || is_valid_property_syntax_string(s) {
-                        rule.syntax = Some(s.clone());
-                    }
-                }
-                _ if tolerant => {}
-                _ => {
-                    return Err(ParseError::new(
-                        "`@property` `syntax` descriptor must be a string",
-                        offset,
-                    ));
-                }
-            },
-            "inherits" => match decl.value {
-                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("true") => {
-                    rule.inherits = Some(true);
-                }
-                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("false") => {
-                    rule.inherits = Some(false);
-                }
-                _ if tolerant => {}
-                _ => {
-                    return Err(ParseError::new(
-                        "`@property` `inherits` descriptor must be `true` or `false`",
-                        offset,
-                    ));
-                }
-            },
-            "initial-value" => rule.initial_value = Some(decl.raw_value),
-            _ if tolerant => {}
-            other => {
-                return Err(ParseError::new(
-                    format!("unknown `@property` descriptor `{other}`"),
-                    offset,
-                ));
-            }
+) -> Result<(), ParseError> {
+    match value {
+        CssValue::String(s) if is_valid_property_syntax_string(s) => {
+            rule.syntax = Some(s.clone());
+            Ok(())
         }
+        _ if tolerant => Ok(()),
+        CssValue::String(_) => Err(ParseError::new(
+            "invalid `@property` `syntax` descriptor",
+            offset,
+        )),
+        _ => Err(ParseError::new(
+            "`@property` `syntax` descriptor must be a string",
+            offset,
+        )),
     }
+}
+
+fn apply_property_inherits_value(
+    rule: &mut PropertyRule,
+    value: &CssValue,
+    tolerant: bool,
+    offset: usize,
+) -> Result<(), ParseError> {
+    match value {
+        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("true") => {
+            rule.inherits = Some(true);
+            Ok(())
+        }
+        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("false") => {
+            rule.inherits = Some(false);
+            Ok(())
+        }
+        _ if tolerant => Ok(()),
+        _ => Err(ParseError::new(
+            "`@property` `inherits` descriptor must be `true` or `false`",
+            offset,
+        )),
+    }
+}
+
+fn finalize_property_rule(rule: PropertyRule, offset: usize) -> Result<PropertyRule, ParseError> {
     if rule.syntax.is_none() || rule.inherits.is_none() {
         return Err(ParseError::new(
             "`@property` requires both `syntax` and `inherits` descriptors",
@@ -164,6 +150,43 @@ pub(crate) fn parse_property_block(
         }
     }
     Ok(rule)
+}
+
+pub(crate) fn parse_property_block(
+    src: &str,
+    name: &str,
+    block: &[SpannedToken],
+    offset: usize,
+    profile: SelectorProfile,
+) -> Result<PropertyRule, ParseError> {
+    let tolerant = profile == SelectorProfile::FullCascade;
+    let decl_mode = if tolerant {
+        DeclListMode::PropertyRuleFullCascade
+    } else {
+        DeclListMode::PropertyRule
+    };
+    let decls = parse_declaration_list(src, block, decl_mode)?;
+    let mut rule = PropertyRule {
+        name: name.to_owned(),
+        syntax: None,
+        inherits: None,
+        initial_value: None,
+    };
+    for decl in decls {
+        match decl.property.as_str() {
+            "syntax" => apply_property_syntax_value(&mut rule, &decl.value, tolerant, offset)?,
+            "inherits" => apply_property_inherits_value(&mut rule, &decl.value, tolerant, offset)?,
+            "initial-value" => rule.initial_value = Some(decl.raw_value),
+            _ if tolerant => {}
+            other => {
+                return Err(ParseError::new(
+                    format!("unknown `@property` descriptor `{other}`"),
+                    offset,
+                ));
+            }
+        }
+    }
+    finalize_property_rule(rule, offset)
 }
 
 /// 判断词法切片是否以可承载任意 `<declaration-value>`（含顶层 `{ ... }`）的声明头部开头：
@@ -943,22 +966,14 @@ pub(crate) fn parse_property_descriptors_full_cascade(
         }
         match dp.as_str() {
             "syntax" => match parse_value_tokens(trimmed) {
-                Ok(CssValue::String(ref s)) if is_valid_property_syntax_string(s) => {
-                    rule.syntax = Some(s.clone());
-                }
+                Ok(val) => apply_property_syntax_value(&mut rule, &val, true, 0)?,
                 Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
-                _ => {}
+                Err(_) => {}
             },
             "inherits" => match parse_value_tokens(trimmed) {
-                Ok(CssValue::Ident(ref kw)) => {
-                    if kw.eq_ignore_ascii_case("true") {
-                        rule.inherits = Some(true);
-                    } else if kw.eq_ignore_ascii_case("false") {
-                        rule.inherits = Some(false);
-                    }
-                }
+                Ok(val) => apply_property_inherits_value(&mut rule, &val, true, 0)?,
                 Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
-                _ => {}
+                Err(_) => {}
             },
             "initial-value" => match validate_declaration_value_tokens(trimmed, 0, true) {
                 Ok(()) => rule.initial_value = Some(slice_source(desc_val, trimmed)),
@@ -968,24 +983,7 @@ pub(crate) fn parse_property_descriptors_full_cascade(
             _ => {}
         }
     }
-    if rule.syntax.is_none() || rule.inherits.is_none() {
-        return Ok(None);
-    }
-    if let Some(ref syntax) = rule.syntax {
-        let trimmed_syntax = syntax.trim_ascii();
-        if trimmed_syntax.is_empty() {
-            return Ok(None);
-        }
-        if trimmed_syntax != "*"
-            && rule
-                .initial_value
-                .as_deref()
-                .is_none_or(|v| v.trim_ascii().is_empty())
-        {
-            return Ok(None);
-        }
-    }
-    Ok(Some(rule))
+    Ok(finalize_property_rule(rule, 0).ok())
 }
 
 /// 在严格单声明边界内按 `Restricted` 语义解析一条结构化下沉声明，任何畸形输入均返回显式 `Err`。
@@ -1155,31 +1153,14 @@ pub(crate) fn parse_property_descriptors_strict(
             ));
         }
         match dp.as_str() {
-            "syntax" => match parse_value_tokens(trimmed)? {
-                CssValue::String(ref s) if is_valid_property_syntax_string(s) => {
-                    rule.syntax = Some(s.clone());
-                }
-                _ => {
-                    return Err(ParseError::new(
-                        "invalid `@property` `syntax` descriptor",
-                        0,
-                    ));
-                }
-            },
-            "inherits" => match parse_value_tokens(trimmed)? {
-                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("true") => {
-                    rule.inherits = Some(true);
-                }
-                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("false") => {
-                    rule.inherits = Some(false);
-                }
-                _ => {
-                    return Err(ParseError::new(
-                        "invalid `@property` `inherits` descriptor (expected `true` or `false`)",
-                        0,
-                    ));
-                }
-            },
+            "syntax" => {
+                let val = parse_value_tokens(trimmed)?;
+                apply_property_syntax_value(&mut rule, &val, false, 0)?;
+            }
+            "inherits" => {
+                let val = parse_value_tokens(trimmed)?;
+                apply_property_inherits_value(&mut rule, &val, false, 0)?;
+            }
             "initial-value" => {
                 validate_declaration_value_tokens(trimmed, 0, false)?;
                 rule.initial_value = Some(slice_source(desc_val, trimmed));
@@ -1192,26 +1173,5 @@ pub(crate) fn parse_property_descriptors_strict(
             }
         }
     }
-    if rule.syntax.is_none() || rule.inherits.is_none() {
-        return Err(ParseError::new(
-            "`@property` requires both `syntax` and `inherits` descriptors",
-            0,
-        ));
-    }
-    if let Some(ref syntax) = rule.syntax {
-        let trimmed_syntax = syntax.trim_ascii();
-        if trimmed_syntax.is_empty()
-            || (trimmed_syntax != "*"
-                && rule
-                    .initial_value
-                    .as_deref()
-                    .is_none_or(|v| v.trim_ascii().is_empty()))
-        {
-            return Err(ParseError::new(
-                "`@property` with non-universal `syntax` requires a non-empty `initial-value`",
-                0,
-            ));
-        }
-    }
-    Ok(rule)
+    finalize_property_rule(rule, 0)
 }

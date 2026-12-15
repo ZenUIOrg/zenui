@@ -4,11 +4,14 @@
 //! [`StandardProperty::is_rejected_in_full_cascade`] 与 [`super::decl_validate::is_valid_full_cascade_decl`]，
 //! 与 `@supports` 和预级联过滤保持同一事实源。
 
+use zenui_css::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
+use zenui_css::parser::{ParsedRule, ParsedSheet};
 use zenui_css::value::CssValue;
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::decl_validate::is_valid_full_cascade_decl;
-use super::property::{PropertyId, StandardProperty};
+use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty};
+use super::value::{MAX_INTERNED_VALUE_BYTES, check_decl_deterministic_intern_limits};
 
 /// 标准属性在 `FULL_CASCADE` 档位下的静态准入状态。
 pub(crate) const fn full_cascade_property_status(prop: StandardProperty) -> CapabilityStatus {
@@ -76,8 +79,8 @@ pub(crate) fn check_full_cascade_property_and_value(
             },
         ));
     }
-    super::value::check_decl_deterministic_intern_limits(property, Some(std_prop), value, raw_value)
-        .map_err(|reason| {
+    check_decl_deterministic_intern_limits(property, Some(std_prop), value, raw_value).map_err(
+        |reason| {
             CapabilityError::new(
                 property,
                 CapabilityStatus::Unsupported {
@@ -85,7 +88,159 @@ pub(crate) fn check_full_cascade_property_and_value(
                     suggestion: "shorten the declaration value within ZenUI's size limits",
                 },
             )
-        })
+        },
+    )
+}
+
+fn check_full_cascade_surviving_decl(
+    property: &str,
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<bool, CapabilityError> {
+    if PropertyId::is_valid_custom_name(property) {
+        if zenui_css::value::validate_declaration_value_str(raw_value, false, true).is_err() {
+            return Ok(false);
+        }
+        check_decl_deterministic_intern_limits(property, None, value, raw_value).map_err(
+            |reason| {
+                CapabilityError::new(
+                    property,
+                    CapabilityStatus::Unsupported {
+                        reason,
+                        suggestion: "shorten the custom property name or value within ZenUI's size limits",
+                    },
+                )
+            },
+        )?;
+        return Ok(true);
+    }
+    let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(property.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(property)
+    };
+    let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) else {
+        return Ok(false);
+    };
+    if !is_valid_full_cascade_decl(std_prop, value, Some(raw_value)) {
+        return Ok(false);
+    }
+    check_decl_deterministic_intern_limits(property, Some(std_prop), value, raw_value).map_err(
+        |reason| {
+            CapabilityError::new(
+                property,
+                CapabilityStatus::Unsupported {
+                    reason,
+                    suggestion: "shorten the declaration value within ZenUI's size limits",
+                },
+            )
+        },
+    )?;
+    Ok(true)
+}
+
+/// 在 `FULL_CASCADE` 档位下零副作用校验整张样式表的确定性资源预算（属性名/值/编码键长度、
+/// `@property` 上限及关键帧声明总数），同时保持未知属性与无效静态字面量的规范容错语义。
+pub(crate) fn check_full_cascade_sheet_resource_limits(
+    sheet: &ParsedSheet,
+) -> Result<(), CapabilityError> {
+    let mut style_rules = 0usize;
+    let mut prop_rules = 0usize;
+    let mut kf_rules = 0usize;
+    for rule in &sheet.rules {
+        match rule {
+            ParsedRule::Style { declarations, .. } => {
+                let mut surviving = 0usize;
+                for decl in declarations {
+                    if check_full_cascade_surviving_decl(
+                        &decl.property,
+                        &decl.value,
+                        &decl.raw_value,
+                    )? {
+                        surviving += 1;
+                    }
+                }
+                if surviving > 0 {
+                    style_rules += 1;
+                    if style_rules > MAX_PARSED_RULES_PER_SHEET {
+                        return Err(CapabilityError::new(
+                            "stylesheet",
+                            CapabilityStatus::Unsupported {
+                                reason: "stylesheet exceeds maximum rule count",
+                                suggestion: "split the stylesheet into smaller sheets within the rule budget",
+                            },
+                        ));
+                    }
+                }
+            }
+            ParsedRule::Property { rule, .. } => {
+                if rule.name.len() > MAX_INTERNED_NAME_BYTES {
+                    return Err(CapabilityError::new(
+                        rule.name.as_str(),
+                        CapabilityStatus::Unsupported {
+                            reason: "custom property name exceeds maximum byte length (1024 bytes)",
+                            suggestion: "shorten the `@property` name within ZenUI's size limits",
+                        },
+                    ));
+                }
+                if rule
+                    .initial_value
+                    .as_deref()
+                    .is_some_and(|v| v.len() > MAX_INTERNED_VALUE_BYTES)
+                {
+                    return Err(CapabilityError::new(
+                        rule.name.as_str(),
+                        CapabilityStatus::Unsupported {
+                            reason: "`@property` `initial-value` exceeds maximum byte length (65536 bytes)",
+                            suggestion: "shorten the `initial-value` within ZenUI's size limits",
+                        },
+                    ));
+                }
+                if super::property_syntax::is_valid_full_cascade_property_rule(rule) {
+                    prop_rules += 1;
+                    if prop_rules > MAX_PARSED_RULES_PER_SHEET {
+                        return Err(CapabilityError::new(
+                            "@property",
+                            CapabilityStatus::Unsupported {
+                                reason: "stylesheet exceeds maximum `@property` count",
+                                suggestion: "reduce the number of `@property` rules within the sheet budget",
+                            },
+                        ));
+                    }
+                }
+            }
+            ParsedRule::Keyframes { rule, .. } => {
+                let mut total_kf_decls = 0usize;
+                for stop in &rule.stops {
+                    for (property, raw_value, value) in &stop.declarations {
+                        if check_full_cascade_surviving_decl(property, value, raw_value)? {
+                            total_kf_decls += 1;
+                            if total_kf_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                                return Err(CapabilityError::new(
+                                    "@keyframes",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`@keyframes` exceeds maximum total declaration count",
+                                        suggestion: "reduce the number of declarations in this `@keyframes` rule",
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                kf_rules += 1;
+                if kf_rules > MAX_PARSED_RULES_PER_SHEET {
+                    return Err(CapabilityError::new(
+                        "@keyframes",
+                        CapabilityStatus::Unsupported {
+                            reason: "stylesheet exceeds maximum `@keyframes` count",
+                            suggestion: "reduce the number of `@keyframes` rules within the sheet budget",
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 标准属性在 S01 生产档位下的静态能力映射（严格对齐 S01 引擎核心与 ADR 0073–0079 路线图）。

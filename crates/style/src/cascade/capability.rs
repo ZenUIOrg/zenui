@@ -1172,7 +1172,7 @@ impl CapabilityMatrix {
         selector_mode: SelectorCheckMode,
     ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return Ok(());
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
         }
         sheet.rules.retain(|rule| self.rule_supports_active(rule));
         sheet.rebuild_hooks();
@@ -1195,7 +1195,7 @@ impl CapabilityMatrix {
         selector_mode: SelectorCheckMode,
     ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return Ok(());
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
         }
         if !sheet.layer_decls.is_empty() || !sheet.layer_order.is_empty() {
             return Err(CapabilityError::new(

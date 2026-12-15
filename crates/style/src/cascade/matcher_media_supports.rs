@@ -9,8 +9,9 @@
 
 use zenui_css::at_rule::{
     MediaCondition, MediaFeature, MediaQuery, MediaQueryList, MediaType, SupportsCondition,
+    escape_css_ident,
 };
-use zenui_css::parser::parse_inline_style_full_cascade;
+use zenui_css::parser::{parse_inline_style_full_cascade, parse_inline_style_full_cascade_strict};
 use zenui_css::value::{CssValue, Unit, validate_declaration_value_str};
 
 use super::calc_eval::{CalcContext, css_saturate_i32, eval_css_qty, eval_length_px};
@@ -20,11 +21,12 @@ use super::facts::Environment;
 use super::matcher_conditions::{
     TriBool, compare_aspect_ratio, compare_range, eval_aspect_ratio_value,
 };
-use super::property::{PropertyId, StandardProperty};
+use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty};
 use super::types::{
     CascadeMediaType, ColorSchemePref, ContrastPref, ForcedColorsPref, HoverPref, PointerPref,
     ReducedMotionPref,
 };
+use super::value::check_decl_deterministic_intern_limits;
 
 /// 在给定能力矩阵下求值 `@supports` 条件。
 pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: CapabilityMatrix) -> bool {
@@ -55,9 +57,31 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
         return false;
     }
     // CSS Custom Properties 1: 自定义属性允许空值（如 `@supports (--x: )` / `@supports (--x:)`），
-    // 统一通过 `validate_declaration_value_str` 校验分隔符平衡、尾部 `!important` 与 `var()`/`attr()` 语法。
+    // 统一通过 `validate_declaration_value_str` 校验分隔符平衡、尾部 `!important` 与 `var()`/`attr()` 语法，
+    // 并同步执行与 `parse_css` 一致的确定性字节与编码键预算检查。
     if PropertyId::is_valid_custom_name(property) {
-        return validate_declaration_value_str(value, true, true).is_ok();
+        if property.len() > MAX_INTERNED_NAME_BYTES
+            || validate_declaration_value_str(value, true, true).is_err()
+        {
+            return false;
+        }
+        if value.len() <= 512 {
+            return true;
+        }
+        let decl_text = format!("{}:{value}", escape_css_ident(property));
+        let Ok(parsed) = parse_inline_style_full_cascade_strict(&decl_text) else {
+            return false;
+        };
+        let [decl] = parsed.as_slice() else {
+            return false;
+        };
+        return check_decl_deterministic_intern_limits(
+            &decl.property,
+            None,
+            &decl.value,
+            &decl.raw_value,
+        )
+        .is_ok();
     }
     let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(value);
     if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
@@ -75,6 +99,13 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
         return false;
     };
     is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
+        && check_decl_deterministic_intern_limits(
+            &decl.property,
+            Some(std_prop),
+            &decl.value,
+            &decl.raw_value,
+        )
+        .is_ok()
 }
 
 /// CSS Conditional Rules 5 `font-tech(<font-tech>)` 静态支持表（对齐 Chrome 158 基线）。

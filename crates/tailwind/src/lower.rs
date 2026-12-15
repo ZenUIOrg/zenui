@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use zenui_css::parser::MAX_BLOCK_DEPTH;
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledSheet, SheetBuilder,
@@ -23,9 +24,10 @@ use zenui_style::cascade::{
 use crate::compile_util::ThemeLookup;
 use crate::lower_at_rules::{
     CandidateLoweringOutcome, FlattenedCssRule, HoistedProperty, LowerNode, LoweredEmissionItem,
-    NormalizedAtRules, ast_contains_rule_or_at_rule, convert_ast_nodes, has_layer_at_rule,
-    normalize_or_prune_at_rules, record_outer_layers, record_pruned_outer_layers,
-    validate_lowered_at_rules_for_current, validate_lowered_items_for_current,
+    NormalizedAtRules, ast_contains_rule_or_at_rule, convert_ast_nodes,
+    flat_ast_within_full_cascade_fast_budget, has_layer_at_rule, normalize_or_prune_at_rules,
+    record_outer_layers, record_pruned_outer_layers, validate_lowered_at_rules_for_current,
+    validate_lowered_items_for_current, validate_lowered_items_for_full_cascade,
 };
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
@@ -238,6 +240,7 @@ impl DesignSystem {
                 &mut pending_props,
                 None,
                 0,
+                emission.variants.is_empty(),
             )?;
             let snap = collected.thresholds.get(&emission.raw);
             let base_selector = format!(".{}", css_escape_ident(&emission.raw));
@@ -359,6 +362,7 @@ pub(crate) fn check_lowered_candidate_for_current(
             &mut pending_props,
             Some(matrix),
             0,
+            variants.is_empty(),
         )?;
         let outcome = lower_candidate_top_down(
             raw,
@@ -370,6 +374,50 @@ pub(crate) fn check_lowered_candidate_for_current(
             None,
         )?;
         validate_lowered_items_for_current(raw, &outcome, matrix)?;
+    }
+    Ok(())
+}
+
+/// 供 `FULL_CASCADE` 档位下 `check_capability` / `compile_checked` / `compile_candidates_checked`
+/// 复用的确定性资源预算校验（覆盖选择器字节、分支数、`@` 深度、`@layer` 名称、`@property` 及声明字节/编码键上限）。
+pub(crate) fn check_lowered_candidate_for_full_cascade(
+    raw: &str,
+    variants: &[Variant],
+    emissions: &[CompiledEmission],
+    injected_flags: &[bool],
+    thresholds: &ResolvedVariantThresholds,
+) -> Result<(), LowerError> {
+    if variants.is_empty()
+        && raw.len().saturating_mul(4).saturating_add(1) <= MAX_LOWERED_SELECTOR_BYTES
+        && emissions
+            .iter()
+            .all(|e| flat_ast_within_full_cascade_fast_budget(&e.nodes))
+    {
+        return Ok(());
+    }
+    let base_selector = format!(".{}", css_escape_ident(raw));
+    let lookup = VariantThresholdLookup::Snapshot(thresholds);
+    for (idx, emission) in emissions.iter().enumerate() {
+        let mut strip_once = injected_flags.get(idx).copied().unwrap_or(false);
+        let mut pending_props = Vec::new();
+        let base_nodes = convert_ast_nodes(
+            &emission.nodes,
+            &mut strip_once,
+            &mut pending_props,
+            None,
+            0,
+            variants.is_empty(),
+        )?;
+        let outcome = lower_candidate_top_down(
+            raw,
+            base_nodes,
+            variants,
+            &base_selector,
+            Some(thresholds),
+            lookup,
+            None,
+        )?;
+        validate_lowered_items_for_full_cascade(&pending_props, &outcome)?;
     }
     Ok(())
 }
@@ -401,6 +449,7 @@ fn lower_ordered_emissions(
             &mut pending_props,
             None,
             0,
+            emission.variants.is_empty(),
         )?;
         let snap = thresholds.get(&emission.raw);
         let base_selector = format!(".{}", css_escape_ident(&emission.raw));
@@ -429,9 +478,9 @@ fn lower_ordered_emissions(
 
         for item in items {
             let mut rule = match item {
-                LoweredEmissionItem::DeadSelector { .. }
-                | LoweredEmissionItem::EmptyBranch { .. } => continue,
-                LoweredEmissionItem::PrunedLayers(at_rules) => {
+                LoweredEmissionItem::DeadSelector { .. } => continue,
+                LoweredEmissionItem::EmptyBranch { at_rules, .. }
+                | LoweredEmissionItem::PrunedLayers(at_rules) => {
                     if enforce_current.is_none() {
                         record_pruned_outer_layers(&mut builder, at_rules)?;
                     }
@@ -439,6 +488,12 @@ fn lower_ordered_emissions(
                 }
                 LoweredEmissionItem::Rule(rule) => rule,
             };
+            if enforce_current.is_none() && rule.at_rules.len() > MAX_BLOCK_DEPTH {
+                return Err(SheetParseError::Parse(format!(
+                    "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+                ))
+                .into());
+            }
             if rule.decls.is_empty() {
                 if enforce_current.is_none() {
                     record_pruned_outer_layers(&mut builder, rule.at_rules)?;

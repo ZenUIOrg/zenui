@@ -668,7 +668,7 @@ pub fn parse_supports_condition(
 ) -> Result<SupportsCondition, ParseError> {
     let tokens = tokenize(prelude)?;
     let mut pos = 0;
-    let cond = parse_supports_root(&tokens, &mut pos, profile)?;
+    let cond = parse_supports_root(prelude, &tokens, &mut pos, profile)?;
     skip_ws(&tokens, &mut pos);
     if let Some(tok) = tokens.get(pos) {
         return Err(ParseError::new(

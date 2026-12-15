@@ -6,15 +6,23 @@
 use std::borrow::Cow;
 
 use zenui_css::at_rule::{
-    parse_container_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
+    MAX_LAYER_NAME_BYTES, escape_css_ident, parse_container_query_list,
+    parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize, trim_css_ascii_ws};
+use zenui_css::parser::{
+    MAX_BLOCK_DEPTH, is_hard_resource_limit_error, parse_property_descriptors_full_cascade,
+    parse_single_layer_name, parse_single_lowered_declaration,
+};
 use zenui_css::selector::SelectorProfile;
+use zenui_style::cascade::value::{DeclInternError, MAX_INTERNED_VALUE_BYTES};
 use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CapabilityStatus, SheetBuilder, SheetParseError,
+    CapabilityError, CapabilityMatrix, CapabilityStatus, InternCapacityError,
+    MAX_INTERNED_NAME_BYTES, SheetBuilder, SheetParseError,
 };
 
 use crate::lower::{LowerError, MAX_LOWER_AST_DEPTH};
+use crate::lower_selector::prune_dead_selector_branches;
 use crate::order::AstNode;
 use crate::utility_capability::{check_extracted_at_rule_prelude, decode_single_property_ident};
 use crate::utility_capability_slots::has_unbalanced_or_top_level_semi;
@@ -83,6 +91,11 @@ pub(crate) fn record_pruned_outer_layers(
     builder: &mut SheetBuilder,
     at_rules: Vec<(String, String)>,
 ) -> Result<(), SheetParseError> {
+    if at_rules.len() > MAX_BLOCK_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+        )));
+    }
     let prefix = match normalize_or_prune_at_rules(at_rules) {
         NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
     };
@@ -304,12 +317,33 @@ pub(crate) fn ast_contains_rule_or_at_rule(nodes: &[AstNode]) -> bool {
     })
 }
 
+pub(crate) fn flat_ast_within_full_cascade_fast_budget(nodes: &[AstNode]) -> bool {
+    !ast_contains_rule_or_at_rule(nodes)
+        && nodes.iter().all(|node| match node {
+            AstNode::Declaration {
+                property,
+                value: Some(val),
+                ..
+            } => {
+                property.len() <= MAX_INTERNED_NAME_BYTES
+                    && val.len() <= 512
+                    && val
+                        .bytes()
+                        .filter(|&b| matches!(b, b'(' | b'[' | b'{'))
+                        .count()
+                        < 32
+            }
+            _ => true,
+        })
+}
+
 pub(crate) fn convert_ast_nodes(
     nodes: &[AstNode],
     strip_injected_content: &mut bool,
     pending_props: &mut Vec<HoistedProperty>,
     prune_inactive_supports: Option<CapabilityMatrix>,
     depth: usize,
+    allow_bare_property: bool,
 ) -> Result<Vec<LowerNode>, SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
@@ -357,6 +391,7 @@ pub(crate) fn convert_ast_nodes(
                     pending_props,
                     prune_inactive_supports,
                     depth + 1,
+                    false,
                 )?;
                 out.push(LowerNode::Rule {
                     selector: selector.clone(),
@@ -369,7 +404,9 @@ pub(crate) fn convert_ast_nodes(
                 nodes: nested_nodes,
             } => {
                 if name.eq_ignore_ascii_case("@property") {
-                    collect_hoisted_at_root(node, pending_props, depth)?;
+                    if allow_bare_property {
+                        collect_hoisted_at_root(node, pending_props, depth)?;
+                    }
                     continue;
                 }
                 if let Some(matrix) = prune_inactive_supports
@@ -386,6 +423,7 @@ pub(crate) fn convert_ast_nodes(
                     pending_props,
                     prune_inactive_supports,
                     depth + 1,
+                    false,
                 )?;
                 out.push(LowerNode::AtRule {
                     name: name.clone(),
@@ -687,6 +725,144 @@ pub(crate) fn validate_lowered_items_for_current(
             | LoweredEmissionItem::EmptyBranch { selector, at_rules } => {
                 current.check_lowered_selector_css(selector)?;
                 let _ = validate_lowered_at_rules_for_current(at_rules, current)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_outer_layer_name_budgets(at_rules: &[(String, String)]) -> Result<(), SheetParseError> {
+    if at_rules.len() > MAX_BLOCK_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+        )));
+    }
+    let mut layer_path: Option<String> = None;
+    let mut anon_seq = 0usize;
+    for (raw_name, raw_params) in at_rules {
+        if !raw_name.trim_ascii().eq_ignore_ascii_case("@layer") {
+            continue;
+        }
+        let trimmed = trim_css_ascii_ws(raw_params);
+        let seg = match parse_single_layer_name(trimmed) {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                anon_seq += 1;
+                format!("(anonymous#b0_{anon_seq})")
+            }
+            Err(err) if is_hard_resource_limit_error(&err) => {
+                return Err(SheetParseError::Parse(err.to_string()));
+            }
+            Err(_) => break,
+        };
+        let qualified = match &layer_path {
+            Some(parent) => {
+                if parent.len().saturating_add(1).saturating_add(seg.len()) > MAX_LAYER_NAME_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
+                    )));
+                }
+                format!("{parent}.{seg}")
+            }
+            None => seg,
+        };
+        layer_path = Some(qualified);
+    }
+    Ok(())
+}
+
+/// 在 `FULL_CASCADE` 档位下零副作用校验单候选下沉的确定性资源预算（与 `lower_candidates` 严格同源）。
+pub(crate) fn validate_lowered_items_for_full_cascade(
+    pending_props: &[HoistedProperty],
+    outcome: &CandidateLoweringOutcome,
+) -> Result<(), LowerError> {
+    let CandidateLoweringOutcome::Emitted(items) = outcome else {
+        return Ok(());
+    };
+    for (prop_name, descriptors) in pending_props {
+        let parsed = parse_property_descriptors_full_cascade(prop_name, descriptors)
+            .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+        if let Some(rule) = parsed {
+            if rule.name.len() > MAX_INTERNED_NAME_BYTES {
+                return Err(SheetParseError::Intern(DeclInternError::PropertyCapacity(
+                    InternCapacityError,
+                ))
+                .into());
+            }
+            if rule
+                .initial_value
+                .as_deref()
+                .is_some_and(|v| v.len() > MAX_INTERNED_VALUE_BYTES)
+            {
+                return Err(SheetParseError::Intern(DeclInternError::ValueCapacity).into());
+            }
+        }
+    }
+    for item in items {
+        match item {
+            LoweredEmissionItem::DeadSelector { .. } => {}
+            LoweredEmissionItem::EmptyBranch { at_rules, .. }
+            | LoweredEmissionItem::PrunedLayers(at_rules) => {
+                if at_rules.len() > MAX_BLOCK_DEPTH {
+                    return Err(SheetParseError::Parse(format!(
+                        "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+                    ))
+                    .into());
+                }
+                let prefix = match normalize_or_prune_at_rules(at_rules.clone()) {
+                    NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
+                };
+                check_outer_layer_name_budgets(&prefix)?;
+            }
+            LoweredEmissionItem::Rule(rule) => {
+                if rule.at_rules.len() > MAX_BLOCK_DEPTH {
+                    return Err(SheetParseError::Parse(format!(
+                        "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+                    ))
+                    .into());
+                }
+                if rule.decls.is_empty() || prune_dead_selector_branches(&rule.selector).is_none() {
+                    let prefix = match normalize_or_prune_at_rules(rule.at_rules.clone()) {
+                        NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
+                    };
+                    check_outer_layer_name_budgets(&prefix)?;
+                    continue;
+                }
+                let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules.clone()) {
+                    NormalizedAtRules::Live(v) => v,
+                    NormalizedAtRules::Pruned(prefix) => {
+                        check_outer_layer_name_budgets(&prefix)?;
+                        continue;
+                    }
+                };
+                check_outer_layer_name_budgets(&live_at_rules)?;
+                for (prop, val, important) in &rule.decls {
+                    let parsed = parse_single_lowered_declaration(prop, val, *important)
+                        .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+                    let Some(decl) = parsed else {
+                        continue;
+                    };
+                    if decl.property.len() <= MAX_INTERNED_NAME_BYTES && decl.raw_value.len() <= 512
+                    {
+                        continue;
+                    }
+                    let probe = format!(
+                        "* {{ {}: {}; }}",
+                        escape_css_ident(&decl.property),
+                        decl.raw_value
+                    );
+                    if CapabilityMatrix::FULL_CASCADE
+                        .check_stylesheet_css(&probe)
+                        .is_err()
+                    {
+                        let intern_err = if decl.property.len() > MAX_INTERNED_NAME_BYTES {
+                            DeclInternError::PropertyCapacity(InternCapacityError)
+                        } else {
+                            DeclInternError::ValueCapacity
+                        };
+                        return Err(SheetParseError::Intern(intern_err).into());
+                    }
+                }
             }
         }
     }

@@ -93,6 +93,19 @@ impl CustomPropId {
         }
     }
 
+    /// 仅在整批名称长度与剩余容量均满足上限时一次性原子驻留，失败时不写入任何条目。
+    pub(crate) fn try_intern_batch(names: &[&str]) -> Result<Vec<Self>, InternCapacityError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = PropInternerBatchGuard::lock();
+        guard.check_batch(names.iter().copied())?;
+        Ok(names
+            .iter()
+            .map(|name| guard.intern_infallible(name))
+            .collect())
+    }
+
     /// 只读查询已驻留的自定义属性句柄；未曾驻留或超出单条字节上限时返回 `None`，绝不向全局表写入。
     #[must_use]
     pub fn lookup_existing(name: &str) -> Option<Self> {
@@ -128,6 +141,53 @@ impl fmt::Debug for CustomPropId {
 struct PropInterner {
     by_name: HashMap<&'static str, u32>,
     names: Vec<&'static str>,
+}
+
+/// 全局自定义属性驻留表的批处理锁守卫：先校验整批新增数与字节上限，再不可失败地写入。
+///
+/// 与值池联合提交时，调用方必须始终按 `PROP_INTERNER -> VALUE_POOL` 的固定顺序加锁。
+pub(crate) struct PropInternerBatchGuard(std::sync::MutexGuard<'static, PropInterner>);
+
+impl PropInternerBatchGuard {
+    pub(crate) fn lock() -> Self {
+        Self(prop_interner())
+    }
+
+    pub(crate) fn check_batch<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), InternCapacityError> {
+        let mut new_names = std::collections::HashSet::new();
+        for name in names {
+            if name.len() > MAX_INTERNED_NAME_BYTES {
+                return Err(InternCapacityError);
+            }
+            if !self.0.by_name.contains_key(name) {
+                new_names.insert(name);
+            }
+        }
+        if self
+            .0
+            .names
+            .len()
+            .checked_add(new_names.len())
+            .is_none_or(|total| total > MAX_INTERNED_PROPERTIES)
+        {
+            return Err(InternCapacityError);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn intern_infallible(&mut self, name: &str) -> CustomPropId {
+        if let Some(&id) = self.0.by_name.get(name) {
+            return CustomPropId(id);
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        let id = self.0.names.len() as u32;
+        self.0.names.push(leaked);
+        self.0.by_name.insert(leaked, id);
+        CustomPropId(id)
+    }
 }
 
 static PROP_INTERNER: OnceLock<Mutex<PropInterner>> = OnceLock::new();

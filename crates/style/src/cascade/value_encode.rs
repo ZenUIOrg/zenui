@@ -7,9 +7,7 @@ use std::fmt::Write as _;
 
 use zenui_css::value::{CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, ListSeparator};
 
-use super::value::{DeclInternError, MAX_INTERNED_VALUE_BYTES};
-
-const MAX_ENCODED_KEY_BYTES: usize = MAX_INTERNED_VALUE_BYTES * 4;
+use super::value::{DeclInternError, MAX_ENCODED_KEY_BYTES};
 
 fn check_out_cap(out: &str) -> Result<(), DeclInternError> {
     if out.len() > MAX_ENCODED_KEY_BYTES {
