@@ -25,9 +25,9 @@ use super::types::{
 };
 use super::value::{CascadeSystemColor, DeclInternError};
 
-/// 节点伪类状态位集（单 `u32` 紧凑表示，支持按位组合与零分配查询）。
+/// 节点伪类状态位集（单 `u64` 紧凑表示，支持按位组合与零分配查询）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PseudoStateFlags(u32);
+pub struct PseudoStateFlags(u64);
 
 impl PseudoStateFlags {
     /// 空状态集。
@@ -94,6 +94,16 @@ impl PseudoStateFlags {
     pub const SCOPE: Self = Self(1 << 29);
     /// `@starting-style`
     pub const STARTING_STYLE: Self = Self(1 << 30);
+    /// `:read-write`
+    pub const READ_WRITE: Self = Self(1 << 31);
+    /// `:link`
+    pub const LINK: Self = Self(1 << 32);
+    /// `:defined`
+    pub const DEFINED: Self = Self(1 << 33);
+    /// `:modal`
+    pub const MODAL: Self = Self(1 << 34);
+    /// `:fullscreen`
+    pub const FULLSCREEN: Self = Self(1 << 35);
 
     /// 按位合并两个状态集。
     #[must_use]
@@ -113,7 +123,7 @@ impl PseudoStateFlags {
     }
 
     /// 底层位掩码。
-    pub const fn bits(self) -> u32 {
+    pub const fn bits(self) -> u64 {
         self.0
     }
 
@@ -140,12 +150,17 @@ impl PseudoStateFlags {
             "in-range" => Some(Self::IN_RANGE),
             "out-of-range" => Some(Self::OUT_OF_RANGE),
             "read-only" => Some(Self::READ_ONLY),
+            "read-write" => Some(Self::READ_WRITE),
             "empty" => Some(Self::EMPTY_STATE),
             "target" => Some(Self::TARGET),
+            "link" => Some(Self::LINK),
             "visited" => Some(Self::VISITED),
             "inert" => Some(Self::INERT),
             "open" => Some(Self::OPEN),
             "popover-open" => Some(Self::POPOVER_OPEN),
+            "defined" => Some(Self::DEFINED),
+            "modal" => Some(Self::MODAL),
+            "fullscreen" => Some(Self::FULLSCREEN),
             "default" => Some(Self::DEFAULT_STATE),
             "root" => Some(Self::ROOT),
             "host" => Some(Self::HOST),

@@ -659,9 +659,20 @@ impl CapabilityMatrix {
                             self.check_complex_selector(&rel.selector)?;
                         }
                     }
-                    PseudoClass::Visited | PseudoClass::Target | PseudoClass::Autofill => {
+                    PseudoClass::Visited
+                    | PseudoClass::Target
+                    | PseudoClass::Autofill
+                    | PseudoClass::AnyLink
+                    | PseudoClass::Link => {
+                        let css_name = match pc {
+                            PseudoClass::Visited => ":visited",
+                            PseudoClass::Target => ":target",
+                            PseudoClass::Autofill => ":autofill",
+                            PseudoClass::AnyLink => ":any-link",
+                            _ => ":link",
+                        };
                         return Err(CapabilityError::new(
-                            format!(":{pc:?}").to_ascii_lowercase(),
+                            css_name,
                             CapabilityStatus::Unsupported {
                                 reason: "browser navigation/autofill pseudo-classes do not apply to native desktop widgets",
                                 suggestion: "express widget state with `data-*` attributes or supported state pseudo-classes",
@@ -677,11 +688,30 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
+                    PseudoClass::Defined | PseudoClass::Modal | PseudoClass::Fullscreen => {
+                        let css_name = match pc {
+                            PseudoClass::Defined => ":defined",
+                            PseudoClass::Modal => ":modal",
+                            _ => ":fullscreen",
+                        };
+                        return Err(CapabilityError::new(
+                            css_name,
+                            CapabilityStatus::Unsupported {
+                                reason: "HTML document/custom-element/top-layer pseudo-classes are outside ZenUI's selector model",
+                                suggestion: "express widget or dialog state with `data-*` attributes or supported state pseudo-classes",
+                            },
+                        ));
+                    }
                     PseudoClass::Vendor(name) => {
+                        let reason = if name.starts_with('-') {
+                            "browser vendor pseudo-classes do not apply to native desktop widgets"
+                        } else {
+                            "HTML media/cue/window runtime pseudo-classes do not apply to native desktop widgets"
+                        };
                         return Err(CapabilityError::new(
                             format!(":{name}"),
                             CapabilityStatus::Unsupported {
-                                reason: "browser vendor pseudo-classes do not apply to native desktop widgets",
+                                reason,
                                 suggestion: "use standard supported pseudo-classes or `data-*` attributes",
                             },
                         ));

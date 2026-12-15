@@ -154,23 +154,11 @@ pub(crate) fn is_known_vendor_pseudo_class(lower: &str) -> bool {
     )
 }
 
-/// 供 `FullCascade` 模式识别仅用于标准选择器/伪元素尾随状态校验的扩展无参伪类。
+/// 供 `FullCascade` 模式识别仅用于标准选择器/伪元素尾随状态校验的媒体/轨道/窗口运行时无参伪类。
 pub(crate) fn is_known_full_cascade_ident_pseudo_class(lower: &str) -> bool {
     matches!(
         lower,
-        "target-current"
-            | "current"
-            | "window-inactive"
-            | "read-write"
-            | "link"
-            | "any-link"
-            | "modal"
-            | "fullscreen"
-            | "defined"
-            | "past"
-            | "future"
-            | "playing"
-            | "paused"
+        "target-current" | "current" | "window-inactive" | "past" | "future" | "playing" | "paused"
     )
 }
 
@@ -480,10 +468,16 @@ pub(crate) fn is_pseudo_allowed_after(pc: &PseudoClass, policy: TrailingPseudoPo
             | PseudoClass::InRange
             | PseudoClass::OutOfRange
             | PseudoClass::ReadOnly
+            | PseudoClass::ReadWrite
             | PseudoClass::Target
+            | PseudoClass::AnyLink
+            | PseudoClass::Link
             | PseudoClass::Visited
             | PseudoClass::Open
             | PseudoClass::PopoverOpen
+            | PseudoClass::Defined
+            | PseudoClass::Modal
+            | PseudoClass::Fullscreen
             | PseudoClass::Default
             | PseudoClass::Dir(_)
             | PseudoClass::Lang(_) => true,
@@ -596,12 +590,18 @@ pub(crate) fn parse_ident_pseudo_class(
         "in-range" => Ok(PseudoClass::InRange),
         "out-of-range" => Ok(PseudoClass::OutOfRange),
         "read-only" => Ok(PseudoClass::ReadOnly),
+        "read-write" => Ok(PseudoClass::ReadWrite),
         "empty" => Ok(PseudoClass::Empty),
         "target" => Ok(PseudoClass::Target),
+        "any-link" => Ok(PseudoClass::AnyLink),
+        "link" => Ok(PseudoClass::Link),
         "visited" => Ok(PseudoClass::Visited),
         "inert" => Ok(PseudoClass::Inert),
         "open" => Ok(PseudoClass::Open),
         "popover-open" if profile == SelectorProfile::FullCascade => Ok(PseudoClass::PopoverOpen),
+        "defined" if profile == SelectorProfile::FullCascade => Ok(PseudoClass::Defined),
+        "modal" if profile == SelectorProfile::FullCascade => Ok(PseudoClass::Modal),
+        "fullscreen" if profile == SelectorProfile::FullCascade => Ok(PseudoClass::Fullscreen),
         "default" => Ok(PseudoClass::Default),
         "scope" => Ok(PseudoClass::Scope),
         "root" => Ok(PseudoClass::Root),

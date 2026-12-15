@@ -44,6 +44,10 @@ pub(crate) struct TreeIndex {
     resolved_lang_node: Vec<Option<NodeId>>,
     /// 节点自身或最近祖先声明的 `NodeFacts.direction` / `dir` 方向提示。
     resolved_dir: Vec<Option<CascadeDirection>>,
+    /// 节点按 HTML `contenteditable` 继承语义解析出的可编辑状态（`""`/`"true"`/`"plaintext-only"` 启用，`"false"` 阻断继承，非法值继续继承）。
+    resolved_contenteditable: Vec<bool>,
+    /// 节点是否处于已禁用 `<fieldset disabled>` 后代中且不在其首个直接 `<legend>` 子节点内。
+    disabled_by_fieldset: Vec<bool>,
     /// 最近严格祖先中的 inline-size / size 容器节点。
     nearest_inline_container: Vec<Option<NodeId>>,
     /// 最近严格祖先中的 size 容器节点（支持 block 轴容器查询）。
@@ -76,6 +80,26 @@ fn single_node_lang_attr(facts: &NodeFacts) -> Option<&str> {
     facts.attr("lang")
 }
 
+/// 解析单节点 `contenteditable` 属性的显式覆盖值：`None` 表示缺失或非法值（需向祖先继承）。
+pub(crate) fn single_node_contenteditable(facts: &NodeFacts) -> Option<bool> {
+    let raw = facts.attr("contenteditable")?;
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("plaintext-only")
+    {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_disabled_fieldset(facts: &NodeFacts) -> bool {
+    facts.tag.eq_ignore_ascii_case("fieldset")
+        && (facts.attr("disabled").is_some() || facts.states.contains(PseudoStateFlags::DISABLED))
+}
+
 impl TreeIndex {
     /// 以单次 O(N) 自顶向下迭代为完整 `nodes` 切片构建索引。
     pub(crate) fn build(nodes: &[TreeNode]) -> Self {
@@ -84,6 +108,9 @@ impl TreeIndex {
         let mut has_scope_chain = vec![false; len];
         let mut resolved_lang_node = vec![None; len];
         let mut resolved_dir = vec![None; len];
+        let mut resolved_contenteditable = vec![false; len];
+        let mut disabled_by_fieldset = vec![false; len];
+        let mut first_legend_child: Vec<Option<NodeId>> = vec![None; len];
         let mut nearest_inline_container = vec![None; len];
         let mut nearest_block_container = vec![None; len];
         let mut nearest_any_container = vec![None; len];
@@ -110,9 +137,25 @@ impl TreeIndex {
             resolved_dir[i] =
                 single_node_dir(&node.facts).or_else(|| parent_idx.and_then(|p| resolved_dir[p]));
 
+            resolved_contenteditable[i] = match single_node_contenteditable(&node.facts) {
+                Some(v) => v,
+                None => parent_idx.is_some_and(|p| resolved_contenteditable[p]),
+            };
+
+            if is_disabled_fieldset(&node.facts) {
+                first_legend_child[i] = node.children.iter().copied().find(|&child| {
+                    nodes
+                        .get(child.index())
+                        .is_some_and(|cn| cn.facts.tag.eq_ignore_ascii_case("legend"))
+                });
+            }
+
             if let Some(p) = parent_idx {
                 let p_id = NodeId::from_index(p);
                 let pf = &nodes[p].facts;
+                disabled_by_fieldset[i] = disabled_by_fieldset[p]
+                    || (is_disabled_fieldset(pf)
+                        && first_legend_child[p] != Some(NodeId::from_index(i)));
                 let p_ct = pf.container_type;
                 nearest_inline_container[i] = if matches!(
                     p_ct,
@@ -179,6 +222,8 @@ impl TreeIndex {
             has_scope_chain,
             resolved_lang_node,
             resolved_dir,
+            resolved_contenteditable,
+            disabled_by_fieldset,
             nearest_inline_container,
             nearest_block_container,
             nearest_any_container,
@@ -213,6 +258,20 @@ impl TreeIndex {
 
     pub(crate) fn resolved_dir(&self, id: NodeId) -> Option<CascadeDirection> {
         self.resolved_dir.get(id.index()).copied().flatten()
+    }
+
+    pub(crate) fn resolved_contenteditable(&self, id: NodeId) -> bool {
+        self.resolved_contenteditable
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn disabled_by_fieldset(&self, id: NodeId) -> bool {
+        self.disabled_by_fieldset
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(crate) fn nearest_inline_container(&self, id: NodeId) -> Option<NodeId> {

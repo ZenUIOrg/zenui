@@ -857,7 +857,7 @@ fn parse_single_animation(
                 seen_timing = true;
                 timing = item.clone();
             }
-            CssValue::String(_) => {
+            CssValue::String(s) if !s.is_empty() => {
                 if seen_name {
                     return None;
                 }

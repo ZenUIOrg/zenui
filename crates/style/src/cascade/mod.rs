@@ -921,6 +921,8 @@ mod resolve_ident_attr_revert_tests;
 #[cfg(test)]
 mod resolve_invariants_extra_tests;
 #[cfg(test)]
+mod resolve_math_anim_pseudo_parity_tests;
+#[cfg(test)]
 mod resolve_overflow_shorthand_tests;
 #[cfg(test)]
 mod resolve_parity_deep_tests;

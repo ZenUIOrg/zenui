@@ -241,11 +241,126 @@ pub(crate) fn has_top_level_combinator(selector: &str) -> bool {
     false
 }
 
+/// 判断裁剪后的 `replacement` 是否为单个裸类型选择器或通配符（不含复合分界符、组合符或逗号），
+/// 对应 Tailwind 4.3.5 `replaceSelector` 中的 `isUniversal(repAst[0]) || isTypeSelector(repAst[0])`：
+/// 像 `"div"`、` "*"`、`"*|div"` 返回 `true`，而 `"div.cls"` 属于 compound 返回 `false`。
+fn is_single_type_or_universal(s: &str) -> bool {
+    let t = s.trim_ascii();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '.' | '#' | ':' | '[' | '&' | ',' | '>' | '+' | '~' | '(' | ')' | '"' | '\''
+    ) {
+        return false;
+    }
+    let mut escaped = false;
+    for (idx, ch) in t.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if matches!(
+            ch,
+            '.' | '#' | ':' | '[' | ']' | '(' | ')' | '&' | ',' | '>' | '+' | '~' | '"' | '\''
+        ) || ch.is_ascii_whitespace()
+        {
+            return false;
+        }
+        // `*` 仅允许作为首字符（`*` 或命名空间 `*|div`）；后续出现 `*`（如 `div*`）属于复合选择器。
+        if ch == '*' && idx > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// 扫描同一复合选择器中 `&` 之后的剩余片段，判断是否包含任何通配符 `*` 或类型选择器兄弟，
+/// 对应 Tailwind 4.3.5 `replaceSelector` 中的 `siblings.slice(index + 1).some(isUniversal || isTypeSelector)`。
+fn compound_tail_has_type_or_universal(rest: &str) -> bool {
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut at_simple_start = true;
+    for ch in rest.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if paren_depth > 0 || bracket_depth > 0 {
+            match ch {
+                '\\' => escaped = true,
+                '"' | '\'' => in_quote = Some(ch),
+                '(' if bracket_depth == 0 => paren_depth += 1,
+                ')' if bracket_depth == 0 => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        at_simple_start = true;
+                    }
+                }
+                '[' => bracket_depth += 1,
+                ']' if bracket_depth > 0 => {
+                    bracket_depth -= 1;
+                    if bracket_depth == 0 && paren_depth == 0 {
+                        at_simple_start = true;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // 顶层空白、逗号、组合符或外层函数 `)` 结束当前复合选择器。
+        if ch.is_ascii_whitespace() || matches!(ch, ',' | '>' | '+' | '~' | ')') {
+            return false;
+        }
+        if at_simple_start {
+            match ch {
+                '.' | '#' | ':' => at_simple_start = false,
+                '[' => {
+                    bracket_depth = 1;
+                    at_simple_start = false;
+                }
+                '&' => {}
+                // 其余任意起首字符（含 `*`、类型标识符、`-`、`\`、`|` 等）均为通配符或类型/黏连续段。
+                _ => return true,
+            }
+        } else {
+            match ch {
+                '\\' => escaped = true,
+                '*' => return true,
+                '(' => paren_depth = 1,
+                '[' => bracket_depth = 1,
+                '&' => at_simple_start = true,
+                '.' | '#' | ':' => at_simple_start = false,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）；
-/// 按 CSS Nesting Level 1 与 Tailwind 4.3.5 `replaceSelector` 语义替换 `&`：
-/// 当 `replacement` 含顶层逗号、含顶层组合符且 `&` 不在顶层分支起始位置、`&` 后紧接非分隔/非复合起首字符
-///（防止与标识符/转义/`*` 词法黏连伪造选择器或 hook），或 `&` 位于复合选择器内且 `replacement` 以类型/`*`
-/// 开头时，惰性包裹为 `:is(...)`；输出字节数超过 [`MAX_LOWERED_SELECTOR_BYTES`] 时立即返回错误。
+/// 按 Tailwind 4.3.5 `replaceSelector` 语义替换 `&`：
+/// 1. `replacement` 含顶层逗号，或含顶层组合符且 `&` 不在顶层分支起始位置；
+/// 2. 同一复合选择器中 `&` 之后的任意兄弟含通配符 `*` 或类型选择器/黏连续段；
+/// 3. `&` 位于复合选择器非首位置且 `replacement` 为单个裸类型或通配符（非复合选择器）；
+///
+/// 满足上述任一条件时惰性包裹为 `:is(...)`，并同步执行复合选择器开头冗余 `*` 剥离（命名空间 `*|...` 除外）；
+/// 输出字节数超过 [`MAX_LOWERED_SELECTOR_BYTES`] 时立即返回错误。
 pub(crate) fn substitute_amp_checked(
     template: &str,
     replacement: &str,
@@ -268,21 +383,19 @@ pub(crate) fn substitute_amp_checked(
     }
     let has_comma = has_top_level_comma(replacement);
     let has_comb = !has_comma && has_top_level_combinator(replacement);
-    let rep_starts_non_compound_sigil = replacement
-        .trim_ascii_start()
-        .chars()
-        .next()
-        .is_some_and(|c| !matches!(c, '.' | '#' | ':' | '[' | '&'));
+    let rep_is_single_type_or_universal =
+        !has_comma && !has_comb && is_single_type_or_universal(replacement);
     let mut wrapped: Option<String> = None;
     let mut out = String::with_capacity(
         (template.len() + replacement.len() + 6).min(MAX_LOWERED_SELECTOR_BYTES),
     );
     let mut depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut at_branch_start = true;
     let mut prev_was_compound_boundary = true;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
-    let mut chars = template.chars().peekable();
+    let mut chars = template.chars();
     while let Some(ch) = chars.next() {
         if escaped {
             out.push(ch);
@@ -314,30 +427,20 @@ pub(crate) fn substitute_amp_checked(
             prev_was_compound_boundary = false;
             continue;
         }
-        if ch == '&' {
-            let followed_by_gluing_or_type = chars.peek().copied().is_some_and(|nc| {
-                !matches!(
-                    nc,
-                    ' ' | '\t'
-                        | '\n'
-                        | '\r'
-                        | '\x0c'
-                        | ','
-                        | '>'
-                        | '+'
-                        | '~'
-                        | ')'
-                        | '.'
-                        | '#'
-                        | ':'
-                        | '['
-                        | '&'
-                )
+        if ch == '*' && bracket_depth == 0 && prev_was_compound_boundary {
+            let next_in_same_compound = chars.as_str().chars().next().is_some_and(|nc| {
+                !nc.is_ascii_whitespace() && !matches!(nc, '|' | ',' | '>' | '+' | '~' | ')' | ']')
             });
+            if next_in_same_compound {
+                continue;
+            }
+        }
+        if ch == '&' {
+            let rest = chars.as_str();
             let need_wrap = has_comma
                 || (has_comb && !(depth == 0 && at_branch_start))
-                || followed_by_gluing_or_type
-                || (!prev_was_compound_boundary && rep_starts_non_compound_sigil);
+                || compound_tail_has_type_or_universal(rest)
+                || (!prev_was_compound_boundary && rep_is_single_type_or_universal);
             let chunk: &str = if need_wrap {
                 wrapped
                     .get_or_insert_with(|| format!(":is({replacement})"))
@@ -364,15 +467,24 @@ pub(crate) fn substitute_amp_checked(
             '(' => {
                 depth += 1;
                 at_branch_start = false;
-                prev_was_compound_boundary = true;
+                if bracket_depth == 0 {
+                    prev_was_compound_boundary = true;
+                }
             }
             '[' => {
                 depth += 1;
+                bracket_depth += 1;
                 at_branch_start = false;
                 prev_was_compound_boundary = false;
             }
-            ')' | ']' => {
+            ')' => {
                 depth = depth.saturating_sub(1);
+                at_branch_start = false;
+                prev_was_compound_boundary = false;
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                bracket_depth = bracket_depth.saturating_sub(1);
                 at_branch_start = false;
                 prev_was_compound_boundary = false;
             }
@@ -380,17 +492,23 @@ pub(crate) fn substitute_amp_checked(
                 if depth == 0 {
                     at_branch_start = true;
                 }
-                prev_was_compound_boundary = true;
+                if bracket_depth == 0 {
+                    prev_was_compound_boundary = true;
+                }
             }
             '>' | '+' | '~' => {
                 at_branch_start = false;
-                prev_was_compound_boundary = true;
+                if bracket_depth == 0 {
+                    prev_was_compound_boundary = true;
+                }
             }
             c if c.is_ascii_whitespace() => {
                 if depth != 0 {
                     at_branch_start = false;
                 }
-                prev_was_compound_boundary = true;
+                if bracket_depth == 0 {
+                    prev_was_compound_boundary = true;
+                }
             }
             _ => {
                 at_branch_start = false;

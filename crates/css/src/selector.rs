@@ -283,10 +283,16 @@ pub enum PseudoClass {
     OutOfRange,
     /// `:read-only`
     ReadOnly,
+    /// `:read-write`
+    ReadWrite,
     /// `:empty`
     Empty,
     /// `:target`
     Target,
+    /// `:any-link`
+    AnyLink,
+    /// `:link`
+    Link,
     /// `:visited`
     Visited,
     /// `:inert`
@@ -295,7 +301,13 @@ pub enum PseudoClass {
     Open,
     /// `:popover-open`（仅在 [`SelectorProfile::FullCascade`] 中接受，用于 Tailwind `open:` 语料）
     PopoverOpen,
-    /// 浏览器供应商前缀伪类（仅在 [`SelectorProfile::FullCascade`] 中接受，如 `:-moz-focusring`、`:-moz-ui-invalid`）
+    /// `:defined`（仅在 [`SelectorProfile::FullCascade`] 中接受）
+    Defined,
+    /// `:modal`（仅在 [`SelectorProfile::FullCascade`] 中接受）
+    Modal,
+    /// `:fullscreen`（仅在 [`SelectorProfile::FullCascade`] 中接受）
+    Fullscreen,
+    /// 浏览器供应商前缀或媒体/轨道运行时伪类（仅在 [`SelectorProfile::FullCascade`] 中接受）
     Vendor(String),
     /// `:default`
     Default,

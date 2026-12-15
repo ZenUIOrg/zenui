@@ -335,6 +335,7 @@ fn serialize_rel_math_value(v: &CssValue, rel_kws: &[&str], out: &mut String) ->
                             | "infinity"
                             | "-infinity"
                             | "nan"
+                            | "none"
                             | "nearest"
                             | "up"
                             | "down"

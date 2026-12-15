@@ -12,10 +12,12 @@ use zenui_css::selector::{
     SimpleSelector, TextDirection,
 };
 
+use super::capability::CapabilityMatrix;
 use super::facts::{
     ElementTree, Environment, Facts, FactsInner, NodeFacts, NodeId, PseudoStateFlags,
     standalone_has_class,
 };
+use super::facts_index::single_node_contenteditable;
 pub(crate) use super::matcher_conditions::conditions_active;
 use super::sheet::CascadeSpecificity;
 use super::types::{CascadeDirection, CascadePseudoElement};
@@ -301,6 +303,33 @@ fn match_simple_standalone(
                 node.states.contains(PseudoStateFlags::HOST)
                     && match_compound_standalone(inner, node, class_index, env, budget)
             }
+            PseudoClass::AnyLink => node_is_hyperlink(node),
+            PseudoClass::Link => {
+                node_is_hyperlink(node) && !node.states.contains(PseudoStateFlags::VISITED)
+            }
+            PseudoClass::ReadWrite => {
+                if env.capability == CapabilityMatrix::FULL_CASCADE {
+                    node_is_read_write(
+                        node,
+                        single_node_contenteditable(node).unwrap_or(false),
+                        false,
+                    )
+                } else {
+                    node.states.contains(PseudoStateFlags::READ_WRITE)
+                }
+            }
+            PseudoClass::ReadOnly => {
+                if env.capability == CapabilityMatrix::FULL_CASCADE {
+                    !node_is_read_write(
+                        node,
+                        single_node_contenteditable(node).unwrap_or(false),
+                        false,
+                    )
+                } else {
+                    node.states.contains(PseudoStateFlags::READ_ONLY)
+                }
+            }
+            PseudoClass::Defined => node_is_defined(node),
             PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
         },
@@ -468,6 +497,35 @@ fn match_simple_in_tree(
                 }
                 false
             }
+            PseudoClass::AnyLink => node_is_hyperlink(node),
+            PseudoClass::Link => {
+                node_is_hyperlink(node) && !node.states.contains(PseudoStateFlags::VISITED)
+            }
+            PseudoClass::ReadWrite => {
+                if env.capability == CapabilityMatrix::FULL_CASCADE {
+                    let idx = tree.tree_index();
+                    node_is_read_write(
+                        node,
+                        idx.resolved_contenteditable(node_id),
+                        idx.disabled_by_fieldset(node_id),
+                    )
+                } else {
+                    node.states.contains(PseudoStateFlags::READ_WRITE)
+                }
+            }
+            PseudoClass::ReadOnly => {
+                if env.capability == CapabilityMatrix::FULL_CASCADE {
+                    let idx = tree.tree_index();
+                    !node_is_read_write(
+                        node,
+                        idx.resolved_contenteditable(node_id),
+                        idx.disabled_by_fieldset(node_id),
+                    )
+                } else {
+                    node.states.contains(PseudoStateFlags::READ_ONLY)
+                }
+            }
+            PseudoClass::Defined => node_is_defined(node),
             PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
         },
@@ -1198,15 +1256,92 @@ fn state_flag_for_pseudo(pc: &PseudoClass) -> Option<PseudoStateFlags> {
         PseudoClass::InRange => Some(PseudoStateFlags::IN_RANGE),
         PseudoClass::OutOfRange => Some(PseudoStateFlags::OUT_OF_RANGE),
         PseudoClass::ReadOnly => Some(PseudoStateFlags::READ_ONLY),
+        PseudoClass::ReadWrite => Some(PseudoStateFlags::READ_WRITE),
         PseudoClass::Target => Some(PseudoStateFlags::TARGET),
+        PseudoClass::Link => Some(PseudoStateFlags::LINK),
         PseudoClass::Visited => Some(PseudoStateFlags::VISITED),
         PseudoClass::Inert => Some(PseudoStateFlags::INERT),
         PseudoClass::Open => Some(PseudoStateFlags::OPEN),
         PseudoClass::PopoverOpen => Some(PseudoStateFlags::POPOVER_OPEN),
+        PseudoClass::Defined => Some(PseudoStateFlags::DEFINED),
+        PseudoClass::Modal => Some(PseudoStateFlags::MODAL),
+        PseudoClass::Fullscreen => Some(PseudoStateFlags::FULLSCREEN),
         PseudoClass::Default => Some(PseudoStateFlags::DEFAULT_STATE),
         PseudoClass::Host => Some(PseudoStateFlags::HOST),
         PseudoClass::Scope => Some(PseudoStateFlags::SCOPE),
         PseudoClass::Root => Some(PseudoStateFlags::ROOT),
         _ => None,
     }
+}
+
+/// HTML 超链接判定：`<a href>`、`<area href>` 或显式 `LINK`/`VISITED` 状态位（`<link href>` 不属于超链接）。
+fn node_is_hyperlink(node: &NodeFacts) -> bool {
+    if node.states.contains(PseudoStateFlags::LINK)
+        || node.states.contains(PseudoStateFlags::VISITED)
+    {
+        return true;
+    }
+    (node.tag.eq_ignore_ascii_case("a") || node.tag.eq_ignore_ascii_case("area"))
+        && node.attr("href").is_some()
+}
+
+/// HTML `:read-write` 判定（`:read-only` 在 `FULL_CASCADE` 下严格为其逻辑补集）。
+///
+/// `<input>` 与 `<textarea>` 的可编辑性仅由自身类型、`readonly` 与禁用状态决定，不回落到 `contenteditable`。
+fn node_is_read_write(
+    node: &NodeFacts,
+    resolved_contenteditable: bool,
+    disabled_by_fieldset: bool,
+) -> bool {
+    if node.states.contains(PseudoStateFlags::READ_WRITE) {
+        return true;
+    }
+    if node.states.contains(PseudoStateFlags::READ_ONLY) {
+        return false;
+    }
+    let is_disabled = disabled_by_fieldset
+        || node.attr("disabled").is_some()
+        || node.states.contains(PseudoStateFlags::DISABLED);
+    if node.tag.eq_ignore_ascii_case("input") {
+        let non_editable_type = node.attr("type").is_some_and(|ty| {
+            ty.eq_ignore_ascii_case("checkbox")
+                || ty.eq_ignore_ascii_case("radio")
+                || ty.eq_ignore_ascii_case("button")
+                || ty.eq_ignore_ascii_case("submit")
+                || ty.eq_ignore_ascii_case("reset")
+                || ty.eq_ignore_ascii_case("image")
+                || ty.eq_ignore_ascii_case("hidden")
+                || ty.eq_ignore_ascii_case("file")
+                || ty.eq_ignore_ascii_case("range")
+                || ty.eq_ignore_ascii_case("color")
+        });
+        return !non_editable_type && !is_disabled && node.attr("readonly").is_none();
+    }
+    if node.tag.eq_ignore_ascii_case("textarea") {
+        return !is_disabled && node.attr("readonly").is_none();
+    }
+    resolved_contenteditable
+}
+
+/// HTML `:defined` 判定：非自定义元素标签（含 8 个保留带连字符 MathML/SVG 标签）默认已定义，
+/// 潜在自定义元素名仅在显式置位 `PseudoStateFlags::DEFINED` 时匹配。
+fn node_is_defined(node: &NodeFacts) -> bool {
+    if node.states.contains(PseudoStateFlags::DEFINED) {
+        return true;
+    }
+    let lower = node.tag.to_ascii_lowercase();
+    let is_potential_custom = lower.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && lower.contains('-')
+        && !matches!(
+            lower.as_str(),
+            "annotation-xml"
+                | "color-profile"
+                | "font-face"
+                | "font-face-src"
+                | "font-face-uri"
+                | "font-face-format"
+                | "font-face-name"
+                | "missing-glyph"
+        );
+    !is_potential_custom
 }

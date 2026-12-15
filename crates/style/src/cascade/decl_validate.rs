@@ -518,7 +518,7 @@ pub(crate) fn is_valid_physical_longhand(
             !items.is_empty()
                 && items.into_iter().all(|i| {
                     kw(i, &["none"])
-                        || matches!(i, CssValue::String(_))
+                        || matches!(i, CssValue::String(s) if !s.is_empty())
                         || is_valid_custom_ident_excluding(i, &[])
                 })
         }

@@ -214,9 +214,13 @@ pub(crate) fn css_mod_rem(is_rem: bool, a: f64, b: f64) -> f64 {
     } else if is_rem {
         a % b
     } else {
-        let r = a - b * (a / b).floor();
+        // 使用精确 IEEE 754 `fmod`（`a % b`）而非 `a - b * (a / b).floor()`，
+        // 避免 `|a / b| >= 2^52` 的灾难性消去及 `|a / b| > f64::MAX` 的虚假 `±∞` 上溢。
+        let r = a % b;
         if r == 0.0 {
             if b.is_sign_negative() { -0.0 } else { 0.0 }
+        } else if (r < 0.0) != (b < 0.0) {
+            r + b
         } else {
             r
         }
@@ -262,22 +266,41 @@ pub(crate) fn css_round(strategy: RoundStrategy, a: f64, b: f64) -> f64 {
             }
         };
     }
+    // 同样通过精确 `fmod`（`a % step`）直接求上下邻倍，避免 `a / step` 在大数与极小步长下失真或上溢。
     let step = b.abs();
-    let q = a / step;
-    if q.is_infinite() {
+    let r = a % step;
+    if r == 0.0 {
         return a;
     }
-    let res = match strategy {
-        RoundStrategy::Up => q.ceil() * step,
-        RoundStrategy::Down => q.floor() * step,
-        RoundStrategy::ToZero => q.trunc() * step,
-        RoundStrategy::Nearest => {
-            let lower = q.floor() * step;
-            let upper = q.ceil() * step;
-            if (upper - a).abs() <= (a - lower).abs() {
-                upper
-            } else {
-                lower
+    let res = if a >= 0.0 {
+        let lower = a - r;
+        let to_upper = step - r;
+        let upper = a + to_upper;
+        match strategy {
+            RoundStrategy::Up => upper,
+            RoundStrategy::Down | RoundStrategy::ToZero => lower,
+            RoundStrategy::Nearest => {
+                if to_upper <= r {
+                    upper
+                } else {
+                    lower
+                }
+            }
+        }
+    } else {
+        let rem_neg = -r;
+        let to_lower = step - rem_neg;
+        let upper = a + rem_neg;
+        let lower = a - to_lower;
+        match strategy {
+            RoundStrategy::Up | RoundStrategy::ToZero => upper,
+            RoundStrategy::Down => lower,
+            RoundStrategy::Nearest => {
+                if rem_neg <= to_lower {
+                    upper
+                } else {
+                    lower
+                }
             }
         }
     };

@@ -239,6 +239,16 @@ impl<'a> CalcParser<'a, '_> {
     }
 }
 
+fn is_clamp_none_keyword(tokens: &[SpannedToken]) -> bool {
+    matches!(
+        trim_ws(tokens),
+        [SpannedToken {
+            token: CssToken::Ident(id),
+            ..
+        }] if id.eq_ignore_ascii_case("none")
+    )
+}
+
 fn parse_round_strategy(tokens: &[SpannedToken]) -> Option<String> {
     let trimmed = trim_ws(tokens);
     let [
@@ -304,11 +314,28 @@ fn parse_math_function_with_ops(
             let parts = split_top_level_commas(inner)?;
             if parts.len() == 3 {
                 bump_calc_op(ops, offset)?;
-                let expr = CalcExpr::Clamp(
-                    Box::new(parse_calc_expr_with_ops(parts[0], offset, depth, ops)?),
-                    Box::new(parse_calc_expr_with_ops(parts[1], offset, depth, ops)?),
-                    Box::new(parse_calc_expr_with_ops(parts[2], offset, depth, ops)?),
-                );
+                // CSS Values 4 允许 `clamp()` 的最小/最大上界单独或同时写作 `none`（无该侧夹紧），
+                // 解析期直接去糖为等价的 `min()`、`max()` 或中间表达式本身，天然保持量纲代数、
+                // `percent_hint` 语义与规范序列化一致。
+                let min_expr = if is_clamp_none_keyword(parts[0]) {
+                    None
+                } else {
+                    Some(parse_calc_expr_with_ops(parts[0], offset, depth, ops)?)
+                };
+                let val_expr = parse_calc_expr_with_ops(parts[1], offset, depth, ops)?;
+                let max_expr = if is_clamp_none_keyword(parts[2]) {
+                    None
+                } else {
+                    Some(parse_calc_expr_with_ops(parts[2], offset, depth, ops)?)
+                };
+                let expr = match (min_expr, max_expr) {
+                    (Some(min_e), Some(max_e)) => {
+                        CalcExpr::Clamp(Box::new(min_e), Box::new(val_expr), Box::new(max_e))
+                    }
+                    (None, Some(max_e)) => CalcExpr::Min(vec![val_expr, max_e]),
+                    (Some(min_e), None) => CalcExpr::Max(vec![min_e, val_expr]),
+                    (None, None) => val_expr,
+                };
                 if infer_calc_dim_type(&expr).is_none() {
                     return Err(ParseError::new(
                         "`clamp()` arguments have incompatible or invalid dimensional types",
@@ -321,7 +348,11 @@ fn parse_math_function_with_ops(
                 bump_calc_op(ops, offset)?;
                 let mut args = Vec::with_capacity(parts.len());
                 let mut has_var = false;
-                for part in parts {
+                for part in &parts {
+                    if parts.len() == 2 && is_clamp_none_keyword(part) {
+                        args.push(CalcMathArg::Keyword("none".to_owned()));
+                        continue;
+                    }
                     let expr = parse_calc_expr_with_ops(part, offset, depth, ops)?;
                     has_var |= expr_contains_var(&expr);
                     args.push(CalcMathArg::Expr(expr));
@@ -594,6 +625,19 @@ mod tests {
             "width: attr(data-w px, 30px)",
             "width: attr(data-w type(<length>), 10px)",
             "width: attr(data-w %, 50%)",
+            // CSS Values 4 `clamp()` 开放单侧或双侧 `none` 边界（含大小写与 `var()` 动态参数个数）
+            "width: clamp(none, 10px, 20px)",
+            "width: clamp(NONE, 10px, 20px)",
+            "width: clamp(10px, 20px, none)",
+            "width: clamp(none, 10px, none)",
+            "width: clamp(none, 50%, 20px)",
+            "width: clamp(10px, 50%, none)",
+            "width: clamp(none, calc(10px + 50%), none)",
+            "width: calc(clamp(none, 10px * 10px, none) / 1px)",
+            "color: color-mix(in oklab, red calc(clamp(none, (10px + 20%) / 1px, 100) * 1%), blue)",
+            "color: rgb(from red clamp(none, r, 100) g b)",
+            "width: clamp(none, var(--rest))",
+            "width: clamp(var(--head), none)",
         ] {
             assert!(
                 parse_inline_style(ok).is_ok(),
@@ -650,6 +694,18 @@ mod tests {
             "content: attr(data-a type(<bogus>), \"fb\")",
             "content: attr(data-a, var())",
             "content: attr(data-a, attr())",
+            // `clamp()` 拒绝非法 `none` 位置、包裹形式与不兼容量纲
+            "width: clamp(10px, none, 20px)",
+            "width: clamp(none + 1px, 10px, 20px)",
+            "width: clamp((none), 10px, 20px)",
+            "width: clamp(calc(none), 10px, 20px)",
+            "width: min(none, 10px)",
+            "width: max(none, 10px)",
+            "width: clamp(none, 10px, 20s)",
+            "width: calc(clamp(none, 10px * 10px, 200px * 1px) / 1px)",
+            "color: color-mix(in oklab, red calc(clamp(none, (10px + 20%) / 1px, none) * 1%), blue)",
+            "width: clamp(none, none)",
+            "width: clamp(none, 10px)",
         ] {
             assert!(
                 parse_inline_style(bad).is_err(),

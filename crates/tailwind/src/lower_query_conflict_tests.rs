@@ -796,8 +796,7 @@ fn physical_and_logical_shorthand_conflict_detection_uses_ltr_rtl_intersection()
 }
 
 #[test]
-fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_tailwind_and_chrome()
-{
+fn amp_splicing_matches_tailwind_4_3_5_replace_selector_and_chrome_158() {
     use zenui_style::cascade::{
         ElementTree, Environment, Facts, Inherited, NodeFacts, PseudoStateFlags, Resolve,
         StyleLayers, ThemeVars,
@@ -811,7 +810,8 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         ..Environment::full_cascade()
     };
 
-    // 1. `&` 后紧接非复合起首/非分隔字符时必须包裹 `:is(...)` 并按 CSS 语法失效剪枝，绝不黏连伪造 hook。
+    // 1. 同一复合选择器中 `&` 后续任一兄弟含通配符 `*` 或类型/黏连续段时包裹 `:is(...)` 并按 CSS 语法失效剪枝，
+    //    绝不黏连伪造 hook；复合后缀 `[data-a]div.cls` / `:hoverdiv.cls` 同理按非法选择器剪枝。
     for bad in [
         "[&x]:p-4",
         "[&.foo]:[&bar]:p-4",
@@ -826,6 +826,14 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         "[&--foo]:p-4",
         "[&-foo]:p-4",
         "[&div]:p-4",
+        "[&.foo*]:p-4",
+        "[&:hover*]:p-4",
+        "[&[a]div]:p-4",
+        "[&:is(.a)x]:p-4",
+        "[div&]:[&x]:p-4",
+        "[div&]:[&*]:p-4",
+        "[div&]:[[data-a]&]:p-4",
+        "[div&]:[:hover&]:p-4",
         "[:is(&x)]:p-4",
         "[:not(&x)]:p-4",
         "[&:is(&x)]:p-4",
@@ -878,13 +886,15 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
     .unwrap();
     assert_eq!(tr_mutated.computed_value("padding-top"), "0px");
 
-    // 2. 合法的 `&` 后接复合起首/组合符/伪类形式保持存活。
+    // 2. 合法的 `&` 后接复合起首/组合符/伪类、以及前导冗余 `*` 剥离与属性 `*=` 均保持存活。
     for ok in [
         "[&.foo]:p-4",
         "[&#id]:p-4",
         "[&:hover]:p-4",
         "[&::before]:p-4",
         "[&[data-x]]:p-4",
+        "[&[data-a*=foo]]:p-4",
+        "[&[data-a_*=_foo]]:p-4",
         "[&>div]:p-4",
         "[&+div]:p-4",
         "[&~div]:p-4",
@@ -895,6 +905,15 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         "[div&]:p-4",
         "[.foo&]:p-4",
         "[*&]:p-4",
+        "[**&]:p-4",
+        "[*div&]:p-4",
+        "[&_*.foo]:p-4",
+        "[div&]:[*&]:p-4",
+        "[div_&]:[*&]:p-4",
+        "[div_&]:[.foo&]:p-4",
+        "[&>div]:[.foo&]:p-4",
+        "[.foo&]:[div&]:p-4",
+        "[div&]:[&:hover]:p-4",
         "[&_div]:[span&]:p-4",
         "has-[&x]:p-4",
     ] {
@@ -905,21 +924,27 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         );
     }
 
-    // 3. 复合选择器内前接 `.foo` / `span` / `&` 且 `replacement` 以类型/`*` 开头时正确包裹 `:is(...)`。
+    // 3. 精确对齐 Tailwind 4.3.5 `replaceSelector` + Chrome 158：
+    //    `div.cls` 属于 compound（非裸类型/通配符），在复合末尾 `&` 处直接拼接而非包裹 `:is(...)`；
+    //    `*&` / `**&` 的前导冗余 `*` 由 `exit()` 剥离，使 `[*&]:[.foo&]` / `[*&]:[div&]` 正常命中。
     let chained = ds
         .lower_candidates(&[
             "[div&]:[.foo&]:p-4",
             "[div&]:[span&]:p-4",
             "[div&]:[&&]:p-4",
+            "[div&]:[#id&]:p-4",
             "[*&]:[.foo&]:p-4",
             "[*&]:[div&]:p-4",
+            "[**&]:p-4",
         ])
-        .expect("lower chained type prefix");
+        .expect("lower chained amp variants");
     let c_layers = StyleLayers {
         utilities: &[&chained.sheet],
         ..StyleLayers::EMPTY
     };
-    let match_div_foo = Resolve::resolve_layers_with_trace(
+
+    // `[div&]:[.foo&]:p-4` => `.foodiv.cls`：`<div class="foo ...">` 不命中，`<span/div class="foodiv ...">` 命中。
+    let no_div_foo = Resolve::resolve_layers_with_trace(
         &c_layers,
         &Facts::standalone(NodeFacts::new("div").with_classes(["[div&]:[.foo&]:p-4", "foo"])),
         &Inherited::root(&env),
@@ -927,10 +952,9 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         &env,
     )
     .unwrap();
-    assert_eq!(match_div_foo.computed_value("padding-top"), "16px");
+    assert_eq!(no_div_foo.computed_value("padding-top"), "0px");
 
-    // 绝不把 `.foo` + `div` 黏连为 `.foodiv` 命中 `<span class="foodiv">`。
-    let no_foodiv = Resolve::resolve_layers_with_trace(
+    let match_span_foodiv = Resolve::resolve_layers_with_trace(
         &c_layers,
         &Facts::standalone(NodeFacts::new("span").with_classes(["[div&]:[.foo&]:p-4", "foodiv"])),
         &Inherited::root(&env),
@@ -938,10 +962,20 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         &env,
     )
     .unwrap();
-    assert_eq!(no_foodiv.computed_value("padding-top"), "0px");
+    assert_eq!(match_span_foodiv.computed_value("padding-top"), "16px");
 
-    // `[div&]:[span&]:p-4` 展开为 `span:is(div.cls)`，绝不黏连为 `<spandiv>`。
-    let no_spandiv = Resolve::resolve_layers_with_trace(
+    let match_div_foodiv = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["[div&]:[.foo&]:p-4", "foodiv"])),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(match_div_foodiv.computed_value("padding-top"), "16px");
+
+    // `[div&]:[span&]:p-4` => `spandiv.cls`：命中 `<spandiv>`，不命中 `<div>`。
+    let match_spandiv = Resolve::resolve_layers_with_trace(
         &c_layers,
         &Facts::standalone(NodeFacts::new("spandiv").with_class("[div&]:[span&]:p-4")),
         &Inherited::root(&env),
@@ -949,10 +983,20 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         &env,
     )
     .unwrap();
-    assert_eq!(no_spandiv.computed_value("padding-top"), "0px");
+    assert_eq!(match_spandiv.computed_value("padding-top"), "16px");
 
-    // `[div&]:[&&]:p-4`、`[*&]:[.foo&]:p-4` 与 `[*&]:[div&]:p-4` 正常存活并命中。
-    let match_div_double = Resolve::resolve_layers_with_trace(
+    let no_div_span = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("[div&]:[span&]:p-4")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(no_div_span.computed_value("padding-top"), "0px");
+
+    // `[div&]:[&&]:p-4` => `div.clsdiv.cls`：不命中 `<div class="[div&]:[&&]:p-4">`。
+    let no_div_double = Resolve::resolve_layers_with_trace(
         &c_layers,
         &Facts::standalone(NodeFacts::new("div").with_class("[div&]:[&&]:p-4")),
         &Inherited::root(&env),
@@ -960,8 +1004,38 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
         &env,
     )
     .unwrap();
-    assert_eq!(match_div_double.computed_value("padding-top"), "16px");
+    assert_eq!(no_div_double.computed_value("padding-top"), "0px");
 
+    // `[div&]:[#id&]:p-4` => `#iddiv.cls`：命中 `#iddiv`，不命中 `<div id="id">`。
+    let match_iddiv = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(
+            NodeFacts::new("span")
+                .with_id("iddiv")
+                .with_class("[div&]:[#id&]:p-4"),
+        ),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(match_iddiv.computed_value("padding-top"), "16px");
+
+    let no_id_div = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(
+            NodeFacts::new("div")
+                .with_id("id")
+                .with_class("[div&]:[#id&]:p-4"),
+        ),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(no_id_div.computed_value("padding-top"), "0px");
+
+    // `[*&]:[.foo&]:p-4` / `[*&]:[div&]:p-4` / `[**&]:p-4` 因前导 `*` 剥离而正常存活命中。
     let match_star_foo = Resolve::resolve_layers_with_trace(
         &c_layers,
         &Facts::standalone(NodeFacts::new("section").with_classes(["[*&]:[.foo&]:p-4", "foo"])),
@@ -982,7 +1056,57 @@ fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_ta
     .unwrap();
     assert_eq!(match_star_div.computed_value("padding-top"), "16px");
 
-    // 后代选择器 `[&_d]:[&iv]:p-4` 在真实树中也不得匹配 `<section><div></section>`。
+    let match_double_star = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("span").with_class("[**&]:p-4")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(match_double_star.computed_value("padding-top"), "16px");
+
+    // 4. `substitute_amp_checked` 裸类型/通配符 vs 复合/复杂/命名空间/属性选择器直接契约验证。
+    use super::lower_selector::substitute_amp_checked;
+    assert_eq!(
+        substitute_amp_checked(".foo&", "div").unwrap(),
+        ".foo:is(div)"
+    );
+    assert_eq!(substitute_amp_checked(".foo&", "*").unwrap(), ".foo:is(*)");
+    assert_eq!(
+        substitute_amp_checked(".foo&", "div.cls").unwrap(),
+        ".foodiv.cls"
+    );
+    assert_eq!(
+        substitute_amp_checked(".foo&", "div .cls").unwrap(),
+        ".foo:is(div .cls)"
+    );
+    assert_eq!(
+        substitute_amp_checked("*&", "div .cls").unwrap(),
+        "div .cls"
+    );
+    assert_eq!(
+        substitute_amp_checked("*|div&", ".cls").unwrap(),
+        "*|div.cls"
+    );
+    assert_eq!(
+        substitute_amp_checked("&[data-a *= foo]", ".cls").unwrap(),
+        ".cls[data-a *= foo]"
+    );
+    assert_eq!(
+        substitute_amp_checked("&.foo*", ".cls").unwrap(),
+        ":is(.cls).foo*"
+    );
+    assert_eq!(
+        substitute_amp_checked("&[a]div", ".cls").unwrap(),
+        ":is(.cls)[a]div"
+    );
+    assert_eq!(
+        substitute_amp_checked("&:is(.a)x", ".cls").unwrap(),
+        ":is(.cls):is(.a)x"
+    );
+
+    // 5. 后代选择器 `[&_d]:[&iv]:p-4` 在真实树中也不得匹配 `<section><div></section>`。
     let mut tree = ElementTree::new();
     let root = tree
         .add_node(

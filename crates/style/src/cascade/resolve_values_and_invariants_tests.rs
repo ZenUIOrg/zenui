@@ -243,7 +243,7 @@ fn validators_shorthands_and_evaluators_single_source_of_truth() {
          }",
         &env,
     );
-    assert_eq!(tr_sh2.computed_value("animation-name"), "\"slide-in\"");
+    assert_eq!(tr_sh2.computed_value("animation-name"), "slide-in");
     assert_eq!(tr_sh2.style.layout.flex_grow, FixedFactor::from_f64(1.0));
     assert_eq!(tr_sh2.style.layout.flex_shrink, FixedFactor::from_f64(2.0));
     assert_eq!(tr_sh2.style.text.font_size, FixedPx::ZERO);

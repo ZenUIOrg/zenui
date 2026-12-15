@@ -1274,6 +1274,16 @@ pub(crate) fn format_transition_property(value: &CssValue) -> String {
         .join(", ")
 }
 
+fn is_reserved_keyframes_name_keyword(s: &str) -> bool {
+    s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("initial")
+        || s.eq_ignore_ascii_case("inherit")
+        || s.eq_ignore_ascii_case("unset")
+        || s.eq_ignore_ascii_case("revert")
+        || s.eq_ignore_ascii_case("revert-layer")
+        || s.eq_ignore_ascii_case("default")
+}
+
 pub(crate) fn format_animation_name(value: &CssValue) -> String {
     let items = match value {
         CssValue::List {
@@ -1285,7 +1295,15 @@ pub(crate) fn format_animation_name(value: &CssValue) -> String {
     items
         .iter()
         .map(|item| match item {
-            CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
+            // CSS Animations 1 规定非保留关键字的 `<string>` 关键帧名须规范序列化为 `<ident>`；
+            // 仅保留关键字（`none` / CSS 全局关键字 / `default`，ASCII 大小写无关）维持原大小写引号串。
+            CssValue::String(s) => {
+                if is_reserved_keyframes_name_keyword(s) {
+                    super::resolve_custom::escape_css_string_literal(s)
+                } else {
+                    zenui_css::at_rule::escape_css_ident(s)
+                }
+            }
             other => match super::value::extract_ident_text(other) {
                 Some(s) if s.eq_ignore_ascii_case("none") => "none".to_owned(),
                 Some(s) => zenui_css::at_rule::escape_css_ident(&s),

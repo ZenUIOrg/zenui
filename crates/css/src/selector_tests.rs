@@ -926,3 +926,46 @@ fn collect_class_hooks_preserves_first_appearance_order_and_stack_safety() {
     root.collect_class_hooks_into(&mut out, &mut seen);
     assert_eq!(out, vec!["first", "leaf", "last"]);
 }
+
+#[test]
+fn promoted_standard_pseudo_classes_parse_with_first_class_variants_and_part_support() {
+    for (css, restricted_css, expected_pc, allowed_in_restricted) in [
+        ("a:any-link", ".a:any-link", PseudoClass::AnyLink, true),
+        ("a:link", ".a:link", PseudoClass::Link, true),
+        (
+            "input:read-write",
+            ".a:read-write",
+            PseudoClass::ReadWrite,
+            true,
+        ),
+        ("div:defined", ".a:defined", PseudoClass::Defined, false),
+        ("dialog:modal", ".a:modal", PseudoClass::Modal, false),
+        (
+            "div:fullscreen",
+            ".a:fullscreen",
+            PseudoClass::Fullscreen,
+            false,
+        ),
+    ] {
+        let full = parse_complex_selector(css, SelectorProfile::FullCascade).expect(css);
+        assert_eq!(
+            full.head.simples,
+            vec![SimpleSelector::PseudoClass(expected_pc.clone())]
+        );
+        assert_eq!(full.specificity().as_array(), [0, 1, 1]);
+        assert_eq!(
+            parse_complex_selector(restricted_css, SelectorProfile::Restricted).is_ok(),
+            allowed_in_restricted,
+            "Restricted profile parity for `{restricted_css}`"
+        );
+        // `::part(...)` 尾随上述 6 个标准伪类在 FullCascade 下均应合法。
+        let pseudo_suffix = css.split_once(':').unwrap().1;
+        let part_sel = format!("x-el::part(btn):{pseudo_suffix}");
+        let parsed_part =
+            parse_complex_selector(&part_sel, SelectorProfile::FullCascade).expect(&part_sel);
+        assert_eq!(
+            parsed_part.head.simples,
+            vec![SimpleSelector::PseudoClass(expected_pc)]
+        );
+    }
+}

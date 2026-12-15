@@ -52,12 +52,18 @@ fn push_pseudo_class_children<'a>(pc: &'a PseudoClass, stack: &mut Vec<WalkItem<
         | PseudoClass::InRange
         | PseudoClass::OutOfRange
         | PseudoClass::ReadOnly
+        | PseudoClass::ReadWrite
         | PseudoClass::Empty
         | PseudoClass::Target
+        | PseudoClass::AnyLink
+        | PseudoClass::Link
         | PseudoClass::Visited
         | PseudoClass::Inert
         | PseudoClass::Open
         | PseudoClass::PopoverOpen
+        | PseudoClass::Defined
+        | PseudoClass::Modal
+        | PseudoClass::Fullscreen
         | PseudoClass::Vendor(_)
         | PseudoClass::Default
         | PseudoClass::Scope
