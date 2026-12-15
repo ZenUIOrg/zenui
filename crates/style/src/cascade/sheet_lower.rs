@@ -918,6 +918,9 @@ impl LoweredSinkState for SheetBuilder {
         prepared
             .selector
             .collect_class_hooks_into(&mut self.hooks, &mut self.hooks_seen);
+        self.next_auto_order = self
+            .next_auto_order
+            .max(prepared.rule_order.saturating_add(1));
         let seq = self.next_insertion_seq;
         self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
         self.pending_rules.push((

@@ -1096,3 +1096,44 @@ fn lowered_sheet_checker_and_staged_builder_match_sheet_builder_and_keep_global_
     assert!(CustomPropId::lookup_existing(ok_reg).is_some());
     assert!(value_pool_contains_key_substring(ok_val));
 }
+
+#[test]
+fn sheet_builder_push_lowered_rule_advances_next_auto_order_for_subsequent_stylesheets() {
+    for matrix in [CapabilityMatrix::FULL_CASCADE, CapabilityMatrix::CURRENT] {
+        let mut builder = SheetBuilder::for_lowered_rules_with_matrix(matrix);
+        builder
+            .push_lowered_rule(
+                5,
+                ".a",
+                &[],
+                &[("color".to_owned(), "red".to_owned(), false)],
+                Some("a"),
+            )
+            .expect("push lowered rule");
+        builder
+            .push_stylesheet(".a { color: blue; }")
+            .expect("append stylesheet after explicit lowered order");
+        let sheet = builder.build();
+        let env = if matrix.profile() == super::CapabilityProfile::FullCascade {
+            Environment::full_cascade()
+        } else {
+            Environment::new()
+        };
+        let trace = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("view").with_class("a")),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect("resolve mixed sheet");
+        assert_eq!(
+            trace.computed_value("color"),
+            "rgb(0, 0, 255)",
+            "subsequent push_stylesheet must sort after prior explicit push_lowered_rule order"
+        );
+    }
+}
