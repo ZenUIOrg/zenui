@@ -279,6 +279,7 @@ fn encode_calc_step<'a>(
             let u = unit.as_str();
             let _ = write!(out, ":{}:{u};", u.len());
         }
+        CalcExpr::SizeKeyword => out.push_str("sz;"),
         CalcExpr::Var {
             name,
             fallback,

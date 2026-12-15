@@ -317,7 +317,7 @@ fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
             }
             _ => None,
         },
-        CalcExpr::Var { .. } | CalcExpr::MathFn { .. } => None,
+        CalcExpr::Var { .. } | CalcExpr::MathFn { .. } | CalcExpr::SizeKeyword => None,
     }
 }
 
@@ -430,7 +430,7 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
             combine_additive(combine_additive(ta, tb)?, tc)
         }
         // S01 仅支持 `calc`/`min`/`max`/`clamp` 四类数学函数，CSS Values 4 阶梯/三角/指数函数闭默认拒绝。
-        CalcExpr::MathFn { .. } => None,
+        CalcExpr::MathFn { .. } | CalcExpr::SizeKeyword => None,
     }?;
     // 拒绝常量算术产生的 `NaN`（如 `(infinity - infinity) * 1px` 或 `0 * infinity * 1px`），同时放行 `calc(infinity * 1px)`。
     if eval_const_calc_val(expr).is_some_and(|v| v.raw_value().is_nan()) {
@@ -613,6 +613,7 @@ pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
         CalcExpr::Number(_)
         | CalcExpr::Const(_)
         | CalcExpr::Dimension { .. }
+        | CalcExpr::SizeKeyword
         | CalcExpr::Var { .. } => false,
         CalcExpr::Neg(inner) => calc_contains_percentage(inner),
         CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {

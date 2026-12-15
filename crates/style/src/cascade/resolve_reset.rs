@@ -666,6 +666,7 @@ pub(crate) fn reset_property_to_initial(
         | P::Flex
         | P::TableLayout
         | P::CaptionSide
+        | P::InterpolateSize
         | P::BorderCollapse
         | P::BorderSpacing
         | P::Zoom
@@ -903,7 +904,7 @@ pub(crate) fn apply_forced_colors(
         .copied()
         .unwrap_or_else(|| EvaluatedColor::from_rgba8(final_fg_rgba));
 
-    // `background-color` 取配对反色并保留原 alpha 通道（透明底保持透明）。
+    // CSS Color Adjust 1：`background-color` 始终配对系统背景色并保留原始 alpha 通道（含 `alpha == 0` 透明底）。
     let bg_eval = exact_colors
         .get(&StandardProperty::BackgroundColor)
         .copied();
@@ -913,16 +914,14 @@ pub(crate) fn apply_forced_colors(
             .is_some();
     if !bg_is_system {
         let orig_alpha = style.paint.background_color.alpha();
-        if orig_alpha > 0 {
-            let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
-            style.paint.background_color = bg_rgba;
-            style.clear_text_override(StandardProperty::BackgroundColor);
-            style.clear_system_color_prop(StandardProperty::BackgroundColor);
-            let forced = EvaluatedColor::from_rgba8(bg_rgba);
-            exact_colors.insert(StandardProperty::BackgroundColor, forced);
-            if record_trace && let Some(tr) = traces.get_mut("background-color") {
-                tr.value = forced.to_css_string();
-            }
+        let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
+        style.paint.background_color = bg_rgba;
+        style.clear_text_override(StandardProperty::BackgroundColor);
+        style.clear_system_color_prop(StandardProperty::BackgroundColor);
+        let forced = EvaluatedColor::from_rgba8(bg_rgba);
+        exact_colors.insert(StandardProperty::BackgroundColor, forced);
+        if record_trace && let Some(tr) = traces.get_mut("background-color") {
+            tr.value = forced.to_css_string();
         }
     }
 
@@ -983,16 +982,14 @@ pub(crate) fn apply_forced_colors(
             Some(eval) if eval.is_system() || has_saved_sys(prop) => {}
             Some(_) => {
                 let alpha = field.alpha();
-                if alpha > 0 {
-                    let forced_rgba = palette.canvas_text.with_alpha(alpha);
-                    *field = forced_rgba;
-                    cleared_overrides.push(prop);
-                    sys_updates.push((prop, None));
-                    let forced = EvaluatedColor::from_rgba8(forced_rgba);
-                    exact_colors.insert(prop, forced);
-                    if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                        tr.value = forced.to_css_string();
-                    }
+                let forced_rgba = palette.canvas_text.with_alpha(alpha);
+                *field = forced_rgba;
+                cleared_overrides.push(prop);
+                sys_updates.push((prop, None));
+                let forced = EvaluatedColor::from_rgba8(forced_rgba);
+                exact_colors.insert(prop, forced);
+                if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                    tr.value = forced.to_css_string();
                 }
             }
         }
@@ -1033,16 +1030,14 @@ pub(crate) fn apply_forced_colors(
             continue;
         }
         let alpha = field.alpha();
-        if alpha > 0 {
-            let forced_rgba = palette.canvas_text.with_alpha(alpha);
-            *field = forced_rgba;
-            cleared_overrides.push(prop);
-            sys_updates.push((prop, None));
-            let forced = EvaluatedColor::from_rgba8(forced_rgba);
-            exact_colors.insert(prop, forced);
-            if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                tr.value = forced.to_css_string();
-            }
+        let forced_rgba = palette.canvas_text.with_alpha(alpha);
+        *field = forced_rgba;
+        cleared_overrides.push(prop);
+        sys_updates.push((prop, None));
+        let forced = EvaluatedColor::from_rgba8(forced_rgba);
+        exact_colors.insert(prop, forced);
+        if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+            tr.value = forced.to_css_string();
         }
     }
     for prop in cleared_overrides {

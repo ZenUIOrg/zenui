@@ -74,6 +74,41 @@ pub enum MediaFeature {
         /// 比例或数值。
         value: CssValue,
     },
+    /// `resolution` 比较（`min-resolution` / `max-resolution` / `resolution >= 1dppx`，仅 `FullCascade` 接受）。
+    Resolution {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 分辨率值（`dppx`/`x`/`dpi`/`dpcm` 或 `calc(...)`）。
+        value: CssValue,
+    },
+    /// `color` 比较（`min-color` / `max-color` / `color >= 8`，仅 `FullCascade` 接受）。
+    Color {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 整数或 `calc(...)`。
+        value: CssValue,
+    },
+    /// `monochrome` 比较（`min-monochrome` / `max-monochrome` / `monochrome >= 0`，仅 `FullCascade` 接受）。
+    Monochrome {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 整数或 `calc(...)`。
+        value: CssValue,
+    },
+    /// `color-index` 比较（`min-color-index` / `max-color-index` / `color-index >= 0`，仅 `FullCascade` 接受）。
+    ColorIndex {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 整数或 `calc(...)`。
+        value: CssValue,
+    },
+    /// `-webkit-device-pixel-ratio` 比较（含 `min`/`max` 与范围语法，仅 `FullCascade` 接受）。
+    DevicePixelRatio {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 数值或 `calc(...)`。
+        value: CssValue,
+    },
     /// `orientation: portrait | landscape`。
     Orientation(String),
     /// `prefers-color-scheme: light | dark`。
@@ -215,6 +250,10 @@ pub enum SupportsCondition {
     },
     /// `selector(...)` 选择器支持检查。
     Selector(String),
+    /// `font-tech(<font-tech>)` 字体技术支持检查（仅 `FullCascade` 接受）。
+    FontTech(String),
+    /// `font-format(<font-format>)` 字体格式支持检查（仅 `FullCascade` 接受）。
+    FontFormat(String),
     /// CSS Conditional Rules `<general-enclosed>`（未知函数或无法按声明/条件解析的括号分组，
     /// 仅 `FullCascade` 接受，二值求值恒为 `false`）。
     GeneralEnclosed,
@@ -983,7 +1022,7 @@ fn parse_container_paren_depth(
         }
     }
     let mut range_conds = Vec::new();
-    parse_range_feature(trimmed, |axis, op, value, offset| {
+    parse_range_feature(trimmed, |axis, op, value, _raw_tokens, offset| {
         let feat = match axis {
             "width" | "inline-size" => {
                 validate_container_length_value(&value, offset)?;

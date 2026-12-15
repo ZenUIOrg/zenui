@@ -583,7 +583,7 @@ fn eval_calc_expr_inner(
             }
         }
         CalcExpr::Dimension { value, unit } => eval_dimension(*value, unit, ctx),
-        CalcExpr::Var { .. } => None,
+        CalcExpr::Var { .. } | CalcExpr::SizeKeyword => None,
         CalcExpr::Neg(inner) => Some(neg_qty(eval_calc_expr_inner(
             inner,
             ctx,

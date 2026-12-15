@@ -396,7 +396,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
         },
         None => StandardAttrOutcome::Invalid,
     };
-    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
+    let present = facts.subject().and_then(|n| n.attr(attr_name));
     match kind {
         AttrKind::Legacy => {
             if let Some(attr_val) = present.as_deref() {
@@ -847,7 +847,7 @@ fn eval_attr_in_custom_step_inner(
             steps,
         )
     };
-    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
+    let present = facts.subject().and_then(|n| n.attr(attr_name));
     match kind {
         AttrKind::Legacy => {
             if let Some(attr_val) = present.as_deref() {
@@ -1326,7 +1326,7 @@ pub(crate) fn expand_non_deferred_attr_for_font(
             }
         }
     };
-    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
+    let present = facts.subject().and_then(|n| n.attr(attr_name));
     match kind {
         AttrKind::Legacy | AttrKind::RawString => {
             if let Some(v) = present.as_deref() {

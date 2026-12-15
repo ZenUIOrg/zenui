@@ -26,7 +26,7 @@ use super::resolve_current_color::single_color_current_color_template;
 use super::resolve_format::{format_grid_line_value, format_grid_tracks_value};
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
-    DeferredMathNode, FixedFactor, FixedPx, GapVal, LengthPercentage, MathLengthId, SizeValue,
+    DeferredMathNode, FixedFactor, FixedPx, GapVal, LengthPercentage, MathLengthId,
 };
 
 /// 单条长手属性的应用结果（子分派内部使用）。
@@ -258,15 +258,14 @@ pub(crate) fn apply_standard_longhand(
 
         // --- Sizing ---
         P::Width | P::Height | P::MinWidth | P::MinHeight | P::FlexBasis => {
-            let (sz, txt) = if prop == P::FlexBasis
-                && matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("content"))
-            {
-                (SizeValue::Auto, "content".to_owned())
-            } else {
-                let Some(pair) = eval_size(value, calc_ctx, false, prop != P::FlexBasis) else {
-                    return Ok(None);
-                };
-                pair
+            let Some((sz, txt)) = eval_size(
+                value,
+                calc_ctx,
+                false,
+                prop == P::FlexBasis,
+                prop != P::FlexBasis,
+            ) else {
+                return Ok(None);
             };
             match prop {
                 P::Width => style.layout.width = sz,
@@ -282,7 +281,7 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::MaxWidth | P::MaxHeight => {
-            let Some((sz, txt)) = eval_size(value, calc_ctx, true, true) else {
+            let Some((sz, txt)) = eval_size(value, calc_ctx, true, false, true) else {
                 return Ok(None);
             };
             match prop {

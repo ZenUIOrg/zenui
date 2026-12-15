@@ -413,7 +413,11 @@ pub(crate) fn copy_property_from_parent(
         }
         // 仅依赖 `inherited_text_overrides` 携带计算值的继承长手已在入口完成复制，
         // 严禁落入下方 `parent_style == None` 的非继承重置分支。
-        P::CaptionSide | P::BorderCollapse | P::BorderSpacing | P::ListStyleImage => {
+        P::CaptionSide
+        | P::InterpolateSize
+        | P::BorderCollapse
+        | P::BorderSpacing
+        | P::ListStyleImage => {
             return;
         }
         _ => {}
@@ -962,6 +966,7 @@ pub(crate) fn copy_property_from_parent(
         | P::Flex
         | P::TableLayout
         | P::CaptionSide
+        | P::InterpolateSize
         | P::BorderCollapse
         | P::BorderSpacing
         | P::Zoom

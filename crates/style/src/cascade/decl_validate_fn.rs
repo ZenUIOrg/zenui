@@ -141,6 +141,7 @@ fn calc_has_context_dependent_unit(expr: &CalcExpr) -> bool {
         CalcExpr::Number(_)
         | CalcExpr::Const(_)
         | CalcExpr::Percentage(_)
+        | CalcExpr::SizeKeyword
         | CalcExpr::Var { .. } => false,
         CalcExpr::Neg(inner) => calc_has_context_dependent_unit(inner),
         CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {

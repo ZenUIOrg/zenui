@@ -28,7 +28,8 @@ use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from
 use crate::lower_selector::{
     MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, desugar_nested_parent_for_amp,
     has_empty_top_level_comma_branch, has_top_level_comma, has_unquoted_double_colon,
-    prune_dead_selector_branches, strip_amp_for_compound, substitute_amp_checked,
+    prune_dead_selector_branches, replace_all_amp_checked, strip_amp_for_compound,
+    substitute_amp_checked,
 };
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, Variant, VariantRegistry,
@@ -1170,7 +1171,7 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let group_sel =
-                    substitute_amp_checked(&iw.selector, &format!(":where({group_cls})"))?;
+                    replace_all_amp_checked(&iw.selector, &format!(":where({group_cls})"))?;
                 let group_lhs = if has_top_level_comma(&group_sel) {
                     format!(":is({group_sel})")
                 } else {
@@ -1197,7 +1198,7 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let peer_sel =
-                    substitute_amp_checked(&iw.selector, &format!(":where({peer_cls})"))?;
+                    replace_all_amp_checked(&iw.selector, &format!(":where({peer_cls})"))?;
                 let peer_lhs = if has_top_level_comma(&peer_sel) {
                     format!(":is({peer_sel})")
                 } else {

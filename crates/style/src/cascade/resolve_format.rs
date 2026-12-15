@@ -603,6 +603,7 @@ pub(crate) fn format_computed_property_typed(
         P::FieldSizing => "fixed".to_owned(),
         P::TableLayout => "auto".to_owned(),
         P::CaptionSide => "top".to_owned(),
+        P::InterpolateSize => "numeric-only".to_owned(),
         P::BorderCollapse => "separate".to_owned(),
         P::BorderSpacing => "0px".to_owned(),
         P::Zoom => "1".to_owned(),

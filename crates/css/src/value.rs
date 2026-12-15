@@ -509,6 +509,8 @@ pub enum CalcExpr {
         /// 单位。
         unit: Unit,
     },
+    /// `calc-size()` 第二参数中的 `size` 关键字（代表基值解析后的尺寸，量纲为 `<length>`）。
+    SizeKeyword,
     /// 自定义属性引用 `var(...)`。
     Var {
         /// 变量名（含 `--`）。
@@ -990,6 +992,13 @@ fn parse_function_depth(
             crate::value_color::parse_other_color_fn(lower, inner, offset, depth)
         }
         "color-mix" => crate::value_color::parse_color_mix_or_var(inner, offset, depth),
+        "calc-size" => {
+            if tokens_contain_var_or_attr(inner) {
+                parse_generic_function_args(lower, inner, offset, depth)
+            } else {
+                crate::value_calc::parse_calc_size_depth(inner, offset, depth)
+            }
+        }
         _ => parse_generic_function_args(lower, inner, offset, depth),
     }
 }

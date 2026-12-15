@@ -79,6 +79,11 @@ impl DimVec {
         matches!(self.exponents, [0, 0, 0, 0, 0, 0])
     }
 
+    /// 是否为纯 `<length>`（仅 `Length` 指数为 `+1`）。
+    pub(crate) const fn is_length(&self) -> bool {
+        matches!(self.exponents, [1, 0, 0, 0, 0, 0])
+    }
+
     /// 是否为纯 `<percentage>`（仅 `Percent` 指数为 `+1`）。
     pub(crate) const fn is_percentage(&self) -> bool {
         matches!(self.exponents, [0, 0, 0, 0, 0, 1])
@@ -129,7 +134,7 @@ impl DimVec {
 
     /// 将未绑定 `percent_hint` 且携带 `%` 的中间复合量纲（如 `20% / 1px`、`20% * 20% / 1px`）
     /// 归约为唯一合法最终量纲；已是合法最终量纲时原样返回（不提前为纯 `%` 绑定提示）。
-    fn resolve_to_valid_final(self) -> Option<Self> {
+    pub(crate) fn resolve_to_valid_final(self) -> Option<Self> {
         if self.is_valid_final() {
             return self.is_valid_category().then_some(self);
         }
@@ -215,7 +220,8 @@ pub(crate) fn expr_contains_var(expr: &CalcExpr) -> bool {
             CalcExpr::Number(_)
             | CalcExpr::Const(_)
             | CalcExpr::Percentage(_)
-            | CalcExpr::Dimension { .. } => {}
+            | CalcExpr::Dimension { .. }
+            | CalcExpr::SizeKeyword => {}
         }
     }
     false
@@ -696,6 +702,9 @@ pub(crate) fn infer_calc_dim_type(expr: &CalcExpr) -> Option<CalcDimType> {
                 CalcExpr::Dimension { unit, .. } => {
                     let dim = BaseDim::from_unit(unit)?;
                     results.push(CalcDimType::Concrete(DimVec::unit(dim)));
+                }
+                CalcExpr::SizeKeyword => {
+                    results.push(CalcDimType::Concrete(DimVec::unit(BaseDim::Length)));
                 }
                 CalcExpr::Var { .. } => results.push(CalcDimType::Dynamic),
                 CalcExpr::Neg(inner) => work.push(InferFrame::Eval(inner)),

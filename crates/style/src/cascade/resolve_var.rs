@@ -170,7 +170,7 @@ fn collect_all_var_ids(
             if let Some((attr_name, kind, fb)) = parse_attr_header(raw, inner) {
                 if let AttrKind::TypeSyntax(syntax_str) = kind
                     && parse_allowed_attr_syntax(syntax_str).is_some()
-                    && let Some(attr_val) = facts.subject().and_then(|n| n.attr_value(attr_name))
+                    && let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name))
                     && visited_attrs.insert(attr_name.to_owned())
                     && let AttrPrepareOutcome::Valid(prepared) =
                         prepare_attr_type_syntax_input(attr_val.as_ref())
@@ -302,7 +302,7 @@ fn collect_active_var_ids(
                     _ => None,
                 };
                 if fb_valid && !active_attrs.iter().any(|a| a == attr_name) {
-                    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
+                    let present = facts.subject().and_then(|n| n.attr(attr_name));
                     let mut take_fallback = false;
                     match kind {
                         AttrKind::Legacy | AttrKind::RawString => {

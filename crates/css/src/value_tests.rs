@@ -653,3 +653,70 @@ fn hsl_legacy_comma_flag_preserved_across_parse_clone_and_eq() {
     assert_eq!(legacy_a.clone(), legacy_a);
     assert_eq!(modern_a.clone(), modern_a);
 }
+
+#[test]
+fn calc_size_parses_valid_forms_and_rejects_invalid_grammar_and_dimensions() {
+    use crate::value::CalcExpr;
+
+    let ok_cases = [
+        "calc-size(any, 100px)",
+        "calc-size(auto, size + 10px)",
+        "calc-size(AUTO, SIZE * 2)",
+        "calc-size(min-content, size + 50%)",
+        "calc-size(max-content, clamp(none, size, 10rem))",
+        "calc-size(fit-content, min(size, 100px))",
+        "calc-size(stretch, abs(size - 50px))",
+        "calc-size(content, size / 2)",
+        "calc-size(-webkit-fill-available, size)",
+        "calc-size(100px + 50%, size)",
+        "calc-size(-10px, size)",
+        "calc-size(calc(50% + 2rem), size + 1rem)",
+        "calc-size(calc-size(any, 100px), size * 2)",
+        "calc-size(auto, sign(size) * 10px)",
+    ];
+    for input in ok_cases {
+        let val = parse_value(input).unwrap_or_else(|e| panic!("expected `{input}` ok: {e:?}"));
+        assert_eq!(val.clone(), val);
+        assert!(!format!("{val:?}").is_empty());
+        assert!(matches!(
+            &val,
+            CssValue::Function { name, args } if name == "calc-size" && args.len() == 2
+        ));
+    }
+
+    // Verify `CalcExpr::SizeKeyword` round-trips through Clone/Eq/Debug.
+    let sz = CalcExpr::SizeKeyword;
+    assert_eq!(sz.clone(), CalcExpr::SizeKeyword);
+    assert_eq!(format!("{sz:?}"), "SizeKeyword");
+
+    let bad_cases = [
+        "calc-size()",
+        "calc-size(auto)",
+        "calc-size(auto, size, 10px)",
+        "calc-size(, size)",
+        "calc-size(auto, )",
+        "calc-size(any, size)",
+        "calc-size(any, min(size, 10px))",
+        "calc-size(none, size)",
+        "calc-size(contain, size)",
+        "calc-size(fit-content(100px), size)",
+        "calc-size(0, size)",
+        "calc-size(auto, 0)",
+        "calc-size(size, 10px)",
+        "calc-size(auto, size * size)",
+        "calc-size(auto, size / size)",
+        "calc-size(auto, size / 2px)",
+        "calc-size(auto, 100px / size)",
+        "calc-size(auto, size + 10)",
+        "calc-size(auto, -size)",
+        "calc-size(auto, calc-size(auto, size))",
+        "calc(calc-size(auto, size) + 10px)",
+        "calc(size + 10px)",
+    ];
+    for input in bad_cases {
+        assert!(
+            parse_value(input).is_err(),
+            "expected `{input}` to be rejected at parse time"
+        );
+    }
+}

@@ -8,29 +8,26 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use zenui_css::at_rule::{
-    ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
-    MediaQueryList, MediaType, RangeOp, StyleCondition, StyleFeature, SupportsCondition,
+    ContainerCondition, ContainerFeature, ContainerQuery, RangeOp, StyleCondition, StyleFeature,
 };
-use zenui_css::parser::{RuleCondition, parse_inline_style_full_cascade};
-use zenui_css::value::{CssValue, validate_declaration_value_str};
+use zenui_css::parser::RuleCondition;
+use zenui_css::value::CssValue;
 
 use super::calc_eval::computed_line_height_px;
-use super::capability::{CapabilityMatrix, CapabilityProfile};
+use super::capability::CapabilityProfile;
 use super::computed::{
     ContainerFontMetrics, ContainerStyleSnapshot, ContainerTypeVal, Inherited,
     ResolvedContainerEntry,
 };
-use super::decl_validate::is_valid_full_cascade_decl;
 use super::facts::{
     ContainerTypeFact, ElementTree, Environment, Facts, FactsInner, NodeId, PseudoStateFlags,
 };
+use super::matcher_media_supports::eval_media_query_list;
+pub(crate) use super::matcher_media_supports::eval_supports_condition;
 use super::matcher_style_query::{ContainerAttrs, StyleContainerContext, eval_style_condition};
-use super::property::{CustomPropId, PropertyId, StandardProperty};
+use super::property::CustomPropId;
 use super::sheet::RegisteredProperty;
-use super::types::{
-    CascadeMediaType, ColorSchemePref, ContrastPref, FixedPx, ForcedColorsPref, HoverPref, MathF64,
-    PointerPref, ReducedMotionPref,
-};
+use super::types::{FixedPx, MathF64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TriBool {
@@ -105,243 +102,6 @@ pub(crate) fn document_conditions_active(
         RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
         RuleCondition::Container(_) | RuleCondition::StartingStyle => true,
     })
-}
-
-/// 在给定能力矩阵下求值 `@supports` 条件。
-pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: CapabilityMatrix) -> bool {
-    if matrix.profile() == CapabilityProfile::Current {
-        return matrix.evaluate_supports(cond);
-    }
-    cond.evaluate(&full_cascade_supports_decl, &|sel| {
-        zenui_css::selector::parse_complex_selector_unforgiving(
-            sel,
-            zenui_css::selector::SelectorProfile::FullCascade,
-        )
-        .is_ok()
-    })
-}
-
-/// 按 CSS Conditional Rules Level 3 校验引擎对单条声明的真实支持：
-/// 自定义属性按 `<declaration-value>` 递归校验平衡分隔符及 `var()`/`attr()`；
-/// 标准属性仅对本引擎 `StandardProperty` 中已实现且能被接受的声明返回 `true`，
-/// 未实现属性（如 `view-transition-name`）与预级联丢弃行为严格一致地返回 `false`。
-fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
-    // `property` 已由 `at_rule_supports` 解码为标识符文本（如 `--\ ` → `"-- "`），绝不可再做 `.trim_ascii()`。
-    if property.is_empty() {
-        return false;
-    }
-    // CSS Custom Properties 1: 自定义属性允许空值（如 `@supports (--x: )` / `@supports (--x:)`），
-    // 统一通过 `validate_declaration_value_str` 校验分隔符平衡、尾部 `!important` 与 `var()`/`attr()` 语法。
-    if PropertyId::is_valid_custom_name(property) {
-        return validate_declaration_value_str(value, true, true).is_ok();
-    }
-    let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(value);
-    if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
-        return false;
-    }
-    let lower = property.to_ascii_lowercase();
-    let Some(std_prop) = StandardProperty::from_css_name(&lower) else {
-        return false;
-    };
-    let decl_text = format!("{property}: {val_trimmed}");
-    let Ok(parsed) = parse_inline_style_full_cascade(&decl_text) else {
-        return false;
-    };
-    let [decl] = parsed.as_slice() else {
-        return false;
-    };
-    is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
-}
-
-fn eval_media_query_list(list: &MediaQueryList, env: &Environment) -> bool {
-    if list.queries.is_empty() {
-        return true;
-    }
-    list.queries
-        .iter()
-        .any(|q| eval_media_query(q, env).is_true())
-}
-
-fn eval_media_query(query: &MediaQuery, env: &Environment) -> TriBool {
-    let type_match = match query.media_type {
-        None | Some(MediaType::All) => TriBool::True,
-        Some(MediaType::Screen) => TriBool::from_bool(env.media_type == CascadeMediaType::Screen),
-        Some(MediaType::Print) => TriBool::from_bool(env.media_type == CascadeMediaType::Print),
-        Some(MediaType::Other) => TriBool::False,
-    };
-    let cond_match = match &query.condition {
-        Some(cond) => eval_media_condition(cond, env),
-        None => TriBool::True,
-    };
-    let combined = type_match.and(cond_match);
-    if query.negated {
-        combined.not()
-    } else {
-        combined
-    }
-}
-
-fn eval_media_condition(cond: &MediaCondition, env: &Environment) -> TriBool {
-    enum Frame<'a> {
-        Eval(&'a MediaCondition),
-        Not,
-        And(usize),
-        Or(usize),
-    }
-    let mut frames = vec![Frame::Eval(cond)];
-    let mut vals: Vec<TriBool> = Vec::new();
-    while let Some(frame) = frames.pop() {
-        match frame {
-            Frame::Eval(node) => match node {
-                MediaCondition::Feature(feat) => vals.push(eval_media_feature(feat, env)),
-                MediaCondition::GeneralEnclosed => vals.push(TriBool::Unknown),
-                MediaCondition::Not(inner) => {
-                    frames.push(Frame::Not);
-                    frames.push(Frame::Eval(inner));
-                }
-                MediaCondition::And(items) => {
-                    frames.push(Frame::And(items.len()));
-                    for item in items.iter().rev() {
-                        frames.push(Frame::Eval(item));
-                    }
-                }
-                MediaCondition::Or(items) => {
-                    frames.push(Frame::Or(items.len()));
-                    for item in items.iter().rev() {
-                        frames.push(Frame::Eval(item));
-                    }
-                }
-            },
-            Frame::Not => {
-                if let Some(v) = vals.last_mut() {
-                    *v = v.not();
-                }
-            }
-            Frame::And(len) => {
-                let start = vals.len().saturating_sub(len);
-                let mut acc = TriBool::True;
-                for v in vals.drain(start..) {
-                    acc = acc.and(v);
-                }
-                vals.push(acc);
-            }
-            Frame::Or(len) => {
-                let start = vals.len().saturating_sub(len);
-                let mut acc = TriBool::False;
-                for v in vals.drain(start..) {
-                    acc = acc.or(v);
-                }
-                vals.push(acc);
-            }
-        }
-    }
-    vals.pop().unwrap_or(TriBool::Unknown)
-}
-
-fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
-    match feat {
-        MediaFeature::Width { op, value } => {
-            let Some(rhs) = eval_query_length_px(value, env) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_range(env.viewport_width.to_f64_px(), *op, rhs))
-        }
-        MediaFeature::Height { op, value } => {
-            let Some(rhs) = eval_query_length_px(value, env) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_range(env.viewport_height.to_f64_px(), *op, rhs))
-        }
-        MediaFeature::AspectRatio { op, value } => {
-            let base_rem = env.initial_root_font_size.to_f64_px();
-            let vw = env.viewport_width.to_f64_px();
-            let vh = env.viewport_height.to_f64_px();
-            let Some((num, den)) = eval_aspect_ratio_value(
-                value,
-                (base_rem, base_rem * 1.2),
-                (base_rem, base_rem * 1.2),
-                (vw, vh),
-                env,
-            ) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_aspect_ratio(vw, vh, *op, num, den))
-        }
-        MediaFeature::Orientation(val) => {
-            let is_portrait = env.viewport_height >= env.viewport_width;
-            match val.to_ascii_lowercase().as_str() {
-                "portrait" => TriBool::from_bool(is_portrait),
-                "landscape" => TriBool::from_bool(!is_portrait),
-                _ => TriBool::Unknown,
-            }
-        }
-        MediaFeature::PrefersColorScheme(val) => match val.to_ascii_lowercase().as_str() {
-            "light" => TriBool::from_bool(env.color_scheme == ColorSchemePref::Light),
-            "dark" => TriBool::from_bool(env.color_scheme == ColorSchemePref::Dark),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::PrefersReducedMotion(val) => match val.to_ascii_lowercase().as_str() {
-            "no-preference" => {
-                TriBool::from_bool(env.reduced_motion == ReducedMotionPref::NoPreference)
-            }
-            "reduce" => TriBool::from_bool(env.reduced_motion == ReducedMotionPref::Reduce),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::PrefersContrast(val) => match val.to_ascii_lowercase().as_str() {
-            "no-preference" => TriBool::from_bool(env.contrast == ContrastPref::NoPreference),
-            "more" => TriBool::from_bool(env.contrast == ContrastPref::More),
-            "less" => TriBool::from_bool(env.contrast == ContrastPref::Less),
-            "custom" => TriBool::from_bool(env.contrast == ContrastPref::Custom),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::ForcedColors(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.forced_colors == ForcedColorsPref::None),
-            "active" => TriBool::from_bool(env.forced_colors == ForcedColorsPref::Active),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::Pointer(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.pointer == PointerPref::None),
-            "coarse" => TriBool::from_bool(env.pointer == PointerPref::Coarse),
-            "fine" => TriBool::from_bool(env.pointer == PointerPref::Fine),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::AnyPointer(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.any_pointer == PointerPref::None),
-            "coarse" => TriBool::from_bool(env.any_pointer == PointerPref::Coarse),
-            "fine" => TriBool::from_bool(env.any_pointer == PointerPref::Fine),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::Hover(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.hover == HoverPref::None),
-            "hover" => TriBool::from_bool(env.hover == HoverPref::Hover),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::AnyHover(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.any_hover == HoverPref::None),
-            "hover" => TriBool::from_bool(env.any_hover == HoverPref::Hover),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::Other { name, value: None } => match name.as_str() {
-            "hover" => TriBool::from_bool(env.hover != HoverPref::None),
-            "any-hover" => TriBool::from_bool(env.any_hover != HoverPref::None),
-            "pointer" => TriBool::from_bool(env.pointer != PointerPref::None),
-            "any-pointer" => TriBool::from_bool(env.any_pointer != PointerPref::None),
-            "forced-colors" => TriBool::from_bool(env.forced_colors != ForcedColorsPref::None),
-            "prefers-reduced-motion" => {
-                TriBool::from_bool(env.reduced_motion != ReducedMotionPref::NoPreference)
-            }
-            "prefers-contrast" => TriBool::from_bool(env.contrast != ContrastPref::NoPreference),
-            "prefers-color-scheme" => TriBool::True,
-            "width" => TriBool::from_bool(env.viewport_width.to_f64_px() > 0.0),
-            "height" => TriBool::from_bool(env.viewport_height.to_f64_px() > 0.0),
-            "orientation" | "aspect-ratio" => TriBool::True,
-            "color" | "resolution" => TriBool::True,
-            "monochrome" | "grid" | "color-index" => TriBool::False,
-            "update" => TriBool::from_bool(env.media_type != CascadeMediaType::Print),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::Other { .. } => TriBool::Unknown,
-    }
 }
 
 fn container_root_metrics(inherited: &Inherited, env: &Environment) -> (f64, f64) {
@@ -1322,28 +1082,6 @@ fn eval_container_condition(
     vals.pop().unwrap_or(TriBool::Unknown)
 }
 
-/// `@media` 查询中的长度换算：`rem`/`em` 均按未乘 `text_scale` 的初始根字号计算（ADR-0075），
-/// `cqw`..`cqmax` 按小视口宽高解析，直接复用 `calc_eval::eval_css_qty` 单一长度单位表。
-fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
-    let base_rem = env.initial_root_font_size.to_f64_px();
-    let vw = env.viewport_width.to_f64_px();
-    let vh = env.viewport_height.to_f64_px();
-    let ctx = super::calc_eval::CalcContext {
-        root_font_size_px: base_rem,
-        elem_font_size_px: base_rem,
-        root_line_height_px: base_rem * 1.2,
-        elem_line_height_px: base_rem * 1.2,
-        viewport_width_px: vw,
-        viewport_height_px: vh,
-        container_width_px: Some(vw),
-        container_height_px: Some(vh),
-        text_scale: 1.0,
-        scale_absolute_lengths: false,
-        percent_basis_px: None,
-    };
-    super::calc_eval::eval_length_px(value, &ctx).map(|px| if px.is_nan() { 0.0 } else { px })
-}
-
 /// `@container` 查询中的长度换算：根相对字体单位（`rem`/`rlh`/`rex`/`rch`/`rcap`/`ric`）按
 /// 根元素计算字号与行高换算，`em`/`ex`/`ch`/`cap`/`ic`/`lh` 按命中的查询容器自身计算字号与行高换算，
 /// `cqw`..`cqmax` 按该查询容器的外层查询容器（缺失轴各自回退至小视口）换算。
@@ -1368,7 +1106,7 @@ fn eval_container_length_px(
     super::calc_eval::eval_length_px(value, &ctx).map(|px| if px.is_nan() { 0.0 } else { px })
 }
 
-fn eval_aspect_ratio_value(
+pub(super) fn eval_aspect_ratio_value(
     value: &CssValue,
     root_font_metrics: (f64, f64),
     elem_font_metrics: (f64, f64),
@@ -1413,7 +1151,7 @@ fn eval_aspect_ratio_value(
     Some((num, den))
 }
 
-fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, mut num: f64, den: f64) -> bool {
+pub(super) fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, mut num: f64, den: f64) -> bool {
     if num.is_infinite() && den.is_infinite() {
         return false;
     }
@@ -1440,7 +1178,7 @@ fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, mut num: f64, den: f64) -> 
     compare_range(lhs, op, rhs)
 }
 
-fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {
+pub(super) fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {
     match op {
         RangeOp::Lt => lhs < rhs,
         RangeOp::Le => lhs <= rhs,

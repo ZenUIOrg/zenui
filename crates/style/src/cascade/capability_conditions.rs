@@ -136,11 +136,16 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                                 },
                             ));
                         }
-                        MediaFeature::AspectRatio { .. } => {
+                        MediaFeature::AspectRatio { .. }
+                        | MediaFeature::Resolution { .. }
+                        | MediaFeature::Color { .. }
+                        | MediaFeature::Monochrome { .. }
+                        | MediaFeature::ColorIndex { .. }
+                        | MediaFeature::DevicePixelRatio { .. } => {
                             return Err(CapabilityError::new(
-                                "@media (aspect-ratio)",
+                                "@media",
                                 CapabilityStatus::Unsupported {
-                                    reason: "`@media (aspect-ratio ...)` is not enabled in S01 CURRENT profile",
+                                    reason: "extended `@media` numeric/ratio/resolution features are not enabled in S01 CURRENT profile",
                                     suggestion: "use supported width/height, orientation, color-scheme, or pointer queries",
                                 },
                             ));

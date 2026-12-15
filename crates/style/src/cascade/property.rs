@@ -295,6 +295,7 @@ define_standard_properties! {
     CaptionSide => ("caption-side", inherited: true, shorthand: false, logical: false),
     BorderCollapse => ("border-collapse", inherited: true, shorthand: false, logical: false),
     BorderSpacing => ("border-spacing", inherited: true, shorthand: false, logical: false),
+    InterpolateSize => ("interpolate-size", inherited: true, shorthand: false, logical: false),
 
     // 变换与动画
     TransformOrigin => ("transform-origin", inherited: false, shorthand: false, logical: false),

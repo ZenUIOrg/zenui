@@ -441,6 +441,7 @@ fn serialize_calc_expr_for_check(expr: &CalcExpr, base_depth: usize, out: &mut S
                     out.push('1');
                     out.push_str(unit_suffix_for_check(unit));
                 }
+                CalcExpr::SizeKeyword => out.push_str("1px"),
                 CalcExpr::Var { .. } => out.push_str("var(--dyn)"),
                 CalcExpr::Neg(inner) => {
                     stack.push(CalcSerFrame::Expr { expr: inner, depth });

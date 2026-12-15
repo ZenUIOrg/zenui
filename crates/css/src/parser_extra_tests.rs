@@ -627,3 +627,119 @@ fn inline_tolerant_declaration_list_recovers_after_at_rule_blocks_only() {
         "{ color: red; } background-color: green"
     );
 }
+
+#[test]
+fn media_resolution_color_dpr_grid_and_supports_font_functions_parse_in_full_cascade_only() {
+    use crate::at_rule::{
+        MediaCondition, MediaFeature, RangeOp, SupportsCondition, parse_media_query_list,
+        parse_media_query_list_full_cascade, parse_supports_condition,
+    };
+    use crate::selector::SelectorProfile;
+
+    // FullCascade parses resolution / color / monochrome / color-index / -webkit-device-pixel-ratio
+    // in both colon and range forms.
+    let res_q = parse_media_query_list_full_cascade("(resolution >= 96dpi)")
+        .expect("full cascade")
+        .expect("valid query");
+    assert!(matches!(
+        res_q.queries[0].features.as_slice(),
+        [MediaFeature::Resolution {
+            op: RangeOp::Ge,
+            ..
+        }]
+    ));
+
+    let color_q = parse_media_query_list_full_cascade("(min-color: -1) and (color >= 8)")
+        .expect("full cascade")
+        .expect("valid query");
+    assert_eq!(color_q.queries[0].features.len(), 2);
+    assert!(matches!(
+        color_q.queries[0].features[0],
+        MediaFeature::Color {
+            op: RangeOp::Ge,
+            ..
+        }
+    ));
+
+    let dpr_q = parse_media_query_list_full_cascade("(-webkit-device-pixel-ratio >= 1)")
+        .expect("full cascade")
+        .expect("valid query");
+    assert!(matches!(
+        dpr_q.queries[0].features.as_slice(),
+        [MediaFeature::DevicePixelRatio {
+            op: RangeOp::Ge,
+            ..
+        }]
+    ));
+
+    // Float literals on integer features (`color: 8.0`, `min-color: 1.5`) and range syntax on `grid`
+    // degrade cleanly to `MediaCondition::GeneralEnclosed` in FullCascade.
+    for degraded in [
+        "(color: 8.0)",
+        "(min-color: 1.5)",
+        "(grid = 0)",
+        "(grid: 0.0)",
+    ] {
+        let parsed = parse_media_query_list_full_cascade(degraded)
+            .expect("tolerant parse")
+            .expect("query");
+        assert!(
+            matches!(
+                parsed.queries[0].condition,
+                Some(MediaCondition::GeneralEnclosed)
+            ),
+            "expected `{degraded}` to degrade to GeneralEnclosed, got {:?}",
+            parsed.queries[0].condition
+        );
+    }
+
+    // Restricted profile rejects all new media features.
+    for restricted_bad in [
+        "(resolution: 1dppx)",
+        "(color: 8)",
+        "(monochrome: 0)",
+        "(color-index: 0)",
+        "(-webkit-device-pixel-ratio: 1)",
+    ] {
+        assert!(
+            parse_media_query_list(restricted_bad, SelectorProfile::Restricted).is_err(),
+            "Restricted must reject `{restricted_bad}`"
+        );
+    }
+
+    // `@supports font-tech(<ident>)` and `font-format(<ident>)` in FullCascade vs Restricted.
+    let ft = parse_supports_condition("FONT-TECH(color-COLRv1)", SelectorProfile::FullCascade)
+        .expect("font-tech");
+    assert_eq!(ft, SupportsCondition::FontTech("color-colrv1".to_owned()));
+    assert_eq!(ft.clone(), ft);
+    assert!(
+        ft.evaluate_with_fonts(&|_, _| false, &|_| false, &|t| t == "color-colrv1", &|_| {
+            false
+        })
+    );
+    assert!(!ft.evaluate(&|_, _| false, &|_| false));
+
+    let ff = parse_supports_condition("font-format(WOFF2)", SelectorProfile::FullCascade)
+        .expect("font-format");
+    assert_eq!(ff, SupportsCondition::FontFormat("woff2".to_owned()));
+    assert!(ff.evaluate_with_fonts(&|_, _| false, &|_| false, &|_| false, &|f| f == "woff2"));
+
+    // Quoted strings, empty args, and multi-token args degrade to `GeneralEnclosed`.
+    for ge in [
+        r#"font-format("woff2")"#,
+        r#"font-tech("variations")"#,
+        "font-tech()",
+        "font-format(woff woff2)",
+    ] {
+        assert_eq!(
+            parse_supports_condition(ge, SelectorProfile::FullCascade).expect("tolerant"),
+            SupportsCondition::GeneralEnclosed,
+            "expected `{ge}` to degrade to GeneralEnclosed"
+        );
+    }
+
+    assert!(
+        parse_supports_condition("font-tech(variations)", SelectorProfile::Restricted).is_err()
+    );
+    assert!(parse_supports_condition("font-format(woff2)", SelectorProfile::Restricted).is_err());
+}

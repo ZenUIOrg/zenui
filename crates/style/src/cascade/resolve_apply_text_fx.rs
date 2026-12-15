@@ -1416,6 +1416,7 @@ pub(crate) fn apply_typography_and_effects(
         | P::BreakBefore
         | P::BreakInside
         | P::CaptionSide
+        | P::InterpolateSize
         | P::ColumnWrap
         | P::FieldSizing
         | P::MaskClip

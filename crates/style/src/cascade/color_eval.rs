@@ -598,6 +598,7 @@ fn format_calc_inline(expr: &CalcExpr) -> String {
                 .collect();
             format!("{name}({})", parts.join(", "))
         }
+        CalcExpr::SizeKeyword => "size".to_owned(),
         CalcExpr::Var { .. } => String::new(),
     }
 }

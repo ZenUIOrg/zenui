@@ -113,7 +113,7 @@ fn single_node_dir(facts: &NodeFacts) -> Option<CascadeDirection> {
     if let Some(dir) = facts.direction {
         return Some(dir);
     }
-    let attr_dir = facts.attr("dir")?;
+    let attr_dir = facts.raw_attr("dir")?;
     if attr_dir.eq_ignore_ascii_case("rtl") {
         Some(CascadeDirection::Rtl)
     } else if attr_dir.eq_ignore_ascii_case("ltr") {
@@ -124,12 +124,12 @@ fn single_node_dir(facts: &NodeFacts) -> Option<CascadeDirection> {
 }
 
 fn single_node_lang_attr(facts: &NodeFacts) -> Option<&str> {
-    facts.attr("lang")
+    facts.raw_attr("lang")
 }
 
 /// 解析单节点 `contenteditable` 属性的显式覆盖值：`None` 表示缺失或非法值（需向祖先继承）。
 pub(crate) fn single_node_contenteditable(facts: &NodeFacts) -> Option<bool> {
-    let raw = facts.attr("contenteditable")?;
+    let raw = facts.raw_attr("contenteditable")?;
     if raw.is_empty()
         || raw.eq_ignore_ascii_case("true")
         || raw.eq_ignore_ascii_case("plaintext-only")
@@ -144,7 +144,8 @@ pub(crate) fn single_node_contenteditable(facts: &NodeFacts) -> Option<bool> {
 
 fn is_disabled_fieldset(facts: &NodeFacts) -> bool {
     facts.tag.eq_ignore_ascii_case("fieldset")
-        && (facts.attr("disabled").is_some() || facts.states.contains(PseudoStateFlags::DISABLED))
+        && (facts.raw_attr("disabled").is_some()
+            || facts.states.contains(PseudoStateFlags::DISABLED))
 }
 
 impl TreeIndex {

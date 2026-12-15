@@ -409,6 +409,7 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::AnimationRange
         | P::AnimationRangeStart
         | P::AnimationRangeEnd
+        | P::InterpolateSize
         | P::ScrollSnapType
         | P::ScrollSnapAlign
         | P::ScrollSnapStop

@@ -317,6 +317,7 @@ fn run_clone(initial: CloneFrame<'_>) -> (Vec<CssValue>, Vec<CalcExpr>, Vec<CssC
                     value: *value,
                     unit: unit.clone(),
                 }),
+                CalcExpr::SizeKeyword => calcs.push(CalcExpr::SizeKeyword),
                 CalcExpr::Var {
                     name,
                     fallback,
@@ -778,6 +779,7 @@ fn run_eq(initial: EqPair<'_>) -> bool {
                         return false;
                     }
                 }
+                (CalcExpr::SizeKeyword, CalcExpr::SizeKeyword) => {}
                 (
                     CalcExpr::Dimension {
                         value: va,
@@ -1122,6 +1124,7 @@ fn run_dbg(initial: DbgOp<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 CalcExpr::Dimension { value, unit } => {
                     write!(f, "Dimension {{ value: {value:?}, unit: {unit:?} }}")?
                 }
+                CalcExpr::SizeKeyword => write!(f, "SizeKeyword")?,
                 CalcExpr::Var {
                     name,
                     fallback,

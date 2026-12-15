@@ -421,6 +421,7 @@ fn format_calc_locking_lengths(expr: &CalcExpr, calc: &CalcContext) -> String {
                 .collect();
             format!("{}({})", name.to_ascii_lowercase(), parts.join(", "))
         }
+        CalcExpr::SizeKeyword => "size".to_owned(),
         CalcExpr::Var { .. } => String::new(),
     }
 }

@@ -18,7 +18,7 @@ use crate::lexer::{
 };
 use crate::parser_decls::is_hard_budget_error;
 use crate::selector::SelectorProfile;
-use crate::value::{MAX_VALUE_DEPTH, parse_value_tokens};
+use crate::value::{CssValue, MAX_VALUE_DEPTH, parse_value_tokens};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoolCombinator {
@@ -663,6 +663,92 @@ fn parse_media_paren_depth(
                     value: val,
                 }
             }
+            "resolution" if profile == SelectorProfile::FullCascade => MediaFeature::Resolution {
+                op: RangeOp::Eq,
+                value: val,
+            },
+            "min-resolution" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::Resolution {
+                    op: RangeOp::Ge,
+                    value: val,
+                }
+            }
+            "max-resolution" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::Resolution {
+                    op: RangeOp::Le,
+                    value: val,
+                }
+            }
+            "color" | "min-color" | "max-color" if profile == SelectorProfile::FullCascade => {
+                if !is_strict_integer_media_value(right, &val) {
+                    return Err(ParseError::new(
+                        format!("`@media ({lower})` requires an integer value"),
+                        span.offset,
+                    ));
+                }
+                let op = match lower.as_str() {
+                    "min-color" => RangeOp::Ge,
+                    "max-color" => RangeOp::Le,
+                    _ => RangeOp::Eq,
+                };
+                MediaFeature::Color { op, value: val }
+            }
+            "monochrome" | "min-monochrome" | "max-monochrome"
+                if profile == SelectorProfile::FullCascade =>
+            {
+                if !is_strict_integer_media_value(right, &val) {
+                    return Err(ParseError::new(
+                        format!("`@media ({lower})` requires an integer value"),
+                        span.offset,
+                    ));
+                }
+                let op = match lower.as_str() {
+                    "min-monochrome" => RangeOp::Ge,
+                    "max-monochrome" => RangeOp::Le,
+                    _ => RangeOp::Eq,
+                };
+                MediaFeature::Monochrome { op, value: val }
+            }
+            "color-index" | "min-color-index" | "max-color-index"
+                if profile == SelectorProfile::FullCascade =>
+            {
+                if !is_strict_integer_media_value(right, &val) {
+                    return Err(ParseError::new(
+                        format!("`@media ({lower})` requires an integer value"),
+                        span.offset,
+                    ));
+                }
+                let op = match lower.as_str() {
+                    "min-color-index" => RangeOp::Ge,
+                    "max-color-index" => RangeOp::Le,
+                    _ => RangeOp::Eq,
+                };
+                MediaFeature::ColorIndex { op, value: val }
+            }
+            "-webkit-device-pixel-ratio"
+            | "-webkit-min-device-pixel-ratio"
+            | "-webkit-max-device-pixel-ratio"
+                if profile == SelectorProfile::FullCascade =>
+            {
+                let op = match lower.as_str() {
+                    "-webkit-min-device-pixel-ratio" => RangeOp::Ge,
+                    "-webkit-max-device-pixel-ratio" => RangeOp::Le,
+                    _ => RangeOp::Eq,
+                };
+                MediaFeature::DevicePixelRatio { op, value: val }
+            }
+            "grid" if profile == SelectorProfile::FullCascade => {
+                if !is_strict_integer_media_value(right, &val) {
+                    return Err(ParseError::new(
+                        "`@media (grid)` requires integer `0` or `1`",
+                        span.offset,
+                    ));
+                }
+                MediaFeature::Other {
+                    name: "grid".to_owned(),
+                    value: Some(val),
+                }
+            }
             "orientation" => MediaFeature::Orientation(expect_ident_value(&val, span.offset)?),
             "prefers-color-scheme" => {
                 MediaFeature::PrefersColorScheme(expect_ident_value(&val, span.offset)?)
@@ -717,12 +803,45 @@ fn parse_media_paren_depth(
 
     // CSS Media Queries Level 4 范围语法：`width >= 48rem` 或 `40rem <= width < 64rem`
     let mut range_conds = Vec::new();
-    parse_range_feature(trimmed, |axis, op, value, offset| {
+    parse_range_feature(trimmed, |axis, op, value, raw_tokens, offset| {
         let feat = match axis {
             "width" => MediaFeature::Width { op, value },
             "height" => MediaFeature::Height { op, value },
             "aspect-ratio" if profile == SelectorProfile::FullCascade => {
                 MediaFeature::AspectRatio { op, value }
+            }
+            "resolution" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::Resolution { op, value }
+            }
+            "color" if profile == SelectorProfile::FullCascade => {
+                if !is_strict_integer_media_value(raw_tokens, &value) {
+                    return Err(ParseError::new(
+                        "`@media (color)` range requires an integer value",
+                        offset,
+                    ));
+                }
+                MediaFeature::Color { op, value }
+            }
+            "monochrome" if profile == SelectorProfile::FullCascade => {
+                if !is_strict_integer_media_value(raw_tokens, &value) {
+                    return Err(ParseError::new(
+                        "`@media (monochrome)` range requires an integer value",
+                        offset,
+                    ));
+                }
+                MediaFeature::Monochrome { op, value }
+            }
+            "color-index" if profile == SelectorProfile::FullCascade => {
+                if !is_strict_integer_media_value(raw_tokens, &value) {
+                    return Err(ParseError::new(
+                        "`@media (color-index)` range requires an integer value",
+                        offset,
+                    ));
+                }
+                MediaFeature::ColorIndex { op, value }
+            }
+            "-webkit-device-pixel-ratio" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::DevicePixelRatio { op, value }
             }
             other => {
                 return Err(ParseError::new(
@@ -740,4 +859,15 @@ fn parse_media_paren_depth(
     } else {
         Ok(MediaCondition::And(range_conds))
     }
+}
+
+fn is_strict_integer_media_value(raw_tokens: &[SpannedToken], val: &CssValue) -> bool {
+    matches!(val, CssValue::Calc(_))
+        || matches!(
+            raw_tokens,
+            [SpannedToken {
+                token: CssToken::Number { is_int: true, .. },
+                ..
+            }]
+        )
 }

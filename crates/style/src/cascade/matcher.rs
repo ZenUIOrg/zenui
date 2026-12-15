@@ -852,7 +852,7 @@ fn ancestor_chain_has_scope(tree: &ElementTree, node_id: NodeId) -> bool {
 }
 
 fn node_lang_attr(node: &NodeFacts) -> Option<&str> {
-    node.attr("lang")
+    node.raw_attr("lang")
 }
 
 fn resolve_single_node_lang(node: &NodeFacts) -> Option<&str> {
@@ -1015,7 +1015,7 @@ fn is_html_case_insensitive_attr(name: &str) -> bool {
 }
 
 fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
-    let Some(actual) = node.attr_value(&attr.name) else {
+    let Some(actual) = node.attr(&attr.name) else {
         return false;
     };
     let actual = actual.as_ref();
@@ -1153,7 +1153,7 @@ fn resolve_single_node_direction(node: &NodeFacts) -> Option<CascadeDirection> {
     if let Some(dir) = node.direction {
         return Some(dir);
     }
-    let attr_dir = node.attr("dir")?;
+    let attr_dir = node.raw_attr("dir")?;
     if attr_dir.eq_ignore_ascii_case("rtl") {
         Some(CascadeDirection::Rtl)
     } else if attr_dir.eq_ignore_ascii_case("ltr") {
@@ -1282,7 +1282,7 @@ fn node_is_hyperlink(node: &NodeFacts) -> bool {
         return true;
     }
     (node.tag.eq_ignore_ascii_case("a") || node.tag.eq_ignore_ascii_case("area"))
-        && node.attr("href").is_some()
+        && node.raw_attr("href").is_some()
 }
 
 /// HTML `:read-write` 判定（`:read-only` 在 `FULL_CASCADE` 下严格为其逻辑补集）。
@@ -1300,10 +1300,10 @@ fn node_is_read_write(
         return false;
     }
     let is_disabled = disabled_by_fieldset
-        || node.attr("disabled").is_some()
+        || node.raw_attr("disabled").is_some()
         || node.states.contains(PseudoStateFlags::DISABLED);
     if node.tag.eq_ignore_ascii_case("input") {
-        let non_editable_type = node.attr("type").is_some_and(|ty| {
+        let non_editable_type = node.raw_attr("type").is_some_and(|ty| {
             ty.eq_ignore_ascii_case("checkbox")
                 || ty.eq_ignore_ascii_case("radio")
                 || ty.eq_ignore_ascii_case("button")
@@ -1315,10 +1315,10 @@ fn node_is_read_write(
                 || ty.eq_ignore_ascii_case("range")
                 || ty.eq_ignore_ascii_case("color")
         });
-        return !non_editable_type && !is_disabled && node.attr("readonly").is_none();
+        return !non_editable_type && !is_disabled && node.raw_attr("readonly").is_none();
     }
     if node.tag.eq_ignore_ascii_case("textarea") {
-        return !is_disabled && node.attr("readonly").is_none();
+        return !is_disabled && node.raw_attr("readonly").is_none();
     }
     resolved_contenteditable
 }

@@ -268,9 +268,13 @@ fn is_size_val(
     v: &CssValue,
     allow_auto: bool,
     allow_none: bool,
+    allow_content: bool,
     allow_webkit_fill_available: bool,
 ) -> bool {
     if allow_auto && kw(v, &["auto"]) {
+        return true;
+    }
+    if allow_content && kw(v, &["content"]) {
         return true;
     }
     if kw(v, &["min-content", "max-content", "fit-content", "stretch"]) {
@@ -283,6 +287,12 @@ fn is_size_val(
         return true;
     }
     is_lp(v, true)
+        || super::calc_size::is_valid_calc_size_for_prop(
+            v,
+            allow_auto,
+            allow_content,
+            allow_webkit_fill_available,
+        )
 }
 
 fn is_border_width_val(v: &CssValue) -> bool {
@@ -443,10 +453,13 @@ pub(crate) fn is_valid_physical_longhand(
                 _ => false,
             }
         }
-        P::Width | P::Height | P::MinWidth | P::MinHeight => is_size_val(v, true, false, true),
-        P::MaxWidth | P::MaxHeight => is_size_val(v, false, true, true),
+        P::Width | P::Height | P::MinWidth | P::MinHeight => {
+            is_size_val(v, true, false, false, true)
+        }
+        P::MaxWidth | P::MaxHeight => is_size_val(v, false, true, false, true),
         P::FlexGrow | P::FlexShrink => is_non_neg_num(v),
-        P::FlexBasis => kw(v, &["content"]) || is_size_val(v, true, false, false),
+        P::FlexBasis => is_size_val(v, true, false, true, false),
+        P::InterpolateSize => kw(v, &["numeric-only", "allow-keywords"]),
         P::TableLayout => kw(v, &["auto", "fixed"]),
         P::CaptionSide => kw(v, &["top", "bottom"]),
         P::BorderCollapse => kw(v, &["separate", "collapse"]),

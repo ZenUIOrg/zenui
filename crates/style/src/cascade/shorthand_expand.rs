@@ -1165,6 +1165,7 @@ fn format_calc_inner(expr: &CalcExpr) -> String {
         },
         CalcExpr::Percentage(p) => format!("{p}%"),
         CalcExpr::Dimension { value, unit } => format!("{value}{}", unit.as_str()),
+        CalcExpr::SizeKeyword => "size".to_owned(),
         CalcExpr::Var {
             name,
             fallback,

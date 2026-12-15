@@ -5,7 +5,7 @@ use crate::value::{
     CalcConst, CalcExpr, CalcMathArg, CssValue, MAX_CALC_OPS, MAX_VALUE_DEPTH, Unit,
     parse_var_depth, split_top_level_commas, take_paren_slice, trim_ws,
 };
-use crate::value_calc_type::{expr_contains_var, infer_calc_dim_type};
+use crate::value_calc_type::{CalcDimType, expr_contains_var, infer_calc_dim_type};
 
 /// 单次可变参数学函数（`min()`/`max()`/`hypot()`）允许的最大参数个数，防止超大 AST 放大内存与栈深度。
 pub(crate) const MAX_MATH_FN_ARGS: usize = 64;
@@ -26,6 +26,7 @@ fn parse_calc_expr_with_ops(
     offset: usize,
     depth: usize,
     ops: &mut usize,
+    allow_size: bool,
 ) -> Result<CalcExpr, ParseError> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ParseError::new(
@@ -38,6 +39,7 @@ fn parse_calc_expr_with_ops(
         pos: 0,
         depth,
         ops,
+        allow_size,
     };
     let expr = parser.parse_sum(offset)?;
     parser.skip_ws();
@@ -55,6 +57,7 @@ struct CalcParser<'a, 'b> {
     pos: usize,
     depth: usize,
     ops: &'b mut usize,
+    allow_size: bool,
 }
 
 impl<'a> CalcParser<'a, '_> {
@@ -166,6 +169,10 @@ impl<'a> CalcParser<'a, '_> {
             }
             CssToken::Ident(name) => {
                 let lower = name.to_ascii_lowercase();
+                if self.allow_size && lower == "size" {
+                    self.pos += 1;
+                    return Ok(CalcExpr::SizeKeyword);
+                }
                 let constant = match lower.as_str() {
                     "infinity" => CalcConst::Infinity,
                     "-infinity" => CalcConst::NegInfinity,
@@ -196,7 +203,13 @@ impl<'a> CalcParser<'a, '_> {
             CssToken::LeftParen => {
                 self.pos += 1;
                 let inner = take_paren_slice(self.tokens, &mut self.pos, tok_offset)?;
-                parse_calc_expr_with_ops(inner, tok_offset, self.depth + 1, self.ops)
+                parse_calc_expr_with_ops(
+                    inner,
+                    tok_offset,
+                    self.depth + 1,
+                    self.ops,
+                    self.allow_size,
+                )
             }
             CssToken::Function(name) => {
                 let lower = name.to_ascii_lowercase();
@@ -223,6 +236,7 @@ impl<'a> CalcParser<'a, '_> {
                     tok_offset,
                     self.depth + 1,
                     self.ops,
+                    self.allow_size,
                 ) {
                     Some(res) => res,
                     None => Err(ParseError::new(
@@ -272,7 +286,122 @@ pub(crate) fn parse_math_function_depth(
     depth: usize,
 ) -> Option<Result<CalcExpr, ParseError>> {
     let mut ops = 0usize;
-    parse_math_function_with_ops(lower, inner, offset, depth, &mut ops)
+    parse_math_function_with_ops(lower, inner, offset, depth, &mut ops, false)
+}
+
+/// 解析 CSS Values 5 `calc-size(<calc-size-basis>, <calc-sum>)`。
+pub(crate) fn parse_calc_size_depth(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    let mut ops = 0usize;
+    parse_calc_size_with_ops(inner, offset, depth, &mut ops)
+}
+
+fn is_length_percentage_calc_dim(expr: &CalcExpr) -> bool {
+    match infer_calc_dim_type(expr) {
+        Some(CalcDimType::Dynamic) => true,
+        Some(CalcDimType::Concrete(v)) => v
+            .resolve_to_valid_final()
+            .is_some_and(|r| r.is_length() || r.is_percentage()),
+        None => false,
+    }
+}
+
+fn parse_calc_size_basis(
+    tokens: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+    ops: &mut usize,
+) -> Result<(CssValue, bool), ParseError> {
+    if let [
+        SpannedToken {
+            token: CssToken::Ident(id),
+            ..
+        },
+    ] = tokens
+    {
+        let lower = id.to_ascii_lowercase();
+        return match lower.as_str() {
+            "any" => Ok((CssValue::Ident(lower), true)),
+            "auto"
+            | "min-content"
+            | "max-content"
+            | "fit-content"
+            | "stretch"
+            | "content"
+            | "-webkit-fill-available" => Ok((CssValue::Ident(lower), false)),
+            _ => Err(ParseError::new(
+                format!("invalid basis keyword `{id}` in `calc-size()`"),
+                offset,
+            )),
+        };
+    }
+    if let Some(SpannedToken {
+        token: CssToken::Function(name),
+        span,
+    }) = tokens.first()
+        && name.eq_ignore_ascii_case("calc-size")
+    {
+        let mut pos = 1usize;
+        let inner = take_paren_slice(tokens, &mut pos, span.offset)?;
+        if trim_ws(&tokens[pos..]).is_empty() {
+            let nested = parse_calc_size_with_ops(inner, span.offset, depth, ops)?;
+            return Ok((nested, false));
+        }
+        return Err(ParseError::new(
+            "unexpected trailing tokens after nested `calc-size()` basis",
+            tokens[pos].span.offset,
+        ));
+    }
+    let basis_expr = parse_calc_expr_with_ops(tokens, offset, depth, ops, false)?;
+    if !is_length_percentage_calc_dim(&basis_expr) {
+        return Err(ParseError::new(
+            "`calc-size()` basis must be a sizing keyword, nested `calc-size()`, or <length-percentage>",
+            offset,
+        ));
+    }
+    Ok((CssValue::Calc(basis_expr), false))
+}
+
+fn parse_calc_size_with_ops(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+    ops: &mut usize,
+) -> Result<CssValue, ParseError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS `calc-size()` nesting exceeds maximum depth",
+            offset,
+        ));
+    }
+    let parts = split_top_level_commas(inner)?;
+    if parts.len() != 2 {
+        return Err(ParseError::new(
+            "`calc-size()` expects exactly 2 arguments",
+            offset,
+        ));
+    }
+    let basis_tokens = trim_ws(parts[0]);
+    let expr_tokens = trim_ws(parts[1]);
+    if basis_tokens.is_empty() || expr_tokens.is_empty() {
+        return Err(ParseError::new("empty argument in `calc-size()`", offset));
+    }
+    bump_calc_op(ops, offset)?;
+    let (basis, is_any_basis) = parse_calc_size_basis(basis_tokens, offset, depth + 1, ops)?;
+    let expr = parse_calc_expr_with_ops(expr_tokens, offset, depth + 1, ops, !is_any_basis)?;
+    if !is_length_percentage_calc_dim(&expr) {
+        return Err(ParseError::new(
+            "`calc-size()` calculation must resolve to a <length-percentage>",
+            offset,
+        ));
+    }
+    Ok(CssValue::Function {
+        name: "calc-size".to_owned(),
+        args: vec![basis, CssValue::Calc(expr)],
+    })
 }
 
 fn parse_math_function_with_ops(
@@ -281,9 +410,10 @@ fn parse_math_function_with_ops(
     offset: usize,
     depth: usize,
     ops: &mut usize,
+    allow_size: bool,
 ) -> Option<Result<CalcExpr, ParseError>> {
     let parsed = match lower {
-        "calc" => parse_calc_expr_with_ops(inner, offset, depth, ops),
+        "calc" => parse_calc_expr_with_ops(inner, offset, depth, ops, allow_size),
         "min" | "max" => (|| {
             let parts = split_top_level_commas(inner)?;
             if parts.len() > MAX_MATH_FN_ARGS {
@@ -295,7 +425,9 @@ fn parse_math_function_with_ops(
             let mut exprs = Vec::with_capacity(parts.len());
             for part in parts {
                 bump_calc_op(ops, offset)?;
-                exprs.push(parse_calc_expr_with_ops(part, offset, depth, ops)?);
+                exprs.push(parse_calc_expr_with_ops(
+                    part, offset, depth, ops, allow_size,
+                )?);
             }
             let expr = if lower == "min" {
                 CalcExpr::Min(exprs)
@@ -320,13 +452,17 @@ fn parse_math_function_with_ops(
                 let min_expr = if is_clamp_none_keyword(parts[0]) {
                     None
                 } else {
-                    Some(parse_calc_expr_with_ops(parts[0], offset, depth, ops)?)
+                    Some(parse_calc_expr_with_ops(
+                        parts[0], offset, depth, ops, allow_size,
+                    )?)
                 };
-                let val_expr = parse_calc_expr_with_ops(parts[1], offset, depth, ops)?;
+                let val_expr = parse_calc_expr_with_ops(parts[1], offset, depth, ops, allow_size)?;
                 let max_expr = if is_clamp_none_keyword(parts[2]) {
                     None
                 } else {
-                    Some(parse_calc_expr_with_ops(parts[2], offset, depth, ops)?)
+                    Some(parse_calc_expr_with_ops(
+                        parts[2], offset, depth, ops, allow_size,
+                    )?)
                 };
                 let expr = match (min_expr, max_expr) {
                     (Some(min_e), Some(max_e)) => {
@@ -353,7 +489,7 @@ fn parse_math_function_with_ops(
                         args.push(CalcMathArg::Keyword("none".to_owned()));
                         continue;
                     }
-                    let expr = parse_calc_expr_with_ops(part, offset, depth, ops)?;
+                    let expr = parse_calc_expr_with_ops(part, offset, depth, ops, allow_size)?;
                     has_var |= expr_contains_var(&expr);
                     args.push(CalcMathArg::Expr(expr));
                 }
@@ -374,18 +510,24 @@ fn parse_math_function_with_ops(
             bump_calc_op(ops, offset)?;
             let args = match parts.as_slice() {
                 [a] => vec![CalcMathArg::Expr(parse_calc_expr_with_ops(
-                    a, offset, depth, ops,
+                    a, offset, depth, ops, allow_size,
                 )?)],
                 [a, b] => {
                     if let Some(kw) = parse_round_strategy(a) {
                         vec![
                             CalcMathArg::Keyword(kw),
-                            CalcMathArg::Expr(parse_calc_expr_with_ops(b, offset, depth, ops)?),
+                            CalcMathArg::Expr(parse_calc_expr_with_ops(
+                                b, offset, depth, ops, allow_size,
+                            )?),
                         ]
                     } else {
                         vec![
-                            CalcMathArg::Expr(parse_calc_expr_with_ops(a, offset, depth, ops)?),
-                            CalcMathArg::Expr(parse_calc_expr_with_ops(b, offset, depth, ops)?),
+                            CalcMathArg::Expr(parse_calc_expr_with_ops(
+                                a, offset, depth, ops, allow_size,
+                            )?),
+                            CalcMathArg::Expr(parse_calc_expr_with_ops(
+                                b, offset, depth, ops, allow_size,
+                            )?),
                         ]
                     }
                 }
@@ -393,7 +535,7 @@ fn parse_math_function_with_ops(
                     let first = if let Some(kw) = parse_round_strategy(a) {
                         CalcMathArg::Keyword(kw)
                     } else if let Ok(expr @ CalcExpr::Var { .. }) =
-                        parse_calc_expr_with_ops(a, offset, depth, ops)
+                        parse_calc_expr_with_ops(a, offset, depth, ops, allow_size)
                     {
                         CalcMathArg::Expr(expr)
                     } else {
@@ -404,8 +546,12 @@ fn parse_math_function_with_ops(
                     };
                     vec![
                         first,
-                        CalcMathArg::Expr(parse_calc_expr_with_ops(b, offset, depth, ops)?),
-                        CalcMathArg::Expr(parse_calc_expr_with_ops(c, offset, depth, ops)?),
+                        CalcMathArg::Expr(parse_calc_expr_with_ops(
+                            b, offset, depth, ops, allow_size,
+                        )?),
+                        CalcMathArg::Expr(parse_calc_expr_with_ops(
+                            c, offset, depth, ops, allow_size,
+                        )?),
                     ]
                 }
                 _ => {
@@ -447,7 +593,7 @@ fn parse_math_function_with_ops(
             let mut has_var = false;
             for part in &parts {
                 bump_calc_op(ops, offset)?;
-                let expr = parse_calc_expr_with_ops(part, offset, depth, ops)?;
+                let expr = parse_calc_expr_with_ops(part, offset, depth, ops, allow_size)?;
                 has_var |= expr_contains_var(&expr);
                 args.push(CalcMathArg::Expr(expr));
             }

@@ -312,7 +312,11 @@ impl Drop for SupportsCondition {
                 stack.push(std::mem::replace(lhs.as_mut(), Self::GeneralEnclosed));
                 stack.push(std::mem::replace(rhs.as_mut(), Self::GeneralEnclosed));
             }
-            Self::Declaration { .. } | Self::Selector(_) | Self::GeneralEnclosed => return,
+            Self::Declaration { .. }
+            | Self::Selector(_)
+            | Self::FontTech(_)
+            | Self::FontFormat(_)
+            | Self::GeneralEnclosed => return,
         }
         while let Some(mut node) = stack.pop() {
             match &mut node {
@@ -323,7 +327,11 @@ impl Drop for SupportsCondition {
                     stack.push(std::mem::replace(lhs.as_mut(), Self::GeneralEnclosed));
                     stack.push(std::mem::replace(rhs.as_mut(), Self::GeneralEnclosed));
                 }
-                Self::Declaration { .. } | Self::Selector(_) | Self::GeneralEnclosed => {}
+                Self::Declaration { .. }
+                | Self::Selector(_)
+                | Self::FontTech(_)
+                | Self::FontFormat(_)
+                | Self::GeneralEnclosed => {}
             }
         }
     }
@@ -347,6 +355,8 @@ impl Clone for SupportsCondition {
                         value: value.clone(),
                     }),
                     Self::Selector(s) => values.push(Self::Selector(s.clone())),
+                    Self::FontTech(t) => values.push(Self::FontTech(t.clone())),
+                    Self::FontFormat(fmt) => values.push(Self::FontFormat(fmt.clone())),
                     Self::GeneralEnclosed => values.push(Self::GeneralEnclosed),
                     Self::Not(inner) => {
                         frames.push(Frame::Not);
@@ -407,6 +417,16 @@ impl PartialEq for SupportsCondition {
                         return false;
                     }
                 }
+                (Self::FontTech(ta), Self::FontTech(tb)) => {
+                    if ta != tb {
+                        return false;
+                    }
+                }
+                (Self::FontFormat(fa), Self::FontFormat(fb)) => {
+                    if fa != fb {
+                        return false;
+                    }
+                }
                 (Self::GeneralEnclosed, Self::GeneralEnclosed) => {}
                 (Self::Not(ia), Self::Not(ib)) => stack.push((ia, ib)),
                 (Self::And(la, ra), Self::And(lb, rb)) | (Self::Or(la, ra), Self::Or(lb, rb)) => {
@@ -436,6 +456,8 @@ impl fmt::Debug for SupportsCondition {
                         "Declaration {{ property: {property:?}, value: {value:?} }}"
                     )?,
                     Self::Selector(sel) => write!(f, "Selector({sel:?})")?,
+                    Self::FontTech(tech) => write!(f, "FontTech({tech:?})")?,
+                    Self::FontFormat(fmt) => write!(f, "FontFormat({fmt:?})")?,
                     Self::GeneralEnclosed => f.write_str("GeneralEnclosed")?,
                     Self::Not(inner) => {
                         f.write_str("Not(")?;
@@ -470,6 +492,17 @@ impl SupportsCondition {
         supports_decl: &impl Fn(&str, &str) -> bool,
         supports_selector: &impl Fn(&str) -> bool,
     ) -> bool {
+        self.evaluate_with_fonts(supports_decl, supports_selector, &|_| false, &|_| false)
+    }
+
+    /// 在展开期对 `@supports` 条件求值（含 CSS Conditional Rules 5 `font-tech(...)` 与 `font-format(...)`）。
+    pub fn evaluate_with_fonts(
+        &self,
+        supports_decl: &impl Fn(&str, &str) -> bool,
+        supports_selector: &impl Fn(&str) -> bool,
+        supports_font_tech: &impl Fn(&str) -> bool,
+        supports_font_format: &impl Fn(&str) -> bool,
+    ) -> bool {
         enum Frame<'a> {
             Eval(&'a SupportsCondition),
             ApplyNot,
@@ -485,6 +518,8 @@ impl SupportsCondition {
                         results.push(supports_decl(property, value));
                     }
                     Self::Selector(sel) => results.push(supports_selector(sel)),
+                    Self::FontTech(tech) => results.push(supports_font_tech(tech)),
+                    Self::FontFormat(fmt) => results.push(supports_font_format(fmt)),
                     Self::GeneralEnclosed => results.push(false),
                     Self::Not(inner) => {
                         frames.push(Frame::ApplyNot);

@@ -242,7 +242,7 @@ pub(crate) fn find_top_level_colon(tokens: &[SpannedToken]) -> Option<usize> {
 
 pub(crate) fn parse_range_feature(
     tokens: &[SpannedToken],
-    mut emit: impl FnMut(&str, RangeOp, CssValue, usize) -> Result<(), ParseError>,
+    mut emit: impl FnMut(&str, RangeOp, CssValue, &[SpannedToken], usize) -> Result<(), ParseError>,
 ) -> Result<(), ParseError> {
     // 把区间按顶层比较符切片，支持 `width >= 48rem`、`calc(10rem + 2rem) <= width` 与 `40rem <= width < 64rem`。
     let mut ops: Vec<(usize, usize, RangeOp)> = Vec::new();
@@ -320,7 +320,7 @@ pub(crate) fn parse_range_feature(
                     ));
                 }
                 let val = parse_value_tokens(rhs)?;
-                emit(&axis.to_ascii_lowercase(), *op, val, span.offset)
+                emit(&axis.to_ascii_lowercase(), *op, val, rhs, span.offset)
             } else if let [
                 SpannedToken {
                     token: CssToken::Ident(axis),
@@ -335,7 +335,7 @@ pub(crate) fn parse_range_feature(
                     ));
                 }
                 let val = parse_value_tokens(lhs)?;
-                emit(&axis.to_ascii_lowercase(), flip(*op), val, span.offset)
+                emit(&axis.to_ascii_lowercase(), flip(*op), val, lhs, span.offset)
             } else {
                 Err(ParseError::new(
                     "invalid range query: expected feature name on one side of comparison",
@@ -379,8 +379,8 @@ pub(crate) fn parse_range_feature(
             let lower_axis = axis.to_ascii_lowercase();
             let v1 = parse_value_tokens(left)?;
             let v2 = parse_value_tokens(right)?;
-            emit(&lower_axis, flip(*op1), v1, span.offset)?;
-            emit(&lower_axis, *op2, v2, span.offset)
+            emit(&lower_axis, flip(*op1), v1, left, span.offset)?;
+            emit(&lower_axis, *op2, v2, right, span.offset)
         }
         _ => Err(ParseError::new(
             "expected `feature: value` or range comparison in query",

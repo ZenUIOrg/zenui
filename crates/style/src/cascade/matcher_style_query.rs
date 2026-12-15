@@ -136,7 +136,7 @@ impl<'a> StyleContainerContext<'a> {
                 let lower = name.to_ascii_lowercase();
                 map.get(&lower).map(|s| Cow::Borrowed(s.as_str()))
             }
-            ContainerAttrs::Node(node) => node.attr_value(name),
+            ContainerAttrs::Node(node) => node.attr(name),
         }
     }
 }

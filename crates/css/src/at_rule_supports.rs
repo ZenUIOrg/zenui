@@ -130,6 +130,35 @@ fn parse_supports_in_parens_depth(
             // 仅在静态求值阶段返回 false。
             Ok(SupportsCondition::Selector(text))
         }
+        CssToken::Function(name)
+            if profile == SelectorProfile::FullCascade
+                && (name.eq_ignore_ascii_case("font-tech")
+                    || name.eq_ignore_ascii_case("font-format")) =>
+        {
+            let is_tech = name.eq_ignore_ascii_case("font-tech");
+            *pos += 1;
+            let inner = take_paren(tokens, pos, offset)?;
+            let trimmed = trim_ws(inner);
+            // CSS Conditional Rules Level 5：`font-tech(<font-tech>)` 与 `font-format(<font-format>)`
+            // 仅接受单个未加引号的 `<ident>`（引号串/空参/多记号回退 `<general-enclosed>` 求值为 `false`）。
+            if let [
+                SpannedToken {
+                    token: CssToken::Ident(arg),
+                    ..
+                },
+            ] = trimmed
+            {
+                let lower = arg.to_ascii_lowercase();
+                if is_tech {
+                    Ok(SupportsCondition::FontTech(lower))
+                } else {
+                    Ok(SupportsCondition::FontFormat(lower))
+                }
+            } else {
+                validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
+                Ok(SupportsCondition::GeneralEnclosed)
+            }
+        }
         CssToken::Function(_) if profile == SelectorProfile::FullCascade => {
             *pos += 1;
             let inner = take_paren(tokens, pos, offset)?;

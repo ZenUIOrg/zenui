@@ -308,34 +308,22 @@ impl NodeFacts {
         }
     }
 
-    /// 读取属性（键按 ASCII 小写查找）。
+    /// 读取属性（键按 ASCII 小写查找，显式 `attrs` 优先）。
     ///
-    /// 若 `attrs` 表未显式给出 `"id"` 或单个 `"class"`，则按 HTML 属性语义回退读取
-    /// `self.id` / 单元素 `self.classes`；多类 `classes` 在选择器与 `attr()` 求值期自动按单空格拼接。
-    pub fn attr(&self, name: &str) -> Option<&str> {
-        if let Some(v) = self.attrs.get(name) {
-            return Some(v.as_str());
-        }
-        let lower = name.to_ascii_lowercase();
-        if let Some(v) = self.attrs.get(&lower) {
-            return Some(v.as_str());
-        }
-        if lower == "id" {
-            return self.id.as_deref();
-        }
-        if lower == "class" && self.classes.len() == 1 {
-            return Some(self.classes[0].as_str());
-        }
-        None
-    }
-
-    /// 读取有效属性值（显式 `attrs` 优先；否则将 `id` 与 `classes` 投影为 HTML `id`/`class` 属性）。
-    pub(crate) fn attr_value(&self, name: &str) -> Option<Cow<'_, str>> {
+    /// 若 `attrs` 表未显式给出 `"id"` 或 `"class"`，则按 HTML 属性语义回退投影
+    /// `self.id` 与 `self.classes`（单类零拷贝借用，多类按单空格拼接）。
+    pub fn attr(&self, name: &str) -> Option<Cow<'_, str>> {
         if let Some(v) = self.attrs.get(name) {
             return Some(Cow::Borrowed(v.as_str()));
         }
-        let lower = name.to_ascii_lowercase();
-        if let Some(v) = self.attrs.get(&lower) {
+        let lower: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        if let Cow::Owned(ref lc) = lower
+            && let Some(v) = self.attrs.get(lc)
+        {
             return Some(Cow::Borrowed(v.as_str()));
         }
         if lower == "id" {
@@ -349,6 +337,11 @@ impl NodeFacts {
             };
         }
         None
+    }
+
+    /// 零分配读取已归一化小写的非 `id`/`class` 原始属性（供内部伪类与方向/语言索引使用）。
+    pub(crate) fn raw_attr(&self, lower_name: &str) -> Option<&str> {
+        self.attrs.get(lower_name).map(String::as_str)
     }
 
     /// 判断节点是否存在任一显式属性或可投影为 HTML 属性的 `id` / `classes`。
@@ -758,27 +751,27 @@ impl Default for SystemColorPalette {
 }
 
 impl SystemColorPalette {
-    /// 浅色高对比度默认系统色板（与 Windows/Chrome 浅色基线一致）。
+    /// 浅色默认系统色板（对齐 Chrome 158 `color-scheme: light` 系统色基线）。
     pub const fn light() -> Self {
         Self {
             canvas: ColorRgba::WHITE,
             canvas_text: ColorRgba::BLACK,
-            link_text: ColorRgba::new(0, 0, 238, 255),
-            visited_text: ColorRgba::new(85, 26, 139, 255),
-            active_text: ColorRgba::new(255, 0, 0, 255),
+            link_text: ColorRgba::new(0, 102, 204, 255),
+            visited_text: ColorRgba::new(0, 102, 204, 255),
+            active_text: ColorRgba::new(0, 102, 204, 255),
             button_face: ColorRgba::new(240, 240, 240, 255),
             button_text: ColorRgba::BLACK,
             button_border: ColorRgba::BLACK,
             field: ColorRgba::WHITE,
             field_text: ColorRgba::BLACK,
-            highlight: ColorRgba::new(0, 120, 215, 255),
+            highlight: ColorRgba::new(0, 120, 212, 255),
             highlight_text: ColorRgba::WHITE,
-            selected_item: ColorRgba::new(0, 120, 215, 255),
+            selected_item: ColorRgba::new(25, 103, 210, 255),
             selected_item_text: ColorRgba::WHITE,
             mark: ColorRgba::new(255, 255, 0, 255),
             mark_text: ColorRgba::BLACK,
             gray_text: ColorRgba::new(109, 109, 109, 255),
-            accent_color: ColorRgba::new(0, 120, 215, 255),
+            accent_color: ColorRgba::new(0, 117, 255, 255),
             accent_color_text: ColorRgba::WHITE,
         }
     }
@@ -1063,6 +1056,8 @@ pub struct Environment {
     pub viewport_width: FixedPx,
     /// 视口高度（默认 `768px`）。
     pub viewport_height: FixedPx,
+    /// 设备像素比（`dppx`，用于 `@media (resolution)` 与 `-webkit-device-pixel-ratio`，默认 `1.0`）。
+    pub device_pixel_ratio: FixedFactor,
     /// 媒体与容器查询使用的初始根字号（不受系统文本缩放影响，默认 `16px`）。
     pub initial_root_font_size: FixedPx,
     /// 内容 `rem` 使用的根字号基准（默认 `16px`，未乘 `text_scale`）。
@@ -1109,6 +1104,7 @@ impl Default for Environment {
         Self {
             viewport_width: FixedPx::from_px_i32(1024),
             viewport_height: FixedPx::from_px_i32(768),
+            device_pixel_ratio: FixedFactor::ONE,
             initial_root_font_size: FixedPx::from_px_i32(16),
             root_font_size: FixedPx::from_px_i32(16),
             text_scale: FixedFactor::ONE,

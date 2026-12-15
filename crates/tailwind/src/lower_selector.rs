@@ -86,12 +86,12 @@ pub(crate) fn combine_nested_selector(
                 }
                 outer.to_owned()
             }
-        } else if crate::candidate::has_unquoted_amp(branch) {
+        } else if branch.contains('&') {
             let (replaced, did_replace) = substitute_amp_checked_with_flag(branch, outer)?;
             if did_replace {
                 replaced
             } else {
-                // `&` 仅出现在属性选择器 `[...]` 或非选择器伪类（如 `:lang(&)`）内时未发生代换，
+                // `&` 仅出现在引号、属性选择器 `[...]` 或非选择器伪类（如 `:lang(&)`）内时未发生代换，
                 // 与 Tailwind 4.3.5 一致回退为后代前置外层选择器。
                 prepend_outer(branch)?
             }
@@ -674,26 +674,65 @@ fn substitute_amp_checked_with_flag(
     Ok((out, did_replace))
 }
 
-/// 将用于复合变体内层的选择器按连续 `&+` 段落剥去前导 `&+` 或替换为单个 `*`，
-/// 与 Tailwind 4.3.5 `replaceAmps` 语义一致（确保 `&&` → `*`、`&&.foo` → `.foo`、`.a&&.b` → `.a**.b`）。
+/// 与 Tailwind 4.3.5 `group` / `peer` 复合变体一致，按字面把所有 `&` 替换为 `replacement`
+/// （含引号与属性选择器内部），同时在分配前严格校验 [`MAX_LOWERED_SELECTOR_BYTES`] 上限。
+pub(crate) fn replace_all_amp_checked(
+    template: &str,
+    replacement: &str,
+) -> Result<String, SheetParseError> {
+    let amp_count = template.bytes().filter(|&b| b == b'&').count();
+    if amp_count == 0 {
+        if template.len() > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        return Ok(template.to_owned());
+    }
+    let out_len =
+        (template.len() - amp_count).saturating_add(amp_count.saturating_mul(replacement.len()));
+    if out_len > MAX_LOWERED_SELECTOR_BYTES {
+        return Err(SheetParseError::Parse(format!(
+            "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+        )));
+    }
+    let mut out = String::with_capacity(out_len);
+    for ch in template.chars() {
+        if ch == '&' {
+            out.push_str(replacement);
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+/// 与 Tailwind 4.3.5 `has` / `in` / `not` 复合变体一致：
+/// 先按字面把全部 `&`（含引号与属性选择器内）替换为 `*`，再剥离复合选择器开头的冗余 `*+`
+/// （保留命名空间前缀 `*|div`、独立 `&&` → `*` 以及复合中段 `.a&&.b` → `.a**.b`）。
 pub(crate) fn strip_amp_for_compound(selector: &str) -> String {
-    let bytes = selector.as_bytes();
-    let mut out = String::with_capacity(selector.len());
+    let replaced = selector.replace('&', "*");
+    let bytes = replaced.as_bytes();
+    let mut out = String::with_capacity(replaced.len());
     let mut in_quote: Option<u8> = None;
     let mut escaped = false;
+    let mut bracket_depth = 0usize;
+    let mut at_compound_start = true;
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = selector[i..].chars().next().expect("valid char boundary");
+        let ch = replaced[i..].chars().next().expect("valid char boundary");
         let ch_len = ch.len_utf8();
         if escaped {
             out.push(ch);
             escaped = false;
+            at_compound_start = false;
             i += ch_len;
             continue;
         }
         if ch == '\\' {
             out.push(ch);
             escaped = true;
+            at_compound_start = false;
             i += ch_len;
             continue;
         }
@@ -702,47 +741,60 @@ pub(crate) fn strip_amp_for_compound(selector: &str) -> String {
             if ch as u32 == u32::from(q) {
                 in_quote = None;
             }
+            at_compound_start = false;
             i += ch_len;
             continue;
         }
         if ch == '"' || ch == '\'' {
             in_quote = Some(ch as u8);
             out.push(ch);
+            at_compound_start = false;
             i += ch_len;
             continue;
         }
-        if ch != '&' {
+        if ch == '[' {
+            bracket_depth += 1;
             out.push(ch);
+            at_compound_start = false;
             i += ch_len;
             continue;
         }
-        let run_start = i;
-        while i < bytes.len() && bytes[i] == b'&' {
-            i += 1;
+        if ch == ']' && bracket_depth > 0 {
+            bracket_depth -= 1;
+            out.push(ch);
+            at_compound_start = false;
+            i += ch_len;
+            continue;
         }
-        let run_end = i;
-        let at_compound_start = run_start == 0
-            || matches!(
-                bytes[run_start - 1],
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
-            );
-        let followed_by_compound = bytes.get(run_end).is_some_and(|&b| {
-            !matches!(
-                b,
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
-            )
-        });
-        if at_compound_start && followed_by_compound {
-            // `&&.foo` / `&[a]` -> 剥去前导 `&+`。
-        } else if at_compound_start {
-            // 独立 `&&` / `&` -> 单个通配符 `*`。
-            out.push('*');
-        } else {
-            // 复合选择器中段的 `&` 逐个替换为 `*`（如 `.a&&.b` -> `.a**.b`）。
-            for _ in run_start..run_end {
+        if bracket_depth == 0 && ch == '*' && at_compound_start {
+            while i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            }
+            let next_byte = bytes.get(i).copied();
+            if next_byte == Some(b'|') {
+                // 命名空间通配符 `*|div` 保留一个 `*`。
+                out.push('*');
+            } else if next_byte.is_some_and(|b| {
+                !matches!(
+                    b,
+                    b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
+                )
+            }) {
+                // `**.foo` / `*div` / `*[data-x="*"]` 剥去前导冗余 `*+`。
+            } else {
+                // 独立 `&&` / `&` → 单个通配符 `*`。
                 out.push('*');
             }
+            at_compound_start = false;
+            continue;
         }
+        at_compound_start = bracket_depth == 0
+            && matches!(
+                ch,
+                ' ' | '\t' | '\n' | '\r' | '\x0c' | ',' | '>' | '+' | '~' | '('
+            );
+        out.push(ch);
+        i += ch_len;
     }
     out
 }

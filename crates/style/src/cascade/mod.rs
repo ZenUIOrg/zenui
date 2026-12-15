@@ -19,6 +19,7 @@
 
 mod calc_eval;
 mod calc_eval_ops;
+mod calc_size;
 pub mod capability;
 mod capability_calc;
 mod capability_color;
@@ -41,6 +42,7 @@ mod facts_index;
 mod legacy_inline;
 mod matcher;
 mod matcher_conditions;
+mod matcher_media_supports;
 mod matcher_style_query;
 pub mod property;
 mod property_syntax;
@@ -908,6 +910,8 @@ mod capability_tests;
 mod resolve_attr_color_vendor_tests;
 #[cfg(test)]
 mod resolve_attr_cssom_cq_tests;
+#[cfg(test)]
+mod resolve_calc_size_media_fonts_tests;
 #[cfg(test)]
 mod resolve_dos_parity_tests;
 #[cfg(test)]

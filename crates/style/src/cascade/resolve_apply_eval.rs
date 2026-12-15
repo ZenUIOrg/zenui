@@ -147,6 +147,7 @@ pub(crate) fn eval_size(
     value: &CssValue,
     ctx: &CalcContext,
     is_max: bool,
+    allow_content: bool,
     allow_webkit_fill_available: bool,
 ) -> Option<(SizeValue, String)> {
     if let CssValue::Ident(s) = value {
@@ -154,6 +155,7 @@ pub(crate) fn eval_size(
         return match lower.as_str() {
             "auto" if !is_max => Some((SizeValue::Auto, lower)),
             "none" if is_max => Some((SizeValue::None, lower)),
+            "content" if allow_content => Some((SizeValue::Auto, lower)),
             "min-content" => Some((SizeValue::MinContent, lower)),
             "max-content" => Some((SizeValue::MaxContent, lower)),
             "fit-content" => Some((SizeValue::FitContent, lower)),
@@ -163,6 +165,15 @@ pub(crate) fn eval_size(
             }
             _ => None,
         };
+    }
+    if matches!(value, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("calc-size")) {
+        return super::calc_size::eval_calc_size(
+            value,
+            ctx,
+            !is_max,
+            allow_content,
+            allow_webkit_fill_available,
+        );
     }
     let (lp, txt) = eval_lp(value, ctx, true)?;
     Some((SizeValue::Length(lp), txt))

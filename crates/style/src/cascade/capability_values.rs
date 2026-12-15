@@ -1190,6 +1190,15 @@ fn check_s01_size(
     if is_non_negative_length_percentage(value) {
         return Ok(());
     }
+    if super::calc_size::is_valid_calc_size_for_prop(value, !allow_none, false, true) {
+        return Err(deferred(
+            prop_name,
+            raw_value,
+            "S02",
+            "`calc-size()` intrinsic sizing calculation lands in step S02",
+            Some("use an explicit length, percentage, `calc(...)`, or `auto`/`none` in S01"),
+        ));
+    }
     Err(unsupported(
         prop_name,
         raw_value,
