@@ -26,6 +26,8 @@ const PREFLIGHT: &str = include_str!("../data/preflight.tsv");
 const STATIC_UTILITIES: &str = include_str!("../data/static-utilities.tsv");
 #[cfg(test)]
 const UTILITY_PARITY_VECTORS: &str = include_str!("../data/utility-parity-vectors.tsv");
+#[cfg(test)]
+const VARIANT_PARITY_VECTORS: &str = include_str!("../data/variant-parity-vectors.tsv");
 
 /// 一张解析后的表：列名与行。
 struct Table {
@@ -826,6 +828,41 @@ pub(crate) mod utility_parity_vectors {
                     theme: table.cell(file, row, "theme"),
                     input: table.cell(file, row, "input"),
                     expected: unescape_cell(table.cell(file, row, "expected")),
+                })
+                .collect()
+        })
+    }
+}
+
+/// `variant-parity-vectors.tsv`：全量 88 注册变体 + 复合/任意变体下沉离线差分向量（仅测试加载）。
+#[cfg(test)]
+pub(crate) mod variant_parity_vectors {
+    use super::{Table, VARIANT_PARITY_VECTORS, unescape_cell};
+    use std::sync::OnceLock;
+
+    /// 单条变体下沉离线差分测试向量。
+    pub(crate) struct VariantParityVector {
+        pub category: &'static str,
+        pub registered: &'static str,
+        pub candidate: &'static str,
+        pub emitted: bool,
+        pub css: String,
+    }
+
+    pub(crate) fn all() -> &'static [VariantParityVector] {
+        static VECTORS: OnceLock<Vec<VariantParityVector>> = OnceLock::new();
+        VECTORS.get_or_init(|| {
+            let file = "variant-parity-vectors.tsv";
+            let table = Table::parse(file, VARIANT_PARITY_VECTORS);
+            table
+                .rows()
+                .iter()
+                .map(|row| VariantParityVector {
+                    category: table.cell(file, row, "category"),
+                    registered: table.cell(file, row, "registered"),
+                    candidate: table.cell(file, row, "candidate"),
+                    emitted: table.cell(file, row, "emitted") == "1",
+                    css: unescape_cell(table.cell(file, row, "css")),
                 })
                 .collect()
         })

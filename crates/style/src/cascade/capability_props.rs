@@ -335,11 +335,7 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::BackgroundRepeat
         | P::BackgroundOrigin
         | P::TransformOrigin
-        | P::Perspective
-        | P::PerspectiveOrigin
-        | P::TransformStyle
         | P::TransformBox
-        | P::BackfaceVisibility
         | P::Fill
         | P::Stroke
         | P::ImageRendering => CapabilityStatus::Deferred {
@@ -347,6 +343,12 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
             reason: "gradients, background image layers, and paint primitives land in step S03",
             suggestion: None,
         },
+        P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
+            CapabilityStatus::Unsupported {
+                reason: "3D transforms and perspective are outside ZenUI's 2D desktop rendering model",
+                suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`) instead",
+            }
+        }
         P::TextIndent
         | P::WordSpacing
         | P::Font

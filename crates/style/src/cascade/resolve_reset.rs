@@ -910,20 +910,23 @@ pub(crate) fn apply_forced_colors(
         .copied()
         .unwrap_or_else(|| EvaluatedColor::from_rgba8(final_fg_rgba));
 
-    // CSS Color Adjust 1：`background-color` 始终配对系统背景色并保留原始 alpha 通道（含 `alpha == 0` 透明底）。
+    // CSS Color Adjust 1：`background-color` 始终配对系统背景色并保留原始 alpha 通道（含 `alpha == 0` 透明底）；
+    // 显式 `currentColor` 不视作系统色关键字，即使 `color` 本身为系统色（如 `LinkText`）也须强制配对背景色，避免前背景同色。
     let bg_eval = exact_colors
         .get(&StandardProperty::BackgroundColor)
         .copied();
-    let bg_is_system = bg_eval.is_some_and(EvaluatedColor::is_system)
-        || style
-            .system_color_prop(StandardProperty::BackgroundColor)
-            .is_some();
+    let bg_is_system = !current_color_props.contains(&StandardProperty::BackgroundColor)
+        && (bg_eval.is_some_and(EvaluatedColor::is_system)
+            || style
+                .system_color_prop(StandardProperty::BackgroundColor)
+                .is_some());
     if !bg_is_system {
         let orig_alpha = style.paint.background_color.alpha();
         let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
         style.paint.background_color = bg_rgba;
         style.clear_text_override(StandardProperty::BackgroundColor);
         style.clear_system_color_prop(StandardProperty::BackgroundColor);
+        style.clear_current_color_expr(StandardProperty::BackgroundColor);
         let forced = EvaluatedColor::from_rgba8(bg_rgba);
         exact_colors.insert(StandardProperty::BackgroundColor, forced);
         if record_trace && let Some(tr) = traces.get_mut("background-color") {
@@ -1024,16 +1027,16 @@ pub(crate) fn apply_forced_colors(
         }
     }
 
-    // `accent-color` 在强制配色下（除非显式系统色）回退为 `auto`。
-    if style.paint.accent_color.is_some()
-        && !exact_colors
+    // `accent-color` 在强制配色下（除非显式系统色；`currentColor` 不是系统色关键字）回退为 `auto`。
+    let accent_is_system = !current_color_props.contains(&StandardProperty::AccentColor)
+        && (exact_colors
             .get(&StandardProperty::AccentColor)
             .copied()
             .is_some_and(EvaluatedColor::is_system)
-        && style
-            .system_color_prop(StandardProperty::AccentColor)
-            .is_none()
-    {
+            || style
+                .system_color_prop(StandardProperty::AccentColor)
+                .is_some());
+    if style.paint.accent_color.is_some() && !accent_is_system {
         style.paint.accent_color = None;
         style.clear_text_override(StandardProperty::AccentColor);
         style.clear_system_color_prop(StandardProperty::AccentColor);

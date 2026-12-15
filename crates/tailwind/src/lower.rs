@@ -199,6 +199,85 @@ impl DesignSystem {
             unknown: collected.unknown,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn lower_candidate_debug_css(
+        &mut self,
+        candidate: &str,
+    ) -> Result<String, SheetParseError> {
+        let collected = match self.collect_sorted_emissions_with_thresholds(&[candidate], None) {
+            Ok(collected) => collected,
+            Err(err) => return Err(SheetParseError::Parse(err.to_string())),
+        };
+        let mut out = String::new();
+        for (emission_idx, emission) in collected.ordered.iter().enumerate() {
+            let injected_content = collected
+                .injected_pseudo_content
+                .get(emission_idx)
+                .copied()
+                .unwrap_or(false);
+            let mut strip_once = injected_content;
+            let mut pending_props: Vec<HoistedProperty> = Vec::new();
+            let base_nodes =
+                convert_ast_nodes(&emission.nodes, &mut strip_once, &mut pending_props, 0)?;
+            let snap = collected.thresholds.get(&emission.raw);
+            let base_selector = format!(".{}", css_escape_ident(&emission.raw));
+            let CandidateLoweringOutcome::Emitted(items) = lower_candidate_top_down(
+                &emission.raw,
+                base_nodes,
+                &emission.variants,
+                &base_selector,
+                snap,
+                self.variants(),
+                self.theme_lookup(),
+            )?
+            else {
+                continue;
+            };
+            for (prop_name, descriptors) in pending_props {
+                out.push_str(&format!("@property {prop_name} {{\n"));
+                for (k, v) in descriptors {
+                    out.push_str(&format!("  {k}: {v};\n"));
+                }
+                out.push_str("}\n");
+            }
+            for item in items {
+                let LoweredEmissionItem::Rule(rule) = item else {
+                    continue;
+                };
+                if rule.decls.is_empty() {
+                    continue;
+                }
+                let Some(live_selector) = prune_dead_selector_branches(&rule.selector) else {
+                    continue;
+                };
+                let NormalizedAtRules::Live(at_rules) = normalize_or_prune_at_rules(rule.at_rules)
+                else {
+                    continue;
+                };
+                for (name, params) in &at_rules {
+                    if params.is_empty() {
+                        out.push_str(&format!("{name} {{\n"));
+                    } else {
+                        out.push_str(&format!("{name} {params} {{\n"));
+                    }
+                }
+                out.push_str(&format!("{live_selector} {{\n"));
+                for (prop, val, important) in &rule.decls {
+                    if *important {
+                        out.push_str(&format!("  {prop}: {val} !important;\n"));
+                    } else {
+                        out.push_str(&format!("  {prop}: {val};\n"));
+                    }
+                }
+                out.push_str("}\n");
+                for _ in &at_rules {
+                    out.push_str("}\n");
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -708,102 +708,25 @@ pub(crate) fn replace_all_amp_checked(
 }
 
 /// 与 Tailwind 4.3.5 `has` / `in` / `not` 复合变体一致：
-/// 先按字面把全部 `&`（含引号与属性选择器内）替换为 `*`，再剥离复合选择器开头的冗余 `*+`
-/// （保留命名空间前缀 `*|div`、独立 `&&` → `*` 以及复合中段 `.a&&.b` → `.a**.b`）。
+/// 先按字面把全部 `&`（含引号与属性选择器内）替换为 `*`，再仅在选择器上下文的复合选择器开头剥离冗余 `*+`
+/// （保留命名空间前缀 `*|div`、独立 `&&` → `*`、复合中段 `.a&&.b` → `.a**.b` 以及 `:dir(*ltr)`/`:nth-child(*2n)` 等非选择器函数括号内字面 `*`）。
 pub(crate) fn strip_amp_for_compound(selector: &str) -> String {
     let replaced = selector.replace('&', "*");
-    let bytes = replaced.as_bytes();
-    let mut out = String::with_capacity(replaced.len());
-    let mut in_quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut bracket_depth = 0usize;
-    let mut at_compound_start = true;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = replaced[i..].chars().next().expect("valid char boundary");
-        let ch_len = ch.len_utf8();
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            at_compound_start = false;
-            i += ch_len;
-            continue;
-        }
-        if ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            at_compound_start = false;
-            i += ch_len;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            out.push(ch);
-            if ch as u32 == u32::from(q) {
-                in_quote = None;
-            }
-            at_compound_start = false;
-            i += ch_len;
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            in_quote = Some(ch as u8);
-            out.push(ch);
-            at_compound_start = false;
-            i += ch_len;
-            continue;
-        }
-        if ch == '[' {
-            bracket_depth += 1;
-            out.push(ch);
-            at_compound_start = false;
-            i += ch_len;
-            continue;
-        }
-        if ch == ']' && bracket_depth > 0 {
-            bracket_depth -= 1;
-            out.push(ch);
-            at_compound_start = false;
-            i += ch_len;
-            continue;
-        }
-        if bracket_depth == 0 && ch == '*' && at_compound_start {
-            while i < bytes.len() && bytes[i] == b'*' {
-                i += 1;
-            }
-            let next_byte = bytes.get(i).copied();
-            if next_byte == Some(b'|') {
-                // 命名空间通配符 `*|div` 保留一个 `*`。
-                out.push('*');
-            } else if next_byte.is_some_and(|b| {
-                !matches!(
-                    b,
-                    b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
-                )
-            }) {
-                // `**.foo` / `*div` / `*[data-x="*"]` 剥去前导冗余 `*+`。
-            } else {
-                // 独立 `&&` / `&` → 单个通配符 `*`。
-                out.push('*');
-            }
-            at_compound_start = false;
-            continue;
-        }
-        at_compound_start = bracket_depth == 0
-            && matches!(
-                ch,
-                ' ' | '\t' | '\n' | '\r' | '\x0c' | ',' | '>' | '+' | '~' | '('
-            );
-        out.push(ch);
-        i += ch_len;
-    }
-    out
+    strip_redundant_leading_stars(&replaced).into_owned()
 }
 
 /// 剥离任意变体选择器中各复合选择器段开头的冗余前导 `*`（如 `&:is(*view)` → `&:is(view)`、
 /// `&>*view` → `&>view`、`&:is(**)` → `&:is(*)`），同时保留命名空间前缀 `*|...`、
 /// 独立通配符 `*` 以及非选择器函数括号与属性方括号内的字面 `*`，与下沉管线 [`substitute_amp_checked`] 保持一致。
 pub(crate) fn normalize_arbitrary_variant_for_check(selector: &str) -> std::borrow::Cow<'_, str> {
-    if !selector.contains('*') || selector.starts_with('@') {
+    if selector.starts_with('@') {
+        return std::borrow::Cow::Borrowed(selector);
+    }
+    strip_redundant_leading_stars(selector)
+}
+
+fn strip_redundant_leading_stars(selector: &str) -> std::borrow::Cow<'_, str> {
+    if !selector.contains('*') {
         return std::borrow::Cow::Borrowed(selector);
     }
     let mut out = String::with_capacity(selector.len());

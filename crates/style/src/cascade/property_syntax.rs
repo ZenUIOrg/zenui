@@ -1030,7 +1030,11 @@ pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     };
     tokens.iter().any(|t| match &t.token {
         CssToken::Function(name) => name.eq_ignore_ascii_case("light-dark"),
-        CssToken::Ident(name) => zenui_css::value::SystemColor::from_css(name).is_some(),
+        CssToken::Ident(name) => {
+            zenui_css::value::SystemColor::from_css(name).is_some()
+                || name.eq_ignore_ascii_case("-webkit-link")
+                || name.eq_ignore_ascii_case("-webkit-activelink")
+        }
         _ => false,
     })
 }

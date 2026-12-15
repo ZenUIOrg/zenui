@@ -17,9 +17,9 @@ use zenui_css::parser::{
     parse_inline_style_full_cascade_strict, parse_stylesheet,
 };
 use zenui_css::selector::{
-    AttrNamespace, Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass,
-    PseudoElement, SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS,
-    parse_selector_list, parse_selector_list_unforgiving,
+    ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList, SelectorProfile,
+    SimpleSelector, parse_selector_list, parse_selector_list_restricted_with_nesting,
+    parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
 
@@ -128,7 +128,8 @@ pub enum CapabilityProfile {
     /// 生产作者面：匹配 S01 引擎核心（现有 `zenui-render` 绘制/布局原语 + S01 resolve
     /// 的固定 `1rem = 16pt` 与带尺寸条件的具名 `@container` 查询）的实际能力边界。
     Current,
-    /// 完整 CSS 级联档位：放行语料核对所需的全部标准 CSS 属性、值与伪元素。
+    /// 有界参考验证档位（ADR-0086 Tier-B）：专用于核对钉死版本 Tailwind 4.3.5 静态/工具/变体
+    /// 向量、614 条 `corpus.json`、29 条 `raw-css.json` 与 S01–S10 规划属性，而非通用浏览器兼容契约。
     FullCascade,
 }
 
@@ -139,12 +140,12 @@ pub struct CapabilityMatrix {
 }
 
 impl CapabilityMatrix {
-    /// 当前阶段（S01）生产作者面的能力矩阵。
+    /// 当前阶段（S01）生产作者面的能力矩阵（ADR-0086 Tier-A）。
     pub const CURRENT: Self = Self {
         profile: CapabilityProfile::Current,
     };
 
-    /// 完整级联与参考语料验证档位。
+    /// 有界参考语料与 Tailwind 4.3.5 验证档位（ADR-0086 Tier-B，非通用浏览器兼容契约）。
     pub const FULL_CASCADE: Self = Self {
         profile: CapabilityProfile::FullCascade,
     };
@@ -403,15 +404,17 @@ impl CapabilityMatrix {
         selector: &str,
         allow_nesting_selector: bool,
     ) -> Result<(), CapabilityError> {
-        let profile =
-            if allow_nesting_selector || matches!(self.profile, CapabilityProfile::FullCascade) {
-                SelectorProfile::FullCascade
-            } else {
-                SelectorProfile::Restricted
-            };
         let list = match self.profile {
-            CapabilityProfile::Current => parse_selector_list_unforgiving(selector, profile),
-            CapabilityProfile::FullCascade => parse_selector_list(selector, profile),
+            CapabilityProfile::Current => {
+                if allow_nesting_selector {
+                    parse_selector_list_restricted_with_nesting(selector)
+                } else {
+                    parse_selector_list_unforgiving(selector, SelectorProfile::Restricted)
+                }
+            }
+            CapabilityProfile::FullCascade => {
+                parse_selector_list(selector, SelectorProfile::FullCascade)
+            }
         }
         .map_err(|_| {
             CapabilityError::new(
@@ -423,9 +426,6 @@ impl CapabilityMatrix {
             )
         })?;
         self.check_selector_list(&list)?;
-        if matches!(self.profile, CapabilityProfile::Current) && allow_nesting_selector {
-            check_restricted_selector_structure(&list, selector, false)?;
-        }
         Ok(())
     }
 
@@ -922,138 +922,6 @@ impl CapabilityMatrix {
         }
         Ok(())
     }
-}
-
-/// 在允许 `&` 嵌套占位符的 `Current` 校验路径上补充强制执行 ZenUI 受限选择器结构边界：
-/// 仅放行 ZenUI 元素词表、禁止 `:not/:is/:where` 内组合符，以及限制 `:has()` 仅用单个复合/子/紧邻兄弟选择器且不嵌套。
-fn check_restricted_selector_structure(
-    list: &SelectorList,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    for sel in &list.selectors {
-        check_restricted_complex_structure(sel, raw_label, in_has)?;
-    }
-    Ok(())
-}
-
-fn check_restricted_complex_structure(
-    sel: &ComplexSelector,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    check_restricted_compound_structure(&sel.head, raw_label, in_has)?;
-    for (_, compound) in &sel.tail {
-        check_restricted_compound_structure(compound, raw_label, in_has)?;
-    }
-    Ok(())
-}
-
-fn check_restricted_compound_structure(
-    compound: &CompoundSelector,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    match &compound.element {
-        Some(ElementSelector::Tag(tag)) if !ZENUI_ELEMENTS.contains(&tag.as_str()) => {
-            return Err(CapabilityError::new(
-                raw_label,
-                CapabilityStatus::Unsupported {
-                    reason: "selector references an HTML tag outside ZenUI's element vocabulary",
-                    suggestion: "use a ZenUI element (`view`, `text`, `button`, `checkbox`, `text-input`, `icon`, `image`, `overlay`, `form`) or a class/data selector",
-                },
-            ));
-        }
-        Some(
-            ElementSelector::AnyNamespaceUniversal
-            | ElementSelector::AnyNamespaceTag(_)
-            | ElementSelector::NoNamespaceUniversal
-            | ElementSelector::NoNamespaceTag(_),
-        ) => {
-            return Err(CapabilityError::new(
-                raw_label,
-                CapabilityStatus::Unsupported {
-                    reason: "CSS namespace selectors (`*|` / `|`) are not supported in ZenUI's restricted selector profile",
-                    suggestion: "omit the namespace prefix in ZenUI's restricted selector profile",
-                },
-            ));
-        }
-        _ => {}
-    }
-    for simple in &compound.simples {
-        if let SimpleSelector::Attribute(attr) = simple
-            && attr.namespace != AttrNamespace::Default
-        {
-            return Err(CapabilityError::new(
-                raw_label,
-                CapabilityStatus::Unsupported {
-                    reason: "CSS attribute namespace prefixes (`*|` / `|`) are not supported in ZenUI's restricted selector profile",
-                    suggestion: "omit the namespace prefix in ZenUI's restricted selector profile",
-                },
-            ));
-        }
-        if let SimpleSelector::PseudoClass(pc) = simple {
-            match pc {
-                PseudoClass::Not(items) | PseudoClass::Is(items) | PseudoClass::Where(items) => {
-                    for item in items {
-                        if !item.tail.is_empty() {
-                            return Err(CapabilityError::new(
-                                raw_label,
-                                CapabilityStatus::Unsupported {
-                                    reason: "combinators inside `:not()`/`:is()`/`:where()` are not allowed in ZenUI's restricted selector profile",
-                                    suggestion: "move combinators outside the functional pseudo-class",
-                                },
-                            ));
-                        }
-                        check_restricted_complex_structure(item, raw_label, in_has)?;
-                    }
-                }
-                PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
-                    return Err(CapabilityError::new(
-                        raw_label,
-                        CapabilityStatus::Unsupported {
-                            reason: "`:nth-child(… of …)` is outside ZenUI's restricted selector profile",
-                            suggestion: "use plain `:nth-child(An+B)` or class hooks in S01",
-                        },
-                    ));
-                }
-                PseudoClass::Has(rels) => {
-                    if in_has {
-                        return Err(CapabilityError::new(
-                            raw_label,
-                            CapabilityStatus::Unsupported {
-                                reason: "nested `:has()` selectors are not supported",
-                                suggestion: "flatten the `:has()` condition onto a single ancestor",
-                            },
-                        ));
-                    }
-                    for rel in rels {
-                        if matches!(rel.leading, Some(Combinator::SubsequentSibling)) {
-                            return Err(CapabilityError::new(
-                                raw_label,
-                                CapabilityStatus::Unsupported {
-                                    reason: "general sibling `~` inside `:has()` is not supported",
-                                    suggestion: "use descendant, child `>`, or next-sibling `+` inside `:has()`",
-                                },
-                            ));
-                        }
-                        if !rel.selector.tail.is_empty() {
-                            return Err(CapabilityError::new(
-                                raw_label,
-                                CapabilityStatus::Unsupported {
-                                    reason: "`:has()` only accepts a single compound selector, `> compound`, or `+ compound` in ZenUI",
-                                    suggestion: "simplify the `:has()` argument to one compound selector",
-                                },
-                            ));
-                        }
-                        check_restricted_complex_structure(&rel.selector, raw_label, true)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
 }
 
 /// 判断选择器列表中是否包含动态条件（非 `:scope` 伪类、属性选择器或伪元素）。

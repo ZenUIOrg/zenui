@@ -157,7 +157,8 @@ pub(crate) fn css_cos_deg(d: f64) -> f64 {
     if !d.is_finite() {
         return f64::NAN;
     }
-    css_sin_deg(d + 90.0)
+    // 须先取模到 `[0, 360)` 再加 `90°`，避免 `|d| >= 2^50` 时 `d + 90.0` 因 ULP 吸收偏移导致相位丢失。
+    css_sin_deg(d.rem_euclid(360.0) + 90.0)
 }
 
 pub(crate) fn css_tan_deg(d: f64) -> f64 {

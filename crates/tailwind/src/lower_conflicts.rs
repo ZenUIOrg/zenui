@@ -522,6 +522,7 @@ fn expand_shorthand_conflict_slots(prop: &str) -> Option<&'static [ConflictSlot]
             &[alias!("overscroll-behavior-y", "overscroll-behavior-block")]
         }
         "-webkit-user-select" => &[alias!("user-select", "user-select")],
+        "-webkit-box-decoration-break" => &[alias!("box-decoration-break", "box-decoration-break")],
 
         // 块轴逻辑长手（水平书写模式下与物理顶/底一一对应）
         "padding-block-start" => &[alias!("padding-top", "padding-block-start")],

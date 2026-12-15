@@ -249,6 +249,27 @@ fn trig_special_angles_octant_symmetry_z_index_and_round() {
     assert_eq!(tan_trace.computed_value("flex-grow"), "1");
     assert_eq!(tan_trace.computed_value("scale"), "-1");
     assert_eq!(tan_trace.computed_value("rotate"), "45deg");
+
+    // Large finite angles must reduce modulo 360° before adding 90° so `cos()` never loses phase.
+    let large_cos = resolve_full(
+        r#"
+            @property --c-max { syntax: "<number>"; inherits: false; initial-value: 0; }
+            @property --c-big { syntax: "<number>"; inherits: false; initial-value: 0; }
+            @property --c-e20 { syntax: "<number>"; inherits: false; initial-value: 0; }
+            div {
+                --c-max: cos(3.4028234663852886e38deg);
+                --c-big: cos(1e40deg);
+                --c-e20: cos(1e20deg);
+                scale: cos(3.6e17deg);
+                flex-grow: cos(1e18deg);
+            }
+        "#,
+    );
+    assert_eq!(large_cos.computed_value("--c-max"), "1");
+    assert_eq!(large_cos.computed_value("--c-big"), "1");
+    assert_eq!(large_cos.computed_value("--c-e20"), "0.173648");
+    assert_eq!(large_cos.computed_value("scale"), "1");
+    assert_eq!(large_cos.computed_value("flex-grow"), "0.173648");
 }
 
 #[test]

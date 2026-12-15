@@ -66,3 +66,6 @@ mod frontend_tests;
 
 #[cfg(test)]
 mod lower_query_conflict_tests;
+
+#[cfg(test)]
+mod variant_parity_tests;

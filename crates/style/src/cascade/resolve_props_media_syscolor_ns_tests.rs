@@ -81,7 +81,7 @@ fn forced_colors_non_background_uses_opaque_current_color() {
     assert_eq!(trace.computed_value("accent-color"), "auto");
 
     let keep_trace = resolve_full_with_env(
-        "div { color: LinkText; outline-color: Highlight; }",
+        "div { color: LinkText; outline-color: Highlight; background-color: currentColor; accent-color: currentColor; }",
         NodeFacts::new("div"),
         &Inherited::default(),
         None,
@@ -91,6 +91,11 @@ fn forced_colors_non_background_uses_opaque_current_color() {
         keep_trace.computed_value("outline-color"),
         "rgb(0, 120, 212)"
     );
+    assert_eq!(
+        keep_trace.computed_value("background-color"),
+        "rgb(255, 255, 255)"
+    );
+    assert_eq!(keep_trace.computed_value("accent-color"), "auto");
 }
 
 #[test]
@@ -246,23 +251,29 @@ fn transform_3d_properties_and_webkit_box_decoration_break() {
         "clone"
     );
 
-    // CapabilityMatrix::CURRENT gates the 5 3D properties as Deferred(S03) and vendor alias as Unsupported.
+    // Per ADR-0086, 3D transform properties are permanently Unsupported in CURRENT while 2D `transform-box` is Deferred(S03).
     for (prop, val) in [
         ("perspective", "500px"),
         ("perspective-origin", "top"),
         ("transform-style", "preserve-3d"),
-        ("transform-box", "border-box"),
         ("backface-visibility", "hidden"),
     ] {
         let err = CapabilityMatrix::CURRENT
             .check_declaration_css(prop, val)
-            .expect_err("3D property should be deferred in S01");
+            .expect_err("3D property should be unsupported in CURRENT");
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step: "S03", .. }),
-            "`{prop}: {val}` should be Deferred(S03), got {:?}",
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{prop}: {val}` should be Unsupported in CURRENT, got {:?}",
             err.status
         );
     }
+    let box_err = CapabilityMatrix::CURRENT
+        .check_declaration_css("transform-box", "border-box")
+        .expect_err("transform-box should be deferred to S03");
+    assert!(matches!(
+        box_err.status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
     let vendor_err = CapabilityMatrix::CURRENT
         .check_declaration_css("-webkit-box-decoration-break", "clone")
         .expect_err("vendor box-decoration-break should be unsupported in S01");
@@ -399,6 +410,59 @@ fn deprecated_system_colors_and_webkit_link_colors_across_schemes_and_forced_col
     );
     assert_eq!(link_forced.style.text.color, light_pal.canvas_text);
 
+    // Registered `@property <color>` using `-webkit-link` / `-webkit-activelink` must defer to element `color-scheme` and match `@container style(...)`.
+    let sheet_prop_link = CompiledSheet::parse_css(
+        r#"
+            @property --c1 { syntax: "<color>"; inherits: false; initial-value: black; }
+            @property --c2 { syntax: "<color>"; inherits: false; initial-value: black; }
+            #p {
+                container-type: inline-size;
+                color-scheme: dark;
+                --c1: -webkit-link;
+                --c2: -webkit-activelink;
+                color: var(--c1);
+            }
+            @container style(--c1: -webkit-link) {
+                #ch { z-index: 5; }
+            }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parse registered webkit-link css");
+    let mut link_tree = super::ElementTree::new();
+    let p_id = link_tree
+        .add_node(None, NodeFacts::new("div").with_id("p"))
+        .expect("add p");
+    let ch_id = link_tree
+        .add_node(Some(p_id), NodeFacts::new("div").with_id("ch"))
+        .expect("add ch");
+    let link_tree = std::sync::Arc::new(link_tree);
+    let link_layers = StyleLayers {
+        utilities: &[&sheet_prop_link],
+        ..StyleLayers::EMPTY
+    };
+    let p_trace = Resolve::resolve_layers_with_trace(
+        &link_layers,
+        &Facts::in_tree(std::sync::Arc::clone(&link_tree), p_id),
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("resolve p");
+    assert_eq!(p_trace.computed_value("--c1"), "rgb(158, 158, 255)");
+    assert_eq!(p_trace.computed_value("--c2"), "rgb(255, 158, 158)");
+    assert_eq!(p_trace.computed_value("color"), "rgb(158, 158, 255)");
+    let ch_inherited = Inherited::from_parent(&p_trace.style);
+    let ch_trace = Resolve::resolve_layers_with_trace(
+        &link_layers,
+        &Facts::in_tree(link_tree, ch_id),
+        &ch_inherited,
+        Some(&p_trace.style),
+        &env,
+    )
+    .expect("resolve ch");
+    assert_eq!(ch_trace.computed_value("z-index"), "5");
+
     for webkit_kw in ["-webkit-link", "-webkit-activelink"] {
         assert!(
             CapabilityMatrix::CURRENT
@@ -487,19 +551,42 @@ fn namespace_selectors_element_and_attribute_matching_and_specificity() {
         );
     }
 
-    // Restricted profile rejects all namespace prefixes (even with `allow_nesting_selector: true`).
-    for restricted_bad in ["*|view", "*|*", "|view", "|*", "[*|data-x]", "[|data-x]"] {
+    // Restricted profile rejects all namespace prefixes and FullCascade-only selectors even with `allow_nesting_selector: true`,
+    // while still routing deferred S03 pseudo-elements like `&::before` to `Deferred(S03)`.
+    for restricted_bad in [
+        "*|view",
+        "*|*",
+        "|view",
+        "|*",
+        "[*|data-x]",
+        "[|data-x]",
+        "[lang|=en]",
+        ":lang(en)",
+        ":popover-open",
+        ":defined",
+        "::marker",
+    ] {
         assert!(
             parse_selector_list(restricted_bad, SelectorProfile::Restricted).is_err(),
             "`{restricted_bad}` must be rejected in Restricted"
         );
         assert!(
             CapabilityMatrix::CURRENT
-                .check_selector_css(&format!("&:is({restricted_bad})"), true)
-                .is_err(),
+                .check_selector_css(&format!("&{restricted_bad}"), true)
+                .is_err()
+                && CapabilityMatrix::CURRENT
+                    .check_selector_css(&format!("&:is({restricted_bad})"), true)
+                    .is_err(),
             "`{restricted_bad}` must be rejected by CURRENT even with nesting allowed"
         );
     }
+    let before_err = CapabilityMatrix::CURRENT
+        .check_selector_css("&::before", true)
+        .expect_err("&::before should defer to S03");
+    assert!(matches!(
+        before_err.status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
 
     // End-to-end matching + `@supports selector(...)` + `[lang|=en]` non-regression.
     let env = Environment::full_cascade();

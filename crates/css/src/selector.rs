@@ -484,6 +484,32 @@ pub fn parse_selector_list_unforgiving(
     Ok(list)
 }
 
+/// 在 [`SelectorProfile::Restricted`] 非容错档位下解析选择器列表，并仅额外放行 `&` 嵌套占位符。
+///
+/// 供 `CapabilityMatrix::CURRENT` 校验 Tailwind 任意变体使用：绝不把解析档位升级为
+/// [`SelectorProfile::FullCascade`]，从解析期杜绝 `FullCascade` 扩展语法穿透生产门禁。
+///
+/// # Errors
+///
+/// 语法非法、`:is()`/`:where()` 为空或含非法分支、或命中受限档位外选择器时返回 [`ParseError`]。
+pub fn parse_selector_list_restricted_with_nesting(
+    input: &str,
+) -> Result<SelectorList, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser =
+        SelectorParser::new_with_forgiving(&tokens, SelectorProfile::Restricted, false, 0, false);
+    parser.allow_nesting = true;
+    let list = parser.parse_list()?;
+    parser.skip_ws();
+    if let Some(tok) = parser.peek() {
+        return Err(ParseError::new(
+            format!("unexpected token in selector: {:?}", tok.token),
+            tok.span.offset,
+        ));
+    }
+    Ok(list)
+}
+
 /// 解析单个复杂选择器（不允许顶层逗号），且 `:is()`/`:where()` 按非容错规则严格校验。
 ///
 /// 供 `@supports selector(...)` 等需要按 CSS Conditional Rules 4 非容错语义判定支持度的调用方使用。
@@ -575,6 +601,7 @@ pub(crate) struct SelectorParser<'a> {
     pub(crate) tokens: &'a [SpannedToken],
     pub(crate) pos: usize,
     pub(crate) profile: SelectorProfile,
+    allow_nesting: bool,
     disallow_has: bool,
     compound_only: bool,
     depth: usize,
@@ -625,6 +652,7 @@ impl<'a> SelectorParser<'a> {
             tokens,
             pos: 0,
             profile,
+            allow_nesting: profile == SelectorProfile::FullCascade,
             disallow_has,
             compound_only: false,
             depth,
@@ -645,6 +673,7 @@ impl<'a> SelectorParser<'a> {
             tokens,
             pos: 0,
             profile: self.profile,
+            allow_nesting: self.allow_nesting,
             disallow_has,
             compound_only,
             depth: self.depth + 1,
@@ -778,7 +807,7 @@ impl<'a> SelectorParser<'a> {
 
         while let Some(tok) = self.peek() {
             match &tok.token {
-                CssToken::Delim('&') if self.profile == SelectorProfile::FullCascade => {
+                CssToken::Delim('&') if self.allow_nesting => {
                     if pseudo_element.is_some() {
                         return Err(ParseError::new(
                             "nesting selector `&` cannot follow a pseudo-element",
