@@ -8,22 +8,30 @@
 //! `Decl: Copy + Eq + Hash`，也保持解析阶段不折叠符号值的不变量，供 resolve 阶段
 //! 无损取回完整 [`CssValue`]。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use zenui_css::parser::{ParsedDeclaration, parse_inline_style};
 use zenui_css::value::{
-    CalcExpr, ColorMixStop, CssColor, CssValue, CssWideKeyword, ListSeparator, SystemColor, Unit,
-    canonicalize_raw_tokens, lookup_named_color_index, named_color_by_index,
+    CssColor, CssValue, CssWideKeyword, SystemColor, Unit, canonicalize_raw_tokens,
+    lookup_named_color_index, named_color_by_index,
 };
 
 use super::property::{
-    CustomPropId, InternCapacityError, PropertyId, PropertyInternError, StandardProperty,
+    CustomPropId, InternCapacityError, PropInternerBatchGuard, PropertyId, PropertyInternError,
+    StandardProperty,
 };
+use super::value_encode::encode_css_value;
 
 /// 复杂值驻留池的容量上限，防止动态样式输入造成无界内存增长。
 pub const MAX_INTERNED_VALUES: usize = 131_072;
+
+/// 复杂值驻留池单条原始值的最大字节数（与变量展开上限对齐）。
+pub const MAX_INTERNED_VALUE_BYTES: usize = 65_536;
+
+/// 值驻留池单条规范化组合编码键的最大字节数。
+pub(crate) const MAX_ENCODED_KEY_BYTES: usize = MAX_INTERNED_VALUE_BYTES * 4;
 
 /// 驻留 [`Decl`] 或 [`Value`] 时的错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,7 +136,6 @@ impl CascadeWideKeyword {
         }
     }
 
-    #[cfg(test)]
     pub(crate) const fn to_css(self) -> CssWideKeyword {
         match self {
             Self::Initial => CssWideKeyword::Initial,
@@ -208,7 +215,6 @@ impl CascadeSystemColor {
         }
     }
 
-    #[cfg(test)]
     pub(crate) const fn to_css(self) -> SystemColor {
         match self {
             Self::Canvas => SystemColor::Canvas,
@@ -375,7 +381,6 @@ impl CompactUnit {
         }
     }
 
-    #[cfg(test)]
     fn to_css(self) -> Unit {
         match self {
             Self::Px => Unit::Px,
@@ -479,7 +484,6 @@ impl ValuePoolId {
     }
 
     /// 取回驻留的完整 [`CssValue`]（供 crate 内部 resolve 与诊断使用）。
-    #[cfg(test)]
     pub(crate) fn to_css_value(self) -> CssValue {
         let pool = value_pool();
         pool.values
@@ -487,6 +491,32 @@ impl ValuePoolId {
             .expect("ValuePoolId is always minted by the pool")
             .css_value()
             .clone()
+    }
+
+    /// 若本槽位保存了用于 `var()` 记号级代换的规范化原始文本，取回该文本。
+    pub(crate) fn raw_var_text(self) -> Option<String> {
+        let pool = value_pool();
+        match pool
+            .values
+            .get(self.0 as usize)
+            .expect("ValuePoolId is always minted by the pool")
+        {
+            PoolEntry::Css { raw, .. } => raw.clone(),
+            PoolEntry::Custom { raw, .. } => Some(raw.clone()),
+        }
+    }
+
+    /// 若本槽位保存了自定义属性，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
+    pub(crate) fn author_custom_text(self) -> Option<String> {
+        let pool = value_pool();
+        match pool
+            .values
+            .get(self.0 as usize)
+            .expect("ValuePoolId is always minted by the pool")
+        {
+            PoolEntry::Css { .. } => None,
+            PoolEntry::Custom { author_raw, .. } => Some(author_raw.clone()),
+        }
     }
 
     /// 若本槽位驻留的是带记号保真文本的自定义属性值，取回规范化后的原始记号串。
@@ -497,7 +527,7 @@ impl ValuePoolId {
             .get(self.0 as usize)
             .expect("ValuePoolId is always minted by the pool")
         {
-            PoolEntry::Css(_) => None,
+            PoolEntry::Css { .. } => None,
             PoolEntry::Custom { raw, .. } => Some(raw.clone()),
         }
     }
@@ -538,106 +568,68 @@ pub enum Value {
     CustomRaw(ValuePoolId),
 }
 
+fn is_color_only_property(prop: StandardProperty) -> bool {
+    use StandardProperty as P;
+    matches!(
+        prop,
+        P::Color
+            | P::BackgroundColor
+            | P::BorderColor
+            | P::BorderInlineColor
+            | P::BorderBlockColor
+            | P::BorderInlineStartColor
+            | P::BorderInlineEndColor
+            | P::BorderBlockStartColor
+            | P::BorderBlockEndColor
+            | P::BorderTopColor
+            | P::BorderRightColor
+            | P::BorderBottomColor
+            | P::BorderLeftColor
+            | P::OutlineColor
+            | P::TextDecorationColor
+            | P::AccentColor
+            | P::CaretColor
+            | P::Fill
+            | P::Stroke
+            | P::ScrollbarColor
+    )
+}
+
 impl Value {
+    #[cfg(test)]
+    pub(crate) fn try_from_css_with_raw(
+        css: &CssValue,
+        raw_value: Option<&str>,
+    ) -> Result<Self, DeclInternError> {
+        PreparedValue::prepare_css_with_raw(css, raw_value)?.commit_single()
+    }
+
     /// 把解析器产出的 [`CssValue`] 压缩/驻留为紧凑 [`Value`]。
     ///
     /// # Errors
     ///
     /// 遇到非 `calc()` 数值上的 `NaN` / `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
+    #[cfg(test)]
     pub(crate) fn try_from_css(css: &CssValue) -> Result<Self, DeclInternError> {
-        match css {
-            CssValue::Empty => Ok(Self::Empty),
-            CssValue::Wide(kw) => Ok(Self::Wide(CascadeWideKeyword::from_css(*kw))),
-            CssValue::Number(v) => {
-                if !v.is_finite() {
-                    return Err(DeclInternError::NonFiniteNumber);
-                }
-                if let Some(bits) = F32Bits::from_f64_exact(*v) {
-                    Ok(Self::Number(bits))
-                } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
-                }
+        PreparedValue::prepare_css(css)?.commit_single()
+    }
+
+    /// 若本值是含 `var()` 的驻留声明值或自定义属性值，取回记号保真文本以支持记号级 `var()` 代换。
+    pub(crate) fn raw_var_text(self) -> Option<String> {
+        match self {
+            Self::Var(id) | Self::Calc(id) | Self::Complex(id) | Self::CustomRaw(id) => {
+                id.raw_var_text()
             }
-            CssValue::Percentage(v) => {
-                if !v.is_finite() {
-                    return Err(DeclInternError::NonFiniteNumber);
-                }
-                if let Some(bits) = F32Bits::from_f64_exact(*v) {
-                    Ok(Self::Percentage(bits))
-                } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
-                }
-            }
-            CssValue::Dimension { value, unit } => {
-                if !value.is_finite() {
-                    return Err(DeclInternError::NonFiniteNumber);
-                }
-                if let (Some(compact), Some(bits)) =
-                    (CompactUnit::from_css(unit), F32Bits::from_f64_exact(*value))
-                {
-                    Ok(Self::Dimension(bits, compact))
-                } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
-                }
-            }
-            CssValue::Color(CssColor::Hex(rgba)) => Ok(Self::Color(CompactColor::Srgba(*rgba))),
-            CssValue::Color(CssColor::Named { name, .. }) => {
-                if let Some(id) = NamedColorId::from_name(name) {
-                    Ok(Self::Color(CompactColor::Named(id)))
-                } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
-                }
-            }
-            CssValue::Color(CssColor::CurrentColor) => Ok(Self::Color(CompactColor::CurrentColor)),
-            CssValue::Color(CssColor::System(sys)) => Ok(Self::Color(CompactColor::System(
-                CascadeSystemColor::from_css(*sys),
-            ))),
-            CssValue::Color(_) => Ok(Self::Complex(intern_css_value(css)?)),
-            CssValue::Ratio {
-                numerator,
-                denominator,
-            } => {
-                if !numerator.is_finite() || !denominator.is_finite() {
-                    return Err(DeclInternError::NonFiniteNumber);
-                }
-                if let (Some(n), Some(d)) = (
-                    F32Bits::from_f64_exact(*numerator),
-                    F32Bits::from_f64_exact(*denominator),
-                ) {
-                    Ok(Self::Ratio(n, d))
-                } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
-                }
-            }
-            CssValue::Ident(_) => Ok(Self::Ident(intern_css_value(css)?)),
-            CssValue::Var { .. } => Ok(Self::Var(intern_css_value(css)?)),
-            CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css)?)),
-            CssValue::String(_)
-            | CssValue::Function { .. }
-            | CssValue::ParenBlock(_)
-            | CssValue::BracketBlock(_)
-            | CssValue::RawTokens(_)
-            | CssValue::List { .. }
-            | CssValue::Delim(_)
-            | CssValue::Hash(_) => Ok(Self::Complex(intern_css_value(css)?)),
+            _ => None,
         }
     }
 
-    /// 把自定义属性的 [`CssValue`] 与规范化后的声明文本一起驻留，保留内部记号邻接边界
-    /// （如 `1px+2px` 与 `1px + 2px`）及纯空白值 `" "`（非纯空白值的首尾空白按 CSS Syntax 3
-    /// 声明消费规则剥离）。
-    ///
-    /// # Errors
-    ///
-    /// 遇到非 `calc()` 数值上的 `NaN` / `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
-    pub(crate) fn try_from_custom(
-        css: &CssValue,
-        raw_value: &str,
-    ) -> Result<Self, DeclInternError> {
-        if matches!(css, CssValue::Empty) && raw_value.is_empty() {
-            return Ok(Self::Empty);
+    /// 若本值是自定义属性值，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
+    pub(crate) fn author_custom_text(self) -> Option<String> {
+        match self {
+            Self::CustomRaw(id) => id.author_custom_text(),
+            _ => None,
         }
-        Ok(Self::CustomRaw(intern_custom_value(css, raw_value)?))
     }
 
     /// 若本值是经 [`Decl::parse_inline`] 驻留的自定义属性值，
@@ -650,7 +642,6 @@ impl Value {
     }
 
     /// 还原为符号保留的 [`CssValue`]，供 crate 内部 resolve 阶段求值。
-    #[cfg(test)]
     pub(crate) fn to_css_value(self) -> CssValue {
         match self {
             Self::Empty => CssValue::Empty,
@@ -665,11 +656,15 @@ impl Value {
             Self::Color(CompactColor::Named(id)) => CssValue::Color(CssColor::Named {
                 name: id.as_str(),
                 rgba: id.rgba(),
+                raw: None,
             }),
-            Self::Color(CompactColor::CurrentColor) => CssValue::Color(CssColor::CurrentColor),
-            Self::Color(CompactColor::System(sys)) => {
-                CssValue::Color(CssColor::System(sys.to_css()))
+            Self::Color(CompactColor::CurrentColor) => {
+                CssValue::Color(CssColor::CurrentColor(None))
             }
+            Self::Color(CompactColor::System(sys)) => CssValue::Color(CssColor::System {
+                color: sys.to_css(),
+                raw: None,
+            }),
             Self::Ratio(n, d) => CssValue::Ratio {
                 numerator: f64::from(n.to_f32()),
                 denominator: f64::from(d.to_f32()),
@@ -711,50 +706,165 @@ impl Decl {
     /// 声明语法非法、属性未收录、驻留容量超限或含非法非有限字面量时返回 [`DeclParseError`]。
     pub fn parse_inline(input: &str) -> Result<Vec<Self>, DeclParseError> {
         let parsed = parse_inline_style(input).map_err(|e| DeclParseError::Parse(e.to_string()))?;
-        let mut out = Vec::with_capacity(parsed.len());
+        let mut prepared = Vec::with_capacity(parsed.len());
         for decl in &parsed {
-            out.push(Self::try_from_parsed(decl)?);
+            prepared.push(Self::prepare_from_parsed(decl)?);
         }
-        Ok(out)
+        let (decls, _) = Self::commit_prepared_batch(prepared, &[])?;
+        Ok(decls)
+    }
+
+    /// 零副作用预备单条声明（校验属性名、有限性、原始字节与编码键上限），不写入任何全局驻留表。
+    pub(crate) fn prepare_from_parsed(
+        decl: &ParsedDeclaration,
+    ) -> Result<PreparedDecl, DeclInternError> {
+        Self::prepare_from_parts(&decl.property, &decl.value, &decl.raw_value, decl.important)
+    }
+
+    /// 零副作用预备单条 `(property, css, raw_value, important)` 声明。
+    pub(crate) fn prepare_from_parts(
+        property: &str,
+        css: &CssValue,
+        raw_value: &str,
+        important: bool,
+    ) -> Result<PreparedDecl, DeclInternError> {
+        Self::prepare_from_parts_checked(property, css, raw_value, important, true)
+    }
+
+    /// 零副作用预备单条声明；`check_global_capacity` 为 `false` 时仅执行确定性字节与键长上限校验，
+    /// 不获取全局驻留表锁。
+    pub(crate) fn prepare_from_parts_checked(
+        property: &str,
+        css: &CssValue,
+        raw_value: &str,
+        important: bool,
+        check_global_capacity: bool,
+    ) -> Result<PreparedDecl, DeclInternError> {
+        if PropertyId::is_valid_custom_name(property) {
+            if check_global_capacity {
+                CustomPropId::check_capacity_for(property)?;
+            } else if property.len() > super::property::MAX_INTERNED_NAME_BYTES {
+                return Err(DeclInternError::PropertyCapacity(InternCapacityError));
+            }
+            let value = PreparedValue::prepare_custom(css, raw_value)?;
+            return Ok(PreparedDecl {
+                property: PreparedProp::Custom(property.to_owned()),
+                value,
+                important,
+            });
+        }
+        let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(property.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(property)
+        };
+        let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) else {
+            return Err(DeclInternError::UnknownProperty(property.to_owned()));
+        };
+        let value = PreparedValue::prepare_for_prop(std_prop, css, Some(raw_value))?;
+        Ok(PreparedDecl {
+            property: PreparedProp::Standard(std_prop),
+            value,
+            important,
+        })
+    }
+
+    /// 按固定锁序（`PROP_INTERNER -> VALUE_POOL`）原子提交整批已预备声明及额外自定义属性名；
+    /// 任一表容量不足时零写入返回 `Err`。
+    pub(crate) fn commit_prepared_batch(
+        prepared: Vec<PreparedDecl>,
+        extra_custom_props: &[&str],
+    ) -> Result<(Vec<Self>, Vec<CustomPropId>), DeclInternError> {
+        let needs_prop_lock = !extra_custom_props.is_empty()
+            || prepared
+                .iter()
+                .any(|d| matches!(d.property, PreparedProp::Custom(_)));
+        let needs_pool_lock = prepared
+            .iter()
+            .any(|d| matches!(d.value, PreparedValue::Pool { .. }));
+
+        let mut prop_guard = needs_prop_lock.then(PropInternerBatchGuard::lock);
+        if let Some(ref guard) = prop_guard {
+            let names = prepared
+                .iter()
+                .filter_map(|d| match &d.property {
+                    PreparedProp::Custom(name) => Some(name.as_str()),
+                    PreparedProp::Standard(_) => None,
+                })
+                .chain(extra_custom_props.iter().copied());
+            guard.check_batch(names)?;
+        }
+
+        let mut pool_guard = needs_pool_lock.then(value_pool);
+        if let Some(ref pool) = pool_guard {
+            let mut new_keys = HashSet::new();
+            for decl in &prepared {
+                if let PreparedValue::Pool { key, .. } = &decl.value
+                    && !pool.by_key.contains_key(key)
+                {
+                    new_keys.insert(key.as_str());
+                }
+            }
+            if pool
+                .values
+                .len()
+                .checked_add(new_keys.len())
+                .is_none_or(|total| total > MAX_INTERNED_VALUES)
+            {
+                return Err(DeclInternError::ValueCapacity);
+            }
+        }
+
+        let mut out = Vec::with_capacity(prepared.len());
+        for decl in prepared {
+            let property = match decl.property {
+                PreparedProp::Standard(p) => PropertyId::Standard(p),
+                PreparedProp::Custom(name) => PropertyId::Custom(
+                    prop_guard
+                        .as_mut()
+                        .expect("prop guard acquired when custom props present")
+                        .intern_infallible(&name),
+                ),
+            };
+            let value = match decl.value {
+                PreparedValue::Inline(v) => v,
+                PreparedValue::Pool { tag, key, entry } => {
+                    let pool = pool_guard
+                        .as_mut()
+                        .expect("pool guard acquired when pool values present");
+                    tag.wrap(intern_pool_entry_infallible(pool, key, entry))
+                }
+            };
+            out.push(Self {
+                property,
+                value,
+                important: decl.important,
+            });
+        }
+        let mut extra_ids = Vec::with_capacity(extra_custom_props.len());
+        if !extra_custom_props.is_empty() {
+            let guard = prop_guard
+                .as_mut()
+                .expect("prop guard acquired when extra custom props present");
+            for name in extra_custom_props {
+                extra_ids.push(guard.intern_infallible(name));
+            }
+        }
+        Ok((out, extra_ids))
     }
 
     /// 把 `zenui-css` 解析出的 [`ParsedDeclaration`] 转为紧凑 [`Decl`]。
     ///
-    /// 在写入全局自定义属性驻留表之前先完成属性校验、容量预检与值转换，
-    /// 避免被拒绝的声明（如含非有限数值或触发值池上限）污染全局属性驻留表。
-    ///
     /// # Errors
     ///
     /// 属性未收录、驻留容量超限，或遇到非 `calc()` 数值上的 `NaN` / `±∞` 时返回 [`DeclInternError`]。
+    #[cfg(test)]
     pub(crate) fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
-        let std_prop = if PropertyId::is_valid_custom_name(&decl.property) {
-            CustomPropId::check_capacity_for(&decl.property)?;
-            None
-        } else {
-            let lower = if decl.property.bytes().any(|b| b.is_ascii_uppercase()) {
-                std::borrow::Cow::Owned(decl.property.to_ascii_lowercase())
-            } else {
-                std::borrow::Cow::Borrowed(decl.property.as_str())
-            };
-            let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) else {
-                return Err(DeclInternError::UnknownProperty(decl.property.clone()));
-            };
-            Some(std_prop)
-        };
-        let value = if std_prop.is_none() {
-            Value::try_from_custom(&decl.value, &decl.raw_value)?
-        } else {
-            Value::try_from_css(&decl.value)?
-        };
-        let property = match std_prop {
-            Some(p) => PropertyId::Standard(p),
-            None => PropertyId::Custom(CustomPropId::try_intern(&decl.property)?),
-        };
-        Ok(Self {
-            property,
-            value,
-            important: decl.important,
-        })
+        let prepared = Self::prepare_from_parsed(decl)?;
+        let (mut decls, _) = Self::commit_prepared_batch(vec![prepared], &[])?;
+        Ok(decls
+            .pop()
+            .expect("single prepared declaration commits one decl"))
     }
 }
 
@@ -767,23 +877,31 @@ const _: () = {
 };
 
 /// 值池条目：保留符号级 `CssValue` 供 crate 内部级联求值还原，不向 Tier-1 公共面暴露 `zenui-css` 类型。
+#[derive(Debug)]
 enum PoolEntry {
-    Css(#[cfg_attr(not(test), allow(dead_code))] CssValue),
+    Css {
+        value: CssValue,
+        raw: Option<String>,
+    },
     Custom {
-        #[cfg_attr(not(test), allow(dead_code))]
         value: CssValue,
         raw: String,
+        author_raw: String,
     },
 }
 
 impl PoolEntry {
-    #[cfg(test)]
     fn css_value(&self) -> &CssValue {
         match self {
-            Self::Css(v) | Self::Custom { value: v, .. } => v,
+            Self::Css { value, .. } | Self::Custom { value, .. } => value,
         }
     }
 }
+
+pub(crate) use super::value_helpers::{
+    css_value_contains_attr, css_value_contains_var, extract_custom_ident_excluding,
+    extract_ident_text,
+};
 
 struct ValuePool {
     by_key: HashMap<String, u32>,
@@ -804,341 +922,445 @@ fn value_pool() -> std::sync::MutexGuard<'static, ValuePool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn intern_css_value(value: &CssValue) -> Result<ValuePoolId, DeclInternError> {
-    let mut key = String::new();
-    encode_css_value(value, &mut key)?;
-    let mut pool = value_pool();
-    if let Some(&id) = pool.by_key.get(&key) {
-        return Ok(ValuePoolId(id));
-    }
-    if pool.values.len() >= MAX_INTERNED_VALUES {
-        return Err(DeclInternError::ValueCapacity);
-    }
-    let id = pool.values.len() as u32;
-    pool.values.push(PoolEntry::Css(value.clone()));
-    pool.by_key.insert(key, id);
-    Ok(ValuePoolId(id))
+#[derive(Clone, Copy, Debug)]
+enum PoolValueTag {
+    Ident,
+    Var,
+    Calc,
+    Complex,
+    CustomRaw,
 }
 
-fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId, DeclInternError> {
+impl PoolValueTag {
+    const fn wrap(self, id: ValuePoolId) -> Value {
+        match self {
+            Self::Ident => Value::Ident(id),
+            Self::Var => Value::Var(id),
+            Self::Calc => Value::Calc(id),
+            Self::Complex => Value::Complex(id),
+            Self::CustomRaw => Value::CustomRaw(id),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PreparedProp {
+    Standard(StandardProperty),
+    Custom(String),
+}
+
+#[derive(Debug)]
+enum PreparedValue {
+    Inline(Value),
+    Pool {
+        tag: PoolValueTag,
+        key: String,
+        entry: PoolEntry,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedDecl {
+    property: PreparedProp,
+    value: PreparedValue,
+    important: bool,
+}
+
+impl PreparedValue {
+    fn pool_css(
+        tag: PoolValueTag,
+        css: &CssValue,
+        raw_value: Option<&str>,
+    ) -> Result<Self, DeclInternError> {
+        let (key, canon_raw) = build_css_value_pool_key(css, raw_value)?;
+        Ok(Self::Pool {
+            tag,
+            key,
+            entry: PoolEntry::Css {
+                value: css.clone(),
+                raw: canon_raw,
+            },
+        })
+    }
+
+    fn prepare_for_prop(
+        prop: StandardProperty,
+        css: &CssValue,
+        raw_value: Option<&str>,
+    ) -> Result<Self, DeclInternError> {
+        if raw_value
+            .is_some_and(|raw| super::value_helpers::needs_raw_lexeme_preservation(prop, raw))
+        {
+            let tag = match css {
+                CssValue::Var { .. } => PoolValueTag::Var,
+                CssValue::Calc(_) => PoolValueTag::Calc,
+                _ => PoolValueTag::Complex,
+            };
+            return Self::pool_css(tag, css, raw_value);
+        }
+        if is_color_only_property(prop) {
+            match css {
+                CssValue::Color(CssColor::Named { name, .. }) => {
+                    if let Some(id) = NamedColorId::from_name(name) {
+                        return Ok(Self::Inline(Value::Color(CompactColor::Named(id))));
+                    }
+                }
+                CssValue::Color(CssColor::CurrentColor(_)) => {
+                    return Ok(Self::Inline(Value::Color(CompactColor::CurrentColor)));
+                }
+                CssValue::Color(CssColor::System { color, raw })
+                    if !color.is_deprecated_css_name(raw.as_deref()) =>
+                {
+                    return Ok(Self::Inline(Value::Color(CompactColor::System(
+                        CascadeSystemColor::from_css(*color),
+                    ))));
+                }
+                _ => {}
+            }
+        }
+        Self::prepare_css_with_raw(css, raw_value)
+    }
+
+    fn prepare_css_with_raw(
+        css: &CssValue,
+        raw_value: Option<&str>,
+    ) -> Result<Self, DeclInternError> {
+        let raw_opt =
+            raw_value.filter(|_| css_value_contains_var(css) || css_value_contains_attr(css));
+        match css {
+            CssValue::Var { .. } => Self::pool_css(PoolValueTag::Var, css, raw_opt),
+            CssValue::Calc(_) => Self::pool_css(PoolValueTag::Calc, css, raw_opt),
+            CssValue::Color(c)
+                if raw_opt.is_some()
+                    && !matches!(
+                        c,
+                        CssColor::Hex(_)
+                            | CssColor::Named { .. }
+                            | CssColor::CurrentColor(_)
+                            | CssColor::System { .. }
+                            | CssColor::WebkitLink { .. }
+                    ) =>
+            {
+                Self::pool_css(PoolValueTag::Complex, css, raw_opt)
+            }
+            CssValue::Function { .. }
+            | CssValue::ParenBlock(_)
+            | CssValue::BracketBlock(_)
+            | CssValue::RawTokens(_)
+            | CssValue::List { .. } => Self::pool_css(PoolValueTag::Complex, css, raw_opt),
+            _ => Self::prepare_css(css),
+        }
+    }
+
+    fn prepare_css(css: &CssValue) -> Result<Self, DeclInternError> {
+        match css {
+            CssValue::Empty => Ok(Self::Inline(Value::Empty)),
+            CssValue::Wide(kw) => Ok(Self::Inline(Value::Wide(CascadeWideKeyword::from_css(*kw)))),
+            CssValue::Number(v) => {
+                if !v.is_finite() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let Some(bits) = F32Bits::from_f64_exact(*v) {
+                    Ok(Self::Inline(Value::Number(bits)))
+                } else {
+                    Self::pool_css(PoolValueTag::Complex, css, None)
+                }
+            }
+            CssValue::Percentage(v) => {
+                if !v.is_finite() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let Some(bits) = F32Bits::from_f64_exact(*v) {
+                    Ok(Self::Inline(Value::Percentage(bits)))
+                } else {
+                    Self::pool_css(PoolValueTag::Complex, css, None)
+                }
+            }
+            CssValue::Dimension { value, unit } => {
+                if !value.is_finite() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let (Some(compact), Some(bits)) =
+                    (CompactUnit::from_css(unit), F32Bits::from_f64_exact(*value))
+                {
+                    Ok(Self::Inline(Value::Dimension(bits, compact)))
+                } else {
+                    Self::pool_css(PoolValueTag::Complex, css, None)
+                }
+            }
+            CssValue::Color(CssColor::Hex(rgba)) => {
+                Ok(Self::Inline(Value::Color(CompactColor::Srgba(*rgba))))
+            }
+            CssValue::Color(CssColor::Named {
+                name, raw: None, ..
+            }) => {
+                if let Some(id) = NamedColorId::from_name(name) {
+                    Ok(Self::Inline(Value::Color(CompactColor::Named(id))))
+                } else {
+                    Self::pool_css(PoolValueTag::Complex, css, None)
+                }
+            }
+            CssValue::Color(CssColor::CurrentColor(None)) => {
+                Ok(Self::Inline(Value::Color(CompactColor::CurrentColor)))
+            }
+            CssValue::Color(CssColor::System { color, raw: None }) => Ok(Self::Inline(
+                Value::Color(CompactColor::System(CascadeSystemColor::from_css(*color))),
+            )),
+            CssValue::Color(_) => Self::pool_css(PoolValueTag::Complex, css, None),
+            CssValue::Ratio {
+                numerator,
+                denominator,
+            } => {
+                if !numerator.is_finite() || !denominator.is_finite() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let (Some(n), Some(d)) = (
+                    F32Bits::from_f64_exact(*numerator),
+                    F32Bits::from_f64_exact(*denominator),
+                ) {
+                    Ok(Self::Inline(Value::Ratio(n, d)))
+                } else {
+                    Self::pool_css(PoolValueTag::Complex, css, None)
+                }
+            }
+            CssValue::Ident(_) => Self::pool_css(PoolValueTag::Ident, css, None),
+            CssValue::Var { .. } => Self::pool_css(PoolValueTag::Var, css, None),
+            CssValue::Calc(_) => Self::pool_css(PoolValueTag::Calc, css, None),
+            CssValue::String(_)
+            | CssValue::Function { .. }
+            | CssValue::ParenBlock(_)
+            | CssValue::BracketBlock(_)
+            | CssValue::RawTokens(_)
+            | CssValue::List { .. }
+            | CssValue::Delim(_)
+            | CssValue::Hash(_) => Self::pool_css(PoolValueTag::Complex, css, None),
+        }
+    }
+
+    fn prepare_custom(css: &CssValue, raw_value: &str) -> Result<Self, DeclInternError> {
+        if let CssValue::Wide(kw) = css {
+            return Ok(Self::Inline(Value::Wide(CascadeWideKeyword::from_css(*kw))));
+        }
+        if let Some(kw) = parse_custom_css_wide_keyword(raw_value) {
+            return Ok(Self::Inline(Value::Wide(kw)));
+        }
+        if matches!(css, CssValue::Empty) {
+            return Ok(Self::Inline(Value::Empty));
+        }
+        let (key, canonical_raw, author_raw) = build_custom_value_pool_key(css, raw_value)?;
+        Ok(Self::Pool {
+            tag: PoolValueTag::CustomRaw,
+            key,
+            entry: PoolEntry::Custom {
+                value: css.clone(),
+                raw: canonical_raw,
+                author_raw,
+            },
+        })
+    }
+
+    #[cfg(test)]
+    fn commit_single(self) -> Result<Value, DeclInternError> {
+        match self {
+            Self::Inline(v) => Ok(v),
+            Self::Pool { tag, key, entry } => {
+                let mut pool = value_pool();
+                if let Some(&id) = pool.by_key.get(&key) {
+                    return Ok(tag.wrap(ValuePoolId(id)));
+                }
+                if pool.values.len() >= MAX_INTERNED_VALUES {
+                    return Err(DeclInternError::ValueCapacity);
+                }
+                Ok(tag.wrap(intern_pool_entry_infallible(&mut pool, key, entry)))
+            }
+        }
+    }
+}
+
+fn intern_pool_entry_infallible(
+    pool: &mut ValuePool,
+    key: String,
+    entry: PoolEntry,
+) -> ValuePoolId {
+    if let Some(&id) = pool.by_key.get(&key) {
+        return ValuePoolId(id);
+    }
+    let id = pool.values.len() as u32;
+    pool.values.push(entry);
+    pool.by_key.insert(key, id);
+    ValuePoolId(id)
+}
+
+#[cfg(test)]
+pub(crate) fn value_pool_contains_decl(property: &str, raw_value: &str) -> bool {
+    let parsed = parse_inline_style(&format!("{property}: {raw_value}"))
+        .expect("probe declaration must parse");
+    let [decl] = parsed.as_slice() else {
+        panic!("expected single probe declaration");
+    };
+    let prepared = Decl::prepare_from_parsed(decl).expect("probe declaration must prepare");
+    let PreparedValue::Pool { key, .. } = prepared.value else {
+        panic!("probe declaration `{property}: {raw_value}` must encode to a pooled value");
+    };
+    value_pool().by_key.contains_key(&key)
+}
+
+#[cfg(test)]
+pub(crate) fn value_pool_contains_key_substring(needle: &str) -> bool {
+    value_pool().by_key.keys().any(|k| k.contains(needle))
+}
+
+const fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn build_css_value_pool_key(
+    value: &CssValue,
+    raw_value: Option<&str>,
+) -> Result<(String, Option<String>), DeclInternError> {
+    if raw_value.is_some_and(|r| r.len() > MAX_INTERNED_VALUE_BYTES) {
+        return Err(DeclInternError::ValueCapacity);
+    }
+    let mut key = String::new();
+    encode_css_value(value, &mut key)?;
+    let canon_raw = raw_value.map(|r| canonicalize_raw_tokens(r).unwrap_or_else(|_| r.to_owned()));
+    if canon_raw
+        .as_ref()
+        .is_some_and(|r| r.len() > MAX_INTERNED_VALUE_BYTES)
+    {
+        return Err(DeclInternError::ValueCapacity);
+    }
+    if let Some(ref raw) = canon_raw {
+        use std::fmt::Write;
+        let projected_len = key
+            .len()
+            .saturating_add(7)
+            .saturating_add(decimal_digits(raw.len()))
+            .saturating_add(raw.len());
+        if projected_len > MAX_ENCODED_KEY_BYTES {
+            return Err(DeclInternError::ValueCapacity);
+        }
+        let _ = write!(key, "|VRAW:{}:{raw}", raw.len());
+    }
+    if key.len() > MAX_ENCODED_KEY_BYTES {
+        return Err(DeclInternError::ValueCapacity);
+    }
+    Ok((key, canon_raw))
+}
+
+fn build_custom_value_pool_key(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(String, String, String), DeclInternError> {
     use std::fmt::Write;
+    if raw_value.len() > MAX_INTERNED_VALUE_BYTES {
+        return Err(DeclInternError::ValueCapacity);
+    }
     // 先编码 AST 校验非 `calc()` 数值的有限性，确保含非法非有限字面量的自定义属性与标准属性同样被拒绝且不污染驻留表。
     let mut css_key = String::new();
     encode_css_value(value, &mut css_key)?;
     let canonical_raw = canonicalize_raw_tokens(raw_value).unwrap_or_else(|_| raw_value.to_owned());
-    let mut key = String::with_capacity(canonical_raw.len() + css_key.len() + 16);
-    let _ = write!(key, "RAW:{}:{canonical_raw}|{css_key}", canonical_raw.len());
-    let mut pool = value_pool();
-    if let Some(&id) = pool.by_key.get(&key) {
-        return Ok(ValuePoolId(id));
-    }
-    if pool.values.len() >= MAX_INTERNED_VALUES {
+    let author_raw = preserve_custom_author_raw(raw_value);
+    if canonical_raw.len() > MAX_INTERNED_VALUE_BYTES
+        || author_raw.len() > MAX_INTERNED_VALUE_BYTES
+        || css_key.len() > MAX_ENCODED_KEY_BYTES
+    {
         return Err(DeclInternError::ValueCapacity);
     }
-    let id = pool.values.len() as u32;
-    pool.values.push(PoolEntry::Custom {
-        value: value.clone(),
-        raw: canonical_raw,
-    });
-    pool.by_key.insert(key, id);
-    Ok(ValuePoolId(id))
-}
-
-fn write_finite_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
-    if !v.is_finite() {
-        return Err(DeclInternError::NonFiniteNumber);
+    // 组合键固定开销 `RAW::|AUTH::|` 共 13 字节，加上两段十进制长度与三段正文，须整体受 `MAX_ENCODED_KEY_BYTES` 约束。
+    let composite_len = 13usize
+        .saturating_add(decimal_digits(canonical_raw.len()))
+        .saturating_add(decimal_digits(author_raw.len()))
+        .saturating_add(canonical_raw.len())
+        .saturating_add(author_raw.len())
+        .saturating_add(css_key.len());
+    if composite_len > MAX_ENCODED_KEY_BYTES {
+        return Err(DeclInternError::ValueCapacity);
     }
-    let canon = if v == 0.0 { 0.0_f64 } else { v };
-    use std::fmt::Write;
-    let _ = write!(out, "{:016x}", canon.to_bits());
-    Ok(())
+    let mut key = String::with_capacity(composite_len);
+    let _ = write!(
+        key,
+        "RAW:{}:{canonical_raw}|AUTH:{}:{author_raw}|{css_key}",
+        canonical_raw.len(),
+        author_raw.len()
+    );
+    if key.len() > MAX_ENCODED_KEY_BYTES {
+        return Err(DeclInternError::ValueCapacity);
+    }
+    Ok((key, canonical_raw, author_raw))
 }
 
-fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternError> {
-    use std::fmt::Write;
-    match val {
-        CssValue::Empty => out.push_str("E;"),
-        CssValue::Wide(w) => {
-            let _ = write!(out, "W{w:?};");
+/// 零副作用预检单条声明的确定性名称与驻留值字节/编码键上限，确保 `CapabilityMatrix::check_*`
+/// 与 `CompiledSheet::parse_css` / `SheetBuilder::push_lowered_rule` 对超长输入判定一致。
+pub(crate) fn check_decl_deterministic_intern_limits(
+    property: &str,
+    std_prop: Option<StandardProperty>,
+    css: &CssValue,
+    raw_value: &str,
+) -> Result<(), &'static str> {
+    let Some(prop) = std_prop else {
+        if property.len() > super::property::MAX_INTERNED_NAME_BYTES {
+            return Err("custom property name exceeds maximum byte length (1024 bytes)");
         }
-        CssValue::Ident(s) => {
-            let _ = write!(out, "I{}:{s};", s.len());
+        if raw_value.len() <= 512 {
+            return Ok(());
         }
-        CssValue::String(s) => {
-            let _ = write!(out, "S{}:{s};", s.len());
-        }
-        CssValue::Number(v) => {
-            out.push('N');
-            write_finite_f64_key(*v, out)?;
-            out.push(';');
-        }
-        CssValue::Percentage(v) => {
-            out.push('P');
-            write_finite_f64_key(*v, out)?;
-            out.push(';');
-        }
-        CssValue::Dimension { value, unit } => {
-            out.push('D');
-            write_finite_f64_key(*value, out)?;
-            let u = unit.as_str();
-            let _ = write!(out, ":{}:{u};", u.len());
-        }
-        CssValue::Color(c) => encode_color(c, out)?,
-        CssValue::Var {
-            name,
-            fallback,
-            fallback_raw,
-        } => {
-            let _ = write!(out, "V{}:{name}(", name.len());
-            if let Some(fb) = fallback {
-                out.push('1');
-                encode_css_value(fb, out)?;
-            } else {
-                out.push('0');
-            }
-            if let Some(raw) = fallback_raw {
-                let _ = write!(out, "|R{}:{raw}", raw.len());
-            } else {
-                out.push_str("|R0");
-            }
-            out.push(')');
-        }
-        CssValue::Calc(expr) => {
-            out.push_str("C(");
-            encode_calc(expr, out)?;
-            out.push(')');
-        }
-        CssValue::Ratio {
-            numerator,
-            denominator,
-        } => {
-            out.push('R');
-            write_finite_f64_key(*numerator, out)?;
-            out.push('/');
-            write_finite_f64_key(*denominator, out)?;
-            out.push(';');
-        }
-        CssValue::Function { name, args } => {
-            let _ = write!(out, "F{}:{name}[{}:", name.len(), args.len());
-            for a in args {
-                encode_css_value(a, out)?;
-            }
-            out.push(']');
-        }
-        CssValue::ParenBlock(inner) => {
-            out.push_str("BP(");
-            encode_css_value(inner, out)?;
-            out.push(')');
-        }
-        CssValue::BracketBlock(inner) => {
-            out.push_str("BB[");
-            encode_css_value(inner, out)?;
-            out.push(']');
-        }
-        CssValue::RawTokens(raw) => {
-            let _ = write!(out, "T{}:{raw};", raw.len());
-        }
-        CssValue::List { separator, items } => {
-            let sep = match separator {
-                ListSeparator::Space => ' ',
-                ListSeparator::Comma => ',',
-            };
-            let _ = write!(out, "L{sep}[{}:", items.len());
-            for item in items {
-                encode_css_value(item, out)?;
-            }
-            out.push(']');
-        }
-        CssValue::Delim(ch) => {
-            let _ = write!(out, "X{ch};");
-        }
-        CssValue::Hash(h) => {
-            let _ = write!(out, "H{}:{h};", h.len());
+        return PreparedValue::prepare_custom(css, raw_value)
+            .map(|_| ())
+            .map_err(|_| {
+                "CSS custom property value exceeds maximum byte or encoded-key budget (65536 bytes)"
+            });
+    };
+    if raw_value.len() <= 512 {
+        return Ok(());
+    }
+    PreparedValue::prepare_for_prop(prop, css, Some(raw_value))
+        .map(|_| ())
+        .map_err(
+            |_| "CSS declaration value exceeds maximum byte or encoded-key budget (65536 bytes)",
+        )
+}
+
+fn preserve_custom_author_raw(raw_value: &str) -> String {
+    if raw_value.is_empty() {
+        return String::new();
+    }
+    let clean = super::resolve_var::sanitize_css_nul(raw_value);
+    let raw = clean.as_ref();
+    let tokens = zenui_css::lexer::tokenize_tolerant(raw);
+    let trimmed = zenui_css::lexer::trim_ws_tokens(&tokens);
+    zenui_css::lexer::normalize_token_slice(raw, trimmed)
+}
+
+/// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。
+fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
+    use zenui_css::lexer::{CssToken, tokenize};
+    let tokens = tokenize(raw).ok()?;
+    let mut single: Option<&str> = None;
+    for tok in &tokens {
+        match &tok.token {
+            CssToken::Whitespace => continue,
+            CssToken::Ident(ident) if single.is_none() => single = Some(ident.as_str()),
+            _ => return None,
         }
     }
-    Ok(())
-}
-
-fn encode_color(color: &CssColor, out: &mut String) -> Result<(), DeclInternError> {
-    use std::fmt::Write;
-    match color {
-        CssColor::Hex(rgba) => {
-            let _ = write!(
-                out,
-                "KH{:02x}{:02x}{:02x}{:02x};",
-                rgba[0], rgba[1], rgba[2], rgba[3]
-            );
-        }
-        CssColor::Named { name, .. } => {
-            let _ = write!(out, "KN{}:{name};", name.len());
-        }
-        CssColor::CurrentColor => out.push_str("KC;"),
-        CssColor::System(sys) => {
-            let _ = write!(out, "KS{sys:?};");
-        }
-        CssColor::Rgb { r, g, b, alpha } => {
-            out.push_str("KR(");
-            encode_css_value(r, out)?;
-            encode_css_value(g, out)?;
-            encode_css_value(b, out)?;
-            encode_opt_value(alpha.as_deref(), out)?;
-            out.push(')');
-        }
-        CssColor::Hsl { h, s, l, alpha } => {
-            out.push_str("KL(");
-            encode_css_value(h, out)?;
-            encode_css_value(s, out)?;
-            encode_css_value(l, out)?;
-            encode_opt_value(alpha.as_deref(), out)?;
-            out.push(')');
-        }
-        CssColor::Oklch { l, c, h, alpha } => {
-            out.push_str("KO(");
-            encode_css_value(l, out)?;
-            encode_css_value(c, out)?;
-            encode_css_value(h, out)?;
-            encode_opt_value(alpha.as_deref(), out)?;
-            out.push(')');
-        }
-        CssColor::ColorMix {
-            space,
-            hue_method,
-            left,
-            right,
-        } => {
-            let _ = write!(out, "KM{space:?}:{hue_method:?}(");
-            encode_mix_stop(left, out)?;
-            encode_mix_stop(right, out)?;
-            out.push(')');
-        }
-    }
-    Ok(())
-}
-
-fn encode_opt_value(val: Option<&CssValue>, out: &mut String) -> Result<(), DeclInternError> {
-    if let Some(v) = val {
-        out.push('1');
-        encode_css_value(v, out)?;
+    let kw = single?;
+    if kw.eq_ignore_ascii_case("initial") {
+        Some(CascadeWideKeyword::Initial)
+    } else if kw.eq_ignore_ascii_case("inherit") {
+        Some(CascadeWideKeyword::Inherit)
+    } else if kw.eq_ignore_ascii_case("unset") {
+        Some(CascadeWideKeyword::Unset)
+    } else if kw.eq_ignore_ascii_case("revert") {
+        Some(CascadeWideKeyword::Revert)
+    } else if kw.eq_ignore_ascii_case("revert-layer") {
+        Some(CascadeWideKeyword::RevertLayer)
     } else {
-        out.push('0');
+        None
     }
-    Ok(())
-}
-
-fn encode_mix_stop(stop: &ColorMixStop, out: &mut String) -> Result<(), DeclInternError> {
-    encode_css_value(&stop.color, out)?;
-    encode_opt_value(stop.percentage.as_ref(), out)
-}
-
-fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError> {
-    use std::fmt::Write;
-    match expr {
-        CalcExpr::Number(v) => {
-            out.push('n');
-            write_finite_f64_key(*v, out)?;
-            out.push(';');
-        }
-        CalcExpr::Const(c) => {
-            let _ = write!(out, "k{c:?};");
-        }
-        CalcExpr::Percentage(v) => {
-            out.push('p');
-            write_finite_f64_key(*v, out)?;
-        }
-        CalcExpr::Dimension { value, unit } => {
-            out.push('d');
-            write_finite_f64_key(*value, out)?;
-            let u = unit.as_str();
-            let _ = write!(out, ":{}:{u};", u.len());
-        }
-        CalcExpr::Var {
-            name,
-            fallback,
-            fallback_raw,
-        } => {
-            let _ = write!(out, "v{}:{name}(", name.len());
-            encode_opt_value(fallback.as_deref(), out)?;
-            if let Some(raw) = fallback_raw {
-                let _ = write!(out, "|R{}:{raw}", raw.len());
-            } else {
-                out.push_str("|R0");
-            }
-            out.push(')');
-        }
-        CalcExpr::Neg(a) => {
-            out.push_str("neg(");
-            encode_calc(a, out)?;
-            out.push(')');
-        }
-        CalcExpr::Add(a, b) => {
-            out.push_str("add(");
-            encode_calc(a, out)?;
-            out.push(',');
-            encode_calc(b, out)?;
-            out.push(')');
-        }
-        CalcExpr::Sub(a, b) => {
-            out.push_str("sub(");
-            encode_calc(a, out)?;
-            out.push(',');
-            encode_calc(b, out)?;
-            out.push(')');
-        }
-        CalcExpr::Mul(a, b) => {
-            out.push_str("mul(");
-            encode_calc(a, out)?;
-            out.push(',');
-            encode_calc(b, out)?;
-            out.push(')');
-        }
-        CalcExpr::Div(a, b) => {
-            out.push_str("div(");
-            encode_calc(a, out)?;
-            out.push(',');
-            encode_calc(b, out)?;
-            out.push(')');
-        }
-        CalcExpr::Min(xs) => {
-            let _ = write!(out, "min[{}", xs.len());
-            for x in xs {
-                out.push(',');
-                encode_calc(x, out)?;
-            }
-            out.push(']');
-        }
-        CalcExpr::Max(xs) => {
-            let _ = write!(out, "max[{}", xs.len());
-            for x in xs {
-                out.push(',');
-                encode_calc(x, out)?;
-            }
-            out.push(']');
-        }
-        CalcExpr::Clamp(a, b, c) => {
-            out.push_str("clamp(");
-            encode_calc(a, out)?;
-            out.push(',');
-            encode_calc(b, out)?;
-            out.push(',');
-            encode_calc(c, out)?;
-            out.push(')');
-        }
-        CalcExpr::MathFn { name, args } => {
-            let _ = write!(out, "mfn{}:{name}[{}", name.len(), args.len());
-            for arg in args {
-                out.push(',');
-                match arg {
-                    zenui_css::value::CalcMathArg::Keyword(kw) => {
-                        let _ = write!(out, "k{}:{kw}", kw.len());
-                    }
-                    zenui_css::value::CalcMathArg::Expr(e) => {
-                        out.push('e');
-                        encode_calc(e, out)?;
-                    }
-                }
-            }
-            out.push(']');
-        }
-    }
-    Ok(())
 }

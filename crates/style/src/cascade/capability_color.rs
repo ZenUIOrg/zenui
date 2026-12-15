@@ -2,13 +2,14 @@
 
 use zenui_css::value::{
     ColorChannelSlot, CssColor, CssValue, ListSeparator, check_color_legacy_comma_nfa,
-    check_color_mix_nfa, check_color_space_nfa,
+    check_color_mix_nfa, check_color_space_nfa, check_relative_color_math_fn,
 };
 
 use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_is_const_non_finite, is_angle_unit, is_finite_calc_expected,
-    is_finite_calc_number, space_items, value_contains_var,
+    is_finite_calc_number, space_items,
 };
+use super::value::css_value_contains_var;
 
 fn is_color_num_pct_channel(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
@@ -61,6 +62,10 @@ fn value_has_non_finite_calc(v: &CssValue) -> bool {
     match v {
         CssValue::Var { .. } => false,
         CssValue::Calc(expr) => calc_is_const_non_finite(expr),
+        CssValue::Ident(id) => matches!(
+            id.to_ascii_lowercase().as_str(),
+            "nan" | "infinity" | "-infinity"
+        ),
         CssValue::List { items, .. } => items.iter().any(value_has_non_finite_calc),
         CssValue::Function { args, .. } => args.iter().any(value_has_non_finite_calc),
         CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
@@ -72,7 +77,7 @@ fn value_has_non_finite_calc(v: &CssValue) -> bool {
                 || value_has_non_finite_calc(b)
                 || alpha.as_deref().is_some_and(value_has_non_finite_calc)
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
             value_has_non_finite_calc(h)
                 || value_has_non_finite_calc(s)
                 || value_has_non_finite_calc(l)
@@ -186,6 +191,11 @@ fn is_valid_color_slot_token(
         }
         return rel_keywords.is_some_and(|kws| kws.contains(&kw.as_str()));
     }
+    if let CssValue::Function { name, args } = v
+        && let Some(kws) = rel_keywords
+    {
+        return check_relative_color_math_fn(name, args, slot, kws);
+    }
     match slot {
         ColorChannelSlot::NumPct => is_color_num_pct_channel(v),
         ColorChannelSlot::AngleNum => is_color_angle_num_channel(v),
@@ -218,6 +228,25 @@ fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: us
         }
     }
     true
+}
+
+fn collect_color_axis_idents(v: &CssValue, saw_rgb: &mut bool, saw_xyz: &mut bool) {
+    match v {
+        CssValue::Ident(id) => match id.to_ascii_lowercase().as_str() {
+            "r" | "g" | "b" => *saw_rgb = true,
+            "x" | "y" | "z" => *saw_xyz = true,
+            _ => {}
+        },
+        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+            for arg in args {
+                collect_color_axis_idents(arg, saw_rgb, saw_xyz);
+            }
+        }
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            collect_color_axis_idents(inner, saw_rgb, saw_xyz);
+        }
+        _ => {}
+    }
 }
 
 fn color_fn_space_spec(s: &CssValue) -> Option<ColorFnSpec> {
@@ -377,11 +406,7 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
             let mut saw_rgb = false;
             let mut saw_xyz = false;
             for tok in channels.iter().chain(after_slash.into_iter().flatten()) {
-                match as_ident_lower(tok).as_deref() {
-                    Some("r" | "g" | "b") => saw_rgb = true,
-                    Some("x" | "y" | "z") => saw_xyz = true,
-                    _ => {}
-                }
+                collect_color_axis_idents(tok, &mut saw_rgb, &mut saw_xyz);
             }
             if saw_rgb && saw_xyz {
                 return false;
@@ -432,11 +457,7 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
                 let mut saw_rgb = false;
                 let mut saw_xyz = false;
                 for tok in channels.iter().chain(after_slash.into_iter().flatten()) {
-                    match as_ident_lower(tok).as_deref() {
-                        Some("r" | "g" | "b") => saw_rgb = true,
-                        Some("x" | "y" | "z") => saw_xyz = true,
-                        _ => {}
-                    }
+                    collect_color_axis_idents(tok, &mut saw_rgb, &mut saw_xyz);
                 }
                 if saw_rgb && saw_xyz {
                     return false;
@@ -471,7 +492,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 && is_color_num_pct_channel(b)
                 && check_opt_alpha(alpha.as_deref())
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
             is_color_angle_num_channel(h)
                 && is_color_num_pct_channel(s)
                 && is_color_num_pct_channel(l)
@@ -483,10 +504,16 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 && is_color_angle_num_channel(h)
                 && check_opt_alpha(alpha.as_deref())
         }
+        CssValue::Color(CssColor::WebkitLink { .. }) => false,
+        CssValue::Color(CssColor::System { color, raw })
+            if color.is_deprecated_css_name(raw.as_deref()) =>
+        {
+            false
+        }
         CssValue::Color(_) | CssValue::Var { .. } => true,
         CssValue::Function { name, args } => {
             let lower = name.to_ascii_lowercase();
-            let has_var = args.iter().any(value_contains_var);
+            let has_var = args.iter().any(css_value_contains_var);
             let no_non_finite_calc = !args.iter().any(value_has_non_finite_calc);
             match lower.as_str() {
                 "rgb" | "rgba" | "hsl" | "hsla" => {

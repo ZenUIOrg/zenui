@@ -1084,7 +1084,7 @@ pub(super) fn check_s01_grid_placement(
     prop_name: &str,
     value: &CssValue,
     raw_value: &str,
-    allow_slash: bool,
+    max_slashes: usize,
 ) -> Result<(), CapabilityError> {
     if !top_level_numbers_are_integers(raw_value) {
         return Err(unsupported(
@@ -1094,8 +1094,8 @@ pub(super) fn check_s01_grid_placement(
             "use non-zero integer line numbers such as `1`, `-1`, or `span 2`",
         ));
     }
-    // 简写 `grid-column: 1 / -1`、`grid-row: 1 / 3` 在属性无关值解析器中被折叠为 `CssValue::Ratio`。
-    if allow_slash
+    // 简写 `grid-column: 1 / -1`、`grid-row: 1 / 3`、`grid-area: 1 / 2` 在属性无关值解析器中被折叠为 `CssValue::Ratio`。
+    if max_slashes > 0
         && let CssValue::Ratio {
             numerator,
             denominator,
@@ -1114,7 +1114,7 @@ pub(super) fn check_s01_grid_placement(
             prop_name,
             raw_value,
             "invalid grid placement value",
-            "use `auto`, a non-zero integer, `span <n>`, or `<start> / <end>`",
+            "use `auto`, a non-zero integer, `span <n>`, or `/` separated grid lines",
         ));
     };
     let is_valid_side = |side: &[CssValue]| -> bool {
@@ -1133,28 +1133,28 @@ pub(super) fn check_s01_grid_placement(
             _ => false,
         }
     };
-    if let Some(slash) = items.iter().position(|v| matches!(v, CssValue::Delim('/'))) {
-        if allow_slash {
-            let lhs = &items[..slash];
-            let rhs = &items[slash + 1..];
-            if !lhs.is_empty()
-                && !rhs.is_empty()
-                && !rhs.iter().any(|v| matches!(v, CssValue::Delim('/')))
-                && is_valid_side(lhs)
-                && is_valid_side(rhs)
-            {
-                return Ok(());
-            }
+    let mut parts: Vec<&[CssValue]> = Vec::with_capacity(max_slashes + 1);
+    let mut start = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        if matches!(item, CssValue::Delim('/')) {
+            parts.push(&items[start..idx]);
+            start = idx + 1;
         }
-    } else if is_valid_side(items) {
+    }
+    parts.push(&items[start..]);
+    if parts.len() <= max_slashes + 1
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && is_valid_side(part))
+    {
         return Ok(());
     }
     Err(unsupported(
         prop_name,
         raw_value,
         "invalid grid placement value",
-        if allow_slash {
-            "use `auto`, a non-zero integer, `span <n>`, or `<start> / <end>`"
+        if max_slashes > 0 {
+            "use `auto`, a non-zero integer, `span <n>`, or `/` separated grid lines"
         } else {
             "use `auto`, a non-zero integer, or `span <n>` (without `/` on `*-start`/`*-end`)"
         },

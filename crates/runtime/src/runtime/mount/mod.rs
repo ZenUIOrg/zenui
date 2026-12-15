@@ -502,7 +502,18 @@ impl Runtime {
             PlanNode::Children(_) | PlanNode::Factory(_) => {
                 unreachable!("slots are spliced by mount_plan")
             }
-            PlanNode::Element(plan) => {
+            PlanNode::Element(mut plan) => {
+                // 在分配 owner、节点槽位与递归挂载子树前先驻留样式集，
+                // 避免容量上限触发时在顶层挂载路径上遗留未释放的子树状态。
+                let style_set = zenui_style::cascade::Compose::run(std::mem::take(
+                    &mut plan.compose,
+                ))
+                .map_err(|err| match err {
+                    zenui_style::cascade::StyleSetInternError::ClassSheetCapacity { .. } => {
+                        MountError::Setup("class token sheet interner reached its capacity limit")
+                    }
+                    _ => MountError::Setup("style set registry reached its capacity limit"),
+                })?;
                 let owner = with_state(|state| state.create_owner(Some(parent)));
                 let element_node = with_state(|state| {
                     state.register_node(NodeKindTag::Element, owner, parent_node)
@@ -780,7 +791,7 @@ impl Runtime {
                         attrs,
                         class_styles: plan.class_styles,
                         inline_styles,
-                        style_set: zenui_style::cascade::Compose::run(plan.compose),
+                        style_set,
                         events,
                         edit: local,
                         semantics,

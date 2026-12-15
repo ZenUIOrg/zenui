@@ -1230,3 +1230,159 @@ fn theme_initial_and_wildcard_removal_parity() {
         AstNode::AtRule { params, .. } if params.contains("35rem")
     )));
 }
+
+#[test]
+fn legacy_single_colon_variants_and_paint_sizing_utilities_match_tailwind_4_3_5() {
+    let mut ds = DesignSystem::new();
+
+    // 1. Tailwind 4.3.5 `Compounds.Never` 只禁双冒号 `::`，单冒号遗留伪元素任意变体与复合变体照常产出 AST。
+    for accepted in [
+        "[&:before]:p-4",
+        "[&:after]:p-4",
+        "[&:first-line]:p-4",
+        "[&:first-letter]:p-4",
+        "not-[&:before]:p-4",
+        "not-[&:after]:p-4",
+        "not-[&:first-line]:p-4",
+        "not-[&:first-letter]:p-4",
+        "group-[&:before]:p-4",
+        "peer-[&:before]:p-4",
+        "has-[:before]:p-4",
+        "in-[&:before]:p-4",
+        "fill-[url(#g)_red]",
+        "stroke-[url(#g)_none]",
+        "fill-[url(#g)_currentcolor]",
+        "w-[stretch]",
+        "min-w-[stretch]",
+        "max-w-[stretch]",
+        "basis-[stretch]",
+    ] {
+        assert!(
+            ds.compile_candidate(accepted).is_some(),
+            "Tailwind 4.3.5 must compile `{accepted}`"
+        );
+    }
+
+    // 双冒号伪元素仍禁止被复合变体包裹。
+    for rejected in [
+        "not-[&::before]:p-4",
+        "group-[&::before]:p-4",
+        "peer-[&::before]:p-4",
+        "has-[::before]:p-4",
+        "in-[&::before]:p-4",
+        "not-before:p-4",
+        "group-before:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected).is_none(),
+            "Tailwind 4.3.5 must reject `{rejected}`"
+        );
+    }
+
+    // 2. 生产 `CURRENT` 能力门禁闭默认拒绝遗留单冒号伪元素与延后绘制/尺寸项。
+    for rejected_current in [
+        "[&:before]:p-4",
+        "not-[&:before]:p-4",
+        "group-[&:before]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(rejected_current, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "CURRENT must reject `{rejected_current}`"
+        );
+    }
+    let stretch_err = ds
+        .compile_checked("w-[stretch]", CapabilityMatrix::CURRENT)
+        .unwrap_err();
+    assert!(
+        matches!(
+            stretch_err.status,
+            CapabilityStatus::Deferred { step: "S02", .. }
+        ),
+        "expected S02 deferred for w-[stretch], got {stretch_err:?}"
+    );
+    let paint_err = ds
+        .compile_checked("fill-[url(#g)_red]", CapabilityMatrix::CURRENT)
+        .unwrap_err();
+    assert!(
+        matches!(
+            paint_err.status,
+            CapabilityStatus::Deferred { step: "S03", .. }
+        ),
+        "expected S03 deferred for fill-[url(#g)_red], got {paint_err:?}"
+    );
+}
+
+#[test]
+fn current_blocks_open_print_and_deprecated_system_colors_across_checked_lowering() {
+    let mut ds = DesignSystem::new();
+
+    for rejected in [
+        "open:flex",
+        "not-open:flex",
+        "group-open:flex",
+        "peer-open:flex",
+        "in-open:flex",
+        "has-open:flex",
+        "print:flex",
+        "not-print:flex",
+        "not-not-print:flex",
+        "[@media_print]:flex",
+        "not-[@media_print]:flex",
+        "text-[ActiveBorder]",
+        "bg-[ThreeDFace]",
+        "[color:WindowText]",
+    ] {
+        let compile_err = ds
+            .compile_checked(rejected, CapabilityMatrix::CURRENT)
+            .expect_err("CURRENT compile_checked must reject Tier-C variant/color");
+        assert!(
+            matches!(compile_err.status, CapabilityStatus::Unsupported { .. }),
+            "`{rejected}` compile_checked expected Unsupported, got {compile_err:?}"
+        );
+        let lower_err = ds
+            .lower_candidates_checked(&[rejected], CapabilityMatrix::CURRENT)
+            .expect_err("CURRENT lower_candidates_checked must reject Tier-C variant/color");
+        assert!(
+            matches!(
+                lower_err,
+                crate::lower::LowerError::Capability(ref ce)
+                    if matches!(ce.status, CapabilityStatus::Unsupported { .. })
+            ),
+            "`{rejected}` lower_candidates_checked expected Unsupported, got {lower_err:?}"
+        );
+    }
+
+    for allowed in [
+        "ltr:flex",
+        "rtl:flex",
+        "inert:flex",
+        "*:flex",
+        "group-hover:flex",
+        "[&:open]:flex",
+        "data-[state=open]:flex",
+        "text-[CanvasText]",
+    ] {
+        let lowered = ds
+            .lower_candidates_checked(&[allowed], CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{allowed}` must pass CURRENT lowering: {e}"));
+        assert!(
+            lowered.unknown.is_empty(),
+            "`{allowed}` must not be unknown"
+        );
+        assert!(
+            lowered.sheet.rule_count() >= 1,
+            "`{allowed}` must emit at least one rule"
+        );
+    }
+
+    for full_only in ["open:flex", "print:flex", "text-[ActiveBorder]"] {
+        let lowered = ds
+            .lower_candidates_checked(&[full_only], CapabilityMatrix::FULL_CASCADE)
+            .unwrap_or_else(|e| panic!("`{full_only}` must still pass FULL_CASCADE: {e}"));
+        assert!(
+            lowered.unknown.is_empty() && lowered.sheet.rule_count() >= 1,
+            "`{full_only}` must lower cleanly in FULL_CASCADE"
+        );
+    }
+}

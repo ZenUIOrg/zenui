@@ -11,7 +11,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 /// 自定义属性驻留表的容量上限，避免动态输入导致无界内存增长。
 pub const MAX_INTERNED_PROPERTIES: usize = 65_536;
 
-/// 驻留表达到上限时返回的错误。
+/// 单个自定义属性名的最大字节数，避免超长名称永久占用全局驻留表内存。
+pub const MAX_INTERNED_NAME_BYTES: usize = 1_024;
+
+/// 驻留表达到条目数或单条字节长度上限时返回的错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InternCapacityError;
 
@@ -19,7 +22,7 @@ impl fmt::Display for InternCapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "property interner reached its capacity limit ({MAX_INTERNED_PROPERTIES})"
+            "interner reached its capacity or entry byte-length limit ({MAX_INTERNED_PROPERTIES} entries / {MAX_INTERNED_NAME_BYTES} bytes)"
         )
     }
 }
@@ -60,6 +63,9 @@ pub struct CustomPropId(u32);
 impl CustomPropId {
     /// 尝试驻留一个自定义属性名（仅 crate 内经 `PropertyId` 校验 `--` 前缀后调用）。
     pub(crate) fn try_intern(name: &str) -> Result<Self, InternCapacityError> {
+        if name.len() > MAX_INTERNED_NAME_BYTES {
+            return Err(InternCapacityError);
+        }
         let mut table = prop_interner();
         if let Some(&id) = table.by_name.get(name) {
             return Ok(Self(id));
@@ -76,12 +82,38 @@ impl CustomPropId {
 
     /// 检查当前驻留表是否可接纳 `name`（不写入驻留表），供两阶段事务性转换使用。
     pub(crate) fn check_capacity_for(name: &str) -> Result<(), InternCapacityError> {
+        if name.len() > MAX_INTERNED_NAME_BYTES {
+            return Err(InternCapacityError);
+        }
         let table = prop_interner();
         if table.by_name.contains_key(name) || table.names.len() < MAX_INTERNED_PROPERTIES {
             Ok(())
         } else {
             Err(InternCapacityError)
         }
+    }
+
+    /// 仅在整批名称长度与剩余容量均满足上限时一次性原子驻留，失败时不写入任何条目。
+    pub(crate) fn try_intern_batch(names: &[&str]) -> Result<Vec<Self>, InternCapacityError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = PropInternerBatchGuard::lock();
+        guard.check_batch(names.iter().copied())?;
+        Ok(names
+            .iter()
+            .map(|name| guard.intern_infallible(name))
+            .collect())
+    }
+
+    /// 只读查询已驻留的自定义属性句柄；未曾驻留或超出单条字节上限时返回 `None`，绝不向全局表写入。
+    #[must_use]
+    pub fn lookup_existing(name: &str) -> Option<Self> {
+        if name.len() > MAX_INTERNED_NAME_BYTES || !PropertyId::is_valid_custom_name(name) {
+            return None;
+        }
+        let table = prop_interner();
+        table.by_name.get(name).copied().map(Self)
     }
 
     /// 驻留后的原始名称（自定义属性保留原大小写）。
@@ -109,6 +141,53 @@ impl fmt::Debug for CustomPropId {
 struct PropInterner {
     by_name: HashMap<&'static str, u32>,
     names: Vec<&'static str>,
+}
+
+/// 全局自定义属性驻留表的批处理锁守卫：先校验整批新增数与字节上限，再不可失败地写入。
+///
+/// 与值池联合提交时，调用方必须始终按 `PROP_INTERNER -> VALUE_POOL` 的固定顺序加锁。
+pub(crate) struct PropInternerBatchGuard(std::sync::MutexGuard<'static, PropInterner>);
+
+impl PropInternerBatchGuard {
+    pub(crate) fn lock() -> Self {
+        Self(prop_interner())
+    }
+
+    pub(crate) fn check_batch<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), InternCapacityError> {
+        let mut new_names = std::collections::HashSet::new();
+        for name in names {
+            if name.len() > MAX_INTERNED_NAME_BYTES {
+                return Err(InternCapacityError);
+            }
+            if !self.0.by_name.contains_key(name) {
+                new_names.insert(name);
+            }
+        }
+        if self
+            .0
+            .names
+            .len()
+            .checked_add(new_names.len())
+            .is_none_or(|total| total > MAX_INTERNED_PROPERTIES)
+        {
+            return Err(InternCapacityError);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn intern_infallible(&mut self, name: &str) -> CustomPropId {
+        if let Some(&id) = self.0.by_name.get(name) {
+            return CustomPropId(id);
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        let id = self.0.names.len() as u32;
+        self.0.names.push(leaked);
+        self.0.by_name.insert(leaked, id);
+        CustomPropId(id)
+    }
 }
 
 static PROP_INTERNER: OnceLock<Mutex<PropInterner>> = OnceLock::new();
@@ -222,6 +301,7 @@ define_standard_properties! {
     Order => ("order", inherited: false, shorthand: false, logical: false),
 
     // Grid 定位
+    GridArea => ("grid-area", inherited: false, shorthand: true, logical: false),
     GridColumn => ("grid-column", inherited: false, shorthand: true, logical: false),
     GridColumnStart => ("grid-column-start", inherited: false, shorthand: false, logical: false),
     GridColumnEnd => ("grid-column-end", inherited: false, shorthand: false, logical: false),
@@ -257,6 +337,12 @@ define_standard_properties! {
     Width => ("width", inherited: false, shorthand: false, logical: false),
     MaxWidth => ("max-width", inherited: false, shorthand: false, logical: false),
     MinWidth => ("min-width", inherited: false, shorthand: false, logical: false),
+    InlineSize => ("inline-size", inherited: false, shorthand: false, logical: true),
+    BlockSize => ("block-size", inherited: false, shorthand: false, logical: true),
+    MinInlineSize => ("min-inline-size", inherited: false, shorthand: false, logical: true),
+    MaxInlineSize => ("max-inline-size", inherited: false, shorthand: false, logical: true),
+    MinBlockSize => ("min-block-size", inherited: false, shorthand: false, logical: true),
+    MaxBlockSize => ("max-block-size", inherited: false, shorthand: false, logical: true),
 
     // Flex 子项
     Flex => ("flex", inherited: false, shorthand: true, logical: false),
@@ -269,9 +355,15 @@ define_standard_properties! {
     CaptionSide => ("caption-side", inherited: true, shorthand: false, logical: false),
     BorderCollapse => ("border-collapse", inherited: true, shorthand: false, logical: false),
     BorderSpacing => ("border-spacing", inherited: true, shorthand: false, logical: false),
+    InterpolateSize => ("interpolate-size", inherited: true, shorthand: false, logical: false),
 
     // 变换与动画
     TransformOrigin => ("transform-origin", inherited: false, shorthand: false, logical: false),
+    Perspective => ("perspective", inherited: false, shorthand: false, logical: false),
+    PerspectiveOrigin => ("perspective-origin", inherited: false, shorthand: false, logical: false),
+    TransformStyle => ("transform-style", inherited: false, shorthand: false, logical: false),
+    TransformBox => ("transform-box", inherited: false, shorthand: false, logical: false),
+    BackfaceVisibility => ("backface-visibility", inherited: false, shorthand: false, logical: false),
     Translate => ("translate", inherited: false, shorthand: false, logical: false),
     Scale => ("scale", inherited: false, shorthand: false, logical: false),
     Rotate => ("rotate", inherited: false, shorthand: false, logical: false),
@@ -287,6 +379,7 @@ define_standard_properties! {
     AnimationFillMode => ("animation-fill-mode", inherited: false, shorthand: false, logical: false),
     AnimationPlayState => ("animation-play-state", inherited: false, shorthand: false, logical: false),
     AnimationTimeline => ("animation-timeline", inherited: false, shorthand: false, logical: false),
+    AnimationRange => ("animation-range", inherited: false, shorthand: true, logical: false),
     AnimationRangeStart => ("animation-range-start", inherited: false, shorthand: false, logical: false),
     AnimationRangeEnd => ("animation-range-end", inherited: false, shorthand: false, logical: false),
 
@@ -339,11 +432,15 @@ define_standard_properties! {
     BreakAfter => ("break-after", inherited: false, shorthand: false, logical: false),
 
     // Grid / Flex 容器与对齐
+    Grid => ("grid", inherited: false, shorthand: true, logical: false),
+    GridTemplate => ("grid-template", inherited: false, shorthand: true, logical: false),
+    GridTemplateAreas => ("grid-template-areas", inherited: false, shorthand: false, logical: false),
     GridAutoColumns => ("grid-auto-columns", inherited: false, shorthand: false, logical: false),
     GridAutoFlow => ("grid-auto-flow", inherited: false, shorthand: false, logical: false),
     GridAutoRows => ("grid-auto-rows", inherited: false, shorthand: false, logical: false),
     GridTemplateColumns => ("grid-template-columns", inherited: false, shorthand: false, logical: false),
     GridTemplateRows => ("grid-template-rows", inherited: false, shorthand: false, logical: false),
+    FlexFlow => ("flex-flow", inherited: false, shorthand: true, logical: false),
     FlexDirection => ("flex-direction", inherited: false, shorthand: false, logical: false),
     FlexWrap => ("flex-wrap", inherited: false, shorthand: false, logical: false),
     PlaceContent => ("place-content", inherited: false, shorthand: true, logical: false),
@@ -361,21 +458,19 @@ define_standard_properties! {
 
     // 溢出与滚动行为
     Overflow => ("overflow", inherited: false, shorthand: true, logical: false),
+    OverflowInline => ("overflow-inline", inherited: false, shorthand: false, logical: true),
+    OverflowBlock => ("overflow-block", inherited: false, shorthand: false, logical: true),
     OverflowX => ("overflow-x", inherited: false, shorthand: false, logical: false),
     OverflowY => ("overflow-y", inherited: false, shorthand: false, logical: false),
     OverscrollBehavior => ("overscroll-behavior", inherited: false, shorthand: true, logical: false),
+    OverscrollBehaviorInline => ("overscroll-behavior-inline", inherited: false, shorthand: false, logical: true),
+    OverscrollBehaviorBlock => ("overscroll-behavior-block", inherited: false, shorthand: false, logical: true),
     OverscrollBehaviorX => ("overscroll-behavior-x", inherited: false, shorthand: false, logical: false),
     OverscrollBehaviorY => ("overscroll-behavior-y", inherited: false, shorthand: false, logical: false),
     ScrollBehavior => ("scroll-behavior", inherited: false, shorthand: false, logical: false),
 
     // 圆角与边框
     BorderRadius => ("border-radius", inherited: false, shorthand: true, logical: false),
-    BorderStartRadius => ("border-start-radius", inherited: false, shorthand: true, logical: true),
-    BorderEndRadius => ("border-end-radius", inherited: false, shorthand: true, logical: true),
-    BorderTopRadius => ("border-top-radius", inherited: false, shorthand: true, logical: false),
-    BorderRightRadius => ("border-right-radius", inherited: false, shorthand: true, logical: false),
-    BorderBottomRadius => ("border-bottom-radius", inherited: false, shorthand: true, logical: false),
-    BorderLeftRadius => ("border-left-radius", inherited: false, shorthand: true, logical: false),
     BorderStartStartRadius => ("border-start-start-radius", inherited: false, shorthand: false, logical: true),
     BorderStartEndRadius => ("border-start-end-radius", inherited: false, shorthand: false, logical: true),
     BorderEndEndRadius => ("border-end-end-radius", inherited: false, shorthand: false, logical: true),
@@ -434,6 +529,7 @@ define_standard_properties! {
     BackgroundColor => ("background-color", inherited: false, shorthand: false, logical: false),
     BackgroundImage => ("background-image", inherited: false, shorthand: false, logical: false),
     BoxDecorationBreak => ("box-decoration-break", inherited: false, shorthand: false, logical: false),
+    WebkitBoxDecorationBreak => ("-webkit-box-decoration-break", inherited: false, shorthand: false, logical: false),
     BackgroundSize => ("background-size", inherited: false, shorthand: false, logical: false),
     BackgroundAttachment => ("background-attachment", inherited: false, shorthand: false, logical: false),
     BackgroundClip => ("background-clip", inherited: false, shorthand: false, logical: false),
@@ -442,6 +538,7 @@ define_standard_properties! {
     BackgroundPositionY => ("background-position-y", inherited: false, shorthand: false, logical: false),
     BackgroundRepeat => ("background-repeat", inherited: false, shorthand: false, logical: false),
     BackgroundOrigin => ("background-origin", inherited: false, shorthand: false, logical: false),
+    Mask => ("mask", inherited: false, shorthand: true, logical: false),
     MaskImage => ("mask-image", inherited: false, shorthand: false, logical: false),
     MaskComposite => ("mask-composite", inherited: false, shorthand: false, logical: false),
     MaskMode => ("mask-mode", inherited: false, shorthand: false, logical: false),
@@ -503,6 +600,7 @@ define_standard_properties! {
     TextShadow => ("text-shadow", inherited: true, shorthand: false, logical: false),
     FontStyle => ("font-style", inherited: true, shorthand: false, logical: false),
     FontStretch => ("font-stretch", inherited: true, shorthand: false, logical: false),
+    FontVariantCaps => ("font-variant-caps", inherited: true, shorthand: false, logical: false),
     FontVariantNumeric => ("font-variant-numeric", inherited: true, shorthand: false, logical: false),
     TextDecoration => ("text-decoration", inherited: false, shorthand: true, logical: false),
     TextDecorationLine => ("text-decoration-line", inherited: false, shorthand: false, logical: false),
@@ -514,8 +612,8 @@ define_standard_properties! {
     MozOsxFontSmoothing => ("-moz-osx-font-smoothing", inherited: true, shorthand: false, logical: false),
     WebkitLineClamp => ("-webkit-line-clamp", inherited: false, shorthand: false, logical: false),
     WebkitBoxOrient => ("-webkit-box-orient", inherited: false, shorthand: false, logical: false),
-    UserSelect => ("user-select", inherited: false, shorthand: false, logical: false),
-    WebkitUserSelect => ("-webkit-user-select", inherited: false, shorthand: false, logical: false),
+    UserSelect => ("user-select", inherited: true, shorthand: false, logical: false),
+    WebkitUserSelect => ("-webkit-user-select", inherited: true, shorthand: false, logical: false),
     CaretColor => ("caret-color", inherited: true, shorthand: false, logical: false),
     AccentColor => ("accent-color", inherited: true, shorthand: false, logical: false),
     ColorScheme => ("color-scheme", inherited: true, shorthand: false, logical: false),
@@ -545,6 +643,19 @@ define_standard_properties! {
     Contain => ("contain", inherited: false, shorthand: false, logical: false),
     Content => ("content", inherited: false, shorthand: false, logical: false),
     ForcedColorAdjust => ("forced-color-adjust", inherited: true, shorthand: false, logical: false),
+}
+
+impl StandardProperty {
+    /// 判断该属性是否属于在标准 `FULL_CASCADE` 浏览器语义下整条拒绝的遗留供应商前缀属性。
+    ///
+    /// 这三个属性仅保留在枚举中供 `CapabilityMatrix::CURRENT` 返回 `Deferred` 诊断；
+    /// 在标准解析、`@supports`、`transition-property` 与级联决胜中均等同于未知属性。
+    pub(crate) const fn is_rejected_in_full_cascade(self) -> bool {
+        matches!(
+            self,
+            Self::WebkitHyphens | Self::WebkitBackdropFilter | Self::MozOsxFontSmoothing
+        )
+    }
 }
 
 /// 统一属性标识：标准属性固定枚举 + 自定义属性驻留句柄。
@@ -587,6 +698,20 @@ impl PropertyId {
         StandardProperty::from_css_name(lower.as_ref())
             .map(Self::Standard)
             .ok_or_else(|| PropertyInternError::UnknownProperty(name.to_owned()))
+    }
+
+    /// 只读查询 CSS 属性标识；对于自定义属性（`--*`）仅返回已驻留句柄，绝不向全局驻留表写入。
+    #[must_use]
+    pub fn lookup_existing(name: &str) -> Option<Self> {
+        if Self::is_valid_custom_name(name) {
+            return CustomPropId::lookup_existing(name).map(Self::Custom);
+        }
+        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        StandardProperty::from_css_name(lower.as_ref()).map(Self::Standard)
     }
 
     /// 对应的 CSS 属性名。

@@ -8,7 +8,9 @@
 use std::collections::HashSet;
 use std::ops::Add;
 
-use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
+use crate::lexer::{
+    CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize, tokenize_tolerant_checked,
+};
 
 /// CSS 特异性 `(a, b, c)`：ID、类/属性/伪类、元素/伪元素。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,11 +88,8 @@ impl SelectorList {
         self.collect_class_hooks_into(out, &mut seen);
     }
 
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
+    /// 复用调用方去重集合将列表中所有类选择器声明的 class hook 追加至 `out`（按首次出现去重）。
+    pub fn collect_class_hooks_into(&self, out: &mut Vec<String>, seen: &mut HashSet<String>) {
         for selector in &self.selectors {
             selector.collect_class_hooks_into(out, seen);
         }
@@ -98,7 +97,6 @@ impl SelectorList {
 }
 
 /// 组合符连接的复合选择器链（从左到右存储；最右侧是匹配主体）。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ComplexSelector {
     /// 最左侧的复合选择器。
     pub head: CompoundSelector,
@@ -107,15 +105,6 @@ pub struct ComplexSelector {
 }
 
 impl ComplexSelector {
-    /// 按 W3C Selectors Level 4 / ADR-0074 规则计算特异性。
-    pub fn specificity(&self) -> Specificity {
-        let mut total = self.head.specificity();
-        for (_, compound) in &self.tail {
-            total = total + compound.specificity();
-        }
-        total
-    }
-
     /// 匹配主体（最右侧的复合选择器）。
     pub fn subject(&self) -> &CompoundSelector {
         self.tail.last().map_or(&self.head, |(_, c)| c)
@@ -125,17 +114,6 @@ impl ComplexSelector {
     pub fn collect_class_hooks(&self, out: &mut Vec<String>) {
         let mut seen: HashSet<String> = out.iter().cloned().collect();
         self.collect_class_hooks_into(out, &mut seen);
-    }
-
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
-        self.head.collect_class_hooks_into(out, seen);
-        for (_, compound) in &self.tail {
-            compound.collect_class_hooks_into(out, seen);
-        }
     }
 }
 
@@ -153,7 +131,6 @@ pub enum Combinator {
 }
 
 /// 单个元素上不带组合符的复合选择器。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CompoundSelector {
     /// 元素类型或通配符 `*`。
     pub element: Option<ElementSelector>,
@@ -164,54 +141,10 @@ pub struct CompoundSelector {
 }
 
 impl CompoundSelector {
-    /// 计算复合选择器的特异性。
-    pub fn specificity(&self) -> Specificity {
-        let mut total = match &self.element {
-            Some(ElementSelector::Tag(_)) => Specificity::ELEMENT,
-            Some(ElementSelector::Universal) | None => Specificity::ZERO,
-        };
-        for simple in &self.simples {
-            total = total + simple.specificity();
-        }
-        if self.pseudo_element.is_some() {
-            total = total + Specificity::ELEMENT;
-        }
-        total
-    }
-
     /// 收集复合选择器及其逻辑伪类参数中的 `.class` 名。
     pub fn collect_class_hooks(&self, out: &mut Vec<String>) {
         let mut seen: HashSet<String> = out.iter().cloned().collect();
         self.collect_class_hooks_into(out, &mut seen);
-    }
-
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
-        for simple in &self.simples {
-            match simple {
-                SimpleSelector::Class(name) => {
-                    if seen.insert(name.clone()) {
-                        out.push(name.clone());
-                    }
-                }
-                SimpleSelector::PseudoClass(
-                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list),
-                ) => {
-                    for selector in list {
-                        selector.collect_class_hooks_into(out, seen);
-                    }
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
-                    for relative in list {
-                        relative.selector.collect_class_hooks_into(out, seen);
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 }
 
@@ -222,6 +155,14 @@ pub enum ElementSelector {
     Universal,
     /// 元素标签名（特异性 `(0, 0, 1)`）。
     Tag(String),
+    /// 任意命名空间通配符 `*|*`（特异性 0，匹配全部元素）。
+    AnyNamespaceUniversal,
+    /// 任意命名空间元素标签 `*|tag`（特异性 `(0, 0, 1)`，按标签名匹配）。
+    AnyNamespaceTag(String),
+    /// 空命名空间通配符 `|*`（特异性 0，永不匹配 HTML 元素）。
+    NoNamespaceUniversal,
+    /// 空命名空间元素标签 `|tag`（特异性 `(0, 0, 1)`，永不匹配 HTML 元素）。
+    NoNamespaceTag(String),
 }
 
 /// 复合选择器内的简单选择器。
@@ -239,18 +180,6 @@ pub enum SimpleSelector {
     PseudoClass(PseudoClass),
 }
 
-impl SimpleSelector {
-    /// 简单选择器的特异性。
-    pub fn specificity(&self) -> Specificity {
-        match self {
-            Self::Nesting => Specificity::ZERO,
-            Self::Id(_) => Specificity::ID,
-            Self::Class(_) | Self::Attribute(_) => Specificity::CLASS,
-            Self::PseudoClass(pseudo) => pseudo.specificity(),
-        }
-    }
-}
-
 /// 属性值匹配的大小写敏感度标志（CSS Selectors Level 4）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AttrCaseSensitivity {
@@ -263,9 +192,23 @@ pub enum AttrCaseSensitivity {
     Sensitive,
 }
 
+/// 属性选择器的命名空间前缀（CSS Selectors Level 4）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttrNamespace {
+    /// 未写前缀 `[attr]`（匹配无命名空间属性，包含全部 HTML 属性）。
+    #[default]
+    Default,
+    /// 任意命名空间前缀 `[*|attr]`（匹配任意命名空间与无命名空间属性）。
+    Any,
+    /// 显式空命名空间前缀 `[|attr]`（匹配无命名空间属性，包含全部 HTML 属性）。
+    None,
+}
+
 /// 属性选择器。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AttributeSelector {
+    /// 命名空间前缀（默认、`*|` 或 `|`）。
+    pub namespace: AttrNamespace,
     /// 属性名。
     pub name: String,
     /// 可选值匹配器；`None` 表示仅检查属性存在。
@@ -287,6 +230,8 @@ pub enum AttrMatcher {
     Suffix(String),
     /// `*=` 子串匹配。
     Substring(String),
+    /// `|=` 连字符前缀匹配（精确等于或紧接 `-`）。
+    DashMatch(String),
 }
 
 /// 书写方向（供 `:dir(...)`）。
@@ -296,6 +241,8 @@ pub enum TextDirection {
     Ltr,
     /// 从右到左。
     Rtl,
+    /// CSS Selectors 4 在 `FullCascade` 下合法但永不匹配已知书写方向的其它 `<ident>`（如 `:dir(up)`）。
+    Other,
 }
 
 /// `:nth-*(An+B)` 的线性位置公式。
@@ -305,26 +252,6 @@ pub struct AnPlusB {
     pub a: i32,
     /// 偏移 `B`。
     pub b: i32,
-}
-
-impl AnPlusB {
-    /// 判断 1-based 序号 `index` 是否命中 `An + B`（要求 `n >= 0`）。
-    pub const fn matches(self, index: usize) -> bool {
-        if index == 0 || index > i32::MAX as usize {
-            return false;
-        }
-        let idx = index as i64;
-        let a = self.a as i64;
-        let b = self.b as i64;
-        if a == 0 {
-            return idx == b;
-        }
-        let diff = idx - b;
-        if diff % a != 0 {
-            return false;
-        }
-        diff / a >= 0
-    }
 }
 
 /// `:has(...)` 内的相对选择器。
@@ -337,7 +264,6 @@ pub struct RelativeSelector {
 }
 
 /// 伪类。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PseudoClass {
     /// `:hover`
     Hover,
@@ -379,10 +305,16 @@ pub enum PseudoClass {
     OutOfRange,
     /// `:read-only`
     ReadOnly,
+    /// `:read-write`
+    ReadWrite,
     /// `:empty`
     Empty,
     /// `:target`
     Target,
+    /// `:any-link`
+    AnyLink,
+    /// `:link`
+    Link,
     /// `:visited`
     Visited,
     /// `:inert`
@@ -391,6 +323,14 @@ pub enum PseudoClass {
     Open,
     /// `:popover-open`（仅在 [`SelectorProfile::FullCascade`] 中接受，用于 Tailwind `open:` 语料）
     PopoverOpen,
+    /// `:defined`（仅在 [`SelectorProfile::FullCascade`] 中接受）
+    Defined,
+    /// `:modal`（仅在 [`SelectorProfile::FullCascade`] 中接受）
+    Modal,
+    /// `:fullscreen`（仅在 [`SelectorProfile::FullCascade`] 中接受）
+    Fullscreen,
+    /// 浏览器供应商前缀或媒体/轨道运行时伪类（仅在 [`SelectorProfile::FullCascade`] 中接受）
+    Vendor(String),
     /// `:default`
     Default,
     /// `:scope`
@@ -413,14 +353,20 @@ pub enum PseudoClass {
     OnlyOfType,
     /// `:nth-child(An+B)`
     NthChild(AnPlusB),
+    /// `:nth-child(An+B of S)`（CSS Selectors 4，仅 [`SelectorProfile::FullCascade`] 允许）。
+    NthChildOf(AnPlusB, Vec<ComplexSelector>),
     /// `:nth-last-child(An+B)`
     NthLastChild(AnPlusB),
+    /// `:nth-last-child(An+B of S)`（CSS Selectors 4，仅 [`SelectorProfile::FullCascade`] 允许）。
+    NthLastChildOf(AnPlusB, Vec<ComplexSelector>),
     /// `:nth-of-type(An+B)`
     NthOfType(AnPlusB),
     /// `:nth-last-of-type(An+B)`
     NthLastOfType(AnPlusB),
     /// `:dir(ltr | rtl)`
     Dir(TextDirection),
+    /// `:lang(<range>#)`（CSS Selectors 4，仅 [`SelectorProfile::FullCascade`] 允许）。
+    Lang(Vec<String>),
     /// `:not(...)`：特异性取参数中最具体者。
     Not(Vec<ComplexSelector>),
     /// `:is(...)`：特异性取参数中最具体者。
@@ -429,30 +375,13 @@ pub enum PseudoClass {
     Where(Vec<ComplexSelector>),
     /// `:has(...)`：特异性取参数中最具体者。
     Has(Vec<RelativeSelector>),
-}
-
-impl PseudoClass {
-    /// 伪类的特异性。
-    pub fn specificity(&self) -> Specificity {
-        match self {
-            Self::Where(_) => Specificity::ZERO,
-            Self::Not(list) | Self::Is(list) => list
-                .iter()
-                .map(ComplexSelector::specificity)
-                .max()
-                .unwrap_or(Specificity::ZERO),
-            Self::Has(list) => list
-                .iter()
-                .map(|rel| rel.selector.specificity())
-                .max()
-                .unwrap_or(Specificity::ZERO),
-            _ => Specificity::CLASS,
-        }
-    }
+    /// `:host(<compound-selector>)`（CSS Scoping 1，仅 [`SelectorProfile::FullCascade`] 允许）。
+    HostSelector(Box<CompoundSelector>),
+    /// `:host-context(<compound-selector>)`（CSS Scoping 1，仅 [`SelectorProfile::FullCascade`] 允许）。
+    HostContext(Box<CompoundSelector>),
 }
 
 /// 伪元素。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PseudoElement {
     /// `::before`
     Before,
@@ -462,8 +391,12 @@ pub enum PseudoElement {
     Placeholder,
     /// `::selection`
     Selection,
-    /// 仅在 [`SelectorProfile::FullCascade`] 中接受的其它标准伪元素（如 `::marker`）。
+    /// 仅在 [`SelectorProfile::FullCascade`] 中接受的其它标准伪元素（如 `::marker`、`::part(...)`）。
     Other(String),
+    /// `::slotted(<compound-selector>)`（CSS Scoping 1，仅 [`SelectorProfile::FullCascade`] 允许）。
+    Slotted(Box<CompoundSelector>),
+    /// 级联伪元素链（如 `::part(x)::before`、`::slotted(.a)::before`、`::before::marker`）。
+    Chained(Box<PseudoElement>, Box<PseudoElement>),
 }
 
 /// ZenUI 生产作者面允许的九种元素种类。
@@ -482,6 +415,9 @@ pub const ZENUI_ELEMENTS: &[&str] = &[
 /// 函数式伪类（`:not`/`:is`/`:where`/`:has`）允许的最大递归嵌套深度。
 pub const MAX_SELECTOR_DEPTH: usize = 32;
 
+/// 单个复杂选择器允许的最大组合符段数，防止深层回溯或栈消耗。
+pub const MAX_COMBINATOR_CHAIN: usize = 64;
+
 /// 解析逗号分隔的选择器列表。
 ///
 /// # Errors
@@ -491,8 +427,28 @@ pub fn parse_selector_list(
     input: &str,
     profile: SelectorProfile,
 ) -> Result<SelectorList, ParseError> {
-    let tokens = tokenize(input)?;
-    let mut parser = SelectorParser::new(&tokens, profile, false, 0);
+    let tokens = if profile == SelectorProfile::FullCascade {
+        let (toks, eof_unclosed) = tokenize_tolerant_checked(input);
+        if eof_unclosed {
+            return Err(ParseError::new("unterminated CSS token in selector", 0));
+        }
+        toks
+    } else {
+        tokenize(input)?
+    };
+    parse_selector_list_tokens(&tokens, profile)
+}
+
+/// 从已切分的记号流解析逗号分隔的选择器列表（供 `FullCascade` 样式表复用容错词法流）。
+///
+/// # Errors
+///
+/// 语法非法、嵌套超限或命中当前 [`SelectorProfile`] 拒绝的选择器形式时返回 [`ParseError`]。
+pub fn parse_selector_list_tokens(
+    tokens: &[SpannedToken],
+    profile: SelectorProfile,
+) -> Result<SelectorList, ParseError> {
+    let mut parser = SelectorParser::new(tokens, profile, false, 0);
     let list = parser.parse_list()?;
     parser.skip_ws();
     if let Some(tok) = parser.peek() {
@@ -502,6 +458,83 @@ pub fn parse_selector_list(
         ));
     }
     Ok(list)
+}
+
+/// 解析选择器列表，且 `:is()`/`:where()` 按非容错规则严格校验。
+///
+/// 供 `CapabilityProfile::Current` 与 `@supports selector(...)` 等需要拒绝非法分支的场景使用。
+///
+/// # Errors
+///
+/// 语法非法、`:is()`/`:where()` 为空或含非法分支时返回 [`ParseError`]。
+pub fn parse_selector_list_unforgiving(
+    input: &str,
+    profile: SelectorProfile,
+) -> Result<SelectorList, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser = SelectorParser::new_with_forgiving(&tokens, profile, false, 0, false);
+    let list = parser.parse_list()?;
+    parser.skip_ws();
+    if let Some(tok) = parser.peek() {
+        return Err(ParseError::new(
+            format!("unexpected token in selector: {:?}", tok.token),
+            tok.span.offset,
+        ));
+    }
+    Ok(list)
+}
+
+/// 在 [`SelectorProfile::Restricted`] 非容错档位下解析选择器列表，并仅额外放行 `&` 嵌套占位符。
+///
+/// 供 `CapabilityMatrix::CURRENT` 校验 Tailwind 任意变体使用：绝不把解析档位升级为
+/// [`SelectorProfile::FullCascade`]，从解析期杜绝 `FullCascade` 扩展语法穿透生产门禁。
+///
+/// # Errors
+///
+/// 语法非法、`:is()`/`:where()` 为空或含非法分支、或命中受限档位外选择器时返回 [`ParseError`]。
+pub fn parse_selector_list_restricted_with_nesting(
+    input: &str,
+) -> Result<SelectorList, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser =
+        SelectorParser::new_with_forgiving(&tokens, SelectorProfile::Restricted, false, 0, false);
+    parser.allow_nesting = true;
+    let list = parser.parse_list()?;
+    parser.skip_ws();
+    if let Some(tok) = parser.peek() {
+        return Err(ParseError::new(
+            format!("unexpected token in selector: {:?}", tok.token),
+            tok.span.offset,
+        ));
+    }
+    Ok(list)
+}
+
+/// 解析单个复杂选择器（不允许顶层逗号），且 `:is()`/`:where()` 按非容错规则严格校验。
+///
+/// 供 `@supports selector(...)` 等需要按 CSS Conditional Rules 4 非容错语义判定支持度的调用方使用。
+///
+/// # Errors
+///
+/// 语法非法、包含多个逗号分支、`:is()`/`:where()` 为空或含非法分支时返回 [`ParseError`]。
+pub fn parse_complex_selector_unforgiving(
+    input: &str,
+    profile: SelectorProfile,
+) -> Result<ComplexSelector, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser = SelectorParser::new_strict_supports(&tokens, profile);
+    let list = parser.parse_list()?;
+    parser.skip_ws();
+    if let Some(tok) = parser.peek() {
+        return Err(ParseError::new(
+            format!("unexpected token in selector: {:?}", tok.token),
+            tok.span.offset,
+        ));
+    }
+    if list.selectors.len() != 1 {
+        return Err(ParseError::new("expected a single selector without `,`", 0));
+    }
+    Ok(list.selectors.into_iter().next().expect("checked length 1"))
 }
 
 /// 解析单个复杂选择器（不允许顶层逗号）。
@@ -520,10 +553,21 @@ pub fn parse_complex_selector(
     Ok(list.selectors.into_iter().next().expect("checked length 1"))
 }
 
-/// 在 `FullCascade` 下解析 CSS Nesting Level 1 相对选择器列表（允许前导 `>` / `+` / `~` 及伪元素）。
+/// 在 `FullCascade` 下解析 CSS Nesting Level 1 相对选择器列表（供测试直接调用）。
+#[cfg(test)]
 pub(crate) fn parse_nested_selector_list(input: &str) -> Result<Vec<RelativeSelector>, ParseError> {
-    let tokens = tokenize(input)?;
-    let mut parser = SelectorParser::new(&tokens, SelectorProfile::FullCascade, false, 0);
+    let (tokens, eof_unclosed) = tokenize_tolerant_checked(input);
+    if eof_unclosed {
+        return Err(ParseError::new("unterminated CSS token in selector", 0));
+    }
+    parse_nested_selector_list_tokens(&tokens)
+}
+
+/// 在 `FullCascade` 下从容错词法流解析 CSS Nesting Level 1 相对选择器列表（允许前导 `>` / `+` / `~` 及伪元素）。
+pub(crate) fn parse_nested_selector_list_tokens(
+    tokens: &[SpannedToken],
+) -> Result<Vec<RelativeSelector>, ParseError> {
+    let mut parser = SelectorParser::new(tokens, SelectorProfile::FullCascade, false, 0);
     let mut out = Vec::new();
     loop {
         parser.skip_ws();
@@ -553,48 +597,114 @@ pub(crate) fn parse_nested_selector_list(input: &str) -> Result<Vec<RelativeSele
     Ok(out)
 }
 
-struct SelectorParser<'a> {
-    tokens: &'a [SpannedToken],
-    pos: usize,
-    profile: SelectorProfile,
-    in_has: bool,
+pub(crate) struct SelectorParser<'a> {
+    pub(crate) tokens: &'a [SpannedToken],
+    pub(crate) pos: usize,
+    pub(crate) profile: SelectorProfile,
+    allow_nesting: bool,
+    disallow_has: bool,
+    compound_only: bool,
     depth: usize,
+    forgiving: bool,
+    strict_known_pseudos: bool,
+    trailing_policy: Option<TrailingPseudoPolicy>,
 }
 
 impl<'a> SelectorParser<'a> {
     fn new(
         tokens: &'a [SpannedToken],
         profile: SelectorProfile,
-        in_has: bool,
+        disallow_has: bool,
         depth: usize,
+    ) -> Self {
+        Self::new_with_forgiving(
+            tokens,
+            profile,
+            disallow_has,
+            depth,
+            profile == SelectorProfile::FullCascade,
+        )
+    }
+
+    fn new_with_forgiving(
+        tokens: &'a [SpannedToken],
+        profile: SelectorProfile,
+        disallow_has: bool,
+        depth: usize,
+        forgiving: bool,
+    ) -> Self {
+        Self::new_full(tokens, profile, disallow_has, depth, forgiving, false)
+    }
+
+    fn new_strict_supports(tokens: &'a [SpannedToken], profile: SelectorProfile) -> Self {
+        Self::new_full(tokens, profile, false, 0, false, true)
+    }
+
+    fn new_full(
+        tokens: &'a [SpannedToken],
+        profile: SelectorProfile,
+        disallow_has: bool,
+        depth: usize,
+        forgiving: bool,
+        strict_known_pseudos: bool,
     ) -> Self {
         Self {
             tokens,
             pos: 0,
             profile,
-            in_has,
+            allow_nesting: profile == SelectorProfile::FullCascade,
+            disallow_has,
+            compound_only: false,
             depth,
+            forgiving,
+            strict_known_pseudos,
+            trailing_policy: None,
         }
     }
 
-    fn peek(&self) -> Option<&'a SpannedToken> {
+    fn child_parser(
+        &self,
+        tokens: &'a [SpannedToken],
+        disallow_has: bool,
+        compound_only: bool,
+        inherit_trailing_policy: bool,
+    ) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            profile: self.profile,
+            allow_nesting: self.allow_nesting,
+            disallow_has,
+            compound_only,
+            depth: self.depth + 1,
+            forgiving: self.forgiving,
+            strict_known_pseudos: self.strict_known_pseudos,
+            trailing_policy: if inherit_trailing_policy {
+                self.trailing_policy
+            } else {
+                None
+            },
+        }
+    }
+
+    pub(crate) fn peek(&self) -> Option<&'a SpannedToken> {
         self.tokens.get(self.pos)
     }
 
-    fn current_offset(&self) -> usize {
+    pub(crate) fn current_offset(&self) -> usize {
         self.peek()
             .map(|t| t.span.offset)
             .or_else(|| self.tokens.last().map(|t| t.span.offset + t.span.len))
             .unwrap_or(0)
     }
 
-    fn bump(&mut self) -> Option<&'a SpannedToken> {
+    pub(crate) fn bump(&mut self) -> Option<&'a SpannedToken> {
         let tok = self.tokens.get(self.pos)?;
         self.pos += 1;
         Some(tok)
     }
 
-    fn skip_ws(&mut self) -> bool {
+    pub(crate) fn skip_ws(&mut self) -> bool {
         let mut skipped = false;
         while matches!(
             self.peek(),
@@ -675,6 +785,12 @@ impl<'a> SelectorParser<'a> {
                     self.current_offset(),
                 ));
             }
+            if tail.len() >= MAX_COMBINATOR_CHAIN {
+                return Err(ParseError::new(
+                    "selector combinator chain exceeds maximum length",
+                    self.current_offset(),
+                ));
+            }
             let next = self.parse_compound()?;
             tail.push((combinator, next));
         }
@@ -683,41 +799,15 @@ impl<'a> SelectorParser<'a> {
 
     fn parse_compound(&mut self) -> Result<CompoundSelector, ParseError> {
         let start = self.current_offset();
-        let mut element = None;
+        // 可选前导元素类型、`*` 或命名空间前缀（不能出现在 `&` 或其他简单选择器之后）。
+        let element = self.parse_leading_element_selector()?;
         let mut simples = Vec::new();
         let mut pseudo_element = None;
-
-        // 可选前导元素类型或 `*`（不能出现在 `&` 或其他简单选择器之后）。
-        if let Some(tok) = self.peek() {
-            match &tok.token {
-                CssToken::Delim('*') => {
-                    self.pos += 1;
-                    element = Some(ElementSelector::Universal);
-                }
-                CssToken::Ident(tag) => {
-                    let lower = tag.to_ascii_lowercase();
-                    if self.profile == SelectorProfile::Restricted
-                        && !ZENUI_ELEMENTS.contains(&lower.as_str())
-                    {
-                        return Err(ParseError::new(
-                            format!("unsupported element selector `{tag}`"),
-                            tok.span.offset,
-                        )
-                        .with_suggestion(
-                            "use a ZenUI intrinsic (`view`, `text`, `button`, `checkbox`, \
-                             `text-input`, `icon`, `image`, `overlay`, `form`) or a class/data selector",
-                        ));
-                    }
-                    self.pos += 1;
-                    element = Some(ElementSelector::Tag(lower));
-                }
-                _ => {}
-            }
-        }
+        let mut pseudo_chain_depth = 0usize;
 
         while let Some(tok) = self.peek() {
             match &tok.token {
-                CssToken::Delim('&') if self.profile == SelectorProfile::FullCascade => {
+                CssToken::Delim('&') if self.allow_nesting => {
                     if pseudo_element.is_some() {
                         return Err(ParseError::new(
                             "nesting selector `&` cannot follow a pseudo-element",
@@ -782,18 +872,53 @@ impl<'a> SelectorParser<'a> {
                         })
                     ) {
                         self.pos += 1;
-                        if pseudo_element.is_some() {
+                        let next_pe = self.parse_pseudo_element()?;
+                        attach_pseudo_element(
+                            &mut pseudo_element,
+                            &mut pseudo_chain_depth,
+                            next_pe,
+                            self.profile,
+                            tok.span.offset,
+                        )?;
+                    } else if self.profile == SelectorProfile::FullCascade
+                        && let Some(SpannedToken {
+                            token: CssToken::Ident(name),
+                            ..
+                        }) = self.peek()
+                        && let Some(next_pe) = parse_legacy_single_colon_pseudo_element(name)
+                    {
+                        self.pos += 1;
+                        attach_pseudo_element(
+                            &mut pseudo_element,
+                            &mut pseudo_chain_depth,
+                            next_pe,
+                            self.profile,
+                            tok.span.offset,
+                        )?;
+                    } else if let Some(ref pe) = pseudo_element {
+                        let policy = if self.profile == SelectorProfile::FullCascade {
+                            trailing_policy_for_pseudo_element(pe)
+                        } else {
+                            TrailingPseudoPolicy::None
+                        };
+                        if policy == TrailingPseudoPolicy::None {
                             return Err(ParseError::new(
-                                "only one pseudo-element is allowed per compound selector",
+                                "pseudo-class cannot follow a pseudo-element",
                                 tok.span.offset,
                             ));
                         }
-                        pseudo_element = Some(self.parse_pseudo_element()?);
-                    } else if pseudo_element.is_some() {
-                        return Err(ParseError::new(
-                            "pseudo-class cannot follow a pseudo-element",
-                            tok.span.offset,
-                        ));
+                        let prev_policy = self.trailing_policy.replace(policy);
+                        let pc_res = self.parse_pseudo_class();
+                        self.trailing_policy = prev_policy;
+                        let pc = pc_res?;
+                        if is_pseudo_allowed_after(&pc, policy) {
+                            simples.push(SimpleSelector::PseudoClass(pc));
+                        } else {
+                            return Err(ParseError::new(
+                                "pseudo-class cannot follow this pseudo-element",
+                                tok.span.offset,
+                            ));
+                        }
                     } else {
                         simples.push(SimpleSelector::PseudoClass(self.parse_pseudo_class()?));
                     }
@@ -813,150 +938,75 @@ impl<'a> SelectorParser<'a> {
         })
     }
 
-    fn parse_attribute(&mut self) -> Result<AttributeSelector, ParseError> {
-        let start = self.current_offset();
-        self.pos += 1; // `[`
-        self.skip_ws();
-        let Some(SpannedToken {
-            token: CssToken::Ident(name),
-            ..
-        }) = self.bump()
-        else {
-            return Err(ParseError::new(
-                "expected attribute name after `[`",
-                self.current_offset(),
-            ));
-        };
-        let name = name.clone();
-        self.skip_ws();
-        if matches!(
-            self.peek(),
-            Some(SpannedToken {
-                token: CssToken::RightBracket,
-                ..
-            })
-        ) {
-            self.pos += 1;
-            return Ok(AttributeSelector {
-                name,
-                matcher: None,
-                case_sensitivity: AttrCaseSensitivity::Default,
-            });
-        }
-        let op_offset = self.current_offset();
-        let op = match self.bump().map(|t| &t.token) {
-            Some(CssToken::Delim('=')) => "=",
-            Some(CssToken::Delim(c @ ('~' | '^' | '$' | '*'))) => {
-                if !matches!(self.bump().map(|t| &t.token), Some(CssToken::Delim('='))) {
-                    return Err(ParseError::new(
-                        format!("expected `=` after `{c}` in attribute selector"),
-                        op_offset,
-                    ));
-                }
-                match c {
-                    '~' => "~=",
-                    '^' => "^=",
-                    '$' => "$=",
-                    '*' => "*=",
-                    _ => unreachable!(),
-                }
-            }
-            Some(CssToken::Delim('|')) => {
-                return Err(
-                    ParseError::new("attribute matcher `|=` is not supported", op_offset)
-                        .with_suggestion("use exact `=` or prefix `^=` matching"),
-                );
-            }
-            _ => {
-                return Err(ParseError::new(
-                    "expected attribute matcher (`=`, `~=`, `^=`, `$=`, `*=`) or `]`",
-                    op_offset,
-                ));
-            }
-        };
-        self.skip_ws();
-        let val = match self.bump().map(|t| &t.token) {
-            Some(CssToken::String(s) | CssToken::Ident(s)) => s.clone(),
-            _ => {
-                return Err(ParseError::new(
-                    "expected attribute value string or identifier",
-                    self.current_offset(),
-                ));
-            }
-        };
-        self.skip_ws();
-        let mut case_sensitivity = AttrCaseSensitivity::Default;
-        if let Some(SpannedToken {
-            token: CssToken::Ident(flag),
-            span,
-        }) = self.peek()
-        {
-            if flag.eq_ignore_ascii_case("i") {
-                case_sensitivity = AttrCaseSensitivity::Insensitive;
-                self.pos += 1;
-            } else if flag.eq_ignore_ascii_case("s") {
-                case_sensitivity = AttrCaseSensitivity::Sensitive;
-                self.pos += 1;
-            } else {
-                return Err(ParseError::new(
-                    format!("unknown attribute selector flag `{flag}`"),
-                    span.offset,
-                ));
-            }
-            self.skip_ws();
-        }
-        if !matches!(self.bump().map(|t| &t.token), Some(CssToken::RightBracket)) {
-            return Err(ParseError::new(
-                "unterminated attribute selector: expected `]`",
-                start,
-            ));
-        }
-        let matcher = Some(match op {
-            "=" => AttrMatcher::Exact(val),
-            "~=" => AttrMatcher::Includes(val),
-            "^=" => AttrMatcher::Prefix(val),
-            "$=" => AttrMatcher::Suffix(val),
-            "*=" => AttrMatcher::Substring(val),
-            _ => unreachable!(),
-        });
-        Ok(AttributeSelector {
-            name,
-            matcher,
-            case_sensitivity,
-        })
-    }
-
     fn parse_pseudo_element(&mut self) -> Result<PseudoElement, ParseError> {
         let offset = self.current_offset();
-        let Some(SpannedToken {
-            token: CssToken::Ident(name),
-            ..
-        }) = self.bump()
-        else {
-            return Err(ParseError::new(
+        match self.bump() {
+            Some(SpannedToken {
+                token: CssToken::Ident(name),
+                ..
+            }) => parse_ident_pseudo_element(name, offset, self.profile, self.strict_known_pseudos),
+            Some(SpannedToken {
+                token: CssToken::Function(name),
+                ..
+            }) if self.profile == SelectorProfile::FullCascade => {
+                let lower = name.to_ascii_lowercase();
+                let inner = self.take_balanced_parens(offset)?;
+                if lower == "slotted" {
+                    if self.depth >= MAX_SELECTOR_DEPTH {
+                        return Err(ParseError::new(
+                            "selector nesting exceeds maximum depth",
+                            offset,
+                        ));
+                    }
+                    let mut sub = self.child_parser(inner, true, true, false);
+                    sub.skip_ws();
+                    let compound = sub.parse_compound()?;
+                    sub.skip_ws();
+                    if compound.pseudo_element.is_some() || sub.peek().is_some() {
+                        return Err(ParseError::new(
+                            "`::slotted(...)` requires a single compound selector without pseudo-elements",
+                            offset,
+                        ));
+                    }
+                    return Ok(PseudoElement::Slotted(Box::new(compound)));
+                }
+                if lower == "cue" {
+                    if self.depth >= MAX_SELECTOR_DEPTH {
+                        return Err(ParseError::new(
+                            "selector nesting exceeds maximum depth",
+                            offset,
+                        ));
+                    }
+                    let branches = split_top_level_commas(inner);
+                    if branches.is_empty() {
+                        return Err(ParseError::new("empty `::cue(...)` selector list", offset));
+                    }
+                    for branch in branches {
+                        let mut sub = self.child_parser(branch, true, true, false);
+                        sub.skip_ws();
+                        let compound = sub.parse_compound()?;
+                        sub.skip_ws();
+                        if compound.pseudo_element.is_some() || sub.peek().is_some() {
+                            return Err(ParseError::new(
+                                "`::cue(...)` requires compound selectors without pseudo-elements",
+                                offset,
+                            ));
+                        }
+                    }
+                    return Ok(PseudoElement::Other("cue(...)".to_owned()));
+                }
+                if is_valid_functional_pseudo_element_args(&lower, inner) {
+                    return Ok(PseudoElement::Other(format!("{lower}(...)")));
+                }
+                Err(ParseError::new(
+                    format!("unsupported or invalid functional pseudo-element `::{lower}(…)`"),
+                    offset,
+                ))
+            }
+            _ => Err(ParseError::new(
                 "expected pseudo-element name after `::`",
                 offset,
-            ));
-        };
-        let lower = name.to_ascii_lowercase();
-        match lower.as_str() {
-            "before" => Ok(PseudoElement::Before),
-            "after" => Ok(PseudoElement::After),
-            "placeholder" => Ok(PseudoElement::Placeholder),
-            "selection" => Ok(PseudoElement::Selection),
-            other => {
-                if self.profile == SelectorProfile::FullCascade {
-                    Ok(PseudoElement::Other(other.to_owned()))
-                } else {
-                    Err(ParseError::new(
-                        format!("unsupported pseudo-element `::{other}`"),
-                        offset,
-                    )
-                    .with_suggestion(
-                        "v1 pseudo-elements are `::before`, `::after`, `::placeholder`, and `::selection`",
-                    ))
-                }
-            }
+            )),
         }
     }
 
@@ -966,50 +1016,7 @@ impl<'a> SelectorParser<'a> {
             Some(SpannedToken {
                 token: CssToken::Ident(name),
                 ..
-            }) => match name.to_ascii_lowercase().as_str() {
-                "hover" => Ok(PseudoClass::Hover),
-                "focus" => Ok(PseudoClass::Focus),
-                "focus-visible" => Ok(PseudoClass::FocusVisible),
-                "focus-within" => Ok(PseudoClass::FocusWithin),
-                "active" => Ok(PseudoClass::Active),
-                "disabled" => Ok(PseudoClass::Disabled),
-                "enabled" => Ok(PseudoClass::Enabled),
-                "checked" => Ok(PseudoClass::Checked),
-                "indeterminate" => Ok(PseudoClass::Indeterminate),
-                "placeholder-shown" => Ok(PseudoClass::PlaceholderShown),
-                "autofill" => Ok(PseudoClass::Autofill),
-                "optional" => Ok(PseudoClass::Optional),
-                "required" => Ok(PseudoClass::Required),
-                "valid" => Ok(PseudoClass::Valid),
-                "invalid" => Ok(PseudoClass::Invalid),
-                "user-valid" => Ok(PseudoClass::UserValid),
-                "user-invalid" => Ok(PseudoClass::UserInvalid),
-                "in-range" => Ok(PseudoClass::InRange),
-                "out-of-range" => Ok(PseudoClass::OutOfRange),
-                "read-only" => Ok(PseudoClass::ReadOnly),
-                "empty" => Ok(PseudoClass::Empty),
-                "target" => Ok(PseudoClass::Target),
-                "visited" => Ok(PseudoClass::Visited),
-                "inert" => Ok(PseudoClass::Inert),
-                "open" => Ok(PseudoClass::Open),
-                "popover-open" if self.profile == SelectorProfile::FullCascade => {
-                    Ok(PseudoClass::PopoverOpen)
-                }
-                "default" => Ok(PseudoClass::Default),
-                "scope" => Ok(PseudoClass::Scope),
-                "root" => Ok(PseudoClass::Root),
-                "host" => Ok(PseudoClass::Host),
-                "first-child" => Ok(PseudoClass::FirstChild),
-                "last-child" => Ok(PseudoClass::LastChild),
-                "only-child" => Ok(PseudoClass::OnlyChild),
-                "first-of-type" => Ok(PseudoClass::FirstOfType),
-                "last-of-type" => Ok(PseudoClass::LastOfType),
-                "only-of-type" => Ok(PseudoClass::OnlyOfType),
-                other => Err(ParseError::new(
-                    format!("unsupported pseudo-class `:{other}`"),
-                    offset,
-                )),
-            },
+            }) => parse_ident_pseudo_class(name, offset, self.profile, self.strict_known_pseudos),
             Some(SpannedToken {
                 token: CssToken::Function(name),
                 ..
@@ -1024,8 +1031,53 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
+                        if self.forgiving && matches!(lower.as_str(), "is" | "where") {
+                            let mut surviving = Vec::new();
+                            for branch in split_top_level_commas(inner) {
+                                if branch
+                                    .iter()
+                                    .all(|t| matches!(t.token, CssToken::Whitespace))
+                                {
+                                    continue;
+                                }
+                                let mut sub = self.child_parser(
+                                    branch,
+                                    self.disallow_has,
+                                    self.compound_only,
+                                    true,
+                                );
+                                match sub.parse_complex() {
+                                    Ok(sel) => {
+                                        sub.skip_ws();
+                                        let policy_ok = self.trailing_policy.is_none_or(|p| {
+                                            is_complex_allowed_after_pseudo(&sel, p)
+                                        });
+                                        if sub.peek().is_none()
+                                            && !selector_contains_pseudo_element(&sel)
+                                            && (!self.compound_only || sel.tail.is_empty())
+                                            && policy_ok
+                                        {
+                                            surviving.push(sel);
+                                        }
+                                    }
+                                    Err(err)
+                                        if crate::parser_decls::is_hard_resource_limit_error(
+                                            &err,
+                                        ) =>
+                                    {
+                                        return Err(err);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            return Ok(if lower == "is" {
+                                PseudoClass::Is(surviving)
+                            } else {
+                                PseudoClass::Where(surviving)
+                            });
+                        }
                         let mut sub =
-                            SelectorParser::new(inner, self.profile, self.in_has, self.depth + 1);
+                            self.child_parser(inner, self.disallow_has, self.compound_only, true);
                         let list = sub.parse_list()?;
                         sub.skip_ws();
                         if let Some(extra) = sub.peek() {
@@ -1041,7 +1093,9 @@ impl<'a> SelectorParser<'a> {
                                     offset,
                                 ));
                             }
-                            if self.profile == SelectorProfile::Restricted && !sel.tail.is_empty() {
+                            if (self.profile == SelectorProfile::Restricted || self.compound_only)
+                                && !sel.tail.is_empty()
+                            {
                                 return Err(ParseError::new(
                                     format!("`:{lower}(…)` only accepts compound selectors"),
                                     offset,
@@ -1057,7 +1111,7 @@ impl<'a> SelectorParser<'a> {
                         })
                     }
                     "has" => {
-                        if self.in_has {
+                        if self.disallow_has {
                             return Err(ParseError::new(
                                 "nested `:has()` selectors are not allowed",
                                 offset,
@@ -1069,22 +1123,117 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub =
-                            SelectorParser::new(inner, self.profile, true, self.depth + 1);
+                        let mut sub = self.child_parser(inner, true, false, false);
                         let rels = sub.parse_relative_list(offset)?;
                         Ok(PseudoClass::Has(rels))
                     }
-                    "nth-child" => Ok(PseudoClass::NthChild(parse_an_plus_b(inner, offset)?)),
-                    "nth-last-child" => {
-                        Ok(PseudoClass::NthLastChild(parse_an_plus_b(inner, offset)?))
+                    "nth-child" | "nth-last-child" => {
+                        let is_last = lower == "nth-last-child";
+                        if let Some((ab_tokens, sel_tokens)) = split_nth_of_clause(inner) {
+                            if self.profile != SelectorProfile::FullCascade {
+                                return Err(ParseError::new(
+                                    format!(
+                                        "`:{lower}(… of …)` is outside the restricted selector profile"
+                                    ),
+                                    offset,
+                                ));
+                            }
+                            if self.depth >= MAX_SELECTOR_DEPTH {
+                                return Err(ParseError::new(
+                                    "selector nesting exceeds maximum depth",
+                                    offset,
+                                ));
+                            }
+                            let ab = parse_an_plus_b(ab_tokens, offset)?;
+                            // CSS Selectors 4: `of <complex-selector-list>` 顶层非容错（`parse_list()` 严格），
+                            // 同时透传 `self.forgiving` 以保留内层 `:is()` / `:where()` 在样式表中的容错语义。
+                            let mut sub = self.child_parser(
+                                sel_tokens,
+                                self.disallow_has,
+                                self.compound_only,
+                                false,
+                            );
+                            let list = sub.parse_list()?;
+                            sub.skip_ws();
+                            if let Some(extra) = sub.peek() {
+                                return Err(ParseError::new(
+                                    format!("unexpected token in `:{lower}(… of …)`"),
+                                    extra.span.offset,
+                                ));
+                            }
+                            if list.selectors.is_empty() {
+                                return Err(ParseError::new(
+                                    format!("empty selector list after `of` in `:{lower}(…)`"),
+                                    offset,
+                                ));
+                            }
+                            for sel in &list.selectors {
+                                if selector_contains_pseudo_element(sel) {
+                                    return Err(ParseError::new(
+                                        format!(
+                                            "pseudo-elements are not allowed inside `:{lower}(… of …)`"
+                                        ),
+                                        offset,
+                                    ));
+                                }
+                            }
+                            Ok(if is_last {
+                                PseudoClass::NthLastChildOf(ab, list.selectors)
+                            } else {
+                                PseudoClass::NthChildOf(ab, list.selectors)
+                            })
+                        } else {
+                            let ab = parse_an_plus_b(inner, offset)?;
+                            Ok(if is_last {
+                                PseudoClass::NthLastChild(ab)
+                            } else {
+                                PseudoClass::NthChild(ab)
+                            })
+                        }
                     }
                     "nth-of-type" => Ok(PseudoClass::NthOfType(parse_an_plus_b(inner, offset)?)),
                     "nth-last-of-type" => {
                         Ok(PseudoClass::NthLastOfType(parse_an_plus_b(inner, offset)?))
                     }
                     "dir" => {
-                        let dir = parse_dir(inner, offset)?;
+                        let dir =
+                            parse_dir(inner, offset, self.profile == SelectorProfile::FullCascade)?;
                         Ok(PseudoClass::Dir(dir))
+                    }
+                    "lang" if self.profile == SelectorProfile::FullCascade => {
+                        Ok(PseudoClass::Lang(parse_lang_pseudo_args(inner, offset)?))
+                    }
+                    "state" if self.profile == SelectorProfile::FullCascade => {
+                        if !is_valid_state_pseudo_args(inner) {
+                            return Err(ParseError::new(
+                                "`:state(...)` requires a single custom-state identifier",
+                                offset,
+                            ));
+                        }
+                        Ok(PseudoClass::Vendor("state(...)".to_owned()))
+                    }
+                    "host" | "host-context" if self.profile == SelectorProfile::FullCascade => {
+                        if self.depth >= MAX_SELECTOR_DEPTH {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                offset,
+                            ));
+                        }
+                        let mut sub = self.child_parser(inner, true, true, false);
+                        sub.skip_ws();
+                        let compound = sub.parse_compound()?;
+                        sub.skip_ws();
+                        if compound.pseudo_element.is_some() || sub.peek().is_some() {
+                            return Err(ParseError::new(
+                                format!("`:{lower}(...)` requires a single compound selector"),
+                                offset,
+                            ));
+                        }
+                        Ok(if lower == "host" {
+                            PseudoClass::HostSelector(Box::new(compound))
+                        } else {
+                            PseudoClass::HostContext(Box::new(compound))
+                        })
                     }
                     other => Err(ParseError::new(
                         format!("unsupported functional pseudo-class `:{other}(…)`"),
@@ -1162,9 +1311,60 @@ impl<'a> SelectorParser<'a> {
     ) -> Result<&'a [SpannedToken], ParseError> {
         let start = self.pos;
         let mut stack = vec![DelimKind::Paren];
+        let max_delims = crate::value::MAX_VALUE_DEPTH;
         while let Some(tok) = self.peek() {
-            step_delim(&mut stack, &tok.token)
-                .map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+            if self.forgiving {
+                // CSS Syntax Level 3 简单块消费：在容错解析模式下，函数体 `(...)` 内孤立的 `]`/`}`
+                // 或嵌套 `[...]`/`{...}` 内错配的 `)` 不提前中断消费，留待内层容错/严格分支分别校验。
+                match tok.token {
+                    CssToken::LeftParen | CssToken::Function(_) => {
+                        if stack.len() >= max_delims {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                tok.span.offset,
+                            ));
+                        }
+                        stack.push(DelimKind::Paren);
+                    }
+                    CssToken::LeftBracket => {
+                        if stack.len() >= max_delims {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                tok.span.offset,
+                            ));
+                        }
+                        stack.push(DelimKind::Bracket);
+                    }
+                    CssToken::LeftBrace => {
+                        if stack.len() >= max_delims {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                tok.span.offset,
+                            ));
+                        }
+                        stack.push(DelimKind::Brace);
+                    }
+                    CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                        stack.pop();
+                    }
+                    CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                        stack.pop();
+                    }
+                    CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            } else {
+                step_delim(&mut stack, &tok.token)
+                    .map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+                if stack.len() > max_delims {
+                    return Err(ParseError::new(
+                        "selector nesting exceeds maximum depth",
+                        tok.span.offset,
+                    ));
+                }
+            }
             if stack.is_empty() {
                 let slice = &self.tokens[start..self.pos];
                 self.pos += 1;
@@ -1179,310 +1379,18 @@ impl<'a> SelectorParser<'a> {
     }
 }
 
-fn parse_dir(tokens: &[SpannedToken], offset: usize) -> Result<TextDirection, ParseError> {
-    let non_ws: Vec<&CssToken> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, CssToken::Whitespace))
-        .collect();
-    match non_ws.as_slice() {
-        [CssToken::Ident(dir)] if dir.eq_ignore_ascii_case("ltr") => Ok(TextDirection::Ltr),
-        [CssToken::Ident(dir)] if dir.eq_ignore_ascii_case("rtl") => Ok(TextDirection::Rtl),
-        _ => Err(ParseError::new("`:dir(…)` expects `ltr` or `rtl`", offset)),
-    }
-}
-
-fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, ParseError> {
-    // 按 CSS Syntax Level 3 `An+B` 词法产生式逐 token 匹配，避免拼接相邻数字/标识符或接受
-    // 注释拆开的负号（如 `n-1 2`、`2n-1 2`、`2/*c*/n`、`-/*c*/3`、`-/*c*/n`）。
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-        .unwrap_or(tokens.len());
-    let end = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
-        .map_or(start, |i| i + 1);
-    let slice = &tokens[start..end];
-    if slice.is_empty() {
-        return Err(ParseError::new("empty `An+B` expression", offset));
-    }
-
-    let parse_int_raw = |raw: &str| -> Option<i32> {
-        if raw.contains(['.', 'e', 'E']) {
-            return None;
-        }
-        raw.parse::<i32>().ok()
-    };
-    let parse_signed_int = |tok: &CssToken| -> Option<i32> {
-        match tok {
-            CssToken::Number {
-                raw, is_int: true, ..
-            } if raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
-            _ => None,
-        }
-    };
-    let parse_signless_int = |tok: &CssToken| -> Option<i32> {
-        match tok {
-            CssToken::Number {
-                raw, is_int: true, ..
-            } if !raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
-            _ => None,
-        }
-    };
-    let parse_ndashdigit = |digits: &str| -> Result<i32, ParseError> {
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ParseError::new("invalid `An+B` offset digits", offset));
-        }
-        digits
-            .parse::<i32>()
-            .ok()
-            .and_then(i32::checked_neg)
-            .ok_or_else(|| ParseError::new("`An+B` offset out of range", offset))
-    };
-    let parse_tail_b = |rest: &[SpannedToken]| -> Result<i32, ParseError> {
-        let non_ws: Vec<&CssToken> = rest
-            .iter()
-            .map(|t| &t.token)
-            .filter(|t| !matches!(t, CssToken::Whitespace))
-            .collect();
-        match non_ws.as_slice() {
-            [] => Ok(0),
-            [tok] => parse_signed_int(tok)
-                .ok_or_else(|| ParseError::new("invalid signed offset in `An+B`", offset)),
-            [CssToken::Delim('+'), tok] => parse_signless_int(tok)
-                .ok_or_else(|| ParseError::new("expected signless integer after `+`", offset)),
-            [CssToken::Delim('-'), tok] => parse_signless_int(tok)
-                .and_then(i32::checked_neg)
-                .ok_or_else(|| ParseError::new("expected signless integer after `-`", offset)),
-            _ => Err(ParseError::new("invalid trailing tokens in `An+B`", offset)),
-        }
-    };
-    let parse_ndash_tail = |rest: &[SpannedToken]| -> Result<i32, ParseError> {
-        let non_ws: Vec<&CssToken> = rest
-            .iter()
-            .map(|t| &t.token)
-            .filter(|t| !matches!(t, CssToken::Whitespace))
-            .collect();
-        match non_ws.as_slice() {
-            [tok] => parse_signless_int(tok)
-                .and_then(i32::checked_neg)
-                .ok_or_else(|| ParseError::new("expected signless integer after `n-`", offset)),
-            _ => Err(ParseError::new(
-                "expected signless integer after `n-`",
-                offset,
-            )),
-        }
-    };
-
-    if slice.len() == 1 {
-        match &slice[0].token {
-            CssToken::Ident(s) if s.eq_ignore_ascii_case("odd") => {
-                return Ok(AnPlusB { a: 2, b: 1 });
-            }
-            CssToken::Ident(s) if s.eq_ignore_ascii_case("even") => {
-                return Ok(AnPlusB { a: 2, b: 0 });
-            }
-            CssToken::Number {
-                raw, is_int: true, ..
-            } => {
-                let b = raw
-                    .parse::<i32>()
-                    .map_err(|_| ParseError::new("`An+B` integer out of range", offset))?;
-                return Ok(AnPlusB { a: 0, b });
-            }
-            _ => {}
-        }
-    }
-
-    match &slice[0].token {
-        CssToken::Dimension { raw, unit, .. } => {
-            let a = parse_int_raw(raw)
-                .ok_or_else(|| ParseError::new("`An+B` coefficient must be an integer", offset))?;
-            let u = unit.to_ascii_lowercase();
-            let rest = &slice[1..];
-            if u == "n" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_tail_b(rest)?,
-                });
-            }
-            if u == "n-" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndash_tail(rest)?,
-                });
-            }
-            if let Some(digits) = u.strip_prefix("n-")
-                && rest.is_empty()
-            {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndashdigit(digits)?,
-                });
-            }
-            Err(ParseError::new("invalid `An+B` dimension syntax", offset))
-        }
-        CssToken::Delim('+') => {
-            // `+` 后不得隔空白，只允许紧接无前导负号的 `n` / `n-` / `n-<digits>` 标识符。
-            let Some(SpannedToken {
-                token: CssToken::Ident(s),
-                ..
-            }) = slice.get(1)
-            else {
-                return Err(ParseError::new("invalid `+` prefix in `An+B`", offset));
-            };
-            let lower = s.to_ascii_lowercase();
-            let rest = &slice[2..];
-            if lower == "n" {
-                return Ok(AnPlusB {
-                    a: 1,
-                    b: parse_tail_b(rest)?,
-                });
-            }
-            if lower == "n-" {
-                return Ok(AnPlusB {
-                    a: 1,
-                    b: parse_ndash_tail(rest)?,
-                });
-            }
-            if let Some(digits) = lower.strip_prefix("n-")
-                && rest.is_empty()
-            {
-                return Ok(AnPlusB {
-                    a: 1,
-                    b: parse_ndashdigit(digits)?,
-                });
-            }
-            Err(ParseError::new("invalid `+n` syntax in `An+B`", offset))
-        }
-        CssToken::Ident(s) => {
-            let lower = s.to_ascii_lowercase();
-            let (a, body) = if let Some(stripped) = lower.strip_prefix('-') {
-                (-1, stripped)
-            } else {
-                (1, lower.as_str())
-            };
-            let rest = &slice[1..];
-            if body == "n" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_tail_b(rest)?,
-                });
-            }
-            if body == "n-" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndash_tail(rest)?,
-                });
-            }
-            if let Some(digits) = body.strip_prefix("n-")
-                && rest.is_empty()
-            {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndashdigit(digits)?,
-                });
-            }
-            Err(ParseError::new(
-                format!("invalid `An+B` expression `{s}`"),
-                offset,
-            ))
-        }
-        _ => Err(ParseError::new(
-            "invalid `An+B` syntax in `:nth-*()`",
-            offset,
-        )),
-    }
-}
+use crate::selector_an_plus_b::{
+    TrailingPseudoPolicy, attach_pseudo_element, is_complex_allowed_after_pseudo,
+    is_pseudo_allowed_after, is_valid_functional_pseudo_element_args, is_valid_state_pseudo_args,
+    parse_an_plus_b, parse_dir, parse_ident_pseudo_class, parse_ident_pseudo_element,
+    parse_lang_pseudo_args, parse_legacy_single_colon_pseudo_element, split_nth_of_clause,
+    split_top_level_commas, trailing_policy_for_pseudo_element,
+};
 
 pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {
     sel.head.pseudo_element.is_some() || sel.tail.iter().any(|(_, c)| c.pseudo_element.is_some())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn computes_adr_0074_specificity_counterexamples() {
-        let hover_p4 =
-            parse_complex_selector(".hover\\:p-4:hover", SelectorProfile::Restricted).unwrap();
-        let dark_p2 = parse_complex_selector(".dark\\:p-2", SelectorProfile::Restricted).unwrap();
-        assert_eq!(hover_p4.specificity().as_array(), [0, 2, 0]);
-        assert_eq!(dark_p2.specificity().as_array(), [0, 1, 0]);
-        assert!(hover_p4.specificity() > dark_p2.specificity());
-
-        let has_h1 =
-            parse_complex_selector(".has-h1:has(h1)", SelectorProfile::FullCascade).unwrap();
-        assert_eq!(has_h1.specificity().as_array(), [0, 1, 1]);
-        assert!(hover_p4.specificity() > has_h1.specificity());
-
-        let where_sel =
-            parse_complex_selector(".a:where(#id, .b:hover)", SelectorProfile::Restricted).unwrap();
-        assert_eq!(where_sel.specificity().as_array(), [0, 1, 0]);
-
-        let is_sel = parse_complex_selector(
-            ".a:is(view, [data-open]:hover)",
-            SelectorProfile::Restricted,
-        )
-        .unwrap();
-        assert_eq!(is_sel.specificity().as_array(), [0, 3, 0]);
-
-        let before = parse_complex_selector(".a::before", SelectorProfile::Restricted).unwrap();
-        assert_eq!(before.specificity().as_array(), [0, 1, 1]);
-    }
-
-    #[test]
-    fn restricted_profile_rejects_unsupported_forms_with_hints() {
-        assert!(parse_selector_list("div", SelectorProfile::Restricted).is_err());
-        assert!(parse_selector_list(".a::marker", SelectorProfile::Restricted).is_err());
-        assert!(parse_selector_list(".a:has(:has(.b))", SelectorProfile::Restricted).is_err());
-        assert!(parse_selector_list(".a:has(.b .c)", SelectorProfile::Restricted).is_err());
-        assert!(parse_selector_list(".a:not(.b > .c)", SelectorProfile::Restricted).is_err());
-        assert!(parse_selector_list("[data-x|=en]", SelectorProfile::Restricted).is_err());
-        assert!(
-            parse_selector_list(
-                "[data-slot=\"row\"]:has(:checked) [data-slot=\"label\"]",
-                SelectorProfile::Restricted
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn an_plus_b_matches_expected_positions() {
-        let odd = parse_an_plus_b(&tokenize("odd").unwrap(), 0).unwrap();
-        assert!(odd.matches(1) && !odd.matches(2) && odd.matches(3));
-        let first_three = parse_an_plus_b(&tokenize("-n+3").unwrap(), 0).unwrap();
-        assert!(first_three.matches(1) && first_three.matches(3) && !first_three.matches(4));
-    }
-
-    #[test]
-    fn attribute_selector_preserves_explicit_i_and_s_flags() {
-        let parse_flag = |sel: &str| {
-            let parsed = parse_complex_selector(sel, SelectorProfile::Restricted).unwrap();
-            match &parsed.head.simples[0] {
-                SimpleSelector::Attribute(a) => a.case_sensitivity,
-                other => panic!("expected attribute selector, got {other:?}"),
-            }
-        };
-        assert_eq!(parse_flag("[data-k=v]"), AttrCaseSensitivity::Default);
-        assert_eq!(parse_flag("[data-k=v i]"), AttrCaseSensitivity::Insensitive);
-        assert_eq!(parse_flag("[data-k=v s]"), AttrCaseSensitivity::Sensitive);
-        assert_eq!(parse_flag("[data-k=v S]"), AttrCaseSensitivity::Sensitive);
-        assert!(parse_complex_selector("[data-k=v x]", SelectorProfile::Restricted).is_err());
-
-        // 伪元素不得出现在组合符之前，`An+B` 系数与 `n` 或前导一元符号之后不得有空白。
-        assert!(parse_selector_list(".a::before .b", SelectorProfile::FullCascade).is_err());
-        assert!(parse_selector_list(".a::after > .b", SelectorProfile::FullCascade).is_err());
-        assert!(parse_an_plus_b(&tokenize("2 n + 1").unwrap(), 0).is_err());
-        assert!(parse_an_plus_b(&tokenize("2/*c*/n").unwrap(), 0).is_err());
-        assert!(parse_an_plus_b(&tokenize("o d d").unwrap(), 0).is_err());
-        assert!(parse_an_plus_b(&tokenize("+ 3").unwrap(), 0).is_err());
-        assert!(parse_an_plus_b(&tokenize("- n").unwrap(), 0).is_err());
-        assert!(parse_an_plus_b(&tokenize("2n + 1").unwrap(), 0).is_ok());
-        assert!(parse_an_plus_b(&tokenize("+n").unwrap(), 0).is_ok());
-        assert!(parse_an_plus_b(&tokenize("-n + 3").unwrap(), 0).is_ok());
-    }
-}
+#[path = "selector_tests.rs"]
+mod tests;

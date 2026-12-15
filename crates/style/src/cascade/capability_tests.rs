@@ -267,7 +267,13 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         );
     }
     assert!(check_decl("transition-property: none").is_ok());
-    assert!(check_decl("transition-property: initial").is_ok());
+    assert!(check_decl("transition-property: inherit").is_ok());
+    assert!(matches!(
+        check_decl("transition-property: initial")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
     assert!(check_decl("transition: none 150ms").is_ok());
     assert!(check_decl("transition-duration: 0ms").is_ok());
     assert!(check_decl("rotate: 0deg").is_ok());
@@ -360,7 +366,10 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         check_decl("outline-style: solid solid").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(check_decl("outline-color: auto").is_ok());
+    assert!(matches!(
+        check_decl("outline-color: auto").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
 
     // 转义科学计数法维度、自定义属性顶层 `!`、裸 `--`、border/outline 简写精确分级与 `calc(-1px)` 夹紧语义。
     assert!(!eval_sup(r"(opacity: 0\65 0)"));
@@ -536,17 +545,19 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
         Decl::try_from_parsed(&parse_inline_style("width: calc(var(--x, 1px + 2px))").unwrap()[0])
             .unwrap();
     assert_ne!(calc_unspaced, calc_spaced);
+    let calc_unspaced_v = calc_unspaced.value.to_css_value();
     let CssValue::Calc(CalcExpr::Var {
         fallback_raw: Some(fb_u),
         ..
-    }) = calc_unspaced.value.to_css_value()
+    }) = &calc_unspaced_v
     else {
         panic!("expected CalcExpr::Var");
     };
+    let calc_spaced_v = calc_spaced.value.to_css_value();
     let CssValue::Calc(CalcExpr::Var {
         fallback_raw: Some(fb_s),
         ..
-    }) = calc_spaced.value.to_css_value()
+    }) = &calc_spaced_v
     else {
         panic!("expected CalcExpr::Var");
     };
@@ -561,12 +572,40 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
         Decl::try_from_parsed(&parse_inline_style("--x: 1px + 2px").unwrap()[0]).unwrap();
     let custom_empty = Decl::try_from_parsed(&parse_inline_style("--x:;").unwrap()[0]).unwrap();
     let custom_space = Decl::try_from_parsed(&parse_inline_style("--x: ;").unwrap()[0]).unwrap();
-    assert_eq!(custom_unspaced, custom_commented);
+    assert_ne!(custom_unspaced, custom_commented);
+    assert_ne!(custom_commented, custom_spaced);
     assert_ne!(custom_unspaced, custom_spaced);
-    assert_ne!(custom_empty, custom_space);
+    assert_eq!(custom_empty, custom_space);
+    assert_eq!(
+        custom_commented.value.author_custom_text().as_deref(),
+        Some("1px/*c*/+2px")
+    );
+    assert_eq!(
+        custom_commented.value.raw_custom_text(),
+        custom_unspaced.value.raw_custom_text()
+    );
     assert_eq!(
         custom_spaced.value.raw_custom_text().as_deref(),
         Some("1px + 2px")
+    );
+    assert_eq!(
+        zenui_css::lexer::tokenize(&custom_commented.value.raw_custom_text().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect::<Vec<_>>(),
+        zenui_css::lexer::tokenize("1px+2px")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        parse_value(&format!(
+            "calc({})",
+            custom_commented.value.raw_custom_text().unwrap()
+        ))
+        .is_err()
     );
     assert_eq!(
         zenui_css::lexer::tokenize(&custom_unspaced.value.raw_custom_text().unwrap())
@@ -744,7 +783,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     let space_only = Decl::try_from_parsed(&parse_inline_style("--x: ;").unwrap()[0]).unwrap();
     assert_eq!(empty_imp.value, empty_plain.value);
     assert_eq!(empty_imp.value, Value::Empty);
-    assert_ne!(empty_imp.value, space_only.value);
+    assert_eq!(empty_imp.value, space_only.value);
     assert!(empty_imp.important);
 
     let nonempty_imp =
@@ -1134,7 +1173,6 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         // 禁止 `<number> + <percentage>`
         "opacity: calc(50% + 0.5)",
         "scale: calc(100% + 1)",
-        "opacity: min(50%, 0.5)",
         "transform: scale(calc(1 + 10%))",
         // `flex` 非法前置无单位 `0` / 数值 `calc()` 基底
         "flex: 0 1 1",
@@ -1191,6 +1229,12 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             check_decl(bad_cross_unit)
         );
     }
+    // `min(50%, 0.5)` 在解析期即因 `<percentage>` 与 `<number>` 量纲不兼容被拒绝。
+    assert!(parse_inline_style("opacity: min(50%, 0.5)").is_err());
+    assert!(
+        CompiledSheet::parse_css(".x { opacity: min(50%, 0.5); }", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
 
     for ok_grid_and_calc in [
         "opacity: calc(10%)",

@@ -8,9 +8,9 @@ use crate::digest::sha256_hex;
 /// 全部表：文件名、入库内容、来源文件、来源文件的 sha256、入库内容的 sha256。
 ///
 /// 来源是 `packages/tailwindcss/…` 时指钉住 commit 里的 git blob；
-/// `reference-vectors.tsv`、`static-utilities.tsv` 与 `utility-parity-vectors.tsv`
-/// 的来源是 npm 包的构建产物，摘要为产物文件的摘要。
-const TABLES: [(&str, &str, &str, &str, &str); 14] = [
+/// `reference-vectors.tsv`、`static-utilities.tsv`、`utility-parity-vectors.tsv`
+/// 与 `variant-parity-vectors.tsv` 的来源是 npm 包的构建产物，摘要为产物文件的摘要。
+const TABLES: [(&str, &str, &str, &str, &str); 15] = [
     (
         "property-order.tsv",
         PROPERTY_ORDER,
@@ -108,6 +108,13 @@ const TABLES: [(&str, &str, &str, &str, &str); 14] = [
         "npm:tailwindcss@4.3.5/dist/lib.mjs",
         "9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9",
         "a8d334afd5806ea3453ec6a32f7827a87731b725cc880c7837847f2ef2933f74",
+    ),
+    (
+        "variant-parity-vectors.tsv",
+        VARIANT_PARITY_VECTORS,
+        "npm:tailwindcss@4.3.5/dist/lib.mjs",
+        "9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9",
+        "7c40d9c0e4638c0e38a1326468edc8094c054834f1f7733e6f660e0c4b7bef0b",
     ),
 ];
 

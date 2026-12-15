@@ -1,0 +1,797 @@
+//! 阴影、滤镜与字体特性长手求值辅助（带 `currentColor` 符号继承模板保留）。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use zenui_css::value::{CssValue, ListSeparator};
+
+use super::calc_eval::{
+    CalcContext, EvalQty, css_clamp_f64, eval_angle_deg_f64, eval_css_qty, eval_length_px,
+    format_css_number, format_css_px,
+};
+use super::color_eval::{ColorEvalCtx, eval_css_color};
+use super::computed::{BoxShadowLayer, TextShadowLayer};
+use super::resolve_apply_eval::{eval_integer, eval_lp};
+use super::resolve_current_color::single_color_current_color_template;
+use super::resolve_custom::escape_css_string_literal;
+use super::shorthand::serialize_css_value_raw;
+use super::types::{FixedPx, LengthPercentage};
+
+pub(crate) type EvaluatedBoxShadow = (Option<Arc<[BoxShadowLayer]>>, String, Option<String>);
+pub(crate) type EvaluatedTextShadow = (Option<Arc<[TextShadowLayer]>>, String, Option<String>);
+
+pub(crate) fn eval_box_shadow(
+    value: &CssValue,
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<EvaluatedBoxShadow> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some((None, "none".to_owned(), None));
+    }
+    let raw_layers = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    let mut texts = Vec::with_capacity(raw_layers.len());
+    let mut tmpl_texts = Vec::with_capacity(raw_layers.len());
+    let mut has_cc = false;
+    for layer in raw_layers {
+        let tokens = match layer {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let mut inset = false;
+        let mut lengths: Vec<(f64, bool)> = Vec::new();
+        let mut color = None;
+        let mut color_tok: Option<&CssValue> = None;
+        let mut len_ended = false;
+        for tok in tokens {
+            if matches!(tok, CssValue::Ident(s) if s.eq_ignore_ascii_case("inset")) {
+                if inset {
+                    return None;
+                }
+                inset = true;
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
+            } else if let Some(px) = eval_length_px(tok, ctx) {
+                if len_ended {
+                    return None;
+                }
+                lengths.push((px, matches!(tok, CssValue::Calc(_))));
+            } else if color.is_none()
+                && let Some(c) = eval_css_color(tok, color_ctx)
+            {
+                color = Some(c);
+                color_tok = Some(tok);
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
+            } else {
+                return None;
+            }
+        }
+        if lengths.len() < 2 || lengths.len() > 4 {
+            return None;
+        }
+        let ox = lengths[0].0;
+        let oy = lengths[1].0;
+        let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
+        let spread = lengths.get(3).map_or(0.0, |(v, _)| *v);
+        if blur_raw < 0.0 && !blur_is_calc {
+            return None;
+        }
+        let blur = blur_raw.max(0.0);
+        let resolved_color = color.unwrap_or(color_ctx.current_color);
+        let color_tmpl = match color_tok {
+            None => {
+                has_cc = true;
+                Some("currentcolor".to_owned())
+            }
+            Some(tok) => {
+                let t = single_color_current_color_template(tok, color_ctx);
+                if t.is_some() {
+                    has_cc = true;
+                }
+                t
+            }
+        };
+        layers.push(BoxShadowLayer {
+            inset,
+            offset_x: FixedPx::from_f64_px(ox),
+            offset_y: FixedPx::from_f64_px(oy),
+            blur_radius: FixedPx::from_f64_px(blur),
+            spread_radius: FixedPx::from_f64_px(spread),
+            color: resolved_color.to_rgba8(),
+        });
+        let geom = format!(
+            "{} {} {} {}{}",
+            format_css_px(ox),
+            format_css_px(oy),
+            format_css_px(blur),
+            format_css_px(spread),
+            if inset { " inset" } else { "" }
+        );
+        let resolved_str = resolved_color.to_css_string();
+        texts.push(format!("{resolved_str} {geom}"));
+        let tmpl_col = color_tmpl.unwrap_or(resolved_str);
+        tmpl_texts.push(format!("{tmpl_col} {geom}"));
+    }
+    let tmpl = has_cc.then(|| tmpl_texts.join(", "));
+    Some((Some(Arc::from(layers)), texts.join(", "), tmpl))
+}
+
+pub(crate) fn eval_text_shadow(
+    value: &CssValue,
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<EvaluatedTextShadow> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some((None, "none".to_owned(), None));
+    }
+    let raw_layers = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    let mut texts = Vec::with_capacity(raw_layers.len());
+    let mut tmpl_texts = Vec::with_capacity(raw_layers.len());
+    let mut has_cc = false;
+    for layer in raw_layers {
+        let tokens = match layer {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let mut lengths: Vec<(f64, bool)> = Vec::new();
+        let mut color = None;
+        let mut color_tok: Option<&CssValue> = None;
+        let mut len_ended = false;
+        for tok in tokens {
+            if let Some(px) = eval_length_px(tok, ctx) {
+                if len_ended {
+                    return None;
+                }
+                lengths.push((px, matches!(tok, CssValue::Calc(_))));
+            } else if color.is_none()
+                && let Some(c) = eval_css_color(tok, color_ctx)
+            {
+                color = Some(c);
+                color_tok = Some(tok);
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
+            } else {
+                return None;
+            }
+        }
+        if lengths.len() < 2 || lengths.len() > 3 {
+            return None;
+        }
+        let ox = lengths[0].0;
+        let oy = lengths[1].0;
+        let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
+        if blur_raw < 0.0 && !blur_is_calc {
+            return None;
+        }
+        let blur = blur_raw.max(0.0);
+        let resolved_color = color.unwrap_or(color_ctx.current_color);
+        let color_tmpl = match color_tok {
+            None => {
+                has_cc = true;
+                Some("currentcolor".to_owned())
+            }
+            Some(tok) => {
+                let t = single_color_current_color_template(tok, color_ctx);
+                if t.is_some() {
+                    has_cc = true;
+                }
+                t
+            }
+        };
+        layers.push(TextShadowLayer {
+            offset_x: FixedPx::from_f64_px(ox),
+            offset_y: FixedPx::from_f64_px(oy),
+            blur_radius: FixedPx::from_f64_px(blur),
+            color: resolved_color.to_rgba8(),
+        });
+        let geom = format!(
+            "{} {} {}",
+            format_css_px(ox),
+            format_css_px(oy),
+            format_css_px(blur)
+        );
+        let resolved_str = resolved_color.to_css_string();
+        texts.push(format!("{resolved_str} {geom}"));
+        let tmpl_col = color_tmpl.unwrap_or(resolved_str);
+        tmpl_texts.push(format!("{tmpl_col} {geom}"));
+    }
+    let tmpl = has_cc.then(|| tmpl_texts.join(", "));
+    Some((Some(Arc::from(layers)), texts.join(", "), tmpl))
+}
+
+pub(crate) fn eval_filter_list(
+    value: &CssValue,
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<(String, Option<String>)> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some(("none".to_owned(), None));
+    }
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut out = Vec::new();
+    let mut tmpl_out = Vec::new();
+    let mut has_cc = false;
+    for item in items {
+        let CssValue::Function { name, args } = item else {
+            return None;
+        };
+        let lower = name.to_ascii_lowercase();
+        let empty_args = args.is_empty() || matches!(args.as_slice(), [CssValue::Empty]);
+        let (formatted, tmpl_item) = match lower.as_str() {
+            "blur" => {
+                let s = if empty_args {
+                    "blur(0px)".to_owned()
+                } else if args.len() == 1 {
+                    let arg = &args[0];
+                    let is_calc = matches!(arg, CssValue::Calc(_));
+                    let px = eval_length_px(arg, ctx)?;
+                    if px < 0.0 && !is_calc {
+                        return None;
+                    }
+                    format!("blur({})", format_css_px(px.max(0.0)))
+                } else {
+                    return None;
+                };
+                (s.clone(), s)
+            }
+            "brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate"
+            | "sepia" => {
+                let s = if empty_args {
+                    format!("{lower}(1)")
+                } else if args.len() == 1 {
+                    let arg = &args[0];
+                    let is_calc = matches!(arg, CssValue::Calc(_));
+                    let num = match eval_css_qty(arg, ctx)? {
+                        EvalQty::Number(n) => n,
+                        EvalQty::Percent(p) => p / 100.0,
+                        _ => return None,
+                    };
+                    if num < 0.0 && !is_calc {
+                        return None;
+                    }
+                    let clamped =
+                        if matches!(lower.as_str(), "grayscale" | "invert" | "opacity" | "sepia") {
+                            css_clamp_f64(num, 0.0, 1.0)
+                        } else if num.is_nan() || num <= 0.0 {
+                            0.0
+                        } else {
+                            num
+                        };
+                    format!("{lower}({})", format_css_number(clamped))
+                } else {
+                    return None;
+                };
+                (s.clone(), s)
+            }
+            "hue-rotate" => {
+                let s = if empty_args {
+                    "hue-rotate(0deg)".to_owned()
+                } else if args.len() == 1 {
+                    let arg = &args[0];
+                    let deg = eval_angle_deg_f64(arg, ctx, true)?;
+                    format!("hue-rotate({}deg)", format_css_number(deg))
+                } else {
+                    return None;
+                };
+                (s.clone(), s)
+            }
+            "drop-shadow" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let tokens = match &args[0] {
+                    CssValue::List {
+                        separator: ListSeparator::Space,
+                        items,
+                    } => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                let mut lengths: Vec<(f64, bool)> = Vec::new();
+                let mut color = None;
+                let mut color_tok: Option<&CssValue> = None;
+                let mut len_ended = false;
+                for tok in tokens {
+                    if let Some(px) = eval_length_px(tok, ctx) {
+                        if len_ended {
+                            return None;
+                        }
+                        lengths.push((px, matches!(tok, CssValue::Calc(_))));
+                    } else if color.is_none()
+                        && let Some(c) = eval_css_color(tok, color_ctx)
+                    {
+                        color = Some(c);
+                        color_tok = Some(tok);
+                        if !lengths.is_empty() {
+                            len_ended = true;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                if lengths.len() < 2 || lengths.len() > 3 {
+                    return None;
+                }
+                let col = color.unwrap_or(color_ctx.current_color);
+                let color_tmpl = match color_tok {
+                    None => {
+                        has_cc = true;
+                        Some("currentcolor".to_owned())
+                    }
+                    Some(tok) => {
+                        let t = single_color_current_color_template(tok, color_ctx);
+                        if t.is_some() {
+                            has_cc = true;
+                        }
+                        t
+                    }
+                };
+                let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
+                if blur_raw < 0.0 && !blur_is_calc {
+                    return None;
+                }
+                let geom = format!(
+                    "{} {} {}",
+                    format_css_px(lengths[0].0),
+                    format_css_px(lengths[1].0),
+                    format_css_px(blur_raw.max(0.0))
+                );
+                let resolved_col = col.to_css_string();
+                let tmpl_col = color_tmpl.unwrap_or_else(|| resolved_col.clone());
+                (
+                    format!("drop-shadow({resolved_col} {geom})"),
+                    format!("drop-shadow({tmpl_col} {geom})"),
+                )
+            }
+            "url" if args.len() == 1 => {
+                let s = serialize_css_value_raw(item);
+                (s.clone(), s)
+            }
+            _ => return None,
+        };
+        out.push(formatted);
+        tmpl_out.push(tmpl_item);
+    }
+    if out.is_empty() {
+        Some(("none".to_owned(), None))
+    } else {
+        Some((out.join(" "), has_cc.then(|| tmpl_out.join(" "))))
+    }
+}
+
+pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
+    match item {
+        CssValue::String(s) => s.clone(),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items
+            .iter()
+            .filter_map(|v| match v {
+                CssValue::String(s) => Some(std::borrow::Cow::Borrowed(s.as_str())),
+                other => super::value::extract_ident_text(other),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => {
+            if let Some(s) = super::value::extract_ident_text(other) {
+                s.into_owned()
+            } else {
+                zenui_css::lexer::trim_css_ascii_ws(&serialize_css_value_raw(other))
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_owned()
+            }
+        }
+    }
+}
+
+pub(crate) fn is_generic_font_family(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "emoji"
+            | "math"
+            | "fangsong"
+            | "-apple-system"
+            | "blinkmacsystemfont"
+    )
+}
+
+pub(crate) fn is_predefined_list_style_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "none"
+            | "disc"
+            | "circle"
+            | "square"
+            | "decimal"
+            | "decimal-leading-zero"
+            | "lower-roman"
+            | "upper-roman"
+            | "lower-greek"
+            | "lower-latin"
+            | "upper-latin"
+            | "armenian"
+            | "georgian"
+            | "lower-alpha"
+            | "upper-alpha"
+            | "disclosure-open"
+            | "disclosure-closed"
+            | "cjk-decimal"
+            | "hiragana"
+            | "katakana"
+            | "hiragana-iroha"
+            | "katakana-iroha"
+            | "korean-hangul-formal"
+            | "simp-chinese-informal"
+            | "trad-chinese-informal"
+    )
+}
+
+pub(crate) fn is_opentype_tag(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
+pub(crate) fn eval_font_feature_settings(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let entries = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    // CSS Fonts 4：重复 OpenType 特性标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。
+    let mut rendered: BTreeMap<&str, String> = BTreeMap::new();
+    for entry in entries {
+        let parts = match entry {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let CssValue::String(tag) = parts.first()? else {
+            return None;
+        };
+        if !is_opentype_tag(tag) {
+            return None;
+        }
+        let quoted = escape_css_string_literal(tag);
+        let formatted = match parts.len() {
+            1 => quoted,
+            2 => match &parts[1] {
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => quoted,
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => format!("{quoted} 0"),
+                other => {
+                    let is_calc = matches!(other, CssValue::Calc(_));
+                    let n = eval_integer(other, calc_ctx)?;
+                    if !is_calc && n < 0 {
+                        return None;
+                    }
+                    let n = n.max(0);
+                    if n == 1 {
+                        quoted
+                    } else {
+                        format!("{quoted} {n}")
+                    }
+                }
+            },
+            _ => return None,
+        };
+        rendered.insert(tag.as_str(), formatted);
+    }
+    let joined: Vec<String> = rendered.into_values().collect();
+    Some(Some(Arc::from(joined.join(", ").as_str())))
+}
+
+pub(crate) fn eval_font_variation_settings(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let entries = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    // CSS Fonts 4：重复变体轴标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。
+    let mut rendered: BTreeMap<&str, String> = BTreeMap::new();
+    for entry in entries {
+        let CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } = entry
+        else {
+            return None;
+        };
+        if items.len() != 2 {
+            return None;
+        }
+        let CssValue::String(tag) = &items[0] else {
+            return None;
+        };
+        if !is_opentype_tag(tag) {
+            return None;
+        }
+        let num = eval_css_qty(&items[1], calc_ctx)?.to_number()?;
+        if !num.is_finite() && !matches!(items[1], CssValue::Calc(_)) {
+            return None;
+        }
+        rendered.insert(
+            tag.as_str(),
+            format!(
+                "{} {}",
+                escape_css_string_literal(tag),
+                format_css_number(num)
+            ),
+        );
+    }
+    let joined: Vec<String> = rendered.into_values().collect();
+    Some(Some(Arc::from(joined.join(", ").as_str())))
+}
+
+/// 求值并按 Chrome 规范顺序序列化 `text-indent`：`<length-percentage> [hanging] [each-line]`。
+pub(crate) fn eval_text_indent(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<(LengthPercentage, String)> {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() || items.len() > 3 {
+        return None;
+    }
+    let mut lp_pair: Option<(LengthPercentage, String)> = None;
+    let mut hanging = false;
+    let mut each_line = false;
+    for item in items {
+        if let CssValue::Ident(s) = item {
+            if s.eq_ignore_ascii_case("hanging") {
+                if hanging {
+                    return None;
+                }
+                hanging = true;
+                continue;
+            }
+            if s.eq_ignore_ascii_case("each-line") {
+                if each_line {
+                    return None;
+                }
+                each_line = true;
+                continue;
+            }
+            return None;
+        }
+        if lp_pair.is_some() {
+            return None;
+        }
+        lp_pair = Some(eval_lp(item, calc_ctx, false)?);
+    }
+    let (lp, mut txt) = lp_pair?;
+    if hanging {
+        txt.push_str(" hanging");
+    }
+    if each_line {
+        txt.push_str(" each-line");
+    }
+    Some((lp, txt))
+}
+
+/// 求值并规范序列化 `touch-action`（轴序 `x -> y -> pinch-zoom`，`pan-x pan-y pinch-zoom` 归约为 `manipulation`）。
+pub(crate) fn eval_touch_action(value: &CssValue) -> Option<String> {
+    if let CssValue::Ident(s) = value {
+        let lower = s.to_ascii_lowercase();
+        if matches!(lower.as_str(), "auto" | "none" | "manipulation") {
+            return Some(lower);
+        }
+    }
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let mut pan_x: Option<&'static str> = None;
+    let mut pan_y: Option<&'static str> = None;
+    let mut pinch_zoom = false;
+    for item in items {
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "pan-x" if pan_x.is_none() => pan_x = Some("pan-x"),
+            "pan-left" if pan_x.is_none() => pan_x = Some("pan-left"),
+            "pan-right" if pan_x.is_none() => pan_x = Some("pan-right"),
+            "pan-y" if pan_y.is_none() => pan_y = Some("pan-y"),
+            "pan-up" if pan_y.is_none() => pan_y = Some("pan-up"),
+            "pan-down" if pan_y.is_none() => pan_y = Some("pan-down"),
+            "pinch-zoom" if !pinch_zoom => pinch_zoom = true,
+            _ => return None,
+        }
+    }
+    if pan_x == Some("pan-x") && pan_y == Some("pan-y") && pinch_zoom {
+        return Some("manipulation".to_owned());
+    }
+    let mut parts = Vec::with_capacity(3);
+    if let Some(x) = pan_x {
+        parts.push(x);
+    }
+    if let Some(y) = pan_y {
+        parts.push(y);
+    }
+    if pinch_zoom {
+        parts.push("pinch-zoom");
+    }
+    Some(parts.join(" "))
+}
+
+/// 校验并规范化 CSS Counter Styles 3 `symbols()` 函数（匹配 Chrome 158 规则）：
+/// 仅接受 `<symbols-type>? <string>+`（拒绝 `<image>`）；`alphabetic`/`numeric` 至少需要 2 个字符串，
+/// 其余类型至少需要 1 个字符串；规范序列化小写函数名与类型并省略默认 `symbolic`。
+pub(crate) fn format_canonical_symbols_fn(v: &CssValue) -> Option<String> {
+    let CssValue::Function { name, args } = v else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("symbols") {
+        return None;
+    }
+    let [only] = args.as_slice() else {
+        return None;
+    };
+    let items: &[CssValue] = match only {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        CssValue::List { .. } => return None,
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let (sym_type, min_syms, syms) = if let CssValue::Ident(sys) = &items[0] {
+        let lower = sys.to_ascii_lowercase();
+        match lower.as_str() {
+            "cyclic" | "fixed" => (Some(lower), 1usize, &items[1..]),
+            "symbolic" => (None, 1usize, &items[1..]),
+            "numeric" | "alphabetic" => (Some(lower), 2usize, &items[1..]),
+            _ => return None,
+        }
+    } else {
+        (None, 1usize, items)
+    };
+    if syms.len() < min_syms {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(syms.len() + usize::from(sym_type.is_some()));
+    if let Some(ty) = sym_type {
+        parts.push(ty);
+    }
+    for item in syms {
+        let CssValue::String(s) = item else {
+            return None;
+        };
+        parts.push(escape_css_string_literal(s));
+    }
+    Some(format!("symbols({})", parts.join(" ")))
+}
+
+/// 求值并按 CSS Scroll Snap 1 最短序列化规则规范化 `scroll-snap-align`（相同双值折叠为单值）。
+pub(crate) fn eval_scroll_snap_align(value: &CssValue) -> Option<String> {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let check_kw = |v: &CssValue| -> Option<&'static str> {
+        let CssValue::Ident(s) = v else {
+            return None;
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "none" => Some("none"),
+            "start" => Some("start"),
+            "end" => Some("end"),
+            "center" => Some("center"),
+            _ => None,
+        }
+    };
+    match items {
+        [a] => Some(check_kw(a)?.to_owned()),
+        [a, b] => {
+            let ka = check_kw(a)?;
+            let kb = check_kw(b)?;
+            if ka == kb {
+                Some(ka.to_owned())
+            } else {
+                Some(format!("{ka} {kb}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 求值并按 CSS Overflow 3 规范序序列化 `scrollbar-gutter`（`both-edges stable` -> `stable both-edges`）。
+pub(crate) fn eval_scrollbar_gutter(value: &CssValue) -> Option<String> {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    match items {
+        [CssValue::Ident(s)] if s.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
+        [CssValue::Ident(s)] if s.eq_ignore_ascii_case("stable") => Some("stable".to_owned()),
+        [CssValue::Ident(a), CssValue::Ident(b)]
+            if (a.eq_ignore_ascii_case("stable") && b.eq_ignore_ascii_case("both-edges"))
+                || (a.eq_ignore_ascii_case("both-edges") && b.eq_ignore_ascii_case("stable")) =>
+        {
+            Some("stable both-edges".to_owned())
+        }
+        _ => None,
+    }
+}

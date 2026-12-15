@@ -1,0 +1,356 @@
+//! [`ElementTree`](super::facts::ElementTree) 的惰性 O(N) 关系与容器元数据索引。
+//!
+//! 由于 `ElementTree::add_node` 严格保证父节点下标小于子节点下标（拓扑自顶向下顺序），
+//! 冻结树上的单次前向迭代即可在 O(N) 时间内建立全部兄弟类型序号、`:scope`/`:lang()`/`:dir()`
+//! 继承结果以及最近 inline/block/具名容器链，将全树 resolve 期间的全部祖先与兄弟扫描降为 O(1)。
+
+use std::collections::HashMap;
+
+use super::facts::{ContainerTypeFact, NodeFacts, NodeId, PseudoStateFlags, TreeNode};
+use super::types::CascadeDirection;
+
+/// 节点 class 数量达到该阈值时建立排序下标/字节区间索引，将高频 `.class` 匹配从 O(K) 降至 O(log K)。
+pub(crate) const CLASS_INDEX_THRESHOLD: usize = 16;
+
+/// 零字符串复制的排序 class 索引：分别覆盖 `NodeFacts.classes` 与显式 `attrs["class"]` 两种事实源。
+#[derive(Debug)]
+pub(crate) enum ClassIndex {
+    /// 指向 `NodeFacts.classes` 的按字典序排列下标。
+    VecIndices(Vec<usize>),
+    /// 指向 `NodeFacts.attrs["class"]` 的按字典序排列 ASCII 空白分词字节区间。
+    AttrSpans(Vec<(usize, usize)>),
+}
+
+fn collect_attr_class_spans(raw: &str) -> Vec<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if start < i {
+            spans.push((start, i));
+        }
+    }
+    spans
+}
+
+/// 为大 class 集合构建零字符串复制的排序索引（显式 `attrs["class"]` 优先于 `NodeFacts.classes`）。
+pub(crate) fn build_class_index_for_node(node: &NodeFacts) -> Option<ClassIndex> {
+    if let Some(raw) = node.attrs.get("class") {
+        let mut spans = collect_attr_class_spans(raw);
+        if spans.len() < CLASS_INDEX_THRESHOLD {
+            return None;
+        }
+        spans.sort_unstable_by(|&(s1, e1), &(s2, e2)| raw[s1..e1].cmp(&raw[s2..e2]));
+        return Some(ClassIndex::AttrSpans(spans));
+    }
+    if node.classes.len() < CLASS_INDEX_THRESHOLD {
+        return None;
+    }
+    let mut indices: Vec<usize> = (0..node.classes.len()).collect();
+    indices.sort_unstable_by(|&a, &b| node.classes[a].as_str().cmp(node.classes[b].as_str()));
+    Some(ClassIndex::VecIndices(indices))
+}
+
+/// 借助可选排序索引检查 `node` 的有效 class 集合是否包含 `target`。
+pub(crate) fn has_class_for_node(
+    node: &NodeFacts,
+    index: Option<&ClassIndex>,
+    target: &str,
+) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    match index {
+        Some(ClassIndex::AttrSpans(spans)) => node.attrs.get("class").is_some_and(|raw| {
+            spans
+                .binary_search_by(|&(s, e)| raw[s..e].cmp(target))
+                .is_ok()
+        }),
+        Some(ClassIndex::VecIndices(sorted)) => sorted
+            .binary_search_by(|&idx| node.classes[idx].as_str().cmp(target))
+            .is_ok(),
+        None => node.has_class(target),
+    }
+}
+
+/// 单棵 [`ElementTree`](super::facts::ElementTree) 的只读 O(1) 关系索引快照。
+#[derive(Debug)]
+pub(crate) struct TreeIndex {
+    /// 每个节点在同父同 ASCII 小写标签兄弟中的 `(1-based 位置, 总数)`。
+    type_pos: Vec<(usize, usize)>,
+    /// 节点自身或任一祖先是否带有 `PseudoStateFlags::SCOPE`。
+    has_scope_chain: Vec<bool>,
+    /// 节点自身或最近祖先声明非空 HTML `lang` 的节点 ID（显式 `lang=""` 重置为 `None`；无命名空间 HTML `xml:lang` 不参与 `:lang()`）。
+    resolved_lang_node: Vec<Option<NodeId>>,
+    /// 节点自身或最近祖先声明的 `NodeFacts.direction` / `dir` 方向提示。
+    resolved_dir: Vec<Option<CascadeDirection>>,
+    /// 节点按 HTML `contenteditable` 继承语义解析出的可编辑状态（`""`/`"true"`/`"plaintext-only"` 启用，`"false"` 阻断继承，非法值继续继承）。
+    resolved_contenteditable: Vec<bool>,
+    /// 节点是否处于已禁用 `<fieldset disabled>` 后代中且不在其首个直接 `<legend>` 子节点内。
+    disabled_by_fieldset: Vec<bool>,
+    /// 最近严格祖先中的 inline-size / size 容器节点。
+    nearest_inline_container: Vec<Option<NodeId>>,
+    /// 最近严格祖先中的 size 容器节点（支持 block 轴容器查询）。
+    nearest_block_container: Vec<Option<NodeId>>,
+    /// 最近严格祖先中的任意非 `Normal` 容器节点。
+    nearest_any_container: Vec<Option<NodeId>>,
+    /// 最近严格祖先中带非空 `container_names` 的非 `Normal` 容器节点（用于跳过所有非具名或仅样式祖先）。
+    nearest_named_container: Vec<Option<NodeId>>,
+    /// 最近严格祖先中带非空 `container_names` 的任意容器节点（含 `Normal`，用于纯具名 `@container foo` 查询）。
+    nearest_named_any_container: Vec<Option<NodeId>>,
+    /// 每个大 class 列表节点的排序索引（低于阈值保持 `None`）。
+    class_indices: Vec<Option<ClassIndex>>,
+}
+
+fn single_node_dir(facts: &NodeFacts) -> Option<CascadeDirection> {
+    if let Some(dir) = facts.direction {
+        return Some(dir);
+    }
+    let attr_dir = facts.raw_attr("dir")?;
+    if attr_dir.eq_ignore_ascii_case("rtl") {
+        Some(CascadeDirection::Rtl)
+    } else if attr_dir.eq_ignore_ascii_case("ltr") {
+        Some(CascadeDirection::Ltr)
+    } else {
+        None
+    }
+}
+
+fn single_node_lang_attr(facts: &NodeFacts) -> Option<&str> {
+    facts.raw_attr("lang")
+}
+
+/// 解析单节点 `contenteditable` 属性的显式覆盖值：`None` 表示缺失或非法值（需向祖先继承）。
+pub(crate) fn single_node_contenteditable(facts: &NodeFacts) -> Option<bool> {
+    let raw = facts.raw_attr("contenteditable")?;
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("plaintext-only")
+    {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_disabled_fieldset(facts: &NodeFacts) -> bool {
+    facts.tag.eq_ignore_ascii_case("fieldset")
+        && (facts.raw_attr("disabled").is_some()
+            || facts.states.contains(PseudoStateFlags::DISABLED))
+}
+
+impl TreeIndex {
+    /// 以单次 O(N) 自顶向下迭代为完整 `nodes` 切片构建索引。
+    pub(crate) fn build(nodes: &[TreeNode]) -> Self {
+        let len = nodes.len();
+        let mut type_pos = vec![(1usize, 1usize); len];
+        let mut has_scope_chain = vec![false; len];
+        let mut resolved_lang_node = vec![None; len];
+        let mut resolved_dir = vec![None; len];
+        let mut resolved_contenteditable = vec![false; len];
+        let mut disabled_by_fieldset = vec![false; len];
+        let mut first_legend_child: Vec<Option<NodeId>> = vec![None; len];
+        let mut nearest_inline_container = vec![None; len];
+        let mut nearest_block_container = vec![None; len];
+        let mut nearest_any_container = vec![None; len];
+        let mut nearest_named_container = vec![None; len];
+        let mut nearest_named_any_container = vec![None; len];
+        let mut class_indices = Vec::with_capacity(len);
+
+        let mut tag_counts: HashMap<String, usize> = HashMap::new();
+        let mut tag_seen: HashMap<String, usize> = HashMap::new();
+
+        for (i, node) in nodes.iter().enumerate() {
+            let parent_idx = node.parent.map(NodeId::index);
+            class_indices.push(build_class_index_for_node(&node.facts));
+
+            let own_scope = node.facts.states.contains(PseudoStateFlags::SCOPE);
+            has_scope_chain[i] = own_scope || parent_idx.is_some_and(|p| has_scope_chain[p]);
+
+            resolved_lang_node[i] = if let Some(val) = single_node_lang_attr(&node.facts) {
+                (!val.is_empty()).then_some(NodeId::from_index(i))
+            } else {
+                parent_idx.and_then(|p| resolved_lang_node[p])
+            };
+
+            resolved_dir[i] =
+                single_node_dir(&node.facts).or_else(|| parent_idx.and_then(|p| resolved_dir[p]));
+
+            resolved_contenteditable[i] = match single_node_contenteditable(&node.facts) {
+                Some(v) => v,
+                None => parent_idx.is_some_and(|p| resolved_contenteditable[p]),
+            };
+
+            if is_disabled_fieldset(&node.facts) {
+                first_legend_child[i] = node.children.iter().copied().find(|&child| {
+                    nodes
+                        .get(child.index())
+                        .is_some_and(|cn| cn.facts.tag.eq_ignore_ascii_case("legend"))
+                });
+            }
+
+            if let Some(p) = parent_idx {
+                let p_id = NodeId::from_index(p);
+                let pf = &nodes[p].facts;
+                disabled_by_fieldset[i] = disabled_by_fieldset[p]
+                    || (is_disabled_fieldset(pf)
+                        && first_legend_child[p] != Some(NodeId::from_index(i)));
+                let p_ct = pf.container_type;
+                nearest_inline_container[i] = if matches!(
+                    p_ct,
+                    ContainerTypeFact::InlineSize | ContainerTypeFact::Size
+                ) {
+                    Some(p_id)
+                } else {
+                    nearest_inline_container[p]
+                };
+                nearest_block_container[i] = if p_ct == ContainerTypeFact::Size {
+                    Some(p_id)
+                } else {
+                    nearest_block_container[p]
+                };
+                nearest_any_container[i] = if p_ct != ContainerTypeFact::Normal {
+                    Some(p_id)
+                } else {
+                    nearest_any_container[p]
+                };
+                nearest_named_container[i] =
+                    if p_ct != ContainerTypeFact::Normal && !pf.container_names.is_empty() {
+                        Some(p_id)
+                    } else {
+                        nearest_named_container[p]
+                    };
+                nearest_named_any_container[i] = if !pf.container_names.is_empty() {
+                    Some(p_id)
+                } else {
+                    nearest_named_any_container[p]
+                };
+            }
+
+            // 为每个父节点的直接子集一次性计算同标签兄弟的 `(1-based idx, total)`。
+            if !node.children.is_empty() {
+                if node.children.len() == 1 {
+                    let only = node.children[0].index();
+                    if only < len {
+                        type_pos[only] = (1, 1);
+                    }
+                } else {
+                    tag_counts.clear();
+                    tag_seen.clear();
+                    for &child in &node.children {
+                        if let Some(cn) = nodes.get(child.index()) {
+                            let key = cn.facts.tag.to_ascii_lowercase();
+                            *tag_counts.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                    for &child in &node.children {
+                        if let Some(cn) = nodes.get(child.index()) {
+                            let key = cn.facts.tag.to_ascii_lowercase();
+                            let total = tag_counts.get(&key).copied().unwrap_or(1);
+                            let entry = tag_seen.entry(key).or_insert(0);
+                            *entry += 1;
+                            type_pos[child.index()] = (*entry, total);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            type_pos,
+            has_scope_chain,
+            resolved_lang_node,
+            resolved_dir,
+            resolved_contenteditable,
+            disabled_by_fieldset,
+            nearest_inline_container,
+            nearest_block_container,
+            nearest_any_container,
+            nearest_named_container,
+            nearest_named_any_container,
+            class_indices,
+        }
+    }
+
+    pub(crate) fn has_class(&self, id: NodeId, node: &NodeFacts, target: &str) -> bool {
+        let idx = self.class_indices.get(id.index()).and_then(Option::as_ref);
+        has_class_for_node(node, idx, target)
+    }
+
+    pub(crate) fn type_position(&self, id: NodeId) -> Option<(usize, usize)> {
+        self.type_pos.get(id.index()).copied()
+    }
+
+    pub(crate) fn has_scope_chain(&self, id: NodeId) -> bool {
+        self.has_scope_chain
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn resolved_lang_node(&self, id: NodeId) -> Option<NodeId> {
+        self.resolved_lang_node.get(id.index()).copied().flatten()
+    }
+
+    pub(crate) fn resolved_dir(&self, id: NodeId) -> Option<CascadeDirection> {
+        self.resolved_dir.get(id.index()).copied().flatten()
+    }
+
+    pub(crate) fn resolved_contenteditable(&self, id: NodeId) -> bool {
+        self.resolved_contenteditable
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn disabled_by_fieldset(&self, id: NodeId) -> bool {
+        self.disabled_by_fieldset
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn nearest_inline_container(&self, id: NodeId) -> Option<NodeId> {
+        self.nearest_inline_container
+            .get(id.index())
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn nearest_block_container(&self, id: NodeId) -> Option<NodeId> {
+        self.nearest_block_container
+            .get(id.index())
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn nearest_any_container(&self, id: NodeId) -> Option<NodeId> {
+        self.nearest_any_container
+            .get(id.index())
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn nearest_named_container(&self, id: NodeId) -> Option<NodeId> {
+        self.nearest_named_container
+            .get(id.index())
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn nearest_named_any_container(&self, id: NodeId) -> Option<NodeId> {
+        self.nearest_named_any_container
+            .get(id.index())
+            .copied()
+            .flatten()
+    }
+}

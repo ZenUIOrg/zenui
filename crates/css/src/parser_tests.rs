@@ -436,7 +436,7 @@ fn rejects_invalid_at_rules_colors_and_selectors() {
     assert!(parse_value("rgb(255 / 0.5)").is_err());
     assert!(matches!(
         parse_value("rgb(var(--ch) / 0.5)").unwrap(),
-        CssValue::Function { name, .. } if name == "rgb"
+        CssValue::Function { ref name, .. } if name == "rgb"
     ));
     assert!(parse_value("oklch(0.5 / 0.2)").is_err());
     assert!(parse_value("rgb(255, , 0)").is_err());
@@ -622,28 +622,28 @@ fn parse_css_tokens_raw_string_preserves_backslash_before_newline() {
 }
 
 #[test]
-fn full_cascade_rejects_unrecognized_nested_at_rules() {
-    assert!(
-        parse_stylesheet(
-            ".a { @unknown { color: red; } }",
-            SelectorProfile::FullCascade
-        )
-        .is_err()
-    );
-    assert!(
-        parse_stylesheet(
-            ".a { @charset \"utf-8\"; color: red; }",
-            SelectorProfile::FullCascade
-        )
-        .is_err()
-    );
-    assert!(
-        parse_stylesheet(
-            ".a { @starting-style foo { color: red; } }",
-            SelectorProfile::FullCascade
-        )
-        .is_err()
-    );
+fn full_cascade_recovers_unrecognized_nested_at_rules_while_restricted_rejects() {
+    for (css, expected_props) in [
+        (".a { @unknown { color: red; } }", &[][..]),
+        (".a { @charset \"utf-8\"; color: red; }", &["color"][..]),
+        (
+            ".a { @starting-style foo { color: red; } padding-top: 4px; }",
+            &["padding-top"][..],
+        ),
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).unwrap();
+        let [ParsedRule::Style { declarations, .. }] = sheet.rules.as_slice() else {
+            panic!("expected host style rule for `{css}`");
+        };
+        let got: Vec<&str> = declarations.iter().map(|d| d.property.as_str()).collect();
+        assert_eq!(got, expected_props);
+    }
+    for bad in [
+        "@starting-style foo { .a { color: red; } }",
+        "@unknown { .a { color: red; } }",
+    ] {
+        assert!(parse_stylesheet(bad, SelectorProfile::Restricted).is_err());
+    }
     // 注释在嵌套 `@starting-style` 中与顶层一致允许存在。
     assert!(
         parse_stylesheet(
@@ -808,10 +808,10 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
         r"selector(.\31 x)",
     ] {
         let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
-        let SupportsCondition::Selector(rendered) = cond else {
+        let SupportsCondition::Selector(rendered) = &cond else {
             panic!("expected selector condition for `{raw}`");
         };
-        let reparsed = parse_selector_list(&rendered, SelectorProfile::Restricted)
+        let reparsed = parse_selector_list(rendered, SelectorProfile::Restricted)
             .unwrap_or_else(|e| panic!("failed to reparse `{rendered}` from `{raw}`: {e}"));
         assert_eq!(reparsed.selectors.len(), 1);
     }
@@ -953,7 +953,7 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
         (r"(opacity: 0\45 0)", r"0\45 0"),
     ] {
         let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
-        let SupportsCondition::Declaration { value, .. } = cond else {
+        let SupportsCondition::Declaration { value, .. } = &cond else {
             panic!("expected declaration for `{raw}`");
         };
         assert_eq!(value, expected_val, "round-trip escaped dimension `{raw}`");
@@ -967,11 +967,11 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
     // `\<newline>` / `\<CR>` / `\<FF>` 非法转义经 `render_tokens` 往返仍保留为非法转义。
     for bad_esc in ["selector(.\\\na)", "selector(.\\\ra)", "selector(.\\\x0Ca)"] {
         let cond = parse_supports_condition(bad_esc, SelectorProfile::Restricted).unwrap();
-        let SupportsCondition::Selector(rendered) = cond else {
+        let SupportsCondition::Selector(rendered) = &cond else {
             panic!("expected selector condition for `{bad_esc:?}`");
         };
         assert_eq!(rendered, ".\\\na");
-        assert!(parse_selector_list(&rendered, SelectorProfile::Restricted).is_err());
+        assert!(parse_selector_list(rendered, SelectorProfile::Restricted).is_err());
     }
     let bad_decl_esc =
         parse_supports_condition("(container-name: \\\na)", SelectorProfile::Restricted).unwrap();
@@ -1024,7 +1024,8 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
     assert_eq!(empty_imp[0].value, CssValue::Empty);
 
     let space_only = parse_inline_style("--x: ;").unwrap();
-    assert_eq!(space_only[0].raw_value, " ");
+    assert_eq!(space_only[0].raw_value, "");
+    assert_eq!(space_only[0].value, CssValue::Empty);
     let nonempty_imp = parse_inline_style("--x: 1px !important").unwrap();
     assert_eq!(nonempty_imp[0].raw_value, "1px");
     assert!(nonempty_imp[0].important);
@@ -1074,9 +1075,25 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
         "@layer a . b;",
         "@layer a, b { .x { color: red; } }",
     ] {
+        let recovered = parse_stylesheet(
+            &format!("{bad_layer} .ok {{ color: green; }}"),
+            SelectorProfile::FullCascade,
+        )
+        .unwrap_or_else(|e| panic!("FullCascade must recover after `{bad_layer}`: {e}"));
         assert!(
-            parse_stylesheet(bad_layer, SelectorProfile::FullCascade).is_err(),
-            "`{bad_layer}` must fail to parse"
+            recovered.layer_order.is_empty(),
+            "malformed `{bad_layer}` must not register any layer"
+        );
+        assert_eq!(
+            recovered.rules.len(),
+            1,
+            "malformed `{bad_layer}` must be dropped while preserving `.ok`"
+        );
+    }
+    for bad_single in ["foo bar", "a, b", ".a", "a.", "a..b", "a . b"] {
+        assert!(
+            crate::parser::parse_single_layer_name(bad_single).is_err(),
+            "direct `parse_single_layer_name` must reject `{bad_single}`"
         );
     }
 
@@ -1303,14 +1320,25 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
             "unexpected specificity for `{css}`"
         );
     }
-    for bad_amp in [
-        ".card { ::before& { color: white; } }",
-        ".card { &div { color: white; } }",
+    for (bad_nested_sel, bad_amp) in [
+        (
+            "::before&",
+            ".card { ::before& { color: white; } padding-top: 5px; }",
+        ),
+        ("&div", ".card { &div { color: white; } padding-top: 5px; }"),
     ] {
         assert!(
-            parse_stylesheet(bad_amp, SelectorProfile::FullCascade).is_err(),
-            "`{bad_amp}` must fail to parse"
+            crate::selector::parse_nested_selector_list(bad_nested_sel).is_err(),
+            "direct `parse_nested_selector_list` must reject `{bad_nested_sel}`"
         );
+        let recovered = parse_stylesheet(bad_amp, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("FullCascade must recover `{bad_amp}`: {e}"));
+        assert_eq!(recovered.rules.len(), 1);
+        let ParsedRule::Style { declarations, .. } = &recovered.rules[0] else {
+            panic!("expected host style rule");
+        };
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].property, "padding-top");
     }
     for bad_restricted_amp in [
         "&& { color: red; }",
@@ -1325,28 +1353,9 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
 
     // CSS Nesting Level 1 相对嵌套选择器（`>`/`+`/`~`）与顶层 `&` 脱糖（与 Chrome 158 一致，
     // 顶层 `&` 脱糖为 `:where(:scope)` 且特异度 `(0, 0, 0)`，确保输出 `ParsedSheet` 不残留未解 `&`）。
-    fn compound_has_nesting(c: &crate::selector::CompoundSelector) -> bool {
-        c.simples.iter().any(|s| match s {
-            crate::selector::SimpleSelector::Nesting => true,
-            crate::selector::SimpleSelector::PseudoClass(
-                crate::selector::PseudoClass::Is(list)
-                | crate::selector::PseudoClass::Where(list)
-                | crate::selector::PseudoClass::Not(list),
-            ) => list.iter().any(complex_has_nesting),
-            crate::selector::SimpleSelector::PseudoClass(crate::selector::PseudoClass::Has(
-                rels,
-            )) => rels.iter().any(|r| complex_has_nesting(&r.selector)),
-            _ => false,
-        })
-    }
-    fn complex_has_nesting(sel: &crate::selector::ComplexSelector) -> bool {
-        compound_has_nesting(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_nesting(c))
-    }
     fn sheet_has_unresolved_nesting(sheet: &ParsedSheet) -> bool {
         sheet.rules.iter().any(|r| match r {
-            ParsedRule::Style { selector, .. } => {
-                selector.selectors.iter().any(complex_has_nesting)
-            }
+            ParsedRule::Style { selector, .. } => crate::parser_nesting::list_has_nesting(selector),
             _ => false,
         })
     }

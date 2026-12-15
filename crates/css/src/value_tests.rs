@@ -37,11 +37,25 @@ fn parses_hex_system_and_current_color() {
     assert_eq!(parse_hex_color("11223380"), Some([0x11, 0x22, 0x33, 0x80]));
     assert_eq!(
         parse_value("currentColor").unwrap(),
-        CssValue::Color(CssColor::CurrentColor)
+        CssValue::Color(CssColor::CurrentColor(Some(Box::from("currentColor"))))
+    );
+    assert_eq!(
+        parse_value("currentcolor").unwrap(),
+        CssValue::Color(CssColor::CurrentColor(None))
     );
     assert_eq!(
         parse_value("CanvasText").unwrap(),
-        CssValue::Color(CssColor::System(SystemColor::CanvasText))
+        CssValue::Color(CssColor::System {
+            color: SystemColor::CanvasText,
+            raw: Some(Box::from("CanvasText")),
+        })
+    );
+    assert_eq!(
+        parse_value("canvastext").unwrap(),
+        CssValue::Color(CssColor::System {
+            color: SystemColor::CanvasText,
+            raw: None,
+        })
     );
 }
 
@@ -294,7 +308,7 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
         let parsed =
             parse_value(var_color).unwrap_or_else(|e| panic!("`{var_color}` should parse: {e}"));
         assert!(
-            matches!(parsed, CssValue::Function { name, .. } if name == expected_fn),
+            matches!(parsed, CssValue::Function { ref name, .. } if name == expected_fn),
             "`{var_color}` should preserve symbolic `{expected_fn}()` function"
         );
     }
@@ -511,5 +525,198 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
         "url(foo\\\x0cbar)",
     ] {
         assert!(parse_value(bad_url).is_err(), "`{bad_url:?}` must fail");
+    }
+}
+
+#[test]
+fn check_relative_color_math_fn_resists_deep_and_wide_asts() {
+    use crate::value::{CalcExpr, ColorChannelSlot, ListSeparator, check_relative_color_math_fn};
+
+    let mut deep_paren = CssValue::Ident("r".to_owned());
+    for _ in 0..50_000 {
+        deep_paren = CssValue::ParenBlock(Box::new(deep_paren));
+    }
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[deep_paren],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let mut deep_neg = CalcExpr::Number(1.0);
+    for _ in 0..50_000 {
+        deep_neg = CalcExpr::Neg(Box::new(deep_neg));
+    }
+    assert!(check_relative_color_math_fn(
+        "calc",
+        &[CssValue::Calc(deep_neg)],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let mut deep_add = CalcExpr::Number(1.0);
+    for _ in 0..100 {
+        deep_add = CalcExpr::Add(Box::new(deep_add), Box::new(CalcExpr::Number(1.0)));
+    }
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[CssValue::Calc(deep_add)],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let mut deep_list = CssValue::Ident("r".to_owned());
+    for _ in 0..50_000 {
+        deep_list = CssValue::List {
+            separator: ListSeparator::Space,
+            items: vec![deep_list],
+        };
+    }
+    assert!(check_relative_color_math_fn(
+        "calc",
+        &[deep_list],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let wide = CssValue::List {
+        separator: ListSeparator::Space,
+        items: vec![CssValue::Number(1.0); 50_000],
+    };
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[wide],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let valid_rel = CssValue::List {
+        separator: ListSeparator::Space,
+        items: vec![
+            CssValue::Ident("r".to_owned()),
+            CssValue::Delim('+'),
+            CssValue::Number(0.1),
+        ],
+    };
+    assert!(check_relative_color_math_fn(
+        "calc",
+        &[valid_rel],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let invalid_dim = CssValue::List {
+        separator: ListSeparator::Space,
+        items: vec![
+            CssValue::Ident("r".to_owned()),
+            CssValue::Delim('+'),
+            CssValue::Dimension {
+                value: 10.0,
+                unit: Unit::Px,
+            },
+        ],
+    };
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[invalid_dim],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+}
+
+#[test]
+fn hsl_legacy_comma_flag_preserved_across_parse_clone_and_eq() {
+    let legacy = parse_value("hsl(0, 150%, 75%)").expect("legacy comma hsl");
+    let modern = parse_value("hsl(0 150% 75%)").expect("modern space hsl");
+    assert_ne!(legacy, modern);
+    assert!(matches!(
+        &legacy,
+        CssValue::Color(CssColor::Hsl {
+            legacy_comma: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &modern,
+        CssValue::Color(CssColor::Hsl {
+            legacy_comma: false,
+            ..
+        })
+    ));
+    assert_eq!(legacy.clone(), legacy);
+    assert_eq!(modern.clone(), modern);
+    assert_ne!(legacy.clone(), modern.clone());
+
+    let legacy_a = parse_value("hsla(0, 150%, 75%, 0.5)").expect("legacy comma hsla");
+    let modern_a = parse_value("hsla(0 150% 75% / 0.5)").expect("modern space hsla");
+    assert_ne!(legacy_a, modern_a);
+    assert_eq!(legacy_a.clone(), legacy_a);
+    assert_eq!(modern_a.clone(), modern_a);
+}
+
+#[test]
+fn calc_size_parses_valid_forms_and_rejects_invalid_grammar_and_dimensions() {
+    use crate::value::CalcExpr;
+
+    let ok_cases = [
+        "calc-size(any, 100px)",
+        "calc-size(auto, size + 10px)",
+        "calc-size(AUTO, SIZE * 2)",
+        "calc-size(min-content, size + 50%)",
+        "calc-size(max-content, clamp(none, size, 10rem))",
+        "calc-size(fit-content, min(size, 100px))",
+        "calc-size(stretch, abs(size - 50px))",
+        "calc-size(content, size / 2)",
+        "calc-size(-webkit-fill-available, size)",
+        "calc-size(100px + 50%, size)",
+        "calc-size(-10px, size)",
+        "calc-size(calc(50% + 2rem), size + 1rem)",
+        "calc-size(calc-size(any, 100px), size * 2)",
+        "calc-size(auto, sign(size) * 10px)",
+    ];
+    for input in ok_cases {
+        let val = parse_value(input).unwrap_or_else(|e| panic!("expected `{input}` ok: {e:?}"));
+        assert_eq!(val.clone(), val);
+        assert!(!format!("{val:?}").is_empty());
+        assert!(matches!(
+            &val,
+            CssValue::Function { name, args } if name == "calc-size" && args.len() == 2
+        ));
+    }
+
+    // Verify `CalcExpr::SizeKeyword` round-trips through Clone/Eq/Debug.
+    let sz = CalcExpr::SizeKeyword;
+    assert_eq!(sz.clone(), CalcExpr::SizeKeyword);
+    assert_eq!(format!("{sz:?}"), "SizeKeyword");
+
+    let bad_cases = [
+        "calc-size()",
+        "calc-size(auto)",
+        "calc-size(auto, size, 10px)",
+        "calc-size(, size)",
+        "calc-size(auto, )",
+        "calc-size(any, size)",
+        "calc-size(any, min(size, 10px))",
+        "calc-size(none, size)",
+        "calc-size(contain, size)",
+        "calc-size(fit-content(100px), size)",
+        "calc-size(0, size)",
+        "calc-size(auto, 0)",
+        "calc-size(size, 10px)",
+        "calc-size(auto, size * size)",
+        "calc-size(auto, size / size)",
+        "calc-size(auto, size / 2px)",
+        "calc-size(auto, 100px / size)",
+        "calc-size(auto, size + 10)",
+        "calc-size(auto, -size)",
+        "calc-size(auto, calc-size(auto, size))",
+        "calc(calc-size(auto, size) + 10px)",
+        "calc(size + 10px)",
+    ];
+    for input in bad_cases {
+        assert!(
+            parse_value(input).is_err(),
+            "expected `{input}` to be rejected at parse time"
+        );
     }
 }

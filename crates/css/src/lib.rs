@@ -14,23 +14,47 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod at_rule_container_style;
+mod at_rule_iter;
+mod at_rule_media;
+mod at_rule_supports;
 mod at_rule_tokens;
+#[cfg(test)]
+mod lexer_tests;
 mod named_colors;
+mod parser_decls;
+#[cfg(test)]
+mod parser_dos_keyframes_tests;
+#[cfg(test)]
+mod parser_extra_tests;
 mod parser_nesting;
+#[cfg(test)]
+mod parser_nesting_tests;
+#[cfg(test)]
+mod parser_query_forgiving_tests;
+#[cfg(test)]
+mod parser_recovery_dos_tests;
+mod selector_an_plus_b;
+mod selector_iter;
+mod selector_ns;
 mod value_calc;
 mod value_calc_type;
 mod value_color;
+mod value_color_rel;
+mod value_iter;
+mod value_subst;
 
 pub mod at_rule;
 pub mod lexer;
 pub mod parser;
+pub mod property_syntax;
 pub mod selector;
 pub mod syntax;
 pub mod value;
 
 pub use lexer::{MacroToken, MacroTokenKind, ParseError, Span};
 pub use parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_css_tokens,
+    LayerOrderDecl, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_css_tokens,
     parse_inline_style, parse_stylesheet,
 };
 pub use selector::{SelectorList, SelectorProfile, Specificity};

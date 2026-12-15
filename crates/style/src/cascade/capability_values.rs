@@ -4,7 +4,7 @@
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
 //! 枚举外关键字或类型错误值绕过解析期门禁。
 
-use zenui_css::value::{CssColor, CssValue, ListSeparator};
+use zenui_css::value::{CssValue, CssWideKeyword, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 pub(super) use super::capability_calc::{
@@ -131,10 +131,72 @@ pub(super) fn check_property_value(
     if matches!(prop, StandardProperty::Animation) {
         return check_s01_animation(value, raw_value);
     }
+    // 在 S01 中，若 CSS 初始值本身被门禁排除（`Unsupported` 或 `Deferred`），
+    // 则在解析期阻断静态必落入初始值的 CSS-wide 关键字（`initial`，以及 6 个非继承属性上的
+    // `unset`/`revert`）；上下文相关的 `revert-layer`、`inherit` 与继承属性 `cursor` 的
+    // `unset`/`revert` 在 resolve 期落定后按最终计算值复核。
+    if let CssValue::Wide(kw) = value {
+        let resets_to_initial = matches!(
+            kw,
+            CssWideKeyword::Initial | CssWideKeyword::Unset | CssWideKeyword::Revert
+        );
+        match prop {
+            StandardProperty::Display if resets_to_initial => {
+                return Err(unsupported(
+                    prop_name,
+                    raw_value,
+                    "CSS initial `display` is `inline`, which is unsupported in ZenUI S01; `initial`, `unset`, and `revert` cannot bypass the S01 display gate",
+                    "use `display: flex`, `display: grid`, or `display: none`",
+                ));
+            }
+            StandardProperty::ContainerType | StandardProperty::Container if resets_to_initial => {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S02",
+                    "resetting `container-type` to CSS initial `normal` lands in step S02 (S01 supports `inline-size` and `size`)",
+                    Some("use `inline-size`, `size`, `revert-layer`, or `inherit` in S01"),
+                ));
+            }
+            StandardProperty::Flex if resets_to_initial => {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S02",
+                    "resetting `flex` to CSS initial `0 1 auto` sets `flex-basis: auto`, which lands in step S02",
+                    Some(
+                        "use `flex: 1`, `flex: none`, `revert-layer`, or `flex-grow`/`flex-shrink` in S01",
+                    ),
+                ));
+            }
+            StandardProperty::Cursor if *kw == CssWideKeyword::Initial => {
+                return Err(unsupported(
+                    prop_name,
+                    raw_value,
+                    "CSS initial `cursor` is `auto`, which is outside ZenUI's closed S01 `Cursor` vocabulary",
+                    "use `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`, or `inherit`",
+                ));
+            }
+            StandardProperty::TransitionProperty | StandardProperty::Transition
+                if resets_to_initial =>
+            {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S06",
+                    "resetting `transition-property` to CSS initial `all` lands in step S06",
+                    Some(
+                        "use `transition-property: none`, explicit S01 paint properties, `revert-layer`, or `inherit` in S01",
+                    ),
+                ));
+            }
+            _ => return Ok(()),
+        }
+    }
     // 按 CSS Custom Properties 1 与 parse/resolve 阶段分离契约：
     // 任意 `var(--name[, fallback])` 在解析期均保留为符号引用（即使 fallback 为任意 `<declaration-value>`），
     // 代入后值域校验与计算值阶段失效（IACVT）归属 resolve 阶段。
-    if matches!(value, CssValue::Wide(_) | CssValue::Var { .. }) {
+    if matches!(value, CssValue::Var { .. }) {
         return Ok(());
     }
 
@@ -190,14 +252,25 @@ pub(super) fn check_property_value(
             )
         }
         P::TextWrap | P::TextWrapMode => check_s01_text_wrap(prop_name, value, raw_value),
-        P::TextOverflow => check_keyword_allowlist(
-            prop_name,
-            value,
-            raw_value,
-            &["clip", "ellipsis"],
-            "`text-overflow` only accepts `clip` or `ellipsis`",
-            "use `clip` or `ellipsis`",
-        ),
+        P::TextOverflow => {
+            if matches!(value, CssValue::String(_)) {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S03",
+                    "custom `text-overflow` string rendering lands in step S03",
+                    Some("use `clip` or `ellipsis` in S01"),
+                ));
+            }
+            check_keyword_allowlist(
+                prop_name,
+                value,
+                raw_value,
+                &["clip", "ellipsis"],
+                "`text-overflow` only accepts `clip`, `ellipsis`, or a string",
+                "use `clip` or `ellipsis`",
+            )
+        }
         P::WhiteSpace => check_s01_white_space(value, raw_value),
         P::WordBreak => check_keyword_allowlist(
             prop_name,
@@ -248,6 +321,8 @@ pub(super) fn check_property_value(
                 "end",
                 "flex-start",
                 "flex-end",
+                "flow-start",
+                "flow-end",
                 "baseline",
             ],
             "unsupported `align-items` value in S01",
@@ -263,6 +338,8 @@ pub(super) fn check_property_value(
                 "end",
                 "flex-start",
                 "flex-end",
+                "flow-start",
+                "flow-end",
                 "center",
                 "left",
                 "right",
@@ -284,6 +361,8 @@ pub(super) fn check_property_value(
                 "end",
                 "flex-start",
                 "flex-end",
+                "flow-start",
+                "flow-end",
                 "center",
                 "stretch",
             ],
@@ -400,14 +479,14 @@ pub(super) fn check_property_value(
             }
         }
         P::OutlineColor => {
-            if is_color_value(value) || matches!(as_ident_lower(value).as_deref(), Some("auto")) {
+            if is_color_value(value) {
                 Ok(())
             } else {
                 Err(unsupported(
                     prop_name,
                     raw_value,
-                    "expected a single CSS color value or `auto`",
-                    "use `auto`, a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
+                    "expected a single CSS color value",
+                    "use a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
                 ))
             }
         }
@@ -456,9 +535,11 @@ pub(super) fn check_property_value(
         P::TransitionDuration => check_s01_transition_duration(value, raw_value),
         P::TransitionTimingFunction => check_s01_transition_timing(value, raw_value),
         P::Transition => check_s01_transition_shorthand(value, raw_value),
-        P::GridColumn | P::GridRow => check_s01_grid_placement(prop_name, value, raw_value, true),
+        P::FlexFlow => check_s01_flex_flow(value, raw_value),
+        P::GridArea => check_s01_grid_placement(prop_name, value, raw_value, 3),
+        P::GridColumn | P::GridRow => check_s01_grid_placement(prop_name, value, raw_value, 1),
         P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd => {
-            check_s01_grid_placement(prop_name, value, raw_value, false)
+            check_s01_grid_placement(prop_name, value, raw_value, 0)
         }
         P::GridTemplateColumns | P::GridTemplateRows => {
             check_s01_grid_tracks(prop_name, value, raw_value, true)
@@ -476,17 +557,62 @@ pub(super) fn check_property_value(
     }
 }
 
+fn check_s01_flex_flow(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
+    if matches!(value, CssValue::Var { .. }) {
+        return Ok(());
+    }
+    let Some(items) = space_items(value) else {
+        return Err(unsupported(
+            "flex-flow",
+            raw_value,
+            "invalid `flex-flow` value",
+            "use `<flex-direction>` and/or `<flex-wrap>` (e.g. `column wrap`)",
+        ));
+    };
+    if items.is_empty() || items.len() > 2 {
+        return Err(unsupported(
+            "flex-flow",
+            raw_value,
+            "invalid `flex-flow` value",
+            "use `<flex-direction>` and/or `<flex-wrap>` (e.g. `column wrap`)",
+        ));
+    }
+    let (mut seen_dir, mut seen_wrap) = (false, false);
+    for item in items {
+        if matches!(item, CssValue::Var { .. }) {
+            continue;
+        }
+        match as_ident_lower(item).as_deref() {
+            Some("row" | "row-reverse" | "column" | "column-reverse") if !seen_dir => {
+                seen_dir = true;
+            }
+            Some("nowrap" | "wrap" | "wrap-reverse") if !seen_wrap => {
+                seen_wrap = true;
+            }
+            _ => {
+                return Err(unsupported(
+                    "flex-flow",
+                    raw_value,
+                    "invalid `flex-flow` keyword",
+                    "use `<flex-direction>` (`row`/`column`) and/or `<flex-wrap>` (`nowrap`/`wrap`)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     if let Some(kw) = as_ident_lower(value) {
         if matches!(kw.as_str(), "flex" | "grid" | "none") {
             return Ok(());
         }
-        if matches!(kw.as_str(), "block" | "flow-root") {
+        if matches!(kw.as_str(), "block" | "flow" | "flow-root") {
             return Err(deferred(
                 "display",
                 raw_value,
                 "S02",
-                "`display: block` and `display: flow-root` land with the S02 block-flow box model",
+                "`display: block`, `display: flow`, and `display: flow-root` land with the S02 block-flow box model",
                 Some("use `display: flex`, `display: grid`, or `display: none` in S01"),
             ));
         }
@@ -572,13 +698,7 @@ fn check_s01_container_type(
 /// 提取合法的 `<custom-ident>`（包含被属性无关值解析器归类为命名色/系统色/currentColor 的标识符，
 /// 如 `field`、`canvas`、`mark`、`red`），同时排除 CSS 全局关键字。
 pub(super) fn as_custom_ident_lower(v: &CssValue) -> Option<String> {
-    match v {
-        CssValue::Ident(s) => Some(s.to_ascii_lowercase()),
-        CssValue::Color(CssColor::Named { name, .. }) => Some(name.to_ascii_lowercase()),
-        CssValue::Color(CssColor::System(sys)) => Some(format!("{sys:?}").to_ascii_lowercase()),
-        CssValue::Color(CssColor::CurrentColor) => Some("currentcolor".to_owned()),
-        _ => None,
-    }
+    super::value::extract_ident_text(v).map(|s| s.to_ascii_lowercase())
 }
 
 fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
@@ -736,12 +856,15 @@ fn check_s01_text_decoration(
         if matches!(kw.as_str(), "none" | "underline" | "line-through") {
             return Ok(());
         }
-        if matches!(kw.as_str(), "overline" | "blink") {
+        if matches!(
+            kw.as_str(),
+            "overline" | "blink" | "spelling-error" | "grammar-error"
+        ) {
             return Err(deferred(
                 prop_name,
                 raw_value,
                 "S03",
-                "`overline` and `blink` text decorations land in step S03 (S01 supports `none`, `underline`, and `line-through`)",
+                "`overline`, `blink`, `spelling-error`, and `grammar-error` text decorations land in step S03 (S01 supports `none`, `underline`, and `line-through`)",
                 Some("use `underline`, `line-through`, or `none` in S01"),
             ));
         }
@@ -810,12 +933,12 @@ fn check_s01_text_decoration(
         }
         if let Some(kw) = as_ident_lower(it) {
             match kw.as_str() {
-                "none" => {
+                "none" | "spelling-error" | "grammar-error" => {
                     if saw_none || seen_lines.iter().any(|&b| b) {
                         return Err(unsupported(
                             prop_name,
                             raw_value,
-                            "`none` cannot combine with other line keywords in `text-decoration`",
+                            "`none`, `spelling-error`, and `grammar-error` cannot combine with other line keywords in `text-decoration`",
                             "use `none`, `underline`, or `line-through`",
                         ));
                     }
@@ -1097,18 +1220,29 @@ fn check_s01_size(
         if kw == "none" && allow_none {
             return Ok(());
         }
-        if matches!(kw.as_str(), "min-content" | "max-content" | "fit-content") {
+        if matches!(
+            kw.as_str(),
+            "min-content" | "max-content" | "fit-content" | "stretch"
+        ) {
             return Err(deferred(
                 prop_name,
                 raw_value,
                 "S02",
-                "intrinsic sizing keywords (`min-content`, `max-content`, `fit-content`) land in step S02",
+                "intrinsic sizing keywords (`min-content`, `max-content`, `fit-content`, `stretch`) land in step S02",
                 Some("use an explicit length, percentage, `calc(...)`, or `auto` in S01"),
             ));
         }
     }
     if is_non_negative_length_percentage(value) {
         return Ok(());
+    }
+    if super::calc_size::is_valid_calc_size_for_prop(value, !allow_none, false, true) {
+        return Err(unsupported(
+            prop_name,
+            raw_value,
+            "`calc-size()` intrinsic sizing calculation is outside ZenUI's desktop layout model",
+            "use an explicit length, percentage, `calc(...)`, or `auto`/`none`",
+        ));
     }
     Err(unsupported(
         prop_name,
@@ -1162,7 +1296,14 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
             is_non_negative_length_percentage(v)
                 || matches!(
                     as_ident_lower(v).as_deref(),
-                    Some("auto" | "content" | "min-content" | "max-content" | "fit-content")
+                    Some(
+                        "auto"
+                            | "content"
+                            | "min-content"
+                            | "max-content"
+                            | "fit-content"
+                            | "stretch"
+                    )
                 )
         };
         // CSS Flexbox 1：前置 `<flex-basis>` 不允许无单位数字（如 `flex: 0 1 1` 非法）；

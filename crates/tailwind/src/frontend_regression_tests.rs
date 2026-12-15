@@ -628,3 +628,452 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
         );
     }
 }
+
+#[test]
+fn container_name_preserves_color_collision_casing_and_order_types_resist_dos() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+
+    use zenui_style::cascade::{
+        CapabilityMatrix, ContainerTypeFact, ElementTree, Environment, Facts, FixedPx, Inherited,
+        LengthPercentage, NodeFacts, Resolve, StyleLayers, ThemeVars,
+    };
+
+    use crate::order::{AstNode, Variant, VariantMask, VariantRegistry, compute_property_sort};
+
+    // 1. Tailwind `@container/Field` 与 `@md/Field:p-4` 在大小写敏感容器匹配下端到端贯通。
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates_checked(
+            &["@container/Field", "@md/Field:p-4", "@md/field:p-8"],
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap();
+    let mut theme_vars = ThemeVars::new();
+    theme_vars.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme_vars),
+        ..Environment::new()
+    };
+    let layers = StyleLayers {
+        utilities: &[&lowered.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let host_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("@container/Field")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(host_tr.style.props.container_name.as_deref(), Some("Field"));
+
+    let mut tree = ElementTree::new();
+    let host_id = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ContainerTypeFact::InlineSize,
+                vec![
+                    host_tr
+                        .style
+                        .props
+                        .container_name
+                        .clone()
+                        .unwrap()
+                        .to_string(),
+                ],
+                Some((FixedPx::from_px_i32(500), FixedPx::from_px_i32(200))),
+            ),
+        )
+        .unwrap();
+    let child_id = tree
+        .add_node(
+            Some(host_id),
+            NodeFacts::new("div")
+                .with_class("@md/Field:p-4")
+                .with_class("@md/field:p-8"),
+        )
+        .unwrap();
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::new(tree), child_id),
+        &Inherited::from_parent(&host_tr.style),
+        Some(&host_tr.style),
+        &env,
+    )
+    .unwrap();
+    // `@md/Field:p-4` 命中（`16px`），大小写不匹配的 `@md/field:p-8`（`32px`）不命中。
+    assert_eq!(
+        child_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // 2. 100,000 层程序化 `Variant::Compound` 的 `compare`、`==`、`Hash`、`Debug`、`Drop` 均 O(1) 栈安全。
+    let build_deep_variant = || {
+        let mut v = Variant::Static {
+            root: "hover".to_owned(),
+        };
+        for _ in 0..100_000 {
+            v = Variant::Compound {
+                root: "group".to_owned(),
+                variant: Arc::new(v),
+                modifier: None,
+            };
+        }
+        v
+    };
+    let va = build_deep_variant();
+    let vb = build_deep_variant();
+    let reg = VariantRegistry::new();
+    assert_eq!(reg.compare(Some(&va), Some(&va)), 0);
+    let _ = reg.compare(Some(&va), Some(&vb));
+    assert_eq!(va, vb);
+    let mut ha = DefaultHasher::new();
+    let mut hb = DefaultHasher::new();
+    va.hash(&mut ha);
+    vb.hash(&mut hb);
+    assert_eq!(ha.finish(), hb.finish());
+    assert!(!format!("{va:?}").is_empty());
+    drop(va);
+    drop(vb);
+
+    // 3. 100,000 层程序化 `AstNode` 的 `==`、`Clone`、`Debug`、`compute_property_sort`、`Drop` 均 O(1) 栈安全。
+    let mut node = AstNode::decl("color", "red");
+    for _ in 0..100_000 {
+        node = AstNode::rule("&", vec![node]);
+    }
+    let cloned = node.clone();
+    assert_eq!(node, cloned);
+    assert_eq!(compute_property_sort(std::slice::from_ref(&node)).count, 1);
+    assert!(!format!("{node:?}").is_empty());
+    drop(cloned);
+    drop(node);
+
+    // 4. `VariantMask::set_bit(usize::MAX)` 稀疏存储无 panic / OOM，保持严格 BigInt 序。
+    let empty = VariantMask::empty();
+    let mut m0 = VariantMask::empty();
+    m0.set_bit(0);
+    let mut m_prev = VariantMask::empty();
+    m_prev.set_bit(usize::MAX - 1);
+    let mut m_max = VariantMask::empty();
+    m_max.set_bit(usize::MAX);
+    let mut m_max_dup = m_max.clone();
+    m_max_dup.set_bit(usize::MAX);
+    assert_eq!(m_max, m_max_dup);
+    assert!(empty < m0);
+    assert!(m0 < m_prev);
+    assert!(m_prev < m_max);
+    assert!(!m_max.is_zero());
+}
+
+#[test]
+fn arbitrary_variant_ampersand_and_compound_variants_match_tailwind_4_3_5_end_to_end() {
+    use std::sync::Arc;
+    use zenui_style::cascade::{
+        ElementTree, Environment, Facts, Inherited, NodeFacts, Resolve, StyleLayers,
+    };
+
+    let env = Environment::full_cascade();
+
+    // 1. Plain arbitrary variant with quoted/escaped `&` compiles as descendant (`& ...`) and
+    //    NEVER leaks globally; `[&[data-x="&"]]` matches self.
+    let resolve_pair = |cls: &str, tree: Arc<ElementTree>, target| {
+        let mut ds = DesignSystem::new();
+        let lowered = ds
+            .lower_candidates_checked(&[cls], CapabilityMatrix::FULL_CASCADE)
+            .expect(cls);
+        let layers = StyleLayers {
+            utilities: &[&lowered.sheet],
+            ..StyleLayers::EMPTY
+        };
+        let facts = Facts::in_tree(tree, target);
+        Resolve::resolve_layers_with_trace(&layers, &facts, &Inherited::default(), None, &env)
+            .expect("resolve")
+            .computed_value("z-index")
+    };
+
+    for desc_cls in [
+        r#"[[data-x="&"]]:z-10"#,
+        r#"[[data-x='&']]:z-10"#,
+        r#"[[data-x="a&b"]]:z-10"#,
+        r#"[[data-x=\&]]:z-10"#,
+        r#"[div[data-x="&"]]:z-10"#,
+    ] {
+        let attr_val = if desc_cls.contains("a&b") { "a&b" } else { "&" };
+        let mut tree = ElementTree::new();
+        let host = tree
+            .add_node(
+                None,
+                NodeFacts::new("div")
+                    .with_class(desc_cls)
+                    .with_attr("data-x", attr_val),
+            )
+            .expect("host");
+        let child = tree
+            .add_node(
+                Some(host),
+                NodeFacts::new("div").with_attr("data-x", attr_val),
+            )
+            .expect("child");
+        let unrelated = tree
+            .add_node(None, NodeFacts::new("div").with_attr("data-x", attr_val))
+            .expect("unrelated");
+        let tree = Arc::new(tree);
+        assert_eq!(
+            resolve_pair(desc_cls, tree.clone(), child),
+            "10",
+            "descendant must match for `{desc_cls}`"
+        );
+        assert_eq!(
+            resolve_pair(desc_cls, tree.clone(), host),
+            "auto",
+            "host must not self-match for `{desc_cls}`"
+        );
+        assert_eq!(
+            resolve_pair(desc_cls, tree, unrelated),
+            "auto",
+            "unrelated must not leak for `{desc_cls}`"
+        );
+    }
+
+    // Unquoted `[[data-x=&]]:z-10` compiles with selector `[data-x=&]` (not `&:is(...)`) matching
+    // Tailwind 4.3.5, and Chrome 158 / CSS Selectors 4 drops `[data-x=&]` as an invalid selector.
+    {
+        let cls = "[[data-x=&]]:z-10";
+        let mut ds = DesignSystem::new();
+        let compiled = ds.compile_candidate(cls).expect("compile unquoted amp");
+        let rendered = format!("{compiled:?}");
+        assert!(
+            rendered.contains("[data-x=&]") && !rendered.contains("&:is([data-x=&])"),
+            "expected raw `[data-x=&]` rule matching Tailwind 4.3.5, got `{rendered}`"
+        );
+        let mut tree = ElementTree::new();
+        let host = tree
+            .add_node(
+                None,
+                NodeFacts::new("div")
+                    .with_class(cls)
+                    .with_attr("data-x", "&"),
+            )
+            .expect("host");
+        let child = tree
+            .add_node(Some(host), NodeFacts::new("div").with_attr("data-x", "&"))
+            .expect("child");
+        let tree = Arc::new(tree);
+        assert_eq!(resolve_pair(cls, tree.clone(), host), "auto");
+        assert_eq!(resolve_pair(cls, tree, child), "auto");
+    }
+
+    // Self-matching `[&[data-x="&"]]:z-10` matches self only.
+    {
+        let cls = r#"[&[data-x="&"]]:z-10"#;
+        let mut tree = ElementTree::new();
+        let host = tree
+            .add_node(
+                None,
+                NodeFacts::new("div")
+                    .with_class(cls)
+                    .with_attr("data-x", "&"),
+            )
+            .expect("host");
+        let other = tree
+            .add_node(None, NodeFacts::new("div").with_attr("data-x", "&"))
+            .expect("other");
+        let tree = Arc::new(tree);
+        assert_eq!(resolve_pair(cls, tree.clone(), host), "10");
+        assert_eq!(resolve_pair(cls, tree, other), "auto");
+    }
+
+    // 2. Compound variants (`has`/`group-has`/`peer-has`/`not`/`in`) literally replace `&` -> `*`
+    //    and strip redundant compound-leading `*+`, matching Tailwind 4.3.5.
+    for cls in [r#"has-[[data-x="&"]]:z-10"#, r#"has-[>[data-x="&"]]:z-10"#] {
+        let mut tree = ElementTree::new();
+        let host_star = tree
+            .add_node(None, NodeFacts::new("div").with_class(cls))
+            .expect("host_star");
+        tree.add_node(
+            Some(host_star),
+            NodeFacts::new("span").with_attr("data-x", "*"),
+        )
+        .expect("span_star");
+        let host_amp = tree
+            .add_node(None, NodeFacts::new("div").with_class(cls))
+            .expect("host_amp");
+        tree.add_node(
+            Some(host_amp),
+            NodeFacts::new("span").with_attr("data-x", "&"),
+        )
+        .expect("span_amp");
+        let tree = Arc::new(tree);
+        assert_eq!(
+            resolve_pair(cls, tree.clone(), host_star),
+            "10",
+            "`{cls}` must match data-x=*"
+        );
+        assert_eq!(
+            resolve_pair(cls, tree, host_amp),
+            "auto",
+            "`{cls}` must not match data-x=&"
+        );
+    }
+
+    // `group-has-[&[data-x="&"]]:z-10` and `peer-has-[[data-x="&"]]:z-10` match `data-x="*"`!
+    {
+        let cls = r#"group-has-[&[data-x="&"]]:z-10"#;
+        let mut tree = ElementTree::new();
+        let grp_star = tree
+            .add_node(None, NodeFacts::new("div").with_class("group"))
+            .expect("grp_star");
+        let child_star = tree
+            .add_node(Some(grp_star), NodeFacts::new("div").with_class(cls))
+            .expect("child_star");
+        tree.add_node(
+            Some(grp_star),
+            NodeFacts::new("span").with_attr("data-x", "*"),
+        )
+        .expect("span_star");
+        let grp_amp = tree
+            .add_node(None, NodeFacts::new("div").with_class("group"))
+            .expect("grp_amp");
+        let child_amp = tree
+            .add_node(Some(grp_amp), NodeFacts::new("div").with_class(cls))
+            .expect("child_amp");
+        tree.add_node(
+            Some(grp_amp),
+            NodeFacts::new("span").with_attr("data-x", "&"),
+        )
+        .expect("span_amp");
+        let tree = Arc::new(tree);
+        assert_eq!(resolve_pair(cls, tree.clone(), child_star), "10");
+        assert_eq!(resolve_pair(cls, tree, child_amp), "auto");
+    }
+    {
+        let cls = r#"peer-has-[[data-x="&"]]:z-10"#;
+        let mut tree = ElementTree::new();
+        let root = tree.add_node(None, NodeFacts::new("div")).expect("root");
+        let peer = tree
+            .add_node(Some(root), NodeFacts::new("div").with_class("peer"))
+            .expect("peer");
+        tree.add_node(Some(peer), NodeFacts::new("span").with_attr("data-x", "*"))
+            .expect("span");
+        let target = tree
+            .add_node(Some(root), NodeFacts::new("div").with_class(cls))
+            .expect("target");
+        let tree = Arc::new(tree);
+        assert_eq!(resolve_pair(cls, tree, target), "10");
+    }
+
+    // `group-[[data-x="&"]]:z-10` / `peer-[[data-x="&"]]:z-10` / `group-[&[data-x="&"]]:z-10`
+    // literally replace `&` with `:where(.group)` / `:where(.peer)` matching Tailwind 4.3.5.
+    {
+        let cls = r#"group-[&[data-x="&"]]:z-10"#;
+        let mut tree = ElementTree::new();
+        let grp = tree
+            .add_node(
+                None,
+                NodeFacts::new("div")
+                    .with_class("group")
+                    .with_attr("data-x", ":where(.group)"),
+            )
+            .expect("grp");
+        let child = tree
+            .add_node(Some(grp), NodeFacts::new("div").with_class(cls))
+            .expect("child");
+        let grp_amp = tree
+            .add_node(
+                None,
+                NodeFacts::new("div")
+                    .with_class("group")
+                    .with_attr("data-x", "&"),
+            )
+            .expect("grp_amp");
+        let child_amp = tree
+            .add_node(Some(grp_amp), NodeFacts::new("div").with_class(cls))
+            .expect("child_amp");
+        let tree = Arc::new(tree);
+        assert_eq!(resolve_pair(cls, tree.clone(), child), "10");
+        assert_eq!(resolve_pair(cls, tree, child_amp), "auto");
+    }
+
+    // `not-[[data-x="&"]]:z-10`, `in-[[data-x="&"]]:z-10`, and compound-leading `*` stripping.
+    {
+        let mut ds = DesignSystem::new();
+        for cls in [
+            r#"not-[[data-x="&"]]:z-10"#,
+            r#"in-[[data-x="&"]]:z-10"#,
+            "group-has-[&&]:z-10",
+            "group-has-[&&.foo]:z-10",
+            "group-has-[.a&]:z-10",
+            "group-has-[.a&&.b]:z-10",
+            "has-[&|div]:z-10",
+            "has-[&div]:z-10",
+        ] {
+            let lowered = ds.lower_candidates_checked(&[cls], CapabilityMatrix::FULL_CASCADE);
+            assert!(
+                lowered.is_ok(),
+                "expected `{cls}` to lower cleanly: {lowered:?}"
+            );
+        }
+    }
+
+    // DoS guard: `group-[&&&...]` hits `MAX_LOWERED_SELECTOR_BYTES` cleanly without panic/OOM.
+    {
+        let mut ds = DesignSystem::new();
+        let huge = format!("group-[{}]:z-10", "&".repeat(5_000));
+        assert!(
+            ds.lower_candidates_checked(&[huge.as_str()], CapabilityMatrix::FULL_CASCADE)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn tailwind_calc_size_interpolate_size_and_supports_font_functions_resolve_end_to_end() {
+    use zenui_style::cascade::{Environment, Facts, Inherited, NodeFacts, Resolve, StyleLayers};
+
+    let env = Environment::full_cascade();
+    let classes: Vec<&str> = vec![
+        "w-[calc-size(auto,size_+_10px)]",
+        "max-w-[calc-size(min-content,size_+_1rem)]",
+        "basis-[calc-size(content,size_*_2)]",
+        "[interpolate-size:allow-keywords]",
+        "supports-[font-tech(variations)]:z-10",
+        "supports-[font-format(woff2)]:order-2",
+        "supports-[font-format(svg)]:z-50",
+    ];
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates_checked(&classes, CapabilityMatrix::FULL_CASCADE)
+        .expect("lower");
+    let layers = StyleLayers {
+        utilities: &[&lowered.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let node = NodeFacts::new("div").with_classes(classes);
+    let trace = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(node),
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("resolve");
+    assert_eq!(
+        trace.computed_value("width"),
+        "calc-size(auto, 10px + size)"
+    );
+    assert_eq!(
+        trace.computed_value("max-width"),
+        "calc-size(min-content, 16px + size)"
+    );
+    assert_eq!(
+        trace.computed_value("flex-basis"),
+        "calc-size(content, 2 * size)"
+    );
+    assert_eq!(trace.computed_value("interpolate-size"), "allow-keywords");
+    assert_eq!(trace.computed_value("z-index"), "10");
+    assert_eq!(trace.computed_value("order"), "2");
+}

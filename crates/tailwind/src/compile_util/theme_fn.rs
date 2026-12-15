@@ -32,7 +32,11 @@ pub(super) fn expand_theme_functions_in_ast(
     theme: &ThemeLookup,
     nodes: &mut [AstNode],
 ) -> Option<()> {
-    for node in nodes {
+    let mut stack: Vec<&mut AstNode> = Vec::with_capacity(nodes.len());
+    for node in nodes.iter_mut().rev() {
+        stack.push(node);
+    }
+    while let Some(node) = stack.pop() {
         match node {
             AstNode::Declaration {
                 value: Some(val), ..
@@ -43,7 +47,9 @@ pub(super) fn expand_theme_functions_in_ast(
             }
             AstNode::Declaration { value: None, .. } => {}
             AstNode::Rule { nodes, .. } | AstNode::AtRoot { nodes } => {
-                expand_theme_functions_in_ast(theme, nodes)?;
+                for child in nodes.iter_mut().rev() {
+                    stack.push(child);
+                }
             }
             AstNode::AtRule {
                 name,
@@ -57,7 +63,9 @@ pub(super) fn expand_theme_functions_in_ast(
                 {
                     *params = expand_theme_functions(theme, params, true)?;
                 }
-                expand_theme_functions_in_ast(theme, nodes)?;
+                for child in nodes.iter_mut().rev() {
+                    stack.push(child);
+                }
             }
         }
     }

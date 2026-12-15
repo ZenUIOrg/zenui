@@ -8,9 +8,12 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
 
 use crate::ecma::js_parse_float;
+pub use crate::order_types::{
+    AstNode, Variant, VariantMask, VariantModifier, VariantValue, VariantValueKind,
+};
+pub(crate) use crate::order_types::{MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES};
 use crate::tables::{property_order, theme, variant_order};
 
 /// 断点比较方向：`min` / `@min` / `@` 升序，`max` / `@max` 降序。
@@ -78,7 +81,11 @@ pub fn natural_compare(a: &str, z: &str) -> i32 {
         return i32::from(a_code) - i32::from(z_code);
     }
 
-    (a_len as isize - z_len as isize).clamp(-1, 1) as i32
+    match a_len.cmp(&z_len) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
 }
 
 /// 按 JS UTF-16 码元顺序比较两个字符串。
@@ -181,80 +188,6 @@ fn breakpoint_bucket(s: &str) -> String {
     }
 }
 
-/// 功能变体的取值种类。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum VariantValueKind {
-    /// 命名值（例如 `data-open` 中的 `open`、`min-md` 中的 `md`）。
-    Named,
-    /// 方括号任意值（例如 `data-[state=open]`、`min-[400px]`）。
-    Arbitrary,
-}
-
-/// 功能变体的值。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct VariantValue {
-    /// 命名或任意值。
-    pub kind: VariantValueKind,
-    /// 原始值文本（已去掉外层 `[...]`）。
-    pub value: String,
-}
-
-/// 变体修饰符（如 `group-hover/sidebar` 中的 `sidebar`）。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct VariantModifier {
-    /// 修饰符是否是任意值 `[...]`。
-    pub arbitrary: bool,
-    /// 修饰符文本。
-    pub value: String,
-}
-
-/// 解析后的 Tailwind 变体节点。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Variant {
-    /// 静态变体（如 `hover`、`focus`、`md`、`dark`）。
-    Static {
-        /// 变体根名。
-        root: String,
-    },
-    /// 功能变体（如 `data-open`、`aria-[sort=ascending]`、`min-[400px]`、`@md/card`）。
-    Functional {
-        /// 变体根名（如 `data`、`aria`、`min`、`max`、`@`、`@min`、`@max`）。
-        root: String,
-        /// 可选取值。
-        value: Option<VariantValue>,
-        /// 可选修饰符（如容器名 `/sidebar`）。
-        modifier: Option<VariantModifier>,
-    },
-    /// 复合变体（如 `group-hover/foo`、`peer-checked`、`not-hover`、`has-[h1]`、`in-focus`）。
-    Compound {
-        /// 复合变体根名（`not`、`group`、`peer`、`in`、`has`）。
-        root: String,
-        /// 内层变体（经 [`crate::utility::DesignSystem::parse_variant`] 共享缓存句柄，保持对象身份语义）。
-        variant: Arc<Variant>,
-        /// 可选修饰符。
-        modifier: Option<VariantModifier>,
-    },
-    /// 任意选择器或任意 at-rule 变体（如 `[&_p]`、`[@media(width>=600px)]`）。
-    Arbitrary {
-        /// 去掉外层方括号后的选择器文本（下划线已还原为空格）。
-        selector: String,
-        /// 是否是相对任意变体（如 `has-[>img]` 中的内部片段）。
-        relative: bool,
-    },
-}
-
-impl Variant {
-    /// 变体根名；任意变体没有根名。
-    pub fn root(&self) -> Option<&str> {
-        match self {
-            Self::Static { root } | Self::Functional { root, .. } | Self::Compound { root, .. } => {
-                Some(root.as_str())
-            }
-            Self::Arbitrary { .. } => None,
-        }
-    }
-}
-
 /// 组内自定义比较器种类（断点与容器查询组）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupCompare {
@@ -331,7 +264,8 @@ impl VariantsBuilder {
     }
 
     fn next_order(&self) -> u16 {
-        self.group_order.unwrap_or(self.last_order + 1)
+        self.group_order
+            .unwrap_or_else(|| self.last_order.saturating_add(1))
     }
 
     fn group<F: FnOnce(&mut Self)>(&mut self, cmp: GroupCompare, f: F) {
@@ -681,51 +615,105 @@ impl VariantRegistry {
         }
     }
 
-    fn compare_non_null(&self, a: &Variant, z: &Variant) -> i32 {
-        // Step 4–5: arbitrary variants
-        match (a, z) {
-            (Variant::Arbitrary { selector: sa, .. }, Variant::Arbitrary { selector: sz, .. }) => {
-                return match cmp_js_str(sa, sz) {
+    fn compare_non_null(&self, mut a: &Variant, mut z: &Variant) -> i32 {
+        // 迭代下钻 `Compound` 链并用显式 LIFO 栈按由内向外顺序结算修饰符，避免程序化构造超深变体栈溢出。
+        let mut pending_mods: Vec<(Option<&VariantModifier>, Option<&VariantModifier>)> =
+            Vec::new();
+        let leaf_order = loop {
+            if std::ptr::eq(a, z) {
+                break 0;
+            }
+            // Step 4–5: arbitrary variants
+            match (a, z) {
+                (
+                    Variant::Arbitrary { selector: sa, .. },
+                    Variant::Arbitrary { selector: sz, .. },
+                ) => {
+                    break match cmp_js_str(sa, sz) {
+                        Ordering::Less => -1,
+                        Ordering::Greater | Ordering::Equal => 1,
+                    };
+                }
+                (Variant::Arbitrary { .. }, _) => break 1,
+                (_, Variant::Arbitrary { .. }) => break -1,
+                _ => {}
+            }
+
+            // Step 6–7: root registration order
+            let a_root = a.root().unwrap_or("");
+            let z_root = z.root().unwrap_or("");
+            let a_order = self.entries.get(a_root).map_or(u16::MAX, |e| e.order);
+            let z_order = self.entries.get(z_root).map_or(u16::MAX, |e| e.order);
+            let ordered_by_variant = i32::from(a_order) - i32::from(z_order);
+            if ordered_by_variant != 0 {
+                break ordered_by_variant.signum();
+            }
+
+            // Step 8–12: both compound（内层指针恒等时跳出并按由内向外结算修饰符）
+            if let (
+                Variant::Compound {
+                    variant: av,
+                    modifier: am,
+                    ..
+                },
+                Variant::Compound {
+                    variant: zv,
+                    modifier: zm,
+                    ..
+                },
+            ) = (a, z)
+            {
+                pending_mods.push((am.as_ref(), zm.as_ref()));
+                a = av.as_ref();
+                z = zv.as_ref();
+                continue;
+            }
+
+            // Step 13–14: group compare function (breakpoints / containers)
+            if let Some(&group_cmp) = self.group_compare.get(&a_order) {
+                break self.compare_group(a, z, group_cmp);
+            }
+
+            // Step 15–16: root name differs
+            if a_root != z_root {
+                break match cmp_js_str(a_root, z_root) {
                     Ordering::Less => -1,
                     Ordering::Greater | Ordering::Equal => 1,
                 };
             }
-            (Variant::Arbitrary { .. }, _) => return 1,
-            (_, Variant::Arbitrary { .. }) => return -1,
-            _ => {}
-        }
 
-        // Step 6–7: root registration order
-        let a_root = a.root().unwrap_or("");
-        let z_root = z.root().unwrap_or("");
-        let a_order = self.entries.get(a_root).map_or(u16::MAX, |e| e.order);
-        let z_order = self.entries.get(z_root).map_or(u16::MAX, |e| e.order);
-        let ordered_by_variant = i32::from(a_order) - i32::from(z_order);
-        if ordered_by_variant != 0 {
-            return ordered_by_variant.signum();
-        }
-
-        // Step 8–12: both compound
-        if let (
-            Variant::Compound {
-                variant: av,
-                modifier: am,
-                ..
-            },
-            Variant::Compound {
-                variant: zv,
-                modifier: zm,
-                ..
-            },
-        ) = (a, z)
-        {
-            // 内层直接走 `compare`，依赖 `DesignSystem::parse_variant` 共享同一 `Arc<Variant>`
-            // 来满足 Tailwind 运行时的对象身份语义（`av === zv` 返回 0）。
-            let inner_order = self.compare(Some(av.as_ref()), Some(zv.as_ref()));
-            if inner_order != 0 {
-                return inner_order.signum();
+            // Step 17–22: functional values
+            let a_val = match a {
+                Variant::Functional { value, .. } => value.as_ref(),
+                _ => None,
+            };
+            let z_val = match z {
+                Variant::Functional { value, .. } => value.as_ref(),
+                _ => None,
+            };
+            let Some(av) = a_val else {
+                break -1;
+            };
+            let Some(zv) = z_val else {
+                break 1;
+            };
+            if av.kind == VariantValueKind::Arbitrary && zv.kind != VariantValueKind::Arbitrary {
+                break 1;
             }
-            return match (am, zm) {
+            if av.kind != VariantValueKind::Arbitrary && zv.kind == VariantValueKind::Arbitrary {
+                break -1;
+            }
+            break match cmp_js_str(&av.value, &zv.value) {
+                Ordering::Less => -1,
+                Ordering::Greater | Ordering::Equal => 1,
+            };
+        };
+
+        if leaf_order != 0 {
+            return leaf_order.signum();
+        }
+        while let Some((am, zm)) = pending_mods.pop() {
+            let ord = match (am, zm) {
                 (Some(am), Some(zm)) => match cmp_js_str(&am.value, &zm.value) {
                     Ordering::Less => -1,
                     Ordering::Greater | Ordering::Equal => 1,
@@ -734,46 +722,11 @@ impl VariantRegistry {
                 (None, Some(_)) => -1,
                 (None, None) => 0,
             };
+            if ord != 0 {
+                return ord;
+            }
         }
-
-        // Step 13–14: group compare function (breakpoints / containers)
-        if let Some(&group_cmp) = self.group_compare.get(&a_order) {
-            return self.compare_group(a, z, group_cmp);
-        }
-
-        // Step 15–16: root name differs
-        if a_root != z_root {
-            return match cmp_js_str(a_root, z_root) {
-                Ordering::Less => -1,
-                Ordering::Greater | Ordering::Equal => 1,
-            };
-        }
-
-        // Step 17–22: functional values
-        let a_val = match a {
-            Variant::Functional { value, .. } => value.as_ref(),
-            _ => None,
-        };
-        let z_val = match z {
-            Variant::Functional { value, .. } => value.as_ref(),
-            _ => None,
-        };
-        let Some(av) = a_val else {
-            return -1;
-        };
-        let Some(zv) = z_val else {
-            return 1;
-        };
-        if av.kind == VariantValueKind::Arbitrary && zv.kind != VariantValueKind::Arbitrary {
-            return 1;
-        }
-        if av.kind != VariantValueKind::Arbitrary && zv.kind == VariantValueKind::Arbitrary {
-            return -1;
-        }
-        match cmp_js_str(&av.value, &zv.value) {
-            Ordering::Less => -1,
-            Ordering::Greater | Ordering::Equal => 1,
-        }
+        0
     }
 
     /// 对应 `compareBreakpointVariants`（`breakpoint-variants` 判定表）。
@@ -843,8 +796,8 @@ impl VariantRegistry {
 
     fn total_cmp_non_null(
         &self,
-        a: &Variant,
-        z: &Variant,
+        mut a: &Variant,
+        mut z: &Variant,
         ptr_ids: &HashMap<*const Variant, usize>,
     ) -> Ordering {
         let ptr_id = |v: &Variant| -> usize {
@@ -854,113 +807,137 @@ impl VariantRegistry {
                 .unwrap_or(usize::MAX)
         };
 
-        match (a, z) {
-            (Variant::Arbitrary { selector: sa, .. }, Variant::Arbitrary { selector: sz, .. }) => {
-                return cmp_js_str(sa, sz).then_with(|| ptr_id(a).cmp(&ptr_id(z)));
+        let mut pending_mods: Vec<(
+            &Variant,
+            &Variant,
+            Option<&VariantModifier>,
+            Option<&VariantModifier>,
+        )> = Vec::new();
+        let leaf_ord = loop {
+            if std::ptr::eq(a, z) {
+                break Ordering::Equal;
             }
-            (Variant::Arbitrary { .. }, _) => return Ordering::Greater,
-            (_, Variant::Arbitrary { .. }) => return Ordering::Less,
-            _ => {}
-        }
-
-        let a_root = a.root().unwrap_or("");
-        let z_root = z.root().unwrap_or("");
-        let a_order = self.entries.get(a_root).map_or(u16::MAX, |e| e.order);
-        let z_order = self.entries.get(z_root).map_or(u16::MAX, |e| e.order);
-        let by_order = a_order.cmp(&z_order);
-        if by_order != Ordering::Equal {
-            return by_order;
-        }
-
-        if let Some(&group_cmp) = self.group_compare.get(&a_order) {
-            let (direction, a_val, z_val) = match group_cmp {
-                GroupCompare::Breakpoint(dir) => (
-                    dir,
-                    self.resolve_breakpoint_str(a),
-                    self.resolve_breakpoint_str(z),
-                ),
-                GroupCompare::Container(dir) => (
-                    dir,
-                    self.resolve_container_str(a),
-                    self.resolve_container_str(z),
-                ),
-            };
-            return match (a_val, z_val) {
-                (None, None) => match direction {
-                    BreakpointDirection::Asc => ptr_id(z).cmp(&ptr_id(a)),
-                    BreakpointDirection::Desc => ptr_id(a).cmp(&ptr_id(z)),
-                },
-                (None, Some(_)) => match direction {
-                    BreakpointDirection::Asc => Ordering::Less,
-                    BreakpointDirection::Desc => Ordering::Greater,
-                },
-                (Some(_), None) => match direction {
-                    BreakpointDirection::Asc => Ordering::Greater,
-                    BreakpointDirection::Desc => Ordering::Less,
-                },
-                (Some(av), Some(zv)) => total_cmp_breakpoints(av, zv, direction),
-            };
-        }
-
-        let by_root = cmp_js_str(a_root, z_root);
-        if by_root != Ordering::Equal {
-            return by_root;
-        }
-
-        match (a, z) {
-            (
-                Variant::Compound {
-                    variant: av,
-                    modifier: am,
-                    ..
-                },
-                Variant::Compound {
-                    variant: zv,
-                    modifier: zm,
-                    ..
-                },
-            ) => {
-                let inner = self.total_cmp_for_sort(Some(av.as_ref()), Some(zv.as_ref()), ptr_ids);
-                if inner != Ordering::Equal {
-                    return inner;
+            match (a, z) {
+                (
+                    Variant::Arbitrary { selector: sa, .. },
+                    Variant::Arbitrary { selector: sz, .. },
+                ) => {
+                    break cmp_js_str(sa, sz).then_with(|| ptr_id(a).cmp(&ptr_id(z)));
                 }
-                return match (am, zm) {
-                    (None, None) => Ordering::Equal,
-                    (None, Some(_)) => Ordering::Less,
-                    (Some(_), None) => Ordering::Greater,
-                    (Some(am), Some(zm)) => {
-                        cmp_js_str(&am.value, &zm.value).then_with(|| ptr_id(a).cmp(&ptr_id(z)))
-                    }
-                };
+                (Variant::Arbitrary { .. }, _) => break Ordering::Greater,
+                (_, Variant::Arbitrary { .. }) => break Ordering::Less,
+                _ => {}
             }
-            (Variant::Compound { .. }, _) => return Ordering::Greater,
-            (_, Variant::Compound { .. }) => return Ordering::Less,
-            _ => {}
-        }
 
-        let a_val = match a {
-            Variant::Functional { value, .. } => value.as_ref(),
-            _ => None,
-        };
-        let z_val = match z {
-            Variant::Functional { value, .. } => value.as_ref(),
-            _ => None,
-        };
-        match (a_val, z_val) {
-            (None, None) => ptr_id(z).cmp(&ptr_id(a)),
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (Some(av), Some(zv)) => {
-                let kind_rank = |k: &VariantValueKind| match k {
-                    VariantValueKind::Named => 0u8,
-                    VariantValueKind::Arbitrary => 1u8,
+            let a_root = a.root().unwrap_or("");
+            let z_root = z.root().unwrap_or("");
+            let a_order = self.entries.get(a_root).map_or(u16::MAX, |e| e.order);
+            let z_order = self.entries.get(z_root).map_or(u16::MAX, |e| e.order);
+            let by_order = a_order.cmp(&z_order);
+            if by_order != Ordering::Equal {
+                break by_order;
+            }
+
+            if let Some(&group_cmp) = self.group_compare.get(&a_order) {
+                let (direction, a_val, z_val) = match group_cmp {
+                    GroupCompare::Breakpoint(dir) => (
+                        dir,
+                        self.resolve_breakpoint_str(a),
+                        self.resolve_breakpoint_str(z),
+                    ),
+                    GroupCompare::Container(dir) => (
+                        dir,
+                        self.resolve_container_str(a),
+                        self.resolve_container_str(z),
+                    ),
                 };
-                kind_rank(&av.kind)
-                    .cmp(&kind_rank(&zv.kind))
-                    .then_with(|| cmp_js_str(&av.value, &zv.value))
-                    .then_with(|| ptr_id(a).cmp(&ptr_id(z)))
+                break match (a_val, z_val) {
+                    (None, None) => match direction {
+                        BreakpointDirection::Asc => ptr_id(z).cmp(&ptr_id(a)),
+                        BreakpointDirection::Desc => ptr_id(a).cmp(&ptr_id(z)),
+                    },
+                    (None, Some(_)) => match direction {
+                        BreakpointDirection::Asc => Ordering::Less,
+                        BreakpointDirection::Desc => Ordering::Greater,
+                    },
+                    (Some(_), None) => match direction {
+                        BreakpointDirection::Asc => Ordering::Greater,
+                        BreakpointDirection::Desc => Ordering::Less,
+                    },
+                    (Some(av), Some(zv)) => total_cmp_breakpoints(av, zv, direction),
+                };
+            }
+
+            let by_root = cmp_js_str(a_root, z_root);
+            if by_root != Ordering::Equal {
+                break by_root;
+            }
+
+            match (a, z) {
+                (
+                    Variant::Compound {
+                        variant: av,
+                        modifier: am,
+                        ..
+                    },
+                    Variant::Compound {
+                        variant: zv,
+                        modifier: zm,
+                        ..
+                    },
+                ) => {
+                    pending_mods.push((a, z, am.as_ref(), zm.as_ref()));
+                    a = av.as_ref();
+                    z = zv.as_ref();
+                    continue;
+                }
+                (Variant::Compound { .. }, _) => break Ordering::Greater,
+                (_, Variant::Compound { .. }) => break Ordering::Less,
+                _ => {}
+            }
+
+            let a_val = match a {
+                Variant::Functional { value, .. } => value.as_ref(),
+                _ => None,
+            };
+            let z_val = match z {
+                Variant::Functional { value, .. } => value.as_ref(),
+                _ => None,
+            };
+            break match (a_val, z_val) {
+                (None, None) => ptr_id(z).cmp(&ptr_id(a)),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(av), Some(zv)) => {
+                    let kind_rank = |k: &VariantValueKind| match k {
+                        VariantValueKind::Named => 0u8,
+                        VariantValueKind::Arbitrary => 1u8,
+                    };
+                    kind_rank(&av.kind)
+                        .cmp(&kind_rank(&zv.kind))
+                        .then_with(|| cmp_js_str(&av.value, &zv.value))
+                        .then_with(|| ptr_id(a).cmp(&ptr_id(z)))
+                }
+            };
+        };
+
+        if leaf_ord != Ordering::Equal {
+            return leaf_ord;
+        }
+        while let Some((ca, cz, am, zm)) = pending_mods.pop() {
+            let ord = match (am, zm) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(am), Some(zm)) => {
+                    cmp_js_str(&am.value, &zm.value).then_with(|| ptr_id(ca).cmp(&ptr_id(cz)))
+                }
+            };
+            if ord != Ordering::Equal {
+                return ord;
             }
         }
+        Ordering::Equal
     }
 
     /// 按 Tailwind 4.3.5 断点比较器规则解析变体对应的 CSS 宽度字符串（如 `md` / `min-md` -> `"48rem"`，`min-[400px]` -> `"400px"`）。
@@ -1002,87 +979,6 @@ impl VariantRegistry {
             }
             _ => None,
         }
-    }
-}
-
-/// Tailwind 编译产出的最小 AST 节点（供 `property-sort` BFS 计算与规则拼装共用）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AstNode {
-    /// 单条 CSS 声明；`value == None` 对应 JS 的 `undefined`（`property-sort` 跳过）。
-    Declaration {
-        /// 属性名。
-        property: String,
-        /// 属性值；`Some("")` 合法并计入 `count`，`None` 跳过。
-        value: Option<String>,
-        /// 是否 `!important`。
-        important: bool,
-    },
-    /// 嵌套样式规则（如 `:where(& > :not(:last-child))`）。
-    Rule {
-        /// 选择器文本。
-        selector: String,
-        /// 子节点。
-        nodes: Vec<AstNode>,
-    },
-    /// 嵌套 at-rule（如 `@media`、`@supports`、`@container`）。
-    AtRule {
-        /// 含 `@` 前缀的规则名（如 `"@media"`）。
-        name: String,
-        /// 规则参数（如 `"(min-width: 48rem)"`）。
-        params: String,
-        /// 子节点。
-        nodes: Vec<AstNode>,
-    },
-    /// 提升到样式表顶层的 `@property` 等节点（`property-sort` 忽略此种类）。
-    AtRoot {
-        /// 提升到顶层的子节点。
-        nodes: Vec<AstNode>,
-    },
-}
-
-impl AstNode {
-    /// 构造普通声明节点。
-    pub fn decl(property: impl Into<String>, value: impl Into<String>) -> Self {
-        Self::Declaration {
-            property: property.into(),
-            value: Some(value.into()),
-            important: false,
-        }
-    }
-
-    /// 构造值为 `None`（JS `undefined`）的声明节点。
-    pub fn empty_decl(property: impl Into<String>) -> Self {
-        Self::Declaration {
-            property: property.into(),
-            value: None,
-            important: false,
-        }
-    }
-
-    /// 构造嵌套规则节点。
-    pub fn rule(selector: impl Into<String>, nodes: Vec<AstNode>) -> Self {
-        Self::Rule {
-            selector: selector.into(),
-            nodes,
-        }
-    }
-
-    /// 构造嵌套 at-rule 节点。
-    pub fn at_rule(
-        name: impl Into<String>,
-        params: impl Into<String>,
-        nodes: Vec<AstNode>,
-    ) -> Self {
-        Self::AtRule {
-            name: name.into(),
-            params: params.into(),
-            nodes,
-        }
-    }
-
-    /// 构造 `at-root` 节点。
-    pub fn at_root(nodes: Vec<AstNode>) -> Self {
-        Self::AtRoot { nodes }
     }
 }
 
@@ -1137,55 +1033,6 @@ pub fn compute_property_sort(nodes: &[AstNode]) -> PropertySort {
     PropertySort {
         order: order.into_iter().collect(),
         count,
-    }
-}
-
-/// 任意位宽的变体位掩码（等价于 Tailwind `compile.ts` 中的 `BigInt` `1n << BigInt(rank)`）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct VariantMask {
-    /// 小端字序：`words[0]` 存 bit 0..64；去掉尾部全零字以保持唯一规范表示。
-    words: Vec<u64>,
-}
-
-impl VariantMask {
-    /// 全零掩码（无变体）。
-    pub const fn empty() -> Self {
-        Self { words: Vec::new() }
-    }
-
-    /// 置位第 `bit` 位。
-    pub fn set_bit(&mut self, bit: usize) {
-        let word = bit / 64;
-        let offset = bit % 64;
-        if word >= self.words.len() {
-            self.words.resize(word + 1, 0);
-        }
-        self.words[word] |= 1u64 << offset;
-    }
-
-    /// 掩码是否为全零。
-    pub fn is_zero(&self) -> bool {
-        self.words.is_empty()
-    }
-}
-
-impl Ord for VariantMask {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.words.len().cmp(&other.words.len()).then_with(|| {
-            for (a, b) in self.words.iter().rev().zip(other.words.iter().rev()) {
-                match a.cmp(b) {
-                    Ordering::Equal => continue,
-                    ord => return ord,
-                }
-            }
-            Ordering::Equal
-        })
-    }
-}
-
-impl PartialOrd for VariantMask {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 

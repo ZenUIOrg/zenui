@@ -43,56 +43,55 @@ fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
     }
 }
 
-fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
-    let is_ident_like_start = |tok: &CssToken| {
-        matches!(
-            tok,
-            CssToken::Ident(_)
-                | CssToken::Function(_)
-                | CssToken::Url(_)
-                | CssToken::Number { .. }
-                | CssToken::Percentage { .. }
-                | CssToken::Dimension { .. }
-        ) || matches!(tok, CssToken::Delim(c) if *c == '-' || *c == '\\' || c.is_ascii_alphanumeric() || *c == '_' || !c.is_ascii())
-    };
-    match prev {
+/// 按 CSS Syntax Level 3 记号序列化规范判断两个相邻词法记号直接拼接时是否必须插入 `/**/` 分隔。
+pub fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
+    if matches!(prev, CssToken::Whitespace) || matches!(next, CssToken::Whitespace) {
+        return false;
+    }
+    let right_ident_url_cdc_dash = matches!(
+        next,
         CssToken::Ident(_)
-        | CssToken::AtKeyword(_)
+            | CssToken::Function(_)
+            | CssToken::Url(_)
+            | CssToken::BadUrl
+            | CssToken::Cdc
+            | CssToken::Delim('-')
+    );
+    let right_numeric = matches!(
+        next,
+        CssToken::Number { .. } | CssToken::Percentage { .. } | CssToken::Dimension { .. }
+    );
+    match prev {
+        CssToken::Ident(_) => {
+            right_ident_url_cdc_dash || right_numeric || matches!(next, CssToken::LeftParen)
+        }
+        CssToken::AtKeyword(_)
         | CssToken::Hash { .. }
-        | CssToken::Dimension { .. } => {
-            is_ident_like_start(next) || matches!(next, CssToken::LeftParen)
-        }
+        | CssToken::Dimension { .. }
+        | CssToken::Delim('#' | '-') => right_ident_url_cdc_dash || right_numeric,
         CssToken::Number { .. } => {
-            is_ident_like_start(next) || matches!(next, CssToken::Delim('%' | '.'))
+            matches!(
+                next,
+                CssToken::Ident(_)
+                    | CssToken::Function(_)
+                    | CssToken::Url(_)
+                    | CssToken::BadUrl
+                    | CssToken::Number { .. }
+                    | CssToken::Percentage { .. }
+                    | CssToken::Dimension { .. }
+                    | CssToken::Cdc
+                    | CssToken::Delim('%')
+            )
         }
+        CssToken::Delim('@') => right_ident_url_cdc_dash,
+        CssToken::Delim('.' | '+') => right_numeric,
         CssToken::Delim('/') => matches!(next, CssToken::Delim('*')),
-        CssToken::Delim('#' | '@') => is_ident_like_start(next),
-        CssToken::Delim('-') => is_ident_like_start(next) || matches!(next, CssToken::Delim('.')),
-        CssToken::Delim('+') => matches!(
-            next,
-            CssToken::Number { .. }
-                | CssToken::Percentage { .. }
-                | CssToken::Dimension { .. }
-                | CssToken::Delim('.')
-        ),
-        CssToken::Delim('.') => matches!(
-            next,
-            CssToken::Number { .. } | CssToken::Percentage { .. } | CssToken::Dimension { .. }
-        ),
         _ => false,
     }
 }
 
 pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-        .unwrap_or(tokens.len());
-    let end = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
-        .map_or(start, |i| i + 1);
-    &tokens[start..end]
+    crate::lexer::trim_ws_tokens(tokens)
 }
 
 pub(crate) fn skip_ws(tokens: &[SpannedToken], pos: &mut usize) {
@@ -149,6 +148,70 @@ pub(crate) fn split_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken
     Ok(parts)
 }
 
+/// 按 CSS Media Queries 4 / Syntax 3 容错规则在顶层逗号处切分 `@media` 前奏：
+/// 仅在栈顶配对时弹出 `()`/`[]`/`{}`，使孤立闭括号（如 `@media (min-width: 1px), )`）
+/// 仅污染对应单条查询而不破坏同列表其余合法分支。
+pub(crate) fn split_commas_tolerant(tokens: &[SpannedToken]) -> Vec<&[SpannedToken]> {
+    let mut parts = Vec::new();
+    let mut stack: Vec<DelimKind> = Vec::new();
+    let mut start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.token, CssToken::Comma) && stack.is_empty() {
+            parts.push(&tokens[start..idx]);
+            start = idx + 1;
+            continue;
+        }
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => stack.push(DelimKind::Bracket),
+            CssToken::LeftBrace => stack.push(DelimKind::Brace),
+            CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                stack.pop();
+            }
+            CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                stack.pop();
+            }
+            CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&tokens[start..]);
+    parts
+}
+
+/// 校验 `<general-enclosed>` 内部记号流：括号/方括号/大括号须严格配对且不超嵌套深度，
+/// 且不允许出现 `<bad-string>` 或 `<bad-url>`（允许 `;` 与平衡 `{}`/`[]`/`()`）。
+pub(crate) fn validate_general_enclosed_tokens(
+    tokens: &[SpannedToken],
+    max_depth: usize,
+) -> Result<(), ParseError> {
+    let mut stack: Vec<DelimKind> = Vec::new();
+    for tok in tokens {
+        if matches!(tok.token, CssToken::BadString | CssToken::BadUrl) {
+            return Err(ParseError::new(
+                "invalid `<bad-string>` or `<bad-url>` inside `<general-enclosed>`",
+                tok.span.offset,
+            ));
+        }
+        step_delim(&mut stack, &tok.token).map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+        if stack.len() > max_depth {
+            return Err(ParseError::new(
+                format!("`<general-enclosed>` exceeds maximum nesting depth ({max_depth})"),
+                tok.span.offset,
+            ));
+        }
+    }
+    if !stack.is_empty() {
+        return Err(ParseError::new(
+            "unterminated delimiter in `<general-enclosed>`",
+            tokens.first().map_or(0, |t| t.span.offset),
+        ));
+    }
+    Ok(())
+}
+
 /// 检查记号流在顶层（括号深度为 0）是否包含范围比较符 `<` / `>` / `=`。
 pub(crate) fn has_top_level_range_op(tokens: &[SpannedToken]) -> bool {
     let mut stack = Vec::new();
@@ -179,7 +242,7 @@ pub(crate) fn find_top_level_colon(tokens: &[SpannedToken]) -> Option<usize> {
 
 pub(crate) fn parse_range_feature(
     tokens: &[SpannedToken],
-    mut emit: impl FnMut(&str, RangeOp, CssValue, usize) -> Result<(), ParseError>,
+    mut emit: impl FnMut(&str, RangeOp, CssValue, &[SpannedToken], usize) -> Result<(), ParseError>,
 ) -> Result<(), ParseError> {
     // 把区间按顶层比较符切片，支持 `width >= 48rem`、`calc(10rem + 2rem) <= width` 与 `40rem <= width < 64rem`。
     let mut ops: Vec<(usize, usize, RangeOp)> = Vec::new();
@@ -257,7 +320,7 @@ pub(crate) fn parse_range_feature(
                     ));
                 }
                 let val = parse_value_tokens(rhs)?;
-                emit(&axis.to_ascii_lowercase(), *op, val, span.offset)
+                emit(&axis.to_ascii_lowercase(), *op, val, rhs, span.offset)
             } else if let [
                 SpannedToken {
                     token: CssToken::Ident(axis),
@@ -272,7 +335,7 @@ pub(crate) fn parse_range_feature(
                     ));
                 }
                 let val = parse_value_tokens(lhs)?;
-                emit(&axis.to_ascii_lowercase(), flip(*op), val, span.offset)
+                emit(&axis.to_ascii_lowercase(), flip(*op), val, lhs, span.offset)
             } else {
                 Err(ParseError::new(
                     "invalid range query: expected feature name on one side of comparison",
@@ -316,8 +379,8 @@ pub(crate) fn parse_range_feature(
             let lower_axis = axis.to_ascii_lowercase();
             let v1 = parse_value_tokens(left)?;
             let v2 = parse_value_tokens(right)?;
-            emit(&lower_axis, flip(*op1), v1, span.offset)?;
-            emit(&lower_axis, *op2, v2, span.offset)
+            emit(&lower_axis, flip(*op1), v1, left, span.offset)?;
+            emit(&lower_axis, *op2, v2, right, span.offset)
         }
         _ => Err(ParseError::new(
             "expected `feature: value` or range comparison in query",
@@ -429,6 +492,10 @@ fn render_tokens_inner(tokens: &[SpannedToken]) -> String {
             CssToken::RightBracket => out.push(']'),
             CssToken::LeftBrace => out.push('{'),
             CssToken::RightBrace => out.push('}'),
+            CssToken::Cdo => out.push_str("<!--"),
+            CssToken::Cdc => out.push_str("-->"),
+            CssToken::BadString => out.push_str("\"\n"),
+            CssToken::BadUrl => out.push_str("url(bad url)"),
         }
         prev = Some(&tok.token);
     }
@@ -488,12 +555,11 @@ mod tests {
             Some(MediaCondition::Not(ref inner)) if matches!(**inner, MediaCondition::Feature(_))
         ));
 
-        // MQ4 `<media-type> and not <media-in-parens>`（含 `screen`/`print`/`all`/`only`/`not`）。
+        // MQ4 `<media-type> and not <media-in-parens>`（受限档位仅开放桌面相关 `screen`/`all`）。
         for valid_type_not in [
             "screen and not (width >= 40rem)",
             "only screen and not (width >= 40rem)",
             "all and not (width >= 40rem)",
-            "print and not (width >= 40rem)",
             "screen and not ((width >= 40rem) or (height >= 20rem))",
         ] {
             let mq = parse_media_query_list(valid_type_not, SelectorProfile::Restricted)
@@ -505,6 +571,32 @@ mod tests {
                 "`{valid_type_not}`"
             );
         }
+        assert!(
+            parse_media_query_list("print", SelectorProfile::Restricted).is_err(),
+            "restricted profile must reject print media type"
+        );
+        assert!(
+            parse_media_query_list(
+                "print and not (width >= 40rem)",
+                SelectorProfile::Restricted
+            )
+            .is_err(),
+            "restricted profile must reject compound print media query"
+        );
+        let mq_print_not = parse_media_query_list(
+            "print and not (width >= 40rem)",
+            SelectorProfile::FullCascade,
+        )
+        .unwrap();
+        assert!(!mq_print_not.queries[0].negated);
+        assert_eq!(
+            mq_print_not.queries[0].media_type,
+            Some(crate::at_rule::MediaType::Print)
+        );
+        assert!(matches!(
+            mq_print_not.queries[0].condition,
+            Some(MediaCondition::Not(_))
+        ));
         let mq_not_screen_and_not = parse_media_query_list(
             "not screen and not (width > 100px)",
             SelectorProfile::Restricted,
@@ -651,11 +743,11 @@ mod tests {
             let parsed =
                 crate::at_rule::parse_supports_condition(cond_src, SelectorProfile::FullCascade)
                     .unwrap_or_else(|e| panic!("`@supports {cond_src}` failed: {e}"));
-            let crate::at_rule::SupportsCondition::Declaration { property, value } = parsed else {
+            let crate::at_rule::SupportsCondition::Declaration { property, value } = &parsed else {
                 panic!("expected declaration in `{cond_src}`");
             };
             assert_eq!(property, "background-image");
-            let reparsed = crate::value::parse_value(&value)
+            let reparsed = crate::value::parse_value(value)
                 .unwrap_or_else(|e| panic!("reparse `{value:?}` failed: {e}"));
             assert_eq!(
                 reparsed,

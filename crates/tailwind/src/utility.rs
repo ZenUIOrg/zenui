@@ -1,10 +1,10 @@
 //! Tailwind CSS 4.3.5 前端设计系统：`DesignSystem`、变体名次缓存、规则编译与能力门禁。
 //!
 //! `DesignSystem` 把变体注册表、主题表、候选解析器、工具展开器与排序器统一成一个
-//! 前端入口，与 `zenui-style::cascade` 严格解耦：它只产出 CSS AST、排序键与
-//! 能力校验结果，不侵入引擎的级联或求值阶段。
+//! 前端入口，既可单独产出 CSS AST、排序键与能力校验结果，也经 [`crate::lower`] 将候选
+//! 下沉为 `zenui-style::cascade::CompiledSheet` 与类冲突告警，始终保持单向依赖不侵入引擎核心。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityProfile};
@@ -17,9 +17,14 @@ use crate::compile_util::{
     ThemeLookup, compile_utility_emissions, contains_theme_function,
     expand_theme_functions_in_at_rule,
 };
+use crate::lower::{LowerError, check_compiled_candidate_lowered, check_ordered_emissions};
+use crate::lower_at_rules::{
+    ast_contains_at_supports, map_lower_err_to_capability, over_budget_ast_capability_error,
+};
 use crate::order::{
-    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantModifier, VariantRegistry,
-    VariantValue, VariantValueKind, compare_rule_sort, compute_property_sort,
+    AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, PropertySort, RuleSortKey,
+    Variant, VariantMask, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
+    compare_rule_sort, compute_property_sort,
 };
 use crate::utility_capability::{
     LoweredVariantAtRule, ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup,
@@ -52,11 +57,9 @@ pub struct CompiledEmission {
 
 /// 单条解析并展开后的 Tailwind 候选（1:N 发射模型）。
 ///
-/// S01 PR 1 产出候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
+/// 提供候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
 /// 字段封装为私有并经只读访问器暴露，保证公开视图与内部下沉 at-rule / 主题阈值快照始终一致。
-/// 将变体链下沉为完整 `ParsedRule` 选择器与 `@media`/`@container`/`@supports` 条件的级联装配
-/// 属于 S01 后续 `resolve` 集成阶段。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CompiledCandidate {
     /// 原始候选类名。
     raw: String,
@@ -64,20 +67,44 @@ pub struct CompiledCandidate {
     candidate: Candidate,
     /// 本候选展开出的全部独立发射（若 `@supports` 变体静态裁剪为死分支，则为空）。
     emissions: Vec<CompiledEmission>,
+    /// 与 `emissions` 逐项对应：标记该条发射是否由 `before:`/`after:` 变体合成注入了
+    /// 非 `!important` 的 `content: var(--tw-content)`（供下沉层在真实伪元素嵌套层重放）。
+    injected_pseudo_content: Vec<bool>,
     /// 编译期从设计系统主题与下沉管线快照的命名断点、容器查询阈值与按 `Variant` 键控的 at-rule 快照，
     /// 供 `check_capability` / `supports_active` 闭默认校验。
     resolved_thresholds: ResolvedVariantThresholds,
+    /// 标记本候选包含缓存满载后按需临时解析的变体（不参与 `PartialEq`，仅用于切换批内排位）。
+    has_overflow_variant: bool,
+}
+
+impl PartialEq for CompiledCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+            && self.candidate == other.candidate
+            && self.emissions == other.emissions
+            && self.injected_pseudo_content == other.injected_pseudo_content
+            && self.resolved_thresholds == other.resolved_thresholds
+    }
+}
+
+impl Eq for CompiledCandidate {}
+
+pub(crate) struct CollectedEmissions {
+    pub(crate) ordered: Vec<OrderedEmission>,
+    pub(crate) injected_pseudo_content: Vec<bool>,
+    pub(crate) thresholds: HashMap<String, ResolvedVariantThresholds>,
+    pub(crate) unknown: Vec<String>,
 }
 
 /// 跨候选全局排序后的一条独立规则发射（对应 Tailwind 4.3.5 `compileCandidates` 的输出项）。
 ///
-/// PR 2 级联下沉阶段直接按此顺序逐条消费，保证多发射候选与其他候选之间的精确交错级联顺序。
+/// 级联下沉模块按此顺序逐条消费，保证多发射候选与其他候选之间的精确交错级联顺序。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderedEmission {
     /// 所属原始候选类名。
     pub raw: String,
-    /// 变体链（按书写顺序，从外到内；PR 2 级联下沉包裹选择器/at-rule 时须按 `.iter().rev()` 自内向外应用，
-    /// 其中外层带 `not-*` 的条件 at-rule 变体保留原始已解析形态，须按 `applyVariant -> not -> 主题展开` 顺序下沉）。
+    /// 变体链（按书写顺序，从外到内；下沉模块按 `variants.iter()` 顺序逐层改写/包裹 AST 节点，
+    /// 其中外层带 `not-*` 的条件 at-rule 变体保留原始已解析形态，按 `applyVariant -> not -> 主题展开` 顺序下沉）。
     pub variants: Vec<Variant>,
     /// 是否携带 `!important`。
     pub important: bool,
@@ -146,9 +173,16 @@ impl CompiledCandidate {
     /// `container-type` 或活动分支展开出的任一 CSS 规则/声明不被能力矩阵接受时返回
     /// [`CapabilityError`]。
     pub fn check_capability(&self, matrix: CapabilityMatrix) -> Result<(), CapabilityError> {
-        if matrix.profile() == CapabilityProfile::FullCascade {
-            return Ok(());
-        }
+        self.check_capability_lower(matrix)
+            .map_err(|err| map_lower_err_to_capability(&self.raw, err))
+    }
+
+    /// 执行 `CURRENT` 前端变体、AST 与数据类型提示门禁；若存在静态为假的 `@supports` 变体
+    /// 返回 `Ok(false)`（调用方静默剪枝为空分支），否则在通过全部前端门禁后返回 `Ok(true)`。
+    fn check_frontend_capability_current(
+        &self,
+        matrix: CapabilityMatrix,
+    ) -> Result<bool, LowerError> {
         let mut all_supports_active = true;
         let mut has_dynamic_variant = false;
         for variant in &self.candidate.variants {
@@ -164,7 +198,7 @@ impl CompiledCandidate {
             }
         }
         if !all_supports_active {
-            return Ok(());
+            return Ok(false);
         }
         let lookup = VariantThresholdLookup::Snapshot(&self.resolved_thresholds);
         for variant in &self.candidate.variants {
@@ -174,11 +208,62 @@ impl CompiledCandidate {
                 check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
             }
         }
+        let allow_bare_property = self.candidate.variants.is_empty();
         for emission in &self.emissions {
-            check_ast_nodes_capability(&emission.nodes, matrix, has_dynamic_variant)?;
+            check_ast_nodes_capability(
+                &emission.nodes,
+                matrix,
+                has_dynamic_variant,
+                allow_bare_property,
+            )?;
             check_utility_data_type_hints(&self.candidate.utility, &emission.nodes)?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    pub(crate) fn check_capability_lower(
+        &self,
+        matrix: CapabilityMatrix,
+    ) -> Result<(), LowerError> {
+        if matrix.profile() == CapabilityProfile::Current
+            && !self.check_frontend_capability_current(matrix)?
+        {
+            return Ok(());
+        }
+        check_compiled_candidate_lowered(
+            &self.raw,
+            &self.candidate.variants,
+            &self.emissions,
+            &self.injected_pseudo_content,
+            &self.resolved_thresholds,
+            matrix,
+        )
+    }
+
+    fn prune_inactive_supports_for_current(&mut self, matrix: CapabilityMatrix) {
+        if matrix.profile() != CapabilityProfile::Current {
+            return;
+        }
+        if !self.supports_active(matrix) {
+            self.emissions.clear();
+            self.injected_pseudo_content.clear();
+            return;
+        }
+        let mut kept_em = Vec::with_capacity(self.emissions.len());
+        let mut kept_inj = Vec::with_capacity(self.injected_pseudo_content.len());
+        for (mut emission, injected) in self
+            .emissions
+            .drain(..)
+            .zip(self.injected_pseudo_content.drain(..))
+        {
+            prune_inactive_supports_ast(&mut emission.nodes, matrix);
+            if !emission.nodes.is_empty() {
+                kept_em.push(emission);
+                kept_inj.push(injected);
+            }
+        }
+        self.emissions = kept_em;
+        self.injected_pseudo_content = kept_inj;
     }
 }
 
@@ -388,33 +473,6 @@ fn apply_non_negated_display_expansion(
     }
 }
 
-fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) -> bool {
-    fn compound_has_pe(c: &zenui_css::selector::CompoundSelector) -> bool {
-        if c.pseudo_element.is_some() {
-            return true;
-        }
-        c.simples.iter().any(|s| match s {
-            zenui_css::selector::SimpleSelector::PseudoClass(
-                zenui_css::selector::PseudoClass::Is(items)
-                | zenui_css::selector::PseudoClass::Where(items)
-                | zenui_css::selector::PseudoClass::Not(items),
-            ) => items.iter().any(|sel| {
-                compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c))
-            }),
-            zenui_css::selector::SimpleSelector::PseudoClass(
-                zenui_css::selector::PseudoClass::Has(items),
-            ) => items.iter().any(|rel| {
-                compound_has_pe(&rel.selector.head)
-                    || rel.selector.tail.iter().any(|(_, c)| compound_has_pe(c))
-            }),
-            _ => false,
-        })
-    }
-    list.selectors
-        .iter()
-        .any(|sel| compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c)))
-}
-
 fn selector_tokens_have_pseudo_element(selector: &str) -> bool {
     zenui_css::lexer::tokenize(selector).is_ok_and(|tokens| {
         tokens.windows(2).any(|w| {
@@ -433,25 +491,25 @@ pub(crate) fn compoundable_at_rule_params(selector: &str) -> Option<&str> {
     matches!(name, "@media" | "@supports" | "@container").then_some(params)
 }
 
-fn variant_contains_hover(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
-    match v {
-        Variant::Static { root } => root == "hover" && lookup.is_builtin_static("hover"),
-        Variant::Compound { variant, .. } => variant_contains_hover(variant, lookup),
-        _ => false,
-    }
-}
-
 /// 对应 Tailwind 4.3.5 双分支 `not-hover` 限制：凡内层包含内建 `not(...hover...)` 的复合链，
 /// 不得再被任何外层复合变体（`group`/`peer`/`has`/`in`/`not`）包裹；若 `hover` 已被
 /// `--breakpoint-hover` 或自定义静态变体覆写，则不再触发此双分支限制。
-pub(crate) fn variant_has_not_over_hover(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
-    match v {
-        Variant::Compound { root, variant, .. } => {
-            (root == "not" && variant_contains_hover(variant, lookup))
-                || variant_has_not_over_hover(variant, lookup)
+pub(crate) fn variant_has_not_over_hover(
+    mut v: &Variant,
+    lookup: VariantThresholdLookup<'_>,
+) -> bool {
+    let mut saw_not = false;
+    while let Variant::Compound { root, variant, .. } = v {
+        if root == "not" {
+            saw_not = true;
         }
-        _ => false,
+        v = variant.as_ref();
     }
+    saw_not
+        && matches!(
+            v,
+            Variant::Static { root } if root == "hover" && lookup.is_builtin_static("hover")
+        )
 }
 
 /// 对应 Tailwind 4.3.5 `not` 复合变体对逗号分隔 `@media`/`@supports`/`@container` 查询的拒绝规则
@@ -487,7 +545,10 @@ pub(crate) fn not_rejects_comma_at_rule(root: &str, inner: &Variant) -> bool {
 /// 内建静态变体（如 `before`/`after`/`backdrop`）会被同名 `--breakpoint-*` 覆写为 `@media` 断点并参与复合，
 /// 断点组之后注册的 `starting` 等始终保留内建语义；遗留单冒号伪元素（`:before`/`:after`/`:first-line`/`:first-letter`）
 /// 与 Tailwind 一致留待 `CapabilityMatrix::CURRENT` 由 `zenui_css::selector` 闭默认拒绝。
-pub(crate) fn variant_cannot_compound(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
+pub(crate) fn variant_cannot_compound(mut v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
+    while let Variant::Compound { variant, .. } = v {
+        v = variant.as_ref();
+    }
     match v {
         Variant::Static { root } => {
             lookup.is_builtin_static(root)
@@ -511,30 +572,34 @@ pub(crate) fn variant_cannot_compound(v: &Variant, lookup: VariantThresholdLooku
             if selector.starts_with('@') {
                 return compoundable_at_rule_params(selector).is_none();
             }
+            // Tailwind 4.3.5 `Compounds.Never` 只检测双冒号 `::` 伪元素；遗留单冒号伪元素
+            //（如 `not-[&:before]`、`group-[&:before]`）在 Tailwind 词法层保持可复合，并在
+            // `CapabilityMatrix::CURRENT` 阶段统一按受限选择器/伪元素门禁拒绝。
             selector_tokens_have_pseudo_element(selector)
-                || zenui_css::selector::parse_selector_list(
-                    selector,
-                    zenui_css::selector::SelectorProfile::FullCascade,
-                )
-                .is_ok_and(|list| selector_list_has_pseudo_element(&list))
         }
-        Variant::Compound { variant, .. } => variant_cannot_compound(variant, lookup),
-        Variant::Functional { .. } => false,
+        Variant::Compound { .. } | Variant::Functional { .. } => false,
     }
 }
 
-fn variant_compound_depth(v: &Variant) -> usize {
-    match v {
-        Variant::Compound { variant, .. } => 1 + variant_compound_depth(variant),
-        _ => 0,
+fn variant_compound_depth(mut v: &Variant) -> usize {
+    let mut depth = 0usize;
+    while let Variant::Compound { variant, .. } = v {
+        depth += 1;
+        v = variant.as_ref();
     }
+    depth
 }
 
-fn variant_uses_root(v: &Variant, name: &str) -> bool {
+fn variant_uses_root(mut v: &Variant, name: &str) -> bool {
+    while let Variant::Compound { root, variant, .. } = v {
+        if root == name {
+            return true;
+        }
+        v = variant.as_ref();
+    }
     match v {
         Variant::Static { root } | Variant::Functional { root, .. } => root == name,
-        Variant::Compound { root, variant, .. } => root == name || variant_uses_root(variant, name),
-        Variant::Arbitrary { .. } => false,
+        Variant::Compound { .. } | Variant::Arbitrary { .. } => false,
     }
 }
 
@@ -542,6 +607,7 @@ fn variant_uses_root(v: &Variant, name: &str) -> bool {
 struct VariantCache {
     entries: Vec<(String, Option<Arc<Variant>>)>,
     index: HashMap<String, usize>,
+    ptr_index: HashMap<usize, usize>,
     invalid_count: usize,
     max_entries: usize,
 }
@@ -551,6 +617,7 @@ impl VariantCache {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            ptr_index: HashMap::new(),
             invalid_count: 0,
             max_entries: MAX_CACHED_VARIANTS,
         }
@@ -581,8 +648,12 @@ impl VariantCache {
         });
         self.invalid_count = 0;
         self.index.clear();
-        for (i, (k, _)) in self.entries.iter().enumerate() {
+        self.ptr_index.clear();
+        for (i, (k, v)) in self.entries.iter().enumerate() {
             self.index.insert(k.clone(), i);
+            if let Some(arc) = v {
+                self.ptr_index.insert(Arc::as_ptr(arc) as usize, i);
+            }
         }
     }
 
@@ -606,10 +677,6 @@ impl VariantCache {
             }
             return Some(Arc::clone(cached));
         }
-        // 缓存饱和后对未缓存的新变体闭默认返回 `None`，避免绕过 `raw_order` 导致级联排序丢失变体位掩码。
-        if self.entries.len() >= self.max_entries {
-            return None;
-        }
         let parsed = parse_variant_with_resolver(
             registry,
             raw,
@@ -618,13 +685,15 @@ impl VariantCache {
         )
         .map(Arc::new);
         match &parsed {
-            Some(_) => {
-                if self.entries.len() >= self.max_entries {
-                    return None;
+            Some(arc) => {
+                // 缓存达到容量上限后不再继续入池（守住内存上界），但仍返回解析结果，
+                // 避免把合法变体误判为 `unknown` 造成静默丢失。
+                if self.entries.len() < self.max_entries {
+                    let idx = self.entries.len();
+                    self.ptr_index.insert(Arc::as_ptr(arc) as usize, idx);
+                    self.entries.push((raw.to_owned(), parsed.clone()));
+                    self.index.insert(raw.to_owned(), idx);
                 }
-                let idx = self.entries.len();
-                self.entries.push((raw.to_owned(), parsed.clone()));
-                self.index.insert(raw.to_owned(), idx);
             }
             None => {
                 if depth == 0
@@ -641,9 +710,15 @@ impl VariantCache {
         parsed
     }
 
-    fn get_ref(&self, raw: &str) -> Option<&Variant> {
+    fn get_arc(&self, raw: &str) -> Option<(usize, Arc<Variant>)> {
         let &idx = self.index.get(raw)?;
-        self.entries[idx].1.as_deref()
+        Some((idx, Arc::clone(self.entries[idx].1.as_ref()?)))
+    }
+
+    fn ptr_id(&self, v: &Variant) -> Option<usize> {
+        self.ptr_index
+            .get(&(std::ptr::from_ref(v) as usize))
+            .copied()
     }
 }
 
@@ -655,7 +730,9 @@ pub struct DesignSystem {
     variants: VariantRegistry,
     theme: ThemeLookup,
     custom_utilities: HashMap<String, Vec<AstNode>>,
+    over_budget_utilities: HashSet<String>,
     variant_cache: VariantCache,
+    overflow_variant: Option<Arc<Variant>>,
     cached_variant_order: Option<CachedVariantOrder>,
     next_cache_generation: u64,
 }
@@ -674,64 +751,40 @@ impl Default for DesignSystem {
 }
 
 impl DesignSystem {
-    /// 使用钉住的 Tailwind 4.3.5 默认主题与完整变体注册表构造。
-    pub fn new() -> Self {
+    fn from_theme(theme: ThemeLookup) -> Self {
+        let mut variants = VariantRegistry::new();
+        variants.set_breakpoints(theme.breakpoints());
+        variants.set_containers(theme.containers());
         Self {
-            variants: VariantRegistry::new(),
-            theme: ThemeLookup::from_default_theme(),
+            variants,
+            theme,
             custom_utilities: HashMap::new(),
+            over_budget_utilities: HashSet::new(),
             variant_cache: VariantCache::new(),
+            overflow_variant: None,
             cached_variant_order: None,
             next_cache_generation: 1,
         }
+    }
+
+    /// 使用钉住的 Tailwind 4.3.5 默认主题与完整变体注册表构造。
+    pub fn new() -> Self {
+        Self::from_theme(ThemeLookup::from_default_theme())
     }
 
     /// 使用自定义主题变量表构造（完全替换默认主题，例如 `sort.test.ts` 的精简主题）。
     pub fn with_theme(pairs: &[(&str, &str)]) -> Self {
-        let theme = ThemeLookup::from_pairs(pairs);
-        let mut variants = VariantRegistry::new();
-        variants.set_breakpoints(theme.breakpoints());
-        variants.set_containers(theme.containers());
-        Self {
-            variants,
-            theme,
-            custom_utilities: HashMap::new(),
-            variant_cache: VariantCache::new(),
-            cached_variant_order: None,
-            next_cache_generation: 1,
-        }
+        Self::from_theme(ThemeLookup::from_pairs(pairs))
     }
 
     /// 在默认 Tailwind 4.3.5 主题之上叠加常规 `@theme` 变量覆盖（引用方式为 `var(--...)`）。
     pub fn with_theme_overrides(overrides: &[(&str, &str)]) -> Self {
-        let theme = ThemeLookup::from_default_with_overrides(overrides);
-        let mut variants = VariantRegistry::new();
-        variants.set_breakpoints(theme.breakpoints());
-        variants.set_containers(theme.containers());
-        Self {
-            variants,
-            theme,
-            custom_utilities: HashMap::new(),
-            variant_cache: VariantCache::new(),
-            cached_variant_order: None,
-            next_cache_generation: 1,
-        }
+        Self::from_theme(ThemeLookup::from_default_with_overrides(overrides))
     }
 
     /// 在默认 Tailwind 4.3.5 主题之上叠加 `@theme inline` 内联变量覆盖（引用时直接展开字面值）。
     pub fn with_theme_inline_overrides(overrides: &[(&str, &str)]) -> Self {
-        let theme = ThemeLookup::from_default_with_inline_overrides(overrides);
-        let mut variants = VariantRegistry::new();
-        variants.set_breakpoints(theme.breakpoints());
-        variants.set_containers(theme.containers());
-        Self {
-            variants,
-            theme,
-            custom_utilities: HashMap::new(),
-            variant_cache: VariantCache::new(),
-            cached_variant_order: None,
-            next_cache_generation: 1,
-        }
+        Self::from_theme(ThemeLookup::from_default_with_inline_overrides(overrides))
     }
 
     /// 只读访问变体注册表。
@@ -747,18 +800,59 @@ impl DesignSystem {
         let name = name.into();
         self.variants.register_static(name.clone(), order);
         self.variant_cache.invalidate_for_static_variant(&name);
+        self.overflow_variant = None;
         self.cached_variant_order = None;
     }
 
     /// 注册自定义静态工具类（供参考向量测试注册 `probe-*` 工具）。
+    ///
+    /// 若传入的 AST 嵌套超过 64 层或总节点数超过 4,096，则拒绝入库并标记为超预算，
+    /// 随后调用 `lower_candidates` / `lower_candidates_checked` 引用该类名时返回结构化错误。
     pub fn register_static_utility(&mut self, name: impl Into<String>, nodes: Vec<AstNode>) {
-        self.custom_utilities.insert(name.into(), nodes);
+        let name = name.into();
+        if !AstNode::within_bounds(
+            &nodes,
+            MAX_CUSTOM_UTILITY_AST_DEPTH,
+            MAX_CUSTOM_UTILITY_AST_NODES,
+        ) {
+            self.custom_utilities.remove(&name);
+            self.over_budget_utilities.insert(name);
+            return;
+        }
+        self.over_budget_utilities.remove(&name);
+        self.custom_utilities.insert(name, nodes);
     }
 
-    /// 解析并缓存变体（相同输入返回同一指针，满足 `Variants.compare` 的身份比较语义）。
+    pub(crate) fn find_over_budget_candidate<'a>(&self, classes: &[&'a str]) -> Option<&'a str> {
+        if self.over_budget_utilities.is_empty() {
+            return None;
+        }
+        for &raw in classes {
+            let parts = split_top_level(raw, ':');
+            let Some(&base_raw) = parts.last() else {
+                continue;
+            };
+            let trimmed = base_raw
+                .strip_prefix('!')
+                .or_else(|| base_raw.strip_suffix('!'))
+                .unwrap_or(base_raw);
+            if self.over_budget_utilities.contains(trimmed) {
+                return Some(raw);
+            }
+        }
+        None
+    }
+
+    /// 解析并缓存变体（相同输入返回同一指针，满足 `Variants.compare` 的身份比较语义；
+    /// 缓存饱和时改走临时解析而不静默丢弃合法变体）。
     pub fn parse_variant(&mut self, raw: &str) -> Option<&Variant> {
-        let _ = self.variant_cache.parse(&self.variants, raw);
-        self.variant_cache.get_ref(raw)
+        let parsed = self.variant_cache.parse(&self.variants, raw)?;
+        if let Some(&idx) = self.variant_cache.index.get(raw) {
+            self.variant_cache.entries[idx].1.as_deref()
+        } else {
+            self.overflow_variant = Some(parsed);
+            self.overflow_variant.as_deref()
+        }
     }
 
     /// 解析一条候选类名，并把遇到的变体登记到缓存以供 [`Self::get_variant_order`] 排位。
@@ -946,7 +1040,7 @@ impl DesignSystem {
     /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：每条发射分别先按工具主体计算 `property_sort`，
     /// 再应用 `!important`（跳过 `AtRoot`）。
     ///
-    /// 对 `before:`/`after:` 变体，在 PR 1 扁平发射模型中将 `@property --tw-content` 与非
+    /// 对 `before:`/`after:` 变体，在扁平发射模型中将 `@property --tw-content` 与非
     /// `!important` 的 `content: var(--tw-content)` 提升去重（若主体已显式携带相同节点则不重复插
     /// 入，而 `before:content-["x"]!` 保留非 `!important` 的变体 `content` 与 `!important` 主体
     /// 声明两条记录）。
@@ -959,6 +1053,15 @@ impl DesignSystem {
         {
             return None;
         }
+        let has_overflow_variant = self.variant_cache.entries.len()
+            >= self.variant_cache.max_entries
+            && !candidate.variants.is_empty()
+            && {
+                let parts = split_top_level(raw, ':');
+                parts[..parts.len().saturating_sub(1)]
+                    .iter()
+                    .any(|&v_raw| !self.variant_cache.index.contains_key(v_raw))
+            };
         let mut expanded_variants = Vec::with_capacity(candidate.variants.len());
         let mut lowered_at_rules = Vec::with_capacity(candidate.variants.len());
         let reg_lookup = VariantThresholdLookup::Registry(&self.variants);
@@ -983,6 +1086,7 @@ impl DesignSystem {
             )
         });
         let mut emissions = Vec::with_capacity(raw_emissions.len());
+        let mut injected_pseudo_content = Vec::with_capacity(raw_emissions.len());
         for raw_em in raw_emissions {
             if raw_em.nodes.is_empty() {
                 continue;
@@ -992,6 +1096,7 @@ impl DesignSystem {
             if candidate.important {
                 mark_nodes_important(&mut nodes);
             }
+            let mut injected = false;
             if has_before_or_after {
                 if !ast_registers_tw_property(&nodes, "--tw-content") {
                     nodes.insert(0, crate::properties::at_root_properties(&["--tw-content"]));
@@ -1002,6 +1107,7 @@ impl DesignSystem {
                         .position(|n| !matches!(n, AstNode::AtRoot { .. }))
                         .unwrap_or(nodes.len());
                     nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
+                    injected = true;
                 }
             }
             emissions.push(CompiledEmission {
@@ -1009,6 +1115,7 @@ impl DesignSystem {
                 nodes,
                 property_sort,
             });
+            injected_pseudo_content.push(injected);
         }
         if emissions.is_empty() {
             return None;
@@ -1022,7 +1129,9 @@ impl DesignSystem {
             raw: raw.to_owned(),
             candidate,
             emissions,
+            injected_pseudo_content,
             resolved_thresholds,
+            has_overflow_variant,
         })
     }
 
@@ -1041,36 +1150,156 @@ impl DesignSystem {
         raw: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Option<CompiledCandidate>, CapabilityError> {
+        if self.find_over_budget_candidate(&[raw]).is_some() {
+            return Err(over_budget_ast_capability_error(raw));
+        }
         let Some(mut compiled) = self.compile_candidate(raw) else {
             return Ok(None);
         };
         compiled.check_capability(matrix)?;
-        if matrix.profile() == CapabilityProfile::Current {
-            if !compiled.supports_active(matrix) {
-                compiled.emissions.clear();
-            } else {
-                for emission in &mut compiled.emissions {
-                    prune_inactive_supports_ast(&mut emission.nodes, matrix);
-                }
-                compiled.emissions.retain(|e| !e.nodes.is_empty());
-            }
-        }
+        compiled.prune_inactive_supports_for_current(matrix);
         Ok(Some(compiled))
     }
 
-    /// 内部共享的整表全局发射排序实现（对应 Tailwind 4.3.5 `compileCandidates`）。
-    fn sort_compiled_emissions(
+    fn compute_batch_variant_order(
+        &self,
+        batch_raws: &[&str],
+        compiled_list: &[CompiledCandidate],
+    ) -> HashMap<String, usize> {
+        struct BatchPool<'a> {
+            registry: &'a VariantRegistry,
+            cache: &'a VariantCache,
+            entries: Vec<(String, Arc<Variant>)>,
+            index: HashMap<String, usize>,
+            ptr_ids: HashMap<*const Variant, usize>,
+        }
+        impl BatchPool<'_> {
+            fn record_cached_chain(&mut self, mut cur: &Variant) {
+                loop {
+                    if let Some(id) = self.cache.ptr_id(cur) {
+                        self.ptr_ids.insert(std::ptr::from_ref(cur), id);
+                    }
+                    match cur {
+                        Variant::Compound { variant, .. } => cur = variant.as_ref(),
+                        _ => break,
+                    }
+                }
+            }
+
+            fn resolve(&mut self, raw: &str, depth: usize) -> Option<Arc<Variant>> {
+                if depth > MAX_COMPOUND_DEPTH {
+                    return None;
+                }
+                if let Some((_, arc)) = self.cache.get_arc(raw) {
+                    if depth + variant_compound_depth(&arc) > MAX_COMPOUND_DEPTH {
+                        return None;
+                    }
+                    self.record_cached_chain(&arc);
+                    return Some(arc);
+                }
+                if let Some(&b_idx) = self.index.get(raw) {
+                    let arc = Arc::clone(&self.entries[b_idx].1);
+                    if depth + variant_compound_depth(&arc) > MAX_COMPOUND_DEPTH {
+                        return None;
+                    }
+                    return Some(arc);
+                }
+                let parsed = parse_variant_with_resolver(
+                    self.registry,
+                    raw,
+                    depth,
+                    &mut |_, inner_raw, inner_depth| self.resolve(inner_raw, inner_depth),
+                )
+                .map(Arc::new)?;
+                let id = self.cache.entries.len() + self.entries.len();
+                self.ptr_ids.insert(Arc::as_ptr(&parsed), id);
+                let b_idx = self.entries.len();
+                self.entries.push((raw.to_owned(), Arc::clone(&parsed)));
+                self.index.insert(raw.to_owned(), b_idx);
+                Some(parsed)
+            }
+        }
+
+        let mut pool = BatchPool {
+            registry: &self.variants,
+            cache: &self.variant_cache,
+            entries: Vec::new(),
+            index: HashMap::new(),
+            ptr_ids: HashMap::new(),
+        };
+        // 第一遍按 `parse_candidate` 精确顺序预热全部去重输入候选（含未知/跳过候选与右到左非法变体短路），
+        // 保持饱和缓存下的身份序号与未饱和 Tailwind 4.3.5 `variant_cache` 完整一致。
+        for &raw in batch_raws {
+            if raw.is_empty() {
+                continue;
+            }
+            let parts = split_top_level(raw, ':');
+            let variant_strs = &parts[..parts.len().saturating_sub(1)];
+            if variant_strs.len() > MAX_VARIANT_STACK {
+                continue;
+            }
+            for &raw_v in variant_strs.iter().rev() {
+                if pool.resolve(raw_v, 0).is_none() {
+                    break;
+                }
+            }
+        }
+        let mut top_seen: HashSet<String> = HashSet::new();
+        let mut top_items: Vec<(String, Arc<Variant>)> = Vec::new();
+        for compiled in compiled_list {
+            let parts = split_top_level(&compiled.raw, ':');
+            for &raw_v in parts[..parts.len().saturating_sub(1)].iter().rev() {
+                if let Some(arc) = pool.resolve(raw_v, 0)
+                    && top_seen.insert(raw_v.to_owned())
+                {
+                    top_items.push((raw_v.to_owned(), arc));
+                }
+            }
+        }
+        let mut ptrs: Vec<(&str, Option<&Variant>)> = Vec::with_capacity(top_items.len());
+        for (raw_v, arc) in &top_items {
+            ptrs.push((raw_v.as_str(), Some(arc.as_ref())));
+        }
+        let registry = &self.variants;
+        ptrs.sort_by(|&(_, a), &(_, z)| registry.total_cmp_for_sort(a, z, &pool.ptr_ids));
+        let mut raw_order = HashMap::with_capacity(ptrs.len());
+        let mut prev: Option<&Variant> = None;
+        let mut index = 0usize;
+        for (raw_var, item) in ptrs {
+            let Some(variant) = item else {
+                continue;
+            };
+            if let Some(p) = prev
+                && registry.compare(Some(p), Some(variant)) != 0
+            {
+                index += 1;
+            }
+            raw_order.insert(raw_var.to_owned(), index);
+            prev = Some(variant);
+        }
+        raw_order
+    }
+
+    /// 内部共享的整表全局发射排序实现（对应 Tailwind 4.3.5 `compileCandidates`），
+    /// 同时保留每条发射是否合成注入 `content: var(--tw-content)` 的平行标志位。
+    fn sort_compiled_emissions_with_flags(
         &mut self,
+        batch_raws: &[&str],
         compiled_list: Vec<CompiledCandidate>,
-    ) -> Vec<OrderedEmission> {
+    ) -> (Vec<OrderedEmission>, Vec<bool>) {
         // 与 `variant-mask` 判定表一致：仅当有效去重候选数 > 1 时查 variantOrderMap。
         let variant_order_map: Option<HashMap<String, usize>> = if compiled_list.len() > 1 {
-            Some(self.ensure_variant_order().raw_order.clone())
+            let has_overflow = compiled_list.iter().any(|c| c.has_overflow_variant);
+            if has_overflow {
+                Some(self.compute_batch_variant_order(batch_raws, &compiled_list))
+            } else {
+                Some(self.ensure_variant_order().raw_order.clone())
+            }
         } else {
             None
         };
 
-        let mut ordered = Vec::new();
+        let mut pairs: Vec<(OrderedEmission, bool)> = Vec::new();
         for compiled in compiled_list {
             let mut mask = VariantMask::empty();
             if let Some(ref map) = variant_order_map {
@@ -1081,24 +1310,40 @@ impl DesignSystem {
                     }
                 }
             }
-            for emission in compiled.emissions {
+            for (emission, injected) in compiled
+                .emissions
+                .into_iter()
+                .zip(compiled.injected_pseudo_content)
+            {
                 let sort_key = RuleSortKey {
                     variant_mask: mask.clone(),
                     properties: emission.property_sort,
                     candidate: compiled.raw.clone(),
                 };
-                ordered.push(OrderedEmission {
-                    raw: compiled.raw.clone(),
-                    variants: compiled.candidate.variants.clone(),
-                    important: compiled.candidate.important,
-                    root: emission.root,
-                    sort_key,
-                    nodes: emission.nodes,
-                });
+                pairs.push((
+                    OrderedEmission {
+                        raw: compiled.raw.clone(),
+                        variants: compiled.candidate.variants.clone(),
+                        important: compiled.candidate.important,
+                        root: emission.root,
+                        sort_key,
+                        nodes: emission.nodes,
+                    },
+                    injected,
+                ));
             }
         }
-        ordered.sort_by(|a, z| compare_rule_sort(&a.sort_key, &z.sort_key));
-        ordered
+        pairs.sort_by(|(a, _), (z, _)| compare_rule_sort(&a.sort_key, &z.sort_key));
+        pairs.into_iter().unzip()
+    }
+
+    fn sort_compiled_emissions(
+        &mut self,
+        batch_raws: &[&str],
+        compiled_list: Vec<CompiledCandidate>,
+    ) -> Vec<OrderedEmission> {
+        self.sort_compiled_emissions_with_flags(batch_raws, compiled_list)
+            .0
     }
 
     /// 编译一组候选类名并按 Tailwind 4.3.5 `compileCandidates` 规则做发射级全局排序。
@@ -1106,15 +1351,17 @@ impl DesignSystem {
     /// 同一候选的多条发射可与其他候选自由交错，未知或不可编译类名被忽略。
     pub fn compile_candidates(&mut self, classes: &[&str]) -> Vec<OrderedEmission> {
         let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut batch_raws = Vec::with_capacity(classes.len());
         let mut compiled_list = Vec::new();
         for &raw in classes {
-            if seen.insert(raw)
-                && let Some(compiled) = self.compile_candidate(raw)
-            {
-                compiled_list.push(compiled);
+            if seen.insert(raw) {
+                batch_raws.push(raw);
+                if let Some(compiled) = self.compile_candidate(raw) {
+                    compiled_list.push(compiled);
+                }
             }
         }
-        self.sort_compiled_emissions(compiled_list)
+        self.sort_compiled_emissions(&batch_raws, compiled_list)
     }
 
     /// 编译并按 [`CapabilityMatrix`] 校验一组候选类名，返回全局排序后的活动发射列表。
@@ -1129,17 +1376,22 @@ impl DesignSystem {
         classes: &[&str],
         matrix: CapabilityMatrix,
     ) -> Result<Vec<OrderedEmission>, CapabilityError> {
-        let mut seen = std::collections::HashSet::with_capacity(classes.len());
-        let mut compiled_list = Vec::new();
-        for &raw in classes {
-            if seen.insert(raw)
-                && let Some(compiled) = self.compile_checked(raw, matrix)?
-                && !compiled.emissions.is_empty()
-            {
-                compiled_list.push(compiled);
-            }
+        if let Some(bad) = self.find_over_budget_candidate(classes) {
+            return Err(over_budget_ast_capability_error(bad));
         }
-        Ok(self.sort_compiled_emissions(compiled_list))
+        let collected = self
+            .collect_sorted_emissions_with_thresholds(classes, Some(matrix))
+            .map_err(|(raw, err)| map_lower_err_to_capability(&raw, err))?;
+        check_ordered_emissions(
+            &collected.ordered,
+            &collected.injected_pseudo_content,
+            &collected.thresholds,
+            self.variants(),
+            self.theme_lookup(),
+            matrix,
+        )
+        .map_err(|(raw, err)| map_lower_err_to_capability(&raw, err))?;
+        Ok(collected.ordered)
     }
 
     /// 计算一组候选类名的 Tailwind 4.3.5 级联顺序（对应 `DesignSystem.getClassOrder`）。
@@ -1161,6 +1413,76 @@ impl DesignSystem {
             .iter()
             .map(|&raw| (raw.to_owned(), ranks.get(raw).copied()))
             .collect()
+    }
+
+    /// 供下沉桥接模块与批级检查复用：收集去重后的有序发射、对应变体阈值快照与未知类名列表。
+    pub(crate) fn collect_sorted_emissions_with_thresholds(
+        &mut self,
+        classes: &[&str],
+        matrix: Option<CapabilityMatrix>,
+    ) -> Result<CollectedEmissions, (String, LowerError)> {
+        let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut batch_raws = Vec::with_capacity(classes.len());
+        let mut compiled_list = Vec::new();
+        let mut thresholds = HashMap::new();
+        let mut unknown = Vec::new();
+        let current_matrix = matrix.filter(|m| m.profile() == CapabilityProfile::Current);
+        for &raw in classes {
+            if !seen.insert(raw) {
+                continue;
+            }
+            batch_raws.push(raw);
+            let compiled = match current_matrix {
+                Some(m) => {
+                    if let Some(mut c) = self.compile_candidate(raw) {
+                        let active = c
+                            .check_frontend_capability_current(m)
+                            .map_err(|err| (c.raw.clone(), err))?;
+                        if active
+                            && c.emissions
+                                .iter()
+                                .any(|e| ast_contains_at_supports(&e.nodes))
+                        {
+                            check_compiled_candidate_lowered(
+                                &c.raw,
+                                &c.candidate.variants,
+                                &c.emissions,
+                                &c.injected_pseudo_content,
+                                &c.resolved_thresholds,
+                                m,
+                            )
+                            .map_err(|err| (c.raw.clone(), err))?;
+                        }
+                        c.prune_inactive_supports_for_current(m);
+                        Some(c)
+                    } else {
+                        None
+                    }
+                }
+                None => self.compile_candidate(raw),
+            };
+            match compiled {
+                Some(c) => {
+                    if !c.emissions.is_empty() {
+                        thresholds.insert(c.raw.clone(), c.resolved_thresholds.clone());
+                        compiled_list.push(c);
+                    }
+                }
+                None => unknown.push(raw.to_owned()),
+            }
+        }
+        let (ordered, injected_pseudo_content) =
+            self.sort_compiled_emissions_with_flags(&batch_raws, compiled_list);
+        Ok(CollectedEmissions {
+            ordered,
+            injected_pseudo_content,
+            thresholds,
+            unknown,
+        })
+    }
+
+    pub(crate) fn theme_lookup(&self) -> &ThemeLookup {
+        &self.theme
     }
 
     #[cfg(test)]

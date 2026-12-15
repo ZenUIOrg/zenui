@@ -9,6 +9,12 @@ use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, to
 
 pub use crate::value_color::{
     ColorChannelSlot, check_color_legacy_comma_nfa, check_color_mix_nfa, check_color_space_nfa,
+    check_relative_color_math_fn,
+};
+pub use crate::value_subst::validate_declaration_value_str;
+pub(crate) use crate::value_subst::{
+    parse_attr_depth, parse_var_depth, tokens_contain_var_or_attr,
+    validate_declaration_value_tokens,
 };
 
 /// CSS-wide 关键字。
@@ -217,15 +223,20 @@ pub enum SystemColor {
 }
 
 impl SystemColor {
-    /// 按大小写不敏感匹配 CSS Color 4 系统色名。
+    /// 按大小写不敏感匹配 CSS Color 4 系统色名（含 Appendix A 规定的 23 个已弃用系统色别名）。
     pub fn from_css(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
-            "canvas" => Some(Self::Canvas),
-            "canvastext" => Some(Self::CanvasText),
+            "canvas" | "activecaption" | "appworkspace" | "background" | "inactivecaption"
+            | "infobackground" | "menu" | "scrollbar" | "window" => Some(Self::Canvas),
+            "canvastext" | "activeborder" | "captiontext" | "inactiveborder" | "infotext"
+            | "menutext" | "threeddarkshadow" | "threedhighlight" | "threedlightshadow"
+            | "threedshadow" | "windowframe" | "windowtext" => Some(Self::CanvasText),
             "linktext" => Some(Self::LinkText),
             "visitedtext" => Some(Self::VisitedText),
             "activetext" => Some(Self::ActiveText),
-            "buttonface" => Some(Self::ButtonFace),
+            "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface" => {
+                Some(Self::ButtonFace)
+            }
             "buttontext" => Some(Self::ButtonText),
             "buttonborder" => Some(Self::ButtonBorder),
             "field" => Some(Self::Field),
@@ -236,11 +247,42 @@ impl SystemColor {
             "selecteditemtext" => Some(Self::SelectedItemText),
             "mark" => Some(Self::Mark),
             "marktext" => Some(Self::MarkText),
-            "graytext" => Some(Self::GrayText),
+            "graytext" | "inactivecaptiontext" => Some(Self::GrayText),
             "accentcolor" => Some(Self::AccentColor),
             "accentcolortext" => Some(Self::AccentColorText),
             _ => None,
         }
+    }
+    /// 返回 CSS Color 4 系统色的规范小写名。
+    pub const fn canonical_lower(self) -> &'static str {
+        match self {
+            Self::Canvas => "canvas",
+            Self::CanvasText => "canvastext",
+            Self::LinkText => "linktext",
+            Self::VisitedText => "visitedtext",
+            Self::ActiveText => "activetext",
+            Self::ButtonFace => "buttonface",
+            Self::ButtonText => "buttontext",
+            Self::ButtonBorder => "buttonborder",
+            Self::Field => "field",
+            Self::FieldText => "fieldtext",
+            Self::Highlight => "highlight",
+            Self::HighlightText => "highlighttext",
+            Self::SelectedItem => "selecteditem",
+            Self::SelectedItemText => "selecteditemtext",
+            Self::Mark => "mark",
+            Self::MarkText => "marktext",
+            Self::GrayText => "graytext",
+            Self::AccentColor => "accentcolor",
+            Self::AccentColorText => "accentcolortext",
+        }
+    }
+
+    /// 判断源文本是否使用了 CSS Color 4 Appendix A 已弃用的系统色别名（例如 `ActiveBorder`、`ThreeDFace`）。
+    ///
+    /// 现代 19 个系统色在任意 ASCII 大小写下均返回 `false`。
+    pub fn is_deprecated_css_name(self, raw: Option<&str>) -> bool {
+        raw.is_some_and(|r| !r.eq_ignore_ascii_case(self.canonical_lower()))
     }
 }
 
@@ -344,7 +386,6 @@ pub struct ColorMixStop {
 }
 
 /// 符号保留的 CSS 颜色表达式。
-#[derive(Clone, Debug, PartialEq)]
 pub enum CssColor {
     /// 十六进制颜色，解码为 sRGB RGBA8。
     Hex([u8; 4]),
@@ -354,11 +395,26 @@ pub enum CssColor {
         name: &'static str,
         /// sRGB RGBA8。
         rgba: [u8; 4],
+        /// 当原始拼写与规范小写名不同时保留原始 ASCII 大小写。
+        raw: Option<Box<str>>,
     },
-    /// `currentColor`。
-    CurrentColor,
+    /// `currentColor`（非全小写拼写时保留原始 ASCII 大小写）。
+    CurrentColor(Option<Box<str>>),
     /// CSS Color 4 系统色。
-    System(SystemColor),
+    System {
+        /// 系统色枚举。
+        color: SystemColor,
+        /// 当原始拼写与规范小写名不同时保留原始 ASCII 大小写。
+        raw: Option<Box<str>>,
+    },
+    /// Chrome/WebKit 遗留链接色关键字（`-webkit-link` / `-webkit-activelink`，随 `color-scheme` 变化，
+    /// 不属于强制配色保留的系统色）。
+    WebkitLink {
+        /// `false` 表示 `-webkit-link`，`true` 表示 `-webkit-activelink`。
+        active: bool,
+        /// 当原始拼写与规范小写名不同时保留原始 ASCII 大小写。
+        raw: Option<Box<str>>,
+    },
     /// `rgb(...)` / `rgba(...)`。
     Rgb {
         /// 红色分量（数字或百分比或符号表达式）。
@@ -380,6 +436,8 @@ pub enum CssColor {
         l: Box<CssValue>,
         /// 可选 alpha。
         alpha: Option<Box<CssValue>>,
+        /// 是否采用传统逗号语法（决定非相对 `hsl()` 是否将饱和度与亮度上限钳制在 `100%`）。
+        legacy_comma: bool,
     },
     /// `oklch(L C H [/ alpha])`。
     Oklch {
@@ -403,6 +461,25 @@ pub enum CssColor {
         /// 第二个色标。
         right: Box<ColorMixStop>,
     },
+}
+
+impl CssColor {
+    /// 若颜色来自单个标识符（命名色、`currentColor` 或系统色），返回保留原始 ASCII 大小写的源标识符文本。
+    pub fn ident_text(&self) -> Option<&str> {
+        match self {
+            Self::Named { name, raw, .. } => Some(raw.as_deref().unwrap_or(name)),
+            Self::CurrentColor(raw) => Some(raw.as_deref().unwrap_or("currentcolor")),
+            Self::System { color, raw } => {
+                Some(raw.as_deref().unwrap_or_else(|| color.canonical_lower()))
+            }
+            Self::WebkitLink { active, raw } => Some(raw.as_deref().unwrap_or(if *active {
+                "-webkit-activelink"
+            } else {
+                "-webkit-link"
+            })),
+            _ => None,
+        }
+    }
 }
 
 /// CSS Values 4 数学函数的单个参数（`round()` 舍入策略关键字或子数学表达式）。
@@ -443,7 +520,6 @@ impl CalcConst {
 }
 
 /// `calc()` / `min()` / `max()` / `clamp()` 及 CSS Values 4 数学表达式 AST。
-#[derive(Clone, Debug, PartialEq)]
 pub enum CalcExpr {
     /// 标量数字字面量。
     Number(f64),
@@ -458,6 +534,8 @@ pub enum CalcExpr {
         /// 单位。
         unit: Unit,
     },
+    /// `calc-size()` 第二参数中的 `size` 关键字（代表基值解析后的尺寸，量纲为 `<length>`）。
+    SizeKeyword,
     /// 自定义属性引用 `var(...)`。
     Var {
         /// 变量名（含 `--`）。
@@ -502,7 +580,6 @@ pub enum ListSeparator {
 }
 
 /// 符号保留的 CSS 声明值。
-#[derive(Clone, Debug, PartialEq)]
 pub enum CssValue {
     /// 空值（例如 `--tw-empty:;`）。
     Empty,
@@ -609,7 +686,10 @@ pub fn parse_value_tokens(tokens: &[SpannedToken]) -> Result<CssValue, ParseErro
     parse_value_tokens_depth(tokens, 0)
 }
 
-fn parse_value_tokens_depth(tokens: &[SpannedToken], depth: usize) -> Result<CssValue, ParseError> {
+pub(crate) fn parse_value_tokens_depth(
+    tokens: &[SpannedToken],
+    depth: usize,
+) -> Result<CssValue, ParseError> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ParseError::new(
             "CSS value nesting exceeds maximum depth",
@@ -681,15 +761,7 @@ pub fn named_color_by_index(index: u8) -> Option<(&'static str, [u8; 4])> {
 }
 
 pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-        .unwrap_or(tokens.len());
-    let end = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
-        .map_or(start, |i| i + 1);
-    &tokens[start..end]
+    crate::lexer::trim_ws_tokens(tokens)
 }
 
 pub(crate) fn split_top_level_commas(
@@ -842,20 +914,35 @@ pub(crate) fn parse_component_depth(
 }
 
 fn classify_ident(name: &str) -> CssValue {
-    match name.to_ascii_lowercase().as_str() {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
         "initial" => CssValue::Wide(CssWideKeyword::Initial),
         "inherit" => CssValue::Wide(CssWideKeyword::Inherit),
         "unset" => CssValue::Wide(CssWideKeyword::Unset),
         "revert" => CssValue::Wide(CssWideKeyword::Revert),
         "revert-layer" => CssValue::Wide(CssWideKeyword::RevertLayer),
-        "currentcolor" => CssValue::Color(CssColor::CurrentColor),
+        "currentcolor" => {
+            let raw = (name != "currentcolor").then(|| Box::from(name));
+            CssValue::Color(CssColor::CurrentColor(raw))
+        }
+        "-webkit-link" => {
+            let raw = (name != "-webkit-link").then(|| Box::from(name));
+            CssValue::Color(CssColor::WebkitLink { active: false, raw })
+        }
+        "-webkit-activelink" => {
+            let raw = (name != "-webkit-activelink").then(|| Box::from(name));
+            CssValue::Color(CssColor::WebkitLink { active: true, raw })
+        }
         _ => {
-            if let Some(sys) = SystemColor::from_css(name) {
-                CssValue::Color(CssColor::System(sys))
-            } else if let Some((canonical, rgba)) = lookup_named_color(name) {
+            if let Some(color) = SystemColor::from_css(&lower) {
+                let raw = (name != color.canonical_lower()).then(|| Box::from(name));
+                CssValue::Color(CssColor::System { color, raw })
+            } else if let Some((canonical, rgba)) = lookup_named_color(&lower) {
+                let raw = (name != canonical).then(|| Box::from(name));
                 CssValue::Color(CssColor::Named {
                     name: canonical,
                     rgba,
+                    raw,
                 })
             } else {
                 CssValue::Ident(name.to_owned())
@@ -930,10 +1017,21 @@ fn parse_function_depth(
     match lower {
         "url" => parse_url_function(inner, offset),
         "var" => parse_var_depth(inner, offset, depth),
+        "attr" => parse_attr_depth(inner, offset, depth),
         "rgb" | "rgba" => crate::value_color::parse_rgb_or_var(lower, inner, offset, depth),
         "hsl" | "hsla" => crate::value_color::parse_hsl_or_var(lower, inner, offset, depth),
         "oklch" => crate::value_color::parse_oklch_or_var(inner, offset, depth),
+        "hwb" | "lab" | "lch" | "oklab" | "color" => {
+            crate::value_color::parse_other_color_fn(lower, inner, offset, depth)
+        }
         "color-mix" => crate::value_color::parse_color_mix_or_var(inner, offset, depth),
+        "calc-size" => {
+            if tokens_contain_var_or_attr(inner) {
+                parse_generic_function_args(lower, inner, offset, depth)
+            } else {
+                crate::value_calc::parse_calc_size_depth(inner, offset, depth)
+            }
+        }
         _ => parse_generic_function_args(lower, inner, offset, depth),
     }
 }
@@ -952,7 +1050,7 @@ pub(crate) fn parse_generic_function_args(
         });
     }
     let mut args = Vec::with_capacity(parts.len());
-    for part in parts {
+    for part in &parts {
         if trim_ws(part).is_empty() {
             return Err(ParseError::new(
                 format!("empty comma-separated argument in `{name}()`"),
@@ -989,220 +1087,6 @@ fn parse_url_function(inner: &[SpannedToken], offset: usize) -> Result<CssValue,
         "invalid `url()` argument (expected a single quoted string)",
         trimmed[0].span.offset,
     ))
-}
-
-fn push_delim_bounded(
-    stack: &mut Vec<(DelimKind, usize)>,
-    tok: &SpannedToken,
-    base_depth: usize,
-) -> Result<bool, ParseError> {
-    let open = match tok.token {
-        CssToken::LeftParen | CssToken::Function(_) => Some(DelimKind::Paren),
-        CssToken::LeftBracket => Some(DelimKind::Bracket),
-        CssToken::LeftBrace => Some(DelimKind::Brace),
-        _ => None,
-    };
-    if let Some(kind) = open {
-        if base_depth + stack.len() >= MAX_VALUE_DEPTH {
-            return Err(ParseError::new(
-                "CSS declaration value nesting exceeds maximum depth",
-                tok.span.offset,
-            ));
-        }
-        stack.push((kind, tok.span.offset));
-        return Ok(true);
-    }
-    let close = match tok.token {
-        CssToken::RightParen => Some((DelimKind::Paren, ')')),
-        CssToken::RightBracket => Some((DelimKind::Bracket, ']')),
-        CssToken::RightBrace => Some((DelimKind::Brace, '}')),
-        _ => None,
-    };
-    if let Some((expected, ch)) = close {
-        if stack.pop().map(|(k, _)| k) != Some(expected) {
-            return Err(ParseError::new(
-                format!("unexpected `{ch}` in CSS declaration value"),
-                tok.span.offset,
-            ));
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// 校验任意 `<declaration-value>` 记号流（用于自定义属性、`var()` 回退值与 `@property initial-value`）：
-/// 要求 `()`/`[]`/`{}` 严格平衡且不超过最大嵌套深度、顶层不含 `;` 或 `!`，
-/// 并且内部任意嵌套的 `var(...)` 均满足 `<custom-property-name> [ , <declaration-value>? ]?`
-///（当 `allow_var` 为 `false` 时，如 `@property initial-value`，禁止出现 `var(...)`）。
-pub(crate) fn validate_declaration_value_tokens(
-    tokens: &[SpannedToken],
-    initial_depth: usize,
-    allow_var: bool,
-) -> Result<(), ParseError> {
-    let mut stack: Vec<(DelimKind, usize)> = Vec::new();
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = &tokens[idx];
-        if let CssToken::Function(name) = &tok.token
-            && name.eq_ignore_ascii_case("var")
-        {
-            if !allow_var {
-                return Err(ParseError::new(
-                    "`var()` is not allowed in `@property` `initial-value`",
-                    tok.span.offset,
-                ));
-            }
-            let next_depth = initial_depth + stack.len() + 1;
-            if next_depth > MAX_VALUE_DEPTH {
-                return Err(ParseError::new(
-                    "CSS declaration value nesting exceeds maximum depth",
-                    tok.span.offset,
-                ));
-            }
-            let mut inner_stack = vec![(DelimKind::Paren, tok.span.offset)];
-            let mut scan = idx + 1;
-            while scan < tokens.len() && !inner_stack.is_empty() {
-                push_delim_bounded(&mut inner_stack, &tokens[scan], initial_depth + stack.len())?;
-                scan += 1;
-            }
-            if let Some((_, open_offset)) = inner_stack.last() {
-                return Err(ParseError::new("unterminated `var(`", *open_offset));
-            }
-            let inner = &tokens[idx + 1..scan - 1];
-            let Some(name_idx) = inner
-                .iter()
-                .position(|t| !matches!(t.token, CssToken::Whitespace))
-            else {
-                return Err(ParseError::new(
-                    "`var()` expects a custom property name",
-                    tok.span.offset,
-                ));
-            };
-            let SpannedToken {
-                token: CssToken::Ident(var_name),
-                span: var_span,
-            } = &inner[name_idx]
-            else {
-                return Err(ParseError::new(
-                    "`var()` expects a custom property name",
-                    inner[name_idx].span.offset,
-                ));
-            };
-            if !var_name.starts_with("--") || var_name.len() < 3 {
-                return Err(ParseError::new(
-                    format!("invalid custom property name `{var_name}` in `var()`"),
-                    var_span.offset,
-                ));
-            }
-            let after_name = &inner[name_idx + 1..];
-            if let Some(rel_comma) = after_name
-                .iter()
-                .position(|t| !matches!(t.token, CssToken::Whitespace))
-            {
-                if !matches!(after_name[rel_comma].token, CssToken::Comma) {
-                    return Err(ParseError::new(
-                        "expected `,` or `)` after custom property name in `var()`",
-                        after_name[rel_comma].span.offset,
-                    ));
-                }
-                validate_declaration_value_tokens(
-                    &after_name[rel_comma + 1..],
-                    next_depth,
-                    allow_var,
-                )?;
-            }
-            idx = scan;
-            continue;
-        }
-        if !push_delim_bounded(&mut stack, tok, initial_depth)? {
-            match tok.token {
-                CssToken::Semicolon if stack.is_empty() => {
-                    return Err(ParseError::new(
-                        "unexpected top-level `;` in CSS declaration value",
-                        tok.span.offset,
-                    ));
-                }
-                CssToken::Delim('!') if stack.is_empty() => {
-                    return Err(ParseError::new(
-                        "unexpected top-level `!` in CSS declaration value",
-                        tok.span.offset,
-                    ));
-                }
-                _ => {}
-            }
-        }
-        idx += 1;
-    }
-    if let Some((_, open_offset)) = stack.last() {
-        return Err(ParseError::new(
-            "unterminated delimiter in CSS declaration value",
-            *open_offset,
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn parse_var_depth(
-    inner: &[SpannedToken],
-    offset: usize,
-    depth: usize,
-) -> Result<CssValue, ParseError> {
-    let Some(name_idx) = inner
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-    else {
-        return Err(ParseError::new(
-            "`var()` expects a custom property name",
-            offset,
-        ));
-    };
-    let SpannedToken {
-        token: CssToken::Ident(name),
-        span,
-    } = &inner[name_idx]
-    else {
-        return Err(ParseError::new(
-            "`var()` expects a custom property name",
-            inner[name_idx].span.offset,
-        ));
-    };
-    if !name.starts_with("--") || name.len() < 3 {
-        return Err(ParseError::new(
-            format!("invalid custom property name `{name}` in `var()`"),
-            span.offset,
-        ));
-    }
-    let after_name = &inner[name_idx + 1..];
-    let Some(rel_comma) = after_name
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-    else {
-        return Ok(CssValue::Var {
-            name: name.clone(),
-            fallback: None,
-            fallback_raw: None,
-        });
-    };
-    if !matches!(after_name[rel_comma].token, CssToken::Comma) {
-        return Err(ParseError::new(
-            "expected `,` or `)` after custom property name in `var()`",
-            after_name[rel_comma].span.offset,
-        ));
-    }
-    let fb_tokens = &after_name[rel_comma + 1..];
-    // `var()` 回退值在 CSS Custom Properties 中是任意 `<declaration-value>?`：
-    // 先校验无顶层 `;`/`!`、分组平衡且内部嵌套 `var()` 同样合法，再优先结构化解析，无法归类为常规值 AST 时保留为 `RawTokens`。
-    validate_declaration_value_tokens(fb_tokens, depth + 1, true)?;
-    let fallback_raw = crate::at_rule::render_tokens_raw(fb_tokens);
-    let fallback = match parse_value_tokens_depth(fb_tokens, depth + 1) {
-        Ok(v) => v,
-        Err(_) => CssValue::RawTokens(fallback_raw.clone()),
-    };
-    Ok(CssValue::Var {
-        name: name.clone(),
-        fallback: Some(Box::new(fallback)),
-        fallback_raw: Some(fallback_raw),
-    })
 }
 
 #[cfg(test)]

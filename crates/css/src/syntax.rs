@@ -7,7 +7,6 @@
 use std::fmt;
 
 /// `css!` 块里的一枚词法单元。
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
     /// 标识符或关键字，例如 `card`、`hover`、`important`、`from`。
     Ident(String),
@@ -27,6 +26,143 @@ pub enum Token {
         /// 组内的词法单元。
         tokens: Vec<Token>,
     },
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        if let Self::Group { tokens, .. } = self {
+            stack.append(tokens);
+        }
+        while let Some(mut tok) = stack.pop() {
+            if let Self::Group { tokens, .. } = &mut tok {
+                stack.append(tokens);
+            }
+        }
+    }
+}
+
+impl Clone for Token {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Visit(&'a Token),
+            FinishGroup { delimiter: Delimiter, len: usize },
+        }
+        let mut frames = vec![Frame::Visit(self)];
+        let mut out: Vec<Token> = Vec::new();
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Visit(tok) => match tok {
+                    Self::Ident(s) => out.push(Self::Ident(s.clone())),
+                    Self::Punct { ch, spacing } => out.push(Self::Punct {
+                        ch: *ch,
+                        spacing: *spacing,
+                    }),
+                    Self::Literal(s) => out.push(Self::Literal(s.clone())),
+                    Self::Group { delimiter, tokens } => {
+                        frames.push(Frame::FinishGroup {
+                            delimiter: *delimiter,
+                            len: tokens.len(),
+                        });
+                        for child in tokens.iter().rev() {
+                            frames.push(Frame::Visit(child));
+                        }
+                    }
+                },
+                Frame::FinishGroup { delimiter, len } => {
+                    let start = out.len().saturating_sub(len);
+                    let tokens = out.split_off(start);
+                    out.push(Self::Group { delimiter, tokens });
+                }
+            }
+        }
+        out.pop().unwrap_or(Self::Punct {
+            ch: ' ',
+            spacing: Spacing::Alone,
+        })
+    }
+}
+
+impl PartialEq for Token {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Ident(sa), Self::Ident(sb)) | (Self::Literal(sa), Self::Literal(sb)) => {
+                    if sa != sb {
+                        return false;
+                    }
+                }
+                (
+                    Self::Punct {
+                        ch: ca,
+                        spacing: sa,
+                    },
+                    Self::Punct {
+                        ch: cb,
+                        spacing: sb,
+                    },
+                ) => {
+                    if ca != cb || sa != sb {
+                        return false;
+                    }
+                }
+                (
+                    Self::Group {
+                        delimiter: da,
+                        tokens: ta,
+                    },
+                    Self::Group {
+                        delimiter: db,
+                        tokens: tb,
+                    },
+                ) => {
+                    if da != db || ta.len() != tb.len() {
+                        return false;
+                    }
+                    for (xa, xb) in ta.iter().zip(tb.iter()).rev() {
+                        stack.push((xa, xb));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl Eq for Token {}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Op<'a> {
+            Tok(&'a Token),
+            Text(&'static str),
+        }
+        let mut stack = vec![Op::Tok(self)];
+        while let Some(op) = stack.pop() {
+            match op {
+                Op::Text(s) => f.write_str(s)?,
+                Op::Tok(tok) => match tok {
+                    Self::Ident(s) => write!(f, "Ident({s:?})")?,
+                    Self::Punct { ch, spacing } => {
+                        write!(f, "Punct {{ ch: {ch:?}, spacing: {spacing:?} }}")?
+                    }
+                    Self::Literal(s) => write!(f, "Literal({s:?})")?,
+                    Self::Group { delimiter, tokens } => {
+                        write!(f, "Group {{ delimiter: {delimiter:?}, tokens: [")?;
+                        stack.push(Op::Text("] }"));
+                        for (idx, child) in tokens.iter().enumerate().rev() {
+                            stack.push(Op::Tok(child));
+                            if idx > 0 {
+                                stack.push(Op::Text(", "));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 标点与下一个 token 之间是否有空白。
@@ -144,8 +280,16 @@ struct Scanner {
     names: Vec<String>,
 }
 
+const MAX_SCAN_DEPTH: usize = 64;
+
 impl Scanner {
     fn sheet(&mut self, tokens: &[Token], base: &[usize]) -> Result<(), SyntaxError> {
+        if base.len() >= MAX_SCAN_DEPTH {
+            return Err(SyntaxError::new(
+                "at-rule nesting exceeds maximum depth",
+                base.to_vec(),
+            ));
+        }
         let mut index = 0;
         while index < tokens.len() {
             index = self.rule(tokens, index, base)?;
@@ -337,22 +481,29 @@ impl Scanner {
         Ok(())
     }
 
-    /// 收集选择器里的 class hook；函数式伪类与 `:is()` 等参数里的也算。
+    /// 收集选择器里的 class hook；函数式伪类与 `:is()` 等参数里的也算（迭代遍历避免深层分组栈溢出）。
     fn hooks(&mut self, tokens: &[Token]) {
-        let mut index = 0;
-        while index < tokens.len() {
-            match &tokens[index] {
-                Token::Group { tokens: inner, .. } => self.hooks(inner),
-                Token::Punct { ch: '.', .. } => {
-                    if let Some((name, _)) = dashed_name(tokens, index + 1)
-                        && !self.names.contains(&name)
-                    {
-                        self.names.push(name);
+        let mut stack = vec![tokens];
+        while let Some(slice) = stack.pop() {
+            let mut index = 0;
+            while index < slice.len() {
+                match &slice[index] {
+                    Token::Group { tokens: inner, .. } => {
+                        stack.push(&slice[index + 1..]);
+                        stack.push(inner);
+                        break;
                     }
+                    Token::Punct { ch: '.', .. } => {
+                        if let Some((name, _)) = dashed_name(slice, index + 1)
+                            && !self.names.contains(&name)
+                        {
+                            self.names.push(name);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                index += 1;
             }
-            index += 1;
         }
     }
 }

@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+pub use crate::at_rule_tokens::needs_comment_separator as needs_token_comment_separator;
 use crate::syntax::Delimiter;
 
 /// 源文本中的字节位置区间。
@@ -147,6 +148,14 @@ pub enum CssToken {
     LeftBrace,
     /// `}`
     RightBrace,
+    /// 非法引号字符串（如未转义换行终止的字符串，供 `FullCascade` 单条声明/规则容错）。
+    BadString,
+    /// 非法未引号 `url(...)`（如含未转义空白、引号或左括号，供 `FullCascade` 单条声明/规则容错）。
+    BadUrl,
+    /// HTML 注释开始标记 `<!--`（CSS Syntax Level 3 CDO，仅在 `FullCascade` 顶层规则列表跳过）。
+    Cdo,
+    /// HTML 注释结束标记 `-->`（CSS Syntax Level 3 CDC，仅在 `FullCascade` 顶层规则列表跳过）。
+    Cdc,
 }
 
 /// 带位置区间的 CSS 词法单元。
@@ -166,6 +175,219 @@ pub struct SpannedToken {
 pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>, ParseError> {
     let mut lexer = Lexer::new(input);
     lexer.tokenize_all()
+}
+
+/// 按 CSS Syntax Level 3 容错词法规则切分 CSS 文本（供 `FullCascade` 样式表与 inline 样式解析）：
+/// 未闭合注释忽略至 EOF，未转义换行字符串产出 [`CssToken::BadString`]，畸形未引号 `url(...)`
+/// 消耗残余至未转义 `)` 并产出 [`CssToken::BadUrl`]，EOF 处未闭合字符串与 `url(` 按规范自动收口。
+#[must_use]
+pub fn tokenize_tolerant(input: &str) -> Vec<SpannedToken> {
+    tokenize_tolerant_checked(input).0
+}
+
+/// 同 [`tokenize_tolerant`]，并额外报告是否在 EOF 处遇到未闭合的注释、字符串或 `url(`，
+/// 供孤立前奏解析判断在真实样式表中该前奏是否会吞掉后续 `{ … }` 块。
+pub(crate) fn tokenize_tolerant_checked(input: &str) -> (Vec<SpannedToken>, bool) {
+    let mut lexer = Lexer::new_tolerant(input);
+    let tokens = lexer.tokenize_all().unwrap_or_default();
+    (tokens, lexer.eof_unclosed)
+}
+
+/// 判断给定记号在源码切片末尾是否以悬空 EOF 反斜杠转义结束（仅检查标识符类记号且要求连续尾部 `\` 为奇数个）。
+///
+/// 偶数个连续 `\`（如 `foo\\`）表示完整的已转义反斜杠字面量，返回 `false`；奇数个（如 `foo\`、`foo\\\`）
+/// 仅最后一枚 `\` 属于 CSS Syntax Level 3 EOF 转义，应归一为 `U+FFFD`。
+#[must_use]
+pub fn token_ends_with_eof_backslash_escape(src: &str, tok: &SpannedToken) -> bool {
+    if !matches!(
+        tok.token,
+        CssToken::Ident(_)
+            | CssToken::Hash { .. }
+            | CssToken::AtKeyword(_)
+            | CssToken::Dimension { .. }
+    ) {
+        return false;
+    }
+    let Some(slice) = src.get(tok.span.offset..tok.span.offset + tok.span.len) else {
+        return false;
+    };
+    slice.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn leading_newline_len(ws: &str) -> usize {
+    if ws.starts_with("\r\n") {
+        2
+    } else if ws.starts_with(['\n', '\r', '\x0C']) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 剥离记号切片首尾的 [`CssToken::Whitespace`]；若末尾有效记号是 [`CssToken::Delim`] `\\`
+/// （CSS Syntax Level 3 中 `\<newline>` 产生的非法转义边界）或 [`CssToken::BadString`]
+/// （字符串遇未转义换行终止后将换行留在后续空白记号中），保留紧随其后的首枚空白记号，
+/// 防止下游切片或重词法化把 `foo\<newline>` 误折叠为 `foo\u{FFFD}` 或把 `"bad\n` 误恢复为合法串。
+#[must_use]
+pub fn trim_ws_tokens(tokens: &[SpannedToken]) -> &[SpannedToken] {
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t.token, CssToken::Whitespace))
+        .unwrap_or(tokens.len());
+    let mut end = tokens
+        .iter()
+        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
+        .map_or(start, |i| i + 1);
+    if end > start
+        && matches!(
+            tokens[end - 1].token,
+            CssToken::Delim('\\') | CssToken::BadString
+        )
+        && matches!(
+            tokens.get(end).map(|t| &t.token),
+            Some(CssToken::Whitespace)
+        )
+    {
+        end += 1;
+    }
+    &tokens[start..end]
+}
+
+fn trimmed_slice_end(src: &str, tokens: &[SpannedToken]) -> usize {
+    let Some(last) = tokens.last() else {
+        return 0;
+    };
+    let full_end = last.span.offset + last.span.len;
+    if tokens.len() >= 2
+        && matches!(
+            tokens[tokens.len() - 2].token,
+            CssToken::Delim('\\') | CssToken::BadString
+        )
+        && matches!(last.token, CssToken::Whitespace)
+        && let Some(ws) = src.get(last.span.offset..full_end)
+    {
+        let nl = leading_newline_len(ws);
+        if nl > 0 {
+            return last.span.offset + nl;
+        }
+    }
+    full_end
+}
+
+/// 按 [`trim_ws_tokens`] 边界从原始源码提取零拷贝切片；当尾部保留了 `Delim('\\')` 后的换行空白时，
+/// 仅截取紧随 `\` 的单个换行序列（`\r\n` / `\n` / `\r` / `\f`），剥离其后多余空格。
+#[must_use]
+pub fn slice_trimmed_tokens<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {
+    let trimmed = trim_ws_tokens(tokens);
+    let Some(first) = trimmed.first() else {
+        return "";
+    };
+    let end = trimmed_slice_end(src, trimmed);
+    src.get(first.span.offset..end).unwrap_or("")
+}
+
+/// 按记号跨度提取原始源码片段（不做原始 `.trim_ascii()`，保留如 `foo\ ` 的转义空白与 `foo\<newline>` 边界），
+/// 同步将 NUL (`\0`) 与尾部悬空 EOF 反斜杠转义归一为 `U+FFFD`。
+#[must_use]
+pub fn normalize_token_slice(src: &str, tokens: &[SpannedToken]) -> String {
+    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
+        return String::new();
+    };
+    let end = trimmed_slice_end(src, tokens);
+    let slice = src.get(first.span.offset..end).unwrap_or("");
+    let mut out = if slice.contains('\0') {
+        slice.replace('\0', "\u{FFFD}")
+    } else {
+        slice.to_owned()
+    };
+    if token_ends_with_eof_backslash_escape(src, last) && out.ends_with('\\') {
+        out.pop();
+        out.push('\u{FFFD}');
+    }
+    out
+}
+
+/// 若原始 CSS 文本末尾存在标识符类记号的悬空 EOF 反斜杠转义，仅把最后一枚 `\` 归一为 `U+FFFD`；
+/// 否则零拷贝借用原串返回（不改动已转义的双反斜杠 `foo\\`、字符串、URL 或注释）。
+#[must_use]
+pub fn normalize_eof_trailing_backslash_escape(input: &str) -> Cow<'_, str> {
+    if !input.ends_with('\\') {
+        return Cow::Borrowed(input);
+    }
+    let tokens = tokenize_tolerant(input);
+    let Some(last) = tokens.last() else {
+        return Cow::Borrowed(input);
+    };
+    if last.span.offset + last.span.len == input.len()
+        && token_ends_with_eof_backslash_escape(input, last)
+    {
+        let mut out = String::with_capacity(input.len() + 2);
+        out.push_str(&input[..input.len() - 1]);
+        out.push('\u{FFFD}');
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+/// 剥离原始 CSS 文本末尾未转义的 ASCII 空白记号，保留转义空格（如 `foo\ `、`\ `）、
+/// 十六进制转义终止空格（如 `foo\a `、`foo\9 `）、反斜杠换行定界（`foo\\\n`）、
+/// `bad-string` 终止换行（`"bad\n`）以及 EOF 未闭合字符串/URL/注释内部的尾随空白。
+#[must_use]
+pub fn trim_end_css_ascii_ws(input: &str) -> &str {
+    if !input.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
+        return input;
+    }
+    let (tokens, eof_unclosed) = tokenize_tolerant_checked(input);
+    if eof_unclosed {
+        return input;
+    }
+    let Some(last) = tokens.last() else {
+        return input;
+    };
+    if matches!(last.token, CssToken::Whitespace) && last.span.offset + last.span.len == input.len()
+    {
+        let prev_needs_newline = tokens.len() >= 2
+            && matches!(
+                tokens[tokens.len() - 2].token,
+                CssToken::Delim('\\') | CssToken::BadString
+            );
+        if !prev_needs_newline {
+            return &input[..last.span.offset];
+        }
+        let nl = leading_newline_len(&input[last.span.offset..]);
+        if nl > 0 {
+            return &input[..last.span.offset + nl];
+        }
+    }
+    input
+}
+
+/// 剥离原始 CSS 文本首尾未转义的 ASCII 空白：前导空白永远不可能被转义，
+/// 尾部通过 [`trim_end_css_ascii_ws`] 按 CSS 词法记号边界安全裁剪。
+#[must_use]
+pub fn trim_css_ascii_ws(input: &str) -> &str {
+    trim_end_css_ascii_ws(input.trim_ascii_start())
+}
+
+/// 按 CSS Values 5 `attr(<name> number | <unit>)` 语义消费首个 CSS 记号：
+/// 仅跳过前导 `/*…*/` 注释（绝不跳过前导空白），紧接首个记号须为有限 `<number-token>`
+/// （拒绝 `<dimension-token>` 与 `<percentage-token>`），并立即停止解析而不校验后续任意文本。
+#[must_use]
+pub fn consume_first_attr_number(input: &str) -> Option<f64> {
+    let mut lex = Lexer::new(input);
+    while lex.peek() == Some('/') && lex.peek_at(1) == Some('*') {
+        let start = lex.pos;
+        lex.consume_comment(start).ok()?;
+    }
+    if !lex.starts_number() {
+        return None;
+    }
+    let start = lex.pos;
+    match lex.consume_numeric(start).ok()? {
+        CssToken::Number { value, .. } if value.is_finite() => Some(value),
+        _ => None,
+    }
 }
 
 /// 检测一段原始 CSS 值文本在顶层（非括号/方括号/大括号内部）是否包含 `;` 或词法错误。
@@ -192,12 +414,53 @@ pub fn has_top_level_semicolon(input: &str) -> bool {
     false
 }
 
+/// 容错检测一段原始 CSS 文本在顶层（非括号/方括号/大括号内部）是否包含 `;`、顶层 `{`/`}` 或 EOF 未闭合词法单元。
+///
+/// 与 [`has_top_level_semicolon`] 不同，本函数允许已闭合的 `<bad-url>` / `<bad-string>` 留待下游
+/// `FullCascade` 容错选择器（`:is()`/`:where()`）或 `@media` 逗号列表按逐分支降级规则处理，
+/// 同时阻止未闭合注释/字符串/URL 及顶层分号/花括号注入。
+pub fn has_top_level_semicolon_or_unclosed(input: &str) -> bool {
+    let (tokens, eof_unclosed) = tokenize_tolerant_checked(input);
+    if eof_unclosed {
+        return true;
+    }
+    let mut stack: Vec<DelimKind> = Vec::new();
+    for tok in &tokens {
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => stack.push(DelimKind::Bracket),
+            CssToken::LeftBrace => {
+                if stack.is_empty() {
+                    return true;
+                }
+                stack.push(DelimKind::Brace);
+            }
+            CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                stack.pop();
+            }
+            CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                stack.pop();
+            }
+            CssToken::RightBrace => {
+                if stack.is_empty() {
+                    return true;
+                }
+                if stack.last() == Some(&DelimKind::Brace) {
+                    stack.pop();
+                }
+            }
+            CssToken::Semicolon if stack.is_empty() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 保留前导源码空白边界的 `css!` 过程宏词法单元。
 ///
 /// Rust 过程宏仅在标点上标记 `Spacing`，标识符与括号组之间的源码空白由调用方比对
 /// 相邻 token 的 `Span::end()` / `Span::start()` 写入 `spaced_before`，使
 /// [`tokens_to_css`] 能无歧义、无猜测地还原选择器组合符、连续负值与字符串字面量。
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MacroToken {
     /// 与前一兄弟 token 之间是否存在源码空白。
     pub spaced_before: bool,
@@ -240,7 +503,6 @@ impl MacroToken {
 }
 
 /// [`MacroToken`] 的载荷种类。
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MacroTokenKind {
     /// 标识符或关键字。
     Ident(String),
@@ -255,6 +517,197 @@ pub enum MacroTokenKind {
         /// 组内保留空白边界的词法单元。
         tokens: Vec<MacroToken>,
     },
+}
+
+impl Drop for MacroTokenKind {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        if let Self::Group { tokens, .. } = self {
+            stack.append(tokens);
+        }
+        while let Some(mut tok) = stack.pop() {
+            if let Self::Group { tokens, .. } = &mut tok.kind {
+                stack.append(tokens);
+            }
+        }
+    }
+}
+
+impl Clone for MacroToken {
+    fn clone(&self) -> Self {
+        Self {
+            spaced_before: self.spaced_before,
+            kind: self.kind.clone(),
+        }
+    }
+}
+
+impl Clone for MacroTokenKind {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Visit {
+                spaced_before: bool,
+                kind: &'a MacroTokenKind,
+            },
+            FinishGroup {
+                spaced_before: bool,
+                delimiter: Delimiter,
+                len: usize,
+            },
+        }
+        let mut frames = vec![Frame::Visit {
+            spaced_before: false,
+            kind: self,
+        }];
+        let mut out: Vec<MacroToken> = Vec::new();
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Visit {
+                    spaced_before,
+                    kind,
+                } => match kind {
+                    Self::Ident(s) => out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Ident(s.clone()),
+                    }),
+                    Self::Punct(ch) => out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Punct(*ch),
+                    }),
+                    Self::Literal(s) => out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Literal(s.clone()),
+                    }),
+                    Self::Group { delimiter, tokens } => {
+                        frames.push(Frame::FinishGroup {
+                            spaced_before,
+                            delimiter: *delimiter,
+                            len: tokens.len(),
+                        });
+                        for child in tokens.iter().rev() {
+                            frames.push(Frame::Visit {
+                                spaced_before: child.spaced_before,
+                                kind: &child.kind,
+                            });
+                        }
+                    }
+                },
+                Frame::FinishGroup {
+                    spaced_before,
+                    delimiter,
+                    len,
+                } => {
+                    let start = out.len().saturating_sub(len);
+                    let tokens = out.split_off(start);
+                    out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Group { delimiter, tokens },
+                    });
+                }
+            }
+        }
+        out.pop().map_or_else(|| Self::Punct(' '), |tok| tok.kind)
+    }
+}
+
+impl PartialEq for MacroToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.spaced_before == other.spaced_before && self.kind == other.kind
+    }
+}
+impl Eq for MacroToken {}
+
+impl PartialEq for MacroTokenKind {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Ident(sa), Self::Ident(sb)) | (Self::Literal(sa), Self::Literal(sb)) => {
+                    if sa != sb {
+                        return false;
+                    }
+                }
+                (Self::Punct(ca), Self::Punct(cb)) => {
+                    if ca != cb {
+                        return false;
+                    }
+                }
+                (
+                    Self::Group {
+                        delimiter: da,
+                        tokens: ta,
+                    },
+                    Self::Group {
+                        delimiter: db,
+                        tokens: tb,
+                    },
+                ) => {
+                    if da != db || ta.len() != tb.len() {
+                        return false;
+                    }
+                    for (xa, xb) in ta.iter().zip(tb.iter()).rev() {
+                        if xa.spaced_before != xb.spaced_before {
+                            return false;
+                        }
+                        stack.push((&xa.kind, &xb.kind));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl Eq for MacroTokenKind {}
+
+impl fmt::Debug for MacroToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MacroToken {{ spaced_before: {:?}, kind: ",
+            self.spaced_before
+        )?;
+        fmt::Debug::fmt(&self.kind, f)?;
+        f.write_str(" }")
+    }
+}
+
+impl fmt::Debug for MacroTokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Op<'a> {
+            Kind(&'a MacroTokenKind),
+            Text(&'static str),
+            Owned(String),
+        }
+        let mut stack = vec![Op::Kind(self)];
+        while let Some(op) = stack.pop() {
+            match op {
+                Op::Text(s) => f.write_str(s)?,
+                Op::Owned(s) => f.write_str(&s)?,
+                Op::Kind(kind) => match kind {
+                    Self::Ident(s) => write!(f, "Ident({s:?})")?,
+                    Self::Punct(ch) => write!(f, "Punct({ch:?})")?,
+                    Self::Literal(s) => write!(f, "Literal({s:?})")?,
+                    Self::Group { delimiter, tokens } => {
+                        write!(f, "Group {{ delimiter: {delimiter:?}, tokens: [")?;
+                        stack.push(Op::Text("] }"));
+                        for (idx, tok) in tokens.iter().enumerate().rev() {
+                            stack.push(Op::Text(" }"));
+                            stack.push(Op::Kind(&tok.kind));
+                            stack.push(Op::Owned(format!(
+                                "MacroToken {{ spaced_before: {:?}, kind: ",
+                                tok.spaced_before
+                            )));
+                            if idx > 0 {
+                                stack.push(Op::Text(", "));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
 }
 
 const MAX_MACRO_GROUP_DEPTH: usize = 64;
@@ -502,6 +955,8 @@ struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    strict: bool,
+    eof_unclosed: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -510,6 +965,18 @@ impl<'a> Lexer<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            strict: true,
+            eof_unclosed: false,
+        }
+    }
+
+    fn new_tolerant(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            strict: false,
+            eof_unclosed: false,
         }
     }
 
@@ -559,10 +1026,30 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if ch == '"' || ch == '\'' {
-                let text = self.consume_string(ch, start)?;
+                let token = self.consume_string(ch, start)?;
                 out.push(SpannedToken {
-                    token: CssToken::String(text),
+                    token,
                     span: Span::new(start, self.pos - start),
+                });
+                continue;
+            }
+            if ch == '<'
+                && self.peek_at(1) == Some('!')
+                && self.peek_at(2) == Some('-')
+                && self.peek_at(3) == Some('-')
+            {
+                self.pos += 4;
+                out.push(SpannedToken {
+                    token: CssToken::Cdo,
+                    span: Span::new(start, 4),
+                });
+                continue;
+            }
+            if ch == '-' && self.peek_at(1) == Some('-') && self.peek_at(2) == Some('>') {
+                self.pos += 3;
+                out.push(SpannedToken {
+                    token: CssToken::Cdc,
+                    span: Span::new(start, 3),
                 });
                 continue;
             }
@@ -619,7 +1106,7 @@ impl<'a> Lexer<'a> {
                         if matches!(self.bytes.get(look), Some(b'"' | b'\'')) {
                             CssToken::Function(name)
                         } else {
-                            CssToken::Url(self.consume_url(start)?)
+                            self.consume_url(start)?
                         }
                     } else {
                         CssToken::Function(name)
@@ -663,17 +1150,34 @@ impl<'a> Lexer<'a> {
             }
             self.pos += 1;
         }
-        Err(ParseError::new("unterminated CSS comment", start))
+        if self.strict {
+            return Err(ParseError::new("unterminated CSS comment", start));
+        }
+        self.eof_unclosed = true;
+        self.pos = self.bytes.len();
+        Ok(())
     }
 
-    fn consume_url(&mut self, start: usize) -> Result<String, ParseError> {
+    fn consume_bad_url_remnants(&mut self) {
+        while let Some(ch) = self.bump() {
+            if ch == ')' {
+                return;
+            }
+            if ch == '\\' && !matches!(self.peek(), None | Some('\n' | '\r' | '\x0C')) {
+                let _ = self.consume_escape();
+            }
+        }
+        self.eof_unclosed = true;
+    }
+
+    fn consume_url(&mut self, start: usize) -> Result<CssToken, ParseError> {
         while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
             self.bump();
         }
         let mut out = String::new();
         while let Some(ch) = self.bump() {
             if ch == ')' {
-                return Ok(out);
+                return Ok(CssToken::Url(out));
             }
             if ch.is_ascii_whitespace() {
                 while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
@@ -681,12 +1185,23 @@ impl<'a> Lexer<'a> {
                 }
                 if self.peek() == Some(')') {
                     self.bump();
-                    return Ok(out);
+                    return Ok(CssToken::Url(out));
                 }
-                return Err(ParseError::new(
-                    "invalid unquoted `url()` token (quote the URL if it contains spaces)",
-                    start,
-                ));
+                if self.peek().is_none() {
+                    if self.strict {
+                        return Err(ParseError::new("unterminated `url()`", start));
+                    }
+                    self.eof_unclosed = true;
+                    return Ok(CssToken::Url(out));
+                }
+                if self.strict {
+                    return Err(ParseError::new(
+                        "invalid unquoted `url()` token (quote the URL if it contains spaces)",
+                        start,
+                    ));
+                }
+                self.consume_bad_url_remnants();
+                return Ok(CssToken::BadUrl);
             }
             if matches!(ch, '"' | '\'' | '(')
                 || ch <= '\x08'
@@ -694,33 +1209,52 @@ impl<'a> Lexer<'a> {
                 || ('\x0E'..='\x1F').contains(&ch)
                 || ch == '\x7F'
             {
-                return Err(ParseError::new(
-                    "invalid character in unquoted `url()` (quote the URL instead)",
-                    start,
-                ));
+                if self.strict {
+                    return Err(ParseError::new(
+                        "invalid character in unquoted `url()` (quote the URL instead)",
+                        start,
+                    ));
+                }
+                self.consume_bad_url_remnants();
+                return Ok(CssToken::BadUrl);
             }
             if ch == '\\' {
-                if matches!(self.peek(), None | Some('\n' | '\r' | '\x0C')) {
-                    return Err(ParseError::new("invalid escape in unquoted `url()`", start));
+                if matches!(self.peek(), Some('\n' | '\r' | '\x0C')) {
+                    if self.strict {
+                        return Err(ParseError::new("invalid escape in unquoted `url()`", start));
+                    }
+                    self.consume_bad_url_remnants();
+                    return Ok(CssToken::BadUrl);
                 }
                 out.push(self.consume_escape()?);
             } else {
                 out.push(ch);
             }
         }
-        Err(ParseError::new("unterminated `url()`", start))
+        if self.strict {
+            Err(ParseError::new("unterminated `url()`", start))
+        } else {
+            self.eof_unclosed = true;
+            Ok(CssToken::Url(out))
+        }
     }
 
-    fn consume_string(&mut self, quote: char, start: usize) -> Result<String, ParseError> {
+    fn consume_string(&mut self, quote: char, start: usize) -> Result<CssToken, ParseError> {
         self.bump();
         let mut out = String::new();
-        while let Some(ch) = self.bump() {
+        while let Some(ch) = self.peek() {
             if ch == quote {
-                return Ok(out);
+                self.bump();
+                return Ok(CssToken::String(out));
             }
             if matches!(ch, '\n' | '\r' | '\x0C') {
-                return Err(ParseError::new("unterminated CSS string literal", start));
+                if self.strict {
+                    return Err(ParseError::new("unterminated CSS string literal", start));
+                }
+                // CSS Syntax 3：未转义换行终止字符串为 `bad-string` 且不消费该换行符，使其作为后续空白被重新词法化。
+                return Ok(CssToken::BadString);
             }
+            self.bump();
             if ch == '\\' {
                 if matches!(self.peek(), Some('\n' | '\x0C')) {
                     self.bump();
@@ -736,13 +1270,17 @@ impl<'a> Lexer<'a> {
                 out.push(ch);
             }
         }
-        Err(ParseError::new("unterminated CSS string literal", start))
+        if self.strict {
+            Err(ParseError::new("unterminated CSS string literal", start))
+        } else {
+            self.eof_unclosed = true;
+            Ok(CssToken::String(out))
+        }
     }
 
     fn consume_escape(&mut self) -> Result<char, ParseError> {
-        let start = self.pos;
         let Some(first) = self.bump() else {
-            return Err(ParseError::new("unexpected EOF after `\\`", start));
+            return Ok('\u{FFFD}');
         };
         if !first.is_ascii_hexdigit() {
             return Ok(first);
@@ -778,7 +1316,7 @@ impl<'a> Lexer<'a> {
         let Some('\\') = self.peek_at(offset) else {
             return false;
         };
-        !matches!(self.peek_at(offset + 1), None | Some('\n' | '\r' | '\x0C'))
+        !matches!(self.peek_at(offset + 1), Some('\n' | '\r' | '\x0C'))
     }
 
     fn starts_ident_sequence(&self) -> bool {
@@ -856,9 +1394,20 @@ impl<'a> Lexer<'a> {
             }
         }
         let raw = self.src[start..self.pos].to_owned();
-        let value: f64 = raw
+        let parsed: f64 = raw
             .parse()
             .map_err(|_| ParseError::new(format!("invalid CSS number `{raw}`"), start))?;
+        // 词法数值字面量按单精度有限上界 `±f32::MAX` 饱和，并在该范围内保留完整 `f64` 精度与
+        // 原始 `raw`/`is_int`：`f32::MAX` 既能被 `360` 整除（防止超大角度色相偏移），又为
+        // `in`/`em`/`turn`/`s` 等单位换算与 `calc()` 中间值保留充足的 `f64` 有限余量。
+        let max_literal = f64::from(f32::MAX);
+        let value = if parsed > max_literal {
+            max_literal
+        } else if parsed < -max_literal {
+            -max_literal
+        } else {
+            parsed
+        };
         if self.peek() == Some('%') {
             self.bump();
             Ok(CssToken::Percentage { raw, value })
@@ -905,114 +1454,4 @@ pub(crate) fn step_delim(stack: &mut Vec<DelimKind>, token: &CssToken) -> Result
         _ => {}
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decodes_tailwind_escaped_class_and_dimensions() {
-        let tokens = tokenize(".hover\\:p-4:hover { padding: calc(var(--spacing) * 4); }").unwrap();
-        assert!(matches!(&tokens[0].token, CssToken::Delim('.')));
-        assert!(matches!(&tokens[1].token, CssToken::Ident(s) if s == "hover:p-4"));
-        assert!(matches!(&tokens[2].token, CssToken::Colon));
-        assert!(matches!(&tokens[3].token, CssToken::Ident(s) if s == "hover"));
-    }
-
-    #[test]
-    fn decodes_hex_escape_and_consumes_trailing_space() {
-        let tokens = tokenize(".\\32 xl\\:p-4").unwrap();
-        assert!(matches!(&tokens[1].token, CssToken::Ident(s) if s == "2xl:p-4"));
-    }
-
-    #[test]
-    fn rejects_unterminated_string_and_comment() {
-        assert!(tokenize("\"unterminated").is_err());
-        assert!(tokenize("/* unterminated").is_err());
-    }
-
-    #[test]
-    fn tokenizes_non_ascii_identifiers_and_rejects_form_feed_escape() {
-        let dash = tokenize(".-é").unwrap();
-        assert!(matches!(&dash[0].token, CssToken::Delim('.')));
-        assert!(matches!(&dash[1].token, CssToken::Ident(s) if s == "-é"));
-
-        let escaped = tokenize(r"\é").unwrap();
-        assert!(matches!(&escaped[0].token, CssToken::Ident(s) if s == "é"));
-
-        let dash_escaped = tokenize(r"-\é").unwrap();
-        assert!(matches!(&dash_escaped[0].token, CssToken::Ident(s) if s == "-é"));
-
-        let ff = tokenize("\\\x0Ca").unwrap();
-        assert!(matches!(&ff[0].token, CssToken::Delim('\\')));
-
-        // CSS Syntax 3 强制将输入中的 NUL（`\0`）预处理为 U+FFFD，并保持精确原始字节 Span。
-        let nul_ident = tokenize("\0").unwrap();
-        assert_eq!(nul_ident.len(), 1);
-        assert_eq!(nul_ident[0].token, CssToken::Ident("\u{FFFD}".to_owned()));
-        assert_eq!(nul_ident[0].span, Span::new(0, 1));
-
-        let nul_str = tokenize("\"a\0b\"").unwrap();
-        assert_eq!(nul_str[0].token, CssToken::String("a\u{FFFD}b".to_owned()));
-        assert_eq!(nul_str[0].span, Span::new(0, 5));
-
-        let nul_url = tokenize("url(a\0b)").unwrap();
-        assert_eq!(nul_url[0].token, CssToken::Url("a\u{FFFD}b".to_owned()));
-        assert_eq!(nul_url[0].span, Span::new(0, 8));
-
-        let nul_esc = tokenize("\\\0").unwrap();
-        assert_eq!(nul_esc[0].token, CssToken::Ident("\u{FFFD}".to_owned()));
-        assert_eq!(nul_esc[0].span, Span::new(0, 2));
-    }
-
-    #[test]
-    fn unquoted_url_escapes_and_hex_newline_boundaries_match_css_syntax_3() {
-        for (input, expected) in [
-            (r"url(foo\ bar)", "foo bar"),
-            ("url(foo\\\tbar)", "foo\tbar"),
-            (r"url(foo\ )", "foo "),
-            ("url(foo )", "foo"),
-            (r"url(foo\  )", "foo "),
-            (r"url(\ foo)", " foo"),
-            (r"url(foo\20 bar)", "foo bar"),
-            ("url(foo\\20\r\nbar)", "foo bar"),
-            ("url(foo\\20\x0cbar)", "foo bar"),
-            (r"url(foo\)bar)", "foo)bar"),
-            (r#"url(foo\"bar)"#, "foo\"bar"),
-            (r#"url(\"foo\")"#, "\"foo\""),
-            (r"u\72 l(foo\ bar)", "foo bar"),
-            (r"u\72 l(a/*c*/b.png)", "a/*c*/b.png"),
-            ("url(foo\\\x0bbar)", "foo\x0bbar"),
-        ] {
-            let tokens = tokenize(input).unwrap_or_else(|e| panic!("`{input:?}` failed: {e}"));
-            assert_eq!(tokens.len(), 1, "`{input:?}`");
-            assert_eq!(
-                tokens[0].token,
-                CssToken::Url(expected.to_owned()),
-                "`{input:?}`"
-            );
-        }
-        for invalid in [
-            "url(foo\\20  bar)",
-            "url(foo\\\nbar)",
-            "url(foo\\\rbar)",
-            "url(foo\\\r\nbar)",
-            "url(foo\\\x0cbar)",
-            "url(foo\x01bar)",
-            "url(foo\x0bbar)",
-            "url(foo\x7fbar)",
-        ] {
-            assert!(tokenize(invalid).is_err(), "`{invalid:?}` must fail");
-        }
-        // 十六进制转义后的 `\r\n` 按单个空白吞并，而 `\r\x0c` 仅吞并 `\r` 并保留 `\x0c` 空白 token。
-        let crlf = tokenize(".\\61\r\nb").unwrap();
-        assert_eq!(crlf.len(), 2);
-        assert_eq!(crlf[1].token, CssToken::Ident("ab".to_owned()));
-        let crff = tokenize(".\\61\r\x0cb").unwrap();
-        assert_eq!(crff.len(), 4);
-        assert_eq!(crff[1].token, CssToken::Ident("a".to_owned()));
-        assert_eq!(crff[2].token, CssToken::Whitespace);
-        assert_eq!(crff[3].token, CssToken::Ident("b".to_owned()));
-    }
 }

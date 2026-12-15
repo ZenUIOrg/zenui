@@ -1,0 +1,203 @@
+# table: variant-parity-vectors
+# source: npm:tailwindcss@4.3.5/dist/lib.mjs
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: 9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9
+# note: 覆盖全部 88 个注册变体（71 静态 + 12 功能 + 5 复合）及复合/任意变体下沉矩阵。
+# note: npm integrity sha512-FcQk9BuffmEHJP2G0XmB2SplU1aLTI7j07Kunk+U74Ny+XiWOtzXz9aujFZ/avntw1e2cOv/3PkgzflQ7gX2vQ==
+# columns: category	registered	candidate	emitted	css
+reg-static	*	*:flex	1	:is(.\\*\\:flex > *) {\n  display: flex;\n}\n
+reg-static	**	**:flex	1	:is(.\\*\\*\\:flex *) {\n  display: flex;\n}\n
+reg-compound	not	not-checked:flex	1	.not-checked\\:flex:not(:checked) {\n  display: flex;\n}\n
+reg-compound	group	group-hover:flex	1	@media (hover: hover) {\n  :is(:where(.group):hover .group-hover\\:flex) {\n    display: flex;\n  }\n}\n
+reg-compound	peer	peer-checked:flex	1	:is(:where(.peer):checked ~ .peer-checked\\:flex) {\n  display: flex;\n}\n
+reg-static	first-letter	first-letter:flex	1	.first-letter\\:flex::first-letter {\n  display: flex;\n}\n
+reg-static	first-line	first-line:flex	1	.first-line\\:flex::first-line {\n  display: flex;\n}\n
+reg-static	marker	marker:flex	1	.marker\\:flex ::marker {\n  display: flex;\n}\n.marker\\:flex::marker {\n  display: flex;\n}\n.marker\\:flex ::-webkit-details-marker {\n  display: flex;\n}\n.marker\\:flex::-webkit-details-marker {\n  display: flex;\n}\n
+reg-static	selection	selection:flex	1	.selection\\:flex ::selection {\n  display: flex;\n}\n.selection\\:flex::selection {\n  display: flex;\n}\n
+reg-static	file	file:flex	1	.file\\:flex::file-selector-button {\n  display: flex;\n}\n
+reg-static	placeholder	placeholder:flex	1	.placeholder\\:flex::placeholder {\n  display: flex;\n}\n
+reg-static	backdrop	backdrop:flex	1	.backdrop\\:flex::backdrop {\n  display: flex;\n}\n
+reg-static	details-content	details-content:flex	1	.details-content\\:flex::details-content {\n  display: flex;\n}\n
+reg-static	before	before:flex	1	.before\\:flex::before {\n  content: var(--tw-content);\n  display: flex;\n}\n@property --tw-content {\n  syntax: "*";\n  initial-value: "";\n  inherits: false;\n}\n
+reg-static	after	after:flex	1	.after\\:flex::after {\n  content: var(--tw-content);\n  display: flex;\n}\n@property --tw-content {\n  syntax: "*";\n  initial-value: "";\n  inherits: false;\n}\n
+reg-static	first	first:flex	1	.first\\:flex:first-child {\n  display: flex;\n}\n
+reg-static	last	last:flex	1	.last\\:flex:last-child {\n  display: flex;\n}\n
+reg-static	only	only:flex	1	.only\\:flex:only-child {\n  display: flex;\n}\n
+reg-static	odd	odd:flex	1	.odd\\:flex:nth-child(odd) {\n  display: flex;\n}\n
+reg-static	even	even:flex	1	.even\\:flex:nth-child(even) {\n  display: flex;\n}\n
+reg-static	first-of-type	first-of-type:flex	1	.first-of-type\\:flex:first-of-type {\n  display: flex;\n}\n
+reg-static	last-of-type	last-of-type:flex	1	.last-of-type\\:flex:last-of-type {\n  display: flex;\n}\n
+reg-static	only-of-type	only-of-type:flex	1	.only-of-type\\:flex:only-of-type {\n  display: flex;\n}\n
+reg-static	visited	visited:flex	1	.visited\\:flex:visited {\n  display: flex;\n}\n
+reg-static	target	target:flex	1	.target\\:flex:target {\n  display: flex;\n}\n
+reg-static	open	open:flex	1	.open\\:flex:is([open], :popover-open, :open) {\n  display: flex;\n}\n
+reg-static	default	default:flex	1	.default\\:flex:default {\n  display: flex;\n}\n
+reg-static	checked	checked:flex	1	.checked\\:flex:checked {\n  display: flex;\n}\n
+reg-static	indeterminate	indeterminate:flex	1	.indeterminate\\:flex:indeterminate {\n  display: flex;\n}\n
+reg-static	placeholder-shown	placeholder-shown:flex	1	.placeholder-shown\\:flex:placeholder-shown {\n  display: flex;\n}\n
+reg-static	autofill	autofill:flex	1	.autofill\\:flex:autofill {\n  display: flex;\n}\n
+reg-static	optional	optional:flex	1	.optional\\:flex:optional {\n  display: flex;\n}\n
+reg-static	required	required:flex	1	.required\\:flex:required {\n  display: flex;\n}\n
+reg-static	valid	valid:flex	1	.valid\\:flex:valid {\n  display: flex;\n}\n
+reg-static	invalid	invalid:flex	1	.invalid\\:flex:invalid {\n  display: flex;\n}\n
+reg-static	user-valid	user-valid:flex	1	.user-valid\\:flex:user-valid {\n  display: flex;\n}\n
+reg-static	user-invalid	user-invalid:flex	1	.user-invalid\\:flex:user-invalid {\n  display: flex;\n}\n
+reg-static	in-range	in-range:flex	1	.in-range\\:flex:in-range {\n  display: flex;\n}\n
+reg-static	out-of-range	out-of-range:flex	1	.out-of-range\\:flex:out-of-range {\n  display: flex;\n}\n
+reg-static	read-only	read-only:flex	1	.read-only\\:flex:read-only {\n  display: flex;\n}\n
+reg-static	empty	empty:flex	1	.empty\\:flex:empty {\n  display: flex;\n}\n
+reg-static	focus-within	focus-within:flex	1	.focus-within\\:flex:focus-within {\n  display: flex;\n}\n
+reg-static	hover	hover:flex	1	@media (hover: hover) {\n  .hover\\:flex:hover {\n    display: flex;\n  }\n}\n
+reg-static	focus	focus:flex	1	.focus\\:flex:focus {\n  display: flex;\n}\n
+reg-static	focus-visible	focus-visible:flex	1	.focus-visible\\:flex:focus-visible {\n  display: flex;\n}\n
+reg-static	active	active:flex	1	.active\\:flex:active {\n  display: flex;\n}\n
+reg-static	enabled	enabled:flex	1	.enabled\\:flex:enabled {\n  display: flex;\n}\n
+reg-static	disabled	disabled:flex	1	.disabled\\:flex:disabled {\n  display: flex;\n}\n
+reg-static	inert	inert:flex	1	.inert\\:flex:is([inert], [inert] *) {\n  display: flex;\n}\n
+reg-compound	in	in-[.card]:flex	1	:where(:is(.card)) .in-\\[\\.card\\]\\:flex {\n  display: flex;\n}\n
+reg-compound	has	has-[.active]:flex	1	.has-\\[\\.active\\]\\:flex:has(:is(.active)) {\n  display: flex;\n}\n
+reg-functional	aria	aria-expanded:flex	1	.aria-expanded\\:flex[aria-expanded="true"] {\n  display: flex;\n}\n
+reg-functional	data	data-[state=open]:flex	1	.data-\\[state\\=open\\]\\:flex[data-state="open"] {\n  display: flex;\n}\n
+reg-functional	nth	nth-2:flex	1	.nth-2\\:flex:nth-child(2) {\n  display: flex;\n}\n
+reg-functional	nth-last	nth-last-2:flex	1	.nth-last-2\\:flex:nth-last-child(2) {\n  display: flex;\n}\n
+reg-functional	nth-of-type	nth-of-type-3:flex	1	.nth-of-type-3\\:flex:nth-of-type(3) {\n  display: flex;\n}\n
+reg-functional	nth-last-of-type	nth-last-of-type-3:flex	1	.nth-last-of-type-3\\:flex:nth-last-of-type(3) {\n  display: flex;\n}\n
+reg-functional	supports	supports-[display:grid]:flex	1	@supports (display:grid) {\n  .supports-\\[display\\:grid\\]\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	motion-safe	motion-safe:flex	1	@media (prefers-reduced-motion: no-preference) {\n  .motion-safe\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	motion-reduce	motion-reduce:flex	1	@media (prefers-reduced-motion: reduce) {\n  .motion-reduce\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	contrast-more	contrast-more:flex	1	@media (prefers-contrast: more) {\n  .contrast-more\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	contrast-less	contrast-less:flex	1	@media (prefers-contrast: less) {\n  .contrast-less\\:flex {\n    display: flex;\n  }\n}\n
+reg-functional	max	max-md:flex	1	@media (width < 48rem) {\n  .max-md\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	sm	sm:flex	1	@media (width >= 40rem) {\n  .sm\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	md	md:flex	1	@media (width >= 48rem) {\n  .md\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	lg	lg:flex	1	@media (width >= 64rem) {\n  .lg\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	xl	xl:flex	1	@media (width >= 80rem) {\n  .xl\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	2xl	2xl:flex	1	@media (width >= 96rem) {\n  .\\32 xl\\:flex {\n    display: flex;\n  }\n}\n
+reg-functional	min	min-[50rem]:flex	1	@media (width >= 50rem) {\n  .min-\\[50rem\\]\\:flex {\n    display: flex;\n  }\n}\n
+reg-functional	@max	@max-md:flex	1	@container (width < 28rem) {\n  .\\@max-md\\:flex {\n    display: flex;\n  }\n}\n
+reg-functional	@	@sm:flex	1	@container (width >= 24rem) {\n  .\\@sm\\:flex {\n    display: flex;\n  }\n}\n
+reg-functional	@min	@min-md:flex	1	@container (width >= 28rem) {\n  .\\@min-md\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	portrait	portrait:flex	1	@media (orientation: portrait) {\n  .portrait\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	landscape	landscape:flex	1	@media (orientation: landscape) {\n  .landscape\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	ltr	ltr:flex	1	.ltr\\:flex:where(:dir(ltr), [dir="ltr"], [dir="ltr"] *) {\n  display: flex;\n}\n
+reg-static	rtl	rtl:flex	1	.rtl\\:flex:where(:dir(rtl), [dir="rtl"], [dir="rtl"] *) {\n  display: flex;\n}\n
+reg-static	dark	dark:flex	1	@media (prefers-color-scheme: dark) {\n  .dark\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	starting	starting:flex	1	@starting-style {\n  .starting\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	print	print:flex	1	@media print {\n  .print\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	forced-colors	forced-colors:flex	1	@media (forced-colors: active) {\n  .forced-colors\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	inverted-colors	inverted-colors:flex	1	@media (inverted-colors: inverted) {\n  .inverted-colors\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	pointer-none	pointer-none:flex	1	@media (pointer: none) {\n  .pointer-none\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	pointer-coarse	pointer-coarse:flex	1	@media (pointer: coarse) {\n  .pointer-coarse\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	pointer-fine	pointer-fine:flex	1	@media (pointer: fine) {\n  .pointer-fine\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	any-pointer-none	any-pointer-none:flex	1	@media (any-pointer: none) {\n  .any-pointer-none\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	any-pointer-coarse	any-pointer-coarse:flex	1	@media (any-pointer: coarse) {\n  .any-pointer-coarse\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	any-pointer-fine	any-pointer-fine:flex	1	@media (any-pointer: fine) {\n  .any-pointer-fine\\:flex {\n    display: flex;\n  }\n}\n
+reg-static	noscript	noscript:flex	1	@media (scripting: none) {\n  .noscript\\:flex {\n    display: flex;\n  }\n}\n
+functional	-	aria-[sort=ascending]:flex	1	.aria-\\[sort\\=ascending\\]\\:flex[aria-sort="ascending"] {\n  display: flex;\n}\n
+functional	-	data-[active]:flex	1	.data-\\[active\\]\\:flex[data-active] {\n  display: flex;\n}\n
+functional	-	nth-[2n+1]:flex	1	.nth-\\[2n\\+1\\]\\:flex:nth-child(2n+1) {\n  display: flex;\n}\n
+functional	-	nth-[2n+1_of_.item]:flex	1	.nth-\\[2n\\+1_of_\\.item\\]\\:flex:nth-child(2n+1 of .item) {\n  display: flex;\n}\n
+functional	-	supports-[selector(:has(*))]:flex	1	@supports selector(:has(*)) {\n  .supports-\\[selector\\(\\:has\\(\\*\\)\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+functional	-	supports-backdrop-filter:flex	1	@supports (backdrop-filter: var(--tw)) {\n  .supports-backdrop-filter\\:flex {\n    display: flex;\n  }\n}\n
+functional	-	max-[600px]:flex	1	@media (width < 600px) {\n  .max-\\[600px\\]\\:flex {\n    display: flex;\n  }\n}\n
+functional	-	@[400px]:flex	1	@container (width >= 400px) {\n  .\\@\\[400px\\]\\:flex {\n    display: flex;\n  }\n}\n
+functional	-	@md/card:flex	1	@container card (width >= 28rem) {\n  .\\@md\\/card\\:flex {\n    display: flex;\n  }\n}\n
+functional	-	@max-md/card:flex	1	@container card (width < 28rem) {\n  .\\@max-md\\/card\\:flex {\n    display: flex;\n  }\n}\n
+functional	-	@min-[32rem]/panel:flex	1	@container panel (width >= 32rem) {\n  .\\@min-\\[32rem\\]\\/panel\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	group-hover/item:flex	1	@media (hover: hover) {\n  :is(:where(.group\\/item):hover .group-hover\\/item\\:flex) {\n    display: flex;\n  }\n}\n
+compound	-	peer-checked/nav:flex	1	:is(:where(.peer\\/nav):checked ~ .peer-checked\\/nav\\:flex) {\n  display: flex;\n}\n
+compound	-	not-hover:flex	1	.not-hover\\:flex:not(:hover) {\n  display: flex;\n}\n@media not (hover: hover) {\n  .not-hover\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-dark:flex	1	@media not (prefers-color-scheme: dark) {\n  .not-dark\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-md:flex	1	@media not (width >= 48rem) {\n  .not-md\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-print:flex	1	@media not print {\n  .not-print\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-supports-[display:grid]:flex	1	@supports not (display:grid) {\n  .not-supports-\\[display\\:grid\\]\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-group-hover:flex	1	.not-group-hover\\:flex:not(:is(:where(.group):hover *)) {\n  display: flex;\n}\n@media not (hover: hover) {\n  .not-group-hover\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-peer-focus:flex	1	.not-peer-focus\\:flex:not(:is(:where(.peer):focus ~ *)) {\n  display: flex;\n}\n
+compound	-	not-has-[.x]:flex	1	.not-has-\\[\\.x\\]\\:flex:not(:has(:is(.x))) {\n  display: flex;\n}\n
+compound	-	not-first:flex	1	.not-first\\:flex:not(:first-child) {\n  display: flex;\n}\n
+compound	-	in-hover:flex	1	@media (hover: hover) {\n  :where(:hover) .in-hover\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	in-focus:flex	1	:where(:focus) .in-focus\\:flex {\n  display: flex;\n}\n
+compound	-	has-[>img]:flex	1	.has-\\[\\>img\\]\\:flex:has( > img) {\n  display: flex;\n}\n
+compound	-	group-has-[.icon]:flex	1	:is(:where(.group):has(:is(.icon)) .group-has-\\[\\.icon\\]\\:flex) {\n  display: flex;\n}\n
+compound	-	peer-has-[.badge]:flex	1	:is(:where(.peer):has(:is(.badge)) ~ .peer-has-\\[\\.badge\\]\\:flex) {\n  display: flex;\n}\n
+compound	-	group-not-checked:flex	1	:is(:where(.group):not(:checked) .group-not-checked\\:flex) {\n  display: flex;\n}\n
+compound	-	peer-not-disabled:flex	1	:is(:where(.peer):not(:disabled) ~ .peer-not-disabled\\:flex) {\n  display: flex;\n}\n
+compound	-	not-[@media(min-width:100px)]:flex	1	@media not (min-width:100px) {\n  .not-\\[\\@media\\(min-width\\:100px\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-[@supports(display:grid)]:flex	1	@supports not (display:grid) {\n  .not-\\[\\@supports\\(display\\:grid\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-[@media(width>=1px)_and_(height>=1px)]:flex	1	@media not (width>=1px) and (height>=1px) {\n  .not-\\[\\@media\\(width\\>\\=1px\\)_and_\\(height\\>\\=1px\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+compound	-	not-[@media_only_screen]:flex	1	@media not only screen {\n  .not-\\[\\@media_only_screen\\]\\:flex {\n    display: flex;\n  }\n}\n
+rejected	-	not-before:flex	0	
+rejected	-	not-after:flex	0	
+rejected	-	not-[&::before]:flex	0	
+rejected	-	group-not-dark:flex	0	
+rejected	-	group-not-hover:flex	0	
+rejected	-	peer-dark:flex	0	
+rejected	-	has-dark:flex	0	
+rejected	-	in-dark:flex	0	
+rejected	-	not-[@media(width>=1px),_(height>=1px)]:flex	0	
+rejected	-	not-starting:flex	0	
+arbitrary	-	[&>view]:flex	1	.\\[\\&\\>view\\]\\:flex > view {\n  display: flex;\n}\n
+arbitrary	-	[&_view]:flex	1	.\\[\\&_view\\]\\:flex view {\n  display: flex;\n}\n
+arbitrary	-	[&+view]:flex	1	.\\[\\&\\+view\\]\\:flex + view {\n  display: flex;\n}\n
+arbitrary	-	[&~view]:flex	1	.\\[\\&\\~view\\]\\:flex ~ view {\n  display: flex;\n}\n
+arbitrary	-	[.a_&]:flex	1	.a .\\[\\.a_\\&\\]\\:flex {\n  display: flex;\n}\n
+arbitrary	-	[&_.a,&_.b]:flex	1	.\\[\\&_\\.a\\,\\&_\\.b\\]\\:flex .a, .\\[\\&_\\.a\\,\\&_\\.b\\]\\:flex .b {\n  display: flex;\n}\n
+arbitrary	-	[&.a,&.b]:flex	1	.\\[\\&\\.a\\,\\&\\.b\\]\\:flex.a, .\\[\\&\\.a\\,\\&\\.b\\]\\:flex.b {\n  display: flex;\n}\n
+arbitrary	-	[&.a,]:flex	1	.\\[\\&\\.a\\,\\]\\:flex.a, .\\[\\&\\.a\\,\\]\\:flex  {\n  display: flex;\n}\n
+arbitrary	-	[,&.a]:flex	1	.\\[\\,\\&\\.a\\]\\:flex , .\\[\\,\\&\\.a\\]\\:flex.a {\n  display: flex;\n}\n
+arbitrary	-	[&]:flex	1	.\\[\\&\\]\\:flex {\n  display: flex;\n}\n
+arbitrary	-	[&:hover]:flex	1	.\\[\\&\\:hover\\]\\:flex:hover {\n  display: flex;\n}\n
+arbitrary	-	[&:is(.a,.b)]:flex	1	.\\[\\&\\:is\\(\\.a\\,\\.b\\)\\]\\:flex:is(.a, .b) {\n  display: flex;\n}\n
+arbitrary	-	[&[data-x="&"]]:flex	1	.\\[\\&\\[data-x\\=\\"\\&\\"\\]\\]\\:flex[data-x="&"] {\n  display: flex;\n}\n
+arbitrary	-	[&[data-x="*"]]:flex	1	.\\[\\&\\[data-x\\=\\"\\*\\"\\]\\]\\:flex[data-x="*"] {\n  display: flex;\n}\n
+arbitrary	-	[&[data-a="b,c"]]:flex	1	.\\[\\&\\[data-a\\=\\"b\\,c\\"\\]\\]\\:flex[data-a="b,c"] {\n  display: flex;\n}\n
+arbitrary	-	[&[data-x='a>b']]:flex	1	.\\[\\&\\[data-x\\=\\'a\\>b\\'\\]\\]\\:flex[data-x='a>b'] {\n  display: flex;\n}\n
+arbitrary	-	[*view]:flex	1	.\\[\\*view\\]\\:flex:is(view) {\n  display: flex;\n}\n
+arbitrary	-	[&>*view]:flex	1	.\\[\\&\\>\\*view\\]\\:flex > view {\n  display: flex;\n}\n
+arbitrary	-	[**]:flex	1	.\\[\\*\\*\\]\\:flex:is(*) {\n  display: flex;\n}\n
+arbitrary	-	[*|div]:flex	1	.\\[\\*\\|div\\]\\:flex:is(*|div) {\n  display: flex;\n}\n
+arbitrary	-	group-[*view]:flex	1	:is(:where(.group):is(view) .group-\\[\\*view\\]\\:flex) {\n  display: flex;\n}\n
+arbitrary	-	peer-[*view]:flex	1	:is(:where(.peer):is(view) ~ .peer-\\[\\*view\\]\\:flex) {\n  display: flex;\n}\n
+arbitrary	-	has-[*view]:flex	1	.has-\\[\\*view\\]\\:flex:has(:is(view)) {\n  display: flex;\n}\n
+arbitrary	-	not-[*view]:flex	1	.not-\\[\\*view\\]\\:flex:not(:is(view)) {\n  display: flex;\n}\n
+arbitrary	-	in-[*view]:flex	1	:where(:is(view)) .in-\\[\\*view\\]\\:flex {\n  display: flex;\n}\n
+arbitrary	-	has-[**]:flex	1	.has-\\[\\*\\*\\]\\:flex:has(:is(*)) {\n  display: flex;\n}\n
+arbitrary	-	has-[>*view]:flex	1	.has-\\[\\>\\*view\\]\\:flex:has( > view) {\n  display: flex;\n}\n
+arbitrary	-	has-[*]:flex	1	.has-\\[\\*\\]\\:flex:has(:is(*)) {\n  display: flex;\n}\n
+arbitrary	-	has-[*|div]:flex	1	.has-\\[\\*\\|div\\]\\:flex:has(:is(*|div)) {\n  display: flex;\n}\n
+arbitrary	-	has-[&|div]:flex	1	.has-\\[\\&\\|div\\]\\:flex:has(*|div) {\n  display: flex;\n}\n
+arbitrary	-	group-has-[*view]:flex	1	:is(:where(.group):has(:is(view)) .group-has-\\[\\*view\\]\\:flex) {\n  display: flex;\n}\n
+arbitrary	-	peer-has-[*view]:flex	1	:is(:where(.peer):has(:is(view)) ~ .peer-has-\\[\\*view\\]\\:flex) {\n  display: flex;\n}\n
+arbitrary	-	has-[&[data-x="&"]]:flex	1	.has-\\[\\&\\[data-x\\=\\"\\&\\"\\]\\]\\:flex:has([data-x="*"]) {\n  display: flex;\n}\n
+arbitrary	-	has-[:dir(*ltr)]:flex	1	.has-\\[\\:dir\\(\\*ltr\\)\\]\\:flex:has(:is(:dir(*ltr))) {\n  display: flex;\n}\n
+arbitrary	-	has-[:dir(&ltr)]:flex	1	.has-\\[\\:dir\\(\\&ltr\\)\\]\\:flex:has(:dir(*ltr)) {\n  display: flex;\n}\n
+arbitrary	-	has-[:nth-child(*2n)]:flex	1	.has-\\[\\:nth-child\\(\\*2n\\)\\]\\:flex:has(:is(:nth-child(*2n))) {\n  display: flex;\n}\n
+arbitrary	-	has-[:nth-child(&2n)]:flex	1	.has-\\[\\:nth-child\\(\\&2n\\)\\]\\:flex:has(:nth-child(*2n)) {\n  display: flex;\n}\n
+arbitrary	-	not-[:dir(*ltr)]:flex	1	.not-\\[\\:dir\\(\\*ltr\\)\\]\\:flex:not(:is(:dir(*ltr))) {\n  display: flex;\n}\n
+arbitrary	-	has-[:lang(*en)]:flex	1	.has-\\[\\:lang\\(\\*en\\)\\]\\:flex:has(:is(:lang(*en))) {\n  display: flex;\n}\n
+arbitrary	-	has-[:nth-child(2n_of_*view)]:flex	1	.has-\\[\\:nth-child\\(2n_of_\\*view\\)\\]\\:flex:has(:is(:nth-child(2n of view))) {\n  display: flex;\n}\n
+arbitrary	-	has-[:nth-child(2n_OF_*view)]:flex	1	.has-\\[\\:nth-child\\(2n_OF_\\*view\\)\\]\\:flex:has(:is(:nth-child(2n OF *view))) {\n  display: flex;\n}\n
+arbitrary	-	not-[&_.a,_:unknown-pseudo]:flex	1	.not-\\[\\&_\\.a\\,_\\:unknown-pseudo\\]\\:flex:not(* .a, :unknown-pseudo) {\n  display: flex;\n}\n
+arbitrary	-	not-[&>.a,]:flex	1	.not-\\[\\&\\>\\.a\\,\\]\\:flex:not(* > .a, ) {\n  display: flex;\n}\n
+arbitrary	-	before:hover:flex	1	.before\\:hover\\:flex::before {\n  content: var(--tw-content);\n  &:hover {\n    @media (hover: hover) {\n      display: flex;\n    }\n  }\n}\n@property --tw-content {\n  syntax: "*";\n  initial-value: "";\n  inherits: false;\n}\n
+arbitrary	-	hover:before:flex	1	@media (hover: hover) {\n  .hover\\:before\\:flex:hover::before {\n    content: var(--tw-content);\n    display: flex;\n  }\n}\n@property --tw-content {\n  syntax: "*";\n  initial-value: "";\n  inherits: false;\n}\n
+arbitrary	-	before:after:flex	1	.before\\:after\\:flex::before {\n  content: var(--tw-content);\n  &::after {\n    content: var(--tw-content);\n    display: flex;\n  }\n}\n@property --tw-content {\n  syntax: "*";\n  initial-value: "";\n  inherits: false;\n}\n
+arbitrary	-	before:[&.a,]:flex	1	.before\\:\\[\\&\\.a\\,\\]\\:flex::before {\n  content: var(--tw-content);\n  &.a, {\n    display: flex;\n  }\n}\n@property --tw-content {\n  syntax: "*";\n  initial-value: "";\n  inherits: false;\n}\n
+arbitrary	-	marker:hover:flex	1	@media (hover: hover) {\n  .marker\\:hover\\:flex ::marker:hover {\n    display: flex;\n  }\n  .marker\\:hover\\:flex::marker:hover {\n    display: flex;\n  }\n  .marker\\:hover\\:flex ::-webkit-details-marker:hover {\n    display: flex;\n  }\n  .marker\\:hover\\:flex::-webkit-details-marker:hover {\n    display: flex;\n  }\n}\n
+arbitrary	-	placeholder:focus:flex	1	.placeholder\\:focus\\:flex::placeholder:focus {\n  display: flex;\n}\n
+arbitrary	-	selection:dark:flex	1	@media (prefers-color-scheme: dark) {\n  .selection\\:dark\\:flex ::selection {\n    display: flex;\n  }\n  .selection\\:dark\\:flex::selection {\n    display: flex;\n  }\n}\n
+arbitrary	-	before:not-hover:flex	1	.before\\:not-hover\\:flex::before {\n  content: var(--tw-content);\n  & {\n    &:not(*:hover) {\n      display: flex;\n    }\n    @media not (hover: hover) {\n      display: flex;\n    }\n  }\n}\n@property --tw-content {\n  syntax: "*";\n  initial-value: "";\n  inherits: false;\n}\n
+arbitrary	-	[@media(min-width:500px)]:flex	1	@media (min-width:500px) {\n  .\\[\\@media\\(min-width\\:500px\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+arbitrary	-	[@media_print]:flex	1	@media print {\n  .\\[\\@media_print\\]\\:flex {\n    display: flex;\n  }\n}\n
+arbitrary	-	[@supports(display:grid)]:flex	1	@supports (display:grid) {\n  .\\[\\@supports\\(display\\:grid\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+arbitrary	-	[@container(min-width:200px)]:flex	1	@container (min-width:200px) {\n  .\\[\\@container\\(min-width\\:200px\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+arbitrary	-	[@container_card(width>=20rem)]:flex	1	@container card(width>=20rem) {\n  .\\[\\@container_card\\(width\\>\\=20rem\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+arbitrary	-	[@media(width>=48rem)]:hover:flex	1	@media (width>=48rem) {\n  @media (hover: hover) {\n    .\\[\\@media\\(width\\>\\=48rem\\)\\]\\:hover\\:flex:hover {\n      display: flex;\n    }\n  }\n}\n
+arbitrary	-	[@media(min-width:1px),_(max-width:2px)]:flex	1	@media (min-width:1px), (max-width:2px) {\n  .\\[\\@media\\(min-width\\:1px\\)\\,_\\(max-width\\:2px\\)\\]\\:flex {\n    display: flex;\n  }\n}\n
+stacked	-	dark:md:hover:flex	1	@media (prefers-color-scheme: dark) {\n  @media (width >= 48rem) {\n    @media (hover: hover) {\n      .dark\\:md\\:hover\\:flex:hover {\n        display: flex;\n      }\n    }\n  }\n}\n
+stacked	-	md:dark:hover:flex	1	@media (width >= 48rem) {\n  @media (prefers-color-scheme: dark) {\n    @media (hover: hover) {\n      .md\\:dark\\:hover\\:flex:hover {\n        display: flex;\n      }\n    }\n  }\n}\n
+stacked	-	group-hover:peer-focus:dark:sm:flex	1	@media (hover: hover) {\n  @media (prefers-color-scheme: dark) {\n    @media (width >= 40rem) {\n      :is(:where(.peer):focus ~ :is(:where(.group):hover .group-hover\\:peer-focus\\:dark\\:sm\\:flex)) {\n        display: flex;\n      }\n    }\n  }\n}\n
+stacked	-	*:hover:flex	1	@media (hover: hover) {\n  :is(.\\*\\:hover\\:flex > *):hover {\n    display: flex;\n  }\n}\n
+stacked	-	**:data-[open]:flex	1	:is(.\\*\\*\\:data-\\[open\\]\\:flex *)[data-open] {\n  display: flex;\n}\n
+stacked	-	hover:focus:active:disabled:flex	1	@media (hover: hover) {\n  .hover\\:focus\\:active\\:disabled\\:flex:hover:focus:active:disabled {\n    display: flex;\n  }\n}\n

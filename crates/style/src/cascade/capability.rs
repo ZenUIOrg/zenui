@@ -9,18 +9,25 @@
 use std::fmt;
 
 use zenui_css::at_rule::{
-    SupportsCondition, parse_container_query, parse_media_query_list, parse_supports_condition,
+    SupportsCondition, parse_container_query_list, parse_media_query_list,
+    parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style, parse_stylesheet,
+    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
+    parse_inline_style_full_cascade_strict, parse_stylesheet,
 };
 use zenui_css::selector::{
-    Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
-    SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
+    AttrCaseSensitivity, AttrMatcher, AttrNamespace, Combinator, ComplexSelector, CompoundSelector,
+    ElementSelector, PseudoClass, PseudoElement, SelectorList, SelectorProfile, SimpleSelector,
+    TextDirection, ZENUI_ELEMENTS, parse_selector_list,
+    parse_selector_list_restricted_with_nesting, parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
 
 use super::capability_conditions::{check_property_rule, check_rule_condition};
+use super::capability_props::{
+    check_full_cascade_property_and_value, full_cascade_property_status, standard_property_status,
+};
 use super::capability_values::check_property_value;
 use super::property::{PropertyId, StandardProperty};
 
@@ -122,8 +129,22 @@ pub enum CapabilityProfile {
     /// 生产作者面：匹配 S01 引擎核心（现有 `zenui-render` 绘制/布局原语 + S01 resolve
     /// 的固定 `1rem = 16pt` 与带尺寸条件的具名 `@container` 查询）的实际能力边界。
     Current,
-    /// 完整 CSS 级联档位：放行语料核对所需的全部标准 CSS 属性、值与伪元素。
+    /// 有界参考验证档位（ADR-0086 Tier-B）：专用于核对钉死版本 Tailwind 4.3.5 静态/工具/变体
+    /// 向量、614 条 `corpus.json`、29 条 `raw-css.json` 与 S01–S10 规划属性，而非通用浏览器兼容契约。
     FullCascade,
+}
+
+/// 选择器结构校验模式（区分原始 CSS、允许 `&` 的嵌套任意变体以及前端下沉包裹选择器）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectorCheckMode {
+    /// 原始 `CURRENT` CSS 样式表与未审核 `FULL_CASCADE` 样式表：严格对齐 `SelectorProfile::Restricted`。
+    Strict,
+    /// 允许嵌套占位符 `&`（如 Tailwind 任意变体校验），其余全部结构约束仍严格对齐 `Restricted`。
+    StrictWithNesting,
+    /// 前端规范化下沉产出的最终选择器：仅在 `:has()`/`:not()` 之外允许 `:is()`/`:where()` 含结构组合符，
+    /// `:has()`/`:not()` 内部仅放行 3 个封闭继承状态原语（`[inert]` 与 `:dir(ltr|rtl)`/`[dir="ltr|rtl"]`），
+    /// 始终拒绝 `&`、`\|=`、复合 `:not()`、无界/嵌套 `:has()` 与空列表。
+    Lowered,
 }
 
 /// 声明式能力矩阵入口。
@@ -133,12 +154,12 @@ pub struct CapabilityMatrix {
 }
 
 impl CapabilityMatrix {
-    /// 当前阶段（S01）生产作者面的能力矩阵。
+    /// 当前阶段（S01）生产作者面的能力矩阵（ADR-0086 Tier-A）。
     pub const CURRENT: Self = Self {
         profile: CapabilityProfile::Current,
     };
 
-    /// 完整级联与参考语料验证档位。
+    /// 有界参考语料与 Tailwind 4.3.5 验证档位（ADR-0086 Tier-B，非通用浏览器兼容契约）。
     pub const FULL_CASCADE: Self = Self {
         profile: CapabilityProfile::FullCascade,
     };
@@ -150,12 +171,12 @@ impl CapabilityMatrix {
 
     /// 查询单个 CSS 属性的准入状态。
     pub const fn property_status(self, prop: PropertyId) -> CapabilityStatus {
-        if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return CapabilityStatus::Supported;
-        }
         match prop {
             PropertyId::Custom(_) => CapabilityStatus::Supported,
-            PropertyId::Standard(std_prop) => standard_property_status(std_prop),
+            PropertyId::Standard(std_prop) => match self.profile {
+                CapabilityProfile::Current => standard_property_status(std_prop),
+                CapabilityProfile::FullCascade => full_cascade_property_status(std_prop),
+            },
         }
     }
 
@@ -186,10 +207,12 @@ impl CapabilityMatrix {
                 reason: "pseudo-element boxes and painting are scheduled for step S03",
                 suggestion: Some("render an explicit child element until S03 lands"),
             },
-            PseudoElement::Other(_) => CapabilityStatus::Unsupported {
-                reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
-                suggestion: "use an explicit child element or slot",
-            },
+            PseudoElement::Other(_) | PseudoElement::Slotted(_) | PseudoElement::Chained(_, _) => {
+                CapabilityStatus::Unsupported {
+                    reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
+                    suggestion: "use an explicit child element or slot",
+                }
+            }
         }
     }
 
@@ -220,10 +243,13 @@ impl CapabilityMatrix {
                 suggestion: "use a custom property name with at least one character after `--`",
             };
         }
-        if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return CapabilityStatus::Supported;
-        }
         if PropertyId::is_valid_custom_name(decoded) {
+            if decoded.len() > super::property::MAX_INTERNED_NAME_BYTES {
+                return CapabilityStatus::Unsupported {
+                    reason: "custom property name exceeds maximum byte length (1024 bytes)",
+                    suggestion: "shorten the custom property name within ZenUI's size limits",
+                };
+            }
             return CapabilityStatus::Supported;
         }
         let lower = if decoded.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -232,7 +258,10 @@ impl CapabilityMatrix {
             std::borrow::Cow::Borrowed(decoded.as_str())
         };
         match StandardProperty::from_css_name(lower.as_ref()) {
-            Some(std_prop) => standard_property_status(std_prop),
+            Some(std_prop) => match self.profile {
+                CapabilityProfile::Current => standard_property_status(std_prop),
+                CapabilityProfile::FullCascade => full_cascade_property_status(std_prop),
+            },
             None => CapabilityStatus::Unsupported {
                 reason: "unknown CSS property",
                 suggestion: "check the property spelling or use a `--custom` property",
@@ -241,6 +270,11 @@ impl CapabilityMatrix {
     }
 
     /// 按当前能力矩阵解析并静态求值 `@supports` 条件文本。
+    ///
+    /// 按 W3C CSS Conditional Rules Level 3 规范，`@supports (prop: val)` 仅对本引擎真实接受并实现
+    /// 的声明返回 `true`；在 `FULL_CASCADE` 档位下覆盖全部 [`StandardProperty`] 与合法自定义属性
+    /// （含 `var()`/`attr()` 替换语法校验），对未实现且在预级联阶段被丢弃的浏览器扩展属性
+    /// （如 `view-transition-name`）诚实返回 `false`。
     ///
     /// # Errors
     ///
@@ -264,8 +298,9 @@ impl CapabilityMatrix {
 
     /// 按当前能力矩阵校验单条 CSS 声明（属性名 + 原始值文本）。
     ///
-    /// 无论处于 `Current` 还是 `FullCascade` 档位，都会先校验属性名、顶层 `;` 与单声明语法；
-    /// 仅在 `Current` 下进一步执行 S01 属性与值能力门禁。
+    /// 无论处于 `Current` 还是 `FullCascade` 档位，都会校验属性名、顶层 `;`、单声明语法与
+    /// 当前档位的真实支持集合：`Current` 执行 S01 生产子集门禁，`FullCascade` 与 `@supports`
+    /// 及预级联过滤同源校验属性存在性、遗留供应商前缀拒绝与值文法。
     ///
     /// # Errors
     ///
@@ -321,7 +356,11 @@ impl CapabilityMatrix {
         } else {
             format!("{property}: {value}")
         };
-        let parsed = parse_inline_style(&text).map_err(|_| {
+        let parsed = match self.profile {
+            CapabilityProfile::FullCascade => parse_inline_style_full_cascade_strict(&text),
+            CapabilityProfile::Current => parse_inline_style(&text),
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 text.clone(),
                 CapabilityStatus::Unsupported {
@@ -353,7 +392,11 @@ impl CapabilityMatrix {
     ///
     /// 声明解析失败或任一声明超出当前能力矩阵范围时返回 [`CapabilityError`]。
     pub fn check_inline_style_css(self, input: &str) -> Result<(), CapabilityError> {
-        let decls = parse_inline_style(input).map_err(|_| {
+        let decls = match self.profile {
+            CapabilityProfile::FullCascade => parse_inline_style_full_cascade_strict(input),
+            CapabilityProfile::Current => parse_inline_style(input),
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 input,
                 CapabilityStatus::Unsupported {
@@ -381,13 +424,19 @@ impl CapabilityMatrix {
         selector: &str,
         allow_nesting_selector: bool,
     ) -> Result<(), CapabilityError> {
-        let profile =
-            if allow_nesting_selector || matches!(self.profile, CapabilityProfile::FullCascade) {
-                SelectorProfile::FullCascade
-            } else {
-                SelectorProfile::Restricted
-            };
-        let list = parse_selector_list(selector, profile).map_err(|_| {
+        let list = match self.profile {
+            CapabilityProfile::Current => {
+                if allow_nesting_selector {
+                    parse_selector_list_restricted_with_nesting(selector)
+                } else {
+                    parse_selector_list_unforgiving(selector, SelectorProfile::Restricted)
+                }
+            }
+            CapabilityProfile::FullCascade => {
+                parse_selector_list(selector, SelectorProfile::FullCascade)
+            }
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 selector,
                 CapabilityStatus::Unsupported {
@@ -396,10 +445,46 @@ impl CapabilityMatrix {
                 },
             )
         })?;
-        self.check_selector_list(&list)?;
-        if matches!(self.profile, CapabilityProfile::Current) && allow_nesting_selector {
-            check_restricted_selector_structure(&list, selector, false)?;
+        let mode = if allow_nesting_selector {
+            SelectorCheckMode::StrictWithNesting
+        } else {
+            SelectorCheckMode::Strict
+        };
+        self.check_selector_list_with_mode(&list, mode)?;
+        Ok(())
+    }
+
+    /// 校验前端（如 Tailwind 变体下沉）规范化产出的最终选择器列表。
+    ///
+    /// 与 [`Self::check_selector_css`] 的区别在于：仅在 `:has()`/`:not()` 之外允许下沉产物中
+    /// 合法的顶层 `:is()`/`:where()` 结构组合符包裹（如 `:is(.a > *)`、祖先/兄弟状态包裹与
+    /// 堆叠变体展开），在 `:has()`/`:not()` 内部仅放行 `[inert]` 与 `:dir(ltr|rtl)` 3 个封闭
+    /// 继承状态原语，同时在 [`CapabilityProfile::Current`] 下严格阻断裸 `&`、命名空间、HTML 元素名、
+    /// `|=`、复合 `:not()`、无界/多组合符/嵌套 `:has()`、空 `:is()`/`:where()`、`:nth-child(... of ...)`、
+    /// 非法 `:dir(...)` 与全部未支持/延后伪类及伪元素。
+    ///
+    /// # Errors
+    ///
+    /// 选择器语法非法或包含超出当前矩阵的结构/元素/属性/伪类/伪元素时返回 [`CapabilityError`]。
+    pub fn check_lowered_selector_css(self, selector: &str) -> Result<(), CapabilityError> {
+        let list = match self.profile {
+            CapabilityProfile::Current => {
+                parse_selector_list_unforgiving(selector, SelectorProfile::FullCascade)
+            }
+            CapabilityProfile::FullCascade => {
+                parse_selector_list(selector, SelectorProfile::FullCascade)
+            }
         }
+        .map_err(|_| {
+            CapabilityError::new(
+                selector,
+                CapabilityStatus::Unsupported {
+                    reason: "unsupported or malformed CSS selector",
+                    suggestion: "use a valid ZenUI selector syntax",
+                },
+            )
+        })?;
+        self.check_selector_list_with_mode(&list, SelectorCheckMode::Lowered)?;
         Ok(())
     }
 
@@ -409,11 +494,7 @@ impl CapabilityMatrix {
     ///
     /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
     pub fn check_media_query_css(self, query: &str) -> Result<(), CapabilityError> {
-        let profile = match self.profile {
-            CapabilityProfile::Current => SelectorProfile::Restricted,
-            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
-        };
-        let list = parse_media_query_list(query, profile).map_err(|_| {
+        let err = || {
             CapabilityError::new(
                 query,
                 CapabilityStatus::Unsupported {
@@ -421,7 +502,15 @@ impl CapabilityMatrix {
                     suggestion: "use supported `@media` range or preference features",
                 },
             )
-        })?;
+        };
+        let list = match self.profile {
+            CapabilityProfile::Current => {
+                parse_media_query_list(query, SelectorProfile::Restricted).map_err(|_| err())?
+            }
+            CapabilityProfile::FullCascade => parse_media_query_list_full_cascade(query)
+                .map_err(|_| err())?
+                .ok_or_else(err)?,
+        };
         self.check_rule_condition(&RuleCondition::Media(list))
     }
 
@@ -431,7 +520,7 @@ impl CapabilityMatrix {
     ///
     /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
     pub fn check_container_query_css(self, query: &str) -> Result<(), CapabilityError> {
-        let cq = parse_container_query(query, SelectorProfile::FullCascade).map_err(|_| {
+        let cq = parse_container_query_list(query, SelectorProfile::FullCascade).map_err(|_| {
             CapabilityError::new(
                 query,
                 CapabilityStatus::Unsupported {
@@ -467,10 +556,10 @@ impl CapabilityMatrix {
 
     /// 按当前能力矩阵在展开期静态求值 `@supports` 条件。
     pub(crate) fn evaluate_supports(self, cond: &SupportsCondition) -> bool {
-        let sel_profile = match self.profile {
-            CapabilityProfile::Current => SelectorProfile::Restricted,
-            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
-        };
+        if self.profile == CapabilityProfile::FullCascade {
+            return super::matcher_conditions::eval_supports_condition(cond, self);
+        }
+        let sel_profile = SelectorProfile::Restricted;
         cond.evaluate(
             &|prop, val| {
                 // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
@@ -513,12 +602,33 @@ impl CapabilityMatrix {
         raw_value: &str,
     ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return Ok(());
+            return check_full_cascade_property_and_value(property, value, raw_value);
         }
         // 引擎核心保持 Tailwind 无关：parse 期放行任意合法自定义属性（不感知 `--tw-*` 前端约定）
         // 与单槽 `var()` 引用；跨声明 `var()` 展开后的能力重检在 resolve 阶段执行，
         // Tailwind 候选侧的 127 个 `--tw-*` 槽位门禁由 `zenui-tailwind` 前端层独立把关。
         if PropertyId::is_valid_custom_name(property) {
+            super::value::check_decl_deterministic_intern_limits(property, None, value, raw_value)
+                .map_err(|reason| {
+                    CapabilityError::new(
+                        property,
+                        CapabilityStatus::Unsupported {
+                            reason,
+                            suggestion: "shorten the custom property name or value within ZenUI's size limits",
+                        },
+                    )
+                })?;
+            zenui_css::value::validate_declaration_value_str(raw_value, false, true).map_err(
+                |_| {
+                    CapabilityError::new(
+                        property,
+                        CapabilityStatus::Unsupported {
+                            reason: "malformed `var()` or `attr()` inside custom property value",
+                            suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
+                        },
+                    )
+                },
+            )?;
             return Ok(());
         }
         let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -539,33 +649,135 @@ impl CapabilityMatrix {
         if !status.is_supported() {
             return Err(CapabilityError::new(property, status));
         }
-        check_property_value(std_prop, value, raw_value)
+        check_property_value(std_prop, value, raw_value)?;
+        super::value::check_decl_deterministic_intern_limits(
+            property,
+            Some(std_prop),
+            value,
+            raw_value,
+        )
+        .map_err(|reason| {
+            CapabilityError::new(
+                property,
+                CapabilityStatus::Unsupported {
+                    reason,
+                    suggestion: "shorten the declaration value within ZenUI's size limits",
+                },
+            )
+        })
     }
 
-    /// 校验选择器列表中的所有伪元素与伪类。
+    /// 在 `resolve` 阶段对完成 `var()` 代换后的标准声明执行能力矩阵重检。
+    ///
+    /// `FULL_CASCADE` 仅拒绝明确不支持的遗留供应商前缀属性（值文法由下游求值器/简写展开负责）；
+    /// `CURRENT` 下校验属性本身处于 S01 `Supported` 集合，且代换后的值满足 S01 值级/简写分量门禁
+    /// （其中 `animation` 走 `spin`/`pulse` 代换后白名单），未通过时由调用方按 CSS Variables 1
+    /// 判为计算值阶段失效（IACVT）。
+    pub(crate) fn check_substituted_property_value(
+        self,
+        prop: StandardProperty,
+        value: &CssValue,
+        raw_value: &str,
+    ) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            let status = full_cascade_property_status(prop);
+            if !status.is_supported() {
+                return Err(CapabilityError::new(prop.css_name(), status));
+            }
+            return Ok(());
+        }
+        let status = standard_property_status(prop);
+        if !status.is_supported() {
+            return Err(CapabilityError::new(prop.css_name(), status));
+        }
+        if prop == StandardProperty::Animation {
+            return super::capability_motion::check_substituted_s01_animation(value, raw_value);
+        }
+        check_property_value(prop, value, raw_value)
+    }
+
+    /// 校验选择器列表中的所有结构约束、元素、属性、伪元素与伪类（默认 `Strict` 模式）。
     ///
     /// # Errors
     ///
-    /// 包含未支持或延后实现的伪元素/伪类时返回 [`CapabilityError`]。
+    /// 包含未支持或延后实现的选择器结构/伪元素/伪类时返回 [`CapabilityError`]。
     pub(crate) fn check_selector_list(self, list: &SelectorList) -> Result<(), CapabilityError> {
+        self.check_selector_list_with_mode(list, SelectorCheckMode::Strict)
+    }
+
+    /// 按指定 [`SelectorCheckMode`] 校验选择器列表。
+    pub(crate) fn check_selector_list_with_mode(
+        self,
+        list: &SelectorList,
+        mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
+        if list.selectors.is_empty() {
+            return Err(CapabilityError::new(
+                "(empty selector list)",
+                CapabilityStatus::Unsupported {
+                    reason: "empty or forgiving-pruned selector lists are outside ZenUI's restricted selector profile",
+                    suggestion: "provide at least one valid ZenUI selector",
+                },
+            ));
+        }
         for sel in &list.selectors {
-            self.check_complex_selector(sel)?;
+            self.check_complex_selector(sel, mode, false, false)?;
         }
         Ok(())
     }
 
-    fn check_complex_selector(self, sel: &ComplexSelector) -> Result<(), CapabilityError> {
-        self.check_compound_selector(&sel.head)?;
+    fn check_complex_selector(
+        self,
+        sel: &ComplexSelector,
+        mode: SelectorCheckMode,
+        in_has: bool,
+        in_not: bool,
+    ) -> Result<(), CapabilityError> {
+        self.check_compound_selector(&sel.head, mode, in_has, in_not)?;
         for (_, compound) in &sel.tail {
-            self.check_compound_selector(compound)?;
+            self.check_compound_selector(compound, mode, in_has, in_not)?;
         }
         Ok(())
     }
 
-    fn check_compound_selector(self, compound: &CompoundSelector) -> Result<(), CapabilityError> {
+    fn check_compound_selector(
+        self,
+        compound: &CompoundSelector,
+        mode: SelectorCheckMode,
+        in_has: bool,
+        in_not: bool,
+    ) -> Result<(), CapabilityError> {
+        if let Some(el) = &compound.element {
+            match el {
+                ElementSelector::Universal => {}
+                ElementSelector::Tag(tag) => {
+                    if !ZENUI_ELEMENTS.contains(&tag.to_ascii_lowercase().as_str()) {
+                        return Err(CapabilityError::new(
+                            tag.as_str(),
+                            CapabilityStatus::Unsupported {
+                                reason: "HTML or unknown element tags are outside ZenUI's widget vocabulary",
+                                suggestion: "use a ZenUI widget element name (e.g. `view`, `text`, `button`) or a class selector",
+                            },
+                        ));
+                    }
+                }
+                ElementSelector::AnyNamespaceUniversal
+                | ElementSelector::AnyNamespaceTag(_)
+                | ElementSelector::NoNamespaceUniversal
+                | ElementSelector::NoNamespaceTag(_) => {
+                    return Err(CapabilityError::new(
+                        "namespace selector",
+                        CapabilityStatus::Unsupported {
+                            reason: "XML namespace selectors are outside ZenUI's selector model",
+                            suggestion: "use plain ZenUI element or class selectors without namespace prefixes",
+                        },
+                    ));
+                }
+            }
+        }
         if let Some(pe) = &compound.pseudo_element {
             let status = self.pseudo_element_status(pe);
             if !status.is_supported() {
@@ -575,26 +787,169 @@ impl CapabilityMatrix {
                     PseudoElement::Placeholder => "::placeholder".to_owned(),
                     PseudoElement::Selection => "::selection".to_owned(),
                     PseudoElement::Other(other) => format!("::{other}"),
+                    PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
+                    PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
                 };
                 return Err(CapabilityError::new(name, status));
             }
         }
         for simple in &compound.simples {
+            if matches!(simple, SimpleSelector::Nesting)
+                && mode != SelectorCheckMode::StrictWithNesting
+            {
+                return Err(CapabilityError::new(
+                    "&",
+                    CapabilityStatus::Unsupported {
+                        reason: "unresolved nesting selector `&` is not allowed in top-level or lowered `CURRENT` selectors",
+                        suggestion: "resolve `&` to a concrete ZenUI selector or use nesting inside a CSS rule block",
+                    },
+                ));
+            }
+            if let SimpleSelector::Attribute(attr) = simple {
+                if attr.namespace != AttrNamespace::Default {
+                    return Err(CapabilityError::new(
+                        format!("[{}]", attr.name),
+                        CapabilityStatus::Unsupported {
+                            reason: "XML namespace attribute selectors are outside ZenUI's selector model",
+                            suggestion: "use plain attribute selectors such as `[data-state=open]`",
+                        },
+                    ));
+                }
+                if matches!(attr.matcher, Some(AttrMatcher::DashMatch(_))) {
+                    return Err(CapabilityError::new(
+                        format!("[{}|=...]", attr.name),
+                        CapabilityStatus::Unsupported {
+                            reason: "attribute dash-match `|=` is outside ZenUI's restricted selector profile",
+                            suggestion: "use `=`, `^=`, `~=`, `$=`, or `*=` attribute matchers",
+                        },
+                    ));
+                }
+            }
             if let SimpleSelector::PseudoClass(pc) = simple {
                 match pc {
-                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
-                        for inner in list {
-                            self.check_complex_selector(inner)?;
+                    PseudoClass::Not(list) => {
+                        if list.is_empty() {
+                            return Err(CapabilityError::new(
+                                ":not()",
+                                CapabilityStatus::Unsupported {
+                                    reason: "empty `:not()` selector list is outside ZenUI's restricted selector profile",
+                                    suggestion: "provide at least one valid compound selector inside `:not(...)`",
+                                },
+                            ));
                         }
+                        for inner in list {
+                            if !inner.tail.is_empty() {
+                                return Err(CapabilityError::new(
+                                    ":not(...)",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`:not(...)` only accepts compound selectors in ZenUI's restricted selector profile",
+                                        suggestion: "negate a single compound selector without combinators inside `:not(...)`",
+                                    },
+                                ));
+                            }
+                            self.check_complex_selector(inner, mode, in_has, true)?;
+                        }
+                    }
+                    PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                        let fn_name = if matches!(pc, PseudoClass::Is(_)) {
+                            ":is()"
+                        } else {
+                            ":where()"
+                        };
+                        if list.is_empty() {
+                            return Err(CapabilityError::new(
+                                fn_name,
+                                CapabilityStatus::Unsupported {
+                                    reason: "empty or forgiving-pruned `:is()`/`:where()` is outside ZenUI's restricted selector profile",
+                                    suggestion: "provide at least one valid ZenUI selector branch",
+                                },
+                            ));
+                        }
+                        let allow_combinators = mode == SelectorCheckMode::Lowered
+                            && ((!in_has && !in_not) || is_lowered_inherited_state_primitive(pc));
+                        for inner in list {
+                            if !allow_combinators && !inner.tail.is_empty() {
+                                return Err(CapabilityError::new(
+                                    fn_name,
+                                    CapabilityStatus::Unsupported {
+                                        reason: if in_has || in_not {
+                                            "`:is()`/`:where()` with combinators cannot be nested inside `:has(...)` or `:not(...)` in ZenUI's restricted selector profile"
+                                        } else {
+                                            "`:is()`/`:where()` only accepts compound selectors in ZenUI's restricted selector profile"
+                                        },
+                                        suggestion: "avoid combinators inside `:is()`/`:where()` or keep them outside `:has(...)`/`:not(...)`",
+                                    },
+                                ));
+                            }
+                            self.check_complex_selector(inner, mode, in_has, in_not)?;
+                        }
+                    }
+                    PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
+                        return Err(CapabilityError::new(
+                            ":nth-child(... of ...)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`:nth-child(... of S)` selector filtering is outside ZenUI's restricted selector profile",
+                                suggestion: "use plain `:nth-child(An+B)` or class-based styling",
+                            },
+                        ));
+                    }
+                    PseudoClass::Dir(TextDirection::Other) => {
+                        return Err(CapabilityError::new(
+                            ":dir(...)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`:dir(...)` only accepts `ltr` or `rtl` in ZenUI",
+                                suggestion: "use `:dir(ltr)` or `:dir(rtl)`",
+                            },
+                        ));
                     }
                     PseudoClass::Has(list) => {
+                        if in_has {
+                            return Err(CapabilityError::new(
+                                ":has(:has(...))",
+                                CapabilityStatus::Unsupported {
+                                    reason: "nested `:has()` inside `:has()` is forbidden",
+                                    suggestion: "remove nested `:has()` selectors",
+                                },
+                            ));
+                        }
+                        if list.is_empty() {
+                            return Err(CapabilityError::new(
+                                ":has()",
+                                CapabilityStatus::Unsupported {
+                                    reason: "empty `:has()` selector list is outside ZenUI's restricted selector profile",
+                                    suggestion: "provide at least one bounded relative selector inside `:has(...)`",
+                                },
+                            ));
+                        }
                         for rel in list {
-                            self.check_complex_selector(&rel.selector)?;
+                            if rel.leading == Some(Combinator::SubsequentSibling)
+                                || !rel.selector.tail.is_empty()
+                            {
+                                return Err(CapabilityError::new(
+                                    ":has(...)",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`:has()` in ZenUI's restricted selector profile only allows a single compound selector with optional `>` or `+` combinator",
+                                        suggestion: "use `:has(.a)`, `:has(> .a)`, or `:has(+ .a)` without `~` or chained combinators",
+                                    },
+                                ));
+                            }
+                            self.check_complex_selector(&rel.selector, mode, true, in_not)?;
                         }
                     }
-                    PseudoClass::Visited | PseudoClass::Target | PseudoClass::Autofill => {
+                    PseudoClass::Visited
+                    | PseudoClass::Target
+                    | PseudoClass::Autofill
+                    | PseudoClass::AnyLink
+                    | PseudoClass::Link => {
+                        let css_name = match pc {
+                            PseudoClass::Visited => ":visited",
+                            PseudoClass::Target => ":target",
+                            PseudoClass::Autofill => ":autofill",
+                            PseudoClass::AnyLink => ":any-link",
+                            _ => ":link",
+                        };
                         return Err(CapabilityError::new(
-                            format!(":{pc:?}").to_ascii_lowercase(),
+                            css_name,
                             CapabilityStatus::Unsupported {
                                 reason: "browser navigation/autofill pseudo-classes do not apply to native desktop widgets",
                                 suggestion: "express widget state with `data-*` attributes or supported state pseudo-classes",
@@ -610,7 +965,46 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
-                    PseudoClass::Host => {
+                    PseudoClass::Defined | PseudoClass::Modal | PseudoClass::Fullscreen => {
+                        let css_name = match pc {
+                            PseudoClass::Defined => ":defined",
+                            PseudoClass::Modal => ":modal",
+                            _ => ":fullscreen",
+                        };
+                        return Err(CapabilityError::new(
+                            css_name,
+                            CapabilityStatus::Unsupported {
+                                reason: "HTML document/custom-element/top-layer pseudo-classes are outside ZenUI's selector model",
+                                suggestion: "express widget or dialog state with `data-*` attributes or supported state pseudo-classes",
+                            },
+                        ));
+                    }
+                    PseudoClass::Vendor(name) => {
+                        let reason = if name.starts_with('-') {
+                            "browser vendor pseudo-classes do not apply to native desktop widgets"
+                        } else {
+                            "HTML media/cue/window runtime pseudo-classes do not apply to native desktop widgets"
+                        };
+                        return Err(CapabilityError::new(
+                            format!(":{name}"),
+                            CapabilityStatus::Unsupported {
+                                reason,
+                                suggestion: "use standard supported pseudo-classes or `data-*` attributes",
+                            },
+                        ));
+                    }
+                    PseudoClass::Lang(_) => {
+                        return Err(CapabilityError::new(
+                            ":lang(...)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`:lang(...)` selector matching is outside ZenUI's restricted selector profile",
+                                suggestion: "use explicit `data-*` attributes or `[lang=...]`",
+                            },
+                        ));
+                    }
+                    PseudoClass::Host
+                    | PseudoClass::HostSelector(_)
+                    | PseudoClass::HostContext(_) => {
                         return Err(CapabilityError::new(
                             ":host",
                             CapabilityStatus::Unsupported {
@@ -651,7 +1045,7 @@ impl CapabilityMatrix {
             | ParsedRule::Keyframes { conditions, .. }
             | ParsedRule::Property { conditions, .. } => conditions,
         };
-        conditions.iter().all(|cond| match cond {
+        conditions.iter().all(|cond| match cond.as_ref() {
             RuleCondition::Supports(sup) => self.evaluate_supports(sup),
             _ => true,
         })
@@ -666,7 +1060,11 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 活动规则内任一条件、选择器或声明不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    pub(crate) fn check_rule(self, rule: &ParsedRule) -> Result<(), CapabilityError> {
+    pub(crate) fn check_rule_with_selector_mode(
+        self,
+        rule: &ParsedRule,
+        selector_mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -678,15 +1076,24 @@ impl CapabilityMatrix {
                 selector,
                 declarations,
                 conditions,
-                ..
+                layer,
             } => {
-                for cond in conditions {
-                    check_rule_condition(cond)?;
+                if layer.is_some() {
+                    return Err(CapabilityError::new(
+                        "@layer",
+                        CapabilityStatus::Unsupported {
+                            reason: "`@layer` cascade layers require the full cascade profile",
+                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                        },
+                    ));
                 }
-                self.check_selector_list(selector)?;
+                for cond in conditions.iter() {
+                    check_rule_condition(cond.as_ref())?;
+                }
+                self.check_selector_list_with_mode(selector, selector_mode)?;
                 let has_dynamic_condition = conditions
                     .iter()
-                    .any(|c| !matches!(c, RuleCondition::Supports(_)))
+                    .any(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
                     || selector_has_dynamic_condition(selector);
                 for decl in declarations {
                     if has_dynamic_condition
@@ -709,8 +1116,8 @@ impl CapabilityMatrix {
                 rule: kf,
                 conditions,
             } => {
-                for cond in conditions {
-                    check_rule_condition(cond)?;
+                for cond in conditions.iter() {
+                    check_rule_condition(cond.as_ref())?;
                 }
                 Err(CapabilityError::new(
                     format!("@keyframes {}", kf.name),
@@ -721,8 +1128,21 @@ impl CapabilityMatrix {
                     },
                 ))
             }
-            ParsedRule::Property { rule, conditions } => {
-                for cond in conditions {
+            ParsedRule::Property {
+                rule,
+                conditions,
+                layer,
+            } => {
+                if layer.is_some() {
+                    return Err(CapabilityError::new(
+                        "@layer",
+                        CapabilityStatus::Unsupported {
+                            reason: "`@layer` cascade layers require the full cascade profile",
+                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                        },
+                    ));
+                }
+                for cond in conditions.iter() {
                     check_rule_condition(cond)?;
                 }
                 check_property_rule(rule)
@@ -738,17 +1158,25 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    #[cfg(test)]
     pub(crate) fn check_and_prune_sheet(
         self,
         sheet: &mut ParsedSheet,
     ) -> Result<(), CapabilityError> {
+        self.check_and_prune_sheet_with_selector_mode(sheet, SelectorCheckMode::Strict)
+    }
+
+    /// 按指定 [`SelectorCheckMode`] 静态裁剪并校验样式表（供前端下沉构造器复用）。
+    pub(crate) fn check_and_prune_sheet_with_selector_mode(
+        self,
+        sheet: &mut ParsedSheet,
+        selector_mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return Ok(());
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
         }
         sheet.rules.retain(|rule| self.rule_supports_active(rule));
         sheet.rebuild_hooks();
-        self.check_sheet(sheet)
+        self.check_sheet_with_selector_mode(sheet, selector_mode)
     }
 
     /// 校验整张样式表（不修改表内容；调用方需配合 [`Self::rule_supports_active`] 或
@@ -758,117 +1186,37 @@ impl CapabilityMatrix {
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
     pub(crate) fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
+        self.check_sheet_with_selector_mode(sheet, SelectorCheckMode::Strict)
+    }
+
+    fn check_sheet_with_selector_mode(
+        self,
+        sheet: &ParsedSheet,
+        selector_mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return Ok(());
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
+        }
+        if !sheet.layer_decls.is_empty() || !sheet.layer_order.is_empty() {
+            return Err(CapabilityError::new(
+                "@layer",
+                CapabilityStatus::Unsupported {
+                    reason: "`@layer` cascade layers require the full cascade profile",
+                    suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                },
+            ));
         }
         for rule in &sheet.rules {
-            self.check_rule(rule)?;
+            self.check_rule_with_selector_mode(rule, selector_mode)?;
         }
         Ok(())
     }
 }
 
-/// 在允许 `&` 嵌套占位符的 `Current` 校验路径上补充强制执行 ZenUI 受限选择器结构边界：
-/// 仅放行 ZenUI 元素词表、禁止 `:not/:is/:where` 内组合符，以及限制 `:has()` 仅用单个复合/子/紧邻兄弟选择器且不嵌套。
-fn check_restricted_selector_structure(
-    list: &SelectorList,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    for sel in &list.selectors {
-        check_restricted_complex_structure(sel, raw_label, in_has)?;
-    }
-    Ok(())
-}
-
-fn check_restricted_complex_structure(
-    sel: &ComplexSelector,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    check_restricted_compound_structure(&sel.head, raw_label, in_has)?;
-    for (_, compound) in &sel.tail {
-        check_restricted_compound_structure(compound, raw_label, in_has)?;
-    }
-    Ok(())
-}
-
-fn check_restricted_compound_structure(
-    compound: &CompoundSelector,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    if let Some(ElementSelector::Tag(tag)) = &compound.element
-        && !ZENUI_ELEMENTS.contains(&tag.as_str())
-    {
-        return Err(CapabilityError::new(
-            raw_label,
-            CapabilityStatus::Unsupported {
-                reason: "selector references an HTML tag outside ZenUI's element vocabulary",
-                suggestion: "use a ZenUI element (`view`, `text`, `button`, `checkbox`, `text-input`, `icon`, `image`, `overlay`, `form`) or a class/data selector",
-            },
-        ));
-    }
-    for simple in &compound.simples {
-        if let SimpleSelector::PseudoClass(pc) = simple {
-            match pc {
-                PseudoClass::Not(items) | PseudoClass::Is(items) | PseudoClass::Where(items) => {
-                    for item in items {
-                        if !item.tail.is_empty() {
-                            return Err(CapabilityError::new(
-                                raw_label,
-                                CapabilityStatus::Unsupported {
-                                    reason: "combinators inside `:not()`/`:is()`/`:where()` are not allowed in ZenUI's restricted selector profile",
-                                    suggestion: "move combinators outside the functional pseudo-class",
-                                },
-                            ));
-                        }
-                        check_restricted_complex_structure(item, raw_label, in_has)?;
-                    }
-                }
-                PseudoClass::Has(rels) => {
-                    if in_has {
-                        return Err(CapabilityError::new(
-                            raw_label,
-                            CapabilityStatus::Unsupported {
-                                reason: "nested `:has()` selectors are not supported",
-                                suggestion: "flatten the `:has()` condition onto a single ancestor",
-                            },
-                        ));
-                    }
-                    for rel in rels {
-                        if matches!(rel.leading, Some(Combinator::SubsequentSibling)) {
-                            return Err(CapabilityError::new(
-                                raw_label,
-                                CapabilityStatus::Unsupported {
-                                    reason: "general sibling `~` inside `:has()` is not supported",
-                                    suggestion: "use descendant, child `>`, or next-sibling `+` inside `:has()`",
-                                },
-                            ));
-                        }
-                        if !rel.selector.tail.is_empty() {
-                            return Err(CapabilityError::new(
-                                raw_label,
-                                CapabilityStatus::Unsupported {
-                                    reason: "`:has()` only accepts a single compound selector, `> compound`, or `+ compound` in ZenUI",
-                                    suggestion: "simplify the `:has()` argument to one compound selector",
-                                },
-                            ));
-                        }
-                        check_restricted_complex_structure(&rel.selector, raw_label, true)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
 /// 判断选择器列表中是否包含动态条件（非 `:scope` 伪类、属性选择器或伪元素）。
 ///
 /// 依据 ADR-0075 不变量 8：`container-type` 不可受条件控制。
-fn selector_has_dynamic_condition(list: &SelectorList) -> bool {
+pub(super) fn selector_has_dynamic_condition(list: &SelectorList) -> bool {
     let compound_conditional = |c: &CompoundSelector| -> bool {
         c.pseudo_element.is_some()
             || c.simples.iter().any(|s| match s {
@@ -882,436 +1230,81 @@ fn selector_has_dynamic_condition(list: &SelectorList) -> bool {
     })
 }
 
-/// 标准属性在 S01 生产档位下的静态能力映射（严格对齐 S01 引擎核心与 ADR 0073–0079 路线图）。
-const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
-    use StandardProperty as P;
-    match prop {
-        // S01 引擎核心支持的属性（均匀圆角、均匀边框色/样式、逐边边框宽度、单阴影、2D 变换、具名容器查询等；
-        // 逐节点 `direction`/`box-sizing` 随 S02 盒模型落地，`pointer-events` 随 S04 命中几何落地）
-        P::Container
-        | P::ContainerType
-        | P::ContainerName
-        | P::Position
-        | P::Inset
-        | P::InsetInline
-        | P::InsetBlock
-        | P::InsetInlineStart
-        | P::InsetInlineEnd
-        | P::InsetBlockStart
-        | P::InsetBlockEnd
-        | P::Top
-        | P::Right
-        | P::Bottom
-        | P::Left
-        | P::ZIndex
-        | P::GridColumn
-        | P::GridColumnStart
-        | P::GridColumnEnd
-        | P::GridRow
-        | P::GridRowStart
-        | P::GridRowEnd
-        | P::Display
-        | P::AspectRatio
-        | P::Height
-        | P::MaxHeight
-        | P::MinHeight
-        | P::Width
-        | P::MaxWidth
-        | P::MinWidth
-        | P::Flex
-        | P::FlexShrink
-        | P::FlexGrow
-        | P::Translate
-        | P::Scale
-        | P::Rotate
-        | P::Transform
-        | P::Animation
-        | P::Cursor
-        | P::ScrollbarWidth
-        | P::GridAutoColumns
-        | P::GridAutoFlow
-        | P::GridAutoRows
-        | P::GridTemplateColumns
-        | P::GridTemplateRows
-        | P::FlexDirection
-        | P::FlexWrap
-        | P::AlignItems
-        | P::JustifyContent
-        | P::Gap
-        | P::ColumnGap
-        | P::RowGap
-        | P::AlignSelf
-        | P::Overflow
-        | P::OverflowX
-        | P::OverflowY
-        | P::BorderRadius
-        | P::Border
-        | P::BorderWidth
-        | P::BorderInlineWidth
-        | P::BorderBlockWidth
-        | P::BorderInlineStartWidth
-        | P::BorderInlineEndWidth
-        | P::BorderBlockStartWidth
-        | P::BorderBlockEndWidth
-        | P::BorderTopWidth
-        | P::BorderRightWidth
-        | P::BorderBottomWidth
-        | P::BorderLeftWidth
-        | P::BorderStyle
-        | P::BorderColor
-        | P::Background
-        | P::BackgroundColor
-        | P::StrokeWidth
-        | P::ObjectFit
-        | P::ObjectPosition
-        | P::Padding
-        | P::PaddingInline
-        | P::PaddingBlock
-        | P::PaddingInlineStart
-        | P::PaddingInlineEnd
-        | P::PaddingBlockStart
-        | P::PaddingBlockEnd
-        | P::PaddingTop
-        | P::PaddingRight
-        | P::PaddingBottom
-        | P::PaddingLeft
-        | P::TextAlign
-        | P::FontSize
-        | P::LineHeight
-        | P::FontWeight
-        | P::LetterSpacing
-        | P::TextWrap
-        | P::TextWrapMode
-        | P::OverflowWrap
-        | P::WordBreak
-        | P::TextOverflow
-        | P::WhiteSpace
-        | P::Color
-        | P::TextDecoration
-        | P::TextDecorationLine
-        | P::Opacity
-        | P::BoxShadow
-        | P::Outline
-        | P::OutlineWidth
-        | P::OutlineStyle
-        | P::OutlineOffset
-        | P::OutlineColor
-        | P::Transition
-        | P::TransitionProperty
-        | P::TransitionDuration
-        | P::TransitionTimingFunction => CapabilityStatus::Supported,
-
-        // S02：盒模型与布局词表补齐（margin、box-sizing、逐节点 direction、visibility、flex-basis、float/clear、order/place-*、字体族与配色方案）
-        P::Direction => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "per-element `direction` inheritance lands with the S02 box model and logical-property cutover (S01 uses application-level `Direction`)",
-            suggestion: Some("configure layout direction at the application/scene level in S01"),
-        },
-        P::BoxSizing => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "`box-sizing` lands with border-in-layout sizing and CSS defaults in step S02",
-            suggestion: None,
-        },
-        P::FontFamily => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "per-element `font-family` selection lands with typography defaults in step S02",
-            suggestion: None,
-        },
-        P::ColorScheme => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "per-element `color-scheme` resolution lands in step S02",
-            suggestion: Some("configure light/dark mode at the application theme level in S01"),
-        },
-        P::Margin
-        | P::MarginInline
-        | P::MarginBlock
-        | P::MarginInlineStart
-        | P::MarginInlineEnd
-        | P::MarginBlockStart
-        | P::MarginBlockEnd
-        | P::MarginTop
-        | P::MarginRight
-        | P::MarginBottom
-        | P::MarginLeft => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "external margins are wired into layout in step S02",
-            suggestion: Some("use `gap` on the parent container or `padding` in S01"),
-        },
-        P::Visibility => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "`visibility` inheritance and hit-test/UIA hiding land in step S02",
-            suggestion: Some("use `display: none` or `opacity: 0` in S01"),
-        },
-        P::FlexBasis => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "`flex-basis` lands with the S02 layout sizing model",
-            suggestion: Some("use `width` / `height` with `flex-grow` / `flex-shrink` in S01"),
-        },
-        P::Float | P::Clear => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "CSS float/clear layout is scheduled for step S02",
-            suggestion: Some("use `display: flex` or `display: grid` in S01"),
-        },
-        P::Order
-        | P::PlaceContent
-        | P::PlaceItems
-        | P::PlaceSelf
-        | P::AlignContent
-        | P::JustifyItems
-        | P::JustifySelf => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "extended flex/grid alignment properties land in step S02",
-            suggestion: Some("use `align-items`, `align-self`, or `justify-content` in S01"),
-        },
-
-        // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
-        P::BorderStartRadius
-        | P::BorderEndRadius
-        | P::BorderTopRadius
-        | P::BorderRightRadius
-        | P::BorderBottomRadius
-        | P::BorderLeftRadius
-        | P::BorderStartStartRadius
-        | P::BorderStartEndRadius
-        | P::BorderEndEndRadius
-        | P::BorderEndStartRadius
-        | P::BorderTopLeftRadius
-        | P::BorderTopRightRadius
-        | P::BorderBottomRightRadius
-        | P::BorderBottomLeftRadius => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "per-corner and per-side border radii land in step S03",
-            suggestion: Some("use uniform `border-radius` in S01"),
-        },
-        P::BorderInline
-        | P::BorderBlock
-        | P::BorderInlineStart
-        | P::BorderInlineEnd
-        | P::BorderBlockStart
-        | P::BorderBlockEnd
-        | P::BorderTop
-        | P::BorderRight
-        | P::BorderBottom
-        | P::BorderLeft
-        | P::BorderInlineColor
-        | P::BorderBlockColor
-        | P::BorderInlineStartColor
-        | P::BorderInlineEndColor
-        | P::BorderBlockStartColor
-        | P::BorderBlockEndColor
-        | P::BorderTopColor
-        | P::BorderRightColor
-        | P::BorderBottomColor
-        | P::BorderLeftColor
-        | P::BorderInlineStyle
-        | P::BorderBlockStyle
-        | P::BorderInlineStartStyle
-        | P::BorderInlineEndStyle
-        | P::BorderBlockStartStyle
-        | P::BorderBlockEndStyle
-        | P::BorderTopStyle
-        | P::BorderRightStyle
-        | P::BorderBottomStyle
-        | P::BorderLeftStyle => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "per-side border colors and styles land in step S03",
-            suggestion: Some(
-                "use uniform `border-color`/`border-style` with per-side `border-*-width` in S01",
-            ),
-        },
-        P::Content => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "generated content (`content` / `::before` / `::after`) lands in step S03",
-            suggestion: Some("render an explicit child element in S01"),
-        },
-        P::BackgroundImage
-        | P::BackgroundSize
-        | P::BackgroundClip
-        | P::BackgroundPosition
-        | P::BackgroundPositionX
-        | P::BackgroundPositionY
-        | P::BackgroundRepeat
-        | P::BackgroundOrigin
-        | P::TransformOrigin
-        | P::Fill
-        | P::Stroke
-        | P::ImageRendering => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "gradients, background image layers, and paint primitives land in step S03",
-            suggestion: None,
-        },
-        P::TextIndent
-        | P::WordSpacing
-        | P::Font
-        | P::FontFeatureSettings
-        | P::FontVariationSettings
-        | P::FontStyle
-        | P::FontStretch
-        | P::FontVariantNumeric
-        | P::TextTransform
-        | P::TextShadow
-        | P::TextDecorationColor
-        | P::TextDecorationStyle
-        | P::TextDecorationThickness
-        | P::TextUnderlineOffset
-        | P::Hyphens
-        | P::WebkitHyphens
-        | P::WhiteSpaceCollapse
-        | P::TabSize
-        | P::WebkitFontSmoothing
-        | P::MozOsxFontSmoothing
-        | P::WebkitLineClamp
-        | P::WebkitBoxOrient
-        | P::UserSelect
-        | P::WebkitUserSelect
-        | P::CaretColor
-        | P::AccentColor
-        | P::ForcedColorAdjust => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "extended typography, forced-colors painting, and text-input styling land in step S03",
-            suggestion: None,
-        },
-
-        // S04：绘制组、层叠上下文、clip-path 与逐节点命中测试
-        P::Isolation | P::ClipPath => CapabilityStatus::Deferred {
-            step: "S04",
-            reason: "paint groups, stacking isolation, and `clip-path` land in step S04",
-            suggestion: Some("use `overflow: hidden` with `border-radius` in S01"),
-        },
-        P::PointerEvents => CapabilityStatus::Deferred {
-            step: "S04",
-            reason: "per-element inherited `pointer-events` hit-testing lands in step S04",
-            suggestion: None,
-        },
-
-        // S05：滤镜与混合模式
-        P::Filter | P::MixBlendMode | P::BackgroundBlendMode => CapabilityStatus::Deferred {
-            step: "S05",
-            reason: "filter layers and blend modes land in step S05",
-            suggestion: Some("use `opacity` or `color-mix()` in S01"),
-        },
-
-        // S06：计算值动效、`@keyframes` 与滚动扩展
-        P::TransitionBehavior
-        | P::TransitionDelay
-        | P::AnimationName
-        | P::AnimationDuration
-        | P::AnimationTimingFunction
-        | P::AnimationDelay
-        | P::AnimationIterationCount
-        | P::AnimationDirection
-        | P::AnimationFillMode
-        | P::AnimationPlayState
-        | P::AnimationTimeline
-        | P::AnimationRangeStart
-        | P::AnimationRangeEnd
-        | P::ScrollSnapType
-        | P::ScrollSnapAlign
-        | P::ScrollSnapStop
-        | P::ScrollMargin
-        | P::ScrollMarginInline
-        | P::ScrollMarginBlock
-        | P::ScrollMarginInlineStart
-        | P::ScrollMarginInlineEnd
-        | P::ScrollMarginBlockStart
-        | P::ScrollMarginBlockEnd
-        | P::ScrollMarginTop
-        | P::ScrollMarginRight
-        | P::ScrollMarginBottom
-        | P::ScrollMarginLeft
-        | P::ScrollPadding
-        | P::ScrollPaddingInline
-        | P::ScrollPaddingBlock
-        | P::ScrollPaddingInlineStart
-        | P::ScrollPaddingInlineEnd
-        | P::ScrollPaddingBlockStart
-        | P::ScrollPaddingBlockEnd
-        | P::ScrollPaddingTop
-        | P::ScrollPaddingRight
-        | P::ScrollPaddingBottom
-        | P::ScrollPaddingLeft
-        | P::ScrollbarColor
-        | P::ScrollbarGutter
-        | P::OverscrollBehavior
-        | P::OverscrollBehaviorX
-        | P::OverscrollBehaviorY
-        | P::ScrollBehavior => CapabilityStatus::Deferred {
-            step: "S06",
-            reason: "extended animations and scroll behaviors land in step S06",
-            suggestion: None,
-        },
-
-        // S07：增量发射与合成提示
-        P::WillChange | P::Contain | P::All => CapabilityStatus::Deferred {
-            step: "S07",
-            reason: "compositing hints and `all` shorthand land in step S07",
-            suggestion: None,
-        },
-
-        // S08：文本引擎宽度搜索扩展
-        P::TextWrapStyle => CapabilityStatus::Deferred {
-            step: "S08",
-            reason: "typographic line balancing (`text-wrap-style`) is scheduled for step S08",
-            suggestion: Some("use `text-wrap: wrap` or `text-wrap: nowrap` until S08"),
-        },
-
-        // S09：vello mask 与 backdrop-filter 扩展
-        P::BackdropFilter | P::WebkitBackdropFilter => CapabilityStatus::Deferred {
-            step: "S09",
-            reason: "`backdrop-filter` requires vello backdrop support scheduled for step S09",
-            suggestion: Some("use a translucent `background-color` via `color-mix(in oklab, ...)`"),
-        },
-        P::MaskImage
-        | P::MaskComposite
-        | P::MaskMode
-        | P::MaskType
-        | P::MaskSize
-        | P::MaskClip
-        | P::MaskPosition
-        | P::MaskRepeat
-        | P::MaskOrigin => CapabilityStatus::Deferred {
-            step: "S09",
-            reason: "CSS `mask-*` requires vello mask support scheduled for step S09",
-            suggestion: Some("use `overflow: hidden` with `border-radius` until S09"),
-        },
-
-        // 永久不支持项：超出桌面盒/弹性/网格渲染模型
-        P::TableLayout | P::CaptionSide | P::BorderCollapse | P::BorderSpacing => {
-            CapabilityStatus::Unsupported {
-                reason: "CSS table formatting contexts are not supported",
-                suggestion: "use `display: grid` for tabular layouts",
-            }
+/// 精确识别前端在 `:has()`/`:not()` 内下沉继承状态时允许放行的 3 个封闭 AST 原语：
+/// `:is([inert], [inert] *)`、`:where(:dir(ltr), [dir="ltr"], [dir="ltr"] *)` 与
+/// `:where(:dir(rtl), [dir="rtl"], [dir="rtl"] *)`。
+fn is_lowered_inherited_state_primitive(pc: &PseudoClass) -> bool {
+    match pc {
+        PseudoClass::Is(list) => {
+            matches!(
+                list.as_slice(),
+                [first, second]
+                    if first.tail.is_empty()
+                        && is_inert_attr_compound(&first.head)
+                        && is_inert_attr_compound(&second.head)
+                        && is_descendant_universal_tail(&second.tail)
+            )
         }
-        P::Columns
-        | P::ColumnCount
-        | P::ColumnWidth
-        | P::ColumnHeight
-        | P::ColumnWrap
-        | P::BreakBefore
-        | P::BreakInside
-        | P::BreakAfter
-        | P::BoxDecorationBreak => CapabilityStatus::Unsupported {
-            reason: "CSS multi-column fragmentation is not supported",
-            suggestion: "use `display: grid` with explicit columns",
-        },
-        P::ListStyle | P::ListStylePosition | P::ListStyleType | P::ListStyleImage => {
-            CapabilityStatus::Unsupported {
-                reason: "HTML list marker formatting is not supported",
-                suggestion: "render list markers explicitly inside a flex row",
-            }
+        PseudoClass::Where(list) => {
+            let [first, second, third] = list.as_slice() else {
+                return false;
+            };
+            let Some(dir) = dir_pseudo_direction(&first.head) else {
+                return false;
+            };
+            first.tail.is_empty()
+                && second.tail.is_empty()
+                && is_dir_attr_compound(&second.head, dir)
+                && is_dir_attr_compound(&third.head, dir)
+                && is_descendant_universal_tail(&third.tail)
         }
-        P::BackgroundAttachment => CapabilityStatus::Unsupported {
-            reason: "fixed/local background attachment scrolling is not supported",
-            suggestion: "position a dedicated background layer explicitly",
-        },
-        P::Appearance
-        | P::Resize
-        | P::TouchAction
-        | P::VerticalAlign
-        | P::Zoom
-        | P::FieldSizing => CapabilityStatus::Unsupported {
-            reason: "browser-specific form/inline formatting controls do not apply in ZenUI",
-            suggestion: "use flex/grid alignment (`align-items`, `justify-content`) and explicit sizing",
-        },
+        _ => false,
     }
+}
+
+fn is_inert_attr_compound(c: &CompoundSelector) -> bool {
+    c.element.is_none()
+        && c.pseudo_element.is_none()
+        && matches!(
+            c.simples.as_slice(),
+            [SimpleSelector::Attribute(attr)]
+                if attr.namespace == AttrNamespace::Default
+                    && attr.name == "inert"
+                    && attr.matcher.is_none()
+                    && attr.case_sensitivity == AttrCaseSensitivity::Default
+        )
+}
+
+fn dir_pseudo_direction(c: &CompoundSelector) -> Option<&'static str> {
+    if c.element.is_some() || c.pseudo_element.is_some() {
+        return None;
+    }
+    match c.simples.as_slice() {
+        [SimpleSelector::PseudoClass(PseudoClass::Dir(TextDirection::Ltr))] => Some("ltr"),
+        [SimpleSelector::PseudoClass(PseudoClass::Dir(TextDirection::Rtl))] => Some("rtl"),
+        _ => None,
+    }
+}
+
+fn is_dir_attr_compound(c: &CompoundSelector, expected: &str) -> bool {
+    c.element.is_none()
+        && c.pseudo_element.is_none()
+        && matches!(
+            c.simples.as_slice(),
+            [SimpleSelector::Attribute(attr)]
+                if attr.namespace == AttrNamespace::Default
+                    && attr.name == "dir"
+                    && matches!(&attr.matcher, Some(AttrMatcher::Exact(val)) if val == expected)
+                    && attr.case_sensitivity == AttrCaseSensitivity::Default
+        )
+}
+
+fn is_descendant_universal_tail(tail: &[(Combinator, CompoundSelector)]) -> bool {
+    matches!(
+        tail,
+        [(Combinator::Descendant, c)]
+            if c.element == Some(ElementSelector::Universal)
+                && c.simples.is_empty()
+                && c.pseudo_element.is_none()
+    )
 }

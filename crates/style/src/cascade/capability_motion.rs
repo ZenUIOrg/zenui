@@ -549,6 +549,10 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
         }
         if let CssValue::Ident(kw) = item {
             let lower = kw.to_ascii_lowercase();
+            if lower == "auto" && !has_duration {
+                has_duration = true;
+                continue;
+            }
             if matches!(
                 lower.as_str(),
                 "linear"
@@ -595,10 +599,17 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
         }
         if matches!(
             item,
-            CssValue::Color(CssColor::Named { .. } | CssColor::System(_) | CssColor::CurrentColor)
-                | CssValue::String(_)
-        ) && !saw_name
+            CssValue::Color(
+                CssColor::Named { .. }
+                    | CssColor::System { .. }
+                    | CssColor::WebkitLink { .. }
+                    | CssColor::CurrentColor(_),
+            )
+        ) || matches!(item, CssValue::String(s) if !s.is_empty())
         {
+            if saw_name {
+                return false;
+            }
             saw_name = true;
             continue;
         }
@@ -649,6 +660,109 @@ pub(super) fn check_s01_animation(
                     "use `animation: none`, `animate-spin`, or `animate-pulse` in S01",
                 ))
             }
+        }
+    }
+}
+
+fn is_valid_substituted_s01_animation_layer(layer: &CssValue) -> bool {
+    if matches!(
+        layer,
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            ..
+        }
+    ) {
+        return false;
+    }
+    let Some(items) = space_items(layer) else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    let mut saw_duration = false;
+    let mut saw_timing = false;
+    let mut saw_iter = false;
+    let mut saw_dir = false;
+    let mut saw_fill = false;
+    let mut saw_play = false;
+    let mut saw_name = false;
+
+    for item in items {
+        let is_non_neg_time = match item {
+            CssValue::Dimension {
+                value: v,
+                unit: Unit::S | Unit::Ms,
+            } => v.is_finite() && *v >= 0.0,
+            CssValue::Calc(e) => is_finite_calc_time(e),
+            _ => false,
+        };
+        if is_non_neg_time {
+            if saw_duration {
+                return false;
+            }
+            saw_duration = true;
+            continue;
+        }
+        if !matches!(item, CssValue::Ident(_)) {
+            if !saw_timing && classify_timing_function(item) == TimingStatus::Supported {
+                saw_timing = true;
+                continue;
+            }
+            return false;
+        }
+        let CssValue::Ident(kw) = item else {
+            return false;
+        };
+        let lower = kw.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out"
+        ) && !saw_timing
+        {
+            saw_timing = true;
+            continue;
+        }
+        if lower == "infinite" && !saw_iter {
+            saw_iter = true;
+            continue;
+        }
+        if lower == "normal" && !saw_dir {
+            saw_dir = true;
+            continue;
+        }
+        if lower == "none" && !saw_fill {
+            saw_fill = true;
+            continue;
+        }
+        if lower == "running" && !saw_play {
+            saw_play = true;
+            continue;
+        }
+        if (kw == "spin" || kw == "pulse") && !saw_name {
+            saw_name = true;
+            continue;
+        }
+        return false;
+    }
+    saw_name && saw_iter
+}
+
+/// 校验完成 `var()` 代换后的 `animation` 简写值是否属于 S01 能力子集：
+/// 放行 CSS-wide 关键字、`none`，以及单层无限循环的 `spin`/`pulse`（仅允许受支持贝塞尔缓动与单个非负时长，
+/// 禁止延迟、有限次数、反向/填充/暂停标志、多图层与其他关键帧名）。
+pub(super) fn check_substituted_s01_animation(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(), CapabilityError> {
+    match value {
+        CssValue::Wide(_) => Ok(()),
+        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Ok(()),
+        other => {
+            if is_valid_substituted_s01_animation_layer(other) {
+                return Ok(());
+            }
+            check_s01_animation(other, raw_value)
         }
     }
 }

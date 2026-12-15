@@ -87,6 +87,7 @@
 | [0083](0083-overlay-host-and-programmatic-overlays.md) | Overlay Host 与代码打开的 confirm / toast | accepted | 2026-12-07 | - |
 | [0084](0084-shared-live-region-announcer.md) | 共享实时区域播报器 | accepted | 2026-12-07 | - |
 | [0085](0085-change-reason-desktop-vocabulary.md) | 桌面组件 ChangeReason 词表补齐与 Web-only 边界 | accepted | 2026-12-08 | supersedes [0080](0080-change-reason-and-source.md) |
+| [0086](0086-css-compatibility-boundary-and-verification-profile.md) | 样式引擎 CSS 兼容性边界、参考验证档与收敛策略 | accepted | 2026-12-15 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

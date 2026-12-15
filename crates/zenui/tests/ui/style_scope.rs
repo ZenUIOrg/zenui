@@ -118,7 +118,8 @@ fn a_scope_sheet_reaches_the_elements_its_component_creates() {
 
     let panel = element(&runtime, "panel");
     assert_eq!(hooks(&panel), [["panel", "label"]]);
-    assert_eq!(tokens(&panel), [["panel", "group"]]);
+    // class token 表按顺序无关规范化驻留（排序去重）。
+    assert_eq!(tokens(&panel), [["group", "panel"]]);
 
     let label = element(&runtime, "panel label");
     assert_eq!(hooks(&label), [["panel", "label"]]);

@@ -15,7 +15,8 @@
 //!   变体名次、变体位掩码、属性排序键与规则排序）；
 //! - [`candidate`]：候选类名与变体链解析器；
 //! - [`properties`]：全部 127 个 `--tw-*` `@property` 登记表；
-//! - [`utility`]：`DesignSystem`、工具展开、多候选级联发射与能力矩阵准入校验。
+//! - [`utility`]：`DesignSystem`、工具展开、多候选级联发射与能力矩阵准入校验；
+//! - [`lower`]：Tailwind 候选到 `zenui-style::cascade::CompiledSheet` 的下沉桥接与类冲突告警。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -23,7 +24,12 @@
 pub mod candidate;
 mod compile_util;
 mod ecma;
+pub mod lower;
+mod lower_at_rules;
+mod lower_conflicts;
+mod lower_selector;
 pub mod order;
+mod order_types;
 pub mod properties;
 pub mod tables;
 pub mod utility;
@@ -36,6 +42,12 @@ pub(crate) mod digest;
 
 #[cfg(test)]
 mod corpus;
+
+#[cfg(test)]
+mod arbitrary_star_variant_tests;
+
+#[cfg(test)]
+mod cascade_corpus_tests;
 
 #[cfg(test)]
 mod frontend_regression_extra_tests;
@@ -51,3 +63,12 @@ mod frontend_gate_tests;
 mod frontend_corpus_tests;
 #[cfg(test)]
 mod frontend_tests;
+
+#[cfg(test)]
+mod lower_parity_tests;
+
+#[cfg(test)]
+mod lower_query_conflict_tests;
+
+#[cfg(test)]
+mod variant_parity_tests;

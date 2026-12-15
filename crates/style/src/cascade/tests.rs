@@ -21,9 +21,19 @@ where
 
 #[test]
 fn stages_read_only_what_the_contract_allows() {
-    assert_contract::<Parse, ParseInput<'static>, Sheet, ReadsNothing>();
-    assert_contract::<Compose, ComposeInput, StyleSet, ReadsNothing>();
-    assert_contract::<Resolve, ResolveInput<'static>, ComputedStyle, ReadsThemeAndEnvironment>();
+    assert_contract::<
+        Parse,
+        ParseInput<'static>,
+        Result<CompiledSheet, SheetParseError>,
+        ReadsNothing,
+    >();
+    assert_contract::<Compose, ComposeInput, Result<StyleSet, StyleSetInternError>, ReadsNothing>();
+    assert_contract::<
+        Resolve,
+        ResolveInput<'static>,
+        Result<ComputedStyle, ResolveError>,
+        ReadsThemeAndEnvironment,
+    >();
     assert_contract::<Animate, AnimateInput<'static>, ComputedStyle, ReadsClock>();
 }
 
@@ -142,36 +152,41 @@ fn style_sets_intern_by_content_and_compare_by_handle() {
             .with_caller(&CALLER)
             .into_parts()
     };
-    let first = StyleSet::intern(parts());
-    let second = StyleSet::intern(parts());
+    let first = StyleSet::try_intern(parts()).unwrap();
+    let second = StyleSet::try_intern(parts()).unwrap();
     assert_eq!(first, second);
     assert_eq!(first.parts(), parts());
 
-    let with_extra = StyleSet::intern(
+    let with_extra = StyleSet::try_intern(
         ComposeInput::new()
             .with_scope(&SCOPE)
             .with_caller(&CALLER)
             .with_caller(&OTHER)
             .into_parts(),
-    );
+    )
+    .unwrap();
     assert_ne!(first, with_extra);
     assert_eq!(with_extra.parts().utilities().len(), 2);
 
     // 同一原点内的重复 sheet 只留一份；跨原点不合并。
-    let duplicated = StyleSet::intern(
+    let duplicated = StyleSet::try_intern(
         ComposeInput::new()
             .with_scope(&SCOPE)
             .with_scope(&SCOPE)
             .with_caller(&SCOPE)
             .into_parts(),
-    );
+    )
+    .unwrap();
     assert_eq!(duplicated.parts().components(), [SheetRef::new(&SCOPE)]);
     assert_eq!(duplicated.parts().utilities(), [SheetRef::new(&SCOPE)]);
 
     assert!(StyleSet::EMPTY.is_empty());
-    assert_eq!(StyleSet::intern(StyleSetParts::new()), StyleSet::EMPTY);
+    assert_eq!(
+        StyleSet::try_intern(StyleSetParts::new()).unwrap(),
+        StyleSet::EMPTY
+    );
     assert!(!first.is_empty());
-    assert_eq!(Compose::run(ComposeInput::new()), StyleSet::EMPTY);
+    assert_eq!(Compose::run(ComposeInput::new()).unwrap(), StyleSet::EMPTY);
 }
 
 #[test]
@@ -195,30 +210,15 @@ fn sheet_refs_compare_by_identity_not_by_hook_list() {
 }
 
 #[test]
-fn class_token_sheets_intern_by_content() {
-    let first = Sheet::interned_class_tokens(&["flex", "gap-3"]);
-    let second = Sheet::interned_class_tokens(&["flex", "gap-3"]);
-    let other = Sheet::interned_class_tokens(&["flex"]);
-    assert!(std::ptr::eq(first, second));
-    assert!(!std::ptr::eq(first, other));
-    assert_eq!(first.tokens(), Some(&["flex", "gap-3"][..]));
-    assert_eq!(SheetRef::new(first), SheetRef::new(second));
-    assert_ne!(SheetRef::new(first), SheetRef::new(other));
-    // 当前的限制：驻留按书写顺序比较，顺序不同就是两张表；步骤 1 的规范化
-    // 会消除这个差别。
-    let reordered = Sheet::interned_class_tokens(&["gap-3", "flex"]);
-    assert!(!std::ptr::eq(first, reordered));
-}
-
-#[test]
 fn distinct_scope_sheets_with_the_same_hooks_stay_two_component_sheets() {
     static COPY: Sheet = Sheet::scope(&["card", "row"]);
-    let set = StyleSet::intern(
+    let set = StyleSet::try_intern(
         ComposeInput::new()
             .with_scope(&COPY)
             .with_scope(&SCOPE)
             .into_parts(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         set.parts().components(),
         [SheetRef::new(&COPY), SheetRef::new(&SCOPE)],
@@ -227,9 +227,9 @@ fn distinct_scope_sheets_with_the_same_hooks_stay_two_component_sheets() {
 
 #[test]
 fn resolve_and_animate_inputs_expose_the_contract_fields() {
-    let facts = Facts { _private: () };
-    let inherited = Inherited { _private: () };
-    let environment = Environment { _private: () };
+    let facts = Facts::default();
+    let environment = Environment::default();
+    let inherited = Inherited::root(&environment);
     let resolve = ResolveInput::new(
         StyleSet::EMPTY,
         &facts,
@@ -243,8 +243,8 @@ fn resolve_and_animate_inputs_expose_the_contract_fields() {
     assert!(std::ptr::eq(resolve.inherited(), &inherited));
     assert!(std::ptr::eq(resolve.environment(), &environment));
 
-    let from = ComputedStyle { _private: () };
-    let to = ComputedStyle { _private: () };
+    let from = ComputedStyle::initial();
+    let to = ComputedStyle::initial();
     let animate = AnimateInput::new(&from, &to, Clock::from_millis(16));
     assert!(std::ptr::eq(animate.from(), &from));
     assert!(std::ptr::eq(animate.to(), &to));
@@ -402,22 +402,22 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Some("\u{00A0}foo")
     );
 
-    // CSS 数学常量 `calc(NaN)` 规范驻留等价，溢出数字字面量 `1e999` 拒绝为 `NonFiniteNumber`；
+    // CSS 数学常量 `calc(NaN)` 规范驻留等价；语法合法的大字面量 `1e999`/`1e400` 在词法期饱和为有限 `f32::MAX`
+    // 并正常驻留，而合成的非有限 `CalcExpr::Number(f64::INFINITY)` 仍拒绝为 `NonFiniteNumber`；
     // `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
     let parsed_nan =
         Decl::try_from_parsed(&parse_inline_style("opacity: calc(NaN);").unwrap()[0]).unwrap();
     let parsed_nan_lower =
         Decl::try_from_parsed(&parse_inline_style("opacity: calc(nan);").unwrap()[0]).unwrap();
     assert_eq!(parsed_nan.value, parsed_nan_lower.value);
+    assert!(Decl::parse_inline("width: calc(1e999 * 1px)").is_ok());
+    assert!(Decl::parse_inline("--big: 1e400").is_ok());
     assert!(matches!(
-        Decl::parse_inline("width: calc(1e999 * 1px)"),
-        Err(DeclParseError::Intern(DeclInternError::NonFiniteNumber))
+        Value::try_from_css(&zenui_css::value::CssValue::Calc(
+            zenui_css::value::CalcExpr::Number(f64::INFINITY),
+        )),
+        Err(DeclInternError::NonFiniteNumber)
     ));
-    assert!(
-        CapabilityMatrix::CURRENT
-            .check_inline_style_css("width: calc(1e999 * 1px)")
-            .is_err()
-    );
     assert!(
         CapabilityMatrix::CURRENT
             .check_inline_style_css("border-radius: calc(infinity * 1px)")
@@ -497,6 +497,7 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         CssValue::Color(CssColor::Named {
             name: "red",
             rgba: [255, 0, 0, 255],
+            raw: None,
         })
     );
     assert_eq!(
@@ -533,8 +534,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("display: flow-root;", "S02"),
         ("font-family: sans-serif;", "S02"),
         ("color-scheme: dark;", "S02"),
-        ("border-top-radius: 8px;", "S03"),
-        ("border-start-radius: 8px;", "S03"),
+        ("border-start-start-radius: 8px;", "S03"),
         ("pointer-events: none;", "S04"),
         ("border-style: dashed;", "S03"),
         ("border: 2px dashed red;", "S03"),
@@ -607,72 +607,73 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap();
     }
 
-    // 永久不支持项在 CURRENT 中必须给出替代建议，但在 FULL_CASCADE 中放行。
-    let unsupported_cases = [
-        "display: inline-flex;",
-        "display: inline flex;",
-        "display: inline grid;",
-        "display: block flow-root;",
-        "display: 123px;",
-        "display: inline;",
-        "display: table;",
-        "display: contents;",
-        "width: red;",
-        "color: NaNpx;",
-        "cursor: wait;",
-        "cursor: move;",
-        "cursor: auto;",
-        "background: red fixed;",
-        "background: bogus;",
-        "flex: bogus;",
-        "text-decoration: foo bar;",
-        "border-style: foo bar;",
-        "padding: -1px;",
-        "font-size: -1px;",
-        "border-width: -1px;",
-        "border-radius: -4px;",
-        "gap: -2px;",
-        "width: -10px;",
-        "width: 10cqw;",
-        "width: 20ch;",
-        "box-shadow: 0 2px -4px #000;",
-        "color: oklab(bogus);",
-        "color: lab(foo);",
-        "color: hwb(1px 2px 3px);",
-        "color: color(bogus 1 2 3);",
-        "color: light-dark(foo, red);",
-        "transform: bogus(10px);",
-        "transform: translate(foo);",
-        "transform: translate(10px, 20px, 30px);",
-        "transform: translateX(1px, 2px);",
-        "transform: scale(1, 2, 3);",
-        "transform: rotate();",
-        "transform: rotate(0, 1, 0, 45deg);",
-        "transform: rotateX(45deg);",
-        "transform: translate3d(0, 0, 1px);",
-        "transform: scale(1), translateZ(1px);",
-        "translate: 10px 20px 30px;",
-        "scale: 1 1 2;",
-        "rotate: x 45deg;",
-        "rotate: calc(1 + 2);",
-        "grid-column: 1.5 / 2;",
-        "grid-column: 0;",
-        "grid-column: span 0;",
-        "grid-column-start: 1 / 3;",
-        "grid-column-start: span 2 / span 2;",
-        "grid-template-columns: repeat(bogus);",
-        "grid-template-columns: repeat(0, 1fr);",
-        "grid-template-columns: none 1fr;",
-        "grid-template-columns: -10px;",
-        "grid-auto-columns: repeat(2, 1fr);",
-        "container-name: none card;",
-        "container-name: and;",
-        "columns: 2;",
-        "table-layout: fixed;",
-        "list-style-type: disc;",
-        "background-attachment: fixed;",
+    // 合法 CSS 但超出 S01 桌面子集的永久不支持项（CURRENT 拒绝并给出建议，FULL_CASCADE 放行）
+    // 与语法非法的 CSS 取值（CURRENT 与 FULL_CASCADE 均拒绝，与 `@supports` 及预级联一致）。
+    let unsupported_cases: &[(&str, bool)] = &[
+        ("display: inline-flex;", true),
+        ("display: inline flex;", true),
+        ("display: inline grid;", true),
+        ("display: block flow-root;", true),
+        ("display: 123px;", false),
+        ("display: inline;", true),
+        ("display: table;", true),
+        ("display: contents;", true),
+        ("width: red;", false),
+        ("color: NaNpx;", false),
+        ("cursor: wait;", true),
+        ("cursor: move;", true),
+        ("cursor: auto;", true),
+        ("background: red fixed;", true),
+        ("background: bogus;", false),
+        ("flex: bogus;", false),
+        ("text-decoration: foo bar;", false),
+        ("border-style: foo bar;", false),
+        ("padding: -1px;", false),
+        ("font-size: -1px;", false),
+        ("border-width: -1px;", false),
+        ("border-radius: -4px;", false),
+        ("gap: -2px;", false),
+        ("width: -10px;", false),
+        ("width: 10cqw;", true),
+        ("width: 20ch;", true),
+        ("box-shadow: 0 2px -4px #000;", false),
+        ("color: oklab(bogus);", false),
+        ("color: lab(foo);", false),
+        ("color: hwb(1px 2px 3px);", false),
+        ("color: color(bogus 1 2 3);", false),
+        ("color: light-dark(foo, red);", false),
+        ("transform: bogus(10px);", false),
+        ("transform: translate(foo);", false),
+        ("transform: translate(10px, 20px, 30px);", false),
+        ("transform: translateX(1px, 2px);", false),
+        ("transform: scale(1, 2, 3);", false),
+        ("transform: rotate();", false),
+        ("transform: rotate(0, 1, 0, 45deg);", false),
+        ("transform: rotateX(45deg);", true),
+        ("transform: translate3d(0, 0, 1px);", true),
+        ("transform: scale(1), translateZ(1px);", false),
+        ("translate: 10px 20px 30px;", true),
+        ("scale: 1 1 2;", true),
+        ("rotate: x 45deg;", true),
+        ("rotate: calc(1 + 2);", false),
+        ("grid-column: 1.5 / 2;", false),
+        ("grid-column: 0;", false),
+        ("grid-column: span 0;", false),
+        ("grid-column-start: 1 / 3;", false),
+        ("grid-column-start: span 2 / span 2;", false),
+        ("grid-template-columns: repeat(bogus);", false),
+        ("grid-template-columns: repeat(0, 1fr);", false),
+        ("grid-template-columns: none 1fr;", false),
+        ("grid-template-columns: -10px;", false),
+        ("grid-auto-columns: repeat(2, 1fr);", false),
+        ("container-name: none card;", false),
+        ("container-name: and;", false),
+        ("columns: 2;", true),
+        ("table-layout: fixed;", true),
+        ("list-style-type: disc;", true),
+        ("background-attachment: fixed;", true),
     ];
-    for css in unsupported_cases {
+    for &(css, valid_in_full_cascade) in unsupported_cases {
         let decl = &parse_inline_style(css).unwrap()[0];
         let err = CapabilityMatrix::CURRENT
             .check_declaration(decl)
@@ -686,9 +687,12 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             err.suggestion().is_some(),
             "`{css}` must provide a suggestion"
         );
-        CapabilityMatrix::FULL_CASCADE
-            .check_declaration(decl)
-            .unwrap();
+        let fc_res = CapabilityMatrix::FULL_CASCADE.check_declaration(decl);
+        assert_eq!(
+            fc_res.is_ok(),
+            valid_in_full_cascade,
+            "`{css}` FULL_CASCADE expected ok={valid_in_full_cascade}, got {fc_res:?}"
+        );
     }
 
     // 伪元素 `::before` 延后到 S03，CURRENT 拒绝、FULL_CASCADE 放行。

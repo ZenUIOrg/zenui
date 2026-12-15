@@ -592,10 +592,9 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
 
 /// 将规范化后的任意变体选择器（如 `&:is(.foo)`、`&:is(&.a)`、`&:hover`、`& > view`、`.a &`）
 /// 还原为与 Tailwind 4.3.5 一致的可嵌入 `:has(...)`/`:not(...)`/`:where(...)` 内层选择器文本：
-/// - 若整体形如 `&:is(<inner>)`，先剥去外层 `&:is(...)` 再继续对 `<inner>` 执行 `&` 改写；
-/// - 仅当 `&` 位于复合选择器最前端且紧接非 `&` 简单选择器（如 `&:hover`、`&.a`、`&view`）时移除；
-/// - 其余位置（独立 `&`、`& > view`、以及非法尾随/中置 `view&`/`.a&`/`.a&.b`）统一替换为 `*`，
-///   让 CSS Selectors 4 解析器如实拒绝无效的 `view*`/`.a*`/`.a*.b`。
+/// 对应 Tailwind 4.3.5 复合变体对内层任意选择器的 `&` 改写（供 `CURRENT` 能力校验与下沉路径保持一致）：
+/// - 若整体形如 `&:is(<inner>)`，先剥去外层 `&:is(...)`；
+/// - 复用 [`crate::lower_selector::strip_amp_for_compound`] 按字面将全部 `&` 替换为 `*` 并剥去前导冗余 `*+`。
 pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow::Cow<'_, str> {
     let body = if let Some(rest) = selector.strip_prefix("&:is(")
         && rest.ends_with(')')
@@ -605,33 +604,13 @@ pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow:
     } else {
         selector
     };
-    if !body.contains('&') {
+    if !body.contains('&') && !body.contains('*') {
         return std::borrow::Cow::Borrowed(body);
     }
-    let bytes = body.as_bytes();
-    let mut out = String::with_capacity(body.len());
-    for (i, ch) in body.char_indices() {
-        if ch != '&' {
-            out.push(ch);
-            continue;
-        }
-        let prev_is_compound = i > 0
-            && !matches!(
-                bytes[i - 1],
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
-            );
-        let next_is_compound = bytes.get(i + 1).is_some_and(|&b| {
-            !matches!(
-                b,
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')' | b'&'
-            )
-        });
-        if prev_is_compound || !next_is_compound {
-            out.push('*');
-        }
-    }
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(crate::lower_selector::strip_amp_for_compound(body))
 }
+
+pub(crate) use crate::lower_selector::normalize_arbitrary_variant_for_check;
 
 /// 对应 Tailwind 4.3.5 `Qe(e)`：从 UTF-16 码元偏移 5 起扫描首个 `' '` / `'\t'` / `'('` 拆分
 /// `(name, params)` 并对两侧执行 ECMA-262 `trim_js`，同时返回原始 UTF-8 拆分偏移供主题函数展开重建。
