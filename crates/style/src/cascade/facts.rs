@@ -287,9 +287,25 @@ impl NodeFacts {
         self
     }
 
-    /// 检查节点是否带有指定 class。
+    /// 检查节点是否带有指定 class（显式 `attrs["class"]` 按 HTML ASCII 空白分词优先于 `classes`）。
     pub fn has_class(&self, class: &str) -> bool {
-        self.classes.iter().any(|c| c == class)
+        if class.is_empty() {
+            return false;
+        }
+        if let Some(raw) = self.attrs.get("class") {
+            raw.split_ascii_whitespace().any(|tok| tok == class)
+        } else {
+            self.classes.iter().any(|c| c == class)
+        }
+    }
+
+    /// 读取有效非空 `#id`（显式 `attrs["id"]` 优先于 `self.id`；空字符串视作无 `#id` 匹配）。
+    pub(crate) fn effective_id(&self) -> Option<&str> {
+        if let Some(raw) = self.attrs.get("id") {
+            (!raw.is_empty()).then_some(raw.as_str())
+        } else {
+            self.id.as_deref().filter(|s| !s.is_empty())
+        }
     }
 
     /// 读取属性（键按 ASCII 小写查找）。
@@ -379,11 +395,27 @@ pub(crate) struct TreeNode {
     pub(crate) next_sibling: Option<NodeId>,
 }
 
+static NEXT_TREE_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_tree_instance_id() -> u64 {
+    NEXT_TREE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 轻量 arena 元素树，支持全部 CSS 结构组合符、`:nth-*`、`:has()` 与最近容器查询。
-#[derive(Default)]
 pub struct ElementTree {
     pub(crate) nodes: Vec<TreeNode>,
     index: OnceLock<TreeIndex>,
+    instance_id: u64,
+}
+
+impl Default for ElementTree {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            index: OnceLock::new(),
+            instance_id: next_tree_instance_id(),
+        }
+    }
 }
 
 impl Clone for ElementTree {
@@ -391,6 +423,7 @@ impl Clone for ElementTree {
         Self {
             nodes: self.nodes.clone(),
             index: OnceLock::new(),
+            instance_id: next_tree_instance_id(),
         }
     }
 }
@@ -473,6 +506,7 @@ impl ElementTree {
             None => (None, 0),
         };
         let _ = self.index.take();
+        self.instance_id = next_tree_instance_id();
         self.nodes.push(TreeNode {
             facts,
             parent,
@@ -502,7 +536,13 @@ impl ElementTree {
     /// 按 [`NodeId`] 可变修改节点事实（例如附加强制伪类或更新容器尺寸）。
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut NodeFacts> {
         let _ = self.index.take();
+        self.instance_id = next_tree_instance_id();
         self.nodes.get_mut(id.0).map(|n| &mut n.facts)
+    }
+
+    /// 返回当前不可变树快照的单调唯一实例标识（每次新建、克隆或可变修改均递增，彻底避免地址 ABA 碰撞）。
+    pub(crate) const fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// 读取节点的父节点。
@@ -544,7 +584,7 @@ pub struct Facts {
 pub(crate) enum FactsInner {
     Standalone {
         node: NodeFacts,
-        class_index: OnceLock<Option<Vec<usize>>>,
+        class_index: OnceLock<Option<super::facts_index::ClassIndex>>,
     },
     InTree {
         tree: Arc<ElementTree>,
@@ -596,13 +636,13 @@ impl Eq for FactsInner {}
 
 pub(crate) fn standalone_has_class(
     node: &NodeFacts,
-    class_index: &OnceLock<Option<Vec<usize>>>,
+    class_index: &OnceLock<Option<super::facts_index::ClassIndex>>,
     target: &str,
 ) -> bool {
     let idx = class_index
-        .get_or_init(|| super::facts_index::build_class_index(&node.classes))
-        .as_deref();
-    super::facts_index::has_class_indexed(&node.classes, idx, target)
+        .get_or_init(|| super::facts_index::build_class_index_for_node(node))
+        .as_ref();
+    super::facts_index::has_class_for_node(node, idx, target)
 }
 
 impl Default for Facts {

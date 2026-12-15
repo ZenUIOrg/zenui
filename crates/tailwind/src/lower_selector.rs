@@ -23,11 +23,31 @@ pub(crate) fn combine_nested_selector(
     if raw_branches.iter().all(|b| b.trim_ascii().is_empty()) {
         return Ok(String::new());
     }
+    let multi_branch = raw_branches.len() > 1;
     let mut combined_branches = Vec::with_capacity(raw_branches.len());
     let mut total_bytes = 0usize;
 
     for raw_branch in raw_branches {
         let branch = trim_css_ascii_ws(raw_branch);
+        let prepend_outer = |b: &str| -> Result<String, SheetParseError> {
+            if outer_has_comma {
+                let needed = outer.len() + b.len() + 6;
+                if needed > MAX_LOWERED_SELECTOR_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                    )));
+                }
+                Ok(format!(":is({outer}) {b}"))
+            } else {
+                let needed = outer.len() + b.len() + 1;
+                if needed > MAX_LOWERED_SELECTOR_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                    )));
+                }
+                Ok(format!("{outer} {b}"))
+            }
+        };
         let part = if branch.is_empty() {
             // Tailwind 4.3.5 在展平非嵌套任意变体（如 `[&.a,]`、`[,&.a]`、`[&.a,,&.b]`）时，
             // 空逗号分支等价于裸外层选择器（含逗号的外层按 `:is(outer)` 分组）。
@@ -47,24 +67,36 @@ pub(crate) fn combine_nested_selector(
                 }
                 outer.to_owned()
             }
+        } else if branch == "&" {
+            // Tailwind 4.3.5 对整条规则为裸 `&` 保持原样展开，但多逗号分支中的裸 `&` 节点
+            //（如 `[#a,&]:[&,.c]`、`[.a>&]:[&,.b]`）在 `replaceSelector` 中保留 `:is(outer)` 包裹。
+            if multi_branch {
+                let needed = outer.len() + 5;
+                if needed > MAX_LOWERED_SELECTOR_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                    )));
+                }
+                format!(":is({outer})")
+            } else {
+                if outer.len() > MAX_LOWERED_SELECTOR_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                    )));
+                }
+                outer.to_owned()
+            }
         } else if crate::candidate::has_unquoted_amp(branch) {
-            substitute_amp_checked(branch, outer)?
-        } else if outer_has_comma {
-            let needed = outer.len() + branch.len() + 6;
-            if needed > MAX_LOWERED_SELECTOR_BYTES {
-                return Err(SheetParseError::Parse(format!(
-                    "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-                )));
+            let (replaced, did_replace) = substitute_amp_checked_with_flag(branch, outer)?;
+            if did_replace {
+                replaced
+            } else {
+                // `&` 仅出现在属性选择器 `[...]` 或非选择器伪类（如 `:lang(&)`）内时未发生代换，
+                // 与 Tailwind 4.3.5 一致回退为后代前置外层选择器。
+                prepend_outer(branch)?
             }
-            format!(":is({outer}) {branch}")
         } else {
-            let needed = outer.len() + branch.len() + 1;
-            if needed > MAX_LOWERED_SELECTOR_BYTES {
-                return Err(SheetParseError::Parse(format!(
-                    "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-                )));
-            }
-            format!("{outer} {branch}")
+            prepend_outer(branch)?
         };
         if !combined_branches.is_empty() {
             total_bytes = total_bytes.saturating_add(2);
@@ -353,11 +385,39 @@ fn compound_tail_has_type_or_universal(rest: &str) -> bool {
     false
 }
 
-/// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）；
-/// 按 Tailwind 4.3.5 `replaceSelector` 语义替换 `&`：
-/// 1. `replacement` 含顶层逗号，或含顶层组合符且 `&` 不在顶层分支起始位置；
-/// 2. 同一复合选择器中 `&` 之后的任意兄弟含通配符 `*` 或类型选择器/黏连续段；
-/// 3. `&` 位于复合选择器非首位置且 `replacement` 为单个裸类型或通配符（非复合选择器）；
+#[derive(Clone, Copy)]
+struct ParenFrame {
+    is_selector_fn: bool,
+    awaiting_nth_of: bool,
+    at_branch_start: bool,
+    seen_comma: bool,
+    stripped_leading_star: bool,
+}
+
+/// 按 Tailwind 4.3.5 选择器解析器识别括号内承载选择器 AST 的伪类函数（大小写敏感，排除 `::` 伪元素）。
+fn classify_paren_fn(out: &str) -> (bool, bool) {
+    let bytes = out.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-') {
+        start -= 1;
+    }
+    if start == 0 || bytes[start - 1] != b':' || (start >= 2 && bytes[start - 2] == b':') {
+        return (false, false);
+    }
+    match &out[start..] {
+        "not" | "where" | "has" | "is" | "-moz-any" | "-webkit-any" => (true, false),
+        "nth-child" | "nth-last-child" => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内、`[...]` 属性与非选择器函数内的字面 `&`）；
+/// 按 Tailwind 4.3.5 `replaceSelector` 语义追踪每层选择器函数括号栈并按需惰性包裹 `:is(...)`：
+/// 1. `replacement` 含顶层逗号；
+/// 2. 裸 `&` 直接位于逗号列表分支中（如 `:has(&, .b)`、`:has(.b, &)`、`:nth-child(2n of &, .b)`）；
+/// 3. `replacement` 含顶层组合符且 `&` 不在当前选择器/函数分支起始位置（`&` 之前已出现组合符或前置简单选择器）；
+/// 4. 同一复合选择器中 `&` 之后的任意兄弟含通配符 `*` 或类型选择器/黏连续段；
+/// 5. `&` 位于复合选择器非首位置且 `replacement` 为单个裸类型或通配符（非复合选择器）；
 ///
 /// 满足上述任一条件时惰性包裹为 `:is(...)`，并同步执行复合选择器开头冗余 `*` 剥离（命名空间 `*|...` 除外）；
 /// 输出字节数超过 [`MAX_LOWERED_SELECTOR_BYTES`] 时立即返回错误。
@@ -365,13 +425,20 @@ pub(crate) fn substitute_amp_checked(
     template: &str,
     replacement: &str,
 ) -> Result<String, SheetParseError> {
+    substitute_amp_checked_with_flag(template, replacement).map(|(out, _)| out)
+}
+
+fn substitute_amp_checked_with_flag(
+    template: &str,
+    replacement: &str,
+) -> Result<(String, bool), SheetParseError> {
     if !template.contains('&') {
         if template.len() > MAX_LOWERED_SELECTOR_BYTES {
             return Err(SheetParseError::Parse(format!(
                 "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
             )));
         }
-        return Ok(template.to_owned());
+        return Ok((template.to_owned(), false));
     }
     if template.trim_ascii() == "&" {
         if replacement.len() > MAX_LOWERED_SELECTOR_BYTES {
@@ -379,7 +446,7 @@ pub(crate) fn substitute_amp_checked(
                 "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
             )));
         }
-        return Ok(replacement.to_owned());
+        return Ok((replacement.to_owned(), true));
     }
     let has_comma = has_top_level_comma(replacement);
     let has_comb = !has_comma && has_top_level_combinator(replacement);
@@ -389,25 +456,37 @@ pub(crate) fn substitute_amp_checked(
     let mut out = String::with_capacity(
         (template.len() + replacement.len() + 6).min(MAX_LOWERED_SELECTOR_BYTES),
     );
-    let mut depth = 0usize;
+    let mut frames = vec![ParenFrame {
+        is_selector_fn: true,
+        awaiting_nth_of: false,
+        at_branch_start: true,
+        seen_comma: false,
+        stripped_leading_star: false,
+    }];
     let mut bracket_depth = 0usize;
-    let mut at_branch_start = true;
     let mut prev_was_compound_boundary = true;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
+    let mut did_replace = false;
     let mut chars = template.chars();
     while let Some(ch) = chars.next() {
         if escaped {
             out.push(ch);
             escaped = false;
-            at_branch_start = false;
+            if let Some(f) = frames.last_mut() {
+                f.at_branch_start = false;
+                f.stripped_leading_star = false;
+            }
             prev_was_compound_boundary = false;
             continue;
         }
         if ch == '\\' {
             out.push(ch);
             escaped = true;
-            at_branch_start = false;
+            if let Some(f) = frames.last_mut() {
+                f.at_branch_start = false;
+                f.stripped_leading_star = false;
+            }
             prev_was_compound_boundary = false;
             continue;
         }
@@ -416,29 +495,53 @@ pub(crate) fn substitute_amp_checked(
             if ch == q {
                 in_quote = None;
             }
-            at_branch_start = false;
+            if let Some(f) = frames.last_mut() {
+                f.at_branch_start = false;
+                f.stripped_leading_star = false;
+            }
             prev_was_compound_boundary = false;
             continue;
         }
         if ch == '"' || ch == '\'' {
             in_quote = Some(ch);
             out.push(ch);
-            at_branch_start = false;
+            if let Some(f) = frames.last_mut() {
+                f.at_branch_start = false;
+                f.stripped_leading_star = false;
+            }
             prev_was_compound_boundary = false;
             continue;
         }
-        if ch == '*' && bracket_depth == 0 && prev_was_compound_boundary {
+        let active_sel = bracket_depth == 0 && frames.last().is_some_and(|f| f.is_selector_fn);
+        if ch == '*' && active_sel && prev_was_compound_boundary {
             let next_in_same_compound = chars.as_str().chars().next().is_some_and(|nc| {
                 !nc.is_ascii_whitespace() && !matches!(nc, '|' | ',' | '>' | '+' | '~' | ')' | ']')
             });
             if next_in_same_compound {
+                if let Some(f) = frames.last_mut() {
+                    f.stripped_leading_star = true;
+                }
                 continue;
             }
         }
-        if ch == '&' {
+        if ch == '&' && active_sel {
+            did_replace = true;
             let rest = chars.as_str();
+            let frame = *frames.last().expect("base frame present");
+            let next_non_ws = rest.chars().find(|c| !c.is_ascii_whitespace());
+            let bare_in_comma_list = frame.at_branch_start
+                && prev_was_compound_boundary
+                && !frame.stripped_leading_star
+                && (next_non_ws == Some(',')
+                    || (frame.seen_comma
+                        && if frames.len() > 1 {
+                            next_non_ws == Some(')')
+                        } else {
+                            next_non_ws.is_none()
+                        }));
             let need_wrap = has_comma
-                || (has_comb && !(depth == 0 && at_branch_start))
+                || bare_in_comma_list
+                || (has_comb && !frame.at_branch_start)
                 || compound_tail_has_type_or_universal(rest)
                 || (!prev_was_compound_boundary && rep_is_single_type_or_universal);
             let chunk: &str = if need_wrap {
@@ -454,7 +557,10 @@ pub(crate) fn substitute_amp_checked(
                 )));
             }
             out.push_str(chunk);
-            at_branch_start = false;
+            if let Some(f) = frames.last_mut() {
+                f.at_branch_start = false;
+                f.stripped_leading_star = false;
+            }
             prev_was_compound_boundary = false;
             continue;
         }
@@ -465,59 +571,107 @@ pub(crate) fn substitute_amp_checked(
         }
         match ch {
             '(' => {
-                depth += 1;
-                at_branch_start = false;
                 if bracket_depth == 0 {
+                    let parent_active = frames.last().is_some_and(|f| f.is_selector_fn);
+                    let (is_sel, await_of) = if parent_active {
+                        classify_paren_fn(&out)
+                    } else {
+                        (false, false)
+                    };
+                    if let Some(f) = frames.last_mut() {
+                        f.at_branch_start = false;
+                        f.stripped_leading_star = false;
+                    }
+                    frames.push(ParenFrame {
+                        is_selector_fn: is_sel,
+                        awaiting_nth_of: await_of,
+                        at_branch_start: true,
+                        seen_comma: false,
+                        stripped_leading_star: false,
+                    });
                     prev_was_compound_boundary = true;
+                } else {
+                    prev_was_compound_boundary = false;
                 }
             }
             '[' => {
-                depth += 1;
                 bracket_depth += 1;
-                at_branch_start = false;
+                if let Some(f) = frames.last_mut() {
+                    f.at_branch_start = false;
+                    f.stripped_leading_star = false;
+                }
                 prev_was_compound_boundary = false;
             }
             ')' => {
-                depth = depth.saturating_sub(1);
-                at_branch_start = false;
+                if bracket_depth == 0 && frames.len() > 1 {
+                    frames.pop();
+                }
+                if let Some(f) = frames.last_mut() {
+                    f.at_branch_start = false;
+                    f.stripped_leading_star = false;
+                }
                 prev_was_compound_boundary = false;
             }
             ']' => {
-                depth = depth.saturating_sub(1);
                 bracket_depth = bracket_depth.saturating_sub(1);
-                at_branch_start = false;
+                if let Some(f) = frames.last_mut() {
+                    f.at_branch_start = false;
+                    f.stripped_leading_star = false;
+                }
                 prev_was_compound_boundary = false;
             }
             ',' => {
-                if depth == 0 {
-                    at_branch_start = true;
-                }
                 if bracket_depth == 0 {
+                    if let Some(f) = frames.last_mut() {
+                        f.at_branch_start = true;
+                        f.seen_comma = true;
+                        f.stripped_leading_star = false;
+                    }
                     prev_was_compound_boundary = true;
                 }
             }
             '>' | '+' | '~' => {
-                at_branch_start = false;
                 if bracket_depth == 0 {
+                    if let Some(f) = frames.last_mut() {
+                        f.at_branch_start = false;
+                        f.stripped_leading_star = false;
+                    }
                     prev_was_compound_boundary = true;
                 }
             }
             c if c.is_ascii_whitespace() => {
-                if depth != 0 {
-                    at_branch_start = false;
-                }
                 if bracket_depth == 0 {
+                    if frames.last().is_some_and(|f| f.awaiting_nth_of)
+                        && out.ends_with("of")
+                        && out
+                            .as_bytes()
+                            .get(out.len().wrapping_sub(3))
+                            .is_some_and(u8::is_ascii_whitespace)
+                    {
+                        if let Some(f) = frames.last_mut() {
+                            f.awaiting_nth_of = false;
+                            f.is_selector_fn = true;
+                            f.at_branch_start = true;
+                            f.seen_comma = false;
+                            f.stripped_leading_star = false;
+                        }
+                    } else if let Some(f) = frames.last_mut() {
+                        f.stripped_leading_star = false;
+                    }
                     prev_was_compound_boundary = true;
                 }
             }
             _ => {
-                at_branch_start = false;
+                if let Some(f) = frames.last_mut() {
+                    f.at_branch_start = false;
+                    f.stripped_leading_star = false;
+                }
                 prev_was_compound_boundary = false;
             }
         }
         out.push(ch);
     }
-    Ok(out)
+    Ok((out, did_replace))
 }
 
 /// 将用于复合变体内层的选择器按连续 `&+` 段落剥去前导 `&+` 或替换为单个 `*`，

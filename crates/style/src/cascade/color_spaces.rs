@@ -434,7 +434,7 @@ pub(crate) fn fmt_color_float(v: f64) -> String {
     };
     let exp: i32 = exp_str.parse().unwrap_or(0);
     if !(-6..6).contains(&exp) {
-        return format!("{sign}{mant_str}e{exp}");
+        return format!("{sign}{mant_str}e{exp:+}");
     }
     let digits: String = mant_str.chars().filter(|&c| c != '.').collect();
     let trimmed = digits.trim_end_matches('0');

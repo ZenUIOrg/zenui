@@ -863,11 +863,36 @@ pub(crate) fn resolve_layers_with_trace_inner(
         if !subject.container_names.is_empty() {
             style.facts_container_names.0 = Some(Arc::from(subject.container_names.join(" ")));
         }
+        style.container_type_explicit.0 =
+            physical_slots.contains_key(&StandardProperty::ContainerType);
+        style.container_name_explicit.0 =
+            physical_slots.contains_key(&StandardProperty::ContainerName);
         style.outer_cq_w.0 = outer_cq_w;
         style.outer_cq_h.0 = outer_cq_h;
         style.facts_container_size.0 = subject.container_size;
+        style.facts_container_font.0 = subject
+            .container_font_size
+            .map(|fs| (fs, subject.container_line_height));
         if subject.has_effective_attrs() {
             style.container_attrs.0 = Some(Arc::new(subject.snapshot_attrs()));
+        }
+        if let super::facts::FactsInner::InTree { tree, node } = &facts.inner {
+            let tree_id = tree.instance_id();
+            let parent_id = tree.parent(*node);
+            let contiguous_from_parent = inherited.from_parent
+                && inherited.resolved_tree_id.0 == Some(tree_id)
+                && parent_id.is_some()
+                && inherited.resolved_parent_node_id.0 == parent_id;
+            style.resolved_node_id.0 = Some(*node);
+            style.resolved_tree_id.0 = Some(tree_id);
+            if contiguous_from_parent {
+                style.resolved_ancestor_root.0 = inherited.resolved_ancestor_root.0.or(Some(*node));
+            } else {
+                style.resolved_ancestor_root.0 = Some(*node);
+                // 仅在连续承接同一棵树时沿用已解析容器链；跨树快照（如布局测量后重建 `Arc<ElementTree>`）
+                // 或部分解析起点清空旧快照条目，使 `resolved_containers` 严格覆盖 `[resolved_ancestor_root ..= node]`。
+                style.ancestor_resolved_containers.0 = Default::default();
+            }
         }
     }
 

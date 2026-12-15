@@ -18,6 +18,7 @@ use crate::value::{
 pub(crate) enum DeclListMode {
     Style,
     StyleFullCascade,
+    StyleFullCascadeStrict,
     Keyframes,
     KeyframesFullCascade,
     PropertyRule,
@@ -374,7 +375,10 @@ fn parse_single_declaration(
     mode: DeclListMode,
     eof_closer_suffix: Option<&str>,
 ) -> Result<ParsedDeclaration, ParseError> {
-    let allow_important = matches!(mode, DeclListMode::Style | DeclListMode::StyleFullCascade);
+    let allow_important = matches!(
+        mode,
+        DeclListMode::Style | DeclListMode::StyleFullCascade | DeclListMode::StyleFullCascadeStrict
+    );
     let Some(SpannedToken {
         token: CssToken::Ident(prop),
         span: prop_span,
@@ -499,7 +503,9 @@ fn parse_single_declaration(
     }
     let has_full_cascade_subst = matches!(
         mode,
-        DeclListMode::StyleFullCascade | DeclListMode::KeyframesFullCascade
+        DeclListMode::StyleFullCascade
+            | DeclListMode::StyleFullCascadeStrict
+            | DeclListMode::KeyframesFullCascade
     ) && tokens_contain_var_or_attr(value_tokens);
     let mut value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,

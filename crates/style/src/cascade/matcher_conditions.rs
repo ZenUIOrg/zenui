@@ -16,9 +16,14 @@ use zenui_css::value::{CssValue, validate_declaration_value_str};
 
 use super::calc_eval::computed_line_height_px;
 use super::capability::{CapabilityMatrix, CapabilityProfile};
-use super::computed::{ContainerFontMetrics, ContainerStyleSnapshot, ContainerTypeVal, Inherited};
+use super::computed::{
+    ContainerFontMetrics, ContainerStyleSnapshot, ContainerTypeVal, Inherited,
+    ResolvedContainerEntry,
+};
 use super::decl_validate::is_valid_full_cascade_decl;
-use super::facts::{ContainerTypeFact, Environment, Facts, FactsInner, PseudoStateFlags};
+use super::facts::{
+    ContainerTypeFact, ElementTree, Environment, Facts, FactsInner, NodeId, PseudoStateFlags,
+};
 use super::matcher_style_query::{ContainerAttrs, StyleContainerContext, eval_style_condition};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::sheet::RegisteredProperty;
@@ -395,11 +400,94 @@ fn style_condition_has_unsupported(root: &StyleCondition) -> bool {
     false
 }
 
+/// 判断当前 `InTree` 节点传入的 [`Inherited`] 是否连续承接自同一棵树中的直接容器祖先
+/// （伪元素为宿主自身，常规元素为父节点）；成立时已解析祖先链严格优先于 `TreeIndex` 原始宿主事实。
+fn is_contiguous_in_tree(facts: &Facts, inherited: &Inherited) -> bool {
+    if !inherited.from_parent {
+        return false;
+    }
+    let FactsInner::InTree { tree, node } = &facts.inner else {
+        return false;
+    };
+    let expected_parent = if facts.pseudo_element.is_some() {
+        Some(*node)
+    } else {
+        tree.parent(*node)
+    };
+    expected_parent.is_some()
+        && inherited.resolved_tree_id.0 == Some(tree.instance_id())
+        && inherited.resolved_parent_node_id.0 == expected_parent
+}
+
+fn has_named_tree_container_starting_at(
+    tree: &ElementTree,
+    start_id: NodeId,
+    target_name: &str,
+) -> bool {
+    if let Some(start_node) = tree.node(start_id)
+        && start_node
+            .container_names
+            .iter()
+            .any(|entry| container_name_entry_matches(entry, target_name))
+    {
+        return true;
+    }
+    let index = tree.tree_index();
+    let mut cursor = index.nearest_named_any_container(start_id);
+    let mut hops = 0usize;
+    while let Some(ancestor_id) = cursor {
+        if hops >= MAX_NAMED_CONTAINER_HOPS {
+            break;
+        }
+        hops += 1;
+        if let Some(ancestor) = tree.node(ancestor_id)
+            && ancestor
+                .container_names
+                .iter()
+                .any(|entry| container_name_entry_matches(entry, target_name))
+        {
+            return true;
+        }
+        cursor = index.nearest_named_any_container(ancestor_id);
+    }
+    false
+}
+
 /// 判断是否存在匹配 `target_name` 的具名容器祖先（含 `container-type: normal`），供纯具名 `@container <name>` 使用。
 ///
 /// 按 CSS Conditional Rules Level 5：伪元素可匹配其宿主元素，常规元素仅检查严格祖先；
-/// 同时查询 `Inherited.ancestor_style_containers`（涵盖纯 CSS `container-name` 与独立节点）与 `ElementTree` 索引。
+/// 当传入连续的已解析继承链时，以 `Inherited.ancestor_style_containers` 覆盖已解析后缀（尊重 CSS
+/// `container-name: none` / `container` 重置与重命名），仅在未命中时继续检索最高已解析节点之上的未解析树前缀。
 fn has_named_container_ancestor(facts: &Facts, inherited: &Inherited, target_name: &str) -> bool {
+    let matches_resolved = || {
+        inherited
+            .ancestor_style_containers
+            .iter()
+            .take(MAX_NAMED_CONTAINER_HOPS)
+            .any(|entry| {
+                entry
+                    .names
+                    .as_deref()
+                    .is_some_and(|n| container_name_entry_matches(n, target_name))
+            })
+    };
+    if is_contiguous_in_tree(facts, inherited) {
+        if matches_resolved() {
+            return true;
+        }
+        if let FactsInner::InTree { tree, .. } = &facts.inner
+            && let Some(unres_start) = inherited
+                .resolved_ancestor_root
+                .0
+                .and_then(|root| tree.parent(root))
+        {
+            return has_named_tree_container_starting_at(tree, unres_start, target_name);
+        }
+        return false;
+    }
+    if matches!(facts.inner, FactsInner::Standalone { .. }) && inherited.from_parent {
+        return matches_resolved();
+    }
     if facts.pseudo_element.is_some()
         && facts.subject().is_some_and(|s| {
             s.container_names
@@ -409,38 +497,13 @@ fn has_named_container_ancestor(facts: &Facts, inherited: &Inherited, target_nam
     {
         return true;
     }
-    if inherited
-        .ancestor_style_containers
-        .iter()
-        .take(MAX_NAMED_CONTAINER_HOPS)
-        .any(|entry| {
-            entry
-                .names
-                .as_deref()
-                .is_some_and(|n| container_name_entry_matches(n, target_name))
-        })
-    {
+    if matches_resolved() {
         return true;
     }
-    if let FactsInner::InTree { tree, node } = &facts.inner {
-        let index = tree.tree_index();
-        let mut cursor = index.nearest_named_any_container(*node);
-        let mut hops = 0usize;
-        while let Some(ancestor_id) = cursor {
-            if hops >= MAX_NAMED_CONTAINER_HOPS {
-                break;
-            }
-            hops += 1;
-            if let Some(ancestor) = tree.node(ancestor_id)
-                && ancestor
-                    .container_names
-                    .iter()
-                    .any(|entry| container_name_entry_matches(entry, target_name))
-            {
-                return true;
-            }
-            cursor = index.nearest_named_any_container(ancestor_id);
-        }
+    if let FactsInner::InTree { tree, node } = &facts.inner
+        && let Some(parent_id) = tree.parent(*node)
+    {
+        return has_named_tree_container_starting_at(tree, parent_id, target_name);
     }
     false
 }
@@ -524,27 +587,34 @@ fn eval_container_query(
             if !inherited.from_parent {
                 return false;
             }
-            let (outer_cq_w, outer_cq_h) = match &facts.inner {
-                FactsInner::InTree { tree, node } => {
-                    let start_parent = if facts.pseudo_element.is_some() {
-                        tree.parent(*node)
-                    } else {
-                        tree.parent(*node).and_then(|p| tree.parent(p))
-                    };
-                    let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
-                    (
-                        tree_w
-                            .or(inherited.parent_outer_cq_w)
-                            .map_or(vw, FixedPx::to_f64_px),
-                        tree_h
-                            .or(inherited.parent_outer_cq_h)
-                            .map_or(vh, FixedPx::to_f64_px),
-                    )
-                }
-                FactsInner::Standalone { .. } => (
+            let (outer_cq_w, outer_cq_h) = if is_contiguous_in_tree(facts, inherited) {
+                (
                     inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
                     inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
-                ),
+                )
+            } else {
+                match &facts.inner {
+                    FactsInner::InTree { tree, node } => {
+                        let start_parent = if facts.pseudo_element.is_some() {
+                            tree.parent(*node)
+                        } else {
+                            tree.parent(*node).and_then(|p| tree.parent(p))
+                        };
+                        let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
+                        (
+                            tree_w
+                                .or(inherited.parent_outer_cq_w)
+                                .map_or(vw, FixedPx::to_f64_px),
+                            tree_h
+                                .or(inherited.parent_outer_cq_h)
+                                .map_or(vh, FixedPx::to_f64_px),
+                        )
+                    }
+                    FactsInner::Standalone { .. } => (
+                        inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
+                        inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
+                    ),
+                }
             };
             let attrs = inherited
                 .parent_attrs
@@ -808,6 +878,109 @@ fn find_outer_cq_basis(
 
 const MAX_NAMED_CONTAINER_HOPS: usize = 4_096;
 
+fn resolved_container_entry_matches(
+    entry: &ResolvedContainerEntry,
+    filter: ContainerFilter<'_>,
+) -> bool {
+    let axis_ok = if filter.needs_block {
+        entry.container_type == ContainerTypeVal::Size
+    } else if filter.needs_inline {
+        matches!(
+            entry.container_type,
+            ContainerTypeVal::InlineSize | ContainerTypeVal::Size
+        )
+    } else {
+        entry.container_type != ContainerTypeVal::Normal
+    };
+    let name_ok = match filter.target_name {
+        None => true,
+        Some(target) => entry
+            .names
+            .as_deref()
+            .is_some_and(|s| container_name_entry_matches(s, target)),
+    };
+    axis_ok && name_ok
+}
+
+/// 在 `inherited.resolved_containers` 中检索匹配容器：
+/// - 返回 `None` 表示已解析祖先链中无匹配容器（可继续向未解析树前缀回退）；
+/// - 返回 `Some(None)` 表示已命中满足轴与名称的容器但尚未测量尺寸（按规范立即停止并判为不匹配）；
+/// - 返回 `Some(Some((container, is_direct_parent)))` 表示命中并完成度量组装。
+fn resolve_from_resolved_containers(
+    inherited: &Inherited,
+    filter: ContainerFilter<'_>,
+    root_font_size_px: f64,
+    root_line_height_px: f64,
+    env: &Environment,
+) -> Option<Option<(ResolvedContainer, bool)>> {
+    let (idx, entry) = inherited
+        .resolved_containers
+        .iter()
+        .take(MAX_NAMED_CONTAINER_HOPS)
+        .enumerate()
+        .find(|(_, e)| resolved_container_entry_matches(e, filter))?;
+    let Some((w, h)) = entry.size else {
+        return Some(None);
+    };
+    let vw = env.viewport_width.to_f64_px();
+    let vh = env.viewport_height.to_f64_px();
+    let is_direct_parent = idx == 0 && inherited.parent_is_resolved_container;
+    Some(Some((
+        ResolvedContainer {
+            width_px: w.to_f64_px(),
+            height_px: h.to_f64_px(),
+            font_size_px: entry.font_size.to_f64_px(),
+            line_height_px: entry.line_height_px.to_f64(),
+            root_font_size_px,
+            root_line_height_px,
+            outer_cq_w_px: entry.outer_cq_w.map_or(vw, FixedPx::to_f64_px),
+            outer_cq_h_px: entry.outer_cq_h.map_or(vh, FixedPx::to_f64_px),
+        },
+        is_direct_parent,
+    )))
+}
+
+fn find_tree_container_starting_at(
+    tree: &ElementTree,
+    start_id: NodeId,
+    target_name: Option<&str>,
+    needs_inline: bool,
+    needs_block: bool,
+) -> Option<NodeId> {
+    if let Some(start_node) = tree.tree_node(start_id)
+        && match_container_node(&start_node.facts, target_name, needs_inline, needs_block).is_some()
+    {
+        return Some(start_id);
+    }
+    let idx = tree.tree_index();
+    if target_name.is_none() {
+        if needs_block {
+            idx.nearest_block_container(start_id)
+        } else if needs_inline {
+            idx.nearest_inline_container(start_id)
+        } else {
+            idx.nearest_any_container(start_id)
+        }
+    } else {
+        let mut cursor = idx.nearest_named_container(start_id);
+        let mut hops = 0usize;
+        while let Some(ancestor_id) = cursor {
+            if hops >= MAX_NAMED_CONTAINER_HOPS {
+                break;
+            }
+            hops += 1;
+            let ancestor = tree.tree_node(ancestor_id)?;
+            if match_container_node(&ancestor.facts, target_name, needs_inline, needs_block)
+                .is_some()
+            {
+                return Some(ancestor_id);
+            }
+            cursor = idx.nearest_named_container(ancestor_id);
+        }
+        None
+    }
+}
+
 fn find_nearest_container(
     facts: &Facts,
     inherited: &Inherited,
@@ -822,6 +995,59 @@ fn find_nearest_container(
         needs_block,
     };
     let (root_font_size_px, root_line_height_px) = container_root_metrics(inherited, env);
+    if is_contiguous_in_tree(facts, inherited) {
+        if let Some(hit) = resolve_from_resolved_containers(
+            inherited,
+            filter,
+            root_font_size_px,
+            root_line_height_px,
+            env,
+        ) {
+            return hit;
+        }
+        let FactsInner::InTree { tree, .. } = &facts.inner else {
+            return None;
+        };
+        let unres_start = inherited
+            .resolved_ancestor_root
+            .0
+            .and_then(|root| tree.parent(root))?;
+        let matched_id = find_tree_container_starting_at(
+            tree,
+            unres_start,
+            target_name,
+            needs_inline,
+            needs_block,
+        )?;
+        let ancestor = tree.tree_node(matched_id)?;
+        let (w, h) = ancestor.facts.container_size?;
+        let (font_size_px, line_height_px) =
+            resolve_container_font_metrics(&ancestor.facts, false, inherited, filter, env);
+        let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
+        return Some((
+            ResolvedContainer {
+                width_px: w.to_f64_px(),
+                height_px: h.to_f64_px(),
+                font_size_px,
+                line_height_px,
+                root_font_size_px,
+                root_line_height_px,
+                outer_cq_w_px,
+                outer_cq_h_px,
+            },
+            false,
+        ));
+    }
+    if matches!(facts.inner, FactsInner::Standalone { .. }) && inherited.from_parent {
+        return resolve_from_resolved_containers(
+            inherited,
+            filter,
+            root_font_size_px,
+            root_line_height_px,
+            env,
+        )
+        .flatten();
+    }
     // CSS Containment 3：伪元素的宿主元素位于其容器祖先链之首；若宿主不满足轴或容器名，继续沿祖先链向上回退。
     if facts.pseudo_element.is_some()
         && let Some(subject) = facts.subject()
@@ -852,40 +1078,12 @@ fn find_nearest_container(
     let FactsInner::InTree { tree, node } = &facts.inner else {
         return None;
     };
-    let idx = tree.tree_index();
-    let matched_id = if target_name.is_none() {
-        if needs_block {
-            idx.nearest_block_container(*node)?
-        } else if needs_inline {
-            idx.nearest_inline_container(*node)?
-        } else {
-            idx.nearest_any_container(*node)?
-        }
-    } else {
-        let mut cursor = idx.nearest_named_container(*node);
-        let mut hops = 0usize;
-        let mut found = None;
-        while let Some(ancestor_id) = cursor {
-            if hops >= MAX_NAMED_CONTAINER_HOPS {
-                break;
-            }
-            hops += 1;
-            let ancestor = tree.tree_node(ancestor_id)?;
-            if match_container_node(&ancestor.facts, target_name, needs_inline, needs_block)
-                .is_some()
-            {
-                found = Some(ancestor_id);
-                break;
-            }
-            cursor = idx.nearest_named_container(ancestor_id);
-        }
-        found?
-    };
+    let parent_id = tree.parent(*node)?;
+    let matched_id =
+        find_tree_container_starting_at(tree, parent_id, target_name, needs_inline, needs_block)?;
     let ancestor = tree.tree_node(matched_id)?;
     let (w, h) = ancestor.facts.container_size?;
-    let (width_px, height_px) = (w.to_f64_px(), h.to_f64_px());
-    let is_inherited_parent =
-        facts.pseudo_element.is_none() && tree.parent(*node) == Some(matched_id);
+    let is_inherited_parent = facts.pseudo_element.is_none() && parent_id == matched_id;
     let (font_size_px, line_height_px) = resolve_container_font_metrics(
         &ancestor.facts,
         is_inherited_parent,
@@ -896,8 +1094,8 @@ fn find_nearest_container(
     let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
     Some((
         ResolvedContainer {
-            width_px,
-            height_px,
+            width_px: w.to_f64_px(),
+            height_px: h.to_f64_px(),
             font_size_px,
             line_height_px,
             root_font_size_px,
@@ -914,6 +1112,11 @@ pub(crate) fn resolve_container_unit_basis_opt(
     facts: &Facts,
     inherited: &Inherited,
 ) -> (Option<FixedPx>, Option<FixedPx>) {
+    if is_contiguous_in_tree(facts, inherited)
+        || (matches!(facts.inner, FactsInner::Standalone { .. }) && inherited.from_parent)
+    {
+        return (inherited.nearest_inline_cq_w, inherited.nearest_block_cq_h);
+    }
     let mut cq_w: Option<FixedPx> = None;
     let mut cq_h: Option<FixedPx> = None;
     let mut inline_matched = false;

@@ -3,8 +3,9 @@
 //! 对齐 CSS Backgrounds 3、CSS Compositing 1、CSS Masking 1 与 Chrome 158 计算值行为：
 //! - 8 个背景子属性按 `background-image` 顶层逗号图层数 `N` 归一化；
 //! - 7 个遮罩子属性按 `mask-image` 顶层逗号图层数 `N` 归一化；
-//! - 仅在最小精确周期 `p` 不能整除 `N` 时稀疏保存 `layer_inherit_seeds`，
-//!   保证子元素 `inherit` 与 Chrome 158 完全一致且常态零额外堆分配、`ComputedStyle` 结构 `Eq`。
+//! - 仅在截断后的有效列表长度 `k = min(M, N)` 小于图层数 `N` 且元素不全相同时，
+//!   稀疏保存原始前缀 `kept` 于 `layer_inherit_seeds`，保证多层 `inherit` 链与 Chrome 158 `FillLayer`
+//!   语义完全一致，同时维持常态零额外堆分配与全相同列表的 `ComputedStyle` 结构 `Eq`。
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -90,17 +91,6 @@ fn split_top_level_comma_items(text: &str) -> Vec<&str> {
     out
 }
 
-/// 返回非空切片的最小精确周期 `p`（整除 `items.len()` 且对所有下标满足 `items[i] == items[i % p]`）。
-fn minimal_exact_period(items: &[&str]) -> usize {
-    let len = items.len();
-    for p in 1..=len {
-        if len.is_multiple_of(p) && (p..len).all(|i| items[i] == items[i % p]) {
-            return p;
-        }
-    }
-    len
-}
-
 fn normalize_layer_group(
     style: &mut ComputedStyle,
     props: &[StandardProperty],
@@ -135,11 +125,11 @@ fn normalize_layer_group(
                 continue;
             }
             let kept = &items[..items.len().min(layer_count)];
-            let p = minimal_exact_period(kept);
+            let k = kept.len();
             // 预分配前校验总字节上限，拦截多图层 `none` 乘大 `calc(...)` 项造成的二次方内存放大 DoS。
             let mut total_bytes = 2usize.saturating_mul(layer_count.saturating_sub(1));
             for i in 0..layer_count {
-                total_bytes = total_bytes.saturating_add(kept[i % p].len());
+                total_bytes = total_bytes.saturating_add(kept[i % k].len());
                 if total_bytes > MAX_ELEMENT_CUSTOM_PROP_BYTES {
                     return Err(ResolveError::EvalDepthExceeded {
                         property: prop.css_name().to_owned(),
@@ -151,13 +141,13 @@ fn normalize_layer_group(
                 if i > 0 {
                     normalized.push_str(", ");
                 }
-                normalized.push_str(kept[i % p]);
+                normalized.push_str(kept[i % k]);
             }
-            let seed_opt: Option<Arc<str>> = if !layer_count.is_multiple_of(p) {
-                Some(Arc::from(kept[..p].join(", ").as_str()))
-            } else {
-                None
-            };
+            // 保留原始截断长度 `k` 而非按最小周期折叠：当 `k < layer_count` 且项不全相同时，
+            // 多跳 `inherit`（如 `N=4,M=2 -> N=3 -> N=4` 与 `N=5,M=4 -> N=3 -> N=4`）会观测到 `k` 本身。
+            let all_same = kept.iter().all(|&item| item == kept[0]);
+            let seed_opt: Option<Arc<str>> =
+                (k < layer_count && !all_same).then(|| Arc::from(kept.join(", ").as_str()));
             (normalized, seed_opt)
         };
 

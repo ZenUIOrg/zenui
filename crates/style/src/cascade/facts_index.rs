@@ -9,27 +9,74 @@ use std::collections::HashMap;
 use super::facts::{ContainerTypeFact, NodeFacts, NodeId, PseudoStateFlags, TreeNode};
 use super::types::CascadeDirection;
 
-/// 节点 class 数量达到该阈值时建立排序下标索引，将高频 `.class` 匹配从 O(K) 降至 O(log K)。
+/// 节点 class 数量达到该阈值时建立排序下标/字节区间索引，将高频 `.class` 匹配从 O(K) 降至 O(log K)。
 pub(crate) const CLASS_INDEX_THRESHOLD: usize = 16;
 
-/// 为大 class 列表构建零字符串复制的排序下标索引。
-pub(crate) fn build_class_index(classes: &[String]) -> Option<Vec<usize>> {
-    if classes.len() < CLASS_INDEX_THRESHOLD {
-        return None;
-    }
-    let mut indices: Vec<usize> = (0..classes.len()).collect();
-    indices.sort_unstable_by(|&a, &b| classes[a].as_str().cmp(classes[b].as_str()));
-    Some(indices)
+/// 零字符串复制的排序 class 索引：分别覆盖 `NodeFacts.classes` 与显式 `attrs["class"]` 两种事实源。
+#[derive(Debug)]
+pub(crate) enum ClassIndex {
+    /// 指向 `NodeFacts.classes` 的按字典序排列下标。
+    VecIndices(Vec<usize>),
+    /// 指向 `NodeFacts.attrs["class"]` 的按字典序排列 ASCII 空白分词字节区间。
+    AttrSpans(Vec<(usize, usize)>),
 }
 
-/// 借助可选排序下标索引检查 `classes` 是否包含 `target`。
-pub(crate) fn has_class_indexed(classes: &[String], index: Option<&[usize]>, target: &str) -> bool {
-    if let Some(sorted) = index {
-        sorted
-            .binary_search_by(|&idx| classes[idx].as_str().cmp(target))
-            .is_ok()
-    } else {
-        classes.iter().any(|c| c == target)
+fn collect_attr_class_spans(raw: &str) -> Vec<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if start < i {
+            spans.push((start, i));
+        }
+    }
+    spans
+}
+
+/// 为大 class 集合构建零字符串复制的排序索引（显式 `attrs["class"]` 优先于 `NodeFacts.classes`）。
+pub(crate) fn build_class_index_for_node(node: &NodeFacts) -> Option<ClassIndex> {
+    if let Some(raw) = node.attrs.get("class") {
+        let mut spans = collect_attr_class_spans(raw);
+        if spans.len() < CLASS_INDEX_THRESHOLD {
+            return None;
+        }
+        spans.sort_unstable_by(|&(s1, e1), &(s2, e2)| raw[s1..e1].cmp(&raw[s2..e2]));
+        return Some(ClassIndex::AttrSpans(spans));
+    }
+    if node.classes.len() < CLASS_INDEX_THRESHOLD {
+        return None;
+    }
+    let mut indices: Vec<usize> = (0..node.classes.len()).collect();
+    indices.sort_unstable_by(|&a, &b| node.classes[a].as_str().cmp(node.classes[b].as_str()));
+    Some(ClassIndex::VecIndices(indices))
+}
+
+/// 借助可选排序索引检查 `node` 的有效 class 集合是否包含 `target`。
+pub(crate) fn has_class_for_node(
+    node: &NodeFacts,
+    index: Option<&ClassIndex>,
+    target: &str,
+) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    match index {
+        Some(ClassIndex::AttrSpans(spans)) => node.attrs.get("class").is_some_and(|raw| {
+            spans
+                .binary_search_by(|&(s, e)| raw[s..e].cmp(target))
+                .is_ok()
+        }),
+        Some(ClassIndex::VecIndices(sorted)) => sorted
+            .binary_search_by(|&idx| node.classes[idx].as_str().cmp(target))
+            .is_ok(),
+        None => node.has_class(target),
     }
 }
 
@@ -58,8 +105,8 @@ pub(crate) struct TreeIndex {
     nearest_named_container: Vec<Option<NodeId>>,
     /// 最近严格祖先中带非空 `container_names` 的任意容器节点（含 `Normal`，用于纯具名 `@container foo` 查询）。
     nearest_named_any_container: Vec<Option<NodeId>>,
-    /// 每个大 class 列表节点的排序下标索引（低于阈值保持 `None`）。
-    class_indices: Vec<Option<Vec<usize>>>,
+    /// 每个大 class 列表节点的排序索引（低于阈值保持 `None`）。
+    class_indices: Vec<Option<ClassIndex>>,
 }
 
 fn single_node_dir(facts: &NodeFacts) -> Option<CascadeDirection> {
@@ -123,7 +170,7 @@ impl TreeIndex {
 
         for (i, node) in nodes.iter().enumerate() {
             let parent_idx = node.parent.map(NodeId::index);
-            class_indices.push(build_class_index(&node.facts.classes));
+            class_indices.push(build_class_index_for_node(&node.facts));
 
             let own_scope = node.facts.states.contains(PseudoStateFlags::SCOPE);
             has_scope_chain[i] = own_scope || parent_idx.is_some_and(|p| has_scope_chain[p]);
@@ -233,12 +280,9 @@ impl TreeIndex {
         }
     }
 
-    pub(crate) fn has_class(&self, id: NodeId, classes: &[String], target: &str) -> bool {
-        let idx = self
-            .class_indices
-            .get(id.index())
-            .and_then(Option::as_deref);
-        has_class_indexed(classes, idx, target)
+    pub(crate) fn has_class(&self, id: NodeId, node: &NodeFacts, target: &str) -> bool {
+        let idx = self.class_indices.get(id.index()).and_then(Option::as_ref);
+        has_class_for_node(node, idx, target)
     }
 
     pub(crate) fn type_position(&self, id: NodeId) -> Option<(usize, usize)> {

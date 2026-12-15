@@ -134,8 +134,13 @@ fn full_cascade_preserves_pre_substitution_var_raw_tokens_everywhere() {
     );
     assert!(
         CapabilityMatrix::FULL_CASCADE
-            .check_inline_style_css("color: var(foo); width: calc(10px var(--rhs));")
+            .check_inline_style_css("width: calc(10px var(--rhs));")
             .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_inline_style_css("color: var(foo); width: calc(10px var(--rhs));")
+            .is_err()
     );
 }
 

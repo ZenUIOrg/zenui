@@ -1126,3 +1126,122 @@ fn amp_splicing_matches_tailwind_4_3_5_replace_selector_and_chrome_158() {
     .unwrap();
     assert_eq!(child_tr.computed_value("padding-top"), "0px");
 }
+
+#[test]
+fn functional_pseudo_ampersand_unwrapping_brackets_and_comma_lists_match_tailwind_v4() {
+    use super::lower_selector::{combine_nested_selector, substitute_amp_checked};
+
+    // 1. `substitute_amp_checked` 与 Tailwind 4.3.5 `w(k, A)` / `ce(e)` 逐案对齐。
+    let direct_cases = [
+        (":has(&)", ".a > .c", ":has(.a > .c)"),
+        (":has(&.x)", ".a > .c", ":has(.a > .c.x)"),
+        (":has(& .b, .c)", ".a > .d", ":has(.a > .d .b, .c)"),
+        (":has(&.x, .c)", ".a > .d", ":has(.a > .d.x, .c)"),
+        (":has(&, .b)", ".a > .d", ":has(:is(.a > .d), .b)"),
+        (":has(.b, &)", ".c", ":has(.b, :is(.c))"),
+        (":has(*&, .b)", ".a > .d", ":has(.a > .d, .b)"),
+        (":has(>&)", ".a > .d", ":has(>:is(.a > .d))"),
+        (":has(.b &)", ".a > .d", ":has(.b :is(.a > .d))"),
+        (":has(.b&)", ".a > .d", ":has(.b:is(.a > .d))"),
+        (":is(&)", ".a > .c", ":is(.a > .c)"),
+        (":not(&)", ".a > .c", ":not(.a > .c)"),
+        (":where(&)", ".a > .c", ":where(.a > .c)"),
+        (
+            ":nth-child(2n of &)",
+            ".a > .c",
+            ":nth-child(2n of .a > .c)",
+        ),
+        (
+            ":nth-child(2n of &, .b)",
+            ".a > .c",
+            ":nth-child(2n of :is(.a > .c), .b)",
+        ),
+        ("&[data-x=&]", ".a > .c", ".a > .c[data-x=&]"),
+    ];
+    for (tpl, rep, expected) in direct_cases {
+        assert_eq!(
+            substitute_amp_checked(tpl, rep).unwrap(),
+            expected,
+            "substitute_amp_checked({tpl:?}, {rep:?})"
+        );
+    }
+
+    // 2. 非选择器函数不替换 `&` 并回退为后代组合符；多分支逗号列表中的裸 `&` 保持 `:is(...)`。
+    assert_eq!(
+        combine_nested_selector(".a > .c", ":lang(&)").unwrap(),
+        ".a > .c :lang(&)"
+    );
+    assert_eq!(
+        combine_nested_selector(".x #a, :is(.x)", "&,.c").unwrap(),
+        ":is(.x #a, :is(.x)), :is(.x #a, :is(.x)) .c"
+    );
+    assert_eq!(
+        combine_nested_selector(".x #a, :is(.x)", "&").unwrap(),
+        ".x #a, :is(.x)"
+    );
+
+    // 3. 端到端 DOM 语义验证（对齐 Chrome 158 + Tailwind 4.3.5）：
+    //    `<section><div class="a"><span class="C x"></span></div></section>`
+    //    - `[.a>&]:[:has(&)]:z-10` → `:has(.a > .C)` 不匹配 `<div class="a">` 本身，但匹配外层 `<section>`；
+    //    - `[.a>&]:[:has(&.x)]:z-20` → `:has(.a > .C.x)` 不匹配 `<div class="a">`，匹配 `<section>`；
+    //    - `in-[.a]:[:has(&)]:z-30` → `:has(:where(:is(.a)) .C)` 不匹配 `<div class="a">`，匹配 `<section>`；
+    //    - `[.a>&]:[:has(&,.b)]:z-40` → `:has(:is(.a > .C), .b)` 匹配 `<div class="a">` 与 `<section>`。
+    let mut ds = DesignSystem::new();
+    let candidates = [
+        "[.a>&]:[:has(&)]:z-10",
+        "[.a>&]:[:has(&.x)]:z-20",
+        "in-[.a]:[:has(&)]:z-30",
+        "[.a>&]:[:has(&,.b)]:z-40",
+    ];
+    let lowered = ds.lower_candidates(&candidates).unwrap();
+    let env = Environment::full_cascade();
+    let layers = StyleLayers {
+        utilities: &[&lowered.sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    for (cand, expected_on_host, expected_on_section) in [
+        ("[.a>&]:[:has(&)]:z-10", "auto", "10"),
+        ("[.a>&]:[:has(&.x)]:z-20", "auto", "20"),
+        ("in-[.a]:[:has(&)]:z-30", "auto", "30"),
+        ("[.a>&]:[:has(&,.b)]:z-40", "40", "40"),
+    ] {
+        let mut tree = ElementTree::new();
+        let section = tree.add_node(None, NodeFacts::new("section")).unwrap();
+        let host = tree
+            .add_node(Some(section), NodeFacts::new("div").with_class("a"))
+            .unwrap();
+        let _leaf = tree
+            .add_node(Some(host), NodeFacts::new("span").with_classes([cand, "x"]))
+            .unwrap();
+        let tree = Arc::new(tree);
+
+        let host_tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&tree), host),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            host_tr.computed_value("z-index"),
+            expected_on_host,
+            "host `<div class=\"a\">` mismatch for `{cand}`"
+        );
+
+        let section_tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&tree), section),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            section_tr.computed_value("z-index"),
+            expected_on_section,
+            "outer `<section>` mismatch for `{cand}`"
+        );
+    }
+}

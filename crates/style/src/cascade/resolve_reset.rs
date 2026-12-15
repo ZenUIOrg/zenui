@@ -1290,6 +1290,7 @@ pub(crate) fn initial_style_from_inherited(
     style.system_color_props = inherited.inherited_system_colors.clone();
     style.ancestor_container_fonts.0 = inherited.container_fonts.clone();
     style.ancestor_style_containers.0 = inherited.ancestor_style_containers.clone();
+    style.ancestor_resolved_containers.0 = inherited.resolved_containers.clone();
     style.parent_custom_props_snapshot.0 = inherited.custom_props.clone();
     style.parent_slots_snapshot.0 = inherited.parent_slots.clone();
     style.has_parent.0 = inherited.from_parent;

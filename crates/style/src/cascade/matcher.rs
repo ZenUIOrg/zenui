@@ -17,7 +17,7 @@ use super::facts::{
     ElementTree, Environment, Facts, FactsInner, NodeFacts, NodeId, PseudoStateFlags,
     standalone_has_class,
 };
-use super::facts_index::single_node_contenteditable;
+use super::facts_index::{ClassIndex, single_node_contenteditable};
 pub(crate) use super::matcher_conditions::conditions_active;
 use super::sheet::CascadeSpecificity;
 use super::types::{CascadeDirection, CascadePseudoElement};
@@ -227,7 +227,7 @@ fn match_combinator_chain(
 fn match_compound_standalone(
     compound: &CompoundSelector,
     node: &NodeFacts,
-    class_index: &OnceLock<Option<Vec<usize>>>,
+    class_index: &OnceLock<Option<ClassIndex>>,
     env: &Environment,
     budget: &mut MatchBudget,
 ) -> bool {
@@ -246,7 +246,7 @@ fn match_compound_standalone(
 fn match_simple_standalone(
     simple: &SimpleSelector,
     node: &NodeFacts,
-    class_index: &OnceLock<Option<Vec<usize>>>,
+    class_index: &OnceLock<Option<ClassIndex>>,
     env: &Environment,
     budget: &mut MatchBudget,
 ) -> bool {
@@ -256,7 +256,7 @@ fn match_simple_standalone(
     match simple {
         SimpleSelector::Nesting => false,
         SimpleSelector::Class(c) => standalone_has_class(node, class_index, c),
-        SimpleSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
+        SimpleSelector::Id(id) => node.effective_id() == Some(id.as_str()),
         SimpleSelector::Attribute(attr) => attr_matches(attr, node),
         SimpleSelector::PseudoClass(pc) => match pc {
             PseudoClass::Dir(dir) => {
@@ -374,8 +374,8 @@ fn match_simple_in_tree(
     let node = &t_node.facts;
     match simple {
         SimpleSelector::Nesting => false,
-        SimpleSelector::Class(c) => tree.tree_index().has_class(node_id, &node.classes, c),
-        SimpleSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
+        SimpleSelector::Class(c) => tree.tree_index().has_class(node_id, node, c),
+        SimpleSelector::Id(id) => node.effective_id() == Some(id.as_str()),
         SimpleSelector::Attribute(attr) => attr_matches(attr, node),
         SimpleSelector::PseudoClass(pc) => match pc {
             PseudoClass::Dir(dir) => {

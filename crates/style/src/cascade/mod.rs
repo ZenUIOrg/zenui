@@ -26,10 +26,12 @@ mod capability_conditions;
 mod capability_images;
 mod capability_motion;
 mod capability_paint;
+mod capability_props;
 mod capability_values;
 mod color_eval;
 mod color_spaces;
 pub mod computed;
+mod computed_ancestors;
 mod computed_enums;
 mod decl_validate;
 mod decl_validate_fn;
@@ -920,6 +922,8 @@ mod resolve_hardening_parity_tests;
 mod resolve_ident_attr_revert_tests;
 #[cfg(test)]
 mod resolve_invariants_extra_tests;
+#[cfg(test)]
+mod resolve_layer_cq_attr_cap_tests;
 #[cfg(test)]
 mod resolve_math_anim_pseudo_parity_tests;
 #[cfg(test)]

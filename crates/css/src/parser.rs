@@ -306,6 +306,19 @@ pub fn parse_inline_style_full_cascade(input: &str) -> Result<Vec<ParsedDeclarat
     parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascade)
 }
 
+/// 按 `FullCascade` 值文法（支持标准属性含合法 `var()`/`attr()` 延迟记号流）严格解析内联声明列表：
+/// 不静默丢弃词法错误、未闭合分隔符或畸形声明，供 `CapabilityMatrix::FULL_CASCADE` 单声明与内联校验使用。
+///
+/// # Errors
+///
+/// 词法非法、声明缺少 `:`、属性名非法、值语法错误或出现非法块结构时返回 [`ParseError`]。
+pub fn parse_inline_style_full_cascade_strict(
+    input: &str,
+) -> Result<Vec<ParsedDeclaration>, ParseError> {
+    let tokens = tokenize(input)?;
+    parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascadeStrict)
+}
+
 /// 解析 CSS 样式表文本。
 ///
 /// `profile` 为 [`SelectorProfile::Restricted`] 时仅接受 ZenUI 生产子集的六种

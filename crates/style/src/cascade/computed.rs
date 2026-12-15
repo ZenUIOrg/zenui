@@ -5,12 +5,15 @@
 //! 属性，确保后续按节点剪枝继承失效时不会出现误标脏。
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 
 use super::color_spaces::ExactColor;
+pub(crate) use super::computed_ancestors::{
+    AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, PropagationCarrier,
+    ResolvedContainerEntry,
+};
 pub use super::computed_enums::*;
-use super::facts::Environment;
+use super::facts::{Environment, NodeId};
 use super::property::{CustomPropId, StandardProperty};
 use super::types::{
     BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedDeg, FixedFactor, FixedMs,
@@ -564,12 +567,19 @@ pub struct ComputedStyle {
     pub(crate) ancestor_container_fonts: PropagationCarrier<AncestorChain<ContainerFontMetrics>>,
     /// 祖先容器样式查询快照链（$O(1)$ 持久化共享，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
     pub(crate) ancestor_style_containers: PropagationCarrier<AncestorChain<ContainerStyleSnapshot>>,
+    /// 已解析祖先容器链（$O(1)$ 持久化共享，统一尺寸与具名容器查询，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
+    pub(crate) ancestor_resolved_containers:
+        PropagationCarrier<AncestorChain<ResolvedContainerEntry>>,
     /// 当前节点父级的继承自定义属性快照（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
     pub(crate) parent_custom_props_snapshot: PropagationCarrier<Option<Arc<CustomProps>>>,
     /// 当前节点父级的已注册 `@property` 槽位快照（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
     pub(crate) parent_slots_snapshot: PropagationCarrier<Option<Arc<RegisteredProps>>>,
     /// 当前节点是否拥有真实父元素（`:root` 为 `false`，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
     pub(crate) has_parent: PropagationCarrier<bool>,
+    /// CSS 是否显式声明了 `container-type`（含 `container` 简写、`all`、`initial`/`unset`/`revert` 与 IACVT；不参与本元素 `Eq`）。
+    pub(crate) container_type_explicit: PropagationCarrier<bool>,
+    /// CSS 是否显式声明了 `container-name`（含 `container` 简写、`all`、`initial`/`unset`/`revert` 与 IACVT；不参与本元素 `Eq`）。
+    pub(crate) container_name_explicit: PropagationCarrier<bool>,
     /// `NodeFacts` 显式提供的容器类型回退（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
     pub(crate) facts_container_type: PropagationCarrier<ContainerTypeVal>,
     /// `NodeFacts` 显式提供的容器名回退（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
@@ -580,6 +590,14 @@ pub struct ComputedStyle {
     pub(crate) outer_cq_h: PropagationCarrier<Option<FixedPx>>,
     /// `NodeFacts` 提供的本元素容器实测尺寸（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
     pub(crate) facts_container_size: PropagationCarrier<Option<(FixedPx, FixedPx)>>,
+    /// `NodeFacts` 显式提供的容器字体度量覆盖（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
+    pub(crate) facts_container_font: PropagationCarrier<Option<(FixedPx, Option<FixedPx>)>>,
+    /// 本元素在所属 `ElementTree` 中的节点标识（仅供 `Inherited::from_parent` 连续性校验，不参与本元素 `Eq`）。
+    pub(crate) resolved_node_id: PropagationCarrier<Option<NodeId>>,
+    /// 本条连续已解析祖先链在所属 `ElementTree` 中的最高已解析节点标识（不参与本元素 `Eq`）。
+    pub(crate) resolved_ancestor_root: PropagationCarrier<Option<NodeId>>,
+    /// 所属 `ElementTree` 快照的单调唯一实例标识（仅供连续性校验，不参与本元素 `Eq`）。
+    pub(crate) resolved_tree_id: PropagationCarrier<Option<u64>>,
     /// 本元素属性快照（稀疏分配：仅属性表或 `id`/`classes` 非空时写入，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
     pub(crate) container_attrs: PropagationCarrier<Option<Arc<BTreeMap<String, String>>>>,
     /// 携带 `attr()` 污点的自定义属性集合（稀疏表，用于向下游 `<url>` 消费方传播 W3C CSS Values 5 安全污点）。
@@ -593,24 +611,10 @@ pub struct ComputedStyle {
     /// 当任一被 `border-style: none|hidden` 归零的边声明了非 `medium`(3px) 宽度时保存归零前原始四边宽度
     ///（供子元素 `border-*-width: inherit` 在 Chrome 158 语义下还原父级未归零宽度，常态保持 `None`）。
     pub(crate) border_width_unzeroed: Option<BoxEdges<FixedPx>>,
-    /// 多图层 `background-*`/`mask-*` 仅当最小周期 `p` 不整除图层数 `N` 时保存截断后的周期种子，
-    /// 保证子元素 `inherit` 精确还原未展开周期且常态（`N % p == 0`）零额外堆分配与 `Eq` 等价。
+    /// 多图层 `background-*`/`mask-*` 当保留长度 `K < N` 且列表存在不同项时保存未展开的 `K` 项种子，
+    /// 保证多跳 `inherit` 精确对齐 Blink `FillLayer` 语义，同时单调/全同列表保持零额外堆分配与 `Eq` 等价。
     pub(crate) layer_inherit_seeds: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
 }
-
-/// 仅供 `Inherited::from_parent` 沿树传播宿主/DOM/祖先元数据的通用内部包装器；
-/// DOM 属性、容器实测尺寸与祖先快照链不属于本元素的 CSS 计算样式，因此在 [`ComputedStyle`]
-/// 的 `PartialEq`/`Eq` 比较中始终透明，而拆包后的 [`Inherited`] 字段仍保持全量结构比较敏感。
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PropagationCarrier<T>(pub(crate) T);
-
-impl<T> PartialEq for PropagationCarrier<T> {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl<T> Eq for PropagationCarrier<T> {}
 
 /// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -679,157 +683,6 @@ impl InitialCurrentColorMask {
             self.0 &= !b;
         }
     }
-}
-
-/// 持久化单向链表形式的祖先容器栈：每次容器压栈仅 $O(1)$ 分配单节点并共享前缀，
-/// 且 `Drop`、`PartialEq` 与 `Debug` 均为严格迭代实现，消除深容器树上的 $O(D^2)$ 复制与递归栈溢出风险。
-pub(crate) struct AncestorChain<T> {
-    head: Option<Arc<AncestorChainNode<T>>>,
-}
-
-struct AncestorChainNode<T> {
-    entry: T,
-    prev: Option<Arc<Self>>,
-}
-
-impl<T> Drop for AncestorChainNode<T> {
-    fn drop(&mut self) {
-        let mut cur = self.prev.take();
-        while let Some(arc) = cur {
-            match Arc::try_unwrap(arc) {
-                Ok(mut node) => cur = node.prev.take(),
-                Err(_) => break,
-            }
-        }
-    }
-}
-
-impl<T> Default for AncestorChain<T> {
-    fn default() -> Self {
-        Self { head: None }
-    }
-}
-
-impl<T> Clone for AncestorChain<T> {
-    fn clone(&self) -> Self {
-        Self {
-            head: self.head.clone(),
-        }
-    }
-}
-
-impl<T: PartialEq> PartialEq for AncestorChain<T> {
-    fn eq(&self, other: &Self) -> bool {
-        let mut a = self.head.as_ref();
-        let mut b = other.head.as_ref();
-        loop {
-            match (a, b) {
-                (None, None) => return true,
-                (Some(na), Some(nb)) => {
-                    if Arc::ptr_eq(na, nb) {
-                        return true;
-                    }
-                    if na.entry != nb.entry {
-                        return false;
-                    }
-                    a = na.prev.as_ref();
-                    b = nb.prev.as_ref();
-                }
-                _ => return false,
-            }
-        }
-    }
-}
-
-impl<T: Eq> Eq for AncestorChain<T> {}
-
-impl<T: fmt::Debug> fmt::Debug for AncestorChain<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-
-pub(crate) struct AncestorChainIter<'a, T> {
-    next: Option<&'a AncestorChainNode<T>>,
-}
-
-impl<'a, T> Iterator for AncestorChainIter<'a, T> {
-    type Item = &'a T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let node = self.next?;
-        self.next = node.prev.as_deref();
-        Some(&node.entry)
-    }
-}
-
-impl<T> AncestorChain<T> {
-    pub(crate) fn push(&self, entry: T) -> Self {
-        Self {
-            head: Some(Arc::new(AncestorChainNode {
-                entry,
-                prev: self.head.clone(),
-            })),
-        }
-    }
-
-    pub(crate) fn iter(&self) -> AncestorChainIter<'_, T> {
-        AncestorChainIter {
-            next: self.head.as_deref(),
-        }
-    }
-}
-
-/// 沿继承链传播的容器祖先字体度量（供 `@container` 内 `em`/`ex`/`ch`/`cap`/`ic`/`lh` 求值）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ContainerFontMetrics {
-    /// 容器包含轴类型。
-    pub(crate) container_type: ContainerTypeVal,
-    /// 可选空格分隔的 `container-name`。
-    pub(crate) names: Option<Arc<str>>,
-    /// 容器计算字号（定点像素）。
-    pub(crate) font_size: FixedPx,
-    /// 容器无损计算行高像素值。
-    pub(crate) line_height_px: MathF64,
-}
-
-/// 沿继承链传播的容器祖先样式查询快照（仅在祖先具备 `container-name` 或非 `normal` `container-type` 时分配）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ContainerStyleSnapshot {
-    /// 容器包含轴类型。
-    pub(crate) container_type: ContainerTypeVal,
-    /// 可选空格分隔的 `container-name`。
-    pub(crate) names: Option<Arc<str>>,
-    /// 容器自身可继承自定义属性（未注册 + `inherits: true` 已注册）。
-    pub(crate) custom_props: Option<Arc<CustomProps>>,
-    /// 容器自身全部已注册 `@property` 槽位（含 `inherits: false`）。
-    pub(crate) slots: Option<Arc<RegisteredProps>>,
-    /// 容器父级的自定义属性（用于求值 `style(--x: inherit)`）。
-    pub(crate) parent_custom_props: Option<Arc<CustomProps>>,
-    /// 容器父级的已注册 `@property` 槽位（用于求值非继承属性 `style(--x: inherit)`）。
-    pub(crate) parent_slots: Option<Arc<RegisteredProps>>,
-    /// 容器自身是否存在父元素（`:root` 为 `false`）。
-    pub(crate) has_parent: bool,
-    /// 容器计算字号（供 `style(--len: 2em)` 求值）。
-    pub(crate) font_size: FixedPx,
-    /// 容器无损计算行高像素值（供 `style(--len: 1lh)` 求值）。
-    pub(crate) line_height_px: MathF64,
-    /// 容器计算前景色（供 `style(--c: currentColor)` 求值）。
-    pub(crate) color: ColorRgba,
-    /// 容器非 sRGB `color` 文本。
-    pub(crate) color_css: Option<Arc<str>>,
-    /// 容器系统色身份。
-    pub(crate) color_system: Option<CascadeSystemColor>,
-    /// 容器无损精确色。
-    pub(crate) color_exact: Option<ExactColor>,
-    /// 容器计算 `color-scheme`（供 `style(--c: light-dark(...))` 求值）。
-    pub(crate) color_scheme: Option<Arc<str>>,
-    /// 容器自身的外层内联尺寸容器基数（`None` 表示回退至小视口宽度）。
-    pub(crate) outer_cq_w: Option<FixedPx>,
-    /// 容器自身的外层块轴尺寸容器基数（`None` 表示回退至小视口高度）。
-    pub(crate) outer_cq_h: Option<FixedPx>,
-    /// 容器自身属性快照（稀疏分配，供具名/尺寸祖先 `@container style(... attr(...))` 求值）。
-    pub(crate) attrs: Option<Arc<BTreeMap<String, String>>>,
 }
 
 /// `forced-colors: active` 覆盖作者 `color` 前保留的无损未强制计算色快照。
@@ -1133,6 +986,16 @@ pub struct Inherited {
     pub(crate) parent_has_grandparent: bool,
     /// 祖先容器（含 `container-type: normal` 的具名容器）样式查询快照链（从最近祖先向外迭代）。
     pub(crate) ancestor_style_containers: AncestorChain<ContainerStyleSnapshot>,
+    /// 沿继承链传播的已解析容器祖先链（从最近祖先向外迭代，统一尺寸/具名容器查询与 CSS 显式重置优先级）。
+    pub(crate) resolved_containers: AncestorChain<ResolvedContainerEntry>,
+    /// 直接父级自身是否为 `resolved_containers` 栈顶条目（供判定 `matched_is_parent`）。
+    pub(crate) parent_is_resolved_container: bool,
+    /// 直接父级在所属 `ElementTree` 中的节点标识（仅用于连续树身份校验，不参与 [`Inherited`] 结构 `Eq`）。
+    pub(crate) resolved_parent_node_id: PropagationCarrier<Option<NodeId>>,
+    /// 本条连续已解析祖先链在所属 `ElementTree` 中的最高已解析节点标识（不参与 [`Inherited`] 结构 `Eq`）。
+    pub(crate) resolved_ancestor_root: PropagationCarrier<Option<NodeId>>,
+    /// 所属 `ElementTree` 快照的单调唯一实例标识（仅用于连续树身份校验，不参与 [`Inherited`] 结构 `Eq`）。
+    pub(crate) resolved_tree_id: PropagationCarrier<Option<u64>>,
     /// 直接父级自身的外层内联尺寸容器基数（供独立节点未具名 `@container style(...)` 求值 `cq*`）。
     pub(crate) parent_outer_cq_w: Option<FixedPx>,
     /// 直接父级自身的外层块轴尺寸容器基数。
@@ -1226,6 +1089,11 @@ impl Inherited {
             parent_parent_slots: None,
             parent_has_grandparent: false,
             ancestor_style_containers: AncestorChain::default(),
+            resolved_containers: AncestorChain::default(),
+            parent_is_resolved_container: false,
+            resolved_parent_node_id: PropagationCarrier(None),
+            resolved_ancestor_root: PropagationCarrier(None),
+            resolved_tree_id: PropagationCarrier(None),
             parent_outer_cq_w: None,
             parent_outer_cq_h: None,
             nearest_inline_cq_w: None,
@@ -1299,22 +1167,36 @@ impl Inherited {
                 .collect();
             (!kept.is_empty()).then(|| Arc::new(kept))
         });
-        let eff_container_type = if parent.props.container_type != ContainerTypeVal::Normal {
+        let eff_container_type = if parent.container_type_explicit.0
+            || parent.props.container_type != ContainerTypeVal::Normal
+        {
             parent.props.container_type
         } else {
             parent.facts_container_type.0
         };
-        let eff_container_names = parent
-            .props
-            .container_name
-            .clone()
-            .or_else(|| parent.facts_container_names.0.clone());
+        let eff_container_names = if parent.container_name_explicit.0 {
+            parent.props.container_name.clone()
+        } else {
+            parent
+                .props
+                .container_name
+                .clone()
+                .or_else(|| parent.facts_container_names.0.clone())
+        };
         let parent_fs_px = parent.text.font_size.to_f64_px();
         let parent_lh_px = super::calc_eval::computed_line_height_px(
             parent.text.line_height,
             parent.line_height_exact,
             parent_fs_px,
         );
+        let (entry_font_size, entry_line_height_px) =
+            if let Some((fs, lh_opt)) = parent.facts_container_font.0 {
+                let fs_px = fs.to_f64_px();
+                let lh_px = lh_opt.map_or(fs_px * 1.2, FixedPx::to_f64_px);
+                (fs, MathF64::from_f64(lh_px))
+            } else {
+                (parent.text.font_size, MathF64::from_f64(parent_lh_px))
+            };
         let container_fonts = if eff_container_type != ContainerTypeVal::Normal {
             parent
                 .ancestor_container_fonts
@@ -1328,33 +1210,50 @@ impl Inherited {
         } else {
             parent.ancestor_container_fonts.0.clone()
         };
-        let ancestor_style_containers =
-            if eff_container_type != ContainerTypeVal::Normal || eff_container_names.is_some() {
-                parent
-                    .ancestor_style_containers
-                    .0
-                    .push(ContainerStyleSnapshot {
-                        container_type: eff_container_type,
-                        names: eff_container_names,
-                        custom_props: custom_props.clone(),
-                        slots: parent.slots.clone(),
-                        parent_custom_props: parent.parent_custom_props_snapshot.0.clone(),
-                        parent_slots: parent.parent_slots_snapshot.0.clone(),
-                        has_parent: parent.has_parent.0,
-                        font_size: parent.text.font_size,
-                        line_height_px: MathF64::from_f64(parent_lh_px),
-                        color: parent.text.color,
-                        color_css: parent.color_css.clone(),
-                        color_system: parent.color_system,
-                        color_exact: parent.color_exact,
-                        color_scheme: parent.props.color_scheme.clone(),
-                        outer_cq_w: parent.outer_cq_w.0,
-                        outer_cq_h: parent.outer_cq_h.0,
-                        attrs: parent.container_attrs.0.clone(),
-                    })
-            } else {
-                parent.ancestor_style_containers.0.clone()
-            };
+        let parent_is_resolved_container =
+            eff_container_type != ContainerTypeVal::Normal || eff_container_names.is_some();
+        let resolved_containers = if parent_is_resolved_container {
+            parent
+                .ancestor_resolved_containers
+                .0
+                .push(ResolvedContainerEntry {
+                    container_type: eff_container_type,
+                    names: eff_container_names.clone(),
+                    size: parent.facts_container_size.0,
+                    font_size: entry_font_size,
+                    line_height_px: entry_line_height_px,
+                    outer_cq_w: parent.outer_cq_w.0,
+                    outer_cq_h: parent.outer_cq_h.0,
+                })
+        } else {
+            parent.ancestor_resolved_containers.0.clone()
+        };
+        let ancestor_style_containers = if parent_is_resolved_container {
+            parent
+                .ancestor_style_containers
+                .0
+                .push(ContainerStyleSnapshot {
+                    container_type: eff_container_type,
+                    names: eff_container_names,
+                    custom_props: custom_props.clone(),
+                    slots: parent.slots.clone(),
+                    parent_custom_props: parent.parent_custom_props_snapshot.0.clone(),
+                    parent_slots: parent.parent_slots_snapshot.0.clone(),
+                    has_parent: parent.has_parent.0,
+                    font_size: parent.text.font_size,
+                    line_height_px: MathF64::from_f64(parent_lh_px),
+                    color: parent.text.color,
+                    color_css: parent.color_css.clone(),
+                    color_system: parent.color_system,
+                    color_exact: parent.color_exact,
+                    color_scheme: parent.props.color_scheme.clone(),
+                    outer_cq_w: parent.outer_cq_w.0,
+                    outer_cq_h: parent.outer_cq_h.0,
+                    attrs: parent.container_attrs.0.clone(),
+                })
+        } else {
+            parent.ancestor_style_containers.0.clone()
+        };
         let nearest_inline_cq_w = if matches!(
             eff_container_type,
             ContainerTypeVal::InlineSize | ContainerTypeVal::Size
@@ -1442,6 +1341,11 @@ impl Inherited {
             parent_parent_slots: parent.parent_slots_snapshot.0.clone(),
             parent_has_grandparent: parent.has_parent.0,
             ancestor_style_containers,
+            resolved_containers,
+            parent_is_resolved_container,
+            resolved_parent_node_id: parent.resolved_node_id,
+            resolved_ancestor_root: parent.resolved_ancestor_root,
+            resolved_tree_id: parent.resolved_tree_id,
             parent_outer_cq_w: parent.outer_cq_w.0,
             parent_outer_cq_h: parent.outer_cq_h.0,
             nearest_inline_cq_w,
