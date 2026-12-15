@@ -813,6 +813,113 @@ impl SheetBuilder {
     }
 }
 
+/// 面向前端下沉层的纯干跑预算与门禁校验器。
+///
+/// 与 [`LoweredSheetBuilder`] / [`SheetBuilder::push_lowered_rule`] 复用同一套选择器去糖、
+/// 外层 `@` 规则、`@layer` 层序去重、`@property` 校验与声明预算逻辑，但绝不写入或锁定全局
+/// `PROP_INTERNER` / `VALUE_POOL`，也不保留规则体或层表。
+#[derive(Debug)]
+pub struct LoweredSheetChecker {
+    inner: sheet_lower::LoweredDryRun,
+}
+
+impl LoweredSheetChecker {
+    /// 按给定 [`CapabilityMatrix`] 新建前端下沉干跑校验器。
+    pub fn new(matrix: CapabilityMatrix) -> Self {
+        Self {
+            inner: sheet_lower::LoweredDryRun::new(matrix),
+        }
+    }
+
+    /// 校验单条结构化下沉规则（含外层 at-rule、`@layer`、选择器去糖、能力门禁与确定性声明预算）。
+    ///
+    /// # Errors
+    ///
+    /// 达到容量/深度/节点上限、能力矩阵拒绝或声明超限时返回 [`SheetParseError`]。
+    pub fn check_lowered_rule(
+        &mut self,
+        selector: &str,
+        at_rules: &[(String, String)],
+        decls: &[(String, String, bool)],
+    ) -> Result<(), SheetParseError> {
+        self.inner.check_lowered_rule(selector, at_rules, decls)
+    }
+
+    /// 校验单条前端提升的 `@property` 自定义属性注册。
+    ///
+    /// # Errors
+    ///
+    /// 达到容量上限、能力矩阵拒绝或属性名/初始值超限时返回 [`SheetParseError`]。
+    pub fn check_lowered_property(
+        &mut self,
+        name: &str,
+        descriptors: &[(String, String)],
+    ) -> Result<&mut Self, SheetParseError> {
+        self.inner.check_lowered_property(name, descriptors)?;
+        Ok(self)
+    }
+}
+
+/// 面向前端下沉层的整批事务性样式表构造器。
+///
+/// 在整批 [`Self::push_lowered_rule`] / [`Self::push_lowered_property`] 期间仅在本地暂存并执行
+/// 与 [`LoweredSheetChecker`] 完全同源的校验与去重；直到 [`Self::finish`] 才一次性按固定锁序
+/// 原子提交全局驻留池，确保多候选批处理任一步失败时零污染全局驻留池。
+#[derive(Debug)]
+pub struct LoweredSheetBuilder {
+    inner: sheet_lower::LoweredStaged,
+}
+
+impl LoweredSheetBuilder {
+    /// 按给定 [`CapabilityMatrix`] 新建整批事务性下沉样式表构造器。
+    pub fn new(matrix: CapabilityMatrix) -> Self {
+        Self {
+            inner: sheet_lower::LoweredStaged::new(matrix),
+        }
+    }
+
+    /// 暂存并校验单条结构化下沉规则，返回实际通过校验并将写入样式表的声明索引列表。
+    ///
+    /// # Errors
+    ///
+    /// 达到容量/深度/节点上限、能力矩阵拒绝或声明超限时返回 [`SheetParseError`]，且不改动 `self`。
+    pub fn push_lowered_rule(
+        &mut self,
+        rule_order: u32,
+        selector: &str,
+        at_rules: &[(String, String)],
+        decls: &[(String, String, bool)],
+        label: Option<&str>,
+    ) -> Result<Vec<usize>, SheetParseError> {
+        self.inner
+            .push_lowered_rule(rule_order, selector, at_rules, decls, label)
+    }
+
+    /// 暂存并校验单条前端提升的 `@property` 自定义属性注册。
+    ///
+    /// # Errors
+    ///
+    /// 达到容量上限、能力矩阵拒绝或属性名/初始值超限时返回 [`SheetParseError`]，且不改动 `self`。
+    pub fn push_lowered_property(
+        &mut self,
+        name: &str,
+        descriptors: &[(String, String)],
+    ) -> Result<&mut Self, SheetParseError> {
+        self.inner.push_lowered_property(name, descriptors)?;
+        Ok(self)
+    }
+
+    /// 原子提交整批已暂存的声明与 `@property` 注册并产出 [`CompiledSheet`]。
+    ///
+    /// # Errors
+    ///
+    /// 全局属性表或复杂值驻留池容量不足时返回 [`SheetParseError`]，且不写入任何条目。
+    pub fn finish(self) -> Result<CompiledSheet, SheetParseError> {
+        self.inner.finish()
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct PreparedPropertyRule {
     pub(super) name: String,
     pub(super) syntax: PropertySyntax,
@@ -823,6 +930,7 @@ pub(super) struct PreparedPropertyRule {
 fn prepare_property_rule(
     rule: &PropertyRule,
     validate_full_cascade: bool,
+    check_global_capacity: bool,
 ) -> Result<Option<PreparedPropertyRule>, SheetParseError> {
     if rule.name.len() > MAX_INTERNED_NAME_BYTES {
         return Err(SheetParseError::Intern(DeclInternError::PropertyCapacity(
@@ -854,8 +962,10 @@ fn prepare_property_rule(
     if syntax != PropertySyntax::Universal && rule.initial_value.is_none() {
         return Ok(None);
     }
-    CustomPropId::check_capacity_for(&rule.name)
-        .map_err(|e| SheetParseError::Intern(DeclInternError::PropertyCapacity(e)))?;
+    if check_global_capacity {
+        CustomPropId::check_capacity_for(&rule.name)
+            .map_err(|e| SheetParseError::Intern(DeclInternError::PropertyCapacity(e)))?;
+    }
     Ok(Some(PreparedPropertyRule {
         name: rule.name.clone(),
         syntax,

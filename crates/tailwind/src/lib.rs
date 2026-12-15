@@ -65,6 +65,9 @@ mod frontend_corpus_tests;
 mod frontend_tests;
 
 #[cfg(test)]
+mod lower_parity_tests;
+
+#[cfg(test)]
 mod lower_query_conflict_tests;
 
 #[cfg(test)]

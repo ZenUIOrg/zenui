@@ -101,8 +101,9 @@ pub use property::{
 pub use resolve::{PropertyTrace, ResolveTrace};
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
-    MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty,
-    Sheet, SheetBuilder, SheetInternError, SheetParseError, SheetRef, StyleLayers,
+    LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
+    MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
+    SheetInternError, SheetParseError, SheetRef, StyleLayers,
 };
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,

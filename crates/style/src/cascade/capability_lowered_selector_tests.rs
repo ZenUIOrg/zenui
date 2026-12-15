@@ -884,3 +884,215 @@ fn supports_padded_values_and_full_cascade_stylesheet_resource_budget_parity() {
     );
     assert!(CompiledSheet::parse_css(&tolerant_css, CapabilityMatrix::FULL_CASCADE).is_ok());
 }
+
+#[test]
+fn lowered_sheet_checker_and_staged_builder_match_sheet_builder_and_keep_global_pools_pure() {
+    use super::property::CustomPropId;
+    use super::sheet::{LoweredSheetBuilder, LoweredSheetChecker};
+    use super::value::value_pool_contains_key_substring;
+
+    // 1. Nested named `@layer` under anonymous `@layer` consumes 2 layer slots per rule:
+    //    32,768 succeeds (65,536 slots) and 32,769 fails identically across all three builders.
+    let nested_anon_layers = vec![
+        ("@layer".to_owned(), String::new()),
+        ("@layer".to_owned(), "child".to_owned()),
+    ];
+    let decls = vec![("color".to_owned(), "red".to_owned(), false)];
+    let mut checker = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+    let mut staged = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    for i in 0..32_768u32 {
+        checker
+            .check_lowered_rule(".a", &nested_anon_layers, &decls)
+            .expect("checker allows 32,768 nested anonymous+named layer pairs");
+        staged
+            .push_lowered_rule(i, ".a", &nested_anon_layers, &decls, None)
+            .expect("staged allows 32,768 nested anonymous+named layer pairs");
+    }
+    assert!(
+        checker
+            .check_lowered_rule(".a", &nested_anon_layers, &decls)
+            .is_err(),
+        "checker must reject 32,769th nested anonymous+named layer pair"
+    );
+    assert!(
+        staged
+            .push_lowered_rule(32_768, ".a", &nested_anon_layers, &decls, None)
+            .is_err(),
+        "staged must reject 32,769th nested anonymous+named layer pair"
+    );
+    let built = staged.finish().expect("failed push leaves staged valid");
+    assert_eq!(built.rule_count(), 32_768);
+
+    // 2. Conditional `@layer` ordering & zero ABA pointer collision across >65,536 dropped `Arc`s:
+    //    unconditional first deduplicates 65,536 conditional rules; conditional first rejects on 65,537th.
+    let uncond = vec![("@layer".to_owned(), "shared".to_owned())];
+    let cond = vec![
+        ("@media".to_owned(), "(width >= 1px)".to_owned()),
+        ("@layer".to_owned(), "shared".to_owned()),
+    ];
+    let mut uncond_first_checker = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+    uncond_first_checker
+        .check_lowered_rule(".a", &uncond, &[])
+        .expect("unconditional layer");
+    for _ in 0..65_536 {
+        uncond_first_checker
+            .check_lowered_rule(".a", &cond, &[])
+            .expect("conditional layer after unconditional must deduplicate");
+    }
+    let mut cond_first_checker = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+    for _ in 0..65_536 {
+        cond_first_checker
+            .check_lowered_rule(".a", &cond, &[])
+            .expect("65,536 conditional layers fit");
+    }
+    assert!(
+        cond_first_checker
+            .check_lowered_rule(".a", &uncond, &[])
+            .is_err(),
+        "65,537th layer after 65,536 conditional layers must fail without ABA dedup"
+    );
+
+    // 3. Invalid `@property` rules consume zero slots; duplicate valid `@property` reuses slot;
+    //    distinct valid `@property` enforces the 65,536 cap.
+    let invalid_desc = vec![
+        ("syntax".to_owned(), "\"<length>\"".to_owned()),
+        ("inherits".to_owned(), "false".to_owned()),
+        ("initial-value".to_owned(), "not-a-length".to_owned()),
+    ];
+    let valid_desc = vec![
+        ("syntax".to_owned(), "\"<length>\"".to_owned()),
+        ("inherits".to_owned(), "false".to_owned()),
+        ("initial-value".to_owned(), "0px".to_owned()),
+    ];
+    let mut prop_checker = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+    let mut prop_staged = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    for i in 0..65_537 {
+        let name = format!("--lowered-invalid-prop-{i}");
+        prop_checker
+            .check_lowered_property(&name, &invalid_desc)
+            .expect("checker ignores invalid @property");
+        prop_staged
+            .push_lowered_property(&name, &invalid_desc)
+            .expect("staged ignores invalid @property");
+    }
+    assert_eq!(prop_staged.finish().unwrap().property_count(), 0);
+
+    let mut dup_checker = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+    let mut dup_staged = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    for _ in 0..65_537 {
+        dup_checker
+            .check_lowered_property("--lowered-dup-valid-prop", &valid_desc)
+            .expect("checker deduplicates valid @property");
+        dup_staged
+            .push_lowered_property("--lowered-dup-valid-prop", &valid_desc)
+            .expect("staged deduplicates valid @property");
+    }
+    assert_eq!(dup_staged.finish().unwrap().property_count(), 1);
+
+    // 4. `desugar_top_level_selector` node budget (`2,048`) on literal `&` inside `:IS()`/`:host()`/`::slotted()`.
+    for sel in [
+        format!(":IS({})", vec!["&"; 700].join(",")),
+        format!(":host({})", "&".repeat(1_200)),
+        format!("::slotted({})", "&".repeat(1_200)),
+    ] {
+        let mut c = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+        let mut b = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+        let mut s = SheetBuilder::for_lowered_rules();
+        assert!(c.check_lowered_rule(&sel, &[], &decls).is_err());
+        assert!(b.push_lowered_rule(0, &sel, &[], &decls, None).is_err());
+        assert!(s.push_lowered_rule(0, &sel, &[], &decls, None).is_err());
+    }
+
+    // 5. Global pool purity (parallel-safe sentinel probes + positive control):
+    //    `LoweredSheetChecker` never interns, and `LoweredSheetBuilder` never leaks on multi-rule `Err`.
+    let dry_prop = "--zenui-dry-run-purity-sentinel-prop";
+    let dry_reg = "--zenui-dry-run-purity-sentinel-reg";
+    let dry_val = "zenui-dry-run-purity-sentinel-val";
+    assert!(CustomPropId::lookup_existing(dry_prop).is_none());
+    assert!(CustomPropId::lookup_existing(dry_reg).is_none());
+    assert!(!value_pool_contains_key_substring(dry_val));
+    let mut dry = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+    dry.check_lowered_property(dry_reg, &valid_desc)
+        .expect("dry property");
+    dry.check_lowered_rule(
+        ".dry",
+        &[],
+        &[(dry_prop.to_owned(), dry_val.to_owned(), false)],
+    )
+    .expect("dry rule");
+    assert!(
+        CustomPropId::lookup_existing(dry_prop).is_none(),
+        "LoweredSheetChecker must never intern custom property names"
+    );
+    assert!(
+        CustomPropId::lookup_existing(dry_reg).is_none(),
+        "LoweredSheetChecker must never intern @property names"
+    );
+    assert!(
+        !value_pool_contains_key_substring(dry_val),
+        "LoweredSheetChecker must never intern values into VALUE_POOL"
+    );
+
+    let err_prop = "--zenui-staged-err-purity-sentinel-prop";
+    let err_reg = "--zenui-staged-err-purity-sentinel-reg";
+    let err_val = "zenui-staged-err-purity-sentinel-val";
+    assert!(CustomPropId::lookup_existing(err_prop).is_none());
+    assert!(CustomPropId::lookup_existing(err_reg).is_none());
+    assert!(!value_pool_contains_key_substring(err_val));
+    let mut failing_staged = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    failing_staged
+        .push_lowered_property(err_reg, &valid_desc)
+        .expect("staged prop");
+    failing_staged
+        .push_lowered_rule(
+            0,
+            ".first",
+            &[],
+            &[(err_prop.to_owned(), err_val.to_owned(), false)],
+            None,
+        )
+        .expect("first rule stages without global interning");
+    let over_sel = format!(":IS({})", vec!["&"; 700].join(","));
+    assert!(
+        failing_staged
+            .push_lowered_rule(1, &over_sel, &[], &decls, None)
+            .is_err(),
+        "second rule fails desugar node budget"
+    );
+    drop(failing_staged);
+    assert!(
+        CustomPropId::lookup_existing(err_prop).is_none(),
+        "aborted LoweredSheetBuilder must not leak rule custom prop into PROP_INTERNER"
+    );
+    assert!(
+        CustomPropId::lookup_existing(err_reg).is_none(),
+        "aborted LoweredSheetBuilder must not leak @property name into PROP_INTERNER"
+    );
+    assert!(
+        !value_pool_contains_key_substring(err_val),
+        "aborted LoweredSheetBuilder must not leak rule value into VALUE_POOL"
+    );
+
+    // Positive control: `finish()` commits both custom property and value into the global pools.
+    let ok_prop = "--zenui-staged-ok-purity-sentinel-prop";
+    let ok_reg = "--zenui-staged-ok-purity-sentinel-reg";
+    let ok_val = "zenui-staged-ok-purity-sentinel-val";
+    let mut ok_staged = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    ok_staged
+        .push_lowered_property(ok_reg, &valid_desc)
+        .expect("ok staged prop");
+    ok_staged
+        .push_lowered_rule(
+            0,
+            ".ok",
+            &[],
+            &[(ok_prop.to_owned(), ok_val.to_owned(), false)],
+            None,
+        )
+        .expect("ok staged rule");
+    let ok_sheet = ok_staged.finish().expect("finish commits atomically");
+    assert_eq!((ok_sheet.rule_count(), ok_sheet.property_count()), (1, 1));
+    assert!(CustomPropId::lookup_existing(ok_prop).is_some());
+    assert!(CustomPropId::lookup_existing(ok_reg).is_some());
+    assert!(value_pool_contains_key_substring(ok_val));
+}

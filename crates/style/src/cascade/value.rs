@@ -728,8 +728,24 @@ impl Decl {
         raw_value: &str,
         important: bool,
     ) -> Result<PreparedDecl, DeclInternError> {
+        Self::prepare_from_parts_checked(property, css, raw_value, important, true)
+    }
+
+    /// 零副作用预备单条声明；`check_global_capacity` 为 `false` 时仅执行确定性字节与键长上限校验，
+    /// 不获取全局驻留表锁。
+    pub(crate) fn prepare_from_parts_checked(
+        property: &str,
+        css: &CssValue,
+        raw_value: &str,
+        important: bool,
+        check_global_capacity: bool,
+    ) -> Result<PreparedDecl, DeclInternError> {
         if PropertyId::is_valid_custom_name(property) {
-            CustomPropId::check_capacity_for(property)?;
+            if check_global_capacity {
+                CustomPropId::check_capacity_for(property)?;
+            } else if property.len() > super::property::MAX_INTERNED_NAME_BYTES {
+                return Err(DeclInternError::PropertyCapacity(InternCapacityError));
+            }
             let value = PreparedValue::prepare_custom(css, raw_value)?;
             return Ok(PreparedDecl {
                 property: PreparedProp::Custom(property.to_owned()),
@@ -861,6 +877,7 @@ const _: () = {
 };
 
 /// 值池条目：保留符号级 `CssValue` 供 crate 内部级联求值还原，不向 Tier-1 公共面暴露 `zenui-css` 类型。
+#[derive(Debug)]
 enum PoolEntry {
     Css {
         value: CssValue,
@@ -905,7 +922,7 @@ fn value_pool() -> std::sync::MutexGuard<'static, ValuePool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum PoolValueTag {
     Ident,
     Var,
@@ -926,11 +943,13 @@ impl PoolValueTag {
     }
 }
 
+#[derive(Debug)]
 enum PreparedProp {
     Standard(StandardProperty),
     Custom(String),
 }
 
+#[derive(Debug)]
 enum PreparedValue {
     Inline(Value),
     Pool {
@@ -940,6 +959,7 @@ enum PreparedValue {
     },
 }
 
+#[derive(Debug)]
 pub(crate) struct PreparedDecl {
     property: PreparedProp,
     value: PreparedValue,

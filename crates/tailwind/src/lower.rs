@@ -6,8 +6,8 @@
 //!    在每一步即时剪枝无效展平选择器并强制分支/字节硬上限，精确保留 `before:`/`after:` 的 `content` 归属层级、
 //!    `not-*-hover:` De Morgan 双分支、`marker:` 4 规则与相对任意选择器 `& -> *` 替换，
 //!    仅按浏览器容错丢弃单条非法展平选择器分支，剥离 `--tw-sort` 并按需提升 `AtRoot` `@property`；
-//! 3. 经 [`SheetBuilder::for_lowered_rules`] 写入单调递增的 `rule_order` 与源类名标签，
-//!    产出对 `zenui-style` 完全透明的 [`CompiledSheet`]；
+//! 3. 经 [`zenui_style::cascade::LoweredSheetBuilder`] 写入单调递增的 `rule_order` 与源类名标签，
+//!    整批原子提交产出对 `zenui-style` 完全透明的 [`CompiledSheet`]；
 //! 4. 委托 `lower_conflicts` 在规范化后的真实选择器模式与排序 `@` 条件下检出确定性的
 //!    [`ClassConflictWarning`]（展开同轴简写并静默 `--tw-*` 组合模板、自回退与逻辑/物理对）。
 
@@ -16,17 +16,15 @@ use std::fmt;
 
 use zenui_css::parser::MAX_BLOCK_DEPTH;
 use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledSheet, SheetBuilder,
-    SheetParseError,
+    CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledSheet, SheetParseError,
 };
 
 use crate::compile_util::ThemeLookup;
 use crate::lower_at_rules::{
-    BatchBudgetTracker, CandidateLoweringOutcome, FlattenedCssRule, HoistedProperty, LowerNode,
-    LoweredEmissionItem, NormalizedAtRules, ast_contains_rule_or_at_rule, convert_ast_nodes,
-    flat_ast_within_full_cascade_fast_budget, has_layer_at_rule, normalize_or_prune_at_rules,
-    record_outer_layers, record_pruned_outer_layers, validate_lowered_at_rules_for_current,
-    validate_lowered_items_for_current, validate_lowered_items_for_full_cascade,
+    CandidateLoweringOutcome, FlattenedCssRule, HoistedProperty, LowerNode, LowerSink,
+    LoweredEmissionItem, NormalizedAtRules, convert_ast_nodes, has_layer_at_rule,
+    normalize_or_prune_at_rules, validate_lowered_at_rules_for_current,
+    validate_lowered_items_for_current,
 };
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
@@ -36,7 +34,8 @@ use crate::lower_selector::{
     strip_amp_for_compound, substitute_amp_checked,
 };
 use crate::order::{
-    MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, Variant, VariantRegistry,
+    AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, RuleSortKey, Variant,
+    VariantMask, VariantRegistry, compare_rule_sort,
 };
 use crate::utility::{CompiledEmission, DesignSystem, OrderedEmission};
 use crate::utility_capability::{
@@ -154,8 +153,8 @@ impl DesignSystem {
         }
         let collected = match self.collect_sorted_emissions_with_thresholds(classes, None) {
             Ok(collected) => collected,
-            Err(LowerError::Parse(err)) => return Err(err),
-            Err(LowerError::Capability(err)) => return Err(SheetParseError::Capability(err)),
+            Err((_, LowerError::Parse(err))) => return Err(err),
+            Err((_, LowerError::Capability(err))) => return Err(SheetParseError::Capability(err)),
         };
         let (sheet, conflict_rules) = lower_ordered_emissions(
             &collected.ordered,
@@ -197,7 +196,9 @@ impl DesignSystem {
             ))
             .into());
         }
-        let collected = self.collect_sorted_emissions_with_thresholds(classes, Some(matrix))?;
+        let collected = self
+            .collect_sorted_emissions_with_thresholds(classes, Some(matrix))
+            .map_err(|(_, err)| err)?;
         let (sheet, conflict_rules) = lower_ordered_emissions(
             &collected.ordered,
             &collected.injected_pseudo_content,
@@ -221,8 +222,8 @@ impl DesignSystem {
     ) -> Result<String, SheetParseError> {
         let collected = match self.collect_sorted_emissions_with_thresholds(&[candidate], None) {
             Ok(collected) => collected,
-            Err(LowerError::Parse(err)) => return Err(err),
-            Err(LowerError::Capability(err)) => return Err(SheetParseError::Capability(err)),
+            Err((_, LowerError::Parse(err))) => return Err(err),
+            Err((_, LowerError::Capability(err))) => return Err(SheetParseError::Capability(err)),
         };
         let mut out = String::new();
         for (emission_idx, emission) in collected.ordered.iter().enumerate() {
@@ -325,112 +326,191 @@ impl RuleWrapper {
 /// 单次下沉允许处理的最大 AST 嵌套深度（纵深防御）。
 pub(crate) const MAX_LOWER_AST_DEPTH: usize = 64;
 
-/// 单次下沉允许产出的 CSS 规则总上限（防止跨大量候选与变体分支线性放大耗尽内存）。
-pub(crate) const MAX_LOWERED_RULES_TOTAL: usize = zenui_css::at_rule::MAX_PARSED_RULES_PER_SHEET;
+#[derive(Clone, Copy)]
+struct LowerEmitCtx<'a> {
+    lookup: VariantThresholdLookup<'a>,
+    theme: Option<&'a ThemeLookup>,
+    enforce_current: Option<CapabilityMatrix>,
+    prune_inactive_supports: Option<CapabilityMatrix>,
+}
 
-/// 供 `CompiledCandidate::check_capability` 与 `compile_checked` 复用的单一真值源下沉校验：
-/// 执行与 `lower_candidates_checked` 相同的 `lower_candidate_top_down` 与 `CURRENT` 闭默认门禁，
-/// 从结构上杜绝编译期与下沉期能力判定分叉或静默丢弃死分支。
-pub(crate) fn check_lowered_candidate_for_current(
+#[derive(Clone, Copy)]
+struct LowerEmitInput<'a> {
+    emission_idx: usize,
+    raw: &'a str,
+    variants: &'a [Variant],
+    nodes: &'a [AstNode],
+    injected_content: bool,
+    snap: Option<&'a ResolvedVariantThresholds>,
+}
+
+fn process_emission_into_sink(
+    sink: &mut LowerSink,
+    input: LowerEmitInput<'_>,
+    ctx: LowerEmitCtx<'_>,
+) -> Result<(), LowerError> {
+    let mut strip_once = input.injected_content;
+    let mut pending_props: Vec<HoistedProperty> = Vec::new();
+    let base_nodes = convert_ast_nodes(
+        input.nodes,
+        &mut strip_once,
+        &mut pending_props,
+        ctx.prune_inactive_supports,
+        0,
+        input.variants.is_empty(),
+    )?;
+    let base_selector = format!(".{}", css_escape_ident(input.raw));
+    let outcome = lower_candidate_top_down(
+        input.raw,
+        base_nodes,
+        input.variants,
+        &base_selector,
+        input.snap,
+        ctx.lookup,
+        ctx.theme,
+    )?;
+    if let Some(current) = ctx.enforce_current {
+        validate_lowered_items_for_current(input.raw, &outcome, current)?;
+    }
+    let CandidateLoweringOutcome::Emitted(items) = outcome else {
+        // Tailwind 在变体应用阶段直接拒绝整个候选时，绝不提交提升的 `@property` 或外层 `@layer`。
+        return Ok(());
+    };
+
+    // 候选未被拒绝（即便所有规则均因浏览器非法选择器或无效 at-rule 被剪枝），仍按 Tailwind 4.3.5
+    // 语义提交该候选依赖的 `@property` 定义（非法重复定义绝不擦除已注册项）。
+    for (prop_name, descriptors) in pending_props {
+        sink.push_property(&prop_name, &descriptors)?;
+    }
+
+    for item in items {
+        let mut rule = match item {
+            LoweredEmissionItem::DeadSelector { .. } => continue,
+            LoweredEmissionItem::EmptyBranch { at_rules, .. }
+            | LoweredEmissionItem::PrunedLayers(at_rules) => {
+                if ctx.enforce_current.is_none() {
+                    sink.record_pruned_outer_layers(at_rules)?;
+                }
+                continue;
+            }
+            LoweredEmissionItem::Rule(rule) => rule,
+        };
+        if ctx.enforce_current.is_none() && rule.at_rules.len() > MAX_BLOCK_DEPTH {
+            return Err(SheetParseError::Parse(format!(
+                "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+            ))
+            .into());
+        }
+        if rule.decls.is_empty() {
+            if ctx.enforce_current.is_none() {
+                sink.record_pruned_outer_layers(rule.at_rules)?;
+            }
+            continue;
+        }
+        if let Some(current) = ctx.enforce_current {
+            rule.at_rules = validate_lowered_at_rules_for_current(&rule.at_rules, current)?;
+        } else {
+            // 按浏览器 CSS Nesting 容错与死分支剪枝：过滤非法选择器（如 `::before:hover`）、
+            // 空 `:is()` 死分支以及无效/未知 at-rule（如 `not-[@media_only_screen]:` 退化为 `not all`），
+            // 同时在跳过规则前登记已合法的外层 `@layer` 前缀以保持层声明顺序，并保持预算与能力门禁为硬错误。
+            let Some(live_selector) = prune_dead_selector_branches(&rule.selector)? else {
+                sink.record_pruned_outer_layers(rule.at_rules)?;
+                continue;
+            };
+            rule.selector = live_selector;
+            let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules)? {
+                NormalizedAtRules::Live(at_rules) => at_rules,
+                NormalizedAtRules::Pruned(valid_prefix) => {
+                    sink.record_outer_layers(&valid_prefix)?;
+                    continue;
+                }
+            };
+            rule.at_rules = live_at_rules;
+        }
+        sink.push_rule(input.emission_idx, input.raw, input.injected_content, rule)?;
+    }
+    Ok(())
+}
+
+/// 供 `CompiledCandidate::check_capability`、`compile_checked` 与 `CURRENT` 内嵌 `@supports`
+/// 预剪枝复用的单一真值源下沉校验（经 `LoweredSheetChecker` 干跑，零全局驻留副作用）。
+pub(crate) fn check_compiled_candidate_lowered(
     raw: &str,
     variants: &[Variant],
     emissions: &[CompiledEmission],
     injected_flags: &[bool],
     thresholds: &ResolvedVariantThresholds,
     matrix: CapabilityMatrix,
-    mut batch: Option<&mut BatchBudgetTracker>,
 ) -> Result<(), LowerError> {
-    if matrix.profile() != CapabilityProfile::Current {
-        return Ok(());
+    let mut sink = LowerSink::check(matrix);
+    let enforce_current = (matrix.profile() == CapabilityProfile::Current).then_some(matrix);
+    let ctx = LowerEmitCtx {
+        lookup: VariantThresholdLookup::Snapshot(thresholds),
+        theme: None,
+        enforce_current,
+        prune_inactive_supports: enforce_current,
+    };
+    let mut order: Vec<usize> = (0..emissions.len()).collect();
+    if order.len() > 1 {
+        order.sort_by(|&a, &z| {
+            let ka = RuleSortKey {
+                variant_mask: VariantMask::empty(),
+                properties: emissions[a].property_sort.clone(),
+                candidate: String::new(),
+            };
+            let kz = RuleSortKey {
+                variant_mask: VariantMask::empty(),
+                properties: emissions[z].property_sort.clone(),
+                candidate: String::new(),
+            };
+            compare_rule_sort(&ka, &kz)
+        });
     }
-    if variants.is_empty()
-        && raw.len().saturating_mul(4).saturating_add(1) <= MAX_LOWERED_SELECTOR_BYTES
-        && !emissions
-            .iter()
-            .any(|e| ast_contains_rule_or_at_rule(&e.nodes))
-    {
-        if let Some(tracker) = batch {
-            tracker.record_flat_current_emissions(emissions)?;
-        }
-        return Ok(());
-    }
-    let base_selector = format!(".{}", css_escape_ident(raw));
-    let lookup = VariantThresholdLookup::Snapshot(thresholds);
-    for (idx, emission) in emissions.iter().enumerate() {
-        let mut strip_once = injected_flags.get(idx).copied().unwrap_or(false);
-        let mut pending_props = Vec::new();
-        let base_nodes = convert_ast_nodes(
-            &emission.nodes,
-            &mut strip_once,
-            &mut pending_props,
-            Some(matrix),
-            0,
-            variants.is_empty(),
-        )?;
-        let outcome = lower_candidate_top_down(
+    for (seq, idx) in order.into_iter().enumerate() {
+        let emission = &emissions[idx];
+        let input = LowerEmitInput {
+            emission_idx: seq,
             raw,
-            base_nodes,
             variants,
-            &base_selector,
-            Some(thresholds),
-            lookup,
-            None,
-        )?;
-        validate_lowered_items_for_current(
-            raw,
-            &pending_props,
-            &outcome,
-            matrix,
-            batch.as_deref_mut(),
-        )?;
+            nodes: &emission.nodes,
+            injected_content: injected_flags.get(idx).copied().unwrap_or(false),
+            snap: Some(thresholds),
+        };
+        process_emission_into_sink(&mut sink, input, ctx)?;
     }
     Ok(())
 }
 
-/// 供 `FULL_CASCADE` 档位下 `check_capability` / `compile_checked` / `compile_candidates_checked`
-/// 复用的确定性资源预算校验（覆盖选择器字节、分支数、`@` 深度、`@layer` 名称、`@property` 及声明字节/编码键上限）。
-pub(crate) fn check_lowered_candidate_for_full_cascade(
-    raw: &str,
-    variants: &[Variant],
-    emissions: &[CompiledEmission],
+/// 供 `DesignSystem::compile_candidates_checked` 复用的排序后批级干跑校验：
+/// 与 `lower_ordered_emissions` 共享完全相同的排序序列、变体展开与 `SheetBuilder` 预算规则，
+/// 失败时携带触发错误的候选名供上层映射到 `CapabilityError.target`。
+pub(crate) fn check_ordered_emissions(
+    ordered: &[OrderedEmission],
     injected_flags: &[bool],
-    thresholds: &ResolvedVariantThresholds,
-    mut batch: Option<&mut BatchBudgetTracker>,
-) -> Result<(), LowerError> {
-    if variants.is_empty()
-        && raw.len().saturating_mul(4).saturating_add(1) <= MAX_LOWERED_SELECTOR_BYTES
-        && emissions
-            .iter()
-            .all(|e| flat_ast_within_full_cascade_fast_budget(&e.nodes))
-    {
-        if let Some(tracker) = batch {
-            tracker.record_flat_full_cascade_emissions(emissions)?;
-        }
-        return Ok(());
-    }
-    let base_selector = format!(".{}", css_escape_ident(raw));
-    let lookup = VariantThresholdLookup::Snapshot(thresholds);
-    for (idx, emission) in emissions.iter().enumerate() {
-        let mut strip_once = injected_flags.get(idx).copied().unwrap_or(false);
-        let mut pending_props = Vec::new();
-        let base_nodes = convert_ast_nodes(
-            &emission.nodes,
-            &mut strip_once,
-            &mut pending_props,
-            None,
-            0,
-            variants.is_empty(),
-        )?;
-        let outcome = lower_candidate_top_down(
-            raw,
-            base_nodes,
-            variants,
-            &base_selector,
-            Some(thresholds),
-            lookup,
-            None,
-        )?;
-        validate_lowered_items_for_full_cascade(&pending_props, &outcome, batch.as_deref_mut())?;
+    thresholds: &HashMap<String, ResolvedVariantThresholds>,
+    registry: &VariantRegistry,
+    theme: &ThemeLookup,
+    matrix: CapabilityMatrix,
+) -> Result<(), (String, LowerError)> {
+    let mut sink = LowerSink::check(matrix);
+    let enforce_current = (matrix.profile() == CapabilityProfile::Current).then_some(matrix);
+    let ctx = LowerEmitCtx {
+        lookup: VariantThresholdLookup::Registry(registry),
+        theme: Some(theme),
+        enforce_current,
+        prune_inactive_supports: None,
+    };
+    for (emission_idx, emission) in ordered.iter().enumerate() {
+        let input = LowerEmitInput {
+            emission_idx,
+            raw: &emission.raw,
+            variants: &emission.variants,
+            nodes: &emission.nodes,
+            injected_content: injected_flags.get(emission_idx).copied().unwrap_or(false),
+            snap: thresholds.get(&emission.raw),
+        };
+        process_emission_into_sink(&mut sink, input, ctx)
+            .map_err(|err| (emission.raw.clone(), err))?;
     }
     Ok(())
 }
@@ -443,132 +523,35 @@ fn lower_ordered_emissions(
     theme: &ThemeLookup,
     matrix: Option<CapabilityMatrix>,
 ) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), LowerError> {
-    let mut builder = matrix.map_or_else(
-        SheetBuilder::for_lowered_rules,
-        SheetBuilder::for_lowered_rules_with_matrix,
-    );
-    let mut conflict_rules: Vec<NormalizedConflictRule> = Vec::new();
-    let mut next_rule_order = 0u32;
+    let target_matrix = matrix.unwrap_or(CapabilityMatrix::FULL_CASCADE);
+    let mut sink = LowerSink::build(target_matrix);
     let enforce_current = matrix.filter(|m| m.profile() == CapabilityProfile::Current);
-    let lookup = VariantThresholdLookup::Registry(registry);
-
+    let ctx = LowerEmitCtx {
+        lookup: VariantThresholdLookup::Registry(registry),
+        theme: Some(theme),
+        enforce_current,
+        prune_inactive_supports: None,
+    };
     for (emission_idx, emission) in ordered.iter().enumerate() {
-        let injected_content = injected_flags.get(emission_idx).copied().unwrap_or(false);
-        let mut strip_once = injected_content;
-        let mut pending_props: Vec<HoistedProperty> = Vec::new();
-        let base_nodes = convert_ast_nodes(
-            &emission.nodes,
-            &mut strip_once,
-            &mut pending_props,
-            None,
-            0,
-            emission.variants.is_empty(),
-        )?;
-        let snap = thresholds.get(&emission.raw);
-        let base_selector = format!(".{}", css_escape_ident(&emission.raw));
-        let outcome = lower_candidate_top_down(
-            &emission.raw,
-            base_nodes,
-            &emission.variants,
-            &base_selector,
-            snap,
-            lookup,
-            Some(theme),
-        )?;
-        if let Some(current) = enforce_current {
-            validate_lowered_items_for_current(
-                &emission.raw,
-                &pending_props,
-                &outcome,
-                current,
-                None,
-            )?;
-        }
-        let CandidateLoweringOutcome::Emitted(items) = outcome else {
-            // Tailwind 在变体应用阶段直接拒绝整个候选时，绝不提交提升的 `@property` 或外层 `@layer`。
-            continue;
+        let input = LowerEmitInput {
+            emission_idx,
+            raw: &emission.raw,
+            variants: &emission.variants,
+            nodes: &emission.nodes,
+            injected_content: injected_flags.get(emission_idx).copied().unwrap_or(false),
+            snap: thresholds.get(&emission.raw),
         };
-
-        // 候选未被拒绝（即便所有规则均因浏览器非法选择器或无效 at-rule 被剪枝），仍按 Tailwind 4.3.5
-        // 语义提交该候选依赖的 `@property` 定义（流式校验，非法重复定义绝不擦除已注册项）。
-        for (prop_name, descriptors) in pending_props {
-            builder.push_lowered_property(&prop_name, &descriptors)?;
-        }
-
-        for item in items {
-            let mut rule = match item {
-                LoweredEmissionItem::DeadSelector { .. } => continue,
-                LoweredEmissionItem::EmptyBranch { at_rules, .. }
-                | LoweredEmissionItem::PrunedLayers(at_rules) => {
-                    if enforce_current.is_none() {
-                        record_pruned_outer_layers(&mut builder, at_rules)?;
-                    }
-                    continue;
-                }
-                LoweredEmissionItem::Rule(rule) => rule,
-            };
-            if enforce_current.is_none() && rule.at_rules.len() > MAX_BLOCK_DEPTH {
-                return Err(SheetParseError::Parse(format!(
-                    "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
-                ))
-                .into());
-            }
-            if rule.decls.is_empty() {
-                if enforce_current.is_none() {
-                    record_pruned_outer_layers(&mut builder, rule.at_rules)?;
-                }
-                continue;
-            }
-            if let Some(current) = enforce_current {
-                rule.at_rules = validate_lowered_at_rules_for_current(&rule.at_rules, current)?;
-            } else {
-                // 按浏览器 CSS Nesting 容错与死分支剪枝：过滤非法选择器（如 `::before:hover`）、
-                // 空 `:is()` 死分支以及无效/未知 at-rule（如 `not-[@media_only_screen]:` 退化为 `not all`），
-                // 同时在跳过规则前登记已合法的外层 `@layer` 前缀以保持层声明顺序，并保持预算与能力门禁为硬错误。
-                let Some(live_selector) = prune_dead_selector_branches(&rule.selector)? else {
-                    record_pruned_outer_layers(&mut builder, rule.at_rules)?;
-                    continue;
-                };
-                rule.selector = live_selector;
-                let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules)? {
-                    NormalizedAtRules::Live(at_rules) => at_rules,
-                    NormalizedAtRules::Pruned(valid_prefix) => {
-                        record_outer_layers(&mut builder, &valid_prefix)?;
-                        continue;
-                    }
-                };
-                rule.at_rules = live_at_rules;
-            }
-            let surviving = builder.push_lowered_rule(
-                next_rule_order,
-                &rule.selector,
-                &rule.at_rules,
-                &rule.decls,
-                Some(&emission.raw),
-            )?;
-            if surviving.is_empty() {
-                continue;
-            }
-            next_rule_order = next_rule_order.saturating_add(1);
-            let surviving_decls: Vec<(String, String, bool)> = surviving
-                .into_iter()
-                .filter_map(|idx| rule.decls.get(idx).cloned())
-                .collect();
-
-            let mut sorted_at = rule.at_rules;
-            sorted_at.sort();
-            conflict_rules.push(NormalizedConflictRule {
-                class_raw: emission.raw.clone(),
-                emission_order: emission_idx,
-                selector_pattern: rule.selector_pattern,
-                sorted_at_rules: sorted_at,
-                decls: surviving_decls,
-                skip_synthetic_tw_content: injected_content,
-            });
-        }
+        process_emission_into_sink(&mut sink, input, ctx)?;
     }
-
-    Ok((builder.build(), conflict_rules))
+    let LowerSink::Build {
+        builder,
+        conflict_rules,
+        ..
+    } = sink
+    else {
+        unreachable!("`LowerSink::build` always constructs `LowerSink::Build`");
+    };
+    Ok((builder.finish()?, conflict_rules))
 }
 
 /// 单个候选下沉阶段允许展开的最大存活分支规则数上限。

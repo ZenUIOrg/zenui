@@ -17,11 +17,9 @@ use crate::compile_util::{
     ThemeLookup, compile_utility_emissions, contains_theme_function,
     expand_theme_functions_in_at_rule,
 };
-use crate::lower::{
-    LowerError, check_lowered_candidate_for_current, check_lowered_candidate_for_full_cascade,
-};
+use crate::lower::{LowerError, check_compiled_candidate_lowered, check_ordered_emissions};
 use crate::lower_at_rules::{
-    BatchBudgetTracker, map_lower_err_to_capability, over_budget_ast_capability_error,
+    ast_contains_at_supports, map_lower_err_to_capability, over_budget_ast_capability_error,
 };
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, PropertySort, RuleSortKey,
@@ -175,25 +173,16 @@ impl CompiledCandidate {
     /// `container-type` 或活动分支展开出的任一 CSS 规则/声明不被能力矩阵接受时返回
     /// [`CapabilityError`]。
     pub fn check_capability(&self, matrix: CapabilityMatrix) -> Result<(), CapabilityError> {
-        self.check_capability_lower(matrix, None)
+        self.check_capability_lower(matrix)
             .map_err(|err| map_lower_err_to_capability(&self.raw, err))
     }
 
-    pub(crate) fn check_capability_lower(
+    /// 执行 `CURRENT` 前端变体、AST 与数据类型提示门禁；若存在静态为假的 `@supports` 变体
+    /// 返回 `Ok(false)`（调用方静默剪枝为空分支），否则在通过全部前端门禁后返回 `Ok(true)`。
+    fn check_frontend_capability_current(
         &self,
         matrix: CapabilityMatrix,
-        batch: Option<&mut BatchBudgetTracker>,
-    ) -> Result<(), LowerError> {
-        if matrix.profile() == CapabilityProfile::FullCascade {
-            return check_lowered_candidate_for_full_cascade(
-                &self.raw,
-                &self.candidate.variants,
-                &self.emissions,
-                &self.injected_pseudo_content,
-                &self.resolved_thresholds,
-                batch,
-            );
-        }
+    ) -> Result<bool, LowerError> {
         let mut all_supports_active = true;
         let mut has_dynamic_variant = false;
         for variant in &self.candidate.variants {
@@ -209,7 +198,7 @@ impl CompiledCandidate {
             }
         }
         if !all_supports_active {
-            return Ok(());
+            return Ok(false);
         }
         let lookup = VariantThresholdLookup::Snapshot(&self.resolved_thresholds);
         for variant in &self.candidate.variants {
@@ -229,16 +218,26 @@ impl CompiledCandidate {
             )?;
             check_utility_data_type_hints(&self.candidate.utility, &emission.nodes)?;
         }
-        check_lowered_candidate_for_current(
+        Ok(true)
+    }
+
+    pub(crate) fn check_capability_lower(
+        &self,
+        matrix: CapabilityMatrix,
+    ) -> Result<(), LowerError> {
+        if matrix.profile() == CapabilityProfile::Current
+            && !self.check_frontend_capability_current(matrix)?
+        {
+            return Ok(());
+        }
+        check_compiled_candidate_lowered(
             &self.raw,
             &self.candidate.variants,
             &self.emissions,
             &self.injected_pseudo_content,
             &self.resolved_thresholds,
             matrix,
-            batch,
-        )?;
-        Ok(())
+        )
     }
 
     fn prune_inactive_supports_for_current(&mut self, matrix: CapabilityMatrix) {
@@ -1151,24 +1150,13 @@ impl DesignSystem {
         raw: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Option<CompiledCandidate>, CapabilityError> {
-        self.compile_checked_inner(raw, matrix, None)
-    }
-
-    fn compile_checked_inner(
-        &mut self,
-        raw: &str,
-        matrix: CapabilityMatrix,
-        batch: Option<&mut BatchBudgetTracker>,
-    ) -> Result<Option<CompiledCandidate>, CapabilityError> {
         if self.find_over_budget_candidate(&[raw]).is_some() {
             return Err(over_budget_ast_capability_error(raw));
         }
         let Some(mut compiled) = self.compile_candidate(raw) else {
             return Ok(None);
         };
-        compiled
-            .check_capability_lower(matrix, batch)
-            .map_err(|err| map_lower_err_to_capability(&compiled.raw, err))?;
+        compiled.check_capability(matrix)?;
         compiled.prune_inactive_supports_for_current(matrix);
         Ok(Some(compiled))
     }
@@ -1388,21 +1376,22 @@ impl DesignSystem {
         classes: &[&str],
         matrix: CapabilityMatrix,
     ) -> Result<Vec<OrderedEmission>, CapabilityError> {
-        let mut seen = std::collections::HashSet::with_capacity(classes.len());
-        let mut batch_raws = Vec::with_capacity(classes.len());
-        let mut compiled_list = Vec::new();
-        let mut batch = BatchBudgetTracker::default();
-        for &raw in classes {
-            if seen.insert(raw) {
-                batch_raws.push(raw);
-                if let Some(compiled) = self.compile_checked_inner(raw, matrix, Some(&mut batch))?
-                    && !compiled.emissions.is_empty()
-                {
-                    compiled_list.push(compiled);
-                }
-            }
+        if let Some(bad) = self.find_over_budget_candidate(classes) {
+            return Err(over_budget_ast_capability_error(bad));
         }
-        Ok(self.sort_compiled_emissions(&batch_raws, compiled_list))
+        let collected = self
+            .collect_sorted_emissions_with_thresholds(classes, Some(matrix))
+            .map_err(|(raw, err)| map_lower_err_to_capability(&raw, err))?;
+        check_ordered_emissions(
+            &collected.ordered,
+            &collected.injected_pseudo_content,
+            &collected.thresholds,
+            self.variants(),
+            self.theme_lookup(),
+            matrix,
+        )
+        .map_err(|(raw, err)| map_lower_err_to_capability(&raw, err))?;
+        Ok(collected.ordered)
     }
 
     /// 计算一组候选类名的 Tailwind 4.3.5 级联顺序（对应 `DesignSystem.getClassOrder`）。
@@ -1426,26 +1415,44 @@ impl DesignSystem {
             .collect()
     }
 
-    /// 供下沉桥接模块复用：收集去重后的有序发射、对应变体阈值快照与未知类名列表。
+    /// 供下沉桥接模块与批级检查复用：收集去重后的有序发射、对应变体阈值快照与未知类名列表。
     pub(crate) fn collect_sorted_emissions_with_thresholds(
         &mut self,
         classes: &[&str],
         matrix: Option<CapabilityMatrix>,
-    ) -> Result<CollectedEmissions, LowerError> {
+    ) -> Result<CollectedEmissions, (String, LowerError)> {
         let mut seen = std::collections::HashSet::with_capacity(classes.len());
         let mut batch_raws = Vec::with_capacity(classes.len());
         let mut compiled_list = Vec::new();
         let mut thresholds = HashMap::new();
         let mut unknown = Vec::new();
+        let current_matrix = matrix.filter(|m| m.profile() == CapabilityProfile::Current);
         for &raw in classes {
             if !seen.insert(raw) {
                 continue;
             }
             batch_raws.push(raw);
-            let compiled = match matrix {
+            let compiled = match current_matrix {
                 Some(m) => {
                     if let Some(mut c) = self.compile_candidate(raw) {
-                        c.check_capability_lower(m, None)?;
+                        let active = c
+                            .check_frontend_capability_current(m)
+                            .map_err(|err| (c.raw.clone(), err))?;
+                        if active
+                            && c.emissions
+                                .iter()
+                                .any(|e| ast_contains_at_supports(&e.nodes))
+                        {
+                            check_compiled_candidate_lowered(
+                                &c.raw,
+                                &c.candidate.variants,
+                                &c.emissions,
+                                &c.injected_pseudo_content,
+                                &c.resolved_thresholds,
+                                m,
+                            )
+                            .map_err(|err| (c.raw.clone(), err))?;
+                        }
                         c.prune_inactive_supports_for_current(m);
                         Some(c)
                     } else {

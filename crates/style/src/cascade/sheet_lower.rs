@@ -3,7 +3,7 @@
 //! 隔离选择器、外层 at-rule 列表与单条 `(property, value, important)` 声明的解析边界，
 //! 避免字符串拼接重解析导致的注释隐藏花括号注入与整批中止，同时向调用方返回实际存活声明索引。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zenui_css::at_rule::{
@@ -29,11 +29,13 @@ use super::super::decl_validate::is_valid_full_cascade_decl;
 use super::super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::super::value::{Decl, DeclInternError, PreparedDecl};
 use super::{
-    BuilderLayerSeen, CapabilityError, CapabilityProfile, CompiledPropertyRule, CompiledRule,
-    KeyframeStopDef, KeyframesDef, PreparedPropertyRule, RegisteredProperty, SheetBuilder,
-    SheetParseError, prepare_property_rule, qualify_builder_anon_layer,
+    BuilderLayerSeen, CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledPropertyRule,
+    CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef, KeyframesDef,
+    PreparedPropertyRule, RegisteredProperty, SheetBuilder, SheetParseError, prepare_property_rule,
+    qualify_builder_anon_layer,
 };
 
+#[derive(Debug)]
 struct StagedStyleRule {
     primary_order: u32,
     seq: u32,
@@ -181,7 +183,7 @@ impl SheetBuilder {
                     layer,
                 } => {
                     if let Some(prep) =
-                        prepare_property_rule(&rule, self.ignore_unknown_standard_props)?
+                        prepare_property_rule(&rule, self.ignore_unknown_standard_props, true)?
                     {
                         if self.properties.len().saturating_add(staged_props.len()) >= max_rules {
                             return Err(SheetParseError::Parse(format!(
@@ -349,34 +351,15 @@ impl SheetBuilder {
         important: bool,
         out: &mut Vec<PreparedDecl>,
     ) -> Result<bool, SheetParseError> {
-        if self.ignore_unknown_standard_props {
-            if PropertyId::is_valid_custom_name(property) {
-                if zenui_css::value::validate_declaration_value_str(raw_value, false, true).is_err()
-                {
-                    return Ok(false);
-                }
-            } else {
-                let lower = property.to_ascii_lowercase();
-                if let Some(std_prop) = StandardProperty::from_css_name(&lower)
-                    && !is_valid_full_cascade_decl(std_prop, value, Some(raw_value))
-                {
-                    // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
-                    // 避免其遮蔽低优先级合法声明或误走 IACVT。
-                    return Ok(false);
-                }
-            }
-        }
-        match Decl::prepare_from_parts(property, value, raw_value, important) {
-            Ok(p) => {
-                out.push(p);
-                Ok(true)
-            }
-            Err(DeclInternError::UnknownProperty(_)) if self.ignore_unknown_standard_props => {
-                // FullCascade 模式下按 CSS Syntax 3 丢弃未收录的供应商前缀属性（如 `-webkit-tap-highlight-color`）。
-                Ok(false)
-            }
-            Err(e) => Err(SheetParseError::Intern(e)),
-        }
+        prepare_decl_parts_checked_into(
+            self.ignore_unknown_standard_props,
+            true,
+            property,
+            value,
+            raw_value,
+            important,
+            out,
+        )
     }
 
     /// 结构化追加一条由前端下沉的样式规则，返回实际通过校验并写入样式表的声明索引列表。
@@ -399,289 +382,7 @@ impl SheetBuilder {
         decls: &[(String, String, bool)],
         label: Option<&str>,
     ) -> Result<Vec<usize>, SheetParseError> {
-        let is_current = self.matrix.profile() == CapabilityProfile::Current;
-        if at_rules.len() > MAX_BLOCK_DEPTH {
-            return Err(SheetParseError::Parse(format!(
-                "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
-            )));
-        }
-
-        let batch_id = self.anon_batch_seq;
-        let mut anon_seq = 0usize;
-        let mut all_conds: Vec<Arc<RuleCondition>> = Vec::with_capacity(at_rules.len());
-        let mut doc_conds: Vec<Arc<RuleCondition>> = Vec::new();
-        let mut layer_path: Option<String> = None;
-        let mut layer_budget = 0usize;
-        let mut pending_layer_decls: Vec<LayerOrderDecl> = Vec::new();
-
-        for (raw_name, raw_params) in at_rules {
-            let trimmed_name = raw_name.trim_ascii().to_ascii_lowercase();
-            let trimmed_params = zenui_css::lexer::trim_css_ascii_ws(raw_params);
-            match trimmed_name.as_str() {
-                "@media" => {
-                    let mq = if is_current {
-                        match parse_media_query_list(trimmed_params, self.selector_profile) {
-                            Ok(mq) => mq,
-                            Err(err) => return Err(SheetParseError::Parse(err.to_string())),
-                        }
-                    } else {
-                        match parse_media_query_list_full_cascade(trimmed_params) {
-                            Ok(Some(mq)) => mq,
-                            Ok(None) => {
-                                self.record_pending_layers(pending_layer_decls)?;
-                                return Ok(Vec::new());
-                            }
-                            Err(err) if is_hard_resource_limit_error(&err) => {
-                                return Err(SheetParseError::Parse(err.to_string()));
-                            }
-                            Err(_) => {
-                                self.record_pending_layers(pending_layer_decls)?;
-                                return Ok(Vec::new());
-                            }
-                        }
-                    };
-                    if !mq.queries.is_empty() {
-                        let cond = Arc::new(RuleCondition::Media(mq));
-                        all_conds.push(Arc::clone(&cond));
-                        doc_conds.push(cond);
-                    }
-                }
-                "@supports" => {
-                    if !is_current && trimmed_params.is_empty() {
-                        self.record_pending_layers(pending_layer_decls)?;
-                        return Ok(Vec::new());
-                    }
-                    let sup = match parse_supports_condition(trimmed_params, self.selector_profile)
-                    {
-                        Ok(sup) => sup,
-                        Err(err) if is_current || is_hard_resource_limit_error(&err) => {
-                            return Err(SheetParseError::Parse(err.to_string()));
-                        }
-                        Err(_) => {
-                            self.record_pending_layers(pending_layer_decls)?;
-                            return Ok(Vec::new());
-                        }
-                    };
-                    let cond = Arc::new(RuleCondition::Supports(sup));
-                    all_conds.push(Arc::clone(&cond));
-                    doc_conds.push(cond);
-                }
-                "@container" => {
-                    if !is_current && trimmed_params.is_empty() {
-                        self.record_pending_layers(pending_layer_decls)?;
-                        return Ok(Vec::new());
-                    }
-                    let cq = match parse_container_query_list(trimmed_params, self.selector_profile)
-                    {
-                        Ok(cq) => cq,
-                        Err(err) if is_current || is_hard_resource_limit_error(&err) => {
-                            return Err(SheetParseError::Parse(err.to_string()));
-                        }
-                        Err(_) => {
-                            self.record_pending_layers(pending_layer_decls)?;
-                            return Ok(Vec::new());
-                        }
-                    };
-                    all_conds.push(Arc::new(RuleCondition::Container(cq)));
-                }
-                "@starting-style" => {
-                    if !trimmed_params.is_empty() {
-                        if is_current {
-                            return Err(SheetParseError::Parse(
-                                "`@starting-style` does not take a prelude".to_owned(),
-                            ));
-                        }
-                        self.record_pending_layers(pending_layer_decls)?;
-                        return Ok(Vec::new());
-                    }
-                    all_conds.push(Arc::new(RuleCondition::StartingStyle));
-                }
-                "@layer" => {
-                    if is_current {
-                        return Err(SheetParseError::Capability(CapabilityError::new(
-                            "@layer",
-                            CapabilityStatus::Unsupported {
-                                reason: "`@layer` cascade layers require the full cascade profile",
-                                suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
-                            },
-                        )));
-                    }
-                    let (seg, seg_budget) = match parse_single_layer_name(trimmed_params) {
-                        Ok(Some(name)) => {
-                            let len = name.len();
-                            (name, len)
-                        }
-                        Ok(None) => {
-                            anon_seq += 1;
-                            (
-                                format!("(anonymous#b{batch_id}_{anon_seq})"),
-                                ANON_LAYER_BUDGET_BYTES,
-                            )
-                        }
-                        Err(err) if is_hard_resource_limit_error(&err) => {
-                            return Err(SheetParseError::Parse(err.to_string()));
-                        }
-                        Err(_) => {
-                            self.record_pending_layers(pending_layer_decls)?;
-                            return Ok(Vec::new());
-                        }
-                    };
-                    let next_budget = if layer_path.is_some() {
-                        layer_budget.saturating_add(1).saturating_add(seg_budget)
-                    } else {
-                        seg_budget
-                    };
-                    if next_budget > MAX_LAYER_NAME_BYTES {
-                        return Err(SheetParseError::Parse(format!(
-                            "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
-                        )));
-                    }
-                    let qualified = match &layer_path {
-                        Some(parent) => format!("{parent}.{seg}"),
-                        None => seg,
-                    };
-                    pending_layer_decls.push(LayerOrderDecl {
-                        name: qualified.clone(),
-                        conditions: Arc::from(doc_conds.as_slice()),
-                    });
-                    layer_path = Some(qualified);
-                    layer_budget = next_budget;
-                }
-                _ => {
-                    if is_current {
-                        return Err(SheetParseError::Capability(CapabilityError::new(
-                            trimmed_name,
-                            CapabilityStatus::Unsupported {
-                                reason: "at-rule is not supported under `CapabilityMatrix::CURRENT`",
-                                suggestion: "use `@media`, `@container`, `@supports`, or `@starting-style` under `CapabilityMatrix::CURRENT`",
-                            },
-                        )));
-                    }
-                    self.record_pending_layers(pending_layer_decls)?;
-                    return Ok(Vec::new());
-                }
-            }
-        }
-
-        let raw_sel = if is_current && self.allow_lowered_selectors {
-            parse_selector_list_unforgiving(selector, SelectorProfile::FullCascade)
-        } else {
-            parse_selector_list(selector, self.selector_profile)
-        };
-        let raw_sel = match raw_sel {
-            Ok(sel) => sel,
-            Err(err) if is_current || is_hard_resource_limit_error(&err) => {
-                return Err(SheetParseError::Parse(err.to_string()));
-            }
-            Err(_) => {
-                self.record_pending_layers(pending_layer_decls)?;
-                return Ok(Vec::new());
-            }
-        };
-        let parsed_sel = if self.selector_profile == SelectorProfile::FullCascade {
-            match desugar_top_level_selector(raw_sel) {
-                Ok(Some(live)) => live,
-                Ok(None) => {
-                    self.record_pending_layers(pending_layer_decls)?;
-                    return Ok(Vec::new());
-                }
-                Err(err) => return Err(SheetParseError::Parse(err.to_string())),
-            }
-        } else {
-            if raw_sel.selectors.is_empty() {
-                return Ok(Vec::new());
-            }
-            raw_sel
-        };
-
-        let mut parsed_decls = Vec::with_capacity(decls.len());
-        let mut parsed_indices = Vec::with_capacity(decls.len());
-        for (idx, (prop, val, important)) in decls.iter().enumerate() {
-            if is_current {
-                let decl = parse_single_lowered_declaration_strict(prop, val, *important)
-                    .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-                parsed_decls.push(decl);
-                parsed_indices.push(idx);
-            } else {
-                let parsed = parse_single_lowered_declaration(prop, val, *important)
-                    .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-                if let Some(decl) = parsed {
-                    parsed_decls.push(decl);
-                    parsed_indices.push(idx);
-                }
-            }
-        }
-
-        if self.matrix.profile() == CapabilityProfile::Current {
-            let mut probe = ParsedSheet {
-                rules: vec![ParsedRule::Style {
-                    selector: parsed_sel.clone(),
-                    declarations: parsed_decls.clone(),
-                    conditions: Arc::from(all_conds.as_slice()),
-                    layer: layer_path.as_deref().map(Arc::from),
-                }],
-                hooks: Vec::new(),
-                layer_order: Vec::new(),
-                layer_decls: pending_layer_decls.clone(),
-            };
-            let sel_mode = if self.allow_lowered_selectors {
-                SelectorCheckMode::Lowered
-            } else {
-                SelectorCheckMode::Strict
-            };
-            self.matrix
-                .check_and_prune_sheet_with_selector_mode(&mut probe, sel_mode)?;
-            if probe.rules.is_empty() {
-                return Ok(Vec::new());
-            }
-        }
-
-        let mut prepared_decls = Vec::with_capacity(parsed_decls.len());
-        let mut surviving_indices = Vec::with_capacity(parsed_decls.len());
-        for (decl, orig_idx) in parsed_decls.into_iter().zip(parsed_indices) {
-            if self.prepare_decl_parts_into(
-                &decl.property,
-                &decl.value,
-                &decl.raw_value,
-                decl.important,
-                &mut prepared_decls,
-            )? {
-                surviving_indices.push(orig_idx);
-            }
-        }
-
-        let staged_layers = self.stage_pending_layers(pending_layer_decls)?;
-        if !prepared_decls.is_empty() && self.pending_rules.len() >= MAX_PARSED_RULES_PER_SHEET {
-            return Err(SheetParseError::Parse(format!(
-                "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
-            )));
-        }
-
-        let (accepted_decls, _) = Decl::commit_prepared_batch(prepared_decls, &[])?;
-        self.apply_staged_layers(staged_layers);
-
-        if accepted_decls.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        parsed_sel.collect_class_hooks_into(&mut self.hooks, &mut self.hooks_seen);
-        self.next_auto_order = self.next_auto_order.max(rule_order.saturating_add(1));
-        let seq = self.next_insertion_seq;
-        self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
-        self.pending_rules.push((
-            rule_order,
-            seq,
-            CompiledRule {
-                selector: parsed_sel,
-                conditions: Arc::from(all_conds),
-                decls: Arc::from(accepted_decls),
-                rule_order,
-                layer: layer_path.map(Arc::from),
-                label: label.map(str::to_owned),
-                match_subject_directly: false,
-            },
-        ));
-        Ok(surviving_indices)
+        run_lowered_rule(self, rule_order, selector, at_rules, decls, label)
     }
 
     fn stage_pending_layers(
@@ -753,64 +454,843 @@ impl SheetBuilder {
         name: &str,
         descriptors: &[(String, String)],
     ) -> Result<&mut Self, SheetParseError> {
-        let is_current = self.matrix.profile() == CapabilityProfile::Current;
-        let rule = if is_current {
-            parse_property_descriptors_strict(name, descriptors)
-                .map_err(|e| SheetParseError::Parse(e.to_string()))?
+        run_lowered_property(self, name, descriptors)?;
+        Ok(self)
+    }
+}
+
+fn prepare_decl_parts_checked_into(
+    ignore_unknown_standard_props: bool,
+    check_global_capacity: bool,
+    property: &str,
+    value: &CssValue,
+    raw_value: &str,
+    important: bool,
+    out: &mut Vec<PreparedDecl>,
+) -> Result<bool, SheetParseError> {
+    if ignore_unknown_standard_props {
+        if PropertyId::is_valid_custom_name(property) {
+            if zenui_css::value::validate_declaration_value_str(raw_value, false, true).is_err() {
+                return Ok(false);
+            }
         } else {
-            let Some(rule) = parse_property_descriptors_full_cascade(name, descriptors)
-                .map_err(|e| SheetParseError::Parse(e.to_string()))?
-            else {
-                return Ok(self);
-            };
-            rule
-        };
-        if is_current {
-            let mut probe = ParsedSheet {
-                rules: vec![ParsedRule::Property {
-                    rule: rule.clone(),
-                    conditions: Arc::from([]),
-                    layer: None,
-                }],
-                hooks: Vec::new(),
-                layer_order: Vec::new(),
-                layer_decls: Vec::new(),
-            };
-            self.matrix.check_and_prune_sheet(&mut probe)?;
-            if probe.rules.is_empty() {
-                return Ok(self);
+            let lower = property.to_ascii_lowercase();
+            if let Some(std_prop) = StandardProperty::from_css_name(&lower)
+                && !is_valid_full_cascade_decl(std_prop, value, Some(raw_value))
+            {
+                // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
+                // 避免其遮蔽低优先级合法声明或误走 IACVT。
+                return Ok(false);
             }
         }
-        if let Some(prep) = prepare_property_rule(&rule, self.ignore_unknown_standard_props)? {
-            let existing_slot = CustomPropId::lookup_existing(&prep.name)
-                .and_then(|id| self.latest_unlayered_prop_slot.get(&id).copied());
-            if existing_slot.is_none() && self.properties.len() >= MAX_PARSED_RULES_PER_SHEET {
+    }
+    match Decl::prepare_from_parts_checked(
+        property,
+        value,
+        raw_value,
+        important,
+        check_global_capacity,
+    ) {
+        Ok(p) => {
+            out.push(p);
+            Ok(true)
+        }
+        Err(DeclInternError::UnknownProperty(_)) if ignore_unknown_standard_props => {
+            // FullCascade 模式下按 CSS Syntax 3 丢弃未收录的供应商前缀属性（如 `-webkit-tap-highlight-color`）。
+            Ok(false)
+        }
+        Err(e) => Err(SheetParseError::Intern(e)),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoweredConfig {
+    matrix: CapabilityMatrix,
+    selector_profile: SelectorProfile,
+    allow_lowered_selectors: bool,
+    ignore_unknown_standard_props: bool,
+    check_global_capacity: bool,
+}
+
+impl LoweredConfig {
+    fn for_lowered(matrix: CapabilityMatrix, check_global_capacity: bool) -> Self {
+        let is_full = matrix.profile() == CapabilityProfile::FullCascade;
+        Self {
+            matrix,
+            selector_profile: if is_full {
+                SelectorProfile::FullCascade
+            } else {
+                SelectorProfile::Restricted
+            },
+            allow_lowered_selectors: true,
+            ignore_unknown_standard_props: is_full,
+            check_global_capacity,
+        }
+    }
+}
+
+struct PreparedLoweredRule<'a> {
+    rule_order: u32,
+    selector: SelectorList,
+    all_conds: Vec<Arc<RuleCondition>>,
+    layer_path: Option<String>,
+    pending_layer_decls: Vec<LayerOrderDecl>,
+    prepared_decls: Vec<PreparedDecl>,
+    surviving_indices: Vec<usize>,
+    label: Option<&'a str>,
+}
+
+trait LoweredSinkState {
+    fn config(&self) -> LoweredConfig;
+    fn anon_batch_seq(&self) -> u32;
+    fn record_pending_layers(
+        &mut self,
+        pending: Vec<LayerOrderDecl>,
+    ) -> Result<(), SheetParseError>;
+    fn commit_lowered_rule(
+        &mut self,
+        prepared: PreparedLoweredRule<'_>,
+    ) -> Result<Vec<usize>, SheetParseError>;
+    fn commit_lowered_property(
+        &mut self,
+        prep: PreparedPropertyRule,
+    ) -> Result<(), SheetParseError>;
+}
+
+fn run_lowered_rule(
+    state: &mut impl LoweredSinkState,
+    rule_order: u32,
+    selector: &str,
+    at_rules: &[(String, String)],
+    decls: &[(String, String, bool)],
+    label: Option<&str>,
+) -> Result<Vec<usize>, SheetParseError> {
+    let cfg = state.config();
+    let is_current = cfg.matrix.profile() == CapabilityProfile::Current;
+    if at_rules.len() > MAX_BLOCK_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
+        )));
+    }
+
+    let batch_id = state.anon_batch_seq();
+    let mut anon_seq = 0usize;
+    let mut all_conds: Vec<Arc<RuleCondition>> = Vec::with_capacity(at_rules.len());
+    let mut doc_conds: Vec<Arc<RuleCondition>> = Vec::new();
+    let mut layer_path: Option<String> = None;
+    let mut layer_budget = 0usize;
+    let mut pending_layer_decls: Vec<LayerOrderDecl> = Vec::new();
+
+    for (raw_name, raw_params) in at_rules {
+        let trimmed_name = raw_name.trim_ascii().to_ascii_lowercase();
+        let trimmed_params = zenui_css::lexer::trim_css_ascii_ws(raw_params);
+        match trimmed_name.as_str() {
+            "@media" => {
+                let mq = if is_current {
+                    match parse_media_query_list(trimmed_params, cfg.selector_profile) {
+                        Ok(mq) => mq,
+                        Err(err) => return Err(SheetParseError::Parse(err.to_string())),
+                    }
+                } else {
+                    match parse_media_query_list_full_cascade(trimmed_params) {
+                        Ok(Some(mq)) => mq,
+                        Ok(None) => {
+                            state.record_pending_layers(pending_layer_decls)?;
+                            return Ok(Vec::new());
+                        }
+                        Err(err) if is_hard_resource_limit_error(&err) => {
+                            return Err(SheetParseError::Parse(err.to_string()));
+                        }
+                        Err(_) => {
+                            state.record_pending_layers(pending_layer_decls)?;
+                            return Ok(Vec::new());
+                        }
+                    }
+                };
+                if !mq.queries.is_empty() {
+                    let cond = Arc::new(RuleCondition::Media(mq));
+                    all_conds.push(Arc::clone(&cond));
+                    doc_conds.push(cond);
+                }
+            }
+            "@supports" => {
+                if !is_current && trimmed_params.is_empty() {
+                    state.record_pending_layers(pending_layer_decls)?;
+                    return Ok(Vec::new());
+                }
+                let sup = match parse_supports_condition(trimmed_params, cfg.selector_profile) {
+                    Ok(sup) => sup,
+                    Err(err) if is_current || is_hard_resource_limit_error(&err) => {
+                        return Err(SheetParseError::Parse(err.to_string()));
+                    }
+                    Err(_) => {
+                        state.record_pending_layers(pending_layer_decls)?;
+                        return Ok(Vec::new());
+                    }
+                };
+                let cond = Arc::new(RuleCondition::Supports(sup));
+                all_conds.push(Arc::clone(&cond));
+                doc_conds.push(cond);
+            }
+            "@container" => {
+                if !is_current && trimmed_params.is_empty() {
+                    state.record_pending_layers(pending_layer_decls)?;
+                    return Ok(Vec::new());
+                }
+                let cq = match parse_container_query_list(trimmed_params, cfg.selector_profile) {
+                    Ok(cq) => cq,
+                    Err(err) if is_current || is_hard_resource_limit_error(&err) => {
+                        return Err(SheetParseError::Parse(err.to_string()));
+                    }
+                    Err(_) => {
+                        state.record_pending_layers(pending_layer_decls)?;
+                        return Ok(Vec::new());
+                    }
+                };
+                all_conds.push(Arc::new(RuleCondition::Container(cq)));
+            }
+            "@starting-style" => {
+                if !trimmed_params.is_empty() {
+                    if is_current {
+                        return Err(SheetParseError::Parse(
+                            "`@starting-style` does not take a prelude".to_owned(),
+                        ));
+                    }
+                    state.record_pending_layers(pending_layer_decls)?;
+                    return Ok(Vec::new());
+                }
+                all_conds.push(Arc::new(RuleCondition::StartingStyle));
+            }
+            "@layer" => {
+                if is_current {
+                    return Err(SheetParseError::Capability(CapabilityError::new(
+                        "@layer",
+                        CapabilityStatus::Unsupported {
+                            reason: "`@layer` cascade layers require the full cascade profile",
+                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                        },
+                    )));
+                }
+                let (seg, seg_budget) = match parse_single_layer_name(trimmed_params) {
+                    Ok(Some(name)) => {
+                        let len = name.len();
+                        (name, len)
+                    }
+                    Ok(None) => {
+                        anon_seq += 1;
+                        (
+                            format!("(anonymous#b{batch_id}_{anon_seq})"),
+                            ANON_LAYER_BUDGET_BYTES,
+                        )
+                    }
+                    Err(err) if is_hard_resource_limit_error(&err) => {
+                        return Err(SheetParseError::Parse(err.to_string()));
+                    }
+                    Err(_) => {
+                        state.record_pending_layers(pending_layer_decls)?;
+                        return Ok(Vec::new());
+                    }
+                };
+                let next_budget = if layer_path.is_some() {
+                    layer_budget.saturating_add(1).saturating_add(seg_budget)
+                } else {
+                    seg_budget
+                };
+                if next_budget > MAX_LAYER_NAME_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
+                    )));
+                }
+                let qualified = match &layer_path {
+                    Some(parent) => format!("{parent}.{seg}"),
+                    None => seg,
+                };
+                pending_layer_decls.push(LayerOrderDecl {
+                    name: qualified.clone(),
+                    conditions: Arc::from(doc_conds.as_slice()),
+                });
+                layer_path = Some(qualified);
+                layer_budget = next_budget;
+            }
+            _ => {
+                if is_current {
+                    return Err(SheetParseError::Capability(CapabilityError::new(
+                        trimmed_name,
+                        CapabilityStatus::Unsupported {
+                            reason: "at-rule is not supported under `CapabilityMatrix::CURRENT`",
+                            suggestion: "use `@media`, `@container`, `@supports`, or `@starting-style` under `CapabilityMatrix::CURRENT`",
+                        },
+                    )));
+                }
+                state.record_pending_layers(pending_layer_decls)?;
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    let raw_sel = if is_current && cfg.allow_lowered_selectors {
+        parse_selector_list_unforgiving(selector, SelectorProfile::FullCascade)
+    } else {
+        parse_selector_list(selector, cfg.selector_profile)
+    };
+    let raw_sel = match raw_sel {
+        Ok(sel) => sel,
+        Err(err) if is_current || is_hard_resource_limit_error(&err) => {
+            return Err(SheetParseError::Parse(err.to_string()));
+        }
+        Err(_) => {
+            state.record_pending_layers(pending_layer_decls)?;
+            return Ok(Vec::new());
+        }
+    };
+    let parsed_sel = if cfg.selector_profile == SelectorProfile::FullCascade {
+        match desugar_top_level_selector(raw_sel) {
+            Ok(Some(live)) => live,
+            Ok(None) => {
+                state.record_pending_layers(pending_layer_decls)?;
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(SheetParseError::Parse(err.to_string())),
+        }
+    } else {
+        if raw_sel.selectors.is_empty() {
+            return Ok(Vec::new());
+        }
+        raw_sel
+    };
+
+    let mut parsed_decls = Vec::with_capacity(decls.len());
+    let mut parsed_indices = Vec::with_capacity(decls.len());
+    for (idx, (prop, val, important)) in decls.iter().enumerate() {
+        if is_current {
+            let decl = parse_single_lowered_declaration_strict(prop, val, *important)
+                .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+            parsed_decls.push(decl);
+            parsed_indices.push(idx);
+        } else {
+            let parsed = parse_single_lowered_declaration(prop, val, *important)
+                .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+            if let Some(decl) = parsed {
+                parsed_decls.push(decl);
+                parsed_indices.push(idx);
+            }
+        }
+    }
+
+    if is_current {
+        let mut probe = ParsedSheet {
+            rules: vec![ParsedRule::Style {
+                selector: parsed_sel.clone(),
+                declarations: parsed_decls.clone(),
+                conditions: Arc::from(all_conds.as_slice()),
+                layer: layer_path.as_deref().map(Arc::from),
+            }],
+            hooks: Vec::new(),
+            layer_order: Vec::new(),
+            layer_decls: pending_layer_decls.clone(),
+        };
+        let sel_mode = if cfg.allow_lowered_selectors {
+            SelectorCheckMode::Lowered
+        } else {
+            SelectorCheckMode::Strict
+        };
+        cfg.matrix
+            .check_and_prune_sheet_with_selector_mode(&mut probe, sel_mode)?;
+        if probe.rules.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+
+    let mut prepared_decls = Vec::with_capacity(parsed_decls.len());
+    let mut surviving_indices = Vec::with_capacity(parsed_decls.len());
+    for (decl, orig_idx) in parsed_decls.into_iter().zip(parsed_indices) {
+        if prepare_decl_parts_checked_into(
+            cfg.ignore_unknown_standard_props,
+            cfg.check_global_capacity,
+            &decl.property,
+            &decl.value,
+            &decl.raw_value,
+            decl.important,
+            &mut prepared_decls,
+        )? {
+            surviving_indices.push(orig_idx);
+        }
+    }
+
+    state.commit_lowered_rule(PreparedLoweredRule {
+        rule_order,
+        selector: parsed_sel,
+        all_conds,
+        layer_path,
+        pending_layer_decls,
+        prepared_decls,
+        surviving_indices,
+        label,
+    })
+}
+
+fn run_lowered_property(
+    state: &mut impl LoweredSinkState,
+    name: &str,
+    descriptors: &[(String, String)],
+) -> Result<(), SheetParseError> {
+    let cfg = state.config();
+    let is_current = cfg.matrix.profile() == CapabilityProfile::Current;
+    let rule = if is_current {
+        parse_property_descriptors_strict(name, descriptors)
+            .map_err(|e| SheetParseError::Parse(e.to_string()))?
+    } else {
+        let Some(rule) = parse_property_descriptors_full_cascade(name, descriptors)
+            .map_err(|e| SheetParseError::Parse(e.to_string()))?
+        else {
+            return Ok(());
+        };
+        rule
+    };
+    if is_current {
+        let mut probe = ParsedSheet {
+            rules: vec![ParsedRule::Property {
+                rule: rule.clone(),
+                conditions: Arc::from([]),
+                layer: None,
+            }],
+            hooks: Vec::new(),
+            layer_order: Vec::new(),
+            layer_decls: Vec::new(),
+        };
+        cfg.matrix.check_and_prune_sheet(&mut probe)?;
+        if probe.rules.is_empty() {
+            return Ok(());
+        }
+    }
+    if let Some(prep) = prepare_property_rule(
+        &rule,
+        cfg.ignore_unknown_standard_props,
+        cfg.check_global_capacity,
+    )? {
+        state.commit_lowered_property(prep)?;
+    }
+    Ok(())
+}
+
+impl LoweredSinkState for SheetBuilder {
+    fn config(&self) -> LoweredConfig {
+        LoweredConfig {
+            matrix: self.matrix,
+            selector_profile: self.selector_profile,
+            allow_lowered_selectors: self.allow_lowered_selectors,
+            ignore_unknown_standard_props: self.ignore_unknown_standard_props,
+            check_global_capacity: true,
+        }
+    }
+
+    fn anon_batch_seq(&self) -> u32 {
+        self.anon_batch_seq
+    }
+
+    fn record_pending_layers(
+        &mut self,
+        pending: Vec<LayerOrderDecl>,
+    ) -> Result<(), SheetParseError> {
+        SheetBuilder::record_pending_layers(self, pending)
+    }
+
+    fn commit_lowered_rule(
+        &mut self,
+        prepared: PreparedLoweredRule<'_>,
+    ) -> Result<Vec<usize>, SheetParseError> {
+        let staged_layers = self.stage_pending_layers(prepared.pending_layer_decls)?;
+        if !prepared.prepared_decls.is_empty()
+            && self.pending_rules.len() >= MAX_PARSED_RULES_PER_SHEET
+        {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+
+        let (accepted_decls, _) = Decl::commit_prepared_batch(prepared.prepared_decls, &[])?;
+        self.apply_staged_layers(staged_layers);
+
+        if accepted_decls.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        prepared
+            .selector
+            .collect_class_hooks_into(&mut self.hooks, &mut self.hooks_seen);
+        let seq = self.next_insertion_seq;
+        self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
+        self.pending_rules.push((
+            prepared.rule_order,
+            seq,
+            CompiledRule {
+                selector: prepared.selector,
+                conditions: Arc::from(prepared.all_conds),
+                decls: Arc::from(accepted_decls),
+                rule_order: prepared.rule_order,
+                layer: prepared.layer_path.map(Arc::from),
+                label: prepared.label.map(str::to_owned),
+                match_subject_directly: false,
+            },
+        ));
+        Ok(prepared.surviving_indices)
+    }
+
+    fn commit_lowered_property(
+        &mut self,
+        prep: PreparedPropertyRule,
+    ) -> Result<(), SheetParseError> {
+        let existing_slot = CustomPropId::lookup_existing(&prep.name)
+            .and_then(|id| self.latest_unlayered_prop_slot.get(&id).copied());
+        if existing_slot.is_none() && self.properties.len() >= MAX_PARSED_RULES_PER_SHEET {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+        let (_, prop_ids) = Decl::commit_prepared_batch(Vec::new(), &[prep.name.as_str()])?;
+        let prop_name = prop_ids[0];
+        let prop = RegisteredProperty {
+            name: prop_name,
+            syntax: prep.syntax,
+            inherits: prep.inherits,
+            initial_value: prep.initial_value,
+        };
+        // 仅在语义、初始值与容量校验全部通过后再按属性名就地更新无层槽位：
+        // 后续无效重复 `@property` 绝不覆盖先前有效注册，而合法重复注册保持 O(1) 槽位复用。
+        if let Some(slot) = existing_slot {
+            self.properties[slot].prop = prop;
+        } else {
+            let slot = self.properties.len();
+            self.properties.push(CompiledPropertyRule {
+                prop,
+                conditions: Arc::from([]),
+                layer: None,
+            });
+            self.latest_unlayered_prop_slot.insert(prop_name, slot);
+        }
+        Ok(())
+    }
+}
+
+/// 面向前端下沉批处理与干跑校验共享的无 ABA 风险 `@layer` 声明追踪器。
+///
+/// 前端每条下沉规则的条件切片均独立分配且不跨规则共享指针，因此条件 `@layer` 仅在同名
+/// 无条件命名 `@layer` 已提交时去重；含匿名段的层名因单调递增的 `anon_batch_seq` 永不复现，
+/// 不必驻留去重表且无释放后指针地址复用（ABA）问题。
+#[derive(Debug, Default)]
+struct LoweredLayerTracker {
+    layer_order: Vec<LayerOrderDecl>,
+    layer_count: usize,
+    unconditional_layers: HashSet<String>,
+    anon_batch_seq: u32,
+}
+
+impl LoweredLayerTracker {
+    fn stage(&self, pending: Vec<LayerOrderDecl>) -> Result<Vec<LayerOrderDecl>, SheetParseError> {
+        let mut staged: Vec<LayerOrderDecl> = Vec::new();
+        let mut local_uncond: HashSet<String> = HashSet::new();
+        for decl in pending {
+            if self.unconditional_layers.contains(&decl.name) || local_uncond.contains(&decl.name) {
+                continue;
+            }
+            if decl.conditions.is_empty() {
+                local_uncond.insert(decl.name.clone());
+            }
+            if self.layer_count.saturating_add(staged.len()) >= MAX_PARSED_RULES_PER_SHEET {
+                return Err(SheetParseError::Parse(format!(
+                    "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
+                )));
+            }
+            staged.push(decl);
+        }
+        Ok(staged)
+    }
+
+    fn apply(&mut self, staged: Vec<LayerOrderDecl>, retain: bool) {
+        let mut committed_anon = false;
+        for decl in staged {
+            let has_anon = decl.name.contains("(anonymous#");
+            committed_anon |= has_anon;
+            if decl.conditions.is_empty() && !has_anon {
+                self.unconditional_layers.insert(decl.name.clone());
+            }
+            self.layer_count = self.layer_count.saturating_add(1);
+            if retain {
+                self.layer_order.push(decl);
+            }
+        }
+        if committed_anon {
+            self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
+        }
+    }
+
+    fn record_pending(
+        &mut self,
+        pending: Vec<LayerOrderDecl>,
+        retain: bool,
+    ) -> Result<(), SheetParseError> {
+        let staged = self.stage(pending)?;
+        self.apply(staged, retain);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct LoweredStaged {
+    config: LoweredConfig,
+    layers: LoweredLayerTracker,
+    all_prepared_decls: Vec<PreparedDecl>,
+    staged_rules: Vec<StagedStyleRule>,
+    staged_props: Vec<PreparedPropertyRule>,
+    unlayered_prop_slot: HashMap<String, usize>,
+    hooks: Vec<String>,
+    hooks_seen: HashSet<String>,
+    next_insertion_seq: u32,
+}
+
+impl LoweredStaged {
+    pub(super) fn new(matrix: CapabilityMatrix) -> Self {
+        Self {
+            config: LoweredConfig::for_lowered(matrix, false),
+            layers: LoweredLayerTracker::default(),
+            all_prepared_decls: Vec::new(),
+            staged_rules: Vec::new(),
+            staged_props: Vec::new(),
+            unlayered_prop_slot: HashMap::new(),
+            hooks: Vec::new(),
+            hooks_seen: HashSet::new(),
+            next_insertion_seq: 0,
+        }
+    }
+
+    pub(super) fn push_lowered_rule(
+        &mut self,
+        rule_order: u32,
+        selector: &str,
+        at_rules: &[(String, String)],
+        decls: &[(String, String, bool)],
+        label: Option<&str>,
+    ) -> Result<Vec<usize>, SheetParseError> {
+        run_lowered_rule(self, rule_order, selector, at_rules, decls, label)
+    }
+
+    pub(super) fn push_lowered_property(
+        &mut self,
+        name: &str,
+        descriptors: &[(String, String)],
+    ) -> Result<(), SheetParseError> {
+        run_lowered_property(self, name, descriptors)
+    }
+
+    pub(super) fn finish(mut self) -> Result<CompiledSheet, SheetParseError> {
+        let prop_name_refs: Vec<&str> = self.staged_props.iter().map(|p| p.name.as_str()).collect();
+        let (committed_decls, committed_prop_ids) =
+            Decl::commit_prepared_batch(self.all_prepared_decls, &prop_name_refs)?;
+
+        self.staged_rules
+            .sort_by_key(|rule| (rule.primary_order, rule.seq));
+        let rules: Vec<CompiledRule> = self
+            .staged_rules
+            .into_iter()
+            .enumerate()
+            .map(|(dense_idx, staged)| {
+                let decls =
+                    &committed_decls[staged.decl_start..staged.decl_start + staged.decl_len];
+                CompiledRule {
+                    selector: staged.selector,
+                    conditions: staged.conditions,
+                    decls: Arc::from(decls),
+                    rule_order: dense_idx as u32,
+                    layer: staged.layer,
+                    label: staged.label,
+                    match_subject_directly: false,
+                }
+            })
+            .collect();
+        let properties: Vec<CompiledPropertyRule> = self
+            .staged_props
+            .into_iter()
+            .zip(committed_prop_ids)
+            .map(|(prep, prop_id)| CompiledPropertyRule {
+                prop: RegisteredProperty {
+                    name: prop_id,
+                    syntax: prep.syntax,
+                    inherits: prep.inherits,
+                    initial_value: prep.initial_value,
+                },
+                conditions: Arc::from([]),
+                layer: None,
+            })
+            .collect();
+        Ok(CompiledSheet {
+            data: Arc::new(CompiledSheetData {
+                rules,
+                properties,
+                keyframes: Vec::new(),
+                keyframe_conditions: Vec::new(),
+                hooks: self.hooks,
+                layer_order: self.layers.layer_order,
+                checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
+            }),
+        })
+    }
+}
+
+impl LoweredSinkState for LoweredStaged {
+    fn config(&self) -> LoweredConfig {
+        self.config
+    }
+
+    fn anon_batch_seq(&self) -> u32 {
+        self.layers.anon_batch_seq
+    }
+
+    fn record_pending_layers(
+        &mut self,
+        pending: Vec<LayerOrderDecl>,
+    ) -> Result<(), SheetParseError> {
+        self.layers.record_pending(pending, true)
+    }
+
+    fn commit_lowered_rule(
+        &mut self,
+        prepared: PreparedLoweredRule<'_>,
+    ) -> Result<Vec<usize>, SheetParseError> {
+        let staged_layers = self.layers.stage(prepared.pending_layer_decls)?;
+        if !prepared.prepared_decls.is_empty()
+            && self.staged_rules.len() >= MAX_PARSED_RULES_PER_SHEET
+        {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+        self.layers.apply(staged_layers, true);
+        if prepared.prepared_decls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let decl_start = self.all_prepared_decls.len();
+        let decl_len = prepared.prepared_decls.len();
+        self.all_prepared_decls.extend(prepared.prepared_decls);
+        prepared
+            .selector
+            .collect_class_hooks_into(&mut self.hooks, &mut self.hooks_seen);
+        let seq = self.next_insertion_seq;
+        self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
+        self.staged_rules.push(StagedStyleRule {
+            primary_order: prepared.rule_order,
+            seq,
+            selector: prepared.selector,
+            conditions: Arc::from(prepared.all_conds),
+            decl_start,
+            decl_len,
+            layer: prepared.layer_path.map(Arc::from),
+            label: prepared.label.map(str::to_owned),
+        });
+        Ok(prepared.surviving_indices)
+    }
+
+    fn commit_lowered_property(
+        &mut self,
+        prep: PreparedPropertyRule,
+    ) -> Result<(), SheetParseError> {
+        if let Some(&slot) = self.unlayered_prop_slot.get(&prep.name) {
+            self.staged_props[slot] = prep;
+            return Ok(());
+        }
+        if self.staged_props.len() >= MAX_PARSED_RULES_PER_SHEET {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+        let slot = self.staged_props.len();
+        self.unlayered_prop_slot.insert(prep.name.clone(), slot);
+        self.staged_props.push(prep);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct LoweredDryRun {
+    config: LoweredConfig,
+    layers: LoweredLayerTracker,
+    rule_count: usize,
+    unlayered_props: HashSet<String>,
+}
+
+impl LoweredDryRun {
+    pub(super) fn new(matrix: CapabilityMatrix) -> Self {
+        Self {
+            config: LoweredConfig::for_lowered(matrix, false),
+            layers: LoweredLayerTracker::default(),
+            rule_count: 0,
+            unlayered_props: HashSet::new(),
+        }
+    }
+
+    pub(super) fn check_lowered_rule(
+        &mut self,
+        selector: &str,
+        at_rules: &[(String, String)],
+        decls: &[(String, String, bool)],
+    ) -> Result<(), SheetParseError> {
+        let _ = run_lowered_rule(self, 0, selector, at_rules, decls, None)?;
+        Ok(())
+    }
+
+    pub(super) fn check_lowered_property(
+        &mut self,
+        name: &str,
+        descriptors: &[(String, String)],
+    ) -> Result<(), SheetParseError> {
+        run_lowered_property(self, name, descriptors)
+    }
+}
+
+impl LoweredSinkState for LoweredDryRun {
+    fn config(&self) -> LoweredConfig {
+        self.config
+    }
+
+    fn anon_batch_seq(&self) -> u32 {
+        self.layers.anon_batch_seq
+    }
+
+    fn record_pending_layers(
+        &mut self,
+        pending: Vec<LayerOrderDecl>,
+    ) -> Result<(), SheetParseError> {
+        self.layers.record_pending(pending, false)
+    }
+
+    fn commit_lowered_rule(
+        &mut self,
+        prepared: PreparedLoweredRule<'_>,
+    ) -> Result<Vec<usize>, SheetParseError> {
+        let staged_layers = self.layers.stage(prepared.pending_layer_decls)?;
+        if !prepared.prepared_decls.is_empty() && self.rule_count >= MAX_PARSED_RULES_PER_SHEET {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+        self.layers.apply(staged_layers, false);
+        if !prepared.prepared_decls.is_empty() {
+            self.rule_count = self.rule_count.saturating_add(1);
+        }
+        Ok(prepared.surviving_indices)
+    }
+
+    fn commit_lowered_property(
+        &mut self,
+        prep: PreparedPropertyRule,
+    ) -> Result<(), SheetParseError> {
+        if !self.unlayered_props.contains(&prep.name) {
+            if self.unlayered_props.len() >= MAX_PARSED_RULES_PER_SHEET {
                 return Err(SheetParseError::Parse(format!(
                     "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
                 )));
             }
-            let (_, prop_ids) = Decl::commit_prepared_batch(Vec::new(), &[prep.name.as_str()])?;
-            let prop_name = prop_ids[0];
-            let prop = RegisteredProperty {
-                name: prop_name,
-                syntax: prep.syntax,
-                inherits: prep.inherits,
-                initial_value: prep.initial_value,
-            };
-            // 仅在语义、初始值与容量校验全部通过后再按属性名就地更新无层槽位：
-            // 后续无效重复 `@property` 绝不覆盖先前有效注册，而合法重复注册保持 O(1) 槽位复用。
-            if let Some(slot) = existing_slot {
-                self.properties[slot].prop = prop;
-            } else {
-                let slot = self.properties.len();
-                self.properties.push(CompiledPropertyRule {
-                    prop,
-                    conditions: Arc::from([]),
-                    layer: None,
-                });
-                self.latest_unlayered_prop_slot.insert(prop_name, slot);
-            }
+            self.unlayered_props.insert(prep.name);
         }
-        Ok(self)
+        Ok(())
     }
 }
