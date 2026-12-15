@@ -99,7 +99,18 @@ pub(super) fn check_compiled_sheet_for_current(
     if !sheet.data.layer_order.is_empty() {
         return Err(layer_unsupported_error());
     }
-    if let Some(kf) = sheet.data.keyframes.first() {
+    for (idx, kf) in sheet.data.keyframes.iter().enumerate() {
+        let conds = sheet
+            .data
+            .keyframe_conditions
+            .get(idx)
+            .map_or(&[][..], Arc::as_ref);
+        if !check_supports_syntax_and_active(conds)? {
+            continue;
+        }
+        for cond in conds {
+            CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
+        }
         return Err(keyframes_deferred_error(&kf.name));
     }
 

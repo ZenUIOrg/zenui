@@ -513,6 +513,7 @@ pub(crate) struct CompiledSheetData {
     pub(crate) rules: Vec<CompiledRule>,
     pub(crate) properties: Vec<CompiledPropertyRule>,
     pub(crate) keyframes: Vec<KeyframesDef>,
+    pub(crate) keyframe_conditions: Vec<Arc<[Arc<RuleCondition>]>>,
     pub(crate) hooks: Vec<String>,
     pub(crate) layer_order: Vec<LayerOrderDecl>,
     pub(crate) checked_current: bool,
@@ -532,6 +533,7 @@ impl CompiledSheet {
                 rules: Vec::new(),
                 properties: Vec::new(),
                 keyframes: Vec::new(),
+                keyframe_conditions: Vec::new(),
                 hooks: Vec::new(),
                 layer_order: Vec::new(),
                 checked_current: true,
@@ -654,6 +656,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             rules,
             properties: Vec::new(),
             keyframes: Vec::new(),
+            keyframe_conditions: Vec::new(),
             hooks: Vec::new(),
             layer_order: Vec::new(),
             checked_current: matrix.profile() == CapabilityProfile::Current,
@@ -678,6 +681,7 @@ pub struct SheetBuilder {
     properties: Vec<CompiledPropertyRule>,
     latest_unlayered_prop_slot: HashMap<CustomPropId, usize>,
     keyframes: Vec<KeyframesDef>,
+    keyframe_conditions: Vec<Arc<[Arc<RuleCondition>]>>,
     hooks: Vec<String>,
     hooks_seen: HashSet<String>,
     layer_order: Vec<LayerOrderDecl>,
@@ -704,6 +708,7 @@ impl SheetBuilder {
             properties: Vec::new(),
             latest_unlayered_prop_slot: HashMap::new(),
             keyframes: Vec::new(),
+            keyframe_conditions: Vec::new(),
             hooks: Vec::new(),
             hooks_seen: HashSet::new(),
             layer_order: Vec::new(),
@@ -894,7 +899,7 @@ impl SheetBuilder {
                         });
                     }
                 }
-                ParsedRule::Keyframes { rule, .. } => {
+                ParsedRule::Keyframes { rule, conditions } => {
                     let mut stops = Vec::with_capacity(rule.stops.len());
                     let mut total_kf_decls = 0usize;
                     for stop in &rule.stops {
@@ -937,6 +942,7 @@ impl SheetBuilder {
                         name: rule.name,
                         stops,
                     });
+                    self.keyframe_conditions.push(conditions);
                 }
             }
         }
@@ -999,6 +1005,7 @@ impl SheetBuilder {
                 rules,
                 properties: self.properties,
                 keyframes: self.keyframes,
+                keyframe_conditions: self.keyframe_conditions,
                 hooks: self.hooks,
                 layer_order: self.layer_order,
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,

@@ -17,9 +17,9 @@ use zenui_css::parser::{
     parse_inline_style_full_cascade_strict, parse_stylesheet,
 };
 use zenui_css::selector::{
-    AttrNamespace, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
-    SelectorList, SelectorProfile, SimpleSelector, TextDirection, ZENUI_ELEMENTS,
-    parse_selector_list, parse_selector_list_restricted_with_nesting,
+    AttrMatcher, AttrNamespace, Combinator, ComplexSelector, CompoundSelector, ElementSelector,
+    PseudoClass, PseudoElement, SelectorList, SelectorProfile, SimpleSelector, TextDirection,
+    ZENUI_ELEMENTS, parse_selector_list, parse_selector_list_restricted_with_nesting,
     parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
@@ -132,6 +132,17 @@ pub enum CapabilityProfile {
     /// 有界参考验证档位（ADR-0086 Tier-B）：专用于核对钉死版本 Tailwind 4.3.5 静态/工具/变体
     /// 向量、614 条 `corpus.json`、29 条 `raw-css.json` 与 S01–S10 规划属性，而非通用浏览器兼容契约。
     FullCascade,
+}
+
+/// 选择器结构校验模式（区分原始 CSS、允许 `&` 的嵌套任意变体以及前端下沉包裹选择器）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectorCheckMode {
+    /// 原始 `CURRENT` CSS 样式表与未审核 `FULL_CASCADE` 样式表：严格对齐 `SelectorProfile::Restricted`。
+    Strict,
+    /// 允许嵌套占位符 `&`（如 Tailwind 任意变体校验），其余全部结构约束仍严格对齐 `Restricted`。
+    StrictWithNesting,
+    /// 前端规范化下沉产出的最终选择器：允许 `:is()`/`:where()` 内结构组合符，拒绝 `&`、`\|=`、复合 `:not()`、无界/嵌套 `:has()` 与空列表。
+    Lowered,
 }
 
 /// 声明式能力矩阵入口。
@@ -426,20 +437,26 @@ impl CapabilityMatrix {
                 },
             )
         })?;
-        self.check_selector_list(&list)?;
+        let mode = if allow_nesting_selector {
+            SelectorCheckMode::StrictWithNesting
+        } else {
+            SelectorCheckMode::Strict
+        };
+        self.check_selector_list_with_mode(&list, mode)?;
         Ok(())
     }
 
     /// 校验前端（如 Tailwind 变体下沉）规范化产出的最终选择器列表。
     ///
-    /// 与 [`Self::check_selector_css`] 的区别在于：允许下沉产物中合法的结构包装（例如
-    /// `:is(.a > *)`、`group-*`/`peer-*`/`ltr`/`rtl`/`inert` 生成的 `:is()`/`:where()`
-    /// 组合符），同时在 [`CapabilityProfile::Current`] 下严格阻断命名空间、HTML 元素名、
-    /// `:nth-child(... of ...)`、非法 `:dir(...)` 与全部未支持/延后伪类及伪元素。
+    /// 与 [`Self::check_selector_css`] 的区别在于：允许下沉产物中合法的 `:is()`/`:where()`
+    /// 结构组合符包裹（例如 `:is(.a > *)`、`group-*`/`peer-*`/`ltr`/`rtl`/`inert` 生成的包裹），
+    /// 同时在 [`CapabilityProfile::Current`] 下严格阻断裸 `&`、命名空间、HTML 元素名、`|=`、
+    /// 复合 `:not()`、无界/多组合符/嵌套 `:has()`、空 `:is()`/`:where()`、`:nth-child(... of ...)`、
+    /// 非法 `:dir(...)` 与全部未支持/延后伪类及伪元素。
     ///
     /// # Errors
     ///
-    /// 选择器语法非法或包含超出当前矩阵的元素/属性命名空间/伪类/伪元素时返回 [`CapabilityError`]。
+    /// 选择器语法非法或包含超出当前矩阵的结构/元素/属性/伪类/伪元素时返回 [`CapabilityError`]。
     pub fn check_lowered_selector_css(self, selector: &str) -> Result<(), CapabilityError> {
         let list = match self.profile {
             CapabilityProfile::Current => {
@@ -458,7 +475,7 @@ impl CapabilityMatrix {
                 },
             )
         })?;
-        self.check_selector_list(&list)?;
+        self.check_selector_list_with_mode(&list, SelectorCheckMode::Lowered)?;
         Ok(())
     }
 
@@ -645,30 +662,58 @@ impl CapabilityMatrix {
         check_property_value(prop, value, raw_value)
     }
 
-    /// 校验选择器列表中的所有伪元素与伪类。
+    /// 校验选择器列表中的所有结构约束、元素、属性、伪元素与伪类（默认 `Strict` 模式）。
     ///
     /// # Errors
     ///
-    /// 包含未支持或延后实现的伪元素/伪类时返回 [`CapabilityError`]。
+    /// 包含未支持或延后实现的选择器结构/伪元素/伪类时返回 [`CapabilityError`]。
     pub(crate) fn check_selector_list(self, list: &SelectorList) -> Result<(), CapabilityError> {
+        self.check_selector_list_with_mode(list, SelectorCheckMode::Strict)
+    }
+
+    /// 按指定 [`SelectorCheckMode`] 校验选择器列表。
+    pub(crate) fn check_selector_list_with_mode(
+        self,
+        list: &SelectorList,
+        mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
+        if list.selectors.is_empty() {
+            return Err(CapabilityError::new(
+                "(empty selector list)",
+                CapabilityStatus::Unsupported {
+                    reason: "empty or forgiving-pruned selector lists are outside ZenUI's restricted selector profile",
+                    suggestion: "provide at least one valid ZenUI selector",
+                },
+            ));
+        }
         for sel in &list.selectors {
-            self.check_complex_selector(sel)?;
+            self.check_complex_selector(sel, mode, false)?;
         }
         Ok(())
     }
 
-    fn check_complex_selector(self, sel: &ComplexSelector) -> Result<(), CapabilityError> {
-        self.check_compound_selector(&sel.head)?;
+    fn check_complex_selector(
+        self,
+        sel: &ComplexSelector,
+        mode: SelectorCheckMode,
+        in_has: bool,
+    ) -> Result<(), CapabilityError> {
+        self.check_compound_selector(&sel.head, mode, in_has)?;
         for (_, compound) in &sel.tail {
-            self.check_compound_selector(compound)?;
+            self.check_compound_selector(compound, mode, in_has)?;
         }
         Ok(())
     }
 
-    fn check_compound_selector(self, compound: &CompoundSelector) -> Result<(), CapabilityError> {
+    fn check_compound_selector(
+        self,
+        compound: &CompoundSelector,
+        mode: SelectorCheckMode,
+        in_has: bool,
+    ) -> Result<(), CapabilityError> {
         if let Some(el) = &compound.element {
             match el {
                 ElementSelector::Universal => {}
@@ -713,22 +758,88 @@ impl CapabilityMatrix {
             }
         }
         for simple in &compound.simples {
-            if let SimpleSelector::Attribute(attr) = simple
-                && attr.namespace != AttrNamespace::Default
+            if matches!(simple, SimpleSelector::Nesting)
+                && mode != SelectorCheckMode::StrictWithNesting
             {
                 return Err(CapabilityError::new(
-                    format!("[{}]", attr.name),
+                    "&",
                     CapabilityStatus::Unsupported {
-                        reason: "XML namespace attribute selectors are outside ZenUI's selector model",
-                        suggestion: "use plain attribute selectors such as `[data-state=open]`",
+                        reason: "unresolved nesting selector `&` is not allowed in top-level or lowered `CURRENT` selectors",
+                        suggestion: "resolve `&` to a concrete ZenUI selector or use nesting inside a CSS rule block",
                     },
                 ));
             }
+            if let SimpleSelector::Attribute(attr) = simple {
+                if attr.namespace != AttrNamespace::Default {
+                    return Err(CapabilityError::new(
+                        format!("[{}]", attr.name),
+                        CapabilityStatus::Unsupported {
+                            reason: "XML namespace attribute selectors are outside ZenUI's selector model",
+                            suggestion: "use plain attribute selectors such as `[data-state=open]`",
+                        },
+                    ));
+                }
+                if matches!(attr.matcher, Some(AttrMatcher::DashMatch(_))) {
+                    return Err(CapabilityError::new(
+                        format!("[{}|=...]", attr.name),
+                        CapabilityStatus::Unsupported {
+                            reason: "attribute dash-match `|=` is outside ZenUI's restricted selector profile",
+                            suggestion: "use `=`, `^=`, `~=`, `$=`, or `*=` attribute matchers",
+                        },
+                    ));
+                }
+            }
             if let SimpleSelector::PseudoClass(pc) = simple {
                 match pc {
-                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    PseudoClass::Not(list) => {
+                        if list.is_empty() {
+                            return Err(CapabilityError::new(
+                                ":not()",
+                                CapabilityStatus::Unsupported {
+                                    reason: "empty `:not()` selector list is outside ZenUI's restricted selector profile",
+                                    suggestion: "provide at least one valid compound selector inside `:not(...)`",
+                                },
+                            ));
+                        }
                         for inner in list {
-                            self.check_complex_selector(inner)?;
+                            if !inner.tail.is_empty() {
+                                return Err(CapabilityError::new(
+                                    ":not(...)",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`:not(...)` only accepts compound selectors in ZenUI's restricted selector profile",
+                                        suggestion: "negate a single compound selector without combinators inside `:not(...)`",
+                                    },
+                                ));
+                            }
+                            self.check_complex_selector(inner, mode, in_has)?;
+                        }
+                    }
+                    PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                        let fn_name = if matches!(pc, PseudoClass::Is(_)) {
+                            ":is()"
+                        } else {
+                            ":where()"
+                        };
+                        if list.is_empty() {
+                            return Err(CapabilityError::new(
+                                fn_name,
+                                CapabilityStatus::Unsupported {
+                                    reason: "empty or forgiving-pruned `:is()`/`:where()` is outside ZenUI's restricted selector profile",
+                                    suggestion: "provide at least one valid ZenUI selector branch",
+                                },
+                            ));
+                        }
+                        for inner in list {
+                            if mode != SelectorCheckMode::Lowered && !inner.tail.is_empty() {
+                                return Err(CapabilityError::new(
+                                    fn_name,
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`:is()`/`:where()` only accepts compound selectors in ZenUI's restricted selector profile",
+                                        suggestion: "avoid combinators inside `:is()`/`:where()` or flatten them to top-level selectors",
+                                    },
+                                ));
+                            }
+                            self.check_complex_selector(inner, mode, in_has)?;
                         }
                     }
                     PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
@@ -750,8 +861,37 @@ impl CapabilityMatrix {
                         ));
                     }
                     PseudoClass::Has(list) => {
+                        if in_has {
+                            return Err(CapabilityError::new(
+                                ":has(:has(...))",
+                                CapabilityStatus::Unsupported {
+                                    reason: "nested `:has()` inside `:has()` is forbidden",
+                                    suggestion: "remove nested `:has()` selectors",
+                                },
+                            ));
+                        }
+                        if list.is_empty() {
+                            return Err(CapabilityError::new(
+                                ":has()",
+                                CapabilityStatus::Unsupported {
+                                    reason: "empty `:has()` selector list is outside ZenUI's restricted selector profile",
+                                    suggestion: "provide at least one bounded relative selector inside `:has(...)`",
+                                },
+                            ));
+                        }
                         for rel in list {
-                            self.check_complex_selector(&rel.selector)?;
+                            if rel.leading == Some(Combinator::SubsequentSibling)
+                                || !rel.selector.tail.is_empty()
+                            {
+                                return Err(CapabilityError::new(
+                                    ":has(...)",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`:has()` in ZenUI's restricted selector profile only allows a single compound selector with optional `>` or `+` combinator",
+                                        suggestion: "use `:has(.a)`, `:has(> .a)`, or `:has(+ .a)` without `~` or chained combinators",
+                                    },
+                                ));
+                            }
+                            self.check_complex_selector(&rel.selector, mode, true)?;
                         }
                     }
                     PseudoClass::Visited
@@ -878,7 +1018,11 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 活动规则内任一条件、选择器或声明不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    pub(crate) fn check_rule(self, rule: &ParsedRule) -> Result<(), CapabilityError> {
+    pub(crate) fn check_rule_with_selector_mode(
+        self,
+        rule: &ParsedRule,
+        selector_mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -904,7 +1048,7 @@ impl CapabilityMatrix {
                 for cond in conditions.iter() {
                     check_rule_condition(cond.as_ref())?;
                 }
-                self.check_selector_list(selector)?;
+                self.check_selector_list_with_mode(selector, selector_mode)?;
                 let has_dynamic_condition = conditions
                     .iter()
                     .any(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
@@ -976,12 +1120,21 @@ impl CapabilityMatrix {
         self,
         sheet: &mut ParsedSheet,
     ) -> Result<(), CapabilityError> {
+        self.check_and_prune_sheet_with_selector_mode(sheet, SelectorCheckMode::Strict)
+    }
+
+    /// 按指定 [`SelectorCheckMode`] 静态裁剪并校验样式表（供前端下沉构造器复用）。
+    pub(crate) fn check_and_prune_sheet_with_selector_mode(
+        self,
+        sheet: &mut ParsedSheet,
+        selector_mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
         sheet.rules.retain(|rule| self.rule_supports_active(rule));
         sheet.rebuild_hooks();
-        self.check_sheet(sheet)
+        self.check_sheet_with_selector_mode(sheet, selector_mode)
     }
 
     /// 校验整张样式表（不修改表内容；调用方需配合 [`Self::rule_supports_active`] 或
@@ -991,6 +1144,14 @@ impl CapabilityMatrix {
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
     pub(crate) fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
+        self.check_sheet_with_selector_mode(sheet, SelectorCheckMode::Strict)
+    }
+
+    fn check_sheet_with_selector_mode(
+        self,
+        sheet: &ParsedSheet,
+        selector_mode: SelectorCheckMode,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -1004,7 +1165,7 @@ impl CapabilityMatrix {
             ));
         }
         for rule in &sheet.rules {
-            self.check_rule(rule)?;
+            self.check_rule_with_selector_mode(rule, selector_mode)?;
         }
         Ok(())
     }

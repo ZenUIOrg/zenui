@@ -1076,6 +1076,108 @@ pub(crate) fn has_forbidden_prelude_tokens(tokens: &[SpannedToken]) -> bool {
     has_unbalanced_or_forbidden_tokens(tokens, true)
 }
 
+/// 校验同候选变体链的跨变体选择器组合，杜绝在 `CURRENT` 下将组合符或 `:has()` 注入后续任意变体的 `:has(...)`/`:not(...)`。
+pub(crate) fn check_variant_chain_selector_composition(
+    variants: &[Variant],
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    if matrix.profile() == zenui_style::cascade::CapabilityProfile::FullCascade {
+        return Ok(());
+    }
+    let (mut seen_combinator, mut seen_has) = (false, false);
+    for variant in variants {
+        if let Variant::Arbitrary { selector, relative } = variant {
+            if *relative {
+                seen_combinator = true;
+                continue;
+            }
+            let trimmed = zenui_css::lexer::trim_css_ascii_ws(selector);
+            if !trimmed.starts_with('@')
+                && let Ok(list) =
+                    zenui_css::selector::parse_selector_list_restricted_with_nesting(trimmed)
+            {
+                let (in_has, in_not, adds_comb, adds_has) = inspect_arbitrary_variant_flags(&list);
+                if seen_combinator && (in_has || in_not) {
+                    return Err(CapabilityError::new(
+                        selector.clone(),
+                        CapabilityStatus::Unsupported {
+                            reason: "arbitrary variant cannot nest a combinator-producing variant inside `:has(...)` or `:not(...)` under `CapabilityMatrix::CURRENT`",
+                            suggestion: "keep combinators outside `:has(...)`/`:not(...)` or use bounded `:has(.a)` / `:has(> .a)` / `:has(+ .a)`",
+                        },
+                    ));
+                }
+                if seen_has && in_has {
+                    return Err(CapabilityError::new(
+                        selector.clone(),
+                        CapabilityStatus::Unsupported {
+                            reason: "arbitrary variant cannot nest `:has(...)` inside `:has(...)` under `CapabilityMatrix::CURRENT`",
+                            suggestion: "avoid nesting `:has(...)` variants inside another `:has(&)` arbitrary variant",
+                        },
+                    ));
+                }
+                seen_combinator |= adds_comb;
+                seen_has |= adds_has;
+            }
+            continue;
+        }
+        match variant {
+            Variant::Static { root } if root == "*" || root == "**" => seen_combinator = true,
+            Variant::Compound { root, .. } | Variant::Functional { root, .. } => {
+                match root.as_str() {
+                    "group" | "peer" | "in" => seen_combinator = true,
+                    "has" => seen_has = true,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn inspect_arbitrary_variant_flags(
+    list: &zenui_css::selector::SelectorList,
+) -> (bool, bool, bool, bool) {
+    use zenui_css::selector::{ComplexSelector, PseudoClass, SimpleSelector};
+    let (mut nest_has, mut nest_not, mut adds_comb, mut adds_has) = (false, false, false, false);
+    for top in &list.selectors {
+        adds_comb |= !top.tail.is_empty();
+        let mut branch_has_nesting = false;
+        let mut stack: Vec<(&ComplexSelector, bool, bool)> = vec![(top, false, false)];
+        while let Some((complex, in_has, in_not)) = stack.pop() {
+            for compound in
+                std::iter::once(&complex.head).chain(complex.tail.iter().map(|(_, c)| c))
+            {
+                for simple in &compound.simples {
+                    match simple {
+                        SimpleSelector::Nesting => {
+                            branch_has_nesting = true;
+                            nest_has |= in_has;
+                            nest_not |= in_not;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
+                            adds_has = true;
+                            stack.extend(rels.iter().map(|r| (&r.selector, true, in_not)));
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::Not(inners)) => {
+                            stack.extend(inners.iter().map(|i| (i, in_has, true)));
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(inners) | PseudoClass::Where(inners),
+                        ) => {
+                            stack.extend(inners.iter().map(|i| (i, in_has, in_not)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // 无 `&` 的任意变体（如 `[.a]`）会被 Tailwind 下沉为 `& .a` 隐式后代组合符。
+        adds_comb |= !branch_has_nesting;
+    }
+    (nest_has, nest_not, adds_comb, adds_has)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

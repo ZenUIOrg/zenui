@@ -204,3 +204,143 @@ fn tailwind_3d_transform_and_box_decoration_utilities_lower_and_resolve_full_cas
     assert_eq!(c3[0].property, "box-decoration-break");
     assert!(c3[0].completely_shadowed);
 }
+
+#[test]
+fn current_blocks_compound_arbitrary_selector_bypasses_while_keeping_valid_variants() {
+    use std::sync::Arc;
+    use zenui_style::cascade::{
+        CapabilityError, CapabilityStatus, ElementTree, Environment, Facts, Inherited, NodeFacts,
+        Resolve, ResolveError, StyleLayers,
+    };
+
+    // 1. Compound arbitrary variants injecting combinators or nested `:has()` into `:has(...)`/`:not(...)`
+    //    must fail BOTH `compile_checked` and `lower_candidates_checked` under CURRENT.
+    for bypass in [
+        "[&_>_view]:[view:has(&)]:flex",
+        "[&_~_view]:[view:has(&)]:flex",
+        "[&_>_view]:[view:not(&)]:flex",
+        "[&_>_view]:[view:has(>&)]:flex",
+        "[&_>_view]:[view:has(&,_text)]:flex",
+        "[&_view]:[view:has(&)]:flex",
+        "[&_+_view]:[view:has(&)]:flex",
+        "in-[.a]:[:has(&)]:flex",
+        "group-hover:[view:has(&)]:flex",
+        "has-[view]:[view:has(&)]:flex",
+    ] {
+        let mut ds = DesignSystem::new();
+        let comp_err = ds
+            .compile_checked(bypass, CapabilityMatrix::CURRENT)
+            .expect_err("compile_checked must reject compound arbitrary bypass");
+        assert!(
+            matches!(comp_err.status, CapabilityStatus::Unsupported { .. }),
+            "compile_checked(`{bypass}`) expected Unsupported, got {comp_err:?}"
+        );
+        let lower_err = ds
+            .lower_candidates_checked(&[bypass], CapabilityMatrix::CURRENT)
+            .expect_err("lower_candidates_checked must reject compound arbitrary bypass");
+        assert!(
+            matches!(
+                lower_err,
+                crate::lower::LowerError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
+            ),
+            "lower_candidates_checked(`{bypass}`) expected LowerError::Capability(Unsupported), got {lower_err:?}"
+        );
+        // Same candidates continue to lower cleanly under FULL_CASCADE.
+        assert!(
+            ds.lower_candidates(&[bypass]).is_ok(),
+            "`{bypass}` must still lower in FULL_CASCADE"
+        );
+    }
+
+    // 2. Legitimate CURRENT Tailwind variants pass `compile_checked`, `lower_candidates_checked`, and resolve.
+    let valid_variants = [
+        "*:flex",
+        "**:flex",
+        "group-hover:flex",
+        "peer-checked:flex",
+        "in-[.card]:flex",
+        "ltr:flex",
+        "rtl:flex",
+        "inert:flex",
+        "not-ltr:flex",
+        "not-rtl:flex",
+        "not-inert:flex",
+        "has-ltr:flex",
+        "has-rtl:flex",
+        "has-inert:flex",
+        "has-[>text]:flex",
+        "has-[+text]:flex",
+        "not-has-[>text]:flex",
+        "[&_>_view]:[&:has(text)]:flex",
+        "[view:has(&)]:[&_>_view]:flex",
+        "hover:[view:has(&)]:flex",
+        "has-[view]:[&:has(text)]:flex",
+    ];
+    let mut ds = DesignSystem::new();
+    for cand in valid_variants {
+        assert!(
+            ds.compile_checked(cand, CapabilityMatrix::CURRENT)
+                .expect("valid CURRENT candidate must compile")
+                .is_some(),
+            "`{cand}` must remain compiled in CURRENT"
+        );
+    }
+    let lowered = ds
+        .lower_candidates_checked(&valid_variants, CapabilityMatrix::CURRENT)
+        .expect("all valid CURRENT Tailwind variants must lower cleanly");
+
+    let cur_env = Environment::new();
+    let mut tree = ElementTree::new();
+    let root = tree
+        .add_node(None, NodeFacts::new("view").with_class("card"))
+        .unwrap();
+    let target = tree
+        .add_node(
+            Some(root),
+            NodeFacts::new("view")
+                .with_class("in-[.card]:flex")
+                .with_class("has-[>text]:flex"),
+        )
+        .unwrap();
+    let _child_text = tree.add_node(Some(target), NodeFacts::new("text")).unwrap();
+    let facts = Facts::in_tree(Arc::new(tree), target);
+    let tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&lowered.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("CURRENT-checked lowered sheet must resolve under Environment::new()");
+    assert_eq!(tr.computed_value("display"), "flex");
+
+    // 3. Unchecked `lower_candidates` (FULL_CASCADE) sheet carrying `:is()` combinators fails Strict check
+    //    when resolved under `Environment::new()`, proving `checked_current` is required.
+    let unchecked = ds
+        .lower_candidates(&["group-hover:flex"])
+        .expect("FULL_CASCADE lower");
+    let err = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&unchecked.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect_err("unchecked FULL_CASCADE lowered sheet must fail Strict CURRENT resolve");
+    assert!(matches!(
+        err,
+        ResolveError::Capability(CapabilityError {
+            status: CapabilityStatus::Unsupported { .. },
+            ..
+        })
+    ));
+}

@@ -1217,3 +1217,275 @@ fn compact_value_preserves_non_integer_lexemes_across_current_and_full_cascade()
     .expect("z-index: calc(2.0) passes CURRENT");
     assert_eq!(ok_calc.computed_value("z-index"), "2");
 }
+
+#[test]
+fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() {
+    use super::{CapabilityError, ElementTree, ResolveError, SheetBuilder, SheetParseError};
+    use std::sync::Arc;
+
+    let cur_env = Environment::new();
+    let mut tree = ElementTree::new();
+    let root = tree.add_node(None, NodeFacts::new("view")).unwrap();
+    let host = tree
+        .add_node(
+            Some(root),
+            NodeFacts::new("view")
+                .with_class("host")
+                .with_class("a")
+                .with_attr("lang", "en-US")
+                .with_attr("data-x", "EN"),
+        )
+        .unwrap();
+    let child = tree
+        .add_node(Some(host), NodeFacts::new("text").with_class("child"))
+        .unwrap();
+    let _grandchild = tree
+        .add_node(Some(child), NodeFacts::new("view").with_class("b"))
+        .unwrap();
+    let _adj = tree
+        .add_node(Some(root), NodeFacts::new("text").with_class("adj"))
+        .unwrap();
+    let _later = tree
+        .add_node(Some(root), NodeFacts::new("view").with_class("later"))
+        .unwrap();
+    let facts = Facts::in_tree(Arc::new(tree), host);
+
+    // 1. Every `SelectorProfile::Restricted` structural exclusion fails closed on unchecked FULL_CASCADE sheets.
+    for css in [
+        r#"view.host[lang|="en"] { color: rgb(255, 0, 0); }"#,
+        "view.host:has(~ .later) { color: rgb(255, 0, 0); }",
+        "view.host:has(text > .b) { color: rgb(255, 0, 0); }",
+        "view.host:has(.child .b) { color: rgb(255, 0, 0); }",
+        "view.host:not(view > text) { color: rgb(255, 0, 0); }",
+        "view.host:is(view > text) { color: rgb(255, 0, 0); }",
+        "view.host:where(view > text) { color: rgb(255, 0, 0); }",
+        "view.host:not(:is()) { color: rgb(255, 0, 0); }",
+        "view.host:not(:is(:bogus)) { color: rgb(255, 0, 0); }",
+        "view.host:is(.a, :where()) { color: rgb(255, 0, 0); }",
+        "view::before { view:not(&) { color: rgb(255, 0, 0); } }",
+        "view > text { .child { color: rgb(255, 0, 0); } }",
+    ] {
+        let full = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE)
+            .expect("parse FULL_CASCADE sheet");
+        let err = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&full],
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&cur_env),
+            None,
+            &cur_env,
+        )
+        .expect_err("restricted selector exclusion must fail CURRENT resolve");
+        assert!(
+            matches!(
+                err,
+                ResolveError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
+            ),
+            "`{css}` expected Unsupported CapabilityError, got {err:?}"
+        );
+    }
+
+    // Positive controls: bounded `CURRENT` selectors still match and compute values cleanly.
+    let ok_sheet = CompiledSheet::parse_css(
+        r#"
+            view.host:has(> text) { opacity: 0.5; }
+            view.host:has(+ text) { z-index: 9; }
+            view.host:has(text) { width: 40px; }
+            view.host:not(.disabled) { display: flex; }
+            view.host:is(.a, .missing) { color: rgb(10, 20, 30); }
+            view.host:where(.a, .missing) { cursor: pointer; }
+            view.host[data-x="en" i] { height: 24px; }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("valid CURRENT selectors");
+    let ok_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&ok_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("resolve valid CURRENT selectors");
+    assert_eq!(ok_tr.computed_value("opacity"), "0.5");
+    assert_eq!(ok_tr.computed_value("z-index"), "9");
+    assert_eq!(ok_tr.computed_value("width"), "40px");
+    assert_eq!(ok_tr.computed_value("display"), "flex");
+    assert_eq!(ok_tr.computed_value("color"), "rgb(10, 20, 30)");
+    assert_eq!(ok_tr.computed_value("cursor"), "pointer");
+    assert_eq!(ok_tr.computed_value("height"), "24px");
+
+    // 2. `check_lowered_selector_css` & `SheetBuilder::for_lowered_rules_with_matrix(CURRENT)` reject
+    //    unresolved `&`, `|=`, unbounded `:has()`, and complex `:not()` (without silently desugaring `&`).
+    for bad_lowered in [
+        "&",
+        "&:hover",
+        ".a &",
+        r#"view[lang|="en"]"#,
+        "view:has(~ view)",
+        "view:has(view > text)",
+        "view:not(view > text)",
+        "view:is(:where())",
+    ] {
+        assert!(
+            matches!(
+                CapabilityMatrix::CURRENT
+                    .check_lowered_selector_css(bad_lowered)
+                    .expect_err("bad lowered selector must fail")
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "check_lowered_selector_css(`{bad_lowered}`) expected Unsupported"
+        );
+        let mut sb = SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+        let err = sb
+            .push_lowered_rule(
+                0,
+                bad_lowered,
+                &[],
+                &[("display".to_owned(), "flex".to_owned(), false)],
+                None,
+            )
+            .expect_err("push_lowered_rule under CURRENT must reject bad lowered selector");
+        assert!(
+            matches!(
+                err,
+                SheetParseError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                }) | SheetParseError::Parse(_)
+            ),
+            "push_lowered_rule(`{bad_lowered}`) expected Capability/Parse error, got {err:?}"
+        );
+    }
+
+    // Valid lowered structural wrappers inside `:is()` / `:where()` continue to pass and resolve.
+    for ok_lowered in [
+        ":is(.a > *)",
+        ":is(:where(.group):hover .a)",
+        ":is(:where(.peer):hover ~ .a)",
+        r#".a:where(:dir(ltr), [dir="ltr"], [dir="ltr"] *)"#,
+        ".a:is([inert], [inert] *)",
+        ".a:not(:is([inert], [inert] *))",
+        ".a:has(:is([inert], [inert] *))",
+        ".a:has(> text)",
+        ".a:has(+ text)",
+    ] {
+        CapabilityMatrix::CURRENT
+            .check_lowered_selector_css(ok_lowered)
+            .expect("valid lowered selector must pass");
+        let mut sb = SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+        let surviving = sb
+            .push_lowered_rule(
+                0,
+                ok_lowered,
+                &[],
+                &[("display".to_owned(), "flex".to_owned(), false)],
+                None,
+            )
+            .expect("push_lowered_rule must accept valid lowered wrapper");
+        assert_eq!(surviving, vec![0]);
+        let sheet = sb.build();
+        Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&cur_env),
+            None,
+            &cur_env,
+        )
+        .expect("resolved lowered CURRENT sheet must succeed");
+    }
+
+    // 3. `@keyframes` dead/live/invalid `@supports` & `@media` parity on unchecked FULL_CASCADE sheets.
+    let dead_kf = CompiledSheet::parse_css(
+        r#"
+            @supports (display: block) {
+                @keyframes dead { from { opacity: 0; } to { opacity: 1; } }
+            }
+            view { color: rgb(1, 2, 3); }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("dead kf sheet");
+    let dead_kf_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&dead_kf],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("dead @supports @keyframes must be skipped in CURRENT resolve");
+    assert_eq!(dead_kf_tr.computed_value("color"), "rgb(1, 2, 3)");
+
+    let dead_then_live_kf = CompiledSheet::parse_css(
+        r#"
+            @supports (display: block) { @keyframes dead { from { opacity: 0; } } }
+            @keyframes live { from { opacity: 0; } to { opacity: 1; } }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("dead then live kf");
+    let live_err = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&dead_then_live_kf],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect_err("live @keyframes after dead @supports must still fail");
+    assert!(matches!(
+        live_err,
+        ResolveError::Capability(CapabilityError {
+            ref target,
+            status: CapabilityStatus::Deferred { step: "S06", .. },
+        }) if target == "@keyframes live"
+    ));
+
+    for bad_kf_cond in [
+        "@supports font-tech(color-colrv1) { @keyframes k { from { opacity: 0; } } }",
+        "@supports (display: block) { @supports font-tech(color-colrv1) { @keyframes k { from { opacity: 0; } } } }",
+        "@supports (display: flex) { @media print { @keyframes k { from { opacity: 0; } } } }",
+        "@supports (display: block) { @layer a; } view { color: red; }",
+    ] {
+        let sheet = CompiledSheet::parse_css(bad_kf_cond, CapabilityMatrix::FULL_CASCADE)
+            .expect("parse cond kf/layer sheet");
+        let err = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&cur_env),
+            None,
+            &cur_env,
+        )
+        .expect_err("disallowed condition/layer must fail CURRENT resolve");
+        assert!(
+            matches!(
+                err,
+                ResolveError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
+            ),
+            "`{bad_kf_cond}` expected Unsupported, got {err:?}"
+        );
+    }
+}

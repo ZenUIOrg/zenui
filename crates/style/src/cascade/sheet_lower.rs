@@ -19,6 +19,7 @@ use zenui_css::parser::{
 use zenui_css::selector::{SelectorProfile, parse_selector_list, parse_selector_list_unforgiving};
 
 use super::super::CapabilityStatus;
+use super::super::capability::SelectorCheckMode;
 use super::{
     CapabilityError, CapabilityProfile, CompiledPropertyRule, CompiledRule, SheetBuilder,
     SheetParseError, convert_property_rule,
@@ -218,9 +219,7 @@ impl SheetBuilder {
                 return Ok(Vec::new());
             }
         };
-        let parsed_sel = if self.selector_profile == SelectorProfile::FullCascade
-            || self.allow_lowered_selectors
-        {
+        let parsed_sel = if self.selector_profile == SelectorProfile::FullCascade {
             match desugar_top_level_selector(raw_sel) {
                 Ok(Some(live)) => live,
                 Ok(None) => {
@@ -266,7 +265,13 @@ impl SheetBuilder {
                 layer_order: Vec::new(),
                 layer_decls: pending_layer_decls.clone(),
             };
-            self.matrix.check_and_prune_sheet(&mut probe)?;
+            let sel_mode = if self.allow_lowered_selectors {
+                SelectorCheckMode::Lowered
+            } else {
+                SelectorCheckMode::Strict
+            };
+            self.matrix
+                .check_and_prune_sheet_with_selector_mode(&mut probe, sel_mode)?;
             if probe.rules.is_empty() {
                 return Ok(Vec::new());
             }

@@ -29,6 +29,7 @@ use crate::utility_capability::{
     format_raw_supports_for_expansion, lower_variant_at_rule, prune_inactive_supports_ast,
     split_at_rule_qe, variant_supports_active, variant_wraps_at_rule,
 };
+use crate::utility_capability_slots::check_variant_chain_selector_composition;
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
 pub const MAX_CACHED_VARIANTS: usize = 65_536;
@@ -197,6 +198,7 @@ impl CompiledCandidate {
                 check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
             }
         }
+        check_variant_chain_selector_composition(&self.candidate.variants, matrix)?;
         for emission in &self.emissions {
             check_ast_nodes_capability(&emission.nodes, matrix, has_dynamic_variant)?;
             check_utility_data_type_hints(&self.candidate.utility, &emission.nodes)?;
