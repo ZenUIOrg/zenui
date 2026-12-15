@@ -827,3 +827,393 @@ fn full_cascade_capability_status_and_checks_match_supports_and_stay_tolerant_fo
     assert_eq!(tr.computed_value("color"), "rgb(255, 0, 0)");
     assert_eq!(tr.computed_value("display"), "inline");
 }
+
+#[test]
+fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp() {
+    use super::{CapabilityError, PseudoStateFlags, ResolveError};
+    let env = Environment::new();
+    let base = CompiledSheet::parse_css(
+        "view { display: flex; flex: 1; color: rgb(0, 128, 0); border-color: rgb(255, 0, 0); border-radius: 8px; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("base sheet");
+    let facts = Facts::standalone(
+        NodeFacts::new("view")
+            .with_attr("data-w", "120")
+            .with_attr("lang", "en")
+            .with_states(PseudoStateFlags::HOVER.union(PseudoStateFlags::STARTING_STYLE)),
+    );
+
+    // 1. Deferred/Unsupported `var()` and `attr()` declarations never short-circuit under CURRENT.
+    for (decl_css, expected_step) in [
+        ("inline-size: var(--w, 123px)", Some("S02")),
+        ("overflow-inline: var(--o, hidden)", Some("S02")),
+        ("all: var(--a, unset)", Some("S07")),
+        ("flex-basis: var(--missing)", Some("S02")),
+        ("border-top-color: var(--missing)", Some("S03")),
+        ("border-top-left-radius: var(--missing)", Some("S03")),
+        ("border-top: var(--b, 1px solid blue)", Some("S03")),
+        ("font: var(--f, 12px sans-serif)", Some("S03")),
+        ("direction: var(--d, rtl)", Some("S02")),
+        (
+            "animation: var(--evil, spin 1s linear infinite)",
+            Some("S06"),
+        ),
+        ("animation: spin 1s linear infinite", Some("S06")),
+        ("width: attr(data-w type(<length>), 20px)", None),
+        ("width: attr(data-w px)", None),
+    ] {
+        // Via `Decl::parse_inline` -> `InlineDecl::from_decl`
+        let inline: Vec<super::InlineDecl> = super::Decl::parse_inline(decl_css)
+            .expect("parse inline")
+            .into_iter()
+            .map(super::InlineDecl::from_decl)
+            .collect();
+        let inline_err = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                base: &[&base],
+                inline: &inline,
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect_err("unchecked inline decl must fail CURRENT resolve");
+        match expected_step {
+            None => assert!(
+                matches!(
+                    inline_err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Unsupported { .. },
+                        ..
+                    })
+                ),
+                "inline `{decl_css}` expected Unsupported, got {inline_err:?}"
+            ),
+            Some(step) => assert!(
+                matches!(
+                    inline_err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Deferred { step: got, .. },
+                        ..
+                    }) if got == step
+                ),
+                "inline `{decl_css}` expected Deferred({step}), got {inline_err:?}"
+            ),
+        }
+
+        // Via `FULL_CASCADE` sheet resolved under `Environment::new()`
+        let full_sheet = CompiledSheet::parse_css(
+            &format!("view {{ {decl_css}; }}"),
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("parse FULL_CASCADE sheet");
+        let sheet_err = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                base: &[&base],
+                utilities: &[&full_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect_err("unchecked FULL_CASCADE sheet decl must fail CURRENT resolve");
+        match expected_step {
+            None => assert!(
+                matches!(
+                    sheet_err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Unsupported { .. },
+                        ..
+                    })
+                ),
+                "sheet `{decl_css}` expected Unsupported, got {sheet_err:?}"
+            ),
+            Some(step) => assert!(
+                matches!(
+                    sheet_err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Deferred { step: got, .. },
+                        ..
+                    }) if got == step
+                ),
+                "sheet `{decl_css}` expected Deferred({step}), got {sheet_err:?}"
+            ),
+        }
+    }
+
+    // 2. Sheet-level FULL_CASCADE constructs (layers, conditions, selectors, keyframes, @property) fail closed.
+    for (css, expected_step) in [
+        ("@layer a { view { color: red; } }", None),
+        ("@starting-style { view { opacity: 0.5; } }", Some("S06")),
+        ("@media print { view { color: red; } }", None),
+        (
+            "@media (display-mode: browser) { view { color: red; } }",
+            None,
+        ),
+        ("@media (monochrome: 0) { view { color: red; } }", None),
+        (
+            "@supports font-tech(color-colrv1) { view { color: red; } }",
+            None,
+        ),
+        ("view::before { color: red; }", Some("S03")),
+        ("view:visited { color: red; }", None),
+        ("div { color: red; }", None),
+        ("*|view:lang(en) { color: red; }", None),
+        ("view:hover { container-type: inline-size; }", None),
+        (
+            "@keyframes pulse { from { opacity: 0; } to { opacity: 1; } }",
+            Some("S06"),
+        ),
+        (
+            "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: rotateX(45deg); }",
+            None,
+        ),
+        (
+            "@layer a { @property --p { syntax: \"*\"; inherits: false; } }",
+            None,
+        ),
+        ("@container style(--x: 1) { view { color: red; } }", None),
+    ] {
+        let full = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE)
+            .expect("FULL_CASCADE parse");
+        let err = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&full],
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect_err("FULL_CASCADE construct must fail CURRENT resolve");
+        match expected_step {
+            None => assert!(
+                matches!(
+                    err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Unsupported { .. },
+                        ..
+                    })
+                ),
+                "`{css}` expected Unsupported, got {err:?}"
+            ),
+            Some(step) => assert!(
+                matches!(
+                    err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Deferred { step: got, .. },
+                        ..
+                    }) if got == step
+                ),
+                "`{css}` expected Deferred({step}), got {err:?}"
+            ),
+        }
+    }
+
+    // 3. Valid dead `@supports` branch in a FULL_CASCADE sheet behaves identically to `parse_css(..., CURRENT)`.
+    let dead_supports = CompiledSheet::parse_css(
+        "@supports (display: block) { view::before { color: red; } } view { color: rgb(1, 2, 3); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("dead supports sheet");
+    let dead_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&dead_supports],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("valid dead @supports branch must be skipped cleanly");
+    assert_eq!(dead_tr.computed_value("color"), "rgb(1, 2, 3)");
+
+    // 4. Legacy typed `Property::LineClamp` never silently drops under CURRENT (returns explicit Deferred S03),
+    //    while `Property::Animation(Spin)` continues to pass under CURRENT and `LineClamp` works in FULL_CASCADE.
+    let clamp_inline = [super::InlineDecl::new(
+        crate::Property::LineClamp,
+        crate::StyleValue::LineClamp(3),
+    )];
+    let clamp_err = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            inline: &clamp_inline,
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect_err("legacy Property::LineClamp must not silently drop under CURRENT");
+    assert!(matches!(
+        clamp_err,
+        ResolveError::Capability(CapabilityError {
+            status: CapabilityStatus::Deferred { step: "S03", .. },
+            ..
+        })
+    ));
+    let full_env = Environment::full_cascade();
+    let clamp_full = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            inline: &clamp_inline,
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&full_env),
+        None,
+        &full_env,
+    )
+    .expect("legacy Property::LineClamp resolves under FULL_CASCADE");
+    assert_eq!(clamp_full.style.text.line_clamp, 3);
+
+    let spin_inline = [super::InlineDecl::new(
+        crate::Property::Animation,
+        crate::StyleValue::Animation(crate::LoopAnimation::Spin),
+    )];
+    let spin_cur = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            inline: &spin_inline,
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("legacy Property::Animation(Spin) must continue to pass CURRENT");
+    assert_eq!(spin_cur.computed_value("animation-name"), "spin");
+}
+
+#[test]
+fn compact_value_preserves_non_integer_lexemes_across_current_and_full_cascade() {
+    use super::{CapabilityError, ResolveError};
+    let cur_env = Environment::new();
+    let full_env = Environment::full_cascade();
+    let facts = Facts::standalone(NodeFacts::new("view"));
+    let base = CompiledSheet::parse_css(
+        "view { z-index: 7; grid-template-columns: repeat(3, 1fr); grid-column: 1 / 4; transition-timing-function: ease-in; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("base sheet");
+
+    for bad_decl in [
+        "z-index: 2.0",
+        "z-index: 1e2",
+        "grid-template-columns: repeat(2.0, 1fr)",
+        "grid-column: 1.0 / 2",
+        "grid-column: span 2.0",
+        "transition-timing-function: steps(2.0)",
+    ] {
+        let inline: Vec<super::InlineDecl> = super::Decl::parse_inline(bad_decl)
+            .expect("parse bad integer lexeme")
+            .into_iter()
+            .map(super::InlineDecl::from_decl)
+            .collect();
+        let cur_err = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                base: &[&base],
+                inline: &inline,
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&cur_env),
+            None,
+            &cur_env,
+        )
+        .expect_err("non-integer float lexeme must fail CURRENT");
+        assert!(
+            matches!(
+                cur_err,
+                ResolveError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
+            ),
+            "`{bad_decl}` expected Unsupported under CURRENT, got {cur_err:?}"
+        );
+
+        // In FULL_CASCADE, invalid `<integer>` lexeme is dropped pre-cascade so base survives.
+        let full_tr = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                base: &[&base],
+                inline: &inline,
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &Inherited::root(&full_env),
+            None,
+            &full_env,
+        )
+        .expect("resolve under FULL_CASCADE");
+        assert_eq!(full_tr.computed_value("z-index"), "7", "`{bad_decl}`");
+        assert_eq!(
+            full_tr.computed_value("grid-template-columns"),
+            "repeat(3, 1fr)",
+            "`{bad_decl}`"
+        );
+        assert_eq!(
+            full_tr.computed_value("grid-column-start"),
+            "1",
+            "`{bad_decl}`"
+        );
+        assert_eq!(
+            full_tr.computed_value("grid-column-end"),
+            "4",
+            "`{bad_decl}`"
+        );
+        assert_eq!(
+            full_tr.computed_value("transition-timing-function"),
+            "ease-in",
+            "`{bad_decl}`"
+        );
+    }
+
+    // Valid integer tokens & `calc(2.0)` continue to succeed cleanly in both profiles.
+    let valid_inline: Vec<super::InlineDecl> = super::Decl::parse_inline(
+        "z-index: 2; grid-template-columns: repeat(2, 1fr); grid-column: 1 / -1;",
+    )
+    .expect("valid integer inline")
+    .into_iter()
+    .map(super::InlineDecl::from_decl)
+    .collect();
+    let ok_cur = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            inline: &valid_inline,
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("valid integers pass CURRENT");
+    assert_eq!(ok_cur.computed_value("z-index"), "2");
+    assert_eq!(
+        ok_cur.computed_value("grid-template-columns"),
+        "repeat(2, 1fr)"
+    );
+    let calc_int: Vec<super::InlineDecl> = super::Decl::parse_inline("z-index: calc(2.0)")
+        .expect("calc(2.0)")
+        .into_iter()
+        .map(super::InlineDecl::from_decl)
+        .collect();
+    let ok_calc = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            inline: &calc_int,
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("z-index: calc(2.0) passes CURRENT");
+    assert_eq!(ok_calc.computed_value("z-index"), "2");
+}

@@ -2,7 +2,10 @@
 
 use std::borrow::Cow;
 
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CalcExpr, CalcMathArg, CssColor, CssValue};
+
+use super::property::StandardProperty;
 
 pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
     match val {
@@ -209,4 +212,44 @@ pub(crate) fn extract_custom_ident_excluding<'a>(
         return None;
     }
     Some(text)
+}
+
+/// 判断标准属性是否对原始 `<integer>` 词法敏感且当前原文包含非整数数字记号（如 `2.0`、`1e2`）。
+///
+/// 正常整数与普通属性命中字节快路径零分词开销；仅当上述 21 个严格整数敏感属性出现非整数数字词素时
+/// 跳过紧凑 `Value` 压缩并保留原始文本，防止回序列化把 `2.0` 抹平为 `2` 绕过整数校验。
+pub(crate) fn needs_raw_lexeme_preservation(prop: StandardProperty, raw: &str) -> bool {
+    use StandardProperty as P;
+    let integer_sensitive = matches!(
+        prop,
+        P::ZIndex
+            | P::Order
+            | P::ColumnCount
+            | P::Columns
+            | P::WebkitLineClamp
+            | P::GridColumn
+            | P::GridRow
+            | P::GridArea
+            | P::GridColumnStart
+            | P::GridColumnEnd
+            | P::GridRowStart
+            | P::GridRowEnd
+            | P::GridTemplateColumns
+            | P::GridTemplateRows
+            | P::GridTemplate
+            | P::Grid
+            | P::TransitionTimingFunction
+            | P::Transition
+            | P::AnimationTimingFunction
+            | P::Animation
+            | P::FontFeatureSettings
+    );
+    if !integer_sensitive || !raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+        return false;
+    }
+    tokenize(raw).is_ok_and(|tokens| {
+        tokens
+            .iter()
+            .any(|t| matches!(t.token, CssToken::Number { is_int: false, .. }))
+    })
 }

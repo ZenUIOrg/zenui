@@ -30,7 +30,7 @@ use super::resolve_current_color::{
     format_color_preserving_current_color,
 };
 use super::resolve_custom::reparse_substituted_value;
-use super::sheet::PropertySyntax;
+use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::shorthand::serialize_css_value_raw;
 use super::value::{css_value_contains_attr, css_value_contains_var};
 
@@ -846,6 +846,166 @@ pub(crate) fn is_valid_full_cascade_property_rule(rule: &PropertyRule) -> bool {
     }
 }
 
+fn public_syntax_to_parsed(syntax: &PropertySyntax) -> Option<ParsedPropertySyntax> {
+    if *syntax == PropertySyntax::Universal {
+        return Some(ParsedPropertySyntax::Universal);
+    }
+    let mut components = Vec::new();
+    let mut stack = vec![syntax];
+    while let Some(node) = stack.pop() {
+        match node {
+            PropertySyntax::Union(branches) => {
+                for branch in branches.iter().rev() {
+                    stack.push(branch);
+                }
+            }
+            PropertySyntax::Multiplier(inner, sep) => {
+                let multiplier = match sep {
+                    '+' => SyntaxMultiplier::Plus,
+                    '#' => SyntaxMultiplier::Hash,
+                    _ => return None,
+                };
+                let data_type = public_atom_to_data_type(inner)?;
+                components.push(SyntaxComponent {
+                    data_type,
+                    multiplier,
+                });
+            }
+            PropertySyntax::Universal => return None,
+            atom => {
+                let data_type = public_atom_to_data_type(atom)?;
+                components.push(SyntaxComponent {
+                    data_type,
+                    multiplier: SyntaxMultiplier::Single,
+                });
+            }
+        }
+    }
+    if components.is_empty() {
+        None
+    } else {
+        Some(ParsedPropertySyntax::Components(components))
+    }
+}
+
+fn check_parsed_syntax_initial_value(
+    target: &str,
+    syntax_desc: &str,
+    parsed_syntax: &ParsedPropertySyntax,
+    initial_value: Option<&str>,
+) -> Result<(), CapabilityError> {
+    match parsed_syntax {
+        ParsedPropertySyntax::Universal => {
+            if let Some(raw_init) = initial_value
+                && !is_valid_universal_initial_value(raw_init)
+            {
+                return Err(CapabilityError::new(
+                    format!("{target} (initial-value: {raw_init})"),
+                    CapabilityStatus::Unsupported {
+                        reason: "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords",
+                        suggestion: "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`",
+                    },
+                ));
+            }
+            Ok(())
+        }
+        ParsedPropertySyntax::Components(components) => {
+            let Some(raw_init) = initial_value else {
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "typed `@property` registrations (non-`*` syntax) require an `initial-value`",
+                        suggestion: "add a computationally independent `initial-value` matching `syntax`",
+                    },
+                ));
+            };
+            let parsed_val = parse_value(raw_init).map_err(|_| {
+                CapabilityError::new(
+                    format!("{target} (initial-value: {raw_init})"),
+                    CapabilityStatus::Unsupported {
+                        reason: "malformed `@property initial-value`",
+                        suggestion: "provide a valid CSS value matching the declared `syntax`",
+                    },
+                )
+            })?;
+            if !is_computationally_independent(&parsed_val) {
+                return Err(CapabilityError::new(
+                    format!("{target} (initial-value: {raw_init})"),
+                    CapabilityStatus::Unsupported {
+                        reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)",
+                        suggestion: "use an absolute length (e.g. `0px`), color, percentage, number, or keyword",
+                    },
+                ));
+            }
+            if !components
+                .iter()
+                .any(|comp| matches_syntax_component(comp, &parsed_val, raw_init, false, false))
+            {
+                let matches_any_transform = components.iter().any(|comp| {
+                    matches_transform_component_with(comp, &parsed_val, is_any_transform_fn)
+                });
+                if matches_any_transform
+                    && value_contains_transform_kind(&parsed_val, is_3d_transform_fn)
+                {
+                    return Err(CapabilityError::new(
+                        format!("{target} (syntax: {syntax_desc}, initial-value: {raw_init})"),
+                        CapabilityStatus::Unsupported {
+                            reason: "3D transforms are outside ZenUI's 2D paint transform model",
+                            suggestion: "use 2D `translate`, `scale`, or `rotate`",
+                        },
+                    ));
+                }
+                let matches_2d_transform = components.iter().any(|comp| {
+                    matches_transform_component_with(comp, &parsed_val, is_any_2d_transform_fn)
+                });
+                if matches_2d_transform
+                    && value_contains_transform_kind(&parsed_val, is_s03_2d_transform_fn)
+                {
+                    return Err(CapabilityError::new(
+                        format!("{target} (syntax: {syntax_desc}, initial-value: {raw_init})"),
+                        CapabilityStatus::Deferred {
+                            step: "S03",
+                            reason: "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                            suggestion: Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                        },
+                    ));
+                }
+                return Err(CapabilityError::new(
+                    format!("{target} (syntax: {syntax_desc}, initial-value: {raw_init})"),
+                    CapabilityStatus::Unsupported {
+                        reason: "`@property initial-value` does not match the declared `syntax`",
+                        suggestion: "ensure `initial-value` conforms to one of the types listed in `syntax`",
+                    },
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 在 `CURRENT` resolve 入口复核未经 `CURRENT` 审核样式表中的已编译 `@property` 注册。
+pub(super) fn check_registered_property_for_current(
+    prop: &RegisteredProperty,
+) -> Result<(), CapabilityError> {
+    let target = format!("@property {}", prop.name.as_str());
+    let Some(parsed_syntax) = public_syntax_to_parsed(&prop.syntax) else {
+        return Err(CapabilityError::new(
+            format!("{target} (syntax: {:?})", prop.syntax),
+            CapabilityStatus::Unsupported {
+                reason: "invalid CSS `@property` `syntax` definition",
+                suggestion: "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components",
+            },
+        ));
+    };
+    let syntax_desc = format!("{:?}", prop.syntax);
+    check_parsed_syntax_initial_value(
+        &target,
+        &syntax_desc,
+        &parsed_syntax,
+        prop.initial_value.as_deref(),
+    )
+}
+
 /// 按 CSS Properties & Values API Level 1 与 S01 能力边界校验 `@property` 规则。
 pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityError> {
     let target = format!("@property {}", rule.name);
@@ -885,93 +1045,13 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
             },
         ));
     };
-    match parsed_syntax {
-        ParsedPropertySyntax::Universal => {
-            if let Some(raw_init) = rule.initial_value.as_deref()
-                && !is_valid_universal_initial_value(raw_init)
-            {
-                return Err(CapabilityError::new(
-                    format!("{target} (initial-value: {raw_init})"),
-                    CapabilityStatus::Unsupported {
-                        reason: "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords",
-                        suggestion: "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`",
-                    },
-                ));
-            }
-            Ok(())
-        }
-        ParsedPropertySyntax::Components(components) => {
-            let Some(raw_init) = rule.initial_value.as_deref() else {
-                return Err(CapabilityError::new(
-                    target,
-                    CapabilityStatus::Unsupported {
-                        reason: "typed `@property` registrations (non-`*` syntax) require an `initial-value`",
-                        suggestion: "add a computationally independent `initial-value` matching `syntax`",
-                    },
-                ));
-            };
-            let parsed_val = parse_value(raw_init).map_err(|_| {
-                CapabilityError::new(
-                    format!("{target} (initial-value: {raw_init})"),
-                    CapabilityStatus::Unsupported {
-                        reason: "malformed `@property initial-value`",
-                        suggestion: "provide a valid CSS value matching the declared `syntax`",
-                    },
-                )
-            })?;
-            if !is_computationally_independent(&parsed_val) {
-                return Err(CapabilityError::new(
-                    format!("{target} (initial-value: {raw_init})"),
-                    CapabilityStatus::Unsupported {
-                        reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)",
-                        suggestion: "use an absolute length (e.g. `0px`), color, percentage, number, or keyword",
-                    },
-                ));
-            }
-            if !components
-                .iter()
-                .any(|comp| matches_syntax_component(comp, &parsed_val, raw_init, false, false))
-            {
-                let matches_any_transform = components.iter().any(|comp| {
-                    matches_transform_component_with(comp, &parsed_val, is_any_transform_fn)
-                });
-                if matches_any_transform
-                    && value_contains_transform_kind(&parsed_val, is_3d_transform_fn)
-                {
-                    return Err(CapabilityError::new(
-                        format!("{target} (syntax: {syntax_str:?}, initial-value: {raw_init})"),
-                        CapabilityStatus::Unsupported {
-                            reason: "3D transforms are outside ZenUI's 2D paint transform model",
-                            suggestion: "use 2D `translate`, `scale`, or `rotate`",
-                        },
-                    ));
-                }
-                let matches_2d_transform = components.iter().any(|comp| {
-                    matches_transform_component_with(comp, &parsed_val, is_any_2d_transform_fn)
-                });
-                if matches_2d_transform
-                    && value_contains_transform_kind(&parsed_val, is_s03_2d_transform_fn)
-                {
-                    return Err(CapabilityError::new(
-                        format!("{target} (syntax: {syntax_str:?}, initial-value: {raw_init})"),
-                        CapabilityStatus::Deferred {
-                            step: "S03",
-                            reason: "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                            suggestion: Some("use 2D `translate`, `scale`, or `rotate` in S01"),
-                        },
-                    ));
-                }
-                return Err(CapabilityError::new(
-                    format!("{target} (syntax: {syntax_str:?}, initial-value: {raw_init})"),
-                    CapabilityStatus::Unsupported {
-                        reason: "`@property initial-value` does not match the declared `syntax`",
-                        suggestion: "ensure `initial-value` conforms to one of the types listed in `syntax`",
-                    },
-                ));
-            }
-            Ok(())
-        }
-    }
+    let syntax_desc = format!("{syntax_str:?}");
+    check_parsed_syntax_initial_value(
+        &target,
+        &syntax_desc,
+        &parsed_syntax,
+        rule.initial_value.as_deref(),
+    )
 }
 
 /// 检测记号流中是否含仅依赖本元素 `font-size` 的字体相对长度单位（`em`/`ex`/`ch`/`cap`/`ic`）。

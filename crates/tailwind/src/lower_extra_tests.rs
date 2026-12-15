@@ -1376,3 +1376,70 @@ fn lowered_candidates_hoist_layers_after_dead_selectors_and_preserve_ast_source_
         );
     }
 }
+
+#[test]
+fn lower_candidates_checked_current_marks_checked_and_validates_hoisted_properties() {
+    use zenui_style::cascade::{CapabilityError, CapabilityStatus};
+
+    // 1. Valid CURRENT Tailwind candidates (including group/peer structural wrappers & hoisted @property)
+    //    lower through `SheetBuilder::for_lowered_rules_with_matrix(CURRENT)` and resolve under `Environment::new()`.
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates_checked(
+            &["flex", "font-[700]", "group-hover:opacity-50", "rtl:p-4"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("valid CURRENT Tailwind candidates must lower cleanly");
+    assert!(lowered.sheet.property_count() > 0);
+    let env = tailwind_theme_env(Environment::new());
+    let layers = StyleLayers {
+        utilities: &[&lowered.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(
+            NodeFacts::new("view")
+                .with_class("flex")
+                .with_class("font-[700]"),
+        ),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("CURRENT-lowered sheet must resolve cleanly under Environment::new()");
+    assert_eq!(tr.computed_value("display"), "flex");
+    assert_eq!(tr.computed_value("font-weight"), "700");
+
+    // 2. A custom utility emitting a 3D hoisted `AtRoot @property` fails `lower_candidates_checked(..., CURRENT)`
+    //    with `LowerError::Capability` instead of silently bypassing via FULL_CASCADE builder.
+    let mut ds_bad = DesignSystem::new();
+    ds_bad.register_static_utility(
+        "bad-3d-prop",
+        vec![
+            AstNode::at_root(vec![AstNode::at_rule(
+                "@property",
+                "--bad-3d",
+                vec![
+                    AstNode::decl("syntax", "\"<transform-function>\""),
+                    AstNode::decl("inherits", "false"),
+                    AstNode::decl("initial-value", "rotateX(45deg)"),
+                ],
+            )]),
+            AstNode::decl("display", "flex"),
+        ],
+    );
+    let err = ds_bad
+        .lower_candidates_checked(&["bad-3d-prop"], CapabilityMatrix::CURRENT)
+        .expect_err("3D hoisted @property must be rejected by lower_candidates_checked(CURRENT)");
+    assert!(
+        matches!(
+            err,
+            crate::lower::LowerError::Capability(CapabilityError {
+                status: CapabilityStatus::Unsupported { .. },
+                ..
+            })
+        ),
+        "expected LowerError::Capability(Unsupported), got {err:?}"
+    );
+}

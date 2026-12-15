@@ -1060,3 +1060,149 @@ fn non_at_byte_zero_variants_and_post_not_container_modifiers_match_tailwind() {
         );
     }
 }
+
+#[test]
+fn saturated_variant_cache_replays_skipped_and_unknown_candidates_identically_to_fresh() {
+    use zenui_style::cascade::{Environment, Facts, Inherited, NodeFacts, Resolve, StyleLayers};
+
+    let make_saturated = |limit: usize| -> DesignSystem {
+        let mut ds = DesignSystem::new();
+        ds.set_variant_cache_limit_for_test(limit);
+        assert!(ds.parse_variant("hover").is_some());
+        ds
+    };
+    let resolve_display = |sheet: &zenui_style::cascade::CompiledSheet,
+                           classes: &[&str],
+                           env: &Environment|
+     -> String {
+        let mut node = NodeFacts::new("view");
+        for &c in classes {
+            node = node.with_class(c);
+        }
+        Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(node),
+            &Inherited::root(env),
+            None,
+            env,
+        )
+        .expect("resolve lowered sheet")
+        .computed_value("display")
+    };
+
+    // 1. Unknown utility with overflow variant warms variant identity before valid compiled candidates.
+    let unknown_warmup = [
+        "supports-[width:calc(1px+2px)]:unknown-xyz",
+        "supports-[width:calc(1px_+_2px)]:grid",
+        "supports-[width:calc(1px+2px)]:flex",
+    ];
+    let mut fresh = DesignSystem::new();
+    let mut sat = make_saturated(1);
+    let fresh_order = fresh.get_class_order(&unknown_warmup);
+    let sat_order = sat.get_class_order(&unknown_warmup);
+    assert_eq!(sat_order, fresh_order);
+    assert_eq!(sat_order[0].1, None);
+    assert_eq!(sat_order[1].1, Some(1));
+    assert_eq!(sat_order[2].1, Some(0));
+
+    // End-to-end lowering + cascade resolution: later-ordered `grid` (rank 1) must beat `flex` (rank 0).
+    let cur_env = Environment::new();
+    let full_env = Environment::full_cascade();
+    let fresh_lowered = DesignSystem::new()
+        .lower_candidates(&unknown_warmup)
+        .expect("fresh lower");
+    let sat_lowered = make_saturated(1)
+        .lower_candidates(&unknown_warmup)
+        .expect("sat lower");
+    assert_eq!(
+        resolve_display(&sat_lowered.sheet, &unknown_warmup, &full_env),
+        "grid"
+    );
+    assert_eq!(
+        resolve_display(&sat_lowered.sheet, &unknown_warmup, &full_env),
+        resolve_display(&fresh_lowered.sheet, &unknown_warmup, &full_env)
+    );
+
+    let fresh_cur = DesignSystem::new()
+        .lower_candidates_checked(&unknown_warmup, CapabilityMatrix::CURRENT)
+        .expect("fresh checked lower");
+    let sat_cur = make_saturated(1)
+        .lower_candidates_checked(&unknown_warmup, CapabilityMatrix::CURRENT)
+        .expect("sat checked lower");
+    assert_eq!(
+        resolve_display(&sat_cur.sheet, &unknown_warmup, &cur_env),
+        "grid"
+    );
+    assert_eq!(
+        resolve_display(&sat_cur.sheet, &unknown_warmup, &cur_env),
+        resolve_display(&fresh_cur.sheet, &unknown_warmup, &cur_env)
+    );
+
+    // 2. Compound inner variant identity warmed by preceding unknown candidate.
+    let compound_warmup = [
+        "supports-[width:calc(1px+2px)]:unknown-xyz",
+        "not-supports-[width:calc(1px_+_2px)]:grid",
+        "not-supports-[width:calc(1px+2px)]:flex",
+    ];
+    assert_eq!(
+        make_saturated(1).get_class_order(&compound_warmup),
+        DesignSystem::new().get_class_order(&compound_warmup)
+    );
+
+    // 3. Right-to-left invalid-variant short-circuit must NOT warm variants to the left of the invalid variant.
+    let rtl_short_circuit = [
+        "supports-[width:calc(1px+2px)]:bogus-var:flex",
+        "supports-[width:calc(1px_+_2px)]:grid",
+        "supports-[width:calc(1px+2px)]:flex",
+    ];
+    let fresh_rtl = DesignSystem::new().get_class_order(&rtl_short_circuit);
+    let sat_rtl = make_saturated(1).get_class_order(&rtl_short_circuit);
+    assert_eq!(sat_rtl, fresh_rtl);
+    assert_eq!(sat_rtl[1].1, Some(0));
+    assert_eq!(sat_rtl[2].1, Some(1));
+
+    // 4. Dead `@supports` candidate pruned under CURRENT still warms its right-to-left parsed variants.
+    let dead_supports_warmup = [
+        "supports-[backdrop-filter:blur(4px)]:supports-[width:calc(1px+2px)]:flex",
+        "supports-[width:calc(1px_+_2px)]:grid",
+        "supports-[width:calc(1px+2px)]:flex",
+    ];
+    let fresh_checked = DesignSystem::new()
+        .compile_candidates_checked(&dead_supports_warmup, CapabilityMatrix::CURRENT)
+        .expect("fresh compile_checked");
+    let sat_checked = make_saturated(1)
+        .compile_candidates_checked(&dead_supports_warmup, CapabilityMatrix::CURRENT)
+        .expect("sat compile_checked");
+    assert_eq!(
+        sat_checked.iter().map(|e| &e.raw).collect::<Vec<_>>(),
+        fresh_checked.iter().map(|e| &e.raw).collect::<Vec<_>>()
+    );
+    let fresh_checked_lower = DesignSystem::new()
+        .lower_candidates_checked(&dead_supports_warmup, CapabilityMatrix::CURRENT)
+        .expect("fresh lower_checked");
+    let sat_checked_lower = make_saturated(1)
+        .lower_candidates_checked(&dead_supports_warmup, CapabilityMatrix::CURRENT)
+        .expect("sat lower_checked");
+    assert_eq!(
+        resolve_display(&sat_checked_lower.sheet, &dead_supports_warmup, &cur_env),
+        "grid"
+    );
+    assert_eq!(
+        resolve_display(&sat_checked_lower.sheet, &dead_supports_warmup, &cur_env),
+        resolve_display(&fresh_checked_lower.sheet, &dead_supports_warmup, &cur_env)
+    );
+
+    // 5. Mid-batch saturation where an unknown candidate fills the last persistent cache slot.
+    let mid_batch = [
+        "supports-[width:calc(1px+2px)]:unknown-xyz",
+        "supports-[width:calc(1px_+_2px)]:grid",
+        "supports-[width:calc(1px+2px)]:flex",
+    ];
+    assert_eq!(
+        make_saturated(2).get_class_order(&mid_batch),
+        DesignSystem::new().get_class_order(&mid_batch)
+    );
+}

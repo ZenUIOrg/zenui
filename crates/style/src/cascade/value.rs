@@ -597,6 +597,16 @@ impl Value {
         css: &CssValue,
         raw_value: Option<&str>,
     ) -> Result<Self, DeclInternError> {
+        if raw_value
+            .is_some_and(|raw| super::value_helpers::needs_raw_lexeme_preservation(prop, raw))
+        {
+            let id = intern_css_value(css, raw_value)?;
+            return Ok(match css {
+                CssValue::Var { .. } => Self::Var(id),
+                CssValue::Calc(_) => Self::Calc(id),
+                _ => Self::Complex(id),
+            });
+        }
         if is_color_only_property(prop) {
             match css {
                 CssValue::Color(CssColor::Named { name, .. }) => {

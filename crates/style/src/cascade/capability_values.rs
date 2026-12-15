@@ -132,21 +132,20 @@ pub(super) fn check_property_value(
         return check_s01_animation(value, raw_value);
     }
     // 在 S01 中，若 CSS 初始值本身被门禁排除（`Unsupported` 或 `Deferred`），
-    // 则会回落到初始值的 CSS-wide 关键字不得借宽关键字快路径绕过 S01 准入门禁。
+    // 则在解析期阻断静态必落入初始值的 CSS-wide 关键字（`initial`，以及 6 个非继承属性上的
+    // `unset`/`revert`）；上下文相关的 `revert-layer`、`inherit` 与继承属性 `cursor` 的
+    // `unset`/`revert` 在 resolve 期落定后按最终计算值复核。
     if let CssValue::Wide(kw) = value {
         let resets_to_initial = matches!(
             kw,
-            CssWideKeyword::Initial
-                | CssWideKeyword::Unset
-                | CssWideKeyword::Revert
-                | CssWideKeyword::RevertLayer
+            CssWideKeyword::Initial | CssWideKeyword::Unset | CssWideKeyword::Revert
         );
         match prop {
             StandardProperty::Display if resets_to_initial => {
                 return Err(unsupported(
                     prop_name,
                     raw_value,
-                    "CSS initial `display` is `inline`, which is unsupported in ZenUI S01; `initial`, `unset`, `revert`, and `revert-layer` cannot bypass the S01 display gate",
+                    "CSS initial `display` is `inline`, which is unsupported in ZenUI S01; `initial`, `unset`, and `revert` cannot bypass the S01 display gate",
                     "use `display: flex`, `display: grid`, or `display: none`",
                 ));
             }
@@ -156,7 +155,7 @@ pub(super) fn check_property_value(
                     raw_value,
                     "S02",
                     "resetting `container-type` to CSS initial `normal` lands in step S02 (S01 supports `inline-size` and `size`)",
-                    Some("use `inline-size`, `size`, or `inherit` in S01"),
+                    Some("use `inline-size`, `size`, `revert-layer`, or `inherit` in S01"),
                 ));
             }
             StandardProperty::Flex if resets_to_initial => {
@@ -165,7 +164,9 @@ pub(super) fn check_property_value(
                     raw_value,
                     "S02",
                     "resetting `flex` to CSS initial `0 1 auto` sets `flex-basis: auto`, which lands in step S02",
-                    Some("use `flex: 1`, `flex: none`, or `flex-grow`/`flex-shrink` in S01"),
+                    Some(
+                        "use `flex: 1`, `flex: none`, `revert-layer`, or `flex-grow`/`flex-shrink` in S01",
+                    ),
                 ));
             }
             StandardProperty::Cursor if *kw == CssWideKeyword::Initial => {
@@ -185,7 +186,7 @@ pub(super) fn check_property_value(
                     "S06",
                     "resetting `transition-property` to CSS initial `all` lands in step S06",
                     Some(
-                        "use `transition-property: none`, explicit S01 paint properties, or `inherit` in S01",
+                        "use `transition-property: none`, explicit S01 paint properties, `revert-layer`, or `inherit` in S01",
                     ),
                 ));
             }

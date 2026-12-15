@@ -28,6 +28,7 @@ mod capability_images;
 mod capability_motion;
 mod capability_paint;
 mod capability_props;
+mod capability_resolve;
 mod capability_values;
 mod color_eval;
 mod color_spaces;

@@ -13,7 +13,7 @@ use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSele
 use zenui_css::value::CssWideKeyword;
 
 use super::Importance;
-use super::capability::CapabilityMatrix;
+use super::capability::{CapabilityError, CapabilityMatrix};
 use super::facts_index::TreeIndex;
 use super::property::{CustomPropId, PropertyId};
 use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
@@ -1175,6 +1175,14 @@ pub enum ResolveError {
         /// 不支持的具体原因。
         detail: String,
     },
+    /// 未经当前能力矩阵审核的样式表、内联声明或上下文相关 CSS-wide 回落结果超出了 `env.capability` 准入边界。
+    Capability(CapabilityError),
+}
+
+impl From<CapabilityError> for ResolveError {
+    fn from(err: CapabilityError) -> Self {
+        Self::Capability(err)
+    }
 }
 
 impl fmt::Display for ResolveError {
@@ -1199,6 +1207,7 @@ impl fmt::Display for ResolveError {
                     "unsupported legacy inline declaration `{property}`: {detail}"
                 )
             }
+            Self::Capability(err) => write!(f, "{err}"),
         }
     }
 }

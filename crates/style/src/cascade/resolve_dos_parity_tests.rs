@@ -1059,6 +1059,7 @@ fn attr_substitution_rejects_oversized_attributes_before_allocation() {
 
 #[test]
 fn direction_var_substitution_enforces_current_capability_matrix() {
+    use super::{CapabilityError, CapabilityStatus};
     let sheet = CompiledSheet::parse_css(
         ".box { --d: revert-layer; direction: var(--d); }",
         CapabilityMatrix::FULL_CASCADE,
@@ -1069,20 +1070,25 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
         utilities: &[&sheet],
         ..StyleLayers::EMPTY
     };
-    let tr = Resolve::resolve_layers_with_trace(
+    let err = Resolve::resolve_layers_with_trace(
         &layers,
-        &Facts::standalone(NodeFacts::new("div").with_class("box")),
+        &Facts::standalone(NodeFacts::new("view").with_class("box")),
         &Inherited::root(&env_cur),
         None,
         &env_cur,
     )
-    .unwrap();
-    assert_eq!(tr.computed_value("direction"), "ltr");
+    .expect_err(
+        "unchecked FULL_CASCADE sheet with Deferred(S02) `direction` must fail CURRENT resolve",
+    );
     assert!(
-        tr.properties
-            .get("direction")
-            .is_some_and(|p| p.invalid_at_computed_value_time),
-        "CURRENT capability matrix must mark substituted direction revert-layer IACVT"
+        matches!(
+            err,
+            ResolveError::Capability(CapabilityError {
+                status: CapabilityStatus::Deferred { step: "S02", .. },
+                ..
+            })
+        ),
+        "expected Deferred(S02) CapabilityError for `direction`, got {err:?}"
     );
 }
 

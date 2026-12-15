@@ -60,7 +60,10 @@ impl From<CapabilityError> for LowerError {
 
 impl From<SheetParseError> for LowerError {
     fn from(err: SheetParseError) -> Self {
-        Self::Parse(err)
+        match err {
+            SheetParseError::Capability(cap) => Self::Capability(cap),
+            other => Self::Parse(other),
+        }
     }
 }
 
@@ -378,7 +381,10 @@ fn lower_ordered_emissions(
     theme: &ThemeLookup,
     matrix: Option<CapabilityMatrix>,
 ) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), LowerError> {
-    let mut builder = SheetBuilder::for_lowered_rules();
+    let mut builder = matrix.map_or_else(
+        SheetBuilder::for_lowered_rules,
+        SheetBuilder::for_lowered_rules_with_matrix,
+    );
     let mut conflict_rules: Vec<NormalizedConflictRule> = Vec::new();
     let mut next_rule_order = 0u32;
     let enforce_current = matrix.filter(|m| m.profile() == CapabilityProfile::Current);

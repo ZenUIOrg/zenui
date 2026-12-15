@@ -16,7 +16,7 @@ use zenui_css::parser::{
     parse_single_layer_name, parse_single_lowered_declaration,
     parse_single_lowered_declaration_strict,
 };
-use zenui_css::selector::{SelectorProfile, parse_selector_list};
+use zenui_css::selector::{SelectorProfile, parse_selector_list, parse_selector_list_unforgiving};
 
 use super::super::CapabilityStatus;
 use super::{
@@ -117,8 +117,10 @@ impl SheetBuilder {
                         self.record_pending_layers(pending_layer_decls)?;
                         return Ok(Vec::new());
                     }
-                    let cq = match parse_container_query_list(trimmed_params, self.selector_profile)
-                    {
+                    let cq = match parse_container_query_list(
+                        trimmed_params,
+                        SelectorProfile::FullCascade,
+                    ) {
                         Ok(cq) => cq,
                         Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
@@ -201,7 +203,12 @@ impl SheetBuilder {
             }
         }
 
-        let raw_sel = match parse_selector_list(selector, self.selector_profile) {
+        let raw_sel = if is_current && self.allow_lowered_selectors {
+            parse_selector_list_unforgiving(selector, SelectorProfile::FullCascade)
+        } else {
+            parse_selector_list(selector, self.selector_profile)
+        };
+        let raw_sel = match raw_sel {
             Ok(sel) => sel,
             Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                 return Err(SheetParseError::Parse(err.to_string()));
@@ -211,7 +218,9 @@ impl SheetBuilder {
                 return Ok(Vec::new());
             }
         };
-        let parsed_sel = if self.selector_profile == SelectorProfile::FullCascade {
+        let parsed_sel = if self.selector_profile == SelectorProfile::FullCascade
+            || self.allow_lowered_selectors
+        {
             match desugar_top_level_selector(raw_sel) {
                 Ok(Some(live)) => live,
                 Ok(None) => {

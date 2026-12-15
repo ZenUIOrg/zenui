@@ -1006,7 +1006,9 @@ fn current_blocks_full_cascade_length_units_in_runtime_property_and_attr_syntax(
 
 #[test]
 fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initials() {
-    for kw in ["initial", "unset", "revert", "revert-layer"] {
+    use super::{CapabilityError, ResolveError};
+    // Tier 1（解析期）：仅阻断静态必落入 S01 排除初始值的关键字（`initial` 与 6 个非继承属性上的 `unset`/`revert`）。
+    for kw in ["initial", "unset", "revert"] {
         let disp_err = CapabilityMatrix::CURRENT
             .check_declaration_css("display", kw)
             .expect_err("display wide reset must fail CURRENT");
@@ -1039,26 +1041,9 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
                 "`{prop}: {kw}` expected Deferred(S06), got {err:?}"
             );
         }
-
-        // FULL_CASCADE continues to accept all CSS-wide keywords.
-        for prop in [
-            "display",
-            "container-type",
-            "container",
-            "flex",
-            "transition-property",
-            "transition",
-        ] {
-            assert!(
-                CapabilityMatrix::FULL_CASCADE
-                    .check_declaration_css(prop, kw)
-                    .is_ok(),
-                "`{prop}: {kw}` must remain valid in FULL_CASCADE"
-            );
-        }
     }
 
-    // `inherit` remains valid on all 7 properties; for inherited `cursor`, only `initial` is blocked.
+    // 上下文相关关键字（全部 7 项上的 `inherit` / `revert-layer` 与继承属性 `cursor` 上的 `unset`/`revert`）在解析期放行。
     for prop in [
         "display",
         "container-type",
@@ -1068,12 +1053,22 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
         "transition-property",
         "transition",
     ] {
-        assert!(
-            CapabilityMatrix::CURRENT
-                .check_declaration_css(prop, "inherit")
-                .is_ok(),
-            "`{prop}: inherit` must pass CURRENT"
-        );
+        for kw in ["inherit", "revert-layer"] {
+            assert!(
+                CapabilityMatrix::CURRENT
+                    .check_declaration_css(prop, kw)
+                    .is_ok(),
+                "`{prop}: {kw}` must pass parse-time CURRENT"
+            );
+        }
+        for kw in ["initial", "unset", "revert", "revert-layer", "inherit"] {
+            assert!(
+                CapabilityMatrix::FULL_CASCADE
+                    .check_declaration_css(prop, kw)
+                    .is_ok(),
+                "`{prop}: {kw}` must remain valid in FULL_CASCADE"
+            );
+        }
     }
     assert!(matches!(
         CapabilityMatrix::CURRENT
@@ -1087,41 +1082,36 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
             CapabilityMatrix::CURRENT
                 .check_declaration_css("cursor", ok_cursor)
                 .is_ok(),
-            "inherited `cursor: {ok_cursor}` must pass CURRENT"
+            "inherited `cursor: {ok_cursor}` must pass parse-time CURRENT"
         );
     }
 
-    // Post-`var()` substitution under CURRENT triggers IACVT instead of resetting to blocked initial values.
+    // Post-`var()` substitution of statically blocked CSS-wide keywords (via fallback so `var()`
+    // genuinely produces the keyword token) triggers IACVT per CSS Variables 1.
     let env = Environment::new();
     let var_sheet = CompiledSheet::parse_css(
         r#"
             view {
-                --d: revert;
-                --ct: initial;
-                --f: revert;
-                --cur: initial;
-                --tp: unset;
                 display: flex;
-                display: var(--d);
+                display: var(--missing, revert);
                 container-type: inline-size;
-                container-type: var(--ct);
+                container-type: var(--missing, initial);
                 flex: 1;
-                flex: var(--f);
+                flex: var(--missing, revert);
                 cursor: pointer;
-                cursor: var(--cur);
+                cursor: var(--missing, initial);
                 transition-property: none;
-                transition-property: var(--tp);
+                transition-property: var(--missing, unset);
             }
         "#,
         CapabilityMatrix::CURRENT,
     )
     .expect("var() sheet parses under CURRENT");
-    let layers = StyleLayers {
-        utilities: &[&var_sheet],
-        ..StyleLayers::EMPTY
-    };
     let trace = Resolve::resolve_layers_with_trace(
-        &layers,
+        &StyleLayers {
+            utilities: &[&var_sheet],
+            ..StyleLayers::EMPTY
+        },
         &Facts::standalone(NodeFacts::new("view")),
         &Inherited::root(&env),
         None,
@@ -1143,10 +1133,198 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
             "`{prop}` should be marked IACVT when substituted with blocked CSS-wide keyword"
         );
     }
+
+    // Tier 2（resolve 期）：有合法下层/父级 S01 值时，`revert-layer`/`inherit`/继承 `cursor: unset|revert` 正常求值。
+    let comp_sheet = CompiledSheet::parse_css(
+        "view { display: flex; container-type: inline-size; flex: 1; transition-property: opacity; cursor: pointer; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("components sheet");
+    let util_revert_layer = CompiledSheet::parse_css(
+        "view { display: revert-layer; container-type: revert-layer; flex: revert-layer; transition-property: revert-layer; cursor: revert-layer; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("utilities revert-layer sheet");
+    let rb_trace = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            components: &[&comp_sheet],
+            utilities: &[&util_revert_layer],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("valid cross-origin revert-layer must succeed under CURRENT");
+    assert_eq!(rb_trace.computed_value("display"), "flex");
+    assert_eq!(rb_trace.computed_value("container-type"), "inline-size");
+    assert_eq!(rb_trace.computed_value("flex-grow"), "1");
+    assert_eq!(rb_trace.computed_value("flex-basis"), "0%");
+    assert_eq!(rb_trace.computed_value("transition-property"), "opacity");
+    assert_eq!(rb_trace.computed_value("cursor"), "pointer");
+
+    // `components { flex: none }` + `utilities { flex: revert-layer }` 同样合法回滚到 `0 0 auto`。
+    let comp_flex_none =
+        CompiledSheet::parse_css("view { flex: none; }", CapabilityMatrix::CURRENT).unwrap();
+    let util_flex_rl =
+        CompiledSheet::parse_css("view { flex: revert-layer; }", CapabilityMatrix::CURRENT)
+            .unwrap();
+    let flex_none_rb = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            components: &[&comp_flex_none],
+            utilities: &[&util_flex_rl],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("flex: none revert-layer must succeed under CURRENT");
+    assert_eq!(flex_none_rb.computed_value("flex-grow"), "0");
+    assert_eq!(flex_none_rb.computed_value("flex-shrink"), "0");
+    assert_eq!(flex_none_rb.computed_value("flex-basis"), "auto");
+
+    // 合法父级 S01 值 -> 子元素 `inherit` 与继承 `cursor: unset | revert | revert-layer` 全部成功。
+    let parent_style = rb_trace.style;
+    let child_inherited = Inherited::from_parent(&parent_style);
+    for cursor_kw in ["inherit", "unset", "revert", "revert-layer"] {
+        let child_css = format!(
+            "view {{ display: inherit; container-type: inherit; flex: inherit; transition-property: inherit; cursor: {cursor_kw}; }}"
+        );
+        let child_sheet =
+            CompiledSheet::parse_css(&child_css, CapabilityMatrix::CURRENT).expect("child sheet");
+        let child_tr = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&child_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("view")),
+            &child_inherited,
+            Some(&parent_style),
+            &env,
+        )
+        .expect("child inheriting valid S01 values must succeed");
+        assert_eq!(child_tr.computed_value("display"), "flex");
+        assert_eq!(child_tr.computed_value("container-type"), "inline-size");
+        assert_eq!(child_tr.computed_value("flex-basis"), "0%");
+        assert_eq!(child_tr.computed_value("transition-property"), "opacity");
+        assert_eq!(child_tr.computed_value("cursor"), "pointer");
+    }
+
+    // post-`var()` `revert-layer`（由 fallback 真实产出 `revert-layer` 记号）有下层 `components { display: grid }` 时合法回滚到 `grid`。
+    let comp_grid =
+        CompiledSheet::parse_css("view { display: grid; }", CapabilityMatrix::CURRENT).unwrap();
+    let util_var_rl = CompiledSheet::parse_css(
+        "view { display: flex; display: var(--missing, revert-layer); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let var_rb = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            components: &[&comp_grid],
+            utilities: &[&util_var_rl],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("var() revert-layer with lower grid layer must succeed");
+    assert_eq!(var_rb.computed_value("display"), "grid");
+
+    // Tier 2 负例：无下层/根节点上落回 S01 排除值的上下文关键字显式返回 `Err(ResolveError::Capability)`。
+    for (css, expected_step) in [
+        ("view { display: flex; display: revert-layer; }", None),
+        ("view { display: inherit; }", None),
+        (
+            "view { display: flex; display: var(--missing, revert-layer); }",
+            None,
+        ),
+        ("view { cursor: pointer; cursor: unset; }", None),
+        ("view { cursor: pointer; cursor: revert; }", None),
+        ("view { cursor: pointer; cursor: revert-layer; }", None),
+        ("view { cursor: inherit; }", None),
+        (
+            "view { cursor: pointer; cursor: var(--missing, unset); }",
+            None,
+        ),
+        (
+            "view { cursor: pointer; cursor: var(--missing, revert); }",
+            None,
+        ),
+        (
+            "view { cursor: pointer; cursor: var(--missing, revert-layer); }",
+            None,
+        ),
+        ("view { container-type: revert-layer; }", Some("S02")),
+        ("view { container: revert-layer; }", Some("S02")),
+        ("view { container-type: inherit; }", Some("S02")),
+        ("view { flex: revert-layer; }", Some("S02")),
+        ("view { flex: inherit; }", Some("S02")),
+        ("view { transition-property: revert-layer; }", Some("S06")),
+        ("view { transition: revert-layer; }", Some("S06")),
+        ("view { transition-property: inherit; }", Some("S06")),
+    ] {
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse ok");
+        let err = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("view")),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect_err("root/no-lower-layer fallback to excluded S01 value must fail CURRENT resolve");
+        match expected_step {
+            None => assert!(
+                matches!(
+                    err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Unsupported { .. },
+                        ..
+                    })
+                ),
+                "`{css}` expected Unsupported, got {err:?}"
+            ),
+            Some(step) => assert!(
+                matches!(
+                    err,
+                    ResolveError::Capability(CapabilityError {
+                        status: CapabilityStatus::Deferred { step: got, .. },
+                        ..
+                    }) if got == step
+                ),
+                "`{css}` expected Deferred({step}), got {err:?}"
+            ),
+        }
+    }
+
+    // 未触及的根节点属性（如仅设 `color`）绝不受影响。
+    let untouched =
+        CompiledSheet::parse_css("view { color: rgb(1, 2, 3); }", CapabilityMatrix::CURRENT)
+            .unwrap();
+    let ok = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&untouched],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("untouched root properties must resolve cleanly");
+    assert_eq!(ok.style.text.color, ColorRgba::new(1, 2, 3, 255));
 }
 
 #[test]
 fn current_resolve_rejects_unchecked_direct_decls_from_decl_parse_inline_and_full_sheets() {
+    use super::{CapabilityError, ResolveError};
     let base_sheet = CompiledSheet::parse_css(
         "view { color: rgb(0, 128, 0); display: flex; container-type: inline-size; }",
         CapabilityMatrix::CURRENT,
@@ -1165,31 +1343,63 @@ fn current_resolve_rejects_unchecked_direct_decls_from_decl_parse_inline_and_ful
     .map(super::InlineDecl::from_decl)
     .collect();
 
+    let facts = Facts::standalone(NodeFacts::new("view"));
+    let cur_env = Environment::new();
+
+    // Fail-closed under CURRENT: zero silent drops on unchecked FULL_CASCADE sheets or Decl::parse_inline.
+    let sheet_err = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            base: &[&base_sheet],
+            utilities: &[&unchecked_full_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect_err("unchecked FULL_CASCADE sheet must fail explicitly under CURRENT");
+    assert!(
+        matches!(
+            sheet_err,
+            ResolveError::Capability(CapabilityError {
+                status: CapabilityStatus::Unsupported { .. },
+                ..
+            })
+        ),
+        "expected Unsupported CapabilityError for ActiveBorder in unchecked sheet, got {sheet_err:?}"
+    );
+
+    let inline_err = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            base: &[&base_sheet],
+            inline: &unchecked_inline,
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect_err("unchecked Decl::parse_inline must fail explicitly under CURRENT");
+    assert!(
+        matches!(
+            inline_err,
+            ResolveError::Capability(CapabilityError {
+                status: CapabilityStatus::Unsupported { .. },
+                ..
+            })
+        ),
+        "expected Unsupported CapabilityError for ActiveBorder inline decl, got {inline_err:?}"
+    );
+
+    // Same layers under FULL_CASCADE continue to apply the unchecked declarations.
     let layers = StyleLayers {
         base: &[&base_sheet],
         utilities: &[&unchecked_full_sheet],
         inline: &unchecked_inline,
         ..StyleLayers::EMPTY
     };
-    let facts = Facts::standalone(NodeFacts::new("view"));
-
-    let cur_env = Environment::new();
-    let cur_trace = Resolve::resolve_layers_with_trace(
-        &layers,
-        &facts,
-        &Inherited::root(&cur_env),
-        None,
-        &cur_env,
-    )
-    .expect("resolve under CURRENT");
-    assert_eq!(cur_trace.style.text.color, ColorRgba::new(0, 128, 0, 255));
-    assert_eq!(cur_trace.computed_value("display"), "flex");
-    assert_eq!(cur_trace.computed_value("container-type"), "inline-size");
-    assert_eq!(cur_trace.computed_value("margin-top"), "0px");
-    assert_eq!(cur_trace.computed_value("width"), "auto");
-    assert_eq!(cur_trace.computed_value("direction"), "ltr");
-
-    // Same layers under FULL_CASCADE apply the unchecked declarations.
     let full_env = Environment::full_cascade();
     let full_trace = Resolve::resolve_layers_with_trace(
         &layers,

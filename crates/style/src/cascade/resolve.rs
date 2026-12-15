@@ -168,6 +168,12 @@ pub(crate) fn resolve_layers_with_trace_inner(
     env: &Environment,
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
+    // `CURRENT` 档位下在构层与规则匹配前对全部未审核样式表执行 fail-closed 准入检查。
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
+    if is_current {
+        super::capability_resolve::check_layers_for_current(layers)?;
+    }
+
     // 阶段 1a：跨全部原点预收集活动 `@property` 注册，确保 `@container style(--typed: ...)` 在规则匹配期
     // 无论 `@property` 声明位于前后样式表都能按最终注册语法求值。
     let layer_table = OriginLayerTable::build(layers, env);
@@ -214,27 +220,10 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let inline_ll = layer_table.inline_logical_layer();
     let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline)?;
     for (order, decl, is_legacy) in lowered_inline {
-        if let PropertyId::Standard(std_prop) = decl.property {
-            if std_prop.is_rejected_in_full_cascade() {
-                continue;
-            }
-            if !matches!(decl.value, super::value::Value::Wide(_)) {
-                let css_val = decl.value.to_css_value();
-                let raw_opt = decl.value.raw_var_text();
-                if !super::decl_validate::is_valid_full_cascade_decl(
-                    std_prop,
-                    &css_val,
-                    raw_opt.as_deref(),
-                ) {
-                    continue;
-                }
-            }
-            if !env
-                .capability
-                .allows_direct_decl_in_resolve(std_prop, decl.value, is_legacy)
-            {
-                continue;
-            }
+        if is_current {
+            super::capability_resolve::check_compiled_decl_for_current(decl, is_legacy)?;
+        } else if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
+            continue;
         }
         let importance = if decl.important {
             Importance::Important
@@ -1001,15 +990,7 @@ fn collect_origin_sheets(
                 };
                 match decl.property {
                     PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
-                    PropertyId::Standard(std_prop) => {
-                        if sheet.data.checked_current
-                            || env
-                                .capability
-                                .allows_direct_decl_in_resolve(std_prop, decl.value, false)
-                        {
-                            raw_standard.push(cand);
-                        }
-                    }
+                    PropertyId::Standard(_) => raw_standard.push(cand),
                 }
             }
         }
@@ -1149,6 +1130,7 @@ fn eval_physical_slot(
 
     let mut chosen: Option<(usize, Option<CssValue>)> = None;
     let mut max_ll: Option<u32> = None;
+    let mut rolled_back_kw: Option<CssWideKeyword> = None;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
         if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
@@ -1161,11 +1143,13 @@ fn eval_physical_slot(
         {
             match kw {
                 CssWideKeyword::RevertLayer => {
+                    rolled_back_kw = Some(CssWideKeyword::RevertLayer);
                     max_ll = Some(cand.logical_layer);
                     continue;
                 }
                 CssWideKeyword::Revert => {
                     // 四档 Origin 均属 Author 原点：revert 回滚整组 Author 候选至继承/初始值。
+                    rolled_back_kw = Some(CssWideKeyword::Revert);
                     break;
                 }
                 _ => {
@@ -1269,17 +1253,28 @@ fn eval_physical_slot(
             }
         };
         if let Some(CssValue::Wide(CssWideKeyword::RevertLayer)) = resolved {
+            rolled_back_kw = Some(CssWideKeyword::RevertLayer);
             max_ll = Some(cand.logical_layer);
             continue;
         }
         if let Some(CssValue::Wide(CssWideKeyword::Revert)) = resolved {
+            rolled_back_kw = Some(CssWideKeyword::Revert);
             break;
         }
         chosen = Some((idx, resolved));
         break;
     }
 
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     let Some((idx, resolved_css_val)) = chosen else {
+        if is_current && let Some(kw) = rolled_back_kw {
+            super::capability_resolve::check_resolved_s01_wide_outcome(
+                prop,
+                style,
+                parent_style,
+                kw,
+            )?;
+        }
         if record_trace && !matched.is_empty() {
             let txt =
                 format_computed_property_default(prop, style, exact_colors.get(&prop).copied());
@@ -1300,6 +1295,10 @@ fn eval_physical_slot(
     let winner_label = winner.label.clone();
     let mut iacvt = false;
 
+    let applied_wide_kw = match &resolved_css_val {
+        Some(CssValue::Wide(kw @ (CssWideKeyword::Inherit | CssWideKeyword::Unset))) => Some(*kw),
+        _ => None,
+    };
     let mut applied_text: Option<String> = None;
     match resolved_css_val {
         Some(CssValue::Wide(CssWideKeyword::Initial)) => {
@@ -1430,6 +1429,13 @@ fn eval_physical_slot(
         None => {
             iacvt = true;
         }
+    }
+
+    if !iacvt
+        && is_current
+        && let Some(kw) = applied_wide_kw
+    {
+        super::capability_resolve::check_resolved_s01_wide_outcome(prop, style, parent_style, kw)?;
     }
 
     if iacvt {

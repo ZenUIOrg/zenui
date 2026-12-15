@@ -672,6 +672,7 @@ struct BuilderLayerSeen {
 pub struct SheetBuilder {
     matrix: CapabilityMatrix,
     selector_profile: SelectorProfile,
+    allow_lowered_selectors: bool,
     ignore_unknown_standard_props: bool,
     pending_rules: Vec<(u32, u32, CompiledRule)>,
     properties: Vec<CompiledPropertyRule>,
@@ -697,6 +698,7 @@ impl SheetBuilder {
             } else {
                 SelectorProfile::Restricted
             },
+            allow_lowered_selectors: false,
             ignore_unknown_standard_props: is_full,
             pending_rules: Vec::new(),
             properties: Vec::new(),
@@ -716,7 +718,18 @@ impl SheetBuilder {
     /// 使用完整选择器解析编译器生成的 `:is(:where(.group):hover ...)` 包裹结构，同时
     /// 不丢失精确的显式 `rule_order` 与标签。
     pub fn for_lowered_rules() -> Self {
-        Self::new(CapabilityMatrix::FULL_CASCADE)
+        Self::for_lowered_rules_with_matrix(CapabilityMatrix::FULL_CASCADE)
+    }
+
+    /// 按指定 [`CapabilityMatrix`] 构造前端下沉样式表构造器。
+    ///
+    /// 在 [`CapabilityProfile::Current`] 下仍严格执行 `@media` / `@supports` / `@container` /
+    /// `@property` / 声明与元素/伪类门禁并标记 `checked_current = true`，同时允许解析前端下沉生成的
+    /// `:is(:where(.group):hover ...)` 结构包裹选择器。
+    pub fn for_lowered_rules_with_matrix(matrix: CapabilityMatrix) -> Self {
+        let mut builder = Self::new(matrix);
+        builder.allow_lowered_selectors = true;
+        builder
     }
 
     /// 解析一段 CSS 样式表文本并追加全部规则与 `@property`/`@keyframes`。

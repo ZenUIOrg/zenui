@@ -1119,6 +1119,7 @@ impl DesignSystem {
 
     fn compute_batch_variant_order(
         &self,
+        batch_raws: &[&str],
         compiled_list: &[CompiledCandidate],
     ) -> HashMap<String, usize> {
         struct BatchPool<'a> {
@@ -1182,11 +1183,27 @@ impl DesignSystem {
             index: HashMap::new(),
             ptr_ids: HashMap::new(),
         };
+        // 第一遍按 `parse_candidate` 精确顺序预热全部去重输入候选（含未知/跳过候选与右到左非法变体短路），
+        // 保持饱和缓存下的身份序号与未饱和 Tailwind 4.3.5 `variant_cache` 完整一致。
+        for &raw in batch_raws {
+            if raw.is_empty() {
+                continue;
+            }
+            let parts = split_top_level(raw, ':');
+            let variant_strs = &parts[..parts.len().saturating_sub(1)];
+            if variant_strs.len() > MAX_VARIANT_STACK {
+                continue;
+            }
+            for &raw_v in variant_strs.iter().rev() {
+                if pool.resolve(raw_v, 0).is_none() {
+                    break;
+                }
+            }
+        }
         let mut top_seen: HashSet<String> = HashSet::new();
         let mut top_items: Vec<(String, Arc<Variant>)> = Vec::new();
         for compiled in compiled_list {
             let parts = split_top_level(&compiled.raw, ':');
-            // 与 Tailwind 4.3.5 `fi()` 及 `parse_candidate` 对齐：从右向左记录解析身份顺序。
             for &raw_v in parts[..parts.len().saturating_sub(1)].iter().rev() {
                 if let Some(arc) = pool.resolve(raw_v, 0)
                     && top_seen.insert(raw_v.to_owned())
@@ -1223,13 +1240,14 @@ impl DesignSystem {
     /// 同时保留每条发射是否合成注入 `content: var(--tw-content)` 的平行标志位。
     fn sort_compiled_emissions_with_flags(
         &mut self,
+        batch_raws: &[&str],
         compiled_list: Vec<CompiledCandidate>,
     ) -> (Vec<OrderedEmission>, Vec<bool>) {
         // 与 `variant-mask` 判定表一致：仅当有效去重候选数 > 1 时查 variantOrderMap。
         let variant_order_map: Option<HashMap<String, usize>> = if compiled_list.len() > 1 {
             let has_overflow = compiled_list.iter().any(|c| c.has_overflow_variant);
             if has_overflow {
-                Some(self.compute_batch_variant_order(&compiled_list))
+                Some(self.compute_batch_variant_order(batch_raws, &compiled_list))
             } else {
                 Some(self.ensure_variant_order().raw_order.clone())
             }
@@ -1277,9 +1295,11 @@ impl DesignSystem {
 
     fn sort_compiled_emissions(
         &mut self,
+        batch_raws: &[&str],
         compiled_list: Vec<CompiledCandidate>,
     ) -> Vec<OrderedEmission> {
-        self.sort_compiled_emissions_with_flags(compiled_list).0
+        self.sort_compiled_emissions_with_flags(batch_raws, compiled_list)
+            .0
     }
 
     /// 编译一组候选类名并按 Tailwind 4.3.5 `compileCandidates` 规则做发射级全局排序。
@@ -1287,15 +1307,17 @@ impl DesignSystem {
     /// 同一候选的多条发射可与其他候选自由交错，未知或不可编译类名被忽略。
     pub fn compile_candidates(&mut self, classes: &[&str]) -> Vec<OrderedEmission> {
         let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut batch_raws = Vec::with_capacity(classes.len());
         let mut compiled_list = Vec::new();
         for &raw in classes {
-            if seen.insert(raw)
-                && let Some(compiled) = self.compile_candidate(raw)
-            {
-                compiled_list.push(compiled);
+            if seen.insert(raw) {
+                batch_raws.push(raw);
+                if let Some(compiled) = self.compile_candidate(raw) {
+                    compiled_list.push(compiled);
+                }
             }
         }
-        self.sort_compiled_emissions(compiled_list)
+        self.sort_compiled_emissions(&batch_raws, compiled_list)
     }
 
     /// 编译并按 [`CapabilityMatrix`] 校验一组候选类名，返回全局排序后的活动发射列表。
@@ -1311,16 +1333,19 @@ impl DesignSystem {
         matrix: CapabilityMatrix,
     ) -> Result<Vec<OrderedEmission>, CapabilityError> {
         let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut batch_raws = Vec::with_capacity(classes.len());
         let mut compiled_list = Vec::new();
         for &raw in classes {
-            if seen.insert(raw)
-                && let Some(compiled) = self.compile_checked(raw, matrix)?
-                && !compiled.emissions.is_empty()
-            {
-                compiled_list.push(compiled);
+            if seen.insert(raw) {
+                batch_raws.push(raw);
+                if let Some(compiled) = self.compile_checked(raw, matrix)?
+                    && !compiled.emissions.is_empty()
+                {
+                    compiled_list.push(compiled);
+                }
             }
         }
-        Ok(self.sort_compiled_emissions(compiled_list))
+        Ok(self.sort_compiled_emissions(&batch_raws, compiled_list))
     }
 
     /// 计算一组候选类名的 Tailwind 4.3.5 级联顺序（对应 `DesignSystem.getClassOrder`）。
@@ -1351,6 +1376,7 @@ impl DesignSystem {
         matrix: Option<CapabilityMatrix>,
     ) -> Result<CollectedEmissions, CapabilityError> {
         let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut batch_raws = Vec::with_capacity(classes.len());
         let mut compiled_list = Vec::new();
         let mut thresholds = HashMap::new();
         let mut unknown = Vec::new();
@@ -1358,6 +1384,7 @@ impl DesignSystem {
             if !seen.insert(raw) {
                 continue;
             }
+            batch_raws.push(raw);
             let compiled = match matrix {
                 Some(m) => self.compile_checked(raw, m)?,
                 None => self.compile_candidate(raw),
@@ -1373,7 +1400,7 @@ impl DesignSystem {
             }
         }
         let (ordered, injected_pseudo_content) =
-            self.sort_compiled_emissions_with_flags(compiled_list);
+            self.sort_compiled_emissions_with_flags(&batch_raws, compiled_list);
         Ok(CollectedEmissions {
             ordered,
             injected_pseudo_content,
