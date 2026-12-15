@@ -555,12 +555,11 @@ mod tests {
             Some(MediaCondition::Not(ref inner)) if matches!(**inner, MediaCondition::Feature(_))
         ));
 
-        // MQ4 `<media-type> and not <media-in-parens>`（含 `screen`/`print`/`all`/`only`/`not`）。
+        // MQ4 `<media-type> and not <media-in-parens>`（受限档位仅开放桌面相关 `screen`/`all`）。
         for valid_type_not in [
             "screen and not (width >= 40rem)",
             "only screen and not (width >= 40rem)",
             "all and not (width >= 40rem)",
-            "print and not (width >= 40rem)",
             "screen and not ((width >= 40rem) or (height >= 20rem))",
         ] {
             let mq = parse_media_query_list(valid_type_not, SelectorProfile::Restricted)
@@ -572,6 +571,32 @@ mod tests {
                 "`{valid_type_not}`"
             );
         }
+        assert!(
+            parse_media_query_list("print", SelectorProfile::Restricted).is_err(),
+            "restricted profile must reject print media type"
+        );
+        assert!(
+            parse_media_query_list(
+                "print and not (width >= 40rem)",
+                SelectorProfile::Restricted
+            )
+            .is_err(),
+            "restricted profile must reject compound print media query"
+        );
+        let mq_print_not = parse_media_query_list(
+            "print and not (width >= 40rem)",
+            SelectorProfile::FullCascade,
+        )
+        .unwrap();
+        assert!(!mq_print_not.queries[0].negated);
+        assert_eq!(
+            mq_print_not.queries[0].media_type,
+            Some(crate::at_rule::MediaType::Print)
+        );
+        assert!(matches!(
+            mq_print_not.queries[0].condition,
+            Some(MediaCondition::Not(_))
+        ));
         let mq_not_screen_and_not = parse_media_query_list(
             "not screen and not (width > 100px)",
             SelectorProfile::Restricted,

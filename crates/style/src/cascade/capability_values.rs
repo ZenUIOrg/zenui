@@ -1191,12 +1191,11 @@ fn check_s01_size(
         return Ok(());
     }
     if super::calc_size::is_valid_calc_size_for_prop(value, !allow_none, false, true) {
-        return Err(deferred(
+        return Err(unsupported(
             prop_name,
             raw_value,
-            "S02",
-            "`calc-size()` intrinsic sizing calculation lands in step S02",
-            Some("use an explicit length, percentage, `calc(...)`, or `auto`/`none` in S01"),
+            "`calc-size()` intrinsic sizing calculation is outside ZenUI's desktop layout model",
+            "use an explicit length, percentage, `calc(...)`, or `auto`/`none`",
         ));
     }
     Err(unsupported(

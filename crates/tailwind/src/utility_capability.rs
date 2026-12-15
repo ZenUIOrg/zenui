@@ -686,6 +686,11 @@ pub(crate) fn check_variant_capability_ctx(
                     "browser navigation/autofill variants do not apply in ZenUI",
                     "use `data-*` attributes or supported state variants",
                 )),
+                "open" => Err(unsupported(
+                    "open:",
+                    "Tailwind `open:` lowers to `:popover-open` which is outside ZenUI's selector model",
+                    "use `data-[state=open]:` or `[&:open]:`",
+                )),
                 "starting" => Err(CapabilityError::new(
                     "starting:",
                     CapabilityStatus::Deferred {
@@ -694,7 +699,7 @@ pub(crate) fn check_variant_capability_ctx(
                         suggestion: None,
                     },
                 )),
-                "inverted-colors" | "noscript" => Err(unsupported(
+                "inverted-colors" | "noscript" | "print" => Err(unsupported(
                     format!("{root}:"),
                     "unsupported `@media` feature in ZenUI",
                     "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",
@@ -956,7 +961,7 @@ fn check_single_at_rule_prelude(
     check_extracted_at_rule_prelude(&kw, params, label, reason, suggestion, matrix)
 }
 
-fn check_extracted_at_rule_prelude(
+pub(crate) fn check_extracted_at_rule_prelude(
     kw: &str,
     params: &str,
     label: &str,
@@ -1466,12 +1471,10 @@ pub(crate) fn check_ast_nodes_capability(
                                 body.push_str("; ");
                             }
                             _ => {
-                                return Err(CapabilityError::new(
+                                return Err(unsupported(
                                     target,
-                                    CapabilityStatus::Unsupported {
-                                        reason: "`@property` rule may only contain descriptor declarations",
-                                        suggestion: "declare `syntax`, `inherits`, and optional `initial-value` inside `@property`",
-                                    },
+                                    "`@property` rule may only contain descriptor declarations",
+                                    "declare `syntax`, `inherits`, and optional `initial-value` inside `@property`",
                                 ));
                             }
                         }
@@ -1480,12 +1483,10 @@ pub(crate) fn check_ast_nodes_capability(
                     matrix.check_stylesheet_css(&css)?;
                     continue;
                 } else {
-                    return Err(CapabilityError::new(
+                    return Err(unsupported(
                         name.clone(),
-                        CapabilityStatus::Unsupported {
-                            reason: "unsupported at-rule emitted by utility",
-                            suggestion: "use supported `@media`, `@container`, `@supports`, or `@property`",
-                        },
+                        "unsupported at-rule emitted by utility",
+                        "use supported `@media`, `@container`, `@supports`, or `@property`",
                     ));
                 };
                 check_ast_nodes_capability(nodes, matrix, child_forbid)?;

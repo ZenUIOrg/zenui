@@ -403,19 +403,35 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // 变体缓存达到容量上限时，新未缓存变体闭默认返回 `None`，不会静默丢失变体位掩码并改写级联排序。
+    // 变体缓存达到容量上限时，不再继续写入缓存（守住内存上界），但合法变体仍按需临时解析并保持
+    // 完整级联排序与能力校验，绝不静默丢入 `unknown`。
     let mut capped = DesignSystem::new();
     capped.set_variant_cache_limit_for_test(2);
     assert!(capped.parse_variant("hover").is_some());
     assert!(capped.parse_variant("focus").is_some());
-    assert!(capped.parse_variant("active").is_none());
-    assert!(capped.compile_candidate("active:p-4").is_none());
-    assert!(capped.compile_candidate("[&>.a]:p-4").is_none());
+    assert!(capped.parse_variant("active").is_some());
+    assert_eq!(capped.get_variant_order_by_raw().1.len(), 2);
+    assert!(capped.compile_candidate("active:p-4").is_some());
+    assert!(capped.compile_candidate("[&>.a]:p-4").is_some());
     let order = capped.get_class_order(&["p-4", "hover:p-4", "focus:p-4", "active:p-4"]);
     assert_eq!(order[0].1, Some(0));
     assert!(order[1].1.is_some());
     assert!(order[2].1.is_some());
-    assert_eq!(order[3].1, None);
+    assert!(order[3].1.is_some());
+    assert!(order[1].1 < order[2].1 && order[2].1 < order[3].1);
+    let lowered_capped = capped
+        .lower_candidates_checked(
+            &["active:flex", "p-4", "hover:flex"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("saturated cache must still lower valid CURRENT candidates");
+    assert!(lowered_capped.unknown.is_empty());
+    assert!(
+        capped
+            .compile_checked("active:inline-flex", CapabilityMatrix::CURRENT)
+            .is_err(),
+        "saturated cache must still report CapabilityError rather than Ok(None)"
+    );
 
     // 9. `--tw-sort` 不再绕过分号/`!important` 门禁；`aspect-*`/`flex-*` 放行 `var()`/`calc()`；
     // `<integer>` 严格记号校验；`--tw-scale-z` 与自定义属性任意 `<declaration-value>` 边界覆盖。

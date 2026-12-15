@@ -335,6 +335,7 @@ pub(crate) fn parse_allowed_attr_syntax(
 pub(crate) fn finish_attr_type_syntax(
     substituted: &str,
     syntax: Option<&PropertySyntax>,
+    full_cascade: bool,
 ) -> Option<String> {
     let clean = sanitize_css_nul(substituted);
     let trimmed = zenui_css::lexer::trim_css_ascii_ws(&clean);
@@ -349,7 +350,8 @@ pub(crate) fn finish_attr_type_syntax(
         return Some(normalized.into_owned());
     };
     let parsed = parse_value(&normalized).ok()?;
-    matches_public_syntax_runtime(syntax, &parsed, &normalized).then(|| normalized.into_owned())
+    matches_public_syntax_runtime(syntax, &parsed, &normalized, full_cascade)
+        .then(|| normalized.into_owned())
 }
 
 /// 在标准属性 `var()`/`attr()` 替换期求值单个 `attr(...)` 调用：
@@ -484,7 +486,11 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             } else {
                 prepared
             };
-            match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
+            match finish_attr_type_syntax(
+                &sub_text,
+                parsed_syntax.as_ref(),
+                custom.is_full_cascade(),
+            ) {
                 Some(converted) => Ok(StandardAttrOutcome::Present(converted)),
                 None => Ok(take_fallback(fallback_raw)),
             }
@@ -525,6 +531,7 @@ fn substitute_inside_attr_custom(
     lookup_var: &impl Fn(&str) -> CustomLookup,
     strict_missing: bool,
     from_theme: bool,
+    full_cascade: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
     remaining_steps: &mut usize,
@@ -594,6 +601,7 @@ fn substitute_inside_attr_custom(
                             lookup_var,
                             strict_missing && pending_deps.is_empty(),
                             from_theme,
+                            full_cascade,
                             active_attrs,
                             depth + 1,
                             remaining_steps,
@@ -659,6 +667,7 @@ fn substitute_inside_attr_custom(
                 lookup_var,
                 strict_missing && pending_deps.is_empty(),
                 from_theme,
+                full_cascade,
                 active_attrs,
                 depth + 1,
                 remaining_steps,
@@ -745,6 +754,7 @@ fn eval_custom_attr_fallback(
     lookup_var: &impl Fn(&str) -> CustomLookup,
     strict_missing: bool,
     from_theme: bool,
+    full_cascade: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
     remaining_steps: &mut usize,
@@ -767,6 +777,7 @@ fn eval_custom_attr_fallback(
         lookup_var,
         strict_missing,
         from_theme,
+        full_cascade,
         active_attrs,
         depth + 1,
         remaining_steps,
@@ -810,6 +821,7 @@ fn eval_attr_in_custom_step_inner(
     lookup_var: &impl Fn(&str) -> CustomLookup,
     strict_missing: bool,
     from_theme: bool,
+    full_cascade: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
     remaining_steps: &mut usize,
@@ -842,6 +854,7 @@ fn eval_attr_in_custom_step_inner(
             lookup_var,
             strict_missing,
             from_theme,
+            full_cascade,
             active,
             depth,
             steps,
@@ -928,6 +941,7 @@ fn eval_attr_in_custom_step_inner(
                     lookup_var,
                     inner_strict,
                     from_theme,
+                    full_cascade,
                     active_attrs,
                     depth + 1,
                     remaining_steps,
@@ -953,7 +967,7 @@ fn eval_attr_in_custom_step_inner(
             } else {
                 prepared
             };
-            match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
+            match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref(), full_cascade) {
                 Some(converted) => Ok(CustomInnerAttr::Resolved {
                     value: converted,
                     attr_tainted: true,
@@ -974,6 +988,7 @@ pub(crate) fn eval_attr_in_custom_step(
     lookup_var: &impl Fn(&str) -> CustomLookup,
     strict_missing: bool,
     from_theme: bool,
+    full_cascade: bool,
     steps: usize,
     remaining_steps: &mut usize,
 ) -> Result<CustomAttrOutcome, ResolveError> {
@@ -985,6 +1000,7 @@ pub(crate) fn eval_attr_in_custom_step(
         lookup_var,
         strict_missing,
         from_theme,
+        full_cascade,
         &mut active_attrs,
         steps,
         remaining_steps,
@@ -1011,6 +1027,7 @@ pub(crate) fn probe_attr_type_syntax_active(
     parsed_syntax: Option<&PropertySyntax>,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
+    full_cascade: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
     remaining_steps: &mut usize,
@@ -1026,6 +1043,7 @@ pub(crate) fn probe_attr_type_syntax_active(
             lookup_var,
             false,
             false,
+            full_cascade,
             active_attrs,
             depth + 1,
             remaining_steps,
@@ -1048,7 +1066,7 @@ pub(crate) fn probe_attr_type_syntax_active(
     } else {
         trimmed.to_owned()
     };
-    if finish_attr_type_syntax(&sub_text, parsed_syntax).is_some() {
+    if finish_attr_type_syntax(&sub_text, parsed_syntax, full_cascade).is_some() {
         AttrActiveProbe::Succeeded
     } else {
         AttrActiveProbe::Fallback
@@ -1061,6 +1079,7 @@ pub(crate) fn extract_active_pending_targets(
     raw: &str,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
+    full_cascade: bool,
 ) -> Vec<CustomPropId> {
     let mut out = Vec::new();
     let mut seen: HashSet<CustomPropId> = HashSet::new();
@@ -1070,6 +1089,7 @@ pub(crate) fn extract_active_pending_targets(
         raw,
         facts,
         lookup_var,
+        full_cascade,
         &mut active_attrs,
         &mut out,
         &mut seen,
@@ -1084,6 +1104,7 @@ fn collect_pending_targets(
     raw: &str,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
+    full_cascade: bool,
     active_attrs: &mut Vec<String>,
     out: &mut Vec<CustomPropId>,
     seen: &mut HashSet<CustomPropId>,
@@ -1120,6 +1141,7 @@ fn collect_pending_targets(
                                 fb_raw,
                                 facts,
                                 lookup_var,
+                                full_cascade,
                                 active_attrs,
                                 out,
                                 seen,
@@ -1145,6 +1167,7 @@ fn collect_pending_targets(
                 lookup_var,
                 false,
                 false,
+                full_cascade,
                 active_attrs,
                 depth,
                 remaining_steps,
@@ -1265,6 +1288,7 @@ pub(crate) fn expand_non_deferred_attr_for_font(
     facts: &Facts,
     depth: usize,
     from_theme: bool,
+    full_cascade: bool,
     lookup_var: &dyn Fn(&str) -> CustomLookup,
     active_attrs: &mut Vec<String>,
     remaining_steps: &mut usize,
@@ -1407,6 +1431,7 @@ pub(crate) fn expand_non_deferred_attr_for_font(
                     &|name| lookup_var(name),
                     false,
                     from_theme,
+                    full_cascade,
                     active_attrs,
                     depth + 1,
                     remaining_steps,
@@ -1416,8 +1441,12 @@ pub(crate) fn expand_non_deferred_attr_for_font(
                     Ok(CustomInnerSub::Value {
                         text: concrete_text,
                         ..
-                    }) if finish_attr_type_syntax(&concrete_text, parsed_syntax.as_ref())
-                        .is_some() =>
+                    }) if finish_attr_type_syntax(
+                        &concrete_text,
+                        parsed_syntax.as_ref(),
+                        full_cascade,
+                    )
+                    .is_some() =>
                     {
                         Some(
                             zenui_css::lexer::normalize_eof_trailing_backslash_escape(&sub)
@@ -1430,7 +1459,7 @@ pub(crate) fn expand_non_deferred_attr_for_font(
                     _ => None,
                 }
             } else {
-                finish_attr_type_syntax(&sub, parsed_syntax.as_ref())
+                finish_attr_type_syntax(&sub, parsed_syntax.as_ref(), full_cascade)
             };
             if let Some(text) = converted {
                 if nested_hit_deferred {

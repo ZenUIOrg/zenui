@@ -218,7 +218,7 @@ fn parse_single_media_query(
                 media_type = Some(MediaType::Screen);
                 pos += 1;
             }
-            "print" => {
+            "print" if profile == SelectorProfile::FullCascade => {
                 media_type = Some(MediaType::Print);
                 pos += 1;
             }
@@ -234,9 +234,7 @@ fn parse_single_media_query(
                     format!("unsupported `@media` type `{other}`"),
                     span.offset,
                 )
-                .with_suggestion(
-                    "use `screen`, `print`, `all`, or a parenthesized feature query",
-                ));
+                .with_suggestion("use `screen`, `all`, or a parenthesized feature query"));
             }
         }
     } else if has_only {

@@ -1312,3 +1312,77 @@ fn legacy_single_colon_variants_and_paint_sizing_utilities_match_tailwind_4_3_5(
         "expected S03 deferred for fill-[url(#g)_red], got {paint_err:?}"
     );
 }
+
+#[test]
+fn current_blocks_open_print_and_deprecated_system_colors_across_checked_lowering() {
+    let mut ds = DesignSystem::new();
+
+    for rejected in [
+        "open:flex",
+        "not-open:flex",
+        "group-open:flex",
+        "peer-open:flex",
+        "in-open:flex",
+        "has-open:flex",
+        "print:flex",
+        "not-print:flex",
+        "not-not-print:flex",
+        "[@media_print]:flex",
+        "not-[@media_print]:flex",
+        "text-[ActiveBorder]",
+        "bg-[ThreeDFace]",
+        "[color:WindowText]",
+    ] {
+        let compile_err = ds
+            .compile_checked(rejected, CapabilityMatrix::CURRENT)
+            .expect_err("CURRENT compile_checked must reject Tier-C variant/color");
+        assert!(
+            matches!(compile_err.status, CapabilityStatus::Unsupported { .. }),
+            "`{rejected}` compile_checked expected Unsupported, got {compile_err:?}"
+        );
+        let lower_err = ds
+            .lower_candidates_checked(&[rejected], CapabilityMatrix::CURRENT)
+            .expect_err("CURRENT lower_candidates_checked must reject Tier-C variant/color");
+        assert!(
+            matches!(
+                lower_err,
+                crate::lower::LowerError::Capability(ref ce)
+                    if matches!(ce.status, CapabilityStatus::Unsupported { .. })
+            ),
+            "`{rejected}` lower_candidates_checked expected Unsupported, got {lower_err:?}"
+        );
+    }
+
+    for allowed in [
+        "ltr:flex",
+        "rtl:flex",
+        "inert:flex",
+        "*:flex",
+        "group-hover:flex",
+        "[&:open]:flex",
+        "data-[state=open]:flex",
+        "text-[CanvasText]",
+    ] {
+        let lowered = ds
+            .lower_candidates_checked(&[allowed], CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{allowed}` must pass CURRENT lowering: {e}"));
+        assert!(
+            lowered.unknown.is_empty(),
+            "`{allowed}` must not be unknown"
+        );
+        assert!(
+            lowered.sheet.rule_count() >= 1,
+            "`{allowed}` must emit at least one rule"
+        );
+    }
+
+    for full_only in ["open:flex", "print:flex", "text-[ActiveBorder]"] {
+        let lowered = ds
+            .lower_candidates_checked(&[full_only], CapabilityMatrix::FULL_CASCADE)
+            .unwrap_or_else(|e| panic!("`{full_only}` must still pass FULL_CASCADE: {e}"));
+        assert!(
+            lowered.unknown.is_empty() && lowered.sheet.rule_count() >= 1,
+            "`{full_only}` must lower cleanly in FULL_CASCADE"
+        );
+    }
+}

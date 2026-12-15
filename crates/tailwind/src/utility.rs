@@ -55,7 +55,7 @@ pub struct CompiledEmission {
 ///
 /// 提供候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
 /// 字段封装为私有并经只读访问器暴露，保证公开视图与内部下沉 at-rule / 主题阈值快照始终一致。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CompiledCandidate {
     /// 原始候选类名。
     raw: String,
@@ -69,7 +69,21 @@ pub struct CompiledCandidate {
     /// 编译期从设计系统主题与下沉管线快照的命名断点、容器查询阈值与按 `Variant` 键控的 at-rule 快照，
     /// 供 `check_capability` / `supports_active` 闭默认校验。
     resolved_thresholds: ResolvedVariantThresholds,
+    /// 变体缓存满载时按需临时解析的未入池变体（不参与 `PartialEq`，仅用于保持排序完整且零丢弃）。
+    overflow_variants: Vec<(String, Arc<Variant>)>,
 }
+
+impl PartialEq for CompiledCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+            && self.candidate == other.candidate
+            && self.emissions == other.emissions
+            && self.injected_pseudo_content == other.injected_pseudo_content
+            && self.resolved_thresholds == other.resolved_thresholds
+    }
+}
+
+impl Eq for CompiledCandidate {}
 
 pub(crate) struct CollectedEmissions {
     pub(crate) ordered: Vec<OrderedEmission>,
@@ -595,10 +609,6 @@ impl VariantCache {
             }
             return Some(Arc::clone(cached));
         }
-        // 缓存饱和后对未缓存的新变体闭默认返回 `None`，避免绕过 `raw_order` 导致级联排序丢失变体位掩码。
-        if self.entries.len() >= self.max_entries {
-            return None;
-        }
         let parsed = parse_variant_with_resolver(
             registry,
             raw,
@@ -608,12 +618,13 @@ impl VariantCache {
         .map(Arc::new);
         match &parsed {
             Some(_) => {
-                if self.entries.len() >= self.max_entries {
-                    return None;
+                // 缓存达到容量上限后不再继续入池（守住内存上界），但仍返回解析结果，
+                // 避免把合法变体误判为 `unknown` 造成静默丢失。
+                if self.entries.len() < self.max_entries {
+                    let idx = self.entries.len();
+                    self.entries.push((raw.to_owned(), parsed.clone()));
+                    self.index.insert(raw.to_owned(), idx);
                 }
-                let idx = self.entries.len();
-                self.entries.push((raw.to_owned(), parsed.clone()));
-                self.index.insert(raw.to_owned(), idx);
             }
             None => {
                 if depth == 0
@@ -630,9 +641,9 @@ impl VariantCache {
         parsed
     }
 
-    fn get_ref(&self, raw: &str) -> Option<&Variant> {
+    fn get_arc(&self, raw: &str) -> Option<(usize, Arc<Variant>)> {
         let &idx = self.index.get(raw)?;
-        self.entries[idx].1.as_deref()
+        Some((idx, Arc::clone(self.entries[idx].1.as_ref()?)))
     }
 }
 
@@ -646,6 +657,7 @@ pub struct DesignSystem {
     custom_utilities: HashMap<String, Vec<AstNode>>,
     over_budget_utilities: HashSet<String>,
     variant_cache: VariantCache,
+    overflow_variant: Option<Arc<Variant>>,
     cached_variant_order: Option<CachedVariantOrder>,
     next_cache_generation: u64,
 }
@@ -674,6 +686,7 @@ impl DesignSystem {
             custom_utilities: HashMap::new(),
             over_budget_utilities: HashSet::new(),
             variant_cache: VariantCache::new(),
+            overflow_variant: None,
             cached_variant_order: None,
             next_cache_generation: 1,
         }
@@ -712,6 +725,7 @@ impl DesignSystem {
         let name = name.into();
         self.variants.register_static(name.clone(), order);
         self.variant_cache.invalidate_for_static_variant(&name);
+        self.overflow_variant = None;
         self.cached_variant_order = None;
     }
 
@@ -754,10 +768,16 @@ impl DesignSystem {
         None
     }
 
-    /// 解析并缓存变体（相同输入返回同一指针，满足 `Variants.compare` 的身份比较语义）。
+    /// 解析并缓存变体（相同输入返回同一指针，满足 `Variants.compare` 的身份比较语义；
+    /// 缓存饱和时改走临时解析而不静默丢弃合法变体）。
     pub fn parse_variant(&mut self, raw: &str) -> Option<&Variant> {
-        let _ = self.variant_cache.parse(&self.variants, raw);
-        self.variant_cache.get_ref(raw)
+        let parsed = self.variant_cache.parse(&self.variants, raw)?;
+        if let Some(&idx) = self.variant_cache.index.get(raw) {
+            self.variant_cache.entries[idx].1.as_deref()
+        } else {
+            self.overflow_variant = Some(parsed);
+            self.overflow_variant.as_deref()
+        }
     }
 
     /// 解析一条候选类名，并把遇到的变体登记到缓存以供 [`Self::get_variant_order`] 排位。
@@ -958,6 +978,20 @@ impl DesignSystem {
         {
             return None;
         }
+        let mut overflow_variants = Vec::new();
+        if self.variant_cache.entries.len() >= self.variant_cache.max_entries
+            && !candidate.variants.is_empty()
+        {
+            let parts = split_top_level(raw, ':');
+            let variant_strs = &parts[..parts.len().saturating_sub(1)];
+            for (&v_raw, v) in variant_strs.iter().zip(&candidate.variants) {
+                if !self.variant_cache.index.contains_key(v_raw)
+                    && !overflow_variants.iter().any(|(k, _)| k == v_raw)
+                {
+                    overflow_variants.push((v_raw.to_owned(), Arc::new(v.clone())));
+                }
+            }
+        }
         let mut expanded_variants = Vec::with_capacity(candidate.variants.len());
         let mut lowered_at_rules = Vec::with_capacity(candidate.variants.len());
         let reg_lookup = VariantThresholdLookup::Registry(&self.variants);
@@ -1027,6 +1061,7 @@ impl DesignSystem {
             emissions,
             injected_pseudo_content,
             resolved_thresholds,
+            overflow_variants,
         })
     }
 
@@ -1074,6 +1109,57 @@ impl DesignSystem {
         Ok(Some(compiled))
     }
 
+    fn compute_batch_variant_order(
+        &self,
+        compiled_list: &[CompiledCandidate],
+    ) -> HashMap<String, usize> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut items: Vec<(String, Arc<Variant>, usize)> = Vec::new();
+        let mut next_overflow_id = self.variant_cache.entries.len();
+        for compiled in compiled_list {
+            let parts = split_top_level(&compiled.raw, ':');
+            for &raw_v in &parts[..parts.len().saturating_sub(1)] {
+                if !seen.insert(raw_v.to_owned()) {
+                    continue;
+                }
+                if let Some((idx, arc)) = self.variant_cache.get_arc(raw_v) {
+                    items.push((raw_v.to_owned(), arc, idx));
+                } else if let Some((_, arc)) =
+                    compiled.overflow_variants.iter().find(|(k, _)| k == raw_v)
+                {
+                    let id = next_overflow_id;
+                    next_overflow_id += 1;
+                    items.push((raw_v.to_owned(), Arc::clone(arc), id));
+                }
+            }
+        }
+        let mut ptr_ids = HashMap::with_capacity(items.len());
+        let mut ptrs: Vec<(&str, Option<&Variant>)> = Vec::with_capacity(items.len());
+        for (raw_v, arc, id) in &items {
+            let v_ref = arc.as_ref();
+            ptr_ids.insert(std::ptr::from_ref(v_ref), *id);
+            ptrs.push((raw_v.as_str(), Some(v_ref)));
+        }
+        let registry = &self.variants;
+        ptrs.sort_by(|&(_, a), &(_, z)| registry.total_cmp_for_sort(a, z, &ptr_ids));
+        let mut raw_order = HashMap::with_capacity(ptrs.len());
+        let mut prev: Option<&Variant> = None;
+        let mut index = 0usize;
+        for (raw_var, item) in ptrs {
+            let Some(variant) = item else {
+                continue;
+            };
+            if let Some(p) = prev
+                && registry.compare(Some(p), Some(variant)) != 0
+            {
+                index += 1;
+            }
+            raw_order.insert(raw_var.to_owned(), index);
+            prev = Some(variant);
+        }
+        raw_order
+    }
+
     /// 内部共享的整表全局发射排序实现（对应 Tailwind 4.3.5 `compileCandidates`），
     /// 同时保留每条发射是否合成注入 `content: var(--tw-content)` 的平行标志位。
     fn sort_compiled_emissions_with_flags(
@@ -1082,7 +1168,14 @@ impl DesignSystem {
     ) -> (Vec<OrderedEmission>, Vec<bool>) {
         // 与 `variant-mask` 判定表一致：仅当有效去重候选数 > 1 时查 variantOrderMap。
         let variant_order_map: Option<HashMap<String, usize>> = if compiled_list.len() > 1 {
-            Some(self.ensure_variant_order().raw_order.clone())
+            let has_overflow = compiled_list
+                .iter()
+                .any(|c| !c.overflow_variants.is_empty());
+            if has_overflow {
+                Some(self.compute_batch_variant_order(&compiled_list))
+            } else {
+                Some(self.ensure_variant_order().raw_order.clone())
+            }
         } else {
             None
         };

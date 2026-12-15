@@ -17,8 +17,9 @@ use zenui_css::parser::{
     parse_inline_style_full_cascade_strict, parse_stylesheet,
 };
 use zenui_css::selector::{
-    ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList, SelectorProfile,
-    SimpleSelector, parse_selector_list, parse_selector_list_restricted_with_nesting,
+    AttrNamespace, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
+    SelectorList, SelectorProfile, SimpleSelector, TextDirection, ZENUI_ELEMENTS,
+    parse_selector_list, parse_selector_list_restricted_with_nesting,
     parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
@@ -429,6 +430,38 @@ impl CapabilityMatrix {
         Ok(())
     }
 
+    /// 校验前端（如 Tailwind 变体下沉）规范化产出的最终选择器列表。
+    ///
+    /// 与 [`Self::check_selector_css`] 的区别在于：允许下沉产物中合法的结构包装（例如
+    /// `:is(.a > *)`、`group-*`/`peer-*`/`ltr`/`rtl`/`inert` 生成的 `:is()`/`:where()`
+    /// 组合符），同时在 [`CapabilityProfile::Current`] 下严格阻断命名空间、HTML 元素名、
+    /// `:nth-child(... of ...)`、非法 `:dir(...)` 与全部未支持/延后伪类及伪元素。
+    ///
+    /// # Errors
+    ///
+    /// 选择器语法非法或包含超出当前矩阵的元素/属性命名空间/伪类/伪元素时返回 [`CapabilityError`]。
+    pub fn check_lowered_selector_css(self, selector: &str) -> Result<(), CapabilityError> {
+        let list = match self.profile {
+            CapabilityProfile::Current => {
+                parse_selector_list_unforgiving(selector, SelectorProfile::FullCascade)
+            }
+            CapabilityProfile::FullCascade => {
+                parse_selector_list(selector, SelectorProfile::FullCascade)
+            }
+        }
+        .map_err(|_| {
+            CapabilityError::new(
+                selector,
+                CapabilityStatus::Unsupported {
+                    reason: "unsupported or malformed CSS selector",
+                    suggestion: "use a valid ZenUI selector syntax",
+                },
+            )
+        })?;
+        self.check_selector_list(&list)?;
+        Ok(())
+    }
+
     /// 按当前能力矩阵校验 `@media` 查询前奏文本。
     ///
     /// # Errors
@@ -636,6 +669,34 @@ impl CapabilityMatrix {
     }
 
     fn check_compound_selector(self, compound: &CompoundSelector) -> Result<(), CapabilityError> {
+        if let Some(el) = &compound.element {
+            match el {
+                ElementSelector::Universal => {}
+                ElementSelector::Tag(tag) => {
+                    if !ZENUI_ELEMENTS.contains(&tag.to_ascii_lowercase().as_str()) {
+                        return Err(CapabilityError::new(
+                            tag.as_str(),
+                            CapabilityStatus::Unsupported {
+                                reason: "HTML or unknown element tags are outside ZenUI's widget vocabulary",
+                                suggestion: "use a ZenUI widget element name (e.g. `view`, `text`, `button`) or a class selector",
+                            },
+                        ));
+                    }
+                }
+                ElementSelector::AnyNamespaceUniversal
+                | ElementSelector::AnyNamespaceTag(_)
+                | ElementSelector::NoNamespaceUniversal
+                | ElementSelector::NoNamespaceTag(_) => {
+                    return Err(CapabilityError::new(
+                        "namespace selector",
+                        CapabilityStatus::Unsupported {
+                            reason: "XML namespace selectors are outside ZenUI's selector model",
+                            suggestion: "use plain ZenUI element or class selectors without namespace prefixes",
+                        },
+                    ));
+                }
+            }
+        }
         if let Some(pe) = &compound.pseudo_element {
             let status = self.pseudo_element_status(pe);
             if !status.is_supported() {
@@ -652,16 +713,41 @@ impl CapabilityMatrix {
             }
         }
         for simple in &compound.simples {
+            if let SimpleSelector::Attribute(attr) = simple
+                && attr.namespace != AttrNamespace::Default
+            {
+                return Err(CapabilityError::new(
+                    format!("[{}]", attr.name),
+                    CapabilityStatus::Unsupported {
+                        reason: "XML namespace attribute selectors are outside ZenUI's selector model",
+                        suggestion: "use plain attribute selectors such as `[data-state=open]`",
+                    },
+                ));
+            }
             if let SimpleSelector::PseudoClass(pc) = simple {
                 match pc {
-                    PseudoClass::Not(list)
-                    | PseudoClass::Is(list)
-                    | PseudoClass::Where(list)
-                    | PseudoClass::NthChildOf(_, list)
-                    | PseudoClass::NthLastChildOf(_, list) => {
+                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
                         for inner in list {
                             self.check_complex_selector(inner)?;
                         }
+                    }
+                    PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
+                        return Err(CapabilityError::new(
+                            ":nth-child(... of ...)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`:nth-child(... of S)` selector filtering is outside ZenUI's restricted selector profile",
+                                suggestion: "use plain `:nth-child(An+B)` or class-based styling",
+                            },
+                        ));
+                    }
+                    PseudoClass::Dir(TextDirection::Other) => {
+                        return Err(CapabilityError::new(
+                            ":dir(...)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`:dir(...)` only accepts `ltr` or `rtl` in ZenUI",
+                                suggestion: "use `:dir(ltr)` or `:dir(rtl)`",
+                            },
+                        ));
                     }
                     PseudoClass::Has(list) => {
                         for rel in list {

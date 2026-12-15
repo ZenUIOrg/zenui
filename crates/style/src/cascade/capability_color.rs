@@ -505,6 +505,11 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 && check_opt_alpha(alpha.as_deref())
         }
         CssValue::Color(CssColor::WebkitLink { .. }) => false,
+        CssValue::Color(CssColor::System { color, raw })
+            if color.is_deprecated_css_name(raw.as_deref()) =>
+        {
+            false
+        }
         CssValue::Color(_) | CssValue::Var { .. } => true,
         CssValue::Function { name, args } => {
             let lower = name.to_ascii_lowercase();

@@ -2,7 +2,9 @@
 //!
 //! `@property` 语法解析与注册校验已统一沉入 [`super::property_syntax`]。
 
-use zenui_css::at_rule::{ContainerFeature, MediaCondition, MediaFeature};
+use zenui_css::at_rule::{
+    ContainerFeature, MediaCondition, MediaFeature, MediaType, SupportsCondition,
+};
 use zenui_css::parser::RuleCondition;
 
 use super::capability::{CapabilityError, CapabilityStatus};
@@ -21,6 +23,15 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
         )),
         RuleCondition::Media(list) => {
             for query in &list.queries {
+                if matches!(query.media_type, Some(MediaType::Print | MediaType::Other)) {
+                    return Err(CapabilityError::new(
+                        "@media",
+                        CapabilityStatus::Unsupported {
+                            reason: "print and non-desktop `@media` types are outside ZenUI's desktop model",
+                            suggestion: "use `screen`, `all`, or supported viewport/preference feature queries",
+                        },
+                    ));
+                }
                 if query
                     .condition
                     .as_ref()
@@ -271,8 +282,37 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
             }
             Ok(())
         }
-        RuleCondition::Supports(_) => Ok(()),
+        RuleCondition::Supports(cond) => {
+            if supports_condition_has_full_cascade_only(cond) {
+                return Err(CapabilityError::new(
+                    "@supports",
+                    CapabilityStatus::Unsupported {
+                        reason: "`@supports` `font-tech()`, `font-format()`, and `<general-enclosed>` are not enabled in S01 CURRENT profile",
+                        suggestion: "use supported `(property: value)` or `selector(...)` conditions",
+                    },
+                ));
+            }
+            Ok(())
+        }
     }
+}
+
+fn supports_condition_has_full_cascade_only(cond: &SupportsCondition) -> bool {
+    let mut stack = vec![cond];
+    while let Some(node) = stack.pop() {
+        match node {
+            SupportsCondition::FontTech(_)
+            | SupportsCondition::FontFormat(_)
+            | SupportsCondition::GeneralEnclosed => return true,
+            SupportsCondition::Declaration { .. } | SupportsCondition::Selector(_) => {}
+            SupportsCondition::Not(inner) => stack.push(inner),
+            SupportsCondition::And(lhs, rhs) | SupportsCondition::Or(lhs, rhs) => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+        }
+    }
+    false
 }
 
 fn media_condition_has_general_enclosed(cond: &MediaCondition) -> bool {

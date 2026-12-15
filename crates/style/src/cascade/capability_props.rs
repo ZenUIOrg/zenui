@@ -412,11 +412,6 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::AnimationDirection
         | P::AnimationFillMode
         | P::AnimationPlayState
-        | P::AnimationTimeline
-        | P::AnimationRange
-        | P::AnimationRangeStart
-        | P::AnimationRangeEnd
-        | P::InterpolateSize
         | P::ScrollSnapType
         | P::ScrollSnapAlign
         | P::ScrollSnapStop
@@ -528,6 +523,17 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::FieldSizing => CapabilityStatus::Unsupported {
             reason: "browser-specific form/inline formatting controls do not apply in ZenUI",
             suggestion: "use flex/grid alignment (`align-items`, `justify-content`) and explicit sizing",
+        },
+        P::AnimationTimeline
+        | P::AnimationRange
+        | P::AnimationRangeStart
+        | P::AnimationRangeEnd => CapabilityStatus::Unsupported {
+            reason: "scroll-driven animation timelines are outside ZenUI's desktop animation model",
+            suggestion: "drive scroll-linked updates from explicit scroll callbacks or standard S06 animations",
+        },
+        P::InterpolateSize => CapabilityStatus::Unsupported {
+            reason: "`interpolate-size` intrinsic keyword sizing transitions are outside ZenUI's desktop model",
+            suggestion: "animate explicit numeric dimensions or transforms instead",
         },
     }
 }

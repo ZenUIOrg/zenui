@@ -619,3 +619,328 @@ fn namespace_selectors_element_and_attribute_matching_and_specificity() {
     assert_eq!(trace.computed_value("column-count"), "5");
     assert_eq!(trace.computed_value("tab-size"), "6");
 }
+
+#[test]
+fn current_rejects_deprecated_system_colors_tier_c_items_print_media_and_runtime_typed_bypasses() {
+    use zenui_css::at_rule::{MediaQuery, MediaQueryList, MediaType, SupportsCondition};
+    use zenui_css::parser::RuleCondition;
+
+    const DEPRECATED_SYSTEM_COLORS: [&str; 23] = [
+        "ActiveBorder",
+        "ActiveCaption",
+        "AppWorkspace",
+        "Background",
+        "ButtonHighlight",
+        "ButtonShadow",
+        "CaptionText",
+        "InactiveBorder",
+        "InactiveCaption",
+        "InactiveCaptionText",
+        "InfoBackground",
+        "InfoText",
+        "Menu",
+        "MenuText",
+        "Scrollbar",
+        "ThreeDDarkShadow",
+        "ThreeDFace",
+        "ThreeDHighlight",
+        "ThreeDLightShadow",
+        "ThreeDShadow",
+        "Window",
+        "WindowFrame",
+        "WindowText",
+    ];
+    for kw in DEPRECATED_SYSTEM_COLORS {
+        let err = CapabilityMatrix::CURRENT
+            .check_declaration_css("color", kw)
+            .expect_err("deprecated Appendix A system color must fail CURRENT");
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{kw}` should be Unsupported in CURRENT, got {err:?}"
+        );
+        // Round-trip via `Decl::parse_inline` + `Value::to_css_value` must preserve deprecated spelling.
+        let parsed_decls = super::Decl::parse_inline(&format!("color: {kw}")).expect("parse decl");
+        let css_val = parsed_decls[0].value.to_css_value();
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_substituted_property_value(super::StandardProperty::Color, &css_val, kw)
+                .is_err(),
+            "compacted Decl for `{kw}` must still fail CURRENT"
+        );
+        assert!(
+            !CapabilityMatrix::CURRENT
+                .evaluate_supports_css(&format!("(color: {kw})"))
+                .expect("supports eval"),
+            "`@supports (color: {kw})` must evaluate false in CURRENT"
+        );
+        assert!(
+            CompiledSheet::parse_css(
+                &format!("view {{ color: {kw}; }}"),
+                CapabilityMatrix::CURRENT
+            )
+            .is_err(),
+            "stylesheet with `{kw}` must fail CURRENT"
+        );
+        assert!(
+            CompiledSheet::parse_css(
+                &format!(
+                    "@property --c {{ syntax: \"<color>\"; inherits: false; initial-value: {kw}; }}"
+                ),
+                CapabilityMatrix::CURRENT,
+            )
+            .is_err(),
+            "`@property` initial-value `{kw}` must fail CURRENT"
+        );
+        for nested in [
+            format!("color-mix(in oklab, {kw} 50%, red)"),
+            format!("light-dark({kw}, red)"),
+            format!("rgb(from {kw} r g b)"),
+        ] {
+            assert!(
+                CapabilityMatrix::CURRENT
+                    .check_declaration_css("color", &nested)
+                    .is_err(),
+                "nested `{nested}` must fail CURRENT"
+            );
+        }
+    }
+
+    // Modern CSS Color 4 system colors (including mixed ASCII case) remain accepted in CURRENT.
+    for modern in [
+        "Canvas",
+        "CanvasText",
+        "LinkText",
+        "VisitedText",
+        "ActiveText",
+        "ButtonFace",
+        "ButtonText",
+        "ButtonBorder",
+        "Field",
+        "FieldText",
+        "Highlight",
+        "HighlightText",
+        "SelectedItem",
+        "SelectedItemText",
+        "Mark",
+        "MarkText",
+        "GrayText",
+        "AccentColor",
+        "AccentColorText",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_declaration_css("color", modern)
+                .is_ok(),
+            "modern system color `{modern}` must pass CURRENT"
+        );
+        let parsed_decls =
+            super::Decl::parse_inline(&format!("color: {modern}")).expect("parse modern decl");
+        let css_val = parsed_decls[0].value.to_css_value();
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_substituted_property_value(super::StandardProperty::Color, &css_val, modern)
+                .is_ok(),
+            "compacted Decl for modern `{modern}` must pass CURRENT"
+        );
+    }
+
+    // Runtime `@property` & `attr(... type(<color>))` validation respects `env.capability`:
+    // under `CURRENT`, deprecated Appendix A colors and `-webkit-link` fail syntax validation
+    // and fall back instead of bypassing `CURRENT` through eager `rgb(...)` formatting.
+    let current_env = Environment::new();
+    let runtime_sheet = CompiledSheet::parse_css(
+        r#"
+            @property --c1 { syntax: "<color>"; inherits: false; initial-value: rgb(1, 2, 3); }
+            @property --c2 { syntax: "<color>"; inherits: false; initial-value: rgb(4, 5, 6); }
+            view {
+                --c1: ActiveBorder;
+                --c2: -webkit-link;
+                --c3: attr(data-c type(<color>), rgb(7, 8, 9));
+                color: var(--c1);
+                background-color: var(--c2);
+                border-color: var(--c3);
+            }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("CURRENT sheet with var()/attr() parses");
+    let current_layers = StyleLayers {
+        utilities: &[&runtime_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let current_trace = Resolve::resolve_layers_with_trace(
+        &current_layers,
+        &Facts::standalone(NodeFacts::new("view").with_attr("data-c", "ActiveBorder")),
+        &Inherited::root(&current_env),
+        None,
+        &current_env,
+    )
+    .expect("resolve under CURRENT");
+    assert_eq!(current_trace.style.text.color, ColorRgba::new(1, 2, 3, 255));
+    assert_eq!(
+        current_trace.style.paint.background_color,
+        ColorRgba::new(4, 5, 6, 255)
+    );
+    assert_eq!(
+        current_trace.style.paint.border_color.top,
+        ColorRgba::new(7, 8, 9, 255)
+    );
+    // Contrast with FULL_CASCADE: the exact same sheet resolves `ActiveBorder` and `-webkit-link`.
+    let full_env = Environment::full_cascade();
+    let full_trace = Resolve::resolve_layers_with_trace(
+        &current_layers,
+        &Facts::standalone(NodeFacts::new("view").with_attr("data-c", "ActiveBorder")),
+        &Inherited::root(&full_env),
+        None,
+        &full_env,
+    )
+    .expect("resolve under FULL_CASCADE");
+    assert_eq!(
+        full_trace.style.text.color,
+        SystemColorPalette::light().canvas_text
+    );
+    assert_eq!(
+        full_trace.style.paint.background_color,
+        ColorRgba::new(0, 0, 238, 255)
+    );
+    assert_eq!(
+        full_trace.style.paint.border_color.top,
+        SystemColorPalette::light().canvas_text
+    );
+
+    // Permanent non-goal properties and `calc-size()` classify as `Unsupported` (not `Deferred`).
+    for prop in [
+        "animation-timeline",
+        "animation-range",
+        "animation-range-start",
+        "animation-range-end",
+        "interpolate-size",
+    ] {
+        assert!(
+            matches!(
+                CapabilityMatrix::CURRENT.property_name_status(prop),
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{prop}` must be Unsupported in CURRENT"
+        );
+    }
+    for size_prop in ["width", "height", "min-width", "max-width"] {
+        let err = CapabilityMatrix::CURRENT
+            .check_declaration_css(size_prop, "calc-size(auto, size + 10px)")
+            .expect_err("calc-size must fail CURRENT");
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{size_prop}: calc-size(...)` must be Unsupported in CURRENT, got {err:?}"
+        );
+    }
+
+    // Print and non-desktop `@media` types and AST-level FullCascade `@supports` nodes fail CURRENT.
+    for print_mq in ["print", "not print", "print and (width >= 40rem)"] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_media_query_css(print_mq)
+                .is_err(),
+            "`@media {print_mq}` must fail CURRENT"
+        );
+        assert!(
+            CompiledSheet::parse_css(
+                &format!("@media {print_mq} {{ view {{ display: flex; }} }}"),
+                CapabilityMatrix::CURRENT,
+            )
+            .is_err(),
+            "stylesheet with `@media {print_mq}` must fail CURRENT"
+        );
+    }
+    for media_type in [MediaType::Print, MediaType::Other] {
+        let ast_media = RuleCondition::Media(MediaQueryList {
+            queries: vec![MediaQuery {
+                negated: false,
+                media_type: Some(media_type),
+                features: Vec::new(),
+                condition: None,
+            }],
+        });
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_rule_condition(&ast_media)
+                .is_err(),
+            "AST MediaType::{media_type:?} must fail CURRENT"
+        );
+    }
+    for bad_supports in [
+        SupportsCondition::FontTech("color-colrv1".to_owned()),
+        SupportsCondition::FontFormat("woff2".to_owned()),
+        SupportsCondition::GeneralEnclosed,
+        SupportsCondition::Not(Box::new(SupportsCondition::FontTech(
+            "variations".to_owned(),
+        ))),
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_rule_condition(&RuleCondition::Supports(bad_supports))
+                .is_err(),
+            "AST FullCascade-only SupportsCondition must fail CURRENT"
+        );
+    }
+
+    // Hardened `check_lowered_selector_css`: rejects FullCascade-only AST nodes while permitting
+    // Tailwind structural `:is()`/`:where()` wrappers over valid ZenUI primitives.
+    for bad_sel in [
+        "*|view",
+        "|view",
+        "div",
+        "[*|data-x]",
+        "[|data-x]",
+        ":dir(up)",
+        ":nth-child(2n of .a)",
+        ".open\\:flex:is([open], :popover-open, :open)",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_lowered_selector_css(bad_sel)
+                .is_err(),
+            "lowered selector `{bad_sel}` must fail CURRENT"
+        );
+    }
+    for ok_sel in [
+        ":is(.a > *)",
+        ":is(:where(.group):hover .a)",
+        ".a:where(:dir(ltr), [dir=\"ltr\"], [dir=\"ltr\"] *)",
+        ".a:is([inert], [inert] *)",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_lowered_selector_css(ok_sel)
+                .is_ok(),
+            "valid lowered selector `{ok_sel}` must pass CURRENT"
+        );
+    }
+}
+
+#[test]
+fn class_token_sheet_saturation_surfaces_explicit_compose_capacity_error() {
+    let mut pool = std::collections::HashMap::new();
+    let s1 = super::Sheet::interned_class_tokens_in_for_test(&mut pool, &["flex"], 2);
+    let s2 = super::Sheet::interned_class_tokens_in_for_test(&mut pool, &["p-4"], 2);
+    let s1_dup = super::Sheet::interned_class_tokens_in_for_test(&mut pool, &["flex"], 2);
+    assert!(std::ptr::eq(s1, s1_dup));
+    assert!(!s1.is_capacity_exceeded());
+    assert!(!s2.is_capacity_exceeded());
+
+    // Beyond the cap, saturation produces the dedicated overflow sentinel (never `&Sheet::EMPTY`),
+    // and `Compose::run` / `StyleSet::try_intern` explicitly report `ClassSheetCapacity`.
+    let overflow = super::Sheet::interned_class_tokens_in_for_test(&mut pool, &["gap-2"], 2);
+    assert!(overflow.is_capacity_exceeded());
+    assert!(!std::ptr::eq(overflow, &super::Sheet::EMPTY));
+    assert!(overflow.tokens().is_none());
+    assert!(!overflow.is_scope());
+
+    let compose_err = super::Compose::run(super::ComposeInput::new().with_caller(overflow))
+        .expect_err("Compose::run must reject overflow class token sheet rather than drop classes");
+    assert_eq!(
+        compose_err,
+        super::StyleSetInternError::ClassSheetCapacity {
+            limit: super::MAX_INTERNED_CLASS_SHEETS,
+        }
+    );
+}

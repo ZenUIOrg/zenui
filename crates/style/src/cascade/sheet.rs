@@ -1051,11 +1051,21 @@ enum SheetSource {
     ClassTokens(&'static [&'static str]),
     /// 已解析并驻留在有界编译表池中的完整规则表。
     Compiled(CompiledSheetId),
+    /// class token 驻留池满载时的零分配哨兵：由 [`super::Compose::run`] 与
+    /// [`super::StyleSet::try_intern`] 拒绝为 [`super::StyleSetInternError::ClassSheetCapacity`]，
+    /// 避免静默丢弃或 panic。
+    ClassPoolOverflow,
 }
 
 impl Sheet {
     /// 不声明任何 hook 的作用域表。
     pub const EMPTY: Self = Self::scope(&[]);
+
+    /// class token 驻留池达到 [`MAX_INTERNED_CLASS_SHEETS`] 上限时的静态错误哨兵。
+    const CLASS_POOL_OVERFLOW: Self = Self {
+        source: SheetSource::ClassPoolOverflow,
+        hooks: &[],
+    };
 
     /// `css!` 作用域表；`hooks` 是它的选择器声明的 class hook。
     pub const fn scope(hooks: &'static [&'static str]) -> Self {
@@ -1087,18 +1097,24 @@ impl Sheet {
     pub fn try_interned_class_tokens(
         tokens: &'static [&'static str],
     ) -> Result<&'static Sheet, SheetInternError> {
+        let mut sheets = class_sheet_interner();
+        Self::try_interned_class_tokens_in(&mut sheets, tokens, MAX_INTERNED_CLASS_SHEETS)
+    }
+
+    pub(crate) fn try_interned_class_tokens_in(
+        sheets: &mut HashMap<Vec<&'static str>, &'static Sheet>,
+        tokens: &'static [&'static str],
+        limit: usize,
+    ) -> Result<&'static Sheet, SheetInternError> {
         let mut canonical: Vec<&'static str> = tokens.to_vec();
         canonical.sort_unstable();
         canonical.dedup();
 
-        let mut sheets = class_sheet_interner();
         if let Some(&sheet) = sheets.get(&canonical) {
             return Ok(sheet);
         }
-        if sheets.len() >= MAX_INTERNED_CLASS_SHEETS {
-            return Err(SheetInternError::Capacity {
-                limit: MAX_INTERNED_CLASS_SHEETS,
-            });
+        if sheets.len() >= limit {
+            return Err(SheetInternError::Capacity { limit });
         }
         let leaked_tokens: &'static [&'static str] =
             Box::leak(canonical.clone().into_boxed_slice());
@@ -1110,9 +1126,21 @@ impl Sheet {
     /// 供现有 `view!` 宏桥接使用的顺序无关 class token 驻留入口（公开调用应优先使用
     /// [`Self::try_interned_class_tokens`]）。
     ///
-    /// 若极端情况下触及容量上限，返回 [`Sheet::EMPTY`] 的静态引用而不 panic。
+    /// 若触及 [`MAX_INTERNED_CLASS_SHEETS`] 容量上限，返回零分配的容量溢出哨兵而不 panic
+    /// 也不静默回退为空表；该哨兵在进入 [`super::Compose::run`] 或 [`super::StyleSet::try_intern`]
+    /// 时会被显式拒绝为 [`super::StyleSetInternError::ClassSheetCapacity`]。
     pub fn interned_class_tokens(tokens: &'static [&'static str]) -> &'static Sheet {
-        Self::try_interned_class_tokens(tokens).unwrap_or(&Self::EMPTY)
+        Self::try_interned_class_tokens(tokens).unwrap_or(&Self::CLASS_POOL_OVERFLOW)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interned_class_tokens_in_for_test(
+        sheets: &mut HashMap<Vec<&'static str>, &'static Sheet>,
+        tokens: &'static [&'static str],
+        limit: usize,
+    ) -> &'static Sheet {
+        Self::try_interned_class_tokens_in(sheets, tokens, limit)
+            .unwrap_or(&Self::CLASS_POOL_OVERFLOW)
     }
 
     /// 将一张已编译样式表驻留到有界池中，供 [`super::ComposeInput`] 以 [`SheetRef`] 持有。
@@ -1143,7 +1171,9 @@ impl Sheet {
     pub fn compiled(&self) -> Option<CompiledSheet> {
         match self.source {
             SheetSource::Compiled(id) => compiled_sheet_pool().sheets.get(id.0 as usize).cloned(),
-            SheetSource::Scope | SheetSource::ClassTokens(_) => None,
+            SheetSource::Scope | SheetSource::ClassTokens(_) | SheetSource::ClassPoolOverflow => {
+                None
+            }
         }
     }
 
@@ -1183,11 +1213,19 @@ impl Sheet {
         matches!(self.source, SheetSource::Compiled(_))
     }
 
-    /// class 属性表的规范化 token 列表；作用域表与已编译规则表返回 `None`。
+    /// 是否因 class token 驻留池达到容量上限而处于溢出哨兵状态。
+    ///
+    /// 返回 `true` 的表不会静默生效，在 [`super::Compose::run`] 与
+    /// [`super::StyleSet::try_intern`] 中均会被显式拒绝。
+    pub const fn is_capacity_exceeded(&self) -> bool {
+        matches!(self.source, SheetSource::ClassPoolOverflow)
+    }
+
+    /// class 属性表的规范化 token 列表；作用域表、已编译规则表与溢出哨兵返回 `None`。
     pub const fn tokens(&self) -> Option<&'static [&'static str]> {
         match self.source {
             SheetSource::ClassTokens(tokens) => Some(tokens),
-            SheetSource::Scope | SheetSource::Compiled(_) => None,
+            SheetSource::Scope | SheetSource::Compiled(_) | SheetSource::ClassPoolOverflow => None,
         }
     }
 }

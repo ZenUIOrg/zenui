@@ -607,7 +607,9 @@ impl Value {
                 CssValue::Color(CssColor::CurrentColor(_)) => {
                     return Ok(Self::Color(CompactColor::CurrentColor));
                 }
-                CssValue::Color(CssColor::System { color, .. }) => {
+                CssValue::Color(CssColor::System { color, raw })
+                    if !color.is_deprecated_css_name(raw.as_deref()) =>
+                {
                     return Ok(Self::Color(CompactColor::System(
                         CascadeSystemColor::from_css(*color),
                     )));

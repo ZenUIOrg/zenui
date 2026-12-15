@@ -710,7 +710,8 @@ fn property_syntax_deep_trees_do_not_overflow_stack() {
     assert!(!matches_public_syntax_runtime(
         &mult,
         &zenui_css::value::CssValue::Number(1.0),
-        "1"
+        "1",
+        true,
     ));
     drop(mult_clone);
     drop(mult);
@@ -741,7 +742,7 @@ fn property_syntax_deep_trees_do_not_overflow_stack() {
         calc,
     };
     assert_eq!(
-        validate_syntax_value(&union, "12px", &calc, &color_ctx).as_deref(),
+        validate_syntax_value(&union, "12px", &calc, &color_ctx, true).as_deref(),
         Some("12px")
     );
     drop(union_clone);

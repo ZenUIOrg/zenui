@@ -259,7 +259,17 @@ fn registered_initial_computed(
         used_color_scheme: ColorSchemePref::Light,
         ..*eval_ctx.color_ctx
     };
-    validate_syntax_value(&reg.syntax, iv, eval_ctx.calc, &initial_color_ctx)
+    let full_cascade = matches!(
+        eval_ctx.env.capability.profile(),
+        super::capability::CapabilityProfile::FullCascade
+    );
+    validate_syntax_value(
+        &reg.syntax,
+        iv,
+        eval_ctx.calc,
+        &initial_color_ctx,
+        full_cascade,
+    )
 }
 
 fn lookup_container_prop<'a>(
@@ -467,7 +477,11 @@ fn eval_container_attr(
             } else {
                 prepared
             };
-            match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
+            let full_cascade = matches!(
+                eval_ctx.env.capability.profile(),
+                super::capability::CapabilityProfile::FullCascade
+            );
+            match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref(), full_cascade) {
                 Some(converted) => StyleSubstOutcome::Value(converted),
                 None => eval_fallback(fallback_raw, active_attrs, remaining_steps),
             }
@@ -670,7 +684,12 @@ fn eval_style_feature(
     if let Some(r) = reg
         && r.syntax != PropertySyntax::Universal
     {
-        let Some(computed_rhs) = validate_syntax_value(&r.syntax, &substituted, &calc, &color_ctx)
+        let full_cascade = matches!(
+            eval_ctx.env.capability.profile(),
+            super::capability::CapabilityProfile::FullCascade
+        );
+        let Some(computed_rhs) =
+            validate_syntax_value(&r.syntax, &substituted, &calc, &color_ctx, full_cascade)
         else {
             return TriBool::False;
         };

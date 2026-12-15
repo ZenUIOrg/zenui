@@ -308,6 +308,7 @@ fn reduce_theme_stream(
                 &lookup_fn,
                 false,
                 true,
+                resolver.is_full_cascade(),
                 steps,
                 &mut remaining_steps,
             ) else {

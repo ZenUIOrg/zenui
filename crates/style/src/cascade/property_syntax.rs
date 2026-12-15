@@ -736,6 +736,7 @@ pub(crate) fn matches_public_syntax_runtime(
     syntax: &PropertySyntax,
     val: &CssValue,
     raw: &str,
+    full_cascade: bool,
 ) -> bool {
     let mut stack = vec![syntax];
     while let Some(node) = stack.pop() {
@@ -757,7 +758,7 @@ pub(crate) fn matches_public_syntax_runtime(
                         data_type: dt,
                         multiplier: m,
                     };
-                    if matches_syntax_component(&comp, val, raw, true, true) {
+                    if matches_syntax_component(&comp, val, raw, true, full_cascade) {
                         return true;
                     }
                 }
@@ -768,7 +769,7 @@ pub(crate) fn matches_public_syntax_runtime(
                         data_type: dt,
                         multiplier: SyntaxMultiplier::Single,
                     };
-                    if matches_syntax_component(&comp, val, raw, true, true) {
+                    if matches_syntax_component(&comp, val, raw, true, full_cascade) {
                         return true;
                     }
                 }
@@ -1063,15 +1064,16 @@ pub(crate) fn validate_syntax_value(
     raw: &str,
     calc: &CalcContext,
     color_ctx: &ColorEvalCtx,
+    full_cascade: bool,
 ) -> Option<String> {
     if *syntax == PropertySyntax::Universal {
         return Some(raw.to_owned());
     }
     let val = reparse_substituted_value("--p", raw)?;
-    if !matches_public_syntax_runtime(syntax, &val, raw) {
+    if !matches_public_syntax_runtime(syntax, &val, raw, full_cascade) {
         return None;
     }
-    format_validated_syntax_value(syntax, &val, raw, calc, color_ctx)
+    format_validated_syntax_value(syntax, &val, raw, calc, color_ctx, full_cascade)
 }
 
 fn format_validated_syntax_value(
@@ -1080,6 +1082,7 @@ fn format_validated_syntax_value(
     raw: &str,
     calc: &CalcContext,
     color_ctx: &ColorEvalCtx,
+    full_cascade: bool,
 ) -> Option<String> {
     let mut stack = vec![syntax];
     while let Some(node) = stack.pop() {
@@ -1090,7 +1093,7 @@ fn format_validated_syntax_value(
                 }
             }
             PropertySyntax::Multiplier(inner, sep) => {
-                if !matches_public_syntax_runtime(node, val, raw) {
+                if !matches_public_syntax_runtime(node, val, raw, full_cascade) {
                     continue;
                 }
                 let expected_sep = if *sep == '#' {
@@ -1127,7 +1130,7 @@ fn format_validated_syntax_value(
                 }
             }
             leaf => {
-                if !matches_public_syntax_runtime(leaf, val, raw) {
+                if !matches_public_syntax_runtime(leaf, val, raw, full_cascade) {
                     continue;
                 }
                 if let Some(s) = format_validated_leaf_syntax(leaf, val, raw, calc, color_ctx) {

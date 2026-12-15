@@ -421,13 +421,18 @@ impl<'a> CustomResolver<'a> {
         else {
             return;
         };
-        let targets = extract_active_pending_targets(raw, self.facts, &|name| {
-            if *from_theme && !self.facts.is_root() {
-                self.lookup_isolated_theme_state(name)
-            } else {
-                self.lookup_custom_state(name)
-            }
-        });
+        let targets = extract_active_pending_targets(
+            raw,
+            self.facts,
+            &|name| {
+                if *from_theme && !self.facts.is_root() {
+                    self.lookup_isolated_theme_state(name)
+                } else {
+                    self.lookup_custom_state(name)
+                }
+            },
+            self.is_full_cascade(),
+        );
         let mut pending_deps = 0usize;
         for target_id in targets {
             if pending_set.contains(&target_id) {
@@ -969,6 +974,7 @@ impl<'a> CustomResolver<'a> {
                     &lookup_fn,
                     self.env.strict_theme_tokens,
                     from_theme,
+                    self.is_full_cascade(),
                     steps,
                     &mut remaining_steps,
                 )?;
@@ -1052,13 +1058,18 @@ impl<'a> CustomResolver<'a> {
             else {
                 continue;
             };
-            let targets = extract_active_pending_targets(raw, self.facts, &|name| {
-                if *from_theme && !self.facts.is_root() {
-                    self.lookup_isolated_theme_state(name)
-                } else {
-                    self.lookup_custom_state(name)
-                }
-            });
+            let targets = extract_active_pending_targets(
+                raw,
+                self.facts,
+                &|name| {
+                    if *from_theme && !self.facts.is_root() {
+                        self.lookup_isolated_theme_state(name)
+                    } else {
+                        self.lookup_custom_state(name)
+                    }
+                },
+                self.is_full_cascade(),
+            );
             for target_id in targets {
                 if let Some(&v) = index_of.get(&target_id) {
                     adj[u].push(v);
@@ -1132,7 +1143,13 @@ impl<'a> CustomResolver<'a> {
             let needs_font_rel = contains_font_relative_unit(substituted)
                 || (self.facts.is_root() && contains_root_font_relative_unit(substituted));
             if let (Some(calc), Some(color)) = (override_calc, override_color) {
-                return match validate_syntax_value(&d.syntax, substituted, calc, color) {
+                return match validate_syntax_value(
+                    &d.syntax,
+                    substituted,
+                    calc,
+                    color,
+                    self.is_full_cascade(),
+                ) {
                     Some(typed) => {
                         if !self.line_height_finalized && needs_lh {
                             self.deferred_lh_rel.insert(id);
@@ -1366,6 +1383,13 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
+    pub(crate) fn is_full_cascade(&self) -> bool {
+        matches!(
+            self.env.capability.profile(),
+            super::capability::CapabilityProfile::FullCascade
+        )
+    }
+
     pub(super) fn validate_typed_custom(
         &self,
         syntax: &PropertySyntax,
@@ -1373,7 +1397,7 @@ impl<'a> CustomResolver<'a> {
     ) -> Option<String> {
         let calc = self.default_typed_calc();
         let color_ctx = self.default_typed_color(calc);
-        validate_syntax_value(syntax, raw, &calc, &color_ctx)
+        validate_syntax_value(syntax, raw, &calc, &color_ctx, self.is_full_cascade())
     }
 
     /// `@property` `initial-value` 始终按初始配色方案（`ColorSchemePref::Light`）求值 `light-dark(...)` 与系统色。
@@ -1392,7 +1416,7 @@ impl<'a> CustomResolver<'a> {
             used_color_scheme: ColorSchemePref::Light,
             calc,
         };
-        validate_syntax_value(syntax, raw, &calc, &color_ctx)
+        validate_syntax_value(syntax, raw, &calc, &color_ctx, self.is_full_cascade())
     }
 
     pub(crate) fn lookup_font_size_unscaled(&self, name: &str) -> Option<&str> {

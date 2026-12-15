@@ -16,7 +16,8 @@ use std::fmt;
 
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CompiledSheet, SheetBuilder, SheetParseError,
+    CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledSheet, SheetBuilder,
+    SheetParseError,
 };
 
 use crate::compile_util::ThemeLookup;
@@ -36,8 +37,8 @@ use crate::order::{
 };
 use crate::utility::{DesignSystem, OrderedEmission};
 use crate::utility_capability::{
-    ResolvedVariantThresholds, VariantThresholdLookup, format_data_or_aria_attr_selector,
-    lower_variant_at_rule,
+    ResolvedVariantThresholds, VariantThresholdLookup, check_extracted_at_rule_prelude,
+    format_data_or_aria_attr_selector, lower_variant_at_rule,
 };
 use crate::utility_capability_slots::toggle_not_at_rule_prelude;
 
@@ -155,7 +156,12 @@ impl DesignSystem {
             &collected.thresholds,
             self.variants(),
             self.theme_lookup(),
-        )?;
+            None,
+        )
+        .map_err(|err| match err {
+            LowerError::Parse(e) => e,
+            LowerError::Capability(e) => SheetParseError::Capability(e),
+        })?;
         let conflicts = detect_class_conflicts_from_rules(&conflict_rules);
         Ok(LoweredSheet {
             sheet,
@@ -191,6 +197,7 @@ impl DesignSystem {
             &collected.thresholds,
             self.variants(),
             self.theme_lookup(),
+            Some(matrix),
         )?;
         let conflicts = detect_class_conflicts_from_rules(&conflict_rules);
         Ok(LoweredSheet {
@@ -369,10 +376,12 @@ fn lower_ordered_emissions(
     thresholds: &HashMap<String, ResolvedVariantThresholds>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
-) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), SheetParseError> {
+    matrix: Option<CapabilityMatrix>,
+) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), LowerError> {
     let mut builder = SheetBuilder::for_lowered_rules();
     let mut conflict_rules: Vec<NormalizedConflictRule> = Vec::new();
     let mut next_rule_order = 0u32;
+    let enforce_current = matrix.filter(|m| m.profile() == CapabilityProfile::Current);
 
     for (emission_idx, emission) in ordered.iter().enumerate() {
         let injected_content = injected_flags.get(emission_idx).copied().unwrap_or(false);
@@ -430,10 +439,28 @@ fn lower_ordered_emissions(
                 }
             };
             rule.at_rules = live_at_rules;
+            if let Some(current) = enforce_current {
+                current.check_lowered_selector_css(&rule.selector)?;
+                for (at_name, at_prelude) in &rule.at_rules {
+                    let kw = at_name
+                        .strip_prefix('@')
+                        .unwrap_or(at_name)
+                        .to_ascii_lowercase();
+                    check_extracted_at_rule_prelude(
+                        &kw,
+                        at_prelude,
+                        at_name,
+                        "unsupported CSS at-rule emitted by Tailwind candidate",
+                        "use supported `@media`, `@container`, or `@supports` variants",
+                        current,
+                    )?;
+                }
+            }
             if next_rule_order as usize >= MAX_LOWERED_RULES_TOTAL {
                 return Err(SheetParseError::Parse(format!(
                     "lowered stylesheet exceeds maximum total rule limit ({MAX_LOWERED_RULES_TOTAL})"
-                )));
+                ))
+                .into());
             }
             let surviving = builder.push_lowered_rule(
                 next_rule_order,

@@ -134,6 +134,11 @@ pub enum StyleSetInternError {
         /// 触发的容量上限。
         limit: usize,
     },
+    /// class token 样式表驻留表达到容量上限，拒绝静默丢弃节点 class。
+    ClassSheetCapacity {
+        /// 触发的容量上限。
+        limit: usize,
+    },
 }
 
 impl fmt::Display for StyleSetInternError {
@@ -141,6 +146,12 @@ impl fmt::Display for StyleSetInternError {
         match self {
             Self::Capacity { limit } => {
                 write!(f, "style set registry reached its capacity limit ({limit})")
+            }
+            Self::ClassSheetCapacity { limit } => {
+                write!(
+                    f,
+                    "class token sheet interner reached its capacity limit ({limit})"
+                )
             }
         }
     }
@@ -617,8 +628,20 @@ impl StyleSet {
     ///
     /// # Errors
     ///
-    /// 全局表达到 [`MAX_INTERNED_STYLE_SETS`] 上限时返回 [`StyleSetInternError::Capacity`]。
+    /// 全局表达到 [`MAX_INTERNED_STYLE_SETS`] 上限时返回 [`StyleSetInternError::Capacity`]；
+    /// 输入包含因 class token 池满载而标记的溢出哨兵表时返回 [`StyleSetInternError::ClassSheetCapacity`]。
     pub fn try_intern(parts: StyleSetParts) -> Result<Self, StyleSetInternError> {
+        if parts
+            .base
+            .iter()
+            .chain(parts.components.iter())
+            .chain(parts.utilities.iter())
+            .any(|sheet| sheet.sheet().is_capacity_exceeded())
+        {
+            return Err(StyleSetInternError::ClassSheetCapacity {
+                limit: MAX_INTERNED_CLASS_SHEETS,
+            });
+        }
         let parts = parts.normalized();
         let mut registry = registry();
         if let Some(&id) = registry.ids.get(&parts) {

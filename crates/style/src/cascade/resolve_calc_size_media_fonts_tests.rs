@@ -604,18 +604,18 @@ fn calc_size_computed_serialization_var_inherit_eq_and_interpolate_size() {
         "numeric-only"
     );
 
-    // `CapabilityMatrix::CURRENT`: both `calc-size()` and `interpolate-size` return `Deferred`,
+    // `CapabilityMatrix::CURRENT`: both `calc-size()` and `interpolate-size` return `Unsupported`,
     // and `@supports` evaluates to false.
     assert!(matches!(
         CapabilityMatrix::CURRENT.property_name_status("interpolate-size"),
-        CapabilityStatus::Deferred { step: "S06", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
     let calc_size_err = CapabilityMatrix::CURRENT
         .check_declaration_css("width", "calc-size(auto, size + 10px)")
-        .expect_err("calc-size deferred in CURRENT");
+        .expect_err("calc-size unsupported in CURRENT");
     assert!(matches!(
         calc_size_err.status,
-        CapabilityStatus::Deferred { step: "S02", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
     assert!(
         !CapabilityMatrix::CURRENT

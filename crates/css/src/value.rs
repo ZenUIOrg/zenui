@@ -277,6 +277,13 @@ impl SystemColor {
             Self::AccentColorText => "accentcolortext",
         }
     }
+
+    /// 判断源文本是否使用了 CSS Color 4 Appendix A 已弃用的系统色别名（例如 `ActiveBorder`、`ThreeDFace`）。
+    ///
+    /// 现代 19 个系统色在任意 ASCII 大小写下均返回 `false`。
+    pub fn is_deprecated_css_name(self, raw: Option<&str>) -> bool {
+        raw.is_some_and(|r| !r.eq_ignore_ascii_case(self.canonical_lower()))
+    }
 }
 
 /// `color-mix()` 插值颜色空间（覆盖 CSS Color 4 全部直角与极坐标预定义空间）。

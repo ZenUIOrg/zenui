@@ -74,7 +74,13 @@ impl<'a> CustomResolver<'a> {
             fs_calc.percent_basis_px = None;
             let mut fs_color = self.default_typed_color(fs_calc);
             fs_color.calc = fs_calc;
-            let fs_typed = validate_syntax_value(&d.syntax, &fs_expanded, &fs_calc, &fs_color)?;
+            let fs_typed = validate_syntax_value(
+                &d.syntax,
+                &fs_expanded,
+                &fs_calc,
+                &fs_color,
+                self.is_full_cascade(),
+            )?;
             let unscaled = unscale_px_tokens(&fs_typed, self.env.text_scale.to_f64());
             return (unscaled != layout_val).then_some(unscaled);
         }
@@ -118,7 +124,7 @@ impl<'a> CustomResolver<'a> {
             }
             let validated = match (override_calc, override_color) {
                 (Some(calc), Some(color)) => {
-                    validate_syntax_value(&d.syntax, &expanded, calc, color)
+                    validate_syntax_value(&d.syntax, &expanded, calc, color, self.is_full_cascade())
                 }
                 _ => self.validate_typed_custom(&d.syntax, &expanded),
             };
@@ -287,7 +293,12 @@ impl<'a> CustomResolver<'a> {
                 };
                 let lookup_fn =
                     |n: &str| lookup_theme_slot_for_attr(n, slots, self.prop_defs, self);
-                let mut targets = extract_active_pending_targets(raw, self.facts, &lookup_fn);
+                let mut targets = extract_active_pending_targets(
+                    raw,
+                    self.facts,
+                    &lookup_fn,
+                    self.is_full_cascade(),
+                );
                 targets.sort_unstable();
                 targets.dedup();
                 let mut pending_deps = 0usize;
@@ -575,7 +586,12 @@ impl<'a> CustomResolver<'a> {
                 };
                 let lookup_fn =
                     |n: &str| lookup_theme_slot_for_attr(n, &slots, self.prop_defs, self);
-                for target in extract_active_pending_targets(raw, self.facts, &lookup_fn) {
+                for target in extract_active_pending_targets(
+                    raw,
+                    self.facts,
+                    &lookup_fn,
+                    self.is_full_cascade(),
+                ) {
                     if let Some(&v) = idx_of.get(&target) {
                         adj[u].push(v);
                     }
@@ -959,6 +975,7 @@ impl<'a> CustomResolver<'a> {
                     self.facts,
                     depth,
                     from_theme_ctx,
+                    self.is_full_cascade(),
                     &|var_name| {
                         if from_theme_ctx && !self.facts.is_root() {
                             self.lookup_isolated_theme_state(var_name)
@@ -1052,7 +1069,7 @@ impl<'a> CustomResolver<'a> {
         let lookup = |name: &str| self.lookup_custom_state(name);
         let mut visited: BTreeSet<CustomPropId> = BTreeSet::new();
         let mut queue: Vec<CustomPropId> =
-            extract_active_referenced_custom_ids(raw, self.facts, &lookup);
+            extract_active_referenced_custom_ids(raw, self.facts, &lookup, self.is_full_cascade());
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
                 continue;
@@ -1063,13 +1080,18 @@ impl<'a> CustomResolver<'a> {
                 return true;
             }
             if let Some(src) = self.winning_source_raw.get(&id) {
-                let nexts = extract_active_referenced_custom_ids(&src.raw, self.facts, &|name| {
-                    if src.from_theme && !self.facts.is_root() {
-                        self.lookup_isolated_theme_state(name)
-                    } else {
-                        self.lookup_custom_state(name)
-                    }
-                });
+                let nexts = extract_active_referenced_custom_ids(
+                    &src.raw,
+                    self.facts,
+                    &|name| {
+                        if src.from_theme && !self.facts.is_root() {
+                            self.lookup_isolated_theme_state(name)
+                        } else {
+                            self.lookup_custom_state(name)
+                        }
+                    },
+                    self.is_full_cascade(),
+                );
                 for target in nexts {
                     if src.from_theme
                         && !self.facts.is_root()
@@ -1105,8 +1127,12 @@ impl<'a> CustomResolver<'a> {
         let lookup = |name: &str| self.lookup_custom_state(name);
         let mut visited: BTreeSet<CustomPropId> = BTreeSet::new();
         let mut fwd_edges: BTreeMap<CustomPropId, Vec<CustomPropId>> = BTreeMap::new();
-        let mut queue: Vec<CustomPropId> =
-            extract_active_referenced_custom_ids(prop_raw, self.facts, &lookup);
+        let mut queue: Vec<CustomPropId> = extract_active_referenced_custom_ids(
+            prop_raw,
+            self.facts,
+            &lookup,
+            self.is_full_cascade(),
+        );
         let mut hit_targets = BTreeSet::new();
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
@@ -1118,23 +1144,27 @@ impl<'a> CustomResolver<'a> {
                 hit_targets.insert(id);
             }
             if let Some(src) = self.winning_source_raw.get(&id) {
-                let nexts: Vec<CustomPropId> =
-                    extract_active_referenced_custom_ids(&src.raw, self.facts, &|name| {
+                let nexts: Vec<CustomPropId> = extract_active_referenced_custom_ids(
+                    &src.raw,
+                    self.facts,
+                    &|name| {
                         if src.from_theme && !self.facts.is_root() {
                             self.lookup_isolated_theme_state(name)
                         } else {
                             self.lookup_custom_state(name)
                         }
-                    })
-                    .into_iter()
-                    .filter(|target| {
-                        !(src.from_theme && !self.facts.is_root())
-                            || self
-                                .winning_source_raw
-                                .get(target)
-                                .is_some_and(|s| s.from_theme)
-                    })
-                    .collect();
+                    },
+                    self.is_full_cascade(),
+                )
+                .into_iter()
+                .filter(|target| {
+                    !(src.from_theme && !self.facts.is_root())
+                        || self
+                            .winning_source_raw
+                            .get(target)
+                            .is_some_and(|s| s.from_theme)
+                })
+                .collect();
                 queue.extend(nexts.iter().copied());
                 fwd_edges.insert(id, nexts);
             }
@@ -1354,9 +1384,13 @@ impl<'a> CustomResolver<'a> {
                 .copied()
                 .unwrap_or_else(|| self.default_typed_color(fs_calc));
             fs_color.calc = fs_calc;
-            if let Some(fs_typed) =
-                validate_syntax_value(&d.syntax, &fs_expanded, &fs_calc, &fs_color)
-            {
+            if let Some(fs_typed) = validate_syntax_value(
+                &d.syntax,
+                &fs_expanded,
+                &fs_calc,
+                &fs_color,
+                self.is_full_cascade(),
+            ) {
                 let unscaled = unscale_px_tokens(&fs_typed, self.env.text_scale.to_f64());
                 if unscaled != layout_val {
                     self.font_size_custom_unscaled.insert(id, unscaled);
