@@ -17,10 +17,10 @@ use zenui_css::parser::{
     parse_inline_style_full_cascade_strict, parse_stylesheet,
 };
 use zenui_css::selector::{
-    AttrMatcher, AttrNamespace, Combinator, ComplexSelector, CompoundSelector, ElementSelector,
-    PseudoClass, PseudoElement, SelectorList, SelectorProfile, SimpleSelector, TextDirection,
-    ZENUI_ELEMENTS, parse_selector_list, parse_selector_list_restricted_with_nesting,
-    parse_selector_list_unforgiving,
+    AttrCaseSensitivity, AttrMatcher, AttrNamespace, Combinator, ComplexSelector, CompoundSelector,
+    ElementSelector, PseudoClass, PseudoElement, SelectorList, SelectorProfile, SimpleSelector,
+    TextDirection, ZENUI_ELEMENTS, parse_selector_list,
+    parse_selector_list_restricted_with_nesting, parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
 
@@ -141,7 +141,9 @@ pub(crate) enum SelectorCheckMode {
     Strict,
     /// 允许嵌套占位符 `&`（如 Tailwind 任意变体校验），其余全部结构约束仍严格对齐 `Restricted`。
     StrictWithNesting,
-    /// 前端规范化下沉产出的最终选择器：允许 `:is()`/`:where()` 内结构组合符，拒绝 `&`、`\|=`、复合 `:not()`、无界/嵌套 `:has()` 与空列表。
+    /// 前端规范化下沉产出的最终选择器：仅在 `:has()`/`:not()` 之外允许 `:is()`/`:where()` 含结构组合符，
+    /// `:has()`/`:not()` 内部仅放行 3 个封闭继承状态原语（`[inert]` 与 `:dir(ltr|rtl)`/`[dir="ltr|rtl"]`），
+    /// 始终拒绝 `&`、`\|=`、复合 `:not()`、无界/嵌套 `:has()` 与空列表。
     Lowered,
 }
 
@@ -448,10 +450,11 @@ impl CapabilityMatrix {
 
     /// 校验前端（如 Tailwind 变体下沉）规范化产出的最终选择器列表。
     ///
-    /// 与 [`Self::check_selector_css`] 的区别在于：允许下沉产物中合法的 `:is()`/`:where()`
-    /// 结构组合符包裹（例如 `:is(.a > *)`、`group-*`/`peer-*`/`ltr`/`rtl`/`inert` 生成的包裹），
-    /// 同时在 [`CapabilityProfile::Current`] 下严格阻断裸 `&`、命名空间、HTML 元素名、`|=`、
-    /// 复合 `:not()`、无界/多组合符/嵌套 `:has()`、空 `:is()`/`:where()`、`:nth-child(... of ...)`、
+    /// 与 [`Self::check_selector_css`] 的区别在于：仅在 `:has()`/`:not()` 之外允许下沉产物中
+    /// 合法的顶层 `:is()`/`:where()` 结构组合符包裹（如 `:is(.a > *)`、祖先/兄弟状态包裹与
+    /// 堆叠变体展开），在 `:has()`/`:not()` 内部仅放行 `[inert]` 与 `:dir(ltr|rtl)` 3 个封闭
+    /// 继承状态原语，同时在 [`CapabilityProfile::Current`] 下严格阻断裸 `&`、命名空间、HTML 元素名、
+    /// `|=`、复合 `:not()`、无界/多组合符/嵌套 `:has()`、空 `:is()`/`:where()`、`:nth-child(... of ...)`、
     /// 非法 `:dir(...)` 与全部未支持/延后伪类及伪元素。
     ///
     /// # Errors
@@ -690,7 +693,7 @@ impl CapabilityMatrix {
             ));
         }
         for sel in &list.selectors {
-            self.check_complex_selector(sel, mode, false)?;
+            self.check_complex_selector(sel, mode, false, false)?;
         }
         Ok(())
     }
@@ -700,10 +703,11 @@ impl CapabilityMatrix {
         sel: &ComplexSelector,
         mode: SelectorCheckMode,
         in_has: bool,
+        in_not: bool,
     ) -> Result<(), CapabilityError> {
-        self.check_compound_selector(&sel.head, mode, in_has)?;
+        self.check_compound_selector(&sel.head, mode, in_has, in_not)?;
         for (_, compound) in &sel.tail {
-            self.check_compound_selector(compound, mode, in_has)?;
+            self.check_compound_selector(compound, mode, in_has, in_not)?;
         }
         Ok(())
     }
@@ -713,6 +717,7 @@ impl CapabilityMatrix {
         compound: &CompoundSelector,
         mode: SelectorCheckMode,
         in_has: bool,
+        in_not: bool,
     ) -> Result<(), CapabilityError> {
         if let Some(el) = &compound.element {
             match el {
@@ -811,7 +816,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(inner, mode, in_has)?;
+                            self.check_complex_selector(inner, mode, in_has, true)?;
                         }
                     }
                     PseudoClass::Is(list) | PseudoClass::Where(list) => {
@@ -829,17 +834,23 @@ impl CapabilityMatrix {
                                 },
                             ));
                         }
+                        let allow_combinators = mode == SelectorCheckMode::Lowered
+                            && ((!in_has && !in_not) || is_lowered_inherited_state_primitive(pc));
                         for inner in list {
-                            if mode != SelectorCheckMode::Lowered && !inner.tail.is_empty() {
+                            if !allow_combinators && !inner.tail.is_empty() {
                                 return Err(CapabilityError::new(
                                     fn_name,
                                     CapabilityStatus::Unsupported {
-                                        reason: "`:is()`/`:where()` only accepts compound selectors in ZenUI's restricted selector profile",
-                                        suggestion: "avoid combinators inside `:is()`/`:where()` or flatten them to top-level selectors",
+                                        reason: if in_has || in_not {
+                                            "`:is()`/`:where()` with combinators cannot be nested inside `:has(...)` or `:not(...)` in ZenUI's restricted selector profile"
+                                        } else {
+                                            "`:is()`/`:where()` only accepts compound selectors in ZenUI's restricted selector profile"
+                                        },
+                                        suggestion: "avoid combinators inside `:is()`/`:where()` or keep them outside `:has(...)`/`:not(...)`",
                                     },
                                 ));
                             }
-                            self.check_complex_selector(inner, mode, in_has)?;
+                            self.check_complex_selector(inner, mode, in_has, in_not)?;
                         }
                     }
                     PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
@@ -891,7 +902,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(&rel.selector, mode, true)?;
+                            self.check_complex_selector(&rel.selector, mode, true, in_not)?;
                         }
                     }
                     PseudoClass::Visited
@@ -1186,4 +1197,83 @@ pub(super) fn selector_has_dynamic_condition(list: &SelectorList) -> bool {
     list.selectors.iter().any(|sel| {
         compound_conditional(&sel.head) || sel.tail.iter().any(|(_, c)| compound_conditional(c))
     })
+}
+
+/// 精确识别前端在 `:has()`/`:not()` 内下沉继承状态时允许放行的 3 个封闭 AST 原语：
+/// `:is([inert], [inert] *)`、`:where(:dir(ltr), [dir="ltr"], [dir="ltr"] *)` 与
+/// `:where(:dir(rtl), [dir="rtl"], [dir="rtl"] *)`。
+fn is_lowered_inherited_state_primitive(pc: &PseudoClass) -> bool {
+    match pc {
+        PseudoClass::Is(list) => {
+            matches!(
+                list.as_slice(),
+                [first, second]
+                    if first.tail.is_empty()
+                        && is_inert_attr_compound(&first.head)
+                        && is_inert_attr_compound(&second.head)
+                        && is_descendant_universal_tail(&second.tail)
+            )
+        }
+        PseudoClass::Where(list) => {
+            let [first, second, third] = list.as_slice() else {
+                return false;
+            };
+            let Some(dir) = dir_pseudo_direction(&first.head) else {
+                return false;
+            };
+            first.tail.is_empty()
+                && second.tail.is_empty()
+                && is_dir_attr_compound(&second.head, dir)
+                && is_dir_attr_compound(&third.head, dir)
+                && is_descendant_universal_tail(&third.tail)
+        }
+        _ => false,
+    }
+}
+
+fn is_inert_attr_compound(c: &CompoundSelector) -> bool {
+    c.element.is_none()
+        && c.pseudo_element.is_none()
+        && matches!(
+            c.simples.as_slice(),
+            [SimpleSelector::Attribute(attr)]
+                if attr.namespace == AttrNamespace::Default
+                    && attr.name == "inert"
+                    && attr.matcher.is_none()
+                    && attr.case_sensitivity == AttrCaseSensitivity::Default
+        )
+}
+
+fn dir_pseudo_direction(c: &CompoundSelector) -> Option<&'static str> {
+    if c.element.is_some() || c.pseudo_element.is_some() {
+        return None;
+    }
+    match c.simples.as_slice() {
+        [SimpleSelector::PseudoClass(PseudoClass::Dir(TextDirection::Ltr))] => Some("ltr"),
+        [SimpleSelector::PseudoClass(PseudoClass::Dir(TextDirection::Rtl))] => Some("rtl"),
+        _ => None,
+    }
+}
+
+fn is_dir_attr_compound(c: &CompoundSelector, expected: &str) -> bool {
+    c.element.is_none()
+        && c.pseudo_element.is_none()
+        && matches!(
+            c.simples.as_slice(),
+            [SimpleSelector::Attribute(attr)]
+                if attr.namespace == AttrNamespace::Default
+                    && attr.name == "dir"
+                    && matches!(&attr.matcher, Some(AttrMatcher::Exact(val)) if val == expected)
+                    && attr.case_sensitivity == AttrCaseSensitivity::Default
+        )
+}
+
+fn is_descendant_universal_tail(tail: &[(Combinator, CompoundSelector)]) -> bool {
+    matches!(
+        tail,
+        [(Combinator::Descendant, c)]
+            if c.element == Some(ElementSelector::Universal)
+                && c.simples.is_empty()
+                && c.pseudo_element.is_none()
+    )
 }

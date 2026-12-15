@@ -344,3 +344,272 @@ fn current_blocks_compound_arbitrary_selector_bypasses_while_keeping_valid_varia
         })
     ));
 }
+
+#[test]
+fn current_single_source_lowering_enforces_three_way_parity_and_zero_silent_drops() {
+    use std::sync::Arc;
+    use zenui_style::cascade::{
+        CapabilityError, CapabilityStatus, ElementTree, Environment, Facts, Inherited, NodeFacts,
+        Resolve, StyleLayers,
+    };
+
+    let blocked_candidates = [
+        // `:is()`/`:where()` 含组合符注入 `:has()`/`:not()`。
+        "[&_~_view]:[*view:has(:is(&))]:flex",
+        "[&_~_view]:[*view:not(:is(&))]:flex",
+        "[&~*view]:[view:has(:is(&))]:flex",
+        "[&_>_view]:[view:has(:is(&))]:flex",
+        "[&_>_view]:[view:not(:is(&))]:flex",
+        // 冗余前导 `*` 跨变体绕过与静默丢弃。
+        "group-hover:[*view:has(&)]:flex",
+        "*:[*view:has(&)]:flex",
+        "**:[*view:not(&)]:flex",
+        "peer-checked:[*view:has(&)]:flex",
+        "group-[.a]:[*view:has(&)]:flex",
+        "peer-[.a]:[*view:not(&)]:flex",
+        "[&_>_view]:[*view:has(&)]:flex",
+        "[&_>_view]:[*view:not(&)]:flex",
+        "[&>*view]:[view:has(&)]:flex",
+        "[&>*view]:[view:not(&)]:flex",
+        "[&>*view]:[view:has(>_&)]:flex",
+        "in-[.a]:[*view:has(&)]:flex",
+        "has-[view]:[*view:has(&)]:flex",
+        "has-[>text]:[*view:has(&)]:flex",
+        "has-ltr:[*view:has(&)]:flex",
+        "[*view:has(text)]:[view:has(&)]:flex",
+        "[&:has(view)]:[*view:has(&)]:flex",
+        // `not-*` 复合变体嵌套 `:has()` 与 De Morgan 单分支静默丢弃。
+        "not-has-[view]:[view:has(&)]:flex",
+        "not-has-[>text]:[view:has(&)]:flex",
+        "not-has-checked:[view:has(&)]:flex",
+        "not-has-ltr:[view:has(&)]:flex",
+        "not-[:has(view)]:[view:has(&)]:flex",
+        "not-[&:has(view)]:[view:has(&)]:flex",
+        "not-not-has-[view]:[view:has(&)]:flex",
+        "not-has-hover:[view:has(&)]:flex",
+        // 标签前缀 `&` 拼接与混合逗号分支。
+        "[view&]:[view&]:flex",
+        "[text&]:[view&]:flex",
+        "[view&]:[:hover&]:flex",
+        "[view&]:[[data-x]&]:flex",
+        "[&_>_view,&.b]:[view:has(&)]:flex",
+        "[&_>_view,&.b]:[view:not(&)]:flex",
+        "[.a,&]:[view:has(&)]:flex",
+    ];
+
+    for cand in blocked_candidates {
+        let mut ds = DesignSystem::new();
+        let compiled = ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("`{cand}` should compile in FULL_CASCADE"));
+        let standalone_err = compiled
+            .check_capability(CapabilityMatrix::CURRENT)
+            .expect_err("standalone check_capability must reject");
+        assert!(
+            matches!(standalone_err.status, CapabilityStatus::Unsupported { .. }),
+            "check_capability(`{cand}`) expected Unsupported, got {standalone_err:?}"
+        );
+        let compile_err = ds
+            .compile_checked(cand, CapabilityMatrix::CURRENT)
+            .expect_err("compile_checked must reject");
+        assert!(
+            matches!(compile_err.status, CapabilityStatus::Unsupported { .. }),
+            "compile_checked(`{cand}`) expected Unsupported, got {compile_err:?}"
+        );
+        let lower_err = ds
+            .lower_candidates_checked(&[cand], CapabilityMatrix::CURRENT)
+            .expect_err("lower_candidates_checked must reject without silent drop");
+        assert!(
+            matches!(
+                lower_err,
+                crate::lower::LowerError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
+            ),
+            "lower_candidates_checked(`{cand}`) expected LowerError::Capability(Unsupported), got {lower_err:?}"
+        );
+    }
+
+    // 自定义工具含嵌套 `AstNode::Rule("view:has(&)")` 与外层变体交互保持三路一致。
+    let mut custom_ds = DesignSystem::new();
+    custom_ds.register_static_utility(
+        "custom-has-wrap",
+        vec![crate::order::AstNode::rule(
+            "view:has(&)",
+            vec![crate::order::AstNode::decl("display", "flex")],
+        )],
+    );
+    for bad in [
+        "group-hover:custom-has-wrap",
+        "has-[text]:custom-has-wrap",
+        "[&_>_text]:custom-has-wrap",
+    ] {
+        assert!(
+            custom_ds
+                .compile_checked(bad, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "compile_checked(`{bad}`) must reject"
+        );
+        assert!(
+            custom_ds
+                .lower_candidates_checked(&[bad], CapabilityMatrix::CURRENT)
+                .is_err(),
+            "lower_candidates_checked(`{bad}`) must reject"
+        );
+    }
+    assert!(
+        custom_ds
+            .compile_checked("hover:custom-has-wrap", CapabilityMatrix::CURRENT)
+            .expect("valid custom rule")
+            .is_some()
+    );
+    let custom_lowered = custom_ds
+        .lower_candidates_checked(&["hover:custom-has-wrap"], CapabilityMatrix::CURRENT)
+        .expect("valid custom rule lowers");
+    assert_eq!(custom_lowered.sheet.rule_count(), 1);
+
+    // 死 `@supports` 变体静态裁剪，活动 `@supports` 变体严格拒绝非法变体组合。
+    let mut sup_ds = DesignSystem::new();
+    let dead = sup_ds
+        .compile_checked(
+            "supports-[display:block]:[view&]:[:hover&]:flex",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("dead @supports prunes cleanly")
+        .expect("known candidate");
+    assert!(dead.is_empty());
+    let dead_lowered = sup_ds
+        .lower_candidates_checked(
+            &["supports-[display:block]:[view&]:[:hover&]:flex"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("dead @supports lowers to zero rules");
+    assert_eq!(dead_lowered.sheet.rule_count(), 0);
+    assert!(
+        sup_ds
+            .compile_checked(
+                "supports-[display:flex]:[view&]:[:hover&]:flex",
+                CapabilityMatrix::CURRENT,
+            )
+            .is_err()
+    );
+    assert!(
+        sup_ds
+            .lower_candidates_checked(
+                &["supports-[display:flex]:[view&]:[:hover&]:flex"],
+                CapabilityMatrix::CURRENT,
+            )
+            .is_err()
+    );
+
+    // CSS 转义/注释 `@supports` 在 `CURRENT` 下沉中保持活动规则且不再静默裁剪。
+    for active_sup in [
+        r"[@sup\70_orts(display:flex)]:p-[16px]",
+        "[@supports/*x*/(display:flex)]:p-[16px]",
+    ] {
+        let mut esc_ds = DesignSystem::new();
+        let lowered = esc_ds
+            .lower_candidates_checked(&[active_sup], CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{active_sup}` must lower in CURRENT: {e:?}"));
+        assert_eq!(lowered.sheet.rule_count(), 1);
+        let env = Environment::new();
+        let tr = Resolve::resolve_layers_with_trace(
+            &StyleLayers {
+                utilities: &[&lowered.sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("view").with_class(active_sup)),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect("escaped/commented @supports resolves under CURRENT");
+        assert_eq!(tr.computed_value("padding-top"), "16px");
+    }
+
+    // 合法堆叠变体在三路入口均通过，下沉后不丢规则并可在 `Environment::new()` 下正常求解。
+    let valid_stacked = [
+        "[.b_>_&]:[.a&]:flex",
+        "[&.a,&.b]:[view:has(&)]:flex",
+        "not-has-hover:flex",
+        "not-has-hover:[view:not(&)]:flex",
+        "group-hover:peer-focus:flex",
+        "in-group-hover:flex",
+        "[view&]:hover:flex",
+        "hover:[view&]:flex",
+        "has-[*view]:flex",
+        "[*view:has(&)]:flex",
+    ];
+    let mut ok_ds = DesignSystem::new();
+    for cand in valid_stacked {
+        let raw_c = ok_ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("`{cand}` must compile"));
+        raw_c
+            .check_capability(CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("check_capability(`{cand}`) failed: {e:?}"));
+        assert!(
+            ok_ds
+                .compile_checked(cand, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("compile_checked(`{cand}`) failed: {e:?}"))
+                .is_some()
+        );
+        let lowered = ok_ds
+            .lower_candidates_checked(&[cand], CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("lower_candidates_checked(`{cand}`) failed: {e:?}"));
+        assert!(
+            lowered.sheet.rule_count() >= 1,
+            "`{cand}` must emit at least one rule in CURRENT"
+        );
+    }
+
+    // 实测 `[.b_>_&]:[.a&]:flex` 在 `Environment::new()` 下真实命中并求解 `display: flex`。
+    let stacked_cand = "[.b_>_&]:[.a&]:flex";
+    let stacked_lowered = ok_ds
+        .lower_candidates_checked(&[stacked_cand], CapabilityMatrix::CURRENT)
+        .expect("stacked arbitrary variants lower");
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(None, NodeFacts::new("view").with_class("b"))
+        .unwrap();
+    let child = tree
+        .add_node(
+            Some(parent),
+            NodeFacts::new("view")
+                .with_class("a")
+                .with_class(stacked_cand),
+        )
+        .unwrap();
+    let cur_env = Environment::new();
+    let tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&stacked_lowered.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::in_tree(Arc::new(tree), child),
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect("stacked arbitrary variants resolve under CURRENT");
+    assert_eq!(tr.computed_value("display"), "flex");
+
+    // 变体分支/字节预算越界在 `compile_checked` 闭默认拒绝，在 `lower_candidates_checked` 保持 `LowerError::Parse`。
+    let mut cap_ds = DesignSystem::new();
+    let not_hover12 = format!("{}p-4", "not-hover:".repeat(12));
+    let quad_amp14 = format!("{}p-4", "[&&&&]:".repeat(14));
+    for capped in [&not_hover12, &quad_amp14] {
+        let comp_err = cap_ds
+            .compile_checked(capped, CapabilityMatrix::CURRENT)
+            .expect_err("compile_checked must reject over-budget candidate");
+        assert!(matches!(
+            comp_err.status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+        let low_err = cap_ds
+            .lower_candidates_checked(&[capped.as_str()], CapabilityMatrix::CURRENT)
+            .expect_err("lower_candidates_checked must preserve LowerError::Parse");
+        assert!(matches!(low_err, crate::lower::LowerError::Parse(_)));
+    }
+}

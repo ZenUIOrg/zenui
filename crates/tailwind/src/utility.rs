@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityProfile};
+use zenui_style::cascade::{
+    CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
+};
 
 use crate::candidate::{
     Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, is_canonical_non_negative_int,
@@ -17,6 +19,7 @@ use crate::compile_util::{
     ThemeLookup, compile_utility_emissions, contains_theme_function,
     expand_theme_functions_in_at_rule,
 };
+use crate::lower::{LowerError, check_lowered_candidate_for_current};
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, PropertySort, RuleSortKey,
     Variant, VariantMask, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
@@ -29,7 +32,6 @@ use crate::utility_capability::{
     format_raw_supports_for_expansion, lower_variant_at_rule, prune_inactive_supports_ast,
     split_at_rule_qe, variant_supports_active, variant_wraps_at_rule,
 };
-use crate::utility_capability_slots::check_variant_chain_selector_composition;
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
 pub const MAX_CACHED_VARIANTS: usize = 65_536;
@@ -170,6 +172,23 @@ impl CompiledCandidate {
     /// `container-type` 或活动分支展开出的任一 CSS 规则/声明不被能力矩阵接受时返回
     /// [`CapabilityError`]。
     pub fn check_capability(&self, matrix: CapabilityMatrix) -> Result<(), CapabilityError> {
+        self.check_capability_lower(matrix)
+            .map_err(|err| match err {
+                LowerError::Capability(cap) => cap,
+                LowerError::Parse(_) => CapabilityError::new(
+                    &self.raw,
+                    CapabilityStatus::Unsupported {
+                        reason: "lowered selector or variant expansion exceeds resource budget",
+                        suggestion: "simplify chained or recursive variants",
+                    },
+                ),
+            })
+    }
+
+    pub(crate) fn check_capability_lower(
+        &self,
+        matrix: CapabilityMatrix,
+    ) -> Result<(), LowerError> {
         if matrix.profile() == CapabilityProfile::FullCascade {
             return Ok(());
         }
@@ -198,12 +217,45 @@ impl CompiledCandidate {
                 check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
             }
         }
-        check_variant_chain_selector_composition(&self.candidate.variants, matrix)?;
         for emission in &self.emissions {
             check_ast_nodes_capability(&emission.nodes, matrix, has_dynamic_variant)?;
             check_utility_data_type_hints(&self.candidate.utility, &emission.nodes)?;
         }
+        check_lowered_candidate_for_current(
+            &self.raw,
+            &self.candidate.variants,
+            &self.emissions,
+            &self.injected_pseudo_content,
+            &self.resolved_thresholds,
+            matrix,
+        )?;
         Ok(())
+    }
+
+    fn prune_inactive_supports_for_current(&mut self, matrix: CapabilityMatrix) {
+        if matrix.profile() != CapabilityProfile::Current {
+            return;
+        }
+        if !self.supports_active(matrix) {
+            self.emissions.clear();
+            self.injected_pseudo_content.clear();
+            return;
+        }
+        let mut kept_em = Vec::with_capacity(self.emissions.len());
+        let mut kept_inj = Vec::with_capacity(self.injected_pseudo_content.len());
+        for (mut emission, injected) in self
+            .emissions
+            .drain(..)
+            .zip(self.injected_pseudo_content.drain(..))
+        {
+            prune_inactive_supports_ast(&mut emission.nodes, matrix);
+            if !emission.nodes.is_empty() {
+                kept_em.push(emission);
+                kept_inj.push(injected);
+            }
+        }
+        self.emissions = kept_em;
+        self.injected_pseudo_content = kept_inj;
     }
 }
 
@@ -1094,28 +1146,7 @@ impl DesignSystem {
             return Ok(None);
         };
         compiled.check_capability(matrix)?;
-        if matrix.profile() == CapabilityProfile::Current {
-            if !compiled.supports_active(matrix) {
-                compiled.emissions.clear();
-                compiled.injected_pseudo_content.clear();
-            } else {
-                let mut kept_em = Vec::with_capacity(compiled.emissions.len());
-                let mut kept_inj = Vec::with_capacity(compiled.injected_pseudo_content.len());
-                for (mut emission, injected) in compiled
-                    .emissions
-                    .into_iter()
-                    .zip(compiled.injected_pseudo_content)
-                {
-                    prune_inactive_supports_ast(&mut emission.nodes, matrix);
-                    if !emission.nodes.is_empty() {
-                        kept_em.push(emission);
-                        kept_inj.push(injected);
-                    }
-                }
-                compiled.emissions = kept_em;
-                compiled.injected_pseudo_content = kept_inj;
-            }
-        }
+        compiled.prune_inactive_supports_for_current(matrix);
         Ok(Some(compiled))
     }
 
@@ -1376,7 +1407,7 @@ impl DesignSystem {
         &mut self,
         classes: &[&str],
         matrix: Option<CapabilityMatrix>,
-    ) -> Result<CollectedEmissions, CapabilityError> {
+    ) -> Result<CollectedEmissions, LowerError> {
         let mut seen = std::collections::HashSet::with_capacity(classes.len());
         let mut batch_raws = Vec::with_capacity(classes.len());
         let mut compiled_list = Vec::new();
@@ -1388,7 +1419,15 @@ impl DesignSystem {
             }
             batch_raws.push(raw);
             let compiled = match matrix {
-                Some(m) => self.compile_checked(raw, m)?,
+                Some(m) => {
+                    if let Some(mut c) = self.compile_candidate(raw) {
+                        c.check_capability_lower(m)?;
+                        c.prune_inactive_supports_for_current(m);
+                        Some(c)
+                    } else {
+                        None
+                    }
+                }
                 None => self.compile_candidate(raw),
             };
             match compiled {
