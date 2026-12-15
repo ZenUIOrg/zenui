@@ -449,7 +449,7 @@ fn parse_style_feature(
     // 畸形 `var()`/`attr()`）退化为 `<general-enclosed>` (`Unsupported` / `Unknown`)，超深嵌套仍报硬错。
     let val_tokens = crate::value_subst::strip_trailing_important_tokens(&trimmed[colon_idx + 1..]);
     if let Err(err) = crate::value_subst::validate_declaration_value_tokens(val_tokens, 0, true) {
-        if err.message().contains("maximum depth") {
+        if crate::parser_decls::is_hard_resource_limit_error(&err) {
             return Err(StyleParseErr::Hard(err));
         }
         return fallback_unsupported();

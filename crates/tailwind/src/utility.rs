@@ -7,9 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
-};
+use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 
 use crate::candidate::{
     Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, is_canonical_non_negative_int,
@@ -21,6 +19,9 @@ use crate::compile_util::{
 };
 use crate::lower::{
     LowerError, check_lowered_candidate_for_current, check_lowered_candidate_for_full_cascade,
+};
+use crate::lower_at_rules::{
+    BatchBudgetTracker, map_lower_err_to_capability, over_budget_ast_capability_error,
 };
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, PropertySort, RuleSortKey,
@@ -174,22 +175,14 @@ impl CompiledCandidate {
     /// `container-type` 或活动分支展开出的任一 CSS 规则/声明不被能力矩阵接受时返回
     /// [`CapabilityError`]。
     pub fn check_capability(&self, matrix: CapabilityMatrix) -> Result<(), CapabilityError> {
-        self.check_capability_lower(matrix)
-            .map_err(|err| match err {
-                LowerError::Capability(cap) => cap,
-                LowerError::Parse(_) => CapabilityError::new(
-                    &self.raw,
-                    CapabilityStatus::Unsupported {
-                        reason: "lowered candidate exceeds selector, at-rule nesting, or branch resource budget",
-                        suggestion: "simplify chained or recursive variants",
-                    },
-                ),
-            })
+        self.check_capability_lower(matrix, None)
+            .map_err(|err| map_lower_err_to_capability(&self.raw, err))
     }
 
     pub(crate) fn check_capability_lower(
         &self,
         matrix: CapabilityMatrix,
+        batch: Option<&mut BatchBudgetTracker>,
     ) -> Result<(), LowerError> {
         if matrix.profile() == CapabilityProfile::FullCascade {
             return check_lowered_candidate_for_full_cascade(
@@ -198,6 +191,7 @@ impl CompiledCandidate {
                 &self.emissions,
                 &self.injected_pseudo_content,
                 &self.resolved_thresholds,
+                batch,
             );
         }
         let mut all_supports_active = true;
@@ -242,6 +236,7 @@ impl CompiledCandidate {
             &self.injected_pseudo_content,
             &self.resolved_thresholds,
             matrix,
+            batch,
         )?;
         Ok(())
     }
@@ -1156,19 +1151,24 @@ impl DesignSystem {
         raw: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Option<CompiledCandidate>, CapabilityError> {
+        self.compile_checked_inner(raw, matrix, None)
+    }
+
+    fn compile_checked_inner(
+        &mut self,
+        raw: &str,
+        matrix: CapabilityMatrix,
+        batch: Option<&mut BatchBudgetTracker>,
+    ) -> Result<Option<CompiledCandidate>, CapabilityError> {
         if self.find_over_budget_candidate(&[raw]).is_some() {
-            return Err(CapabilityError::new(
-                raw,
-                CapabilityStatus::Unsupported {
-                    reason: "custom utility exceeds AST depth or node resource budget",
-                    suggestion: "simplify the custom utility AST within ZenUI's depth and node limits",
-                },
-            ));
+            return Err(over_budget_ast_capability_error(raw));
         }
         let Some(mut compiled) = self.compile_candidate(raw) else {
             return Ok(None);
         };
-        compiled.check_capability(matrix)?;
+        compiled
+            .check_capability_lower(matrix, batch)
+            .map_err(|err| map_lower_err_to_capability(&compiled.raw, err))?;
         compiled.prune_inactive_supports_for_current(matrix);
         Ok(Some(compiled))
     }
@@ -1391,10 +1391,11 @@ impl DesignSystem {
         let mut seen = std::collections::HashSet::with_capacity(classes.len());
         let mut batch_raws = Vec::with_capacity(classes.len());
         let mut compiled_list = Vec::new();
+        let mut batch = BatchBudgetTracker::default();
         for &raw in classes {
             if seen.insert(raw) {
                 batch_raws.push(raw);
-                if let Some(compiled) = self.compile_checked(raw, matrix)?
+                if let Some(compiled) = self.compile_checked_inner(raw, matrix, Some(&mut batch))?
                     && !compiled.emissions.is_empty()
                 {
                     compiled_list.push(compiled);
@@ -1444,7 +1445,7 @@ impl DesignSystem {
             let compiled = match matrix {
                 Some(m) => {
                     if let Some(mut c) = self.compile_candidate(raw) {
-                        c.check_capability_lower(m)?;
+                        c.check_capability_lower(m, None)?;
                         c.prune_inactive_supports_for_current(m);
                         Some(c)
                     } else {

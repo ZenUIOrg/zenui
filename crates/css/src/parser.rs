@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use crate::at_rule::{
     ContainerQueryList, KeyframesRule, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET,
-    MediaQueryList, PropertyRule, SupportsCondition, parse_container_query_list,
-    parse_keyframes_block, parse_media_query_list, parse_supports_condition,
+    MediaQueryList, PropertyRule, SupportsCondition, layer_name_budget_bytes,
+    parse_container_query_list, parse_keyframes_block, parse_media_query_list,
+    parse_supports_condition,
 };
 use crate::at_rule_media::parse_media_query_tokens_full_cascade;
 use crate::lexer::{
@@ -231,10 +232,13 @@ fn qualify_layer_name(
     child: &str,
     offset: usize,
 ) -> Result<Arc<str>, ParseError> {
-    let total_len = parent.map_or(child.len(), |p| {
-        p.len().saturating_add(1).saturating_add(child.len())
+    let child_budget = layer_name_budget_bytes(child);
+    let total_budget = parent.map_or(child_budget, |p| {
+        layer_name_budget_bytes(p)
+            .saturating_add(1)
+            .saturating_add(child_budget)
     });
-    if total_len > MAX_LAYER_NAME_BYTES {
+    if total_budget > MAX_LAYER_NAME_BYTES {
         return Err(ParseError::new(
             format!("`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"),
             offset,

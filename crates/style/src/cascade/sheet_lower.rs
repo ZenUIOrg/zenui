@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use zenui_css::at_rule::{
-    MAX_KEYFRAME_DECLS_PER_RULE, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET,
-    parse_container_query_list, parse_media_query_list, parse_media_query_list_full_cascade,
-    parse_supports_condition,
+    ANON_LAYER_BUDGET_BYTES, MAX_KEYFRAME_DECLS_PER_RULE, MAX_LAYER_NAME_BYTES,
+    MAX_PARSED_RULES_PER_SHEET, parse_container_query_list, parse_media_query_list,
+    parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::parser::{
     LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition,
@@ -251,7 +251,12 @@ impl SheetBuilder {
             Decl::commit_prepared_batch(all_prepared_decls, &prop_name_refs)?;
 
         // 以下阶段全部不可失败，安全写入构造器状态。
-        self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
+        if staged_layer_order
+            .iter()
+            .any(|decl| decl.name.contains("(anonymous#"))
+        {
+            self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
+        }
         self.next_auto_order = next_auto_order;
         self.next_insertion_seq = next_insertion_seq;
         for decl in staged_layer_order {
@@ -402,11 +407,11 @@ impl SheetBuilder {
         }
 
         let batch_id = self.anon_batch_seq;
-        self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
         let mut anon_seq = 0usize;
         let mut all_conds: Vec<Arc<RuleCondition>> = Vec::with_capacity(at_rules.len());
         let mut doc_conds: Vec<Arc<RuleCondition>> = Vec::new();
         let mut layer_path: Option<String> = None;
+        let mut layer_budget = 0usize;
         let mut pending_layer_decls: Vec<LayerOrderDecl> = Vec::new();
 
         for (raw_name, raw_params) in at_rules {
@@ -501,11 +506,17 @@ impl SheetBuilder {
                             },
                         )));
                     }
-                    let seg = match parse_single_layer_name(trimmed_params) {
-                        Ok(Some(name)) => name,
+                    let (seg, seg_budget) = match parse_single_layer_name(trimmed_params) {
+                        Ok(Some(name)) => {
+                            let len = name.len();
+                            (name, len)
+                        }
                         Ok(None) => {
                             anon_seq += 1;
-                            format!("(anonymous#b{batch_id}_{anon_seq})")
+                            (
+                                format!("(anonymous#b{batch_id}_{anon_seq})"),
+                                ANON_LAYER_BUDGET_BYTES,
+                            )
                         }
                         Err(err) if is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
@@ -515,17 +526,18 @@ impl SheetBuilder {
                             return Ok(Vec::new());
                         }
                     };
+                    let next_budget = if layer_path.is_some() {
+                        layer_budget.saturating_add(1).saturating_add(seg_budget)
+                    } else {
+                        seg_budget
+                    };
+                    if next_budget > MAX_LAYER_NAME_BYTES {
+                        return Err(SheetParseError::Parse(format!(
+                            "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
+                        )));
+                    }
                     let qualified = match &layer_path {
-                        Some(parent) => {
-                            if parent.len().saturating_add(1).saturating_add(seg.len())
-                                > MAX_LAYER_NAME_BYTES
-                            {
-                                return Err(SheetParseError::Parse(format!(
-                                    "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
-                                )));
-                            }
-                            format!("{parent}.{seg}")
-                        }
+                        Some(parent) => format!("{parent}.{seg}"),
                         None => seg,
                     };
                     pending_layer_decls.push(LayerOrderDecl {
@@ -533,6 +545,7 @@ impl SheetBuilder {
                         conditions: Arc::from(doc_conds.as_slice()),
                     });
                     layer_path = Some(qualified);
+                    layer_budget = next_budget;
                 }
                 _ => {
                     if is_current {
@@ -704,7 +717,9 @@ impl SheetBuilder {
     }
 
     fn apply_staged_layers(&mut self, staged: Vec<LayerOrderDecl>) {
+        let mut committed_anon = false;
         for decl in staged {
+            committed_anon |= decl.name.contains("(anonymous#");
             let seen = self.layer_order_seen.entry(decl.name.clone()).or_default();
             if decl.conditions.is_empty() {
                 seen.unconditional = true;
@@ -713,6 +728,9 @@ impl SheetBuilder {
                 seen.cond_slice_ptrs.insert(ptr);
             }
             self.layer_order.push(decl);
+        }
+        if committed_anon {
+            self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
         }
     }
 

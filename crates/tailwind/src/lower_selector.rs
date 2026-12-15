@@ -1,6 +1,7 @@
 //! Tailwind 下沉阶段的选择器拼接、`&` 代换与死分支裁剪辅助。
 
 use zenui_css::lexer::trim_css_ascii_ws;
+use zenui_css::parser::is_hard_resource_limit_error;
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, SelectorProfile, SimpleSelector,
     parse_selector_list,
@@ -140,18 +141,35 @@ pub(crate) fn has_empty_top_level_comma_branch(selector: &str) -> bool {
     branches.len() > 1 && branches.iter().any(|b| b.trim_ascii().is_empty())
 }
 
+/// 校验下沉选择器语法合法性，硬资源上限错误（如嵌套深度或组合符链超限）向上传播而非吞作死选择器。
+pub(crate) fn is_valid_lowered_selector(selector: &str) -> Result<bool, SheetParseError> {
+    match parse_selector_list(selector, SelectorProfile::FullCascade) {
+        Ok(_) => Ok(true),
+        Err(err) if is_hard_resource_limit_error(&err) => {
+            Err(SheetParseError::Parse(err.to_string()))
+        }
+        Err(_) => Ok(false),
+    }
+}
+
 /// 逐顶层逗号分支校验并剪除因伪元素嵌套展开为空 `:is()` 而恒不匹配的死分支。
-/// 若含空逗号分支、全部分支非法或恒不匹配则返回 `None`；否则返回拼接后的合法活选择器串。
-pub(crate) fn prune_dead_selector_branches(selector: &str) -> Option<String> {
+/// 若含空逗号分支、全部分支非法或恒不匹配则返回 `Ok(None)`；硬资源上限错误返回 `Err`。
+pub(crate) fn prune_dead_selector_branches(
+    selector: &str,
+) -> Result<Option<String>, SheetParseError> {
     let raw_branches = crate::candidate::split_top_level(selector, ',');
     let mut live_branches = Vec::with_capacity(raw_branches.len());
     for raw_branch in raw_branches {
         let branch = trim_css_ascii_ws(raw_branch);
         if branch.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let Ok(parsed) = parse_selector_list(branch, SelectorProfile::FullCascade) else {
-            return None;
+        let parsed = match parse_selector_list(branch, SelectorProfile::FullCascade) {
+            Ok(parsed) => parsed,
+            Err(err) if is_hard_resource_limit_error(&err) => {
+                return Err(SheetParseError::Parse(err.to_string()));
+            }
+            Err(_) => return Ok(None),
         };
         if parsed
             .selectors
@@ -162,12 +180,16 @@ pub(crate) fn prune_dead_selector_branches(selector: &str) -> Option<String> {
         }
     }
     if live_branches.is_empty() {
-        return None;
+        return Ok(None);
     }
     let joined = live_branches.join(", ");
-    parse_selector_list(&joined, SelectorProfile::FullCascade)
-        .ok()
-        .map(|_| joined)
+    match parse_selector_list(&joined, SelectorProfile::FullCascade) {
+        Ok(_) => Ok(Some(joined)),
+        Err(err) if is_hard_resource_limit_error(&err) => {
+            Err(SheetParseError::Parse(err.to_string()))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// 判定选择器串在顶层（括号、方括号与引号外）是否包含逗号分隔的多个选择器。
@@ -845,24 +867,30 @@ fn complex_has_pseudo_element(sel: &ComplexSelector) -> bool {
 
 /// 按 CSS Nesting Level 1 与 Selectors 4 宽容 `:is()` 列表语义：
 /// 当嵌套规则把外层选择器代换给 `&` 时，丢弃包含伪元素的逗号分支；
-/// 若所有分支均含伪元素（或为空），返回无匹配空列表 `:is()`。
-pub(crate) fn desugar_nested_parent_for_amp(parent_selector: &str) -> String {
+/// 若所有分支均含伪元素（或为空），返回无匹配空列表 `:is()`；硬资源上限错误向上传播。
+pub(crate) fn desugar_nested_parent_for_amp(
+    parent_selector: &str,
+) -> Result<String, SheetParseError> {
     let mut live = Vec::new();
     for raw in crate::candidate::split_top_level(parent_selector, ',') {
         let branch = trim_css_ascii_ws(raw);
         if branch.is_empty() {
             continue;
         }
-        let Ok(parsed) = parse_selector_list(branch, SelectorProfile::FullCascade) else {
-            continue;
+        let parsed = match parse_selector_list(branch, SelectorProfile::FullCascade) {
+            Ok(parsed) => parsed,
+            Err(err) if is_hard_resource_limit_error(&err) => {
+                return Err(SheetParseError::Parse(err.to_string()));
+            }
+            Err(_) => continue,
         };
         if !parsed.selectors.iter().any(complex_has_pseudo_element) {
             live.push(branch);
         }
     }
     if live.is_empty() {
-        ":is()".to_owned()
+        Ok(":is()".to_owned())
     } else {
-        live.join(", ")
+        Ok(live.join(", "))
     }
 }

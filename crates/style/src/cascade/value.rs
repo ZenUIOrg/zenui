@@ -1172,8 +1172,22 @@ fn intern_pool_entry_infallible(
 }
 
 #[cfg(test)]
-pub(crate) fn value_pool_len() -> usize {
-    value_pool().values.len()
+pub(crate) fn value_pool_contains_decl(property: &str, raw_value: &str) -> bool {
+    let parsed = parse_inline_style(&format!("{property}: {raw_value}"))
+        .expect("probe declaration must parse");
+    let [decl] = parsed.as_slice() else {
+        panic!("expected single probe declaration");
+    };
+    let prepared = Decl::prepare_from_parsed(decl).expect("probe declaration must prepare");
+    let PreparedValue::Pool { key, .. } = prepared.value else {
+        panic!("probe declaration `{property}: {raw_value}` must encode to a pooled value");
+    };
+    value_pool().by_key.contains_key(&key)
+}
+
+#[cfg(test)]
+pub(crate) fn value_pool_contains_key_substring(needle: &str) -> bool {
+    value_pool().by_key.keys().any(|k| k.contains(needle))
 }
 
 const fn decimal_digits(mut n: usize) -> usize {

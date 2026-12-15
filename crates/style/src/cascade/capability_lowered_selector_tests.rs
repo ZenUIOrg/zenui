@@ -365,13 +365,12 @@ fn deterministic_intern_limits_stay_consistent_across_capability_checks_and_pars
 #[test]
 fn transactional_batch_interning_prevents_global_leaks_on_error() {
     use super::property::CustomPropId;
-    use super::value::{Decl, value_pool_len};
+    use super::value::{Decl, value_pool_contains_decl};
     use super::{InlineDecl, ThemeVars};
 
     let huge = "x".repeat(66_000);
     let long_prop = format!("--{}", "a".repeat(1_100));
 
-    let pool_before = value_pool_len();
     assert!(
         InlineDecl::parse_css(
             "--tx-leak-inline-cur: uniq-tx-val-1; backdrop-filter: blur(8px);",
@@ -380,7 +379,10 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
         .is_err()
     );
     assert!(CustomPropId::lookup_existing("--tx-leak-inline-cur").is_none());
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(!value_pool_contains_decl(
+        "--tx-leak-inline-cur",
+        "uniq-tx-val-1"
+    ));
 
     assert!(
         InlineDecl::parse_css(
@@ -390,11 +392,17 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
         .is_err()
     );
     assert!(CustomPropId::lookup_existing("--tx-leak-inline-full").is_none());
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(!value_pool_contains_decl(
+        "--tx-leak-inline-full",
+        "uniq-tx-val-2"
+    ));
 
     assert!(Decl::parse_inline("--tx-leak-decl-parse: uniq-tx-val-3; unknown-prop: 1px;").is_err());
     assert!(CustomPropId::lookup_existing("--tx-leak-decl-parse").is_none());
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(!value_pool_contains_decl(
+        "--tx-leak-decl-parse",
+        "uniq-tx-val-3"
+    ));
 
     let failing_sheet = format!(
         ".a {{ --tx-leak-sheet-rule: uniq-tx-val-4; }} \
@@ -404,7 +412,10 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
     assert!(CompiledSheet::parse_css(&failing_sheet, CapabilityMatrix::FULL_CASCADE).is_err());
     assert!(CustomPropId::lookup_existing("--tx-leak-sheet-rule").is_none());
     assert!(CustomPropId::lookup_existing("--tx-leak-sheet-prop").is_none());
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(!value_pool_contains_decl(
+        "--tx-leak-sheet-rule",
+        "uniq-tx-val-4"
+    ));
 
     let mut builder = SheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
     assert!(
@@ -426,17 +437,23 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
             .is_err()
     );
     assert!(CustomPropId::lookup_existing("--tx-leak-lowered-rule").is_none());
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(!value_pool_contains_decl(
+        "--tx-leak-lowered-rule",
+        "uniq-tx-val-5"
+    ));
     assert_eq!(builder.build().rule_count(), 0);
 
     assert!(
         ThemeVars::parse_theme_css(&format!(
-            ":root {{ --tx-leak-theme: 1px; {long_prop}: 2px; }}"
+            ":root {{ --tx-leak-theme: uniq-tx-val-6; {long_prop}: 2px; }}"
         ))
         .is_err()
     );
     assert!(CustomPropId::lookup_existing("--tx-leak-theme").is_none());
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(!value_pool_contains_decl(
+        "--tx-leak-theme",
+        "uniq-tx-val-6"
+    ));
 
     // Legacy `InlineDecl` batch fails before interning any earlier legacy values.
     let env = Environment::full_cascade();
@@ -463,21 +480,55 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
         )
         .is_err()
     );
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(!value_pool_contains_decl(
+        "grid-column",
+        "span 9876 / span 9876"
+    ));
+
+    // Positive controls verify the sentinel probes detect real interning (non-tautological).
+    InlineDecl::parse_css(
+        "--tx-leak-pos-ctrl: uniq-tx-val-pos;",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("positive control must succeed");
+    assert!(CustomPropId::lookup_existing("--tx-leak-pos-ctrl").is_some());
+    assert!(value_pool_contains_decl(
+        "--tx-leak-pos-ctrl",
+        "uniq-tx-val-pos"
+    ));
+    let legacy_ok = [InlineDecl::new(
+        crate::Property::GridColumn,
+        crate::StyleValue::GridSpan(crate::GridSpan::Tracks(9_877)),
+    )];
+    Resolve::resolve_layers(
+        &StyleLayers {
+            inline: &legacy_ok,
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("legacy positive control must succeed");
+    assert!(value_pool_contains_decl(
+        "grid-column",
+        "span 9877 / span 9877"
+    ));
 }
 
 #[test]
 fn composite_custom_value_key_cap_enforced_across_all_entry_points() {
     use super::InlineDecl;
-    use super::value::{Decl, value_pool_len};
+    use super::property::CustomPropId;
+    use super::value::{Decl, value_pool_contains_key_substring};
 
     // Individual pieces (`canonical_raw ≈ 27KB`, `author_raw ≈ 27KB`, `css_key ≈ 243KB`) each fit
     // their local caps, while the assembled composite key (`≈ 297KB`) exceeds `MAX_ENCODED_KEY_BYTES` (`262_144`).
-    let overflow = "1 ".repeat(13_500);
+    let overflow = format!("tx-comp-over-sentinel {}", "1 ".repeat(13_500));
     let inline = format!("--comp-over: {overflow}");
     let sheet_css = format!("view {{ --comp-over: {overflow}; }}");
     let sup = format!("(--comp-over: {overflow})");
-    let pool_before = value_pool_len();
 
     for matrix in [CapabilityMatrix::CURRENT, CapabilityMatrix::FULL_CASCADE] {
         assert!(
@@ -496,10 +547,11 @@ fn composite_custom_value_key_cap_enforced_across_all_entry_points() {
         );
     }
     assert!(Decl::parse_inline(&inline).is_err());
-    assert_eq!(value_pool_len(), pool_before);
+    assert!(CustomPropId::lookup_existing("--comp-over").is_none());
+    assert!(!value_pool_contains_key_substring("tx-comp-over-sentinel"));
 
-    // Within composite cap (`≈ 242KB <= 262_144`) passes all entry points.
-    let within = "1 ".repeat(11_000);
+    // Within composite cap (`≈ 242KB <= 262_144`) passes all entry points and populates the pool.
+    let within = format!("tx-comp-ok-sentinel {}", "1 ".repeat(11_000));
     let ok_inline = format!("--comp-ok: {within}");
     let ok_sheet = format!("view {{ --comp-ok: {within}; }}");
     let ok_sup = format!("(--comp-ok: {within})");
@@ -516,6 +568,149 @@ fn composite_custom_value_key_cap_enforced_across_all_entry_points() {
         );
     }
     assert!(Decl::parse_inline(&ok_inline).is_ok());
+    assert!(value_pool_contains_key_substring("tx-comp-ok-sentinel"));
+}
+
+#[test]
+fn push_lowered_rule_rolls_back_anon_batch_seq_and_uses_batch_independent_layer_budget() {
+    let huge = "x".repeat(66_000);
+
+    // Failed `push_lowered_rule` calls must not advance `anon_batch_seq` or mutate builder state.
+    let mut clean = SheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    clean
+        .push_lowered_rule(
+            0,
+            ".ok",
+            &[("@layer".to_owned(), String::new())],
+            &[("color".to_owned(), "red".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    let clean_debug = format!("{:?}", clean.build());
+
+    let mut after_err = SheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    for _ in 0..12 {
+        assert!(
+            after_err
+                .push_lowered_rule(
+                    0,
+                    ".bad",
+                    &[("@layer".to_owned(), String::new())],
+                    &[
+                        ("--ok".to_owned(), "1px".to_owned(), false),
+                        ("--bad".to_owned(), huge.clone(), false),
+                    ],
+                    None,
+                )
+                .is_err()
+        );
+    }
+    after_err
+        .push_lowered_rule(
+            0,
+            ".ok",
+            &[("@layer".to_owned(), String::new())],
+            &[("color".to_owned(), "red".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    let after_err_debug = format!("{:?}", after_err.build());
+    assert_eq!(clean_debug, after_err_debug);
+
+    // Pruned rule that commits an anonymous `@layer` MUST advance `anon_batch_seq` so subsequent
+    // anonymous layers keep distinct cascade identities.
+    let mut distinct = SheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    distinct
+        .push_lowered_rule(
+            0,
+            ".pruned",
+            &[
+                ("@layer".to_owned(), String::new()),
+                ("@media".to_owned(), "not only screen".to_owned()),
+            ],
+            &[("color".to_owned(), "blue".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    distinct
+        .push_lowered_rule(
+            1,
+            ".a",
+            &[("@layer".to_owned(), String::new())],
+            &[("color".to_owned(), "rgb(10, 20, 30)".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    distinct
+        .push_lowered_rule(
+            2,
+            ".a",
+            &[("@layer".to_owned(), String::new())],
+            &[("color".to_owned(), "rgb(40, 50, 60)".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    let distinct_sheet = distinct.build();
+    let dbg = format!("{distinct_sheet:?}");
+    assert!(dbg.contains("(anonymous#b0_1)"));
+    assert!(dbg.contains("(anonymous#b1_1)"));
+    assert!(dbg.contains("(anonymous#b2_1)"));
+
+    // Batch-position-independent `@layer` budget: `1012 + 1 + 11 ("(anonymous)") = 1024` succeeds
+    // regardless of preceding anonymous layers; `1013 + 1 + 11 = 1025` fails everywhere.
+    let parent_ok = "a".repeat(1_012);
+    let parent_over = "a".repeat(1_013);
+    for preceding in [0usize, 15] {
+        let mut b = SheetBuilder::for_lowered_rules();
+        for i in 0..preceding {
+            b.push_lowered_rule(
+                i as u32,
+                &format!(".p{i}"),
+                &[("@layer".to_owned(), String::new())],
+                &[("color".to_owned(), "red".to_owned(), false)],
+                None,
+            )
+            .unwrap();
+        }
+        assert!(
+            b.push_lowered_rule(
+                preceding as u32,
+                ".ok",
+                &[
+                    ("@layer".to_owned(), parent_ok.clone()),
+                    ("@layer".to_owned(), String::new()),
+                ],
+                &[("color".to_owned(), "green".to_owned(), false)],
+                None,
+            )
+            .is_ok(),
+            "1012-byte parent + anonymous layer must succeed at batch_id={preceding}"
+        );
+        assert!(
+            b.push_lowered_rule(
+                (preceding + 1) as u32,
+                ".over",
+                &[
+                    ("@layer".to_owned(), parent_over.clone()),
+                    ("@layer".to_owned(), String::new()),
+                ],
+                &[("color".to_owned(), "green".to_owned(), false)],
+                None,
+            )
+            .is_err(),
+            "1013-byte parent + anonymous layer must fail at batch_id={preceding}"
+        );
+    }
+
+    // Raw stylesheet parser enforces the exact same batch-independent budget at sequence 1 and 1001.
+    let prefix_1000 = "@layer { .p { color: red; } }\n".repeat(1_000);
+    for prefix in ["", prefix_1000.as_str()] {
+        let ok_css = format!("{prefix}@layer {parent_ok} {{ @layer {{ .a {{ color: red; }} }} }}");
+        let over_css =
+            format!("{prefix}@layer {parent_over} {{ @layer {{ .a {{ color: red; }} }} }}");
+        assert!(CompiledSheet::parse_css(&ok_css, CapabilityMatrix::FULL_CASCADE).is_ok());
+        assert!(CompiledSheet::parse_css(&over_css, CapabilityMatrix::FULL_CASCADE).is_err());
+    }
 }
 
 #[test]

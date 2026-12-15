@@ -1061,8 +1061,9 @@ impl<'a> SelectorParser<'a> {
                                         }
                                     }
                                     Err(err)
-                                        if err.message().contains("maximum depth")
-                                            || err.message().contains("combinator chain") =>
+                                        if crate::parser_decls::is_hard_resource_limit_error(
+                                            &err,
+                                        ) =>
                                     {
                                         return Err(err);
                                     }

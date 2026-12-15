@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use zenui_style::cascade::{
-    CascadePseudoElement, ContainerTypeFact, ElementTree, Environment, Facts, FixedPx, Inherited,
-    NodeFacts, Resolve, StyleLayers, ThemeVars, ZIndexVal,
+    CapabilityMatrix, CascadePseudoElement, ContainerTypeFact, ElementTree, Environment, Facts,
+    FixedPx, Inherited, NodeFacts, Resolve, StyleLayers, ThemeVars, ZIndexVal,
 };
 
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
@@ -472,7 +472,7 @@ fn escaped_trailing_space_preserved_across_tailwind_lower_and_capability_checks(
     };
 
     // 1. at-rule 规范化保留 `@container`/`@layer`/`@supports` 的转义尾空格。
-    let NormalizedAtRules::Live(at_rules) = normalize_or_prune_at_rules(vec![
+    let Ok(NormalizedAtRules::Live(at_rules)) = normalize_or_prune_at_rules(vec![
         ("@layer".to_owned(), r"  foo\   ".to_owned()),
         ("@container".to_owned(), r"  foo\   ".to_owned()),
         ("@supports".to_owned(), r"(--\ : 1)".to_owned()),
@@ -492,11 +492,13 @@ fn escaped_trailing_space_preserved_across_tailwind_lower_and_capability_checks(
         r".p #id\ "
     );
     assert_eq!(
-        prune_dead_selector_branches(r"  #id\   ").as_deref(),
+        prune_dead_selector_branches(r"  #id\   ")
+            .unwrap()
+            .as_deref(),
         Some(r"#id\ ")
     );
     assert_eq!(
-        desugar_nested_parent_for_amp(r"  #id\   , .a::before"),
+        desugar_nested_parent_for_amp(r"  #id\   , .a::before").unwrap(),
         r"#id\ "
     );
 
@@ -1244,4 +1246,239 @@ fn functional_pseudo_ampersand_unwrapping_brackets_and_comma_lists_match_tailwin
             "outer `<section>` mismatch for `{cand}`"
         );
     }
+}
+
+#[test]
+fn full_cascade_fast_path_hard_limit_propagation_and_anon_layer_budget_parity() {
+    let assert_all_five_reject = |ds: &mut DesignSystem, cand: &str| {
+        let compiled = ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("expected `{cand}` to compile"));
+        assert!(
+            compiled
+                .check_capability(CapabilityMatrix::FULL_CASCADE)
+                .is_err(),
+            "check_capability(FULL_CASCADE) must reject `{cand}`"
+        );
+        assert!(
+            ds.compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+                .is_err(),
+            "compile_checked(FULL_CASCADE) must reject `{cand}`"
+        );
+        assert!(
+            ds.compile_candidates_checked(&[cand], CapabilityMatrix::FULL_CASCADE)
+                .is_err(),
+            "compile_candidates_checked(FULL_CASCADE) must reject `{cand}`"
+        );
+        assert!(
+            ds.lower_candidates_checked(&[cand], CapabilityMatrix::FULL_CASCADE)
+                .is_err(),
+            "lower_candidates_checked(FULL_CASCADE) must reject `{cand}`"
+        );
+        assert!(
+            ds.lower_candidates(&[cand]).is_err(),
+            "lower_candidates must reject `{cand}`"
+        );
+    };
+
+    let mut ds = DesignSystem::new();
+
+    // 1. Batch-independent anonymous `@layer` budget parity across 15 preceding anonymous rules.
+    for i in 0..15 {
+        ds.register_static_utility(
+            format!("aa-anon-{i}"),
+            vec![AstNode::at_rule(
+                "@layer",
+                "",
+                vec![AstNode::decl("color", "red")],
+            )],
+        );
+    }
+    ds.register_static_utility(
+        "zz-layer-ok",
+        vec![AstNode::at_rule(
+            "@layer",
+            "a".repeat(1_012),
+            vec![AstNode::at_rule(
+                "@layer",
+                "",
+                vec![AstNode::decl("color", "red")],
+            )],
+        )],
+    );
+    ds.register_static_utility(
+        "zz-layer-over",
+        vec![AstNode::at_rule(
+            "@layer",
+            "a".repeat(1_013),
+            vec![AstNode::at_rule(
+                "@layer",
+                "",
+                vec![AstNode::decl("color", "red")],
+            )],
+        )],
+    );
+    let mut ok_batch: Vec<String> = (0..15).map(|i| format!("aa-anon-{i}")).collect();
+    ok_batch.push("zz-layer-ok".to_owned());
+    let ok_refs: Vec<&str> = ok_batch.iter().map(String::as_str).collect();
+    assert!(
+        ds.compile_candidates_checked(&ok_refs, CapabilityMatrix::FULL_CASCADE)
+            .is_ok()
+    );
+    assert!(
+        ds.lower_candidates_checked(&ok_refs, CapabilityMatrix::FULL_CASCADE)
+            .is_ok()
+    );
+    assert!(ds.lower_candidates(&ok_refs).is_ok());
+    assert_all_five_reject(&mut ds, "zz-layer-over");
+
+    // 2. Flat fast-path escape expansion & short calc/min/hypot/depth resource-budget parity.
+    let calc_ops_65 = format!("opacity-[calc(0{})]", "_+_0".repeat(65));
+    let min_args_65 = format!("opacity-[min({}1)]", "1,".repeat(64));
+    let hypot_args_65 = format!("opacity-[hypot({}1)]", "1,".repeat(64));
+    let esc_prop_over = format!("[--{}:1]", "\\0".repeat(350));
+    ds.register_static_utility(
+        "u-deep-val",
+        vec![AstNode::decl(
+            "--x",
+            format!("{}1px{}", "(".repeat(65), ")".repeat(65)),
+        )],
+    );
+    for cand in [
+        calc_ops_65.as_str(),
+        min_args_65.as_str(),
+        hypot_args_65.as_str(),
+        esc_prop_over.as_str(),
+        "u-deep-val",
+    ] {
+        assert_all_five_reject(&mut ds, cand);
+    }
+
+    // 3. Hard resource-limit propagation across `@supports`, `@media`, `@container`, and selectors.
+    ds.register_static_utility(
+        "u-sup-ops",
+        vec![AstNode::at_rule(
+            "@supports",
+            vec!["(display: flex)"; 66].join(" and "),
+            vec![AstNode::decl("display", "flex")],
+        )],
+    );
+    ds.register_static_utility(
+        "u-media-list",
+        vec![AstNode::at_rule(
+            "@media",
+            vec!["screen"; 65].join(", "),
+            vec![AstNode::decl("display", "flex")],
+        )],
+    );
+    ds.register_static_utility(
+        "u-cq-depth",
+        vec![AstNode::at_rule(
+            "@container",
+            format!("{}(width >= 1px){}", "(".repeat(33), ")".repeat(33)),
+            vec![AstNode::decl("display", "flex")],
+        )],
+    );
+    let mut deep_sel_ast = vec![AstNode::decl("display", "flex")];
+    for _ in 0..33 {
+        deep_sel_ast = vec![AstNode::rule(":is(&)", deep_sel_ast)];
+    }
+    ds.register_static_utility("u-sel-depth", deep_sel_ast);
+    let comb_65 = format!("[&{}]:flex", ">a".repeat(65));
+    let nested_before_comb = format!("before:[&{}]:flex", ">a".repeat(65));
+    for cand in [
+        "u-sup-ops",
+        "u-media-list",
+        "u-cq-depth",
+        "u-sel-depth",
+        comb_65.as_str(),
+        nested_before_comb.as_str(),
+    ] {
+        assert_all_five_reject(&mut ds, cand);
+    }
+
+    // Positive control: syntax-invalid at-rules and dead selectors are still pruned in `FULL_CASCADE`.
+    for pruned in ["before:hover:flex", "[&::before:hover]:flex"] {
+        assert!(
+            ds.compile_checked(pruned, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some()
+        );
+        assert!(ds.lower_candidates(&[pruned]).is_ok());
+    }
+}
+
+#[test]
+fn compile_candidates_checked_matches_lowering_batch_rule_limit_for_both_profiles() {
+    let mut ds = DesignSystem::new();
+
+    // 1. Exact `65_536` passes; `65_537` fails in both `compile_candidates_checked` and `lower_candidates*`.
+    let z_all: Vec<String> = (0..65_537).map(|i| format!("z-[{i}]")).collect();
+    let z_ok: Vec<&str> = z_all[..65_536].iter().map(String::as_str).collect();
+    let z_over: Vec<&str> = z_all.iter().map(String::as_str).collect();
+    for matrix in [CapabilityMatrix::CURRENT, CapabilityMatrix::FULL_CASCADE] {
+        assert_eq!(
+            ds.compile_candidates_checked(&z_ok, matrix).unwrap().len(),
+            65_536
+        );
+        assert!(ds.compile_candidates_checked(&z_over, matrix).is_err());
+        assert!(ds.lower_candidates_checked(&z_over, matrix).is_err());
+    }
+    assert!(ds.lower_candidates(&z_over).is_err());
+
+    // 2. Multi-rule expansion: `marker:z-[i]` (4 rules each) and `not-hover:z-[i]` (2 rules each).
+    let marker_over: Vec<String> = (0..16_385).map(|i| format!("marker:z-[{i}]")).collect();
+    let marker_ok_refs: Vec<&str> = marker_over[..16_384].iter().map(String::as_str).collect();
+    let marker_over_refs: Vec<&str> = marker_over.iter().map(String::as_str).collect();
+    assert!(
+        ds.compile_candidates_checked(&marker_ok_refs, CapabilityMatrix::FULL_CASCADE)
+            .is_ok()
+    );
+    assert!(
+        ds.compile_candidates_checked(&marker_over_refs, CapabilityMatrix::FULL_CASCADE)
+            .is_err()
+    );
+    assert!(
+        ds.lower_candidates_checked(&marker_over_refs, CapabilityMatrix::FULL_CASCADE)
+            .is_err()
+    );
+
+    let not_hover_over: Vec<String> = (0..32_769).map(|i| format!("not-hover:z-[{i}]")).collect();
+    let not_hover_refs: Vec<&str> = not_hover_over.iter().map(String::as_str).collect();
+    assert!(
+        ds.compile_candidates_checked(&not_hover_refs, CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+    assert!(
+        ds.lower_candidates_checked(&not_hover_refs, CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+
+    // 3. Non-emitting batches (`duplicates`, dead `@supports`, unknown props, order-independent tail) pass!
+    let dups = vec!["z-[0]"; 65_537];
+    assert_eq!(
+        ds.compile_candidates_checked(&dups, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .len(),
+        1
+    );
+    let dead_sup: Vec<String> = (0..65_537)
+        .map(|i| format!("supports-[backdrop-filter:blur(4px)]:z-[{i}]"))
+        .collect();
+    let dead_refs: Vec<&str> = dead_sup.iter().map(String::as_str).collect();
+    assert!(
+        ds.compile_candidates_checked(&dead_refs, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_empty()
+    );
+    let mut order_indep: Vec<&str> = z_ok.clone();
+    order_indep.push("[unknown-tail:1px]");
+    assert!(
+        ds.compile_candidates_checked(&order_indep, CapabilityMatrix::FULL_CASCADE)
+            .is_ok()
+    );
+    let lowered_order_indep = ds
+        .lower_candidates_checked(&order_indep, CapabilityMatrix::FULL_CASCADE)
+        .expect("65536 valid + 1 unknown tail must succeed independent of sort order");
+    assert_eq!(lowered_order_indep.sheet.rule_count(), 65_536);
 }

@@ -4,10 +4,11 @@
 //! 聚焦于自顶向下变体展开与 AST 扁平化，同时避免被 Tailwind 拒绝的候选提前污染样式表。
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use zenui_css::at_rule::{
-    MAX_LAYER_NAME_BYTES, escape_css_ident, parse_container_query_list,
-    parse_media_query_list_full_cascade, parse_supports_condition,
+    ANON_LAYER_BUDGET_BYTES, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET, escape_css_ident,
+    parse_container_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize, trim_css_ascii_ws};
 use zenui_css::parser::{
@@ -18,12 +19,13 @@ use zenui_css::selector::SelectorProfile;
 use zenui_style::cascade::value::{DeclInternError, MAX_INTERNED_VALUE_BYTES};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityStatus, InternCapacityError,
-    MAX_INTERNED_NAME_BYTES, SheetBuilder, SheetParseError,
+    MAX_INTERNED_NAME_BYTES, PropertySyntax, SheetBuilder, SheetParseError,
 };
 
-use crate::lower::{LowerError, MAX_LOWER_AST_DEPTH};
+use crate::lower::{LowerError, MAX_LOWER_AST_DEPTH, MAX_LOWERED_RULES_TOTAL};
 use crate::lower_selector::prune_dead_selector_branches;
 use crate::order::AstNode;
+use crate::utility::CompiledEmission;
 use crate::utility_capability::{check_extracted_at_rule_prelude, decode_single_property_ident};
 use crate::utility_capability_slots::has_unbalanced_or_top_level_semi;
 
@@ -96,7 +98,7 @@ pub(crate) fn record_pruned_outer_layers(
             "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
         )));
     }
-    let prefix = match normalize_or_prune_at_rules(at_rules) {
+    let prefix = match normalize_or_prune_at_rules(at_rules)? {
         NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
     };
     record_outer_layers(builder, &prefix)
@@ -204,16 +206,18 @@ fn parse_at_rule_header(raw_name: &str, raw_params: &str) -> Option<(String, Str
     Some((kw.to_ascii_lowercase(), params))
 }
 
-pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> NormalizedAtRules {
+pub(crate) fn normalize_or_prune_at_rules(
+    at_rules: Vec<(String, String)>,
+) -> Result<NormalizedAtRules, SheetParseError> {
     let mut out = Vec::with_capacity(at_rules.len());
     for (raw_name, raw_params) in at_rules {
         let Some((lower, trimmed_owned)) = parse_at_rule_header(&raw_name, &raw_params) else {
-            return NormalizedAtRules::Pruned(out);
+            return Ok(NormalizedAtRules::Pruned(out));
         };
         let trimmed = trimmed_owned.as_str();
         // `@media` 直接委托 `zenui-css` 的 `FullCascade` 容错前奏解析器（先于严格词法切分），
         // 确保含 `<bad-url>`/`<bad-string>` 的混合列表仅降级坏分支为 `not all`，
-        // 同时拒绝未闭合分隔符、未闭合词法单元以及顶层 `;`/`{`/`}`。
+        // 同时拒绝未闭合分隔符、未闭合词法单元以及顶层 `;`/`{`/`}`，硬资源上限错误向上传播。
         if lower == "media" {
             match parse_media_query_list_full_cascade(trimmed) {
                 Ok(Some(list)) => {
@@ -222,37 +226,51 @@ pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> No
                     }
                     continue;
                 }
-                Ok(None) | Err(_) => return NormalizedAtRules::Pruned(out),
+                Err(err) if is_hard_resource_limit_error(&err) => {
+                    return Err(SheetParseError::Parse(err.to_string()));
+                }
+                Ok(None) | Err(_) => return Ok(NormalizedAtRules::Pruned(out)),
             }
         }
-        let Ok(param_tokens) = tokenize(trimmed) else {
-            return NormalizedAtRules::Pruned(out);
+        let param_tokens = match tokenize(trimmed) {
+            Ok(toks) => toks,
+            Err(err) if is_hard_resource_limit_error(&err) => {
+                return Err(SheetParseError::Parse(err.to_string()));
+            }
+            Err(_) => return Ok(NormalizedAtRules::Pruned(out)),
         };
         let has_non_ws_params = param_tokens
             .iter()
             .any(|t| !matches!(t.token, CssToken::Whitespace));
         match lower.as_str() {
             "supports" => {
-                if !has_non_ws_params
-                    || !prelude_tokens_safe_and_balanced(&param_tokens)
-                    || parse_supports_condition(trimmed, SelectorProfile::FullCascade).is_err()
-                {
-                    return NormalizedAtRules::Pruned(out);
+                if !has_non_ws_params || !prelude_tokens_safe_and_balanced(&param_tokens) {
+                    return Ok(NormalizedAtRules::Pruned(out));
+                }
+                if let Err(err) = parse_supports_condition(trimmed, SelectorProfile::FullCascade) {
+                    if is_hard_resource_limit_error(&err) {
+                        return Err(SheetParseError::Parse(err.to_string()));
+                    }
+                    return Ok(NormalizedAtRules::Pruned(out));
                 }
                 out.push(("@supports".to_owned(), trimmed_owned));
             }
             "container" => {
-                if !has_non_ws_params
-                    || !prelude_tokens_safe_and_balanced(&param_tokens)
-                    || parse_container_query_list(trimmed, SelectorProfile::FullCascade).is_err()
+                if !has_non_ws_params || !prelude_tokens_safe_and_balanced(&param_tokens) {
+                    return Ok(NormalizedAtRules::Pruned(out));
+                }
+                if let Err(err) = parse_container_query_list(trimmed, SelectorProfile::FullCascade)
                 {
-                    return NormalizedAtRules::Pruned(out);
+                    if is_hard_resource_limit_error(&err) {
+                        return Err(SheetParseError::Parse(err.to_string()));
+                    }
+                    return Ok(NormalizedAtRules::Pruned(out));
                 }
                 out.push(("@container".to_owned(), trimmed_owned));
             }
             "starting-style" => {
                 if has_non_ws_params {
-                    return NormalizedAtRules::Pruned(out);
+                    return Ok(NormalizedAtRules::Pruned(out));
                 }
                 out.push(("@starting-style".to_owned(), String::new()));
             }
@@ -260,14 +278,14 @@ pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> No
                 if !prelude_tokens_safe_and_balanced(&param_tokens)
                     || (has_non_ws_params && !is_valid_single_layer_name(&param_tokens))
                 {
-                    return NormalizedAtRules::Pruned(out);
+                    return Ok(NormalizedAtRules::Pruned(out));
                 }
                 out.push(("@layer".to_owned(), trimmed_owned));
             }
-            _ => return NormalizedAtRules::Pruned(out),
+            _ => return Ok(NormalizedAtRules::Pruned(out)),
         }
     }
-    NormalizedAtRules::Live(out)
+    Ok(NormalizedAtRules::Live(out))
 }
 
 /// 扁平化前的下沉 AST 节点（迭代析构，避免深嵌套触发栈溢出）。
@@ -318,23 +336,22 @@ pub(crate) fn ast_contains_rule_or_at_rule(nodes: &[AstNode]) -> bool {
 }
 
 pub(crate) fn flat_ast_within_full_cascade_fast_budget(nodes: &[AstNode]) -> bool {
-    !ast_contains_rule_or_at_rule(nodes)
-        && nodes.iter().all(|node| match node {
-            AstNode::Declaration {
-                property,
-                value: Some(val),
-                ..
-            } => {
-                property.len() <= MAX_INTERNED_NAME_BYTES
-                    && val.len() <= 512
-                    && val
-                        .bytes()
-                        .filter(|&b| matches!(b, b'(' | b'[' | b'{'))
-                        .count()
-                        < 32
-            }
-            _ => true,
-        })
+    nodes.iter().all(|node| match node {
+        AstNode::Declaration {
+            property,
+            value: Some(val),
+            ..
+        } => {
+            property.len() <= MAX_INTERNED_NAME_BYTES
+                && !property.bytes().any(|b| b == b'\\' || b == 0)
+                && val.len() <= 512
+                && !val
+                    .bytes()
+                    .any(|b| matches!(b, b'(' | b'[' | b'{' | b'\\' | 0))
+        }
+        AstNode::Declaration { value: None, .. } => true,
+        AstNode::Rule { .. } | AstNode::AtRule { .. } | AstNode::AtRoot { .. } => false,
+    })
 }
 
 pub(crate) fn convert_ast_nodes(
@@ -650,7 +667,7 @@ pub(crate) fn validate_lowered_at_rules_for_current(
             current,
         )?;
     }
-    match normalize_or_prune_at_rules(at_rules.to_vec()) {
+    match normalize_or_prune_at_rules(at_rules.to_vec())? {
         NormalizedAtRules::Live(live) if live.len() == at_rules.len() => Ok(live),
         NormalizedAtRules::Live(_) | NormalizedAtRules::Pruned(_) => Err(CapabilityError::new(
             "@rule",
@@ -661,6 +678,179 @@ pub(crate) fn validate_lowered_at_rules_for_current(
         )
         .into()),
     }
+}
+
+/// 将下沉阶段错误统一映射为面向 `check_capability` / `compile_checked` 的 [`CapabilityError`]。
+pub(crate) fn map_lower_err_to_capability(raw: &str, err: LowerError) -> CapabilityError {
+    match err {
+        LowerError::Capability(cap) => cap,
+        LowerError::Parse(_) => CapabilityError::new(
+            raw,
+            CapabilityStatus::Unsupported {
+                reason: "lowered candidate exceeds selector, at-rule nesting, or branch resource budget",
+                suggestion: "simplify chained or recursive variants",
+            },
+        ),
+    }
+}
+
+/// 构造自定义工具 AST 超过深度/节点预算时的闭默认 [`CapabilityError`]。
+pub(crate) fn over_budget_ast_capability_error(raw: &str) -> CapabilityError {
+    CapabilityError::new(
+        raw,
+        CapabilityStatus::Unsupported {
+            reason: "custom utility exceeds AST depth or node resource budget",
+            suggestion: "simplify the custom utility AST within ZenUI's depth and node limits",
+        },
+    )
+}
+
+/// `compile_candidates_checked` 批级资源预算追踪器（规则总数、`@layer` 声明总数与 `@property` 总数）。
+#[derive(Default)]
+pub(crate) struct BatchBudgetTracker {
+    confirmed_live_rules: usize,
+    unverified_rules: Vec<Vec<(String, String, bool)>>,
+    layer_decls: usize,
+    unconditional_layers: HashSet<String>,
+    registered_props: HashSet<String>,
+}
+
+impl BatchBudgetTracker {
+    pub(crate) fn record_confirmed_rule(&mut self) -> Result<(), SheetParseError> {
+        self.confirmed_live_rules = self.confirmed_live_rules.saturating_add(1);
+        if self.confirmed_live_rules > MAX_LOWERED_RULES_TOTAL {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum rule count ({MAX_LOWERED_RULES_TOTAL})"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_flat_current_emissions(
+        &mut self,
+        emissions: &[CompiledEmission],
+    ) -> Result<(), SheetParseError> {
+        for emission in emissions {
+            let has_live_decl = emission.nodes.iter().any(|n| {
+                matches!(
+                    n,
+                    AstNode::Declaration {
+                        property,
+                        value: Some(_),
+                        ..
+                    } if property != "--tw-sort"
+                )
+            });
+            if has_live_decl {
+                self.record_confirmed_rule()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_flat_full_cascade_emissions(
+        &mut self,
+        emissions: &[CompiledEmission],
+    ) -> Result<(), SheetParseError> {
+        for emission in emissions {
+            let decls: Vec<(String, String, bool)> = emission
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    AstNode::Declaration {
+                        property,
+                        value: Some(val),
+                        important,
+                    } if property != "--tw-sort" => {
+                        Some((property.clone(), val.clone(), *important))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !decls.is_empty() {
+                self.record_full_cascade_rule(decls)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_full_cascade_rule(
+        &mut self,
+        decls: Vec<(String, String, bool)>,
+    ) -> Result<(), SheetParseError> {
+        self.unverified_rules.push(decls);
+        if self
+            .confirmed_live_rules
+            .saturating_add(self.unverified_rules.len())
+            > MAX_LOWERED_RULES_TOTAL
+        {
+            self.flush_unverified_full_cascade_rules()?;
+        }
+        Ok(())
+    }
+
+    fn flush_unverified_full_cascade_rules(&mut self) -> Result<(), SheetParseError> {
+        let pending = std::mem::take(&mut self.unverified_rules);
+        for decls in pending {
+            if rule_has_surviving_full_cascade_decl(&decls)? {
+                self.record_confirmed_rule()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_layer_decl(
+        &mut self,
+        qualified: &str,
+        is_anonymous: bool,
+        has_doc_conds: bool,
+    ) -> Result<(), SheetParseError> {
+        let counts = if is_anonymous {
+            true
+        } else if !has_doc_conds {
+            self.unconditional_layers.insert(qualified.to_owned())
+        } else {
+            !self.unconditional_layers.contains(qualified)
+        };
+        if counts {
+            self.layer_decls = self.layer_decls.saturating_add(1);
+            if self.layer_decls > MAX_PARSED_RULES_PER_SHEET {
+                return Err(SheetParseError::Parse(format!(
+                    "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_registered_property(&mut self, name: &str) -> Result<(), SheetParseError> {
+        self.registered_props.insert(name.to_owned());
+        if self.registered_props.len() > MAX_PARSED_RULES_PER_SHEET {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn rule_has_surviving_full_cascade_decl(
+    decls: &[(String, String, bool)],
+) -> Result<bool, SheetParseError> {
+    for (prop, val, important) in decls {
+        let Some(parsed) = parse_single_lowered_declaration(prop, val, *important)
+            .map_err(|e| SheetParseError::Parse(e.to_string()))?
+        else {
+            continue;
+        };
+        if CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css(&escape_css_ident(&parsed.property), &parsed.raw_value)
+            .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Clone, Debug)]
@@ -691,12 +881,21 @@ pub(crate) enum CandidateLoweringOutcome {
 /// 在 `CURRENT` 下校验单候选下沉产出的全部规则、空分支与死选择器标记（单一真值源）。
 pub(crate) fn validate_lowered_items_for_current(
     raw_candidate: &str,
+    pending_props: &[HoistedProperty],
     outcome: &CandidateLoweringOutcome,
     current: CapabilityMatrix,
+    mut batch: Option<&mut BatchBudgetTracker>,
 ) -> Result<(), LowerError> {
     let CandidateLoweringOutcome::Emitted(items) = outcome else {
         return Err(dead_selector_capability_error(raw_candidate).into());
     };
+    if let Some(tracker) = batch.as_deref_mut() {
+        for (prop_name, _) in pending_props {
+            if let Ok(decoded) = decode_single_property_ident(trim_css_ascii_ws(prop_name)) {
+                tracker.record_registered_property(&decoded)?;
+            }
+        }
+    }
     for item in items {
         match item {
             LoweredEmissionItem::DeadSelector { selector } => {
@@ -720,9 +919,20 @@ pub(crate) fn validate_lowered_items_for_current(
                 }
             }
             LoweredEmissionItem::Rule(FlattenedCssRule {
-                selector, at_rules, ..
-            })
-            | LoweredEmissionItem::EmptyBranch { selector, at_rules } => {
+                selector,
+                at_rules,
+                decls,
+                ..
+            }) => {
+                current.check_lowered_selector_css(selector)?;
+                let _ = validate_lowered_at_rules_for_current(at_rules, current)?;
+                if !decls.is_empty()
+                    && let Some(tracker) = batch.as_deref_mut()
+                {
+                    tracker.record_confirmed_rule()?;
+                }
+            }
+            LoweredEmissionItem::EmptyBranch { selector, at_rules } => {
                 current.check_lowered_selector_css(selector)?;
                 let _ = validate_lowered_at_rules_for_current(at_rules, current)?;
             }
@@ -731,42 +941,58 @@ pub(crate) fn validate_lowered_items_for_current(
     Ok(())
 }
 
-fn check_outer_layer_name_budgets(at_rules: &[(String, String)]) -> Result<(), SheetParseError> {
+fn check_outer_layer_name_budgets(
+    at_rules: &[(String, String)],
+    mut batch: Option<&mut BatchBudgetTracker>,
+) -> Result<(), SheetParseError> {
     if at_rules.len() > MAX_BLOCK_DEPTH {
         return Err(SheetParseError::Parse(format!(
             "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
         )));
     }
     let mut layer_path: Option<String> = None;
-    let mut anon_seq = 0usize;
+    let mut layer_budget = 0usize;
+    let mut has_doc_conds = false;
     for (raw_name, raw_params) in at_rules {
-        if !raw_name.trim_ascii().eq_ignore_ascii_case("@layer") {
+        let lower = raw_name.trim_ascii().to_ascii_lowercase();
+        if matches!(lower.as_str(), "@media" | "@supports") {
+            has_doc_conds = true;
+            continue;
+        }
+        if lower != "@layer" {
             continue;
         }
         let trimmed = trim_css_ascii_ws(raw_params);
-        let seg = match parse_single_layer_name(trimmed) {
-            Ok(Some(name)) => name,
-            Ok(None) => {
-                anon_seq += 1;
-                format!("(anonymous#b0_{anon_seq})")
+        let (seg, seg_budget, is_anon) = match parse_single_layer_name(trimmed) {
+            Ok(Some(name)) => {
+                let len = name.len();
+                (name, len, false)
             }
+            Ok(None) => ("(anonymous)".to_owned(), ANON_LAYER_BUDGET_BYTES, true),
             Err(err) if is_hard_resource_limit_error(&err) => {
                 return Err(SheetParseError::Parse(err.to_string()));
             }
             Err(_) => break,
         };
+        let next_budget = if layer_path.is_some() {
+            layer_budget.saturating_add(1).saturating_add(seg_budget)
+        } else {
+            seg_budget
+        };
+        if next_budget > MAX_LAYER_NAME_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
+            )));
+        }
         let qualified = match &layer_path {
-            Some(parent) => {
-                if parent.len().saturating_add(1).saturating_add(seg.len()) > MAX_LAYER_NAME_BYTES {
-                    return Err(SheetParseError::Parse(format!(
-                        "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
-                    )));
-                }
-                format!("{parent}.{seg}")
-            }
+            Some(parent) => format!("{parent}.{seg}"),
             None => seg,
         };
+        if let Some(tracker) = batch.as_deref_mut() {
+            tracker.record_layer_decl(&qualified, is_anon, has_doc_conds)?;
+        }
         layer_path = Some(qualified);
+        layer_budget = next_budget;
     }
     Ok(())
 }
@@ -775,6 +1001,7 @@ fn check_outer_layer_name_budgets(at_rules: &[(String, String)]) -> Result<(), S
 pub(crate) fn validate_lowered_items_for_full_cascade(
     pending_props: &[HoistedProperty],
     outcome: &CandidateLoweringOutcome,
+    mut batch: Option<&mut BatchBudgetTracker>,
 ) -> Result<(), LowerError> {
     let CandidateLoweringOutcome::Emitted(items) = outcome else {
         return Ok(());
@@ -796,6 +1023,15 @@ pub(crate) fn validate_lowered_items_for_full_cascade(
             {
                 return Err(SheetParseError::Intern(DeclInternError::ValueCapacity).into());
             }
+            if let Some(tracker) = batch.as_deref_mut()
+                && rule
+                    .syntax
+                    .as_deref()
+                    .and_then(PropertySyntax::parse)
+                    .is_some()
+            {
+                tracker.record_registered_property(&rule.name)?;
+            }
         }
     }
     for item in items {
@@ -809,10 +1045,10 @@ pub(crate) fn validate_lowered_items_for_full_cascade(
                     ))
                     .into());
                 }
-                let prefix = match normalize_or_prune_at_rules(at_rules.clone()) {
+                let prefix = match normalize_or_prune_at_rules(at_rules.clone())? {
                     NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
                 };
-                check_outer_layer_name_budgets(&prefix)?;
+                check_outer_layer_name_budgets(&prefix, batch.as_deref_mut())?;
             }
             LoweredEmissionItem::Rule(rule) => {
                 if rule.at_rules.len() > MAX_BLOCK_DEPTH {
@@ -821,27 +1057,30 @@ pub(crate) fn validate_lowered_items_for_full_cascade(
                     ))
                     .into());
                 }
-                if rule.decls.is_empty() || prune_dead_selector_branches(&rule.selector).is_none() {
-                    let prefix = match normalize_or_prune_at_rules(rule.at_rules.clone()) {
+                if rule.decls.is_empty() || prune_dead_selector_branches(&rule.selector)?.is_none()
+                {
+                    let prefix = match normalize_or_prune_at_rules(rule.at_rules.clone())? {
                         NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
                     };
-                    check_outer_layer_name_budgets(&prefix)?;
+                    check_outer_layer_name_budgets(&prefix, batch.as_deref_mut())?;
                     continue;
                 }
-                let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules.clone()) {
+                let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules.clone())? {
                     NormalizedAtRules::Live(v) => v,
                     NormalizedAtRules::Pruned(prefix) => {
-                        check_outer_layer_name_budgets(&prefix)?;
+                        check_outer_layer_name_budgets(&prefix, batch.as_deref_mut())?;
                         continue;
                     }
                 };
-                check_outer_layer_name_budgets(&live_at_rules)?;
+                check_outer_layer_name_budgets(&live_at_rules, batch.as_deref_mut())?;
+                let mut any_parsed_decl = false;
                 for (prop, val, important) in &rule.decls {
                     let parsed = parse_single_lowered_declaration(prop, val, *important)
                         .map_err(|e| SheetParseError::Parse(e.to_string()))?;
                     let Some(decl) = parsed else {
                         continue;
                     };
+                    any_parsed_decl = true;
                     if decl.property.len() <= MAX_INTERNED_NAME_BYTES && decl.raw_value.len() <= 512
                     {
                         continue;
@@ -862,6 +1101,9 @@ pub(crate) fn validate_lowered_items_for_full_cascade(
                         };
                         return Err(SheetParseError::Intern(intern_err).into());
                     }
+                }
+                if any_parsed_decl && let Some(tracker) = batch.as_deref_mut() {
+                    tracker.record_full_cascade_rule(rule.decls.clone())?;
                 }
             }
         }

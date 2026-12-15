@@ -290,6 +290,53 @@ pub const MAX_KEYFRAME_DECLS_PER_RULE: usize = 4_096;
 /// 单个限定 `@layer` 名称允许的最大字节长度（含嵌套 `.` 前缀）。
 pub const MAX_LAYER_NAME_BYTES: usize = 1_024;
 
+/// 匿名 `@layer` 段在 [`MAX_LAYER_NAME_BYTES`] 预算中占用的固定规范权重（不随内部序号位数变化）。
+pub const ANON_LAYER_BUDGET_BYTES: usize = "(anonymous)".len();
+
+/// 计算限定 `@layer` 名称用于预算判定的规范字节长度：
+/// 具名段按实际字节数计费，内部消歧生成的 `(anonymous#...)` 段统一按固定常量
+/// [`ANON_LAYER_BUDGET_BYTES`] 计费，保证预算判定与前序匿名层数量及批次号无关。
+#[must_use]
+pub fn layer_name_budget_bytes(qualified: &str) -> usize {
+    if !qualified.contains("(anonymous#") {
+        return qualified.len();
+    }
+    let bytes = qualified.as_bytes();
+    let mut total = 0usize;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                let ch_len = qualified[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if bytes[i] == b'.' {
+            let seg = &qualified[seg_start..i];
+            let seg_len = if seg.starts_with("(anonymous#") && seg.ends_with(')') {
+                ANON_LAYER_BUDGET_BYTES
+            } else {
+                seg.len()
+            };
+            total = total.saturating_add(seg_len).saturating_add(1);
+            i += 1;
+            seg_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = &qualified[seg_start..];
+    let tail_len = if tail.starts_with("(anonymous#") && tail.ends_with(')') {
+        ANON_LAYER_BUDGET_BYTES
+    } else {
+        tail.len()
+    };
+    total.saturating_add(tail_len)
+}
+
 /// 单张样式表允许的最大顶层/展开后规则条数。
 pub const MAX_PARSED_RULES_PER_SHEET: usize = 65_536;
 

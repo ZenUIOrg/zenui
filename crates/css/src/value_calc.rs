@@ -582,6 +582,12 @@ fn parse_math_function_with_ops(
                 "hypot" => (1, MAX_MATH_FN_ARGS),
                 _ => (1, 1),
             };
+            if lower == "hypot" && parts.len() > MAX_MATH_FN_ARGS {
+                return Err(ParseError::new(
+                    format!("`hypot()` exceeds maximum argument count ({MAX_MATH_FN_ARGS})"),
+                    offset,
+                ));
+            }
             let allow_var_short = parts.len() < min_arity && parts.len() == 1;
             if (parts.len() < min_arity && !allow_var_short) || parts.len() > max_arity {
                 return Err(ParseError::new(

@@ -21,8 +21,7 @@ pub(crate) fn parse_supports_root(
 }
 
 fn is_budget_limit_error(err: &ParseError) -> bool {
-    let msg = err.message();
-    msg.contains("maximum depth") || msg.contains("maximum operator count")
+    crate::parser_decls::is_hard_resource_limit_error(err)
 }
 
 /// 按 CSS Conditional Rules Level 3 解析 `<supports-condition>`：

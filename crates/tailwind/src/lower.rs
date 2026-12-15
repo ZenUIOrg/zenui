@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::fmt;
 
 use zenui_css::parser::MAX_BLOCK_DEPTH;
-use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledSheet, SheetBuilder,
     SheetParseError,
@@ -23,8 +22,8 @@ use zenui_style::cascade::{
 
 use crate::compile_util::ThemeLookup;
 use crate::lower_at_rules::{
-    CandidateLoweringOutcome, FlattenedCssRule, HoistedProperty, LowerNode, LoweredEmissionItem,
-    NormalizedAtRules, ast_contains_rule_or_at_rule, convert_ast_nodes,
+    BatchBudgetTracker, CandidateLoweringOutcome, FlattenedCssRule, HoistedProperty, LowerNode,
+    LoweredEmissionItem, NormalizedAtRules, ast_contains_rule_or_at_rule, convert_ast_nodes,
     flat_ast_within_full_cascade_fast_budget, has_layer_at_rule, normalize_or_prune_at_rules,
     record_outer_layers, record_pruned_outer_layers, validate_lowered_at_rules_for_current,
     validate_lowered_items_for_current, validate_lowered_items_for_full_cascade,
@@ -33,8 +32,8 @@ use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from
 use crate::lower_selector::{
     MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, desugar_nested_parent_for_amp,
     has_empty_top_level_comma_branch, has_top_level_comma, has_unquoted_double_colon,
-    prune_dead_selector_branches, replace_all_amp_checked, strip_amp_for_compound,
-    substitute_amp_checked,
+    is_valid_lowered_selector, prune_dead_selector_branches, replace_all_amp_checked,
+    strip_amp_for_compound, substitute_amp_checked,
 };
 use crate::order::{
     MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, Variant, VariantRegistry,
@@ -270,10 +269,10 @@ impl DesignSystem {
                 if rule.decls.is_empty() {
                     continue;
                 }
-                let Some(live_selector) = prune_dead_selector_branches(&rule.selector) else {
+                let Some(live_selector) = prune_dead_selector_branches(&rule.selector)? else {
                     continue;
                 };
-                let NormalizedAtRules::Live(at_rules) = normalize_or_prune_at_rules(rule.at_rules)
+                let NormalizedAtRules::Live(at_rules) = normalize_or_prune_at_rules(rule.at_rules)?
                 else {
                     continue;
                 };
@@ -327,7 +326,7 @@ impl RuleWrapper {
 pub(crate) const MAX_LOWER_AST_DEPTH: usize = 64;
 
 /// 单次下沉允许产出的 CSS 规则总上限（防止跨大量候选与变体分支线性放大耗尽内存）。
-const MAX_LOWERED_RULES_TOTAL: usize = 65_536;
+pub(crate) const MAX_LOWERED_RULES_TOTAL: usize = zenui_css::at_rule::MAX_PARSED_RULES_PER_SHEET;
 
 /// 供 `CompiledCandidate::check_capability` 与 `compile_checked` 复用的单一真值源下沉校验：
 /// 执行与 `lower_candidates_checked` 相同的 `lower_candidate_top_down` 与 `CURRENT` 闭默认门禁，
@@ -339,6 +338,7 @@ pub(crate) fn check_lowered_candidate_for_current(
     injected_flags: &[bool],
     thresholds: &ResolvedVariantThresholds,
     matrix: CapabilityMatrix,
+    mut batch: Option<&mut BatchBudgetTracker>,
 ) -> Result<(), LowerError> {
     if matrix.profile() != CapabilityProfile::Current {
         return Ok(());
@@ -349,6 +349,9 @@ pub(crate) fn check_lowered_candidate_for_current(
             .iter()
             .any(|e| ast_contains_rule_or_at_rule(&e.nodes))
     {
+        if let Some(tracker) = batch {
+            tracker.record_flat_current_emissions(emissions)?;
+        }
         return Ok(());
     }
     let base_selector = format!(".{}", css_escape_ident(raw));
@@ -373,7 +376,13 @@ pub(crate) fn check_lowered_candidate_for_current(
             lookup,
             None,
         )?;
-        validate_lowered_items_for_current(raw, &outcome, matrix)?;
+        validate_lowered_items_for_current(
+            raw,
+            &pending_props,
+            &outcome,
+            matrix,
+            batch.as_deref_mut(),
+        )?;
     }
     Ok(())
 }
@@ -386,6 +395,7 @@ pub(crate) fn check_lowered_candidate_for_full_cascade(
     emissions: &[CompiledEmission],
     injected_flags: &[bool],
     thresholds: &ResolvedVariantThresholds,
+    mut batch: Option<&mut BatchBudgetTracker>,
 ) -> Result<(), LowerError> {
     if variants.is_empty()
         && raw.len().saturating_mul(4).saturating_add(1) <= MAX_LOWERED_SELECTOR_BYTES
@@ -393,6 +403,9 @@ pub(crate) fn check_lowered_candidate_for_full_cascade(
             .iter()
             .all(|e| flat_ast_within_full_cascade_fast_budget(&e.nodes))
     {
+        if let Some(tracker) = batch {
+            tracker.record_flat_full_cascade_emissions(emissions)?;
+        }
         return Ok(());
     }
     let base_selector = format!(".{}", css_escape_ident(raw));
@@ -417,7 +430,7 @@ pub(crate) fn check_lowered_candidate_for_full_cascade(
             lookup,
             None,
         )?;
-        validate_lowered_items_for_full_cascade(&pending_props, &outcome)?;
+        validate_lowered_items_for_full_cascade(&pending_props, &outcome, batch.as_deref_mut())?;
     }
     Ok(())
 }
@@ -463,7 +476,13 @@ fn lower_ordered_emissions(
             Some(theme),
         )?;
         if let Some(current) = enforce_current {
-            validate_lowered_items_for_current(&emission.raw, &outcome, current)?;
+            validate_lowered_items_for_current(
+                &emission.raw,
+                &pending_props,
+                &outcome,
+                current,
+                None,
+            )?;
         }
         let CandidateLoweringOutcome::Emitted(items) = outcome else {
             // Tailwind 在变体应用阶段直接拒绝整个候选时，绝不提交提升的 `@property` 或外层 `@layer`。
@@ -506,12 +525,12 @@ fn lower_ordered_emissions(
                 // 按浏览器 CSS Nesting 容错与死分支剪枝：过滤非法选择器（如 `::before:hover`）、
                 // 空 `:is()` 死分支以及无效/未知 at-rule（如 `not-[@media_only_screen]:` 退化为 `not all`），
                 // 同时在跳过规则前登记已合法的外层 `@layer` 前缀以保持层声明顺序，并保持预算与能力门禁为硬错误。
-                let Some(live_selector) = prune_dead_selector_branches(&rule.selector) else {
+                let Some(live_selector) = prune_dead_selector_branches(&rule.selector)? else {
                     record_pruned_outer_layers(&mut builder, rule.at_rules)?;
                     continue;
                 };
                 rule.selector = live_selector;
-                let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules) {
+                let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules)? {
                     NormalizedAtRules::Live(at_rules) => at_rules,
                     NormalizedAtRules::Pruned(valid_prefix) => {
                         record_outer_layers(&mut builder, &valid_prefix)?;
@@ -519,12 +538,6 @@ fn lower_ordered_emissions(
                     }
                 };
                 rule.at_rules = live_at_rules;
-            }
-            if next_rule_order as usize >= MAX_LOWERED_RULES_TOTAL {
-                return Err(SheetParseError::Parse(format!(
-                    "lowered stylesheet exceeds maximum total rule limit ({MAX_LOWERED_RULES_TOTAL})"
-                ))
-                .into());
             }
             let surviving = builder.push_lowered_rule(
                 next_rule_order,
@@ -681,9 +694,9 @@ fn lower_candidate_top_down(
                     continue;
                 }
                 let (next_sel, next_pat) = if st.in_css_nesting {
-                    let parent = desugar_nested_parent_for_amp(&st.selector);
+                    let parent = desugar_nested_parent_for_amp(&st.selector)?;
                     let sel = substitute_amp_checked(tpl, &parent)?;
-                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                    if !is_valid_lowered_selector(&sel)? {
                         items.push(LoweredEmissionItem::DeadSelector { selector: sel });
                         push_pruned_layer_item(&mut items, &st.at_rules, &[]);
                         continue;
@@ -691,7 +704,7 @@ fn lower_candidate_top_down(
                     (sel.clone(), sel)
                 } else {
                     let sel = substitute_amp_checked(tpl, &st.selector)?;
-                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                    if !is_valid_lowered_selector(&sel)? {
                         items.push(LoweredEmissionItem::DeadSelector { selector: sel });
                         push_pruned_layer_item(&mut items, &st.at_rules, &[]);
                         continue;
@@ -779,9 +792,9 @@ fn lower_candidate_top_down(
                         push_pruned_layer_item(&mut items, &st.at_rules, &w.at_rules);
                         continue;
                     }
-                    let parent = desugar_nested_parent_for_amp(&st.selector);
+                    let parent = desugar_nested_parent_for_amp(&st.selector)?;
                     let desugared = combine_nested_selector(&parent, &w.selector)?;
-                    if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                    if !is_valid_lowered_selector(&desugared)? {
                         items.push(LoweredEmissionItem::DeadSelector {
                             selector: desugared,
                         });
@@ -791,7 +804,7 @@ fn lower_candidate_top_down(
                     (desugared.clone(), desugared, true)
                 } else {
                     let sel = combine_nested_selector(&st.selector, &w.selector)?;
-                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                    if !is_valid_lowered_selector(&sel)? {
                         // 非 CSS 嵌套态下，后续变体引入的 `@layer`/`@media`/`@supports` 仍会被 Tailwind
                         // 提升到失效选择器之外，故转入去重后的 `dead_selector` 状态继续累积外层 at-rule。
                         let mut at_rules = st.at_rules.clone();
@@ -968,9 +981,9 @@ fn flatten_lower_nodes(
                         push_pruned_layer_item(items, at_rules, &[]);
                         continue;
                     }
-                    let parent = desugar_nested_parent_for_amp(selector);
+                    let parent = desugar_nested_parent_for_amp(selector)?;
                     let desugared = combine_nested_selector(&parent, nested_sel)?;
-                    if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                    if !is_valid_lowered_selector(&desugared)? {
                         items.push(LoweredEmissionItem::DeadSelector {
                             selector: desugared,
                         });
@@ -980,7 +993,7 @@ fn flatten_lower_nodes(
                     (desugared.clone(), desugared)
                 } else {
                     let sel = combine_nested_selector(selector, nested_sel)?;
-                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                    if !is_valid_lowered_selector(&sel)? {
                         items.push(LoweredEmissionItem::DeadSelector { selector: sel });
                         flatten_dead_selector_nodes(
                             raw_candidate,
