@@ -780,7 +780,16 @@ fn lower_component(
             }
             continue;
         }
-        let key = format_ident!("{}", key_text);
+        let key = syn::parse_str::<syn::Ident>(&key_text).map_err(|_| {
+            let message = if key_text.contains(':') {
+                format!(
+                    "`{key_text}` binds intrinsic elements; PascalCase components accept typed Rust props rather than namespace attributes"
+                )
+            } else {
+                format!("`{key_text}` is not a valid Rust prop identifier on component `{tag}`")
+            };
+            syn::Error::new_spanned(&attribute.key, message)
+        })?;
         if let Some(string) = literal_string(attribute) {
             setters.push(quote! { .#key(#string) });
         } else {
@@ -788,7 +797,12 @@ fn lower_component(
             setters.push(quote_spanned! {expression.span()=> .#key(#expression) });
         }
     }
-    let component = format_ident!("{tag}");
+    let component = syn::parse_str::<syn::Ident>(tag).map_err(|_| {
+        syn::Error::new_spanned(
+            &element.open_tag.name,
+            format!("`{tag}` is not a valid Rust component identifier"),
+        )
+    })?;
     let label = tag;
     let children = if element.children.is_empty() {
         quote! {}

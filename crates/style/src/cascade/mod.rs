@@ -60,6 +60,7 @@ mod resolve_apply_text_fx;
 mod resolve_attr;
 mod resolve_current_color;
 mod resolve_custom;
+mod resolve_custom_commit;
 mod resolve_custom_defer;
 mod resolve_format;
 mod resolve_format_fx;
@@ -782,6 +783,14 @@ impl StyleSet {
                 .chain(parts.utilities())
                 .any(|s| s.sheet().is_compiled())
         })
+    }
+
+    /// 是否包含至少一条原始 CSS 静态 inline 声明（`style="..."`，区别于旧类型化 `style:*`）。
+    pub fn has_raw_inline_decls(self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.with_parts(|parts| parts.inline().iter().any(|decl| decl.as_decl().is_some()))
     }
 
     /// 是否包含至少一张已编译规则表（含 `scope_css` / 编译 class 表）或静态 inline 声明。

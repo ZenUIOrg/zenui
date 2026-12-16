@@ -55,11 +55,16 @@ pub(crate) fn reapply_current_color_expr(
         exact_colors.remove(&prop);
         style.clear_system_color_prop(prop);
     }
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
-        let typed_text = format_computed_property_typed(prop, style, None);
-        if outcome.css_text != typed_text {
-            style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
-        } else {
+        if !is_current {
+            let typed_text = format_computed_property_typed(prop, style, None);
+            if outcome.css_text != typed_text {
+                style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
+            } else {
+                style.clear_text_override(prop);
+            }
+        } else if style.computed_text_overrides().is_some() {
             style.clear_text_override(prop);
         }
     }
@@ -137,10 +142,15 @@ pub(crate) fn copy_property_from_parent(
     } else {
         parent_style.and_then(|p| p.system_color_prop(prop))
     };
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     let override_str = parent_override.as_deref().map(str::to_owned);
-    if let Some(ov) = parent_override {
-        style.set_text_override(prop, ov);
-    } else {
+    if !is_current {
+        if let Some(ov) = parent_override {
+            style.set_text_override(prop, ov);
+        } else {
+            style.clear_text_override(prop);
+        }
+    } else if style.computed_text_overrides().is_some() {
         style.clear_text_override(prop);
     }
     if prop != P::Color {
@@ -999,27 +1009,37 @@ pub(crate) fn copy_property_from_parent(
                 |e| e.animation_duration,
                 |e, v| e.animation_duration = v,
             );
-            let p_exp = parent
-                .cssom()
-                .is_some_and(|c| c.animation_duration_explicit);
-            let p_unres = parent
-                .cssom()
-                .and_then(|c| c.animation_duration_unresolved.clone());
-            if p_exp || p_unres.is_some() || style.cssom.is_some() {
-                let c = style.cssom_mut();
-                c.animation_duration_explicit = p_exp;
-                c.animation_duration_unresolved = p_unres.clone();
-            }
-            if let Some(raw) = &p_unres {
-                style.set_text_override(P::AnimationDuration, Arc::clone(raw));
+            if !is_current {
+                let p_exp = parent
+                    .cssom()
+                    .is_some_and(|c| c.animation_duration_explicit);
+                let p_unres = parent
+                    .cssom()
+                    .and_then(|c| c.animation_duration_unresolved.clone());
+                if p_exp || p_unres.is_some() || style.cssom.is_some() {
+                    let c = style.cssom_mut();
+                    c.animation_duration_explicit = p_exp;
+                    c.animation_duration_unresolved = p_unres.clone();
+                }
+                if let Some(raw) = &p_unres {
+                    style.set_text_override(P::AnimationDuration, Arc::clone(raw));
+                }
             }
         }
-        P::AnimationTimingFunction => copy_eff_opt(
-            style,
-            parent,
-            |e| e.animation_timing_function.clone(),
-            |e, v| e.animation_timing_function = v,
-        ),
+        P::AnimationTimingFunction => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.animation_timing_function.clone(),
+                |e, v| e.animation_timing_function = v,
+            );
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.animation_easing,
+                |e, v| e.animation_easing = v,
+            );
+        }
         P::AnimationDelay => copy_eff_val(
             style,
             parent,

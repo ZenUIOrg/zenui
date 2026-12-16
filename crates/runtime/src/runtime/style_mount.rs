@@ -176,7 +176,7 @@ pub(crate) fn compile_dynamic_class_set(
     base_compose: &ComposeInput,
     caller_insert_idx: usize,
 ) -> Result<StyleSet, StyleMountError> {
-    let raw_tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let raw_tokens: Vec<&str> = raw.split_whitespace().collect();
     if raw_tokens.is_empty() {
         return Compose::run(base_compose.clone()).map_err(intern_error_to_style_error);
     }
@@ -228,11 +228,9 @@ pub(crate) fn append_static_inline_to_compose(
         let Some(value) = static_style_slot_value(&inline_styles[idx].slot) else {
             continue;
         };
-        let decls = lower_typed_inline_to_decls(property, value, false)
+        let _ = lower_typed_inline_to_decls(property, value, false)
             .map_err(|err| StyleMountError::Parse(err.to_string()))?;
-        for decl in decls {
-            compose.push_inline(InlineDecl::from_decl(decl));
-        }
+        compose.push_inline(InlineDecl::new(property, value));
     }
     Ok(())
 }
@@ -271,8 +269,8 @@ pub(crate) fn snapshot_dynamic_inline_decls(state: &State, element: usize) -> Ve
         let Some(value) = table.inline_style(style.binding) else {
             continue;
         };
-        if let Ok(decls) = lower_typed_inline_to_decls(style.property, value, false) {
-            out.extend(decls.into_iter().map(InlineDecl::from_decl));
+        if lower_typed_inline_to_decls(style.property, value, false).is_ok() {
+            out.push(InlineDecl::new(style.property, value));
         }
     }
     out
@@ -294,8 +292,10 @@ pub(crate) fn element_style_set_overflow(
     let mut node = NodeFacts::new(tag);
     let tokens: Vec<&'static str> = style_set.with_parts(|parts| {
         parts
-            .utilities()
+            .base()
             .iter()
+            .chain(parts.components())
+            .chain(parts.utilities())
             .filter_map(|sheet_ref| sheet_ref.sheet().tokens())
             .flat_map(|slice| slice.iter().copied())
             .collect()

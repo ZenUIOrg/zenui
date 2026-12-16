@@ -628,3 +628,283 @@ fn inline_decl_parse_css_cached_reuses_slice_and_surfaces_errors_without_poisoni
     assert!(err.is_err());
     assert!(ERR_CACHE.get().is_none());
 }
+
+#[test]
+fn current_border_color_inherit_under_oklch_has_zero_cssom_box_and_eq_parity() {
+    let env = Environment::new();
+    let parent_sheet = CompiledSheet::parse_css(".p {}", CapabilityMatrix::CURRENT).expect("p");
+    let a_sheet = CompiledSheet::parse_css(
+        ".a { color: oklch(0.62 0.21 255); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("a");
+    let b_sheet = CompiledSheet::parse_css(
+        ".b { color: oklch(0.62 0.21 255); border-color: currentColor; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("b");
+    let c_sheet = CompiledSheet::parse_css(
+        ".c { color: oklch(0.62 0.21 255); border-color: inherit; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("c");
+
+    let p_facts = Facts::standalone(NodeFacts::new("div").with_class("p"));
+    let p_layers = StyleLayers {
+        base: &[],
+        components: &[&parent_sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let p_out = Resolve::resolve_layers_with_written(
+        &p_layers,
+        &p_facts,
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("parent");
+    assert!(p_out.style.cssom().is_none());
+
+    let child_inherited = Inherited::from_parent(&p_out.style);
+    let resolve_child = |sheet: &CompiledSheet, cls: &str| {
+        let layers = StyleLayers {
+            base: &[],
+            components: &[sheet],
+            utilities: &[],
+            inline: &[],
+        };
+        let facts = Facts::standalone(NodeFacts::new("div").with_class(cls));
+        Resolve::resolve_layers_with_written(
+            &layers,
+            &facts,
+            &child_inherited,
+            Some(&p_out.style),
+            &env,
+        )
+        .expect("child")
+        .style
+    };
+    let a_style = resolve_child(&a_sheet, "a");
+    let b_style = resolve_child(&b_sheet, "b");
+    let c_style = resolve_child(&c_sheet, "c");
+    assert!(a_style.computed_text_overrides().is_none());
+    assert!(b_style.computed_text_overrides().is_none());
+    assert!(c_style.computed_text_overrides().is_none());
+    assert!(a_style.color_css().is_none());
+    assert!(c_style.color_css().is_none());
+    assert_eq!(a_style, b_style);
+    assert_eq!(a_style, c_style);
+}
+
+#[test]
+fn current_unitless_line_height_and_animate_spin_do_not_box_cssom_extras() {
+    let env = Environment::new();
+    let sheet = CompiledSheet::parse_css(
+        ".a { line-height: 1.5; --animate-spin: spin 2s linear infinite; animation: var(--animate-spin); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse");
+    let layers = StyleLayers {
+        base: &[],
+        components: &[&sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let parent_out = Resolve::resolve_layers_with_written(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("a")),
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("parent");
+    assert!(
+        parent_out.style.cssom().is_none(),
+        "unitless line-height: 1.5 and animate-spin must not allocate CssomExtras in CURRENT"
+    );
+    let effects = parent_out.style.effects.as_deref().expect("effects");
+    assert_eq!(effects.animation_duration.millis(), 2000);
+    assert_eq!(
+        effects.animation_easing,
+        Some(super::TransitionEasing::LINEAR)
+    );
+    let child_inherited = Inherited::from_parent(&parent_out.style);
+    let child_out = Resolve::resolve_layers_with_written(
+        &StyleLayers::default(),
+        &Facts::standalone(NodeFacts::new("span")),
+        &child_inherited,
+        Some(&parent_out.style),
+        &env,
+    )
+    .expect("child");
+    assert!(
+        child_out.style.cssom().is_none(),
+        "descendant inheriting unitless line-height: 1.5 must not allocate CssomExtras"
+    );
+}
+
+#[test]
+fn descendant_without_custom_decls_reuses_parent_custom_props_arc_ptr_eq() {
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(crate::theme::Theme::light().to_cascade_theme_vars());
+    let mut tree = ElementTree::new();
+    let root_id = tree.add_node(None, NodeFacts::new("div")).expect("root");
+    let child_id = tree
+        .add_node(Some(root_id), NodeFacts::new("div"))
+        .expect("child");
+    let grand_id = tree
+        .add_node(Some(child_id), NodeFacts::new("div").with_class("r"))
+        .expect("grand");
+    let tree = Arc::new(tree);
+
+    let root_facts = Facts::in_tree(Arc::clone(&tree), root_id);
+    let root_out = Resolve::resolve_layers_with_written(
+        &StyleLayers::default(),
+        &root_facts,
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("root");
+    let root_custom = root_out
+        .style
+        .custom
+        .as_ref()
+        .expect("root theme_vars populated");
+
+    let child_facts = Facts::in_tree(Arc::clone(&tree), child_id);
+    let child_inherited = Inherited::from_parent(&root_out.style);
+    let child_out = Resolve::resolve_layers_with_written(
+        &StyleLayers::default(),
+        &child_facts,
+        &child_inherited,
+        Some(&root_out.style),
+        &env,
+    )
+    .expect("child");
+    let child_custom = child_out.style.custom.as_ref().expect("child custom");
+    assert!(
+        Arc::ptr_eq(root_custom, child_custom),
+        "descendant without custom declarations must reuse parent Arc<CustomProps>"
+    );
+
+    // Tier 2: descendant with a registered `@property` rule still reuses parent's unregistered `Arc<CustomProps>`.
+    let reg_sheet = CompiledSheet::parse_css(
+        "@property --tw-ring { syntax: '<length>'; inherits: false; initial-value: 0px; } .r { --tw-ring: 2px; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("reg");
+    let grand_facts = Facts::in_tree(tree, grand_id);
+    let grand_inherited = Inherited::from_parent(&child_out.style);
+    let grand_layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&reg_sheet],
+        inline: &[],
+    };
+    let grand_out = Resolve::resolve_layers_with_written(
+        &grand_layers,
+        &grand_facts,
+        &grand_inherited,
+        Some(&child_out.style),
+        &env,
+    )
+    .expect("grand");
+    let grand_custom = grand_out.style.custom.as_ref().expect("grand custom");
+    assert!(
+        Arc::ptr_eq(root_custom, grand_custom),
+        "descendant declaring only registered @property must still reuse parent Arc<CustomProps>"
+    );
+}
+
+#[test]
+fn current_rejects_out_of_range_grid_integers_and_custom_transition_targets_and_unwired_pseudos() {
+    assert!(
+        CompiledSheet::parse_css(
+            ".g { grid-template-columns: repeat(70000, 10px); }",
+            CapabilityMatrix::CURRENT,
+        )
+        .is_err()
+    );
+    assert!(
+        CompiledSheet::parse_css(
+            ".g { grid-column-start: 70000; }",
+            CapabilityMatrix::CURRENT
+        )
+        .is_err()
+    );
+    assert!(
+        CompiledSheet::parse_css(".g { grid-column: 1 / 70000; }", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+    assert!(
+        CompiledSheet::parse_css(
+            ".g { grid-column-start: span 70000; }",
+            CapabilityMatrix::CURRENT,
+        )
+        .is_err()
+    );
+    assert!(
+        CompiledSheet::parse_css(
+            ".t { transition-property: --fg; }",
+            CapabilityMatrix::CURRENT
+        )
+        .is_err()
+    );
+    assert!(
+        CompiledSheet::parse_css(".t { transition: --fg 150ms; }", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+    for sel in [".p:default", ".p:user-valid", ".p:user-invalid", ".p:inert"] {
+        let css = format!("{sel} {{ color: red; }}");
+        assert!(
+            CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).is_err(),
+            "{sel} must be rejected in CURRENT"
+        );
+        assert!(
+            CompiledSheet::parse_css(&css, CapabilityMatrix::FULL_CASCADE).is_ok(),
+            "{sel} must stay accepted in FULL_CASCADE"
+        );
+    }
+}
+
+#[test]
+fn theme_explicit_overrides_project_into_cascade_theme_vars_without_altering_defaults() {
+    use crate::token::{
+        FontSizeToken, RadiusToken, RadiusValue, SpacingToken, TokenId, TokenValue,
+    };
+
+    fn lookup<'a>(vars: &'a super::ThemeVars, name: &str) -> Option<&'a str> {
+        super::CustomPropId::lookup_existing(name).and_then(|id| vars.get(id))
+    }
+    let light_vars = crate::theme::Theme::light().to_cascade_theme_vars();
+    assert_eq!(lookup(&light_vars, "--spacing"), Some("0.25rem"));
+    assert_eq!(lookup(&light_vars, "--radius-md"), None);
+    assert_eq!(lookup(&light_vars, "--text-base"), None);
+
+    let mut custom = crate::theme::Theme::light();
+    custom
+        .set(
+            TokenId::Radius(RadiusToken::Medium),
+            TokenValue::Radius(RadiusValue::Points(20)),
+        )
+        .expect("set radius");
+    custom
+        .set(
+            TokenId::FontSize(FontSizeToken::Base),
+            TokenValue::FontSize(18),
+        )
+        .expect("set font size");
+    custom
+        .set(
+            TokenId::Spacing(SpacingToken::Step1),
+            TokenValue::Spacing(8),
+        )
+        .expect("set spacing");
+    let custom_vars = custom.to_cascade_theme_vars();
+    assert_eq!(lookup(&custom_vars, "--radius-md"), Some("20px"));
+    assert_eq!(lookup(&custom_vars, "--text-base"), Some("18px"));
+    assert_eq!(lookup(&custom_vars, "--spacing"), Some("8px"));
+    assert_eq!(lookup(&custom_vars, "--radius-lg"), None);
+}

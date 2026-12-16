@@ -438,6 +438,8 @@ pub struct Effects {
     pub animation_duration: FixedMs,
     /// `animation-timing-function`
     pub animation_timing_function: Option<Arc<str>>,
+    /// 类型化动画缓动控制点（`None` 表示默认 `ease`）。
+    pub animation_easing: Option<TransitionEasing>,
     /// `animation-delay`
     pub animation_delay: FixedMs,
     /// `animation-iteration-count`

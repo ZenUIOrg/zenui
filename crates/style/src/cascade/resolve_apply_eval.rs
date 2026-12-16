@@ -574,10 +574,13 @@ pub(crate) fn eval_line_height(
                 return None;
             }
             let clamped = css_clamp_non_neg_unbounded(n);
+            let factor = FixedFactor::from_f64(clamped);
             let used_px = (clamped * ctx.elem_font_size_px).min(f64::from(f32::MAX));
-            let exact = Some(LineHeightExact::Number(MathF64::from_f64(clamped)));
+            // 仅当定点 `FixedFactor` 无法无损承载原始倍数时才稀疏装箱 `LineHeightExact`，避免常见 `line-height: 1.5` 触发 `Box<CssomExtras>` 分配。
+            let exact = ((factor.to_f64() - clamped).abs() > 1e-12 || clamped > 2000.0)
+                .then(|| LineHeightExact::Number(MathF64::from_f64(clamped)));
             Some((
-                ComputedLineHeight::Number(FixedFactor::from_f64(clamped)),
+                ComputedLineHeight::Number(factor),
                 exact,
                 format!("{}px", format_css_number(used_px)),
             ))

@@ -684,11 +684,15 @@ impl RetainedLayout {
             .retain(|overlay| self.nodes.contains_key(&overlay.key));
 
         // 同步保留级联元素树：拓扑增删、纯子序重排或首次启用新引擎时重建树，
-        // 仅属性/状态/文本变更时就地更新（文本变更同步刷新父元素的 `:empty` 事实）。
+        // 仅属性/状态/文本变更时就地更新（文本变更同步刷新父元素的 `:empty` 事实）；
+        // 若最后一个级联样式已就地清空，立即退回空保留树并由下方 `was_cascade_active` 完成最后一次清理刷新。
         let was_cascade_active = self.cascade.is_active();
-        let needs_cascade =
-            was_cascade_active || RetainedCascadeTree::snapshot_uses_cascade(snapshot);
-        if needs_cascade {
+        let snapshot_has_cascade = RetainedCascadeTree::snapshot_uses_cascade(snapshot);
+        if !snapshot_has_cascade {
+            if was_cascade_active {
+                self.cascade = RetainedCascadeTree::empty();
+            }
+        } else {
             let child_order_changed = delta.changed().iter().any(|key| {
                 let Some(SnapshotNode::Element(el)) = index.nodes.get(key).copied() else {
                     return false;

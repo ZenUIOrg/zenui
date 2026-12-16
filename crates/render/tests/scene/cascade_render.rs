@@ -1525,3 +1525,723 @@ fn pseudo_state_gating_and_semantic_data_state_projection() {
         "explicit data:state=\"custom\" must override semantic projection"
     );
 }
+
+#[test]
+fn legacy_class_list_plus_raw_inline_color_propagates_to_descendant_text() {
+    let legacy = zenui_style::parse_class_literal("flex-col").expect("legacy");
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || {
+            view! {
+                <view class={legacy.clone()} style="color: rgb(255, 0, 0)">
+                    <text aria:label="ChildText">"child"</text>
+                </view>
+            }
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
+    let child = scene
+        .node(snap.find_label("ChildText").expect("ChildText").id())
+        .expect("child");
+    assert_eq!(
+        child.resolved_style().text_color(),
+        Some(Color::Literal([255, 0, 0, 255])),
+        "raw inline `style=\"color: ...\"` on a legacy ClassList parent must propagate to descendants"
+    );
+}
+
+#[component]
+fn LegacyUtilityVsComponentTagCssProbe() -> MountResult<MountPlan> {
+    css! {
+        view[data-kind="normal"] { background-color: rgb(0, 0, 255); }
+        view[data-kind="imp"] { background-color: rgb(0, 255, 0) !important; }
+    }
+    let danger = zenui_style::parse_class_literal("bg-danger").expect("bg-danger");
+    view! {
+        <view>
+            <view aria:label="NormalComp" class={danger.clone()} data:kind="normal" />
+            <view aria:label="ImportantComp" class={danger} data:kind="imp" />
+        </view>
+    }
+}
+
+#[test]
+fn legacy_bg_utility_beats_component_origin_css_rule_while_important_component_wins() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <LegacyUtilityVsComponentTagCssProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let env = SceneEnv::default();
+    let expected_danger = env
+        .theme()
+        .color(zenui_style::token::ColorToken::Destructive)
+        .expect("danger");
+    let scene = Scene::build_with(&snap, vp(300.0, 200.0), &env, &InteractionPaths::default())
+        .expect("scene");
+
+    let normal = scene
+        .node(snap.find_label("NormalComp").expect("NormalComp").id())
+        .expect("normal");
+    assert_eq!(
+        normal.resolved_style().background(),
+        Some(Color::Literal(expected_danger)),
+        "legacy utility bg-danger must beat non-important `css!` (Origin::Components)"
+    );
+
+    let imp = scene
+        .node(
+            snap.find_label("ImportantComp")
+                .expect("ImportantComp")
+                .id(),
+        )
+        .expect("imp");
+    assert_eq!(
+        imp.resolved_style().background(),
+        Some(Color::Literal([0, 255, 0, 255])),
+        "`!important` in `css!` must still beat legacy utility"
+    );
+}
+
+#[test]
+fn partial_cascade_translate_merges_with_legacy_scale_and_partial_transition_merges_with_legacy_duration()
+ {
+    let scaled = zenui_style::parse_class_literal("scale-105").expect("scale-105");
+    let fast = zenui_style::parse_class_literal("transition-fast").expect("transition-fast");
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || {
+            view! {
+                <view>
+                    <view
+                        aria:label="MergedTransform"
+                        class={scaled.clone()}
+                        style="width: 100px; height: 20px; translate: 10px 0px"
+                    />
+                    <view
+                        aria:label="MergedTransition"
+                        class={fast.clone()}
+                        style="transition-property: opacity"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
+
+    let tr = scene
+        .node(
+            snap.find_label("MergedTransform")
+                .expect("MergedTransform")
+                .id(),
+        )
+        .expect("tr");
+    assert!(
+        (tr.resolved_style().transform().translate_x() - 10.0).abs() < 0.25
+            && (tr.resolved_style().transform().scale_x() - 1.05).abs() < 0.01,
+        "cascade `translate` must preserve legacy `scale-105`, got {:?}",
+        tr.resolved_style().transform()
+    );
+
+    let trans = scene
+        .node(
+            snap.find_label("MergedTransition")
+                .expect("MergedTransition")
+                .id(),
+        )
+        .expect("trans")
+        .resolved_style()
+        .transition()
+        .expect("legacy transition-fast duration must survive cascade transition-property");
+    assert_eq!(trans.duration_millis(), 100);
+    assert_eq!(
+        trans.properties(),
+        zenui_style::cascade::TransitionPropertyMask::OPACITY
+    );
+}
+
+#[test]
+fn decompose_2d_negative_det_with_skew_and_mid_transition_retarget_are_continuous() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let cls = signal("[transform:scale(-1,2)_rotate(45deg)]".to_owned());
+            view! {
+                <view style="align-items: flex-start">
+                    <button
+                        aria:label="Step1"
+                        on:click={move || cls.set("[transform:translateX(0px)]".to_owned())}
+                    >"1"</button>
+                    <button
+                        aria:label="Step2"
+                        on:click={move || cls.set("[transform:scale(2)]".to_owned())}
+                    >"2"</button>
+                    <view
+                        aria:label="Reflected"
+                        class={cls}
+                        style="width: 100px; height: 100px; transition-property: transform; transition-duration: 200ms; transition-timing-function: linear"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let snap0 = runtime.presentation().expect("snap0");
+    let s0 = Scene::build_cached(&snap0, vp(500.0, 500.0), &env, &paths, &mut cache).expect("s0");
+    let id = snap0.find_label("Reflected").expect("Reflected").id();
+    let b0 = s0.node(id).expect("n0").paint_bounds();
+
+    // Trigger mismatched op-list transition (forces decompose_2d fallback at progress = 0.0).
+    runtime.click_label("Step1").expect("step1");
+    let snap1 = runtime.presentation().expect("snap1");
+    let s1 = Scene::build_cached(&snap1, vp(500.0, 500.0), &env, &paths, &mut cache).expect("s1");
+    let b1 = s1.node(id).expect("n1").paint_bounds();
+    assert!(
+        (b1.width - b0.width).abs() < 1.5 && (b1.height - b0.height).abs() < 1.5,
+        "reflected skewed transform at t=0 must match Frame 0 AABB continuously: b0={b0:?} b1={b1:?}"
+    );
+
+    // Advance mid-flight (t=100ms) and retarget to a third mismatched op (`scale(2)`): must stay continuous at retarget frame!
+    cache.advance(std::time::Duration::from_millis(100));
+    let s_mid =
+        Scene::build_cached(&snap1, vp(500.0, 500.0), &env, &paths, &mut cache).expect("s_mid");
+    let b_mid = s_mid.node(id).expect("n_mid").paint_bounds();
+
+    runtime.click_label("Step2").expect("step2");
+    let snap2 = runtime.presentation().expect("snap2");
+    let s_retarget = Scene::build_cached(&snap2, vp(500.0, 500.0), &env, &paths, &mut cache)
+        .expect("s_retarget");
+    let b_retarget = s_retarget.node(id).expect("n_retarget").paint_bounds();
+    assert!(
+        (b_retarget.width - b_mid.width).abs() < 2.0
+            && (b_retarget.height - b_mid.height).abs() < 2.0,
+        "mid-transition retarget to mismatched op must stay continuous: mid={b_mid:?} retarget={b_retarget:?}"
+    );
+}
+
+#[test]
+fn ancestor_display_none_hides_overlay_without_exit_animation_and_anchor_visibility_consistent() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let hide = signal(false);
+            view! {
+                <view>
+                    <button aria:label="Hide" on:click={move || hide.set(true)}>"Hide"</button>
+                    <view class={move || if hide.get() { "hidden".to_owned() } else { "flex".to_owned() }}>
+                        <overlay
+                            open={true}
+                            style="transition-property: opacity; transition-duration: 200ms"
+                        >
+                            <view style="width: 20px; height: 20px" />
+                        </overlay>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let s0 = Scene::build_cached(
+        &runtime.presentation().expect("p0"),
+        vp(400.0, 300.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s0");
+    assert!(!s0.is_animating());
+
+    runtime.click_label("Hide").expect("hide");
+    let s1 = Scene::build_cached(
+        &runtime.presentation().expect("p1"),
+        vp(400.0, 300.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s1");
+    assert!(
+        !s1.is_animating(),
+        "ancestor display:none must hide overlay immediately without starting exit animation"
+    );
+    assert!(
+        s1.exiting_overlay_roots().is_empty(),
+        "ancestor display:none must not report exiting_overlay_roots"
+    );
+
+    // Overlay-free scene with display: none must still report AnchorVisibility::Hidden consistently.
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount(|| {
+        view! {
+            <view style="display: none">
+                <view aria:label="HiddenNoOverlay" style="width: 20px; height: 20px" />
+            </view>
+        }
+    })
+    .expect("mount2");
+    let snap2 = rt2.presentation().expect("snap2");
+    let scene2 = Scene::build(&snap2, vp(300.0, 200.0)).expect("scene2");
+    let hidden_id = snap2
+        .find_label("HiddenNoOverlay")
+        .expect("HiddenNoOverlay")
+        .id();
+    assert_eq!(
+        scene2.anchor_visibility(hidden_id),
+        zenui_render::AnchorVisibility::Hidden
+    );
+}
+
+#[component]
+fn ContainerTransformCycleProbe() -> MountResult<MountPlan> {
+    css! {
+        .wrap { container-type: inline-size; align-items: flex-start; }
+        .driver { width: 150px; height: 20px; }
+        @container (width >= 100px) { .driver { width: 300px; } }
+        .target { width: 100px; height: 20px; }
+        @container (width >= 250px) { .target { transform: translateX(50%); } }
+    }
+    view! {
+        <view style="align-items: flex-start">
+            <view class="wrap">
+                <view class="driver" />
+                <view class="target" aria:label="Target" />
+            </view>
+        </view>
+    }
+}
+
+#[component]
+fn ContainerCursorCycleProbe() -> MountResult<MountPlan> {
+    css! {
+        .wrap { container-type: inline-size; align-items: flex-start; }
+        .driver { width: 150px; height: 20px; }
+        @container (width >= 100px) { .driver { width: 300px; } }
+        .target { width: 100px; height: 20px; }
+        @container (width >= 250px) { .target { cursor: pointer; } }
+    }
+    view! {
+        <view style="align-items: flex-start">
+            <view class="wrap">
+                <view class="driver" />
+                <view class="target" aria:label="CursorTarget" />
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn container_query_verifies_cascade_transform_and_cursor_fixpoint_mismatch() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <ContainerTransformCycleProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let err = Scene::build(&snap, vp(600.0, 400.0))
+        .expect_err("unstable @container CascadeTransform must fail fixpoint check");
+    assert!(
+        matches!(err, zenui_render::SceneError::SizeConditionCycle { .. }),
+        "expected SizeConditionCycle, got {err:?}"
+    );
+
+    let mut rt_cursor = Runtime::with_clock(FakeClock::new());
+    rt_cursor
+        .mount(|| view! { <ContainerCursorCycleProbe /> })
+        .expect("mount cursor");
+    let snap_cursor = rt_cursor.presentation().expect("snap cursor");
+    let err_cursor = Scene::build(&snap_cursor, vp(600.0, 400.0))
+        .expect_err("unstable @container cursor must fail fixpoint check");
+    assert!(
+        matches!(
+            err_cursor,
+            zenui_render::SceneError::SizeConditionCycle { .. }
+        ),
+        "expected SizeConditionCycle for cursor, got {err_cursor:?}"
+    );
+}
+
+#[test]
+fn long_transition_duration_large_bezier_overshoot_and_custom_spin_duration_are_unclamped() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let op = signal("opacity-0".to_owned());
+            view! {
+                <view>
+                    <button
+                        aria:label="FadeIn"
+                        on:click={move || op.set("opacity-100".to_owned())}
+                    >"FadeIn"</button>
+                    <view
+                        aria:label="LongTrans"
+                        class={op}
+                        style="transition-property: opacity; transition-duration: 120s; transition-timing-function: cubic-bezier(0, 100, 1, 100)"
+                    />
+                    <view
+                        aria:label="SlowSpin"
+                        style="--animate-spin: spin 3s linear infinite; animation: var(--animate-spin); width: 40px; height: 40px"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let snap0 = runtime.presentation().expect("snap0");
+    let s0 = Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s0");
+    let lt_id = snap0.find_label("LongTrans").expect("LongTrans").id();
+    let spin_id = snap0.find_label("SlowSpin").expect("SlowSpin").id();
+
+    let tr = s0
+        .node(lt_id)
+        .expect("lt")
+        .resolved_style()
+        .transition()
+        .expect("transition");
+    assert_eq!(tr.duration_millis(), 120_000);
+    let (_, y1, _, y2) = tr.easing_points();
+    assert!((y1 - 100.0).abs() < 1e-2 && (y2 - 100.0).abs() < 1e-2);
+
+    // At 1s of a 3s linear spin, rotation is 120° (not 360°/0° of a hardcoded 1s spin).
+    cache.advance(std::time::Duration::from_millis(1000));
+    runtime.click_label("FadeIn").expect("fade in");
+    let snap1 = runtime.presentation().expect("snap1");
+    let s1 = Scene::build_cached(&snap1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s1");
+    let spin_pb_0 = s0.node(spin_id).expect("sp0").paint_bounds();
+    let spin_pb_1 = s1.node(spin_id).expect("sp1").paint_bounds();
+    // 40×40 square rotated by 120° expands its AABB to ~40*(cos30+sin30) ≈ 54.64px (vs 40px at 0°/360°).
+    assert!(
+        spin_pb_1.width > spin_pb_0.width + 10.0,
+        "3s spin at t=1s must rotate 120° (AABB expands), b0={spin_pb_0:?} b1={spin_pb_1:?}"
+    );
+    // Advance 90s into 120s transition: still animating (would have finished at 65.535s if clamped to u16).
+    cache.advance(std::time::Duration::from_millis(90_000));
+    let s2 = Scene::build_cached(&snap1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s2");
+    assert!(s2.is_animating());
+}
+
+#[test]
+fn mixed_px_and_percent_border_radius_transition_interpolates_smoothly() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let rad = signal("rounded-[10px]".to_owned());
+            view! {
+                <view style="align-items: flex-start">
+                    <button
+                        aria:label="ToPct"
+                        on:click={move || rad.set("rounded-[25%]".to_owned())}
+                    >"ToPct"</button>
+                    <view
+                        aria:label="MixRad"
+                        class={rad}
+                        style="width: 200px; height: 200px; transition-property: border-radius; transition-duration: 200ms; transition-timing-function: linear"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let snap0 = runtime.presentation().expect("snap0");
+    let _ = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s0");
+    let id = snap0.find_label("MixRad").expect("MixRad").id();
+
+    runtime.click_label("ToPct").expect("to pct");
+    let snap1 = runtime.presentation().expect("snap1");
+    let s_start =
+        Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s_start");
+    let (rx0, ry0) = s_start
+        .node(id)
+        .expect("n0")
+        .resolved_style()
+        .effective_radii(200.0, 200.0);
+    assert!(
+        (rx0 - 10.0).abs() < 0.5 && (ry0 - 10.0).abs() < 0.5,
+        "at t=0 radius must stay 10px, got ({rx0}, {ry0})"
+    );
+
+    cache.advance(std::time::Duration::from_millis(100));
+    let s_mid =
+        Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s_mid");
+    let (rx_mid, ry_mid) = s_mid
+        .node(id)
+        .expect("n_mid")
+        .resolved_style()
+        .effective_radii(200.0, 200.0);
+    assert!(
+        (rx_mid - 30.0).abs() < 0.5 && (ry_mid - 30.0).abs() < 0.5,
+        "at t=100ms midpoint between 10px and 25%(50px) must be 30px, got ({rx_mid}, {ry_mid})"
+    );
+}
+
+#[test]
+fn offscreen_element_translated_into_viewport_is_visible_and_shapes_text_and_text_input() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            view! {
+                <view style="position: relative; width: 400px; height: 300px">
+                    <text
+                        aria:label="TranslatedText"
+                        style="position: absolute; left: -120px; top: 10px; width: 100px; height: 30px; transform: translateX(200px); background-color: red"
+                    >"VisibleAfterTranslate"</text>
+                    <text-input
+                        aria:label="TranslatedInput"
+                        value={once("hello".to_owned())}
+                        style="position: absolute; left: -120px; top: 60px; width: 100px; height: 30px; transform: translateX(200px)"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 300.0)).expect("scene");
+
+    let text_id = snap
+        .find_label("TranslatedText")
+        .expect("TranslatedText")
+        .id();
+    let input_id = snap
+        .find_label("TranslatedInput")
+        .expect("TranslatedInput")
+        .id();
+
+    let visible_ids: Vec<_> = scene.visible_elements().map(|e| e.id()).collect();
+    assert!(
+        visible_ids.contains(&text_id),
+        "offscreen text translated into viewport must be in scene.visible_elements()"
+    );
+    assert!(
+        visible_ids.contains(&input_id),
+        "offscreen text-input translated into viewport must be in scene.visible_elements()"
+    );
+    assert!(
+        !scene.node(text_id).expect("text").text().is_empty(),
+        "offscreen text translated into viewport must still shape text runs"
+    );
+    assert!(
+        !scene.node(input_id).expect("input").text().is_empty(),
+        "offscreen text-input translated into viewport must still shape input text runs"
+    );
+}
+
+#[component]
+fn FormAndRangePseudoProbe() -> MountResult<MountPlan> {
+    css! {
+        .f:enabled { background-color: #110000; }
+        .x:optional { background-color: #220000; }
+        .x:valid { border-color: #330000; }
+        .r:in-range { background-color: #00aa00; }
+        .r:out-of-range { background-color: #aa0000; }
+    }
+    view! {
+        <view>
+            <form class="f" aria:label="PlainForm" />
+            <view class="x" required={false} invalid={false} aria:label="NonFieldView" />
+            <view class="r" role="slider" value="5" value-min="0" value-max="10" aria:label="InRangeSlider" />
+            <view class="r" role="slider" value="15" value-min="0" value-max="10" aria:label="OutRangeSlider" />
+        </view>
+    }
+}
+
+#[test]
+fn in_range_form_gating_base_components_tokens_and_cascade_deactivation() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <FormAndRangePseudoProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
+
+    assert_eq!(
+        scene
+            .node(snap.find_label("PlainForm").expect("PlainForm").id())
+            .expect("form")
+            .resolved_style()
+            .background(),
+        None,
+        "<form> must not match :enabled"
+    );
+    let nf = scene
+        .node(snap.find_label("NonFieldView").expect("NonFieldView").id())
+        .expect("nf")
+        .resolved_style();
+    assert_eq!(
+        nf.background(),
+        None,
+        "non-field required=false must not match :optional"
+    );
+    assert_eq!(
+        nf.border_color(),
+        None,
+        "non-field invalid=false must not match :valid"
+    );
+    assert_eq!(
+        scene
+            .node(
+                snap.find_label("InRangeSlider")
+                    .expect("InRangeSlider")
+                    .id()
+            )
+            .expect("in")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0, 0xaa, 0, 255]))
+    );
+    assert_eq!(
+        scene
+            .node(
+                snap.find_label("OutRangeSlider")
+                    .expect("OutRangeSlider")
+                    .id()
+            )
+            .expect("out")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0xaa, 0, 0, 255]))
+    );
+
+    // Recipe compiled class sheet in `Origin::Components` (via `PartContext::sheet`) must match its own tokens!
+    let compiled = zenui_style::cascade::CompiledSheet::parse_css(
+        ".recipe-box { background-color: #112233; }",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("compile recipe");
+    let recipe_sheet =
+        zenui_style::cascade::Sheet::try_intern_compiled_class(&["recipe-box"], compiled)
+            .expect("intern recipe");
+    let mut rt_part = Runtime::with_clock(FakeClock::new());
+    rt_part
+        .mount(move || {
+            let node = zenui::view::styled_element(
+                "view",
+                vec![zenui::view::semantic_label("RecipeBox")],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let ctx = zenui::view::PartContext::new().sheet(recipe_sheet);
+            Ok(MountPlan::new(vec![ctx.apply_to(node)?]))
+        })
+        .expect("mount part");
+    let snap_part = rt_part.presentation().expect("snap part");
+    let scene_part = Scene::build(&snap_part, vp(200.0, 100.0)).expect("scene part");
+    assert_eq!(
+        scene_part
+            .node(snap_part.find_label("RecipeBox").expect("RecipeBox").id())
+            .expect("rb")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x11, 0x22, 0x33, 255])),
+        "compiled class sheet in PartContext::sheet (Origin::Components) must match its own tokens"
+    );
+
+    // Clearing the last dynamic cascade class via incremental delta must deactivate RetainedCascadeTree
+    // and match a fresh Scene::build without stale cached cascade styles.
+    let mut rt_deact = Runtime::with_clock(FakeClock::new());
+    rt_deact
+        .mount(|| {
+            let cls = signal("bg-[#445566]".to_owned());
+            view! {
+                <view>
+                    <button
+                        aria:label="ClearClass"
+                        on:click={move || cls.set(String::new())}
+                    >"Clear"</button>
+                    <view aria:label="ToggleBox" class={cls} />
+                </view>
+            }
+        })
+        .expect("mount deact");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let u0 = rt_deact.presentation_update().expect("u0");
+    let box_id = u0
+        .snapshot()
+        .find_label("ToggleBox")
+        .expect("ToggleBox")
+        .id();
+    let s0 = Scene::build_cached_with_delta(
+        u0.snapshot(),
+        u0.delta(),
+        vp(200.0, 100.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s0");
+    assert_eq!(
+        s0.node(box_id).expect("b0").resolved_style().background(),
+        Some(Color::Literal([0x44, 0x55, 0x66, 255]))
+    );
+
+    rt_deact.click_label("ClearClass").expect("clear");
+    let u1 = rt_deact.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(200.0, 100.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s1");
+    let s1_fresh = Scene::build(u1.snapshot(), vp(200.0, 100.0)).expect("s1_fresh");
+    assert_eq!(
+        s1.node(box_id).expect("b1").resolved_style().background(),
+        None,
+        "clearing the last cascade class must clear cached background"
+    );
+    assert_eq!(
+        s1.node(box_id).expect("b1").resolved_style().background(),
+        s1_fresh
+            .node(box_id)
+            .expect("b1f")
+            .resolved_style()
+            .background(),
+        "deactivated incremental scene must match fresh Scene::build"
+    );
+
+    // Static and dynamic class splitting must share the same Unicode whitespace tokenizer.
+    let mut rt_ws = Runtime::with_clock(FakeClock::new());
+    rt_ws
+        .mount(|| {
+            let dyn_cls = signal("bg-[#223344]\u{3000}opacity-50".to_owned());
+            view! {
+                <view>
+                    <view aria:label="StaticWs" class="bg-[#223344]　opacity-50" />
+                    <view aria:label="DynamicWs" class={dyn_cls} />
+                </view>
+            }
+        })
+        .expect("mount ws");
+    let snap_ws = rt_ws.presentation().expect("snap ws");
+    let scene_ws = Scene::build(&snap_ws, vp(200.0, 100.0)).expect("scene ws");
+    let st_ws = scene_ws
+        .node(snap_ws.find_label("StaticWs").expect("StaticWs").id())
+        .expect("st_ws")
+        .resolved_style();
+    let dy_ws = scene_ws
+        .node(snap_ws.find_label("DynamicWs").expect("DynamicWs").id())
+        .expect("dy_ws")
+        .resolved_style();
+    assert_eq!(
+        st_ws.background(),
+        Some(Color::Literal([0x22, 0x33, 0x44, 255]))
+    );
+    assert_eq!(dy_ws.background(), st_ws.background());
+    assert!((st_ws.opacity() - 0.5).abs() < 0.01 && (dy_ws.opacity() - 0.5).abs() < 0.01);
+}

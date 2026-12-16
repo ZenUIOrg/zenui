@@ -167,6 +167,9 @@ pub struct ResolveOutput {
     pub written: WrittenProperties,
     /// 仅由本节点自身声明（不含纯祖先继承）写入的标准属性掩码。
     pub written_explicit: WrittenProperties,
+    /// 本节点由 `Utilities`、`Inline` 或任意 `!important` 规则胜出写入的标准属性掩码
+    /// （不含 `Base`/`Components` 普通规则与纯祖先继承，供 S01 并存桥按原点优先序裁决旧类声明）。
+    pub written_utilities_or_above: WrittenProperties,
 }
 
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。

@@ -86,11 +86,19 @@ impl Stacking {
             .elements()
             .any(|element| element.tag() == "overlay");
         if overlay_roots.is_empty() && !has_intrinsic {
+            let mut hidden = HashSet::new();
+            if layout.cascade.is_active() {
+                for root in snapshot.roots() {
+                    if let SnapshotNode::Element(element) = root {
+                        collect_display_none_hidden(element, layout, &mut hidden);
+                    }
+                }
+            }
             return Ok(Self {
                 overlay_roots,
                 pending: Vec::new(),
                 units: Vec::new(),
-                hidden: HashSet::new(),
+                hidden,
             });
         }
         let logical_order: HashMap<NodeId, u64> = snapshot
@@ -290,6 +298,25 @@ fn collect(
 }
 
 /// 收集一个关闭 overlay 子树里的全部元素身份（含根）。
+fn collect_display_none_hidden(
+    element: &zenui_presentation::SnapshotElement,
+    layout: &RetainedLayout,
+    hidden: &mut HashSet<NodeId>,
+) {
+    if layout
+        .element_node(element.id())
+        .is_some_and(|node| layout.is_node_display_none(node))
+    {
+        collect_hidden(element, hidden);
+        return;
+    }
+    for child in element.children() {
+        if let SnapshotNode::Element(child) = child {
+            collect_display_none_hidden(child, layout, hidden);
+        }
+    }
+}
+
 fn collect_hidden(element: &zenui_presentation::SnapshotElement, hidden: &mut HashSet<NodeId>) {
     hidden.insert(element.id());
     for child in element.children() {

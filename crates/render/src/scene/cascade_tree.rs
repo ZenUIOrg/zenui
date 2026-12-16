@@ -422,7 +422,12 @@ fn build_node_facts(
         .map(str::to_owned);
     let mut classes = Vec::new();
     element.style_set().with_parts(|parts| {
-        for sheet in parts.utilities() {
+        for sheet in parts
+            .base()
+            .iter()
+            .chain(parts.components())
+            .chain(parts.utilities())
+        {
             if let Some(tokens) = sheet.sheet().tokens() {
                 for &tok in tokens {
                     if !classes.iter().any(|existing: &String| existing == tok) {
@@ -573,9 +578,8 @@ fn compute_pseudo_states(
     if focus_ancestors.contains(&id) {
         flags = flags.union(PseudoStateFlags::FOCUS_WITHIN);
     }
-    let is_disableable = vocab_intrinsic.is_some_and(|i| Cursor::is_control(i, role))
-        || matches!(vocab_intrinsic, Some(VocabIntrinsic::Form))
-        || element.disabled();
+    let is_disableable =
+        vocab_intrinsic.is_some_and(|i| Cursor::is_control(i, role)) || element.disabled();
     if element.disabled() {
         flags = flags.union(PseudoStateFlags::DISABLED);
     } else if is_disableable {
@@ -623,15 +627,27 @@ fn compute_pseudo_states(
     );
     match sem.state(SnapshotState::Required) {
         Some(true) => flags = flags.union(PseudoStateFlags::REQUIRED),
-        Some(false) => flags = flags.union(PseudoStateFlags::OPTIONAL),
-        None if is_form_field => flags = flags.union(PseudoStateFlags::OPTIONAL),
-        None => {}
+        Some(false) | None if is_form_field => flags = flags.union(PseudoStateFlags::OPTIONAL),
+        Some(false) | None => {}
     }
     match sem.state(SnapshotState::Invalid) {
         Some(true) => flags = flags.union(PseudoStateFlags::INVALID),
-        Some(false) => flags = flags.union(PseudoStateFlags::VALID),
-        None if is_form_field => flags = flags.union(PseudoStateFlags::VALID),
-        None => {}
+        Some(false) | None if is_form_field => flags = flags.union(PseudoStateFlags::VALID),
+        Some(false) | None => {}
+    }
+    if let Some(range) = sem.value_range()
+        && (range.min().is_some() || range.max().is_some())
+        && let Some(val) = element
+            .text_value()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    {
+        let out = range.min().is_some_and(|lo| val < lo) || range.max().is_some_and(|hi| val > hi);
+        if out {
+            flags = flags.union(PseudoStateFlags::OUT_OF_RANGE);
+        } else {
+            flags = flags.union(PseudoStateFlags::IN_RANGE);
+        }
     }
     if Intrinsic::from_tag(element.tag()) == Some(Intrinsic::TextInput)
         && element.text_value().is_none_or(str::is_empty)

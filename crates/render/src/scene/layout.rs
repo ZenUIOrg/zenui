@@ -269,17 +269,6 @@ fn emit(
     motion.retain(&scene);
     motion.append_exits(&mut scene);
     motion.finish(&mut scene);
-    // 与 GPU 剔除谓词一致：视口与有效裁剪内的点只可能命中这份索引里的元素。
-    scene.visible = scene
-        .elements
-        .iter()
-        .enumerate()
-        .filter(|(_, element)| {
-            viewport_intersects(element.rect(), viewport)
-                && overlaps_clip(element.rect(), element.clip())
-        })
-        .map(|(index, _)| index as u32)
-        .collect();
     if !snapshot.row_bands().is_empty() {
         // 行带视口从顶端 spacer 的实际布局祖先链解析：绝对定位节点按包含块
         // 发射，祖先链与结构树可能不同，布局链才是裁剪与平移的真实来源。
@@ -481,7 +470,7 @@ impl Emitter<'_> {
         // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
         let (mut resolved, sampled_transform) =
             self.motion
-                .style(id, target_style, cascade_transform, self.env);
+                .style(id, rect, target_style, cascade_transform, self.env);
         if enter_opacity < 1.0 {
             resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
         }
@@ -501,6 +490,34 @@ impl Emitter<'_> {
         self.origins
             .insert(node, (content_scene_origin, content_border_origin));
         let content_clip = content_clip(rect, layout, resolved, clip);
+        // 先于文本与 `TextInput` 整形求值本节点的世界绘制变换，使被平移入视口的元素不因原布局盒离屏而漏整形。
+        let transform_origin = transform_origin
+            .unwrap_or_else(|| Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
+        let mut own = sampled_transform.to_matrix(rect, transform_origin);
+        // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
+        // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
+        // 矩形、裁剪、命中与辅助功能边界读取稳定几何。
+        if let Some(frame) = self.motion.loop_frame(resolved, self.env) {
+            if let Some(rotation) = frame.rotation {
+                own = own.then(PaintMatrix::from_transform(rotation, transform_origin));
+            }
+            resolved = resolved.with_opacity(resolved.opacity() * frame.opacity);
+        }
+        // `slide-from` 只改绘制：进入中的 overlay 让标记子树从声明边滑入，
+        // 稳定矩形、命中与辅助功能边界仍读最终几何。偏移同时记入动画状态，
+        // 退出保留据此让同一子树滑出。
+        if let Some(side) = slide {
+            let offset = side.offset(rect, self.env.direction());
+            self.motion.record_slide(id, offset);
+            if enter_opacity < 1.0 {
+                let reveal = 1.0 - enter_opacity;
+                own = PaintMatrix::translate(offset.x * reveal, offset.y * reveal).then(own);
+            }
+        }
+        let has_transform = !ancestor.is_identity() || !own.is_identity();
+        let world = ancestor
+            .then(own)
+            .then(PaintMatrix::translate(translation.x, translation.y));
         let children = self.layout.tree.children(node).map_err(layout_error)?;
         // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
         let mut content_runs: Vec<TextRun> = Vec::new();
@@ -524,15 +541,21 @@ impl Emitter<'_> {
                 child_layout.size.width,
                 child_layout.size.height,
             );
-            if !intersects(child_rect, content_clip) {
-                continue;
-            }
             let child_content = Rect::new(
                 content_rect.x + child_layout.location.x,
                 content_rect.y + child_layout.location.y,
                 child_layout.size.width,
                 child_layout.size.height,
             );
+            let child_visible = if has_transform {
+                intersects(child_rect, content_clip)
+                    || intersects(world.map_rect(child_content), clip)
+            } else {
+                intersects(child_rect, content_clip)
+            };
+            if !child_visible {
+                continue;
+            }
             let context =
                 self.layout
                     .tree
@@ -573,7 +596,12 @@ impl Emitter<'_> {
         let mut caret = None;
         let mut caret_stops = None;
         let mut word_ranges = None;
-        if intrinsic == Intrinsic::TextInput && intersects(rect, clip) {
+        let input_visible = if has_transform {
+            intersects(rect, clip) || intersects(world.map_rect(content_rect), clip)
+        } else {
+            intersects(rect, clip)
+        };
+        if intrinsic == Intrinsic::TextInput && input_visible {
             let (content, width) = content_box(content_rect, layout);
             // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
             // 与 caret stops 在内容坐标里先平移，再随场景统一平移；元素背景
@@ -714,34 +742,7 @@ impl Emitter<'_> {
             outline_extent,
             resolved.shadow(),
         );
-        // 元素自身的绘制变换绕边框盒中心（overlay 根使用放置给出的原点）；
-        // 祖先变换先于自身变换，最后才是内容坐标到场景坐标的滚动平移。
-        let transform_origin = transform_origin
-            .unwrap_or_else(|| Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
-        let mut own = sampled_transform.to_matrix(rect, transform_origin);
-        // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
-        // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
-        // 矩形、裁剪、命中与辅助功能边界读取上面已确定的稳定几何。
-        if let Some(frame) = self.motion.loop_frame(resolved.animation(), self.env) {
-            if let Some(rotation) = frame.rotation() {
-                own = own.then(PaintMatrix::from_transform(rotation, transform_origin));
-            }
-            resolved = resolved.with_opacity(resolved.opacity() * frame.opacity());
-        }
-        // `slide-from` 只改绘制：进入中的 overlay 让标记子树从声明边滑入，
-        // 稳定矩形、命中与辅助功能边界仍读最终几何。偏移同时记入动画状态，
-        // 退出保留据此让同一子树滑出。
-        if let Some(side) = slide {
-            let offset = side.offset(rect, self.env.direction());
-            self.motion.record_slide(id, offset);
-            if enter_opacity < 1.0 {
-                let reveal = 1.0 - enter_opacity;
-                own = PaintMatrix::translate(offset.x * reveal, offset.y * reveal).then(own);
-            }
-        }
-        let world = ancestor
-            .then(own)
-            .then(PaintMatrix::translate(translation.x, translation.y));
+        let paint_bounds = world.map_rect(local_bounds);
         let paint = PaintElement {
             id,
             rect: content_rect,
@@ -780,11 +781,20 @@ impl Emitter<'_> {
             hit_transparent: meta.hit_transparent,
             icon: scene_icon,
             image: scene_image,
-            paint_bounds: world.map_rect(local_bounds),
+            paint_bounds,
         });
-        // 可见性只取决于平移后的边框盒与 viewport、以及有效裁剪；公开索引
-        // 与绘制记录使用同一谓词。
-        if viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip) {
+        // 无变换元素严格按布局边框盒 `rect` 判定可见性；带变换元素额外纳入精确变换后的边框盒
+        // `world.map_rect(content_rect)`（不含 1px AA damage 边距），既保证离屏布局盒被平移/
+        // 旋转/缩放进入视口后正常绘制与进入可见索引，又避免紧贴视口外沿的元素因 AA 边距误入可见集。
+        let visible = if has_transform {
+            let transformed_rect = world.map_rect(content_rect);
+            (viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip))
+                || (viewport_intersects(transformed_rect, self.viewport)
+                    && overlaps_clip(transformed_rect, clip))
+        } else {
+            viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip)
+        };
+        if visible {
             scene.paint.push(PaintEntry {
                 element: paint,
                 transform: world,

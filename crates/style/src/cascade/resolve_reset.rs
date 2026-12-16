@@ -607,7 +607,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::AnimationTimingFunction => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_timing_function = None;
+                let e = Arc::make_mut(e);
+                e.animation_timing_function = None;
+                e.animation_easing = None;
             }
         }
         P::AnimationDelay => {

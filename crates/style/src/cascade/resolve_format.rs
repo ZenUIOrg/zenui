@@ -217,7 +217,9 @@ pub(crate) fn format_computed_property_typed(
                 match style.text.line_height {
                     ComputedLineHeight::Normal => "normal".to_owned(),
                     ComputedLineHeight::Number(f) => {
-                        format_css_px(f.to_f64() * style.text.font_size.to_f64_px())
+                        let used_px = (f.to_f64() * style.text.font_size.to_f64_px())
+                            .min(f64::from(f32::MAX));
+                        format!("{}px", format_css_number(used_px))
                     }
                     ComputedLineHeight::Px(px) => format_css_px(px.to_f64_px()),
                 }

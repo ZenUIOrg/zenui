@@ -8,13 +8,9 @@ use super::capability_values::{
     TimingStatus, as_custom_ident_lower, classify_timing_function, deferred,
     function_first_arg_numbers_are_integers, is_time_unit, space_items, unsupported,
 };
-use super::property::PropertyId;
 
 /// 判断单个属性名是否属于 S01 `interpolate_paint` 可处理的 paint 过渡目标（不含 `none`）。
 fn is_s01_paint_transition_target(name: &str) -> bool {
-    if PropertyId::is_valid_custom_name(name) {
-        return true;
-    }
     matches!(
         name.to_ascii_lowercase().as_str(),
         "color"
@@ -34,9 +30,18 @@ fn is_s01_paint_transition_target(name: &str) -> bool {
     )
 }
 
+/// Tailwind 4.3.5 `transition-colors` 附带的渐变色标伴随槽位（仅在同列表包含真实 S01 绘制属性时放行）。
+fn is_tailwind_transition_color_companion(name: &str) -> bool {
+    matches!(
+        name,
+        "--tw-gradient-from" | "--tw-gradient-via" | "--tw-gradient-to"
+    )
+}
+
 fn check_single_transition_property_item(
     item: &CssValue,
     raw_value: &str,
+    allow_tw_gradient_companions: bool,
 ) -> Result<(), CapabilityError> {
     if matches!(item, CssValue::Var { .. }) {
         return Ok(());
@@ -59,7 +64,8 @@ fn check_single_transition_property_item(
             ));
         }
         if let CssValue::Ident(kw) = item
-            && is_s01_paint_transition_target(kw)
+            && (is_s01_paint_transition_target(kw)
+                || (allow_tw_gradient_companions && is_tailwind_transition_color_companion(kw)))
         {
             return Ok(());
         }
@@ -100,9 +106,12 @@ pub(super) fn check_s01_transition_property(
                     "use `none` or a comma-separated list of CSS property names",
                 ));
             }
+            let has_real_paint_prop = items.iter().any(
+                |item| matches!(item, CssValue::Ident(kw) if is_s01_paint_transition_target(kw)),
+            );
             let mut deferred_err = None;
             for item in items {
-                match check_single_transition_property_item(item, raw_value) {
+                match check_single_transition_property_item(item, raw_value, has_real_paint_prop) {
                     Ok(()) => {}
                     Err(err) if matches!(err.status, CapabilityStatus::Deferred { .. }) => {
                         deferred_err.get_or_insert(err);
@@ -115,7 +124,7 @@ pub(super) fn check_s01_transition_property(
             }
             Ok(())
         }
-        other => check_single_transition_property_item(other, raw_value),
+        other => check_single_transition_property_item(other, raw_value, false),
     }
 }
 

@@ -21,6 +21,8 @@ use super::resolve::{
 use super::resolve_attr::{
     CustomAttrOutcome, eval_attr_in_custom_step, extract_active_pending_targets,
 };
+pub(super) use super::resolve_custom_commit::CustomLookup;
+pub(crate) use super::resolve_custom_commit::VarLookup;
 use super::resolve_theme::ThemeResolved;
 use super::resolve_var::{
     TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword,
@@ -62,7 +64,7 @@ pub(super) struct WinningSource {
 
 pub(crate) struct CustomResolver<'a> {
     pub(super) prop_defs: &'a BTreeMap<CustomPropId, RegisteredProperty>,
-    raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
+    pub(super) raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
     pub(super) facts: &'a Facts,
     pub(super) inherited: &'a Inherited,
     pub(super) parent_style: Option<&'a ComputedStyle>,
@@ -95,6 +97,7 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) font_size_finalized: bool,
     pub(super) line_height_finalized: bool,
     pub(super) resolved_theme: Option<BTreeMap<CustomPropId, ThemeResolved>>,
+    pub(super) fast_inherited_only: bool,
 }
 
 impl<'a> CustomResolver<'a> {
@@ -107,11 +110,25 @@ impl<'a> CustomResolver<'a> {
         parent_style: Option<&'a ComputedStyle>,
         env: &'a Environment,
     ) -> Self {
-        let font_size_custom_unscaled = inherited
-            .font_size_custom_unscaled
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
+        let fast_inherited_only = !facts.is_root()
+            && inherited.from_parent
+            && raw_custom.is_empty()
+            && prop_defs.is_empty()
+            && sheet_theme_defaults.keys().all(|id| {
+                inherited
+                    .custom_props
+                    .as_ref()
+                    .is_some_and(|c| c.values.contains_key(id))
+            });
+        let font_size_custom_unscaled = if fast_inherited_only {
+            BTreeMap::new()
+        } else {
+            inherited
+                .font_size_custom_unscaled
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()
+        };
         Self {
             prop_defs,
             raw_custom,
@@ -139,6 +156,7 @@ impl<'a> CustomResolver<'a> {
             font_size_finalized: false,
             line_height_finalized: false,
             resolved_theme: None,
+            fast_inherited_only,
         }
     }
 
@@ -180,6 +198,9 @@ impl<'a> CustomResolver<'a> {
     /// 以迭代活跃依赖图归约 + Tarjan 强连通分量检测解析全部自定义属性，
     /// 保证循环失效结果完全不依赖全局 `CustomPropId` 驻留次序且回退不会破坏循环判定。
     pub(crate) fn resolve_all(&mut self) -> Result<(), ResolveError> {
+        if self.fast_inherited_only {
+            return Ok(());
+        }
         let mut all_ids: BTreeSet<CustomPropId> = BTreeSet::new();
         all_ids.extend(self.raw_custom.keys().copied());
         all_ids.extend(self.prop_defs.keys().copied());
@@ -1411,32 +1432,6 @@ impl<'a> CustomResolver<'a> {
         };
         validate_syntax_value(syntax, raw, &calc, &color_ctx, self.is_full_cascade())
     }
-
-    pub(crate) fn lookup_font_size_unscaled(&self, name: &str) -> Option<&str> {
-        let id = CustomPropId::lookup_existing(name)?;
-        self.font_size_custom_unscaled.get(&id).map(String::as_str)
-    }
-
-    /// 供标准属性 `var()` 代换查表：区分已定义合法值、已定义但 GI 与完全缺失（含嵌套缺失主题令牌）。
-    pub(crate) fn lookup_for_var(&self, name: &str) -> VarLookup {
-        let Some(id) = CustomPropId::lookup_existing(name) else {
-            return VarLookup::Missing(name.to_owned());
-        };
-        if self.env.strict_theme_tokens
-            && let Some(missing) = self.missing_theme_causes.get(&id)
-        {
-            return VarLookup::Missing(missing.clone());
-        }
-        match self.states.get(&id) {
-            Some(SlotState::Done(CustomPropValue::Valid(s))) => VarLookup::Valid {
-                value: s.clone(),
-                attr_tainted: self.attr_tainted.contains(&id),
-            },
-            Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
-            | Some(SlotState::Pending { .. }) => VarLookup::GuaranteedInvalid,
-            None => VarLookup::Missing(name.to_owned()),
-        }
-    }
 }
 
 enum StepOutcome {
@@ -1452,17 +1447,4 @@ enum StepOutcome {
     },
     MissingTheme(String),
     Invalid,
-}
-
-pub(super) enum CustomLookup {
-    Pending,
-    Valid { value: String, attr_tainted: bool },
-    GuaranteedInvalid,
-    Missing(String),
-}
-
-pub(crate) enum VarLookup {
-    Valid { value: String, attr_tainted: bool },
-    GuaranteedInvalid,
-    Missing(String),
 }

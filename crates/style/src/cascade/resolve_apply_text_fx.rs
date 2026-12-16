@@ -816,6 +816,8 @@ pub(crate) fn apply_typography_and_effects(
                 P::TransitionDuration => set_eff_val(style, ms, |e, x| e.transition_duration = x),
                 P::TransitionDelay => set_eff_val(style, ms, |e, x| e.transition_delay = x),
                 P::AnimationDuration => {
+                    let is_current =
+                        env.capability.profile() == super::capability::CapabilityProfile::Current;
                     // 单层 `auto` 是 CSS Animations 2 初始值，归一回未显式声明态以保持 `ComputedStyle` 结构 `Eq`。
                     if txt == "auto" {
                         set_eff_val(style, FixedMs::ZERO, |e, x| e.animation_duration = x);
@@ -825,12 +827,14 @@ pub(crate) fn apply_typography_and_effects(
                         }
                     } else {
                         set_eff_val(style, ms, |e, x| e.animation_duration = x);
-                        let c = style.cssom_mut();
-                        c.animation_duration_explicit = true;
-                        c.animation_duration_unresolved = txt
-                            .split(", ")
-                            .any(|part| part == "auto")
-                            .then(|| Arc::from(txt.as_str()));
+                        if !is_current {
+                            let c = style.cssom_mut();
+                            c.animation_duration_explicit = true;
+                            c.animation_duration_unresolved = txt
+                                .split(", ")
+                                .any(|part| part == "auto")
+                                .then(|| Arc::from(txt.as_str()));
+                        }
                     }
                 }
                 P::AnimationDelay => set_eff_val(style, ms, |e, x| e.animation_delay = x),
@@ -865,7 +869,10 @@ pub(crate) fn apply_typography_and_effects(
                 set_eff_str(style, &txt, "ease", |e, x| e.transition_timing_function = x);
                 set_eff_opt(style, easing, |e, x| e.transition_easing = x);
             } else {
+                let easing = super::computed_typed::eval_transition_easing_typed(value, calc_ctx)
+                    .filter(|e| *e != super::computed_typed::TransitionEasing::EASE);
                 set_eff_str(style, &txt, "ease", |e, x| e.animation_timing_function = x);
+                set_eff_opt(style, easing, |e, x| e.animation_easing = x);
             }
             AppliedOutcome {
                 color: None,

@@ -73,11 +73,11 @@ pub(crate) struct RawCandidate {
 }
 
 #[derive(Clone)]
-struct PhysicalCandidate {
-    key: CascadeKey,
-    logical_layer: u32,
-    expanded: ExpandedDecl,
-    label: Option<String>,
+pub(super) struct PhysicalCandidate {
+    pub(super) key: CascadeKey,
+    pub(super) logical_layer: u32,
+    pub(super) expanded: ExpandedDecl,
+    pub(super) label: Option<String>,
 }
 
 /// 不带追踪信息的生产求值入口。
@@ -88,7 +88,7 @@ pub(crate) fn resolve_layers_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ComputedStyle, ResolveError> {
-    let (trace, _, _) = resolve_layers_core(layers, facts, inherited, parent_style, env, false)?;
+    let (trace, _, _, _) = resolve_layers_core(layers, facts, inherited, parent_style, env, false)?;
     Ok(trace.style)
 }
 
@@ -100,12 +100,13 @@ pub(crate) fn resolve_layers_with_written_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ResolveOutput, ResolveError> {
-    let (trace, written, written_explicit) =
+    let (trace, written, written_explicit, written_utilities_or_above) =
         resolve_layers_core(layers, facts, inherited, parent_style, env, false)?;
     Ok(ResolveOutput {
         style: trace.style,
         written,
         written_explicit,
+        written_utilities_or_above,
     })
 }
 
@@ -118,7 +119,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     env: &Environment,
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
-    let (trace, _, _) =
+    let (trace, _, _, _) =
         resolve_layers_core(layers, facts, inherited, parent_style, env, record_trace)?;
     Ok(trace)
 }
@@ -130,7 +131,15 @@ fn resolve_layers_core(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
     record_trace: bool,
-) -> Result<(ResolveTrace, WrittenProperties, WrittenProperties), ResolveError> {
+) -> Result<
+    (
+        ResolveTrace,
+        WrittenProperties,
+        WrittenProperties,
+        WrittenProperties,
+    ),
+    ResolveError,
+> {
     // `CURRENT` 档位下在构层与规则匹配前对全部未审核样式表执行 fail-closed 准入检查。
     let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if is_current {
@@ -240,12 +249,13 @@ fn resolve_layers_core(
     // 阶段 3：求值 `direction`（独立于 `all` 简写，可使用 `var()` 与 `inherit`）。
     let mut written = inherited.written_inherited;
     let mut written_explicit = WrittenProperties::EMPTY;
+    let mut written_utilities_or_above = WrittenProperties::EMPTY;
     let direction_cands: Vec<RawCandidate> = raw_standard
         .iter()
         .filter(|c| c.decl.property == PropertyId::Standard(StandardProperty::Direction))
         .cloned()
         .collect();
-    let (resolved_dir, dir_author_won, dir_trace) = resolve_direction(
+    let (resolved_dir, dir_author_won, dir_util_or_above, dir_trace) = resolve_direction(
         &direction_cands,
         &custom_state,
         facts,
@@ -257,6 +267,9 @@ fn resolve_layers_core(
     if dir_author_won {
         written.insert(StandardProperty::Direction);
         written_explicit.insert(StandardProperty::Direction);
+        if dir_util_or_above {
+            written_utilities_or_above.insert(StandardProperty::Direction);
+        }
     }
 
     // 阶段 4：按已解析的 `direction` 统一展开简写并映射逻辑属性到物理长手。
@@ -336,8 +349,8 @@ fn resolve_layers_core(
         calc: base_calc_ctx,
     };
     let mut cyclic_shorthand_keys: BTreeSet<CascadeKey> = BTreeSet::new();
-    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust)
-        && eval_physical_slot(
+    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
+        let (won, util_or_above) = eval_physical_slot(
             StandardProperty::ForcedColorAdjust,
             cands,
             &mut style,
@@ -354,13 +367,17 @@ fn resolve_layers_core(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )?
-    {
-        written.insert(StandardProperty::ForcedColorAdjust);
-        written_explicit.insert(StandardProperty::ForcedColorAdjust);
+        )?;
+        if won {
+            written.insert(StandardProperty::ForcedColorAdjust);
+            written_explicit.insert(StandardProperty::ForcedColorAdjust);
+            if util_or_above {
+                written_utilities_or_above.insert(StandardProperty::ForcedColorAdjust);
+            }
+        }
     }
-    if let Some(cands) = physical_slots.get(&StandardProperty::ColorScheme)
-        && eval_physical_slot(
+    if let Some(cands) = physical_slots.get(&StandardProperty::ColorScheme) {
+        let (won, util_or_above) = eval_physical_slot(
             StandardProperty::ColorScheme,
             cands,
             &mut style,
@@ -377,10 +394,14 @@ fn resolve_layers_core(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )?
-    {
-        written.insert(StandardProperty::ColorScheme);
-        written_explicit.insert(StandardProperty::ColorScheme);
+        )?;
+        if won {
+            written.insert(StandardProperty::ColorScheme);
+            written_explicit.insert(StandardProperty::ColorScheme);
+            if util_or_above {
+                written_utilities_or_above.insert(StandardProperty::ColorScheme);
+            }
+        }
     }
     if env.forced_colors == ForcedColorsPref::Active
         && style.props.forced_color_adjust == ForcedColorAdjust::Auto
@@ -425,14 +446,17 @@ fn resolve_layers_core(
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
         let mut font_size_cyclic = false;
-        if let Some((raw_fs, wrappers_fs, fs_shorthand_key)) = winning_candidate_var_raw(
-            cands,
-            StandardProperty::FontSize,
-            &custom_state,
-            facts,
-            resolved_dir,
-            env,
-        )? {
+        let mut fs_cyclic_key: Option<CascadeKey> = None;
+        if let Some((raw_fs, wrappers_fs, fs_shorthand_key, fs_win_key)) =
+            winning_candidate_var_raw(
+                cands,
+                StandardProperty::FontSize,
+                &custom_state,
+                facts,
+                resolved_dir,
+                env,
+            )?
+        {
             if custom_state.detect_and_break_deferred_cycle(
                 &raw_fs,
                 &wrappers_fs,
@@ -441,6 +465,7 @@ fn resolve_layers_core(
                 &color_ctx_scheme,
             )? {
                 font_size_cyclic = true;
+                fs_cyclic_key = Some(fs_win_key);
                 if let Some(key) = fs_shorthand_key {
                     cyclic_shorthand_keys.insert(key);
                 }
@@ -450,7 +475,7 @@ fn resolve_layers_core(
             // 防止半生效（`font-size` 生效而 `line-height`/`font-family` IACVT）。
             if let Some(key) = fs_shorthand_key
                 && let Some(lh_cands) = physical_slots.get(&StandardProperty::LineHeight)
-                && let Some((raw_lh, wrappers_lh, lh_key)) = winning_candidate_var_raw(
+                && let Some((raw_lh, wrappers_lh, lh_key, _)) = winning_candidate_var_raw(
                     lh_cands,
                     StandardProperty::LineHeight,
                     &custom_state,
@@ -468,6 +493,7 @@ fn resolve_layers_core(
                 )?
             {
                 font_size_cyclic = true;
+                fs_cyclic_key = Some(fs_win_key);
                 cyclic_shorthand_keys.insert(key);
             }
         }
@@ -475,6 +501,11 @@ fn resolve_layers_core(
             style.text.font_size = inherited.font_size;
             written.insert(StandardProperty::FontSize);
             written_explicit.insert(StandardProperty::FontSize);
+            if fs_cyclic_key.is_some_and(|k| {
+                k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
+            }) {
+                written_utilities_or_above.insert(StandardProperty::FontSize);
+            }
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -494,26 +525,32 @@ fn resolve_layers_core(
                     },
                 );
             }
-        } else if eval_physical_slot(
-            StandardProperty::FontSize,
-            cands,
-            &mut style,
-            &custom_state,
-            &font_size_ctx,
-            &color_ctx_for_font,
-            facts,
-            inherited,
-            parent_style,
-            env,
-            resolved_dir,
-            &cyclic_shorthand_keys,
-            &mut exact_colors,
-            &mut current_color_props,
-            &mut prop_traces,
-            record_trace,
-        )? {
-            written.insert(StandardProperty::FontSize);
-            written_explicit.insert(StandardProperty::FontSize);
+        } else {
+            let (won, util_or_above) = eval_physical_slot(
+                StandardProperty::FontSize,
+                cands,
+                &mut style,
+                &custom_state,
+                &font_size_ctx,
+                &color_ctx_for_font,
+                facts,
+                inherited,
+                parent_style,
+                env,
+                resolved_dir,
+                &cyclic_shorthand_keys,
+                &mut exact_colors,
+                &mut current_color_props,
+                &mut prop_traces,
+                record_trace,
+            )?;
+            if won {
+                written.insert(StandardProperty::FontSize);
+                written_explicit.insert(StandardProperty::FontSize);
+                if util_or_above {
+                    written_utilities_or_above.insert(StandardProperty::FontSize);
+                }
+            }
         }
     }
 
@@ -559,7 +596,8 @@ fn resolve_layers_core(
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::LineHeight) {
         let mut line_height_cyclic = false;
-        if let Some((raw_lh, wrappers, lh_key)) = winning_candidate_var_raw(
+        let mut lh_cyclic_key: Option<CascadeKey> = None;
+        if let Some((raw_lh, wrappers, lh_key, lh_win_key)) = winning_candidate_var_raw(
             cands,
             StandardProperty::LineHeight,
             &custom_state,
@@ -569,6 +607,7 @@ fn resolve_layers_core(
         )? {
             if lh_key.is_some_and(|k| cyclic_shorthand_keys.contains(&k)) {
                 line_height_cyclic = true;
+                lh_cyclic_key = Some(lh_win_key);
             } else if custom_state.detect_and_break_deferred_cycle(
                 &raw_lh,
                 &wrappers,
@@ -577,6 +616,7 @@ fn resolve_layers_core(
                 &color_ctx_post_fs,
             )? {
                 line_height_cyclic = true;
+                lh_cyclic_key = Some(lh_win_key);
                 if let Some(key) = lh_key {
                     cyclic_shorthand_keys.insert(key);
                 }
@@ -587,6 +627,11 @@ fn resolve_layers_core(
             style.set_line_height_exact(inherited.line_height_exact);
             written.insert(StandardProperty::LineHeight);
             written_explicit.insert(StandardProperty::LineHeight);
+            if lh_cyclic_key.is_some_and(|k| {
+                k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
+            }) {
+                written_utilities_or_above.insert(StandardProperty::LineHeight);
+            }
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -606,26 +651,32 @@ fn resolve_layers_core(
                     },
                 );
             }
-        } else if eval_physical_slot(
-            StandardProperty::LineHeight,
-            cands,
-            &mut style,
-            &custom_state,
-            &line_height_ctx,
-            &color_ctx_for_lh,
-            facts,
-            inherited,
-            parent_style,
-            env,
-            resolved_dir,
-            &cyclic_shorthand_keys,
-            &mut exact_colors,
-            &mut current_color_props,
-            &mut prop_traces,
-            record_trace,
-        )? {
-            written.insert(StandardProperty::LineHeight);
-            written_explicit.insert(StandardProperty::LineHeight);
+        } else {
+            let (won, util_or_above) = eval_physical_slot(
+                StandardProperty::LineHeight,
+                cands,
+                &mut style,
+                &custom_state,
+                &line_height_ctx,
+                &color_ctx_for_lh,
+                facts,
+                inherited,
+                parent_style,
+                env,
+                resolved_dir,
+                &cyclic_shorthand_keys,
+                &mut exact_colors,
+                &mut current_color_props,
+                &mut prop_traces,
+                record_trace,
+            )?;
+            if won {
+                written.insert(StandardProperty::LineHeight);
+                written_explicit.insert(StandardProperty::LineHeight);
+                if util_or_above {
+                    written_utilities_or_above.insert(StandardProperty::LineHeight);
+                }
+            }
         }
     }
     let elem_lh_px = computed_line_height_px(
@@ -703,8 +754,8 @@ fn resolve_layers_core(
         used_color_scheme,
         calc: elem_calc_ctx,
     };
-    if let Some(cands) = physical_slots.get(&StandardProperty::Color)
-        && eval_physical_slot(
+    if let Some(cands) = physical_slots.get(&StandardProperty::Color) {
+        let (won, util_or_above) = eval_physical_slot(
             StandardProperty::Color,
             cands,
             &mut style,
@@ -721,10 +772,14 @@ fn resolve_layers_core(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )?
-    {
-        written.insert(StandardProperty::Color);
-        written_explicit.insert(StandardProperty::Color);
+        )?;
+        if won {
+            written.insert(StandardProperty::Color);
+            written_explicit.insert(StandardProperty::Color);
+            if util_or_above {
+                written_utilities_or_above.insert(StandardProperty::Color);
+            }
+        }
     }
     let color_inherited_from_parent = !exact_colors.contains_key(&StandardProperty::Color)
         || current_color_props.contains(&StandardProperty::Color);
@@ -732,7 +787,7 @@ fn resolve_layers_core(
         .get(&StandardProperty::Color)
         .copied()
         .unwrap_or(default_color_when_unmatched);
-    if resolved_color.needs_exact_css_text() {
+    if !is_current && resolved_color.needs_exact_css_text() {
         style.set_color_css(Some(Arc::from(resolved_color.to_css_string().as_str())));
     } else {
         style.set_color_css(None);
@@ -813,7 +868,7 @@ fn resolve_layers_core(
         ) {
             continue;
         }
-        if eval_physical_slot(
+        let (won, util_or_above) = eval_physical_slot(
             prop,
             cands,
             &mut style,
@@ -830,16 +885,22 @@ fn resolve_layers_core(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )? {
+        )?;
+        if won {
             written.insert(prop);
             written_explicit.insert(prop);
+            if util_or_above {
+                written_utilities_or_above.insert(prop);
+            }
         }
     }
 
     // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛、`content` 伪元素规范化 + `forced-colors` 强制系统色）。
     apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
     apply_overflow_normalization(&mut style, &mut prop_traces, record_trace);
-    apply_animation_duration_resolution(&mut style, &mut prop_traces, record_trace);
+    if !is_current {
+        apply_animation_duration_resolution(&mut style, &mut prop_traces, record_trace);
+    }
     super::resolve_reset::apply_content_normalization(
         &mut style,
         facts.pseudo_element,
@@ -882,6 +943,7 @@ fn resolve_layers_core(
         },
         written,
         written_explicit,
+        written_utilities_or_above,
     ))
 }
 
@@ -984,105 +1046,7 @@ fn collect_origin_sheets(
     }
 }
 
-type WinningVarRaw = (String, Vec<CustomPropId>, Option<CascadeKey>);
-
-fn winning_candidate_var_raw(
-    cands: &[PhysicalCandidate],
-    target_prop: StandardProperty,
-    custom: &CustomResolver<'_>,
-    facts: &Facts,
-    dir: CascadeDirection,
-    env: &Environment,
-) -> Result<Option<WinningVarRaw>, ResolveError> {
-    let include_font_rel = target_prop == StandardProperty::FontSize;
-    let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| cands[i].key);
-    let mut max_ll: Option<u32> = None;
-
-    while let Some(idx) = active.pop() {
-        let cand = &cands[idx];
-        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
-            continue;
-        }
-        match &cand.expanded {
-            ExpandedDecl::Direct {
-                value: CssValue::Wide(CssWideKeyword::RevertLayer),
-                ..
-            } => {
-                max_ll = Some(cand.logical_layer);
-                continue;
-            }
-            ExpandedDecl::Direct {
-                value: CssValue::Wide(CssWideKeyword::Revert),
-                ..
-            } => {
-                return Ok(None);
-            }
-            ExpandedDecl::Direct {
-                value,
-                raw_var_text,
-                ..
-            } if css_value_contains_var(value) || css_value_contains_attr(value) => {
-                let raw = raw_var_text
-                    .clone()
-                    .unwrap_or_else(|| serialize_css_value_raw(value));
-                if custom.references_deferred_for(&raw, include_font_rel) {
-                    return Ok(Some((raw, Vec::new(), None)));
-                }
-                // 若 `var()` / `attr()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
-                if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, facts, false, 0)?
-                {
-                    match reparse_substituted_value(target_prop.css_name(), &sub.text) {
-                        Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
-                            max_ll = Some(cand.logical_layer);
-                            continue;
-                        }
-                        Some(CssValue::Wide(CssWideKeyword::Revert)) => {
-                            return Ok(None);
-                        }
-                        _ => {}
-                    }
-                }
-                return Ok(Some((raw, Vec::new(), None)));
-            }
-            ExpandedDecl::PendingShorthand {
-                shorthand,
-                raw_text,
-                ..
-            } => {
-                let shorthand_key = (*shorthand == StandardProperty::Font).then_some(cand.key);
-                let (slice, wrappers) = if *shorthand == StandardProperty::Font {
-                    custom.font_shorthand_cycle_slice_and_wrappers(raw_text, target_prop)
-                } else {
-                    (raw_text.clone(), Vec::new())
-                };
-                if !slice.is_empty() && custom.references_deferred_for(&slice, include_font_rel) {
-                    return Ok(Some((slice, wrappers, shorthand_key)));
-                }
-                if let Some(sub) =
-                    substitute_resolved_vars_checked(raw_text, custom, facts, false, 0)?
-                    && let Some(pairs) =
-                        expand_shorthand_after_var(*shorthand, &sub.text, dir, env.capability)
-                    && let Some((_, val)) = pairs.into_iter().find(|(p, _)| *p == target_prop)
-                {
-                    match val {
-                        CssValue::Wide(CssWideKeyword::RevertLayer) => {
-                            max_ll = Some(cand.logical_layer);
-                            continue;
-                        }
-                        CssValue::Wide(CssWideKeyword::Revert) => {
-                            return Ok(None);
-                        }
-                        _ => {}
-                    }
-                }
-                return Ok((!slice.is_empty()).then_some((slice, wrappers, shorthand_key)));
-            }
-            _ => return Ok(None),
-        }
-    }
-    Ok(None)
-}
+use super::resolve_var::winning_candidate_var_raw;
 
 #[allow(clippy::too_many_arguments)]
 fn eval_physical_slot(
@@ -1102,7 +1066,7 @@ fn eval_physical_slot(
     current_color_props: &mut BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
-) -> Result<bool, ResolveError> {
+) -> Result<(bool, bool), ResolveError> {
     let mut matched: Vec<String> = if record_trace {
         let mut m: Vec<String> = cands.iter().filter_map(|c| c.label.clone()).collect();
         m.sort();
@@ -1275,10 +1239,12 @@ fn eval_physical_slot(
                 },
             );
         }
-        return Ok(false);
+        return Ok((false, false));
     };
 
     let winner = &cands[idx];
+    let winner_utilities_or_above =
+        winner.key.origin_importance >= Origin::Utilities.precedence(Importance::Normal);
     let winner_label = winner.label.clone();
     let mut iacvt = false;
 
@@ -1480,5 +1446,5 @@ fn eval_physical_slot(
     }
     // `chosen` 为 `Some` 表示存在作者胜出候选；即使 IACVT 回退为 `unset` 也属于已写入属性，
     // 确保并存渲染桥用 `unset` 覆盖旧声明并向后代传播继承复位。
-    Ok(true)
+    Ok((true, winner_utilities_or_above))
 }

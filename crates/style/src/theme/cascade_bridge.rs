@@ -7,9 +7,13 @@
 //! `Theme::light()`/`dark()`/`high_contrast()`/自定义覆盖保持单一真值源。
 
 use crate::cascade::ThemeVars;
-use crate::token::ColorToken;
+use crate::token::{
+    ColorToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeightToken,
+    MotionDurationToken, MotionEasingToken, RadiusToken, RadiusValue, ShadowToken, SpacingToken,
+    TokenId,
+};
 
-use super::Theme;
+use super::{Theme, ThemeMode};
 
 /// 全部 52 个 ZenUI 语义 [`ColorToken`] 及其标准 CSS 自定义属性名（`--color-*`）。
 pub const ZENUI_COLOR_TOKENS: &[(ColorToken, &str)] = &[
@@ -167,22 +171,156 @@ impl Theme {
         vars
     }
 
-    /// 将本主题的语义色与基础公共令牌写入已有 [`ThemeVars`]（覆盖同名变量）。
+    /// 将本主题的语义色、基础公共令牌与显式覆盖的设计令牌写入已有 [`ThemeVars`]（覆盖同名变量）。
+    ///
+    /// - 全部已填值的 [`ColorToken`] 写入 `--color-<slug>`；
+    /// - 仅对自定义主题或相对内建默认值显式修改的非颜色令牌（圆角、字号、字重、行高、字距、阴影、
+    ///   步进间距 `space.1`、标准过渡时长与缓动）投影对应 CSS 变量，避免未修改内建主题覆盖 Tailwind 4.3.5
+    ///   默认档位；
+    /// - `BreakpointToken`（编译期 `@media`）、`BorderWidthToken`（字面量下沉）与完整 `theme!` API
+    ///   不在 S01 主题变量桥接范围内。
     pub fn apply_to_cascade_theme_vars(&self, vars: &mut ThemeVars) {
-        let _ = vars.insert("--spacing", "0.25rem");
+        let is_custom_or_modified = |id: TokenId| -> bool {
+            match self.mode() {
+                ThemeMode::Custom => self.get(id).is_ok(),
+                _ => self
+                    .get(id)
+                    .ok()
+                    .is_some_and(|v| v != id.descriptor().base()),
+            }
+        };
+
+        if is_custom_or_modified(TokenId::Spacing(SpacingToken::Step1))
+            && let Ok(pts) = self.spacing(SpacingToken::Step1)
+        {
+            let _ = vars.insert("--spacing", format!("{pts}px"));
+        } else {
+            let _ = vars.insert("--spacing", "0.25rem");
+        }
         let _ = vars.insert("--animate-spin", "spin 1s linear infinite");
         let _ = vars.insert(
             "--animate-pulse",
             "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         );
-        let _ = vars.insert("--default-transition-duration", "150ms");
-        let _ = vars.insert(
-            "--default-transition-timing-function",
-            "cubic-bezier(0.4, 0, 0.2, 1)",
-        );
+        if is_custom_or_modified(TokenId::MotionDuration(MotionDurationToken::Normal))
+            && let Ok(ms) = self.motion_duration(MotionDurationToken::Normal)
+        {
+            let _ = vars.insert("--default-transition-duration", format!("{ms}ms"));
+        } else {
+            let _ = vars.insert("--default-transition-duration", "150ms");
+        }
+        if is_custom_or_modified(TokenId::MotionEasing(MotionEasingToken::Standard))
+            && let Ok(b) = self.motion_easing(MotionEasingToken::Standard)
+        {
+            let _ = vars.insert(
+                "--default-transition-timing-function",
+                format!(
+                    "cubic-bezier({}, {}, {}, {})",
+                    f64::from(b.x1()) / 1000.0,
+                    f64::from(b.y1()) / 1000.0,
+                    f64::from(b.x2()) / 1000.0,
+                    f64::from(b.y2()) / 1000.0,
+                ),
+            );
+        } else {
+            let _ = vars.insert(
+                "--default-transition-timing-function",
+                "cubic-bezier(0.4, 0, 0.2, 1)",
+            );
+        }
         for &(token, var_name) in ZENUI_COLOR_TOKENS {
             if let Ok(rgba) = self.color(token) {
                 let _ = vars.insert(var_name, format_rgba_css(rgba));
+            }
+        }
+        for (token, var_name) in [
+            (RadiusToken::Small, "--radius-sm"),
+            (RadiusToken::Medium, "--radius-md"),
+            (RadiusToken::Large, "--radius-lg"),
+            (RadiusToken::XLarge, "--radius-xl"),
+            (RadiusToken::TwoXLarge, "--radius-2xl"),
+            (RadiusToken::ThreeXLarge, "--radius-3xl"),
+            (RadiusToken::FourXLarge, "--radius-4xl"),
+        ] {
+            if is_custom_or_modified(TokenId::Radius(token))
+                && let Ok(val) = self.radius(token)
+            {
+                let css = match val {
+                    RadiusValue::Points(pts) => format!("{pts}px"),
+                    RadiusValue::Full => "9999px".to_owned(),
+                };
+                let _ = vars.insert(var_name, css);
+            }
+        }
+        for (token, var_name) in [
+            (FontSizeToken::XSmall, "--text-xs"),
+            (FontSizeToken::Small, "--text-sm"),
+            (FontSizeToken::Base, "--text-base"),
+            (FontSizeToken::Large, "--text-lg"),
+            (FontSizeToken::XLarge, "--text-xl"),
+            (FontSizeToken::XXLarge, "--text-2xl"),
+        ] {
+            if is_custom_or_modified(TokenId::FontSize(token))
+                && let Ok(pts) = self.font_size(token)
+            {
+                let _ = vars.insert(var_name, format!("{pts}px"));
+            }
+        }
+        for (token, var_name) in [
+            (FontWeightToken::Normal, "--font-weight-normal"),
+            (FontWeightToken::Medium, "--font-weight-medium"),
+            (FontWeightToken::Semibold, "--font-weight-semibold"),
+            (FontWeightToken::Bold, "--font-weight-bold"),
+        ] {
+            if is_custom_or_modified(TokenId::FontWeight(token))
+                && let Ok(weight) = self.font_weight(token)
+            {
+                let _ = vars.insert(var_name, format!("{weight}"));
+            }
+        }
+        for (token, var_name) in [
+            (LineHeightToken::Tight, "--leading-tight"),
+            (LineHeightToken::Normal, "--leading-normal"),
+            (LineHeightToken::Relaxed, "--leading-relaxed"),
+            (LineHeightToken::Loose, "--leading-loose"),
+        ] {
+            if is_custom_or_modified(TokenId::LineHeight(token))
+                && let Ok(lh) = self.line_height(token)
+            {
+                let _ = vars.insert(var_name, format!("{}", f64::from(lh.fixed()) / 64.0));
+            }
+        }
+        for (token, var_name) in [
+            (LetterSpacingToken::Tight, "--tracking-tight"),
+            (LetterSpacingToken::Normal, "--tracking-normal"),
+            (LetterSpacingToken::Wide, "--tracking-wide"),
+        ] {
+            if is_custom_or_modified(TokenId::LetterSpacing(token))
+                && let Ok(ls) = self.letter_spacing(token)
+            {
+                let _ = vars.insert(var_name, format!("{}em", f64::from(ls.fixed()) / 64.0));
+            }
+        }
+        for (token, var_name) in [
+            (ShadowToken::Small, "--shadow-sm"),
+            (ShadowToken::Medium, "--shadow-md"),
+            (ShadowToken::Large, "--shadow-lg"),
+        ] {
+            if is_custom_or_modified(TokenId::Shadow(token))
+                && let Ok(s) = self.shadow(token)
+            {
+                let rgba = self.color(s.color()).unwrap_or([0, 0, 0, 64]);
+                let _ = vars.insert(
+                    var_name,
+                    format!(
+                        "{}px {}px {}px {}px {}",
+                        s.offset_x(),
+                        s.offset_y(),
+                        s.blur(),
+                        s.spread(),
+                        format_rgba_css(rgba),
+                    ),
+                );
             }
         }
     }

@@ -19,7 +19,7 @@ use crate::{
 ///
 /// - **属性**：部件属性是默认值；元素已经声明同名数据属性或同键语义时保留调用方的。
 /// - **事件**：同种事件链式合并，先运行调用方处理器，失败时停止，再运行部件处理器。
-/// - **class**：部件 class 在前、调用方 class 在后；同属性同条件按“后来者胜”，调用方覆盖部件。
+/// - **class / sheet**：部件通过 [`PartContext::sheet`] 注入的样式表进入 `StyleSet` 的 `components` 原点，由调用方 `utilities` 与 `inline` 按 CSS 级联原点优先序覆盖；并存期的旧 `ClassList` 仍按部件在前、调用方在后合并。
 /// - **引用**：部件与调用方的引用全部绑定到同一个元素。
 #[derive(Default)]
 pub struct PartContext {

@@ -395,7 +395,7 @@ fn outline_center_radii(style: ResolvedStyle, border: KurboRect, center: KurboRe
     } else if let Some(radius) = style.outline_radius() {
         let r = f64::from(radius).clamp(0.0, limit_min);
         (r, r)
-    } else if style.radius_lp().is_some() {
+    } else if style.has_dynamic_radius() {
         let expand = f64::from(style.outline_offset() + style.outline_width() / 2.0);
         let (base_rx, base_ry) = corner_radii(style, border);
         (

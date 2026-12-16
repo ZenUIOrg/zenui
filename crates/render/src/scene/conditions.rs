@@ -246,8 +246,12 @@ impl RetainedLayout {
             parent_computed,
             self.tree.calcs_mut(),
         )?;
-        let stable =
-            meta.style.as_ref() == Some(&fresh.style) && meta.resolved == Some(fresh.resolved);
+        let stable = meta.style.as_ref() == Some(&fresh.style)
+            && meta.resolved == Some(fresh.resolved)
+            && meta.cascade_transform == fresh.cascade_transform
+            && meta.cursor == fresh.cursor
+            && (!self.cascade.is_active()
+                || self.cascade.computed(element.key()) == fresh.cascade_computed.as_ref());
         if stable {
             return Ok(());
         }

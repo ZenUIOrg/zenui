@@ -10,13 +10,15 @@ use zenui_css::lexer::{
 use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{CssValue, CssWideKeyword, validate_declaration_value_str};
 
+use super::CascadeKey;
 use super::calc_eval::format_css_px;
 use super::computed::Inherited;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::resolve_facts_direction_hint;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve::{
-    MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate,
+    MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PhysicalCandidate, PropertyTrace,
+    RawCandidate,
 };
 use super::resolve_attr::{
     AttrActiveProbe, AttrKind, AttrPrepareOutcome, StandardAttrOutcome, StandardSubOutcome,
@@ -25,7 +27,7 @@ use super::resolve_attr::{
     prepare_attr_type_syntax_input, probe_attr_type_syntax_active, trim_end_css_ws,
 };
 use super::resolve_custom::{CustomLookup, CustomResolver, VarLookup};
-use super::shorthand::serialize_css_value_raw;
+use super::shorthand::{ExpandedDecl, expand_shorthand_after_var, serialize_css_value_raw};
 use super::types::CascadeDirection;
 use super::value::{Value, css_value_contains_attr, css_value_contains_var};
 
@@ -830,7 +832,7 @@ pub(crate) fn resolve_direction(
     has_parent: bool,
     env: &Environment,
     record_trace: bool,
-) -> Result<(CascadeDirection, bool, Option<PropertyTrace>), ResolveError> {
+) -> Result<(CascadeDirection, bool, bool, Option<PropertyTrace>), ResolveError> {
     let fallback_dir =
         resolve_facts_direction_hint(facts, !has_parent).unwrap_or(inherited.direction);
     let mut active: Vec<usize> = (0..cands.len()).collect();
@@ -925,9 +927,11 @@ pub(crate) fn resolve_direction(
                 invalid_at_computed_value_time: false,
             }
         });
-        return Ok((dir, false, trace));
+        return Ok((dir, false, false, trace));
     };
     let winner = &cands[idx];
+    let utilities_or_above = winner.key.origin_importance
+        >= super::Origin::Utilities.precedence(super::Importance::Normal);
     let dir = match &effective {
         CssValue::Wide(CssWideKeyword::Initial) => CascadeDirection::Ltr,
         CssValue::Wide(CssWideKeyword::Inherit | CssWideKeyword::Unset) => inherited.direction,
@@ -952,7 +956,7 @@ pub(crate) fn resolve_direction(
             invalid_at_computed_value_time: iacvt,
         }
     });
-    Ok((dir, true, trace))
+    Ok((dir, true, utilities_or_above, trace))
 }
 
 /// 在标准属性或简写中执行记号级 `var()` / `attr()` 互递归代换（含记号邻接安全、
@@ -1284,4 +1288,109 @@ pub(crate) fn tarjan_cyclic_nodes(adj: &[Vec<usize>]) -> Vec<usize> {
         }
     }
     cyclic
+}
+
+pub(super) type WinningVarRaw = (String, Vec<CustomPropId>, Option<CascadeKey>, CascadeKey);
+
+pub(super) fn winning_candidate_var_raw(
+    cands: &[PhysicalCandidate],
+    target_prop: StandardProperty,
+    custom: &CustomResolver<'_>,
+    facts: &Facts,
+    dir: CascadeDirection,
+    env: &Environment,
+) -> Result<Option<WinningVarRaw>, ResolveError> {
+    let include_font_rel = target_prop == StandardProperty::FontSize;
+    let mut active: Vec<usize> = (0..cands.len()).collect();
+    active.sort_by_key(|&i| cands[i].key);
+    let mut max_ll: Option<u32> = None;
+
+    while let Some(idx) = active.pop() {
+        let cand = &cands[idx];
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
+            continue;
+        }
+        match &cand.expanded {
+            ExpandedDecl::Direct {
+                value: CssValue::Wide(CssWideKeyword::RevertLayer),
+                ..
+            } => {
+                max_ll = Some(cand.logical_layer);
+                continue;
+            }
+            ExpandedDecl::Direct {
+                value: CssValue::Wide(CssWideKeyword::Revert),
+                ..
+            } => {
+                return Ok(None);
+            }
+            ExpandedDecl::Direct {
+                value,
+                raw_var_text,
+                ..
+            } if css_value_contains_var(value) || css_value_contains_attr(value) => {
+                let raw = raw_var_text
+                    .clone()
+                    .unwrap_or_else(|| serialize_css_value_raw(value));
+                if custom.references_deferred_for(&raw, include_font_rel) {
+                    return Ok(Some((raw, Vec::new(), None, cand.key)));
+                }
+                // 若 `var()` / `attr()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
+                if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, facts, false, 0)?
+                {
+                    match reparse_substituted_value(target_prop.css_name(), &sub.text) {
+                        Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
+                            max_ll = Some(cand.logical_layer);
+                            continue;
+                        }
+                        Some(CssValue::Wide(CssWideKeyword::Revert)) => {
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(Some((raw, Vec::new(), None, cand.key)));
+            }
+            ExpandedDecl::PendingShorthand {
+                shorthand,
+                raw_text,
+                ..
+            } => {
+                let shorthand_key = (*shorthand == StandardProperty::Font).then_some(cand.key);
+                let (slice, wrappers) = if *shorthand == StandardProperty::Font {
+                    custom.font_shorthand_cycle_slice_and_wrappers(raw_text, target_prop)
+                } else {
+                    (raw_text.clone(), Vec::new())
+                };
+                if !slice.is_empty() && custom.references_deferred_for(&slice, include_font_rel) {
+                    return Ok(Some((slice, wrappers, shorthand_key, cand.key)));
+                }
+                if let Some(sub) =
+                    substitute_resolved_vars_checked(raw_text, custom, facts, false, 0)?
+                    && let Some(pairs) =
+                        expand_shorthand_after_var(*shorthand, &sub.text, dir, env.capability)
+                    && let Some((_, val)) = pairs.into_iter().find(|(p, _)| *p == target_prop)
+                {
+                    match val {
+                        CssValue::Wide(CssWideKeyword::RevertLayer) => {
+                            max_ll = Some(cand.logical_layer);
+                            continue;
+                        }
+                        CssValue::Wide(CssWideKeyword::Revert) => {
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok((!slice.is_empty()).then_some((
+                    slice,
+                    wrappers,
+                    shorthand_key,
+                    cand.key,
+                )));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
 }

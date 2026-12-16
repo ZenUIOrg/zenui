@@ -1,21 +1,20 @@
 //! 自定义属性延迟求值（`color-scheme`/`font-size`/`line-height`）、间接循环消解、脏集重算与主题回退展开。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize, trim_css_ascii_ws};
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::CssWideKeyword;
 
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
-use super::computed::{ComputedStyle, CustomPropValue, CustomProps, RegisteredProps};
+use super::computed::CustomPropValue;
 use super::facts::ResolveError;
 use super::property::{CustomPropId, StandardProperty};
 use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
     contains_root_font_relative_unit, validate_syntax_value,
 };
-use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace};
+use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_attr::{
     FontDeferSubOutcome, expand_non_deferred_attr_for_font, extract_active_pending_targets,
 };
@@ -1432,61 +1431,6 @@ impl<'a> CustomResolver<'a> {
             self.font_size_custom_unscaled.insert(id, val);
         } else {
             self.font_size_custom_unscaled.remove(&id);
-        }
-    }
-
-    pub(crate) fn commit_into_style(
-        &self,
-        style: &mut ComputedStyle,
-        traces: &mut BTreeMap<String, PropertyTrace>,
-        record_trace: bool,
-    ) {
-        let mut reg_map = BTreeMap::new();
-        let mut inherited_reg_map = BTreeMap::new();
-        let mut custom_map = BTreeMap::new();
-        let mut tainted_set = BTreeSet::new();
-        for (&id, state) in &self.states {
-            let SlotState::Done(val) = state else {
-                continue;
-            };
-            if matches!(val, CustomPropValue::Valid(_)) && self.attr_tainted.contains(&id) {
-                tainted_set.insert(id);
-            }
-            if let Some(def) = self.prop_defs.get(&id) {
-                reg_map.insert(id, val.clone());
-                if def.inherits {
-                    inherited_reg_map.insert(id, val.clone());
-                }
-            } else if !self.sheet_default_only.contains(&id) {
-                custom_map.insert(id, val.clone());
-            }
-            if record_trace && let Some((winner, matched, iacvt)) = self.winners.get(&id) {
-                traces.insert(
-                    id.as_str().to_owned(),
-                    PropertyTrace {
-                        value: trim_css_ascii_ws(val.as_valid().unwrap_or("")).to_owned(),
-                        winner: winner.clone(),
-                        matched: matched.clone(),
-                        invalid_at_computed_value_time: *iacvt,
-                    },
-                );
-            }
-        }
-        if !reg_map.is_empty() {
-            style.slots = Some(Arc::new(RegisteredProps { values: reg_map }));
-        }
-        if !inherited_reg_map.is_empty() {
-            style.cssom_mut().inherited_registered = Some(Arc::new(inherited_reg_map));
-        }
-        if !custom_map.is_empty() {
-            style.custom = Some(Arc::new(CustomProps { values: custom_map }));
-        }
-        if !self.font_size_custom_unscaled.is_empty() {
-            style.cssom_mut().font_size_custom_unscaled =
-                Some(Arc::new(self.font_size_custom_unscaled.clone()));
-        }
-        if !tainted_set.is_empty() {
-            style.cssom_mut().attr_tainted_custom = Some(Arc::new(tainted_set));
         }
     }
 }

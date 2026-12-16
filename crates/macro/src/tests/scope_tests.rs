@@ -1171,3 +1171,38 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
         "{deferred_css}"
     );
 }
+
+#[test]
+fn component_rejects_namespace_attrs_and_invalid_ident_without_panicking() {
+    let err_data = expand(quote! { <Child data:slot="card" /> }).unwrap_err();
+    assert!(
+        err_data.to_string().contains("binds intrinsic elements"),
+        "{err_data}"
+    );
+
+    let err_style = expand(quote! { <Child style:color={color} /> }).unwrap_err();
+    assert!(
+        err_style.to_string().contains("binds intrinsic elements"),
+        "{err_style}"
+    );
+
+    let err_tag = expand(quote! { <My-Card /> }).unwrap_err();
+    assert!(
+        err_tag
+            .to_string()
+            .contains("not a valid Rust component identifier"),
+        "{err_tag}"
+    );
+}
+
+#[test]
+fn macro_class_splitter_matches_runtime_unicode_whitespace() {
+    // Macro, legacy `parse_class_literal`, and runtime dynamic `class` all split on `char::is_whitespace()`.
+    let expanded = expand(quote! { <view class="p-4\u{3000}flex" /> })
+        .expect("ideographic space U+3000 must split class tokens consistently");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains("\"p-4\"") && tokens.contains("\"flex\""),
+        "expected split tokens in output: {tokens}"
+    );
+}
