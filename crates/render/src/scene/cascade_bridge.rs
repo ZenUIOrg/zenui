@@ -132,6 +132,7 @@ pub(super) fn apply_cascade_overlay(
     if !element.styles().is_empty()
         && !element.style_set().has_compiled_sheets()
         && !element.style_set().has_raw_inline_decls()
+        && !element.inline_decls().iter().any(|d| d.as_decl().is_some())
     {
         restore_mask = restore_mask.union(out.written_explicit.inherited_only());
         computed.set_written_inherited(inherited.written_inherited());

@@ -50,7 +50,7 @@ const INHERITED_COUNT: usize = {
 };
 const _: () = assert!(INHERITED_COUNT <= 64);
 
-const INHERITED_PROPS: [StandardProperty; INHERITED_COUNT] = {
+pub(crate) const INHERITED_PROPS: [StandardProperty; INHERITED_COUNT] = {
     let all = StandardProperty::ALL;
     let mut out = [StandardProperty::Color; INHERITED_COUNT];
     let mut i = 0;

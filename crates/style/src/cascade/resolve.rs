@@ -527,15 +527,14 @@ fn resolve_layers_core(
             // 防止半生效（`font-size` 生效而 `line-height`/`font-family` IACVT）。
             if let Some(key) = fs_shorthand_key
                 && let Some(lh_cands) = physical_slots.get(&StandardProperty::LineHeight)
-                && let Some((raw_lh, wrappers_lh, lh_key, _, lh_rev_legacy)) =
-                    winning_candidate_var_raw(
-                        lh_cands,
-                        StandardProperty::LineHeight,
-                        &custom_state,
-                        facts,
-                        resolved_dir,
-                        env,
-                    )?
+                && let Some((raw_lh, wrappers_lh, lh_key, _, _)) = winning_candidate_var_raw(
+                    lh_cands,
+                    StandardProperty::LineHeight,
+                    &custom_state,
+                    facts,
+                    resolved_dir,
+                    env,
+                )?
                 && lh_key == Some(key)
                 && custom_state.detect_and_break_deferred_cycle(
                     &raw_lh,
@@ -547,7 +546,7 @@ fn resolve_layers_core(
             {
                 font_size_cyclic = true;
                 fs_cyclic_key = Some(fs_win_key);
-                fs_cyclic_reverted_legacy |= fs_rev_legacy || lh_rev_legacy;
+                fs_cyclic_reverted_legacy |= fs_rev_legacy;
                 cyclic_shorthand_keys.insert(key);
             }
         }

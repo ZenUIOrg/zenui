@@ -3647,3 +3647,167 @@ fn legacy_coexistence_does_not_leak_to_descendants_preserves_other_border_sides_
         .resolved_style();
     assert_eq!(plain_btn.border_color(), None);
 }
+
+#[test]
+fn isolated_legacy_stroke_width_and_root_font_size_do_not_leak_and_manual_raw_inline_inherits() {
+    use zenui::style::StyleList;
+    use zenui_presentation::{
+        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
+    use zenui_style::{Property, StyleValue};
+
+    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+    let legacy_p2 =
+        || StyleList::from_vec(zenui::style::parse_class_literal("p-2").expect("legacy p-2"));
+    let make_snap = |root: SnapshotElement| {
+        PresentationSnapshot::new(
+            vec![SnapshotNode::Element(root)],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            1,
+        )
+    };
+    let env = SceneEnv::default();
+
+    // 1. 祖父 `stroke-width: 2px` -> 中间孤立旧通道（`p-2` + 类型化 `IconStroke(6)`）-> 子 `<icon>`：
+    //    `restore_inherited_fields` 必须还原 `StrokeWidth`，使子图标继承 `2.0` 而非泄漏 `6.0`。
+    let gp_inline =
+        InlineDecl::parse_css("stroke-width: 2px", CapabilityMatrix::CURRENT).expect("gp stroke");
+    let icon_el = SnapshotElement::new(
+        nid(3),
+        "icon",
+        vec![SnapshotAttr::new(
+            "name",
+            SnapshotValue::Text("check".to_owned()),
+        )],
+        StyleList::default(),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    );
+    let mid_el = SnapshotElement::new(
+        nid(2),
+        "view",
+        Vec::new(),
+        legacy_p2(),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Element(icon_el)],
+    )
+    .with_inline_decls(vec![InlineDecl::new(
+        Property::IconStroke,
+        StyleValue::Points(6),
+    )]);
+    let gp_el = SnapshotElement::new(
+        nid(1),
+        "view",
+        Vec::new(),
+        StyleList::default(),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Element(mid_el)],
+    )
+    .with_inline_decls(gp_inline);
+    let stroke_snap = make_snap(gp_el);
+    let stroke_scene = Scene::build_with(
+        &stroke_snap,
+        vp(200.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+    )
+    .expect("stroke scene");
+    let mid_node = stroke_scene.node(nid(2)).expect("mid");
+    assert!(
+        (mid_node.resolved_style().icon_stroke() - 6.0).abs() < 0.01,
+        "isolated middle element itself keeps its typed IconStroke(6)"
+    );
+    let child_icon = stroke_scene.node(nid(3)).expect("icon");
+    assert!(
+        (child_icon.resolved_style().icon_stroke() - 2.0).abs() < 0.01,
+        "child icon must inherit grandparent stroke-width 2px, not isolated 6px"
+    );
+
+    // 2. 孤立旧通道根节点上的类型化 `FontSize(24)` 不得经 `root_font_size_px` 污染后代 `2rem`（保持 32px）。
+    let rem_child = SnapshotElement::new(
+        nid(2),
+        "view",
+        Vec::new(),
+        StyleList::default(),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    )
+    .with_inline_decls(
+        InlineDecl::parse_css("width: 2rem; height: 10px", CapabilityMatrix::CURRENT)
+            .expect("rem child"),
+    );
+    let iso_root = SnapshotElement::new(
+        nid(1),
+        "view",
+        Vec::new(),
+        legacy_p2(),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Element(rem_child)],
+    )
+    .with_inline_decls(vec![InlineDecl::new(
+        Property::FontSize,
+        StyleValue::Points(24),
+    )]);
+    let rem_snap = make_snap(iso_root);
+    let rem_scene = Scene::build_with(
+        &rem_snap,
+        vp(200.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+    )
+    .expect("rem scene");
+    let rem_node = rem_scene.node(nid(2)).expect("rem child node");
+    assert!(
+        (rem_node.rect().width - 32.0).abs() < 0.01,
+        "2rem must resolve against env default 16px (32px), not isolated root FontSize(24); got {}",
+        rem_node.rect().width
+    );
+
+    // 3. 手工快照同时携带旧 `styles` 与原始 `InlineDecl::parse_css("color: ...")` 时，原始 CSS 正常向后代继承。
+    let raw_child = SnapshotElement::new(
+        nid(2),
+        "view",
+        Vec::new(),
+        StyleList::default(),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    );
+    let raw_parent = SnapshotElement::new(
+        nid(1),
+        "view",
+        Vec::new(),
+        legacy_p2(),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Element(raw_child)],
+    )
+    .with_inline_decls(
+        InlineDecl::parse_css("color: rgb(255, 0, 0)", CapabilityMatrix::CURRENT)
+            .expect("raw color"),
+    );
+    let raw_snap = make_snap(raw_parent);
+    let raw_scene = Scene::build_with(
+        &raw_snap,
+        vp(200.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+    )
+    .expect("raw scene");
+    assert_eq!(
+        raw_scene
+            .node(nid(2))
+            .expect("raw child")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([255, 0, 0, 255]))
+    );
+}
