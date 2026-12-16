@@ -17,9 +17,6 @@ fn is_s01_paint_transition_target(name: &str) -> bool {
             | "background-color"
             | "border-color"
             | "outline-color"
-            | "text-decoration-color"
-            | "fill"
-            | "stroke"
             | "opacity"
             | "border-radius"
             | "box-shadow"
@@ -30,11 +27,16 @@ fn is_s01_paint_transition_target(name: &str) -> bool {
     )
 }
 
-/// Tailwind 4.3.5 `transition-colors` 附带的渐变色标伴随槽位（仅在同列表包含真实 S01 绘制属性时放行）。
+/// Tailwind 4.3.5 `transition-colors` 附带的伴随属性与渐变槽位（仅在同列表包含真实 S01 绘制属性时放行）。
 fn is_tailwind_transition_color_companion(name: &str) -> bool {
     matches!(
-        name,
-        "--tw-gradient-from" | "--tw-gradient-via" | "--tw-gradient-to"
+        name.to_ascii_lowercase().as_str(),
+        "text-decoration-color"
+            | "fill"
+            | "stroke"
+            | "--tw-gradient-from"
+            | "--tw-gradient-via"
+            | "--tw-gradient-to"
     )
 }
 

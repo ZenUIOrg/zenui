@@ -1169,6 +1169,8 @@ pub(super) fn collect_row_bands(
 fn element_clips_vertically(state: &State, element: usize) -> bool {
     let mut overflow_x = zenui_style::Overflow::Visible;
     let mut overflow_y = zenui_style::Overflow::Visible;
+    let mut legacy_has_ox = false;
+    let mut legacy_has_oy = false;
     for declaration in state.element_class_styles(element) {
         if declaration.condition() != zenui_style::Condition::BASE {
             continue;
@@ -1177,8 +1179,14 @@ fn element_clips_vertically(state: &State, element: usize) -> bool {
             continue;
         };
         match declaration.property() {
-            zenui_style::Property::OverflowX => overflow_x = value,
-            zenui_style::Property::OverflowY => overflow_y = value,
+            zenui_style::Property::OverflowX => {
+                overflow_x = value;
+                legacy_has_ox = true;
+            }
+            zenui_style::Property::OverflowY => {
+                overflow_y = value;
+                legacy_has_oy = true;
+            }
             _ => {}
         }
     }
@@ -1193,6 +1201,8 @@ fn element_clips_vertically(state: &State, element: usize) -> bool {
             &attrs,
             style_set,
             &dyn_inline,
+            legacy_has_ox,
+            legacy_has_oy,
         );
         if let Some(ox) = cascade_ox {
             x_clips = !matches!(ox, zenui_style::cascade::OverflowVal::Visible);

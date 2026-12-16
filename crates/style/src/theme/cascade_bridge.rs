@@ -234,6 +234,7 @@ impl Theme {
             }
         }
         for (token, var_name) in [
+            (RadiusToken::None, "--radius-none"),
             (RadiusToken::Small, "--radius-sm"),
             (RadiusToken::Medium, "--radius-md"),
             (RadiusToken::Large, "--radius-lg"),
@@ -241,13 +242,14 @@ impl Theme {
             (RadiusToken::TwoXLarge, "--radius-2xl"),
             (RadiusToken::ThreeXLarge, "--radius-3xl"),
             (RadiusToken::FourXLarge, "--radius-4xl"),
+            (RadiusToken::Full, "--radius-full"),
         ] {
             if is_custom_or_modified(TokenId::Radius(token))
                 && let Ok(val) = self.radius(token)
             {
                 let css = match val {
                     RadiusValue::Points(pts) => format!("{pts}px"),
-                    RadiusValue::Full => "9999px".to_owned(),
+                    RadiusValue::Full => "calc(infinity * 1px)".to_owned(),
                 };
                 let _ = vars.insert(var_name, css);
             }

@@ -201,12 +201,30 @@ impl Sheet {
             .unwrap_or(&Self::CLASS_POOL_OVERFLOW)
     }
 
+    /// 按规范化（排序去重）token 集合查找或编译并驻留 Tailwind 下沉 class 样式表。
+    ///
+    /// 与 [`Self::interned_lowered_class`] 共用独立确定性池，与调用方自定义编译表严格隔离，
+    /// 保证任意自定义 [`Self::try_intern_compiled_class`] 绝不会污染静态/动态 Tailwind 下沉结果。
+    ///
+    /// # Errors
+    ///
+    /// `compile()` 失败时返回 `Err(e)`；表池达到 [`MAX_INTERNED_CLASS_SHEETS`] 上限时返回
+    /// `Ok(Err(SheetInternError::Capacity { .. }))`。
+    pub fn try_intern_lowered_class_with<E>(
+        tokens: &[&str],
+        compile: impl FnOnce() -> Result<CompiledSheet, E>,
+    ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
+        Self::try_intern_class_in_pool(lowered_class_sheet_interner, tokens, compile)
+    }
+
     /// 按规范化（排序去重）token 集合查找或编译并驻留已编译 class 样式表。
     ///
     /// - 命中缓存时直接返回已有 `&'static Sheet`，不调用 `compile`；
     /// - 未命中时先释放表池锁再执行 `compile()`（避免与属性/值池嵌套加锁死锁）；
     /// - `compile()` 返回 `Err` 时对全局表池零写入；
-    /// - `["flex", "p-4"]` 与 `["p-4", "flex"]` 命中同一 `&'static Sheet`（指针相等）。
+    /// - `["flex", "p-4"]` 与 `["p-4", "flex"]` 命中同一 `&'static Sheet`（指针相等）；
+    /// - 与 [`Self::interned_lowered_class`] / [`Self::try_intern_lowered_class_with`] 使用独立表池，
+    ///   不会与 Tailwind 4.3.5 下沉表冲突。
     ///
     /// # Errors
     ///
@@ -216,12 +234,20 @@ impl Sheet {
         tokens: &[&str],
         compile: impl FnOnce() -> Result<CompiledSheet, E>,
     ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
+        Self::try_intern_class_in_pool(compiled_class_sheet_interner, tokens, compile)
+    }
+
+    fn try_intern_class_in_pool<E>(
+        lock_pool: fn() -> std::sync::MutexGuard<'static, HashMap<Vec<String>, &'static Sheet>>,
+        tokens: &[&str],
+        compile: impl FnOnce() -> Result<CompiledSheet, E>,
+    ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
         let mut canonical: Vec<String> = tokens.iter().map(|s| (*s).to_owned()).collect();
         canonical.sort_unstable();
         canonical.dedup();
 
         {
-            let sheets = compiled_class_sheet_interner();
+            let sheets = lock_pool();
             if let Some(&sheet) = sheets.get(&canonical) {
                 return Ok(Ok(sheet));
             }
@@ -234,7 +260,7 @@ impl Sheet {
 
         let compiled = compile()?;
 
-        let mut sheets = compiled_class_sheet_interner();
+        let mut sheets = lock_pool();
         if let Some(&existing) = sheets.get(&canonical) {
             return Ok(Ok(existing));
         }
@@ -260,7 +286,11 @@ impl Sheet {
         Ok(Ok(static_sheet))
     }
 
-    /// 按规范化（排序去重）token 集合驻留一张已编译 class 样式表。
+    /// 驻留一张携带规范化 token 列表的调用方自定义已编译 class 样式表。
+    ///
+    /// 与确定性 Tailwind 下沉池及按 token 去重的 [`Self::try_intern_compiled_class_with`]
+    /// 隔离：仅当规范化 token 列表与底层 [`CompiledSheet`] 数据指针均相同时复用既有句柄，
+    /// 不同内容的自定义样式表即使共享类名（如两个部件配方均含 `"card"`）也绝不互相覆盖或污染 Tailwind 池。
     ///
     /// # Errors
     ///
@@ -269,11 +299,35 @@ impl Sheet {
         tokens: &[&str],
         sheet: CompiledSheet,
     ) -> Result<&'static Sheet, SheetInternError> {
-        match Self::try_intern_compiled_class_with::<std::convert::Infallible>(tokens, || Ok(sheet))
-        {
-            Ok(res) => res,
-            Err(never) => match never {},
+        let mut canonical: Vec<String> = tokens.iter().map(|s| (*s).to_owned()).collect();
+        canonical.sort_unstable();
+        canonical.dedup();
+        let data_ptr = std::sync::Arc::as_ptr(&sheet.data) as usize;
+
+        let mut pool = direct_compiled_class_sheet_pool();
+        if let Some(&existing) = pool.entries.get(&(canonical.clone(), data_ptr)) {
+            return Ok(existing);
         }
+        if pool.entries.len() >= MAX_INTERNED_CLASS_SHEETS {
+            return Err(SheetInternError::Capacity {
+                limit: MAX_INTERNED_CLASS_SHEETS,
+            });
+        }
+        let leaked_strs: Vec<&'static str> = canonical
+            .iter()
+            .map(|s| Box::leak(s.clone().into_boxed_str()) as &'static str)
+            .collect();
+        let leaked_tokens: &'static [&'static str] = Box::leak(leaked_strs.into_boxed_slice());
+        let leaked_compiled: &'static CompiledSheet = Box::leak(Box::new(sheet));
+        let static_sheet: &'static Sheet = Box::leak(Box::new(Self {
+            source: SheetSource::CompiledClass {
+                tokens: leaked_tokens,
+                sheet: leaked_compiled,
+            },
+            hooks: &[],
+        }));
+        pool.entries.insert((canonical, data_ptr), static_sheet);
+        Ok(static_sheet)
     }
 
     /// 供 `view!` 宏展开经 `zenui-tailwind` 编译期下沉的 `class="..."` 使用的按 token 去重驻留入口。
@@ -288,7 +342,7 @@ impl Sheet {
         properties: &'static [StaticLoweredProperty],
         theme_defaults: &'static [(&'static str, &'static str)],
     ) -> &'static Sheet {
-        let res = Self::try_intern_compiled_class_with(tokens, || {
+        let res = Self::try_intern_lowered_class_with(tokens, || {
             let mut builder = LoweredSheetBuilder::new(CapabilityMatrix::CURRENT);
             for prop in properties {
                 let descs: Vec<(String, String)> = prop
@@ -488,6 +542,17 @@ fn class_sheet_interner()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+static LOWERED_CLASS_SHEETS: OnceLock<Mutex<HashMap<Vec<String>, &'static Sheet>>> =
+    OnceLock::new();
+
+fn lowered_class_sheet_interner()
+-> std::sync::MutexGuard<'static, HashMap<Vec<String>, &'static Sheet>> {
+    LOWERED_CLASS_SHEETS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 static COMPILED_CLASS_SHEETS: OnceLock<Mutex<HashMap<Vec<String>, &'static Sheet>>> =
     OnceLock::new();
 
@@ -495,6 +560,23 @@ fn compiled_class_sheet_interner()
 -> std::sync::MutexGuard<'static, HashMap<Vec<String>, &'static Sheet>> {
     COMPILED_CLASS_SHEETS
         .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+struct DirectCompiledClassPool {
+    entries: HashMap<(Vec<String>, usize), &'static Sheet>,
+}
+
+static DIRECT_COMPILED_CLASS_SHEETS: OnceLock<Mutex<DirectCompiledClassPool>> = OnceLock::new();
+
+fn direct_compiled_class_sheet_pool() -> std::sync::MutexGuard<'static, DirectCompiledClassPool> {
+    DIRECT_COMPILED_CLASS_SHEETS
+        .get_or_init(|| {
+            Mutex::new(DirectCompiledClassPool {
+                entries: HashMap::new(),
+            })
+        })
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }

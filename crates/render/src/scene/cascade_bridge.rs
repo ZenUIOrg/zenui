@@ -105,7 +105,7 @@ pub(super) fn apply_cascade_overlay(
     })?;
 
     let mut cascade_transform = None;
-    if !out.written.is_empty() {
+    if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
         cascade_transform = overlay_computed_style(
             &out,
             legacy_winners,
@@ -143,6 +143,9 @@ fn should_apply(
     legacy_winners: LegacyWinners,
     legacy_conflicts: &[Property],
 ) -> bool {
+    if out.reverted_utilities_or_above.contains(prop) {
+        return true;
+    }
     if !out.written.contains(prop) {
         return false;
     }
@@ -210,7 +213,9 @@ fn overlay_layout(
     ) {
         style.display = match l.display {
             DisplayVal::None => TaffyDisplay::None,
-            DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
+            // S01 尚未切换 CSS `block`/`inline` 盒模型默认；`display: var(--missing)` 等 IACVT
+            // 回退至 `DisplayVal::Inline` 时回落到 S01 默认 `Flex`，避免静默泄露 S02 `Block`。
+            DisplayVal::Flex | DisplayVal::InlineFlex | DisplayVal::Inline => TaffyDisplay::Flex,
             DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
             DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
             _ => TaffyDisplay::Block,
@@ -411,11 +416,16 @@ fn overlay_layout(
         out,
         StandardProperty::FlexShrink,
         legacy_winners,
-        &[Property::FlexShrink],
+        &[Property::FlexShrink, Property::FlexGrow],
     ) {
         style.flex_shrink = l.flex_shrink.to_f32().max(0.0);
     }
-    if should_apply(out, StandardProperty::FlexBasis, legacy_winners, &[]) {
+    if should_apply(
+        out,
+        StandardProperty::FlexBasis,
+        legacy_winners,
+        &[Property::FlexGrow],
+    ) {
         style.flex_basis = size_to_taffy(l.flex_basis, calcs);
     }
     if should_apply(
@@ -609,123 +619,104 @@ fn overlay_borders_and_paint(
         resolved.text_color = Some(Color::Literal(out.style.text.color.0));
     }
 
-    let apply_bt = should_apply(
+    const LEGACY_BORDER_STYLE_CONFLICTS: &[Property] = &[
+        Property::BorderStyle,
+        Property::BorderWidth,
+        Property::BorderTop,
+        Property::BorderRight,
+        Property::BorderBottom,
+        Property::BorderLeft,
+    ];
+    let bt_w = should_apply(
         out,
         StandardProperty::BorderTopWidth,
         legacy_winners,
         &[Property::BorderWidth, Property::BorderTop],
-    ) || should_apply(
+    );
+    let bt_s = should_apply(
         out,
         StandardProperty::BorderTopStyle,
         legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderTop,
-        ],
+        LEGACY_BORDER_STYLE_CONFLICTS,
     );
-    let apply_br = should_apply(
+    let br_w = should_apply(
         out,
         StandardProperty::BorderRightWidth,
         legacy_winners,
         &[Property::BorderWidth, Property::BorderRight],
-    ) || should_apply(
+    );
+    let br_s = should_apply(
         out,
         StandardProperty::BorderRightStyle,
         legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderRight,
-        ],
+        LEGACY_BORDER_STYLE_CONFLICTS,
     );
-    let apply_bb = should_apply(
+    let bb_w = should_apply(
         out,
         StandardProperty::BorderBottomWidth,
         legacy_winners,
         &[Property::BorderWidth, Property::BorderBottom],
-    ) || should_apply(
+    );
+    let bb_s = should_apply(
         out,
         StandardProperty::BorderBottomStyle,
         legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderBottom,
-        ],
+        LEGACY_BORDER_STYLE_CONFLICTS,
     );
-    let apply_bl = should_apply(
+    let bl_w = should_apply(
         out,
         StandardProperty::BorderLeftWidth,
         legacy_winners,
         &[Property::BorderWidth, Property::BorderLeft],
-    ) || should_apply(
+    );
+    let bl_s = should_apply(
         out,
         StandardProperty::BorderLeftStyle,
         legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderLeft,
-        ],
+        LEGACY_BORDER_STYLE_CONFLICTS,
     );
-    let any_border_style = should_apply(
-        out,
-        StandardProperty::BorderTopStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    ) || should_apply(
-        out,
-        StandardProperty::BorderRightStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    ) || should_apply(
-        out,
-        StandardProperty::BorderBottomStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    ) || should_apply(
-        out,
-        StandardProperty::BorderLeftStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    );
-    if apply_bt || apply_br || apply_bb || apply_bl || any_border_style {
-        if apply_bt {
-            let v = l.border_width.top.to_f32_px().max(0.0);
-            style.border.top = TaffyLP::length(v);
-            resolved.border_widths[0] = Some(v);
-        }
-        if apply_br {
-            let v = l.border_width.right.to_f32_px().max(0.0);
-            style.border.right = TaffyLP::length(v);
-            resolved.border_widths[1] = Some(v);
-        }
-        if apply_bb {
-            let v = l.border_width.bottom.to_f32_px().max(0.0);
-            style.border.bottom = TaffyLP::length(v);
-            resolved.border_widths[2] = Some(v);
-        }
-        if apply_bl {
-            let v = l.border_width.left.to_f32_px().max(0.0);
-            style.border.left = TaffyLP::length(v);
-            resolved.border_widths[3] = Some(v);
-        }
-        if any_border_style {
-            let visible = [
-                p.border_style.top,
-                p.border_style.right,
-                p.border_style.bottom,
-                p.border_style.left,
-            ]
-            .into_iter()
-            .any(|bs| !matches!(bs, BorderStyleVal::None | BorderStyleVal::Hidden));
-            resolved.border_style = if visible {
-                BorderStyle::Solid
-            } else {
-                BorderStyle::None
-            };
-        }
+    let any_border_style = bt_s || br_s || bb_s || bl_s;
+    let apply_side_width =
+        |w_ok: bool, s_ok: bool, side_style: BorderStyleVal, legacy_side: Property| -> bool {
+            let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
+            let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
+                || legacy_winners.contains(legacy_side);
+            w_ok || (s_ok && (suppressed || !legacy_has_w))
+        };
+    if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
+        let v = l.border_width.top.to_f32_px().max(0.0);
+        style.border.top = TaffyLP::length(v);
+        resolved.border_widths[0] = Some(v);
+    }
+    if apply_side_width(br_w, br_s, p.border_style.right, Property::BorderRight) {
+        let v = l.border_width.right.to_f32_px().max(0.0);
+        style.border.right = TaffyLP::length(v);
+        resolved.border_widths[1] = Some(v);
+    }
+    if apply_side_width(bb_w, bb_s, p.border_style.bottom, Property::BorderBottom) {
+        let v = l.border_width.bottom.to_f32_px().max(0.0);
+        style.border.bottom = TaffyLP::length(v);
+        resolved.border_widths[2] = Some(v);
+    }
+    if apply_side_width(bl_w, bl_s, p.border_style.left, Property::BorderLeft) {
+        let v = l.border_width.left.to_f32_px().max(0.0);
+        style.border.left = TaffyLP::length(v);
+        resolved.border_widths[3] = Some(v);
+    }
+    if any_border_style {
+        let visible = [
+            p.border_style.top,
+            p.border_style.right,
+            p.border_style.bottom,
+            p.border_style.left,
+        ]
+        .into_iter()
+        .any(|bs| !matches!(bs, BorderStyleVal::None | BorderStyleVal::Hidden));
+        resolved.border_style = if visible {
+            BorderStyle::Solid
+        } else {
+            BorderStyle::None
+        };
     }
 
     if should_apply(
@@ -801,27 +792,38 @@ fn overlay_borders_and_paint(
         }
     }
 
-    // CSS `outline-style: none|hidden` 抑制轮廓绘制，即使 `outline-width` 非零。
-    if should_apply(
+    // CSS `outline-style: none|hidden` 抑制轮廓绘制，即使 `outline-width` 非零；
+    // 仅声明可见 `outline-style: solid` 而未写 `outline-width` 时不得用 CSS 初始 `3px` 覆写旧 `outline-*` 宽度。
+    let outline_s = should_apply(
         out,
         StandardProperty::OutlineStyle,
         legacy_winners,
         &[Property::OutlineWidth],
-    ) || should_apply(
+    );
+    let outline_w = should_apply(
         out,
         StandardProperty::OutlineWidth,
         legacy_winners,
         &[Property::OutlineWidth],
-    ) {
-        let active = !matches!(
+    );
+    if outline_s || outline_w {
+        let suppressed = matches!(
             p.outline_style,
             BorderStyleVal::None | BorderStyleVal::Hidden
         );
-        resolved.outline_width = if active {
-            p.outline_width.to_f32_px().max(0.0)
-        } else {
-            0.0
-        };
+        if suppressed && outline_s {
+            resolved.outline_width = 0.0;
+        } else if outline_w {
+            let active =
+                !suppressed || (legacy_winners.contains(Property::OutlineWidth) && !outline_s);
+            resolved.outline_width = if active {
+                p.outline_width.to_f32_px().max(0.0)
+            } else {
+                0.0
+            };
+        } else if !legacy_winners.contains(Property::OutlineWidth) {
+            resolved.outline_width = p.outline_width.to_f32_px().max(0.0);
+        }
     }
     if should_apply(
         out,
@@ -951,7 +953,7 @@ fn overlay_typography(
         legacy_winners,
         &[Property::FontSize],
     ) {
-        resolved.text.size = t.font_size.to_f32_px().max(1.0);
+        resolved.text.size = t.font_size.to_f32_px().max(0.0);
     }
     if should_apply(
         out,
@@ -969,8 +971,14 @@ fn overlay_typography(
     ) {
         resolved.text.line_height = match t.line_height {
             ComputedLineHeight::Normal => 1.35,
-            ComputedLineHeight::Number(n) => n.to_f32().max(0.1),
-            ComputedLineHeight::Px(px) => (px.to_f32_px() / resolved.text.size.max(1.0)).max(0.1),
+            ComputedLineHeight::Number(n) => n.to_f32().max(0.0),
+            ComputedLineHeight::Px(px) => {
+                if resolved.text.size > 0.0 {
+                    (px.to_f32_px() / resolved.text.size).max(0.0)
+                } else {
+                    0.0
+                }
+            }
         };
     }
     if should_apply(
@@ -1227,6 +1235,14 @@ fn overlay_effects_and_misc(
         if apply_anim_dur {
             resolved.loop_period_ms =
                 Some(effects.map_or(0, |e| e.animation_duration.millis().max(0) as u32));
+            // 仅覆盖周期而未覆写缓动函数时保留旧内建动画的默认缓动曲线（spin=linear, pulse=ease-in-out）。
+            if !apply_anim_tf && resolved.loop_easing.is_none() {
+                resolved.loop_easing = Some(match resolved.animation {
+                    LoopAnimation::Spin => TransitionEasing::LINEAR,
+                    LoopAnimation::Pulse => TransitionEasing::EASE_IN_OUT,
+                    LoopAnimation::None => TransitionEasing::EASE,
+                });
+            }
         }
         if apply_anim_tf {
             resolved.loop_easing = Some(

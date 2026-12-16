@@ -79,6 +79,14 @@ pub(super) fn try_pack_legacy_transform(ops: &[Transform2dOp]) -> Option<PaintTr
     let sx_fixed = (sx * 1000.0).round() as i16;
     let sy_fixed = (sy * 1000.0).round() as i16;
     let rot_fixed = (rot * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+    let exact = ((tx_fixed as f32 / 64.0) - tx).abs() < 1e-4
+        && ((ty_fixed as f32 / 64.0) - ty).abs() < 1e-4
+        && ((f32::from(sx_fixed) / 1000.0) - sx).abs() < 1e-4
+        && ((f32::from(sy_fixed) / 1000.0) - sy).abs() < 1e-4
+        && ((rot_fixed as f32 / 64.0) - rot).abs() < 1e-4;
+    if !exact {
+        return None;
+    }
     Some(PaintTransform::from_fixed(
         tx_fixed, ty_fixed, sx_fixed, sy_fixed, rot_fixed,
     ))

@@ -832,14 +832,17 @@ pub(crate) fn resolve_direction(
     has_parent: bool,
     env: &Environment,
     record_trace: bool,
-) -> Result<(CascadeDirection, bool, bool, Option<PropertyTrace>), ResolveError> {
+) -> Result<(CascadeDirection, bool, bool, bool, Option<PropertyTrace>), ResolveError> {
     let fallback_dir =
         resolve_facts_direction_hint(facts, !has_parent).unwrap_or(inherited.direction);
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
 
+    let util_normal = super::Origin::Utilities.precedence(super::Importance::Normal);
+    let util_imp = super::Origin::Utilities.precedence(super::Importance::Important);
     let mut chosen: Option<(usize, CssValue, bool)> = None;
     let mut reverted_past_author = false;
+    let mut reverted_legacy = false;
     let mut max_ll: Option<u32> = None;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
@@ -849,12 +852,20 @@ pub(crate) fn resolve_direction(
         if let Value::Wide(kw) = cand.decl.value {
             match kw.to_css() {
                 CssWideKeyword::RevertLayer => {
+                    if cand.key.origin_importance == util_normal
+                        || cand.key.origin_importance == util_imp
+                    {
+                        reverted_legacy = true;
+                    }
                     max_ll = Some(cand.logical_layer);
                     continue;
                 }
                 CssWideKeyword::Revert => {
                     // 四档 Origin 均属 Author 原点，且 HTML `dir` 属 Author 表现提示；
                     // `revert` 回滚全部 Author 候选与 `dir` 提示至继承方向。
+                    if cand.key.origin_importance >= util_normal {
+                        reverted_legacy = true;
+                    }
                     reverted_past_author = true;
                     break;
                 }
@@ -886,10 +897,18 @@ pub(crate) fn resolve_direction(
                     {
                         match parsed_val {
                             CssValue::Wide(CssWideKeyword::RevertLayer) => {
+                                if cand.key.origin_importance == util_normal
+                                    || cand.key.origin_importance == util_imp
+                                {
+                                    reverted_legacy = true;
+                                }
                                 max_ll = Some(cand.logical_layer);
                                 continue;
                             }
                             CssValue::Wide(CssWideKeyword::Revert) => {
+                                if cand.key.origin_importance >= util_normal {
+                                    reverted_legacy = true;
+                                }
                                 reverted_past_author = true;
                                 break;
                             }
@@ -927,11 +946,10 @@ pub(crate) fn resolve_direction(
                 invalid_at_computed_value_time: false,
             }
         });
-        return Ok((dir, false, false, trace));
+        return Ok((dir, false, false, reverted_legacy, trace));
     };
     let winner = &cands[idx];
-    let utilities_or_above = winner.key.origin_importance
-        >= super::Origin::Utilities.precedence(super::Importance::Normal);
+    let utilities_or_above = winner.key.origin_importance >= util_normal || reverted_legacy;
     let dir = match &effective {
         CssValue::Wide(CssWideKeyword::Initial) => CascadeDirection::Ltr,
         CssValue::Wide(CssWideKeyword::Inherit | CssWideKeyword::Unset) => inherited.direction,
@@ -956,7 +974,7 @@ pub(crate) fn resolve_direction(
             invalid_at_computed_value_time: iacvt,
         }
     });
-    Ok((dir, true, utilities_or_above, trace))
+    Ok((dir, true, utilities_or_above, reverted_legacy, trace))
 }
 
 /// 在标准属性或简写中执行记号级 `var()` / `attr()` 互递归代换（含记号邻接安全、

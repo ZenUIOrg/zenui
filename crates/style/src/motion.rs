@@ -109,16 +109,19 @@ impl PaintTransform {
             && self.rotate == 0
     }
 
-    /// 按比例在两个变换之间插值；renderer 的动效中间帧使用它。
+    /// 按比例在两个变换之间插值（支持三次贝塞尔越界回弹）；renderer 的动效中间帧使用它。
     pub fn lerp(self, target: Self, progress: f32) -> Self {
-        let progress = progress.clamp(0.0, 1.0);
+        if !progress.is_finite() {
+            return target;
+        }
         let lerp = |from: f32, to: f32| from + (to - from) * progress;
+        let clamp_i32 = |v: f32| v.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
         Self::from_fixed(
-            lerp(self.translate_x as f32, target.translate_x as f32).round() as i32,
-            lerp(self.translate_y as f32, target.translate_y as f32).round() as i32,
+            clamp_i32(lerp(self.translate_x as f32, target.translate_x as f32)),
+            clamp_i32(lerp(self.translate_y as f32, target.translate_y as f32)),
             scaled(lerp(self.scale_x(), target.scale_x())),
             scaled(lerp(self.scale_y(), target.scale_y())),
-            lerp(self.rotate as f32, target.rotate as f32).round() as i32,
+            clamp_i32(lerp(self.rotate as f32, target.rotate as f32)),
         )
     }
 }

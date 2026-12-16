@@ -584,6 +584,9 @@ fn glyphs(
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
 ) {
+    if run.font_size() <= 0.0 {
+        return;
+    }
     let positioned = |glyph: &crate::scene::PositionedGlyph| glifo::Glyph {
         id: glyph.id,
         x: glyph.x,

@@ -45,6 +45,8 @@ pub(super) struct PendingOverlay {
     pub(super) parent: Option<NodeId>,
     /// 提升前实际生效的祖先裁剪；环境标记的 overlay 根保持页面裁剪。
     pub(super) clip: Rect,
+    /// 提升前在世界绘制坐标系下实际生效的祖先裁剪（无变换祖先时与 `clip` 相同）。
+    pub(super) paint_clip: Rect,
     /// 提升前已合成的祖先绘制变换；提升只改变发射顺序，不丢弃绘制效果。
     pub(super) ancestor: PaintMatrix,
 }
@@ -142,6 +144,7 @@ impl Stacking {
     }
 
     /// 记下一个推迟到 overlay 层发射的页面根。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn defer(
         &mut self,
         node: TaffyNodeId,
@@ -149,6 +152,7 @@ impl Stacking {
         content_origin: Point,
         id: NodeId,
         clip: Rect,
+        paint_clip: Rect,
         ancestor: PaintMatrix,
     ) {
         self.pending.push(PendingOverlay {
@@ -158,6 +162,7 @@ impl Stacking {
             content_origin,
             parent: None,
             clip,
+            paint_clip,
             ancestor,
         });
     }

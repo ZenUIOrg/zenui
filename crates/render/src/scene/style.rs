@@ -385,7 +385,6 @@ impl ResolvedStyle {
         progress: f32,
         mask: TransitionPropertyMask,
     ) -> Self {
-        let progress = progress.clamp(0.0, 1.0);
         let mut result = target;
         if mask.contains(TransitionPropertyMask::BACKGROUND_COLOR) {
             result.background = lerp_declared_color(self.background, target.background, progress);
@@ -425,7 +424,7 @@ impl ResolvedStyle {
                 && target.radius_blend.is_none()
                 && self.radius_full == target.radius_full
             {
-                result.radius = lerp(self.radius, target.radius, progress);
+                result.radius = lerp(self.radius, target.radius, progress).max(0.0);
                 result.radius_lp = None;
                 result.radius_blend = None;
             } else if let (Some((p0, x0)), Some((p1, x1))) =

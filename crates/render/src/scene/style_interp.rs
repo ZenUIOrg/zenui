@@ -101,7 +101,7 @@ impl Shadow {
             (Some(from), Some(to)) => Some(Self::new(
                 lerp(from.offset_x, to.offset_x, progress),
                 lerp(from.offset_y, to.offset_y, progress),
-                lerp(from.blur, to.blur, progress),
+                lerp(from.blur, to.blur, progress).max(0.0),
                 lerp(from.spread, to.spread, progress),
                 lerp_color(from.color, to.color, progress),
             )),

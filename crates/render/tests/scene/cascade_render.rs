@@ -2042,7 +2042,9 @@ fn FormAndRangePseudoProbe() -> MountResult<MountPlan> {
     css! {
         .f:enabled { background-color: #110000; }
         .x:optional { background-color: #220000; }
+        .x:required { background-color: #440000; }
         .x:valid { border-color: #330000; }
+        .x:invalid { border-color: #550000; }
         .r:in-range { background-color: #00aa00; }
         .r:out-of-range { background-color: #aa0000; }
     }
@@ -2050,8 +2052,12 @@ fn FormAndRangePseudoProbe() -> MountResult<MountPlan> {
         <view>
             <form class="f" aria:label="PlainForm" />
             <view class="x" required={false} invalid={false} aria:label="NonFieldView" />
+            <view class="x" required={true} invalid={true} aria:label="NonFieldTrue" />
             <view class="r" role="slider" value="5" value-min="0" value-max="10" aria:label="InRangeSlider" />
             <view class="r" role="slider" value="15" value-min="0" value-max="10" aria:label="OutRangeSlider" />
+            <view class="r" role="meter" value="5" value-min="0" value-max="10" aria:label="MeterView" />
+            <view class="r" role="progressbar" value="5" value-min="0" value-max="10" aria:label="ProgressView" />
+            <view class="r" value="5" value-min="0" value-max="10" aria:label="PlainValueView" />
         </view>
     }
 }
@@ -2088,6 +2094,31 @@ fn in_range_form_gating_base_components_tokens_and_cascade_deactivation() {
         None,
         "non-field invalid=false must not match :valid"
     );
+    let nf_true = scene
+        .node(snap.find_label("NonFieldTrue").expect("NonFieldTrue").id())
+        .expect("nf_true")
+        .resolved_style();
+    assert_eq!(
+        nf_true.background(),
+        None,
+        "non-field required=true must not match :required"
+    );
+    assert_eq!(
+        nf_true.border_color(),
+        None,
+        "non-field invalid=true must not match :invalid"
+    );
+    for non_range in ["MeterView", "ProgressView", "PlainValueView"] {
+        assert_eq!(
+            scene
+                .node(snap.find_label(non_range).expect(non_range).id())
+                .expect(non_range)
+                .resolved_style()
+                .background(),
+            None,
+            "{non_range} must not match :in-range or :out-of-range"
+        );
+    }
     assert_eq!(
         scene
             .node(
@@ -2244,4 +2275,715 @@ fn in_range_form_gating_base_components_tokens_and_cascade_deactivation() {
     );
     assert_eq!(dy_ws.background(), st_ws.background());
     assert!((st_ws.opacity() - 0.5).abs() < 0.01 && (dy_ws.opacity() - 0.5).abs() < 0.01);
+}
+
+fn legacy_class(text: &'static str) -> zenui::view::ClassList {
+    zenui::view::ClassList::from_vec(zenui_style::parse_class_literal(text).expect("legacy class"))
+}
+
+#[component]
+fn MixedLegacyBorderOutlineFlexRevertProbe() -> MountResult<MountPlan> {
+    css! {
+        .host-no-border > view {
+            border: none;
+        }
+        .host-flex-none > view {
+            flex: none;
+        }
+        .host-revert-bg > view {
+            background-color: revert;
+        }
+    }
+    view! {
+        <view style="width: 200px; height: 100px">
+            <view class="host-no-border">
+                <view class={legacy_class("border")} aria:label="LegacyBorderBeatsLowerNone" />
+                <view class={legacy_class("border-t")} aria:label="LegacyBorderTBeatsLowerNone" />
+            </view>
+            <view class={legacy_class("border-0")} style="border-style: solid" aria:label="LegacyBorder0StyleSolid" />
+            <view class={legacy_class("border-2")} style="border-style: solid" aria:label="LegacyBorder2StyleSolid" />
+            <view class={legacy_class("border")} style="border-style: solid" aria:label="LegacyBorderTopStyleSolid" />
+            <view class={legacy_class("border-2")} style="border-style: none" aria:label="LegacyBorder2StyleNone" />
+            <view class={legacy_class("outline-0")} style="outline-style: solid" aria:label="LegacyOutline0StyleSolid" />
+            <view class={legacy_class("outline-2")} style="outline-style: solid" aria:label="LegacyOutline2StyleSolid" />
+            <view class={legacy_class("outline-2")} style="outline-style: none" aria:label="LegacyOutline2StyleNone" />
+            <view class="host-flex-none" style="display: flex; flex-direction: row; width: 200px; height: 20px">
+                <view class={legacy_class("flex-1")} aria:label="LegacyFlex1BeatsLowerNone" />
+            </view>
+            <view class={legacy_class("bg-danger p-4")} style="background-color: revert; padding: revert" aria:label="InlineRevertBeatsLegacy" />
+            <view class="host-revert-bg">
+                <view class={legacy_class("bg-danger")} aria:label="LowerRevertLosesToLegacy" />
+            </view>
+            <view class={legacy_class("bg-danger")} style="background-color: revert-layer" aria:label="InlineRevertLayerPreservesLegacy" />
+        </view>
+    }
+}
+
+#[test]
+fn mixed_legacy_border_outline_flex_and_revert_precedence_invariants() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <MixedLegacyBorderOutlineFlexRevertProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 400.0)).expect("scene");
+
+    let b_all = scene
+        .node(snap.find_label("LegacyBorderBeatsLowerNone").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(b_all.border_style(), zenui_style::BorderStyle::Solid);
+    assert_eq!(b_all.border_width(), Some(1.0));
+
+    let b_top = scene
+        .node(snap.find_label("LegacyBorderTBeatsLowerNone").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(b_top.border_style(), zenui_style::BorderStyle::Solid);
+
+    let b0 = scene
+        .node(snap.find_label("LegacyBorder0StyleSolid").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(b0.border_style(), zenui_style::BorderStyle::Solid);
+    assert_eq!(b0.border_width(), Some(0.0));
+
+    let b2 = scene
+        .node(snap.find_label("LegacyBorder2StyleSolid").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(b2.border_style(), zenui_style::BorderStyle::Solid);
+    assert_eq!(b2.border_width(), Some(2.0));
+
+    let b1_top = scene
+        .node(snap.find_label("LegacyBorderTopStyleSolid").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(b1_top.border_style(), zenui_style::BorderStyle::Solid);
+    assert_eq!(b1_top.border_width(), Some(1.0));
+
+    let b2_none = scene
+        .node(snap.find_label("LegacyBorder2StyleNone").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(b2_none.border_style(), zenui_style::BorderStyle::None);
+    assert_eq!(b2_none.border_width(), Some(0.0));
+
+    let o0 = scene
+        .node(snap.find_label("LegacyOutline0StyleSolid").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(o0.outline_width(), 0.0);
+
+    let o2 = scene
+        .node(snap.find_label("LegacyOutline2StyleSolid").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(o2.outline_width(), 2.0);
+
+    let o2_none = scene
+        .node(snap.find_label("LegacyOutline2StyleNone").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(o2_none.outline_width(), 0.0);
+
+    let flex1 = scene
+        .node(snap.find_label("LegacyFlex1BeatsLowerNone").unwrap().id())
+        .unwrap();
+    assert!(
+        (flex1.rect().width - 200.0).abs() < 0.5,
+        "legacy flex-1 must beat components flex: none and grow to 200px, got {}",
+        flex1.rect().width
+    );
+
+    let inline_rev = scene
+        .node(snap.find_label("InlineRevertBeatsLegacy").unwrap().id())
+        .unwrap();
+    assert_eq!(
+        inline_rev.resolved_style().background(),
+        Some(Color::Literal([0, 0, 0, 0])),
+        "inline background-color: revert must override legacy bg-danger to CSS initial transparent"
+    );
+    assert!(
+        inline_rev.rect().height < 1.0,
+        "inline padding: revert must clear legacy p-4 padding, got height {}",
+        inline_rev.rect().height
+    );
+
+    let lower_rev = scene
+        .node(snap.find_label("LowerRevertLosesToLegacy").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert!(
+        lower_rev.background().is_some()
+            && lower_rev.background() != Some(Color::Literal([0, 0, 0, 0])),
+        "components-origin background-color: revert must not override legacy utility bg-danger"
+    );
+
+    let inline_rl = scene
+        .node(
+            snap.find_label("InlineRevertLayerPreservesLegacy")
+                .unwrap()
+                .id(),
+        )
+        .unwrap()
+        .resolved_style();
+    assert!(
+        inline_rl.background().is_some()
+            && inline_rl.background() != Some(Color::Literal([0, 0, 0, 0])),
+        "inline background-color: revert-layer rolls back inline only and preserves legacy utility bg-danger"
+    );
+}
+
+#[test]
+fn iacvt_display_keeps_s01_flex_and_theme_radius_full_none_parity() {
+    use zenui_style::theme::Theme;
+    use zenui_style::token::{RadiusToken, RadiusValue, TokenId, TokenValue};
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            view! {
+                <view>
+                    <view
+                        aria:label="IacvtDisplayBox"
+                        style="display: var(--missing); gap: 10px; width: 200px"
+                    >
+                        <view aria:label="IacvtC1" style="width: 40px; height: 20px" />
+                        <view aria:label="IacvtC2" style="width: 40px; height: 20px" />
+                    </view>
+                    <view class="rounded-full w-20 h-20" aria:label="LegacyFull" />
+                    <view class="rounded-full bg-[#ffffff] w-20 h-20" aria:label="CascadeFull" />
+                    <view class="rounded-none w-20 h-20" aria:label="LegacyNone" />
+                    <view class="rounded-none bg-[#ffffff] w-20 h-20" aria:label="CascadeNone" />
+                </view>
+            }
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let mut theme = Theme::light();
+    theme
+        .set(
+            TokenId::Radius(RadiusToken::Full),
+            TokenValue::Radius(RadiusValue::Points(12)),
+        )
+        .expect("set full");
+    theme
+        .set(
+            TokenId::Radius(RadiusToken::None),
+            TokenValue::Radius(RadiusValue::Points(3)),
+        )
+        .expect("set none");
+    let env = SceneEnv::default().with_theme(theme);
+    let scene = Scene::build_with(&snap, vp(400.0, 400.0), &env, &InteractionPaths::default())
+        .expect("scene");
+
+    // IACVT `display: var(--missing)` resets to CSS initial `inline`, which S01 maps to default Flex (preserving `gap`).
+    let c1 = scene
+        .node(snap.find_label("IacvtC1").unwrap().id())
+        .unwrap()
+        .rect();
+    let c2 = scene
+        .node(snap.find_label("IacvtC2").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (c2.y - c1.bottom() - 10.0).abs() < 0.5,
+        "IACVT display must remain S01 flex with 10px gap, got c1={c1:?}, c2={c2:?}"
+    );
+
+    let (lf_rx, lf_ry) = scene
+        .node(snap.find_label("LegacyFull").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .effective_radii(80.0, 80.0);
+    let (cf_rx, cf_ry) = scene
+        .node(snap.find_label("CascadeFull").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .effective_radii(80.0, 80.0);
+    assert!((lf_rx - 12.0).abs() < 0.1 && (lf_ry - 12.0).abs() < 0.1);
+    assert!(
+        (cf_rx - 12.0).abs() < 0.1 && (cf_ry - 12.0).abs() < 0.1,
+        "cascade rounded-full must honor Theme RadiusToken::Full override (12px), got ({cf_rx}, {cf_ry})"
+    );
+
+    let (ln_rx, ln_ry) = scene
+        .node(snap.find_label("LegacyNone").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .effective_radii(80.0, 80.0);
+    let (cn_rx, cn_ry) = scene
+        .node(snap.find_label("CascadeNone").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .effective_radii(80.0, 80.0);
+    assert!((ln_rx - 3.0).abs() < 0.1 && (ln_ry - 3.0).abs() < 0.1);
+    assert!(
+        (cn_rx - 3.0).abs() < 0.1 && (cn_ry - 3.0).abs() < 0.1,
+        "cascade rounded-none must honor Theme RadiusToken::None override (3px), got ({cn_rx}, {cn_ry})"
+    );
+}
+
+#[test]
+fn singular_transform_and_overshoot_bezier_transitions_stay_continuous_and_clamp_overlay_opacity() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let singular_cls = signal("[transform:rotate(45deg)_scale(0,2)]".to_owned());
+            let overshoot_cls = signal("[transform:translateX(0px)]".to_owned());
+            let overlay_open = signal(false);
+            view! {
+                <view style="position: relative; width: 300px; height: 300px">
+                    <button aria:label="SingularToTx" on:click={move || singular_cls.set("[transform:translateX(10px)]".to_owned())}>"S1"</button>
+                    <button aria:label="SingularToTy" on:click={move || singular_cls.set("[transform:translateY(20px)]".to_owned())}>"S2"</button>
+                    <button aria:label="OvershootGo" on:click={move || overshoot_cls.set("[transform:translateX(100px)]".to_owned())}>"O1"</button>
+                    <button aria:label="OvershootBack" on:click={move || overshoot_cls.set("[transform:translateX(0px)]".to_owned())}>"O2"</button>
+                    <button aria:label="ToggleOverlay" on:click={move || overlay_open.set(!overlay_open.get())}>"Ov"</button>
+                    <view
+                        aria:label="SingularBox"
+                        class={singular_cls}
+                        style="position: absolute; left: 50px; top: 50px; width: 100px; height: 100px; transition-property: transform; transition-duration: 200ms; transition-timing-function: linear"
+                    />
+                    <view
+                        aria:label="OvershootBox"
+                        class={overshoot_cls}
+                        style="position: absolute; left: 0px; top: 0px; width: 40px; height: 40px; transition-property: transform; transition-duration: 200ms; transition-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1)"
+                    />
+                    <overlay
+                        aria:label="SpringOverlay"
+                        open={overlay_open}
+                        style="width: 60px; height: 40px; background-color: #224466; transition-property: opacity; transition-duration: 200ms; transition-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1)"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let snap0 = runtime.presentation().expect("snap0");
+    let sing_id = snap0.find_label("SingularBox").unwrap().id();
+    let over_id = snap0.find_label("OvershootBox").unwrap().id();
+    let ov_id = snap0.find_label("SpringOverlay").unwrap().id();
+
+    let s0 = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s0");
+    let sing_b0 = s0.node(sing_id).unwrap().paint_bounds();
+
+    // 1. Singular `rotate(45deg) scale(0, 2)` -> `translateX(10px)`: must stay continuous at t=0 and mid-flight retarget.
+    runtime.click_label("SingularToTx").expect("to tx");
+    let snap1 = runtime.presentation().expect("snap1");
+    let s1 = Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s1");
+    let sing_b1 = s1.node(sing_id).unwrap().paint_bounds();
+    assert!(
+        (sing_b1.width - sing_b0.width).abs() < 0.5
+            && (sing_b1.height - sing_b0.height).abs() < 0.5,
+        "singular transform must not jump at t=0: before={sing_b0:?}, frame0={sing_b1:?}"
+    );
+    cache.advance(std::time::Duration::from_millis(50));
+    runtime.click_label("SingularToTy").expect("retarget ty");
+    let snap1b = runtime.presentation().expect("snap1b");
+    let s1b =
+        Scene::build_cached(&snap1b, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s1b");
+    let sing_b1b = s1b.node(sing_id).unwrap().paint_bounds();
+    assert!(
+        (sing_b1b.width - sing_b0.width).abs() < 0.5
+            && (sing_b1b.height - sing_b0.height).abs() < 0.5,
+        "singular transform retarget at progress<0.5 must preserve nullspace matrix: before={sing_b0:?}, retarget={sing_b1b:?}"
+    );
+
+    // 2. Overshoot cubic-bezier(0.34, 1.56, 0.64, 1) must overshoot >100px at t=120ms and retarget continuously.
+    runtime.click_label("OvershootGo").expect("overshoot go");
+    let snap2 = runtime.presentation().expect("snap2");
+    Scene::build_cached(&snap2, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s2_start");
+    cache.advance(std::time::Duration::from_millis(120));
+    let s2_mid =
+        Scene::build_cached(&snap2, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s2_mid");
+    let ov_x_mid = s2_mid.node(over_id).unwrap().paint_bounds().x;
+    assert!(
+        ov_x_mid > 100.5,
+        "overshoot cubic-bezier must overshoot past 100px at t=120ms, got x={ov_x_mid}"
+    );
+    runtime
+        .click_label("OvershootBack")
+        .expect("overshoot back");
+    let snap2b = runtime.presentation().expect("snap2b");
+    let s2_retarget =
+        Scene::build_cached(&snap2b, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s2_ret");
+    let ov_x_ret = s2_retarget.node(over_id).unwrap().paint_bounds().x;
+    assert!(
+        (ov_x_ret - ov_x_mid).abs() < 0.5,
+        "retargeting mid-overshoot must remain continuous: before={ov_x_mid}, retarget={ov_x_ret}"
+    );
+
+    // 3. Overlay enter/exit with overshoot easing must clamp opacity strictly to [0.0, 1.0].
+    runtime.click_label("ToggleOverlay").expect("open ov");
+    let snap3 = runtime.presentation().expect("snap3");
+    Scene::build_cached(&snap3, vp(300.0, 300.0), &env, &paths, &mut cache).expect("ov_open0");
+    cache.advance(std::time::Duration::from_millis(120));
+    let s3_enter =
+        Scene::build_cached(&snap3, vp(300.0, 300.0), &env, &paths, &mut cache).expect("ov_enter");
+    let enter_op = s3_enter.node(ov_id).unwrap().resolved_style().opacity();
+    assert!(
+        (0.0..=1.0).contains(&enter_op),
+        "entering overlay opacity must be clamped to [0, 1], got {enter_op}"
+    );
+    cache.advance(std::time::Duration::from_millis(200));
+    Scene::build_cached(&snap3, vp(300.0, 300.0), &env, &paths, &mut cache).expect("ov_settled");
+    runtime.click_label("ToggleOverlay").expect("close ov");
+    let snap4 = runtime.presentation().expect("snap4");
+    Scene::build_cached(&snap4, vp(300.0, 300.0), &env, &paths, &mut cache).expect("ov_close0");
+    cache.advance(std::time::Duration::from_millis(120));
+    let s4_exit =
+        Scene::build_cached(&snap4, vp(300.0, 300.0), &env, &paths, &mut cache).expect("ov_exit");
+    assert!(s4_exit.exiting_overlay_roots().contains(&ov_id));
+    let mut pc = zenui_render::PaintCache::new();
+    let _ = pc.prepare(&s4_exit);
+    pc.commit();
+}
+
+#[test]
+fn conditional_overlay_exit_is_suppressed_when_ancestor_becomes_display_none() {
+    for simultaneous in [true, false] {
+        let mut runtime = Runtime::with_clock(FakeClock::new());
+        runtime
+            .mount(move || {
+                let show_overlay = signal(true);
+                let host_cls = signal("flex".to_owned());
+                view! {
+                    <view>
+                        <button aria:label="UnmountOverlay" on:click={move || show_overlay.set(false)}>"U"</button>
+                        <button aria:label="HideHost" on:click={move || host_cls.set("hidden".to_owned())}>"H"</button>
+                        <button
+                            aria:label="UnmountAndHide"
+                            on:click={move || {
+                                show_overlay.set(false);
+                                host_cls.set("hidden".to_owned());
+                            }}
+                        >"UH"</button>
+                        <view aria:label="OverlayHost" class={host_cls} style="width: 200px; height: 200px">
+                            <Show when={show_overlay}>
+                                <overlay
+                                    aria:label="CondOverlay"
+                                    open={true}
+                                    style="width: 80px; height: 40px; background-color: #123456; transition-property: opacity; transition-duration: 200ms"
+                                />
+                            </Show>
+                        </view>
+                    </view>
+                }
+            })
+            .expect("mount");
+
+        let mut cache = SceneCache::new();
+        let env = SceneEnv::default();
+        let paths = InteractionPaths::default();
+        let u0 = runtime.presentation_update().expect("u0");
+        let ov_id = u0.snapshot().find_label("CondOverlay").unwrap().id();
+        Scene::build_cached_with_delta(
+            u0.snapshot(),
+            u0.delta(),
+            vp(300.0, 300.0),
+            &env,
+            &paths,
+            &mut cache,
+        )
+        .expect("s0");
+
+        if simultaneous {
+            runtime.click_label("UnmountAndHide").expect("uh");
+            let u1 = runtime.presentation_update().expect("u1");
+            let s1 = Scene::build_cached_with_delta(
+                u1.snapshot(),
+                u1.delta(),
+                vp(300.0, 300.0),
+                &env,
+                &paths,
+                &mut cache,
+            )
+            .expect("s1");
+            assert!(
+                s1.exiting_overlay_roots().is_empty(),
+                "simultaneous unmount + ancestor display:none must not start overlay exit"
+            );
+            assert!(
+                !s1.is_animating(),
+                "simultaneous unmount + ancestor display:none must not animate"
+            );
+            assert!(
+                s1.exited_overlay_roots().contains(&ov_id),
+                "simultaneous unmount + ancestor display:none must report exited overlay root"
+            );
+        } else {
+            runtime.click_label("UnmountOverlay").expect("unmount");
+            let u1 = runtime.presentation_update().expect("u1");
+            let s1 = Scene::build_cached_with_delta(
+                u1.snapshot(),
+                u1.delta(),
+                vp(300.0, 300.0),
+                &env,
+                &paths,
+                &mut cache,
+            )
+            .expect("s1");
+            assert!(
+                s1.exiting_overlay_roots().contains(&ov_id),
+                "unmounting overlay while ancestor is visible must start exit"
+            );
+
+            cache.advance(std::time::Duration::from_millis(50));
+            runtime.click_label("HideHost").expect("hide host");
+            let u2 = runtime.presentation_update().expect("u2");
+            let s2 = Scene::build_cached_with_delta(
+                u2.snapshot(),
+                u2.delta(),
+                vp(300.0, 300.0),
+                &env,
+                &paths,
+                &mut cache,
+            )
+            .expect("s2");
+            assert!(
+                s2.exiting_overlay_roots().is_empty(),
+                "hiding ancestor mid-exit must immediately cancel ongoing overlay exit"
+            );
+            assert!(
+                !s2.is_animating(),
+                "hiding ancestor mid-exit must stop animating"
+            );
+            assert!(
+                s2.exited_overlay_roots().contains(&ov_id),
+                "hiding ancestor mid-exit must report exited overlay root"
+            );
+        }
+    }
+}
+
+#[test]
+fn transformed_overflow_hidden_clips_in_world_space_and_zero_font_size_preserves_zero() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            view! {
+                <view style="position: relative; width: 200px; height: 200px">
+                    <view
+                        aria:label="TransformedClipParent"
+                        style="position: absolute; left: 1000px; top: 0px; width: 100px; height: 100px; transform: translateX(-1000px); overflow: hidden"
+                    >
+                        <view
+                            aria:label="ClippedInnerRed"
+                            style="width: 100px; height: 100px; background-color: #ff0000"
+                        />
+                        <view
+                            aria:label="ClippedOutOfBounds"
+                            style="position: absolute; left: 150px; top: 0px; width: 40px; height: 40px; background-color: #0000ff"
+                        />
+                    </view>
+                    <text
+                        aria:label="ZeroFontText"
+                        style="font-size: 0px; line-height: 0"
+                    >"Zero"</text>
+                    <view
+                        aria:label="SpinDurOnly"
+                        class="animate-spin"
+                        style="--animate-spin: spin 500ms linear infinite; animation: var(--animate-spin); width: 20px; height: 20px"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(200.0, 200.0)).expect("scene");
+
+    let parent_id = snap.find_label("TransformedClipParent").unwrap().id();
+    let inner_id = snap.find_label("ClippedInnerRed").unwrap().id();
+    let outside_id = snap.find_label("ClippedOutOfBounds").unwrap().id();
+    let visible_ids: Vec<_> = scene.visible_elements().map(|e| e.id()).collect();
+    assert!(visible_ids.contains(&parent_id));
+    assert!(
+        visible_ids.contains(&inner_id),
+        "child inside transformed overflow:hidden shifted into viewport must be visible"
+    );
+    assert!(
+        !visible_ids.contains(&outside_id),
+        "child outside transformed overflow:hidden bounds must remain culled"
+    );
+    let mut paint_cache = zenui_render::PaintCache::new();
+    let paint_stats = paint_cache.prepare(&scene);
+    assert!(
+        paint_stats.damage_area() > 0,
+        "transformed clipped child shifted into viewport must produce non-empty paint damage"
+    );
+    paint_cache.commit();
+
+    let zero_style = scene
+        .node(snap.find_label("ZeroFontText").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(zero_style.font_size(), 0.0);
+    assert_eq!(zero_style.line_height(), 0.0);
+
+    // Verify `animate-spin` + inline `animation-duration: 500ms` preserves linear easing (quarter turn = 90deg at 125ms).
+    let spin_id = snap.find_label("SpinDurOnly").unwrap().id();
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    Scene::build_cached(&snap, vp(200.0, 200.0), &env, &paths, &mut cache).expect("spin0");
+    cache.advance(std::time::Duration::from_millis(125));
+    let s_quarter =
+        Scene::build_cached(&snap, vp(200.0, 200.0), &env, &paths, &mut cache).expect("spin125");
+    let pb = s_quarter.node(spin_id).unwrap().paint_bounds();
+    // At exactly 90deg (linear) a 20x20 square still has a 20x20 axis-aligned AABB (unlike ease's ~28x28 at ~38deg).
+    assert!(
+        (pb.width - 20.0).abs() < 2.5 && (pb.height - 20.0).abs() < 2.5,
+        "animate-spin with duration-only override must stay linear (90deg at quarter period), got AABB {pb:?}"
+    );
+}
+
+#[component]
+fn LifoInheritProbe() -> MountResult<MountPlan> {
+    css! {
+        .p-host {
+            cursor: pointer;
+            display: flex;
+        }
+        .p-host[data-grab="true"] {
+            cursor: grab;
+        }
+        .c-inherit {
+            cursor: inherit;
+            display: inherit;
+        }
+        .c-inherit[data-dim="true"] {
+            opacity: 0.5;
+        }
+    }
+    let show_d1 = signal(true);
+    let show_d2 = signal(true);
+    let show_parent = signal(false);
+    let show_child = signal(false);
+    let parent_grab = signal(false);
+    let child_dim = signal(false);
+    view! {
+        <view>
+            <button aria:label="MountParent" on:click={move || { show_d2.set(false); show_parent.set(true); }}>"P"</button>
+            <button aria:label="MountChild" on:click={move || { show_d1.set(false); show_child.set(true); }}>"C"</button>
+            <button
+                aria:label="UpdateBoth"
+                on:click={move || {
+                    parent_grab.set(true);
+                    child_dim.set(true);
+                }}
+            >"U"</button>
+            <Show when={show_d1}>
+                <view aria:label="Dummy1" />
+            </Show>
+            <Show when={show_d2}>
+                <view aria:label="Dummy2" />
+            </Show>
+            <Show when={show_parent}>
+                <view
+                    aria:label="InheritParent"
+                    class="p-host"
+                    data:grab={memo(move || if parent_grab.get() { "true".to_owned() } else { "false".to_owned() })}
+                >
+                    <Show when={show_child}>
+                        <view
+                            aria:label="InheritChild"
+                            class="c-inherit"
+                            data:dim={memo(move || if child_dim.get() { "true".to_owned() } else { "false".to_owned() })}
+                        />
+                    </Show>
+                </view>
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn incremental_cascade_delta_with_lifo_slot_reuse_resolves_parent_before_child_for_inherit() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <LifoInheritProbe /> })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let u0 = runtime.presentation_update().expect("u0");
+    Scene::build_cached_with_delta(
+        u0.snapshot(),
+        u0.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s0");
+
+    runtime.click_label("MountParent").expect("mount parent");
+    let u1 = runtime.presentation_update().expect("u1");
+    Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s1");
+
+    // Variant A: insert Child with `cursor: inherit; display: inherit` under Parent (reusing earlier slot!).
+    runtime.click_label("MountChild").expect("mount child");
+    let u2 = runtime.presentation_update().expect("u2");
+    let parent_el = u2.snapshot().find_label("InheritParent").unwrap();
+    let child_el = u2.snapshot().find_label("InheritChild").unwrap();
+    assert!(
+        child_el.key() < parent_el.key(),
+        "LIFO slot reuse must assign child.key() ({:?}) < parent.key() ({:?})",
+        child_el.key(),
+        parent_el.key()
+    );
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s2 incremental insert must succeed");
+    let s2_fresh = Scene::build(u2.snapshot(), vp(300.0, 200.0)).expect("s2_fresh");
+    assert_eq!(
+        s2.node(child_el.id()).unwrap().cursor(),
+        zenui_style::Cursor::Pointer
+    );
+    assert_eq!(
+        s2.node(child_el.id()).unwrap().cursor(),
+        s2_fresh.node(child_el.id()).unwrap().cursor()
+    );
+
+    // Variant B: simultaneously update Parent and Child when child.key() < parent.key().
+    runtime.click_label("UpdateBoth").expect("update both");
+    let u3 = runtime.presentation_update().expect("u3");
+    let s3 = Scene::build_cached_with_delta(
+        u3.snapshot(),
+        u3.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s3 incremental update must succeed");
+    let s3_fresh = Scene::build(u3.snapshot(), vp(300.0, 200.0)).expect("s3_fresh");
+    assert_eq!(
+        s3.node(child_el.id()).unwrap().cursor(),
+        zenui_style::Cursor::Grab
+    );
+    assert_eq!(
+        s3.node(child_el.id()).unwrap().cursor(),
+        s3_fresh.node(child_el.id()).unwrap().cursor()
+    );
+    assert!((s3.node(child_el.id()).unwrap().resolved_style().opacity() - 0.5).abs() < 0.01);
 }

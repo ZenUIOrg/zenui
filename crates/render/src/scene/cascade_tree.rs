@@ -626,16 +626,19 @@ fn compute_pseudo_states(
         )
     );
     match sem.state(SnapshotState::Required) {
-        Some(true) => flags = flags.union(PseudoStateFlags::REQUIRED),
+        Some(true) if is_form_field => flags = flags.union(PseudoStateFlags::REQUIRED),
         Some(false) | None if is_form_field => flags = flags.union(PseudoStateFlags::OPTIONAL),
-        Some(false) | None => {}
+        _ => {}
     }
     match sem.state(SnapshotState::Invalid) {
-        Some(true) => flags = flags.union(PseudoStateFlags::INVALID),
+        Some(true) if is_form_field => flags = flags.union(PseudoStateFlags::INVALID),
         Some(false) | None if is_form_field => flags = flags.union(PseudoStateFlags::VALID),
-        Some(false) | None => {}
+        _ => {}
     }
-    if let Some(range) = sem.value_range()
+    let is_range_field = matches!(vocab_intrinsic, Some(VocabIntrinsic::TextInput))
+        || matches!(role, Some(Role::Slider));
+    if is_range_field
+        && let Some(range) = sem.value_range()
         && (range.min().is_some() || range.max().is_some())
         && let Some(val) = element
             .text_value()

@@ -98,7 +98,7 @@ impl RuntimeClassCache {
             }
         };
         let sheet =
-            Sheet::try_intern_compiled_class_with(&refs, || Ok::<_, Infallible>(lowered.sheet))
+            Sheet::try_intern_lowered_class_with(&refs, || Ok::<_, Infallible>(lowered.sheet))
                 .expect("infallible closure")
                 .map_err(|_| {
                     StyleMountError::Capacity(
@@ -285,6 +285,8 @@ pub(crate) fn element_style_set_overflow(
     attrs: &[SnapshotAttr],
     style_set: StyleSet,
     inline_decls: &[InlineDecl],
+    legacy_has_ox: bool,
+    legacy_has_oy: bool,
 ) -> (Option<OverflowVal>, Option<OverflowVal>) {
     if !style_set.has_compiled_cascade() && inline_decls.is_empty() {
         return (None, None);
@@ -328,13 +330,14 @@ pub(crate) fn element_style_set_overflow(
     ) else {
         return (None, None);
     };
-    let ox = out
-        .written
-        .contains(StandardProperty::OverflowX)
+    let apply_axis = |prop: StandardProperty, has_legacy: bool| {
+        out.reverted_utilities_or_above.contains(prop)
+            || (out.written.contains(prop)
+                && (!has_legacy || out.written_utilities_or_above.contains(prop)))
+    };
+    let ox = apply_axis(StandardProperty::OverflowX, legacy_has_ox)
         .then_some(out.style.layout.overflow_x);
-    let oy = out
-        .written
-        .contains(StandardProperty::OverflowY)
+    let oy = apply_axis(StandardProperty::OverflowY, legacy_has_oy)
         .then_some(out.style.layout.overflow_y);
     (ox, oy)
 }
@@ -683,13 +686,13 @@ mod tests {
             assert!(!guard.entries.contains_key(&canonical2));
         });
 
-        // 全局 COMPILED_CLASS_SHEETS 探针：若未入池，闭包将被执行并返回 Err("miss")（对全局池零写入）。
-        let probe1 = Sheet::try_intern_compiled_class_with(&["sentinel-bad-alpha-9182"], || {
+        // 全局 LOWERED_CLASS_SHEETS 探针：若未入池，闭包将被执行并返回 Err("miss")（对全局池零写入）。
+        let probe1 = Sheet::try_intern_lowered_class_with(&["sentinel-bad-alpha-9182"], || {
             Err::<CompiledSheet, _>("miss")
         });
         assert!(matches!(probe1, Err("miss")));
         let probe2 =
-            Sheet::try_intern_compiled_class_with(&["p-4", "sentinel-bad-beta-9183"], || {
+            Sheet::try_intern_lowered_class_with(&["p-4", "sentinel-bad-beta-9183"], || {
                 Err::<CompiledSheet, _>("miss")
             });
         assert!(matches!(probe2, Err("miss")));
@@ -758,9 +761,9 @@ mod tests {
     fn caller_static_class_beats_child_root_dynamic_class_on_mount_and_refresh() {
         let mut runtime = Runtime::with_clock(FakeClock::new());
         let caller_sheet = Sheet::try_intern_compiled_class(
-            &["bg-red-500"],
+            &["z-caller-static-probe"],
             CompiledSheet::parse_css(
-                ".bg-red-500 { background-color: rgb(255, 0, 0); }",
+                ".z-caller-static-probe { background-color: rgb(255, 0, 0); }",
                 CapabilityMatrix::CURRENT,
             )
             .expect("caller css"),

@@ -75,6 +75,54 @@ pub(super) struct NodeMeta {
     pub(super) size_context: SizeContext,
 }
 
+impl NodeMeta {
+    fn element_skeleton(
+        id: NodeId,
+        intrinsic: Intrinsic,
+        logical_parent: Option<PresentationKey>,
+        child_keys: Vec<PresentationKey>,
+        size_context: SizeContext,
+    ) -> Self {
+        Self {
+            kind: Kind::Element(id),
+            intrinsic: Some(intrinsic),
+            style: None,
+            text: None,
+            resolved: None,
+            cascade_transform: None,
+            logical_parent,
+            icon: None,
+            image: None,
+            cursor: None,
+            cursor_control: false,
+            slide: None,
+            hit_transparent: false,
+            child_keys,
+            size_context,
+        }
+    }
+
+    fn text_leaf(context: TextContext, size_context: SizeContext) -> Self {
+        Self {
+            kind: Kind::Text,
+            intrinsic: None,
+            style: None,
+            text: Some(context),
+            resolved: None,
+            cascade_transform: None,
+            logical_parent: None,
+            icon: None,
+            image: None,
+            cursor: None,
+            cursor_control: false,
+            slide: None,
+            hit_transparent: false,
+            child_keys: Vec::new(),
+            size_context,
+        }
+    }
+}
+
 /// 一棵树的保留布局状态；随 `SceneCache` 与窗口树同生共死。
 pub(super) struct RetainedLayout {
     /// 这份状态对应的已应用快照根；相等性用 `Arc` 快路径。
@@ -535,7 +583,7 @@ impl RetainedLayout {
                 meta.text = Some(desired);
             }
         }
-        if text_style_changed {
+        if text_style_changed || self.cascade.is_active() {
             self.refresh_text_children(element, fresh.resolved, invalidated)?;
         }
         if let Some(meta) = self.meta.get_mut(&node) {
@@ -762,30 +810,57 @@ impl RetainedLayout {
             };
             match node {
                 SnapshotNode::Element(element) => {
-                    let mut layout_changed = match self.compare_element(
-                        snapshot,
-                        viewport,
-                        env,
-                        paths,
-                        &index,
-                        &cascade_env,
-                        key,
-                        element,
-                    )? {
-                        Some(changed) => changed,
-                        None => return Ok(None),
-                    };
-                    if self.meta.get(&self.nodes[&key]).is_some_and(|meta| {
-                        meta.child_keys
-                            != element
-                                .children()
-                                .map(SnapshotNode::key)
-                                .collect::<Vec<_>>()
-                    }) {
-                        layout_changed = true;
-                    }
-                    if layout_changed {
-                        dirty.insert(key);
+                    if self.cascade.is_active() {
+                        // 级联激活时由下方 `refresh_all_top_down` 按严格自顶向下树序一次性解析全树，
+                        // 此处仅做 intrinsic 兼容性校验、逻辑父指针更新与子序变化探测，避免按键序提前
+                        // 解析子元素时读到过期/空 `parent_computed`。
+                        let tnode = self.nodes[&key];
+                        let intrinsic = Intrinsic::from_tag(element.tag()).ok_or_else(|| {
+                            SceneError::UnsupportedTag {
+                                node: element.id(),
+                                tag: element.tag(),
+                            }
+                        })?;
+                        let meta = self.meta.get_mut(&tnode).expect("a retained element node");
+                        if meta.intrinsic != Some(intrinsic) {
+                            return Ok(None);
+                        }
+                        meta.logical_parent = index.parent(key);
+                        if meta.child_keys.len() != element.child_count()
+                            || meta
+                                .child_keys
+                                .iter()
+                                .copied()
+                                .ne(element.children().map(SnapshotNode::key))
+                        {
+                            dirty.insert(key);
+                        }
+                    } else {
+                        let mut layout_changed = match self.compare_element(
+                            snapshot,
+                            viewport,
+                            env,
+                            paths,
+                            &index,
+                            &cascade_env,
+                            key,
+                            element,
+                        )? {
+                            Some(changed) => changed,
+                            None => return Ok(None),
+                        };
+                        if self.meta.get(&self.nodes[&key]).is_some_and(|meta| {
+                            meta.child_keys
+                                != element
+                                    .children()
+                                    .map(SnapshotNode::key)
+                                    .collect::<Vec<_>>()
+                        }) {
+                            layout_changed = true;
+                        }
+                        if layout_changed {
+                            dirty.insert(key);
+                        }
                     }
                 }
                 SnapshotNode::Text(text) => texts.push((key, text.text().to_owned())),
@@ -962,55 +1037,37 @@ impl RetainedLayout {
         created: &mut u64,
     ) -> Result<(), SceneError> {
         let tnode = self.nodes[&key];
-        let meta = self.meta.get(&tnode).expect("a retained element node");
-        let desired_style = meta.style.clone().expect("an element has a style");
-        let desired_text = meta.text.clone();
-        let text_style = meta
-            .resolved
-            .expect("an element has a resolved style")
-            .text_style();
-        if self.tree.style(tnode).map_err(layout_error)? != &desired_style {
-            self.tree
-                .set_style(tnode, desired_style)
-                .map_err(layout_error)?;
-            invalidate(&self.tree, self.root, tnode, invalidated);
-        }
-        let current = self.tree.get_node_context(tnode);
-        let context_changed = match (&current, &desired_text) {
-            (Some(current), Some(desired)) => {
-                current.text != desired.text || current.style != desired.style
-            }
-            (None, None) => false,
-            _ => true,
-        };
-        if context_changed {
-            self.tree
-                .set_node_context(tnode, desired_text)
-                .map_err(layout_error)?;
-            invalidate(&self.tree, self.root, tnode, invalidated);
-        }
-        for child in element.children() {
-            let SnapshotNode::Text(text) = child else {
-                continue;
-            };
-            let Some(&child_node) = self.nodes.get(&text.key()) else {
-                continue;
-            };
-            let desired = TextContext::new(text.text().to_owned(), text_style);
-            let current = self.tree.get_node_context(child_node);
-            let equal = current.is_some_and(|context| {
-                context.text == desired.text && context.style == desired.style
-            });
-            if !equal {
+        // 级联激活时仅同步节点骨架与子序；完整样式与文本上下文由随后的 `refresh_all_top_down` 统一写入。
+        let text_style = if self.cascade.is_active() {
+            TextStyle::DEFAULT
+        } else {
+            let meta = self.meta.get(&tnode).expect("a retained element node");
+            let desired_style = meta.style.clone().expect("an element has a style");
+            let desired_text = meta.text.clone();
+            let resolved = meta.resolved.expect("an element has a resolved style");
+            if self.tree.style(tnode).map_err(layout_error)? != &desired_style {
                 self.tree
-                    .set_node_context(child_node, Some(desired.clone()))
+                    .set_style(tnode, desired_style)
                     .map_err(layout_error)?;
-                invalidate(&self.tree, self.root, child_node, invalidated);
+                invalidate(&self.tree, self.root, tnode, invalidated);
             }
-            if let Some(meta) = self.meta.get_mut(&child_node) {
-                meta.text = Some(desired);
+            let current = self.tree.get_node_context(tnode);
+            let context_changed = match (&current, &desired_text) {
+                (Some(current), Some(desired)) => {
+                    current.text != desired.text || current.style != desired.style
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            if context_changed {
+                self.tree
+                    .set_node_context(tnode, desired_text)
+                    .map_err(layout_error)?;
+                invalidate(&self.tree, self.root, tnode, invalidated);
             }
-        }
+            self.refresh_text_children(element, resolved, invalidated)?;
+            resolved.text_style()
+        };
         let mut children = Vec::with_capacity(element.child_count());
         for child in element.children() {
             let child_key = child.key();
@@ -1074,6 +1131,9 @@ impl RetainedLayout {
     }
 
     /// 从新快照重新创建一个插入子树；每个新节点计入重算数。
+    ///
+    /// 当 `self.cascade.is_active()` 为真时仅构建 Taffy 骨架与基础元数据，
+    /// 把样式解析推迟到随后的自顶向下全树刷新，避免子元素先于父元素求值时读到空 `parent_computed`。
     #[allow(clippy::too_many_arguments)]
     fn create_node(
         &mut self,
@@ -1087,40 +1147,67 @@ impl RetainedLayout {
         parent_text: TextStyle,
         created: &mut u64,
     ) -> Result<TaffyNodeId, SceneError> {
+        let skeleton = self.cascade.is_active();
+        let viewport_size = SizeContext::viewport(viewport.width(), viewport.height());
         match node {
             SnapshotNode::Element(element) => {
-                let size = self.size_context_for(index, element.key(), viewport);
-                let parent_computed = index
-                    .parent(element.key())
-                    .and_then(|pk| self.cascade.computed(pk));
-                let layout = element_layout(
-                    snapshot,
-                    env,
-                    paths,
-                    element,
-                    false,
-                    size,
-                    &self.cascade,
-                    cascade_env,
-                    parent_computed,
-                    self.tree.calcs_mut(),
-                )?;
-                if let Some(computed) = layout.cascade_computed {
-                    self.cascade
-                        .set_computed(element.key(), computed, layout.resolved.container());
-                }
-                let made = match layout.intrinsic {
+                let (intrinsic, style, child_text_style, display_text, full_layout, size) =
+                    if skeleton {
+                        let intrinsic = Intrinsic::from_tag(element.tag()).ok_or_else(|| {
+                            SceneError::UnsupportedTag {
+                                node: element.id(),
+                                tag: element.tag(),
+                            }
+                        })?;
+                        (
+                            intrinsic,
+                            Style::DEFAULT,
+                            TextStyle::DEFAULT,
+                            (intrinsic == Intrinsic::TextInput).then(String::new),
+                            None,
+                            viewport_size,
+                        )
+                    } else {
+                        let size = self.size_context_for(index, element.key(), viewport);
+                        let parent_computed = index
+                            .parent(element.key())
+                            .and_then(|pk| self.cascade.computed(pk));
+                        let layout = element_layout(
+                            snapshot,
+                            env,
+                            paths,
+                            element,
+                            false,
+                            size,
+                            &self.cascade,
+                            cascade_env,
+                            parent_computed,
+                            self.tree.calcs_mut(),
+                        )?;
+                        let intrinsic = layout.intrinsic;
+                        let style = layout.style.clone();
+                        let child_text_style = layout.resolved.text_style();
+                        let display_text = layout.display_text.clone();
+                        (
+                            intrinsic,
+                            style,
+                            child_text_style,
+                            display_text,
+                            Some(layout),
+                            size,
+                        )
+                    };
+                let made = match intrinsic {
                     Intrinsic::TextInput => {
-                        let display = layout.display_text.clone().unwrap_or_default();
-                        let context = TextContext::new(display, layout.resolved.text_style());
+                        let context =
+                            TextContext::new(display_text.unwrap_or_default(), child_text_style);
                         self.tree
-                            .new_leaf_with_context(layout.style.clone(), context)
+                            .new_leaf_with_context(style, context)
                             .map_err(layout_error)?
                     }
-                    Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => self
-                        .tree
-                        .new_leaf(layout.style.clone())
-                        .map_err(layout_error)?,
+                    Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => {
+                        self.tree.new_leaf(style).map_err(layout_error)?
+                    }
                     Intrinsic::Button
                     | Intrinsic::Text
                     | Intrinsic::View
@@ -1136,53 +1223,71 @@ impl RetainedLayout {
                                 index,
                                 cascade_env,
                                 child,
-                                layout.resolved.text_style(),
+                                child_text_style,
                                 created,
                             )?;
-                            if matches!(child, SnapshotNode::Element(element) if is_overlay_element(element))
+                            if matches!(child, SnapshotNode::Element(el) if is_overlay_element(el))
                             {
                                 continue;
                             }
                             children.push(made);
                         }
                         self.tree
-                            .new_with_children(layout.style.clone(), &children)
+                            .new_with_children(style, &children)
                             .map_err(layout_error)?
                     }
                 };
                 *created += 1;
                 let key = element.key();
-                if layout.intrinsic == Intrinsic::Overlay {
+                if intrinsic == Intrinsic::Overlay {
                     self.overlays.push(OverlayRoot { key, node: made });
                 }
-                let text = layout
-                    .display_text
-                    .map(|display| TextContext::new(display, layout.resolved.text_style()));
+                let child_keys: Vec<PresentationKey> =
+                    element.children().map(SnapshotNode::key).collect();
+                let meta = match full_layout {
+                    Some(layout) => {
+                        let text = layout
+                            .display_text
+                            .map(|display| TextContext::new(display, layout.resolved.text_style()));
+                        NodeMeta {
+                            kind: Kind::Element(element.id()),
+                            intrinsic: Some(layout.intrinsic),
+                            style: Some(layout.style),
+                            text,
+                            resolved: Some(layout.resolved),
+                            cascade_transform: layout.cascade_transform,
+                            logical_parent: index.parent(key),
+                            icon: layout.icon,
+                            image: layout.image,
+                            cursor: layout.cursor,
+                            cursor_control: layout.cursor_control,
+                            slide: layout.slide,
+                            hit_transparent: layout.hit_transparent,
+                            child_keys,
+                            size_context: size,
+                        }
+                    }
+                    None => NodeMeta::element_skeleton(
+                        element.id(),
+                        intrinsic,
+                        index.parent(key),
+                        child_keys,
+                        size,
+                    ),
+                };
                 self.nodes.insert(key, made);
-                self.meta.insert(
-                    made,
-                    NodeMeta {
-                        kind: Kind::Element(element.id()),
-                        intrinsic: Some(layout.intrinsic),
-                        style: Some(layout.style),
-                        text,
-                        resolved: Some(layout.resolved),
-                        cascade_transform: layout.cascade_transform,
-                        logical_parent: index.parent(key),
-                        icon: layout.icon,
-                        image: layout.image,
-                        cursor: layout.cursor,
-                        cursor_control: layout.cursor_control,
-                        slide: layout.slide,
-                        hit_transparent: layout.hit_transparent,
-                        child_keys: element.children().map(SnapshotNode::key).collect(),
-                        size_context: size,
-                    },
-                );
+                self.meta.insert(made, meta);
                 Ok(made)
             }
             SnapshotNode::Text(text) => {
-                let context = TextContext::new(text.text().to_owned(), parent_text);
+                let context = TextContext::new(
+                    text.text().to_owned(),
+                    if skeleton {
+                        TextStyle::DEFAULT
+                    } else {
+                        parent_text
+                    },
+                );
                 let made = self
                     .tree
                     .new_leaf_with_context(text_leaf_style(), context.clone())
@@ -1190,26 +1295,8 @@ impl RetainedLayout {
                 *created += 1;
                 let key = text.key();
                 self.nodes.insert(key, made);
-                self.meta.insert(
-                    made,
-                    NodeMeta {
-                        kind: Kind::Text,
-                        intrinsic: None,
-                        style: None,
-                        text: Some(context),
-                        resolved: None,
-                        cascade_transform: None,
-                        logical_parent: None,
-                        icon: None,
-                        image: None,
-                        cursor: None,
-                        cursor_control: false,
-                        slide: None,
-                        hit_transparent: false,
-                        child_keys: Vec::new(),
-                        size_context: SizeContext::viewport(viewport.width(), viewport.height()),
-                    },
-                );
+                self.meta
+                    .insert(made, NodeMeta::text_leaf(context, viewport_size));
                 Ok(made)
             }
         }
@@ -1254,6 +1341,27 @@ impl RetainedLayout {
     pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
         self.element_node(id)
             .is_some_and(|node| self.is_node_in_display_none_subtree(node))
+    }
+
+    /// 返回给定元素沿逻辑父链向上的全部祖先元素 ID（不含自身）。
+    pub(super) fn logical_ancestors(&self, id: NodeId) -> Vec<NodeId> {
+        let mut ancestors = Vec::new();
+        let Some(mut node) = self.element_node(id) else {
+            return ancestors;
+        };
+        while let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) {
+            let Some(&parent_node) = self.nodes.get(&parent_key) else {
+                break;
+            };
+            if parent_node == self.root {
+                break;
+            }
+            if let Some(Kind::Element(parent_id)) = self.meta.get(&parent_node).map(|m| m.kind) {
+                ancestors.push(parent_id);
+            }
+            node = parent_node;
+        }
+        ancestors
     }
 
     /// 一个元素样式解析时的尺寸环境。
@@ -1338,14 +1446,23 @@ impl super::SceneCache {
         {
             if state.snapshot.revision() == snapshot.revision() {
                 if state.snapshot == *snapshot {
-                    let nodes = state.refresh(snapshot, viewport, env, paths, &mut self.shaper)?;
-                    return Ok(super::LayoutStats::incremental(nodes));
+                    return match state.refresh(snapshot, viewport, env, paths, &mut self.shaper) {
+                        Ok(nodes) => Ok(super::LayoutStats::incremental(nodes)),
+                        Err(err) => {
+                            self.layout = None;
+                            Err(err)
+                        }
+                    };
                 }
-            } else if let Some(delta) = delta
-                && let Some(nodes) =
-                    state.try_apply(snapshot, delta, viewport, env, paths, &mut self.shaper)?
-            {
-                return Ok(super::LayoutStats::incremental(nodes));
+            } else if let Some(delta) = delta {
+                match state.try_apply(snapshot, delta, viewport, env, paths, &mut self.shaper) {
+                    Ok(Some(nodes)) => return Ok(super::LayoutStats::incremental(nodes)),
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.layout = None;
+                        return Err(err);
+                    }
+                }
             }
         }
         let (state, nodes) =

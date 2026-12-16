@@ -907,4 +907,159 @@ fn theme_explicit_overrides_project_into_cascade_theme_vars_without_altering_def
     assert_eq!(lookup(&custom_vars, "--text-base"), Some("18px"));
     assert_eq!(lookup(&custom_vars, "--spacing"), Some("8px"));
     assert_eq!(lookup(&custom_vars, "--radius-lg"), None);
+
+    let mut rad_override = crate::theme::Theme::light();
+    rad_override
+        .set(
+            TokenId::Radius(RadiusToken::None),
+            TokenValue::Radius(RadiusValue::Points(4)),
+        )
+        .expect("set radius none");
+    rad_override
+        .set(
+            TokenId::Radius(RadiusToken::Full),
+            TokenValue::Radius(RadiusValue::Points(12)),
+        )
+        .expect("set radius full");
+    rad_override
+        .set(
+            TokenId::Radius(RadiusToken::Medium),
+            TokenValue::Radius(RadiusValue::Full),
+        )
+        .expect("set radius md full");
+    let rad_vars = rad_override.to_cascade_theme_vars();
+    assert_eq!(lookup(&rad_vars, "--radius-none"), Some("4px"));
+    assert_eq!(lookup(&rad_vars, "--radius-full"), Some("12px"));
+    assert_eq!(
+        lookup(&rad_vars, "--radius-md"),
+        Some("calc(infinity * 1px)")
+    );
+}
+
+#[test]
+fn current_cursor_inherit_and_unset_reject_full_cascade_parent_url_cursor() {
+    let full_env = Environment::full_cascade();
+    let parent_sheet = CompiledSheet::parse_css(
+        r#".p { cursor: url("a.png"), pointer; }"#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("full parse");
+    let parent_layers = StyleLayers {
+        base: &[],
+        components: &[&parent_sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let parent_out = Resolve::resolve_layers_with_written(
+        &parent_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("p")),
+        &Inherited::default(),
+        None,
+        &full_env,
+    )
+    .expect("parent full resolve");
+    assert_eq!(parent_out.style.props.cursor, super::CursorVal::Pointer);
+
+    let current_env = Environment::new();
+    let child_inherited = Inherited::from_parent(&parent_out.style);
+    for decl in [".c { cursor: inherit; }", ".c { cursor: unset; }"] {
+        let child_sheet =
+            CompiledSheet::parse_css(decl, CapabilityMatrix::CURRENT).expect("child parse");
+        let child_layers = StyleLayers {
+            base: &[],
+            components: &[&child_sheet],
+            utilities: &[],
+            inline: &[],
+        };
+        let err = Resolve::resolve_layers_with_written(
+            &child_layers,
+            &Facts::standalone(NodeFacts::new("div").with_class("c")),
+            &child_inherited,
+            Some(&parent_out.style),
+            &current_env,
+        )
+        .expect_err("CURRENT must reject inheriting a FULL_CASCADE url() cursor");
+        assert!(
+            matches!(err, super::ResolveError::Capability(_)),
+            "expected CapabilityError for `{decl}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn compiled_class_sheet_interner_isolates_distinct_sheets_and_lowered_tailwind_pool() {
+    let sheet_a =
+        CompiledSheet::parse_css(".r3-iso-card { opacity: 0.25; }", CapabilityMatrix::CURRENT)
+            .expect("sheet_a");
+    let sheet_b =
+        CompiledSheet::parse_css(".r3-iso-card { opacity: 0.75; }", CapabilityMatrix::CURRENT)
+            .expect("sheet_b");
+    let a = Sheet::try_intern_compiled_class(&["r3-iso-card"], sheet_a).expect("intern a");
+    let b = Sheet::try_intern_compiled_class(&["r3-iso-card"], sheet_b).expect("intern b");
+    assert!(
+        !std::ptr::eq(a, b),
+        "distinct compiled sheets sharing a token must not alias"
+    );
+    let env = Environment::new();
+    let resolve_op = |sheet: &'static Sheet| {
+        let compiled = sheet.try_compiled_ref().expect("ok").expect("compiled");
+        let layers = StyleLayers {
+            base: &[],
+            components: &[compiled],
+            utilities: &[],
+            inline: &[],
+        };
+        Resolve::resolve_layers_with_written(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class("r3-iso-card")),
+            &Inherited::default(),
+            None,
+            &env,
+        )
+        .expect("resolve")
+        .style
+        .paint
+        .opacity
+        .to_f32()
+    };
+    assert!((resolve_op(a) - 0.25).abs() < 0.01);
+    assert!((resolve_op(b) - 0.75).abs() < 0.01);
+
+    let custom_bg =
+        CompiledSheet::parse_css(".bg-red-500 { opacity: 0.2; }", CapabilityMatrix::CURRENT)
+            .expect("custom bg");
+    let custom_sheet =
+        Sheet::try_intern_compiled_class(&["bg-red-500"], custom_bg).expect("intern custom bg");
+    let lowered_sheet = Sheet::try_intern_lowered_class_with(&["bg-red-500"], || {
+        CompiledSheet::parse_css(
+            ".bg-red-500 { background-color: #ef4444; }",
+            CapabilityMatrix::CURRENT,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .expect("compile lowered bg")
+    .expect("intern lowered bg");
+    assert!(
+        !std::ptr::eq(custom_sheet, lowered_sheet),
+        "direct compiled class sheet must not poison the lowered Tailwind pool"
+    );
+}
+
+#[test]
+fn current_rejects_standalone_svg_or_decoration_transition_targets_while_allowing_tailwind_colors()
+{
+    for prop in ["fill", "stroke", "text-decoration-color"] {
+        let css = format!(".t {{ transition-property: {prop}; }}");
+        let err = CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT)
+            .expect_err("standalone deferred target must fail in CURRENT");
+        assert!(
+            err.to_string().contains("S06"),
+            "expected S06 deferred diagnostic for `{prop}`, got {err}"
+        );
+    }
+    let tw_colors = ".t { transition-property: color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to; }";
+    assert!(
+        CompiledSheet::parse_css(tw_colors, CapabilityMatrix::CURRENT).is_ok(),
+        "Tailwind transition-colors companion list must remain accepted in CURRENT"
+    );
 }

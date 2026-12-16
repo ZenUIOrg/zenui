@@ -237,6 +237,7 @@ fn emit(
         Point::ZERO,
         None,
         viewport_rect,
+        viewport_rect,
         Cursor::Default,
         false,
         PaintMatrix::IDENTITY,
@@ -266,7 +267,7 @@ fn emit(
     scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
     // 退出记录来自本帧仍打开的 overlay 绘制记录；先保留再追加退出条目，
     // 退出条目只有绘制载荷，不进入元素、命中或辅助功能树。
-    motion.retain(&scene);
+    motion.retain(&scene, layout);
     motion.append_exits(&mut scene);
     motion.finish(&mut scene);
     if !snapshot.row_bands().is_empty() {
@@ -382,6 +383,7 @@ impl Emitter<'_> {
         content_origin: Point,
         parent: Option<NodeId>,
         clip: Rect,
+        paint_clip: Rect,
         inherited_cursor: Cursor,
         inherited_disabled: bool,
         ancestor: PaintMatrix,
@@ -422,6 +424,7 @@ impl Emitter<'_> {
                     content_border_origin,
                     parent,
                     clip,
+                    paint_clip,
                     inherited_cursor,
                     inherited_disabled,
                     ancestor,
@@ -518,6 +521,21 @@ impl Emitter<'_> {
         let world = ancestor
             .then(own)
             .then(PaintMatrix::translate(translation.x, translation.y));
+        // 带变换的裁剪容器必须在世界绘制坐标下求值自身 padding box，避免把变换后的后代拿去与
+        // 未变换布局坐标里的 `content_clip` 比较而错误剔除或裁掉内容。
+        let content_paint_clip = if has_transform {
+            let content_padding_box = Rect::new(
+                content_rect.x + layout.border.left,
+                content_rect.y + layout.border.top,
+                (content_rect.width - layout.border.left - layout.border.right).max(0.0),
+                (content_rect.height - layout.border.top - layout.border.bottom).max(0.0),
+            );
+            content_clip_for_box(world.map_rect(content_padding_box), resolved, paint_clip)
+        } else if paint_clip == clip {
+            content_clip
+        } else {
+            self::content_clip(rect, layout, resolved, paint_clip)
+        };
         let children = self.layout.tree.children(node).map_err(layout_error)?;
         // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
         let mut content_runs: Vec<TextRun> = Vec::new();
@@ -549,7 +567,7 @@ impl Emitter<'_> {
             );
             let child_visible = if has_transform {
                 intersects(child_rect, content_clip)
-                    || intersects(world.map_rect(child_content), clip)
+                    || intersects(world.map_rect(child_content), content_paint_clip)
             } else {
                 intersects(child_rect, content_clip)
             };
@@ -597,7 +615,7 @@ impl Emitter<'_> {
         let mut caret_stops = None;
         let mut word_ranges = None;
         let input_visible = if has_transform {
-            intersects(rect, clip) || intersects(world.map_rect(content_rect), clip)
+            intersects(rect, clip) || intersects(world.map_rect(content_rect), paint_clip)
         } else {
             intersects(rect, clip)
         };
@@ -790,7 +808,7 @@ impl Emitter<'_> {
             let transformed_rect = world.map_rect(content_rect);
             (viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip))
                 || (viewport_intersects(transformed_rect, self.viewport)
-                    && overlaps_clip(transformed_rect, clip))
+                    && overlaps_clip(transformed_rect, paint_clip))
         } else {
             viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip)
         };
@@ -798,7 +816,7 @@ impl Emitter<'_> {
             scene.paint.push(PaintEntry {
                 element: paint,
                 transform: world,
-                clip,
+                clip: paint_clip,
             });
             scene.visible.push((scene.elements.len() - 1) as u32);
         }
@@ -812,6 +830,7 @@ impl Emitter<'_> {
                 content_border_origin,
                 Some(id),
                 content_clip,
+                content_paint_clip,
                 cursor,
                 effective_disabled,
                 child_ancestor,
@@ -908,6 +927,7 @@ impl Emitter<'_> {
         parent_content_origin: Point,
         parent: Option<NodeId>,
         clip: Rect,
+        paint_clip: Rect,
         inherited_cursor: Cursor,
         inherited_disabled: bool,
         ancestor: PaintMatrix,
@@ -921,8 +941,15 @@ impl Emitter<'_> {
         if layer == SceneLayer::Content
             && let Some(id) = self.overlay_root_id(child)
         {
-            self.stacking
-                .defer(child, origin, content_origin, id, clip, ancestor);
+            self.stacking.defer(
+                child,
+                origin,
+                content_origin,
+                id,
+                clip,
+                paint_clip,
+                ancestor,
+            );
             return Ok(());
         }
         self.emit_node(
@@ -931,6 +958,7 @@ impl Emitter<'_> {
             content_origin,
             parent,
             clip,
+            paint_clip,
             inherited_cursor,
             inherited_disabled,
             ancestor,
@@ -1026,6 +1054,7 @@ impl Emitter<'_> {
                 content_origin,
                 None,
                 clip,
+                clip,
                 Cursor::Default,
                 false,
                 ancestor,
@@ -1060,6 +1089,7 @@ impl Emitter<'_> {
                 deferred.content_origin,
                 deferred.parent,
                 deferred.clip,
+                deferred.paint_clip,
                 Cursor::Default,
                 false,
                 deferred.ancestor,
@@ -1219,6 +1249,10 @@ fn content_clip(rect: Rect, layout: &TaffyLayout, resolved: ResolvedStyle, clip:
         (rect.width - layout.border.left - layout.border.right).max(0.0),
         (rect.height - layout.border.top - layout.border.bottom).max(0.0),
     );
+    content_clip_for_box(padding_box, resolved, clip)
+}
+
+fn content_clip_for_box(padding_box: Rect, resolved: ResolvedStyle, clip: Rect) -> Rect {
     let mut clip = clip;
     if resolved.effective_overflow_x().clips() {
         let x = clip.x.max(padding_box.x);

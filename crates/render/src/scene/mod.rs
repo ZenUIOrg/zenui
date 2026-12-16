@@ -23,6 +23,7 @@ mod error;
 mod interaction;
 mod layout;
 mod motion;
+mod motion_transform;
 mod overlay;
 mod placement;
 mod retained;

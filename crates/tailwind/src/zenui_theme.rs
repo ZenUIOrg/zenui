@@ -79,6 +79,13 @@ fn zenui_semantic_color_pairs() -> &'static [(String, String)] {
                 out.push((var_name.to_owned(), css));
             }
         }
+        // 注册 `--radius-none` / `--radius-full` 使 `rounded-none` / `rounded-full` 下沉为 `var(--radius-*)`，
+        // 从而响应运行期 `Theme` 覆写并与未覆写时的 Tailwind 4.3.5 默认值（`0px` / `calc(infinity * 1px)`）等价。
+        out.push(("--radius-none".to_owned(), "0px".to_owned()));
+        out.push((
+            "--radius-full".to_owned(),
+            "calc(infinity * 1px)".to_owned(),
+        ));
         out
     })
 }

@@ -170,6 +170,9 @@ pub struct ResolveOutput {
     /// 本节点由 `Utilities`、`Inline` 或任意 `!important` 规则胜出写入的标准属性掩码
     /// （不含 `Base`/`Components` 普通规则与纯祖先继承，供 S01 并存桥按原点优先序裁决旧类声明）。
     pub written_utilities_or_above: WrittenProperties,
+    /// 本节点由 `Utilities`/`Inline`/`!important` `revert` 或 `Utilities` `revert-layer` 回滚
+    /// 旧 `utilities` 声明的标准属性掩码（即使级联最终无胜出候选，也覆盖同属性旧类声明）。
+    pub reverted_utilities_or_above: WrittenProperties,
 }
 
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。
