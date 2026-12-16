@@ -14,10 +14,15 @@
 //! 不可命中，也不出现在辅助功能树中。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::NodeId;
+use zenui_style::cascade::{
+    FixedDeg, FixedFactor, FixedPercent, FixedPx, LengthPercentage, Transform2dOp,
+    TransitionPropertyMask,
+};
 use zenui_style::{Direction, LoopAnimation, LoopFrame, PaintTransform};
 
 use crate::layout::geometry::{Point, Rect};
@@ -98,6 +103,53 @@ impl PaintMatrix {
             tx: x,
             ty: y,
         }
+    }
+
+    /// 以原点 `(0, 0)` 为基准缩放（供级联有序变换列组合后统一包裹 `origin`）。
+    fn scale_origin(sx: f32, sy: f32) -> Self {
+        Self {
+            a: sx,
+            b: 0.0,
+            c: 0.0,
+            d: sy,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// 以原点 `(0, 0)` 为基准旋转（供级联有序变换列组合后统一包裹 `origin`）。
+    fn rotate_origin(radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self {
+            a: cos,
+            b: sin,
+            c: -sin,
+            d: cos,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// X 轴错切矩阵（供 2D 仿射分解插值重组合）。
+    fn skew_x_origin(skew_x: f32) -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: skew_x,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// 将局部矩阵围绕 `origin` 包裹为 `T(origin) * local * T(-origin)`。
+    fn around_origin(local: Self, origin: Point) -> Self {
+        if local.is_identity() {
+            return Self::IDENTITY;
+        }
+        Self::translate(origin.x, origin.y)
+            .then(local)
+            .then(Self::translate(-origin.x, -origin.y))
     }
 
     /// 以 `origin` 为原点缩放；`sx`/`sy` 是倍数。
@@ -208,6 +260,319 @@ impl PaintMatrix {
     }
 }
 
+/// 保留声明顺序与百分比基数的 CSS 2D 级联变换管线（`[translate?, rotate?, scale?, ...transform]`）。
+///
+/// 避免在布局前以 `0.0` 解析百分比或把非交换矩阵压扁成标量，也不受 `i16` 缩放截断影响。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CascadeTransform {
+    ops: Arc<[Transform2dOp]>,
+}
+
+impl CascadeTransform {
+    pub(crate) fn new(ops: Arc<[Transform2dOp]>) -> Self {
+        Self { ops }
+    }
+
+    pub(crate) fn ops(&self) -> &[Transform2dOp] {
+        &self.ops
+    }
+
+    fn eval_local(&self, rect: Rect) -> PaintMatrix {
+        let mut local = PaintMatrix::IDENTITY;
+        for &op in self.ops.iter() {
+            let step = match op {
+                Transform2dOp::Translate(dx, dy) => {
+                    PaintMatrix::translate(dx.resolve_px(rect.width), dy.resolve_px(rect.height))
+                }
+                Transform2dOp::Rotate(deg) => {
+                    PaintMatrix::rotate_origin(deg.to_f64_deg().to_radians() as f32)
+                }
+                Transform2dOp::Scale(sx, sy) => PaintMatrix::scale_origin(sx.to_f32(), sy.to_f32()),
+            };
+            local = local.then(step);
+        }
+        local
+    }
+}
+
+/// 采样后的元素自身绘制变换：发射阶段在拿到最终边框盒 `rect` 与 `origin` 后求值为 [`PaintMatrix`]。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SampledTransform {
+    /// 旧标量 TRS 变换（零堆分配）。
+    Legacy(PaintTransform),
+    /// 级联有序变换列（支持百分比、`calc()`、声明顺序与无截断 `f32` 缩放）。
+    Cascade(CascadeTransform),
+    /// 级联变换过渡中间帧，按最终 `rect` 求值并插值。
+    Blend {
+        from: Option<CascadeTransform>,
+        from_legacy: PaintTransform,
+        to: Option<CascadeTransform>,
+        to_legacy: PaintTransform,
+        progress: f32,
+    },
+}
+
+impl SampledTransform {
+    pub(crate) fn from_pair(legacy: PaintTransform, cascade: Option<CascadeTransform>) -> Self {
+        match cascade {
+            Some(tf) => Self::Cascade(tf),
+            None => Self::Legacy(legacy),
+        }
+    }
+
+    /// 在最终边框盒 `rect` 与变换原点 `origin` 下求值为 [`PaintMatrix`]。
+    pub(crate) fn to_matrix(&self, rect: Rect, origin: Point) -> PaintMatrix {
+        match self {
+            Self::Legacy(tf) => PaintMatrix::from_transform(*tf, origin),
+            Self::Cascade(tf) => PaintMatrix::around_origin(tf.eval_local(rect), origin),
+            Self::Blend {
+                from,
+                from_legacy,
+                to,
+                to_legacy,
+                progress,
+            } => {
+                let progress = progress.clamp(0.0, 1.0);
+                let local = interpolate_transform_local(
+                    from.as_ref(),
+                    *from_legacy,
+                    to.as_ref(),
+                    *to_legacy,
+                    rect,
+                    progress,
+                );
+                PaintMatrix::around_origin(local, origin)
+            }
+        }
+    }
+}
+
+fn local_matrix_of(
+    cascade: Option<&CascadeTransform>,
+    legacy: PaintTransform,
+    rect: Rect,
+) -> PaintMatrix {
+    if let Some(tf) = cascade {
+        return tf.eval_local(rect);
+    }
+    if legacy.is_identity() {
+        return PaintMatrix::IDENTITY;
+    }
+    PaintMatrix::translate(legacy.translate_x(), legacy.translate_y())
+        .then(PaintMatrix::rotate_origin(
+            legacy.rotate_degrees().to_radians(),
+        ))
+        .then(PaintMatrix::scale_origin(
+            legacy.scale_x(),
+            legacy.scale_y(),
+        ))
+}
+
+fn ops_match_variants(a: &[Transform2dOp], b: &[Transform2dOp]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+            matches!(
+                (lhs, rhs),
+                (Transform2dOp::Translate(..), Transform2dOp::Translate(..))
+                    | (Transform2dOp::Rotate(..), Transform2dOp::Rotate(..))
+                    | (Transform2dOp::Scale(..), Transform2dOp::Scale(..))
+            )
+        })
+}
+
+fn eval_interpolated_matching_ops(
+    from: &[Transform2dOp],
+    to: &[Transform2dOp],
+    rect: Rect,
+    progress: f32,
+) -> PaintMatrix {
+    let mut local = PaintMatrix::IDENTITY;
+    for (&lhs, &rhs) in from.iter().zip(to.iter()) {
+        let step = match (lhs, rhs) {
+            (Transform2dOp::Translate(fx, fy), Transform2dOp::Translate(tx, ty)) => {
+                let x = fx.resolve_px(rect.width);
+                let y = fy.resolve_px(rect.height);
+                let nx = tx.resolve_px(rect.width);
+                let ny = ty.resolve_px(rect.height);
+                PaintMatrix::translate(x + (nx - x) * progress, y + (ny - y) * progress)
+            }
+            (Transform2dOp::Rotate(fd), Transform2dOp::Rotate(td)) => {
+                let a = fd.to_f64_deg();
+                let b = td.to_f64_deg();
+                let deg = a + (b - a) * f64::from(progress);
+                PaintMatrix::rotate_origin(deg.to_radians() as f32)
+            }
+            (Transform2dOp::Scale(fsx, fsy), Transform2dOp::Scale(tsx, tsy)) => {
+                let sx = fsx.to_f32() + (tsx.to_f32() - fsx.to_f32()) * progress;
+                let sy = fsy.to_f32() + (tsy.to_f32() - fsy.to_f32()) * progress;
+                PaintMatrix::scale_origin(sx, sy)
+            }
+            _ => PaintMatrix::IDENTITY,
+        };
+        local = local.then(step);
+    }
+    local
+}
+
+fn identity_op_for(op: Transform2dOp) -> Transform2dOp {
+    match op {
+        Transform2dOp::Translate(..) => Transform2dOp::Translate(
+            LengthPercentage::Px(FixedPx::ZERO),
+            LengthPercentage::Px(FixedPx::ZERO),
+        ),
+        Transform2dOp::Rotate(..) => Transform2dOp::Rotate(FixedDeg::ZERO),
+        Transform2dOp::Scale(..) => Transform2dOp::Scale(FixedFactor::ONE, FixedFactor::ONE),
+    }
+}
+
+/// 2D 仿射矩阵分解（CSS Transforms 1 QR 分解）：`(tx, ty, sx, sy, angle, skew_x)`。
+fn decompose_2d(m: PaintMatrix) -> (f32, f32, f32, f32, f32, f32) {
+    let mut row0 = [m.a, m.b];
+    let mut row1 = [m.c, m.d];
+    let mut sx = (row0[0] * row0[0] + row0[1] * row0[1]).sqrt();
+    if sx > 1e-6 {
+        row0[0] /= sx;
+        row0[1] /= sx;
+    }
+    let mut skew = row0[0] * row1[0] + row0[1] * row1[1];
+    row1[0] -= row0[0] * skew;
+    row1[1] -= row0[1] * skew;
+    let sy = (row1[0] * row1[0] + row1[1] * row1[1]).sqrt();
+    if sy > 1e-6 {
+        row1[0] /= sy;
+        row1[1] /= sy;
+        skew /= sy;
+    }
+    if row0[0] * row1[1] - row0[1] * row1[0] < 0.0 {
+        row0[0] = -row0[0];
+        row0[1] = -row0[1];
+        sx = -sx;
+    }
+    let angle = row0[1].atan2(row0[0]);
+    (m.tx, m.ty, sx, sy, angle, skew)
+}
+
+fn interpolate_transform_local(
+    from: Option<&CascadeTransform>,
+    from_legacy: PaintTransform,
+    to: Option<&CascadeTransform>,
+    to_legacy: PaintTransform,
+    rect: Rect,
+    progress: f32,
+) -> PaintMatrix {
+    match (from, to) {
+        (Some(f), Some(t)) if ops_match_variants(f.ops(), t.ops()) => {
+            return eval_interpolated_matching_ops(f.ops(), t.ops(), rect, progress);
+        }
+        (None, Some(t)) if from_legacy.is_identity() => {
+            let zeros: Vec<Transform2dOp> = t.ops().iter().copied().map(identity_op_for).collect();
+            return eval_interpolated_matching_ops(&zeros, t.ops(), rect, progress);
+        }
+        (Some(f), None) if to_legacy.is_identity() => {
+            let zeros: Vec<Transform2dOp> = f.ops().iter().copied().map(identity_op_for).collect();
+            return eval_interpolated_matching_ops(f.ops(), &zeros, rect, progress);
+        }
+        _ => {}
+    }
+    let m0 = local_matrix_of(from, from_legacy, rect);
+    let m1 = local_matrix_of(to, to_legacy, rect);
+    let (tx0, ty0, sx0, sy0, mut a0, sk0) = decompose_2d(m0);
+    let (tx1, ty1, sx1, sy1, mut a1, sk1) = decompose_2d(m1);
+    let pi = std::f32::consts::PI;
+    if a1 - a0 > pi {
+        a0 += 2.0 * pi;
+    } else if a0 - a1 > pi {
+        a1 += 2.0 * pi;
+    }
+    let tx = tx0 + (tx1 - tx0) * progress;
+    let ty = ty0 + (ty1 - ty0) * progress;
+    let sx = sx0 + (sx1 - sx0) * progress;
+    let sy = sy0 + (sy1 - sy0) * progress;
+    let angle = a0 + (a1 - a0) * progress;
+    let skew = sk0 + (sk1 - sk0) * progress;
+    PaintMatrix::translate(tx, ty)
+        .then(PaintMatrix::rotate_origin(angle))
+        .then(PaintMatrix::skew_x_origin(skew))
+        .then(PaintMatrix::scale_origin(sx, sy))
+}
+
+/// 尝试将线性可组合的 `LengthPercentage` 变换过渡拍平，避免中途改目标时递归嵌套 `Blend`。
+fn lerp_linear_lp(a: LengthPercentage, b: LengthPercentage, t: f32) -> Option<LengthPercentage> {
+    let split = |lp: LengthPercentage| -> Option<(f64, f64)> {
+        match lp {
+            LengthPercentage::Px(px) => Some((0.0, px.to_f64_px())),
+            LengthPercentage::Percent(p) => Some((p.to_f64_percent(), 0.0)),
+            LengthPercentage::Calc { percent, px } => {
+                Some((percent.to_f64_percent(), px.to_f64_px()))
+            }
+            LengthPercentage::Math(_) => None,
+        }
+    };
+    let (p0, x0) = split(a)?;
+    let (p1, x1) = split(b)?;
+    let t = f64::from(t);
+    let p = p0 + (p1 - p0) * t;
+    let x = x0 + (x1 - x0) * t;
+    if p.abs() <= 1e-9 {
+        Some(LengthPercentage::Px(FixedPx::from_f64_px(x)))
+    } else if x.abs() <= 1e-9 {
+        Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(p)))
+    } else {
+        Some(LengthPercentage::Calc {
+            percent: FixedPercent::from_f64_percent(p),
+            px: FixedPx::from_f64_px(x),
+        })
+    }
+}
+
+fn flatten_matching_cascade_blend(
+    from: Option<&CascadeTransform>,
+    from_legacy: PaintTransform,
+    to: Option<&CascadeTransform>,
+    to_legacy: PaintTransform,
+    progress: f32,
+) -> Option<CascadeTransform> {
+    let (lhs, rhs): (Vec<Transform2dOp>, Vec<Transform2dOp>) = match (from, to) {
+        (Some(f), Some(t)) if ops_match_variants(f.ops(), t.ops()) => {
+            (f.ops().to_vec(), t.ops().to_vec())
+        }
+        (None, Some(t)) if from_legacy.is_identity() => (
+            t.ops().iter().copied().map(identity_op_for).collect(),
+            t.ops().to_vec(),
+        ),
+        (Some(f), None) if to_legacy.is_identity() => (
+            f.ops().to_vec(),
+            f.ops().iter().copied().map(identity_op_for).collect(),
+        ),
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(lhs.len());
+    for (a, b) in lhs.into_iter().zip(rhs) {
+        match (a, b) {
+            (Transform2dOp::Translate(fx, fy), Transform2dOp::Translate(tx, ty)) => {
+                out.push(Transform2dOp::Translate(
+                    lerp_linear_lp(fx, tx, progress)?,
+                    lerp_linear_lp(fy, ty, progress)?,
+                ));
+            }
+            (Transform2dOp::Rotate(fd), Transform2dOp::Rotate(td)) => {
+                let d = fd.to_f64_deg() + (td.to_f64_deg() - fd.to_f64_deg()) * f64::from(progress);
+                out.push(Transform2dOp::Rotate(FixedDeg::from_f64_deg(d)));
+            }
+            (Transform2dOp::Scale(fsx, fsy), Transform2dOp::Scale(tsx, tsy)) => {
+                let sx = fsx.to_f64() + (tsx.to_f64() - fsx.to_f64()) * f64::from(progress);
+                let sy = fsy.to_f64() + (tsy.to_f64() - fsy.to_f64()) * f64::from(progress);
+                out.push(Transform2dOp::Scale(
+                    FixedFactor::from_f64(sx),
+                    FixedFactor::from_f64(sy),
+                ));
+            }
+            _ => return None,
+        }
+    }
+    Some(CascadeTransform::new(Arc::from(out.into_boxed_slice())))
+}
+
 /// 进入中的 overlay：所有后代元素共享同一份变换与透明度。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EnterPaint {
@@ -266,20 +631,26 @@ impl SlideSide {
 struct StyleTrack {
     from: ResolvedStyle,
     to: ResolvedStyle,
+    from_transform: Option<CascadeTransform>,
+    to_transform: Option<CascadeTransform>,
     start_ms: u64,
     duration_ms: u16,
     easing: zenui_style::token::CubicBezier,
+    properties: TransitionPropertyMask,
 }
 
 impl StyleTrack {
-    fn settled(style: ResolvedStyle, now_ms: u64) -> Self {
+    fn settled(style: ResolvedStyle, transform: Option<CascadeTransform>, now_ms: u64) -> Self {
         Self {
             from: style,
             to: style,
+            from_transform: transform.clone(),
+            to_transform: transform,
             start_ms: now_ms,
             duration_ms: 0,
             // 零时长不读取曲线；用内建 standard 值填满字段。
             easing: zenui_style::token::CubicBezier::new(400, 0, 200, 1_000),
+            properties: TransitionPropertyMask::ALL,
         }
     }
 
@@ -291,15 +662,92 @@ impl StyleTrack {
         self.duration_ms > 0 && now_ms < self.end_ms()
     }
 
-    fn sample(&self, now_ms: u64) -> ResolvedStyle {
-        if !self.is_running(now_ms) {
-            return self.to;
-        }
+    fn eased_progress(&self, now_ms: u64) -> f32 {
         let elapsed = now_ms - self.start_ms;
         let progress = elapsed as f32 / f32::from(self.duration_ms);
-        self.from
-            .interpolate_paint(self.to, self.easing.sample(progress))
+        self.easing.sample(progress)
     }
+
+    fn sample(&self, now_ms: u64) -> (ResolvedStyle, SampledTransform) {
+        if !self.is_running(now_ms) {
+            return (
+                self.to,
+                SampledTransform::from_pair(self.to.transform(), self.to_transform.clone()),
+            );
+        }
+        let eased = self.eased_progress(now_ms);
+        let style = self.from.interpolate_paint(self.to, eased, self.properties);
+        let transform = if self.properties.contains(TransitionPropertyMask::TRANSFORM)
+            && (self.from_transform.is_some() || self.to_transform.is_some())
+        {
+            SampledTransform::Blend {
+                from: self.from_transform.clone(),
+                from_legacy: self.from.transform(),
+                to: self.to_transform.clone(),
+                to_legacy: self.to.transform(),
+                progress: eased,
+            }
+        } else {
+            SampledTransform::from_pair(style.transform(), self.to_transform.clone())
+        };
+        (style, transform)
+    }
+
+    /// 供中途改目标时捕获当前已插值起点（平坦化级联变换，避免递归嵌套）。
+    fn snapshot_current(&self, now_ms: u64) -> (ResolvedStyle, Option<CascadeTransform>) {
+        if !self.is_running(now_ms) {
+            return (self.to, self.to_transform.clone());
+        }
+        let eased = self.eased_progress(now_ms);
+        let style = self.from.interpolate_paint(self.to, eased, self.properties);
+        let transform = if !self.properties.contains(TransitionPropertyMask::TRANSFORM) {
+            self.to_transform.clone()
+        } else if self.from_transform.is_none() && self.to_transform.is_none() {
+            None
+        } else {
+            flatten_matching_cascade_blend(
+                self.from_transform.as_ref(),
+                self.from.transform(),
+                self.to_transform.as_ref(),
+                self.to.transform(),
+                eased,
+            )
+            .or_else(|| {
+                if eased < 0.5 {
+                    self.from_transform.clone()
+                } else {
+                    self.to_transform.clone()
+                }
+            })
+        };
+        (style, transform)
+    }
+}
+
+/// 检查在 `mask` 门控范围内是否存在至少一项实际变化的绘制属性，避免非过渡属性变化时
+/// 误启动空闲动画帧循环。
+fn paint_differs_in_mask(
+    from: ResolvedStyle,
+    to: ResolvedStyle,
+    from_transform: Option<&CascadeTransform>,
+    to_transform: Option<&CascadeTransform>,
+    mask: TransitionPropertyMask,
+) -> bool {
+    (mask.contains(TransitionPropertyMask::BACKGROUND_COLOR)
+        && from.background() != to.background())
+        || (mask.contains(TransitionPropertyMask::COLOR) && from.text_color() != to.text_color())
+        || (mask.contains(TransitionPropertyMask::BORDER_COLOR)
+            && from.border_color() != to.border_color())
+        || (mask.contains(TransitionPropertyMask::OUTLINE_COLOR)
+            && from.outline_color() != to.outline_color())
+        || (mask.contains(TransitionPropertyMask::OPACITY) && from.opacity() != to.opacity())
+        || (mask.contains(TransitionPropertyMask::BORDER_RADIUS)
+            && (from.radius() != to.radius()
+                || from.is_radius_full() != to.is_radius_full()
+                || from.radius_lp() != to.radius_lp()))
+        || (mask.contains(TransitionPropertyMask::BOX_SHADOW) && from.shadow() != to.shadow())
+        || (mask.contains(TransitionPropertyMask::TRANSFORM)
+            && (from.transform() != to.transform() || from_transform != to_transform))
 }
 
 /// overlay 的动画状态：进入中或退出中的时间与曲线。
@@ -554,38 +1002,72 @@ impl Motion {
         &mut self,
         id: NodeId,
         target: ResolvedStyle,
+        target_transform: Option<CascadeTransform>,
         env: &SceneEnv,
-    ) -> ResolvedStyle {
+    ) -> (ResolvedStyle, SampledTransform) {
         self.touched.insert(id);
         let now = self.ticker.now_millis();
-        let transition = target
-            .transition()
-            .filter(|transition| animations_allowed(env) && transition.duration_ms() > 0);
-        let current = match self.tracks.get_mut(&id) {
+        let transition = target.transition().filter(|transition| {
+            animations_allowed(env)
+                && transition.duration_ms() > 0
+                && transition.properties() != TransitionPropertyMask::NONE
+        });
+        let (current, current_transform) = match self.tracks.get_mut(&id) {
             None => {
                 if transition.is_some() {
-                    self.tracks.insert(id, StyleTrack::settled(target, now));
+                    self.tracks.insert(
+                        id,
+                        StyleTrack::settled(target, target_transform.clone(), now),
+                    );
                 }
-                return target;
+                return (
+                    target,
+                    SampledTransform::from_pair(target.transform(), target_transform),
+                );
             }
-            Some(track) if track.to == target => return track.sample(now),
-            Some(track) => track.sample(now),
+            Some(track) if track.to == target && track.to_transform == target_transform => {
+                return track.sample(now);
+            }
+            Some(track) => track.snapshot_current(now),
         };
         let Some(transition) = transition else {
             self.tracks.remove(&id);
-            return target;
+            return (
+                target,
+                SampledTransform::from_pair(target.transform(), target_transform),
+            );
         };
-        self.tracks.insert(
-            id,
-            StyleTrack {
-                from: current,
-                to: target,
-                start_ms: now,
-                duration_ms: transition.duration_ms(),
-                easing: transition.easing(),
-            },
-        );
-        current
+        let mask = transition.properties();
+        if !paint_differs_in_mask(
+            current,
+            target,
+            current_transform.as_ref(),
+            target_transform.as_ref(),
+            mask,
+        ) {
+            self.tracks.insert(
+                id,
+                StyleTrack::settled(target, target_transform.clone(), now),
+            );
+            return (
+                target,
+                SampledTransform::from_pair(target.transform(), target_transform),
+            );
+        }
+        let track = StyleTrack {
+            from: current,
+            to: target,
+            from_transform: current_transform,
+            to_transform: target_transform,
+            start_ms: now,
+            duration_ms: transition.duration_ms(),
+            easing: transition.easing(),
+            properties: mask,
+        };
+        // 在起始帧（`t = 0`）即经 `sample(now)` 门控输出：未列在 `transition-property` 中的属性立即生效。
+        let sampled = track.sample(now);
+        self.tracks.insert(id, track);
+        sampled
     }
 
     /// 采样一个元素的循环动画。

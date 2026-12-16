@@ -469,7 +469,7 @@ fn lower_intrinsic(
         node
     };
     let node = if let Some(inline_expr) = &raw_style {
-        quote! { #root::view::PlanNode::with_inline_decls(#node, #inline_expr) }
+        quote! { #root::view::PlanNode::with_inline_decls_result(#node, #inline_expr) }
     } else {
         node
     };
@@ -774,8 +774,9 @@ fn lower_component(
                 setters.push(quote! { .class(#list) });
             } else if let Some(expr) = &class.dynamic_expr {
                 setters.push(quote! { .class(#expr) });
-            } else if class.compiled_sheet.is_some() {
-                setters.push(quote! { .class(#root::view::ClassList::empty()) });
+            } else {
+                setters
+                    .push(quote_spanned! {class.span=> .class(#root::view::ClassList::empty()) });
             }
             continue;
         }

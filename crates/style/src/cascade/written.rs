@@ -31,6 +31,73 @@ const INHERITED_MASK: [u64; BITSET_WORDS] = {
     words
 };
 
+/// 编译期枚举全部继承标准属性，用于 8 B 紧凑位集 [`CompactInheritedWritten`] 无损互转。
+const INHERITED_COUNT: usize = {
+    let all = StandardProperty::ALL;
+    let mut i = 0;
+    let mut count = 0;
+    while i < all.len() {
+        if all[i].is_inherited() {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+};
+const _: () = assert!(INHERITED_COUNT <= 64);
+
+const INHERITED_PROPS: [StandardProperty; INHERITED_COUNT] = {
+    let all = StandardProperty::ALL;
+    let mut out = [StandardProperty::Color; INHERITED_COUNT];
+    let mut i = 0;
+    let mut dst = 0;
+    while i < all.len() {
+        if all[i].is_inherited() {
+            out[dst] = all[i];
+            dst += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+/// 内联在 [`ComputedStyle`] 上的 8 B 继承属性写入掩码（仅覆盖继承标准属性，零堆分配）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CompactInheritedWritten(u64);
+
+impl CompactInheritedWritten {
+    pub(crate) const fn from_written(written: WrittenProperties) -> Self {
+        let masked = written.inherited_only();
+        if masked.is_empty() {
+            return Self(0);
+        }
+        let mut bits = 0u64;
+        let mut i = 0;
+        while i < INHERITED_COUNT {
+            if masked.contains(INHERITED_PROPS[i]) {
+                bits |= 1u64 << i;
+            }
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    pub(crate) const fn to_written(self) -> WrittenProperties {
+        if self.0 == 0 {
+            return WrittenProperties::EMPTY;
+        }
+        let mut words = [0u64; BITSET_WORDS];
+        let mut bits = self.0;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            let idx = INHERITED_PROPS[i] as usize;
+            words[idx / 64] |= 1u64 << (idx % 64);
+            bits &= bits - 1;
+        }
+        WrittenProperties(words)
+    }
+}
+
 /// 一次 resolve 中实际被声明或自已写祖先继承的标准物理属性集合（48 B `Copy` 位集）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WrittenProperties([u64; BITSET_WORDS]);

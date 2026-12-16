@@ -17,7 +17,7 @@ use super::capability::{CapabilityError, CapabilityMatrix};
 use super::facts_index::TreeIndex;
 use super::property::{CustomPropId, PropertyId};
 use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
-use super::sheet::LayerRankTable;
+use super::sheet::{LayerRankTable, SheetParseError};
 use super::types::{
     CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorRgba, ColorSchemePref,
     ContrastPref, FixedFactor, FixedPx, ForcedColorsPref, HoverPref, PointerPref,
@@ -1181,11 +1181,19 @@ pub enum ResolveError {
     },
     /// 未经当前能力矩阵审核的样式表、内联声明或上下文相关 CSS-wide 回落结果超出了 `env.capability` 准入边界。
     Capability(CapabilityError),
+    /// 延迟编译的作用域样式表（`Sheet::scope_css`）在解析或能力校验阶段失败。
+    SheetCompile(SheetParseError),
 }
 
 impl From<CapabilityError> for ResolveError {
     fn from(err: CapabilityError) -> Self {
         Self::Capability(err)
+    }
+}
+
+impl From<SheetParseError> for ResolveError {
+    fn from(err: SheetParseError) -> Self {
+        Self::SheetCompile(err)
     }
 }
 
@@ -1212,6 +1220,7 @@ impl fmt::Display for ResolveError {
                 )
             }
             Self::Capability(err) => write!(f, "{err}"),
+            Self::SheetCompile(err) => write!(f, "{err}"),
         }
     }
 }

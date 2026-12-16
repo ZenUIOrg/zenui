@@ -189,3 +189,24 @@ fn builtin_marker_classes_and_lowered_unknown_classification() {
     assert!(lowered.unknown.iter().any(|u| u == "group"));
     assert!(lowered.unknown.iter().any(|u| u == "custom-hook"));
 }
+
+#[test]
+fn static_spec_validated_rejects_unknown_before_global_pool_commit() {
+    let mut ds = DesignSystem::zenui();
+    // 使用任意自定义属性哨兵：若未在入池前拦截未知 token，该自定义属性会被驻留进全局属性池。
+    let rejected = ds
+        .lower_candidates_static_spec_validated(
+            &["[--z-pr3-d4-sentinel-7731:12px]", "not-a-real-class-7731"],
+            CapabilityMatrix::CURRENT,
+            is_builtin_marker_class,
+        )
+        .expect("should not fail capability/parse");
+    assert_eq!(
+        rejected.err().as_deref(),
+        Some(&["not-a-real-class-7731".to_owned()][..])
+    );
+    assert!(
+        zenui_style::cascade::CustomPropId::lookup_existing("--z-pr3-d4-sentinel-7731").is_none(),
+        "rejected mixed static class must not intern custom properties into global pool"
+    );
+}

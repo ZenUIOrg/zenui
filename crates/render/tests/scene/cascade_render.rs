@@ -724,3 +724,804 @@ fn windowed_for_inside_display_none_does_not_fail_scene_build() {
         .expect("windowed For inside display: none must not error");
     assert!(scene.row_bands().is_empty());
 }
+
+#[test]
+fn cascade_transforms_preserve_percentage_order_unclamped_scale_and_transition() {
+    use std::time::Duration;
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let shifted = signal(false);
+            view! {
+                <view style="width: 400px; height: 400px">
+                    <view
+                        aria:label="PctBox"
+                        style="width: 200px; height: 100px; transform: translateX(50%)"
+                    />
+                    <view
+                        aria:label="RotThenTrans"
+                        style="width: 40px; height: 40px; transform: rotate(90deg) translateX(20px)"
+                    />
+                    <view
+                        aria:label="TransThenRot"
+                        style="width: 40px; height: 40px; transform: translateX(20px) rotate(90deg)"
+                    />
+                    <view
+                        aria:label="HugeScale"
+                        style="width: 10px; height: 10px; transform: scale(100)"
+                    />
+                    <view
+                        aria:label="AnimPct"
+                        class={move || {
+                            if shifted.get() {
+                                "w-[200px] h-[100px] translate-x-[50%] transition-transform duration-200 ease-linear".to_owned()
+                            } else {
+                                "w-[200px] h-[100px] translate-x-[0px] transition-transform duration-200 ease-linear".to_owned()
+                            }
+                        }}
+                    />
+                    <button
+                        aria:label="shift"
+                        on:click={move || shifted.set(true)}
+                    >"Shift"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let snap1 = runtime.presentation().expect("snap1");
+    let scene1 =
+        Scene::build_cached(&snap1, vp(400.0, 400.0), &env, &paths, &mut cache).expect("scene1");
+
+    // 1. translateX(50%) on 200x100 shifts paint_bounds.x by +100px (not 0px).
+    let pct = scene1
+        .node(snap1.find_label("PctBox").expect("PctBox").id())
+        .expect("pct");
+    let pct_dx = pct.paint_bounds().x - pct.rect().x;
+    assert!(
+        (pct_dx - 100.0).abs() < 1.5,
+        "translateX(50%) on 200px box must shift paint_bounds by +100px, got dx={pct_dx} (rect={:?}, paint={:?})",
+        pct.rect(),
+        pct.paint_bounds()
+    );
+
+    // 2. rotate(90deg) translateX(20px) shifts along +Y, whereas translateX(20px) rotate(90deg) shifts along +X.
+    let rt = scene1
+        .node(snap1.find_label("RotThenTrans").expect("RotThenTrans").id())
+        .expect("rt");
+    let tr = scene1
+        .node(snap1.find_label("TransThenRot").expect("TransThenRot").id())
+        .expect("tr");
+    let rt_dx = rt.paint_bounds().x - rt.rect().x;
+    let rt_dy = rt.paint_bounds().y - rt.rect().y;
+    let tr_dx = tr.paint_bounds().x - tr.rect().x;
+    let tr_dy = tr.paint_bounds().y - tr.rect().y;
+    assert!(
+        rt_dx.abs() < 1.5 && (rt_dy - 20.0).abs() < 1.5,
+        "rotate(90deg) translateX(20px) must shift (0, +20), got ({rt_dx}, {rt_dy})"
+    );
+    assert!(
+        (tr_dx - 20.0).abs() < 1.5 && tr_dy.abs() < 1.5,
+        "translateX(20px) rotate(90deg) must shift (+20, 0), got ({tr_dx}, {tr_dy})"
+    );
+
+    // 3. scale(100) must not be clamped to i16 max (~32.767).
+    let huge = scene1
+        .node(snap1.find_label("HugeScale").expect("HugeScale").id())
+        .expect("huge");
+    assert!(
+        huge.paint_bounds().width >= 990.0,
+        "scale(100) on 10px box must produce ~1000px paint_bounds width, got {:?}",
+        huge.paint_bounds()
+    );
+
+    // 4. Transition from translateX(0px) -> translateX(50%) at midpoint = +50px.
+    let anim_id = snap1.find_label("AnimPct").expect("AnimPct").id();
+    let base_rect = scene1.node(anim_id).expect("anim1").rect();
+    runtime.click_label("shift").expect("shift");
+    let snap2 = runtime.presentation().expect("snap2");
+    let _start =
+        Scene::build_cached(&snap2, vp(400.0, 400.0), &env, &paths, &mut cache).expect("start");
+    cache.advance(Duration::from_millis(100));
+    let mid = Scene::build_cached(&snap2, vp(400.0, 400.0), &env, &paths, &mut cache).expect("mid");
+    let mid_el = mid.node(anim_id).expect("anim mid");
+    let mid_dx = mid_el.paint_bounds().x - base_rect.x;
+    assert!(
+        (mid_dx - 50.0).abs() < 2.0,
+        "midpoint of 0px -> 50% on 200px box must be ~50px, got {mid_dx}"
+    );
+}
+
+#[test]
+fn transition_property_mask_gates_paint_interpolation_and_none_clears_legacy() {
+    use std::time::Duration;
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    let legacy_transition = zenui::style::parse_class_literal("transition").expect("legacy");
+    runtime
+        .mount(move || {
+            let phase = signal(0u8);
+            view! {
+                <view>
+                    <view
+                        aria:label="Masked"
+                        class={move || match phase.get() {
+                            0 => "bg-[#ff0000] opacity-100 transition-opacity duration-200 ease-linear".to_owned(),
+                            1 => "bg-[#0000ff] opacity-100 transition-opacity duration-200 ease-linear".to_owned(),
+                            _ => "bg-[#00ff00] opacity-0 transition-opacity duration-200 ease-linear".to_owned(),
+                        }}
+                    />
+                    <view
+                        aria:label="ClearLegacy"
+                        class={legacy_transition.clone()}
+                        style="transition-property: none"
+                    />
+                    <button aria:label="bg-only" on:click={move || phase.set(1)}>"BgOnly"</button>
+                    <button aria:label="both" on:click={move || phase.set(2)}>"Both"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let snap0 = runtime.presentation().expect("snap0");
+    let masked_id = snap0.find_label("Masked").expect("Masked").id();
+    let clear_id = snap0.find_label("ClearLegacy").expect("ClearLegacy").id();
+    let scene0 =
+        Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("scene0");
+    assert_eq!(
+        scene0
+            .node(clear_id)
+            .expect("clear")
+            .resolved_style()
+            .transition(),
+        None,
+        "cascade `transition-property: none` must clear legacy transition"
+    );
+
+    // Changing only background-color when transition-property is opacity must snap immediately and NOT animate.
+    runtime.click_label("bg-only").expect("bg-only");
+    let snap1 = runtime.presentation().expect("snap1");
+    let scene1 =
+        Scene::build_cached(&snap1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("scene1");
+    assert!(
+        !scene1.is_animating(),
+        "changing unlisted property under transition-opacity must not start animation loop"
+    );
+    assert_eq!(
+        scene1
+            .node(masked_id)
+            .expect("m1")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0, 0, 255, 255]))
+    );
+
+    // Changing BOTH background-color and opacity: background snaps immediately at t=0 and t=100ms while opacity interpolates.
+    runtime.click_label("both").expect("both");
+    let snap2 = runtime.presentation().expect("snap2");
+    let start =
+        Scene::build_cached(&snap2, vp(300.0, 200.0), &env, &paths, &mut cache).expect("start");
+    assert!(start.is_animating());
+    assert_eq!(
+        start
+            .node(masked_id)
+            .expect("ms")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0, 255, 0, 255])),
+        "unlisted background-color must snap to target even on start frame t=0"
+    );
+    assert!(
+        (start
+            .node(masked_id)
+            .expect("ms")
+            .resolved_style()
+            .opacity()
+            - 1.0)
+            .abs()
+            < 0.01
+    );
+
+    cache.advance(Duration::from_millis(100));
+    let mid = Scene::build_cached(&snap2, vp(300.0, 200.0), &env, &paths, &mut cache).expect("mid");
+    let mid_style = mid.node(masked_id).expect("mm").resolved_style();
+    assert_eq!(
+        mid_style.background(),
+        Some(Color::Literal([0, 255, 0, 255]))
+    );
+    assert!(
+        (mid_style.opacity() - 0.5).abs() < 0.05,
+        "listed opacity must interpolate to ~0.5 at midpoint, got {}",
+        mid_style.opacity()
+    );
+}
+
+#[test]
+fn position_static_ignores_insets_and_does_not_establish_containing_block() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            view! {
+                <view style="position: relative; width: 300px; height: 200px; gap: 0px">
+                    <view style="width: 100px; height: 40px" />
+                    <view
+                        aria:label="StaticBox"
+                        style="position: static; top: 30px; left: 50px; width: 60px; height: 20px"
+                    >
+                        <view
+                            aria:label="AbsChild"
+                            style="position: absolute; top: 0px; left: 0px; width: 10px; height: 10px"
+                        />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
+
+    let static_box = scene
+        .node(snap.find_label("StaticBox").expect("StaticBox").id())
+        .expect("static");
+    assert!(
+        static_box.rect().x.abs() < 0.5 && (static_box.rect().y - 40.0).abs() < 0.5,
+        "position: static must ignore top/left insets, got {:?}",
+        static_box.rect()
+    );
+    let abs_child = scene
+        .node(snap.find_label("AbsChild").expect("AbsChild").id())
+        .expect("abs");
+    assert!(
+        abs_child.rect().x.abs() < 0.5 && abs_child.rect().y.abs() < 0.5,
+        "position: static must not act as containing block for absolute child, got {:?}",
+        abs_child.rect()
+    );
+}
+
+#[test]
+fn percentage_and_calc_border_radius_resolve_elliptically_against_box_size() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            view! {
+                <view>
+                    <view
+                        aria:label="Pct25"
+                        style="width: 200px; height: 100px; border-radius: 25%"
+                    />
+                    <view
+                        aria:label="CalcRad"
+                        style="width: 200px; height: 100px; border-radius: calc(20% + 4px)"
+                    />
+                    <view
+                        aria:label="Pill"
+                        class="w-[200px] h-[100px] rounded-full"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 400.0)).expect("scene");
+
+    let pct25 = scene
+        .node(snap.find_label("Pct25").expect("Pct25").id())
+        .expect("pct25");
+    let (rx, ry) = pct25
+        .resolved_style()
+        .effective_radii(pct25.rect().width, pct25.rect().height);
+    assert!(
+        (rx - 50.0).abs() < 0.1 && (ry - 25.0).abs() < 0.1,
+        "25% border-radius on 200x100 must resolve to elliptical (50, 25), got ({rx}, {ry})"
+    );
+
+    let calc_rad = scene
+        .node(snap.find_label("CalcRad").expect("CalcRad").id())
+        .expect("calc");
+    let (crx, cry) = calc_rad
+        .resolved_style()
+        .effective_radii(calc_rad.rect().width, calc_rad.rect().height);
+    assert!(
+        (crx - 44.0).abs() < 0.1 && (cry - 24.0).abs() < 0.1,
+        "calc(20% + 4px) on 200x100 must resolve to (44, 24), got ({crx}, {cry})"
+    );
+
+    let pill = scene
+        .node(snap.find_label("Pill").expect("Pill").id())
+        .expect("pill");
+    let (prx, pry) = pill
+        .resolved_style()
+        .effective_radii(pill.rect().width, pill.rect().height);
+    assert!(
+        (prx - 50.0).abs() < 0.1 && (pry - 50.0).abs() < 0.1,
+        "rounded-full must stay circular pill (50, 50), got ({prx}, {pry})"
+    );
+}
+
+#[test]
+fn legacy_coexistence_uses_active_winners_and_iacvt_resets_legacy_background() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    let hover_text = zenui::style::parse_class_literal("hover:text-default").expect("hover_text");
+    let flex_col = zenui::style::parse_class_literal("flex-col").expect("flex_col");
+    let bg_danger = zenui::style::parse_class_literal("bg-danger").expect("bg_danger");
+    let md_h24 = zenui::style::parse_class_literal("md:h-24").expect("md_h24");
+    let col_span_2 = zenui::style::parse_class_literal("col-span-2").expect("col_span_2");
+
+    runtime
+        .mount(move || {
+            view! {
+                <view style="color: rgb(255, 0, 0)">
+                    <text aria:label="HoverChild" class={hover_text.clone()}>"Hello"</text>
+                    <view aria:label="FlexColHybrid" class={flex_col.clone()} style="display: flex">
+                        <view aria:label="FC1" style="width: 20px; height: 20px" />
+                        <view aria:label="FC2" style="width: 20px; height: 20px" />
+                    </view>
+                    <view
+                        aria:label="IacvtBg"
+                        class={bg_danger.clone()}
+                        style="background-color: var(--missing-pr3-var)"
+                    />
+                    <text-input
+                        aria:label="MultiInput"
+                        multiline={true}
+                        rows={4}
+                        class={md_h24.clone()}
+                    />
+                    <view style="display: grid; grid-template-columns: 50px 50px 50px; width: 150px">
+                        <view
+                            aria:label="GridSpan"
+                            class={col_span_2.clone()}
+                            style="grid-column-end: 4; height: 20px"
+                        />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 400.0)).expect("scene");
+
+    // 1. Inactive `hover:text-default` must NOT block inherited red color.
+    let hover_child_id = snap.find_label("HoverChild").expect("HoverChild").id();
+    assert_eq!(
+        scene
+            .node(hover_child_id)
+            .expect("hc")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([255, 0, 0, 255])),
+        "inactive hover:text-default must not suppress inherited cascade color"
+    );
+
+    // 2. Active legacy `flex-col` + cascade `display: flex` must remain Column.
+    let fc1 = scene
+        .node(snap.find_label("FC1").expect("FC1").id())
+        .expect("fc1");
+    let fc2 = scene
+        .node(snap.find_label("FC2").expect("FC2").id())
+        .expect("fc2");
+    assert!(
+        fc2.rect().y >= fc1.rect().bottom() - 0.5,
+        "legacy flex-col must not be overwritten by cascade display: flex default Row"
+    );
+
+    // 3. IACVT inline `background-color: var(--missing)` resets legacy `bg-danger` to transparent.
+    let iacvt = scene
+        .node(snap.find_label("IacvtBg").expect("IacvtBg").id())
+        .expect("iacvt");
+    assert_eq!(
+        iacvt.resolved_style().background(),
+        Some(Color::Literal([0, 0, 0, 0])),
+        "winning IACVT background-color must apply CSS unset (transparent) over legacy bg-danger"
+    );
+
+    // 4. Inactive `md:h-24` at 400px viewport must not disable multiline `rows=4` default height.
+    let multi = scene
+        .node(snap.find_label("MultiInput").expect("MultiInput").id())
+        .expect("multi");
+    assert!(
+        multi.rect().height >= 60.0,
+        "inactive md:h-24 must preserve 4-row multiline height, got {}",
+        multi.rect().height
+    );
+
+    // 5. `grid-column-end: 4` must preserve legacy `col-span-2` start (`span 2` -> columns 2..4, x=50 width=100).
+    let span = scene
+        .node(snap.find_label("GridSpan").expect("GridSpan").id())
+        .expect("span");
+    assert!(
+        (span.rect().x - 50.0).abs() < 0.5 && (span.rect().width - 100.0).abs() < 0.5,
+        "grid-column-end: 4 must preserve legacy col-span-2 start (width=100 at x=50), got {:?}",
+        span.rect()
+    );
+}
+
+#[test]
+fn overlay_with_windowed_for_under_display_none_succeeds_and_marks_anchor_hidden() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let store = Store::new();
+            let visible = memo(move || store.rows(Filter::All));
+            view! {
+                <view>
+                    <button
+                        aria:label="seed"
+                        on:click={move || {
+                            let _ = Transaction::new()
+                                .write(store.insert("item-1"))
+                                .write(store.insert("item-2"))
+                                .finish();
+                        }}
+                    >"Seed"</button>
+                    <view style="display: none">
+                        <overlay open={true}>
+                            <view aria:label="HiddenAnchor" style="width: 20px; height: 20px" />
+                            <For
+                                each={visible}
+                                store={store}
+                                key={|row: &TodoRow| row.id}
+                                row-height={px(24.0)}
+                            >
+                                {move |row: RowView<TodoRow>| {
+                                    let title = store.title(row.key()).read_once()?;
+                                    view! { <text>{once(title)}</text> }
+                                }}
+                            </For>
+                        </overlay>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+    runtime.click_label("seed").expect("seed");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 300.0))
+        .expect("overlay + windowed For under display: none must not fail");
+    assert!(scene.row_bands().is_empty());
+    let anchor_id = snap.find_label("HiddenAnchor").expect("HiddenAnchor").id();
+    assert_eq!(
+        scene.anchor_visibility(anchor_id),
+        zenui_render::AnchorVisibility::Hidden,
+        "element inside display: none overlay must report AnchorVisibility::Hidden"
+    );
+}
+
+#[component]
+fn ReorderAndEmptyProbe(store: Store, text_sig: Signal<String>) -> MountResult<MountPlan> {
+    css! {
+        .row:first-child { background-color: #ff0000; }
+        .row:last-child { background-color: #0000ff; }
+        .emptybox:empty { background-color: #00ff00; }
+    }
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view>
+            <view aria:label="List">
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |row: RowView<TodoRow>| {
+                        let title = store.title(row.key()).read_once()?;
+                        view! {
+                            <view class="row" aria:label={once(title.clone())}>
+                                <text>{once(title)}</text>
+                            </view>
+                        }
+                    }}
+                </For>
+            </view>
+            <text class="emptybox" aria:label="EmptyBox">{text_sig}</text>
+        </view>
+    }
+}
+
+#[test]
+fn incremental_delta_reorders_cascade_children_and_updates_empty_on_text_edit() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || {
+            let store = Store::new();
+            let text_sig = signal("hi".to_owned());
+            view! {
+                <view>
+                    <ReorderAndEmptyProbe store={store} text_sig={text_sig} />
+                    <button
+                        aria:label="init"
+                        on:click={move || {
+                            let _ = Transaction::new()
+                                .write(store.insert("RowA"))
+                                .write(store.insert("RowB"))
+                                .finish();
+                        }}
+                    >"Init"</button>
+                    <button
+                        aria:label="swap"
+                        on:click={move || {
+                            let keys: Vec<_> = store.keys(Filter::All).into_iter().collect();
+                            let _ = Transaction::new()
+                                .write(store.reorder(&[keys[1], keys[0]]))
+                                .finish();
+                        }}
+                    >"Swap"</button>
+                    <button
+                        aria:label="clear-text"
+                        on:click={move || text_sig.set(String::new())}
+                    >"Clear"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    runtime.click_label("init").expect("init");
+    let u1 = runtime.presentation_update().expect("u1");
+    let s1 =
+        Scene::build_cached(u1.snapshot(), vp(300.0, 200.0), &env, &paths, &mut cache).expect("s1");
+    let id_a = u1.snapshot().find_label("RowA").expect("RowA").id();
+    let id_b = u1.snapshot().find_label("RowB").expect("RowB").id();
+    let empty_id = u1.snapshot().find_label("EmptyBox").expect("EmptyBox").id();
+    assert_eq!(
+        s1.node(id_a).unwrap().resolved_style().background(),
+        Some(Color::Literal([255, 0, 0, 255]))
+    );
+    assert_eq!(
+        s1.node(id_b).unwrap().resolved_style().background(),
+        Some(Color::Literal([0, 0, 255, 255]))
+    );
+    assert_eq!(
+        s1.node(empty_id).unwrap().resolved_style().background(),
+        None
+    );
+
+    // Pure reorder [A, B] -> [B, A] with zero inserted/removed keys.
+    runtime.click_label("swap").expect("swap");
+    let u2 = runtime.presentation_update().expect("u2");
+    let delta2 = u2.delta().expect("delta2");
+    assert!(delta2.inserted().is_empty() && delta2.removed().is_empty());
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        Some(delta2),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s2");
+    assert_eq!(
+        s2.node(id_b).unwrap().resolved_style().background(),
+        Some(Color::Literal([255, 0, 0, 255])),
+        "RowB must now match :first-child after incremental pure reorder"
+    );
+    assert_eq!(
+        s2.node(id_a).unwrap().resolved_style().background(),
+        Some(Color::Literal([0, 0, 255, 255])),
+        "RowA must now match :last-child after incremental pure reorder"
+    );
+
+    // Text mutation "hi" -> "" updates parent :empty via incremental delta.
+    runtime.click_label("clear-text").expect("clear-text");
+    let u3 = runtime.presentation_update().expect("u3");
+    let s3 = Scene::build_cached_with_delta(
+        u3.snapshot(),
+        u3.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s3");
+    assert_eq!(
+        s3.node(empty_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0, 255, 0, 255])),
+        "clearing direct text child must update parent :empty via incremental delta"
+    );
+}
+
+#[component]
+fn CrossScopeCqChild() -> MountResult<MountPlan> {
+    css! {
+        .cq-item { width: 50px; height: 20px; }
+        @container (width >= 300px) {
+            .cq-item { width: 180px; }
+        }
+    }
+    view! { <view class="cq-item" aria:label="CqItem" /> }
+}
+
+#[test]
+fn cross_component_container_query_and_legacy_container_ancestor_work() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    let legacy_container = zenui::style::parse_class_literal("container").expect("container");
+    runtime
+        .mount(move || {
+            let wide = signal(true);
+            view! {
+                <view>
+                    <view
+                        class={move || {
+                            if wide.get() {
+                                "[container-type:inline-size] w-[400px]".to_owned()
+                            } else {
+                                "[container-type:inline-size] w-[200px]".to_owned()
+                            }
+                        }}
+                    >
+                        <CrossScopeCqChild />
+                    </view>
+                    <view class={legacy_container.clone()} style:width={once(px(400.0))}>
+                        <view
+                            aria:label="LegacyCqChild"
+                            class="w-[40px] h-[20px] @min-[300px]:w-[160px]"
+                        />
+                    </view>
+                    <button aria:label="shrink" on:click={move || wide.set(false)}>"Shrink"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let u1 = runtime.presentation_update().expect("u1");
+    let s1 =
+        Scene::build_cached(u1.snapshot(), vp(600.0, 300.0), &env, &paths, &mut cache).expect("s1");
+    let item_id = u1.snapshot().find_label("CqItem").expect("CqItem").id();
+    let legacy_child_id = u1
+        .snapshot()
+        .find_label("LegacyCqChild")
+        .expect("LegacyCqChild")
+        .id();
+    assert!(
+        (s1.node(item_id).unwrap().rect().width - 180.0).abs() < 0.5,
+        "cross-component @container must resolve 180px inside 400px host, got {}",
+        s1.node(item_id).unwrap().rect().width
+    );
+    assert!(
+        (s1.node(legacy_child_id).unwrap().rect().width - 160.0).abs() < 0.5,
+        "legacy `container` ancestor must drive cascade `@container` child, got {}",
+        s1.node(legacy_child_id).unwrap().rect().width
+    );
+
+    runtime.click_label("shrink").expect("shrink");
+    let u2 = runtime.presentation_update().expect("u2");
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(600.0, 300.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s2");
+    assert!(
+        (s2.node(item_id).unwrap().rect().width - 50.0).abs() < 0.5,
+        "shrinking cross-component container to 200px must revert child to 50px, got {}",
+        s2.node(item_id).unwrap().rect().width
+    );
+}
+
+#[component]
+fn PseudoAndDataStateProbe() -> MountResult<MountPlan> {
+    css! {
+        .p:enabled { background-color: #110000; }
+        .p:read-write { border-color: #220000; }
+        .p:optional { outline-color: #330000; }
+        .p:valid { color: #440000; }
+        .p:read-only { opacity: 0.75; }
+        .ds[data-state="open"] { background-color: #123456; }
+        .ds[data-state="custom"] { background-color: #654321; }
+    }
+    view! {
+        <view>
+            <view class="p" aria:label="PlainView" />
+            <text-input class="p" aria:label="EditableInput" />
+            <view class="ds" expanded={once(true)} aria:label="ProjectedOpen" />
+            <view
+                class="ds"
+                expanded={once(true)}
+                data:state="custom"
+                aria:label="ExplicitCustom"
+            />
+        </view>
+    }
+}
+
+#[test]
+fn pseudo_state_gating_and_semantic_data_state_projection() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <PseudoAndDataStateProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 300.0)).expect("scene");
+
+    let plain = scene
+        .node(snap.find_label("PlainView").expect("PlainView").id())
+        .expect("plain")
+        .resolved_style();
+    assert_eq!(
+        plain.background(),
+        None,
+        "plain <view> must not match :enabled"
+    );
+    assert_eq!(
+        plain.border_color(),
+        None,
+        "plain <view> must not match :read-write"
+    );
+    assert_eq!(
+        plain.outline_color(),
+        None,
+        "plain <view> must not match :optional"
+    );
+    assert_eq!(
+        plain.text_color(),
+        None,
+        "plain <view> must not match :valid"
+    );
+    assert!(
+        (plain.opacity() - 0.75).abs() < 0.01,
+        "non-editable <view> must match :read-only"
+    );
+
+    let input = scene
+        .node(
+            snap.find_label("EditableInput")
+                .expect("EditableInput")
+                .id(),
+        )
+        .expect("input")
+        .resolved_style();
+    assert_eq!(input.background(), Some(Color::Literal([0x11, 0, 0, 255])));
+    assert_eq!(
+        input.border_color(),
+        Some(Color::Literal([0x22, 0, 0, 255]))
+    );
+    assert_eq!(
+        input.outline_color(),
+        Some(Color::Literal([0x33, 0, 0, 255]))
+    );
+    assert_eq!(input.text_color(), Some(Color::Literal([0x44, 0, 0, 255])));
+    assert!((input.opacity() - 1.0).abs() < 0.01);
+
+    let open = scene
+        .node(
+            snap.find_label("ProjectedOpen")
+                .expect("ProjectedOpen")
+                .id(),
+        )
+        .expect("open")
+        .resolved_style();
+    assert_eq!(
+        open.background(),
+        Some(Color::Literal([0x12, 0x34, 0x56, 255])),
+        "expanded=true must project data-state=\"open\""
+    );
+
+    let custom = scene
+        .node(
+            snap.find_label("ExplicitCustom")
+                .expect("ExplicitCustom")
+                .id(),
+        )
+        .expect("custom")
+        .resolved_style();
+    assert_eq!(
+        custom.background(),
+        Some(Color::Literal([0x65, 0x43, 0x21, 255])),
+        "explicit data:state=\"custom\" must override semantic projection"
+    );
+}

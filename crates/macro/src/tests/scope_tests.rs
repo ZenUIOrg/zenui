@@ -1056,8 +1056,16 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
     })
     .expect("valid raw style lowers");
     let tokens = expanded.to_string();
-    assert!(tokens.contains("with_inline_decls"), "{tokens}");
-    assert!(tokens.contains("InlineDecl :: parse_css"), "{tokens}");
+    assert!(tokens.contains("with_inline_decls_result"), "{tokens}");
+    assert!(
+        tokens.contains("InlineDecl :: parse_css_cached"),
+        "{tokens}"
+    );
+    assert!(tokens.contains("OnceLock"), "{tokens}");
+    assert!(
+        !tokens.contains(". expect ("),
+        "raw style expansion must not emit runtime .expect() panics: {tokens}"
+    );
 
     let conflict = expand(quote! {
         <view style="width: 100px" style:height={once(px(20.0))} />
@@ -1084,6 +1092,21 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
             && deferred.to_string().contains("S09"),
         "{deferred}"
     );
+}
+
+#[test]
+fn component_empty_class_literal_still_emits_empty_class_setter() {
+    for raw in ["", "   "] {
+        let expanded = expand(quote! {
+            <Card class=#raw />
+        })
+        .expect("empty class literal on component lowers");
+        let tokens = expanded.to_string();
+        assert!(
+            tokens.contains(". class (:: zenui :: view :: ClassList :: empty ())"),
+            "empty literal `{raw}` must emit `.class(ClassList::empty())`: {tokens}"
+        );
+    }
 }
 
 #[test]

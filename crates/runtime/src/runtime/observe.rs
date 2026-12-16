@@ -1182,17 +1182,31 @@ fn element_clips_vertically(state: &State, element: usize) -> bool {
             _ => {}
         }
     }
-    if !matches!(overflow_x, zenui_style::Overflow::Visible)
-        || !matches!(overflow_y, zenui_style::Overflow::Visible)
-    {
-        return true;
-    }
+    let style_set = state.element_style_set(element);
     let dyn_inline = style_mount::snapshot_dynamic_inline_decls(state, element);
-    style_mount::element_style_set_clips_vertically(
-        state.element_tag(element),
-        state.element_style_set(element),
-        &dyn_inline,
-    )
+    let mut x_clips = !matches!(overflow_x, zenui_style::Overflow::Visible);
+    let mut y_clips = !matches!(overflow_y, zenui_style::Overflow::Visible);
+    if style_set.has_compiled_cascade() || !dyn_inline.is_empty() {
+        let attrs = snapshot_attrs(state, element).attrs;
+        let (cascade_ox, cascade_oy) = style_mount::element_style_set_overflow(
+            state.element_tag(element),
+            &attrs,
+            style_set,
+            &dyn_inline,
+        );
+        if let Some(ox) = cascade_ox {
+            x_clips = !matches!(ox, zenui_style::cascade::OverflowVal::Visible);
+        }
+        if let Some(oy) = cascade_oy {
+            y_clips = !matches!(oy, zenui_style::cascade::OverflowVal::Visible);
+        }
+    }
+    x_clips || y_clips
+}
+
+#[cfg(test)]
+pub(crate) fn element_clips_vertically_for_test(state: &State, element: usize) -> bool {
+    element_clips_vertically(state, element)
 }
 
 pub(super) fn snapshot_edit(local: &LocalState) -> Option<TextEditState> {

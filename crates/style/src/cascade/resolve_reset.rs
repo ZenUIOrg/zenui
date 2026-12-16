@@ -183,6 +183,7 @@ pub(crate) fn reset_property_to_initial(
 ) {
     use StandardProperty as P;
     let init = ComputedStyle::initial();
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     let cur = current_color.to_rgba8();
     exact_colors.remove(&prop);
     current_color_props.remove(&prop);
@@ -353,7 +354,7 @@ pub(crate) fn reset_property_to_initial(
             style.text.text_decoration_color = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -403,7 +404,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.top = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -414,7 +415,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.right = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -425,7 +426,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.bottom = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -436,7 +437,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.left = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -487,7 +488,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.outline_color = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -1282,6 +1283,7 @@ pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
 pub(crate) fn initial_style_from_inherited(
     inherited: &Inherited,
     dir: CascadeDirection,
+    is_current: bool,
 ) -> ComputedStyle {
     let mut style = ComputedStyle::initial();
     style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
@@ -1296,15 +1298,16 @@ pub(crate) fn initial_style_from_inherited(
     if inherited.inherited_system_colors.is_some() {
         style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
     }
+    style.set_written_inherited(inherited.written_inherited);
     let needs_prop_state = inherited.root_font_size_px.is_some()
         || inherited.root_line_height_px.is_some()
         || inherited.container_fonts.iter().next().is_some()
         || inherited.ancestor_style_containers.iter().next().is_some()
         || inherited.resolved_containers.iter().next().is_some()
-        || inherited.custom_props.is_some()
-        || inherited.parent_slots.is_some()
-        || inherited.from_parent
-        || !inherited.written_inherited.is_empty();
+        || (!is_current
+            && (inherited.custom_props.is_some()
+                || inherited.parent_slots.is_some()
+                || inherited.from_parent));
     if needs_prop_state {
         let p = style.prop_state_mut();
         p.root_font_size_px = inherited.root_font_size_px;
@@ -1312,10 +1315,11 @@ pub(crate) fn initial_style_from_inherited(
         p.ancestor_container_fonts = inherited.container_fonts.clone();
         p.ancestor_style_containers = inherited.ancestor_style_containers.clone();
         p.ancestor_resolved_containers = inherited.resolved_containers.clone();
-        p.parent_custom_props_snapshot = inherited.custom_props.clone();
-        p.parent_slots_snapshot = inherited.parent_slots.clone();
-        p.has_parent = inherited.from_parent;
-        p.written_inherited = inherited.written_inherited;
+        if !is_current {
+            p.parent_custom_props_snapshot = inherited.custom_props.clone();
+            p.parent_slots_snapshot = inherited.parent_slots.clone();
+            p.has_parent = inherited.from_parent;
+        }
     }
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;

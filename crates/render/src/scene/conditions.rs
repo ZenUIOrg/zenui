@@ -276,7 +276,7 @@ impl RetainedLayout {
                 continue;
             };
             if meta.resolved.and_then(ResolvedStyle::container).is_none()
-                || self.is_node_display_none(node)
+                || self.is_node_in_display_none_subtree(node)
             {
                 continue;
             }

@@ -55,7 +55,7 @@ enum SheetSource {
     /// `css!` 作用域表：保留编译期 `const` hooks，可选携带已校验 CSS 原文与懒编译槽。
     Scope {
         css: Option<&'static str>,
-        compiled: Option<&'static OnceLock<Result<CompiledSheet, SheetParseError>>>,
+        compiled: Option<&'static OnceLock<CompiledSheet>>,
     },
     /// 仅携带规范化 token 列表的 class 表（兼容旧 token-only 路径）。
     ClassTokens(&'static [&'static str]),
@@ -117,11 +117,12 @@ impl Sheet {
     /// 携带静态 CSS 原文与懒编译槽的 `css!` 作用域表（`const fn`，支持展开期 `declares_hook` 断言）。
     ///
     /// `css` 在宏展开期已经过 [`CapabilityMatrix::CURRENT`] 校验；运行时首次调用
-    /// [`Self::compiled_ref`] 或 [`Self::try_compiled_ref`] 时编译一次并缓存于 `compiled` 槽中。
+    /// [`Self::compiled_ref`] 或 [`Self::try_compiled_ref`] 时编译一次并缓存成功结果于 `compiled` 槽中
+    /// （编译失败不污染 `OnceLock`，后续可重试）。
     pub const fn scope_css(
         hooks: &'static [&'static str],
         css: &'static str,
-        compiled: &'static OnceLock<Result<CompiledSheet, SheetParseError>>,
+        compiled: &'static OnceLock<CompiledSheet>,
     ) -> Self {
         Self {
             source: SheetSource::Scope {
@@ -275,30 +276,6 @@ impl Sheet {
         }
     }
 
-    /// 供 `view!` 宏展开静态已下沉 `class="..."` 使用的按 token 内容去重驻留入口。
-    ///
-    /// 宏展开期已使用 `zenui-tailwind` 与 [`CapabilityMatrix::CURRENT`] 校验全部候选并生成
-    /// 对应 CSS 与最小主题默认表；运行期按规范排序 token 去重，同一 token 集合仅解析一次。
-    /// 若触及表池上限或解析异常，返回容量溢出哨兵供 compose 显式拒绝而不 panic。
-    pub fn interned_compiled_class_css(
-        tokens: &'static [&'static str],
-        css: &'static str,
-        theme_defaults: &'static [(&'static str, &'static str)],
-    ) -> &'static Sheet {
-        let res = Self::try_intern_compiled_class_with(tokens, || {
-            let compiled = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)?;
-            if theme_defaults.is_empty() {
-                Ok(compiled)
-            } else {
-                compiled.with_theme_defaults(theme_defaults)
-            }
-        });
-        match res {
-            Ok(Ok(sheet)) => sheet,
-            Ok(Err(_)) | Err(_) => &Self::CLASS_POOL_OVERFLOW,
-        }
-    }
-
     /// 供 `view!` 宏展开经 `zenui-tailwind` 编译期下沉的 `class="..."` 使用的按 token 去重驻留入口。
     ///
     /// 与运行期 `DesignSystem::lower_candidates_with_defaults` 共用完全相同的
@@ -400,12 +377,11 @@ impl Sheet {
                 css: Some(css),
                 compiled: Some(slot),
             } => {
-                let res =
-                    slot.get_or_init(|| CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT));
-                match res {
-                    Ok(sheet) => Ok(Some(sheet)),
-                    Err(err) => Err(err.clone()),
+                if let Some(sheet) = slot.get() {
+                    return Ok(Some(sheet));
                 }
+                let parsed = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)?;
+                Ok(Some(slot.get_or_init(|| parsed)))
             }
             SheetSource::Scope { .. }
             | SheetSource::ClassTokens(_)
@@ -434,6 +410,10 @@ impl Sheet {
     pub fn declares_hook_runtime(&self, name: &str) -> bool {
         if self.declares_hook(name) {
             return true;
+        }
+        // `scope` / `scope_css` 已在编译期提取完备 `hooks` 切片，未命中时不触发懒编译。
+        if matches!(self.source, SheetSource::Scope { .. }) {
+            return false;
         }
         self.compiled_ref()
             .is_some_and(|compiled| compiled.declares_hook(name))

@@ -373,6 +373,24 @@ impl InlineDecl {
             .collect())
     }
 
+    /// 供 `view!` 宏静态 `style="…"` 字面量使用的零 panic 懒缓存解析入口：首次成功时驻留于
+    /// 调用点静态 [`OnceLock`]，后续挂载零锁借用，错误不污染缓存。
+    ///
+    /// # Errors
+    ///
+    /// 声明语法错误、属性或值被能力矩阵拒绝或全局池满时返回 [`SheetParseError`]。
+    pub fn parse_css_cached(
+        cache: &'static OnceLock<Box<[Self]>>,
+        input: &str,
+        matrix: CapabilityMatrix,
+    ) -> Result<&'static [Self], SheetParseError> {
+        if let Some(decls) = cache.get() {
+            return Ok(decls);
+        }
+        let parsed = Self::parse_css(input, matrix)?.into_boxed_slice();
+        Ok(cache.get_or_init(|| parsed))
+    }
+
     /// 是否携带 `!important`。
     pub const fn important(self) -> bool {
         match self.kind {
@@ -505,6 +523,18 @@ impl ComposeInput {
     /// 追加一张调用方 class 表。
     pub fn push_caller(&mut self, sheet: SheetRef) {
         self.caller.push(sheet);
+    }
+
+    /// 在指定位置插入一张调用方 class 表（越界时钳位至末尾），用于保持组件根动态 class
+    /// 位于父级调用方静态 class 之前的级联层序。
+    pub fn insert_caller(&mut self, index: usize, sheet: SheetRef) {
+        let pos = index.min(self.caller.len());
+        self.caller.insert(pos, sheet);
+    }
+
+    /// 当前已记录的调用方 class 表数量。
+    pub fn callers_len(&self) -> usize {
+        self.caller.len()
     }
 
     /// 追加一条静态 inline 声明。
@@ -706,23 +736,37 @@ impl StyleSet {
         self.0 == 0
     }
 
-    /// 是否包含至少一张含 `@container` 条件规则的已编译样式表。
-    pub fn has_container_queries(self) -> bool {
+    /// 检查样式集是否包含至少一张含 `@container` 条件规则的已编译样式表，并显式暴露
+    /// `scope_css` 懒编译失败。
+    ///
+    /// # Errors
+    ///
+    /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
+    pub fn try_has_container_queries(self) -> Result<bool, SheetParseError> {
         if self.is_empty() {
-            return false;
+            return Ok(false);
         }
         self.with_parts(|parts| {
-            parts
+            for sheet in parts
                 .base()
                 .iter()
                 .chain(parts.components())
                 .chain(parts.utilities())
-                .any(|s| {
-                    s.sheet()
-                        .compiled_ref()
-                        .is_some_and(CompiledSheet::has_container_queries)
-                })
+            {
+                if let Some(compiled) = sheet.sheet().try_compiled_ref()?
+                    && compiled.has_container_queries()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
+    }
+
+    /// 是否包含至少一张含 `@container` 条件规则的已编译样式表（若懒编译失败则保守返回 `true`，
+    /// 由随后 `Resolve` 返回显式 [`ResolveError::SheetCompile`]）。
+    pub fn has_container_queries(self) -> bool {
+        self.try_has_container_queries().unwrap_or(true)
     }
 
     /// 是否包含至少一张已编译规则表（`base` / `components` / `utilities`，不含静态 inline 声明）。
@@ -920,21 +964,36 @@ impl Resolve {
         extra_inline: &[InlineDecl],
     ) -> Result<ResolveOutput, ResolveError> {
         input.style_set.with_parts(|parts| {
-            let base_refs: Vec<&CompiledSheet> = parts
-                .base()
-                .iter()
-                .filter_map(|s| s.sheet().compiled_ref())
-                .collect();
-            let comp_refs: Vec<&CompiledSheet> = parts
-                .components()
-                .iter()
-                .filter_map(|s| s.sheet().compiled_ref())
-                .collect();
-            let util_refs: Vec<&CompiledSheet> = parts
-                .utilities()
-                .iter()
-                .filter_map(|s| s.sheet().compiled_ref())
-                .collect();
+            let mut base_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.base().len());
+            for s in parts.base() {
+                if let Some(compiled) = s
+                    .sheet()
+                    .try_compiled_ref()
+                    .map_err(ResolveError::SheetCompile)?
+                {
+                    base_refs.push(compiled);
+                }
+            }
+            let mut comp_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.components().len());
+            for s in parts.components() {
+                if let Some(compiled) = s
+                    .sheet()
+                    .try_compiled_ref()
+                    .map_err(ResolveError::SheetCompile)?
+                {
+                    comp_refs.push(compiled);
+                }
+            }
+            let mut util_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.utilities().len());
+            for s in parts.utilities() {
+                if let Some(compiled) = s
+                    .sheet()
+                    .try_compiled_ref()
+                    .map_err(ResolveError::SheetCompile)?
+                {
+                    util_refs.push(compiled);
+                }
+            }
             let combined_inline: std::borrow::Cow<'_, [InlineDecl]> = if extra_inline.is_empty() {
                 std::borrow::Cow::Borrowed(parts.inline())
             } else if parts.inline().is_empty() {

@@ -444,6 +444,9 @@ fn measure(
         .map(|children| children.to_vec())
         .unwrap_or_default();
     for child in children {
+        if layout.is_node_display_none(child) {
+            continue;
+        }
         let child_extent = measure(layout, child, bases, origins, extents);
         // 绝对定位子节点归属它的包含块；只有包含块自己聚合它们。
         if bases.get(&child).is_some_and(|base| *base != node) {

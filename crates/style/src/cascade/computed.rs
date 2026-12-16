@@ -26,7 +26,7 @@ use super::types::{
     LengthPercentageOrAuto, MathF64, SizeValue,
 };
 use super::value::CascadeSystemColor;
-use super::written::WrittenProperties;
+use super::written::{CompactInheritedWritten, WrittenProperties};
 
 /// 布局计算样式（全部 `Copy + Eq + Hash` 定点字段，供布局引擎按值差分）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -565,6 +565,8 @@ pub struct ComputedStyle {
     pub(crate) cssom: Option<Box<CssomExtras>>,
     /// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
     pub(crate) initial_current_color_mask: InitialCurrentColorMask,
+    /// 本节点及祖先已写入的继承标准属性 8 B 紧凑位掩码（内联零堆分配，不参与本元素 `Eq`）。
+    pub(crate) written_inherited: PropagationCarrier<CompactInheritedWritten>,
     /// 仅供 `Inherited::from_parent` 沿树传播的容器/宿主/祖先元数据装箱块（不参与本元素 `Eq`）。
     pub(crate) propagation: PropagationCarrier<Option<Box<PropagationState>>>,
 }

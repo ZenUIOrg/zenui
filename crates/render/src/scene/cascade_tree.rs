@@ -13,13 +13,14 @@ use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
     SnapshotNode, SnapshotOrientation, SnapshotSortDirection, SnapshotState, SnapshotValue,
 };
-use zenui_style::Direction;
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedLineHeight, ComputedStyle,
     ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
     FixedFactor, FixedPx, ForcedColorsPref, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags,
     ReducedMotionPref, SystemColorPalette,
 };
+use zenui_style::vocabulary::{Intrinsic as VocabIntrinsic, Role};
+use zenui_style::{ContainerType, Cursor, Direction};
 
 use crate::layout::geometry::Viewport;
 
@@ -109,12 +110,30 @@ impl RetainedCascadeTree {
     }
 
     /// 写入某元素的已缓存计算样式，并在容器类型/名称/字体度量变化时同步回 `NodeFacts`。
-    pub(super) fn set_computed(&mut self, key: PresentationKey, style: ComputedStyle) {
-        let container_type = match style.props.container_type {
+    ///
+    /// - 兼容旧 `class="container"` / `class="container-size"`（经 `resolved_container` 传入），
+    ///   让新级联后代的 `@container` 查询可命中旧容器祖先；
+    /// - 非容器节点跳过 `container_font_size`/`container_line_height` 写入，避免对每个普通元素
+    ///   触发 `ElementTree::node_mut`（清除 `TreeIndex` 并递增 `instance_id`）。
+    pub(super) fn set_computed(
+        &mut self,
+        key: PresentationKey,
+        style: ComputedStyle,
+        resolved_container: Option<ContainerType>,
+    ) {
+        let mut container_type = match style.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
             ContainerTypeVal::InlineSize => ContainerTypeFact::InlineSize,
             ContainerTypeVal::Size => ContainerTypeFact::Size,
         };
+        if container_type == ContainerTypeFact::Normal
+            && let Some(legacy) = resolved_container
+        {
+            container_type = match legacy {
+                ContainerType::InlineSize => ContainerTypeFact::InlineSize,
+                ContainerType::Size => ContainerTypeFact::Size,
+            };
+        }
         let container_names: Vec<String> = style
             .props
             .container_name
@@ -122,16 +141,22 @@ impl RetainedCascadeTree {
             .filter(|name| !name.eq_ignore_ascii_case("none"))
             .map(|raw| raw.split_ascii_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
-        let container_font_size = Some(style.text.font_size);
-        let container_line_height = Some(match style.text.line_height {
-            ComputedLineHeight::Normal => {
-                FixedPx::from_f64_px(style.text.font_size.to_f64_px() * 1.2)
-            }
-            ComputedLineHeight::Number(n) => {
-                FixedPx::from_f64_px(style.text.font_size.to_f64_px() * n.to_f64())
-            }
-            ComputedLineHeight::Px(px) => px,
-        });
+        let is_container =
+            container_type != ContainerTypeFact::Normal || !container_names.is_empty();
+        let (container_font_size, container_line_height) = if is_container {
+            let lh = match style.text.line_height {
+                ComputedLineHeight::Normal => {
+                    FixedPx::from_f64_px(style.text.font_size.to_f64_px() * 1.2)
+                }
+                ComputedLineHeight::Number(n) => {
+                    FixedPx::from_f64_px(style.text.font_size.to_f64_px() * n.to_f64())
+                }
+                ComputedLineHeight::Px(px) => px,
+            };
+            (Some(style.text.font_size), Some(lh))
+        } else {
+            (None, None)
+        };
         if let Some(&node_id) = self.key_to_node.get(&key) {
             let needs_update = self.tree.node(node_id).is_some_and(|f| {
                 f.container_type != container_type
@@ -495,6 +520,26 @@ fn project_semantics_attrs(element: &SnapshotElement, attrs: &mut BTreeMap<Strin
             .entry("aria-sort".to_owned())
             .or_insert_with(|| val.to_owned());
     }
+    // 语义状态同时投影为 `data-state` 属性事实（显式 `data:state` 优先不被覆盖），
+    // 使 `[data-state="open"]` 与 Tailwind `data-[state=open]:` 变体直接匹配类型化语义。
+    let projected_state = if let Some(expanded) = sem.state(SnapshotState::Expanded) {
+        Some(if expanded { "open" } else { "closed" })
+    } else if sem.state(SnapshotState::Indeterminate) == Some(true) {
+        Some("indeterminate")
+    } else if let Some(checked) = sem.state(SnapshotState::Checked) {
+        Some(if checked { "checked" } else { "unchecked" })
+    } else if let Some(pressed) = sem.state(SnapshotState::Pressed) {
+        Some(if pressed { "on" } else { "off" })
+    } else if let Some(selected) = sem.state(SnapshotState::Selected) {
+        Some(if selected { "active" } else { "inactive" })
+    } else {
+        None
+    };
+    if let Some(state_str) = projected_state {
+        attrs
+            .entry("data-state".to_owned())
+            .or_insert_with(|| state_str.to_owned());
+    }
 }
 
 fn compute_pseudo_states(
@@ -508,6 +553,8 @@ fn compute_pseudo_states(
     let mut flags = PseudoStateFlags::EMPTY;
     let id = element.id();
     let sem = element.semantics();
+    let vocab_intrinsic = VocabIntrinsic::from_name(element.tag()).ok();
+    let role = sem.role();
     if is_root {
         flags = flags.union(PseudoStateFlags::ROOT);
     }
@@ -526,9 +573,12 @@ fn compute_pseudo_states(
     if focus_ancestors.contains(&id) {
         flags = flags.union(PseudoStateFlags::FOCUS_WITHIN);
     }
+    let is_disableable = vocab_intrinsic.is_some_and(|i| Cursor::is_control(i, role))
+        || matches!(vocab_intrinsic, Some(VocabIntrinsic::Form))
+        || element.disabled();
     if element.disabled() {
         flags = flags.union(PseudoStateFlags::DISABLED);
-    } else {
+    } else if is_disableable {
         flags = flags.union(PseudoStateFlags::ENABLED);
     }
     if sem.state(SnapshotState::Checked) == Some(true)
@@ -544,20 +594,44 @@ fn compute_pseudo_states(
     {
         flags = flags.union(PseudoStateFlags::OPEN);
     }
-    if sem.state(SnapshotState::ReadOnly) == Some(true) {
-        flags = flags.union(PseudoStateFlags::READ_ONLY);
-    } else {
+    let is_editable = matches!(vocab_intrinsic, Some(VocabIntrinsic::TextInput))
+        || matches!(role, Some(Role::SearchBox | Role::Combobox));
+    let is_read_write = !element.disabled()
+        && match sem.state(SnapshotState::ReadOnly) {
+            Some(true) => false,
+            Some(false) => true,
+            None => is_editable,
+        };
+    if is_read_write {
         flags = flags.union(PseudoStateFlags::READ_WRITE);
-    }
-    if sem.state(SnapshotState::Required) == Some(true) {
-        flags = flags.union(PseudoStateFlags::REQUIRED);
     } else {
-        flags = flags.union(PseudoStateFlags::OPTIONAL);
+        flags = flags.union(PseudoStateFlags::READ_ONLY);
     }
-    if sem.state(SnapshotState::Invalid) == Some(true) {
-        flags = flags.union(PseudoStateFlags::INVALID);
-    } else {
-        flags = flags.union(PseudoStateFlags::VALID);
+    let is_form_field = matches!(
+        vocab_intrinsic,
+        Some(VocabIntrinsic::TextInput | VocabIntrinsic::Checkbox)
+    ) || matches!(
+        role,
+        Some(
+            Role::SearchBox
+                | Role::Combobox
+                | Role::Checkbox
+                | Role::Radio
+                | Role::Switch
+                | Role::Slider
+        )
+    );
+    match sem.state(SnapshotState::Required) {
+        Some(true) => flags = flags.union(PseudoStateFlags::REQUIRED),
+        Some(false) => flags = flags.union(PseudoStateFlags::OPTIONAL),
+        None if is_form_field => flags = flags.union(PseudoStateFlags::OPTIONAL),
+        None => {}
+    }
+    match sem.state(SnapshotState::Invalid) {
+        Some(true) => flags = flags.union(PseudoStateFlags::INVALID),
+        Some(false) => flags = flags.union(PseudoStateFlags::VALID),
+        None if is_form_field => flags = flags.union(PseudoStateFlags::VALID),
+        None => {}
     }
     if Intrinsic::from_tag(element.tag()) == Some(Intrinsic::TextInput)
         && element.text_value().is_none_or(str::is_empty)

@@ -204,6 +204,7 @@ fn collect(
         .element_node(element.id())
         .is_some_and(|node| layout.is_node_display_none(node))
     {
+        collect_hidden(element, hidden);
         return Ok(());
     }
     if element.tag() == "overlay" {

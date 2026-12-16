@@ -21,7 +21,7 @@ use super::facts::NodeId;
 use super::property::{CustomPropId, StandardProperty};
 use super::types::{BoxEdges, FixedPx, MathF64};
 use super::value::CascadeSystemColor;
-use super::written::WrittenProperties;
+use super::written::{CompactInheritedWritten, WrittenProperties};
 
 /// 仅服务 CSSOM 文本保真、非 sRGB/系统色精确继承与 Tier-B 规则回退的稀疏装箱块。
 ///
@@ -130,8 +130,6 @@ pub(crate) struct PropagationState {
     pub(crate) resolved_tree_id: Option<u64>,
     /// 本元素属性快照（仅 `FULL_CASCADE` 供 `@container style(... attr(...))` 使用，`CURRENT` 保持 `None`）。
     pub(crate) container_attrs: Option<Arc<BTreeMap<String, String>>>,
-    /// 本节点及祖先已写入的继承标准属性位掩码（供 S01 并存渲染桥传播继承写状态）。
-    pub(crate) written_inherited: WrittenProperties,
     /// 本节点是否在 `CapabilityMatrix::CURRENT` 下求值（指示 `Inherited::from_parent` 跳过 Tier-B 样式容器快照）。
     pub(crate) is_current_profile: bool,
 }
@@ -236,15 +234,12 @@ impl ComputedStyle {
     }
 
     pub(crate) fn written_inherited(&self) -> WrittenProperties {
-        self.prop_state()
-            .map_or(WrittenProperties::EMPTY, |p| p.written_inherited)
+        self.written_inherited.0.to_written()
     }
 
     /// 覆写本节点向外传播的已写入继承属性掩码（供 S01 新旧并存桥隔离旧元素 `style:*`）。
     pub fn set_written_inherited(&mut self, written: WrittenProperties) {
-        if !written.is_empty() || self.propagation.0.is_some() {
-            self.prop_state_mut().written_inherited = written;
-        }
+        self.written_inherited.0 = CompactInheritedWritten::from_written(written);
     }
 
     pub(crate) fn collapse_default_cssom(&mut self) {
@@ -255,7 +250,8 @@ impl ComputedStyle {
 
     /// 在 resolve 收尾时写入供 `Inherited::from_parent` 传播的容器/树/写掩码元数据。
     ///
-    /// `is_current` 档位下跳过 `subject.snapshot_attrs()` 属性表克隆（`@container style()` 仅属 Tier-B）。
+    /// `is_current` 档位下仅当节点本身或其祖先链涉及容器查询时才装箱 [`PropagationState`]，
+    /// 普通节点保持 `propagation = None`（零堆分配）；`written_inherited` 始终内联更新。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finalize_propagation_state(
         &mut self,
@@ -268,15 +264,28 @@ impl ComputedStyle {
         written_inherited: WrittenProperties,
         is_current: bool,
     ) {
-        let mut p_needed = !written_inherited.is_empty() || is_current;
-        if facts.pseudo_element.is_none() && facts.subject().is_some() {
-            p_needed = true;
-        }
-        if !p_needed && self.propagation.0.is_none() {
+        self.written_inherited.0 = CompactInheritedWritten::from_written(written_inherited);
+        let subject_needs_prop = facts.pseudo_element.is_none()
+            && facts.subject().is_some_and(|s| {
+                !is_current
+                    || s.container_type != super::facts::ContainerTypeFact::Normal
+                    || !s.container_names.is_empty()
+                    || container_type_explicit
+                    || container_name_explicit
+                    || self.props.container_type != ContainerTypeVal::Normal
+                    || self.props.container_name.is_some()
+                    || outer_cq_w.is_some()
+                    || outer_cq_h.is_some()
+                    || s.container_size.is_some()
+                    || s.container_font_size.is_some()
+            });
+        let has_container_chain = inherited.resolved_containers.iter().next().is_some()
+            || inherited.container_fonts.iter().next().is_some()
+            || inherited.ancestor_style_containers.iter().next().is_some();
+        if !subject_needs_prop && !has_container_chain && self.propagation.0.is_none() {
             return;
         }
         let p = self.prop_state_mut();
-        p.written_inherited = written_inherited;
         p.is_current_profile = is_current;
         if facts.pseudo_element.is_none()
             && let Some(subject) = facts.subject()

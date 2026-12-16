@@ -7,7 +7,7 @@ use zenui_core::model::{
     CommitObserver, FieldId, FilterId, FilterSpec, Row, RowId, RowKey, RowSet, Rows,
     Store as ModelStore, StoreError, StoreId,
 };
-use zenui_style::cascade::{ComposeInput, InlineDecl, Sheet, SheetRef};
+use zenui_style::cascade::{ComposeInput, InlineDecl, Sheet, SheetParseError, SheetRef};
 use zenui_style::vocabulary::{AttrKey, DataKey, Intrinsic, Role};
 use zenui_style::{Color, Length, Opacity, Property};
 
@@ -126,7 +126,8 @@ impl PlanNode {
                 Self::Element(el)
             }
             (Self::Element(mut el), ClassInput::Dynamic(read)) => {
-                el.dynamic_class = Some(Box::new(read));
+                let caller_insert_idx = el.compose.as_deref().map_or(0, ComposeInput::callers_len);
+                el.dynamic_class = Some(Box::new((read, caller_insert_idx)));
                 Self::Element(el)
             }
             (other, _) => other,
@@ -148,6 +149,36 @@ impl PlanNode {
                     let compose = element.compose_mut();
                     for decl in decls {
                         compose.push_inline(decl);
+                    }
+                }
+                Self::Element(element)
+            }
+            other => other,
+        }
+    }
+
+    /// 宏专用：给元素节点附加经 [`InlineDecl::parse_css_cached`] 懒缓存解析的结果；
+    /// 若运行期全局池耗尽或解析失败，把错误暂存到计划中由 runtime 挂载期转为 `MountError::Style` 而不 panic。
+    #[doc(hidden)]
+    pub fn with_inline_decls_result(
+        self,
+        decls: Result<&'static [InlineDecl], SheetParseError>,
+    ) -> Self {
+        match self {
+            Self::Element(mut element) => {
+                match decls {
+                    Ok(slice) => {
+                        if !slice.is_empty() {
+                            let compose = element.compose_mut();
+                            for &decl in slice {
+                                compose.push_inline(decl);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if element.inline_style_error.is_none() {
+                            element.inline_style_error = Some(err);
+                        }
                     }
                 }
                 Self::Element(element)
@@ -217,9 +248,12 @@ pub struct ElementPlan {
     /// compose 阶段的输入：作用域表、部件配方、调用方 class 表与静态 inline 声明（按需装箱，无样式集时零堆分配）。
     #[doc(hidden)]
     pub compose: Option<Box<ComposeInput>>,
-    /// 动态 `class={expr}` 读源（`None` 表示无动态 class，按需装箱以保持 `PlanNode` 紧凑）。
+    /// 动态 `class={expr}` 读源与在 `compose.caller` 中的插入位置（保持组件根动态 class 位于调用方静态 class 之前）。
     #[doc(hidden)]
-    pub dynamic_class: Option<Box<Read<String>>>,
+    pub dynamic_class: Option<Box<(Read<String>, usize)>>,
+    /// 静态 `style="..."` 懒缓存解析失败时的延迟错误（挂载期由 runtime 转为 `MountError::Style`）。
+    #[doc(hidden)]
+    pub inline_style_error: Option<SheetParseError>,
     #[doc(hidden)]
     pub children: Vec<PlanNode>,
 }
@@ -1191,6 +1225,7 @@ fn element_at(
         inline_styles,
         compose: None,
         dynamic_class: None,
+        inline_style_error: None,
         children,
     })
 }
@@ -1286,6 +1321,7 @@ fn intrinsic_element_at(
         inline_styles,
         compose: None,
         dynamic_class: None,
+        inline_style_error: None,
         children,
     })
 }

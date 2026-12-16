@@ -245,11 +245,7 @@ fn resolve_layers_core(
         .filter(|c| c.decl.property == PropertyId::Standard(StandardProperty::Direction))
         .cloned()
         .collect();
-    if !direction_cands.is_empty() {
-        written.insert(StandardProperty::Direction);
-        written_explicit.insert(StandardProperty::Direction);
-    }
-    let (resolved_dir, dir_trace) = resolve_direction(
+    let (resolved_dir, dir_author_won, dir_trace) = resolve_direction(
         &direction_cands,
         &custom_state,
         facts,
@@ -258,6 +254,10 @@ fn resolve_layers_core(
         env,
         record_trace,
     )?;
+    if dir_author_won {
+        written.insert(StandardProperty::Direction);
+        written_explicit.insert(StandardProperty::Direction);
+    }
 
     // 阶段 4：按已解析的 `direction` 统一展开简写并映射逻辑属性到物理长手。
     let mut physical_slots: BTreeMap<StandardProperty, Vec<PhysicalCandidate>> = BTreeMap::new();
@@ -290,7 +290,7 @@ fn resolve_layers_core(
     }
 
     // 初始化 `ComputedStyle`：CSS 初始值 + 继承属性来自 `inherited`。
-    let mut style = initial_style_from_inherited(inherited, resolved_dir);
+    let mut style = initial_style_from_inherited(inherited, resolved_dir, is_current);
 
     let mut prop_traces: BTreeMap<String, PropertyTrace> = BTreeMap::new();
     if let Some(tr) = dir_trace {
@@ -473,6 +473,8 @@ fn resolve_layers_core(
         }
         if font_size_cyclic {
             style.text.font_size = inherited.font_size;
+            written.insert(StandardProperty::FontSize);
+            written_explicit.insert(StandardProperty::FontSize);
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -583,6 +585,8 @@ fn resolve_layers_core(
         if line_height_cyclic {
             style.text.line_height = inherited.line_height;
             style.set_line_height_exact(inherited.line_height_exact);
+            written.insert(StandardProperty::LineHeight);
+            written_explicit.insert(StandardProperty::LineHeight);
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -629,7 +633,11 @@ fn resolve_layers_core(
         style.line_height_exact(),
         style.text.font_size.to_f64_px(),
     );
-    if facts.is_root() {
+    if facts.is_root()
+        && (written_explicit.contains(StandardProperty::FontSize)
+            || written_explicit.contains(StandardProperty::LineHeight)
+            || (elem_lh_px - initial_root_lh_px).abs() > 1e-9)
+    {
         style.prop_state_mut().root_line_height_px = Some(MathF64::from_f64(elem_lh_px));
     }
     let final_root_lh_px = style
@@ -730,7 +738,7 @@ fn resolve_layers_core(
         style.set_color_css(None);
     }
     style.set_color_system(resolved_color.system_kind());
-    if !is_current || record_trace || resolved_color.needs_exact_css_text() {
+    if !is_current || resolved_color.needs_exact_css_text() {
         style.set_color_exact(Some(resolved_color.to_exact()));
     } else {
         style.set_color_exact(None);
@@ -741,7 +749,7 @@ fn resolve_layers_core(
     style.paint.border_color = super::types::BoxEdges::all(cur_rgba);
     style.text.text_decoration_color = cur_rgba;
     style.paint.outline_color = cur_rgba;
-    if let Some(ccss) = style.color_css().cloned() {
+    if !is_current && let Some(ccss) = style.color_css().cloned() {
         for p in [
             StandardProperty::BorderTopColor,
             StandardProperty::BorderRightColor,
@@ -848,7 +856,9 @@ fn resolve_layers_core(
         &mut prop_traces,
         record_trace,
     );
-    apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
+    if !is_current {
+        apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
+    }
     canonicalize_sparse_blocks(&mut style);
 
     // 写入自定义属性槽位与追踪表
@@ -1390,13 +1400,15 @@ fn eval_physical_slot(
                 } else if prop != StandardProperty::Color {
                     style.clear_system_color_prop(prop);
                 }
-                if !(is_current && !record_trace)
-                    && !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight)
-                {
-                    let typed_text = format_computed_property_typed(prop, style, None);
-                    if outcome.css_text != typed_text {
-                        style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
-                    } else {
+                if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
+                    if !is_current {
+                        let typed_text = format_computed_property_typed(prop, style, None);
+                        if outcome.css_text != typed_text {
+                            style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
+                        } else {
+                            style.clear_text_override(prop);
+                        }
+                    } else if style.computed_text_overrides().is_some() {
                         style.clear_text_override(prop);
                     }
                 }
@@ -1466,5 +1478,7 @@ fn eval_physical_slot(
             },
         );
     }
-    Ok(!iacvt)
+    // `chosen` 为 `Some` 表示存在作者胜出候选；即使 IACVT 回退为 `unset` 也属于已写入属性，
+    // 确保并存渲染桥用 `unset` 覆盖旧声明并向后代传播继承复位。
+    Ok(true)
 }

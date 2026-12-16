@@ -48,6 +48,11 @@ pub(crate) struct CalcArena {
 }
 
 impl CalcArena {
+    /// 返回当前已驻留的数学长度条目数量，供保留布局在增量更新后检查是否需全量重建以回收旧条目。
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// 驻留一条数学长度并返回供 `taffy::*::calc` 使用的 8 字节对齐非零不透明句柄。
     pub(crate) fn intern(&mut self, entry: CalcEntry) -> *const () {
         let idx = if let Some(&existing) = self.index.get(&entry) {
@@ -127,6 +132,24 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     /// 可变访问本树的 `calc()` 驻留表，用于在构建 `Style` 时驻留数学长度。
     pub(crate) fn calcs_mut(&mut self) -> &mut CalcArena {
         &mut self.calcs
+    }
+
+    /// 当前 `calc()` 驻留表条目数量。
+    pub(crate) fn calc_arena_len(&self) -> usize {
+        self.calcs.len()
+    }
+
+    fn detach_from_parent(&mut self, child: NodeId, new_parent: NodeId) {
+        let Some(child_idx) = self.slot_index(child) else {
+            return;
+        };
+        if let Some(prev_parent) = self.slots[child_idx].parent
+            && prev_parent != new_parent
+            && let Some(prev_idx) = self.slot_index(prev_parent)
+        {
+            self.slots[prev_idx].children.retain(|&c| c != child);
+            self.mark_dirty_idx(prev_idx);
+        }
     }
 
     fn encode_id(index: usize, generation: u32) -> NodeId {
@@ -212,6 +235,9 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         }
         let id = self.alloc_slot(style, None);
         let idx = self.slot_index(id).expect("allocated slot is live");
+        for &child in children {
+            self.detach_from_parent(child, id);
+        }
         self.slots[idx].children.extend_from_slice(children);
         for &child in children {
             if let Some(child_idx) = self.slot_index(child) {
@@ -289,6 +315,9 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             {
                 self.slots[child_idx].parent = None;
             }
+        }
+        for &child in children {
+            self.detach_from_parent(child, node);
         }
         self.slots[idx].children.extend_from_slice(children);
         for &child in children {
@@ -665,5 +694,40 @@ where
     fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
         let idx = self.slot_idx(node_id);
         self.tree.slots[idx].hoisted_children[index]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reparenting_via_set_children_and_new_with_children_detaches_from_old_parent() {
+        let mut tree: CalcTaffyTree<()> = CalcTaffyTree::new();
+        let child = tree.new_leaf(Style::default()).expect("child");
+        let p1 = tree
+            .new_with_children(Style::default(), &[child])
+            .expect("p1");
+        assert_eq!(tree.parent(child), Some(p1));
+        assert_eq!(tree.children(p1).expect("p1 children"), vec![child]);
+
+        let p2 = tree.new_leaf(Style::default()).expect("p2");
+        tree.set_children(p2, &[child]).expect("move to p2");
+        assert_eq!(tree.parent(child), Some(p2));
+        assert!(
+            tree.children(p1).expect("p1 detached").is_empty(),
+            "old parent must no longer retain moved child"
+        );
+        assert_eq!(tree.children(p2).expect("p2 children"), vec![child]);
+
+        let p3 = tree
+            .new_with_children(Style::default(), &[child])
+            .expect("p3");
+        assert_eq!(tree.parent(child), Some(p3));
+        assert!(
+            tree.children(p2).expect("p2 detached").is_empty(),
+            "new_with_children must detach child from previous parent"
+        );
+        assert_eq!(tree.children(p3).expect("p3 children"), vec![child]);
     }
 }

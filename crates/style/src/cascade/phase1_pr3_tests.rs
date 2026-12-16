@@ -13,9 +13,8 @@ use crate::cascade::{
     ComputedStyle, ElementTree, Environment, Facts, FixedDeg, FixedFactor, FixedPercent, FixedPx,
     GridLinePlacement, GridRepeatCount, GridTrackBreadth, GridTrackEntry, GridTrackSize, Inherited,
     InlineDecl, LengthPercentage, NodeFacts, ObjectPositionVal, Resolve, ResolveInput, Sheet,
-    SheetParseError, SheetRef, StandardProperty, StyleLayers, StyleSet, ThemeGeneration,
-    Transform2dOp, TransitionEasing, TransitionPropertyMask, WrittenProperties,
-    lower_typed_inline_to_decls,
+    SheetRef, StandardProperty, StyleLayers, StyleSet, ThemeGeneration, Transform2dOp,
+    TransitionEasing, TransitionPropertyMask, WrittenProperties, lower_typed_inline_to_decls,
 };
 use crate::theme::Theme;
 use crate::token::{ColorToken, TokenId, TokenValue};
@@ -218,8 +217,8 @@ fn written_properties_propagates_inherited_but_not_non_inherited() {
 
 #[test]
 fn style_set_parts_normalized_keeps_last_occurrence_for_cascade_tie_break() {
-    static CACHE_A: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
-    static CACHE_B: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+    static CACHE_A: OnceLock<CompiledSheet> = OnceLock::new();
+    static CACHE_B: OnceLock<CompiledSheet> = OnceLock::new();
     static SHEET_A: Sheet = Sheet::scope_css(&["item"], ".item { padding: 4px; }", &CACHE_A);
     static SHEET_B: Sheet = Sheet::scope_css(&["item"], ".item { padding: 12px; }", &CACHE_B);
 
@@ -255,7 +254,7 @@ fn style_set_parts_normalized_keeps_last_occurrence_for_cascade_tie_break() {
 
 #[test]
 fn scope_css_inline_style_set_and_compiled_class_interner_invariants() {
-    static SCOPE_CACHE: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+    static SCOPE_CACHE: OnceLock<CompiledSheet> = OnceLock::new();
     static SCOPE: Sheet = Sheet::scope_css(
         &["card"],
         ".card { background-color: rgb(10, 20, 30); }",
@@ -400,4 +399,232 @@ fn theme_bridge_and_sheet_theme_defaults_priority() {
         out.style.paint.background_color,
         ColorRgba::new(17, 138, 178, 255)
     );
+}
+
+#[test]
+fn current_hot_path_trace_equivalence_no_stale_overrides_and_zero_prop_alloc() {
+    let env = Environment::new();
+    let parent_sheet = CompiledSheet::parse_css(
+        ".p { border-color: rgb(255, 0, 0); outline-color: rgb(255, 0, 0); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse parent");
+    let direct_sheet = CompiledSheet::parse_css(
+        ".a { color: oklch(0.62 0.21 255); border-color: rgb(255, 0, 0); outline-color: rgb(255, 0, 0); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse direct");
+    let inherit_sheet = CompiledSheet::parse_css(
+        ".b { color: oklch(0.62 0.21 255); border-color: inherit; outline-color: inherit; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse inherit");
+
+    let p_facts = Facts::standalone(NodeFacts::new("div").with_class("p"));
+    let (parent_style, _) =
+        resolve_sheet_current(&parent_sheet, &p_facts, &Inherited::default(), &env);
+    assert!(
+        parent_style.cssom().is_none(),
+        "ordinary sRGB CURRENT resolve should not allocate CssomExtras"
+    );
+    assert!(
+        parent_style.prop_state().is_none(),
+        "ordinary non-container CURRENT resolve should not allocate PropagationState"
+    );
+
+    let child_inherited = Inherited::from_parent(&parent_style);
+    let a_facts = Facts::standalone(NodeFacts::new("div").with_class("a"));
+    let b_facts = Facts::standalone(NodeFacts::new("div").with_class("b"));
+
+    let layers_a = StyleLayers {
+        base: &[],
+        components: &[&direct_sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let layers_b = StyleLayers {
+        base: &[],
+        components: &[&inherit_sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let direct = Resolve::resolve_layers(
+        &layers_a,
+        &a_facts,
+        &child_inherited,
+        Some(&parent_style),
+        &env,
+    )
+    .expect("resolve direct");
+    let direct_traced = Resolve::resolve_layers_with_trace(
+        &layers_a,
+        &a_facts,
+        &child_inherited,
+        Some(&parent_style),
+        &env,
+    )
+    .expect("resolve direct traced");
+    let inherited_border = Resolve::resolve_layers(
+        &layers_b,
+        &b_facts,
+        &child_inherited,
+        Some(&parent_style),
+        &env,
+    )
+    .expect("resolve inherit");
+
+    assert_eq!(
+        direct, direct_traced.style,
+        "CURRENT resolve must be observationally identical with and without trace"
+    );
+    assert_eq!(
+        direct, inherited_border,
+        "non-sRGB color must not leave stale border/outline color text overrides breaking Eq"
+    );
+    assert!(direct.computed_text_overrides().is_none());
+    assert!(direct.prop_state().is_none());
+}
+
+#[test]
+fn iacvt_and_cyclic_declarations_mark_written_and_explicit_masks() {
+    let env = Environment::new();
+    let iacvt_sheet = CompiledSheet::parse_css(
+        ".x { background-color: var(--missing); color: var(--missing); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse iacvt");
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("x"));
+    let layers = StyleLayers {
+        base: &[],
+        components: &[&iacvt_sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let out =
+        Resolve::resolve_layers_with_written(&layers, &facts, &Inherited::default(), None, &env)
+            .expect("resolve iacvt");
+    assert!(out.written.contains(StandardProperty::BackgroundColor));
+    assert!(
+        out.written_explicit
+            .contains(StandardProperty::BackgroundColor)
+    );
+    assert!(out.written.contains(StandardProperty::Color));
+    assert!(out.written_explicit.contains(StandardProperty::Color));
+
+    // Tier-B 检验 `direction` 的 IACVT 与 `revert` 语义，以及 `font-size` 循环回退。
+    let mut full_env = Environment::new();
+    full_env.capability = CapabilityMatrix::FULL_CASCADE;
+    let dir_sheet = CompiledSheet::parse_css(
+        "@property --fs { syntax: '<length>'; inherits: false; initial-value: 10px; }
+         .d { direction: var(--missing); --fs: 2em; font-size: var(--fs); }
+         .r { direction: revert; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parse full");
+    let d_facts = Facts::standalone(NodeFacts::new("div").with_class("d"));
+    let d_layers = StyleLayers {
+        base: &[],
+        components: &[&dir_sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let d_out = Resolve::resolve_layers_with_written(
+        &d_layers,
+        &d_facts,
+        &Inherited::default(),
+        None,
+        &full_env,
+    )
+    .expect("resolve dir+cyclic");
+    assert!(d_out.written.contains(StandardProperty::Direction));
+    assert!(d_out.written_explicit.contains(StandardProperty::Direction));
+    assert!(d_out.written.contains(StandardProperty::FontSize));
+    assert!(d_out.written_explicit.contains(StandardProperty::FontSize));
+
+    let r_facts = Facts::standalone(NodeFacts::new("div").with_class("r"));
+    let r_out = Resolve::resolve_layers_with_written(
+        &d_layers,
+        &r_facts,
+        &Inherited::default(),
+        None,
+        &full_env,
+    )
+    .expect("resolve revert");
+    assert!(!r_out.written_explicit.contains(StandardProperty::Direction));
+}
+
+#[test]
+fn scope_css_compile_failure_propagates_as_resolve_error_without_poisoning() {
+    static BAD_CACHE: OnceLock<CompiledSheet> = OnceLock::new();
+    static BAD_SCOPE: Sheet = Sheet::scope_css(&["bad"], ".bad { float: left; }", &BAD_CACHE);
+    let mut input = ComposeInput::new();
+    input.push_scope(SheetRef::new(&BAD_SCOPE));
+    let set = Compose::run(input).expect("compose");
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("bad"));
+    let err = Resolve::run(ResolveInput::new(
+        set,
+        &facts,
+        &Inherited::default(),
+        &Environment::new(),
+        ThemeGeneration::INITIAL,
+    ))
+    .expect_err("invalid scope_css must propagate ResolveError::SheetCompile");
+    assert!(
+        matches!(err, super::ResolveError::SheetCompile(_)),
+        "expected SheetCompile, got {err:?}"
+    );
+    assert!(
+        BAD_CACHE.get().is_none(),
+        "failed scope_css compilation must not poison OnceLock"
+    );
+    assert!(set.try_has_container_queries().is_err());
+    assert!(set.has_container_queries());
+    // Hook miss on ScopeCss must not force compilation.
+    assert!(BAD_SCOPE.declares_hook_runtime("bad"));
+    assert!(!BAD_SCOPE.declares_hook_runtime("absent"));
+}
+
+#[test]
+fn ancestor_explicit_initial_custom_prop_blocks_sheet_theme_default_resurrection() {
+    let env = Environment::new();
+    let parent_sheet = CompiledSheet::parse_css(
+        ".p { --color-red-500: initial; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse parent");
+    let child_sheet = CompiledSheet::parse_css(
+        ".c { background-color: var(--color-red-500, rgb(1, 2, 3)); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse child")
+    .with_theme_defaults(&[("--color-red-500", "rgb(255, 0, 0)")])
+    .expect("theme defaults");
+
+    let p_facts = Facts::standalone(NodeFacts::new("div").with_class("p"));
+    let (parent_style, _) =
+        resolve_sheet_current(&parent_sheet, &p_facts, &Inherited::default(), &env);
+    let child_inherited = Inherited::from_parent(&parent_style);
+    let c_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
+    let (child_style, _) = resolve_sheet_current(&child_sheet, &c_facts, &child_inherited, &env);
+    assert_eq!(
+        child_style.paint.background_color,
+        ColorRgba::new(1, 2, 3, 255),
+        "ancestor explicit `--color-red-500: initial` must stay GuaranteedInvalid and use var() fallback rather than resurrecting sheet_theme_defaults"
+    );
+}
+
+#[test]
+fn inline_decl_parse_css_cached_reuses_slice_and_surfaces_errors_without_poisoning() {
+    static OK_CACHE: OnceLock<Box<[InlineDecl]>> = OnceLock::new();
+    let a = InlineDecl::parse_css_cached(&OK_CACHE, "padding: 8px", CapabilityMatrix::CURRENT)
+        .expect("parse cached");
+    let b = InlineDecl::parse_css_cached(&OK_CACHE, "padding: 8px", CapabilityMatrix::CURRENT)
+        .expect("hit cache");
+    assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
+    assert_eq!(a.len(), 1);
+
+    static ERR_CACHE: OnceLock<Box<[InlineDecl]>> = OnceLock::new();
+    let err = InlineDecl::parse_css_cached(&ERR_CACHE, "float: left", CapabilityMatrix::CURRENT);
+    assert!(err.is_err());
+    assert!(ERR_CACHE.get().is_none());
 }

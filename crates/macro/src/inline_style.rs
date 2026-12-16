@@ -40,11 +40,16 @@ pub(crate) fn lower_raw_style(
     InlineDecl::parse_css(&text, CapabilityMatrix::CURRENT)
         .map_err(|err| syn::Error::new_spanned(expr, format!("invalid inline `style`: {err}")))?;
     Ok(quote_spanned! {expr.span()=>
-        #root::style::cascade::InlineDecl::parse_css(
-            #text,
-            #root::style::cascade::CapabilityMatrix::CURRENT,
-        )
-        .expect("inline `style` literal was validated at macro expansion")
+        {
+            static __ZENUI_INLINE_STYLE: ::std::sync::OnceLock<
+                ::std::boxed::Box<[#root::style::cascade::InlineDecl]>,
+            > = ::std::sync::OnceLock::new();
+            #root::style::cascade::InlineDecl::parse_css_cached(
+                &__ZENUI_INLINE_STYLE,
+                #text,
+                #root::style::cascade::CapabilityMatrix::CURRENT,
+            )
+        }
     })
 }
 
@@ -106,35 +111,40 @@ pub(crate) fn lower_tailwind_class_sheet(
     span: Span,
 ) -> syn::Result<TailwindClassLowering> {
     let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    let spec = MACRO_DESIGN_SYSTEM.with(|ds| {
-        ds.borrow_mut()
-            .lower_candidates_static_spec(&refs, CapabilityMatrix::CURRENT)
+    let spec_res = MACRO_DESIGN_SYSTEM.with(|ds| {
+        ds.borrow_mut().lower_candidates_static_spec_validated(
+            &refs,
+            CapabilityMatrix::CURRENT,
+            |tok| scoped || is_builtin_marker_class(tok),
+        )
     });
-    let spec = spec.map_err(|err| match err {
-        LowerError::Capability(cap) => syn::Error::new(
-            span,
-            format!("class `{}` is not supported in S01: {cap}", cap.target),
-        ),
-        LowerError::Parse(parse) => syn::Error::new(span, format!("invalid class: {parse}")),
-        other => syn::Error::new(span, format!("invalid class: {other}")),
-    })?;
+    let spec = match spec_res {
+        Ok(Ok(spec)) => spec,
+        Ok(Err(disallowed)) => {
+            return Err(unknown_class_errors(span, text, found, &disallowed));
+        }
+        Err(LowerError::Capability(cap)) => {
+            return Err(syn::Error::new(
+                span,
+                format!("class `{}` is not supported in S01: {cap}", cap.target),
+            ));
+        }
+        Err(LowerError::Parse(parse)) => {
+            return Err(syn::Error::new(span, format!("invalid class: {parse}")));
+        }
+        Err(other) => {
+            return Err(syn::Error::new(span, format!("invalid class: {other}")));
+        }
+    };
 
     let mut hooks = Vec::new();
-    let mut unknown_tokens = Vec::new();
     for tok in &spec.unknown {
         if is_builtin_marker_class(tok) {
             continue;
         }
-        if scoped {
-            if !hooks.contains(tok) {
-                hooks.push(tok.clone());
-            }
-        } else if !unknown_tokens.contains(tok) {
-            unknown_tokens.push(tok.clone());
+        if scoped && !hooks.contains(tok) {
+            hooks.push(tok.clone());
         }
-    }
-    if !unknown_tokens.is_empty() {
-        return Err(unknown_class_errors(span, text, found, &unknown_tokens));
     }
 
     let rule_tokens: Vec<TokenStream> = spec

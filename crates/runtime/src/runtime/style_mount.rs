@@ -13,11 +13,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 
+use zenui_presentation::{SnapshotAttr, SnapshotValue};
 use zenui_style::StyleValue;
 use zenui_style::cascade::{
-    CapabilityMatrix, Compose, ComposeInput, Environment, Facts, Inherited, InlineDecl, NodeFacts,
-    OverflowVal, Resolve, ResolveInput, Sheet, SheetRef, StyleSet, StyleSetInternError,
-    ThemeGeneration, lower_typed_inline_to_decls,
+    CapabilityMatrix, Compose, ComposeInput, DeclInternError, Environment, Facts, Inherited,
+    InlineDecl, NodeFacts, OverflowVal, Resolve, ResolveInput, Sheet, SheetParseError, SheetRef,
+    StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration, lower_typed_inline_to_decls,
 };
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
@@ -34,6 +35,7 @@ const MAX_RUNTIME_CLASS_CACHE_ENTRIES: usize = 4_096;
 pub(crate) struct DynamicClassState {
     pub(crate) binding: BindingRef,
     pub(crate) base_compose: ComposeInput,
+    pub(crate) caller_insert_idx: usize,
 }
 
 #[derive(Clone)]
@@ -148,15 +150,31 @@ pub(crate) fn intern_error_to_style_error(err: StyleSetInternError) -> StyleMoun
     }
 }
 
+/// 将静态 `style="..."` 懒解析错误归一为结构化 [`StyleMountError`]。
+pub(crate) fn sheet_parse_error_to_style_error(err: SheetParseError) -> StyleMountError {
+    match err {
+        SheetParseError::Capability(cap) => StyleMountError::Capability {
+            target: cap.target.clone(),
+            message: cap.to_string(),
+        },
+        SheetParseError::Intern(
+            DeclInternError::PropertyCapacity { .. } | DeclInternError::ValueCapacity,
+        ) => StyleMountError::Capacity("style property or value pool reached its capacity limit"),
+        other => StyleMountError::Parse(other.to_string()),
+    }
+}
+
 /// 解析、校验并合成动态 `class` 文本对应的 [`StyleSet`]。
 ///
 /// - 相同 token 集合的不同排列命中同一缓存条目与同一 `&'static Sheet`；
 /// - 未知 token 按原始出现顺序去重并全部收集，不在首个错误处截断；
 /// - 作用域 hook 按当前元素的 `base_compose.scopes()` 实时校验，跨组件不串味；
+/// - 动态 class 表按 `caller_insert_idx` 插入 utilities 原点，确保父级调用方静态 class 保持后胜；
 /// - 任何错误都不污染全局或线程内缓存。
 pub(crate) fn compile_dynamic_class_set(
     raw: &str,
     base_compose: &ComposeInput,
+    caller_insert_idx: usize,
 ) -> Result<StyleSet, StyleMountError> {
     let raw_tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
     if raw_tokens.is_empty() {
@@ -185,7 +203,7 @@ pub(crate) fn compile_dynamic_class_set(
     })?;
 
     let mut compose = base_compose.clone();
-    compose.push_caller(SheetRef::new(compiled.sheet));
+    compose.insert_caller(caller_insert_idx, SheetRef::new(compiled.sheet));
     Compose::run(compose).map_err(intern_error_to_style_error)
 }
 
@@ -260,14 +278,18 @@ pub(crate) fn snapshot_dynamic_inline_decls(state: &State, element: usize) -> Ve
     out
 }
 
-/// 检查由级联 `StyleSet` 或动态 `inline_decls` 声明的 `overflow-x`/`overflow-y` 是否在垂直轴裁剪。
-pub(crate) fn element_style_set_clips_vertically(
+/// 解析由级联 `StyleSet` 或动态 `inline_decls` 显式写入的 `(overflow-x, overflow-y)`。
+///
+/// 仅在对应物理轴出现在 `out.written` 时返回 `Some(...)`，使并存期 `observe.rs` 能用级联
+/// `overflow: visible` 覆盖旧 class `overflow-hidden`，同时不破坏未覆盖轴上的旧声明。
+pub(crate) fn element_style_set_overflow(
     tag: &str,
+    attrs: &[SnapshotAttr],
     style_set: StyleSet,
     inline_decls: &[InlineDecl],
-) -> bool {
+) -> (Option<OverflowVal>, Option<OverflowVal>) {
     if !style_set.has_compiled_cascade() && inline_decls.is_empty() {
-        return false;
+        return (None, None);
     }
     let mut node = NodeFacts::new(tag);
     let tokens: Vec<&'static str> = style_set.with_parts(|parts| {
@@ -281,6 +303,17 @@ pub(crate) fn element_style_set_clips_vertically(
     for tok in tokens {
         node = node.with_class(tok);
     }
+    for attr in attrs {
+        match attr.value() {
+            SnapshotValue::Text(text) => {
+                node = node.with_attr(attr.name(), text.as_str());
+            }
+            SnapshotValue::Bool(true) => {
+                node = node.with_attr(attr.name(), "");
+            }
+            SnapshotValue::Bool(false) => {}
+        }
+    }
     let facts = Facts::standalone(node);
     let env = Environment::new();
     let Ok(out) = Resolve::run_with_extra_inline(
@@ -293,10 +326,17 @@ pub(crate) fn element_style_set_clips_vertically(
         ),
         inline_decls,
     ) else {
-        return false;
+        return (None, None);
     };
-    !matches!(out.style.layout.overflow_x, OverflowVal::Visible)
-        || !matches!(out.style.layout.overflow_y, OverflowVal::Visible)
+    let ox = out
+        .written
+        .contains(StandardProperty::OverflowX)
+        .then_some(out.style.layout.overflow_x);
+    let oy = out
+        .written
+        .contains(StandardProperty::OverflowY)
+        .then_some(out.style.layout.overflow_y);
+    (ox, oy)
 }
 
 /// 刷新单个元素的动态 `class={expr}` 绑定；返回 `StyleSet` 是否发生变化，以及是否出现读取 fault。
@@ -326,10 +366,12 @@ pub(crate) fn refresh_element_dynamic_class(
             source,
             committed,
             dyn_class.base_compose.clone(),
+            dyn_class.caller_insert_idx,
             state.elements[id].id,
         ))
     });
-    let Some((binding, source, committed, base_compose, element_id)) = plan else {
+    let Some((binding, source, committed, base_compose, caller_insert_idx, element_id)) = plan
+    else {
         return (false, false);
     };
 
@@ -354,7 +396,7 @@ pub(crate) fn refresh_element_dynamic_class(
                     }
                     return (false, false);
                 }
-                match compile_dynamic_class_set(&next_text, &base_compose) {
+                match compile_dynamic_class_set(&next_text, &base_compose, caller_insert_idx) {
                     Ok(new_style_set) => {
                         let old_style_set = state.element_style_set(id);
                         if let Some(slot) = state
@@ -411,7 +453,7 @@ pub(crate) fn refresh_element_dynamic_class(
 mod tests {
     use std::sync::OnceLock;
 
-    use zenui_style::cascade::{CompiledSheet, InlineDecl, Sheet, SheetParseError, StyleSet};
+    use zenui_style::cascade::{CompiledSheet, InlineDecl, Sheet, StyleSet};
     use zenui_view::{
         element, on_click0, semantic_label, style_opacity, style_width, styled_element,
     };
@@ -473,7 +515,7 @@ mod tests {
 
     #[test]
     fn dynamic_class_toggles_caches_permutations_and_retains_last_on_error() {
-        static CACHE: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+        static CACHE: OnceLock<CompiledSheet> = OnceLock::new();
         static SCOPE: Sheet = Sheet::scope_css(&["card"], ".card { padding: 8px; }", &CACHE);
 
         let mut runtime = Runtime::with_clock(FakeClock::new());
@@ -610,12 +652,12 @@ mod tests {
 
     #[test]
     fn invalid_dynamic_class_does_not_pollute_thread_or_global_class_pools() {
-        static CACHE: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+        static CACHE: OnceLock<CompiledSheet> = OnceLock::new();
         static SCOPE: Sheet =
             Sheet::scope_css(&["card-iso"], ".card-iso { padding: 4px; }", &CACHE);
 
         let empty = ComposeInput::new();
-        let err1 = compile_dynamic_class_set("sentinel-bad-alpha-9182", &empty)
+        let err1 = compile_dynamic_class_set("sentinel-bad-alpha-9182", &empty, 0)
             .expect_err("pure unknown token must fail");
         assert_eq!(
             err1,
@@ -623,7 +665,7 @@ mod tests {
                 tokens: vec!["sentinel-bad-alpha-9182".to_owned()]
             }
         );
-        let err2 = compile_dynamic_class_set("p-4 sentinel-bad-beta-9183", &empty)
+        let err2 = compile_dynamic_class_set("p-4 sentinel-bad-beta-9183", &empty, 0)
             .expect_err("mixed valid + unknown token must fail");
         assert_eq!(
             err2,
@@ -655,11 +697,11 @@ mod tests {
         // 跨作用域隔离：组件 A 声明 .card-iso 后合法缓存；组件 B 未声明该 hook 时必须拒绝。
         let mut scoped_compose = ComposeInput::new();
         scoped_compose.push_scope(SheetRef::new(&SCOPE));
-        let ok_set = compile_dynamic_class_set("card-iso p-4", &scoped_compose)
+        let ok_set = compile_dynamic_class_set("card-iso p-4", &scoped_compose, 0)
             .expect("declared hook in scoped component must succeed");
         assert_ne!(ok_set, StyleSet::EMPTY);
 
-        let cross_err = compile_dynamic_class_set("card-iso p-4", &empty)
+        let cross_err = compile_dynamic_class_set("card-iso p-4", &empty, 0)
             .expect_err("undeclared hook must be rejected even after another scope cached it");
         assert_eq!(
             cross_err,
@@ -688,5 +730,124 @@ mod tests {
         let el = snap.roots()[0].as_element().expect("el");
         assert_ne!(el.style_set(), StyleSet::EMPTY);
         assert_eq!(el.style_set().parts().inline().len(), 2);
+    }
+
+    #[test]
+    fn inline_style_cached_error_propagates_to_mount_error_without_panic() {
+        static ERR_CACHE: OnceLock<Box<[InlineDecl]>> = OnceLock::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
+        let err = runtime
+            .mount(|| {
+                let res = InlineDecl::parse_css_cached(
+                    &ERR_CACHE,
+                    "float: left",
+                    CapabilityMatrix::CURRENT,
+                );
+                Ok(MountPlan::new(vec![
+                    element("view", Vec::new(), Vec::new()).with_inline_decls_result(res),
+                ]))
+            })
+            .expect_err("cached inline style error must surface as MountError::Style");
+        assert!(
+            matches!(err, MountError::Style(StyleMountError::Capability { .. })),
+            "expected Capability error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn caller_static_class_beats_child_root_dynamic_class_on_mount_and_refresh() {
+        let mut runtime = Runtime::with_clock(FakeClock::new());
+        let caller_sheet = Sheet::try_intern_compiled_class(
+            &["bg-red-500"],
+            CompiledSheet::parse_css(
+                ".bg-red-500 { background-color: rgb(255, 0, 0); }",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("caller css"),
+        )
+        .expect("intern caller");
+
+        runtime
+            .mount(move || {
+                let cls = signal("bg-blue-500".to_owned());
+                let child = zenui_view::component("Child", move || {
+                    Ok(MountPlan::new(vec![
+                        element("view", vec![semantic_label("root")], Vec::new())
+                            .with_dynamic_class(cls.into()),
+                    ]))
+                })
+                .with_caller_sheet(caller_sheet);
+                Ok(MountPlan::new(vec![
+                    child,
+                    element(
+                        "button",
+                        vec![
+                            semantic_label("flip"),
+                            on_click0(move || cls.set("bg-green-500".to_owned())),
+                        ],
+                        Vec::new(),
+                    ),
+                ]))
+            })
+            .expect("mount");
+
+        for step in 0..2 {
+            let snap = runtime.presentation().expect("snap");
+            let el = snap.find_label("root").expect("root");
+            let utils = el.style_set().parts().utilities().to_vec();
+            assert_eq!(
+                utils.len(),
+                2,
+                "step {step}: expected child + caller utilities"
+            );
+            assert!(
+                std::ptr::eq(utils[1].sheet(), caller_sheet),
+                "step {step}: parent caller sheet must remain last in utilities origin"
+            );
+            if step == 0 {
+                runtime.click_label("flip").expect("flip");
+            }
+        }
+    }
+
+    #[test]
+    fn cascade_overflow_visible_overrides_legacy_overflow_hidden_for_clip_check() {
+        let mut runtime = Runtime::with_clock(FakeClock::new());
+        let legacy = zenui_style::parse_class_literal("overflow-hidden").expect("legacy");
+        let reset = InlineDecl::parse_css("overflow: visible", CapabilityMatrix::CURRENT)
+            .expect("parse overflow visible");
+        runtime
+            .mount(move || {
+                Ok(MountPlan::new(vec![
+                    zenui_view::styled_element(
+                        "view",
+                        vec![semantic_label("box")],
+                        legacy,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .with_inline_decls(reset),
+                ]))
+            })
+            .expect("mount");
+        let target_id = runtime
+            .presentation()
+            .expect("snap")
+            .find_label("box")
+            .expect("box")
+            .id();
+        let clips = {
+            let state = runtime.state.borrow();
+            let slot = state
+                .elements
+                .iter()
+                .position(|el| el.id == target_id)
+                .expect("mounted element");
+            crate::runtime::observe::element_clips_vertically_for_test(&state, slot)
+        };
+        assert!(
+            !clips,
+            "cascade `overflow: visible` must override legacy `overflow-hidden` in vertical-clip detection"
+        );
     }
 }

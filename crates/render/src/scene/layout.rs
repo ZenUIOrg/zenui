@@ -476,9 +476,12 @@ impl Emitter<'_> {
         let declared_cursor = meta.cursor;
         let cursor_control = meta.cursor_control;
         let slide = meta.slide;
+        let cascade_transform = meta.cascade_transform.clone();
         // 中间帧只替换绘制值；`meta.resolved` 保留目标值，下一次构建继续与
         // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
-        let mut resolved = self.motion.style(id, target_style, self.env);
+        let (mut resolved, sampled_transform) =
+            self.motion
+                .style(id, target_style, cascade_transform, self.env);
         if enter_opacity < 1.0 {
             resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
         }
@@ -715,7 +718,7 @@ impl Emitter<'_> {
         // 祖先变换先于自身变换，最后才是内容坐标到场景坐标的滚动平移。
         let transform_origin = transform_origin
             .unwrap_or_else(|| Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
-        let mut own = PaintMatrix::from_transform(resolved.transform(), transform_origin);
+        let mut own = sampled_transform.to_matrix(rect, transform_origin);
         // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
         // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
         // 矩形、裁剪、命中与辅助功能边界读取上面已确定的稳定几何。

@@ -204,13 +204,14 @@ fn paint_shadow_value(
         // 负扩散大于盒的一半时阴影没有面积。
         return;
     }
-    let radius = (corner_radius(style, rect) + spread as f32).max(0.0);
-    let radius = radius.min((shadow_rect.width().min(shadow_rect.height()) / 2.0) as f32);
+    let (base_rx, base_ry) = corner_radii(style, rect);
+    let rx = (base_rx + spread).max(0.0).min(shadow_rect.width() / 2.0);
+    let ry = (base_ry + spread).max(0.0).min(shadow_rect.height() / 2.0);
     target.set_paint(color(paint));
     if blur > 0.0 {
-        target.fill_blurred_rounded_rect(&shadow_rect, radius, blur / 2.0);
-    } else if radius > 0.0 {
-        target.fill_path(&rounded_path(shadow_rect, radius));
+        target.fill_blurred_rounded_rect(&shadow_rect, rx.min(ry) as f32, blur / 2.0);
+    } else if rx > 0.0 || ry > 0.0 {
+        target.fill_path(&rounded_rect_path(shadow_rect, rx, ry));
     } else {
         target.fill_rect(&shadow_rect);
     }
@@ -371,34 +372,46 @@ fn paint_outline(
         rect.x1 + expand,
         rect.y1 + expand,
     );
-    let radius = outline_center_radius(style, rect, center);
+    let (rx, ry) = outline_center_radii(style, rect, center);
     target.set_paint(color(with_opacity(paint, style.opacity())));
     target.set_stroke(Stroke::new(f64::from(width)));
-    if radius > 0.0 {
-        target.stroke_path(&rounded_path(center, radius));
+    if rx > 0.0 || ry > 0.0 {
+        target.stroke_path(&rounded_rect_path(center, rx, ry));
     } else {
         target.stroke_rect(&center);
     }
 }
 
-/// 轮廓描边的中心线圆角（逻辑点），夹到环带短边的一半。
+/// 轮廓描边的中心线圆角 `(rx, ry)`（逻辑点），夹到环带对应轴的一半。
 ///
 /// 显式 `outline-radius-*` 直接给出中心线半径；`full` 取环带短边的一半。
-/// 未声明时沿用元素圆角：胶囊圆角取边框盒短边的一半，再按间隙与半个带宽外扩。
-fn outline_center_radius(style: ResolvedStyle, border: KurboRect, center: KurboRect) -> f32 {
-    let limit = (center.width().min(center.height()) / 2.0) as f32;
-    let radius = if style.is_outline_radius_full() {
-        limit
+/// 未声明时沿用元素圆角（含百分比/椭圆圆角）并按间隙与半个带宽外扩。
+fn outline_center_radii(style: ResolvedStyle, border: KurboRect, center: KurboRect) -> (f64, f64) {
+    let limit_x = center.width() / 2.0;
+    let limit_y = center.height() / 2.0;
+    let limit_min = limit_x.min(limit_y);
+    if style.is_outline_radius_full() {
+        (limit_min, limit_min)
     } else if let Some(radius) = style.outline_radius() {
-        radius
-    } else if style.is_radius_full() {
-        (border.width().min(border.height()) / 2.0) as f32
-            + style.outline_offset()
-            + style.outline_width() / 2.0
+        let r = f64::from(radius).clamp(0.0, limit_min);
+        (r, r)
+    } else if style.radius_lp().is_some() {
+        let expand = f64::from(style.outline_offset() + style.outline_width() / 2.0);
+        let (base_rx, base_ry) = corner_radii(style, border);
+        (
+            (base_rx + expand).clamp(0.0, limit_x),
+            (base_ry + expand).clamp(0.0, limit_y),
+        )
     } else {
-        style.radius() + style.outline_offset() + style.outline_width() / 2.0
-    };
-    radius.clamp(0.0, limit)
+        let expand = f64::from(style.outline_offset() + style.outline_width() / 2.0);
+        let base = if style.is_radius_full() {
+            border.width().min(border.height()) / 2.0
+        } else {
+            f64::from(style.radius())
+        };
+        let r = (base + expand).clamp(0.0, limit_min);
+        (r, r)
+    }
 }
 
 /// 绘制一个图标叶节点：路径按内容盒等比放置，颜色继承文本色与禁用调色板。
@@ -488,9 +501,10 @@ fn paint_image(
 ) {
     let content = image.content_rect();
     let clip = logical_rect(content);
-    let radius = corner_radius(style, clip);
-    if radius > 0.0 {
-        target.push_clip_path(&rounded_path(clip, radius));
+    let (rx, ry) = corner_radii(style, clip);
+    let has_radius = rx > 0.0 || ry > 0.0;
+    if has_radius {
+        target.push_clip_path(&rounded_rect_path(clip, rx, ry));
     } else {
         target.push_clip_rect(&clip);
     }
@@ -526,16 +540,16 @@ fn paint_image(
         }
     } else {
         let paint = with_opacity(palette.control, style.opacity());
-        if radius > 0.0 {
+        if has_radius {
             target.set_paint(color(paint));
-            target.fill_path(&rounded_path(clip, radius));
+            target.fill_path(&rounded_rect_path(clip, rx, ry));
         } else {
             fill(target, clip, paint);
         }
         target.set_paint(color(with_opacity(palette.border, style.opacity())));
         target.set_stroke(Stroke::new(1.0));
-        if radius > 0.0 {
-            target.stroke_path(&rounded_path(clip, radius));
+        if has_radius {
+            target.stroke_path(&rounded_rect_path(clip, rx, ry));
         } else {
             target.stroke_rect(&clip);
         }
@@ -668,9 +682,9 @@ fn fill_rounded(
     style: ResolvedStyle,
 ) {
     target.set_paint(color(with_opacity(paint, style.opacity())));
-    let radius = corner_radius(style, rect);
-    if radius > 0.0 {
-        target.fill_path(&rounded_path(rect, radius));
+    let (rx, ry) = corner_radii(style, rect);
+    if rx > 0.0 || ry > 0.0 {
+        target.fill_path(&rounded_rect_path(rect, rx, ry));
     } else {
         target.fill_rect(&rect);
     }
@@ -685,25 +699,48 @@ fn stroke_rounded(
 ) {
     target.set_paint(color(with_opacity(paint, style.opacity())));
     target.set_stroke(Stroke::new(f64::from(width)));
-    let radius = corner_radius(style, rect);
-    if radius > 0.0 {
-        target.stroke_path(&rounded_path(rect, radius));
+    let (rx, ry) = corner_radii(style, rect);
+    if rx > 0.0 || ry > 0.0 {
+        target.stroke_path(&rounded_rect_path(rect, rx, ry));
     } else {
         target.stroke_rect(&rect);
     }
 }
 
-/// 绘制使用的逻辑圆角；胶囊圆角取逻辑盒较短边的一半。
-fn corner_radius(style: ResolvedStyle, rect: KurboRect) -> f32 {
-    if style.is_radius_full() {
-        (rect.width().min(rect.height()) / 2.0) as f32
-    } else {
-        style.radius()
-    }
+/// 绘制使用的逻辑圆角 `(rx, ry)`；胶囊圆角取短边一半，百分比/`calc()` 圆角按盒宽高分别求值。
+fn corner_radii(style: ResolvedStyle, rect: KurboRect) -> (f64, f64) {
+    let (rx, ry) = style.effective_radii(rect.width() as f32, rect.height() as f32);
+    (f64::from(rx), f64::from(ry))
 }
 
 fn rounded_path(rect: KurboRect, radius: f32) -> vello_gpu::kurbo::BezPath {
     RoundedRect::from_rect(rect, f64::from(radius)).to_path(0.1)
+}
+
+/// 构造圆角矩形路径：等径角沿用 `kurbo::RoundedRect` 以保持既有像素基线一致，
+/// 非等径椭圆圆角（如非正方形盒上的 `border-radius: 25%`）以四段三次贝塞尔四分之一椭圆精确编码。
+fn rounded_rect_path(rect: KurboRect, rx: f64, ry: f64) -> BezPath {
+    if (rx - ry).abs() <= 1e-3 {
+        return RoundedRect::from_rect(rect, rx).to_path(0.1);
+    }
+    const KAPPA: f64 = 0.552_284_749_830_793_6;
+    let rx = rx.clamp(0.0, rect.width() / 2.0);
+    let ry = ry.clamp(0.0, rect.height() / 2.0);
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let (x0, y0, x1, y1) = (rect.x0, rect.y0, rect.x1, rect.y1);
+    let mut path = BezPath::new();
+    path.move_to((x0 + rx, y0));
+    path.line_to((x1 - rx, y0));
+    path.curve_to((x1 - rx + kx, y0), (x1, y0 + ry - ky), (x1, y0 + ry));
+    path.line_to((x1, y1 - ry));
+    path.curve_to((x1, y1 - ry + ky), (x1 - rx + kx, y1), (x1 - rx, y1));
+    path.line_to((x0 + rx, y1));
+    path.curve_to((x0 + rx - kx, y1), (x0, y1 - ry + ky), (x0, y1 - ry));
+    path.line_to((x0, y0 + ry));
+    path.curve_to((x0, y0 + ry - ky), (x0 + rx - kx, y0), (x0 + rx, y0));
+    path.close_path();
+    path
 }
 
 fn with_opacity(paint: [u8; 4], opacity: f32) -> [u8; 4] {

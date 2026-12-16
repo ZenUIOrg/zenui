@@ -33,7 +33,7 @@ use super::cascade_bridge::apply_cascade_overlay;
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment};
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
-use super::motion::SlideSide;
+use super::motion::{CascadeTransform, SlideSide};
 use super::retained::NodeMeta;
 use super::style::{ElementState, Intrinsic, ResolvedStyle, SizeContext, resolve_style};
 
@@ -103,6 +103,8 @@ pub(super) struct ElementLayout {
     pub(super) hit_transparent: bool,
     /// 若本快照激活了新级联引擎，保存该元素的计算样式以供后代继承与保留缓存。
     pub(super) cascade_computed: Option<ComputedStyle>,
+    /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
+    pub(super) cascade_transform: Option<CascadeTransform>,
 }
 
 /// 解析一个元素；`top_level` 决定合成根下的元素是否占满交叉轴。
@@ -203,7 +205,7 @@ pub(super) fn element_layout(
         invalid: state_flag(SnapshotState::Invalid),
         size,
     };
-    let (mut style, mut resolved, mut declared_cursor) = resolve_style(
+    let (mut style, mut resolved, mut declared_cursor, legacy_winners) = resolve_style(
         with_grow(base, top_level),
         element.id(),
         element.styles(),
@@ -218,24 +220,21 @@ pub(super) fn element_layout(
         cascade_env,
         element,
         parent_computed,
+        legacy_winners,
         calcs,
         &mut style,
         &mut resolved,
         &mut declared_cursor,
     )?;
-    let (cascade_computed, cascade_written) = match cascade_overlay {
-        Some(res) => (Some(res.computed), res.written),
-        None => (None, WrittenProperties::EMPTY),
+    let (cascade_computed, cascade_written, cascade_transform) = match cascade_overlay {
+        Some(res) => (Some(res.computed), res.written, res.cascade_transform),
+        None => (None, WrittenProperties::EMPTY, None),
     };
     // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
-    // 显式高度与溢出声明仍由作者赢；默认只补在两者都缺席时。
+    // 显式高度与溢出声明仍由作者赢；仅统计当前激活的旧声明与级联写入，避免未激活的条件变体误屏蔽默认行数高度。
     if intrinsic == Intrinsic::TextInput && element.multiline() {
         let declared = |property, cascade_prop| {
-            element
-                .styles()
-                .iter()
-                .any(|declaration| declaration.property() == property)
-                || cascade_written.contains(cascade_prop)
+            legacy_winners.contains(property) || cascade_written.contains(cascade_prop)
         };
         if !declared(zenui_style::Property::Height, StandardProperty::Height) {
             let resolve_calc = |val: *const (), basis: f32| calcs.resolve(val, basis);
@@ -313,6 +312,7 @@ pub(super) fn element_layout(
         slide,
         hit_transparent,
         cascade_computed,
+        cascade_transform,
     })
 }
 
@@ -523,7 +523,8 @@ impl<'a> Builder<'a> {
         )?;
         let key = element.key();
         if let Some(computed) = layout.cascade_computed {
-            self.cascade.set_computed(key, computed);
+            self.cascade
+                .set_computed(key, computed, layout.resolved.container());
         }
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {
@@ -557,6 +558,8 @@ impl<'a> Builder<'a> {
                 style: Some(layout.style),
                 text,
                 resolved: Some(layout.resolved),
+                cascade_transform: layout.cascade_transform,
+                logical_parent: parent_key,
                 icon: layout.icon,
                 image: layout.image,
                 cursor: layout.cursor,
@@ -621,6 +624,8 @@ impl<'a> Builder<'a> {
                 style: None,
                 text: Some(context),
                 resolved: None,
+                cascade_transform: None,
+                logical_parent: None,
                 icon: None,
                 image: None,
                 cursor: None,

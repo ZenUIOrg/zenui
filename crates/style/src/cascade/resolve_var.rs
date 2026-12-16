@@ -830,7 +830,7 @@ pub(crate) fn resolve_direction(
     has_parent: bool,
     env: &Environment,
     record_trace: bool,
-) -> Result<(CascadeDirection, Option<PropertyTrace>), ResolveError> {
+) -> Result<(CascadeDirection, bool, Option<PropertyTrace>), ResolveError> {
     let fallback_dir =
         resolve_facts_direction_hint(facts, !has_parent).unwrap_or(inherited.direction);
     let mut active: Vec<usize> = (0..cands.len()).collect();
@@ -925,7 +925,7 @@ pub(crate) fn resolve_direction(
                 invalid_at_computed_value_time: false,
             }
         });
-        return Ok((dir, trace));
+        return Ok((dir, false, trace));
     };
     let winner = &cands[idx];
     let dir = match &effective {
@@ -952,7 +952,7 @@ pub(crate) fn resolve_direction(
             invalid_at_computed_value_time: iacvt,
         }
     });
-    Ok((dir, trace))
+    Ok((dir, true, trace))
 }
 
 /// 在标准属性或简写中执行记号级 `var()` / `attr()` 互递归代换（含记号邻接安全、

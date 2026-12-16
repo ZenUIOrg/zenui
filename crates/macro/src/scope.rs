@@ -423,12 +423,8 @@ pub(crate) fn rewrite_component_body(
         // `pass/css_without_view.rs` 在 `#![deny(dead_code)]` 下钉住这一点。
         #[doc(hidden)]
         #[allow(dead_code)]
-        static #cache_name: ::std::sync::OnceLock<
-            ::core::result::Result<
-                #root::style::cascade::CompiledSheet,
-                #root::style::cascade::SheetParseError,
-            >,
-        > = ::std::sync::OnceLock::new();
+        static #cache_name: ::std::sync::OnceLock<#root::style::cascade::CompiledSheet> =
+            ::std::sync::OnceLock::new();
         #[doc(hidden)]
         static #name: #root::style::cascade::Sheet =
             #root::style::cascade::Sheet::scope_css(&[#(#hooks),*], #css, &#cache_name);

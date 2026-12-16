@@ -216,14 +216,36 @@ impl DesignSystem {
         classes: &[&str],
         matrix: CapabilityMatrix,
     ) -> Result<LoweredStaticSpec, LowerError> {
-        let (lowered, recorded) = self.lower_candidates_recorded(classes, matrix)?;
+        match self.lower_candidates_static_spec_validated(classes, matrix, |_| true)? {
+            Ok(spec) => Ok(spec),
+            Err(_) => unreachable!("unconditional predicate accepts every unknown token"),
+        }
+    }
+
+    /// 先按 [`CapabilityMatrix`] 校验候选类名，并在向全局属性/值池写入任何条目之前用
+    /// `is_allowed_unknown` 过滤未识别类名；存在未放行类名时零污染返回 `Ok(Err(disallowed))`。
+    ///
+    /// # Errors
+    ///
+    /// 候选违反能力矩阵或下沉/构建失败时返回 [`LowerError`]。
+    pub fn lower_candidates_static_spec_validated(
+        &mut self,
+        classes: &[&str],
+        matrix: CapabilityMatrix,
+        is_allowed_unknown: impl Fn(&str) -> bool,
+    ) -> Result<Result<LoweredStaticSpec, Vec<String>>, LowerError> {
+        let (lowered, recorded) =
+            match self.lower_candidates_recorded_validated(classes, matrix, is_allowed_unknown)? {
+                Ok(pair) => pair,
+                Err(disallowed) => return Ok(Err(disallowed)),
+            };
         let theme_defaults = self.collect_theme_defaults_for_sheet(&lowered.sheet);
-        Ok(LoweredStaticSpec {
+        Ok(Ok(LoweredStaticSpec {
             rules: recorded.rules,
             properties: recorded.properties,
             theme_defaults,
             conflicts: lowered.conflicts,
             unknown: lowered.unknown,
-        })
+        }))
     }
 }

@@ -13,6 +13,7 @@ use taffy::style::{
     LengthPercentageAuto, RepetitionCount,
 };
 use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
+use zenui_style::cascade::{FixedPercent, LengthPercentage, TransitionPropertyMask};
 use zenui_style::theme::Theme;
 use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenId, TokenValue};
 use zenui_style::{
@@ -91,6 +92,8 @@ pub struct ResolvedStyle {
     pub(super) outline_radius_full: bool,
     pub(super) radius: f32,
     pub(super) radius_full: bool,
+    /// CSS 百分比或 `calc()`/`min()`/`max()`/`clamp()` 圆角；非 `None` 时在绘制阶段按边框盒宽高求值。
+    pub(super) radius_lp: Option<LengthPercentage>,
     pub(super) opacity: f32,
     pub(super) z_index: Option<i32>,
     pub(super) overflow_x: Overflow,
@@ -215,19 +218,30 @@ impl Shadow {
     }
 }
 
-/// 一条已解析的 paint 过渡：毫秒时长与缓动曲线。
+/// 一条已解析的 paint 过渡：毫秒时长、缓动曲线与目标属性掩码。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaintTransition {
     duration_ms: u16,
     easing: CubicBezier,
+    properties: TransitionPropertyMask,
 }
 
 impl PaintTransition {
-    /// 以毫秒时长与曲线构造。
+    /// 以毫秒时长与曲线构造（默认作用于全部 S01 绘制过渡属性）。
     pub const fn new(duration_ms: u16, easing: CubicBezier) -> Self {
+        Self::with_properties(duration_ms, easing, TransitionPropertyMask::ALL)
+    }
+
+    /// 以毫秒时长、缓动曲线与目标属性掩码构造。
+    pub const fn with_properties(
+        duration_ms: u16,
+        easing: CubicBezier,
+        properties: TransitionPropertyMask,
+    ) -> Self {
         Self {
             duration_ms,
             easing,
+            properties,
         }
     }
 
@@ -239,6 +253,36 @@ impl PaintTransition {
     /// 缓动曲线。
     pub const fn easing(self) -> CubicBezier {
         self.easing
+    }
+
+    /// 参与本过渡的 S01 绘制属性掩码。
+    pub const fn properties(self) -> TransitionPropertyMask {
+        self.properties
+    }
+}
+
+/// 旧 `resolve_style` 在当前条件与状态环境下的实际胜出属性集合（零堆分配位集）。
+///
+/// 供并存期级联桥区分「当前激活的旧声明」与「未激活的条件变体声明（如未悬停的 `hover:*`）」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LegacyWinners(u128);
+
+const _: () = assert!((Property::Animation as usize) < 128);
+
+impl LegacyWinners {
+    #[inline]
+    pub(crate) fn insert(&mut self, property: Property) {
+        self.0 |= 1u128 << (property as usize);
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, property: Property) -> bool {
+        (self.0 & (1u128 << (property as usize))) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -289,6 +333,7 @@ impl ResolvedStyle {
             outline_radius_full: false,
             radius: 0.0,
             radius_full: false,
+            radius_lp: None,
             opacity: 1.0,
             z_index: None,
             overflow_x: Overflow::Visible,
@@ -384,6 +429,40 @@ impl ResolvedStyle {
         self.radius_full
     }
 
+    /// 百分比或 `calc()`/`min()`/`max()`/`clamp()` 延迟圆角；`None` 表示使用定长或胶囊圆角。
+    pub(crate) const fn radius_lp(self) -> Option<LengthPercentage> {
+        self.radius_lp
+    }
+
+    /// 在给定逻辑边框盒宽高下求值有效的水平/垂直圆角半径 `(rx, ry)`（含 CSS 叠角缩减）。
+    ///
+    /// - 百分比与 `calc()` 圆角分别按盒宽、盒高解析水平与垂直半径（非正方形盒产生真实椭圆圆角）；
+    /// - 胶囊圆角取较短边一半；
+    /// - 按 CSS Backgrounds & Borders 3 规则对超界角半径做统一比例缩放。
+    pub fn effective_radii(self, width: f32, height: f32) -> (f32, f32) {
+        let width = width.max(0.0);
+        let height = height.max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (rx, ry) = if let Some(lp) = self.radius_lp {
+            (
+                lp.resolve_px(width).max(0.0),
+                lp.resolve_px(height).max(0.0),
+            )
+        } else if self.radius_full {
+            let r = width.min(height) * 0.5;
+            (r, r)
+        } else {
+            let r = self.radius.max(0.0);
+            (r, r)
+        };
+        let scale_x = if rx > 0.0 { width / (2.0 * rx) } else { 1.0 };
+        let scale_y = if ry > 0.0 { height / (2.0 * ry) } else { 1.0 };
+        let f = 1.0_f32.min(scale_x).min(scale_y);
+        (rx * f, ry * f)
+    }
+
     /// 元素自身绘制的不透明度（0–1）；不作用于子节点。
     pub const fn opacity(self) -> f32 {
         self.opacity
@@ -417,26 +496,55 @@ impl ResolvedStyle {
         self
     }
 
-    /// 绘制属性在两个已解析样式之间的中间值。
+    /// 绘制属性在两个已解析样式之间的中间值，按 [`TransitionPropertyMask`] 逐项门控。
     ///
-    /// 只有颜色、不透明度、圆角、阴影与绘制变换参与插值；布局、排版与边框
-    /// 宽度始终取目标值。未声明的颜色没有可插值的起点，直接使用目标值。
-    pub(super) fn interpolate_paint(self, target: Self, progress: f32) -> Self {
+    /// 仅位于 `mask` 内的绘制属性参与插值，其余绘制属性及全部布局/排版/边框宽度始终立即取目标值；
+    /// 未声明的颜色没有可插值的起点，直接使用目标值。
+    pub(super) fn interpolate_paint(
+        self,
+        target: Self,
+        progress: f32,
+        mask: TransitionPropertyMask,
+    ) -> Self {
         let progress = progress.clamp(0.0, 1.0);
         let mut result = target;
-        result.background = lerp_declared_color(self.background, target.background, progress);
-        result.text_color = lerp_declared_color(self.text_color, target.text_color, progress);
-        result.border_color = lerp_declared_color(self.border_color, target.border_color, progress);
-        result.outline_color =
-            lerp_declared_color(self.outline_color, target.outline_color, progress);
-        result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
-        result.radius = if self.radius_full == target.radius_full {
-            lerp(self.radius, target.radius, progress)
-        } else {
-            target.radius
-        };
-        result.shadow = Shadow::lerp(self.shadow, target.shadow, progress);
-        result.transform = self.transform.lerp(target.transform, progress);
+        if mask.contains(TransitionPropertyMask::BACKGROUND_COLOR) {
+            result.background = lerp_declared_color(self.background, target.background, progress);
+        }
+        if mask.contains(TransitionPropertyMask::COLOR) {
+            result.text_color = lerp_declared_color(self.text_color, target.text_color, progress);
+        }
+        if mask.contains(TransitionPropertyMask::BORDER_COLOR) {
+            result.border_color =
+                lerp_declared_color(self.border_color, target.border_color, progress);
+        }
+        if mask.contains(TransitionPropertyMask::OUTLINE_COLOR) {
+            result.outline_color =
+                lerp_declared_color(self.outline_color, target.outline_color, progress);
+        }
+        if mask.contains(TransitionPropertyMask::OPACITY) {
+            result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
+        }
+        if mask.contains(TransitionPropertyMask::BORDER_RADIUS) {
+            match (self.radius_lp, target.radius_lp) {
+                (None, None) if self.radius_full == target.radius_full => {
+                    result.radius = lerp(self.radius, target.radius, progress);
+                }
+                (Some(LengthPercentage::Percent(from)), Some(LengthPercentage::Percent(to))) => {
+                    let ratio = lerp(from.to_f32_ratio(), to.to_f32_ratio(), progress).max(0.0);
+                    result.radius_lp = Some(LengthPercentage::Percent(
+                        FixedPercent::from_f64_percent(f64::from(ratio) * 100.0),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if mask.contains(TransitionPropertyMask::BOX_SHADOW) {
+            result.shadow = Shadow::lerp(self.shadow, target.shadow, progress);
+        }
+        if mask.contains(TransitionPropertyMask::TRANSFORM) {
+            result.transform = self.transform.lerp(target.transform, progress);
+        }
         result
     }
 
@@ -726,7 +834,7 @@ pub(super) fn resolve_style(
     theme: &Theme,
     text_scale_percent: u16,
     direction: Direction,
-) -> Result<(Style, ResolvedStyle, Option<Cursor>), SceneError> {
+) -> Result<(Style, ResolvedStyle, Option<Cursor>, LegacyWinners), SceneError> {
     style.direction = taffy_direction(direction);
     let mut resolved = ResolvedStyle::initial();
     let mut width = None;
@@ -816,7 +924,11 @@ pub(super) fn resolve_style(
     if let Some(max_height) = max_height {
         style.max_size.height = extent_limit(max_height, resolved.text.size);
     }
-    Ok((style, resolved, cursor))
+    let mut active_winners = LegacyWinners::default();
+    for &property in winners.keys() {
+        active_winners.insert(property);
+    }
+    Ok((style, resolved, cursor, active_winners))
 }
 
 /// 动态宽度/高度的 Taffy 尺寸：百分比相对包含块，其余单位解析成逻辑点。

@@ -694,7 +694,18 @@ impl<'a> CustomResolver<'a> {
             // 非根无作者声明时与 `unset` 走同一继承/虚拟根主题/初始值路径，杜绝直接与回退路径分裂。
             self.winning_source_raw.remove(&id);
             let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)?;
+            let ancestor_explicitly_set = self
+                .inherited
+                .custom_props
+                .as_ref()
+                .is_some_and(|c| c.values.contains_key(&id))
+                || self
+                    .parent_style
+                    .and_then(|p| p.cssom())
+                    .and_then(|c| c.inherited_registered.as_ref())
+                    .is_some_and(|m| m.contains_key(&id));
             if matches!(val, CustomPropValue::GuaranteedInvalid)
+                && !ancestor_explicitly_set
                 && !reverted_past_author
                 && def.as_ref().is_none_or(|d| d.inherits)
                 && let Some(&sheet_raw) = self.sheet_theme_defaults.get(&id)

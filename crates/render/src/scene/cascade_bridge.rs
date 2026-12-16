@@ -7,11 +7,13 @@
 //!   再无条件叠加本元素 `out.written_explicit`，纯祖先继承属性仅在不与本元素既有
 //!   `element.styles()` 冲突时叠加，保证既有应用与黄金基线逐字节零漂移。
 
+use std::sync::Arc;
+
 use taffy::prelude::{
     AlignContent, AlignItems, AlignSelf as TaffyAlignSelf, Dimension, Display as TaffyDisplay,
     FlexDirection, FlexWrap, FromFr, FromLength, GridAutoFlow as TaffyGridAutoFlow, GridPlacement,
     JustifyContent, JustifyItems, JustifySelf, LengthPercentage as TaffyLP,
-    LengthPercentageAuto as TaffyLPA, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
+    LengthPercentageAuto as TaffyLPA, MaxTrackSizingFunction, MinTrackSizingFunction,
     Position as TaffyPosition, Style, TaffyAuto, TaffyMaxContent, TaffyMinContent,
     TrackSizingFunction,
 };
@@ -33,15 +35,16 @@ use zenui_style::cascade::{
 use zenui_style::token::CubicBezier;
 use zenui_style::{
     BorderStyle, Color, ContainerType, Cursor, ImageAlignX, ImageAlignY, LetterSpacing,
-    LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Property, StyleDeclaration,
-    TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
+    LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Property, TextAlign,
+    TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 use crate::SceneError;
 use crate::layout::calc_tree::{CalcArena, CalcEntry};
 
 use super::cascade_tree::RetainedCascadeTree;
-use super::style::{PaintTransition, ResolvedStyle, Shadow};
+use super::motion::CascadeTransform;
+use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
 
 /// 一次级联求值并叠加到 `(Style, ResolvedStyle, Cursor)` 的输出。
 pub(super) struct CascadeOverlayResult {
@@ -49,6 +52,8 @@ pub(super) struct CascadeOverlayResult {
     pub(super) computed: ComputedStyle,
     /// 本节点写入的全部标准物理属性（含祖先继承），用于多行 `TextInput` 等显式声明判定。
     pub(super) written: WrittenProperties,
+    /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
+    pub(super) cascade_transform: Option<CascadeTransform>,
 }
 
 /// 若级联树处于激活状态，为该元素运行 [`Resolve::run_with_extra_inline`] 并叠加到布局/绘制样式上。
@@ -58,6 +63,7 @@ pub(super) fn apply_cascade_overlay(
     cascade_env: &Environment,
     element: &SnapshotElement,
     parent_computed: Option<&ComputedStyle>,
+    legacy_winners: LegacyWinners,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -98,10 +104,11 @@ pub(super) fn apply_cascade_overlay(
         }
     })?;
 
+    let mut cascade_transform = None;
     if !out.written.is_empty() {
-        overlay_computed_style(
+        cascade_transform = overlay_computed_style(
             &out,
-            element.styles(),
+            legacy_winners,
             calcs,
             style,
             resolved,
@@ -119,45 +126,47 @@ pub(super) fn apply_cascade_overlay(
     Ok(Some(CascadeOverlayResult {
         computed,
         written: out.written,
+        cascade_transform,
     }))
 }
 
 /// 判断属性 `prop` 是否应写入本次叠加：
 /// - 本元素自身声明（`written_explicit`）永远生效；
-/// - 纯祖先继承属性仅在不与本元素既有 legacy `StyleDeclaration` 冲突时生效。
+/// - 纯祖先继承属性仅在不与本元素当前已激活胜出的旧声明冲突时生效。
 fn should_apply(
     out: &ResolveOutput,
     prop: StandardProperty,
-    legacy_styles: &[StyleDeclaration],
+    legacy_winners: LegacyWinners,
     legacy_conflict: Option<Property>,
 ) -> bool {
     if !out.written.contains(prop) {
         return false;
     }
-    if out.written_explicit.contains(prop) || legacy_styles.is_empty() {
+    if out.written_explicit.contains(prop) || legacy_winners.is_empty() {
         return true;
     }
     match legacy_conflict {
-        Some(legacy_prop) => !legacy_styles.iter().any(|d| d.property() == legacy_prop),
+        Some(legacy_prop) => !legacy_winners.contains(legacy_prop),
         None => true,
     }
 }
 
 fn overlay_computed_style(
     out: &ResolveOutput,
-    legacy_styles: &[StyleDeclaration],
+    legacy_winners: LegacyWinners,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     declared_cursor: &mut Option<Cursor>,
-) {
+) -> Option<CascadeTransform> {
     let computed = &out.style;
     let w = out.written;
 
-    overlay_layout(out, legacy_styles, calcs, style);
-    overlay_borders_and_paint(out, legacy_styles, style, resolved);
-    overlay_typography(out, legacy_styles, resolved);
-    overlay_effects_and_misc(out, legacy_styles, resolved, declared_cursor);
+    overlay_layout(out, legacy_winners, calcs, style);
+    overlay_borders_and_paint(out, legacy_winners, style, resolved);
+    overlay_typography(out, legacy_winners, resolved);
+    let cascade_transform =
+        overlay_effects_and_misc(out, legacy_winners, resolved, declared_cursor);
 
     // 显式容器声明同步到 `ResolvedStyle.container`，驱动 `@container` 第二次布局测量。
     if w.contains(StandardProperty::ContainerType) {
@@ -167,18 +176,19 @@ fn overlay_computed_style(
             ContainerTypeVal::Size => Some(ContainerType::Size),
         };
     }
+    cascade_transform
 }
 
 fn overlay_layout(
     out: &ResolveOutput,
-    legacy_styles: &[StyleDeclaration],
+    legacy_winners: LegacyWinners,
     calcs: &mut CalcArena,
     style: &mut Style,
 ) {
     let l = &out.style.layout;
     let w = out.written;
 
-    if should_apply(out, StandardProperty::Direction, legacy_styles, None) {
+    if should_apply(out, StandardProperty::Direction, legacy_winners, None) {
         style.direction = match out.style.props.direction {
             CascadeDirection::Ltr => TaffyDirection::Ltr,
             CascadeDirection::Rtl => TaffyDirection::Rtl,
@@ -193,9 +203,10 @@ fn overlay_layout(
             _ => TaffyDisplay::Block,
         };
         // `display: flex` 在 CSS 中默认主轴为 `row`；S01 intrinsic `view` 基底是 `column`，
-        // 当作者显式声明 `display: flex` 且未单独声明 `flex-direction` 时，必须恢复 CSS 默认 `row`。
+        // 当作者显式声明 `display: flex` 且级联与激活的旧声明均未指定 `flex-direction` 时恢复 `row`。
         if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
             && !w.contains(StandardProperty::FlexDirection)
+            && !legacy_winners.contains(Property::FlexDirection)
         {
             style.flex_direction = FlexDirection::Row;
         }
@@ -203,9 +214,8 @@ fn overlay_layout(
     if w.contains(StandardProperty::Position) {
         style.position = match l.position {
             PositionVal::Absolute | PositionVal::Fixed => TaffyPosition::Absolute,
-            PositionVal::Static | PositionVal::Relative | PositionVal::Sticky => {
-                TaffyPosition::Relative
-            }
+            PositionVal::Relative | PositionVal::Sticky => TaffyPosition::Relative,
+            PositionVal::Static => TaffyPosition::Static,
         };
     }
     if w.contains(StandardProperty::Top) {
@@ -372,26 +382,27 @@ fn overlay_layout(
             })
             .unwrap_or_default();
     }
-    if w.contains(StandardProperty::GridColumnStart) || w.contains(StandardProperty::GridColumnEnd)
-    {
-        style.grid_column = Line {
-            start: grid_line_to_taffy(
-                grid.map_or(GridLinePlacement::Auto, |g| g.column_start_typed),
-            ),
-            end: grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_end_typed)),
-        };
+    if w.contains(StandardProperty::GridColumnStart) {
+        style.grid_column.start =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_start_typed));
     }
-    if w.contains(StandardProperty::GridRowStart) || w.contains(StandardProperty::GridRowEnd) {
-        style.grid_row = Line {
-            start: grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_start_typed)),
-            end: grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_end_typed)),
-        };
+    if w.contains(StandardProperty::GridColumnEnd) {
+        style.grid_column.end =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_end_typed));
+    }
+    if w.contains(StandardProperty::GridRowStart) {
+        style.grid_row.start =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_start_typed));
+    }
+    if w.contains(StandardProperty::GridRowEnd) {
+        style.grid_row.end =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_end_typed));
     }
 }
 
 fn overlay_borders_and_paint(
     out: &ResolveOutput,
-    legacy_styles: &[StyleDeclaration],
+    legacy_winners: LegacyWinners,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
 ) {
@@ -405,7 +416,7 @@ fn overlay_borders_and_paint(
     if should_apply(
         out,
         StandardProperty::Color,
-        legacy_styles,
+        legacy_winners,
         Some(Property::TextColor),
     ) {
         resolved.text_color = Some(Color::Literal(out.style.text.color.0));
@@ -490,43 +501,25 @@ fn overlay_borders_and_paint(
         || w.contains(StandardProperty::BorderBottomRightRadius)
         || w.contains(StandardProperty::BorderBottomLeftRadius)
     {
-        let corners = [
-            p.border_radius.top_left,
-            p.border_radius.top_right,
-            p.border_radius.bottom_right,
-            p.border_radius.bottom_left,
-        ];
-        let mut is_full = false;
-        let mut max_px = 0.0_f32;
-        for corner in corners {
-            match corner {
-                LengthPercentage::Percent(pct) if pct.to_f32_ratio() >= 0.5 => {
-                    is_full = true;
-                }
-                LengthPercentage::Px(px) => {
-                    let v = px.to_f32_px().max(0.0);
-                    if v >= 9999.0 {
-                        is_full = true;
-                    } else {
-                        max_px = max_px.max(v);
-                    }
-                }
-                other => {
-                    let v = other.resolve_px(0.0).max(0.0);
-                    if v >= 9999.0 {
-                        is_full = true;
-                    } else {
-                        max_px = max_px.max(v);
-                    }
+        // `CapabilityMatrix::CURRENT` 仅接受统一圆角，直接按 `top_left` 保留定长、胶囊或百分比/`calc()`。
+        match p.border_radius.top_left {
+            LengthPercentage::Px(px) => {
+                let v = px.to_f32_px().max(0.0);
+                if v >= 9999.0 {
+                    resolved.radius_full = true;
+                    resolved.radius = 0.0;
+                    resolved.radius_lp = None;
+                } else {
+                    resolved.radius_full = false;
+                    resolved.radius = v;
+                    resolved.radius_lp = None;
                 }
             }
-        }
-        if is_full {
-            resolved.radius_full = true;
-            resolved.radius = 0.0;
-        } else {
-            resolved.radius_full = false;
-            resolved.radius = max_px;
+            other => {
+                resolved.radius_full = false;
+                resolved.radius = 0.0;
+                resolved.radius_lp = Some(other);
+            }
         }
     }
 
@@ -586,7 +579,7 @@ fn overlay_borders_and_paint(
     if should_apply(
         out,
         StandardProperty::StrokeWidth,
-        legacy_styles,
+        legacy_winners,
         Some(Property::IconStroke),
     ) {
         resolved.icon_stroke = p.stroke_width.resolve_px(24.0).max(0.0);
@@ -609,7 +602,7 @@ fn overlay_borders_and_paint(
 
 fn overlay_typography(
     out: &ResolveOutput,
-    legacy_styles: &[StyleDeclaration],
+    legacy_winners: LegacyWinners,
     resolved: &mut ResolvedStyle,
 ) {
     let t = &out.style.text;
@@ -617,7 +610,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::FontSize,
-        legacy_styles,
+        legacy_winners,
         Some(Property::FontSize),
     ) {
         resolved.text.size = t.font_size.to_f32_px().max(1.0);
@@ -625,7 +618,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::FontWeight,
-        legacy_styles,
+        legacy_winners,
         Some(Property::FontWeight),
     ) {
         resolved.text.weight = t.font_weight;
@@ -633,7 +626,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::LineHeight,
-        legacy_styles,
+        legacy_winners,
         Some(Property::LineHeight),
     ) {
         resolved.text.line_height = match t.line_height {
@@ -645,7 +638,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::LetterSpacing,
-        legacy_styles,
+        legacy_winners,
         Some(Property::LetterSpacing),
     ) {
         resolved.text.letter_spacing = match t.letter_spacing {
@@ -679,7 +672,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::TextAlign,
-        legacy_styles,
+        legacy_winners,
         Some(Property::TextAlign),
     ) {
         let dir = out.style.props.direction;
@@ -721,7 +714,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::TextWrapMode,
-        legacy_styles,
+        legacy_winners,
         Some(Property::TextWrap),
     ) {
         resolved.text.text_wrap = match t.text_wrap_mode {
@@ -732,7 +725,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::WordBreak,
-        legacy_styles,
+        legacy_winners,
         Some(Property::WordBreak),
     ) {
         resolved.text.word_break = match t.word_break {
@@ -744,7 +737,7 @@ fn overlay_typography(
     if should_apply(
         out,
         StandardProperty::OverflowWrap,
-        legacy_styles,
+        legacy_winners,
         Some(Property::OverflowWrap),
     ) {
         resolved.text.overflow_wrap = match t.overflow_wrap {
@@ -757,70 +750,48 @@ fn overlay_typography(
 
 fn overlay_effects_and_misc(
     out: &ResolveOutput,
-    legacy_styles: &[StyleDeclaration],
+    legacy_winners: LegacyWinners,
     resolved: &mut ResolvedStyle,
     declared_cursor: &mut Option<Cursor>,
-) {
+) -> Option<CascadeTransform> {
     let w = out.written;
     if should_apply(
         out,
         StandardProperty::Cursor,
-        legacy_styles,
+        legacy_winners,
         Some(Property::Cursor),
     ) {
         *declared_cursor = cursor_to_zenui(out.style.props.cursor);
     }
     let effects = out.style.effects.as_deref();
+    let mut cascade_transform = None;
     if w.contains(StandardProperty::Transform)
         || w.contains(StandardProperty::Translate)
         || w.contains(StandardProperty::Scale)
         || w.contains(StandardProperty::Rotate)
     {
         if let Some(effects) = effects {
-            let mut tx = 0.0_f32;
-            let mut ty = 0.0_f32;
-            let mut sx = 1.0_f32;
-            let mut sy = 1.0_f32;
-            let mut rot = 0.0_f32;
+            // CSS Transforms 2 组合顺序：`translate` → `rotate` → `scale` → `transform` 声明列。
+            let mut ops: Vec<Transform2dOp> = Vec::new();
             if let Some((lx, ly)) = effects.translate {
-                tx += lx.resolve_px(0.0);
-                ty += ly.resolve_px(0.0);
-            }
-            if let Some((fx, fy)) = effects.scale {
-                sx *= fx.to_f32();
-                sy *= fy.to_f32();
+                ops.push(Transform2dOp::Translate(lx, ly));
             }
             if let Some(deg) = effects.rotate {
-                rot += deg.to_f64_deg() as f32;
+                ops.push(Transform2dOp::Rotate(deg));
             }
-            if let Some(ops) = effects.transform_ops.as_deref() {
-                for &op in ops {
-                    match op {
-                        Transform2dOp::Translate(lx, ly) => {
-                            tx += lx.resolve_px(0.0);
-                            ty += ly.resolve_px(0.0);
-                        }
-                        Transform2dOp::Scale(fx, fy) => {
-                            sx *= fx.to_f32();
-                            sy *= fy.to_f32();
-                        }
-                        Transform2dOp::Rotate(deg) => {
-                            rot += deg.to_f64_deg() as f32;
-                        }
-                    }
-                }
+            if let Some((fx, fy)) = effects.scale {
+                ops.push(Transform2dOp::Scale(fx, fy));
             }
-            let tx_fixed = (tx * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-            let ty_fixed = (ty * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-            let sx_fixed = (sx * 1000.0)
-                .round()
-                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-            let sy_fixed = (sy * 1000.0)
-                .round()
-                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-            let rot_fixed = (rot * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-            resolved.transform =
-                PaintTransform::from_fixed(tx_fixed, ty_fixed, sx_fixed, sy_fixed, rot_fixed);
+            if let Some(list) = effects.transform_ops.as_deref() {
+                ops.extend_from_slice(list);
+            }
+            if ops.is_empty() {
+                resolved.transform = PaintTransform::IDENTITY;
+            } else {
+                resolved.transform =
+                    try_pack_legacy_transform(&ops).unwrap_or(PaintTransform::IDENTITY);
+                cascade_transform = Some(CascadeTransform::new(Arc::from(ops.into_boxed_slice())));
+            }
         } else {
             resolved.transform = PaintTransform::IDENTITY;
         }
@@ -847,7 +818,11 @@ fn overlay_effects_and_misc(
                 to_permille(easing.x2),
                 to_permille(easing.y2),
             );
-            resolved.transition = Some(PaintTransition::new(duration_ms, bezier));
+            resolved.transition = Some(PaintTransition::with_properties(
+                duration_ms,
+                bezier,
+                effects.transition_property_mask,
+            ));
         } else {
             resolved.transition = None;
         }
@@ -860,6 +835,49 @@ fn overlay_effects_and_misc(
                 BuiltinAnimationVal::Pulse => LoopAnimation::Pulse,
             };
     }
+    cascade_transform
+}
+
+/// 仅当变换列无百分比/calc、顺序与 `T * R * S` 无损等价且缩放落在 `i16` 范围内时填充旧
+/// [`PaintTransform`] 摘要；否则保留 `IDENTITY`，由 [`CascadeTransform`] 驱动精确矩阵求值。
+fn try_pack_legacy_transform(ops: &[Transform2dOp]) -> Option<PaintTransform> {
+    let mut stage = 0u8;
+    let mut tx = 0.0_f32;
+    let mut ty = 0.0_f32;
+    let mut rot = 0.0_f32;
+    let mut sx = 1.0_f32;
+    let mut sy = 1.0_f32;
+    for &op in ops {
+        match op {
+            Transform2dOp::Translate(LengthPercentage::Px(lx), LengthPercentage::Px(ly))
+                if stage == 0 =>
+            {
+                tx += lx.to_f32_px();
+                ty += ly.to_f32_px();
+            }
+            Transform2dOp::Rotate(deg) if stage <= 1 => {
+                stage = 1;
+                rot += deg.to_f64_deg() as f32;
+            }
+            Transform2dOp::Scale(fx, fy) if stage <= 2 => {
+                stage = 2;
+                sx *= fx.to_f32();
+                sy *= fy.to_f32();
+            }
+            _ => return None,
+        }
+    }
+    if sx.abs() > 32.0 || sy.abs() > 32.0 {
+        return None;
+    }
+    let tx_fixed = (tx * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+    let ty_fixed = (ty * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+    let sx_fixed = (sx * 1000.0).round() as i16;
+    let sy_fixed = (sy * 1000.0).round() as i16;
+    let rot_fixed = (rot * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+    Some(PaintTransform::from_fixed(
+        tx_fixed, ty_fixed, sx_fixed, sy_fixed, rot_fixed,
+    ))
 }
 
 fn lp_to_taffy(lp: LengthPercentage, calcs: &mut CalcArena) -> TaffyLP {

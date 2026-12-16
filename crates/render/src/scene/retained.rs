@@ -50,6 +50,10 @@ pub(super) struct NodeMeta {
     pub(super) text: Option<TextContext>,
     /// 元素的绘制样式；文本 leaf 沿用父元素的文本样式。
     pub(super) resolved: Option<ResolvedStyle>,
+    /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
+    pub(super) cascade_transform: Option<crate::scene::motion::CascadeTransform>,
+    /// 快照逻辑父键（跨脱离 Taffy 流的 `<overlay>` 边界保留真实逻辑祖先链）。
+    pub(super) logical_parent: Option<PresentationKey>,
     /// `icon` 已解析的字形；变化只影响绘制，不弄脏布局。
     pub(super) icon: Option<IconShape>,
     /// `image` 已解析的内容；资产变化只影响绘制与纹理上传。
@@ -500,7 +504,8 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
         )?;
         if let Some(computed) = fresh.cascade_computed {
-            self.cascade.set_computed(key, computed);
+            self.cascade
+                .set_computed(key, computed, fresh.resolved.container());
         }
         let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
         let new_style = fresh.style;
@@ -536,6 +541,8 @@ impl RetainedLayout {
         if let Some(meta) = self.meta.get_mut(&node) {
             meta.style = Some(new_style);
             meta.resolved = Some(fresh.resolved);
+            meta.cascade_transform = fresh.cascade_transform;
+            meta.logical_parent = index.parent(key);
             meta.icon = fresh.icon;
             meta.image = fresh.image;
             meta.cursor = fresh.cursor;
@@ -604,6 +611,13 @@ impl RetainedLayout {
         if root_keys != self.root_keys {
             return Ok(None);
         }
+        // 有界回收 `CalcArena`：若增量变更反复驻留大量不同 `calc()` 表达式导致表膨胀，
+        // 回退全量重建以清空历史无效槽位。
+        if self.tree.calc_arena_len() > 4096
+            && self.tree.calc_arena_len() > self.nodes.len().saturating_mul(4)
+        {
+            return Ok(None);
+        }
         let index = SnapshotIndex::new(snapshot);
         let removed: HashSet<PresentationKey> = delta.removed().iter().copied().collect();
         let inserted: HashSet<PresentationKey> = delta.inserted().iter().copied().collect();
@@ -669,17 +683,51 @@ impl RetainedLayout {
         self.overlays
             .retain(|overlay| self.nodes.contains_key(&overlay.key));
 
-        // 同步保留级联元素树：拓扑增删或首次启用新引擎时重建树，仅属性/状态变更时就地更新。
+        // 同步保留级联元素树：拓扑增删、纯子序重排或首次启用新引擎时重建树，
+        // 仅属性/状态/文本变更时就地更新（文本变更同步刷新父元素的 `:empty` 事实）。
         let was_cascade_active = self.cascade.is_active();
         let needs_cascade =
             was_cascade_active || RetainedCascadeTree::snapshot_uses_cascade(snapshot);
         if needs_cascade {
-            if !was_cascade_active || !delta.inserted().is_empty() || !delta.removed().is_empty() {
+            let child_order_changed = delta.changed().iter().any(|key| {
+                let Some(SnapshotNode::Element(el)) = index.nodes.get(key).copied() else {
+                    return false;
+                };
+                let Some(&tnode) = self.nodes.get(key) else {
+                    return false;
+                };
+                let Some(meta) = self.meta.get(&tnode) else {
+                    return false;
+                };
+                meta.child_keys.len() != el.child_count()
+                    || meta
+                        .child_keys
+                        .iter()
+                        .copied()
+                        .ne(el.children().map(SnapshotNode::key))
+            });
+            if !was_cascade_active
+                || !delta.inserted().is_empty()
+                || !delta.removed().is_empty()
+                || child_order_changed
+            {
                 self.cascade = RetainedCascadeTree::build(snapshot, env, paths);
             } else {
                 for key in delta.changed() {
-                    if let Some(SnapshotNode::Element(el)) = index.nodes.get(key).copied() {
-                        self.cascade.sync_element_facts(el, snapshot, env, paths);
+                    match index.nodes.get(key).copied() {
+                        Some(SnapshotNode::Element(el)) => {
+                            self.cascade.sync_element_facts(el, snapshot, env, paths);
+                        }
+                        Some(SnapshotNode::Text(_)) => {
+                            if let Some(parent_key) = index.parent(*key)
+                                && let Some(SnapshotNode::Element(parent_el)) =
+                                    index.nodes.get(&parent_key).copied()
+                            {
+                                self.cascade
+                                    .sync_element_facts(parent_el, snapshot, env, paths);
+                            }
+                        }
+                        None => {}
                     }
                 }
                 self.cascade.sync_interaction_states(snapshot, env, paths);
@@ -859,7 +907,8 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
         )?;
         if let Some(computed) = fresh.cascade_computed {
-            self.cascade.set_computed(key, computed);
+            self.cascade
+                .set_computed(key, computed, fresh.resolved.container());
         }
         let mut layout_changed = meta.style.as_ref() != Some(&fresh.style);
         if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {
@@ -878,6 +927,8 @@ impl RetainedLayout {
         let meta = self.meta.get_mut(&tnode).expect("a retained element node");
         meta.style = Some(fresh.style);
         meta.resolved = Some(fresh.resolved);
+        meta.cascade_transform = fresh.cascade_transform;
+        meta.logical_parent = index.parent(key);
         meta.icon = fresh.icon;
         meta.image = fresh.image;
         meta.cursor = fresh.cursor;
@@ -1051,7 +1102,8 @@ impl RetainedLayout {
                     self.tree.calcs_mut(),
                 )?;
                 if let Some(computed) = layout.cascade_computed {
-                    self.cascade.set_computed(element.key(), computed);
+                    self.cascade
+                        .set_computed(element.key(), computed, layout.resolved.container());
                 }
                 let made = match layout.intrinsic {
                     Intrinsic::TextInput => {
@@ -1111,6 +1163,8 @@ impl RetainedLayout {
                         style: Some(layout.style),
                         text,
                         resolved: Some(layout.resolved),
+                        cascade_transform: layout.cascade_transform,
+                        logical_parent: index.parent(key),
                         icon: layout.icon,
                         image: layout.image,
                         cursor: layout.cursor,
@@ -1140,6 +1194,8 @@ impl RetainedLayout {
                         style: None,
                         text: Some(context),
                         resolved: None,
+                        cascade_transform: None,
+                        logical_parent: None,
                         icon: None,
                         image: None,
                         cursor: None,
@@ -1171,19 +1227,29 @@ impl RetainedLayout {
         })
     }
 
-    /// 检查给定元素自身或其任意布局祖先是否声明了 `display: none`。
-    pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
-        let mut current = self.element_node(id);
-        while let Some(node) = current {
+    /// 检查给定 Taffy 节点自身或其任意逻辑祖先（跨越脱离 Taffy 流的 `<overlay>` 根）是否声明了 `display: none`。
+    pub(super) fn is_node_in_display_none_subtree(&self, mut node: TaffyNodeId) -> bool {
+        loop {
             if node == self.root {
-                break;
+                return false;
             }
             if self.is_node_display_none(node) {
                 return true;
             }
-            current = self.tree.parent(node);
+            let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) else {
+                return false;
+            };
+            let Some(&parent_node) = self.nodes.get(&parent_key) else {
+                return false;
+            };
+            node = parent_node;
         }
-        false
+    }
+
+    /// 检查给定元素自身或其任意逻辑祖先是否声明了 `display: none`。
+    pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
+        self.element_node(id)
+            .is_some_and(|node| self.is_node_in_display_none_subtree(node))
     }
 
     /// 一个元素样式解析时的尺寸环境。
