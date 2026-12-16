@@ -1314,7 +1314,13 @@ pub(crate) fn tarjan_cyclic_nodes(adj: &[Vec<usize>]) -> Vec<usize> {
     cyclic
 }
 
-pub(super) type WinningVarRaw = (String, Vec<CustomPropId>, Option<CascadeKey>, CascadeKey);
+pub(super) type WinningVarRaw = (
+    String,
+    Vec<CustomPropId>,
+    Option<CascadeKey>,
+    CascadeKey,
+    bool,
+);
 
 pub(super) fn winning_candidate_var_raw(
     cands: &[PhysicalCandidate],
@@ -1369,7 +1375,7 @@ pub(super) fn winning_candidate_var_raw(
                     .clone()
                     .unwrap_or_else(|| serialize_css_value_raw(value));
                 if custom.references_deferred_for(&raw, include_font_rel) {
-                    return Ok(Some((raw, Vec::new(), None, cand.key)));
+                    return Ok(Some((raw, Vec::new(), None, cand.key, reverted_legacy)));
                 }
                 // 若 `var()` / `attr()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
                 if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, facts, false, 0)?
@@ -1388,7 +1394,7 @@ pub(super) fn winning_candidate_var_raw(
                         _ => {}
                     }
                 }
-                return Ok(Some((raw, Vec::new(), None, cand.key)));
+                return Ok(Some((raw, Vec::new(), None, cand.key, reverted_legacy)));
             }
             ExpandedDecl::PendingShorthand {
                 shorthand,
@@ -1402,7 +1408,13 @@ pub(super) fn winning_candidate_var_raw(
                     (raw_text.clone(), Vec::new())
                 };
                 if !slice.is_empty() && custom.references_deferred_for(&slice, include_font_rel) {
-                    return Ok(Some((slice, wrappers, shorthand_key, cand.key)));
+                    return Ok(Some((
+                        slice,
+                        wrappers,
+                        shorthand_key,
+                        cand.key,
+                        reverted_legacy,
+                    )));
                 }
                 if let Some(sub) =
                     substitute_resolved_vars_checked(raw_text, custom, facts, false, 0)?
@@ -1429,6 +1441,7 @@ pub(super) fn winning_candidate_var_raw(
                     wrappers,
                     shorthand_key,
                     cand.key,
+                    reverted_legacy,
                 )));
             }
             _ => return Ok(None),

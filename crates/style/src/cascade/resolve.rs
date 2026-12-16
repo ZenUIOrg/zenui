@@ -20,7 +20,6 @@ use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
 use super::facts::{Environment, Facts, ResolveError};
-use super::matcher::{conditions_active, match_selector_list};
 use super::matcher_conditions::resolve_container_unit_basis_opt;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_apply::apply_standard_longhand;
@@ -41,8 +40,7 @@ use super::resolve_reset::{
     reset_property_to_initial,
 };
 use super::sheet::{
-    CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
-    StyleLayers,
+    CascadeKey, CascadeSpecificity, OriginLayerTable, RegisteredProperty, StyleLayers,
 };
 use super::shorthand::{
     ExpandedDecl, expand_shorthand_after_var, expand_to_physical, serialize_css_value_raw,
@@ -92,7 +90,7 @@ pub(crate) fn resolve_layers_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ComputedStyle, ResolveError> {
-    let (trace, _, _, _, _) = resolve_layers_core(
+    let (trace, _, _, _, _, _) = resolve_layers_core(
         layers,
         LegacyCoexistence::EMPTY,
         facts,
@@ -131,22 +129,29 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ResolveOutput, ResolveError> {
-    let (trace, written, written_explicit, written_utilities_or_above, reverted_utilities_or_above) =
-        resolve_layers_core(
-            layers,
-            legacy_coexistence,
-            facts,
-            inherited,
-            parent_style,
-            env,
-            false,
-        )?;
+    let (
+        trace,
+        written,
+        written_explicit,
+        written_utilities_or_above,
+        reverted_utilities_or_above,
+        legacy_won_inherited,
+    ) = resolve_layers_core(
+        layers,
+        legacy_coexistence,
+        facts,
+        inherited,
+        parent_style,
+        env,
+        false,
+    )?;
     Ok(ResolveOutput {
         style: trace.style,
         written,
         written_explicit,
         written_utilities_or_above,
         reverted_utilities_or_above,
+        legacy_won_inherited,
     })
 }
 
@@ -159,7 +164,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     env: &Environment,
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
-    let (trace, _, _, _, _) = resolve_layers_core(
+    let (trace, _, _, _, _, _) = resolve_layers_core(
         layers,
         LegacyCoexistence::EMPTY,
         facts,
@@ -183,6 +188,7 @@ fn resolve_layers_core(
 ) -> Result<
     (
         ResolveTrace,
+        WrittenProperties,
         WrittenProperties,
         WrittenProperties,
         WrittenProperties,
@@ -223,10 +229,9 @@ fn resolve_layers_core(
         (Origin::Components, layers.components),
         (Origin::Utilities, layers.utilities),
     ] {
-        collect_origin_sheets(
+        layer_table.collect_origin_sheets(
             origin,
             sheets,
-            &layer_table,
             facts,
             inherited,
             &prop_defs,
@@ -315,7 +320,12 @@ fn resolve_layers_core(
         )?;
     tracker.record(
         StandardProperty::Direction,
-        (dir_author_won, dir_util_or_above, dir_reverted_legacy),
+        (
+            dir_author_won,
+            dir_util_or_above,
+            dir_reverted_legacy,
+            false,
+        ),
     );
 
     // 阶段 4：按已解析的 `direction` 统一展开简写并映射逻辑属性到物理长手。
@@ -487,7 +497,8 @@ fn resolve_layers_core(
     if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
         let mut font_size_cyclic = false;
         let mut fs_cyclic_key: Option<CascadeKey> = None;
-        if let Some((raw_fs, wrappers_fs, fs_shorthand_key, fs_win_key)) =
+        let mut fs_cyclic_reverted_legacy = false;
+        if let Some((raw_fs, wrappers_fs, fs_shorthand_key, fs_win_key, fs_rev_legacy)) =
             winning_candidate_var_raw(
                 cands,
                 StandardProperty::FontSize,
@@ -506,6 +517,7 @@ fn resolve_layers_core(
             )? {
                 font_size_cyclic = true;
                 fs_cyclic_key = Some(fs_win_key);
+                fs_cyclic_reverted_legacy |= fs_rev_legacy;
                 if let Some(key) = fs_shorthand_key {
                     cyclic_shorthand_keys.insert(key);
                 }
@@ -515,14 +527,15 @@ fn resolve_layers_core(
             // 防止半生效（`font-size` 生效而 `line-height`/`font-family` IACVT）。
             if let Some(key) = fs_shorthand_key
                 && let Some(lh_cands) = physical_slots.get(&StandardProperty::LineHeight)
-                && let Some((raw_lh, wrappers_lh, lh_key, _)) = winning_candidate_var_raw(
-                    lh_cands,
-                    StandardProperty::LineHeight,
-                    &custom_state,
-                    facts,
-                    resolved_dir,
-                    env,
-                )?
+                && let Some((raw_lh, wrappers_lh, lh_key, _, lh_rev_legacy)) =
+                    winning_candidate_var_raw(
+                        lh_cands,
+                        StandardProperty::LineHeight,
+                        &custom_state,
+                        facts,
+                        resolved_dir,
+                        env,
+                    )?
                 && lh_key == Some(key)
                 && custom_state.detect_and_break_deferred_cycle(
                     &raw_lh,
@@ -534,15 +547,20 @@ fn resolve_layers_core(
             {
                 font_size_cyclic = true;
                 fs_cyclic_key = Some(fs_win_key);
+                fs_cyclic_reverted_legacy |= fs_rev_legacy || lh_rev_legacy;
                 cyclic_shorthand_keys.insert(key);
             }
         }
         if font_size_cyclic {
             style.text.font_size = inherited.font_size;
-            let util_or_above = fs_cyclic_key.is_some_and(|k| {
-                k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
-            });
-            tracker.record(StandardProperty::FontSize, (true, util_or_above, false));
+            let util_or_above = fs_cyclic_reverted_legacy
+                || fs_cyclic_key.is_some_and(|k| {
+                    k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
+                });
+            tracker.record(
+                StandardProperty::FontSize,
+                (true, util_or_above, fs_cyclic_reverted_legacy, false),
+            );
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -628,17 +646,21 @@ fn resolve_layers_core(
     if let Some(cands) = physical_slots.get(&StandardProperty::LineHeight) {
         let mut line_height_cyclic = false;
         let mut lh_cyclic_key: Option<CascadeKey> = None;
-        if let Some((raw_lh, wrappers, lh_key, lh_win_key)) = winning_candidate_var_raw(
-            cands,
-            StandardProperty::LineHeight,
-            &custom_state,
-            facts,
-            resolved_dir,
-            env,
-        )? {
+        let mut lh_cyclic_reverted_legacy = false;
+        if let Some((raw_lh, wrappers, lh_key, lh_win_key, lh_rev_legacy)) =
+            winning_candidate_var_raw(
+                cands,
+                StandardProperty::LineHeight,
+                &custom_state,
+                facts,
+                resolved_dir,
+                env,
+            )?
+        {
             if lh_key.is_some_and(|k| cyclic_shorthand_keys.contains(&k)) {
                 line_height_cyclic = true;
                 lh_cyclic_key = Some(lh_win_key);
+                lh_cyclic_reverted_legacy |= lh_rev_legacy;
             } else if custom_state.detect_and_break_deferred_cycle(
                 &raw_lh,
                 &wrappers,
@@ -648,6 +670,7 @@ fn resolve_layers_core(
             )? {
                 line_height_cyclic = true;
                 lh_cyclic_key = Some(lh_win_key);
+                lh_cyclic_reverted_legacy |= lh_rev_legacy;
                 if let Some(key) = lh_key {
                     cyclic_shorthand_keys.insert(key);
                 }
@@ -656,10 +679,14 @@ fn resolve_layers_core(
         if line_height_cyclic {
             style.text.line_height = inherited.line_height;
             style.set_line_height_exact(inherited.line_height_exact);
-            let util_or_above = lh_cyclic_key.is_some_and(|k| {
-                k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
-            });
-            tracker.record(StandardProperty::LineHeight, (true, util_or_above, false));
+            let util_or_above = lh_cyclic_reverted_legacy
+                || lh_cyclic_key.is_some_and(|k| {
+                    k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
+                });
+            tracker.record(
+                StandardProperty::LineHeight,
+                (true, util_or_above, lh_cyclic_reverted_legacy, false),
+            );
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -706,12 +733,29 @@ fn resolve_layers_core(
         style.line_height_exact(),
         style.text.font_size.to_f64_px(),
     );
+    let root_fs_for_rlh = if tracker
+        .legacy_won_inherited
+        .contains(StandardProperty::FontSize)
+    {
+        inherited.font_size.to_f64_px()
+    } else {
+        style.text.font_size.to_f64_px()
+    };
+    let (root_lh_val, root_lh_exact) = if tracker
+        .legacy_won_inherited
+        .contains(StandardProperty::LineHeight)
+    {
+        (inherited.line_height, inherited.line_height_exact)
+    } else {
+        (style.text.line_height, style.line_height_exact())
+    };
+    let prop_root_lh_px = computed_line_height_px(root_lh_val, root_lh_exact, root_fs_for_rlh);
     if facts.is_root()
         && (tracker.explicit.contains(StandardProperty::FontSize)
             || tracker.explicit.contains(StandardProperty::LineHeight)
-            || (elem_lh_px - initial_root_lh_px).abs() > 1e-9)
+            || (prop_root_lh_px - initial_root_lh_px).abs() > 1e-9)
     {
-        style.prop_state_mut().root_line_height_px = Some(MathF64::from_f64(elem_lh_px));
+        style.prop_state_mut().root_line_height_px = Some(MathF64::from_f64(prop_root_lh_px));
     }
     let final_root_lh_px = style
         .prop_state()
@@ -958,78 +1002,8 @@ fn resolve_layers_core(
         tracker.explicit,
         tracker.utilities_or_above,
         tracker.reverted_utilities_or_above,
+        tracker.legacy_won_inherited,
     ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_origin_sheets(
-    origin: Origin,
-    sheets: &[&CompiledSheet],
-    layer_table: &OriginLayerTable,
-    facts: &Facts,
-    inherited: &Inherited,
-    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
-    env: &Environment,
-    raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
-    raw_standard: &mut Vec<RawCandidate>,
-    matched_specificity: &mut BTreeMap<String, CascadeSpecificity>,
-    record_trace: bool,
-) {
-    for (sheet_idx, sheet) in sheets.iter().enumerate() {
-        for rule in &sheet.data.rules {
-            if !conditions_active(&rule.conditions, facts, inherited, prop_defs, env) {
-                continue;
-            }
-            let Some(spec) = (if rule.match_subject_directly {
-                facts
-                    .pseudo_element
-                    .is_none()
-                    .then_some(CascadeSpecificity::new(0, 1, 0))
-            } else {
-                match_selector_list(&rule.selector, facts, env)
-            }) else {
-                continue;
-            };
-            if record_trace && let Some(ref lbl) = rule.label {
-                matched_specificity
-                    .entry(lbl.clone())
-                    .and_modify(|prev| {
-                        if spec > *prev {
-                            *prev = spec;
-                        }
-                    })
-                    .or_insert(spec);
-            }
-            for (decl_idx, &decl) in rule.decls.iter().enumerate() {
-                let importance = if decl.important {
-                    Importance::Important
-                } else {
-                    Importance::Normal
-                };
-                let (layer_rank, logical_layer) =
-                    layer_table.resolve_rank(origin, sheet_idx, rule.layer.as_deref(), importance);
-                let key = CascadeKey::new(
-                    origin,
-                    importance,
-                    layer_rank,
-                    spec,
-                    sheet_idx as u32,
-                    rule.rule_order,
-                    decl_idx as u32,
-                );
-                let cand = RawCandidate {
-                    key,
-                    logical_layer,
-                    decl,
-                    label: rule.label.clone(),
-                };
-                match decl.property {
-                    PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
-                    PropertyId::Standard(_) => raw_standard.push(cand),
-                }
-            }
-        }
-    }
 }
 
 use super::resolve_var::{reverts_utilities_layer, winning_candidate_var_raw};
@@ -1052,7 +1026,7 @@ fn eval_physical_slot(
     current_color_props: &mut BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
-) -> Result<(bool, bool, bool), ResolveError> {
+) -> Result<(bool, bool, bool, bool), ResolveError> {
     let mut matched: Vec<String> = if record_trace {
         let mut m: Vec<String> = cands.iter().filter_map(|c| c.label.clone()).collect();
         m.sort();
@@ -1248,7 +1222,7 @@ fn eval_physical_slot(
                 },
             );
         }
-        return Ok((false, false, reverted_legacy));
+        return Ok((false, false, reverted_legacy, false));
     };
 
     let winner = &cands[idx];
@@ -1461,9 +1435,9 @@ fn eval_physical_slot(
     // 若胜出候选来自并存期旧 `StyleList` 投影，其计算值已落入 `style` 供同元素
     // `currentColor`/`em`/`lh` 与边框归零消费，但不标记为级联写入以免破坏非继承旧类语义。
     if cands[idx].from_legacy_utility {
-        return Ok((false, false, false));
+        return Ok((false, false, false, true));
     }
     // `chosen` 为 `Some` 表示存在作者胜出候选；即使 IACVT 回退为 `unset` 也属于已写入属性，
     // 确保并存渲染桥用 `unset` 覆盖旧声明并向后代传播继承复位。
-    Ok((true, winner_utilities_or_above, reverted_legacy))
+    Ok((true, winner_utilities_or_above, reverted_legacy, false))
 }

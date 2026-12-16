@@ -328,4 +328,131 @@ impl ComputedStyle {
             }
         }
     }
+
+    /// 将 `mask` 中指定的继承标准属性还原为 `inherited`（根节点的 `color` 还原为当前配色下的
+    /// `CanvasText`），确保 S01 并存期非继承旧类或孤立旧通道 `style:*` 仅作用于本元素，
+    /// 不经 `Inherited::from_parent` 泄漏给后代节点。
+    pub fn restore_inherited_fields(
+        &mut self,
+        inherited: &super::computed::Inherited,
+        env: &super::facts::Environment,
+        mask: WrittenProperties,
+    ) {
+        let mask = mask.inherited_only();
+        if mask.is_empty() {
+            return;
+        }
+        use super::property::StandardProperty as P;
+        if mask.contains(P::Color) {
+            if !inherited.from_parent {
+                let used_scheme = super::resolve_reset::compute_used_color_scheme(
+                    self.props
+                        .color_scheme
+                        .as_deref()
+                        .or(inherited.color_scheme.as_deref()),
+                    env.color_scheme,
+                );
+                let palette = super::resolve_reset::effective_system_colors(env, used_scheme);
+                self.text.color = palette.canvas_text;
+                self.set_color_css(None);
+                self.set_color_system(None);
+                self.set_color_exact(None);
+            } else {
+                self.text.color = inherited.color;
+                self.set_color_css(inherited.color_css.clone());
+                self.set_color_system(inherited.color_system);
+                self.set_color_exact(inherited.color_exact);
+            }
+        }
+        if mask.contains(P::Direction) {
+            self.props.direction = inherited.direction;
+        }
+        if mask.contains(P::FontFamily) {
+            self.text.font_family = inherited.font_family;
+        }
+        if mask.contains(P::FontSize) {
+            self.text.font_size = inherited.font_size;
+        }
+        if mask.contains(P::FontWeight) {
+            self.text.font_weight = inherited.font_weight;
+            self.set_font_weight_exact(inherited.font_weight_exact);
+        }
+        if mask.contains(P::FontStyle) {
+            self.text.font_style = inherited.font_style;
+        }
+        if mask.contains(P::FontStretch) {
+            self.text.font_stretch = inherited.font_stretch;
+        }
+        if mask.contains(P::FontVariantCaps) {
+            self.text.font_variant_caps = inherited.font_variant_caps;
+        }
+        if mask.contains(P::FontVariantNumeric) {
+            self.text.font_variant_numeric = inherited.font_variant_numeric;
+        }
+        if mask.contains(P::LineHeight) {
+            self.text.line_height = inherited.line_height;
+            self.set_line_height_exact(inherited.line_height_exact);
+        }
+        if mask.contains(P::LetterSpacing) {
+            self.text.letter_spacing = inherited.letter_spacing;
+        }
+        if mask.contains(P::WordSpacing) {
+            self.text.word_spacing = inherited.word_spacing;
+        }
+        if mask.contains(P::TextAlign) {
+            self.text.text_align = inherited.text_align;
+        }
+        if mask.contains(P::TextIndent) {
+            self.text.text_indent = inherited.text_indent;
+        }
+        if mask.contains(P::TextTransform) {
+            self.text.text_transform = inherited.text_transform;
+        }
+        if mask.contains(P::TextShadow) {
+            self.paint.text_shadow = inherited.text_shadow.clone();
+        }
+        if mask.contains(P::TextWrapMode) {
+            self.text.text_wrap_mode = inherited.text_wrap_mode;
+        }
+        if mask.contains(P::TextWrapStyle) {
+            self.text.text_wrap_style = inherited.text_wrap_style;
+        }
+        if mask.contains(P::WhiteSpaceCollapse) {
+            self.text.white_space_collapse = inherited.white_space_collapse;
+        }
+        if mask.contains(P::WordBreak) {
+            self.text.word_break = inherited.word_break;
+        }
+        if mask.contains(P::OverflowWrap) {
+            self.text.overflow_wrap = inherited.overflow_wrap;
+        }
+        if mask.contains(P::Hyphens) {
+            self.text.hyphens = inherited.hyphens;
+        }
+        if mask.contains(P::TabSize) {
+            self.text.tab_size = inherited.tab_size;
+        }
+        if mask.contains(P::Visibility) {
+            self.layout.visibility = inherited.visibility;
+        }
+        if mask.contains(P::Cursor) {
+            self.props.cursor = inherited.cursor;
+        }
+        if mask.contains(P::PointerEvents) {
+            self.props.pointer_events = inherited.pointer_events;
+        }
+        if mask.contains(P::ColorScheme) {
+            self.props.color_scheme = inherited.color_scheme.clone();
+        }
+        if mask.contains(P::ForcedColorAdjust) {
+            self.props.forced_color_adjust = inherited.forced_color_adjust;
+        }
+        if mask.contains(P::UserSelect) {
+            self.props.user_select = inherited.user_select;
+        }
+        if mask.contains(P::ImageRendering) {
+            self.props.image_rendering = inherited.image_rendering;
+        }
+        self.collapse_default_cssom();
+    }
 }

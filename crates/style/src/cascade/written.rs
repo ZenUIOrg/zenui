@@ -178,6 +178,9 @@ pub struct ResolveOutput {
     /// （`Utilities(Normal | Important)`、`Components(Important)`、`Base(Important)`）回退旧
     /// `utilities` 声明的标准属性掩码（即使级联最终无胜出候选或由更低原点 `Base` 兜底，也覆盖同属性旧类声明）。
     pub reverted_utilities_or_above: WrittenProperties,
+    /// 本节点由并存期 `LegacyCoexistence` 候选胜出写入的继承属性掩码（仅用于本元素
+    /// `currentColor`/`em`/`lh` 求值，缓存给后代前须按此掩码还原继承字段以避免旧类泄漏）。
+    pub legacy_won_inherited: WrittenProperties,
 }
 
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。
@@ -259,10 +262,10 @@ pub struct LegacyCoexistence {
     pub font_size_unscaled: Option<f32>,
     /// 旧 `LineHeight` 胜出无单位倍数（参与 `lh`）。
     pub line_height: Option<f32>,
-    /// 旧边框样式（仅当旧边框样式或任一边宽度胜出时为 `Some`：`true` 表示实线，`false` 表示 `none`）。
-    pub border_style_solid: Option<bool>,
-    /// 旧边框四边宽度 `[top, right, bottom, left]`（仅当旧边框宽度或任一边宽度胜出时为 `Some`）。
-    pub border_widths: Option<[f32; 4]>,
+    /// 逐边旧边框样式 `[top, right, bottom, left]`（仅实际声明该边或全边样式/宽度的边为 `Some`：`true` 表示实线，`false` 表示 `none`）。
+    pub border_styles_solid: [Option<bool>; 4],
+    /// 逐边旧边框宽度 `[top, right, bottom, left]`（仅实际声明该边或全边宽度的边为 `Some`）。
+    pub border_widths: [Option<f32>; 4],
     /// 旧 `OutlineWidth` 胜出宽度（仅当旧 `OutlineWidth` 胜出时为 `Some`，隐含 `outline-style: solid`）。
     pub outline_width: Option<f32>,
 }
@@ -273,8 +276,8 @@ impl LegacyCoexistence {
         color: None,
         font_size_unscaled: None,
         line_height: None,
-        border_style_solid: None,
-        border_widths: None,
+        border_styles_solid: [None; 4],
+        border_widths: [None; 4],
         outline_width: None,
     };
 
@@ -284,8 +287,14 @@ impl LegacyCoexistence {
         self.color.is_none()
             && self.font_size_unscaled.is_none()
             && self.line_height.is_none()
-            && self.border_style_solid.is_none()
-            && self.border_widths.is_none()
+            && self.border_styles_solid[0].is_none()
+            && self.border_styles_solid[1].is_none()
+            && self.border_styles_solid[2].is_none()
+            && self.border_styles_solid[3].is_none()
+            && self.border_widths[0].is_none()
+            && self.border_widths[1].is_none()
+            && self.border_widths[2].is_none()
+            && self.border_widths[3].is_none()
             && self.outline_width.is_none()
     }
 }
@@ -295,6 +304,7 @@ pub(crate) struct WrittenTracker {
     pub(crate) explicit: WrittenProperties,
     pub(crate) utilities_or_above: WrittenProperties,
     pub(crate) reverted_utilities_or_above: WrittenProperties,
+    pub(crate) legacy_won_inherited: WrittenProperties,
 }
 
 impl WrittenTracker {
@@ -304,13 +314,14 @@ impl WrittenTracker {
             explicit: WrittenProperties::EMPTY,
             utilities_or_above: WrittenProperties::EMPTY,
             reverted_utilities_or_above: WrittenProperties::EMPTY,
+            legacy_won_inherited: WrittenProperties::EMPTY,
         }
     }
 
     pub(crate) fn record(
         &mut self,
         prop: StandardProperty,
-        (won, util_or_above, rev_legacy): (bool, bool, bool),
+        (won, util_or_above, rev_legacy, legacy_won): (bool, bool, bool, bool),
     ) {
         if won {
             self.written.insert(prop);
@@ -321,6 +332,9 @@ impl WrittenTracker {
         }
         if rev_legacy {
             self.reverted_utilities_or_above.insert(prop);
+        }
+        if legacy_won && prop.is_inherited() {
+            self.legacy_won_inherited.insert(prop);
         }
     }
 }
@@ -386,25 +400,26 @@ pub(crate) fn inject_legacy_coexistence(
             CssValue::Number(f64::from(lh)),
         );
     }
-    if let Some(solid) = legacy.border_style_solid {
-        let ident = if solid { "solid" } else { "none" };
-        for prop in [
-            StandardProperty::BorderTopStyle,
-            StandardProperty::BorderRightStyle,
-            StandardProperty::BorderBottomStyle,
-            StandardProperty::BorderLeftStyle,
-        ] {
+    let style_props = [
+        StandardProperty::BorderTopStyle,
+        StandardProperty::BorderRightStyle,
+        StandardProperty::BorderBottomStyle,
+        StandardProperty::BorderLeftStyle,
+    ];
+    for (prop, solid_opt) in style_props.into_iter().zip(legacy.border_styles_solid) {
+        if let Some(solid) = solid_opt {
+            let ident = if solid { "solid" } else { "none" };
             push(prop, CssValue::Ident(ident.to_owned()));
         }
     }
-    if let Some(widths) = legacy.border_widths {
-        let props = [
-            StandardProperty::BorderTopWidth,
-            StandardProperty::BorderRightWidth,
-            StandardProperty::BorderBottomWidth,
-            StandardProperty::BorderLeftWidth,
-        ];
-        for (prop, w) in props.into_iter().zip(widths) {
+    let width_props = [
+        StandardProperty::BorderTopWidth,
+        StandardProperty::BorderRightWidth,
+        StandardProperty::BorderBottomWidth,
+        StandardProperty::BorderLeftWidth,
+    ];
+    for (prop, w_opt) in width_props.into_iter().zip(legacy.border_widths) {
+        if let Some(w) = w_opt {
             let px = if w.is_finite() { w.max(0.0) } else { 0.0 };
             push(
                 prop,

@@ -1316,3 +1316,132 @@ fn reverted_inherited_color_propagates_to_descendants_via_written_inherited() {
     assert!(child_out.written.contains(StandardProperty::Color));
     assert_eq!(child_out.style.text.color, parent_out.style.text.color);
 }
+
+#[test]
+fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utilities_or_above() {
+    let env = Environment::new();
+    let base_fs = CompiledSheet::parse_css(
+        "@property --cyc-fs { syntax: '<length>'; inherits: false; initial-value: 10px; } .box { --cyc-fs: 2em; font-size: var(--cyc-fs); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("base_fs");
+    let util_rev_fs = CompiledSheet::parse_css(
+        ".box { font-size: revert-layer; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("util_rev_fs");
+
+    let base_lh = CompiledSheet::parse_css(
+        "@property --cyc-lh { syntax: '<length>'; inherits: false; initial-value: 10px; } .box { --cyc-lh: 2lh; line-height: var(--cyc-lh); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("base_lh");
+    let util_rev_lh = CompiledSheet::parse_css(
+        ".box { line-height: revert-layer; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("util_rev_lh");
+
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let mut inherited = Inherited::root(&env);
+    inherited.font_size = super::FixedPx::from_px_i32(14);
+
+    let legacy_fs = super::LegacyCoexistence {
+        font_size_unscaled: Some(18.0),
+        ..super::LegacyCoexistence::EMPTY
+    };
+    let out_fs = super::resolve::resolve_layers_with_coexistence_inner(
+        &StyleLayers {
+            base: &[&base_fs],
+            components: &[],
+            utilities: &[&util_rev_fs],
+            inline: &[],
+        },
+        legacy_fs,
+        &facts,
+        &inherited,
+        None,
+        &env,
+    )
+    .expect("resolve fs cycle");
+    assert!(
+        out_fs
+            .reverted_utilities_or_above
+            .contains(StandardProperty::FontSize),
+        "cyclic font-size after utilities revert-layer must retain reverted_utilities_or_above"
+    );
+    assert!(
+        out_fs
+            .written_utilities_or_above
+            .contains(StandardProperty::FontSize)
+    );
+    assert_eq!(out_fs.style.text.font_size, inherited.font_size);
+
+    let full_env = Environment::full_cascade();
+    let legacy_lh = super::LegacyCoexistence {
+        line_height: Some(1.75),
+        ..super::LegacyCoexistence::EMPTY
+    };
+    let out_lh = super::resolve::resolve_layers_with_coexistence_inner(
+        &StyleLayers {
+            base: &[&base_lh],
+            components: &[],
+            utilities: &[&util_rev_lh],
+            inline: &[],
+        },
+        legacy_lh,
+        &facts,
+        &inherited,
+        None,
+        &full_env,
+    )
+    .expect("resolve lh cycle");
+    assert!(
+        out_lh
+            .reverted_utilities_or_above
+            .contains(StandardProperty::LineHeight),
+        "cyclic line-height after utilities revert-layer must retain reverted_utilities_or_above"
+    );
+    assert!(
+        out_lh
+            .written_utilities_or_above
+            .contains(StandardProperty::LineHeight)
+    );
+    assert_eq!(out_lh.style.text.line_height, inherited.line_height);
+
+    // 根节点仅命中非继承旧字号/行高时，不得改写供后代 `rlh` 使用的 `root_line_height_px`。
+    let mut root_tree = ElementTree::new();
+    let root_id = root_tree
+        .add_node(None, NodeFacts::new("view"))
+        .expect("root");
+    let root_facts = Facts::in_tree(Arc::new(root_tree), root_id);
+    let root_inherited = Inherited::root(&env);
+    let root_out = super::resolve::resolve_layers_with_coexistence_inner(
+        &StyleLayers::default(),
+        super::LegacyCoexistence {
+            font_size_unscaled: Some(24.0),
+            line_height: Some(2.5),
+            ..super::LegacyCoexistence::EMPTY
+        },
+        &root_facts,
+        &root_inherited,
+        None,
+        &env,
+    )
+    .expect("root legacy");
+    assert!(
+        root_out
+            .legacy_won_inherited
+            .contains(StandardProperty::FontSize)
+    );
+    assert!(
+        root_out
+            .legacy_won_inherited
+            .contains(StandardProperty::LineHeight)
+    );
+    let child_inherited = Inherited::from_parent(&root_out.style);
+    assert_eq!(
+        child_inherited.root_line_height_px, None,
+        "non-inheriting legacy font-size/line-height on root must not pollute root_line_height_px"
+    );
+}

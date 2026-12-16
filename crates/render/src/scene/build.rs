@@ -216,11 +216,16 @@ pub(super) fn element_layout(
             env.text_scale_percent(),
             env.direction(),
         )?;
+    let has_intrinsic_border = matches!(
+        intrinsic,
+        Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput
+    );
     let cascade_overlay = apply_cascade_overlay(
         cascade,
         cascade_env,
         element,
         parent_computed,
+        has_intrinsic_border,
         legacy_winners,
         legacy_coexistence,
         calcs,

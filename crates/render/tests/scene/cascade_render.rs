@@ -3498,3 +3498,152 @@ fn cancelling_ancestor_transforms_preserve_non_transformed_descendant_and_text_v
         "text leaf under cancelling ancestor transforms must not be skipped during shaping"
     );
 }
+
+#[component]
+fn LegacyTypedStyleIsolationProbe() -> MountResult<MountPlan> {
+    view! {
+        <view style="color: rgb(0, 0, 255)">
+            <view class={legacy_class("p-2")} style:color={once(Color::Literal([255, 0, 0, 255]))}>
+                <view aria:label="IsolatedTypedGrandChild" />
+            </view>
+        </view>
+    }
+}
+
+#[component]
+fn LegacyIsolationPerSideAndIntrinsicBorderProbe() -> MountResult<MountPlan> {
+    css! {
+        view[data-right-border] {
+            border-right-width: 4px;
+            border-style: solid;
+            border-color: rgb(255, 0, 0);
+        }
+    }
+    view! {
+        <view style="width: 300px; height: 300px">
+            <view style="color: rgb(0, 0, 255); font-size: 20px; line-height: 2">
+                <view class={legacy_class("text-muted text-lg leading-tight")}>
+                    <text aria:label="GrandChildInherit">"Hi"</text>
+                </view>
+            </view>
+            <view class={legacy_class("text-muted leading-loose")}>
+                <view aria:label="ChildCurrentColor" style="border: 2px solid" />
+                <view aria:label="ChildExplicitInherit" style="color: inherit" />
+            </view>
+            <view aria:label="PerSideMix" class={legacy_class("border-t")} data:right-border="" style="width: 40px; height: 20px; display: flex; justify-content: flex-end">
+                <view aria:label="PerSideMixInner" style="width: 10px; height: 10px" />
+            </view>
+            <button aria:label="RedButton" style="color: rgb(220, 38, 38)">"Btn"</button>
+            <text-input aria:label="RedInput" style="color: rgb(220, 38, 38)" />
+            <button aria:label="PlainLegacyButton" class={legacy_class("px-4")}>"Legacy"</button>
+        </view>
+    }
+}
+
+#[test]
+fn legacy_coexistence_does_not_leak_to_descendants_preserves_other_border_sides_and_intrinsic_button_current_color()
+ {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <LegacyIsolationPerSideAndIntrinsicBorderProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let env = SceneEnv::default();
+    let scene = Scene::build_with(&snap, vp(400.0, 400.0), &env, &InteractionPaths::default())
+        .expect("scene");
+
+    let muted = env
+        .theme()
+        .color(zenui_style::token::ColorToken::MutedForeground)
+        .expect("muted");
+
+    // 1. 祖父级联样式经中间非继承旧类透传给孙节点，不被中间节点的旧 `text-muted`/`text-lg`/`leading-tight` 劫持。
+    let grand = scene
+        .node(snap.find_label("GrandChildInherit").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(grand.text_color(), Some(Color::Literal([0, 0, 255, 255])));
+    assert!((grand.font_size() - 20.0).abs() < 0.01);
+    assert!((grand.line_height() - 2.0).abs() < 0.01);
+
+    // 2. 无 `css!` 作用域表的旧通道组件中，祖父级联色下中间节点的孤立 `style:color` 不覆盖孙节点继承色。
+    let mut iso_rt = Runtime::with_clock(FakeClock::new());
+    iso_rt
+        .mount(|| view! { <LegacyTypedStyleIsolationProbe /> })
+        .expect("mount iso");
+    let iso_snap = iso_rt.presentation().expect("iso snap");
+    let iso_scene = Scene::build_with(
+        &iso_snap,
+        vp(300.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+    )
+    .expect("iso scene");
+    let iso_grand = iso_scene
+        .node(iso_snap.find_label("IsolatedTypedGrandChild").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(
+        iso_grand.text_color(),
+        Some(Color::Literal([0, 0, 255, 255]))
+    );
+
+    // 3. 独立旧类父节点的 `text-muted` 不泄漏到后代隐式 `currentColor` 或显式 `color: inherit`。
+    let child_cc = scene
+        .node(snap.find_label("ChildCurrentColor").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_ne!(child_cc.border_color(), Some(Color::Literal(muted)));
+    assert_eq!(
+        child_cc.border_color(),
+        Some(Color::Literal([0, 0, 0, 255]))
+    );
+    let child_inherit = scene
+        .node(snap.find_label("ChildExplicitInherit").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_ne!(child_inherit.text_color(), Some(Color::Literal(muted)));
+    assert_eq!(
+        child_inherit.text_color(),
+        Some(Color::Literal([0, 0, 0, 255]))
+    );
+
+    // 4. 旧单边 `border-t` 不压制 `css!` 在右边声明的 `border-right: 4px solid rgb(255, 0, 0)`。
+    let mix_outer = scene
+        .node(snap.find_label("PerSideMix").unwrap().id())
+        .unwrap();
+    let mix_inner = scene
+        .node(snap.find_label("PerSideMixInner").unwrap().id())
+        .unwrap();
+    assert_eq!(
+        mix_outer.resolved_style().border_color(),
+        Some(Color::Literal([255, 0, 0, 255]))
+    );
+    assert!(
+        (mix_outer.rect().right() - mix_inner.rect().right() - 4.0).abs() < 0.01,
+        "css! border-right: 4px must survive alongside legacy border-t"
+    );
+
+    // 5. 级联前景 `color` 在带内建 1px 边框的控件上自动落盘 `currentColor`，纯旧类控件保持 `None`。
+    let red_btn = scene
+        .node(snap.find_label("RedButton").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(
+        red_btn.border_color(),
+        Some(Color::Literal([220, 38, 38, 255]))
+    );
+    let red_input = scene
+        .node(snap.find_label("RedInput").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(
+        red_input.border_color(),
+        Some(Color::Literal([220, 38, 38, 255]))
+    );
+    let plain_btn = scene
+        .node(snap.find_label("PlainLegacyButton").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(plain_btn.border_color(), None);
+}

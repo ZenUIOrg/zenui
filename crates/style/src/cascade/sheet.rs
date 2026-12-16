@@ -18,13 +18,16 @@ use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_sele
 use zenui_css::value::validate_declaration_value_str;
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
+use super::computed::Inherited;
 use super::decl_validate::is_valid_full_cascade_decl;
-use super::facts::Environment;
+use super::facts::{Environment, Facts};
+use super::matcher::{conditions_active, match_selector_list};
 use super::matcher_conditions::document_conditions_active;
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
 };
 use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
+use super::resolve::RawCandidate;
 use super::value::{Decl, DeclInternError};
 use super::{Importance, Origin};
 
@@ -480,6 +483,77 @@ impl OriginLayerTable {
                         .is_none_or(|(prev, _)| rank >= *prev);
                     if replace {
                         prop_defs.insert(prop_rule.prop.name, (rank, prop_rule.prop.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_origin_sheets(
+        &self,
+        origin: Origin,
+        sheets: &[&CompiledSheet],
+        facts: &Facts,
+        inherited: &Inherited,
+        prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+        env: &Environment,
+        raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
+        raw_standard: &mut Vec<RawCandidate>,
+        matched_specificity: &mut BTreeMap<String, CascadeSpecificity>,
+        record_trace: bool,
+    ) {
+        for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            for rule in &sheet.data.rules {
+                if !conditions_active(&rule.conditions, facts, inherited, prop_defs, env) {
+                    continue;
+                }
+                let Some(spec) = (if rule.match_subject_directly {
+                    facts
+                        .pseudo_element
+                        .is_none()
+                        .then_some(CascadeSpecificity::new(0, 1, 0))
+                } else {
+                    match_selector_list(&rule.selector, facts, env)
+                }) else {
+                    continue;
+                };
+                if record_trace && let Some(ref lbl) = rule.label {
+                    matched_specificity
+                        .entry(lbl.clone())
+                        .and_modify(|prev| {
+                            if spec > *prev {
+                                *prev = spec;
+                            }
+                        })
+                        .or_insert(spec);
+                }
+                for (decl_idx, &decl) in rule.decls.iter().enumerate() {
+                    let importance = if decl.important {
+                        Importance::Important
+                    } else {
+                        Importance::Normal
+                    };
+                    let (layer_rank, logical_layer) =
+                        self.resolve_rank(origin, sheet_idx, rule.layer.as_deref(), importance);
+                    let key = CascadeKey::new(
+                        origin,
+                        importance,
+                        layer_rank,
+                        spec,
+                        sheet_idx as u32,
+                        rule.rule_order,
+                        decl_idx as u32,
+                    );
+                    let cand = RawCandidate {
+                        key,
+                        logical_layer,
+                        decl,
+                        label: rule.label.clone(),
+                    };
+                    match decl.property {
+                        PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
+                        PropertyId::Standard(_) => raw_standard.push(cand),
                     }
                 }
             }

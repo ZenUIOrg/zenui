@@ -65,6 +65,7 @@ pub(super) fn apply_cascade_overlay(
     cascade_env: &Environment,
     element: &SnapshotElement,
     parent_computed: Option<&ComputedStyle>,
+    has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
     legacy_coexistence: LegacyCoexistence,
     calcs: &mut CalcArena,
@@ -112,6 +113,7 @@ pub(super) fn apply_cascade_overlay(
     if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
         cascade_transform = overlay_computed_style(
             &out,
+            has_intrinsic_border,
             legacy_winners,
             calcs,
             style,
@@ -120,15 +122,22 @@ pub(super) fn apply_cascade_overlay(
         );
     }
     let mut computed = out.style;
+    // 并存期旧类投影胜出的继承属性仅作用于本元素的 `currentColor`/`em`/`lh` 求值，
+    // 缓存给后代前必须还原为真实继承输入，防止非继承旧类泄漏到子孙节点。
+    let mut restore_mask = out.legacy_won_inherited;
     // S01 并存隔离：仍在旧 `StyleList` 通道、未挂载任何新引擎规则表或原始 CSS `style="..."` 的既有元素，
-    // 其类型化 `style:*` 声明只作用于自身，不向后代新增 `written_inherited`，
+    // 其类型化 `style:*` 声明只作用于自身，不向后代新增 `written_inherited` 或覆盖祖先继承值，
     // 以与同元素的旧 `class` 非继承语义一致并守住既有黄金零漂移；
-    // 若上方已有新引擎祖先传入 `written_inherited`，则原样透传。
+    // 若上方已有新引擎祖先传入 `written_inherited`，则原样透传其继承值与掩码。
     if !element.styles().is_empty()
         && !element.style_set().has_compiled_sheets()
         && !element.style_set().has_raw_inline_decls()
     {
+        restore_mask = restore_mask.union(out.written_explicit.inherited_only());
         computed.set_written_inherited(inherited.written_inherited());
+    }
+    if !restore_mask.is_empty() {
+        computed.restore_inherited_fields(&inherited, cascade_env, restore_mask);
     }
     Ok(Some(CascadeOverlayResult {
         computed,
@@ -166,6 +175,7 @@ fn should_apply(
 
 fn overlay_computed_style(
     out: &ResolveOutput,
+    has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
     calcs: &mut CalcArena,
     style: &mut Style,
@@ -175,7 +185,7 @@ fn overlay_computed_style(
     let computed = &out.style;
 
     overlay_layout(out, legacy_winners, calcs, style);
-    overlay_borders_and_paint(out, legacy_winners, style, resolved);
+    overlay_borders_and_paint(out, has_intrinsic_border, legacy_winners, style, resolved);
     overlay_typography(out, legacy_winners, resolved);
     let cascade_transform =
         overlay_effects_and_misc(out, legacy_winners, resolved, declared_cursor);
@@ -600,6 +610,7 @@ fn overlay_layout(
 
 fn overlay_borders_and_paint(
     out: &ResolveOutput,
+    has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -625,14 +636,6 @@ fn overlay_borders_and_paint(
         resolved.text_color = Some(Color::Literal(out.style.text.color.0));
     }
 
-    const LEGACY_BORDER_STYLE_CONFLICTS: &[Property] = &[
-        Property::BorderStyle,
-        Property::BorderWidth,
-        Property::BorderTop,
-        Property::BorderRight,
-        Property::BorderBottom,
-        Property::BorderLeft,
-    ];
     let bt_w = should_apply(
         out,
         StandardProperty::BorderTopWidth,
@@ -643,7 +646,11 @@ fn overlay_borders_and_paint(
         out,
         StandardProperty::BorderTopStyle,
         legacy_winners,
-        LEGACY_BORDER_STYLE_CONFLICTS,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderTop,
+        ],
     );
     let br_w = should_apply(
         out,
@@ -655,7 +662,11 @@ fn overlay_borders_and_paint(
         out,
         StandardProperty::BorderRightStyle,
         legacy_winners,
-        LEGACY_BORDER_STYLE_CONFLICTS,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderRight,
+        ],
     );
     let bb_w = should_apply(
         out,
@@ -667,7 +678,11 @@ fn overlay_borders_and_paint(
         out,
         StandardProperty::BorderBottomStyle,
         legacy_winners,
-        LEGACY_BORDER_STYLE_CONFLICTS,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderBottom,
+        ],
     );
     let bl_w = should_apply(
         out,
@@ -679,15 +694,24 @@ fn overlay_borders_and_paint(
         out,
         StandardProperty::BorderLeftStyle,
         legacy_winners,
-        LEGACY_BORDER_STYLE_CONFLICTS,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderLeft,
+        ],
     );
     let any_border_style = bt_s || br_s || bb_s || bl_s;
+    let any_legacy_border_w = legacy_winners.contains(Property::BorderWidth)
+        || legacy_winners.contains(Property::BorderTop)
+        || legacy_winners.contains(Property::BorderRight)
+        || legacy_winners.contains(Property::BorderBottom)
+        || legacy_winners.contains(Property::BorderLeft);
     let apply_side_width =
         |w_ok: bool, s_ok: bool, side_style: BorderStyleVal, legacy_side: Property| -> bool {
             let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
             let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
                 || legacy_winners.contains(legacy_side);
-            w_ok || (s_ok && (suppressed || !legacy_has_w))
+            w_ok || (s_ok && (suppressed || (!legacy_has_w && !any_legacy_border_w)))
         };
     if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
         let v = l.border_width.top.to_f32_px().max(0.0);
@@ -761,14 +785,15 @@ fn overlay_borders_and_paint(
     }
     // CSS 初始 `border-color` 为 `currentColor`：级联驱动了可见边框或前景 `color` 且未声明
     // 显式边框色（旧类亦无显式 `BorderColor`）时，将计算出的 `currentColor` 落入 `border_color`，
-    // 防止绘制层回落到旧默认 `palette.border`（例如 `class="text-red-500 border"`）。
+    // 同时按 `paint_border` 规则计入内建控件默认 1px 边框，防止绘制层回落到旧默认 `palette.border`。
+    let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
     if !border_color_applied
         && !legacy_winners.contains(Property::BorderColor)
         && resolved.border_style != BorderStyle::None
         && resolved
             .border_widths
             .iter()
-            .any(|w| w.is_some_and(|v| v > 0.0))
+            .any(|w| w.unwrap_or(default_border_w) > 0.0)
         && (any_border_style || bt_w || br_w || bb_w || bl_w || color_applies)
     {
         resolved.border_color = Some(Color::Literal(p.border_color.top.0));

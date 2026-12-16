@@ -857,11 +857,26 @@ pub(super) fn resolve_style(
     for &property in winners.keys() {
         active_winners.insert(property);
     }
-    let any_border_width = active_winners.contains(Property::BorderWidth)
-        || active_winners.contains(Property::BorderTop)
-        || active_winners.contains(Property::BorderRight)
-        || active_winners.contains(Property::BorderBottom)
-        || active_winners.contains(Property::BorderLeft);
+    let has_all_style = active_winners.contains(Property::BorderStyle);
+    let has_all_width = active_winners.contains(Property::BorderWidth);
+    let side_props = [
+        Property::BorderTop,
+        Property::BorderRight,
+        Property::BorderBottom,
+        Property::BorderLeft,
+    ];
+    let mut border_styles_solid = [None; 4];
+    let mut border_widths = [None; 4];
+    let solid = resolved.border_style != BorderStyle::None;
+    for (i, side_prop) in side_props.into_iter().enumerate() {
+        let has_side_w = has_all_width || active_winners.contains(side_prop);
+        if has_all_style || has_side_w {
+            border_styles_solid[i] = Some(solid);
+        }
+        if has_side_w {
+            border_widths[i] = Some(resolved.border_widths[i].unwrap_or(0.0).max(0.0));
+        }
+    }
     let legacy_coexistence = LegacyCoexistence {
         color: active_winners
             .contains(Property::TextColor)
@@ -877,10 +892,8 @@ pub(super) fn resolve_style(
         line_height: active_winners
             .contains(Property::LineHeight)
             .then_some(resolved.text.line_height),
-        border_style_solid: (any_border_width || active_winners.contains(Property::BorderStyle))
-            .then_some(resolved.border_style != BorderStyle::None),
-        border_widths: any_border_width
-            .then(|| resolved.border_widths.map(|w| w.unwrap_or(0.0).max(0.0))),
+        border_styles_solid,
+        border_widths,
         outline_width: active_winners
             .contains(Property::OutlineWidth)
             .then_some(resolved.outline_width),

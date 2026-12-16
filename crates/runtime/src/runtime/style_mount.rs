@@ -6,7 +6,7 @@
 //! - 未知/未在 `css!` 作用域表声明的 token 全量收集进 `StyleMountError::UnknownClasses`，
 //!   绝不 panic、不污染缓存，刷新期保留上一次已提交的 `StyleSet`；
 //! - 静态 `style:*` 进入 `ComposeInput::inline`（纯静态 inline 不再退回 `StyleSet::EMPTY`），
-//!   响应式 `style:*` 经 `lower_typed_inline_to_decls` 直连落盘为 `SnapshotElementExtras.inline_decls`，
+//!   响应式 `style:*` 经 `supports_typed_inline_decl` 过滤后直连落盘为 `SnapshotElementExtras.inline_decls`，
 //!   永不消耗有界的 65,536 `StyleSet` 驻留池。
 
 use std::cell::RefCell;
@@ -18,8 +18,7 @@ use zenui_style::StyleValue;
 use zenui_style::cascade::{
     CapabilityMatrix, Compose, ComposeInput, DeclInternError, Environment, Facts, Inherited,
     InlineDecl, NodeFacts, OverflowVal, Resolve, ResolveInput, Sheet, SheetParseError, SheetRef,
-    StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration, lower_typed_inline_to_decls,
-    supports_typed_inline_decl,
+    StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration, supports_typed_inline_decl,
 };
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
@@ -246,8 +245,11 @@ pub(crate) fn append_static_inline_to_compose(
         let Some(value) = static_style_slot_value(&inline_styles[idx].slot) else {
             continue;
         };
-        let _ = lower_typed_inline_to_decls(property, value, false)
-            .map_err(|err| StyleMountError::Parse(err.to_string()))?;
+        if !supports_typed_inline_decl(property, value) {
+            return Err(StyleMountError::Parse(format!(
+                "unsupported static typed inline style `{property:?}`"
+            )));
+        }
         compose.push_inline(InlineDecl::new(property, value));
     }
     Ok(())
