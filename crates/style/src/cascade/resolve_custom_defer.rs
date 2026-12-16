@@ -161,8 +161,8 @@ impl<'a> CustomResolver<'a> {
     }
 
     fn finalize_theme_failure(&self, id: CustomPropId, failed: ThemeResolved) -> ThemeResolved {
-        if let ThemeResolved::MissingTheme(_) = failed
-            && self.env.strict_theme_tokens
+        if let ThemeResolved::MissingTheme(ref missing) = failed
+            && self.env.is_strict_missing_var(missing)
         {
             return failed;
         }
@@ -1365,12 +1365,17 @@ impl<'a> CustomResolver<'a> {
             .get(&id)
             .map_or(fallback_raw, |s| s.raw.as_str())
             .to_owned();
-        let fs_expanded =
-            substitute_resolved_vars_for_font_size(&src_raw, self, self.facts, false, 0)
-                .ok()
-                .flatten()
-                .map(|sub| sub.text)
-                .unwrap_or_else(|| fallback_raw.to_owned());
+        let fs_expanded = substitute_resolved_vars_for_font_size(
+            &src_raw,
+            self,
+            self.facts,
+            super::facts::StrictMissing::DISABLED,
+            0,
+        )
+        .ok()
+        .flatten()
+        .map(|sub| sub.text)
+        .unwrap_or_else(|| fallback_raw.to_owned());
         if let Some(d) = def
             && d.syntax != PropertySyntax::Universal
         {

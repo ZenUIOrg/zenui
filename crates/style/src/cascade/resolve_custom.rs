@@ -8,7 +8,7 @@ use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, CustomPropValue, Inherited};
-use super::facts::{Environment, Facts, ResolveError};
+use super::facts::{Environment, Facts, ResolveError, StrictMissing};
 use super::property::CustomPropId;
 use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
@@ -1014,7 +1014,7 @@ impl<'a> CustomResolver<'a> {
                             if from_theme {
                                 return Ok(StepOutcome::MissingTheme(missing_name));
                             }
-                            if self.env.strict_theme_tokens {
+                            if self.env.is_strict_missing_var(&missing_name) {
                                 return Err(ResolveError::MissingThemeToken { name: missing_name });
                             }
                         }
@@ -1034,7 +1034,7 @@ impl<'a> CustomResolver<'a> {
                     inner,
                     self.facts,
                     &lookup_fn,
-                    self.env.strict_theme_tokens,
+                    StrictMissing::from_env(self.env),
                     from_theme,
                     self.is_full_cascade(),
                     steps,
@@ -1265,8 +1265,8 @@ impl<'a> CustomResolver<'a> {
         let Some(cid) = CustomPropId::lookup_existing(name) else {
             return CustomLookup::Missing(name.to_owned());
         };
-        if self.env.strict_theme_tokens
-            && let Some(missing) = self.missing_theme_causes.get(&cid)
+        if let Some(missing) = self.missing_theme_causes.get(&cid)
+            && self.env.is_strict_missing_var(missing)
         {
             return CustomLookup::Missing(missing.clone());
         }
@@ -1306,7 +1306,7 @@ impl<'a> CustomResolver<'a> {
                     value: value.clone(),
                     attr_tainted: *attr_tainted,
                 },
-                ThemeResolved::MissingTheme(m) if self.env.strict_theme_tokens => {
+                ThemeResolved::MissingTheme(m) if self.env.is_strict_missing_var(m) => {
                     CustomLookup::Missing(m.clone())
                 }
                 ThemeResolved::MissingTheme(_) | ThemeResolved::Invalid => {

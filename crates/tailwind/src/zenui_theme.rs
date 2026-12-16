@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_style::cascade::{CapabilityMatrix, CompiledSheet, PropertyId, ThemeVars};
-use zenui_style::theme::{Theme, ZENUI_COLOR_TOKENS};
+use zenui_style::theme::{Theme, ZENUI_COLOR_TOKENS, color_token_from_css_var};
 
 use crate::lower::{ClassConflictWarning, LowerError, LoweredSheet};
 use crate::lower_at_rules::{OwnedLoweredProperty, OwnedLoweredRule};
@@ -128,7 +128,11 @@ impl DesignSystem {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        Self::with_theme_overrides(&refs)
+        let mut ds = Self::with_theme_overrides(&refs);
+        // ZenUI 语义色（`ZENUI_COLOR_TOKENS`）必须在运行期由 `Theme`（或作者声明）提供，
+        // 绝不能把 `Theme::light()` 烘焙进 `CompiledSheet::theme_defaults` 掩盖不完整自定义主题的缺失令牌错误。
+        ds.omit_zenui_color_defaults = true;
+        ds
     }
 
     /// 读取本设计系统主题表中指定自定义变量的原始值（若存在）。
@@ -150,6 +154,9 @@ impl DesignSystem {
         while let Some(name) = queue.pop_front() {
             if collected.len() >= MAX_COLLECTED_THEME_DEFAULTS {
                 break;
+            }
+            if self.omit_zenui_color_defaults && color_token_from_css_var(&name).is_some() {
+                continue;
             }
             let Some(val) = self.theme_lookup().get_var(&name) else {
                 continue;

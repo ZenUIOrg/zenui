@@ -309,7 +309,7 @@ fn reduce_theme_stream(
                 inner,
                 resolver.facts,
                 &lookup_fn,
-                false,
+                super::facts::StrictMissing::DISABLED,
                 true,
                 resolver.is_full_cascade(),
                 steps,

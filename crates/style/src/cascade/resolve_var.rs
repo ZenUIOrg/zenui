@@ -13,7 +13,7 @@ use zenui_css::value::{CssValue, CssWideKeyword, validate_declaration_value_str}
 use super::CascadeKey;
 use super::calc_eval::format_css_px;
 use super::computed::Inherited;
-use super::facts::{Environment, Facts, ResolveError};
+use super::facts::{Environment, Facts, ResolveError, StrictMissing};
 use super::matcher::resolve_facts_direction_hint;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve::{
@@ -890,8 +890,13 @@ pub(crate) fn resolve_direction(
                 .value
                 .raw_var_text()
                 .unwrap_or_else(|| serialize_css_value_raw(&val));
-            match substitute_resolved_vars_checked(&raw, custom, facts, env.strict_theme_tokens, 0)?
-            {
+            match substitute_resolved_vars_checked(
+                &raw,
+                custom,
+                facts,
+                StrictMissing::from_env(env),
+                0,
+            )? {
                 Some(sub) => match reparse_substituted_value("direction", &sub.text) {
                     Some(parsed_val)
                         if env
@@ -989,7 +994,7 @@ pub(crate) fn substitute_resolved_vars_checked(
     input: &str,
     custom: &CustomResolver<'_>,
     facts: &Facts,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     depth: usize,
 ) -> Result<Option<SubstitutedText>, ResolveError> {
     let mut active_attrs = Vec::new();
@@ -1015,7 +1020,7 @@ pub(crate) fn substitute_resolved_vars_for_font_size(
     input: &str,
     custom: &CustomResolver<'_>,
     facts: &Facts,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     depth: usize,
 ) -> Result<Option<SubstitutedText>, ResolveError> {
     let mut active_attrs = Vec::new();
@@ -1040,7 +1045,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
     input: &str,
     custom: &CustomResolver<'_>,
     facts: &Facts,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     for_font_size: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
@@ -1153,7 +1158,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                             other => return Ok(other),
                         }
                     } else {
-                        if strict_missing {
+                        if strict_missing.is_strict(&missing_name) {
                             return Err(ResolveError::MissingThemeToken { name: missing_name });
                         }
                         return Ok(StandardSubOutcome::Invalid);
@@ -1378,8 +1383,13 @@ pub(super) fn winning_candidate_var_raw(
                     return Ok(Some((raw, Vec::new(), None, cand.key, reverted_legacy)));
                 }
                 // 若 `var()` / `attr()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
-                if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, facts, false, 0)?
-                {
+                if let Some(sub) = substitute_resolved_vars_checked(
+                    &raw,
+                    custom,
+                    facts,
+                    StrictMissing::DISABLED,
+                    0,
+                )? {
                     match reparse_substituted_value(target_prop.css_name(), &sub.text) {
                         Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
                             if reverts_utilities_layer(cand.key.origin_importance) {
@@ -1416,10 +1426,14 @@ pub(super) fn winning_candidate_var_raw(
                         reverted_legacy,
                     )));
                 }
-                if let Some(sub) =
-                    substitute_resolved_vars_checked(raw_text, custom, facts, false, 0)?
-                    && let Some(pairs) =
-                        expand_shorthand_after_var(*shorthand, &sub.text, dir, env.capability)
+                if let Some(sub) = substitute_resolved_vars_checked(
+                    raw_text,
+                    custom,
+                    facts,
+                    StrictMissing::DISABLED,
+                    0,
+                )? && let Some(pairs) =
+                    expand_shorthand_after_var(*shorthand, &sub.text, dir, env.capability)
                     && let Some((_, val)) = pairs.into_iter().find(|(p, _)| *p == target_prop)
                 {
                     match val {

@@ -40,7 +40,7 @@ pub(crate) mod oklch;
 #[cfg(test)]
 mod tests;
 
-pub use cascade_bridge::{ZENUI_COLOR_TOKENS, color_token_css_var};
+pub use cascade_bridge::{ZENUI_COLOR_TOKENS, color_token_css_var, color_token_from_css_var};
 pub use oklch::Oklch;
 
 /// 主题的来源与外观。

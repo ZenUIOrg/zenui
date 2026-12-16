@@ -61,8 +61,8 @@ impl<'a> CustomResolver<'a> {
                 None => VarLookup::Missing(name.to_owned()),
             };
         }
-        if self.env.strict_theme_tokens
-            && let Some(missing) = self.missing_theme_causes.get(&id)
+        if let Some(missing) = self.missing_theme_causes.get(&id)
+            && self.env.is_strict_missing_var(missing)
         {
             return VarLookup::Missing(missing.clone());
         }

@@ -203,21 +203,17 @@ impl RetainedCascadeTree {
         };
         let is_root = self.tree.parent(node_id).is_none();
         let focus_ancestors = collect_focus_ancestors(snapshot, paths);
-        let fresh = build_node_facts(element, is_root, snapshot, env, paths, &focus_ancestors);
-        let existing_container = self.tree.node(node_id).map(|f| {
-            (
-                f.container_type,
-                f.container_names.clone(),
-                f.container_size,
-            )
-        });
+        let mut fresh = build_node_facts(element, is_root, snapshot, env, paths, &focus_ancestors);
+        if let Some(existing) = self.tree.node(node_id) {
+            fresh.container_type = existing.container_type;
+            fresh.container_names.clone_from(&existing.container_names);
+            fresh.container_size = existing.container_size;
+            if existing == &fresh {
+                return;
+            }
+        }
         if let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
             *facts = fresh;
-            if let Some((ctype, names, size)) = existing_container {
-                facts.container_type = ctype;
-                facts.container_names = names;
-                facts.container_size = size;
-            }
         }
     }
 

@@ -20,7 +20,7 @@ use zenui_style::cascade::{
     AspectRatioVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
     ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
     GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence, LengthPercentage,
-    ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveInput, ResolveOutput,
+    ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError, ResolveInput, ResolveOutput,
     ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal, TextDecorationLineFlags,
     TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp, TransitionEasing,
     TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
@@ -111,8 +111,22 @@ pub(super) fn apply_cascade_overlay(
         && !element.style_set().has_raw_inline_decls()
         && !element.inline_decls().iter().any(|d| d.as_decl().is_some());
     let out = Resolve::run_with_coexistence(input, legacy_coexistence, element.inline_decls())
-        .map_err(|err| SceneError::Layout {
-            message: format!("style cascade failed for node {:?}: {err}", element.id()),
+        .map_err(|err| match err {
+            ResolveError::MissingThemeToken { ref name } => {
+                if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
+                    SceneError::MissingStyleToken {
+                        node: element.id(),
+                        token: zenui_style::token::TokenId::Color(token),
+                    }
+                } else {
+                    SceneError::Layout {
+                        message: format!("style cascade failed for node {:?}: {err}", element.id()),
+                    }
+                }
+            }
+            other => SceneError::Layout {
+                message: format!("style cascade failed for node {:?}: {other}", element.id()),
+            },
         })?;
 
     let mut cascade_transform = None;

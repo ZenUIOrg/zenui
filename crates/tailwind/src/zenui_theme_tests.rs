@@ -210,3 +210,63 @@ fn static_spec_validated_rejects_unknown_before_global_pool_commit() {
         "rejected mixed static class must not intern custom properties into global pool"
     );
 }
+
+#[test]
+fn zenui_semantic_colors_are_omitted_from_sheet_theme_defaults_and_report_missing() {
+    let mut ds = DesignSystem::zenui();
+    let lowered = ds
+        .lower_candidates_with_defaults(
+            &["bg-success", "bg-primary/50", "bg-red-500", "p-4"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("lower mixed zenui + tailwind utilities");
+
+    // ZenUI 语义色不得烘焙进 sheet_theme_defaults，必须完全由实时 Theme 或作者声明提供。
+    let default_names: Vec<&str> = lowered
+        .sheet
+        .theme_defaults()
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert!(
+        !default_names.contains(&"--color-success"),
+        "sheet defaults must omit --color-success, got {default_names:?}"
+    );
+    assert!(
+        !default_names.contains(&"--color-primary"),
+        "sheet defaults must omit --color-primary, got {default_names:?}"
+    );
+    assert!(
+        default_names.contains(&"--color-red-500") && default_names.contains(&"--spacing"),
+        "standard Tailwind palette/spacing defaults must remain present: {default_names:?}"
+    );
+
+    // 不完整自定义 Theme 缺少 ColorToken::Success 时，Resolve 显式报 MissingThemeToken。
+    let mut incomplete = Theme::empty();
+    for descriptor in ColorToken::tokens() {
+        if descriptor.id() != TokenId::Color(ColorToken::Success) {
+            incomplete
+                .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+                .expect("set color");
+        }
+    }
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(incomplete.to_cascade_theme_vars());
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("bg-success"));
+    let layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&lowered.sheet],
+        inline: &[],
+    };
+    let err = Resolve::resolve_layers(&layers, &facts, &Inherited::default(), None, &env)
+        .expect_err("incomplete custom theme must fail on bg-success");
+    assert!(
+        matches!(
+            err,
+            zenui_style::cascade::ResolveError::MissingThemeToken { ref name }
+                if name == "--color-success"
+        ),
+        "expected MissingThemeToken(--color-success), got {err:?}"
+    );
+}

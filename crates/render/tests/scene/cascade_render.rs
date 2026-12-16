@@ -4375,10 +4375,22 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
               @container Bar (min-width: 200px) { view[data-cq] { z-index: 9; } }",
             r"space-escaped Foo\ Bar",
         ),
+        (
+            r"container-type: inline-size; container-name: foo \31 card; width: 300px; height: 100px",
+            r"@container foo (min-width: 200px) { view[data-cq] { opacity: 0.5; } }
+              @container \31 card (min-width: 200px) { view[data-cq] { background-color: rgb(12, 34, 56); } }
+              @container card (min-width: 200px) { view[data-cq] { z-index: 9; } }",
+            r"multi-name mixed foo \31 card",
+        ),
     ] {
         let child_ss = make_ss(child_css);
         let host_decls = InlineDecl::parse_css(host_decl, CapabilityMatrix::CURRENT).expect("host");
-        let build_snap = |rev: u64, appearance: Appearance| {
+        let renamed_decls = InlineDecl::parse_css(
+            "container-type: inline-size; container-name: renamed; width: 300px; height: 100px",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("renamed host");
+        let build_snap = |rev: u64, appearance: Appearance, decls: &[InlineDecl]| {
             let child = SnapshotElement::new(
                 nid(2),
                 "view",
@@ -4405,7 +4417,7 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
                 SnapshotSemantics::default(),
                 vec![SnapshotNode::Element(child)],
             )
-            .with_inline_decls(host_decls.clone());
+            .with_inline_decls(decls.to_vec());
             PresentationSnapshot::new(
                 vec![SnapshotNode::Element(host)],
                 None,
@@ -4417,7 +4429,7 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
 
         let mut cache = SceneCache::new();
         let env = SceneEnv::default();
-        let snap1 = build_snap(1, Appearance::Light);
+        let snap1 = build_snap(1, Appearance::Light, &host_decls);
         let scene1 = Scene::build_cached(
             &snap1,
             vp(400.0, 200.0),
@@ -4437,8 +4449,15 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
             None,
             "{label}: frame 1 split suffix must not false-positive"
         );
+        if label.starts_with("multi-name") {
+            assert_eq!(
+                n1.background(),
+                Some(zenui::style::Color::Literal([12, 34, 56, 255])),
+                "{label}: frame 1 second escaped name must also match"
+            );
+        }
 
-        let snap2 = build_snap(2, Appearance::Dark);
+        let snap2 = build_snap(2, Appearance::Dark, &host_decls);
         let delta = PresentationDelta::between(&snap1, &snap2).expect("appearance delta");
         let scene2 = Scene::build_cached_with_delta(
             &snap2,
@@ -4460,6 +4479,174 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
             n2.z_index(),
             None,
             "{label}: frame 2 split suffix must not false-positive"
+        );
+        if label.starts_with("multi-name") {
+            assert_eq!(
+                n2.background(),
+                Some(zenui::style::Color::Literal([12, 34, 56, 255])),
+                "{label}: frame 2 second escaped name must also match"
+            );
+        }
+
+        // Frame 3：修改容器名称后，保留刷新必须同步失效旧具名命中。
+        let snap3 = build_snap(3, Appearance::Dark, &renamed_decls);
+        let delta3 = PresentationDelta::between(&snap2, &snap3).expect("rename delta");
+        let scene3 = Scene::build_cached_with_delta(
+            &snap3,
+            Some(&delta3),
+            vp(400.0, 200.0),
+            &env,
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("frame 3");
+        assert_eq!(scene3.layout_stats().full_rebuilds(), 0);
+        let n3 = scene3.node(nid(2)).unwrap().resolved_style();
+        assert_eq!(
+            n3.opacity(),
+            1.0,
+            "{label}: frame 3 renamed container must clear previous match"
+        );
+        assert_eq!(
+            n3.background(),
+            None,
+            "{label}: frame 3 renamed container must clear second-name match"
+        );
+    }
+}
+
+#[test]
+fn incomplete_custom_theme_reports_missing_style_token_for_new_engine_classes() {
+    use zenui::style::theme::Theme;
+    use zenui::style::token::{ColorToken, TokenId, TokenValue};
+    use zenui_render::SceneError;
+
+    let mut theme = Theme::empty();
+    for descriptor in ColorToken::tokens() {
+        if descriptor.id() != TokenId::Color(ColorToken::Success) {
+            theme
+                .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+                .expect("set color token");
+        }
+    }
+    let env = SceneEnv::default().with_theme(theme);
+
+    // 1. 动态新引擎 `bg-success`、`bg-success/50` 与原始 `style="background-color: var(--color-success)"`
+    //    以及子节点消费缺失语义色时，均必须返回显式 `SceneError::MissingStyleToken(ColorToken::Success)`。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <view aria:label="dyn" class={once("bg-success")} /> })
+            .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let node = snap.find_label("dyn").expect("dyn").id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
+    {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <view aria:label="alpha" class={once("bg-success/50")} /> })
+            .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let node = snap.find_label("alpha").expect("alpha").id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view aria:label="parent">
+                    <view aria:label="child" style="background-color: var(--color-success)" />
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let child = snap.find_label("child").expect("child").id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: child,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
+
+    // 2. 条件规则未激活不报错；悬停激活后报 `MissingStyleToken`。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <view aria:label="cond" class={once("hover:bg-success")} /> })
+            .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let node = snap.find_label("cond").expect("cond").id();
+        assert!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default()).is_ok(),
+            "inactive hover:bg-success must not fail"
+        );
+        let hovered = InteractionPaths::new(vec![node], Vec::new(), Vec::new(), 1);
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &hovered).unwrap_err(),
+            SceneError::MissingStyleToken {
+                node,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
+
+    // 3. 负控：同一不完整主题下，作者覆写 `--color-success`、带回退 `var(--color-success, ...)`、
+    //    以及普通未定义作者变量 `var(--missing-author-only)`（标准 CSS IACVT）均正常构建。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view>
+                    <view
+                        aria:label="override"
+                        style="--color-success: rgb(11, 22, 33)"
+                        class={once("bg-success")}
+                    />
+                    <view
+                        aria:label="fallback"
+                        style="background-color: var(--color-success, rgb(9, 80, 120))"
+                    />
+                    <view
+                        aria:label="iacvt"
+                        style="background-color: var(--missing-author-only)"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+            .expect("author override, var() fallback, and author IACVT must all succeed");
+        let ov = snap.find_label("override").unwrap().id();
+        let fb = snap.find_label("fallback").unwrap().id();
+        let ia = snap.find_label("iacvt").unwrap().id();
+        assert_eq!(
+            scene.node(ov).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([11, 22, 33, 255]))
+        );
+        assert_eq!(
+            scene.node(fb).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([9, 80, 120, 255]))
+        );
+        assert_eq!(
+            scene.node(ia).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([0, 0, 0, 0]))
         );
     }
 }

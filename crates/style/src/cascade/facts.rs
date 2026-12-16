@@ -4,7 +4,7 @@
 //! 所有公开错误枚举标记 `#[non_exhaustive]`，不暴露 `zenui-css` 内部 AST 类型。
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -199,7 +199,7 @@ pub struct NodeFacts {
     pub direction: Option<CascadeDirection>,
     /// 容器查询包含轴类型。
     pub container_type: ContainerTypeFact,
-    /// 空格分隔的具名容器名列表（`container-name`）。
+    /// 具名容器名条目列表（`container-name`）；条目既可为单个名称，也可保存经 CSSOM 转义的空格分隔串。
     pub container_names: Vec<String>,
     /// 容器已测量的 `(width, height)`；`None` 表示尚未测量或非容器。
     pub container_size: Option<(FixedPx, FixedPx)>,
@@ -863,6 +863,8 @@ impl SystemColorPalette {
 pub struct ThemeVars {
     vars: BTreeMap<CustomPropId, String>,
     revert_fallbacks: BTreeMap<CustomPropId, Vec<String>>,
+    /// 不完整自定义主题缺失的必选语义令牌名（`--color-*`）；完整主题为空，热路径零开销。
+    missing_required: BTreeSet<String>,
 }
 
 struct ThemeDeclCand {
@@ -932,7 +934,24 @@ impl ThemeVars {
         let val = zenui_css::parser::recover_declaration_value_eof(&value.into());
         self.vars.insert(id, val);
         self.revert_fallbacks.remove(&id);
+        self.missing_required.remove(name);
         Ok(())
+    }
+
+    /// 标记一条由不完整主题显式缺失的语义自定义属性名（若表内已存在有效值则忽略）。
+    pub(crate) fn mark_missing(&mut self, name: &str) {
+        if CustomPropId::lookup_existing(name).is_some_and(|id| self.vars.contains_key(&id)) {
+            return;
+        }
+        self.missing_required.insert(name.to_owned());
+    }
+
+    pub(crate) fn has_missing_required(&self) -> bool {
+        !self.missing_required.is_empty()
+    }
+
+    pub(crate) fn is_missing_required(&self, name: &str) -> bool {
+        self.missing_required.contains(name)
     }
 
     /// 解析无条件 `@layer theme { :root, :host { --a: ...; } }` 规则中的全部自定义属性；
@@ -1161,6 +1180,46 @@ impl Environment {
     /// 经过系统 `text_scale` 调整后的内容根字号（`rem` 在声明值中的实际像素值）。
     pub fn scaled_root_font_size(&self) -> FixedPx {
         FixedPx::from_f64_px(self.root_font_size.to_f64_px() * self.text_scale.to_f64())
+    }
+
+    /// 判断未定义自定义属性 `name` 在无回退消费时是否应触发 [`ResolveError::MissingThemeToken`]。
+    pub(crate) fn is_strict_missing_var(&self, name: &str) -> bool {
+        self.strict_theme_tokens || self.theme_vars.is_missing_required(name)
+    }
+}
+
+/// 紧凑可复制的缺失变量严格性判定器：同时支持全局 `strict_theme_tokens` 与不完整主题的单令牌缺失登记。
+#[derive(Clone, Copy)]
+pub(crate) struct StrictMissing<'a> {
+    all: bool,
+    theme_vars: Option<&'a ThemeVars>,
+}
+
+impl<'a> StrictMissing<'a> {
+    pub(crate) const DISABLED: Self = Self {
+        all: false,
+        theme_vars: None,
+    };
+
+    pub(crate) fn from_env(env: &'a Environment) -> Self {
+        Self {
+            all: env.strict_theme_tokens,
+            theme_vars: env
+                .theme_vars
+                .has_missing_required()
+                .then_some(env.theme_vars.as_ref()),
+        }
+    }
+
+    pub(crate) fn when(self, active: bool) -> Self {
+        if active { self } else { Self::DISABLED }
+    }
+
+    pub(crate) fn is_strict(self, name: &str) -> bool {
+        self.all
+            || self
+                .theme_vars
+                .is_some_and(|tv| tv.is_missing_required(name))
     }
 }
 

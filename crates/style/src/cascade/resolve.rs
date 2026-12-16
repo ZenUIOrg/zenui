@@ -19,7 +19,7 @@ use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
-use super::facts::{Environment, Facts, ResolveError};
+use super::facts::{Environment, Facts, ResolveError, StrictMissing};
 use super::matcher_conditions::resolve_container_unit_basis_opt;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_apply::apply_standard_longhand;
@@ -1129,22 +1129,17 @@ fn eval_physical_slot(
                     let raw = raw_var_text
                         .clone()
                         .unwrap_or_else(|| serialize_css_value_raw(value));
+                    let strict_missing = StrictMissing::from_env(env);
                     let substituted = if prop == StandardProperty::FontSize {
                         substitute_resolved_vars_for_font_size(
                             &raw,
                             custom,
                             facts,
-                            env.strict_theme_tokens,
+                            strict_missing,
                             0,
                         )?
                     } else {
-                        substitute_resolved_vars_checked(
-                            &raw,
-                            custom,
-                            facts,
-                            env.strict_theme_tokens,
-                            0,
-                        )?
+                        substitute_resolved_vars_checked(&raw, custom, facts, strict_missing, 0)?
                     };
                     match substituted {
                         Some(sub)
@@ -1181,12 +1176,13 @@ fn eval_physical_slot(
                 if cyclic_shorthand_keys.contains(&cand.key) {
                     None
                 } else {
+                    let strict_missing = StrictMissing::from_env(env);
                     let substituted = if prop == StandardProperty::FontSize {
                         substitute_resolved_vars_for_font_size(
                             raw_text,
                             custom,
                             facts,
-                            env.strict_theme_tokens,
+                            strict_missing,
                             0,
                         )?
                     } else {
@@ -1194,7 +1190,7 @@ fn eval_physical_slot(
                             raw_text,
                             custom,
                             facts,
-                            env.strict_theme_tokens,
+                            strict_missing,
                             0,
                         )?
                     };

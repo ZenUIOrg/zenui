@@ -148,6 +148,66 @@ pub const fn color_token_css_var(token: ColorToken) -> &'static str {
     }
 }
 
+/// 按标准 CSS 自定义属性名反查对应的 ZenUI 语义 [`ColorToken`]（若匹配）。
+#[must_use]
+pub fn color_token_from_css_var(var_name: &str) -> Option<ColorToken> {
+    match var_name {
+        "--color-background" => Some(ColorToken::Background),
+        "--color-surface" => Some(ColorToken::Surface),
+        "--color-foreground" => Some(ColorToken::Foreground),
+        "--color-muted" => Some(ColorToken::Muted),
+        "--color-muted-hover" => Some(ColorToken::MutedHover),
+        "--color-muted-pressed" => Some(ColorToken::MutedPressed),
+        "--color-muted-foreground" => Some(ColorToken::MutedForeground),
+        "--color-disabled-foreground" => Some(ColorToken::DisabledForeground),
+        "--color-border" => Some(ColorToken::Border),
+        "--color-input" => Some(ColorToken::Input),
+        "--color-primary" => Some(ColorToken::Primary),
+        "--color-primary-hover" => Some(ColorToken::PrimaryHover),
+        "--color-primary-pressed" => Some(ColorToken::PrimaryPressed),
+        "--color-primary-foreground" => Some(ColorToken::PrimaryForeground),
+        "--color-destructive" => Some(ColorToken::Destructive),
+        "--color-destructive-hover" => Some(ColorToken::DestructiveHover),
+        "--color-destructive-foreground" => Some(ColorToken::DestructiveForeground),
+        "--color-ring" => Some(ColorToken::Ring),
+        "--color-ring-border" => Some(ColorToken::RingBorder),
+        "--color-overlay" => Some(ColorToken::Overlay),
+        "--color-shadow" => Some(ColorToken::Shadow),
+        "--color-success" => Some(ColorToken::Success),
+        "--color-warning" => Some(ColorToken::Warning),
+        "--color-info" => Some(ColorToken::Info),
+        "--color-card" => Some(ColorToken::Card),
+        "--color-card-foreground" => Some(ColorToken::CardForeground),
+        "--color-popover" => Some(ColorToken::Popover),
+        "--color-popover-foreground" => Some(ColorToken::PopoverForeground),
+        "--color-secondary" => Some(ColorToken::Secondary),
+        "--color-secondary-foreground" => Some(ColorToken::SecondaryForeground),
+        "--color-accent" => Some(ColorToken::Accent),
+        "--color-accent-foreground" => Some(ColorToken::AccentForeground),
+        "--color-chart-1" => Some(ColorToken::Chart1),
+        "--color-chart-2" => Some(ColorToken::Chart2),
+        "--color-chart-3" => Some(ColorToken::Chart3),
+        "--color-chart-4" => Some(ColorToken::Chart4),
+        "--color-chart-5" => Some(ColorToken::Chart5),
+        "--color-sidebar" => Some(ColorToken::Sidebar),
+        "--color-sidebar-foreground" => Some(ColorToken::SidebarForeground),
+        "--color-sidebar-primary" => Some(ColorToken::SidebarPrimary),
+        "--color-sidebar-primary-foreground" => Some(ColorToken::SidebarPrimaryForeground),
+        "--color-sidebar-accent" => Some(ColorToken::SidebarAccent),
+        "--color-sidebar-accent-foreground" => Some(ColorToken::SidebarAccentForeground),
+        "--color-sidebar-border" => Some(ColorToken::SidebarBorder),
+        "--color-sidebar-ring" => Some(ColorToken::SidebarRing),
+        "--color-surface-foreground" => Some(ColorToken::SurfaceForeground),
+        "--color-code" => Some(ColorToken::Code),
+        "--color-code-foreground" => Some(ColorToken::CodeForeground),
+        "--color-code-highlight" => Some(ColorToken::CodeHighlight),
+        "--color-code-number" => Some(ColorToken::CodeNumber),
+        "--color-selection" => Some(ColorToken::Selection),
+        "--color-selection-foreground" => Some(ColorToken::SelectionForeground),
+        _ => None,
+    }
+}
+
 pub(crate) fn format_rgba_css(rgba: [u8; 4]) -> String {
     let [r, g, b, a] = rgba;
     if a == 255 {
@@ -231,6 +291,10 @@ impl Theme {
         for &(token, var_name) in ZENUI_COLOR_TOKENS {
             if let Ok(rgba) = self.color(token) {
                 let _ = vars.insert(var_name, format_rgba_css(rgba));
+            } else {
+                // 不完整自定义主题缺少该语义色时显式登记缺失名，由级联在无作者覆写/回退消费时报错，
+                // 既避免静默回退浅色默认值，又不影响普通作者自定义属性的 CSS IACVT 语义。
+                vars.mark_missing(var_name);
             }
         }
         for (token, var_name) in [
@@ -311,16 +375,18 @@ impl Theme {
             if is_custom_or_modified(TokenId::Shadow(token))
                 && let Ok(s) = self.shadow(token)
             {
-                let rgba = self.color(s.color()).unwrap_or([0, 0, 0, 64]);
+                let color_css = match self.color(s.color()) {
+                    Ok(rgba) => format_rgba_css(rgba),
+                    Err(_) => format!("var({})", color_token_css_var(s.color())),
+                };
                 let _ = vars.insert(
                     var_name,
                     format!(
-                        "{}px {}px {}px {}px {}",
+                        "{}px {}px {}px {}px {color_css}",
                         s.offset_x(),
                         s.offset_y(),
                         s.blur(),
                         s.spread(),
-                        format_rgba_css(rgba),
                     ),
                 );
             }

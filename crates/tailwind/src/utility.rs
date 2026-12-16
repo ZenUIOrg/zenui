@@ -735,6 +735,7 @@ pub struct DesignSystem {
     overflow_variant: Option<Arc<Variant>>,
     cached_variant_order: Option<CachedVariantOrder>,
     next_cache_generation: u64,
+    pub(crate) omit_zenui_color_defaults: bool,
 }
 
 struct CachedVariantOrder {
@@ -764,6 +765,7 @@ impl DesignSystem {
             overflow_variant: None,
             cached_variant_order: None,
             next_cache_generation: 1,
+            omit_zenui_color_defaults: false,
         }
     }
 
