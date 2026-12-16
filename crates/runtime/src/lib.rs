@@ -95,8 +95,8 @@ pub use zenui_view::{
     ForStore, GestureEvent, GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath,
     InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan,
     MountResult, MouseButton, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
-    PointerType, Read, ReadFault, ReadValue, Rect, RowView, SubmitEvent, WheelDelta, WheelEvent,
-    WheelInput, WindowClosedEvent, WindowHiddenEvent, WindowTarget,
+    PointerType, Read, ReadFault, ReadValue, Rect, RowView, StyleMountError, SubmitEvent,
+    WheelDelta, WheelEvent, WheelInput, WindowClosedEvent, WindowHiddenEvent, WindowTarget,
 };
 
 #[cfg(test)]

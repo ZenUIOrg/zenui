@@ -108,6 +108,8 @@ pub enum MountError {
     Component(&'static str),
     /// 部件上下文只能合并进元素节点；载荷是固定原因。
     PartApply(&'static str),
+    /// 样式校验、动态 `class` 解析或样式集驻留失败（不 panic）。
+    Style(StyleMountError),
     /// 应用 setup 的前置条件不满足；载荷是固定的开发者消息。
     Setup(&'static str),
     /// 用户闭包 panic 已被 contain；运行时状态已恢复，调用方可继续。
@@ -171,6 +173,7 @@ impl fmt::Display for MountError {
             Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
             Self::Component(label) => write!(f, "component {label} rejected its mount"),
             Self::PartApply(reason) => write!(f, "part context rejected: {reason}"),
+            Self::Style(error) => write!(f, "style error: {error}"),
             Self::Setup(message) => f.write_str(message),
             Self::Panic(panic) => write!(f, "{panic}"),
         }
@@ -200,6 +203,51 @@ impl From<WriteError> for MountError {
 impl From<StoreError> for MountError {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
+    }
+}
+
+/// 挂载或动态 `class` 刷新阶段的样式校验、下沉与驻留失败（不 panic）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum StyleMountError {
+    /// 动态 `class` 包含未在 Tailwind 词表与当前作用域表声明的 token（列出全部非法 token）。
+    UnknownClasses {
+        /// 全部未识别/未声明的 class token（按出现顺序去重）。
+        tokens: Vec<String>,
+    },
+    /// 样式表、动态 `class` 或 inline 声明触发了能力矩阵拒绝。
+    Capability {
+        /// 触发拒绝的目标描述。
+        target: String,
+        /// 人类可读的拒绝说明。
+        message: String,
+    },
+    /// 样式解析、下沉或类型化内联降级失败。
+    Parse(String),
+    /// 样式集或编译表驻留池达到容量上限。
+    Capacity(&'static str),
+}
+
+impl fmt::Display for StyleMountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownClasses { tokens } => {
+                write!(f, "unknown class tokens: {}", tokens.join(", "))
+            }
+            Self::Capability { target, message } => {
+                write!(f, "capability rejected `{target}`: {message}")
+            }
+            Self::Parse(message) => f.write_str(message),
+            Self::Capacity(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for StyleMountError {}
+
+impl From<StyleMountError> for MountError {
+    fn from(error: StyleMountError) -> Self {
+        Self::Style(error)
     }
 }
 

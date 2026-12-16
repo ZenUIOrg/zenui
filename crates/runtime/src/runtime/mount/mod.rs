@@ -503,17 +503,35 @@ impl Runtime {
                 unreachable!("slots are spliced by mount_plan")
             }
             PlanNode::Element(mut plan) => {
-                // 在分配 owner、节点槽位与递归挂载子树前先驻留样式集，
-                // 避免容量上限触发时在顶层挂载路径上遗留未释放的子树状态。
-                let style_set = zenui_style::cascade::Compose::run(std::mem::take(
-                    &mut plan.compose,
-                ))
-                .map_err(|err| match err {
-                    zenui_style::cascade::StyleSetInternError::ClassSheetCapacity { .. } => {
-                        MountError::Setup("class token sheet interner reached its capacity limit")
+                // 在分配 owner、节点槽位与递归挂载子树前先降级静态 inline 并校验/驻留样式集，
+                // 避免非法动态 class 或容量上限触发时在顶层挂载路径上遗留未释放的子树状态。
+                let mut compose = plan.take_compose();
+                style_mount::append_static_inline_to_compose(&plan.inline_styles, &mut compose)?;
+                let (style_set, dynamic_class_mount) = match plan.dynamic_class.take() {
+                    Some(read_box) => {
+                        let read = *read_box;
+                        let base_compose = compose;
+                        let is_dynamic = matches!(read, Read::Dynamic(_));
+                        let initial_set = match read.clone().read_once() {
+                            Ok(initial_text) => {
+                                style_mount::compile_dynamic_class_set(&initial_text, &base_compose)
+                                    .map_err(MountError::Style)?
+                            }
+                            Err(_) => zenui_style::cascade::Compose::run(base_compose.clone())
+                                .map_err(|err| {
+                                    MountError::Style(style_mount::intern_error_to_style_error(err))
+                                })?,
+                        };
+                        let state = is_dynamic.then_some((read, base_compose));
+                        (initial_set, state)
                     }
-                    _ => MountError::Setup("style set registry reached its capacity limit"),
-                })?;
+                    None => {
+                        let set = zenui_style::cascade::Compose::run(compose).map_err(|err| {
+                            MountError::Style(style_mount::intern_error_to_style_error(err))
+                        })?;
+                        (set, None)
+                    }
+                };
                 let owner = with_state(|state| state.create_owner(Some(parent)));
                 let element_node = with_state(|state| {
                     state.register_node(NodeKindTag::Element, owner, parent_node)
@@ -750,6 +768,19 @@ impl Runtime {
                         bindings.push((part, binding));
                         inline_styles.push(MountedInlineStyle { property, binding });
                     }
+                    let dynamic_class_state = dynamic_class_mount.map(|(read, base_compose)| {
+                        let (part, binding) = {
+                            let table = state.nodes.binding_table_mut(tree);
+                            let part = table.part_id(BindingPart::Class);
+                            let binding = crate::node::read_into_binding(read, table);
+                            (part, binding)
+                        };
+                        bindings.push((part, binding));
+                        style_mount::DynamicClassState {
+                            binding,
+                            base_compose,
+                        }
+                    });
                     // 文本输入的 value 绑定需要观察相等写入；其他绑定按值变化跳过。
                     let editor_bindings: Vec<BindingRef> =
                         if intrinsic == Some(Intrinsic::TextInput) {
@@ -862,6 +893,9 @@ impl Runtime {
                             active_descendant_dynamic: false,
                         },
                     );
+                    if let Some(dyn_class) = dynamic_class_state {
+                        state.set_element_dynamic_class(slot, dyn_class);
+                    }
                     let fact_tree = state.building_tree.unwrap_or(TreeSlot::Root);
                     if anchor_slot.is_some()
                         && let Some(reference) = anchor_ref

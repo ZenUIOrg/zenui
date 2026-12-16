@@ -5,6 +5,7 @@
 //! 元素，用 [`PartContext::apply_to`] 合并。存在性仍由 root 用 children 或
 //! `Show` 表达，退出动画属于 renderer 的 presence，不在这里。
 
+use zenui_style::cascade::{Sheet, SheetRef};
 use zenui_style::vocabulary::AttrKey;
 
 use crate::event::chain_events;
@@ -24,6 +25,7 @@ use crate::{
 pub struct PartContext {
     attrs: Vec<Attr>,
     class: ClassList,
+    sheets: Vec<SheetRef>,
     refs: Vec<ElementRefId>,
 }
 
@@ -47,6 +49,13 @@ impl PartContext {
         self
     }
 
+    /// 追加部件级联配方表；合并后落入目标元素的 `components` 原点，低于调用方 `utilities`。
+    #[must_use]
+    pub fn sheet(mut self, sheet: &'static Sheet) -> Self {
+        self.sheets.push(SheetRef::new(sheet));
+        self
+    }
+
     /// 绑定一个引用到调用方渲染的元素。
     #[must_use]
     pub fn bind(mut self, reference: impl IntoElementRef) -> Self {
@@ -62,6 +71,11 @@ impl PartContext {
     /// 部件 class。
     pub fn class_styles(&self) -> &ClassList {
         &self.class
+    }
+
+    /// 部件级联配方表，按追加顺序。
+    pub fn sheets(&self) -> &[SheetRef] {
+        &self.sheets
     }
 
     /// 部件绑定的引用。
@@ -85,6 +99,13 @@ impl PartContext {
         let mut class = self.class;
         class.extend(element.class_styles);
         element.class_styles = class;
+
+        if !self.sheets.is_empty() {
+            let compose = element.compose_mut();
+            for sheet in self.sheets {
+                compose.push_recipe(sheet);
+            }
+        }
 
         let mut refs = self.refs;
         refs.extend(element.element_refs.iter().copied());

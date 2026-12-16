@@ -991,6 +991,16 @@ pub(super) fn hash_committed_element_content(
         style.value().hash(hasher);
         style.condition().hash(hasher);
     }
+    let style_set = state.element_style_set(element);
+    if style_set != zenui_style::cascade::StyleSet::EMPTY {
+        11u8.hash(hasher);
+        style_set.hash(hasher);
+    }
+    let dyn_inline = style_mount::snapshot_dynamic_inline_decls(state, element);
+    for decl in &dyn_inline {
+        12u8.hash(hasher);
+        decl.hash(hasher);
+    }
     let Some(table) = table else {
         return;
     };
@@ -1172,8 +1182,17 @@ fn element_clips_vertically(state: &State, element: usize) -> bool {
             _ => {}
         }
     }
-    !matches!(overflow_x, zenui_style::Overflow::Visible)
+    if !matches!(overflow_x, zenui_style::Overflow::Visible)
         || !matches!(overflow_y, zenui_style::Overflow::Visible)
+    {
+        return true;
+    }
+    let dyn_inline = style_mount::snapshot_dynamic_inline_decls(state, element);
+    style_mount::element_style_set_clips_vertically(
+        state.element_tag(element),
+        state.element_style_set(element),
+        &dyn_inline,
+    )
 }
 
 pub(super) fn snapshot_edit(local: &LocalState) -> Option<TextEditState> {

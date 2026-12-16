@@ -17,13 +17,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use zenui_style::cascade::StyleSet;
+use zenui_style::cascade::{InlineDecl, StyleSet};
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character};
 use zenui_style::{Length, StyleDeclaration, StyleList};
 
+mod children;
 mod editor;
 mod identity;
 
+use children::ElementsIter;
+pub use children::{ChildrenIter, SnapshotChildren};
 pub use identity::{NodeId, NodeRef, PresentationKey};
 
 /// 一个 Node ID 相对当前已提交界面的状态。
@@ -558,230 +561,12 @@ fn shallow_changed(left: &SnapshotNode, right: &SnapshotNode) -> bool {
                 || left.tag != right.tag
                 || left.attrs != right.attrs
                 || left.styles != right.styles
-                || left.edit != right.edit
+                || left.style_set != right.style_set
+                || left.extras != right.extras
                 || left.semantics != right.semantics
         }
         (SnapshotNode::Text(left), SnapshotNode::Text(right)) => left.text != right.text,
         _ => true,
-    }
-}
-
-/// 子节点持久序列的块大小。
-///
-/// 只影响路径复制的复制成本，不是公共契约：替换一个子节点最多复制它所在
-/// 的块和块指针路径，不复制未变化的兄弟子树。
-const CHILD_CHUNK: usize = 16;
-
-/// 一个节点的共享句柄；块内与节点缓存都保存它。
-type NodeHandle = Arc<SnapshotNode>;
-
-/// 一个节点块；除末块外固定 `CHILD_CHUNK` 个句柄。
-type NodeChunk = Arc<[NodeHandle]>;
-
-/// 子节点序列的块数组。
-///
-/// 外层句柄是薄的 `Arc<ChunkList>`（单指针）：`Arc<[T]>` 的胖指针会占
-/// 16 B，把元素槽头的 64–104 B 预算挤出；共享仍按块数组的内层 `Arc`
-/// 完成，不复制块。
-#[derive(Clone)]
-struct ChunkList {
-    chunks: Box<[NodeChunk]>,
-}
-
-impl ChunkList {
-    fn as_slice(&self) -> &[NodeChunk] {
-        &self.chunks
-    }
-}
-
-/// 已提交元素的子节点持久序列。
-///
-/// 块与节点句柄都经 `Arc` 共享：路径复制替换一个子节点时只重建该子节点
-/// 所在的块，未变化的块沿用它原来的 `Arc`，连接块指针的外层序列按块数
-/// 复制。序列长度由块数推出（除末块外每块定长），不需要额外计数字段。
-/// 序列不可变，旧快照根持有的句柄始终有效。
-#[doc(hidden)]
-#[derive(Clone, Default)]
-pub struct SnapshotChildren {
-    /// 块数组；空序列不分配。
-    chunks: Option<Arc<ChunkList>>,
-}
-
-impl SnapshotChildren {
-    /// 子节点数。
-    pub fn len(&self) -> usize {
-        let Some(chunks) = self.chunks.as_deref() else {
-            return 0;
-        };
-        let chunks = chunks.as_slice();
-        let last = chunks.last().map_or(0, |chunk| chunk.len());
-        chunks.len().saturating_sub(1) * CHILD_CHUNK + last
-    }
-
-    /// 是否没有子节点。
-    pub fn is_empty(&self) -> bool {
-        self.chunks.is_none()
-    }
-
-    /// 按呈现顺序迭代子节点。
-    pub fn iter(&self) -> ChildrenIter<'_> {
-        ChildrenIter {
-            chunks: self
-                .chunks
-                .as_deref()
-                .map_or([].as_slice(), ChunkList::as_slice)
-                .iter(),
-            nodes: [].iter(),
-        }
-    }
-
-    /// 由已有句柄装配序列；与 `previous` 共享未变化的块。
-    ///
-    /// 整段句柄都未变化时直接共享 `previous` 的整个序列；否则逐块比较，
-    /// 相同块沿用旧 `Arc`。块按位置对齐，因此同位置替换只重建一个块，
-    /// 插入/删除会让后续块重新分块——结构变化允许比路径复制更大的复制量。
-    #[doc(hidden)]
-    pub fn rebuild(previous: Option<&Self>, nodes: Vec<NodeHandle>) -> Self {
-        if nodes.is_empty() {
-            return Self::default();
-        }
-        if let Some(previous) = previous
-            && previous.len() == nodes.len()
-            && previous
-                .chunks
-                .as_deref()
-                .is_some_and(|chunks| chunks_are_shared(chunks.as_slice(), &nodes))
-        {
-            return previous.clone();
-        }
-        let old_chunks = previous.and_then(|previous| previous.chunks.as_deref());
-        let mut chunks: Vec<NodeChunk> = Vec::with_capacity(nodes.len().div_ceil(CHILD_CHUNK));
-        for (index, window) in nodes.chunks(CHILD_CHUNK).enumerate() {
-            match old_chunks.and_then(|chunks| chunks.as_slice().get(index)) {
-                Some(old) if chunk_is_shared(old, window) => {
-                    chunks.push(Arc::clone(old));
-                }
-                _ => chunks.push(Arc::from(window.to_vec())),
-            }
-        }
-        Self {
-            chunks: Some(Arc::new(ChunkList {
-                chunks: chunks.into_boxed_slice(),
-            })),
-        }
-    }
-
-    /// 由独占节点装配序列；每个节点得到自己的共享句柄。
-    #[doc(hidden)]
-    pub fn from_nodes(nodes: Vec<SnapshotNode>) -> Self {
-        let handles = nodes.into_iter().map(Arc::new).collect();
-        Self::rebuild(None, handles)
-    }
-
-    /// 两个序列是否共享全部块（含外层数组）。
-    fn shares_with(&self, other: &Self) -> bool {
-        match (self.chunks.as_deref(), other.chunks.as_deref()) {
-            (None, None) => true,
-            (Some(left), Some(right)) => {
-                let left = left.as_slice();
-                let right = right.as_slice();
-                Arc::ptr_eq(
-                    self.chunks.as_ref().expect("left sequence is present"),
-                    other.chunks.as_ref().expect("right sequence is present"),
-                ) || (left.len() == right.len()
-                    && left
-                        .iter()
-                        .zip(right.iter())
-                        .all(|(left, right)| Arc::ptr_eq(left, right)))
-            }
-            _ => false,
-        }
-    }
-}
-
-/// 按块顺序遍历子节点；不分配中间集合。
-#[doc(hidden)]
-pub struct ChildrenIter<'a> {
-    chunks: std::slice::Iter<'a, NodeChunk>,
-    nodes: std::slice::Iter<'a, NodeHandle>,
-}
-
-impl<'a> Iterator for ChildrenIter<'a> {
-    type Item = &'a SnapshotNode;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(node) = self.nodes.next() {
-                return Some(node);
-            }
-            self.nodes = self.chunks.next()?.iter();
-        }
-    }
-}
-
-/// 先序遍历快照元素的迭代器；只在元素处下钻。
-struct ElementsIter<'a> {
-    roots: std::slice::Iter<'a, SnapshotNode>,
-    stack: Vec<ChildrenIter<'a>>,
-}
-
-impl<'a> Iterator for ElementsIter<'a> {
-    type Item = &'a SnapshotElement;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(iter) = self.stack.last_mut() {
-                match iter.next() {
-                    Some(SnapshotNode::Element(element)) => {
-                        self.stack.push(element.children.iter());
-                        return Some(element);
-                    }
-                    Some(SnapshotNode::Text(_)) => {}
-                    None => {
-                        self.stack.pop();
-                    }
-                }
-                continue;
-            }
-            match self.roots.next()? {
-                SnapshotNode::Element(element) => {
-                    self.stack.push(element.children.iter());
-                    return Some(element);
-                }
-                SnapshotNode::Text(_) => {}
-            }
-        }
-    }
-}
-
-/// 新序列的每个块都与旧块共享同一批节点句柄。
-fn chunks_are_shared(old: &[NodeChunk], nodes: &[NodeHandle]) -> bool {
-    old.len() == nodes.len().div_ceil(CHILD_CHUNK)
-        && old
-            .iter()
-            .zip(nodes.chunks(CHILD_CHUNK))
-            .all(|(old, window)| chunk_is_shared(old, window))
-}
-
-fn chunk_is_shared(old: &[NodeHandle], window: &[NodeHandle]) -> bool {
-    old.len() == window.len()
-        && old
-            .iter()
-            .zip(window)
-            .all(|(old, node)| Arc::ptr_eq(old, node))
-}
-
-impl PartialEq for SnapshotChildren {
-    fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().eq(other.iter())
-    }
-}
-
-impl Eq for SnapshotChildren {}
-
-impl fmt::Debug for SnapshotChildren {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -866,14 +651,36 @@ impl SnapshotText {
     }
 }
 
+/// 按需装箱的元素附加状态：文本编辑状态与动态级联 inline 声明。
+///
+/// 绝大多数元素二者皆空，此时 `SnapshotElement::extras` 为 `None`（零堆分配），
+/// 同时把 `SnapshotNode` 稳定控制在 104 B 预算内。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotElementExtras {
+    pub(crate) edit: Option<TextEditState>,
+    pub(crate) inline_decls: Box<[InlineDecl]>,
+}
+
+impl SnapshotElementExtras {
+    fn from_parts(
+        edit: Option<TextEditState>,
+        inline_decls: Box<[InlineDecl]>,
+    ) -> Option<Box<Self>> {
+        if edit.is_none() && inline_decls.is_empty() {
+            None
+        } else {
+            Some(Box::new(Self { edit, inline_decls }))
+        }
+    }
+}
+
 /// 一个已提交元素：稳定身份、tag、呈现属性和已提交子节点顺序。
 ///
 /// 槽头落在 64–104 B 预算内，见 [`SnapshotNode`] 的断言。`NodeId` 由 `NodeRef`
-/// 与 runtime 重建；attrs 以 boxed slice 持有，edit 只在文本输入上分配；
-/// children 是不可变持久序列，未变化的子序列跨 revision 共享。可聚焦性与
-/// 已挂载动作内联保存；类型化语义（角色、状态、方向、层级、值范围与关系）
-/// 只在出现时经共享句柄分配，因此纯可聚焦元素不增加堆分配。语义与属性
-/// 来自同一份已提交值。
+/// 与 runtime 重建；attrs 以 boxed slice 持有，edit 与动态 inline 声明仅在出现时
+/// 经 `extras` 装箱；children 是不可变持久序列，未变化的子序列跨 revision 共享。
+/// 可聚焦性与已挂载动作内联保存；类型化语义（角色、状态、方向、层级、值范围与关系）
+/// 只在出现时经共享句柄分配，因此纯可聚焦元素不增加堆分配。语义与属性来自同一份已提交值。
 #[derive(Clone, PartialEq, Eq)]
 pub struct SnapshotElement {
     pub(crate) node: NodeRef,
@@ -884,7 +691,7 @@ pub struct SnapshotElement {
     pub(crate) attrs: Box<[SnapshotAttr]>,
     pub(crate) styles: StyleList,
     pub(crate) style_set: StyleSet,
-    pub(crate) edit: Option<Box<TextEditState>>,
+    pub(crate) extras: Option<Box<SnapshotElementExtras>>,
     pub(crate) semantics: Option<Arc<SnapshotRichSemantics>>,
     pub(crate) children: SnapshotChildren,
 }
@@ -898,7 +705,8 @@ impl fmt::Debug for SnapshotElement {
             .field("attrs", &self.attrs)
             .field("styles", &self.styles)
             .field("style_set", &self.style_set)
-            .field("edit", &self.edit)
+            .field("edit", &self.edit())
+            .field("inline_decls", &self.inline_decls())
             .field("semantics", &self.semantics())
             .field("children", &self.children)
             .finish()
@@ -915,7 +723,8 @@ pub struct SnapshotElementParts {
     attrs: Box<[SnapshotAttr]>,
     styles: StyleList,
     style_set: StyleSet,
-    edit: Option<Box<TextEditState>>,
+    edit: Option<TextEditState>,
+    inline_decls: Box<[InlineDecl]>,
     semantics: SnapshotSemantics,
 }
 
@@ -937,7 +746,8 @@ impl SnapshotElementParts {
             attrs: attrs.into_boxed_slice(),
             styles,
             style_set: StyleSet::EMPTY,
-            edit: edit.map(Box::new),
+            edit,
+            inline_decls: Box::new([]),
             semantics,
         }
     }
@@ -950,6 +760,14 @@ impl SnapshotElementParts {
         self
     }
 
+    /// runtime 专用：登记元素当前帧的动态级联 inline 声明（不进入有界 `StyleSet` 驻留池）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_inline_decls(mut self, inline_decls: Vec<InlineDecl>) -> Self {
+        self.inline_decls = inline_decls.into_boxed_slice();
+        self
+    }
+
     /// 载荷内容是否与该元素相同；语义投影的任意字段变化都计为不同。
     #[doc(hidden)]
     pub fn matches(&self, element: &SnapshotElement) -> bool {
@@ -959,7 +777,8 @@ impl SnapshotElementParts {
             && self.attrs == element.attrs
             && self.styles == element.styles
             && self.style_set == element.style_set
-            && self.edit == element.edit
+            && self.edit.as_ref() == element.edit()
+            && self.inline_decls.as_ref() == element.inline_decls()
             && self.semantics == element.semantics()
     }
 
@@ -975,7 +794,7 @@ impl SnapshotElementParts {
             attrs: self.attrs,
             styles: self.styles,
             style_set: self.style_set,
-            edit: self.edit,
+            extras: SnapshotElementExtras::from_parts(self.edit, self.inline_decls),
             semantics: self.semantics.rich,
             children,
         }
@@ -1003,7 +822,7 @@ impl SnapshotElement {
             attrs: attrs.into_boxed_slice(),
             styles,
             style_set: StyleSet::EMPTY,
-            edit: edit.map(Box::new),
+            extras: SnapshotElementExtras::from_parts(edit, Box::new([])),
             semantics: semantics.rich,
             children: SnapshotChildren::from_nodes(children),
         }
@@ -1014,6 +833,15 @@ impl SnapshotElement {
     #[must_use]
     pub fn with_style_set(mut self, style_set: StyleSet) -> Self {
         self.style_set = style_set;
+        self
+    }
+
+    /// runtime 专用：登记元素的动态级联 inline 声明。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_inline_decls(mut self, inline_decls: Vec<InlineDecl>) -> Self {
+        let edit = self.extras.take().and_then(|e| e.edit);
+        self.extras = SnapshotElementExtras::from_parts(edit, inline_decls.into_boxed_slice());
         self
     }
 
@@ -1088,7 +916,7 @@ impl SnapshotElement {
     /// 偏移按字符计，不按 UTF-16 code unit 或字节；宿主剪贴板与测试宿主
     /// 共用这一份切片规则。
     pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.edit.as_deref()?.selection()?;
+        let (start, end) = self.edit()?.selection()?;
         if start >= end {
             return None;
         }
@@ -1152,7 +980,12 @@ impl SnapshotElement {
 
     /// 文本输入控件的本地编辑状态；其他元素为 `None`。
     pub fn edit(&self) -> Option<&TextEditState> {
-        self.edit.as_deref()
+        self.extras.as_deref().and_then(|e| e.edit.as_ref())
+    }
+
+    /// 元素的动态级联 inline 声明（按源码顺序，无动态 `style:*` 时为空切片且零分配）。
+    pub fn inline_decls(&self) -> &[InlineDecl] {
+        self.extras.as_deref().map_or(&[], |e| &e.inline_decls)
     }
 
     /// 直接子节点数。
@@ -1930,7 +1763,7 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &SnapshotNode, depth: usize) -> 
                     SnapshotValue::Bool(value) => write!(f, " {}={value}", attr.name)?,
                 }
             }
-            if let Some(edit) = &element.edit {
+            if let Some(edit) = element.edit() {
                 write!(f, " caret={}", edit.caret)?;
                 if let Some((start, end)) = edit.selection {
                     write!(f, " selection={start}..{end}")?;
