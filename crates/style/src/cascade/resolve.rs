@@ -47,10 +47,10 @@ use super::shorthand::{
 };
 use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::{Decl, css_value_contains_attr, css_value_contains_var};
+use super::written::{CoreResolveResult, WrittenTracker, inject_legacy_coexistence};
 pub use super::written::{
     LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
 };
-use super::written::{WrittenTracker, inject_legacy_coexistence};
 use super::{Importance, Origin};
 
 /// `var()` 嵌套展开最大深度（防止指数级展开 DoS）。
@@ -71,6 +71,7 @@ pub(crate) struct RawCandidate {
     pub(crate) logical_layer: u32,
     pub(crate) decl: Decl,
     pub(crate) label: Option<String>,
+    pub(crate) from_legacy_inline: bool,
 }
 
 #[derive(Clone)]
@@ -80,6 +81,7 @@ pub(super) struct PhysicalCandidate {
     pub(super) expanded: ExpandedDecl,
     pub(super) label: Option<String>,
     pub(super) from_legacy_utility: bool,
+    pub(super) from_isolated_legacy_inline: bool,
 }
 
 /// 不带追踪信息的生产求值入口。
@@ -90,16 +92,17 @@ pub(crate) fn resolve_layers_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ComputedStyle, ResolveError> {
-    let (trace, _, _, _, _, _) = resolve_layers_core(
+    let core = resolve_layers_core(
         layers,
         LegacyCoexistence::EMPTY,
+        WrittenProperties::EMPTY,
         facts,
         inherited,
         parent_style,
         env,
         false,
     )?;
-    Ok(trace.style)
+    Ok(core.trace.style)
 }
 
 /// 不带追踪信息但返回写入属性掩码的求值入口（供 S01 渲染桥精确叠加作者/继承属性）。
@@ -129,30 +132,41 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ResolveOutput, ResolveError> {
-    let (
-        trace,
-        written,
-        written_explicit,
-        written_utilities_or_above,
-        reverted_utilities_or_above,
-        legacy_won_inherited,
-    ) = resolve_layers_core(
+    let primary = resolve_layers_core(
         layers,
         legacy_coexistence,
+        WrittenProperties::EMPTY,
         facts,
         inherited,
         parent_style,
         env,
         false,
     )?;
-    Ok(ResolveOutput {
-        style: trace.style,
-        written,
-        written_explicit,
-        written_utilities_or_above,
-        reverted_utilities_or_above,
-        legacy_won_inherited,
-    })
+    // 仅在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，以同一套 `resolve_layers_core`
+    // 抑制这些属性产出后代传播样式（不按 `ComputedStyle::eq` 折叠，因 `PropagationCarrier` 不参与 `Eq`）。
+    let descendant_style = if primary.descendant_suppressed.is_empty() {
+        None
+    } else {
+        let desc = resolve_layers_core(
+            layers,
+            LegacyCoexistence::EMPTY,
+            primary.descendant_suppressed,
+            facts,
+            inherited,
+            parent_style,
+            env,
+            false,
+        )?;
+        Some(Box::new(desc.trace.style))
+    };
+    Ok(ResolveOutput::new(
+        primary.trace.style,
+        primary.written,
+        primary.written_explicit,
+        primary.written_utilities_or_above,
+        primary.reverted_utilities_or_above,
+        descendant_style,
+    ))
 }
 
 /// 带完整追踪信息的求值入口（供诊断工具与语料核对测试使用）。
@@ -164,38 +178,30 @@ pub(crate) fn resolve_layers_with_trace_inner(
     env: &Environment,
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
-    let (trace, _, _, _, _, _) = resolve_layers_core(
+    let core = resolve_layers_core(
         layers,
         LegacyCoexistence::EMPTY,
+        WrittenProperties::EMPTY,
         facts,
         inherited,
         parent_style,
         env,
         record_trace,
     )?;
-    Ok(trace)
+    Ok(core.trace)
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn resolve_layers_core(
     layers: &StyleLayers<'_>,
     legacy_coexistence: LegacyCoexistence,
+    suppressed_props: WrittenProperties,
     facts: &Facts,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
     record_trace: bool,
-) -> Result<
-    (
-        ResolveTrace,
-        WrittenProperties,
-        WrittenProperties,
-        WrittenProperties,
-        WrittenProperties,
-        WrittenProperties,
-    ),
-    ResolveError,
-> {
+) -> Result<CoreResolveResult, ResolveError> {
     // `CURRENT` 档位下在构层与规则匹配前对全部未审核样式表执行 fail-closed 准入检查。
     let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if is_current {
@@ -271,6 +277,7 @@ fn resolve_layers_core(
             logical_layer: inline_ll,
             decl,
             label: None,
+            from_legacy_inline: is_legacy,
         };
         match decl.property {
             PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
@@ -303,11 +310,16 @@ fn resolve_layers_core(
 
     // 阶段 3：求值 `direction`（独立于 `all` 简写，可使用 `var()` 与 `inherit`）。
     let mut tracker = WrittenTracker::new(inherited.written_inherited);
-    let direction_cands: Vec<RawCandidate> = raw_standard
-        .iter()
-        .filter(|c| c.decl.property == PropertyId::Standard(StandardProperty::Direction))
-        .cloned()
-        .collect();
+    let direction_cands: Vec<RawCandidate> =
+        if suppressed_props.contains(StandardProperty::Direction) {
+            Vec::new()
+        } else {
+            raw_standard
+                .iter()
+                .filter(|c| c.decl.property == PropertyId::Standard(StandardProperty::Direction))
+                .cloned()
+                .collect()
+        };
     let (resolved_dir, dir_author_won, dir_util_or_above, dir_reverted_legacy, dir_trace) =
         resolve_direction(
             &direction_cands,
@@ -346,6 +358,9 @@ fn resolve_layers_core(
                 ExpandedDecl::Direct { target, .. } => *target,
                 ExpandedDecl::PendingShorthand { target, .. } => *target,
             };
+            if suppressed_props.contains(target) {
+                continue;
+            }
             physical_slots
                 .entry(target)
                 .or_default()
@@ -355,6 +370,8 @@ fn resolve_layers_core(
                     expanded,
                     label: cand.label.clone(),
                     from_legacy_utility: false,
+                    from_isolated_legacy_inline: legacy_coexistence.isolate_typed_inline
+                        && cand.from_legacy_inline,
                 });
         }
     }
@@ -732,18 +749,12 @@ fn resolve_layers_core(
         style.line_height_exact(),
         style.text.font_size.to_f64_px(),
     );
-    let root_fs_for_rlh = if tracker
-        .legacy_won_inherited
-        .contains(StandardProperty::FontSize)
-    {
+    let root_fs_for_rlh = if tracker.legacy_utility_won(StandardProperty::FontSize) {
         inherited.font_size.to_f64_px()
     } else {
         style.text.font_size.to_f64_px()
     };
-    let (root_lh_val, root_lh_exact) = if tracker
-        .legacy_won_inherited
-        .contains(StandardProperty::LineHeight)
-    {
+    let (root_lh_val, root_lh_exact) = if tracker.legacy_utility_won(StandardProperty::LineHeight) {
         (inherited.line_height, inherited.line_height_exact)
     } else {
         (style.text.line_height, style.line_height_exact())
@@ -991,18 +1002,18 @@ fn resolve_layers_core(
         is_current,
     );
 
-    Ok((
-        ResolveTrace {
+    Ok(CoreResolveResult {
+        trace: ResolveTrace {
             style,
             matched_specificity,
             properties: prop_traces,
         },
-        tracker.written,
-        tracker.explicit,
-        tracker.utilities_or_above,
-        tracker.reverted_utilities_or_above,
-        tracker.legacy_won_inherited,
-    ))
+        written: tracker.written,
+        written_explicit: tracker.explicit,
+        written_utilities_or_above: tracker.utilities_or_above,
+        reverted_utilities_or_above: tracker.reverted_utilities_or_above,
+        descendant_suppressed: tracker.descendant_suppressed,
+    })
 }
 
 use super::resolve_var::{reverts_utilities_layer, winning_candidate_var_raw};
@@ -1438,5 +1449,10 @@ fn eval_physical_slot(
     }
     // `chosen` 为 `Some` 表示存在作者胜出候选；即使 IACVT 回退为 `unset` 也属于已写入属性，
     // 确保并存渲染桥用 `unset` 覆盖旧声明并向后代传播继承复位。
-    Ok((true, winner_utilities_or_above, reverted_legacy, false))
+    Ok((
+        true,
+        winner_utilities_or_above,
+        reverted_legacy,
+        cands[idx].from_isolated_legacy_inline,
+    ))
 }

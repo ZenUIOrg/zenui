@@ -550,6 +550,7 @@ impl OriginLayerTable {
                         logical_layer,
                         decl,
                         label: rule.label.clone(),
+                        from_legacy_inline: false,
                     };
                     match decl.property {
                         PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),

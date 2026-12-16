@@ -3672,7 +3672,7 @@ fn isolated_legacy_stroke_width_and_root_font_size_do_not_leak_and_manual_raw_in
     let env = SceneEnv::default();
 
     // 1. 祖父 `stroke-width: 2px` -> 中间孤立旧通道（`p-2` + 类型化 `IconStroke(6)`）-> 子 `<icon>`：
-    //    `restore_inherited_fields` 必须还原 `StrokeWidth`，使子图标继承 `2.0` 而非泄漏 `6.0`。
+    //    `Resolve` 并存 `descendant_style` 必须抑制 `StrokeWidth`，使子图标继承 `2.0` 而非泄漏 `6.0`。
     let gp_inline =
         InlineDecl::parse_css("stroke-width: 2px", CapabilityMatrix::CURRENT).expect("gp stroke");
     let icon_el = SnapshotElement::new(

@@ -50,7 +50,7 @@ const INHERITED_COUNT: usize = {
 };
 const _: () = assert!(INHERITED_COUNT <= 64);
 
-pub(crate) const INHERITED_PROPS: [StandardProperty; INHERITED_COUNT] = {
+const INHERITED_PROPS: [StandardProperty; INHERITED_COUNT] = {
     let all = StandardProperty::ALL;
     let mut out = [StandardProperty::Color; INHERITED_COUNT];
     let mut i = 0;
@@ -165,7 +165,7 @@ impl WrittenProperties {
 /// 携带写入属性位掩码的 resolve 输出。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolveOutput {
-    /// 最终定点、`Eq` 计算样式。
+    /// 最终定点、`Eq` 计算样式（供本节点自身布局、绘制与 `currentColor`/`em`/`lh` 消费）。
     pub style: ComputedStyle,
     /// 本节点已写入（含从已写祖先继承）的标准属性掩码。
     pub written: WrittenProperties,
@@ -178,9 +178,50 @@ pub struct ResolveOutput {
     /// （`Utilities(Normal | Important)`、`Components(Important)`、`Base(Important)`）回退旧
     /// `utilities` 声明的标准属性掩码（即使级联最终无胜出候选或由更低原点 `Base` 兜底，也覆盖同属性旧类声明）。
     pub reverted_utilities_or_above: WrittenProperties,
-    /// 本节点由并存期 `LegacyCoexistence` 候选胜出写入的继承属性掩码（仅用于本元素
-    /// `currentColor`/`em`/`lh` 求值，缓存给后代前须按此掩码还原继承字段以避免旧类泄漏）。
-    pub legacy_won_inherited: WrittenProperties,
+    /// 并存期存在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，由 `Resolve` 单源产出的
+    /// 后代传播样式；常规路径为 `None`（零堆分配），直接复用 `style`。
+    descendant_style: Option<Box<ComputedStyle>>,
+}
+
+impl ResolveOutput {
+    pub(super) fn new(
+        style: ComputedStyle,
+        written: WrittenProperties,
+        written_explicit: WrittenProperties,
+        written_utilities_or_above: WrittenProperties,
+        reverted_utilities_or_above: WrittenProperties,
+        descendant_style: Option<Box<ComputedStyle>>,
+    ) -> Self {
+        Self {
+            style,
+            written,
+            written_explicit,
+            written_utilities_or_above,
+            reverted_utilities_or_above,
+            descendant_style,
+        }
+    }
+
+    /// 返回应缓存并向后代节点传播的计算样式（无并存隔离时直接借用 [`Self::style`]）。
+    #[must_use]
+    pub fn descendant_style(&self) -> &ComputedStyle {
+        self.descendant_style.as_deref().unwrap_or(&self.style)
+    }
+
+    /// 消费本次求值输出，取出应向后代传播的计算样式（无并存隔离时零拷贝返回 [`Self::style`]）。
+    #[must_use]
+    pub fn into_descendant_style(self) -> ComputedStyle {
+        self.descendant_style.map_or(self.style, |boxed| *boxed)
+    }
+}
+
+pub(super) struct CoreResolveResult {
+    pub(super) trace: ResolveTrace,
+    pub(super) written: WrittenProperties,
+    pub(super) written_explicit: WrittenProperties,
+    pub(super) written_utilities_or_above: WrittenProperties,
+    pub(super) reverted_utilities_or_above: WrittenProperties,
+    pub(super) descendant_suppressed: WrittenProperties,
 }
 
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。
@@ -268,10 +309,13 @@ pub struct LegacyCoexistence {
     pub border_widths: [Option<f32>; 4],
     /// 旧 `OutlineWidth` 胜出宽度（仅当旧 `OutlineWidth` 胜出时为 `Some`，隐含 `outline-style: solid`）。
     pub outline_width: Option<f32>,
+    /// 本元素处于旧 `StyleList` 孤立通道（未挂载新引擎规则表或原始 CSS `style="..."`）时置为 `true`，
+    /// 使类型化 `InlineDecl::new(...)` 写入的继承属性仅作用于本元素，不经 `descendant_style` 向后代传播。
+    pub isolate_typed_inline: bool,
 }
 
 impl LegacyCoexistence {
-    /// 空并存输入（无需要注入的旧跨属性胜出声明）。
+    /// 空并存输入（无需要注入的旧跨属性胜出声明，也不隔离类型化 inline）。
     pub const EMPTY: Self = Self {
         color: None,
         font_size_unscaled: None,
@@ -279,23 +323,28 @@ impl LegacyCoexistence {
         border_styles_solid: [None; 4],
         border_widths: [None; 4],
         outline_width: None,
+        isolate_typed_inline: false,
     };
 
-    /// 是否未携带任何旧并存跨属性声明。
+    /// 是否未携带任何旧并存跨属性声明或隔离标志。
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.color.is_none()
-            && self.font_size_unscaled.is_none()
-            && self.line_height.is_none()
-            && self.border_styles_solid[0].is_none()
-            && self.border_styles_solid[1].is_none()
-            && self.border_styles_solid[2].is_none()
-            && self.border_styles_solid[3].is_none()
-            && self.border_widths[0].is_none()
-            && self.border_widths[1].is_none()
-            && self.border_widths[2].is_none()
-            && self.border_widths[3].is_none()
-            && self.outline_width.is_none()
+        !self.has_projected_values() && !self.isolate_typed_inline
+    }
+
+    const fn has_projected_values(&self) -> bool {
+        self.color.is_some()
+            || self.font_size_unscaled.is_some()
+            || self.line_height.is_some()
+            || self.border_styles_solid[0].is_some()
+            || self.border_styles_solid[1].is_some()
+            || self.border_styles_solid[2].is_some()
+            || self.border_styles_solid[3].is_some()
+            || self.border_widths[0].is_some()
+            || self.border_widths[1].is_some()
+            || self.border_widths[2].is_some()
+            || self.border_widths[3].is_some()
+            || self.outline_width.is_some()
     }
 }
 
@@ -304,7 +353,7 @@ pub(crate) struct WrittenTracker {
     pub(crate) explicit: WrittenProperties,
     pub(crate) utilities_or_above: WrittenProperties,
     pub(crate) reverted_utilities_or_above: WrittenProperties,
-    pub(crate) legacy_won_inherited: WrittenProperties,
+    pub(crate) descendant_suppressed: WrittenProperties,
 }
 
 impl WrittenTracker {
@@ -314,14 +363,14 @@ impl WrittenTracker {
             explicit: WrittenProperties::EMPTY,
             utilities_or_above: WrittenProperties::EMPTY,
             reverted_utilities_or_above: WrittenProperties::EMPTY,
-            legacy_won_inherited: WrittenProperties::EMPTY,
+            descendant_suppressed: WrittenProperties::EMPTY,
         }
     }
 
     pub(crate) fn record(
         &mut self,
         prop: StandardProperty,
-        (won, util_or_above, rev_legacy, legacy_won): (bool, bool, bool, bool),
+        (won, util_or_above, rev_legacy, suppress_descendant): (bool, bool, bool, bool),
     ) {
         if won {
             self.written.insert(prop);
@@ -333,9 +382,14 @@ impl WrittenTracker {
         if rev_legacy {
             self.reverted_utilities_or_above.insert(prop);
         }
-        if legacy_won && prop.is_inherited() {
-            self.legacy_won_inherited.insert(prop);
+        if suppress_descendant && prop.is_inherited() {
+            self.descendant_suppressed.insert(prop);
         }
+    }
+
+    /// 该继承属性在本次求值中是否仅由非继承旧类投影胜出（未由作者显式声明写入）。
+    pub(crate) fn legacy_utility_won(&self, prop: StandardProperty) -> bool {
+        self.descendant_suppressed.contains(prop) && !self.explicit.contains(prop)
     }
 }
 
@@ -345,7 +399,7 @@ pub(crate) fn inject_legacy_coexistence(
     utilities_logical_layer: u32,
     physical_slots: &mut BTreeMap<StandardProperty, Vec<PhysicalCandidate>>,
 ) {
-    if legacy.is_empty() {
+    if !legacy.has_projected_values() {
         return;
     }
     let key = CascadeKey::new(
@@ -371,6 +425,7 @@ pub(crate) fn inject_legacy_coexistence(
                 },
                 label: None,
                 from_legacy_utility: true,
+                from_isolated_legacy_inline: false,
             });
     };
     if let Some(rgba) = legacy.color {

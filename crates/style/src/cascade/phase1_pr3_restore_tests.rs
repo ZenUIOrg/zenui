@@ -1,428 +1,581 @@
-//! `ComputedStyle::restore_inherited_fields` 穷举恢复契约与循环 `font` 简写回滚归属回归测试。
+//! S01 并存期 `Resolve::run_with_coexistence` 单源后代传播样式（`descendant_style`）等价性与
+//! 循环 `font` 简写回滚归属回归测试。
 
 use std::sync::Arc;
 
 use crate::cascade::{
-    CapabilityMatrix, ColorRgba, CompiledSheet, ComputedStyle, ElementTree, Environment, Facts,
-    ForcedColorsPref, Inherited, LegacyCoexistence, NodeFacts, Resolve, StandardProperty,
-    StyleLayers, WrittenProperties,
+    CapabilityMatrix, ColorRgba, ColorSchemePref, CompiledSheet, Compose, ComposeInput,
+    ElementTree, Environment, Facts, FixedPx, ForcedColorsPref, Inherited, InlineDecl,
+    LegacyCoexistence, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve, ResolveInput, Sheet,
+    SheetRef, StandardProperty, StyleLayers, StyleSet, SystemColorPalette, ThemeGeneration,
+    WrittenProperties,
 };
+use crate::{Color, Property, StyleValue};
+
+fn style_set_from_sheet(sheet: CompiledSheet) -> StyleSet {
+    let sheet_ref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern sheet"));
+    let mut compose = ComposeInput::new();
+    compose.push_scope(sheet_ref);
+    Compose::run(compose).expect("compose")
+}
 
 #[test]
-fn restore_inherited_fields_is_exhaustive_respects_color_scheme_order_root_metrics_and_forced_colors()
- {
-    let full_env = Environment::full_cascade();
-    let parent_sheet = CompiledSheet::parse_css(
-        ".p {
-            color: rgb(10, 20, 30);
-            direction: rtl;
-            font-family: monospace;
-            font-size: 20px;
-            font-weight: 450.5;
-            font-style: italic;
-            font-stretch: expanded;
-            font-variant-caps: small-caps;
-            font-variant-numeric: tabular-nums;
-            font-feature-settings: \"liga\" 0;
-            font-variation-settings: \"wght\" 550;
-            line-height: 1.75;
-            letter-spacing: 2px;
-            word-spacing: 4px;
-            text-align: right;
-            text-indent: 12px;
-            text-transform: uppercase;
-            text-shadow: 1px 2px 3px rgb(1, 2, 3);
-            text-wrap-mode: nowrap;
-            text-wrap-style: balance;
-            white-space-collapse: preserve;
-            word-break: break-all;
-            overflow-wrap: anywhere;
-            hyphens: manual;
-            tab-size: 4;
-            -webkit-font-smoothing: antialiased;
-            text-underline-offset: 3px;
-            visibility: hidden;
-            cursor: pointer;
-            pointer-events: none;
-            forced-color-adjust: none;
-            color-scheme: dark;
-            accent-color: rgb(11, 22, 33);
-            caret-color: rgb(44, 55, 66);
-            fill: currentColor;
-            stroke: LinkText;
-            stroke-width: 2px;
-            image-rendering: pixelated;
-            scrollbar-color: rgb(7, 8, 9) rgb(10, 11, 12);
-            list-style-type: square;
-            list-style-position: inside;
-            list-style-image: url(\"https://example.invalid/a.png\");
-            user-select: none;
-            caption-side: bottom;
-            border-collapse: collapse;
-            border-spacing: 6px;
-            interpolate-size: allow-keywords;
-        }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("parent sheet");
-    let child_sheet = CompiledSheet::parse_css(
-        ".c {
-            color: rgb(200, 100, 50);
-            direction: ltr;
-            font-family: serif;
-            font-size: 32px;
-            font-weight: 725.25;
-            font-style: normal;
-            font-stretch: condensed;
-            font-variant-caps: normal;
-            font-variant-numeric: normal;
-            font-feature-settings: \"smcp\" 1;
-            font-variation-settings: \"wght\" 800;
-            line-height: 2.5;
-            letter-spacing: 5px;
-            word-spacing: 9px;
-            text-align: center;
-            text-indent: 24px;
-            text-transform: lowercase;
-            text-shadow: none;
-            text-wrap-mode: wrap;
-            text-wrap-style: pretty;
-            white-space-collapse: collapse;
-            word-break: normal;
-            overflow-wrap: normal;
-            hyphens: none;
-            tab-size: 8;
-            -webkit-font-smoothing: auto;
-            text-underline-offset: 8px;
-            visibility: visible;
-            cursor: crosshair;
-            pointer-events: auto;
-            forced-color-adjust: auto;
-            color-scheme: light;
-            accent-color: rgb(99, 88, 77);
-            caret-color: rgb(66, 77, 88);
-            fill: rgb(12, 34, 56);
-            stroke: rgb(65, 43, 21);
-            stroke-width: 6px;
-            image-rendering: auto;
-            scrollbar-color: auto;
-            list-style-type: disc;
-            list-style-position: outside;
-            list-style-image: none;
-            user-select: text;
-            caption-side: top;
-            border-collapse: separate;
-            border-spacing: 0px;
-            interpolate-size: numeric-only;
-        }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("child sheet");
+fn root_descendant_style_matches_clean_resolve_in_current_and_full_cascade() {
+    for (env, matrix) in [
+        (Environment::new(), CapabilityMatrix::CURRENT),
+        (Environment::full_cascade(), CapabilityMatrix::FULL_CASCADE),
+    ] {
+        let root_inherited = Inherited::root(&env);
+        let root_facts = Facts::standalone(
+            NodeFacts::new("view")
+                .with_class("r")
+                .with_states(PseudoStateFlags::ROOT),
+        );
 
-    let p_facts = Facts::standalone(NodeFacts::new("div").with_class("p"));
-    let c_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
-    let root_inherited = Inherited::root(&full_env);
-    let p_out = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[],
-            components: &[&parent_sheet],
-            utilities: &[],
-            inline: &[],
-        },
-        &p_facts,
-        &root_inherited,
-        None,
-        &full_env,
-    )
-    .expect("parent resolve");
-    let parent_inherited = Inherited::from_parent(&p_out.style);
+        let clean = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &root_facts,
+                &root_inherited,
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence::EMPTY,
+            &[],
+        )
+        .expect("clean root");
+        assert!(std::ptr::eq(clean.descendant_style(), &clean.style));
 
-    let mut c_out = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[],
-            components: &[&child_sheet],
-            utilities: &[],
-            inline: &[],
-        },
-        &c_facts,
-        &parent_inherited,
-        Some(&p_out.style),
-        &full_env,
-    )
-    .expect("child resolve");
-    assert_ne!(
-        c_out.style.paint.stroke_width,
-        parent_inherited.stroke_width
-    );
-    assert_ne!(c_out.style.paint.fill, parent_inherited.fill);
-    assert_ne!(
-        c_out.style.props.font_feature_settings,
-        parent_inherited.font_feature_settings
-    );
+        // 1. 根节点并存旧类覆盖 Color/FontSize/LineHeight：本节点消费旧值，后代严格等价于干净根节点（含 FULL_CASCADE color_exact）。
+        let with_legacy = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &root_facts,
+                &root_inherited,
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                color: Some([220, 38, 38, 255]),
+                font_size_unscaled: Some(24.0),
+                line_height: Some(2.25),
+                ..LegacyCoexistence::EMPTY
+            },
+            &[],
+        )
+        .expect("legacy root");
+        assert_eq!(with_legacy.style.text.color, ColorRgba([220, 38, 38, 255]));
+        assert_eq!(with_legacy.style.text.font_size, FixedPx::from_px_i32(24));
+        assert!(!std::ptr::eq(
+            with_legacy.descendant_style(),
+            &with_legacy.style
+        ));
+        assert_eq!(
+            Inherited::from_parent(with_legacy.descendant_style()),
+            Inherited::from_parent(clean.descendant_style()),
+            "root descendant Inherited must match clean resolve bit-for-bit"
+        );
 
-    // 穷举遍历全部继承属性（含简写与全部物理继承长手），验证无遗漏且不触发 debug_assert。
-    let mut all_inherited = WrittenProperties::EMPTY;
-    for &prop in StandardProperty::ALL {
-        if prop.is_inherited() {
-            all_inherited.insert(prop);
-        }
+        // 2. 孤立旧通道根节点即使声明与默认值同值的 `FontSize(16)`，也不得折叠掉 Pass 2，
+        //    确保 `written_inherited` 与 `root_font_size_px` 均与干净根节点一致。
+        let same_val_iso = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &root_facts,
+                &root_inherited,
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                isolate_typed_inline: true,
+                ..LegacyCoexistence::EMPTY
+            },
+            &[InlineDecl::new(Property::FontSize, StyleValue::Points(16))],
+        )
+        .expect("same-value isolated root");
+        assert!(
+            same_val_iso
+                .written_explicit
+                .contains(StandardProperty::FontSize)
+        );
+        let iso_desc_inherited = Inherited::from_parent(same_val_iso.descendant_style());
+        assert_eq!(
+            iso_desc_inherited.written_inherited(),
+            WrittenProperties::EMPTY
+        );
+        assert_eq!(iso_desc_inherited.root_font_size_px, None);
+        assert_eq!(iso_desc_inherited.root_line_height_px, None);
+        assert_eq!(
+            iso_desc_inherited,
+            Inherited::from_parent(clean.descendant_style())
+        );
+
+        // 3. 暗色配色根节点 + 非继承旧类 `color`：后代继承深色 `CanvasText` 而非旧色
+        //    （`CURRENT` 通过环境 `color_scheme = Dark`，`FULL_CASCADE` 通过规则 `color-scheme: dark`）。
+        let (dark_env, dark_set) = if matrix == CapabilityMatrix::CURRENT {
+            let mut dark_env = env.clone();
+            dark_env.color_scheme = ColorSchemePref::Dark;
+            dark_env.system_colors = SystemColorPalette::dark();
+            (dark_env, StyleSet::EMPTY)
+        } else {
+            let dark_scheme_sheet = CompiledSheet::parse_css(".r { color-scheme: dark; }", matrix)
+                .expect("dark scheme");
+            (env.clone(), style_set_from_sheet(dark_scheme_sheet))
+        };
+        let dark_root_inherited = Inherited::root(&dark_env);
+        let clean_dark = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                dark_set,
+                &root_facts,
+                &dark_root_inherited,
+                &dark_env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence::EMPTY,
+            &[],
+        )
+        .expect("clean dark root");
+        let legacy_dark = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                dark_set,
+                &root_facts,
+                &dark_root_inherited,
+                &dark_env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                color: Some([255, 0, 0, 255]),
+                ..LegacyCoexistence::EMPTY
+            },
+            &[],
+        )
+        .expect("legacy dark root");
+        assert_eq!(legacy_dark.style.text.color, ColorRgba([255, 0, 0, 255]));
+        assert_eq!(
+            Inherited::from_parent(legacy_dark.descendant_style()),
+            Inherited::from_parent(clean_dark.descendant_style())
+        );
+        assert_eq!(legacy_dark.descendant_style().text.color, ColorRgba::WHITE);
     }
-    c_out
-        .style
-        .restore_inherited_fields(&parent_inherited, &full_env, all_inherited);
-    let restored_inherited = Inherited::from_parent(&c_out.style);
-    assert_eq!(restored_inherited.color, parent_inherited.color);
-    assert_eq!(restored_inherited.color_css, parent_inherited.color_css);
+}
+
+#[test]
+fn non_root_standalone_preserves_inherited_color_and_never_fabricates_root_metrics() {
+    // 1. 暗色环境非根独立节点（`facts.is_root() == false`, `from_parent == false`）：
+    //    `descendant_style` 保持 `inherited.color`（不误用根节点暗色 `CanvasText`）。
+    let mut dark_env = Environment::new();
+    dark_env.color_scheme = ColorSchemePref::Dark;
+    dark_env.system_colors = SystemColorPalette::dark();
+    let root_inherited = Inherited::root(&dark_env);
+    let non_root_facts = Facts::standalone(NodeFacts::new("view"));
+
+    let plain_dark = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &non_root_facts,
+            &root_inherited,
+            &dark_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("plain dark non-root");
+    let legacy_dark = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &non_root_facts,
+            &root_inherited,
+            &dark_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            color: Some([255, 0, 0, 255]),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("legacy dark non-root");
     assert_eq!(
-        restored_inherited.color_system,
-        parent_inherited.color_system
-    );
-    assert_eq!(restored_inherited.color_exact, parent_inherited.color_exact);
-    assert_eq!(restored_inherited.direction, parent_inherited.direction);
-    assert_eq!(restored_inherited.font_family, parent_inherited.font_family);
-    assert_eq!(restored_inherited.font_size, parent_inherited.font_size);
-    assert_eq!(restored_inherited.font_weight, parent_inherited.font_weight);
-    assert_eq!(
-        restored_inherited.font_weight_exact,
-        parent_inherited.font_weight_exact
-    );
-    assert_eq!(restored_inherited.font_style, parent_inherited.font_style);
-    assert_eq!(
-        restored_inherited.font_stretch,
-        parent_inherited.font_stretch
-    );
-    assert_eq!(
-        restored_inherited.font_variant_caps,
-        parent_inherited.font_variant_caps
-    );
-    assert_eq!(
-        restored_inherited.font_variant_numeric,
-        parent_inherited.font_variant_numeric
-    );
-    assert_eq!(
-        restored_inherited.font_feature_settings,
-        parent_inherited.font_feature_settings
-    );
-    assert_eq!(
-        restored_inherited.font_variation_settings,
-        parent_inherited.font_variation_settings
-    );
-    assert_eq!(restored_inherited.line_height, parent_inherited.line_height);
-    assert_eq!(
-        restored_inherited.line_height_exact,
-        parent_inherited.line_height_exact
+        legacy_dark.descendant_style().text.color,
+        plain_dark.style.text.color
     );
     assert_eq!(
-        restored_inherited.letter_spacing,
-        parent_inherited.letter_spacing
-    );
-    assert_eq!(
-        restored_inherited.word_spacing,
-        parent_inherited.word_spacing
-    );
-    assert_eq!(restored_inherited.text_align, parent_inherited.text_align);
-    assert_eq!(restored_inherited.text_indent, parent_inherited.text_indent);
-    assert_eq!(
-        restored_inherited.text_transform,
-        parent_inherited.text_transform
-    );
-    assert_eq!(restored_inherited.text_shadow, parent_inherited.text_shadow);
-    assert_eq!(
-        restored_inherited.text_wrap_mode,
-        parent_inherited.text_wrap_mode
-    );
-    assert_eq!(
-        restored_inherited.text_wrap_style,
-        parent_inherited.text_wrap_style
-    );
-    assert_eq!(
-        restored_inherited.white_space_collapse,
-        parent_inherited.white_space_collapse
-    );
-    assert_eq!(restored_inherited.word_break, parent_inherited.word_break);
-    assert_eq!(
-        restored_inherited.overflow_wrap,
-        parent_inherited.overflow_wrap
-    );
-    assert_eq!(restored_inherited.hyphens, parent_inherited.hyphens);
-    assert_eq!(restored_inherited.tab_size, parent_inherited.tab_size);
-    assert_eq!(
-        restored_inherited.font_smoothing,
-        parent_inherited.font_smoothing
-    );
-    assert_eq!(
-        restored_inherited.text_underline_offset,
-        parent_inherited.text_underline_offset
-    );
-    assert_eq!(restored_inherited.visibility, parent_inherited.visibility);
-    assert_eq!(restored_inherited.cursor, parent_inherited.cursor);
-    assert_eq!(
-        restored_inherited.pointer_events,
-        parent_inherited.pointer_events
-    );
-    assert_eq!(
-        restored_inherited.forced_color_adjust,
-        parent_inherited.forced_color_adjust
-    );
-    assert_eq!(
-        restored_inherited.color_scheme,
-        parent_inherited.color_scheme
-    );
-    assert_eq!(
-        restored_inherited.accent_color,
-        parent_inherited.accent_color
-    );
-    assert_eq!(restored_inherited.caret_color, parent_inherited.caret_color);
-    assert_eq!(restored_inherited.fill, parent_inherited.fill);
-    assert_eq!(restored_inherited.stroke, parent_inherited.stroke);
-    assert_eq!(
-        restored_inherited.stroke_width,
-        parent_inherited.stroke_width
-    );
-    assert_eq!(
-        restored_inherited.image_rendering,
-        parent_inherited.image_rendering
-    );
-    assert_eq!(
-        restored_inherited.scrollbar_color,
-        parent_inherited.scrollbar_color
-    );
-    assert_eq!(
-        restored_inherited.list_style_type,
-        parent_inherited.list_style_type
-    );
-    assert_eq!(
-        restored_inherited.list_style_position,
-        parent_inherited.list_style_position
-    );
-    assert_eq!(restored_inherited.user_select, parent_inherited.user_select);
-    assert_eq!(
-        restored_inherited.inherited_text_overrides,
-        parent_inherited.inherited_text_overrides
-    );
-    assert_eq!(
-        restored_inherited.inherited_system_colors,
-        parent_inherited.inherited_system_colors
-    );
-    assert_eq!(
-        restored_inherited.inherited_current_color_exprs,
-        parent_inherited.inherited_current_color_exprs
+        Inherited::from_parent(legacy_dark.descendant_style()),
+        Inherited::from_parent(plain_dark.descendant_style())
     );
 
-    // 单独传入 `Fill` 与根节点 `{Color, ColorScheme}`：先恢复 `ColorScheme` 再重算 `CanvasText`。
-    let env = Environment::new();
-    let light_root = Inherited::root(&env);
-    let mut style = ComputedStyle::initial();
-    style.paint.fill = Some(ColorRgba::WHITE);
-    style.props.color_scheme = Some(Arc::from("dark"));
-    style.text.color = ColorRgba([255, 0, 0, 255]);
-    let mut mask = WrittenProperties::EMPTY;
-    mask.insert(StandardProperty::Fill);
-    mask.insert(StandardProperty::Color);
-    mask.insert(StandardProperty::ColorScheme);
-    style.restore_inherited_fields(&light_root, &env, mask);
-    assert_eq!(style.paint.fill, light_root.fill);
-    assert_eq!(style.props.color_scheme, None);
+    // 2. 自定义 `Inherited::root` 颜色的非根独立节点：保留自定义继承色。
+    let light_env = Environment::new();
+    let mut custom_inherited = Inherited::root(&light_env);
+    custom_inherited.color = ColorRgba([10, 20, 30, 255]);
+    let custom_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &non_root_facts,
+            &custom_inherited,
+            &light_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            color: Some([255, 0, 0, 255]),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("custom inherited");
     assert_eq!(
-        style.text.color,
-        ColorRgba([0, 0, 0, 255]),
-        "root Color must recompute CanvasText after ColorScheme is restored to light"
+        custom_out.descendant_style().text.color,
+        ColorRgba([10, 20, 30, 255])
     );
 
-    // 传入继承简写 `Font` 时展开还原其长手及根 `root_font_size_px` / `root_line_height_px`。
-    let mut root_tree = ElementTree::new();
-    let root_id = root_tree
-        .add_node(None, NodeFacts::new("view"))
-        .expect("root");
-    let root_facts = Facts::in_tree(Arc::new(root_tree), root_id);
-    let root_fs_sheet = CompiledSheet::parse_css(
-        "view { font-size: 24px; line-height: 2; }",
+    // 3. 带容器的 `CURRENT` 与 `FULL_CASCADE` 非根独立节点：不伪造 `root_line_height_px`。
+    let cq_sheet = CompiledSheet::parse_css(
+        ".c { container-type: inline-size; line-height: 2; }",
         CapabilityMatrix::CURRENT,
     )
-    .expect("root fs sheet");
-    let mut root_out = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[],
-            components: &[&root_fs_sheet],
-            utilities: &[],
-            inline: &[],
-        },
-        &root_facts,
-        &light_root,
-        None,
-        &env,
+    .expect("cq sheet");
+    let cq_set = style_set_from_sheet(cq_sheet);
+    let cq_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
+    let cq_root = Inherited::root(&light_env);
+    let cq_plain = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            cq_set,
+            &cq_facts,
+            &cq_root,
+            &light_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
     )
-    .expect("root resolve");
-    assert!(
-        Inherited::from_parent(&root_out.style)
-            .root_font_size_px
-            .is_some()
+    .expect("cq plain");
+    let cq_legacy = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            cq_set,
+            &cq_facts,
+            &cq_root,
+            &light_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            font_size_unscaled: Some(24.0),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("cq legacy");
+    let cq_desc_inherited = Inherited::from_parent(cq_legacy.descendant_style());
+    assert_eq!(cq_desc_inherited.root_line_height_px, None);
+    assert_eq!(
+        cq_desc_inherited,
+        Inherited::from_parent(cq_plain.descendant_style())
     );
-    let mut font_shorthand_mask = WrittenProperties::EMPTY;
-    font_shorthand_mask.insert(StandardProperty::Font);
-    root_out
-        .style
-        .restore_inherited_fields(&light_root, &env, font_shorthand_mask);
-    let after_root_restore = Inherited::from_parent(&root_out.style);
-    assert_eq!(after_root_restore.font_size, light_root.font_size);
-    assert_eq!(after_root_restore.line_height, light_root.line_height);
-    assert_eq!(after_root_restore.root_font_size_px, None);
-    assert_eq!(after_root_restore.root_line_height_px, None);
+}
 
-    // `forced-colors: active` 下恢复 `Color` 同步清理/恢复 `unforced_color`，不向 `forced-color-adjust: none` 后代泄漏。
+#[test]
+fn current_color_paint_props_and_forced_colors_descendant_parity() {
+    let full_env = Environment::full_cascade();
+    let root_inherited = Inherited::root(&full_env);
+
+    // 1. 父级带 `currentColor` 的全部继承着色属性：子节点由旧类压制 `Components` `color` 时，
+    //    本节点消费旧色，后代传播样式按父级色重算并保留活的 `current_color_exprs`。
+    let parent_sheet = CompiledSheet::parse_css(
+        ".p {
+            color: rgb(255, 0, 0);
+            fill: currentColor;
+            stroke: currentColor;
+            caret-color: currentColor;
+            accent-color: currentColor;
+            text-shadow: 1px 2px currentColor;
+            scrollbar-color: currentColor transparent;
+            stroke-width: 2px;
+        }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parent paint sheet");
+    let child_defeated_sheet = CompiledSheet::parse_css(
+        ".c { color: rgb(128, 0, 128); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("child defeated sheet");
+    let p_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(parent_sheet),
+            &Facts::standalone(NodeFacts::new("div").with_class("p")),
+            &root_inherited,
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("parent resolve");
+    let parent_inherited = Inherited::from_parent(p_out.descendant_style());
+
+    let child_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
+    let clean_child = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &child_facts,
+            &parent_inherited,
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(p_out.descendant_style()),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("clean child");
+    let legacy_child = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(child_defeated_sheet),
+            &child_facts,
+            &parent_inherited,
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(p_out.descendant_style()),
+        LegacyCoexistence {
+            color: Some([0, 128, 0, 255]),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("legacy child");
+    assert_eq!(legacy_child.style.text.color, ColorRgba([0, 128, 0, 255]));
+    assert_eq!(
+        legacy_child.style.paint.fill,
+        Some(ColorRgba([0, 128, 0, 255]))
+    );
+    assert_eq!(
+        Inherited::from_parent(legacy_child.descendant_style()),
+        Inherited::from_parent(clean_child.descendant_style())
+    );
+    assert_eq!(
+        legacy_child.descendant_style().paint.fill,
+        Some(ColorRgba([255, 0, 0, 255]))
+    );
+
+    // 2. 子节点带有真实级联 `color: blue` 且孤立类型化 `IconStroke(6)`：
+    //    `descendant_style` 必须保持 `color: blue` 与 `fill: currentColor == blue`，同时将 `stroke_width` 还原为父级 `2px`。
+    let blue_sheet = CompiledSheet::parse_css(
+        ".b { color: rgb(0, 0, 255); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("blue sheet");
+    let blue_set = style_set_from_sheet(blue_sheet);
+    let blue_facts = Facts::standalone(NodeFacts::new("div").with_class("b"));
+    let blue_clean = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            blue_set,
+            &blue_facts,
+            &parent_inherited,
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(p_out.descendant_style()),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("blue clean");
+    let blue_iso = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            blue_set,
+            &blue_facts,
+            &parent_inherited,
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(p_out.descendant_style()),
+        LegacyCoexistence {
+            isolate_typed_inline: true,
+            ..LegacyCoexistence::EMPTY
+        },
+        &[InlineDecl::new(Property::IconStroke, StyleValue::Points(6))],
+    )
+    .expect("blue isolated stroke");
+    assert_eq!(
+        blue_iso.style.paint.stroke_width,
+        LengthPercentage::Px(FixedPx::from_px_i32(6))
+    );
+    assert_eq!(
+        blue_iso.descendant_style().paint.fill,
+        Some(ColorRgba([0, 0, 255, 255]))
+    );
+    assert_eq!(
+        blue_iso.descendant_style().paint.stroke_width,
+        LengthPercentage::Px(FixedPx::from_px_i32(2))
+    );
+    assert_eq!(
+        Inherited::from_parent(blue_iso.descendant_style()),
+        Inherited::from_parent(blue_clean.descendant_style())
+    );
+
+    // 3. `FULL_CASCADE` + `forced-colors: active` + 混合 `forced-color-adjust`：
+    //    `descendant_style` 与干净求值逐字段等价，且 `forced-color-adjust: none` 孙节点拿到祖父未强制色。
     let mut fc_env = Environment::full_cascade();
     fc_env.forced_colors = ForcedColorsPref::Active;
-    let fc_parent_sheet = CompiledSheet::parse_css(
-        ".fp { color: rgb(10, 20, 30); }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("fc parent");
-    let fc_mid_sheet = CompiledSheet::parse_css(
-        ".fm { color: rgb(220, 30, 40); }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("fc mid");
     let fc_root = Inherited::root(&fc_env);
-    let fp_out = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[],
-            components: &[&fc_parent_sheet],
-            utilities: &[],
-            inline: &[],
-        },
-        &Facts::standalone(NodeFacts::new("div").with_class("fp")),
-        &fc_root,
-        None,
-        &fc_env,
+    let gp_sheet = CompiledSheet::parse_css(
+        ".gp { color: rgb(10, 20, 30); forced-color-adjust: none; fill: rgb(11, 22, 33); }",
+        CapabilityMatrix::FULL_CASCADE,
     )
-    .expect("fp resolve");
-    let fp_inherited = Inherited::from_parent(&fp_out.style);
-    let mut fm_out = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[],
-            components: &[&fc_mid_sheet],
-            utilities: &[],
-            inline: &[],
-        },
-        &Facts::standalone(NodeFacts::new("div").with_class("fm")),
-        &fp_inherited,
-        Some(&fp_out.style),
-        &fc_env,
+    .expect("gp fc");
+    let mid_sheet = CompiledSheet::parse_css(
+        ".mid { forced-color-adjust: auto; }",
+        CapabilityMatrix::FULL_CASCADE,
     )
-    .expect("fm resolve");
-    let mut color_only = WrittenProperties::EMPTY;
-    color_only.insert(StandardProperty::Color);
-    fm_out
-        .style
-        .restore_inherited_fields(&fp_inherited, &fc_env, color_only);
-    let fm_inherited = Inherited::from_parent(&fm_out.style);
+    .expect("mid fc");
+    let gc_sheet = CompiledSheet::parse_css(
+        ".gc { forced-color-adjust: none; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("gc fc");
+
+    let gp_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(gp_sheet),
+            &Facts::standalone(NodeFacts::new("div").with_class("gp")),
+            &fc_root,
+            &fc_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("gp fc resolve");
+    let gp_inherited = Inherited::from_parent(gp_out.descendant_style());
+    let mid_set = style_set_from_sheet(mid_sheet);
+    let mid_facts = Facts::standalone(NodeFacts::new("div").with_class("mid"));
+    let mid_clean = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            mid_set,
+            &mid_facts,
+            &gp_inherited,
+            &fc_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(gp_out.descendant_style()),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("mid clean fc");
+    let mid_legacy = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            mid_set,
+            &mid_facts,
+            &gp_inherited,
+            &fc_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(gp_out.descendant_style()),
+        LegacyCoexistence {
+            color: Some([220, 30, 40, 255]),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("mid legacy fc");
     assert_eq!(
-        fm_inherited.unforced_color.as_ref().map(|u| u.0),
-        Some(ColorRgba([10, 20, 30, 255])),
-        "restoring Color under forced-colors must restore parent's unforced_color rather than leaking mid's color"
+        Inherited::from_parent(mid_legacy.descendant_style()),
+        Inherited::from_parent(mid_clean.descendant_style())
+    );
+    let gc_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(gc_sheet),
+            &Facts::standalone(NodeFacts::new("div").with_class("gc")),
+            &Inherited::from_parent(mid_legacy.descendant_style()),
+            &fc_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(mid_legacy.descendant_style()),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("gc fc resolve");
+    assert_eq!(
+        gc_out.style.text.color,
+        ColorRgba([10, 20, 30, 255]),
+        "forced-color-adjust: none grandchild must receive grandparent unforced color, not mid's legacy color"
+    );
+}
+
+#[test]
+fn defeated_shorthand_cycle_all_initial_fast_path_ptr_eq_and_cyclic_font_revert_attribution() {
+    let full_env = Environment::full_cascade();
+    let root_inherited = Inherited::root(&full_env);
+
+    // 1. 旧类 `FontSize` 击败 `Components` `font: var(--fs)/1.5 serif`（`--fs: 2em`）与 `all: initial`：
+    //    两趟均成功且 `FontFamily`/`LineHeight` 保持生效，仅 `FontSize` 被后代隔离。
+    let comp_sheet = CompiledSheet::parse_css(
+        "@property --fs { syntax: '<length>'; inherits: false; initial-value: 16px; }
+         .f { all: initial; --fs: 2em; font: var(--fs)/1.5 serif; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("comp font sheet");
+    let mut parent_inherited = Inherited::root(&full_env);
+    parent_inherited.font_size = FixedPx::from_px_i32(18);
+    let f_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(comp_sheet),
+            &Facts::standalone(NodeFacts::new("div").with_class("f")),
+            &parent_inherited,
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            font_size_unscaled: Some(26.0),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("defeated font shorthand resolve");
+    assert_eq!(f_out.style.text.font_size, FixedPx::from_px_i32(26));
+    assert_eq!(
+        f_out.descendant_style().text.font_size,
+        FixedPx::from_px_i32(18)
+    );
+    assert_eq!(
+        f_out.descendant_style().text.font_family,
+        f_out.style.text.font_family
+    );
+    assert_eq!(
+        f_out.descendant_style().text.line_height,
+        f_out.style.text.line_height
     );
 
-    // 循环 `font` 简写里 `line-height` 穿过 utilities `revert-layer` 时，不得污染 `FontSize` 的回滚掩码。
+    // 2. 非继承旧类/孤立内联（如边框宽度、不透明度）走零额外开销快路径，直接借用 `out.style`。
+    let cur_env = Environment::new();
+    let mut tree = ElementTree::new();
+    let root_id = tree.add_node(None, NodeFacts::new("view")).expect("root");
+    let root_facts = Facts::in_tree(Arc::new(tree), root_id);
+    let fast_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &root_facts,
+            &Inherited::root(&cur_env),
+            &cur_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            border_styles_solid: [Some(true); 4],
+            border_widths: [Some(2.0); 4],
+            isolate_typed_inline: true,
+            ..LegacyCoexistence::EMPTY
+        },
+        &[InlineDecl::new(
+            Property::Background,
+            StyleValue::Color(Color::Literal([1, 2, 3, 255])),
+        )],
+    )
+    .expect("fast path resolve");
+    assert!(
+        std::ptr::eq(fast_out.descendant_style(), &fast_out.style),
+        "non-inherited legacy/isolated properties must not trigger Pass 2 allocation"
+    );
+
+    // 3. 循环 `font` 简写里 `line-height` 穿过 utilities `revert-layer` 时，不得污染 `FontSize` 的回滚掩码。
     let base_sh = CompiledSheet::parse_css(
         "@property --lh { syntax: '<length>'; inherits: false; initial-value: 16px; }
          .cyc { --lh: 2lh; font: 20px/var(--lh) sans-serif; }",

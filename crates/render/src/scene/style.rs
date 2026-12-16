@@ -897,6 +897,7 @@ pub(super) fn resolve_style(
         outline_width: active_winners
             .contains(Property::OutlineWidth)
             .then_some(resolved.outline_width),
+        isolate_typed_inline: false,
     };
     Ok((style, resolved, cursor, active_winners, legacy_coexistence))
 }

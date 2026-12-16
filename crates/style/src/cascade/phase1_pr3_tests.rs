@@ -1409,13 +1409,23 @@ fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utiliti
     );
     assert_eq!(out_lh.style.text.line_height, inherited.line_height);
 
-    // 根节点仅命中非继承旧字号/行高时，不得改写供后代 `rlh` 使用的 `root_line_height_px`。
+    // 根节点仅命中非继承旧字号/行高时，本元素 `style` 消费旧值，而 `descendant_style()` 与干净根节点等价
+    // 且不得改写供后代 `rem`/`rlh` 使用的 `root_font_size_px`/`root_line_height_px`。
     let mut root_tree = ElementTree::new();
     let root_id = root_tree
         .add_node(None, NodeFacts::new("view"))
         .expect("root");
     let root_facts = Facts::in_tree(Arc::new(root_tree), root_id);
     let root_inherited = Inherited::root(&env);
+    let clean_root = super::resolve::resolve_layers_with_coexistence_inner(
+        &StyleLayers::default(),
+        super::LegacyCoexistence::EMPTY,
+        &root_facts,
+        &root_inherited,
+        None,
+        &env,
+    )
+    .expect("clean root");
     let root_out = super::resolve::resolve_layers_with_coexistence_inner(
         &StyleLayers::default(),
         super::LegacyCoexistence {
@@ -1429,19 +1439,23 @@ fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utiliti
         &env,
     )
     .expect("root legacy");
-    assert!(
-        root_out
-            .legacy_won_inherited
-            .contains(StandardProperty::FontSize)
+    assert_eq!(root_out.style.text.font_size, FixedPx::from_px_i32(24));
+    assert!(!std::ptr::eq(root_out.descendant_style(), &root_out.style));
+    let child_inherited = Inherited::from_parent(root_out.descendant_style());
+    assert_eq!(
+        child_inherited,
+        Inherited::from_parent(clean_root.descendant_style())
     );
-    assert!(
-        root_out
-            .legacy_won_inherited
-            .contains(StandardProperty::LineHeight)
+    assert_eq!(
+        child_inherited.root_font_size_px, None,
+        "non-inheriting legacy font-size on root must not pollute root_font_size_px"
     );
-    let child_inherited = Inherited::from_parent(&root_out.style);
     assert_eq!(
         child_inherited.root_line_height_px, None,
         "non-inheriting legacy font-size/line-height on root must not pollute root_line_height_px"
+    );
+    assert_eq!(
+        child_inherited.written_inherited(),
+        WrittenProperties::EMPTY
     );
 }

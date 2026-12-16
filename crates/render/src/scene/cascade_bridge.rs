@@ -67,7 +67,7 @@ pub(super) fn apply_cascade_overlay(
     parent_computed: Option<&ComputedStyle>,
     has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
-    legacy_coexistence: LegacyCoexistence,
+    mut legacy_coexistence: LegacyCoexistence,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -104,6 +104,12 @@ pub(super) fn apply_cascade_overlay(
     if let Some(parent) = parent_computed {
         input = input.with_parent_style(parent);
     }
+    // S01 并存隔离：仍在旧 `StyleList` 通道、未挂载任何新引擎规则表或原始 CSS `style="..."` 的既有元素，
+    // 其类型化 `style:*` 声明仅作用于本元素，由 `Resolve` 单源产出不泄漏的后代传播样式。
+    legacy_coexistence.isolate_typed_inline = !element.styles().is_empty()
+        && !element.style_set().has_compiled_sheets()
+        && !element.style_set().has_raw_inline_decls()
+        && !element.inline_decls().iter().any(|d| d.as_decl().is_some());
     let out = Resolve::run_with_coexistence(input, legacy_coexistence, element.inline_decls())
         .map_err(|err| SceneError::Layout {
             message: format!("style cascade failed for node {:?}: {err}", element.id()),
@@ -121,29 +127,12 @@ pub(super) fn apply_cascade_overlay(
             declared_cursor,
         );
     }
-    let mut computed = out.style;
-    // 并存期旧类投影胜出的继承属性仅作用于本元素的 `currentColor`/`em`/`lh` 求值，
-    // 缓存给后代前必须还原为真实继承输入，防止非继承旧类泄漏到子孙节点。
-    let mut restore_mask = out.legacy_won_inherited;
-    // S01 并存隔离：仍在旧 `StyleList` 通道、未挂载任何新引擎规则表或原始 CSS `style="..."` 的既有元素，
-    // 其类型化 `style:*` 声明只作用于自身，不向后代新增 `written_inherited` 或覆盖祖先继承值，
-    // 以与同元素的旧 `class` 非继承语义一致并守住既有黄金零漂移；
-    // 若上方已有新引擎祖先传入 `written_inherited`，则原样透传其继承值与掩码。
-    if !element.styles().is_empty()
-        && !element.style_set().has_compiled_sheets()
-        && !element.style_set().has_raw_inline_decls()
-        && !element.inline_decls().iter().any(|d| d.as_decl().is_some())
-    {
-        restore_mask = restore_mask.union(out.written_explicit.inherited_only());
-        computed.set_written_inherited(inherited.written_inherited());
-    }
-    if !restore_mask.is_empty() {
-        computed.restore_inherited_fields(&inherited, cascade_env, restore_mask);
-    }
+    let written = out.written;
+    let reverted_utilities_or_above = out.reverted_utilities_or_above;
     Ok(Some(CascadeOverlayResult {
-        computed,
-        written: out.written,
-        reverted_utilities_or_above: out.reverted_utilities_or_above,
+        computed: out.into_descendant_style(),
+        written,
+        reverted_utilities_or_above,
         cascade_transform,
     }))
 }
