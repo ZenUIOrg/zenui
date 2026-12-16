@@ -268,7 +268,8 @@ fn resolve_layers_core(
 
     // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
     let inline_ll = layer_table.inline_logical_layer();
-    let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline)?;
+    let lowered_inline =
+        super::legacy_inline::lower_inline_batch(layers.inline, env.theme_vars.as_ref())?;
     for (order, decl, is_legacy) in lowered_inline {
         if is_current {
             super::capability_resolve::check_compiled_decl_for_current(decl, is_legacy)?;

@@ -751,3 +751,343 @@ fn root_isolated_typed_inline_font_size_and_unstyled_root_zero_prop_alloc() {
         SizeValue::Length(LengthPercentage::Px(FixedPx::from_f64_px(19.2)))
     );
 }
+
+#[test]
+fn zenui_color_tokens_round_trip_with_css_var_helpers() {
+    use crate::theme::{ZENUI_COLOR_TOKENS, color_token_css_var, color_token_from_css_var};
+    use crate::token::{ColorToken, TokenId};
+
+    assert_eq!(ZENUI_COLOR_TOKENS.len(), ColorToken::tokens().count());
+    for &(token, var_name) in ZENUI_COLOR_TOKENS {
+        assert_eq!(color_token_css_var(token), var_name);
+        assert_eq!(color_token_from_css_var(var_name), Some(token));
+    }
+    for descriptor in ColorToken::tokens() {
+        let TokenId::Color(ct) = descriptor.id() else {
+            panic!("expected color token");
+        };
+        let var_name = color_token_css_var(ct);
+        assert_eq!(color_token_from_css_var(var_name), Some(ct));
+    }
+    assert_eq!(color_token_from_css_var("--color-red-500"), None);
+    assert_eq!(color_token_from_css_var("--not-a-color"), None);
+}
+
+#[test]
+fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inline() {
+    use std::sync::Arc;
+
+    use crate::theme::Theme;
+    use crate::token::{ColorToken, ShadowValue, TokenId, TokenValue};
+    use crate::{Color, Property, StyleValue};
+
+    use super::StyleLayers;
+    use super::facts::{ElementTree, PseudoStateFlags, ResolveError, ThemeVars};
+
+    // 1. `strict_theme_tokens: true` 下，ThemeVars 别名缺失根因沿 root -> child (fast_inherited_only)
+    //    -> grandchild 与含本地自定义属性的子节点完整传播；`inherits: false` 的 `@property` 不隐式泄漏，
+    //    仅显式 `inherit` 时传播根因。
+    {
+        let mut tv = ThemeVars::new();
+        tv.insert("--alias", "var(--ghost)").expect("alias");
+        tv.insert("--local-prop", "var(--ghost-local)")
+            .expect("local");
+        let mut env = Environment::full_cascade();
+        env.theme_vars = Arc::new(tv);
+        env.strict_theme_tokens = true;
+
+        let mut tree = ElementTree::new();
+        let root = tree
+            .add_node(
+                None,
+                NodeFacts::new("div").with_states(PseudoStateFlags::ROOT),
+            )
+            .expect("root");
+        let child = tree
+            .add_node(Some(root), NodeFacts::new("div").with_class("c"))
+            .expect("child");
+        let grandchild = tree
+            .add_node(Some(child), NodeFacts::new("div").with_class("g"))
+            .expect("grandchild");
+        let tree = Arc::new(tree);
+
+        let reg_sheet = CompiledSheet::parse_css(
+            "@property --local-prop { syntax: \"*\"; inherits: false; }",
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("reg");
+        let root_style = Resolve::resolve_layers(
+            &StyleLayers {
+                base: &[&reg_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::in_tree(Arc::clone(&tree), root),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect("root resolves without consuming broken aliases");
+
+        // 1a. 中间节点不消费，但须透传根因给孙节点（fast_inherited_only 路径）。
+        let pass_through = Resolve::resolve_layers(
+            &StyleLayers {
+                base: &[&reg_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::in_tree(Arc::clone(&tree), child),
+            &Inherited::from_parent(&root_style),
+            Some(&root_style),
+            &env,
+        )
+        .expect("pass-through child");
+
+        let consume_alias = CompiledSheet::parse_css(
+            ".g { width: var(--alias); }",
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("consume");
+        let err_gc = Resolve::resolve_layers(
+            &StyleLayers {
+                utilities: &[&consume_alias],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::in_tree(Arc::clone(&tree), grandchild),
+            &Inherited::from_parent(&pass_through),
+            Some(&pass_through),
+            &env,
+        )
+        .expect_err("grandchild must inherit missing cause of --alias");
+        assert!(
+            matches!(err_gc, ResolveError::MissingThemeToken { ref name } if name == "--ghost"),
+            "expected --ghost, got {err_gc:?}"
+        );
+
+        // 1b. 子节点含本地自定义属性（fast_inherited_only = false）仍须报错。
+        let child_with_local = CompiledSheet::parse_css(
+            ".c { --other: 1px; width: var(--alias); }",
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("child local");
+        let err_nonfast = Resolve::resolve_layers(
+            &StyleLayers {
+                utilities: &[&child_with_local],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::in_tree(Arc::clone(&tree), child),
+            &Inherited::from_parent(&root_style),
+            Some(&root_style),
+            &env,
+        )
+        .expect_err("non-fast child must inherit missing cause");
+        assert!(
+            matches!(err_nonfast, ResolveError::MissingThemeToken { ref name } if name == "--ghost"),
+            "expected --ghost, got {err_nonfast:?}"
+        );
+
+        // 1c. `inherits: false` 的 `--local-prop` 不隐式泄漏；显式 `--local-prop: inherit` 才传播。
+        let implicit_local = CompiledSheet::parse_css(
+            ".c { width: var(--local-prop); }",
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("implicit local");
+        let implicit_ok = Resolve::resolve_layers(
+            &StyleLayers {
+                base: &[&reg_sheet],
+                utilities: &[&implicit_local],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::in_tree(Arc::clone(&tree), child),
+            &Inherited::from_parent(&root_style),
+            Some(&root_style),
+            &env,
+        )
+        .expect("inherits:false property must not implicitly leak parent missing cause");
+        assert_eq!(implicit_ok.layout.width, SizeValue::Auto);
+
+        let explicit_local = CompiledSheet::parse_css(
+            ".c { --local-prop: inherit; width: var(--local-prop); }",
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("explicit local");
+        let err_explicit = Resolve::resolve_layers(
+            &StyleLayers {
+                base: &[&reg_sheet],
+                utilities: &[&explicit_local],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::in_tree(Arc::clone(&tree), child),
+            &Inherited::from_parent(&root_style),
+            Some(&root_style),
+            &env,
+        )
+        .expect_err("explicit inherit of inherits:false property must propagate missing cause");
+        assert!(
+            matches!(err_explicit, ResolveError::MissingThemeToken { ref name } if name == "--ghost-local"),
+            "expected --ghost-local, got {err_explicit:?}"
+        );
+    }
+
+    // 2. 不完整自定义主题下：类型化 inline `Color::Token` / `Color::TokenAlpha` / `StyleValue::Shadow`
+    //    不得被烘焙的 `light-dark(...)` 回退掩盖；`revert-layer` 与非根 `unset`/`inherit`/`revert`
+    //    也不得把 `missing_required` 静默转为 IACVT，但显式 `initial` 仍按作者失效保留 IACVT。
+    {
+        let mut theme = Theme::empty();
+        for descriptor in ColorToken::tokens() {
+            if !matches!(
+                descriptor.id(),
+                TokenId::Color(ColorToken::Success | ColorToken::Shadow)
+            ) {
+                theme
+                    .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+                    .expect("set color");
+            }
+        }
+        let mut env = Environment::new();
+        env.theme_vars = Arc::new(theme.to_cascade_theme_vars());
+        let facts = Facts::standalone(NodeFacts::new("view"));
+
+        for (inline, expected_var) in [
+            (
+                InlineDecl::new(
+                    Property::Background,
+                    StyleValue::Color(Color::Token(ColorToken::Success)),
+                ),
+                "--color-success",
+            ),
+            (
+                InlineDecl::new(
+                    Property::Background,
+                    StyleValue::Color(Color::TokenAlpha(ColorToken::Success, 50)),
+                ),
+                "--color-success",
+            ),
+            (
+                InlineDecl::new(
+                    Property::Shadow,
+                    StyleValue::Shadow(ShadowValue::new(0, 2, 4, 0, ColorToken::Shadow)),
+                ),
+                "--color-shadow",
+            ),
+        ] {
+            let err = Resolve::run_with_extra_inline(
+                ResolveInput::new(
+                    StyleSet::EMPTY,
+                    &facts,
+                    &Inherited::root(&env),
+                    &env,
+                    ThemeGeneration::INITIAL,
+                ),
+                &[inline],
+            )
+            .expect_err("typed inline missing token must fail");
+            assert!(
+                matches!(err, ResolveError::MissingThemeToken { ref name } if name == expected_var),
+                "expected {expected_var}, got {err:?}"
+            );
+        }
+
+        // `:root` 上的 `--color-success: revert-layer` 保留缺失根因（自身与子节点均报错），
+        // 而显式 `--color-success: initial` 按作者失效转为 IACVT。
+        let root_facts =
+            Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT));
+        let root_rev = Resolve::run_with_extra_inline(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &root_facts,
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            &InlineDecl::parse_css("--color-success: revert-layer", CapabilityMatrix::CURRENT)
+                .expect("rev-layer"),
+        )
+        .expect("root rev-layer without consumer");
+        let child_consume_err = Resolve::run_with_extra_inline(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &facts,
+                &Inherited::from_parent(&root_rev.style),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            &InlineDecl::parse_css(
+                "background-color: var(--color-success)",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("consume"),
+        )
+        .expect_err("child under root revert-layer must still report missing --color-success");
+        assert!(
+            matches!(
+                child_consume_err,
+                ResolveError::MissingThemeToken { ref name } if name == "--color-success"
+            ),
+            "expected --color-success, got {child_consume_err:?}"
+        );
+
+        let root_init = Resolve::run_with_extra_inline(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &root_facts,
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            &InlineDecl::parse_css("--color-success: initial", CapabilityMatrix::CURRENT)
+                .expect("init"),
+        )
+        .expect("root initial");
+        let child_after_init = Resolve::run_with_extra_inline(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &facts,
+                &Inherited::from_parent(&root_init.style),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            &InlineDecl::parse_css(
+                "background-color: var(--color-success)",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("consume"),
+        )
+        .expect("explicit author initial on parent keeps IACVT");
+        assert_eq!(
+            child_after_init.style.paint.background_color,
+            ColorRgba::TRANSPARENT
+        );
+
+        // 非根子节点上 `--color-success: unset` / `inherit` / `revert` / `revert-layer` 均不得吞错。
+        let clean_root = Resolve::run(ResolveInput::new(
+            StyleSet::EMPTY,
+            &root_facts,
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("clean root");
+        for kw in ["unset", "inherit", "revert", "revert-layer"] {
+            let decls = InlineDecl::parse_css(
+                &format!("--color-success: {kw}; background-color: var(--color-success)"),
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("kw");
+            let err = Resolve::run_with_extra_inline(
+                ResolveInput::new(
+                    StyleSet::EMPTY,
+                    &facts,
+                    &Inherited::from_parent(&clean_root),
+                    &env,
+                    ThemeGeneration::INITIAL,
+                )
+                .with_parent_style(&clean_root),
+                &decls,
+            )
+            .expect_err("non-root keyword fallback must not silence missing token");
+            assert!(
+                matches!(err, ResolveError::MissingThemeToken { ref name } if name == "--color-success"),
+                "kw={kw}: expected --color-success, got {err:?}"
+            );
+        }
+    }
+}

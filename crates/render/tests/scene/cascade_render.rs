@@ -4649,4 +4649,239 @@ fn incomplete_custom_theme_reports_missing_style_token_for_new_engine_classes() 
             Some(zenui::style::Color::Literal([0, 0, 0, 0]))
         );
     }
+
+    // 4. 静态宏路径新引擎 `class="bg-success/50"`、类型化 inline `style:background={Color::Token(Success)}`、
+    //    以及父级 `style="--color-success: revert-layer"` 下子节点消费均必须报 `MissingStyleToken(Success)`，
+    //    而父级显式 `style="--color-success: initial"` 保留作者 IACVT。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <view aria:label="static_alpha" class="bg-success/50" /> })
+            .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let node = snap.find_label("static_alpha").unwrap().id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view
+                    aria:label="typed_inline"
+                    class="p-[7px]"
+                    style:background={once(zenui::style::Color::Token(ColorToken::Success))}
+                />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let node = snap.find_label("typed_inline").unwrap().id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view aria:label="rev_parent" style="--color-success: revert-layer">
+                    <view aria:label="rev_child" class={once("bg-success")} />
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let child = snap.find_label("rev_child").unwrap().id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: child,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view aria:label="init_parent" style="--color-success: initial">
+                    <view aria:label="init_child" class={once("bg-success")} />
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+            .expect("explicit parent initial preserves IACVT");
+        let child = snap.find_label("init_child").unwrap().id();
+        assert_eq!(
+            scene.node(child).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([0, 0, 0, 0]))
+        );
+    }
+
+    // 5. 主题投影 `--shadow-sm` 引用缺失 `ColorToken::Shadow` 时，父→子→孙继承链（含 fast_inherited_only
+    //    与非 fast 本地变量路径）都必须报 `MissingStyleToken(Shadow)`，且局部覆写/回退/根覆写均正常通过。
+    {
+        use zenui::style::token::{ShadowToken, ShadowValue};
+
+        let mut shadow_theme = Theme::empty();
+        for descriptor in ColorToken::tokens() {
+            if descriptor.id() != TokenId::Color(ColorToken::Shadow) {
+                shadow_theme
+                    .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+                    .expect("set color");
+            }
+        }
+        shadow_theme
+            .set(
+                TokenId::Shadow(ShadowToken::Small),
+                TokenValue::Shadow(ShadowValue::new(0, 1, 2, 0, ColorToken::Shadow)),
+            )
+            .expect("set shadow.sm");
+        let shadow_env = SceneEnv::default().with_theme(shadow_theme);
+
+        // 5a. 孙节点（经过无声明父节点 fast_inherited_only 透传）消费 `var(--shadow-sm)`。
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view aria:label="root">
+                    <view aria:label="mid">
+                        <view aria:label="leaf" style="box-shadow: var(--shadow-sm)" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let leaf = snap.find_label("leaf").unwrap().id();
+        assert_eq!(
+            Scene::build_with(
+                &snap,
+                vp(400.0, 300.0),
+                &shadow_env,
+                &InteractionPaths::default()
+            )
+            .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: leaf,
+                token: TokenId::Color(ColorToken::Shadow),
+            }
+        );
+
+        // 5b. 子节点含本地自定义属性（非 fast_inherited_only）消费 `var(--shadow-sm)`。
+        let mut app2 = Runtime::new();
+        app2.mount(|| {
+            view! {
+                <view aria:label="root2">
+                    <view
+                        aria:label="child2"
+                        style="--x: var(--shadow-sm); box-shadow: var(--x)"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap2 = app2.presentation().expect("snap2");
+        let child2 = snap2.find_label("child2").unwrap().id();
+        assert_eq!(
+            Scene::build_with(
+                &snap2,
+                vp(400.0, 300.0),
+                &shadow_env,
+                &InteractionPaths::default()
+            )
+            .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: child2,
+                token: TokenId::Color(ColorToken::Shadow),
+            }
+        );
+
+        // 5c. 负控：子节点覆写 `--shadow-sm`、`var(--shadow-sm, fallback)`、以及根覆写 `--color-shadow` 均通过。
+        let mut app3 = Runtime::new();
+        app3.mount(|| {
+            view! {
+                <view aria:label="root3">
+                    <view
+                        aria:label="ov_shadow"
+                        style="--shadow-sm: 0px 2px 4px 0px rgb(10, 20, 30); box-shadow: var(--shadow-sm)"
+                    />
+                    <view
+                        aria:label="fb_shadow"
+                        style="box-shadow: var(--shadow-sm, 0px 2px 4px 0px rgb(40, 50, 60))"
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap3 = app3.presentation().expect("snap3");
+        let scene3 = Scene::build_with(
+            &snap3,
+            vp(400.0, 300.0),
+            &shadow_env,
+            &InteractionPaths::default(),
+        )
+        .expect("override and fallback shadow must succeed");
+        let ov3 = snap3.find_label("ov_shadow").unwrap().id();
+        let fb3 = snap3.find_label("fb_shadow").unwrap().id();
+        assert_eq!(
+            scene3
+                .node(ov3)
+                .unwrap()
+                .resolved_style()
+                .shadow()
+                .map(|s| s.color()),
+            Some([10, 20, 30, 255])
+        );
+        assert_eq!(
+            scene3
+                .node(fb3)
+                .unwrap()
+                .resolved_style()
+                .shadow()
+                .map(|s| s.color()),
+            Some([40, 50, 60, 255])
+        );
+
+        let mut app4 = Runtime::new();
+        app4.mount(|| {
+            view! {
+                <view aria:label="root4" style="--color-shadow: rgb(70, 80, 90)">
+                    <view aria:label="child4" style="box-shadow: var(--shadow-sm)" />
+                </view>
+            }
+        })
+        .expect("mount");
+        let snap4 = app4.presentation().expect("snap4");
+        let scene4 = Scene::build_with(
+            &snap4,
+            vp(400.0, 300.0),
+            &shadow_env,
+            &InteractionPaths::default(),
+        )
+        .expect("root --color-shadow override must satisfy inherited --shadow-sm");
+        let child4 = snap4.find_label("child4").unwrap().id();
+        assert_eq!(
+            scene4
+                .node(child4)
+                .unwrap()
+                .resolved_style()
+                .shadow()
+                .map(|s| s.color()),
+            Some([70, 80, 90, 255])
+        );
+    }
 }

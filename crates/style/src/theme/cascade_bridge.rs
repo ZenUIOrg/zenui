@@ -237,8 +237,10 @@ impl Theme {
     /// - 仅对自定义主题或相对内建默认值显式修改的非颜色令牌（圆角、字号、字重、行高、字距、阴影、
     ///   步进间距 `space.1`、标准过渡时长与缓动）投影对应 CSS 变量，避免未修改内建主题覆盖 Tailwind 4.3.5
     ///   默认档位；
-    /// - `BreakpointToken`（编译期 `@media`）、`BorderWidthToken`（字面量下沉）与完整 `theme!` API
-    ///   不在 S01 主题变量桥接范围内。
+    /// - `BreakpointToken`（编译期 `@media`）、`BorderWidthToken`（字面量下沉）、Tailwind 4.3.5
+    ///   编译期多层阴影工具类（`shadow-*` 按上游规则展开为 `--tw-shadow` 与 `--tw-shadow-color`；
+    ///   `--shadow-sm/md/lg` 供原始 `css!`/`style="..."` `var(--shadow-*)` 消费）与完整 `theme!` API
+    ///   不在 S01 主题变量重下沉范围内。
     pub fn apply_to_cascade_theme_vars(&self, vars: &mut ThemeVars) {
         let is_custom_or_modified = |id: TokenId| -> bool {
             match self.mode() {

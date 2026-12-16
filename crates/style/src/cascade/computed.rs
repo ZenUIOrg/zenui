@@ -1002,6 +1002,8 @@ pub struct Inherited {
     pub(crate) parent_attrs: Option<Arc<BTreeMap<String, String>>>,
     /// 沿树继承且携带 `attr()` 污点的自定义属性集合（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
+    /// 沿树继承的缺失主题令牌根因映射（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
+    pub(crate) missing_theme_causes: Option<Arc<BTreeMap<CustomPropId, String>>>,
     /// 父级 `justify-items` 若为 `legacy <left|center|right>`，沿继承链传播给后代的 `legacy` / 初始值。
     pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
     /// 区分真实父元素投影（`Inherited::from_parent`，`true`）与默认根主题继承基线（`Inherited::root`，`false`）。
@@ -1102,6 +1104,7 @@ impl Inherited {
             nearest_block_cq_h: None,
             parent_attrs: None,
             attr_tainted_custom: None,
+            missing_theme_causes: None,
             legacy_justify_items: None,
             from_parent: false,
             written_inherited: WrittenProperties::EMPTY,
@@ -1306,6 +1309,20 @@ impl Inherited {
                     .collect();
                 (!kept.is_empty()).then(|| Arc::new(kept))
             });
+        let missing_theme_causes = p_cssom
+            .and_then(|c| c.missing_theme_causes.as_ref())
+            .and_then(|map| {
+                let cp = custom_props.as_ref()?;
+                if map.keys().all(|id| cp.values.contains_key(id)) {
+                    return (!map.is_empty()).then(|| Arc::clone(map));
+                }
+                let kept: BTreeMap<CustomPropId, String> = map
+                    .iter()
+                    .filter(|(id, _)| cp.values.contains_key(id))
+                    .map(|(&id, cause)| (id, cause.clone()))
+                    .collect();
+                (!kept.is_empty()).then(|| Arc::new(kept))
+            });
         Self {
             color: parent.text.color,
             direction: parent.props.direction,
@@ -1382,6 +1399,7 @@ impl Inherited {
             nearest_block_cq_h,
             parent_attrs: p_prop.and_then(|p| p.container_attrs.clone()),
             attr_tainted_custom,
+            missing_theme_causes,
             legacy_justify_items: p_cssom.and_then(|c| c.legacy_justify_items),
             from_parent: true,
             written_inherited: parent.written_inherited(),

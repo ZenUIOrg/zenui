@@ -1458,6 +1458,7 @@ pub(crate) fn init_pass2_style_from_primary(
         cssom.font_size_custom_unscaled = None;
         cssom.unforced_color = None;
         cssom.attr_tainted_custom = None;
+        cssom.missing_theme_causes = None;
         retain_non_inherited_and_merge(
             &mut cssom.computed_text_overrides,
             inherited.inherited_text_overrides.as_ref(),

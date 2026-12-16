@@ -53,6 +53,8 @@ pub(crate) struct CssomExtras {
     pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 携带 `attr()` 污点的自定义属性集合。
     pub(crate) attr_tainted_custom: Option<Arc<BTreeSet<CustomPropId>>>,
+    /// 因缺失主题令牌而退化为 guaranteed-invalid 的自定义属性根因映射（完整主题为 `None`，热路径零开销）。
+    pub(crate) missing_theme_causes: Option<Arc<BTreeMap<CustomPropId, String>>>,
     /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态。
     pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
     /// `animation-duration` 是否被显式声明或继承。
@@ -79,6 +81,7 @@ impl CssomExtras {
             && self.system_color_props.is_none()
             && self.current_color_exprs.is_none()
             && self.attr_tainted_custom.is_none()
+            && self.missing_theme_causes.is_none()
             && self.legacy_justify_items.is_none()
             && !self.animation_duration_explicit
             && self.animation_duration_unresolved.is_none()

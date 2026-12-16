@@ -40,7 +40,7 @@
 - 动效：`motion.duration.instant`、`fast`、`normal`、`slow` 对应 0、100、200、300 毫秒；`motion.easing.standard`、`decelerate`、`accelerate` 是三条内建曲线。
 - z 层级：`z.base`、`z.raised`、`z.sticky`、`z.overlay`、`z.modal`、`z.toast`、`z.tooltip` 对应 0、10、20、30、40、50、60。
 - 滚动条宽度：`scrollbar.width.none`、`scrollbar.width.thin`、`scrollbar.width.default` 对应 0、4、8 逻辑点；`none` 只隐藏覆盖层，滚动仍可用。`scrollbar-none`、`scrollbar-thin`、`scrollbar-auto` 分别引用这三项。
-- 尺寸断点：`breakpoint.sm`、`breakpoint.md`、`breakpoint.lg`、`breakpoint.xl`、`breakpoint.3xl`、`breakpoint.4xl` 对应 640、768、1024、1280、1600、2000 逻辑点。class 的 `sm:`…`4xl:`、`h-sm:`…`h-4xl:`、`@sm:`…`@4xl:` 与 `@h-sm:`…`@h-4xl:` 按这些阈值做最小尺寸比较；主题覆盖阈值后，视口与 container 条件同时使用新值。
+- 尺寸断点：`breakpoint.sm`、`breakpoint.md`、`breakpoint.lg`、`breakpoint.xl`、`breakpoint.3xl`、`breakpoint.4xl` 对应 640、768、1024、1280、1600、2000 逻辑点。纯旧封闭词表 `ClassList` 路径的 `sm:`…`4xl:`、`h-sm:`…`h-4xl:`、`@sm:`…`@4xl:` 与 `@h-sm:`…`@h-4xl:` 按这些阈值做最小尺寸比较并随主题覆盖；新 CSS 级联路径（Tailwind 4.3.5）使用钉住的 Tailwind `--breakpoint-*`（`sm`…`2xl`）与 `--container-*`（`@3xs`…`@7xl`）刻度，S01 不从 `Theme` 运行期重下沉断点。
 - 不透明度：`opacity.25`、`opacity.50`、`opacity.75`、`opacity.100` 对应 25、50、75、100 百分比；`opacity-25/50/75/100` 分别引用这四项。
 - 绘制变换：`transform.translate-x.1/2`、`transform.translate-y.1/2`、`transform.scale.95/100/105`、`transform.rotate.90/180/270` 以定点分量存储对应的平移、缩放与旋转；class 的 `translate-*`、`scale-*`、`rotate-*` 分别引用这些 token。
 
@@ -269,15 +269,16 @@ gallery 的 themes 页渲染 24 个既有颜色角色，数据表页、高对比
 - inline 颜色用 `Color::Token(ColorToken)` 引用主题 token，场景构建时解析成 `Color::Literal`；`ColorRole` 及其调色板分派已移除，原先的 `TextDefault`、`TextMuted`、`Accent` 等分别迁移到 `color.foreground`、`color.muted-foreground`、`color.primary` 等 token。
 - 显式 `Color::Literal` 不经过主题或调色板，也不会被高对比度重映射。
 - `dark:` 条件仍由应用 `Appearance` 驱动，`ThemeMode` 不参与条件解析。
-- intrinsic 内建视觉的尺寸常量（控件默认边框宽度、复选框内缩与滚动条几何）属于渲染器常量，不在 class/token 词表内；class 的 `border-*`、`rounded-*`、间距与排版声明仍全部经过主题。
+- intrinsic 内建视觉的尺寸常量（控件默认边框宽度、复选框内缩与滚动条几何）属于渲染器常量，不在 class/token 词表内；纯旧封闭词表 `ClassList` 的 `border-*`、`rounded-*`、间距、阴影与排版声明全部经过主题。
+- **S01 新 CSS 级联 / Tailwind 4.3.5 路径的主题桥接边界**：新引擎允许 Tailwind 4.3.5 任意值（如 `bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]`）与标准 Tailwind 调色板/间距/圆角/字号/阴影/断点默认刻度；全部 52 个 ZenUI 语义颜色令牌（`ZENUI_COLOR_TOKENS`，`--color-*`）始终只从运行期 `Theme`（或作者 CSS 覆写/`var(..., fallback)`）解析、不烘焙浅色默认值，不完整自定义主题引用缺失语义色返回 `MissingStyleToken`。自定义或显式覆写的圆角、字号、字重、行高、字距、步进间距、动效与阴影（`--shadow-sm/md/lg` 供原始 `css!`/`style="..."` 的 `var(--shadow-*)` 消费）同样投影进级联 `ThemeVars`；`BreakpointToken`、`BorderWidthToken` 与 Tailwind 4.3.5 编译期多层 `shadow-*` 工具类沿用下沉期默认定义（完整 `theme!` 声明式主题桥留待后续阶段，见 [ADR-0076](../adr/0076-authoring-surfaces-and-css-text.md)）。
 
 旧的 `ColorRole` 与颜色 token 的对应关系：`Surface` → `color.surface`；`Control`、`ControlHover`、`ControlPressed` → `color.muted`、`color.muted-hover`、`color.muted-pressed`；`Accent`、`AccentHover`、`AccentPressed` → `color.primary`、`color.primary-hover`、`color.primary-pressed`；`Danger`、`DangerHover` → `color.destructive`、`color.destructive-hover`；`TextDefault`、`TextMuted`、`TextInverse`、`TextDisabled` → `color.foreground`、`color.muted-foreground`、`color.primary-foreground`、`color.disabled-foreground`；`BorderDefault`、`BorderAccent` → `color.border`、`color.primary`。
 
-class 词表是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]`、`text-[13px]` 这类字面值在展开期就是未知 token，不能绕过主题。
+旧封闭词表 API（`parse_class_literal` / `ClassList`）仍是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]`、`text-[13px]` 这类字面值在该 API 下是未知 token；在 `view!` 中它们自动路由到新 Tailwind 4.3.5 级联路径。
 
 ## 验证
 
-单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在展开期报错；`z-*` 映射到 `z.*` token、状态变体被拒绝、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不是 class utility；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
+单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在旧 `parse_class_literal` 下报错；`z-*` 映射到 `z.*` token、旧封闭词表路径拒绝状态变体、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不属于旧 `parse_class_literal` 词表（在 `view!` 中走新 Tailwind 4.3.5 级联路径）；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误；新级联路径消费不完整自定义主题缺失语义色（`bg-success`、`bg-success/50`、`var(--color-success)`、类型化 inline `Color::Token` 与继承的 `var(--shadow-*)`）同样返回 `MissingStyleToken`。
 
 主题测试另外固定：oklch 转换的读数（白、黑、无彩色、四个调色板读数、alpha 取整与超色域收敛）；shadcn 的 40 个颜色源值在浅色与深色主题下逐个转换成登记值；专有角色按派生规则复算；没有 shadcn 变量的角色保持原值；15 组正文角色与表面在浅色、深色与高对比度样本下达到 AA，三组低于 AA 的读数保持不变。
 

@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::InlineDecl;
-use super::facts::ResolveError;
+use super::facts::{ResolveError, ThemeVars};
 use super::property::{PropertyId, StandardProperty};
 use super::value::{CompactColor, CompactUnit, Decl, F32Bits, PreparedDecl, Value};
 
@@ -46,7 +46,7 @@ enum LoweredDecl {
 #[must_use]
 pub fn supports_typed_inline_decl(property: Property, raw_value: StyleValue) -> bool {
     unwrap_token(property, raw_value)
-        .and_then(|value| lower_legacy_pair(property, value))
+        .and_then(|value| lower_legacy_pair(property, value, None))
         .is_ok()
 }
 
@@ -61,7 +61,7 @@ pub fn lower_typed_inline_to_decls(
     important: bool,
 ) -> Result<Vec<Decl>, ResolveError> {
     let value = unwrap_token(property, raw_value)?;
-    let items = lower_legacy_pair(property, value)?;
+    let items = lower_legacy_pair(property, value, None)?;
     let mut staged = Vec::with_capacity(items.len());
     let mut prepared: Vec<PreparedDecl> = Vec::new();
     for item in items {
@@ -101,6 +101,7 @@ pub fn lower_typed_inline_to_decls(
 /// 将 `layers.inline` 全部声明（含统一 [`Decl`] 与旧类型化声明）降级为带单调顺序键与来源标志的级联 [`Decl`] 列表。
 pub(crate) fn lower_inline_batch(
     inline: &[InlineDecl],
+    theme_vars: &ThemeVars,
 ) -> Result<Vec<(u32, Decl, bool)>, ResolveError> {
     let mut staged = Vec::with_capacity(inline.len());
     let mut prepared: Vec<PreparedDecl> = Vec::new();
@@ -120,7 +121,7 @@ pub(crate) fn lower_inline_batch(
         let important = item.important();
         let value = unwrap_token(property, raw_value)?;
 
-        let lowered = lower_legacy_pair(property, value)?;
+        let lowered = lower_legacy_pair(property, value, Some(theme_vars))?;
         for (sub_idx, entry) in lowered.into_iter().enumerate() {
             let order = base_order.saturating_add(u32::try_from(sub_idx).unwrap_or(3));
             match entry {
@@ -235,21 +236,33 @@ fn length_decl(prop: StandardProperty, l: Length, non_negative: bool) -> Lowered
     }
 }
 
-fn color_decl(prop: StandardProperty, color: Color) -> LoweredDecl {
+fn color_decl(prop: StandardProperty, color: Color, theme_vars: Option<&ThemeVars>) -> LoweredDecl {
     match color {
         Color::Literal(rgba) => LoweredDecl::Inline(prop, Value::Color(CompactColor::Srgba(rgba))),
         Color::Token(_) | Color::TokenAlpha(_, _) => {
-            let (css, raw) = build_token_color_ast(color);
+            let (css, raw) = build_token_color_ast(color, theme_vars);
             LoweredDecl::Ast { prop, css, raw }
         }
     }
 }
 
-fn build_token_color_ast(color: Color) -> (CssValue, String) {
+fn build_token_color_ast(color: Color, theme_vars: Option<&ThemeVars>) -> (CssValue, String) {
     match color {
         Color::Literal(rgba) => (CssValue::Color(CssColor::Hex(rgba)), format_rgba_css(rgba)),
         Color::Token(ct) => {
             let var_name = color_token_css_var(ct);
+            // 不完整自定义主题已登记缺失该语义色时，不生成 `light-dark(...)` 回退，
+            // 让无作者覆写的消费点按契约返回 `MissingThemeToken` → `SceneError::MissingStyleToken`；
+            // 空 `ThemeVars` 独立求值环境仍保留 `light-dark(...)` 跟随元素级 `color-scheme`。
+            if theme_vars.is_some_and(|tv| tv.is_missing_required(var_name)) {
+                let raw = format!("var({var_name})");
+                let ast = CssValue::Var {
+                    name: var_name.to_owned(),
+                    fallback: None,
+                    fallback_raw: None,
+                };
+                return (ast, raw);
+            }
             let light = Theme::light().color(ct).unwrap_or([0, 0, 0, 255]);
             let dark = Theme::dark().color(ct).unwrap_or([0, 0, 0, 255]);
             let fb_raw = format!(
@@ -274,7 +287,7 @@ fn build_token_color_ast(color: Color) -> (CssValue, String) {
         }
         Color::TokenAlpha(ct, pct) => {
             let pct_clamped = pct.min(100);
-            let (base_ast, base_raw) = build_token_color_ast(Color::Token(ct));
+            let (base_ast, base_raw) = build_token_color_ast(Color::Token(ct), theme_vars);
             let raw = format!("color-mix(in srgb, {base_raw} {pct_clamped}%, transparent)");
             let ast = CssValue::Color(CssColor::ColorMix {
                 space: ColorSpace::Srgb,
@@ -383,6 +396,7 @@ fn unwrap_token(property: Property, value: StyleValue) -> Result<StyleValue, Res
 fn lower_legacy_pair(
     property: Property,
     value: StyleValue,
+    theme_vars: Option<&ThemeVars>,
 ) -> Result<Vec<LoweredDecl>, ResolveError> {
     use StandardProperty as P;
     match (property, value) {
@@ -600,9 +614,15 @@ fn lower_legacy_pair(
             raw: "1 1 0px".to_owned(),
         }]),
         (Property::FlexShrink, StyleValue::Shrink) => Ok(vec![num_decl(P::FlexShrink, 0.0)]),
-        (Property::Background, StyleValue::Color(c)) => Ok(vec![color_decl(P::BackgroundColor, c)]),
-        (Property::TextColor, StyleValue::Color(c)) => Ok(vec![color_decl(P::Color, c)]),
-        (Property::BorderColor, StyleValue::Color(c)) => Ok(vec![color_decl(P::BorderColor, c)]),
+        (Property::Background, StyleValue::Color(c)) => {
+            Ok(vec![color_decl(P::BackgroundColor, c, theme_vars)])
+        }
+        (Property::TextColor, StyleValue::Color(c)) => {
+            Ok(vec![color_decl(P::Color, c, theme_vars)])
+        }
+        (Property::BorderColor, StyleValue::Color(c)) => {
+            Ok(vec![color_decl(P::BorderColor, c, theme_vars)])
+        }
         (Property::BorderWidth, StyleValue::Points(p)) => {
             Ok(vec![non_neg_px_decl(P::BorderWidth, p)])
         }
@@ -628,7 +648,9 @@ fn lower_legacy_pair(
         (Property::OutlineWidth, StyleValue::Points(p)) => {
             Ok(vec![non_neg_px_decl(P::OutlineWidth, p)])
         }
-        (Property::OutlineColor, StyleValue::Color(c)) => Ok(vec![color_decl(P::OutlineColor, c)]),
+        (Property::OutlineColor, StyleValue::Color(c)) => {
+            Ok(vec![color_decl(P::OutlineColor, c, theme_vars)])
+        }
         (Property::OutlineOffset, StyleValue::Points(p)) => Ok(vec![px_decl(P::OutlineOffset, p)]),
         (Property::Radius, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::BorderRadius, p)]),
         (Property::Radius, StyleValue::Radius(RadiusValue::Points(p))) => {
@@ -753,7 +775,8 @@ fn lower_legacy_pair(
             if sh.offset_x() == 0 && sh.offset_y() == 0 && sh.blur() == 0 && sh.spread() == 0 {
                 Ok(vec![ident_decl(P::BoxShadow, "none")])
             } else {
-                let (color_ast, color_raw) = build_token_color_ast(Color::Token(sh.color()));
+                let (color_ast, color_raw) =
+                    build_token_color_ast(Color::Token(sh.color()), theme_vars);
                 let ox = f64::from(sh.offset_x());
                 let oy = f64::from(sh.offset_y());
                 let blur = f64::from(sh.blur().max(0));

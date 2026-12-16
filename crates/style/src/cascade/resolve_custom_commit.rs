@@ -43,6 +43,15 @@ impl<'a> CustomResolver<'a> {
             return VarLookup::Missing(name.to_owned());
         };
         if self.fast_inherited_only {
+            if let Some(missing) = self
+                .inherited
+                .missing_theme_causes
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                && self.env.is_strict_missing_var(missing)
+            {
+                return VarLookup::Missing(missing.clone());
+            }
             return match self
                 .inherited
                 .custom_props
@@ -99,6 +108,11 @@ impl<'a> CustomResolver<'a> {
             {
                 style.cssom_mut().attr_tainted_custom = Some(Arc::clone(tainted));
             }
+            if let Some(ref causes) = self.inherited.missing_theme_causes
+                && !causes.is_empty()
+            {
+                style.cssom_mut().missing_theme_causes = Some(Arc::clone(causes));
+            }
             return;
         }
         let reuse_inherited_custom = !self.facts.is_root()
@@ -114,12 +128,18 @@ impl<'a> CustomResolver<'a> {
         let mut inherited_reg_map = BTreeMap::new();
         let mut custom_map = BTreeMap::new();
         let mut tainted_set = BTreeSet::new();
+        let mut missing_map = BTreeMap::new();
         for (&id, state) in &self.states {
             let SlotState::Done(val) = state else {
                 continue;
             };
             if matches!(val, CustomPropValue::Valid(_)) && self.attr_tainted.contains(&id) {
                 tainted_set.insert(id);
+            }
+            if let Some(cause) = self.missing_theme_causes.get(&id)
+                && (self.prop_defs.contains_key(&id) || !self.sheet_default_only.contains(&id))
+            {
+                missing_map.insert(id, cause.clone());
             }
             if let Some(def) = self.prop_defs.get(&id) {
                 reg_map.insert(id, val.clone());
@@ -158,6 +178,13 @@ impl<'a> CustomResolver<'a> {
         }
         if !tainted_set.is_empty() {
             style.cssom_mut().attr_tainted_custom = Some(Arc::new(tainted_set));
+        }
+        if !missing_map.is_empty() {
+            let arc = match self.inherited.missing_theme_causes.as_ref() {
+                Some(inherited) if inherited.as_ref() == &missing_map => Arc::clone(inherited),
+                _ => Arc::new(missing_map),
+            };
+            style.cssom_mut().missing_theme_causes = Some(arc);
         }
     }
 }

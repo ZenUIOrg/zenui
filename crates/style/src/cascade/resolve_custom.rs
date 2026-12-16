@@ -708,7 +708,15 @@ impl<'a> CustomResolver<'a> {
                 return Ok(());
             }
             self.winning_source_raw.remove(&id);
-            SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
+            let val = self.resolve_initial_value(id, def.as_ref());
+            if !reverted_past_author
+                && matches!(val, CustomPropValue::GuaranteedInvalid)
+                && !is_typed_registration(def.as_ref())
+                && self.env.theme_vars.is_missing_required(id.as_str())
+            {
+                self.missing_theme_causes.insert(id, id.as_str().to_owned());
+            }
+            SlotState::Done(val)
         } else {
             self.winner_layers.remove(&id);
             self.set_winner_trace(id, None, false);
@@ -1362,6 +1370,15 @@ impl<'a> CustomResolver<'a> {
                 .and_then(|c| c.attr_tainted_custom.as_ref())
                 .is_some_and(|set| set.contains(&id));
             self.set_attr_tainted(id, parent_tainted);
+            if let Some(cause) = parent
+                .cssom()
+                .and_then(|c| c.missing_theme_causes.as_ref())
+                .and_then(|m| m.get(&id))
+            {
+                self.missing_theme_causes.insert(id, cause.clone());
+            } else {
+                self.missing_theme_causes.remove(&id);
+            }
             return Ok(val.clone());
         }
         if let Some(ref inherited_props) = self.inherited.custom_props
@@ -1374,12 +1391,29 @@ impl<'a> CustomResolver<'a> {
                 .as_ref()
                 .is_some_and(|set| set.contains(&id));
             self.set_attr_tainted(id, inherited_tainted);
+            if let Some(cause) = self
+                .inherited
+                .missing_theme_causes
+                .as_ref()
+                .and_then(|m| m.get(&id))
+            {
+                self.missing_theme_causes.insert(id, cause.clone());
+            } else {
+                self.missing_theme_causes.remove(&id);
+            }
             return Ok(val.clone());
         }
         if !self.inherited.from_parent && self.env.theme_vars.get(id).is_some() {
             return self.resolve_theme_var_fallback(id, def, override_calc, override_color);
         }
-        Ok(self.resolve_initial_value(id, def))
+        let val = self.resolve_initial_value(id, def);
+        if matches!(val, CustomPropValue::GuaranteedInvalid)
+            && !is_typed_registration(def)
+            && self.env.theme_vars.is_missing_required(id.as_str())
+        {
+            self.missing_theme_causes.insert(id, id.as_str().to_owned());
+        }
+        Ok(val)
     }
 
     pub(super) fn resolve_unset_value(

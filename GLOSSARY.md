@@ -482,7 +482,7 @@ _Avoid_: css class, utility string
 _Avoid_: pseudo-class, selector, media query
 
 **Size condition**:
-class 中的视口或 container 尺寸条件：`sm:`…`4xl:` 与 `h-sm:`…`h-4xl:` 查询视口逻辑宽高，`@sm:`…`@4xl:` 与 `@h-sm:`…`@h-4xl:` 查询最近声明容器的内容盒；阈值来自 `breakpoint.*` token，按最小尺寸比较。container 条件需要显式 `container`/`container-size` 祖先，在场景构建期做一次有界第二次布局；第二次布局后仍不稳定是显式循环错误。尺寸条件只改变样式与几何，不改变 Node ID、快照、焦点或业务状态。
+S01 旧封闭词表 `ClassList` 通道中的视口或 container 尺寸条件：`sm:`…`4xl:` 与 `h-sm:`…`h-4xl:` 查询视口逻辑宽高，`@sm:`…`@4xl:` 与 `@h-sm:`…`@h-4xl:` 查询最近声明容器的内容盒；阈值来自 `breakpoint.*` token，按最小尺寸比较（新 CSS 级联通道对应标准的 `@media`/`@container` 与 Tailwind 4.3.5 `--breakpoint-*`/`--container-*` 变体）。container 条件需要显式无条件容器祖先（旧通道 `container`/`container-size` 或新通道 `@container`/`@container-size`），在场景构建期做一次有界第二次布局；第二次布局后仍不稳定是显式循环错误。尺寸条件只改变样式与几何，不改变 Node ID、快照、焦点或业务状态。
 _Avoid_: media query, breakpoint listener, resize signal
 
 **Focus ring**:
