@@ -17,9 +17,9 @@ use zenui_css::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
-use super::computed::{ComputedStyle, ContainerTypeVal, Inherited};
+use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
-use super::facts::{ContainerTypeFact, Environment, Facts, ResolveError};
+use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::{conditions_active, match_selector_list};
 use super::matcher_conditions::{document_conditions_active, resolve_container_unit_basis_opt};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
@@ -45,11 +45,11 @@ use super::sheet::{
     StyleLayers,
 };
 use super::shorthand::{
-    ExpandedDecl, canonical_physical_prop, expand_shorthand_after_var, expand_to_physical,
-    serialize_css_value_raw,
+    ExpandedDecl, expand_shorthand_after_var, expand_to_physical, serialize_css_value_raw,
 };
 use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::{Decl, css_value_contains_attr, css_value_contains_var};
+pub use super::written::{PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties};
 use super::{Importance, Origin};
 
 /// `var()` 嵌套展开最大深度（防止指数级展开 DoS）。
@@ -63,72 +63,6 @@ pub(crate) const MAX_SUBST_STEPS: usize = 4_096;
 
 /// 单元素自定义属性槽位累计最大字节数（1 MiB，防止大批量 64 KB 自定义属性放大单元素内存）。
 pub(crate) const MAX_ELEMENT_CUSTOM_PROP_BYTES: usize = 1_048_576;
-
-/// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PropertyTrace {
-    /// 规范计算值字符串。
-    pub value: String,
-    /// 级联胜出规则的来源标签（如 Tailwind 类名或 `None`）。
-    pub winner: Option<String>,
-    /// 所有命中且写入该属性的规则标签集合（按字典序去重）。
-    pub matched: Vec<String>,
-    /// 胜出声明是否在计算值阶段触发了 IACVT 回退。
-    pub invalid_at_computed_value_time: bool,
-}
-
-/// 一次完整 resolve 的追踪输出（[`ComputedStyle`] + 命中规则特异性 + 逐属性决胜记录）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolveTrace {
-    /// 最终定点、`Eq` 计算样式。
-    pub style: ComputedStyle,
-    /// 每个已命中规则标签对应的最高实际命中特异性（用于核对语料 `specificity` 字段）。
-    pub matched_specificity: BTreeMap<String, CascadeSpecificity>,
-    /// 逐标准属性与自定义属性的追踪记录（键为规范 CSS 属性名）。
-    pub properties: BTreeMap<String, PropertyTrace>,
-}
-
-impl ResolveTrace {
-    /// 读取指定 CSS 长手属性（物理长手、方向逻辑属性或 `--*` 自定义属性）的规范计算值字符串。
-    ///
-    /// 若该属性本次未由任何规则写入，标准物理/逻辑长手返回其从 [`ComputedStyle`] 派生的
-    /// 初始或继承计算值；简写属性与未命中的自定义属性返回空串 `""`。
-    pub fn computed_value(&self, property: &str) -> String {
-        if let Some(entry) = self.properties.get(property) {
-            return entry.value.clone();
-        }
-        match PropertyId::lookup_existing(property) {
-            Some(PropertyId::Standard(std_prop)) => {
-                if std_prop.is_rejected_in_full_cascade() {
-                    return String::new();
-                }
-                let target = canonical_physical_prop(std_prop, self.style.props.direction);
-                if target != std_prop
-                    && let Some(entry) = self.properties.get(target.css_name())
-                {
-                    return entry.value.clone();
-                }
-                format_computed_property_default(target, &self.style, None)
-            }
-            Some(PropertyId::Custom(cid)) => {
-                if let Some(ref slots) = self.style.slots
-                    && let Some(val) = slots.values.get(&cid)
-                {
-                    return zenui_css::lexer::trim_css_ascii_ws(val.as_valid().unwrap_or(""))
-                        .to_owned();
-                }
-                if let Some(ref custom) = self.style.custom
-                    && let Some(val) = custom.values.get(&cid)
-                {
-                    return zenui_css::lexer::trim_css_ascii_ws(val.as_valid().unwrap_or(""))
-                        .to_owned();
-                }
-                String::new()
-            }
-            None => String::new(),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct RawCandidate {
@@ -154,9 +88,25 @@ pub(crate) fn resolve_layers_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ComputedStyle, ResolveError> {
-    let trace =
-        resolve_layers_with_trace_inner(layers, facts, inherited, parent_style, env, false)?;
+    let (trace, _, _) = resolve_layers_core(layers, facts, inherited, parent_style, env, false)?;
     Ok(trace.style)
+}
+
+/// 不带追踪信息但返回写入属性掩码的求值入口（供 S01 渲染桥精确叠加作者/继承属性）。
+pub(crate) fn resolve_layers_with_written_inner(
+    layers: &StyleLayers<'_>,
+    facts: &Facts,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+    env: &Environment,
+) -> Result<ResolveOutput, ResolveError> {
+    let (trace, written, written_explicit) =
+        resolve_layers_core(layers, facts, inherited, parent_style, env, false)?;
+    Ok(ResolveOutput {
+        style: trace.style,
+        written,
+        written_explicit,
+    })
 }
 
 /// 带完整追踪信息的求值入口（供诊断工具与语料核对测试使用）。
@@ -168,6 +118,19 @@ pub(crate) fn resolve_layers_with_trace_inner(
     env: &Environment,
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
+    let (trace, _, _) =
+        resolve_layers_core(layers, facts, inherited, parent_style, env, record_trace)?;
+    Ok(trace)
+}
+
+fn resolve_layers_core(
+    layers: &StyleLayers<'_>,
+    facts: &Facts,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+    env: &Environment,
+    record_trace: bool,
+) -> Result<(ResolveTrace, WrittenProperties, WrittenProperties), ResolveError> {
     // `CURRENT` 档位下在构层与规则匹配前对全部未审核样式表执行 fail-closed 准入检查。
     let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if is_current {
@@ -252,16 +215,40 @@ pub(crate) fn resolve_layers_with_trace_inner(
     }
 
     // 阶段 2：求值自定义属性（确定性活跃依赖图 + Tarjan SCC 循环检测 + 记号级 `var()`/`attr()` 代换）。
-    let mut custom_state =
-        CustomResolver::new(&prop_defs, &raw_custom, facts, inherited, parent_style, env);
+    let mut sheet_theme_defaults: BTreeMap<CustomPropId, &str> = BTreeMap::new();
+    for sheet in layers
+        .base
+        .iter()
+        .chain(layers.components)
+        .chain(layers.utilities)
+    {
+        for (id, val) in sheet.data.theme_defaults.iter() {
+            sheet_theme_defaults.insert(*id, val.as_ref());
+        }
+    }
+    let mut custom_state = CustomResolver::new(
+        &prop_defs,
+        &raw_custom,
+        &sheet_theme_defaults,
+        facts,
+        inherited,
+        parent_style,
+        env,
+    );
     custom_state.resolve_all()?;
 
     // 阶段 3：求值 `direction`（独立于 `all` 简写，可使用 `var()` 与 `inherit`）。
+    let mut written = inherited.written_inherited;
+    let mut written_explicit = WrittenProperties::EMPTY;
     let direction_cands: Vec<RawCandidate> = raw_standard
         .iter()
         .filter(|c| c.decl.property == PropertyId::Standard(StandardProperty::Direction))
         .cloned()
         .collect();
+    if !direction_cands.is_empty() {
+        written.insert(StandardProperty::Direction);
+        written_explicit.insert(StandardProperty::Direction);
+    }
     let (resolved_dir, dir_trace) = resolve_direction(
         &direction_cands,
         &custom_state,
@@ -349,8 +336,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         calc: base_calc_ctx,
     };
     let mut cyclic_shorthand_keys: BTreeSet<CascadeKey> = BTreeSet::new();
-    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
-        eval_physical_slot(
+    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust)
+        && eval_physical_slot(
             StandardProperty::ForcedColorAdjust,
             cands,
             &mut style,
@@ -367,10 +354,13 @@ pub(crate) fn resolve_layers_with_trace_inner(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )?;
+        )?
+    {
+        written.insert(StandardProperty::ForcedColorAdjust);
+        written_explicit.insert(StandardProperty::ForcedColorAdjust);
     }
-    if let Some(cands) = physical_slots.get(&StandardProperty::ColorScheme) {
-        eval_physical_slot(
+    if let Some(cands) = physical_slots.get(&StandardProperty::ColorScheme)
+        && eval_physical_slot(
             StandardProperty::ColorScheme,
             cands,
             &mut style,
@@ -387,7 +377,10 @@ pub(crate) fn resolve_layers_with_trace_inner(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )?;
+        )?
+    {
+        written.insert(StandardProperty::ColorScheme);
+        written_explicit.insert(StandardProperty::ColorScheme);
     }
     if env.forced_colors == ForcedColorsPref::Active
         && style.props.forced_color_adjust == ForcedColorAdjust::Auto
@@ -499,36 +492,38 @@ pub(crate) fn resolve_layers_with_trace_inner(
                     },
                 );
             }
-        } else {
-            eval_physical_slot(
-                StandardProperty::FontSize,
-                cands,
-                &mut style,
-                &custom_state,
-                &font_size_ctx,
-                &color_ctx_for_font,
-                facts,
-                inherited,
-                parent_style,
-                env,
-                resolved_dir,
-                &cyclic_shorthand_keys,
-                &mut exact_colors,
-                &mut current_color_props,
-                &mut prop_traces,
-                record_trace,
-            )?;
+        } else if eval_physical_slot(
+            StandardProperty::FontSize,
+            cands,
+            &mut style,
+            &custom_state,
+            &font_size_ctx,
+            &color_ctx_for_font,
+            facts,
+            inherited,
+            parent_style,
+            env,
+            resolved_dir,
+            &cyclic_shorthand_keys,
+            &mut exact_colors,
+            &mut current_color_props,
+            &mut prop_traces,
+            record_trace,
+        )? {
+            written.insert(StandardProperty::FontSize);
+            written_explicit.insert(StandardProperty::FontSize);
         }
     }
 
     // 用当前元素最终 `font-size` 定稿仅依赖字号的 `@property`（`em`/`ex`/`ch`/`cap`/`ic`
     // 及 `:root` 下 `rem`/`rex`/`rch`/`rcap`/`ric`），供随后的 `line-height` 消费。
-    if facts.is_root() {
-        style.root_font_size_px.0 = Some(MathF64::from_f64(style.text.font_size.to_f64_px()));
+    if facts.is_root() && written_explicit.contains(StandardProperty::FontSize) {
+        style.prop_state_mut().root_font_size_px =
+            Some(MathF64::from_f64(style.text.font_size.to_f64_px()));
     }
     let final_root_fs_px = style
-        .root_font_size_px
-        .0
+        .prop_state()
+        .and_then(|p| p.root_font_size_px)
         .map_or(initial_root_fs_px, MathF64::to_f64);
     let post_fs_calc_ctx = CalcContext {
         root_font_size_px: final_root_fs_px,
@@ -587,7 +582,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         }
         if line_height_cyclic {
             style.text.line_height = inherited.line_height;
-            style.line_height_exact = inherited.line_height_exact;
+            style.set_line_height_exact(inherited.line_height_exact);
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -607,38 +602,39 @@ pub(crate) fn resolve_layers_with_trace_inner(
                     },
                 );
             }
-        } else {
-            eval_physical_slot(
-                StandardProperty::LineHeight,
-                cands,
-                &mut style,
-                &custom_state,
-                &line_height_ctx,
-                &color_ctx_for_lh,
-                facts,
-                inherited,
-                parent_style,
-                env,
-                resolved_dir,
-                &cyclic_shorthand_keys,
-                &mut exact_colors,
-                &mut current_color_props,
-                &mut prop_traces,
-                record_trace,
-            )?;
+        } else if eval_physical_slot(
+            StandardProperty::LineHeight,
+            cands,
+            &mut style,
+            &custom_state,
+            &line_height_ctx,
+            &color_ctx_for_lh,
+            facts,
+            inherited,
+            parent_style,
+            env,
+            resolved_dir,
+            &cyclic_shorthand_keys,
+            &mut exact_colors,
+            &mut current_color_props,
+            &mut prop_traces,
+            record_trace,
+        )? {
+            written.insert(StandardProperty::LineHeight);
+            written_explicit.insert(StandardProperty::LineHeight);
         }
     }
     let elem_lh_px = computed_line_height_px(
         style.text.line_height,
-        style.line_height_exact,
+        style.line_height_exact(),
         style.text.font_size.to_f64_px(),
     );
     if facts.is_root() {
-        style.root_line_height_px.0 = Some(MathF64::from_f64(elem_lh_px));
+        style.prop_state_mut().root_line_height_px = Some(MathF64::from_f64(elem_lh_px));
     }
     let final_root_lh_px = style
-        .root_line_height_px
-        .0
+        .prop_state()
+        .and_then(|p| p.root_line_height_px)
         .map_or(initial_root_lh_px, MathF64::to_f64);
 
     // 阶段 5c：用当前元素最终 `font-size` 与 `line-height` 完成含 `lh` 的延迟已注册 `@property` 绝对化。
@@ -671,9 +667,9 @@ pub(crate) fn resolve_layers_with_trace_inner(
         && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color
     {
         style.text.color = uc;
-        style.color_css = ucss.clone();
-        style.color_system = usys;
-        style.color_exact = uexact;
+        style.set_color_css(ucss.clone());
+        style.set_color_system(usys);
+        style.set_color_exact(uexact);
         evaluated_color_from_parts(
             uc,
             ucss.as_deref(),
@@ -699,8 +695,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         used_color_scheme,
         calc: elem_calc_ctx,
     };
-    if let Some(cands) = physical_slots.get(&StandardProperty::Color) {
-        eval_physical_slot(
+    if let Some(cands) = physical_slots.get(&StandardProperty::Color)
+        && eval_physical_slot(
             StandardProperty::Color,
             cands,
             &mut style,
@@ -717,7 +713,10 @@ pub(crate) fn resolve_layers_with_trace_inner(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )?;
+        )?
+    {
+        written.insert(StandardProperty::Color);
+        written_explicit.insert(StandardProperty::Color);
     }
     let color_inherited_from_parent = !exact_colors.contains_key(&StandardProperty::Color)
         || current_color_props.contains(&StandardProperty::Color);
@@ -726,19 +725,23 @@ pub(crate) fn resolve_layers_with_trace_inner(
         .copied()
         .unwrap_or(default_color_when_unmatched);
     if resolved_color.needs_exact_css_text() {
-        style.color_css = Some(Arc::from(resolved_color.to_css_string().as_str()));
+        style.set_color_css(Some(Arc::from(resolved_color.to_css_string().as_str())));
     } else {
-        style.color_css = None;
+        style.set_color_css(None);
     }
-    style.color_system = resolved_color.system_kind();
-    style.color_exact = Some(resolved_color.to_exact());
+    style.set_color_system(resolved_color.system_kind());
+    if !is_current || record_trace || resolved_color.needs_exact_css_text() {
+        style.set_color_exact(Some(resolved_color.to_exact()));
+    } else {
+        style.set_color_exact(None);
+    }
 
     // CSS 初始值：`border-color`、`text-decoration-color` 与 `outline-color` 默认取 `currentColor`。
     let cur_rgba = resolved_color.to_rgba8();
     style.paint.border_color = super::types::BoxEdges::all(cur_rgba);
     style.text.text_decoration_color = cur_rgba;
     style.paint.outline_color = cur_rgba;
-    if let Some(ccss) = style.color_css.clone() {
+    if let Some(ccss) = style.color_css().cloned() {
         for p in [
             StandardProperty::BorderTopColor,
             StandardProperty::BorderRightColor,
@@ -750,7 +753,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             style.set_text_override(p, Arc::clone(&ccss));
         }
     }
-    if let Some(sys) = style.color_system {
+    if let Some(sys) = style.color_system() {
         for p in [
             StandardProperty::BorderTopColor,
             StandardProperty::BorderRightColor,
@@ -802,7 +805,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         ) {
             continue;
         }
-        eval_physical_slot(
+        if eval_physical_slot(
             prop,
             cands,
             &mut style,
@@ -819,7 +822,10 @@ pub(crate) fn resolve_layers_with_trace_inner(
             &mut current_color_props,
             &mut prop_traces,
             record_trace,
-        )?;
+        )? {
+            written.insert(prop);
+            written_explicit.insert(prop);
+        }
     }
 
     // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛、`content` 伪元素规范化 + `forced-colors` 强制系统色）。
@@ -847,55 +853,26 @@ pub(crate) fn resolve_layers_with_trace_inner(
 
     // 写入自定义属性槽位与追踪表
     custom_state.commit_into_style(&mut style, &mut prop_traces, record_trace);
-    if facts.pseudo_element.is_none()
-        && let Some(subject) = facts.subject()
-    {
-        style.facts_container_type.0 = match subject.container_type {
-            ContainerTypeFact::Normal => ContainerTypeVal::Normal,
-            ContainerTypeFact::InlineSize => ContainerTypeVal::InlineSize,
-            ContainerTypeFact::Size => ContainerTypeVal::Size,
-        };
-        if !subject.container_names.is_empty() {
-            style.facts_container_names.0 = Some(Arc::from(subject.container_names.join(" ")));
-        }
-        style.container_type_explicit.0 =
-            physical_slots.contains_key(&StandardProperty::ContainerType);
-        style.container_name_explicit.0 =
-            physical_slots.contains_key(&StandardProperty::ContainerName);
-        style.outer_cq_w.0 = outer_cq_w;
-        style.outer_cq_h.0 = outer_cq_h;
-        style.facts_container_size.0 = subject.container_size;
-        style.facts_container_font.0 = subject
-            .container_font_size
-            .map(|fs| (fs, subject.container_line_height));
-        if subject.has_effective_attrs() {
-            style.container_attrs.0 = Some(Arc::new(subject.snapshot_attrs()));
-        }
-        if let super::facts::FactsInner::InTree { tree, node } = &facts.inner {
-            let tree_id = tree.instance_id();
-            let parent_id = tree.parent(*node);
-            let contiguous_from_parent = inherited.from_parent
-                && inherited.resolved_tree_id.0 == Some(tree_id)
-                && parent_id.is_some()
-                && inherited.resolved_parent_node_id.0 == parent_id;
-            style.resolved_node_id.0 = Some(*node);
-            style.resolved_tree_id.0 = Some(tree_id);
-            if contiguous_from_parent {
-                style.resolved_ancestor_root.0 = inherited.resolved_ancestor_root.0.or(Some(*node));
-            } else {
-                style.resolved_ancestor_root.0 = Some(*node);
-                // 仅在连续承接同一棵树时沿用已解析容器链；跨树快照（如布局测量后重建 `Arc<ElementTree>`）
-                // 或部分解析起点清空旧快照条目，使 `resolved_containers` 严格覆盖 `[resolved_ancestor_root ..= node]`。
-                style.ancestor_resolved_containers.0 = Default::default();
-            }
-        }
-    }
+    style.finalize_propagation_state(
+        facts,
+        inherited,
+        outer_cq_w,
+        outer_cq_h,
+        physical_slots.contains_key(&StandardProperty::ContainerType),
+        physical_slots.contains_key(&StandardProperty::ContainerName),
+        written.inherited_only(),
+        is_current,
+    );
 
-    Ok(ResolveTrace {
-        style,
-        matched_specificity,
-        properties: prop_traces,
-    })
+    Ok((
+        ResolveTrace {
+            style,
+            matched_specificity,
+            properties: prop_traces,
+        },
+        written,
+        written_explicit,
+    ))
 }
 
 fn collect_origin_properties(
@@ -1115,7 +1092,7 @@ fn eval_physical_slot(
     current_color_props: &mut BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
-) -> Result<(), ResolveError> {
+) -> Result<bool, ResolveError> {
     let mut matched: Vec<String> = if record_trace {
         let mut m: Vec<String> = cands.iter().filter_map(|c| c.label.clone()).collect();
         m.sort();
@@ -1288,7 +1265,7 @@ fn eval_physical_slot(
                 },
             );
         }
-        return Ok(());
+        return Ok(false);
     };
 
     let winner = &cands[idx];
@@ -1413,7 +1390,9 @@ fn eval_physical_slot(
                 } else if prop != StandardProperty::Color {
                     style.clear_system_color_prop(prop);
                 }
-                if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
+                if !(is_current && !record_trace)
+                    && !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight)
+                {
                     let typed_text = format_computed_property_typed(prop, style, None);
                     if outcome.css_text != typed_text {
                         style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
@@ -1487,5 +1466,5 @@ fn eval_physical_slot(
             },
         );
     }
-    Ok(())
+    Ok(!iacvt)
 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
-use super::calc_eval::{CalcContext, computed_line_height_px};
+use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, CustomPropValue, Inherited};
 use super::facts::{Environment, Facts, ResolveError};
@@ -32,7 +32,7 @@ pub(crate) use super::resolve_var::{
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::shorthand::serialize_css_value_raw;
-use super::types::{ColorSchemePref, MathF64};
+use super::types::ColorSchemePref;
 use super::value::Value;
 
 /// 仅非通用语法（`syntax != "*"`）的 `@property` 才在 IACVT 时回退至 `unset`/`initial-value`；
@@ -67,6 +67,8 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) inherited: &'a Inherited,
     pub(super) parent_style: Option<&'a ComputedStyle>,
     pub(super) env: &'a Environment,
+    sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
+    pub(super) sheet_default_only: BTreeSet<CustomPropId>,
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
     total_state_bytes: usize,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
@@ -99,6 +101,7 @@ impl<'a> CustomResolver<'a> {
     pub(crate) fn new(
         prop_defs: &'a BTreeMap<CustomPropId, RegisteredProperty>,
         raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
+        sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
         facts: &'a Facts,
         inherited: &'a Inherited,
         parent_style: Option<&'a ComputedStyle>,
@@ -112,6 +115,8 @@ impl<'a> CustomResolver<'a> {
         Self {
             prop_defs,
             raw_custom,
+            sheet_theme_defaults,
+            sheet_default_only: BTreeSet::new(),
             facts,
             inherited,
             parent_style,
@@ -186,6 +191,7 @@ impl<'a> CustomResolver<'a> {
                 all_ids.insert(id);
             }
         }
+        all_ids.extend(self.sheet_theme_defaults.keys().copied());
 
         // 1. 种子初始化：完成各自定义属性级联胜出选择、CSS-wide 关键字及不含 `var()` 的直接值。
         for id in all_ids {
@@ -661,7 +667,16 @@ impl<'a> CustomResolver<'a> {
             self.set_winner_trace(id, None, false);
             // 文档根元素直接拥有 `@layer theme { :root, :host { … } }` 最低层声明；
             // 仅当作者 `revert` 回退越过作者源（或无主题声明）时退回初始值，`revert-layer` 可回落至主题层。
-            if !reverted_past_author && let Some(theme_raw) = self.env.theme_vars.get(id) {
+            if !reverted_past_author
+                && let Some(theme_raw) = self
+                    .env
+                    .theme_vars
+                    .get(id)
+                    .or_else(|| self.sheet_theme_defaults.get(&id).copied())
+            {
+                if self.env.theme_vars.get(id).is_none() {
+                    self.sheet_default_only.insert(id);
+                }
                 self.seed_theme_raw(
                     id,
                     theme_raw.to_owned(),
@@ -679,6 +694,21 @@ impl<'a> CustomResolver<'a> {
             // 非根无作者声明时与 `unset` 走同一继承/虚拟根主题/初始值路径，杜绝直接与回退路径分裂。
             self.winning_source_raw.remove(&id);
             let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)?;
+            if matches!(val, CustomPropValue::GuaranteedInvalid)
+                && !reverted_past_author
+                && def.as_ref().is_none_or(|d| d.inherits)
+                && let Some(&sheet_raw) = self.sheet_theme_defaults.get(&id)
+            {
+                self.sheet_default_only.insert(id);
+                self.seed_theme_raw(
+                    id,
+                    sheet_raw.to_owned(),
+                    def.clone(),
+                    override_calc,
+                    override_color,
+                )?;
+                return Ok(());
+            }
             SlotState::Done(val)
         };
 
@@ -1296,8 +1326,8 @@ impl<'a> CustomResolver<'a> {
         {
             self.sync_inherited_font_size_unscaled(id, true);
             let parent_tainted = parent
-                .attr_tainted_custom
-                .as_ref()
+                .cssom()
+                .and_then(|c| c.attr_tainted_custom.as_ref())
                 .is_some_and(|set| set.contains(&id));
             self.set_attr_tainted(id, parent_tainted);
             return Ok(val.clone());
@@ -1333,54 +1363,6 @@ impl<'a> CustomResolver<'a> {
             return Ok(self.resolve_initial_value(id, Some(d)));
         }
         self.resolve_inherit_value(id, def, false, override_calc, override_color)
-    }
-
-    pub(super) fn default_typed_calc(&self) -> CalcContext {
-        let root_fs = self.inherited.root_font_size_px.map_or_else(
-            || self.env.scaled_root_font_size().to_f64_px(),
-            MathF64::to_f64,
-        );
-        let (cq_w, cq_h) = super::matcher_conditions::resolve_container_unit_basis(
-            self.facts,
-            self.inherited,
-            self.env,
-        );
-        CalcContext {
-            root_font_size_px: root_fs,
-            elem_font_size_px: self.inherited.font_size.to_f64_px(),
-            root_line_height_px: self
-                .inherited
-                .root_line_height_px
-                .map_or(root_fs * 1.2, MathF64::to_f64),
-            elem_line_height_px: computed_line_height_px(
-                self.inherited.line_height,
-                self.inherited.line_height_exact,
-                self.inherited.font_size.to_f64_px(),
-            ),
-            viewport_width_px: self.env.viewport_width.to_f64_px(),
-            viewport_height_px: self.env.viewport_height.to_f64_px(),
-            container_width_px: Some(cq_w),
-            container_height_px: Some(cq_h),
-            text_scale: self.env.text_scale.to_f64(),
-            scale_absolute_lengths: false,
-            percent_basis_px: None,
-        }
-    }
-
-    pub(super) fn default_typed_color(&self, calc: CalcContext) -> ColorEvalCtx {
-        let used_color_scheme = super::resolve_reset::compute_used_color_scheme(
-            self.inherited.color_scheme.as_deref(),
-            self.env.color_scheme,
-        );
-        ColorEvalCtx {
-            current_color: EvaluatedColor::from_rgba8(self.inherited.color),
-            system_colors: super::resolve_reset::effective_system_colors(
-                self.env,
-                used_color_scheme,
-            ),
-            used_color_scheme,
-            calc,
-        }
     }
 
     pub(crate) fn is_full_cascade(&self) -> bool {

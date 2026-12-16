@@ -35,6 +35,8 @@ mod color_spaces;
 pub mod computed;
 mod computed_ancestors;
 mod computed_enums;
+mod computed_extras;
+mod computed_typed;
 mod decl_validate;
 mod decl_validate_fn;
 mod deferred_math;
@@ -67,6 +69,7 @@ mod resolve_reset;
 mod resolve_theme;
 mod resolve_var;
 pub mod sheet;
+mod sheet_intern;
 mod shorthand;
 mod shorthand_bg_font;
 mod shorthand_expand;
@@ -75,35 +78,40 @@ pub mod types;
 pub mod value;
 mod value_encode;
 mod value_helpers;
+mod written;
 
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal,
-    BlendModeVal, BorderStyleVal, BoxShadowLayer, ClearVal, ComputedLineHeight, ComputedStyle,
-    ContainerTypeVal, CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects,
-    FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal, FontVariantCapsVal,
-    FontVariantNumericFlags, GridAutoFlowVal, GridTracks, HyphensVal, ImageRenderingVal, Inherited,
-    IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps, ObjectFitVal, OverflowVal,
-    OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal, PositionVal, RegisteredProps,
-    ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationLineFlags,
-    TextDecorationStyleVal, TextOverflowVal, TextShadowLayer, TextStyle, TextTransformVal,
-    TextWrapModeVal, TextWrapStyleVal, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
+    BlendModeVal, BorderStyleVal, BoxShadowLayer, BuiltinAnimationVal, ClearVal,
+    ComputedLineHeight, ComputedStyle, ContainerTypeVal, CursorVal, CustomPropValue, CustomProps,
+    DisplayVal, Effects, FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal,
+    FontVariantCapsVal, FontVariantNumericFlags, GridAutoFlowVal, GridLinePlacement,
+    GridRepeatCount, GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal,
+    ImageRenderingVal, Inherited, IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps,
+    ObjectFitVal, ObjectPositionVal, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle,
+    PointerEventsVal, PositionVal, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal,
+    TabSizeVal, TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal,
+    TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, Transform2dOp,
+    TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
     WordBreakVal, ZIndexVal,
 };
 pub use facts::{
     ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, NodeFacts, NodeId,
     PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
 };
+pub use legacy_inline::lower_typed_inline_to_decls;
 pub use property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, PropertyInternError,
     StandardProperty,
 };
-pub use resolve::{PropertyTrace, ResolveTrace};
+pub use resolve::{PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties};
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
     LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
     MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
-    SheetInternError, SheetParseError, SheetRef, StyleLayers,
+    SheetInternError, SheetParseError, SheetRef, StaticLoweredProperty, StaticLoweredRule,
+    StyleLayers,
 };
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,
@@ -484,6 +492,11 @@ impl ComposeInput {
         self
     }
 
+    /// 追加一张部件配方；`PartContext` 合并时把部件配方放进 components 原点。
+    pub fn push_recipe(&mut self, sheet: SheetRef) {
+        self.recipe.push(sheet);
+    }
+
     /// 追加一张作用域表；作用域传播用它给已建好的元素补上外层作用域。
     pub fn push_scope(&mut self, sheet: SheetRef) {
         self.scope.push(sheet);
@@ -492,6 +505,11 @@ impl ComposeInput {
     /// 追加一张调用方 class 表。
     pub fn push_caller(&mut self, sheet: SheetRef) {
         self.caller.push(sheet);
+    }
+
+    /// 追加一条静态 inline 声明。
+    pub fn push_inline(&mut self, declaration: InlineDecl) {
+        self.inline.push(declaration);
     }
 
     /// base 原点样式表，按追加顺序。
@@ -592,23 +610,25 @@ impl StyleSetParts {
             && self.inline.is_empty()
     }
 
-    /// 每个原点内按首次出现去重，顺序不变；inline 声明不去重。
+    /// 每个原点内按末次出现去重（保持级联「后者胜」覆盖顺序，如 `[A, B, A]` 归约为 `[B, A]`）；
+    /// inline 声明不去重。
     fn normalized(self) -> Self {
-        fn dedup(sheets: Vec<SheetRef>) -> Vec<SheetRef> {
-            let mut seen_set: std::collections::HashSet<SheetRef> =
+        fn dedup_keep_last(sheets: Vec<SheetRef>) -> Vec<SheetRef> {
+            let mut seen_ptrs: std::collections::HashSet<usize> =
                 std::collections::HashSet::with_capacity(sheets.len());
             let mut out: Vec<SheetRef> = Vec::with_capacity(sheets.len());
-            for sheet in sheets {
-                if seen_set.insert(sheet) {
+            for sheet in sheets.into_iter().rev() {
+                if seen_ptrs.insert(std::ptr::from_ref(sheet.sheet()) as usize) {
                     out.push(sheet);
                 }
             }
+            out.reverse();
             out
         }
         Self {
-            base: dedup(self.base),
-            components: dedup(self.components),
-            utilities: dedup(self.utilities),
+            base: dedup_keep_last(self.base),
+            components: dedup_keep_last(self.components),
+            utilities: dedup_keep_last(self.utilities),
             inline: self.inline,
         }
     }
@@ -684,6 +704,56 @@ impl StyleSet {
     /// 是否等于 [`StyleSet::EMPTY`]。
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// 是否包含至少一张含 `@container` 条件规则的已编译样式表。
+    pub fn has_container_queries(self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.with_parts(|parts| {
+            parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+                .any(|s| {
+                    s.sheet()
+                        .compiled_ref()
+                        .is_some_and(CompiledSheet::has_container_queries)
+                })
+        })
+    }
+
+    /// 是否包含至少一张已编译规则表（`base` / `components` / `utilities`，不含静态 inline 声明）。
+    pub fn has_compiled_sheets(self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.with_parts(|parts| {
+            parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+                .any(|s| s.sheet().is_compiled())
+        })
+    }
+
+    /// 是否包含至少一张已编译规则表（含 `scope_css` / 编译 class 表）或静态 inline 声明。
+    pub fn has_compiled_cascade(self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.with_parts(|parts| {
+            !parts.inline().is_empty()
+                || parts
+                    .base()
+                    .iter()
+                    .chain(parts.components())
+                    .chain(parts.utilities())
+                    .any(|s| s.sheet().is_compiled())
+        })
     }
 }
 
@@ -818,41 +888,70 @@ impl<'a> ResolveInput<'a> {
 }
 
 impl Resolve {
-    /// 按 [`StyleSet`] 借用内容执行 resolve 阶段（零 `StyleSetParts` 克隆）。
+    /// 按 [`StyleSet`] 借用内容执行 resolve 阶段（零 `StyleSetParts` 与 `CompiledSheet` 克隆）。
     ///
-    /// 仅参与级联的 [`CompiledSheet`] 会被求值；尚未编译为规则表的过渡态 [`Sheet`]
-    /// （如作用域令牌表与 class token 表）会被跳过。
+    /// 仅参与级联的已编译 [`Sheet`]（含 `scope_css` 与编译 class 表）会被求值；
+    /// 仅携带 token 占位而无编译规则的过渡态 [`Sheet`] 会被跳过。
     ///
     /// # Errors
     ///
     /// 严格主题模式下缺失主题 token、未登记字体族或求值超限时返回 [`ResolveError`]。
     pub fn run(input: ResolveInput<'_>) -> Result<ComputedStyle, ResolveError> {
+        Ok(Self::run_with_written(input)?.style)
+    }
+
+    /// 按 [`StyleSet`] 借用内容执行 resolve 并附加写入属性掩码（可附带节点动态 inline 声明）。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::run`]。
+    pub fn run_with_written(input: ResolveInput<'_>) -> Result<ResolveOutput, ResolveError> {
+        Self::run_with_extra_inline(input, &[])
+    }
+
+    /// 按 [`StyleSet`] 借用内容并叠加节点动态 `inline` 声明（落于 `StyleSet` 静态 inline 之后）
+    /// 执行 resolve，返回计算样式与写入属性掩码。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::run`]。
+    pub fn run_with_extra_inline(
+        input: ResolveInput<'_>,
+        extra_inline: &[InlineDecl],
+    ) -> Result<ResolveOutput, ResolveError> {
         input.style_set.with_parts(|parts| {
-            let base: Vec<CompiledSheet> = parts
+            let base_refs: Vec<&CompiledSheet> = parts
                 .base()
                 .iter()
-                .filter_map(|s| s.sheet().compiled())
+                .filter_map(|s| s.sheet().compiled_ref())
                 .collect();
-            let components: Vec<CompiledSheet> = parts
+            let comp_refs: Vec<&CompiledSheet> = parts
                 .components()
                 .iter()
-                .filter_map(|s| s.sheet().compiled())
+                .filter_map(|s| s.sheet().compiled_ref())
                 .collect();
-            let utilities: Vec<CompiledSheet> = parts
+            let util_refs: Vec<&CompiledSheet> = parts
                 .utilities()
                 .iter()
-                .filter_map(|s| s.sheet().compiled())
+                .filter_map(|s| s.sheet().compiled_ref())
                 .collect();
-            let base_refs: Vec<&CompiledSheet> = base.iter().collect();
-            let comp_refs: Vec<&CompiledSheet> = components.iter().collect();
-            let util_refs: Vec<&CompiledSheet> = utilities.iter().collect();
+            let combined_inline: std::borrow::Cow<'_, [InlineDecl]> = if extra_inline.is_empty() {
+                std::borrow::Cow::Borrowed(parts.inline())
+            } else if parts.inline().is_empty() {
+                std::borrow::Cow::Borrowed(extra_inline)
+            } else {
+                let mut merged = Vec::with_capacity(parts.inline().len() + extra_inline.len());
+                merged.extend_from_slice(parts.inline());
+                merged.extend_from_slice(extra_inline);
+                std::borrow::Cow::Owned(merged)
+            };
             let layers = StyleLayers {
                 base: &base_refs,
                 components: &comp_refs,
                 utilities: &util_refs,
-                inline: parts.inline(),
+                inline: &combined_inline,
             };
-            resolve::resolve_layers_inner(
+            resolve::resolve_layers_with_written_inner(
                 &layers,
                 input.facts,
                 input.inherited,
@@ -875,6 +974,27 @@ impl Resolve {
         environment: &Environment,
     ) -> Result<ComputedStyle, ResolveError> {
         resolve::resolve_layers_inner(layers, facts, inherited, parent_style, environment)
+    }
+
+    /// 直接对借用 [`StyleLayers`] 执行 resolve 并产出写入属性掩码。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::run`]。
+    pub fn resolve_layers_with_written(
+        layers: &StyleLayers<'_>,
+        facts: &Facts,
+        inherited: &Inherited,
+        parent_style: Option<&ComputedStyle>,
+        environment: &Environment,
+    ) -> Result<ResolveOutput, ResolveError> {
+        resolve::resolve_layers_with_written_inner(
+            layers,
+            facts,
+            inherited,
+            parent_style,
+            environment,
+        )
     }
 
     /// 直接对借用 [`StyleLayers`] 执行 resolve 并产出逐属性决胜与特异性追踪记录（供诊断与语料核对）。
@@ -934,6 +1054,8 @@ impl<'a> AnimateInput<'a> {
 mod capability_lowered_selector_tests;
 #[cfg(test)]
 mod capability_tests;
+#[cfg(test)]
+mod phase1_pr3_tests;
 #[cfg(test)]
 mod resolve_attr_color_vendor_tests;
 #[cfg(test)]

@@ -1,12 +1,19 @@
-//! 旧类型化 [`InlineDecl::new`]（[`Property`] + [`StyleValue`]）到统一 CSS 级联 [`Decl`] 的无损降级。
+//! 旧类型化 [`InlineDecl::new`]（[`Property`] + [`StyleValue`]）到统一 CSS 级联 [`Decl`] 的零解析直连降级。
 //!
-//! 遵循 ADR-0073：inline 类型化声明与原始 CSS 声明共享同一规则模型，按出现顺序与 `!important`
-//! 参与级联决胜；无 CSS 对应属性或类型不匹配的声明显式返回 [`ResolveError::UnsupportedInlineDecl`]，
-//! 不静默丢弃。
+//! 遵循 ADR-0073 与不变量 2（帧路径零 CSS 文本解析）：
+//! - 标量数值、长度、百分比、字面色与比例直接构造内联 `Copy` [`Decl`]（零堆分配、零 `VALUE_POOL` 锁）；
+//! - 关键字与复合值（网格轨道、阴影、变换、动效与主题色令牌）直接构造 [`CssValue`] 语法树，
+//!   完全不调用 `parse_inline_style`；
+//! - `Color::Token` / `Color::TokenAlpha` 发射 `var(--color-<slug>, light-dark(...))`（带透明度时包一层
+//!   `color-mix(in srgb, ...)`），既在 `Environment.theme_vars` 存在时遵循实时自定义/高对比度 [`Theme`]，
+//!   又在空主题环境下自动回退到跟随元素 `color-scheme` 的 `light-dark(...)`。
 
-use zenui_css::parser::parse_inline_style;
+use zenui_css::value::{
+    CalcConst, CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, ListSeparator, Unit,
+};
 
 use crate::theme::Theme;
+use crate::theme::cascade_bridge::{color_token_css_var, format_rgba_css};
 use crate::token::{RadiusValue, TokenId, TokenValue};
 use crate::{
     AlignSelf, BorderStyle, Color, ContainerType, Display, GridAutoFlow, GridSpan, GridTemplate,
@@ -16,11 +23,69 @@ use crate::{
 
 use super::InlineDecl;
 use super::facts::ResolveError;
-use super::value::{Decl, PreparedDecl};
+use super::property::{PropertyId, StandardProperty};
+use super::value::{CompactColor, CompactUnit, Decl, F32Bits, PreparedDecl, Value};
 
 enum StagedInline {
-    Direct(u32, Decl),
-    Legacy { order: u32, decl_idx: usize },
+    Direct(u32, Decl, bool),
+    Prepared { order: u32, decl_idx: usize },
+}
+
+enum LoweredDecl {
+    Inline(StandardProperty, Value),
+    Ast {
+        prop: StandardProperty,
+        css: CssValue,
+        raw: String,
+    },
+}
+
+/// 将单条类型化 `(Property, StyleValue, important)` 直接降级为统一级联 [`Decl`] 列表（零 CSS 文本解析）。
+///
+/// # Errors
+///
+/// 无 CSS 对应属性、值类型不匹配或驻留池满时返回 [`ResolveError`]。
+pub fn lower_typed_inline_to_decls(
+    property: Property,
+    raw_value: StyleValue,
+    important: bool,
+) -> Result<Vec<Decl>, ResolveError> {
+    let value = unwrap_token(property, raw_value)?;
+    let items = lower_legacy_pair(property, value)?;
+    let mut staged = Vec::with_capacity(items.len());
+    let mut prepared: Vec<PreparedDecl> = Vec::new();
+    for item in items {
+        match item {
+            LoweredDecl::Inline(prop, val) => {
+                staged.push(Ok(Decl {
+                    property: PropertyId::Standard(prop),
+                    value: val,
+                    important,
+                }));
+            }
+            LoweredDecl::Ast { prop, css, raw } => {
+                let idx = prepared.len();
+                let prep = Decl::prepare_from_parts(prop.css_name(), &css, &raw, important)
+                    .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+                prepared.push(prep);
+                staged.push(Err(idx));
+            }
+        }
+    }
+    let committed = if prepared.is_empty() {
+        Vec::new()
+    } else {
+        Decl::commit_prepared_batch(prepared, &[])
+            .map_err(|e| ResolveError::InternCapacity(e.to_string()))?
+            .0
+    };
+    Ok(staged
+        .into_iter()
+        .map(|entry| match entry {
+            Ok(decl) => decl,
+            Err(idx) => committed[idx],
+        })
+        .collect())
 }
 
 /// 将 `layers.inline` 全部声明（含统一 [`Decl`] 与旧类型化声明）降级为带单调顺序键与来源标志的级联 [`Decl`] 列表。
@@ -33,7 +98,7 @@ pub(crate) fn lower_inline_batch(
     for (idx, item) in inline.iter().enumerate() {
         let base_order = u32::try_from(idx).unwrap_or(u32::MAX / 4).saturating_mul(4);
         if let Some(decl) = item.as_decl() {
-            staged.push(StagedInline::Direct(base_order, decl));
+            staged.push(StagedInline::Direct(base_order, decl, false));
             continue;
         }
         let Some(property) = item.property() else {
@@ -45,23 +110,44 @@ pub(crate) fn lower_inline_batch(
         let important = item.important();
         let value = unwrap_token(property, raw_value)?;
 
-        let pairs = lower_legacy_pair(property, value)?;
-        for (sub_idx, (css_prop, css_val)) in pairs.into_iter().enumerate() {
-            let prep = prepare_single_decl(css_prop, &css_val, important, property)?;
-            let decl_idx = prepared.len();
-            prepared.push(prep);
+        let lowered = lower_legacy_pair(property, value)?;
+        for (sub_idx, entry) in lowered.into_iter().enumerate() {
             let order = base_order.saturating_add(u32::try_from(sub_idx).unwrap_or(3));
-            staged.push(StagedInline::Legacy { order, decl_idx });
+            match entry {
+                LoweredDecl::Inline(prop, val) => {
+                    staged.push(StagedInline::Direct(
+                        order,
+                        Decl {
+                            property: PropertyId::Standard(prop),
+                            value: val,
+                            important,
+                        },
+                        true,
+                    ));
+                }
+                LoweredDecl::Ast { prop, css, raw } => {
+                    let prep = Decl::prepare_from_parts(prop.css_name(), &css, &raw, important)
+                        .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+                    let decl_idx = prepared.len();
+                    prepared.push(prep);
+                    staged.push(StagedInline::Prepared { order, decl_idx });
+                }
+            }
         }
     }
 
-    let (committed, _) = Decl::commit_prepared_batch(prepared, &[])
-        .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+    let committed = if prepared.is_empty() {
+        Vec::new()
+    } else {
+        Decl::commit_prepared_batch(prepared, &[])
+            .map_err(|e| ResolveError::InternCapacity(e.to_string()))?
+            .0
+    };
     let mut out = Vec::with_capacity(staged.len());
     for entry in staged {
         match entry {
-            StagedInline::Direct(order, decl) => out.push((order, decl, false)),
-            StagedInline::Legacy { order, decl_idx } => {
+            StagedInline::Direct(order, decl, is_legacy) => out.push((order, decl, is_legacy)),
+            StagedInline::Prepared { order, decl_idx } => {
                 out.push((order, committed[decl_idx], true));
             }
         }
@@ -77,26 +163,128 @@ fn unsupported(property: Property, detail: impl Into<String>) -> ResolveError {
     }
 }
 
-fn prepare_single_decl(
-    css_prop: &str,
-    css_val: &str,
-    important: bool,
-    source_prop: Property,
-) -> Result<PreparedDecl, ResolveError> {
-    let text = if important {
-        format!("{css_prop}: {css_val} !important")
+fn px_decl(prop: StandardProperty, p: i32) -> LoweredDecl {
+    dim_decl(prop, f64::from(p), CompactUnit::Px, Unit::Px)
+}
+
+fn non_neg_px_decl(prop: StandardProperty, p: i32) -> LoweredDecl {
+    px_decl(prop, p.max(0))
+}
+
+fn dim_decl(prop: StandardProperty, value: f64, cunit: CompactUnit, unit: Unit) -> LoweredDecl {
+    if let Some(bits) = F32Bits::from_f64_exact(value) {
+        LoweredDecl::Inline(prop, Value::Dimension(bits, cunit))
     } else {
-        format!("{css_prop}: {css_val}")
-    };
-    let parsed = parse_inline_style(&text)
-        .map_err(|e| unsupported(source_prop, format!("failed to parse `{text}`: {e}")))?;
-    let [decl] = parsed.as_slice() else {
-        return Err(unsupported(
-            source_prop,
-            format!("expected single declaration for `{text}`"),
-        ));
-    };
-    Decl::prepare_from_parsed(decl).map_err(|e| ResolveError::InternCapacity(e.to_string()))
+        LoweredDecl::Ast {
+            prop,
+            css: CssValue::Dimension { value, unit },
+            raw: String::new(),
+        }
+    }
+}
+
+fn num_decl(prop: StandardProperty, value: f64) -> LoweredDecl {
+    if let Some(bits) = F32Bits::from_f64_exact(value) {
+        LoweredDecl::Inline(prop, Value::Number(bits))
+    } else {
+        LoweredDecl::Ast {
+            prop,
+            css: CssValue::Number(value),
+            raw: String::new(),
+        }
+    }
+}
+
+fn pct_decl(prop: StandardProperty, pct: f64) -> LoweredDecl {
+    if let Some(bits) = F32Bits::from_f64_exact(pct) {
+        LoweredDecl::Inline(prop, Value::Percentage(bits))
+    } else {
+        LoweredDecl::Ast {
+            prop,
+            css: CssValue::Percentage(pct),
+            raw: String::new(),
+        }
+    }
+}
+
+fn ident_decl(prop: StandardProperty, kw: &'static str) -> LoweredDecl {
+    LoweredDecl::Ast {
+        prop,
+        css: CssValue::Ident(kw.to_owned()),
+        raw: kw.to_owned(),
+    }
+}
+
+fn length_decl(prop: StandardProperty, l: Length, non_negative: bool) -> LoweredDecl {
+    let raw = f64::from(l.fixed()) / 64.0;
+    let v = if non_negative { raw.max(0.0) } else { raw };
+    match l.unit() {
+        LengthUnit::Points => dim_decl(prop, v, CompactUnit::Px, Unit::Px),
+        LengthUnit::Em => dim_decl(prop, v, CompactUnit::Em, Unit::Em),
+        LengthUnit::Percent => pct_decl(prop, v),
+    }
+}
+
+fn color_decl(prop: StandardProperty, color: Color) -> LoweredDecl {
+    match color {
+        Color::Literal(rgba) => LoweredDecl::Inline(prop, Value::Color(CompactColor::Srgba(rgba))),
+        Color::Token(_) | Color::TokenAlpha(_, _) => {
+            let (css, raw) = build_token_color_ast(color);
+            LoweredDecl::Ast { prop, css, raw }
+        }
+    }
+}
+
+fn build_token_color_ast(color: Color) -> (CssValue, String) {
+    match color {
+        Color::Literal(rgba) => (CssValue::Color(CssColor::Hex(rgba)), format_rgba_css(rgba)),
+        Color::Token(ct) => {
+            let var_name = color_token_css_var(ct);
+            let light = Theme::light().color(ct).unwrap_or([0, 0, 0, 255]);
+            let dark = Theme::dark().color(ct).unwrap_or([0, 0, 0, 255]);
+            let fb_raw = format!(
+                "light-dark({}, {})",
+                format_rgba_css(light),
+                format_rgba_css(dark)
+            );
+            let fb_ast = CssValue::Function {
+                name: "light-dark".to_owned(),
+                args: vec![
+                    CssValue::Color(CssColor::Hex(light)),
+                    CssValue::Color(CssColor::Hex(dark)),
+                ],
+            };
+            let raw = format!("var({var_name}, {fb_raw})");
+            let ast = CssValue::Var {
+                name: var_name.to_owned(),
+                fallback: Some(Box::new(fb_ast)),
+                fallback_raw: Some(fb_raw),
+            };
+            (ast, raw)
+        }
+        Color::TokenAlpha(ct, pct) => {
+            let pct_clamped = pct.min(100);
+            let (base_ast, base_raw) = build_token_color_ast(Color::Token(ct));
+            let raw = format!("color-mix(in srgb, {base_raw} {pct_clamped}%, transparent)");
+            let ast = CssValue::Color(CssColor::ColorMix {
+                space: ColorSpace::Srgb,
+                hue_method: None,
+                left: Box::new(ColorMixStop {
+                    color: base_ast,
+                    percentage: Some(CssValue::Percentage(f64::from(pct_clamped))),
+                }),
+                right: Box::new(ColorMixStop {
+                    color: CssValue::Color(CssColor::Named {
+                        name: "transparent",
+                        rgba: [0, 0, 0, 0],
+                        raw: None,
+                    }),
+                    percentage: None,
+                }),
+            });
+            (ast, raw)
+        }
+    }
 }
 
 fn unwrap_token(property: Property, value: StyleValue) -> Result<StyleValue, ResolveError> {
@@ -185,262 +373,335 @@ fn unwrap_token(property: Property, value: StyleValue) -> Result<StyleValue, Res
 fn lower_legacy_pair(
     property: Property,
     value: StyleValue,
-) -> Result<Vec<(&'static str, String)>, ResolveError> {
-    let px = |p: i32| format!("{p}px");
-    let non_neg_px = |p: i32| format!("{}px", p.max(0));
+) -> Result<Vec<LoweredDecl>, ResolveError> {
+    use StandardProperty as P;
     match (property, value) {
         (Property::PaddingX, StyleValue::Points(p)) => Ok(vec![
-            ("padding-left", non_neg_px(p)),
-            ("padding-right", non_neg_px(p)),
+            non_neg_px_decl(P::PaddingLeft, p),
+            non_neg_px_decl(P::PaddingRight, p),
         ]),
         (Property::PaddingY, StyleValue::Points(p)) => Ok(vec![
-            ("padding-top", non_neg_px(p)),
-            ("padding-bottom", non_neg_px(p)),
+            non_neg_px_decl(P::PaddingTop, p),
+            non_neg_px_decl(P::PaddingBottom, p),
         ]),
-        (Property::PaddingTop, StyleValue::Points(p)) => Ok(vec![("padding-top", non_neg_px(p))]),
+        (Property::PaddingTop, StyleValue::Points(p)) => {
+            Ok(vec![non_neg_px_decl(P::PaddingTop, p)])
+        }
         (Property::PaddingRight, StyleValue::Points(p)) => {
-            Ok(vec![("padding-right", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::PaddingRight, p)])
         }
         (Property::PaddingBottom, StyleValue::Points(p)) => {
-            Ok(vec![("padding-bottom", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::PaddingBottom, p)])
         }
-        (Property::PaddingLeft, StyleValue::Points(p)) => Ok(vec![("padding-left", non_neg_px(p))]),
-        (Property::Gap, StyleValue::Points(p)) => Ok(vec![("gap", non_neg_px(p))]),
-        (Property::RowGap, StyleValue::Points(p)) => Ok(vec![("row-gap", non_neg_px(p))]),
-        (Property::ColumnGap, StyleValue::Points(p)) => Ok(vec![("column-gap", non_neg_px(p))]),
-        (Property::Display, StyleValue::Display(d)) => Ok(vec![(
-            "display",
+        (Property::PaddingLeft, StyleValue::Points(p)) => {
+            Ok(vec![non_neg_px_decl(P::PaddingLeft, p)])
+        }
+        (Property::Gap, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::Gap, p)]),
+        (Property::RowGap, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::RowGap, p)]),
+        (Property::ColumnGap, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::ColumnGap, p)]),
+        (Property::Display, StyleValue::Display(d)) => Ok(vec![ident_decl(
+            P::Display,
             match d {
                 Display::Flex => "flex",
                 Display::Grid => "grid",
-            }
-            .to_owned(),
+            },
         )]),
         (Property::GridTemplateColumns, StyleValue::GridTemplate(t)) => {
-            Ok(vec![("grid-template-columns", format_grid_template(t))])
+            let (css, raw) = grid_template_ast(t);
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::GridTemplateColumns,
+                css,
+                raw,
+            }])
         }
         (Property::GridTemplateRows, StyleValue::GridTemplate(t)) => {
-            Ok(vec![("grid-template-rows", format_grid_template(t))])
+            let (css, raw) = grid_template_ast(t);
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::GridTemplateRows,
+                css,
+                raw,
+            }])
         }
         (Property::GridAutoColumns, StyleValue::GridTrack(t)) => {
-            Ok(vec![("grid-auto-columns", format_grid_track(t))])
+            let (css, raw) = grid_track_ast(t);
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::GridAutoColumns,
+                css,
+                raw,
+            }])
         }
         (Property::GridAutoRows, StyleValue::GridTrack(t)) => {
-            Ok(vec![("grid-auto-rows", format_grid_track(t))])
+            let (css, raw) = grid_track_ast(t);
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::GridAutoRows,
+                css,
+                raw,
+            }])
         }
-        (Property::GridAutoFlow, StyleValue::GridAutoFlow(flow)) => Ok(vec![(
-            "grid-auto-flow",
-            match flow {
-                GridAutoFlow::Row => "row",
-                GridAutoFlow::Column => "column",
-                GridAutoFlow::RowDense => "row dense",
-                GridAutoFlow::ColumnDense => "column dense",
-            }
-            .to_owned(),
-        )]),
+        (Property::GridAutoFlow, StyleValue::GridAutoFlow(flow)) => {
+            let (css, raw) = match flow {
+                GridAutoFlow::Row => (CssValue::Ident("row".to_owned()), "row"),
+                GridAutoFlow::Column => (CssValue::Ident("column".to_owned()), "column"),
+                GridAutoFlow::RowDense => (
+                    CssValue::List {
+                        separator: ListSeparator::Space,
+                        items: vec![
+                            CssValue::Ident("row".to_owned()),
+                            CssValue::Ident("dense".to_owned()),
+                        ],
+                    },
+                    "row dense",
+                ),
+                GridAutoFlow::ColumnDense => (
+                    CssValue::List {
+                        separator: ListSeparator::Space,
+                        items: vec![
+                            CssValue::Ident("column".to_owned()),
+                            CssValue::Ident("dense".to_owned()),
+                        ],
+                    },
+                    "column dense",
+                ),
+            };
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::GridAutoFlow,
+                css,
+                raw: raw.to_owned(),
+            }])
+        }
         (Property::GridColumn, StyleValue::GridSpan(span)) => {
-            Ok(vec![("grid-column", format_grid_span(span))])
+            let (css, raw) = grid_span_ast(span);
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::GridColumn,
+                css,
+                raw,
+            }])
         }
         (Property::GridRow, StyleValue::GridSpan(span)) => {
-            Ok(vec![("grid-row", format_grid_span(span))])
+            let (css, raw) = grid_span_ast(span);
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::GridRow,
+                css,
+                raw,
+            }])
         }
-        (Property::FlexDirection, StyleValue::Row) => {
-            Ok(vec![("flex-direction", "row".to_owned())])
-        }
+        (Property::FlexDirection, StyleValue::Row) => Ok(vec![ident_decl(P::FlexDirection, "row")]),
         (Property::FlexDirection, StyleValue::Column) => {
-            Ok(vec![("flex-direction", "column".to_owned())])
+            Ok(vec![ident_decl(P::FlexDirection, "column")])
         }
-        (Property::FlexWrap, StyleValue::Wrap) => Ok(vec![("flex-wrap", "wrap".to_owned())]),
+        (Property::FlexWrap, StyleValue::Wrap) => Ok(vec![ident_decl(P::FlexWrap, "wrap")]),
         (Property::AlignItems, StyleValue::CenterItems) => {
-            Ok(vec![("align-items", "center".to_owned())])
+            Ok(vec![ident_decl(P::AlignItems, "center")])
         }
-        (Property::AlignSelf, StyleValue::AlignSelf(a)) => Ok(vec![(
-            "align-self",
+        (Property::AlignSelf, StyleValue::AlignSelf(a)) => Ok(vec![ident_decl(
+            P::AlignSelf,
             match a {
                 AlignSelf::Start => "flex-start",
                 AlignSelf::Center => "center",
                 AlignSelf::End => "flex-end",
                 AlignSelf::Stretch => "stretch",
-            }
-            .to_owned(),
+            },
         )]),
         (Property::JustifyContent, StyleValue::SpaceBetween) => {
-            Ok(vec![("justify-content", "space-between".to_owned())])
+            Ok(vec![ident_decl(P::JustifyContent, "space-between")])
         }
         (Property::JustifyContent, StyleValue::Center) => {
-            Ok(vec![("justify-content", "center".to_owned())])
+            Ok(vec![ident_decl(P::JustifyContent, "center")])
         }
-        (Property::Width, StyleValue::FullWidth) => Ok(vec![("width", "100%".to_owned())]),
-        (Property::Height, StyleValue::FullHeight) => Ok(vec![("height", "100%".to_owned())]),
-        (Property::Width, StyleValue::Points(p)) => Ok(vec![("width", non_neg_px(p))]),
-        (Property::Height, StyleValue::Points(p)) => Ok(vec![("height", non_neg_px(p))]),
-        (Property::Width, StyleValue::Length(l)) => Ok(vec![("width", format_length(l, true))]),
-        (Property::Height, StyleValue::Length(l)) => Ok(vec![("height", format_length(l, true))]),
-        (Property::MinWidth, StyleValue::Points(p)) => Ok(vec![("min-width", non_neg_px(p))]),
-        (Property::MinHeight, StyleValue::Points(p)) => Ok(vec![("min-height", non_neg_px(p))]),
-        (Property::MinWidth, StyleValue::Length(l)) => {
-            Ok(vec![("min-width", format_length(l, true))])
-        }
+        (Property::Width, StyleValue::FullWidth) => Ok(vec![pct_decl(P::Width, 100.0)]),
+        (Property::Height, StyleValue::FullHeight) => Ok(vec![pct_decl(P::Height, 100.0)]),
+        (Property::Width, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::Width, p)]),
+        (Property::Height, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::Height, p)]),
+        (Property::Width, StyleValue::Length(l)) => Ok(vec![length_decl(P::Width, l, true)]),
+        (Property::Height, StyleValue::Length(l)) => Ok(vec![length_decl(P::Height, l, true)]),
+        (Property::MinWidth, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::MinWidth, p)]),
+        (Property::MinHeight, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::MinHeight, p)]),
+        (Property::MinWidth, StyleValue::Length(l)) => Ok(vec![length_decl(P::MinWidth, l, true)]),
         (Property::MinHeight, StyleValue::Length(l)) => {
-            Ok(vec![("min-height", format_length(l, true))])
+            Ok(vec![length_decl(P::MinHeight, l, true)])
         }
-        (Property::MaxWidth, StyleValue::Points(p)) => Ok(vec![("max-width", non_neg_px(p))]),
-        (Property::MaxHeight, StyleValue::Points(p)) => Ok(vec![("max-height", non_neg_px(p))]),
-        (Property::MaxWidth, StyleValue::Length(l)) => {
-            Ok(vec![("max-width", format_length(l, true))])
-        }
+        (Property::MaxWidth, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::MaxWidth, p)]),
+        (Property::MaxHeight, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::MaxHeight, p)]),
+        (Property::MaxWidth, StyleValue::Length(l)) => Ok(vec![length_decl(P::MaxWidth, l, true)]),
         (Property::MaxHeight, StyleValue::Length(l)) => {
-            Ok(vec![("max-height", format_length(l, true))])
+            Ok(vec![length_decl(P::MaxHeight, l, true)])
         }
-        (Property::Position, StyleValue::Position(pos)) => Ok(vec![(
-            "position",
+        (Property::Position, StyleValue::Position(pos)) => Ok(vec![ident_decl(
+            P::Position,
             match pos {
                 Position::Static => "static",
                 Position::Relative => "relative",
                 Position::Absolute => "absolute",
-            }
-            .to_owned(),
+            },
         )]),
-        (Property::InsetTop, StyleValue::Points(p)) => Ok(vec![("top", px(p))]),
-        (Property::InsetRight, StyleValue::Points(p)) => Ok(vec![("right", px(p))]),
-        (Property::InsetBottom, StyleValue::Points(p)) => Ok(vec![("bottom", px(p))]),
-        (Property::InsetLeft, StyleValue::Points(p)) => Ok(vec![("left", px(p))]),
-        (Property::ZIndex, StyleValue::ZIndex(z)) => Ok(vec![("z-index", z.to_string())]),
+        (Property::InsetTop, StyleValue::Points(p)) => Ok(vec![px_decl(P::Top, p)]),
+        (Property::InsetRight, StyleValue::Points(p)) => Ok(vec![px_decl(P::Right, p)]),
+        (Property::InsetBottom, StyleValue::Points(p)) => Ok(vec![px_decl(P::Bottom, p)]),
+        (Property::InsetLeft, StyleValue::Points(p)) => Ok(vec![px_decl(P::Left, p)]),
+        (Property::ZIndex, StyleValue::ZIndex(z)) => Ok(vec![num_decl(P::ZIndex, f64::from(z))]),
         (Property::OverflowX, StyleValue::Overflow(o)) => {
-            Ok(vec![("overflow-x", format_overflow(o).to_owned())])
+            Ok(vec![ident_decl(P::OverflowX, format_overflow(o))])
         }
         (Property::OverflowY, StyleValue::Overflow(o)) => {
-            Ok(vec![("overflow-y", format_overflow(o).to_owned())])
+            Ok(vec![ident_decl(P::OverflowY, format_overflow(o))])
         }
-        (Property::ScrollbarWidth, StyleValue::Points(p)) => Ok(vec![(
-            "scrollbar-width",
+        (Property::ScrollbarWidth, StyleValue::Points(p)) => Ok(vec![ident_decl(
+            P::ScrollbarWidth,
             if p <= 0 {
                 "none"
             } else if p <= 8 {
                 "thin"
             } else {
                 "auto"
+            },
+        )]),
+        (Property::AspectRatio, StyleValue::AspectRatio(r)) => {
+            let n = f64::from(r.numerator());
+            let d = f64::from(r.denominator());
+            if let (Some(nb), Some(db)) = (F32Bits::from_f64_exact(n), F32Bits::from_f64_exact(d)) {
+                Ok(vec![LoweredDecl::Inline(
+                    P::AspectRatio,
+                    Value::Ratio(nb, db),
+                )])
+            } else {
+                Ok(vec![LoweredDecl::Ast {
+                    prop: P::AspectRatio,
+                    css: CssValue::Ratio {
+                        numerator: n,
+                        denominator: d,
+                    },
+                    raw: format!("{} / {}", r.numerator(), r.denominator()),
+                }])
             }
-            .to_owned(),
-        )]),
-        (Property::AspectRatio, StyleValue::AspectRatio(r)) => Ok(vec![(
-            "aspect-ratio",
-            format!("{} / {}", r.numerator(), r.denominator()),
-        )]),
-        (Property::FlexGrow, StyleValue::Grow) => Ok(vec![("flex", "1 1 0px".to_owned())]),
-        (Property::FlexShrink, StyleValue::Shrink) => Ok(vec![("flex-shrink", "0".to_owned())]),
-        (Property::Background, StyleValue::Color(c)) => {
-            Ok(vec![("background-color", format_legacy_color(c))])
         }
-        (Property::TextColor, StyleValue::Color(c)) => Ok(vec![("color", format_legacy_color(c))]),
-        (Property::BorderColor, StyleValue::Color(c)) => {
-            Ok(vec![("border-color", format_legacy_color(c))])
+        (Property::FlexGrow, StyleValue::Grow) => Ok(vec![LoweredDecl::Ast {
+            prop: P::Flex,
+            css: CssValue::List {
+                separator: ListSeparator::Space,
+                items: vec![
+                    CssValue::Number(1.0),
+                    CssValue::Number(1.0),
+                    CssValue::Dimension {
+                        value: 0.0,
+                        unit: Unit::Px,
+                    },
+                ],
+            },
+            raw: "1 1 0px".to_owned(),
+        }]),
+        (Property::FlexShrink, StyleValue::Shrink) => Ok(vec![num_decl(P::FlexShrink, 0.0)]),
+        (Property::Background, StyleValue::Color(c)) => Ok(vec![color_decl(P::BackgroundColor, c)]),
+        (Property::TextColor, StyleValue::Color(c)) => Ok(vec![color_decl(P::Color, c)]),
+        (Property::BorderColor, StyleValue::Color(c)) => Ok(vec![color_decl(P::BorderColor, c)]),
+        (Property::BorderWidth, StyleValue::Points(p)) => {
+            Ok(vec![non_neg_px_decl(P::BorderWidth, p)])
         }
-        (Property::BorderWidth, StyleValue::Points(p)) => Ok(vec![("border-width", non_neg_px(p))]),
         (Property::BorderTop, StyleValue::Points(p)) => {
-            Ok(vec![("border-top-width", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::BorderTopWidth, p)])
         }
         (Property::BorderRight, StyleValue::Points(p)) => {
-            Ok(vec![("border-right-width", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::BorderRightWidth, p)])
         }
         (Property::BorderBottom, StyleValue::Points(p)) => {
-            Ok(vec![("border-bottom-width", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::BorderBottomWidth, p)])
         }
         (Property::BorderLeft, StyleValue::Points(p)) => {
-            Ok(vec![("border-left-width", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::BorderLeftWidth, p)])
         }
-        (Property::BorderStyle, StyleValue::BorderStyle(bs)) => Ok(vec![(
-            "border-style",
+        (Property::BorderStyle, StyleValue::BorderStyle(bs)) => Ok(vec![ident_decl(
+            P::BorderStyle,
             match bs {
                 BorderStyle::Solid => "solid",
                 BorderStyle::None => "none",
-            }
-            .to_owned(),
+            },
         )]),
         (Property::OutlineWidth, StyleValue::Points(p)) => {
-            Ok(vec![("outline-width", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::OutlineWidth, p)])
         }
-        (Property::OutlineColor, StyleValue::Color(c)) => {
-            Ok(vec![("outline-color", format_legacy_color(c))])
-        }
-        (Property::OutlineOffset, StyleValue::Points(p)) => Ok(vec![("outline-offset", px(p))]),
-        (Property::Radius, StyleValue::Points(p)) => Ok(vec![("border-radius", non_neg_px(p))]),
+        (Property::OutlineColor, StyleValue::Color(c)) => Ok(vec![color_decl(P::OutlineColor, c)]),
+        (Property::OutlineOffset, StyleValue::Points(p)) => Ok(vec![px_decl(P::OutlineOffset, p)]),
+        (Property::Radius, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::BorderRadius, p)]),
         (Property::Radius, StyleValue::Radius(RadiusValue::Points(p))) => {
-            Ok(vec![("border-radius", non_neg_px(p))])
+            Ok(vec![non_neg_px_decl(P::BorderRadius, p)])
         }
-        (Property::Radius, StyleValue::Radius(RadiusValue::Full)) => {
-            Ok(vec![("border-radius", "calc(infinity * 1px)".to_owned())])
+        (Property::Radius, StyleValue::Radius(RadiusValue::Full)) => Ok(vec![LoweredDecl::Ast {
+            prop: P::BorderRadius,
+            css: CssValue::Calc(CalcExpr::Mul(
+                Box::new(CalcExpr::Const(CalcConst::Infinity)),
+                Box::new(CalcExpr::Dimension {
+                    value: 1.0,
+                    unit: Unit::Px,
+                }),
+            )),
+            raw: "calc(infinity * 1px)".to_owned(),
+        }]),
+        (Property::Opacity, StyleValue::Opacity(pct)) => {
+            Ok(vec![num_decl(P::Opacity, f64::from(pct.min(100)) / 100.0)])
         }
-        (Property::Opacity, StyleValue::Opacity(pct)) => Ok(vec![(
-            "opacity",
-            format!("{}", f64::from(pct.min(100)) / 100.0),
+        (Property::FontSize, StyleValue::Points(p)) => Ok(vec![non_neg_px_decl(P::FontSize, p)]),
+        (Property::FontWeight, StyleValue::Weight(w)) => {
+            Ok(vec![num_decl(P::FontWeight, f64::from(w))])
+        }
+        (Property::LineHeight, StyleValue::LineHeight(lh)) => Ok(vec![num_decl(
+            P::LineHeight,
+            f64::from(lh.fixed().max(0)) / 64.0,
         )]),
-        (Property::FontSize, StyleValue::Points(p)) => Ok(vec![("font-size", non_neg_px(p))]),
-        (Property::FontWeight, StyleValue::Weight(w)) => Ok(vec![("font-weight", w.to_string())]),
-        (Property::LineHeight, StyleValue::LineHeight(lh)) => Ok(vec![(
-            "line-height",
-            format!("{}", f64::from(lh.fixed().max(0)) / 64.0),
-        )]),
-        (Property::TextAlign, StyleValue::TextAlign(ta)) => Ok(vec![(
-            "text-align",
+        (Property::TextAlign, StyleValue::TextAlign(ta)) => Ok(vec![ident_decl(
+            P::TextAlign,
             match ta {
                 TextAlign::Start => "start",
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
                 TextAlign::Right => "right",
                 TextAlign::End => "end",
-            }
-            .to_owned(),
+            },
         )]),
-        (Property::TextDecoration, StyleValue::TextDecoration(td)) => Ok(vec![(
-            "text-decoration-line",
+        (Property::TextDecoration, StyleValue::TextDecoration(td)) => Ok(vec![ident_decl(
+            P::TextDecorationLine,
             match td {
                 TextDecoration::None => "none",
                 TextDecoration::Underline => "underline",
                 TextDecoration::LineThrough => "line-through",
-            }
-            .to_owned(),
+            },
         )]),
-        (Property::TextOverflow, StyleValue::TextOverflow(to)) => Ok(vec![(
-            "text-overflow",
+        (Property::TextOverflow, StyleValue::TextOverflow(to)) => Ok(vec![ident_decl(
+            P::TextOverflow,
             match to {
                 TextOverflow::Clip => "clip",
                 TextOverflow::Ellipsis => "ellipsis",
-            }
-            .to_owned(),
+            },
         )]),
         (Property::LineClamp, StyleValue::LineClamp(n)) => {
-            Ok(vec![("-webkit-line-clamp", n.max(1).to_string())])
+            Ok(vec![num_decl(P::WebkitLineClamp, f64::from(n.max(1)))])
         }
-        (Property::LetterSpacing, StyleValue::LetterSpacing(ls)) => Ok(vec![(
-            "letter-spacing",
-            format!("{}em", f64::from(ls.fixed()) / 64.0),
+        (Property::LetterSpacing, StyleValue::LetterSpacing(ls)) => Ok(vec![dim_decl(
+            P::LetterSpacing,
+            f64::from(ls.fixed()) / 64.0,
+            CompactUnit::Em,
+            Unit::Em,
         )]),
-        (Property::WordBreak, StyleValue::WordBreak(wb)) => Ok(vec![(
-            "word-break",
+        (Property::WordBreak, StyleValue::WordBreak(wb)) => Ok(vec![ident_decl(
+            P::WordBreak,
             match wb {
                 WordBreak::Normal => "normal",
                 WordBreak::BreakAll => "break-all",
                 WordBreak::KeepAll => "keep-all",
-            }
-            .to_owned(),
+            },
         )]),
-        (Property::TextWrap, StyleValue::TextWrap(tw)) => Ok(vec![(
-            "text-wrap-mode",
+        (Property::TextWrap, StyleValue::TextWrap(tw)) => Ok(vec![ident_decl(
+            P::TextWrapMode,
             match tw {
                 TextWrapMode::Wrap => "wrap",
                 TextWrapMode::NoWrap => "nowrap",
-            }
-            .to_owned(),
+            },
         )]),
-        (Property::OverflowWrap, StyleValue::OverflowWrap(ow)) => Ok(vec![(
-            "overflow-wrap",
+        (Property::OverflowWrap, StyleValue::OverflowWrap(ow)) => Ok(vec![ident_decl(
+            P::OverflowWrap,
             match ow {
                 crate::OverflowWrap::Normal => "normal",
                 crate::OverflowWrap::BreakWord => "break-word",
                 crate::OverflowWrap::Anywhere => "anywhere",
-            }
-            .to_owned(),
+            },
         )]),
         (Property::MirrorInRtl, _) => Err(unsupported(
             property,
@@ -450,82 +711,162 @@ fn lower_legacy_pair(
             property,
             "CSS `object-position` is a single atomic property without independent X/Y longhands; use `InlineDecl::parse_css(\"object-position: ...\", ...)`",
         )),
-        (Property::IconStroke, StyleValue::Points(p)) => Ok(vec![("stroke-width", non_neg_px(p))]),
-        (Property::ObjectFit, StyleValue::ObjectFit(of)) => Ok(vec![(
-            "object-fit",
+        (Property::IconStroke, StyleValue::Points(p)) => {
+            Ok(vec![non_neg_px_decl(P::StrokeWidth, p)])
+        }
+        (Property::ObjectFit, StyleValue::ObjectFit(of)) => Ok(vec![ident_decl(
+            P::ObjectFit,
             match of {
                 ObjectFit::Contain => "contain",
                 ObjectFit::Cover => "cover",
                 ObjectFit::Fill => "fill",
                 ObjectFit::None => "none",
                 ObjectFit::ScaleDown => "scale-down",
-            }
-            .to_owned(),
+            },
         )]),
-        (Property::Container, StyleValue::Container(ct)) => Ok(vec![(
-            "container-type",
+        (Property::Container, StyleValue::Container(ct)) => Ok(vec![ident_decl(
+            P::ContainerType,
             match ct {
                 ContainerType::InlineSize => "inline-size",
                 ContainerType::Size => "size",
-            }
-            .to_owned(),
+            },
         )]),
-        (Property::Cursor, StyleValue::Cursor(c)) => Ok(vec![(
-            "cursor",
-            c.class_token()
-                .strip_prefix("cursor-")
-                .unwrap_or("default")
-                .to_owned(),
-        )]),
+        (Property::Cursor, StyleValue::Cursor(c)) => {
+            let kw = c.class_token().strip_prefix("cursor-").unwrap_or("default");
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::Cursor,
+                css: CssValue::Ident(kw.to_owned()),
+                raw: kw.to_owned(),
+            }])
+        }
         (Property::Shadow, StyleValue::Shadow(sh)) => {
             if sh.offset_x() == 0 && sh.offset_y() == 0 && sh.blur() == 0 && sh.spread() == 0 {
-                Ok(vec![("box-shadow", "none".to_owned())])
+                Ok(vec![ident_decl(P::BoxShadow, "none")])
             } else {
-                Ok(vec![(
-                    "box-shadow",
-                    format!(
-                        "{}px {}px {}px {}px {}",
-                        sh.offset_x(),
-                        sh.offset_y(),
-                        sh.blur().max(0),
-                        sh.spread(),
-                        format_legacy_color(Color::Token(sh.color()))
-                    ),
-                )])
+                let (color_ast, color_raw) = build_token_color_ast(Color::Token(sh.color()));
+                let ox = f64::from(sh.offset_x());
+                let oy = f64::from(sh.offset_y());
+                let blur = f64::from(sh.blur().max(0));
+                let spread = f64::from(sh.spread());
+                let css = CssValue::List {
+                    separator: ListSeparator::Space,
+                    items: vec![
+                        CssValue::Dimension {
+                            value: ox,
+                            unit: Unit::Px,
+                        },
+                        CssValue::Dimension {
+                            value: oy,
+                            unit: Unit::Px,
+                        },
+                        CssValue::Dimension {
+                            value: blur,
+                            unit: Unit::Px,
+                        },
+                        CssValue::Dimension {
+                            value: spread,
+                            unit: Unit::Px,
+                        },
+                        color_ast,
+                    ],
+                };
+                let raw = format!(
+                    "{}px {}px {}px {}px {color_raw}",
+                    sh.offset_x(),
+                    sh.offset_y(),
+                    sh.blur().max(0),
+                    sh.spread()
+                );
+                Ok(vec![LoweredDecl::Ast {
+                    prop: P::BoxShadow,
+                    css,
+                    raw,
+                }])
             }
         }
         (Property::Transform, StyleValue::Transform(tr)) => {
-            Ok(vec![("transform", format_paint_transform(tr))])
+            let (css, raw) = paint_transform_ast(tr);
+            Ok(vec![LoweredDecl::Ast {
+                prop: P::Transform,
+                css,
+                raw,
+            }])
         }
         (Property::Transition, StyleValue::Transition(t)) => {
             let ms = match t.duration().descriptor().base() {
                 TokenValue::MotionDuration(ms) => ms,
                 _ => 0,
             };
-            let easing = match t.easing().descriptor().base() {
-                TokenValue::MotionEasing(cb) => format!(
-                    "cubic-bezier({}, {}, {}, {})",
-                    f64::from(cb.x1()) / 1000.0,
-                    f64::from(cb.y1()) / 1000.0,
-                    f64::from(cb.x2()) / 1000.0,
-                    f64::from(cb.y2()) / 1000.0,
-                ),
-                _ => "ease".to_owned(),
+            let timing = match t.easing().descriptor().base() {
+                TokenValue::MotionEasing(cb) => {
+                    let x1 = f64::from(cb.x1()) / 1000.0;
+                    let y1 = f64::from(cb.y1()) / 1000.0;
+                    let x2 = f64::from(cb.x2()) / 1000.0;
+                    let y2 = f64::from(cb.y2()) / 1000.0;
+                    LoweredDecl::Ast {
+                        prop: P::TransitionTimingFunction,
+                        css: CssValue::Function {
+                            name: "cubic-bezier".to_owned(),
+                            args: vec![
+                                CssValue::Number(x1),
+                                CssValue::Number(y1),
+                                CssValue::Number(x2),
+                                CssValue::Number(y2),
+                            ],
+                        },
+                        raw: format!("cubic-bezier({x1}, {y1}, {x2}, {y2})"),
+                    }
+                }
+                _ => ident_decl(P::TransitionTimingFunction, "ease"),
             };
             Ok(vec![
-                ("transition-duration", format!("{ms}ms")),
-                ("transition-timing-function", easing),
+                dim_decl(
+                    P::TransitionDuration,
+                    f64::from(ms),
+                    CompactUnit::Ms,
+                    Unit::Ms,
+                ),
+                timing,
             ])
         }
-        (Property::Animation, StyleValue::Animation(a)) => Ok(vec![(
-            "animation",
-            match a {
-                LoopAnimation::None => "none",
-                LoopAnimation::Spin => "spin 1s linear infinite",
-                LoopAnimation::Pulse => "pulse 1.6s ease-in-out infinite",
-            }
-            .to_owned(),
-        )]),
+        (Property::Animation, StyleValue::Animation(a)) => {
+            let decl = match a {
+                LoopAnimation::None => ident_decl(P::Animation, "none"),
+                LoopAnimation::Spin => LoweredDecl::Ast {
+                    prop: P::Animation,
+                    css: CssValue::List {
+                        separator: ListSeparator::Space,
+                        items: vec![
+                            CssValue::Ident("spin".to_owned()),
+                            CssValue::Dimension {
+                                value: 1.0,
+                                unit: Unit::S,
+                            },
+                            CssValue::Ident("linear".to_owned()),
+                            CssValue::Ident("infinite".to_owned()),
+                        ],
+                    },
+                    raw: "spin 1s linear infinite".to_owned(),
+                },
+                LoopAnimation::Pulse => LoweredDecl::Ast {
+                    prop: P::Animation,
+                    css: CssValue::List {
+                        separator: ListSeparator::Space,
+                        items: vec![
+                            CssValue::Ident("pulse".to_owned()),
+                            CssValue::Dimension {
+                                value: 1.6,
+                                unit: Unit::S,
+                            },
+                            CssValue::Ident("ease-in-out".to_owned()),
+                            CssValue::Ident("infinite".to_owned()),
+                        ],
+                    },
+                    raw: "pulse 1.6s ease-in-out infinite".to_owned(),
+                },
+            };
+            Ok(vec![decl])
+        }
         (Property::OutlineRadius, _) => Err(unsupported(
             property,
             "legacy `OutlineRadius` has no standard CSS property equivalent",
@@ -546,106 +887,155 @@ fn format_overflow(o: Overflow) -> &'static str {
     }
 }
 
-fn format_length(l: Length, non_negative: bool) -> String {
-    let raw = f64::from(l.fixed()) / 64.0;
-    let v = if non_negative { raw.max(0.0) } else { raw };
-    match l.unit() {
-        LengthUnit::Points => format!("{v}px"),
-        LengthUnit::Em => format!("{v}em"),
-        LengthUnit::Percent => format!("{v}%"),
-    }
-}
-
-fn format_grid_track(track: GridTrack) -> String {
+fn grid_track_ast(track: GridTrack) -> (CssValue, String) {
     match track {
-        GridTrack::Auto => "auto".to_owned(),
-        GridTrack::MinContent => "min-content".to_owned(),
-        GridTrack::MaxContent => "max-content".to_owned(),
-        GridTrack::Fixed(points) => format!("{}px", points.max(0)),
-        GridTrack::Fraction(n) => format!("minmax(0px, {}fr)", n.max(1)),
+        GridTrack::Auto => (CssValue::Ident("auto".to_owned()), "auto".to_owned()),
+        GridTrack::MinContent => (
+            CssValue::Ident("min-content".to_owned()),
+            "min-content".to_owned(),
+        ),
+        GridTrack::MaxContent => (
+            CssValue::Ident("max-content".to_owned()),
+            "max-content".to_owned(),
+        ),
+        GridTrack::Fixed(points) => {
+            let p = points.max(0);
+            (
+                CssValue::Dimension {
+                    value: f64::from(p),
+                    unit: Unit::Px,
+                },
+                format!("{p}px"),
+            )
+        }
+        GridTrack::Fraction(n) => {
+            let n = n.max(1);
+            (
+                CssValue::Function {
+                    name: "minmax".to_owned(),
+                    args: vec![
+                        CssValue::Dimension {
+                            value: 0.0,
+                            unit: Unit::Px,
+                        },
+                        CssValue::Dimension {
+                            value: f64::from(n),
+                            unit: Unit::Fr,
+                        },
+                    ],
+                },
+                format!("minmax(0px, {n}fr)"),
+            )
+        }
     }
 }
 
-fn format_grid_template(template: GridTemplate) -> String {
+fn grid_template_ast(template: GridTemplate) -> (CssValue, String) {
     match template {
-        GridTemplate::None => "none".to_owned(),
-        GridTemplate::Single(t) => format_grid_track(t),
-        GridTemplate::Repeat { count: 0, .. } => "none".to_owned(),
+        GridTemplate::None | GridTemplate::Repeat { count: 0, .. } => {
+            (CssValue::Ident("none".to_owned()), "none".to_owned())
+        }
+        GridTemplate::Single(t) => grid_track_ast(t),
         GridTemplate::Repeat { count, track } => {
-            format!("repeat({count}, {})", format_grid_track(track))
+            let (inner_css, inner_raw) = grid_track_ast(track);
+            (
+                CssValue::Function {
+                    name: "repeat".to_owned(),
+                    args: vec![CssValue::Number(f64::from(count)), inner_css],
+                },
+                format!("repeat({count}, {inner_raw})"),
+            )
         }
     }
 }
 
-fn format_grid_span(span: GridSpan) -> String {
+fn grid_span_ast(span: GridSpan) -> (CssValue, String) {
     match span {
-        GridSpan::Full => "1 / -1".to_owned(),
-        GridSpan::Tracks(0) => "auto".to_owned(),
-        GridSpan::Tracks(n) => format!("span {n} / span {n}"),
+        GridSpan::Full => (
+            CssValue::Ratio {
+                numerator: 1.0,
+                denominator: -1.0,
+            },
+            "1 / -1".to_owned(),
+        ),
+        GridSpan::Tracks(0) => (CssValue::Ident("auto".to_owned()), "auto".to_owned()),
+        GridSpan::Tracks(n) => (
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items: vec![
+                    CssValue::Ident("span".to_owned()),
+                    CssValue::Number(f64::from(n)),
+                    CssValue::Delim('/'),
+                    CssValue::Ident("span".to_owned()),
+                    CssValue::Number(f64::from(n)),
+                ],
+            },
+            format!("span {n} / span {n}"),
+        ),
     }
 }
 
-fn format_rgba(rgba: [u8; 4]) -> String {
-    let [r, g, b, a] = rgba;
-    if a == 255 {
-        format!("rgb({r}, {g}, {b})")
-    } else {
-        format!("rgb({r} {g} {b} / {})", f64::from(a) / 255.0)
-    }
-}
-
-fn scale_alpha(alpha: u8, percent: u8) -> u8 {
-    let scaled = (u32::from(alpha) * u32::from(percent.min(100)) + 50) / 100;
-    u8::try_from(scaled).unwrap_or(u8::MAX)
-}
-
-/// 将旧颜色值格式化为 CSS 颜色表达式：`Color::Token` / `Color::TokenAlpha` 发射 `light-dark(...)`，
-/// 使主题色令牌自动遵循元素级 `color-scheme` 与 `env.color_scheme`，避免在阶段 1 过早绑定环境配色。
-fn format_legacy_color(color: Color) -> String {
-    match color {
-        Color::Literal(rgba) => format_rgba(rgba),
-        Color::Token(ct) | Color::TokenAlpha(ct, _) => {
-            let alpha_pct = match color {
-                Color::TokenAlpha(_, pct) => Some(pct),
-                _ => None,
-            };
-            let mut light = Theme::light().color(ct).unwrap_or([0, 0, 0, 255]);
-            let mut dark = Theme::dark().color(ct).unwrap_or([0, 0, 0, 255]);
-            if let Some(pct) = alpha_pct {
-                light[3] = scale_alpha(light[3], pct);
-                dark[3] = scale_alpha(dark[3], pct);
-            }
-            format!("light-dark({}, {})", format_rgba(light), format_rgba(dark))
-        }
-    }
-}
-
-fn format_paint_transform(tr: PaintTransform) -> String {
+fn paint_transform_ast(tr: PaintTransform) -> (CssValue, String) {
     if tr.is_identity() {
-        return "none".to_owned();
+        return (CssValue::Ident("none".to_owned()), "none".to_owned());
     }
+    let mut funcs = Vec::new();
     let mut parts = Vec::new();
     let tx = f64::from(tr.translate_x());
     let ty = f64::from(tr.translate_y());
     if tx != 0.0 || ty != 0.0 {
+        funcs.push(CssValue::Function {
+            name: "translate".to_owned(),
+            args: vec![
+                CssValue::Dimension {
+                    value: tx,
+                    unit: Unit::Px,
+                },
+                CssValue::Dimension {
+                    value: ty,
+                    unit: Unit::Px,
+                },
+            ],
+        });
         parts.push(format!("translate({tx}px, {ty}px)"));
     }
     let rot = f64::from(tr.rotate_degrees());
     if rot != 0.0 {
+        funcs.push(CssValue::Function {
+            name: "rotate".to_owned(),
+            args: vec![CssValue::Dimension {
+                value: rot,
+                unit: Unit::Deg,
+            }],
+        });
         parts.push(format!("rotate({rot}deg)"));
     }
     let sx = f64::from(tr.scale_x());
     let sy = f64::from(tr.scale_y());
     if sx != 1.0 || sy != 1.0 {
         if (sx - sy).abs() < 1e-6 {
+            funcs.push(CssValue::Function {
+                name: "scale".to_owned(),
+                args: vec![CssValue::Number(sx)],
+            });
             parts.push(format!("scale({sx})"));
         } else {
+            funcs.push(CssValue::Function {
+                name: "scale".to_owned(),
+                args: vec![CssValue::Number(sx), CssValue::Number(sy)],
+            });
             parts.push(format!("scale({sx}, {sy})"));
         }
     }
-    if parts.is_empty() {
-        "none".to_owned()
-    } else {
-        parts.join(" ")
+    match funcs.len() {
+        0 => (CssValue::Ident("none".to_owned()), "none".to_owned()),
+        1 => (funcs.remove(0), parts.remove(0)),
+        _ => (
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items: funcs,
+            },
+            parts.join(" "),
+        ),
     }
 }

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use zenui_css::lexer::{CssToken, tokenize};
 
+use super::calc_eval::{CalcContext, computed_line_height_px};
+use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::property::CustomPropId;
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_attr::{CustomAttrOutcome, eval_attr_in_custom_step};
@@ -12,6 +14,7 @@ use super::resolve_var::{
     TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, split_var_args,
 };
 use super::sheet::RegisteredProperty;
+use super::types::MathF64;
 
 pub(super) const DEFER_COLOR_SCHEME: u8 = 1 << 0;
 pub(super) const DEFER_FONT_REL: u8 = 1 << 1;
@@ -450,5 +453,55 @@ pub(super) fn reduce_theme_slot_once(
             steps: next_steps,
             attr_tainted: next_tainted,
         })
+    }
+}
+
+impl CustomResolver<'_> {
+    pub(super) fn default_typed_calc(&self) -> CalcContext {
+        let root_fs = self.inherited.root_font_size_px.map_or_else(
+            || self.env.scaled_root_font_size().to_f64_px(),
+            MathF64::to_f64,
+        );
+        let (cq_w, cq_h) = super::matcher_conditions::resolve_container_unit_basis(
+            self.facts,
+            self.inherited,
+            self.env,
+        );
+        CalcContext {
+            root_font_size_px: root_fs,
+            elem_font_size_px: self.inherited.font_size.to_f64_px(),
+            root_line_height_px: self
+                .inherited
+                .root_line_height_px
+                .map_or(root_fs * 1.2, MathF64::to_f64),
+            elem_line_height_px: computed_line_height_px(
+                self.inherited.line_height,
+                self.inherited.line_height_exact,
+                self.inherited.font_size.to_f64_px(),
+            ),
+            viewport_width_px: self.env.viewport_width.to_f64_px(),
+            viewport_height_px: self.env.viewport_height.to_f64_px(),
+            container_width_px: Some(cq_w),
+            container_height_px: Some(cq_h),
+            text_scale: self.env.text_scale.to_f64(),
+            scale_absolute_lengths: false,
+            percent_basis_px: None,
+        }
+    }
+
+    pub(super) fn default_typed_color(&self, calc: CalcContext) -> ColorEvalCtx {
+        let used_color_scheme = super::resolve_reset::compute_used_color_scheme(
+            self.inherited.color_scheme.as_deref(),
+            self.env.color_scheme,
+        );
+        ColorEvalCtx {
+            current_color: EvaluatedColor::from_rgba8(self.inherited.color),
+            system_colors: super::resolve_reset::effective_system_colors(
+                self.env,
+                used_color_scheme,
+            ),
+            used_color_scheme,
+            calc,
+        }
     }
 }

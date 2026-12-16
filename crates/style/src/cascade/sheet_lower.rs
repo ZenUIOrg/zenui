@@ -1134,6 +1134,7 @@ impl LoweredStaged {
                 hooks: self.hooks,
                 layer_order: self.layers.layer_order,
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
+                theme_defaults: Arc::from([]),
             }),
         })
     }

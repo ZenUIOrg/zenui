@@ -29,9 +29,9 @@ use crate::lower_at_rules::{
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
     MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, desugar_nested_parent_for_amp,
-    has_empty_top_level_comma_branch, has_top_level_comma, has_unquoted_double_colon,
-    is_valid_lowered_selector, prune_dead_selector_branches, replace_all_amp_checked,
-    strip_amp_for_compound, substitute_amp_checked,
+    has_empty_top_level_comma_branch, has_top_level_comma, is_valid_lowered_selector,
+    prune_dead_selector_branches, replace_all_amp_checked, strip_amp_for_compound,
+    substitute_amp_checked,
 };
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, RuleSortKey, Variant,
@@ -42,7 +42,6 @@ use crate::utility_capability::{
     ResolvedVariantThresholds, VariantThresholdLookup, format_data_or_aria_attr_selector,
     lower_variant_at_rule,
 };
-use crate::utility_capability_slots::toggle_not_at_rule_prelude;
 
 /// Tailwind 候选下沉到 [`CompiledSheet`] 时的错误类型（Tier-1 稳定错误枚举）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,13 +155,14 @@ impl DesignSystem {
             Err((_, LowerError::Parse(err))) => return Err(err),
             Err((_, LowerError::Capability(err))) => return Err(SheetParseError::Capability(err)),
         };
-        let (sheet, conflict_rules) = lower_ordered_emissions(
+        let (sheet, conflict_rules, _) = lower_ordered_emissions(
             &collected.ordered,
             &collected.injected_pseudo_content,
             &collected.thresholds,
             self.variants(),
             self.theme_lookup(),
             None,
+            false,
         )
         .map_err(|err| match err {
             LowerError::Parse(e) => e,
@@ -199,13 +199,14 @@ impl DesignSystem {
         let collected = self
             .collect_sorted_emissions_with_thresholds(classes, Some(matrix))
             .map_err(|(_, err)| err)?;
-        let (sheet, conflict_rules) = lower_ordered_emissions(
+        let (sheet, conflict_rules, _) = lower_ordered_emissions(
             &collected.ordered,
             &collected.injected_pseudo_content,
             &collected.thresholds,
             self.variants(),
             self.theme_lookup(),
             Some(matrix),
+            false,
         )?;
         let conflicts = detect_class_conflicts_from_rules(&conflict_rules);
         Ok(LoweredSheet {
@@ -213,6 +214,39 @@ impl DesignSystem {
             conflicts,
             unknown: collected.unknown,
         })
+    }
+
+    pub(crate) fn lower_candidates_recorded(
+        &mut self,
+        classes: &[&str],
+        matrix: CapabilityMatrix,
+    ) -> Result<(LoweredSheet, crate::lower_at_rules::RecordedLowered), LowerError> {
+        if let Some(bad) = self.find_over_budget_candidate(classes) {
+            return Err(SheetParseError::Parse(format!(
+                "custom utility `{bad}` exceeds AST depth ({MAX_CUSTOM_UTILITY_AST_DEPTH}) or node ({MAX_CUSTOM_UTILITY_AST_NODES}) budget"
+            ))
+            .into());
+        }
+        let collected = self
+            .collect_sorted_emissions_with_thresholds(classes, Some(matrix))
+            .map_err(|(_, err)| err)?;
+        let (sheet, conflict_rules, recorded) = lower_ordered_emissions(
+            &collected.ordered,
+            &collected.injected_pseudo_content,
+            &collected.thresholds,
+            self.variants(),
+            self.theme_lookup(),
+            Some(matrix),
+            true,
+        )?;
+        Ok((
+            LoweredSheet {
+                sheet,
+                conflicts: detect_class_conflicts_from_rules(&conflict_rules),
+                unknown: collected.unknown,
+            },
+            recorded.unwrap_or_default(),
+        ))
     }
 
     #[cfg(test)]
@@ -303,13 +337,13 @@ impl DesignSystem {
 }
 
 #[derive(Clone, Debug)]
-struct RuleWrapper {
-    selector: String,
-    at_rules: Vec<(String, String)>,
+pub(crate) struct RuleWrapper {
+    pub(crate) selector: String,
+    pub(crate) at_rules: Vec<(String, String)>,
     /// 是否由选择器样式规则包装（区别于纯 `@media`/`@supports`/`@container` at-rule 变体）。
-    is_style_rule: bool,
+    pub(crate) is_style_rule: bool,
     /// 是否像 Tailwind 4.3.5 `not-*hover` De Morgan 双分支一样被外层 `& { ... }` 样式规则包裹。
-    wraps_in_amp_rule: bool,
+    pub(crate) wraps_in_amp_rule: bool,
 }
 
 impl RuleWrapper {
@@ -522,9 +556,21 @@ fn lower_ordered_emissions(
     registry: &VariantRegistry,
     theme: &ThemeLookup,
     matrix: Option<CapabilityMatrix>,
-) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), LowerError> {
+    record: bool,
+) -> Result<
+    (
+        CompiledSheet,
+        Vec<NormalizedConflictRule>,
+        Option<crate::lower_at_rules::RecordedLowered>,
+    ),
+    LowerError,
+> {
     let target_matrix = matrix.unwrap_or(CapabilityMatrix::FULL_CASCADE);
-    let mut sink = LowerSink::build(target_matrix);
+    let mut sink = if record {
+        LowerSink::build_recording(target_matrix)
+    } else {
+        LowerSink::build(target_matrix)
+    };
     let enforce_current = matrix.filter(|m| m.profile() == CapabilityProfile::Current);
     let ctx = LowerEmitCtx {
         lookup: VariantThresholdLookup::Registry(registry),
@@ -546,12 +592,13 @@ fn lower_ordered_emissions(
     let LowerSink::Build {
         builder,
         conflict_rules,
+        recorded,
         ..
     } = sink
     else {
         unreachable!("`LowerSink::build` always constructs `LowerSink::Build`");
     };
-    Ok((builder.finish()?, conflict_rules))
+    Ok((builder.finish()?, conflict_rules, recorded.map(|b| *b)))
 }
 
 /// 单个候选下沉阶段允许展开的最大存活分支规则数上限。
@@ -1276,7 +1323,7 @@ fn apply_compound_variant(
     }
 
     match root {
-        "not" => apply_not_compound(wrapper, &inner_wrappers),
+        "not" => crate::lower_selector::apply_not_compound(wrapper, &inner_wrappers),
         "group" | "peer" | "in" | "has"
             if inner_wrappers
                 .iter()
@@ -1377,96 +1424,6 @@ fn apply_compound_variant(
         }
         _ => Ok(Vec::new()),
     }
-}
-
-fn apply_not_compound(
-    wrapper: RuleWrapper,
-    inner_wrappers: &[RuleWrapper],
-) -> Result<Vec<RuleWrapper>, SheetParseError> {
-    if inner_wrappers.len() != 1 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for iw in inner_wrappers {
-        // 不可取反的 at-rule（如 `@starting-style`）与伪元素选择器不得生成 `not-*` 规则。
-        if iw
-            .at_rules
-            .iter()
-            .any(|(name, _)| !matches!(name.as_str(), "@media" | "@supports" | "@container"))
-            || has_unquoted_double_colon(&iw.selector)
-        {
-            continue;
-        }
-        // Tailwind 4.3.5 De Morgan 双分支下沉：凡内层含 `@media (hover: hover)` 的变体
-        // （含 `not-hover:`、`not-group-hover:`、`not-peer-hover:`、`not-in-hover:`、`not-has-hover:`），
-        // 统一包裹在 `& { ... }` 内产出：
-        // 1. `&:not(<inner_cond>)`（剥离 `@media (hover: hover)`）
-        // 2. `@media not (hover: hover) { & }`
-        if let Some(hover_pos) = iw
-            .at_rules
-            .iter()
-            .position(|(n, p)| n == "@media" && p == "(hover: hover)")
-        {
-            let mut other_at = wrapper.at_rules.clone();
-            for (idx, at) in iw.at_rules.iter().enumerate() {
-                if idx != hover_pos {
-                    other_at.push(at.clone());
-                }
-            }
-            let inner_cond = strip_amp_for_compound(&iw.selector);
-            out.push(RuleWrapper {
-                selector: substitute_amp_checked(
-                    &format!("&:not({inner_cond})"),
-                    &wrapper.selector,
-                )?,
-                at_rules: other_at.clone(),
-                is_style_rule: true,
-                wraps_in_amp_rule: true,
-            });
-            let mut neg_at = other_at;
-            neg_at.push(("@media".to_owned(), "not (hover: hover)".to_owned()));
-            out.push(RuleWrapper {
-                selector: wrapper.selector.clone(),
-                at_rules: neg_at,
-                is_style_rule: true,
-                wraps_in_amp_rule: true,
-            });
-            continue;
-        }
-        // 纯静态 at-rule 变体（如 `not-dark:`、`not-print:`、`not-motion-reduce:`）。
-        if !iw.is_style_rule && iw.at_rules.len() == 1 {
-            let (ref name, ref params) = iw.at_rules[0];
-            let kw = match name.as_str() {
-                "@media" => Some("media"),
-                "@supports" => Some("supports"),
-                "@container" => Some("container"),
-                _ => None,
-            };
-            if let Some(kw) = kw {
-                let mut neg_at = wrapper.at_rules.clone();
-                neg_at.push((name.clone(), toggle_not_at_rule_prelude(kw, params, 1)));
-                out.push(RuleWrapper {
-                    selector: wrapper.selector.clone(),
-                    at_rules: neg_at,
-                    is_style_rule: wrapper.is_style_rule,
-                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
-                });
-                continue;
-            }
-        }
-        // 常规选择器取反（如 `not-disabled:`、`not-[.foo]:`、`not-open:`、`not-[&]:`）。
-        let inner_cond = strip_amp_for_compound(&iw.selector);
-        let combined = substitute_amp_checked(&format!("&:not({inner_cond})"), &wrapper.selector)?;
-        let mut at_rules = wrapper.at_rules.clone();
-        at_rules.extend(iw.at_rules.clone());
-        out.push(RuleWrapper {
-            selector: combined,
-            at_rules,
-            is_style_rule: true,
-            wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
-        });
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

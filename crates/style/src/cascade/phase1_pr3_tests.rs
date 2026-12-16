@@ -1,0 +1,403 @@
+//! S01 PR 3 Phase 1 核心契约回归测试：
+//! - `ComputedStyle` 热路径体积约束与 `CssomExtras` 规范 `Eq`；
+//! - 五类 S01 强类型渲染字段求值（零帧路径 CSS 文本解析）；
+//! - `WrittenProperties` 显式与继承写入掩码传播；
+//! - `StyleSetParts::normalized` 末次保留语义；
+//! - `Sheet::scope_css`、`try_intern_compiled_class_with` 排列无关性与错误零污染；
+//! - `Theme::to_cascade_theme_vars` 与 `CompiledSheet::with_theme_defaults` 优先级。
+
+use std::sync::{Arc, OnceLock};
+
+use crate::cascade::{
+    BuiltinAnimationVal, CapabilityMatrix, ColorRgba, CompiledSheet, Compose, ComposeInput,
+    ComputedStyle, ElementTree, Environment, Facts, FixedDeg, FixedFactor, FixedPercent, FixedPx,
+    GridLinePlacement, GridRepeatCount, GridTrackBreadth, GridTrackEntry, GridTrackSize, Inherited,
+    InlineDecl, LengthPercentage, NodeFacts, ObjectPositionVal, Resolve, ResolveInput, Sheet,
+    SheetParseError, SheetRef, StandardProperty, StyleLayers, StyleSet, ThemeGeneration,
+    Transform2dOp, TransitionEasing, TransitionPropertyMask, WrittenProperties,
+    lower_typed_inline_to_decls,
+};
+use crate::theme::Theme;
+use crate::token::{ColorToken, TokenId, TokenValue};
+use crate::{Color, Property, StyleValue};
+
+fn resolve_sheet_current(
+    sheet: &CompiledSheet,
+    facts: &Facts,
+    inherited: &Inherited,
+    env: &Environment,
+) -> (ComputedStyle, WrittenProperties) {
+    let layers = StyleLayers {
+        base: &[],
+        components: &[sheet],
+        utilities: &[],
+        inline: &[],
+    };
+    let out = Resolve::resolve_layers_with_written(&layers, facts, inherited, None, env)
+        .expect("CURRENT resolve should succeed");
+    (out.style, out.written)
+}
+
+#[test]
+fn computed_style_hot_path_size_and_canonical_cssom_eq() {
+    let size = std::mem::size_of::<ComputedStyle>();
+    assert!(
+        size <= 1024,
+        "ComputedStyle inline size regressed to {size} bytes (expected <= 1024 after boxing CSSOM/propagation)"
+    );
+
+    // 验证空规则与有属性但回落初始值时 CssomExtras 折叠为 None 且 Eq 严格一致。
+    let s1 = CompiledSheet::parse_css(".a { padding: 8px; }", CapabilityMatrix::CURRENT)
+        .expect("parse s1");
+    let s2 = CompiledSheet::parse_css(
+        ".a { padding-top: 8px; padding-right: 8px; padding-bottom: 8px; padding-left: 8px; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse s2");
+    let env = Environment::new();
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("a"));
+    let (c1, _) = resolve_sheet_current(&s1, &facts, &Inherited::default(), &env);
+    let (c2, _) = resolve_sheet_current(&s2, &facts, &Inherited::default(), &env);
+    assert_eq!(c1, c2);
+    assert!(c1.cssom().is_none());
+}
+
+#[test]
+fn typed_s01_fields_evaluate_without_string_parsing() {
+    let css = r#"
+        .box {
+            object-position: left bottom;
+            grid-template-columns: repeat(3, minmax(0px, 1fr)) 120px;
+            grid-auto-rows: minmax(40px, auto);
+            grid-column-start: 2;
+            grid-column-end: span 3;
+            grid-row-start: -1;
+            transform: translate(10px, 50%) scale(2, 0.5) rotate(45deg);
+            transition-property: background-color, opacity;
+            transition-timing-function: ease-in-out;
+            animation: var(--animate-spin);
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse css");
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(Theme::light().to_cascade_theme_vars());
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let (style, written) = resolve_sheet_current(&sheet, &facts, &Inherited::default(), &env);
+
+    assert_eq!(
+        style.paint.object_position_val,
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::ZERO),
+            y: LengthPercentage::Percent(FixedPercent::HUNDRED),
+        }
+    );
+
+    // FullCascade 档位下百分比 `object-position` 同样求值为强类型坐标（零字符串解析）。
+    let full_sheet = CompiledSheet::parse_css(
+        ".box { object-position: left 25%; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parse full object-position");
+    let full_env = Environment::full_cascade();
+    let (full_style, _) =
+        resolve_sheet_current(&full_sheet, &facts, &Inherited::default(), &full_env);
+    assert_eq!(
+        full_style.paint.object_position_val,
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::ZERO),
+            y: LengthPercentage::Percent(FixedPercent::from_f64_percent(25.0)),
+        }
+    );
+
+    let cols = style
+        .grid
+        .as_ref()
+        .and_then(|g| g.template_columns_typed.as_deref())
+        .expect("typed grid-template-columns");
+    assert_eq!(cols.len(), 2);
+    assert_eq!(
+        cols[0],
+        GridTrackEntry::Repeat {
+            count: GridRepeatCount::Count(3),
+            tracks: Arc::from([GridTrackSize::MinMax(
+                GridTrackBreadth::Px(FixedPx::ZERO),
+                GridTrackBreadth::Fr(FixedFactor::ONE),
+            )]),
+        }
+    );
+    assert_eq!(
+        cols[1],
+        GridTrackEntry::Single(GridTrackSize::Breadth(GridTrackBreadth::Px(
+            FixedPx::from_px_i32(120)
+        )))
+    );
+
+    let grid = style.grid.as_ref().expect("grid");
+    assert_eq!(grid.column_start_typed, GridLinePlacement::Line(2));
+    assert_eq!(grid.column_end_typed, GridLinePlacement::Span(3));
+    assert_eq!(grid.row_start_typed, GridLinePlacement::Line(-1));
+    assert_eq!(grid.row_end_typed, GridLinePlacement::Auto);
+    assert_eq!(
+        grid.auto_rows_typed.as_deref(),
+        Some(
+            [GridTrackSize::MinMax(
+                GridTrackBreadth::Px(FixedPx::from_px_i32(40)),
+                GridTrackBreadth::Auto,
+            )]
+            .as_slice()
+        )
+    );
+
+    let fx = style.effects.as_ref().expect("effects");
+    assert_eq!(
+        fx.transform_ops.as_deref(),
+        Some(
+            [
+                Transform2dOp::Translate(
+                    LengthPercentage::Px(FixedPx::from_px_i32(10)),
+                    LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+                ),
+                Transform2dOp::Scale(FixedFactor::from_f64(2.0), FixedFactor::from_f64(0.5)),
+                Transform2dOp::Rotate(FixedDeg::from_f64_deg(45.0)),
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        fx.transition_property_mask,
+        TransitionPropertyMask::BACKGROUND_COLOR.union(TransitionPropertyMask::OPACITY)
+    );
+    assert_eq!(fx.transition_easing, Some(TransitionEasing::EASE_IN_OUT));
+    assert_eq!(fx.builtin_animation, BuiltinAnimationVal::Spin);
+    assert!(written.contains(StandardProperty::ObjectPosition));
+    assert!(written.contains(StandardProperty::Transform));
+    assert!(written.contains(StandardProperty::AnimationName));
+}
+
+#[test]
+fn written_properties_propagates_inherited_but_not_non_inherited() {
+    let sheet = CompiledSheet::parse_css(
+        ".parent { color: rgb(220, 38, 38); padding-top: 12px; font-weight: 700; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse");
+    let mut tree = ElementTree::new();
+    let p_id = tree
+        .add_node(None, NodeFacts::new("div").with_class("parent"))
+        .expect("add parent");
+    let c_id = tree
+        .add_node(Some(p_id), NodeFacts::new("span"))
+        .expect("add child");
+    let tree = Arc::new(tree);
+    let env = Environment::new();
+
+    let p_facts = Facts::in_tree(Arc::clone(&tree), p_id);
+    let (p_style, p_written) = resolve_sheet_current(&sheet, &p_facts, &Inherited::default(), &env);
+    assert!(p_written.contains(StandardProperty::Color));
+    assert!(p_written.contains(StandardProperty::PaddingTop));
+    assert!(p_written.contains(StandardProperty::FontWeight));
+
+    let c_inherited = Inherited::from_parent(&p_style);
+    let c_facts = Facts::in_tree(tree, c_id);
+    let (c_style, c_written) = resolve_sheet_current(&sheet, &c_facts, &c_inherited, &env);
+    assert_eq!(c_style.text.color, ColorRgba::new(220, 38, 38, 255));
+    assert_eq!(c_style.text.font_weight, 700);
+    assert!(
+        c_written.contains(StandardProperty::Color),
+        "inherited color must propagate into child WrittenProperties"
+    );
+    assert!(
+        c_written.contains(StandardProperty::FontWeight),
+        "inherited font-weight must propagate into child WrittenProperties"
+    );
+    assert!(
+        !c_written.contains(StandardProperty::PaddingTop),
+        "non-inherited padding-top must not leak into child WrittenProperties"
+    );
+}
+
+#[test]
+fn style_set_parts_normalized_keeps_last_occurrence_for_cascade_tie_break() {
+    static CACHE_A: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+    static CACHE_B: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+    static SHEET_A: Sheet = Sheet::scope_css(&["item"], ".item { padding: 4px; }", &CACHE_A);
+    static SHEET_B: Sheet = Sheet::scope_css(&["item"], ".item { padding: 12px; }", &CACHE_B);
+
+    let a = SheetRef::new(&SHEET_A);
+    let b = SheetRef::new(&SHEET_B);
+    let mut input_parts = ComposeInput::new();
+    input_parts.push_scope(a);
+    input_parts.push_scope(b);
+    input_parts.push_scope(a);
+    let normalized = input_parts.into_parts().normalized();
+    assert_eq!(normalized.components(), &[b, a]);
+
+    // 验证实际 Resolve 时末次出现的 A（4px）战胜早先出现的 B（12px）。
+    let mut input = ComposeInput::new();
+    input.push_scope(a);
+    input.push_scope(b);
+    input.push_scope(a);
+    let set = Compose::run(input).expect("compose");
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("item"));
+    let style = Resolve::run(ResolveInput::new(
+        set,
+        &facts,
+        &Inherited::default(),
+        &Environment::new(),
+        ThemeGeneration::INITIAL,
+    ))
+    .expect("resolve");
+    assert_eq!(
+        style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(4))
+    );
+}
+
+#[test]
+fn scope_css_inline_style_set_and_compiled_class_interner_invariants() {
+    static SCOPE_CACHE: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+    static SCOPE: Sheet = Sheet::scope_css(
+        &["card"],
+        ".card { background-color: rgb(10, 20, 30); }",
+        &SCOPE_CACHE,
+    );
+    assert!(SCOPE.declares_hook("card"));
+    assert!(!SCOPE.declares_hook("other"));
+
+    // 纯静态 inline 不再退回 StyleSet::EMPTY。
+    let inline = InlineDecl::parse_css("color: rgb(1, 2, 3) !important", CapabilityMatrix::CURRENT)
+        .expect("parse inline");
+    let mut inline_only = ComposeInput::new();
+    for decl in inline {
+        inline_only.push_inline(decl);
+    }
+    let set = Compose::run(inline_only).expect("compose inline");
+    assert_ne!(set, StyleSet::EMPTY);
+    assert!(set.has_compiled_cascade());
+
+    // 排列无关性：["z-pr3-perm-a", "z-pr3-perm-b"] 与反向顺序命中同一驻留 Sheet 指针。
+    let s1 = Sheet::try_intern_compiled_class_with(&["z-pr3-perm-a", "z-pr3-perm-b"], || {
+        CompiledSheet::parse_css(".z-pr3-perm-a { padding: 6px; }", CapabilityMatrix::CURRENT)
+    })
+    .expect("compile s1")
+    .expect("intern s1");
+    let s2 = Sheet::try_intern_compiled_class_with(
+        &["z-pr3-perm-b", "z-pr3-perm-a", "z-pr3-perm-a"],
+        || -> Result<CompiledSheet, &'static str> {
+            panic!("canonical cache hit must not invoke compiler closure")
+        },
+    )
+    .expect("compile s2")
+    .expect("intern s2");
+    assert!(std::ptr::eq(s1, s2));
+
+    // 错误零污染：使用唯一哨兵 token，失败后再次用成功闭包可正常驻留，证明失败未污染缓存。
+    let sentinel = ["z-pr3-err-sentinel-918273"];
+    let err = Sheet::try_intern_compiled_class_with(&sentinel, || {
+        Err::<CompiledSheet, &'static str>("simulated compile failure")
+    });
+    assert!(err.is_err());
+    let ok = Sheet::try_intern_compiled_class_with(&sentinel, || {
+        CompiledSheet::parse_css(
+            ".z-pr3-err-sentinel-918273 { opacity: 0.5; }",
+            CapabilityMatrix::CURRENT,
+        )
+    })
+    .expect("compile ok")
+    .expect("sentinel must still be internable after failed attempt");
+    assert!(ok.is_compiled());
+
+    // 额外动态 inline 覆盖静态 inline，零 StyleSet 驻留池占用。
+    let dyn_decls = lower_typed_inline_to_decls(Property::Opacity, StyleValue::Opacity(25), false)
+        .expect("lower typed");
+    let dyn_inline: Vec<InlineDecl> = dyn_decls.into_iter().map(InlineDecl::from_decl).collect();
+    let facts = Facts::standalone(NodeFacts::new("div"));
+    let out = Resolve::run_with_extra_inline(
+        ResolveInput::new(
+            set,
+            &facts,
+            &Inherited::default(),
+            &Environment::new(),
+            ThemeGeneration::INITIAL,
+        ),
+        &dyn_inline,
+    )
+    .expect("resolve with extra inline");
+    assert_eq!(out.style.text.color, ColorRgba::new(1, 2, 3, 255));
+    assert_eq!(out.style.paint.opacity, FixedFactor::from_f64(0.25));
+    assert!(out.written.contains(StandardProperty::Opacity));
+}
+
+#[test]
+fn theme_bridge_and_sheet_theme_defaults_priority() {
+    let base_sheet = CompiledSheet::parse_css(
+        ".btn { background-color: var(--color-primary); padding: calc(var(--spacing) * 4); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse");
+    let sheet = base_sheet
+        .with_theme_defaults(&[
+            ("--color-primary", "rgb(1, 2, 3)"),
+            ("--spacing", "0.25rem"),
+        ])
+        .expect("attach theme defaults");
+
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("btn"));
+
+    // 1. 空 Environment 时回落到 sheet.theme_defaults，且不污染 style.custom。
+    let (fallback_style, _) =
+        resolve_sheet_current(&sheet, &facts, &Inherited::default(), &Environment::new());
+    assert_eq!(
+        fallback_style.paint.background_color,
+        ColorRgba::new(1, 2, 3, 255)
+    );
+    assert_eq!(
+        fallback_style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert!(
+        fallback_style.custom.is_none(),
+        "sheet theme_defaults must not allocate style.custom"
+    );
+
+    // 2. Environment.theme_vars（来自实时 Theme）覆盖 sheet.theme_defaults。
+    let custom_rgba = [17, 138, 178, 255];
+    let mut custom_theme = Theme::light();
+    custom_theme
+        .set(
+            TokenId::Color(ColorToken::Primary),
+            TokenValue::Color(custom_rgba),
+        )
+        .expect("set primary");
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(custom_theme.to_cascade_theme_vars());
+    let (live_style, _) = resolve_sheet_current(&sheet, &facts, &Inherited::default(), &env);
+    assert_eq!(
+        live_style.paint.background_color,
+        ColorRgba::new(17, 138, 178, 255)
+    );
+
+    // 3. 类型化 Color::Token 经 lower_typed_inline_to_decls 也读取实时 Theme 覆盖。
+    let decls = lower_typed_inline_to_decls(
+        Property::Background,
+        StyleValue::Color(Color::Token(ColorToken::Primary)),
+        false,
+    )
+    .expect("lower color token");
+    let extra: Vec<InlineDecl> = decls.into_iter().map(InlineDecl::from_decl).collect();
+    let out = Resolve::run_with_extra_inline(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &facts,
+            &Inherited::default(),
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        &extra,
+    )
+    .expect("resolve");
+    assert_eq!(
+        out.style.paint.background_color,
+        ColorRgba::new(17, 138, 178, 255)
+    );
+}

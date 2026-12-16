@@ -31,10 +31,7 @@ pub(crate) fn format_computed_property_default(
 ) -> String {
     let prop = canonical_physical_prop(prop, style.props.direction);
     if exact_color.is_none()
-        && let Some(ov) = style
-            .computed_text_overrides
-            .as_ref()
-            .and_then(|m| m.get(&prop))
+        && let Some(ov) = style.computed_text_overrides().and_then(|m| m.get(&prop))
     {
         return ov.as_ref().to_owned();
     }
@@ -121,10 +118,13 @@ pub(crate) fn format_computed_property_typed(
         P::AlignItems => style.layout.align_items.as_css_str().to_owned(),
         P::AlignSelf => style.layout.align_self.as_css_str().to_owned(),
         P::JustifyContent => style.layout.justify_content.as_css_str().to_owned(),
-        P::JustifyItems => style.legacy_justify_items.map_or_else(
-            || style.layout.justify_items.as_css_str().to_owned(),
-            |leg| leg.as_css_str().to_owned(),
-        ),
+        P::JustifyItems => style
+            .cssom()
+            .and_then(|c| c.legacy_justify_items)
+            .map_or_else(
+                || style.layout.justify_items.as_css_str().to_owned(),
+                |leg| leg.as_css_str().to_owned(),
+            ),
         P::JustifySelf => style.layout.justify_self.as_css_str().to_owned(),
         P::RowGap => fmt_gap(style.layout.row_gap),
         P::ColumnGap => fmt_gap(style.layout.column_gap),
@@ -189,11 +189,11 @@ pub(crate) fn format_computed_property_typed(
         // --- 文本与字体 ---
         P::Color => exact_color
             .map(EvaluatedColor::to_css_string)
-            .or_else(|| style.color_css.as_deref().map(str::to_owned))
+            .or_else(|| style.color_css().map(|s| s.as_ref().to_owned()))
             .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.text.color).to_css_string()),
         P::FontFamily => style.text.font_family.as_str().to_owned(),
         P::FontSize => format_css_px(style.text.font_size.to_f64_px()),
-        P::FontWeight => style.font_weight_exact.map_or_else(
+        P::FontWeight => style.font_weight_exact().map_or_else(
             || style.text.font_weight.to_string(),
             |w| format_css_number(w.to_f64()),
         ),
@@ -205,7 +205,7 @@ pub(crate) fn format_computed_property_typed(
         P::FontVariantCaps => style.text.font_variant_caps.as_css_str().to_owned(),
         P::FontVariantNumeric => fmt_font_variant_numeric(style.text.font_variant_numeric),
         P::LineHeight => {
-            if let Some(exact) = style.line_height_exact {
+            if let Some(exact) = style.line_height_exact() {
                 let used_px = match exact {
                     LineHeightExact::Number(n) => {
                         (n.to_f64() * style.text.font_size.to_f64_px()).min(f64::from(f32::MAX))
@@ -300,19 +300,27 @@ pub(crate) fn format_computed_property_typed(
         P::BorderLeftStyle => style.paint.border_style.left.as_css_str().to_owned(),
         P::BorderTopLeftRadius => format_corner_radius(
             style.paint.border_radius.top_left,
-            style.paint.border_radius_y.map(|y| y.top_left),
+            style.paint.border_radius_y.as_deref().map(|y| y.top_left),
         ),
         P::BorderTopRightRadius => format_corner_radius(
             style.paint.border_radius.top_right,
-            style.paint.border_radius_y.map(|y| y.top_right),
+            style.paint.border_radius_y.as_deref().map(|y| y.top_right),
         ),
         P::BorderBottomRightRadius => format_corner_radius(
             style.paint.border_radius.bottom_right,
-            style.paint.border_radius_y.map(|y| y.bottom_right),
+            style
+                .paint
+                .border_radius_y
+                .as_deref()
+                .map(|y| y.bottom_right),
         ),
         P::BorderBottomLeftRadius => format_corner_radius(
             style.paint.border_radius.bottom_left,
-            style.paint.border_radius_y.map(|y| y.bottom_left),
+            style
+                .paint
+                .border_radius_y
+                .as_deref()
+                .map(|y| y.bottom_left),
         ),
         P::OutlineColor => exact_color
             .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.outline_color))

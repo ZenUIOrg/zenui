@@ -1415,7 +1415,8 @@ impl<'a> CustomResolver<'a> {
         let from_parent = explicit_inherit
             .then(|| {
                 self.parent_style
-                    .and_then(|p| p.font_size_custom_unscaled.as_ref())
+                    .and_then(|p| p.cssom())
+                    .and_then(|c| c.font_size_custom_unscaled.as_ref())
                     .and_then(|m| m.get(&id))
                     .cloned()
             })
@@ -1456,7 +1457,7 @@ impl<'a> CustomResolver<'a> {
                 if def.inherits {
                     inherited_reg_map.insert(id, val.clone());
                 }
-            } else {
+            } else if !self.sheet_default_only.contains(&id) {
                 custom_map.insert(id, val.clone());
             }
             if record_trace && let Some((winner, matched, iacvt)) = self.winners.get(&id) {
@@ -1475,17 +1476,17 @@ impl<'a> CustomResolver<'a> {
             style.slots = Some(Arc::new(RegisteredProps { values: reg_map }));
         }
         if !inherited_reg_map.is_empty() {
-            style.inherited_registered = Some(Arc::new(inherited_reg_map));
+            style.cssom_mut().inherited_registered = Some(Arc::new(inherited_reg_map));
         }
         if !custom_map.is_empty() {
             style.custom = Some(Arc::new(CustomProps { values: custom_map }));
         }
         if !self.font_size_custom_unscaled.is_empty() {
-            style.font_size_custom_unscaled =
+            style.cssom_mut().font_size_custom_unscaled =
                 Some(Arc::new(self.font_size_custom_unscaled.clone()));
         }
         if !tainted_set.is_empty() {
-            style.attr_tainted_custom = Some(Arc::new(tainted_set));
+            style.cssom_mut().attr_tainted_custom = Some(Arc::new(tainted_set));
         }
     }
 }

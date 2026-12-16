@@ -244,10 +244,10 @@ pub(crate) fn reset_property_to_initial(
         P::JustifyItems => {
             if let Some(leg) = inherited.legacy_justify_items {
                 style.layout.justify_items = leg.to_align_val();
-                style.legacy_justify_items = Some(leg);
+                style.set_legacy_justify_items(Some(leg));
             } else {
                 style.layout.justify_items = init.layout.justify_items;
-                style.legacy_justify_items = None;
+                style.set_legacy_justify_items(None);
             }
         }
         P::JustifySelf => style.layout.justify_self = init.layout.justify_self,
@@ -258,12 +258,16 @@ pub(crate) fn reset_property_to_initial(
         // --- 稀疏网格轨道 ---
         P::GridTemplateColumns => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).template_columns = None;
+                let g = Arc::make_mut(g);
+                g.template_columns = None;
+                g.template_columns_typed = None;
             }
         }
         P::GridTemplateRows => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).template_rows = None;
+                let g = Arc::make_mut(g);
+                g.template_rows = None;
+                g.template_rows_typed = None;
             }
         }
         P::GridTemplateAreas => {
@@ -273,32 +277,44 @@ pub(crate) fn reset_property_to_initial(
         }
         P::GridAutoColumns => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).auto_columns = None;
+                let g = Arc::make_mut(g);
+                g.auto_columns = None;
+                g.auto_columns_typed = None;
             }
         }
         P::GridAutoRows => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).auto_rows = None;
+                let g = Arc::make_mut(g);
+                g.auto_rows = None;
+                g.auto_rows_typed = None;
             }
         }
         P::GridColumnStart => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).column_start = None;
+                let g = Arc::make_mut(g);
+                g.column_start = None;
+                g.column_start_typed = Default::default();
             }
         }
         P::GridColumnEnd => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).column_end = None;
+                let g = Arc::make_mut(g);
+                g.column_end = None;
+                g.column_end_typed = Default::default();
             }
         }
         P::GridRowStart => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).row_start = None;
+                let g = Arc::make_mut(g);
+                g.row_start = None;
+                g.row_start_typed = Default::default();
             }
         }
         P::GridRowEnd => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).row_end = None;
+                let g = Arc::make_mut(g);
+                g.row_end = None;
+                g.row_end_typed = Default::default();
             }
         }
 
@@ -307,16 +323,16 @@ pub(crate) fn reset_property_to_initial(
             // CSS Color 4：`color` 初始值为 `CanvasText`，按当前元素使用态配色方案解析。
             let init_color = system_colors.canvas_text;
             style.text.color = init_color;
-            style.color_css = None;
-            style.color_system = None;
-            style.color_exact = None;
+            style.set_color_css(None);
+            style.set_color_system(None);
+            style.set_color_exact(None);
             exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(init_color));
         }
         P::FontFamily => style.text.font_family = init.text.font_family,
         P::FontSize => style.text.font_size = env.scaled_root_font_size(),
         P::FontWeight => {
             style.text.font_weight = init.text.font_weight;
-            style.font_weight_exact = None;
+            style.set_font_weight_exact(None);
         }
         P::FontStyle => style.text.font_style = init.text.font_style,
         P::FontStretch => style.text.font_stretch = init.text.font_stretch,
@@ -324,7 +340,7 @@ pub(crate) fn reset_property_to_initial(
         P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
         P::LineHeight => {
             style.text.line_height = init.text.line_height;
-            style.line_height_exact = None;
+            style.set_line_height_exact(None);
         }
         P::LetterSpacing => style.text.letter_spacing = init.text.letter_spacing,
         P::WordSpacing => style.text.word_spacing = init.text.word_spacing,
@@ -435,7 +451,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.top_left = init.paint.border_radius.top_left;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.top_left = init.paint.border_radius.top_left;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -444,7 +460,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.top_right = init.paint.border_radius.top_right;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.top_right = init.paint.border_radius.top_right;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -453,7 +469,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.bottom_right = init.paint.border_radius.bottom_right;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.bottom_right = init.paint.border_radius.bottom_right;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -462,7 +478,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.bottom_left = init.paint.border_radius.bottom_left;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.bottom_left = init.paint.border_radius.bottom_left;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -490,12 +506,17 @@ pub(crate) fn reset_property_to_initial(
         P::Stroke => style.paint.stroke = init.paint.stroke,
         P::StrokeWidth => style.paint.stroke_width = init.paint.stroke_width,
         P::ObjectFit => style.paint.object_fit = init.paint.object_fit,
-        P::ObjectPosition => style.paint.object_position = None,
+        P::ObjectPosition => {
+            style.paint.object_position = None;
+            style.paint.object_position_val = Default::default();
+        }
 
         // --- 稀疏效果 ---
         P::Transform => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transform = None;
+                let e = Arc::make_mut(e);
+                e.transform = None;
+                e.transform_ops = None;
             }
         }
         P::TransformOrigin => {
@@ -545,7 +566,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::TransitionProperty => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transition_property = None;
+                let e = Arc::make_mut(e);
+                e.transition_property = None;
+                e.transition_property_mask = Default::default();
             }
         }
         P::TransitionDuration => {
@@ -555,7 +578,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::TransitionTimingFunction => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transition_timing_function = None;
+                let e = Arc::make_mut(e);
+                e.transition_timing_function = None;
+                e.transition_easing = None;
             }
         }
         P::TransitionDelay => {
@@ -565,15 +590,19 @@ pub(crate) fn reset_property_to_initial(
         }
         P::AnimationName => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_name = None;
+                let e = Arc::make_mut(e);
+                e.animation_name = None;
+                e.builtin_animation = Default::default();
             }
         }
         P::AnimationDuration => {
             if let Some(ref mut e) = style.effects {
                 Arc::make_mut(e).animation_duration = Default::default();
             }
-            style.animation_duration_explicit = false;
-            style.animation_duration_unresolved = None;
+            if let Some(c) = style.cssom.as_deref_mut() {
+                c.animation_duration_explicit = false;
+                c.animation_duration_unresolved = None;
+            }
         }
         P::AnimationTimingFunction => {
             if let Some(ref mut e) = style.effects {
@@ -850,7 +879,7 @@ pub(crate) fn apply_border_style_width_zeroing(
     for prop in zeroed_props {
         style.clear_text_override(prop);
     }
-    style.border_width_unzeroed = has_non_default_suppressed.then_some(raw);
+    style.set_border_width_unzeroed(has_non_default_suppressed.then_some(raw));
 }
 
 /// CSS Color Adjust Level 1 强制配色（`forced-colors: active`）used-value 系统色覆盖。
@@ -877,23 +906,25 @@ pub(crate) fn apply_forced_colors(
     }
     let palette = env.system_colors;
     let color_eval = exact_colors.get(&StandardProperty::Color).copied();
+    let cur_sys = style.color_system();
     let fg_sys = color_eval
         .and_then(EvaluatedColor::system_kind)
-        .or(style.color_system)
+        .or(cur_sys)
         .unwrap_or(CascadeSystemColor::CanvasText);
 
-    if !color_eval.is_some_and(EvaluatedColor::is_system) && style.color_system.is_none() {
-        style.unforced_color = Some((
+    if !color_eval.is_some_and(EvaluatedColor::is_system) && cur_sys.is_none() {
+        let saved = (
             style.text.color,
-            style.color_css.clone(),
-            style.color_system,
-            style.color_exact,
-        ));
+            style.color_css().cloned(),
+            cur_sys,
+            style.color_exact(),
+        );
+        style.set_unforced_color(Some(saved));
         style.text.color = palette.canvas_text;
-        style.color_css = None;
-        style.color_system = Some(CascadeSystemColor::CanvasText);
+        style.set_color_css(None);
+        style.set_color_system(Some(CascadeSystemColor::CanvasText));
         let forced = EvaluatedColor::System(CascadeSystemColor::CanvasText, palette.canvas_text);
-        style.color_exact = Some(forced.to_exact());
+        style.set_color_exact(Some(forced.to_exact()));
         exact_colors.insert(StandardProperty::Color, forced);
         if record_trace && let Some(tr) = traces.get_mut("color") {
             tr.value = forced.to_css_string();
@@ -901,7 +932,7 @@ pub(crate) fn apply_forced_colors(
     } else if color_inherited_from_parent {
         // 中间 `forced-color-adjust: auto` 祖先继承父级已被强制为 `CanvasText` 的 `color` 时，
         // 必须向后代透传 `inherited.unforced_color`，确保任意深度的 `forced-color-adjust: none` 后代取到未强制色。
-        style.unforced_color = inherited.unforced_color.clone();
+        style.set_unforced_color(inherited.unforced_color.clone());
     }
 
     let final_fg_rgba = style.text.color;
@@ -936,7 +967,7 @@ pub(crate) fn apply_forced_colors(
 
     // CSS Color Adjust 1：非背景颜色槽（边框、轮廓、文字装饰）除显式系统色外一律回退为不透明 `currentColor`
     // （同步到最终前景色 `final_fg_rgba` 与 `fg_sys`，不保留作者 alpha，确保透明边框在强制配色下仍可见）。
-    let saved_sys_props = style.system_color_props.clone();
+    let saved_sys_props = style.cssom().and_then(|c| c.system_color_props.clone());
     let has_saved_sys =
         |p: StandardProperty| saved_sys_props.as_ref().is_some_and(|m| m.contains_key(&p));
     let border_slots = [
@@ -1154,11 +1185,11 @@ pub(crate) fn apply_animation_duration_resolution(
     record_trace: bool,
 ) {
     let timeline_is_single_auto = style
-        .computed_text_overrides
-        .as_ref()
+        .computed_text_overrides()
         .and_then(|m| m.get(&StandardProperty::AnimationTimeline))
         .is_none_or(|v| v.as_ref() == "auto");
-    if !style.animation_duration_explicit {
+    let anim_explicit = style.cssom().is_some_and(|c| c.animation_duration_explicit);
+    if !anim_explicit {
         if timeline_is_single_auto {
             style.clear_text_override(StandardProperty::AnimationDuration);
             if record_trace && let Some(tr) = traces.get_mut("animation-duration") {
@@ -1172,7 +1203,10 @@ pub(crate) fn apply_animation_duration_resolution(
         }
         return;
     }
-    if let Some(raw) = style.animation_duration_unresolved.clone() {
+    let raw_unres = style
+        .cssom()
+        .and_then(|c| c.animation_duration_unresolved.clone());
+    if let Some(raw) = raw_unres {
         let resolved = if timeline_is_single_auto {
             raw.split(", ")
                 .map(|part| if part == "auto" { "0s" } else { part })
@@ -1240,6 +1274,7 @@ pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
     if style.effects.as_deref() == Some(&Effects::default()) {
         style.effects = None;
     }
+    style.collapse_default_cssom();
 }
 
 /// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，
@@ -1252,29 +1287,46 @@ pub(crate) fn initial_style_from_inherited(
     style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
     style.props.direction = dir;
     style.text.color = inherited.color;
-    style.color_css = inherited.color_css.clone();
-    style.color_system = inherited.color_system;
-    style.color_exact = inherited.color_exact;
-    style.root_font_size_px.0 = inherited.root_font_size_px;
-    style.root_line_height_px.0 = inherited.root_line_height_px;
-    style.computed_text_overrides = inherited.inherited_text_overrides.clone();
-    style.system_color_props = inherited.inherited_system_colors.clone();
-    style.ancestor_container_fonts.0 = inherited.container_fonts.clone();
-    style.ancestor_style_containers.0 = inherited.ancestor_style_containers.clone();
-    style.ancestor_resolved_containers.0 = inherited.resolved_containers.clone();
-    style.parent_custom_props_snapshot.0 = inherited.custom_props.clone();
-    style.parent_slots_snapshot.0 = inherited.parent_slots.clone();
-    style.has_parent.0 = inherited.from_parent;
+    style.set_color_css(inherited.color_css.clone());
+    style.set_color_system(inherited.color_system);
+    style.set_color_exact(inherited.color_exact);
+    if inherited.inherited_text_overrides.is_some() {
+        style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
+    }
+    if inherited.inherited_system_colors.is_some() {
+        style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
+    }
+    let needs_prop_state = inherited.root_font_size_px.is_some()
+        || inherited.root_line_height_px.is_some()
+        || inherited.container_fonts.iter().next().is_some()
+        || inherited.ancestor_style_containers.iter().next().is_some()
+        || inherited.resolved_containers.iter().next().is_some()
+        || inherited.custom_props.is_some()
+        || inherited.parent_slots.is_some()
+        || inherited.from_parent
+        || !inherited.written_inherited.is_empty();
+    if needs_prop_state {
+        let p = style.prop_state_mut();
+        p.root_font_size_px = inherited.root_font_size_px;
+        p.root_line_height_px = inherited.root_line_height_px;
+        p.ancestor_container_fonts = inherited.container_fonts.clone();
+        p.ancestor_style_containers = inherited.ancestor_style_containers.clone();
+        p.ancestor_resolved_containers = inherited.resolved_containers.clone();
+        p.parent_custom_props_snapshot = inherited.custom_props.clone();
+        p.parent_slots_snapshot = inherited.parent_slots.clone();
+        p.has_parent = inherited.from_parent;
+        p.written_inherited = inherited.written_inherited;
+    }
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;
-    style.font_weight_exact = inherited.font_weight_exact;
+    style.set_font_weight_exact(inherited.font_weight_exact);
     style.text.font_style = inherited.font_style;
     style.text.font_stretch = inherited.font_stretch;
     style.text.font_variant_caps = inherited.font_variant_caps;
     style.text.font_variant_numeric = inherited.font_variant_numeric;
     style.text.line_height = inherited.line_height;
-    style.line_height_exact = inherited.line_height_exact;
+    style.set_line_height_exact(inherited.line_height_exact);
     style.text.letter_spacing = inherited.letter_spacing;
     style.text.word_spacing = inherited.word_spacing;
     style.text.text_align = inherited.text_align;
@@ -1309,7 +1361,7 @@ pub(crate) fn initial_style_from_inherited(
     style.props.font_variation_settings = inherited.font_variation_settings.clone();
     if let Some(leg) = inherited.legacy_justify_items {
         style.layout.justify_items = leg.to_align_val();
-        style.legacy_justify_items = Some(leg);
+        style.set_legacy_justify_items(Some(leg));
     }
     style
 }

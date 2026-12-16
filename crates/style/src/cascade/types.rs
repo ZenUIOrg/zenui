@@ -115,6 +115,11 @@ impl FixedPercent {
     /// 每 1% 对应的内部缩放基数。
     pub const SCALE: i32 = 10_000;
 
+    /// 从原始万分之一百分点整数构造。
+    pub const fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
     /// 从百分数（`50.0` 表示 `50%`）确定性量化。
     pub fn from_f64_percent(pct: f64) -> Self {
         if pct.is_nan() {

@@ -220,8 +220,7 @@ pub(super) fn check_compiled_decl_for_current(
 
 fn has_text_override(style: &ComputedStyle, prop: StandardProperty) -> bool {
     style
-        .computed_text_overrides
-        .as_ref()
+        .computed_text_overrides()
         .is_some_and(|map| map.contains_key(&prop))
 }
 

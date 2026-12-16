@@ -139,6 +139,11 @@ impl ColorToken {
         self.descriptor().name()
     }
 
+    /// 对应的级联 CSS 自定义属性名（如 `--color-primary`）。
+    pub const fn css_var_name(self) -> &'static str {
+        crate::theme::color_token_css_var(self)
+    }
+
     /// 本类别的全部登记项，按登记顺序。
     pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
         super::category_tokens(super::TokenKind::Color)

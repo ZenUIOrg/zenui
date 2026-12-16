@@ -103,8 +103,7 @@ fn normalize_layer_group(
         let (normalized, seed_opt) = {
             let raw: Cow<'_, str> = if prop == P::BackgroundSize {
                 style
-                    .computed_text_overrides
-                    .as_ref()
+                    .computed_text_overrides()
                     .and_then(|m| m.get(&prop))
                     .map(|s| Cow::Borrowed(s.as_ref()))
                     .unwrap_or_else(|| {
@@ -112,8 +111,7 @@ fn normalize_layer_group(
                     })
             } else {
                 style
-                    .computed_text_overrides
-                    .as_ref()
+                    .computed_text_overrides()
                     .and_then(|m| m.get(&prop))
                     .map(|s| Cow::Borrowed(s.as_ref()))
                     .unwrap_or_else(|| {
@@ -182,30 +180,25 @@ pub(crate) fn apply_layer_list_normalization(
     record_trace: bool,
 ) -> Result<(), ResolveError> {
     use StandardProperty as P;
+    let has_text_ov = style.computed_text_overrides().is_some();
+    let has_seeds = style
+        .cssom()
+        .is_some_and(|c| c.layer_inherit_seeds.is_some());
     let bg_layers = style
-        .computed_text_overrides
-        .as_ref()
+        .computed_text_overrides()
         .and_then(|m| m.get(&P::BackgroundImage))
         .map(Arc::as_ref)
         .or(style.paint.background_image.as_deref())
         .map_or(1, count_top_level_layers);
-    if bg_layers > 1
-        || style.computed_text_overrides.is_some()
-        || style.paint.background_size.is_some()
-        || style.layer_inherit_seeds.is_some()
-    {
+    if bg_layers > 1 || has_text_ov || style.paint.background_size.is_some() || has_seeds {
         normalize_layer_group(style, &BG_LAYER_PROPS, bg_layers, traces, record_trace)?;
     }
 
     let mask_layers = style
-        .computed_text_overrides
-        .as_ref()
+        .computed_text_overrides()
         .and_then(|m| m.get(&P::MaskImage))
         .map_or(1, |s| count_top_level_layers(s));
-    if mask_layers > 1
-        || style.computed_text_overrides.is_some()
-        || style.layer_inherit_seeds.is_some()
-    {
+    if mask_layers > 1 || has_text_ov || has_seeds {
         normalize_layer_group(style, &MASK_LAYER_PROPS, mask_layers, traces, record_trace)?;
     }
     Ok(())
