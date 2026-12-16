@@ -190,6 +190,20 @@ impl DesignSystem {
         classes: &[&str],
         matrix: CapabilityMatrix,
     ) -> Result<LoweredSheet, LowerError> {
+        match self.lower_candidates_checked_validated(classes, matrix, |_| true)? {
+            Ok(lowered) => Ok(lowered),
+            Err(_) => unreachable!("unconditional predicate accepts every unknown token"),
+        }
+    }
+
+    /// 先按 [`CapabilityMatrix`] 校验候选类名，并在下沉写入全局池前用 `is_allowed_unknown`
+    /// 过滤未识别类名；若存在任何未放行的未知类名，零全局驻留直接返回 `Ok(Err(disallowed))`。
+    pub(crate) fn lower_candidates_checked_validated(
+        &mut self,
+        classes: &[&str],
+        matrix: CapabilityMatrix,
+        is_allowed_unknown: impl Fn(&str) -> bool,
+    ) -> Result<Result<LoweredSheet, Vec<String>>, LowerError> {
         if let Some(bad) = self.find_over_budget_candidate(classes) {
             return Err(SheetParseError::Parse(format!(
                 "custom utility `{bad}` exceeds AST depth ({MAX_CUSTOM_UTILITY_AST_DEPTH}) or node ({MAX_CUSTOM_UTILITY_AST_NODES}) budget"
@@ -199,6 +213,15 @@ impl DesignSystem {
         let collected = self
             .collect_sorted_emissions_with_thresholds(classes, Some(matrix))
             .map_err(|(_, err)| err)?;
+        let disallowed: Vec<String> = collected
+            .unknown
+            .iter()
+            .filter(|tok| !is_allowed_unknown(tok.as_str()))
+            .cloned()
+            .collect();
+        if !disallowed.is_empty() {
+            return Ok(Err(disallowed));
+        }
         let (sheet, conflict_rules, _) = lower_ordered_emissions(
             &collected.ordered,
             &collected.injected_pseudo_content,
@@ -209,11 +232,11 @@ impl DesignSystem {
             false,
         )?;
         let conflicts = detect_class_conflicts_from_rules(&conflict_rules);
-        Ok(LoweredSheet {
+        Ok(Ok(LoweredSheet {
             sheet,
             conflicts,
             unknown: collected.unknown,
-        })
+        }))
     }
 
     pub(crate) fn lower_candidates_recorded(

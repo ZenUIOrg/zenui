@@ -170,7 +170,30 @@ impl DesignSystem {
         classes: &[&str],
         matrix: CapabilityMatrix,
     ) -> Result<LoweredSheet, LowerError> {
-        let mut lowered = self.lower_candidates_checked(classes, matrix)?;
+        match self.lower_candidates_with_defaults_validated(classes, matrix, |_| true)? {
+            Ok(lowered) => Ok(lowered),
+            Err(_) => unreachable!("unconditional predicate accepts every unknown token"),
+        }
+    }
+
+    /// 先按 [`CapabilityMatrix`] 校验候选类名，并在向全局属性/值/样式表池写入任何条目之前
+    /// 用 `is_allowed_unknown` 判定未识别类名；存在未放行类名时零污染返回 `Ok(Err(disallowed))`。
+    ///
+    /// # Errors
+    ///
+    /// 候选违反能力矩阵时返回 [`LowerError::Capability`]；下沉或主题默认值驻留失败时返回
+    /// [`LowerError::Parse`]。
+    pub fn lower_candidates_with_defaults_validated(
+        &mut self,
+        classes: &[&str],
+        matrix: CapabilityMatrix,
+        is_allowed_unknown: impl Fn(&str) -> bool,
+    ) -> Result<Result<LoweredSheet, Vec<String>>, LowerError> {
+        let mut lowered =
+            match self.lower_candidates_checked_validated(classes, matrix, is_allowed_unknown)? {
+                Ok(lowered) => lowered,
+                Err(disallowed) => return Ok(Err(disallowed)),
+            };
         let defaults = self.collect_theme_defaults_for_sheet(&lowered.sheet);
         if !defaults.is_empty() {
             let pairs: Vec<(&str, &str)> = defaults
@@ -179,7 +202,7 @@ impl DesignSystem {
                 .collect();
             lowered.sheet = lowered.sheet.with_theme_defaults(&pairs)?;
         }
-        Ok(lowered)
+        Ok(Ok(lowered))
     }
 
     /// 先按 [`CapabilityMatrix`] 校验并下沉候选类名，返回供编译期宏发射

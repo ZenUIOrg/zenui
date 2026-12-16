@@ -288,11 +288,18 @@ fn emit(
             element_index.insert(element.id(), index);
         }
         for band in snapshot.row_bands() {
-            let index = *element_index
-                .get(&band.top())
-                .ok_or_else(|| SceneError::Layout {
+            let Some(&index) = element_index.get(&band.top()) else {
+                // 位于关闭的 overlay 或 `display: none` 子树内的窗口化行带不发射几何，
+                // 正常跳过而不报错。
+                if scene.hidden_overlay_nodes.contains(&band.top())
+                    || layout.is_in_display_none_subtree(band.top())
+                {
+                    continue;
+                }
+                return Err(SceneError::Layout {
                     message: String::from("a row band lost its top spacer"),
-                })?;
+                });
+            };
             let element = &scene.elements[index];
             let viewport = band_viewport(&scene, &element_index, element);
             let content_top = element.content_rect().y;

@@ -69,7 +69,9 @@ pub(crate) fn lower_class(
         });
     }
 
-    let has_markers = found.iter().any(|(_, token)| is_marker(token));
+    let has_markers = found
+        .iter()
+        .any(|(_, token)| zenui_tailwind::is_builtin_marker_class(token));
     if !scoped && !has_raw_style && !has_markers {
         // 宏在编译期驻留字面量：仅当整串完全命中既有封闭词表时走零漂移旧路径。
         let leaked: &'static str = Box::leak(text.clone().into_boxed_str());
@@ -98,15 +100,6 @@ pub(crate) fn lower_class(
         span,
         ..ClassLowering::default()
     })
-}
-
-/// `group`、`peer` 与它们的具名形式是内置变体标记，不是 hook。
-fn is_marker(token: &str) -> bool {
-    matches!(token, "group" | "peer")
-        || token
-            .strip_prefix("group/")
-            .or_else(|| token.strip_prefix("peer/"))
-            .is_some_and(|name| !name.is_empty())
 }
 
 /// 字面量里的 token 与各自的字符偏移。

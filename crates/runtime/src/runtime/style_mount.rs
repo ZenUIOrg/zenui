@@ -58,14 +58,29 @@ impl RuntimeClassCache {
     fn compile_or_get(
         &mut self,
         canonical_tokens: &[String],
+        raw_tokens: &[&str],
+        is_allowed_unknown: impl Fn(&str) -> bool,
     ) -> Result<CachedClassCompilation, StyleMountError> {
         if let Some(hit) = self.entries.get(canonical_tokens) {
+            // 缓存命中时仍按当前元素的 `base_compose.scopes()` 实时校验未知 hook，
+            // 防止跨组件串味；失败时不修改缓存。
+            if !hit.unknown.is_empty() {
+                let bad = collect_disallowed_unknown(raw_tokens, &hit.unknown, &is_allowed_unknown);
+                if !bad.is_empty() {
+                    return Err(StyleMountError::UnknownClasses { tokens: bad });
+                }
+            }
             return Ok(hit.clone());
         }
         let refs: Vec<&str> = canonical_tokens.iter().map(String::as_str).collect();
-        let lowered = self
+        // 先于任何全局属性/值/class 表驻留校验未识别 token，确保非法动态 class 零池污染。
+        let lowered = match self
             .ds
-            .lower_candidates_with_defaults(&refs, CapabilityMatrix::CURRENT)
+            .lower_candidates_with_defaults_validated(
+                &refs,
+                CapabilityMatrix::CURRENT,
+                &is_allowed_unknown,
+            )
             .map_err(|err| match err {
                 LowerError::Capability(cap) => StyleMountError::Capability {
                     target: cap.target.clone(),
@@ -73,7 +88,13 @@ impl RuntimeClassCache {
                 },
                 LowerError::Parse(parse) => StyleMountError::Parse(parse.to_string()),
                 other => StyleMountError::Parse(other.to_string()),
-            })?;
+            })? {
+            Ok(lowered) => lowered,
+            Err(disallowed) => {
+                let bad = collect_disallowed_unknown(raw_tokens, &disallowed, &is_allowed_unknown);
+                return Err(StyleMountError::UnknownClasses { tokens: bad });
+            }
+        };
         let sheet =
             Sheet::try_intern_compiled_class_with(&refs, || Ok::<_, Infallible>(lowered.sheet))
                 .expect("infallible closure")
@@ -92,6 +113,25 @@ impl RuntimeClassCache {
         }
         Ok(compiled)
     }
+}
+
+fn collect_disallowed_unknown(
+    raw_tokens: &[&str],
+    unknown_list: &[String],
+    is_allowed_unknown: &impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let unknown_set: BTreeSet<&str> = unknown_list.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    let mut bad = Vec::new();
+    for &tok in raw_tokens {
+        if !unknown_set.contains(tok) || !seen.insert(tok) {
+            continue;
+        }
+        if !is_allowed_unknown(tok) {
+            bad.push(tok.to_owned());
+        }
+    }
+    bad
 }
 
 thread_local! {
@@ -130,29 +170,19 @@ pub(crate) fn compile_dynamic_class_set(
         .into_iter()
         .collect();
 
-    let compiled = CLASS_CACHE.with(|cache| cache.borrow_mut().compile_or_get(&canonical))?;
+    let is_allowed_unknown = |tok: &str| {
+        is_builtin_marker_class(tok)
+            || base_compose
+                .scopes()
+                .iter()
+                .any(|scope| scope.sheet().declares_hook_runtime(tok))
+    };
 
-    if !compiled.unknown.is_empty() {
-        let unknown_set: BTreeSet<&str> = compiled.unknown.iter().map(String::as_str).collect();
-        let mut seen = BTreeSet::new();
-        let mut bad = Vec::new();
-        for &tok in &raw_tokens {
-            if !unknown_set.contains(tok) || !seen.insert(tok) {
-                continue;
-            }
-            let allowed = is_builtin_marker_class(tok)
-                || base_compose
-                    .scopes()
-                    .iter()
-                    .any(|scope| scope.sheet().declares_hook_runtime(tok));
-            if !allowed {
-                bad.push(tok.to_owned());
-            }
-        }
-        if !bad.is_empty() {
-            return Err(StyleMountError::UnknownClasses { tokens: bad });
-        }
-    }
+    let compiled = CLASS_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .compile_or_get(&canonical, &raw_tokens, is_allowed_unknown)
+    })?;
 
     let mut compose = base_compose.clone();
     compose.push_caller(SheetRef::new(compiled.sheet));
@@ -575,6 +605,67 @@ mod tests {
             MountError::Style(StyleMountError::UnknownClasses {
                 tokens: vec!["ghost-a".to_owned(), "ghost-b".to_owned()]
             })
+        );
+    }
+
+    #[test]
+    fn invalid_dynamic_class_does_not_pollute_thread_or_global_class_pools() {
+        static CACHE: OnceLock<Result<CompiledSheet, SheetParseError>> = OnceLock::new();
+        static SCOPE: Sheet =
+            Sheet::scope_css(&["card-iso"], ".card-iso { padding: 4px; }", &CACHE);
+
+        let empty = ComposeInput::new();
+        let err1 = compile_dynamic_class_set("sentinel-bad-alpha-9182", &empty)
+            .expect_err("pure unknown token must fail");
+        assert_eq!(
+            err1,
+            StyleMountError::UnknownClasses {
+                tokens: vec!["sentinel-bad-alpha-9182".to_owned()]
+            }
+        );
+        let err2 = compile_dynamic_class_set("p-4 sentinel-bad-beta-9183", &empty)
+            .expect_err("mixed valid + unknown token must fail");
+        assert_eq!(
+            err2,
+            StyleMountError::UnknownClasses {
+                tokens: vec!["sentinel-bad-beta-9183".to_owned()]
+            }
+        );
+
+        // 线程内缓存不得写入任何非法条目。
+        let canonical1 = vec!["sentinel-bad-alpha-9182".to_owned()];
+        let canonical2 = vec!["p-4".to_owned(), "sentinel-bad-beta-9183".to_owned()];
+        CLASS_CACHE.with(|cache| {
+            let guard = cache.borrow();
+            assert!(!guard.entries.contains_key(&canonical1));
+            assert!(!guard.entries.contains_key(&canonical2));
+        });
+
+        // 全局 COMPILED_CLASS_SHEETS 探针：若未入池，闭包将被执行并返回 Err("miss")（对全局池零写入）。
+        let probe1 = Sheet::try_intern_compiled_class_with(&["sentinel-bad-alpha-9182"], || {
+            Err::<CompiledSheet, _>("miss")
+        });
+        assert!(matches!(probe1, Err("miss")));
+        let probe2 =
+            Sheet::try_intern_compiled_class_with(&["p-4", "sentinel-bad-beta-9183"], || {
+                Err::<CompiledSheet, _>("miss")
+            });
+        assert!(matches!(probe2, Err("miss")));
+
+        // 跨作用域隔离：组件 A 声明 .card-iso 后合法缓存；组件 B 未声明该 hook 时必须拒绝。
+        let mut scoped_compose = ComposeInput::new();
+        scoped_compose.push_scope(SheetRef::new(&SCOPE));
+        let ok_set = compile_dynamic_class_set("card-iso p-4", &scoped_compose)
+            .expect("declared hook in scoped component must succeed");
+        assert_ne!(ok_set, StyleSet::EMPTY);
+
+        let cross_err = compile_dynamic_class_set("card-iso p-4", &empty)
+            .expect_err("undeclared hook must be rejected even after another scope cached it");
+        assert_eq!(
+            cross_err,
+            StyleMountError::UnknownClasses {
+                tokens: vec!["card-iso".to_owned()]
+            }
         );
     }
 

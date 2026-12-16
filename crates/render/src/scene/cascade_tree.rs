@@ -15,10 +15,10 @@ use zenui_presentation::{
 };
 use zenui_style::Direction;
 use zenui_style::cascade::{
-    CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedStyle, ContainerTypeFact,
-    ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts, FixedFactor, FixedPx,
-    ForcedColorsPref, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags, ReducedMotionPref,
-    SystemColorPalette,
+    CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedLineHeight, ComputedStyle,
+    ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
+    FixedFactor, FixedPx, ForcedColorsPref, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags,
+    ReducedMotionPref, SystemColorPalette,
 };
 
 use crate::layout::geometry::Viewport;
@@ -108,7 +108,7 @@ impl RetainedCascadeTree {
         self.computed.get(&key).map(Arc::as_ref)
     }
 
-    /// 写入某元素的已缓存计算样式，并在容器类型/名称声明变化时同步回 `NodeFacts`。
+    /// 写入某元素的已缓存计算样式，并在容器类型/名称/字体度量变化时同步回 `NodeFacts`。
     pub(super) fn set_computed(&mut self, key: PresentationKey, style: ComputedStyle) {
         let container_type = match style.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
@@ -122,13 +122,28 @@ impl RetainedCascadeTree {
             .filter(|name| !name.eq_ignore_ascii_case("none"))
             .map(|raw| raw.split_ascii_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
+        let container_font_size = Some(style.text.font_size);
+        let container_line_height = Some(match style.text.line_height {
+            ComputedLineHeight::Normal => {
+                FixedPx::from_f64_px(style.text.font_size.to_f64_px() * 1.2)
+            }
+            ComputedLineHeight::Number(n) => {
+                FixedPx::from_f64_px(style.text.font_size.to_f64_px() * n.to_f64())
+            }
+            ComputedLineHeight::Px(px) => px,
+        });
         if let Some(&node_id) = self.key_to_node.get(&key) {
             let needs_update = self.tree.node(node_id).is_some_and(|f| {
-                f.container_type != container_type || f.container_names != container_names
+                f.container_type != container_type
+                    || f.container_names != container_names
+                    || f.container_font_size != container_font_size
+                    || f.container_line_height != container_line_height
             });
             if needs_update && let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
                 facts.container_type = container_type;
                 facts.container_names = container_names;
+                facts.container_font_size = container_font_size;
+                facts.container_line_height = container_line_height;
             }
         }
         self.computed.insert(key, Arc::new(style));
@@ -205,13 +220,14 @@ impl RetainedCascadeTree {
         }
     }
 
-    /// 将 `@container` 第一次布局测量到的内容盒尺寸回写到对应容器节点的 [`NodeFacts`]。
+    /// 将 `@container` 第一次布局测量到的内容盒尺寸回写到对应容器节点的 [`NodeFacts`]，
+    /// 并返回是否至少有一个节点的 `container_size` 发生了变化。
     pub(super) fn apply_container_measures(
         &mut self,
         measures: &HashMap<NodeId, ContainerMeasure>,
-    ) {
+    ) -> bool {
         if !self.any_cascade {
-            return;
+            return false;
         }
         let mut updates: Vec<(CascadeNodeId, Option<(FixedPx, FixedPx)>)> = Vec::new();
         for (&elem_id, &node_id) in &self.id_to_node {
@@ -229,11 +245,38 @@ impl RetainedCascadeTree {
                 updates.push((node_id, next_size));
             }
         }
-        if !updates.is_empty() {
+        if updates.is_empty() {
+            return false;
+        }
+        let tree = Arc::make_mut(&mut self.tree);
+        for (node_id, size) in updates {
+            if let Some(facts) = tree.node_mut(node_id) {
+                facts.container_size = size;
+            }
+        }
+        true
+    }
+
+    /// 清除全部容器节点上缓存的测量尺寸（用于条件循环报错后强制下次重算）。
+    pub(super) fn clear_container_measures(&mut self) {
+        if !self.any_cascade {
+            return;
+        }
+        let to_clear: Vec<CascadeNodeId> = self
+            .id_to_node
+            .values()
+            .copied()
+            .filter(|&node_id| {
+                self.tree
+                    .node(node_id)
+                    .is_some_and(|f| f.container_size.is_some())
+            })
+            .collect();
+        if !to_clear.is_empty() {
             let tree = Arc::make_mut(&mut self.tree);
-            for (node_id, size) in updates {
+            for node_id in to_clear {
                 if let Some(facts) = tree.node_mut(node_id) {
-                    facts.container_size = size;
+                    facts.container_size = None;
                 }
             }
         }
@@ -521,7 +564,11 @@ fn compute_pseudo_states(
     {
         flags = flags.union(PseudoStateFlags::PLACEHOLDER_SHOWN);
     }
-    if element.child_count() == 0 {
+    let is_empty = !element.children().any(|child| match child {
+        SnapshotNode::Element(_) => true,
+        SnapshotNode::Text(text) => !text.text().is_empty(),
+    });
+    if is_empty {
         flags = flags.union(PseudoStateFlags::EMPTY_STATE);
     }
     flags
@@ -532,13 +579,13 @@ fn collect_focus_ancestors(
     paths: &InteractionPaths,
 ) -> HashSet<NodeId> {
     let mut set = HashSet::new();
-    for &id in paths.focus_path() {
-        set.insert(id);
-    }
     let Some(target) = snapshot.focus() else {
         return set;
     };
-    if set.contains(&target) {
+    if paths.focused() == Some(target) {
+        for &id in paths.focus_path() {
+            set.insert(id);
+        }
         return set;
     }
     fn walk(node: &SnapshotNode, target: NodeId, path: &mut Vec<NodeId>) -> bool {

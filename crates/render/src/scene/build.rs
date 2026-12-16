@@ -218,7 +218,6 @@ pub(super) fn element_layout(
         cascade_env,
         element,
         parent_computed,
-        env.direction(),
         calcs,
         &mut style,
         &mut resolved,

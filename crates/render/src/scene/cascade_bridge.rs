@@ -32,7 +32,7 @@ use zenui_style::cascade::{
 };
 use zenui_style::token::CubicBezier;
 use zenui_style::{
-    BorderStyle, Color, ContainerType, Cursor, Direction, ImageAlignX, ImageAlignY, LetterSpacing,
+    BorderStyle, Color, ContainerType, Cursor, ImageAlignX, ImageAlignY, LetterSpacing,
     LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Property, StyleDeclaration,
     TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
@@ -58,7 +58,6 @@ pub(super) fn apply_cascade_overlay(
     cascade_env: &Environment,
     element: &SnapshotElement,
     parent_computed: Option<&ComputedStyle>,
-    direction: Direction,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -103,7 +102,6 @@ pub(super) fn apply_cascade_overlay(
         overlay_computed_style(
             &out,
             element.styles(),
-            direction,
             calcs,
             style,
             resolved,
@@ -148,7 +146,6 @@ fn should_apply(
 fn overlay_computed_style(
     out: &ResolveOutput,
     legacy_styles: &[StyleDeclaration],
-    direction: Direction,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -159,7 +156,7 @@ fn overlay_computed_style(
 
     overlay_layout(out, legacy_styles, calcs, style);
     overlay_borders_and_paint(out, legacy_styles, style, resolved);
-    overlay_typography(out, legacy_styles, direction, resolved);
+    overlay_typography(out, legacy_styles, resolved);
     overlay_effects_and_misc(out, legacy_styles, resolved, declared_cursor);
 
     // 显式容器声明同步到 `ResolvedStyle.container`，驱动 `@container` 第二次布局测量。
@@ -330,69 +327,65 @@ fn overlay_layout(
             GridAutoFlowVal::ColumnDense => TaffyGridAutoFlow::ColumnDense,
         };
     }
-    if let Some(grid) = out.style.grid.as_deref() {
-        if w.contains(StandardProperty::GridTemplateColumns) {
-            style.grid_template_columns = grid
-                .template_columns_typed
-                .as_deref()
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|e| grid_entry_to_taffy(e, calcs))
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
-        if w.contains(StandardProperty::GridTemplateRows) {
-            style.grid_template_rows = grid
-                .template_rows_typed
-                .as_deref()
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|e| grid_entry_to_taffy(e, calcs))
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
-        if w.contains(StandardProperty::GridAutoColumns) {
-            style.grid_auto_columns = grid
-                .auto_columns_typed
-                .as_deref()
-                .map(|tracks| {
-                    tracks
-                        .iter()
-                        .map(|t| grid_track_size_to_taffy(*t, calcs))
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
-        if w.contains(StandardProperty::GridAutoRows) {
-            style.grid_auto_rows = grid
-                .auto_rows_typed
-                .as_deref()
-                .map(|tracks| {
-                    tracks
-                        .iter()
-                        .map(|t| grid_track_size_to_taffy(*t, calcs))
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
-        if w.contains(StandardProperty::GridColumnStart)
-            || w.contains(StandardProperty::GridColumnEnd)
-        {
-            style.grid_column = Line {
-                start: grid_line_to_taffy(grid.column_start_typed),
-                end: grid_line_to_taffy(grid.column_end_typed),
-            };
-        }
-        if w.contains(StandardProperty::GridRowStart) || w.contains(StandardProperty::GridRowEnd) {
-            style.grid_row = Line {
-                start: grid_line_to_taffy(grid.row_start_typed),
-                end: grid_line_to_taffy(grid.row_end_typed),
-            };
-        }
+    let grid = out.style.grid.as_deref();
+    if w.contains(StandardProperty::GridTemplateColumns) {
+        style.grid_template_columns = grid
+            .and_then(|g| g.template_columns_typed.as_deref())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| grid_entry_to_taffy(e, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if w.contains(StandardProperty::GridTemplateRows) {
+        style.grid_template_rows = grid
+            .and_then(|g| g.template_rows_typed.as_deref())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| grid_entry_to_taffy(e, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if w.contains(StandardProperty::GridAutoColumns) {
+        style.grid_auto_columns = grid
+            .and_then(|g| g.auto_columns_typed.as_deref())
+            .map(|tracks| {
+                tracks
+                    .iter()
+                    .map(|t| grid_track_size_to_taffy(*t, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if w.contains(StandardProperty::GridAutoRows) {
+        style.grid_auto_rows = grid
+            .and_then(|g| g.auto_rows_typed.as_deref())
+            .map(|tracks| {
+                tracks
+                    .iter()
+                    .map(|t| grid_track_size_to_taffy(*t, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if w.contains(StandardProperty::GridColumnStart) || w.contains(StandardProperty::GridColumnEnd)
+    {
+        style.grid_column = Line {
+            start: grid_line_to_taffy(
+                grid.map_or(GridLinePlacement::Auto, |g| g.column_start_typed),
+            ),
+            end: grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_end_typed)),
+        };
+    }
+    if w.contains(StandardProperty::GridRowStart) || w.contains(StandardProperty::GridRowEnd) {
+        style.grid_row = Line {
+            start: grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_start_typed)),
+            end: grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_end_typed)),
+        };
     }
 }
 
@@ -617,7 +610,6 @@ fn overlay_borders_and_paint(
 fn overlay_typography(
     out: &ResolveOutput,
     legacy_styles: &[StyleDeclaration],
-    direction: Direction,
     resolved: &mut ResolvedStyle,
 ) {
     let t = &out.style.text;
@@ -690,14 +682,15 @@ fn overlay_typography(
         legacy_styles,
         Some(Property::TextAlign),
     ) {
+        let dir = out.style.props.direction;
         resolved.text.align = match t.text_align {
-            TextAlignVal::Start | TextAlignVal::Justify => match direction {
-                Direction::Ltr => TextAlign::Left,
-                Direction::Rtl => TextAlign::Right,
+            TextAlignVal::Start | TextAlignVal::Justify => match dir {
+                CascadeDirection::Ltr => TextAlign::Left,
+                CascadeDirection::Rtl => TextAlign::Right,
             },
-            TextAlignVal::End => match direction {
-                Direction::Ltr => TextAlign::Right,
-                Direction::Rtl => TextAlign::Left,
+            TextAlignVal::End => match dir {
+                CascadeDirection::Ltr => TextAlign::Right,
+                CascadeDirection::Rtl => TextAlign::Left,
             },
             TextAlignVal::Left => TextAlign::Left,
             TextAlignVal::Right => TextAlign::Right,
@@ -774,69 +767,73 @@ fn overlay_effects_and_misc(
         StandardProperty::Cursor,
         legacy_styles,
         Some(Property::Cursor),
-    ) && let Some(cursor) = cursor_to_zenui(out.style.props.cursor)
-    {
-        *declared_cursor = Some(cursor);
+    ) {
+        *declared_cursor = cursor_to_zenui(out.style.props.cursor);
     }
-    let Some(effects) = out.style.effects.as_deref() else {
-        return;
-    };
+    let effects = out.style.effects.as_deref();
     if w.contains(StandardProperty::Transform)
         || w.contains(StandardProperty::Translate)
         || w.contains(StandardProperty::Scale)
         || w.contains(StandardProperty::Rotate)
     {
-        let mut tx = 0.0_f32;
-        let mut ty = 0.0_f32;
-        let mut sx = 1.0_f32;
-        let mut sy = 1.0_f32;
-        let mut rot = 0.0_f32;
-        if let Some((lx, ly)) = effects.translate {
-            tx += lx.resolve_px(0.0);
-            ty += ly.resolve_px(0.0);
-        }
-        if let Some((fx, fy)) = effects.scale {
-            sx *= fx.to_f32();
-            sy *= fy.to_f32();
-        }
-        if let Some(deg) = effects.rotate {
-            rot += deg.to_f64_deg() as f32;
-        }
-        if let Some(ops) = effects.transform_ops.as_deref() {
-            for &op in ops {
-                match op {
-                    Transform2dOp::Translate(lx, ly) => {
-                        tx += lx.resolve_px(0.0);
-                        ty += ly.resolve_px(0.0);
-                    }
-                    Transform2dOp::Scale(fx, fy) => {
-                        sx *= fx.to_f32();
-                        sy *= fy.to_f32();
-                    }
-                    Transform2dOp::Rotate(deg) => {
-                        rot += deg.to_f64_deg() as f32;
+        if let Some(effects) = effects {
+            let mut tx = 0.0_f32;
+            let mut ty = 0.0_f32;
+            let mut sx = 1.0_f32;
+            let mut sy = 1.0_f32;
+            let mut rot = 0.0_f32;
+            if let Some((lx, ly)) = effects.translate {
+                tx += lx.resolve_px(0.0);
+                ty += ly.resolve_px(0.0);
+            }
+            if let Some((fx, fy)) = effects.scale {
+                sx *= fx.to_f32();
+                sy *= fy.to_f32();
+            }
+            if let Some(deg) = effects.rotate {
+                rot += deg.to_f64_deg() as f32;
+            }
+            if let Some(ops) = effects.transform_ops.as_deref() {
+                for &op in ops {
+                    match op {
+                        Transform2dOp::Translate(lx, ly) => {
+                            tx += lx.resolve_px(0.0);
+                            ty += ly.resolve_px(0.0);
+                        }
+                        Transform2dOp::Scale(fx, fy) => {
+                            sx *= fx.to_f32();
+                            sy *= fy.to_f32();
+                        }
+                        Transform2dOp::Rotate(deg) => {
+                            rot += deg.to_f64_deg() as f32;
+                        }
                     }
                 }
             }
+            let tx_fixed = (tx * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+            let ty_fixed = (ty * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+            let sx_fixed = (sx * 1000.0)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            let sy_fixed = (sy * 1000.0)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            let rot_fixed = (rot * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+            resolved.transform =
+                PaintTransform::from_fixed(tx_fixed, ty_fixed, sx_fixed, sy_fixed, rot_fixed);
+        } else {
+            resolved.transform = PaintTransform::IDENTITY;
         }
-        let tx_fixed = (tx * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        let ty_fixed = (ty * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        let sx_fixed = (sx * 1000.0)
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        let sy_fixed = (sy * 1000.0)
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        let rot_fixed = (rot * 64.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        resolved.transform =
-            PaintTransform::from_fixed(tx_fixed, ty_fixed, sx_fixed, sy_fixed, rot_fixed);
     }
     if w.contains(StandardProperty::TransitionDuration)
         || w.contains(StandardProperty::TransitionTimingFunction)
         || w.contains(StandardProperty::TransitionProperty)
     {
-        let ms = effects.transition_duration.millis();
-        if ms > 0 && effects.transition_property_mask != TransitionPropertyMask::NONE {
+        if let Some(effects) = effects
+            && effects.transition_duration.millis() > 0
+            && effects.transition_property_mask != TransitionPropertyMask::NONE
+        {
+            let ms = effects.transition_duration.millis();
             let duration_ms = ms.clamp(0, i32::from(u16::MAX)) as u16;
             let easing = effects.transition_easing.unwrap_or(TransitionEasing::EASE);
             let to_permille = |f: zenui_style::cascade::FixedFactor| -> i16 {
@@ -856,11 +853,12 @@ fn overlay_effects_and_misc(
         }
     }
     if w.contains(StandardProperty::AnimationName) {
-        resolved.animation = match effects.builtin_animation {
-            BuiltinAnimationVal::None => LoopAnimation::None,
-            BuiltinAnimationVal::Spin => LoopAnimation::Spin,
-            BuiltinAnimationVal::Pulse => LoopAnimation::Pulse,
-        };
+        resolved.animation =
+            match effects.map_or(BuiltinAnimationVal::None, |e| e.builtin_animation) {
+                BuiltinAnimationVal::None => LoopAnimation::None,
+                BuiltinAnimationVal::Spin => LoopAnimation::Spin,
+                BuiltinAnimationVal::Pulse => LoopAnimation::Pulse,
+            };
     }
 }
 

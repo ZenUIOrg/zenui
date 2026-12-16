@@ -118,17 +118,23 @@ impl RetainedLayout {
         let index = SnapshotIndex::new(snapshot);
         let measured = self.measure_containers(snapshot)?;
         let cascade_active = self.cascade.is_active();
-        let cascade_env = if cascade_active {
-            self.cascade.apply_container_measures(&measured);
-            build_cascade_environment(snapshot, viewport, env)
+        let (cascade_env, cascade_measures_changed) = if cascade_active {
+            let updated = self.cascade.apply_container_measures(&measured);
+            (build_cascade_environment(snapshot, viewport, env), updated)
         } else {
-            Environment::default()
+            (Environment::default(), false)
         };
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
         let mut changed = false;
+        let mut cascade_refreshed: HashSet<PresentationKey> = HashSet::new();
         let measures_changed = self.measures != measured;
         for element in snapshot.elements() {
-            if !element_has_container_condition(element) {
+            let has_cq = element_has_container_condition(element);
+            let ancestor_refreshed = cascade_active
+                && index
+                    .parent(element.key())
+                    .is_some_and(|pk| cascade_refreshed.contains(&pk));
+            if !has_cq && !ancestor_refreshed {
                 continue;
             }
             let context = size_context(
@@ -146,7 +152,10 @@ impl RetainedLayout {
                 continue;
             };
             let cascade_cq = element.style_set().has_container_queries();
-            if applied == context && !(cascade_cq && measures_changed) {
+            if !ancestor_refreshed
+                && applied == context
+                && !(cascade_cq && (measures_changed || cascade_measures_changed))
+            {
                 continue;
             }
             self.refresh_element(
@@ -159,6 +168,9 @@ impl RetainedLayout {
                 &cascade_env,
                 &mut invalidated,
             )?;
+            if cascade_active {
+                cascade_refreshed.insert(element.key());
+            }
             changed = true;
         }
         if !invalidated.is_empty() {
@@ -243,6 +255,7 @@ impl RetainedLayout {
         // 上一次构建的状态不再是可信的固定点；下一次构建必须重新验算，
         // 即使快照与环境都没有变化。
         self.measures.clear();
+        self.cascade.clear_container_measures();
         Err(SceneError::SizeConditionCycle {
             node: element.id(),
             container,
@@ -262,7 +275,9 @@ impl RetainedLayout {
             let Some(meta) = self.meta.get(&node) else {
                 continue;
             };
-            if meta.resolved.and_then(ResolvedStyle::container).is_none() {
+            if meta.resolved.and_then(ResolvedStyle::container).is_none()
+                || self.is_node_display_none(node)
+            {
                 continue;
             }
             let layout = self.tree.layout(node).map_err(layout_error)?;

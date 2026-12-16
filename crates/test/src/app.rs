@@ -977,11 +977,17 @@ fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>) -> Vec<Nod
     }
 }
 
-/// 用当前快照与指针瞬态刷新交互路径；任一路径变化时推进 `generation`。
+/// 用当前快照与指针瞬态刷新交互路径；已卸载的悬停/按下目标自动清空，任一路径变化时推进 `generation`。
 fn refresh_interaction_paths(snapshot: &PresentationSnapshot, state: &mut TreeHostState) {
     let hover = node_path(snapshot, state.hovered);
     let press = node_path(snapshot, state.pressed);
     let focus = node_path(snapshot, snapshot.focus());
+    if hover.is_empty() {
+        state.hovered = None;
+    }
+    if press.is_empty() {
+        state.pressed = None;
+    }
     if state.interaction.hover_path() == hover.as_slice()
         && state.interaction.press_path() == press.as_slice()
         && state.interaction.focus_path() == focus.as_slice()

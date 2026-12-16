@@ -417,3 +417,310 @@ fn incremental_delta_matches_full_build_for_dynamic_style_and_open_data() {
     );
     assert_eq!(inc_box.resolved_style(), full_box.resolved_style());
 }
+
+#[component]
+fn IncrementalContainerCard() -> MountResult<MountPlan> {
+    css! {
+        .wrap {
+            container-type: inline-size;
+            width: 400px;
+        }
+        .item {
+            width: 50px;
+            height: 20px;
+            color: #111111;
+        }
+        @container (width >= 300px) {
+            .item {
+                width: 180px;
+                color: #ff0000;
+            }
+        }
+    }
+    let show_extra = signal(false);
+    view! {
+        <view class="wrap">
+            <button aria:label="InsertSibling" on:click={move || show_extra.set(true)}>"Add"</button>
+            <view class="item" aria:label="CqParent">
+                <text aria:label="CqGrandchild">"Inherited"</text>
+            </view>
+            <Show when={show_extra}>
+                <view aria:label="InsertedSibling" style="width: 10px; height: 10px" />
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn incremental_insert_inside_container_preserves_container_queries_and_descendant_inheritance() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <IncrementalContainerCard /> })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let viewport = vp(600.0, 400.0);
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let u1 = runtime.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("scene 1");
+    let parent_id = u1.snapshot().find_label("CqParent").expect("parent").id();
+    let child_id = u1
+        .snapshot()
+        .find_label("CqGrandchild")
+        .expect("grandchild")
+        .id();
+    assert!((s1.node(parent_id).expect("p1").rect().width - 180.0).abs() < 0.5);
+    assert_eq!(
+        s1.node(child_id).expect("c1").resolved_style().text_color(),
+        Some(Color::Literal([0xff, 0x00, 0x00, 255])),
+        "descendant inherits color set by @container query"
+    );
+
+    // 触发增量插入，重建 RetainedCascadeTree；@container 尺寸测量与后代继承不得丢失。
+    runtime.click_label("InsertSibling").expect("click insert");
+    let u2 = runtime.presentation_update().expect("u2");
+    assert!(u2.delta().is_some(), "expected incremental delta");
+    let inc = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("incremental scene 2");
+    let full = Scene::build_with(u2.snapshot(), viewport, &env, &paths).expect("full scene 2");
+
+    assert!(
+        (inc.node(parent_id).expect("p2").rect().width - 180.0).abs() < 0.5,
+        "@container width must survive incremental sibling insertion"
+    );
+    assert_eq!(
+        inc.node(child_id)
+            .expect("c2")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0xff, 0x00, 0x00, 255]))
+    );
+    assert_eq!(
+        inc.node(parent_id).expect("p2").rect(),
+        full.node(parent_id).expect("fp2").rect()
+    );
+    assert_eq!(
+        inc.node(child_id).expect("c2").resolved_style(),
+        full.node(child_id).expect("fc2").resolved_style()
+    );
+}
+
+#[test]
+fn clearing_last_cascade_ancestor_during_removal_resets_descendant_inherited_style() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let cls = signal("text-[#ff0000]".to_owned());
+            let show = signal(true);
+            view! {
+                <view class={cls} aria:label="CascadeRoot">
+                    <text aria:label="PlainChild">"Child"</text>
+                    <Show when={show}>
+                        <view aria:label="TempNode" />
+                    </Show>
+                    <button
+                        aria:label="ClearBoth"
+                        on:click={move || {
+                            cls.set(String::new());
+                            show.set(false);
+                        }}
+                    >"Clear"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let viewport = vp(400.0, 300.0);
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let u1 = runtime.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s1");
+    let child_id = u1.snapshot().find_label("PlainChild").expect("child").id();
+    assert_eq!(
+        s1.node(child_id).expect("c1").resolved_style().text_color(),
+        Some(Color::Literal([0xff, 0x00, 0x00, 255]))
+    );
+
+    runtime.click_label("ClearBoth").expect("clear");
+    let u2 = runtime.presentation_update().expect("u2");
+    let inc = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("inc s2");
+    let full = Scene::build_with(u2.snapshot(), viewport, &env, &paths).expect("full s2");
+    assert_eq!(
+        inc.node(child_id)
+            .expect("c2")
+            .resolved_style()
+            .text_color(),
+        full.node(child_id)
+            .expect("fc2")
+            .resolved_style()
+            .text_color(),
+        "clearing last cascade ancestor alongside removal must reset descendant inherited color"
+    );
+    assert_ne!(
+        inc.node(child_id)
+            .expect("c2")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0xff, 0x00, 0x00, 255]))
+    );
+}
+
+#[test]
+fn cascade_resets_effects_grid_cursor_and_honors_css_direction_for_text_align() {
+    // 使用旧 `ClassList` 通道预置非默认 cursor/animation/transform/transition/grid，
+    // 再由同元素原始 `style="..."` 归零，验证 `effects`/`grid` 折叠回 `None` 时仍严格重置。
+    let legacy_fx = zenui::view::ClassList::from_vec(
+        zenui::style::parse_class_literal("cursor-pointer animate-spin scale-105 transition")
+            .expect("legacy fx"),
+    );
+    let legacy_grid = zenui::view::ClassList::from_vec(
+        zenui::style::parse_class_literal("grid grid-cols-2").expect("legacy grid"),
+    );
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || {
+            view! {
+                <view>
+                    <view
+                        aria:label="ResetEffects"
+                        class={legacy_fx}
+                        style="cursor: default; animation: none; transform: none; transition: none"
+                    />
+                    <text
+                        aria:label="RtlStart"
+                        style="text-align: start"
+                    >"RTL"</text>
+                    <view
+                        aria:label="ResetGrid"
+                        class={legacy_grid}
+                        style="grid-template-columns: none; width: 200px"
+                    >
+                        <view aria:label="G1" style="height: 20px" />
+                        <view aria:label="G2" style="height: 20px" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+    let snapshot = runtime.presentation().expect("snapshot");
+    let scene = Scene::build(&snapshot, vp(400.0, 300.0)).expect("scene");
+
+    let fx = scene
+        .node(snapshot.find_label("ResetEffects").expect("fx").id())
+        .expect("fx node");
+    assert_eq!(fx.cursor(), zenui::style::Cursor::Default);
+    assert_eq!(
+        fx.resolved_style().animation(),
+        zenui::style::LoopAnimation::None
+    );
+    assert_eq!(
+        fx.resolved_style().transform(),
+        zenui::style::PaintTransform::IDENTITY
+    );
+    assert_eq!(fx.resolved_style().transition(), None);
+
+    let rtl_env = SceneEnv::default().with_direction(zenui::style::Direction::Rtl);
+    let rtl_scene = Scene::build_with(
+        &snapshot,
+        vp(400.0, 300.0),
+        &rtl_env,
+        &InteractionPaths::default(),
+    )
+    .expect("rtl scene");
+    let rtl = rtl_scene
+        .node(snapshot.find_label("RtlStart").expect("rtl").id())
+        .expect("rtl node");
+    assert_eq!(
+        rtl.resolved_style().text_align(),
+        zenui::style::TextAlign::Right,
+        "text-align: start under RTL direction must resolve to Right"
+    );
+
+    let g1 = scene
+        .node(snapshot.find_label("G1").expect("g1").id())
+        .expect("g1");
+    let g2 = scene
+        .node(snapshot.find_label("G2").expect("g2").id())
+        .expect("g2");
+    assert!(
+        g2.rect().y >= g1.rect().bottom() - 0.5,
+        "grid-template-columns: none must reset legacy 2-column grid so items stack vertically"
+    );
+}
+
+#[test]
+fn windowed_for_inside_display_none_does_not_fail_scene_build() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let store = Store::new();
+            let visible = memo(move || store.rows(Filter::All));
+            view! {
+                <view>
+                    <button
+                        aria:label="seed"
+                        on:click={move || {
+                            let _ = Transaction::new()
+                                .write(store.insert("row-1"))
+                                .write(store.insert("row-2"))
+                                .finish();
+                        }}
+                    >"Seed"</button>
+                    <view style="display: none">
+                        <For
+                            each={visible}
+                            store={store}
+                            key={|row: &TodoRow| row.id}
+                            row-height={px(24.0)}
+                        >
+                            {move |row: RowView<TodoRow>| {
+                                let title = store.title(row.key()).read_once()?;
+                                view! { <text>{once(title)}</text> }
+                            }}
+                        </For>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+    runtime.click_label("seed").expect("seed rows");
+    let snapshot = runtime.presentation().expect("snapshot");
+    assert_eq!(snapshot.row_bands().len(), 1);
+    let scene = Scene::build(&snapshot, vp(400.0, 300.0))
+        .expect("windowed For inside display: none must not error");
+    assert!(scene.row_bands().is_empty());
+}

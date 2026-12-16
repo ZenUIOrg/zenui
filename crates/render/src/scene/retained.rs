@@ -670,13 +670,11 @@ impl RetainedLayout {
             .retain(|overlay| self.nodes.contains_key(&overlay.key));
 
         // 同步保留级联元素树：拓扑增删或首次启用新引擎时重建树，仅属性/状态变更时就地更新。
+        let was_cascade_active = self.cascade.is_active();
         let needs_cascade =
-            self.cascade.is_active() || RetainedCascadeTree::snapshot_uses_cascade(snapshot);
+            was_cascade_active || RetainedCascadeTree::snapshot_uses_cascade(snapshot);
         if needs_cascade {
-            if !self.cascade.is_active()
-                || !delta.inserted().is_empty()
-                || !delta.removed().is_empty()
-            {
+            if !was_cascade_active || !delta.inserted().is_empty() || !delta.removed().is_empty() {
                 self.cascade = RetainedCascadeTree::build(snapshot, env, paths);
             } else {
                 for key in delta.changed() {
@@ -795,9 +793,10 @@ impl RetainedLayout {
                 SnapshotNode::Text(_) => self.sync_text(key, &mut invalidated)?,
             }
         }
-        if self.cascade.is_active() {
+        if self.cascade.is_active() || was_cascade_active {
             // 全部插入节点就位后按自顶向下顺序执行确定性全树重解析，
-            // 确保 `:has()`、兄弟/后代组合符与继承属性与全量构建严格一致。
+            // 确保 `:has()`、兄弟/后代组合符与继承属性（含最后一个级联祖先退出时
+            // 清除后代残留继承样式）与全量构建严格一致。
             self.refresh_all_top_down(
                 snapshot,
                 viewport,
@@ -1170,6 +1169,21 @@ impl RetainedLayout {
                 .as_ref()
                 .is_some_and(|s| s.display == taffy::prelude::Display::None)
         })
+    }
+
+    /// 检查给定元素自身或其任意布局祖先是否声明了 `display: none`。
+    pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
+        let mut current = self.element_node(id);
+        while let Some(node) = current {
+            if node == self.root {
+                break;
+            }
+            if self.is_node_display_none(node) {
+                return true;
+            }
+            current = self.tree.parent(node);
+        }
+        false
     }
 
     /// 一个元素样式解析时的尺寸环境。

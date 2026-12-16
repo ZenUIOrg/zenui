@@ -36,10 +36,16 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
         }
         parts.push(css);
     }
-    Ok(CompiledCssBlocks {
-        hooks,
-        css: parts.join("\n"),
-    })
+    let css = parts.join("\n");
+    // 多个 `css!` 块合并后会由 `Sheet::scope_css` 整体解析一次；编译期同步复核合并结果，
+    // 保证运行期 `OnceLock` 懒编译绝不出现跨块解析失败。
+    if parts.len() > 1 {
+        let span = blocks[0].span();
+        CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).map_err(|err| {
+            syn::Error::new(span, format!("invalid combined `css!` blocks: {err}"))
+        })?;
+    }
+    Ok(CompiledCssBlocks { hooks, css })
 }
 
 #[derive(Clone, Copy)]
