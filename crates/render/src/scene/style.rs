@@ -738,6 +738,27 @@ impl ElementState {
     }
 }
 
+#[derive(Default)]
+struct ExtentOverrides {
+    width: Option<Length>,
+    height: Option<Length>,
+    min_width: Option<Length>,
+    min_height: Option<Length>,
+    max_width: Option<Length>,
+    max_height: Option<Length>,
+}
+
+pub(super) type LegacyMissingTokens = Vec<(Property, SceneError)>;
+
+pub(super) type LegacyStyleOutput = (
+    Style,
+    ResolvedStyle,
+    Option<Cursor>,
+    LegacyWinners,
+    LegacyCoexistence,
+    LegacyMissingTokens,
+);
+
 /// 按条件优先级与源码顺序把活动声明合并到 intrinsic 默认样式上。
 ///
 /// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。class 的 token
@@ -753,39 +774,21 @@ pub(super) fn resolve_style(
     theme: &Theme,
     text_scale_percent: u16,
     direction: Direction,
-) -> Result<
-    (
-        Style,
-        ResolvedStyle,
-        Option<Cursor>,
-        LegacyWinners,
-        LegacyCoexistence,
-    ),
-    SceneError,
-> {
+) -> Result<LegacyStyleOutput, SceneError> {
     style.direction = taffy_direction(direction);
     let mut resolved = ResolvedStyle::initial();
-    let mut width = None;
-    let mut height = None;
-    let mut min_width = None;
-    let mut min_height = None;
-    let mut max_width = None;
-    let mut max_height = None;
+    let mut extents = ExtentOverrides::default();
     let mut cursor = None;
     let mut winners: HashMap<Property, (StyleOrigin, Condition)> = HashMap::new();
+    let mut deferred_missing: Vec<(Property, SceneError)> = Vec::new();
     for declaration in declarations {
         let condition = declaration.condition();
         // 宏在展开期就拒绝状态变体里的布局属性；手工构造的快照必须由场景
         // 守同一规则，否则一次 hover 会改变几何。容器声明决定后代条件的
         // 查询目标，任何条件变体都会让拓扑随环境漂移，同样只允许基础声明。
-        if condition.is_state_variant() && !declaration.property().is_paint() {
-            return Err(SceneError::UnsupportedStyle {
-                node,
-                property: declaration.property(),
-                value: declaration.value(),
-            });
-        }
-        if declaration.property() == Property::Container && condition != Condition::BASE {
+        if (condition.is_state_variant() && !declaration.property().is_paint())
+            || (declaration.property() == Property::Container && condition != Condition::BASE)
+        {
             return Err(SceneError::UnsupportedStyle {
                 node,
                 property: declaration.property(),
@@ -807,24 +810,27 @@ pub(super) fn resolve_style(
         if !beats {
             continue;
         }
-        winners.insert(declaration.property(), (origin, condition));
-        let value = resolve_token(declaration.property(), declaration.value(), theme, node)?;
-        let value = resolve_color_token(value, theme, node)?;
-        if let Some(value) = apply_declaration(
-            &mut style,
-            &mut resolved,
-            &mut width,
-            &mut height,
-            &mut min_width,
-            &mut min_height,
-            &mut max_width,
-            &mut max_height,
-            node,
-            declaration.property(),
-            value,
-            theme,
-        )? {
-            cursor = Some(value);
+        let prop = declaration.property();
+        winners.insert(prop, (origin, condition));
+        deferred_missing.retain(|(p, _)| *p != prop);
+        let applied = resolve_token(prop, declaration.value(), theme, node)
+            .and_then(|value| resolve_color_token(value, theme, node))
+            .and_then(|value| {
+                apply_declaration(
+                    &mut style,
+                    &mut resolved,
+                    &mut extents,
+                    node,
+                    prop,
+                    value,
+                    theme,
+                )
+            });
+        match applied {
+            Ok(Some(value)) => cursor = Some(value),
+            Ok(None) => {}
+            Err(err @ SceneError::MissingStyleToken { .. }) => deferred_missing.push((prop, err)),
+            Err(err) => return Err(err),
         }
     }
     // 逻辑文本对齐与方向性图形在声明合并完成后一次解析：环境方向是输入，
@@ -835,30 +841,32 @@ pub(super) fn resolve_style(
     // 因此要等这里缩放之后再解析。缩放前记录未缩放字号供级联并存投影（避免双重缩放）。
     let unscaled_font_size = resolved.text.size;
     resolved.text.size *= f32::from(text_scale_percent) / 100.0;
-    if let Some(width) = width {
+    if let Some(width) = extents.width {
         style.size.width = extent_dimension(width, resolved.text.size);
     }
-    if let Some(height) = height {
+    if let Some(height) = extents.height {
         style.size.height = extent_dimension(height, resolved.text.size);
     }
-    if let Some(min_width) = min_width {
+    if let Some(min_width) = extents.min_width {
         style.min_size.width = extent_limit(min_width, resolved.text.size);
     }
-    if let Some(min_height) = min_height {
+    if let Some(min_height) = extents.min_height {
         style.min_size.height = extent_limit(min_height, resolved.text.size);
     }
-    if let Some(max_width) = max_width {
+    if let Some(max_width) = extents.max_width {
         style.max_size.width = extent_limit(max_width, resolved.text.size);
     }
-    if let Some(max_height) = max_height {
+    if let Some(max_height) = extents.max_height {
         style.max_size.height = extent_limit(max_height, resolved.text.size);
     }
     let mut active_winners = LegacyWinners::default();
     for &property in winners.keys() {
         active_winners.insert(property);
     }
-    let has_all_style = active_winners.contains(Property::BorderStyle);
-    let has_all_width = active_winners.contains(Property::BorderWidth);
+    let resolved_winner =
+        |p| active_winners.contains(p) && !deferred_missing.iter().any(|(mp, _)| *mp == p);
+    let has_all_style = resolved_winner(Property::BorderStyle);
+    let has_all_width = resolved_winner(Property::BorderWidth);
     let side_props = [
         Property::BorderTop,
         Property::BorderRight,
@@ -869,7 +877,7 @@ pub(super) fn resolve_style(
     let mut border_widths = [None; 4];
     let solid = resolved.border_style != BorderStyle::None;
     for (i, side_prop) in side_props.into_iter().enumerate() {
-        let has_side_w = has_all_width || active_winners.contains(side_prop);
+        let has_side_w = has_all_width || resolved_winner(side_prop);
         if has_all_style || has_side_w {
             border_styles_solid[i] = Some(solid);
         }
@@ -878,29 +886,29 @@ pub(super) fn resolve_style(
         }
     }
     let legacy_coexistence = LegacyCoexistence {
-        color: active_winners
-            .contains(Property::TextColor)
+        color: resolved_winner(Property::TextColor)
             .then_some(resolved.text_color)
             .flatten()
             .and_then(|c| match c {
                 Color::Literal(rgba) => Some(rgba),
                 Color::Token(_) | Color::TokenAlpha(_, _) => None,
             }),
-        font_size_unscaled: active_winners
-            .contains(Property::FontSize)
-            .then_some(unscaled_font_size),
-        line_height: active_winners
-            .contains(Property::LineHeight)
-            .then_some(resolved.text.line_height),
+        font_size_unscaled: resolved_winner(Property::FontSize).then_some(unscaled_font_size),
+        line_height: resolved_winner(Property::LineHeight).then_some(resolved.text.line_height),
         border_styles_solid,
         border_widths,
-        outline_width: active_winners
-            .contains(Property::OutlineWidth)
-            .then_some(resolved.outline_width),
+        outline_width: resolved_winner(Property::OutlineWidth).then_some(resolved.outline_width),
         container_type: resolved.container.map(Into::into),
         isolate_typed_inline: false,
     };
-    Ok((style, resolved, cursor, active_winners, legacy_coexistence))
+    Ok((
+        style,
+        resolved,
+        cursor,
+        active_winners,
+        legacy_coexistence,
+        deferred_missing,
+    ))
 }
 
 /// 动态宽度/高度的 Taffy 尺寸：百分比相对包含块，其余单位解析成逻辑点。
@@ -1046,16 +1054,10 @@ fn scale_alpha(alpha: u8, percent: u8) -> u8 {
     u8::try_from(scaled).unwrap_or(u8::MAX)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_declaration(
     style: &mut Style,
     resolved: &mut ResolvedStyle,
-    width: &mut Option<zenui_style::Length>,
-    height: &mut Option<zenui_style::Length>,
-    min_width: &mut Option<zenui_style::Length>,
-    min_height: &mut Option<zenui_style::Length>,
-    max_width: &mut Option<zenui_style::Length>,
-    max_height: &mut Option<zenui_style::Length>,
+    extents: &mut ExtentOverrides,
     node: NodeId,
     property: Property,
     value: StyleValue,
@@ -1149,39 +1151,39 @@ fn apply_declaration(
         }
         (Property::Width, StyleValue::FullWidth) => {
             style.size.width = percent(1.0);
-            *width = None;
+            extents.width = None;
         }
         (Property::Height, StyleValue::FullHeight) => {
             style.size.height = percent(1.0);
-            *height = None;
+            extents.height = None;
         }
         (Property::Width, StyleValue::Points(points)) => {
             style.size.width = length(points as f32);
-            *width = None;
+            extents.width = None;
         }
         (Property::Height, StyleValue::Points(points)) => {
             style.size.height = length(points as f32);
-            *height = None;
+            extents.height = None;
         }
-        (Property::Width, StyleValue::Length(extent)) => *width = Some(extent),
-        (Property::Height, StyleValue::Length(extent)) => *height = Some(extent),
-        (Property::MaxHeight, StyleValue::Length(extent)) => *max_height = Some(extent),
+        (Property::Width, StyleValue::Length(extent)) => extents.width = Some(extent),
+        (Property::Height, StyleValue::Length(extent)) => extents.height = Some(extent),
+        (Property::MaxHeight, StyleValue::Length(extent)) => extents.max_height = Some(extent),
         (Property::MinWidth, StyleValue::Points(points)) => {
             style.min_size.width = length(points as f32);
         }
         (Property::MinHeight, StyleValue::Points(points)) => {
             style.min_size.height = length(points as f32);
         }
-        (Property::MinWidth, StyleValue::Length(extent)) => *min_width = Some(extent),
-        (Property::MinHeight, StyleValue::Length(extent)) => *min_height = Some(extent),
+        (Property::MinWidth, StyleValue::Length(extent)) => extents.min_width = Some(extent),
+        (Property::MinHeight, StyleValue::Length(extent)) => extents.min_height = Some(extent),
         (Property::MaxWidth, StyleValue::Points(points)) => {
             style.max_size.width = length(points as f32);
         }
         (Property::MaxHeight, StyleValue::Points(points)) => {
             style.max_size.height = length(points as f32);
-            *max_height = None;
+            extents.max_height = None;
         }
-        (Property::MaxWidth, StyleValue::Length(extent)) => *max_width = Some(extent),
+        (Property::MaxWidth, StyleValue::Length(extent)) => extents.max_width = Some(extent),
         (Property::Position, StyleValue::Position(position)) => {
             style.position = match position {
                 Position::Static => TaffyPosition::Static,

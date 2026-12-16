@@ -205,17 +205,23 @@ pub(super) fn element_layout(
         invalid: state_flag(SnapshotState::Invalid),
         size,
     };
-    let (mut style, mut resolved, mut declared_cursor, legacy_winners, legacy_coexistence) =
-        resolve_style(
-            with_grow(base, top_level),
-            element.id(),
-            element.styles(),
-            element.attrs(),
-            state,
-            env.theme(),
-            env.text_scale_percent(),
-            env.direction(),
-        )?;
+    let (
+        mut style,
+        mut resolved,
+        mut declared_cursor,
+        legacy_winners,
+        legacy_coexistence,
+        legacy_missing_tokens,
+    ) = resolve_style(
+        with_grow(base, top_level),
+        element.id(),
+        element.styles(),
+        element.attrs(),
+        state,
+        env.theme(),
+        env.text_scale_percent(),
+        env.direction(),
+    )?;
     let has_intrinsic_border = matches!(
         intrinsic,
         Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput
@@ -228,6 +234,7 @@ pub(super) fn element_layout(
         has_intrinsic_border,
         legacy_winners,
         legacy_coexistence,
+        legacy_missing_tokens,
         calcs,
         &mut style,
         &mut resolved,

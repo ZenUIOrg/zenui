@@ -69,12 +69,12 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) inherited: &'a Inherited,
     pub(super) parent_style: Option<&'a ComputedStyle>,
     pub(super) env: &'a Environment,
-    sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
+    pub(super) sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
     pub(super) sheet_default_only: BTreeSet<CustomPropId>,
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
     total_state_bytes: usize,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
-    winner_layers: BTreeMap<CustomPropId, u32>,
+    pub(super) winner_layers: BTreeMap<CustomPropId, u32>,
     sorted_custom_order: BTreeMap<CustomPropId, Vec<usize>>,
     theme_revert_depth: BTreeMap<CustomPropId, usize>,
     /// 每个参与求值的自定义属性当前的原始胜出源文本与来源/污点元数据（回退为空/关键字/破环时移除）。
@@ -720,36 +720,9 @@ impl<'a> CustomResolver<'a> {
         } else {
             self.winner_layers.remove(&id);
             self.set_winner_trace(id, None, false);
-            // 非根无作者声明时与 `unset` 走同一继承/虚拟根主题/初始值路径，杜绝直接与回退路径分裂。
+            // 非根无作者声明（含 `revert` / `revert-layer` 落空）与 `unset` 走同一继承/虚拟根主题/初始值路径。
             self.winning_source_raw.remove(&id);
             let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)?;
-            let ancestor_explicitly_set = self
-                .inherited
-                .custom_props
-                .as_ref()
-                .is_some_and(|c| c.values.contains_key(&id))
-                || self
-                    .parent_style
-                    .and_then(|p| p.cssom())
-                    .and_then(|c| c.inherited_registered.as_ref())
-                    .is_some_and(|m| m.contains_key(&id));
-            if matches!(val, CustomPropValue::GuaranteedInvalid)
-                && !ancestor_explicitly_set
-                && !reverted_past_author
-                && (self.inherited.from_parent || self.env.theme_vars.get(id).is_none())
-                && def.as_ref().is_none_or(|d| d.inherits)
-                && let Some(&sheet_raw) = self.sheet_theme_defaults.get(&id)
-            {
-                self.sheet_default_only.insert(id);
-                self.seed_theme_raw(
-                    id,
-                    sheet_raw.to_owned(),
-                    def.clone(),
-                    override_calc,
-                    override_color,
-                )?;
-                return Ok(());
-            }
             SlotState::Done(val)
         };
 
@@ -1405,8 +1378,14 @@ impl<'a> CustomResolver<'a> {
             }
             return Ok(val.clone());
         }
-        if !self.inherited.from_parent && self.env.theme_vars.get(id).is_some() {
-            return self.resolve_theme_var_fallback(id, def, override_calc, override_color);
+        if let Some(val) = self.try_resolve_virtual_theme_inherit(
+            id,
+            def,
+            explicit_inherit,
+            override_calc,
+            override_color,
+        )? {
+            return Ok(val);
         }
         let val = self.resolve_initial_value(id, def);
         if matches!(val, CustomPropValue::GuaranteedInvalid)

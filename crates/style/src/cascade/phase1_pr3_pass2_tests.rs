@@ -1143,6 +1143,10 @@ fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inli
             ".box { background-color: var(--color-success, rgb(9, 9, 9)); }",
             "@property --color-success { syntax: \"*\"; inherits: true; } \
              .box { background-color: var(--color-success, rgb(9, 9, 9)); }",
+            "@property --color-success { syntax: \"*\"; inherits: true; initial-value: rgb(0, 0, 0); } \
+             .box { background-color: var(--color-success); }",
+            "@property --color-success { syntax: \"<color>\"; inherits: true; initial-value: rgb(0, 0, 0); } \
+             .box { background-color: var(--color-success); }",
         ] {
             let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)
                 .expect("sheet")
@@ -1178,12 +1182,215 @@ fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inli
                 "css={css}"
             );
             assert_eq!(child_style.paint.background_color, expected, "css={css}");
-            assert!(
-                standalone_style
-                    .cssom()
-                    .and_then(|c| c.missing_theme_causes.as_ref())
-                    .is_none_or(|m| m.keys().all(|id| id.as_str() != "--color-success")),
-                "valid sheet default must never commit contradictory missing_theme_causes"
+            for (tag, st) in [
+                ("root", &root_style),
+                ("standalone", &standalone_style),
+                ("child", &child_style),
+            ] {
+                assert!(
+                    st.cssom()
+                        .and_then(|c| c.missing_theme_causes.as_ref())
+                        .is_none_or(|m| m.keys().all(|id| id.as_str() != "--color-success")),
+                    "{tag} css={css}: valid sheet default must never commit contradictory missing_theme_causes"
+                );
+            }
+        }
+
+        // 3b. 非根 CSS-wide 关键字（直写与 `var()` 代换后的 `inherit` / `unset` / `revert` / `revert-layer`）
+        //     必须与无声明路径一致继承 `sheet_theme_defaults`；`initial` 保持失效；`:root` 仅 `revert-layer` 落入主题层。
+        for (kw, expect_root, expect_non_root) in [
+            (
+                "inherit",
+                ColorRgba::new(9, 9, 9, 255),
+                ColorRgba::new(1, 2, 3, 255),
+            ),
+            (
+                "unset",
+                ColorRgba::new(9, 9, 9, 255),
+                ColorRgba::new(1, 2, 3, 255),
+            ),
+            (
+                "revert",
+                ColorRgba::new(9, 9, 9, 255),
+                ColorRgba::new(1, 2, 3, 255),
+            ),
+            (
+                "revert-layer",
+                ColorRgba::new(1, 2, 3, 255),
+                ColorRgba::new(1, 2, 3, 255),
+            ),
+            (
+                "initial",
+                ColorRgba::new(9, 9, 9, 255),
+                ColorRgba::new(9, 9, 9, 255),
+            ),
+        ] {
+            for css in [
+                format!(
+                    ".box {{ --color-success: {kw}; background-color: var(--color-success, rgb(9, 9, 9)); }}"
+                ),
+                format!(
+                    ".box {{ --color-success: var(--absent, {kw}); background-color: var(--color-success, rgb(9, 9, 9)); }}"
+                ),
+            ] {
+                let sheet = CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT)
+                    .expect("kw sheet")
+                    .with_theme_defaults(&[("--color-success", "rgb(1, 2, 3)")])
+                    .expect("kw theme defaults");
+                let layers = StyleLayers {
+                    utilities: &[&sheet],
+                    ..StyleLayers::EMPTY
+                };
+                let root_style = Resolve::resolve_layers(
+                    &layers,
+                    &root_facts,
+                    &Inherited::root(&env),
+                    None,
+                    &env,
+                )
+                .expect("root kw");
+                let standalone_style = Resolve::resolve_layers(
+                    &layers,
+                    &non_root_facts,
+                    &Inherited::root(&env),
+                    None,
+                    &env,
+                )
+                .expect("standalone kw");
+                let child_style = Resolve::resolve_layers(
+                    &layers,
+                    &non_root_facts,
+                    &Inherited::from_parent(&clean_root),
+                    Some(&clean_root),
+                    &env,
+                )
+                .expect("child kw");
+                assert_eq!(root_style.paint.background_color, expect_root, "root {css}");
+                assert_eq!(
+                    standalone_style.paint.background_color, expect_non_root,
+                    "standalone {css}"
+                );
+                assert_eq!(
+                    child_style.paint.background_color, expect_non_root,
+                    "child {css}"
+                );
+                // 同样验证无 fallback 的直读 `var(--color-success)` 在非根 `inherit`/`unset`/`revert`/`revert-layer`
+                // 不会因残留 `missing_theme_causes` 误报 `MissingThemeToken`。
+                if expect_non_root == ColorRgba::new(1, 2, 3, 255) {
+                    let strict_css = format!(
+                        ".box {{ --color-success: {kw}; background-color: var(--color-success); }}"
+                    );
+                    let strict_sheet =
+                        CompiledSheet::parse_css(&strict_css, CapabilityMatrix::CURRENT)
+                            .expect("strict kw sheet")
+                            .with_theme_defaults(&[("--color-success", "rgb(1, 2, 3)")])
+                            .expect("strict kw defaults");
+                    let strict_layers = StyleLayers {
+                        utilities: &[&strict_sheet],
+                        ..StyleLayers::EMPTY
+                    };
+                    let s_standalone = Resolve::resolve_layers(
+                        &strict_layers,
+                        &non_root_facts,
+                        &Inherited::root(&env),
+                        None,
+                        &env,
+                    )
+                    .expect("standalone strict kw must resolve sheet default");
+                    let s_child = Resolve::resolve_layers(
+                        &strict_layers,
+                        &non_root_facts,
+                        &Inherited::from_parent(&clean_root),
+                        Some(&clean_root),
+                        &env,
+                    )
+                    .expect("child strict kw must resolve sheet default");
+                    assert_eq!(
+                        s_standalone.paint.background_color,
+                        ColorRgba::new(1, 2, 3, 255)
+                    );
+                    assert_eq!(s_child.paint.background_color, ColorRgba::new(1, 2, 3, 255));
+                }
+            }
+        }
+
+        // 3c. `env.theme_vars` 中的无效类型值仍须无条件遮蔽 `sheet_theme_defaults`（即使父级是初始空样式），
+        //     退回 `@property` 的 `initial-value` 而非复活 `sheet_theme_defaults`；
+        //     链式 `sheet_theme_defaults`（`--b: var(--a)`）在非根局部覆写 `--a` 时保持隔离虚拟根值。
+        {
+            let mut bad_tv = ThemeVars::new();
+            bad_tv
+                .insert("--color-brand", "not-a-color")
+                .expect("bad brand");
+            let mut bad_env = Environment::new();
+            bad_env.theme_vars = Arc::new(bad_tv);
+            let typed_sheet = CompiledSheet::parse_css(
+                "@property --color-brand { syntax: \"<color>\"; inherits: true; initial-value: rgb(0, 0, 0); } \
+                 .box { background-color: var(--color-brand); }",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("typed brand")
+            .with_theme_defaults(&[("--color-brand", "rgb(1, 2, 3)")])
+            .expect("brand default");
+            let typed_layers = StyleLayers {
+                utilities: &[&typed_sheet],
+                ..StyleLayers::EMPTY
+            };
+            let initial_parent = super::ComputedStyle::initial();
+            for (label, facts_ref, inherited_in, parent) in [
+                ("root", &root_facts, Inherited::root(&bad_env), None),
+                (
+                    "standalone",
+                    &non_root_facts,
+                    Inherited::root(&bad_env),
+                    None,
+                ),
+                (
+                    "child_initial_parent",
+                    &non_root_facts,
+                    Inherited::from_parent(&initial_parent),
+                    Some(&initial_parent),
+                ),
+            ] {
+                let st = Resolve::resolve_layers(
+                    &typed_layers,
+                    facts_ref,
+                    &inherited_in,
+                    parent,
+                    &bad_env,
+                )
+                .expect("bad env theme var must fall back to initial-value");
+                assert_eq!(
+                    st.paint.background_color,
+                    ColorRgba::new(0, 0, 0, 255),
+                    "{label}: env.theme_vars must shadow sheet_theme_defaults"
+                );
+            }
+
+            let chain_sheet = CompiledSheet::parse_css(
+                ".box { --a: rgb(9, 9, 9); background-color: var(--b); }",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("chain sheet")
+            .with_theme_defaults(&[("--a", "rgb(1, 2, 3)"), ("--b", "var(--a)")])
+            .expect("chain defaults");
+            let chain_layers = StyleLayers {
+                utilities: &[&chain_sheet],
+                ..StyleLayers::EMPTY
+            };
+            let chain_env = Environment::new();
+            let chain_standalone = Resolve::resolve_layers(
+                &chain_layers,
+                &non_root_facts,
+                &Inherited::root(&chain_env),
+                None,
+                &chain_env,
+            )
+            .expect("chained sheet default standalone");
+            assert_eq!(
+                chain_standalone.paint.background_color,
+                ColorRgba::new(1, 2, 3, 255),
+                "chained sheet_theme_defaults must stay isolated from non-root local --a override"
             );
         }
 
@@ -1218,7 +1425,8 @@ fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inli
             );
         }
 
-        // 4. 非严格模式（`strict_theme_tokens: false`）下未标 `missing_required` 的断裂主题别名不得装箱 `CssomExtras`。
+        // 4. 非严格模式（`strict_theme_tokens: false`）下未标 `missing_required` 的断裂主题别名在根、
+        //    非根与跨严格→非严格 `fast_inherited_only` 子节点均不得装箱 `CssomExtras`。
         let mut non_strict_tv = ThemeVars::new();
         non_strict_tv
             .insert("--dangling", "var(--not-required)")
@@ -1233,9 +1441,40 @@ fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inli
             &non_strict_env,
         )
         .expect("non-strict root");
+        let non_strict_standalone = Resolve::resolve_layers(
+            &StyleLayers::EMPTY,
+            &non_root_facts,
+            &Inherited::root(&non_strict_env),
+            None,
+            &non_strict_env,
+        )
+        .expect("non-strict standalone");
+        let non_strict_child = Resolve::resolve_layers(
+            &StyleLayers::EMPTY,
+            &non_root_facts,
+            &Inherited::from_parent(&non_strict_root),
+            Some(&non_strict_root),
+            &non_strict_env,
+        )
+        .expect("non-strict child");
         assert!(
-            non_strict_root.cssom().is_none(),
-            "non-strict missing theme alias must not allocate CssomExtras"
+            non_strict_root.cssom().is_none()
+                && non_strict_standalone.cssom().is_none()
+                && non_strict_child.cssom().is_none(),
+            "non-strict missing theme alias must not allocate CssomExtras on root/standalone/child"
+        );
+        // 严格父节点传给非严格子节点（`fast_inherited_only`）时，非严格环境不保留父级严格根因。
+        let strict_parent_to_non_strict_child = Resolve::resolve_layers(
+            &StyleLayers::EMPTY,
+            &non_root_facts,
+            &Inherited::from_parent(&clean_root),
+            Some(&clean_root),
+            &Environment::new(),
+        )
+        .expect("strict parent to non-strict child");
+        assert!(
+            strict_parent_to_non_strict_child.cssom().is_none(),
+            "fast_inherited_only must filter inherited missing_theme_causes against child env"
         );
     }
 }

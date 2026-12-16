@@ -68,15 +68,22 @@ pub(super) fn apply_cascade_overlay(
     has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
     mut legacy_coexistence: LegacyCoexistence,
+    legacy_missing_tokens: Vec<(Property, SceneError)>,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     declared_cursor: &mut Option<Cursor>,
 ) -> Result<Option<CascadeOverlayResult>, SceneError> {
     if !cascade.is_active() {
+        if let Some((_, err)) = legacy_missing_tokens.into_iter().next() {
+            return Err(err);
+        }
         return Ok(None);
     }
     let Some(facts) = cascade.facts_for(element.key()) else {
+        if let Some((_, err)) = legacy_missing_tokens.into_iter().next() {
+            return Err(err);
+        }
         return Ok(None);
     };
     let mut inherited = match parent_computed {
@@ -129,6 +136,14 @@ pub(super) fn apply_cascade_overlay(
             },
         })?;
 
+    // 若高优先级级联声明（`utilities` / `inline` / `!important`）或 `revert`/`revert-layer`
+    // 覆盖了某旧属性对应的全部物理长手，则落败旧声明的缺失主题令牌错误不再触发；否则原样报错。
+    for (prop, err) in legacy_missing_tokens {
+        if !legacy_property_superseded_by_cascade(prop, &out) {
+            return Err(err);
+        }
+    }
+
     let mut cascade_transform = None;
     if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
         cascade_transform = overlay_computed_style(
@@ -149,6 +164,89 @@ pub(super) fn apply_cascade_overlay(
         reverted_utilities_or_above,
         cascade_transform,
     }))
+}
+
+/// 判断旧 `StyleList` 中因缺失主题令牌而延后的属性是否已被级联 `utilities` 以上写入或回退完全覆盖。
+fn legacy_property_superseded_by_cascade(prop: Property, out: &ResolveOutput) -> bool {
+    let targets: &[StandardProperty] = match prop {
+        Property::PaddingX => &[
+            StandardProperty::PaddingLeft,
+            StandardProperty::PaddingRight,
+        ],
+        Property::PaddingY => &[
+            StandardProperty::PaddingTop,
+            StandardProperty::PaddingBottom,
+        ],
+        Property::PaddingTop => &[StandardProperty::PaddingTop],
+        Property::PaddingRight => &[StandardProperty::PaddingRight],
+        Property::PaddingBottom => &[StandardProperty::PaddingBottom],
+        Property::PaddingLeft => &[StandardProperty::PaddingLeft],
+        Property::Gap => &[StandardProperty::RowGap, StandardProperty::ColumnGap],
+        Property::RowGap => &[StandardProperty::RowGap],
+        Property::ColumnGap => &[StandardProperty::ColumnGap],
+        Property::Width => &[StandardProperty::Width],
+        Property::Height => &[StandardProperty::Height],
+        Property::MinWidth => &[StandardProperty::MinWidth],
+        Property::MinHeight => &[StandardProperty::MinHeight],
+        Property::MaxWidth => &[StandardProperty::MaxWidth],
+        Property::MaxHeight => &[StandardProperty::MaxHeight],
+        Property::InsetTop => &[StandardProperty::Top],
+        Property::InsetRight => &[StandardProperty::Right],
+        Property::InsetBottom => &[StandardProperty::Bottom],
+        Property::InsetLeft => &[StandardProperty::Left],
+        Property::GridTemplateColumns => &[StandardProperty::GridTemplateColumns],
+        Property::GridTemplateRows => &[StandardProperty::GridTemplateRows],
+        Property::GridAutoColumns => &[StandardProperty::GridAutoColumns],
+        Property::GridAutoRows => &[StandardProperty::GridAutoRows],
+        Property::Radius => &[
+            StandardProperty::BorderTopLeftRadius,
+            StandardProperty::BorderTopRightRadius,
+            StandardProperty::BorderBottomRightRadius,
+            StandardProperty::BorderBottomLeftRadius,
+        ],
+        Property::ZIndex => &[StandardProperty::ZIndex],
+        Property::ScrollbarWidth => &[StandardProperty::ScrollbarWidth],
+        Property::FontSize => &[StandardProperty::FontSize],
+        Property::FontWeight => &[StandardProperty::FontWeight],
+        Property::LineHeight => &[StandardProperty::LineHeight],
+        Property::LetterSpacing => &[StandardProperty::LetterSpacing],
+        Property::BorderWidth => &[
+            StandardProperty::BorderTopWidth,
+            StandardProperty::BorderRightWidth,
+            StandardProperty::BorderBottomWidth,
+            StandardProperty::BorderLeftWidth,
+        ],
+        Property::BorderTop => &[StandardProperty::BorderTopWidth],
+        Property::BorderRight => &[StandardProperty::BorderRightWidth],
+        Property::BorderBottom => &[StandardProperty::BorderBottomWidth],
+        Property::BorderLeft => &[StandardProperty::BorderLeftWidth],
+        Property::IconStroke => &[StandardProperty::StrokeWidth],
+        Property::OutlineWidth => &[StandardProperty::OutlineWidth],
+        Property::OutlineOffset => &[StandardProperty::OutlineOffset],
+        Property::Background => &[StandardProperty::BackgroundColor],
+        Property::TextColor => &[StandardProperty::Color],
+        Property::BorderColor => &[
+            StandardProperty::BorderTopColor,
+            StandardProperty::BorderRightColor,
+            StandardProperty::BorderBottomColor,
+            StandardProperty::BorderLeftColor,
+        ],
+        Property::OutlineColor => &[StandardProperty::OutlineColor],
+        Property::Shadow => &[StandardProperty::BoxShadow],
+        Property::Opacity => &[StandardProperty::Opacity],
+        Property::Transform => &[StandardProperty::Transform],
+        Property::Transition => &[
+            StandardProperty::TransitionDuration,
+            StandardProperty::TransitionTimingFunction,
+            StandardProperty::TransitionProperty,
+        ],
+        _ => &[],
+    };
+    !targets.is_empty()
+        && targets.iter().all(|&sp| {
+            out.written_utilities_or_above.contains(sp)
+                || out.reverted_utilities_or_above.contains(sp)
+        })
 }
 
 /// 判断属性 `prop` 是否应写入本次叠加（严格对齐 ADR-0074 `base < components < utilities < inline`）：

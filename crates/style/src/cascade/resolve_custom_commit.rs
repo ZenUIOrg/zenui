@@ -111,7 +111,18 @@ impl<'a> CustomResolver<'a> {
             if let Some(ref causes) = self.inherited.missing_theme_causes
                 && !causes.is_empty()
             {
-                style.cssom_mut().missing_theme_causes = Some(Arc::clone(causes));
+                if causes.values().all(|c| self.env.is_strict_missing_var(c)) {
+                    style.cssom_mut().missing_theme_causes = Some(Arc::clone(causes));
+                } else {
+                    let filtered: BTreeMap<CustomPropId, String> = causes
+                        .iter()
+                        .filter(|(_, c)| self.env.is_strict_missing_var(c))
+                        .map(|(&k, v)| (k, v.clone()))
+                        .collect();
+                    if !filtered.is_empty() {
+                        style.cssom_mut().missing_theme_causes = Some(Arc::new(filtered));
+                    }
+                }
             }
             return;
         }

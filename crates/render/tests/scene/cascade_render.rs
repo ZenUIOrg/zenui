@@ -4921,4 +4921,224 @@ fn incomplete_custom_theme_reports_missing_style_token_for_new_engine_classes() 
             Some([70, 80, 90, 255])
         );
     }
+
+    // 6. 并存期旧 `ClassList` 缺失主题令牌须延后至级联仲裁之后：
+    //    - 被 `style="..."`、`style:*`、`revert-layer` 或 `!important` 完全覆盖时，胜出级联生效且不报错；
+    //    - 仅被低优先级 `components`（无 `!important`）、无关属性或简写部分长手覆盖时，仍报 `MissingStyleToken`。
+    {
+        use zenui::style::token::SpacingToken;
+        use zenui::style::{Condition, Property, StyleDeclaration, StyleValue};
+        use zenui::view::ClassList;
+
+        let legacy_bg = ClassList::from_vec(vec![StyleDeclaration::new(
+            Property::Background,
+            StyleValue::Token(TokenId::Color(ColorToken::Success)),
+            Condition::BASE,
+        )]);
+
+        // 6a. `style="..."` 覆盖旧 `Background(Success)` → 胜出 `[1, 2, 3, 255]`。
+        let legacy_bg_inline = legacy_bg.clone();
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view aria:label="ov_inline" class={legacy_bg_inline.clone()} style="background-color: rgb(1, 2, 3)" />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+            .expect("inline cascade override must suppress losing legacy missing token");
+        let id = snap.find_label("ov_inline").unwrap().id();
+        assert_eq!(
+            scene.node(id).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([1, 2, 3, 255]))
+        );
+
+        // 6b. `style="background-color: revert"` 回退全部作者原点（含旧 `utilities`）→ 透明初始值且不报错；
+        //     而 `style="background-color: revert-layer"` 仅回退 `inline` 层、落回旧 `utilities` → 仍报 `MissingStyleToken(Success)`。
+        let legacy_bg_rev = legacy_bg.clone();
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view aria:label="ov_rev" class={legacy_bg_rev.clone()} style="background-color: revert" />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+            .expect("inline revert must suppress reverted legacy missing token");
+        let id = snap.find_label("ov_rev").unwrap().id();
+        assert_eq!(
+            scene.node(id).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([0, 0, 0, 0]))
+        );
+
+        let legacy_bg_rev_layer = legacy_bg.clone();
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view aria:label="ov_rev_layer" class={legacy_bg_rev_layer.clone()} style="background-color: revert-layer" />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let id = snap.find_label("ov_rev_layer").unwrap().id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: id,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+
+        // 6c. `style:background` 覆盖旧 `Background(Success)` → 胜出 `[4, 5, 6, 255]`。
+        let legacy_bg_typed = legacy_bg.clone();
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view
+                    aria:label="ov_typed"
+                    class={legacy_bg_typed.clone()}
+                    style:background={once(zenui::style::Color::Literal([4, 5, 6, 255]))}
+                />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+            .expect("typed inline override must suppress losing legacy missing token");
+        let id = snap.find_label("ov_typed").unwrap().id();
+        assert_eq!(
+            scene.node(id).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([4, 5, 6, 255]))
+        );
+
+        // 6d. 低优先级 `components`（无 `!important`）不压过旧 `ClassList`，仍报 `MissingStyleToken(Success)`；
+        //     `!important` 压过旧 `ClassList`，胜出 `[7, 8, 9, 255]`。
+        #[zenui::component]
+        fn CompNormal() -> zenui::MountResult<zenui::MountPlan> {
+            zenui::css! {
+                view { background-color: rgb(7, 8, 9); }
+            }
+            let legacy =
+                zenui::view::ClassList::from_vec(vec![zenui::style::StyleDeclaration::new(
+                    zenui::style::Property::Background,
+                    zenui::style::StyleValue::Token(zenui::style::token::TokenId::Color(
+                        zenui::style::token::ColorToken::Success,
+                    )),
+                    zenui::style::Condition::BASE,
+                )]);
+            view! { <view aria:label="comp_normal" class={legacy} /> }
+        }
+        #[zenui::component]
+        fn CompImportant() -> zenui::MountResult<zenui::MountPlan> {
+            zenui::css! {
+                view { background-color: rgb(7, 8, 9) !important; }
+            }
+            let legacy =
+                zenui::view::ClassList::from_vec(vec![zenui::style::StyleDeclaration::new(
+                    zenui::style::Property::Background,
+                    zenui::style::StyleValue::Token(zenui::style::token::TokenId::Color(
+                        zenui::style::token::ColorToken::Success,
+                    )),
+                    zenui::style::Condition::BASE,
+                )]);
+            view! { <view aria:label="comp_imp" class={legacy} /> }
+        }
+        let mut app = Runtime::new();
+        app.mount(|| view! { <CompNormal /> }).expect("mount");
+        let snap = app.presentation().expect("snap");
+        let id = snap.find_label("comp_normal").unwrap().id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: id,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+        let mut app = Runtime::new();
+        app.mount(|| view! { <CompImportant /> }).expect("mount");
+        let snap = app.presentation().expect("snap");
+        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+            .expect("!important components rule must override losing legacy missing token");
+        let id = snap.find_label("comp_imp").unwrap().id();
+        assert_eq!(
+            scene.node(id).unwrap().resolved_style().background(),
+            Some(zenui::style::Color::Literal([7, 8, 9, 255]))
+        );
+
+        // 6e. 无关 inline 属性不得静默旧 `Background(Success)` 的缺失令牌错误。
+        let legacy_bg_unrel = legacy_bg.clone();
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view aria:label="unrel" class={legacy_bg_unrel.clone()} style="padding: 8px" />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let id = snap.find_label("unrel").unwrap().id();
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: id,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+
+        // 6f. 简写部分覆盖：`gap-4`（`Property::Gap` 简写，缺失 `SpacingToken::Step4`）仅覆写 `row-gap` 仍须报错；
+        //     同时覆写 `row-gap` 与 `column-gap` 时完全覆盖并成功。
+        let mut no_s4_theme = Theme::empty();
+        for descriptor in ColorToken::tokens() {
+            no_s4_theme
+                .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+                .expect("set color");
+        }
+        let no_s4_env = SceneEnv::default().with_theme(no_s4_theme);
+        let legacy_gap =
+            ClassList::from_vec(zenui::style::parse_class_literal("gap-4").expect("legacy gap-4"));
+
+        let legacy_gap_half = legacy_gap.clone();
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view aria:label="gap_half" class={legacy_gap_half.clone()} style="row-gap: 8px" />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let id = snap.find_label("gap_half").unwrap().id();
+        assert_eq!(
+            Scene::build_with(
+                &snap,
+                vp(400.0, 300.0),
+                &no_s4_env,
+                &InteractionPaths::default()
+            )
+            .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: id,
+                token: TokenId::Spacing(SpacingToken::Step4),
+            }
+        );
+
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view aria:label="gap_full" class={legacy_gap.clone()} style="row-gap: 8px; column-gap: 12px" />
+            }
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        Scene::build_with(
+            &snap,
+            vp(400.0, 300.0),
+            &no_s4_env,
+            &InteractionPaths::default(),
+        )
+        .expect("overriding both row-gap and column-gap must suppress legacy gap-4 missing token");
+    }
 }

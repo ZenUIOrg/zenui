@@ -183,8 +183,8 @@ impl<'a> CustomResolver<'a> {
         Ok(())
     }
 
-    /// 一次性按 O(V + E) 拓扑就绪队列 + Tarjan SCC 求值纯主题层（仅读 `env.theme_vars` 与 `prop_defs`，
-    /// 绝不混入元素局部声明或非根祖先的 `inherited.custom_props`），并强制受控于单元素自定义属性总字节预算。
+    /// 一次性按 O(V + E) 拓扑就绪队列 + Tarjan SCC 求值纯主题层（合并 `env.theme_vars` 与低优先级
+    /// `sheet_theme_defaults`，绝不混入元素局部声明或非根祖先覆盖），并受控于单元素自定义属性字节预算。
     fn compute_resolved_theme(
         &self,
         override_calc: Option<&CalcContext>,
@@ -215,7 +215,13 @@ impl<'a> CustomResolver<'a> {
         let mut theme_revert_depth: BTreeMap<CustomPropId, usize> = BTreeMap::new();
 
         let track_fs = self.needs_text_scale_track();
-        for (id, raw) in self.env.theme_vars.iter() {
+        let theme_entries = self.env.theme_vars.iter().chain(
+            self.sheet_theme_defaults
+                .iter()
+                .filter(|&(&id, _)| self.env.theme_vars.get(id).is_none())
+                .map(|(&id, &raw)| (id, raw)),
+        );
+        for (id, raw) in theme_entries {
             if self.theme_cycle_broken.contains(&id) {
                 let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
                 insert_theme_slot(

@@ -6,12 +6,15 @@ use zenui_css::lexer::{CssToken, tokenize};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
+use super::computed::CustomPropValue;
+use super::facts::ResolveError;
 use super::property::CustomPropId;
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_attr::{CustomAttrOutcome, eval_attr_in_custom_step};
-use super::resolve_custom::{CustomLookup, CustomResolver};
+use super::resolve_custom::{CustomLookup, CustomResolver, WinningSource};
 use super::resolve_var::{
-    TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, split_var_args,
+    TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword,
+    split_var_args,
 };
 use super::sheet::RegisteredProperty;
 use super::types::MathF64;
@@ -457,6 +460,71 @@ pub(super) fn reduce_theme_slot_once(
 }
 
 impl CustomResolver<'_> {
+    /// 非根元素无祖先覆盖时从虚拟根 `@layer theme`（`env.theme_vars` 优先于 `sheet_theme_defaults`）回退。
+    pub(super) fn try_resolve_virtual_theme_inherit(
+        &mut self,
+        id: CustomPropId,
+        def: Option<&RegisteredProperty>,
+        explicit_inherit: bool,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
+    ) -> Result<Option<CustomPropValue>, ResolveError> {
+        let use_env_theme = !self.inherited.from_parent && self.env.theme_vars.get(id).is_some();
+        let can_inherit_virtual_root_sheet = def.is_none_or(|d| d.inherits)
+            || (explicit_inherit
+                && (!self.inherited.from_parent || !self.inherited.parent_has_grandparent));
+        let sheet_raw = if !use_env_theme
+            && self.env.theme_vars.get(id).is_none()
+            && can_inherit_virtual_root_sheet
+        {
+            self.sheet_theme_defaults.get(&id).copied()
+        } else {
+            None
+        };
+        if !use_env_theme && sheet_raw.is_none() {
+            return Ok(None);
+        }
+        if let Some(raw) = sheet_raw {
+            if !self.winner_layers.contains_key(&id) {
+                self.sheet_default_only.insert(id);
+            }
+            if !self.theme_cycle_broken.contains(&id)
+                && !has_real_var_or_attr_token(raw)
+                && parse_single_wide_keyword(raw).is_none()
+                && zenui_css::value::validate_declaration_value_str(raw, false, true).is_ok()
+            {
+                self.missing_theme_causes.remove(&id);
+                self.clear_deferred(id);
+                let (val, failed) = self.finalize_raw_value(
+                    id,
+                    raw,
+                    def,
+                    override_calc,
+                    override_color,
+                    true,
+                    false,
+                )?;
+                if !failed
+                    && (self.deferred_color_scheme.contains(&id)
+                        || self.deferred_font_rel.contains(&id)
+                        || self.deferred_lh_rel.contains(&id))
+                {
+                    self.winning_source_raw.insert(
+                        id,
+                        WinningSource {
+                            raw: raw.to_owned(),
+                            from_theme: true,
+                            base_attr_tainted: false,
+                        },
+                    );
+                }
+                return Ok(Some(val));
+            }
+        }
+        self.resolve_theme_var_fallback(id, def, override_calc, override_color)
+            .map(Some)
+    }
+
     pub(super) fn default_typed_calc(&self) -> CalcContext {
         let root_fs = self.inherited.root_font_size_px.map_or_else(
             || self.env.scaled_root_font_size().to_f64_px(),
