@@ -4,9 +4,10 @@
 //! - 标量数值、长度、百分比、字面色与比例直接构造内联 `Copy` [`Decl`]（零堆分配、零 `VALUE_POOL` 锁）；
 //! - 关键字与复合值（网格轨道、阴影、变换、动效与主题色令牌）直接构造 [`CssValue`] 语法树，
 //!   完全不调用 `parse_inline_style`；
-//! - `Color::Token` / `Color::TokenAlpha` 发射 `var(--color-<slug>, light-dark(...))`（带透明度时包一层
-//!   `color-mix(in srgb, ...)`），既在 `Environment.theme_vars` 存在时遵循实时自定义/高对比度 [`Theme`]，
-//!   又在空主题环境下自动回退到跟随元素 `color-scheme` 的 `light-dark(...)`。
+//! - `Color::Token` / `Color::TokenAlpha` 经 `Resolve` 管线求值时：若不完整自定义 [`Theme`] 已登记
+//!   缺失该语义色，发射裸 `var(--color-<slug>)` 以触发显式缺失令牌错误；在完整主题或空 `ThemeVars`
+//!   独立求值环境下发射 `var(--color-<slug>, light-dark(...))`（带透明度时包一层 `color-mix(in srgb, ...)`），
+//!   兼顾实时主题覆写与元素级 `color-scheme` 跟随。
 
 use zenui_css::value::{
     CalcConst, CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, ListSeparator, Unit,
@@ -51,6 +52,9 @@ pub fn supports_typed_inline_decl(property: Property, raw_value: StyleValue) -> 
 }
 
 /// 将单条类型化 `(Property, StyleValue, important)` 直接降级为统一级联 [`Decl`] 列表（零 CSS 文本解析）。
+///
+/// 该独立入口不感知运行期 [`ThemeVars`]，因此 `Color::Token` / `Color::TokenAlpha` 保留 `light-dark(...)`
+/// 回退；需要不完整自定义主题缺失令牌严格报错时，请将 [`InlineDecl::new`] 交给 `Resolve` 管线求值。
 ///
 /// # Errors
 ///

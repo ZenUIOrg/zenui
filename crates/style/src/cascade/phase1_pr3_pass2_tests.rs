@@ -828,8 +828,17 @@ fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inli
         )
         .expect("root resolves without consuming broken aliases");
 
-        // 1a. 中间节点不消费，但须透传根因给孙节点（fast_inherited_only 路径）。
-        let pass_through = Resolve::resolve_layers(
+        // 1a. 中间节点不消费，但须透传根因给孙节点（同时覆盖无 `@property` 的 `fast_inherited_only`
+        //     与携带 `@property` 的 `reuse_inherited_custom` 两条路径）。
+        let pass_through_fast = Resolve::resolve_layers(
+            &StyleLayers::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree), child),
+            &Inherited::from_parent(&root_style),
+            Some(&root_style),
+            &env,
+        )
+        .expect("fast pass-through child");
+        let pass_through_reg = Resolve::resolve_layers(
             &StyleLayers {
                 base: &[&reg_sheet],
                 ..StyleLayers::EMPTY
@@ -839,28 +848,33 @@ fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inli
             Some(&root_style),
             &env,
         )
-        .expect("pass-through child");
+        .expect("registered pass-through child");
 
         let consume_alias = CompiledSheet::parse_css(
             ".g { width: var(--alias); }",
             CapabilityMatrix::FULL_CASCADE,
         )
         .expect("consume");
-        let err_gc = Resolve::resolve_layers(
-            &StyleLayers {
-                utilities: &[&consume_alias],
-                ..StyleLayers::EMPTY
-            },
-            &Facts::in_tree(Arc::clone(&tree), grandchild),
-            &Inherited::from_parent(&pass_through),
-            Some(&pass_through),
-            &env,
-        )
-        .expect_err("grandchild must inherit missing cause of --alias");
-        assert!(
-            matches!(err_gc, ResolveError::MissingThemeToken { ref name } if name == "--ghost"),
-            "expected --ghost, got {err_gc:?}"
-        );
+        for (tag, mid) in [
+            ("fast_inherited_only", &pass_through_fast),
+            ("reuse_inherited_custom", &pass_through_reg),
+        ] {
+            let err_gc = Resolve::resolve_layers(
+                &StyleLayers {
+                    utilities: &[&consume_alias],
+                    ..StyleLayers::EMPTY
+                },
+                &Facts::in_tree(Arc::clone(&tree), grandchild),
+                &Inherited::from_parent(mid),
+                Some(mid),
+                &env,
+            )
+            .expect_err("grandchild must inherit missing cause of --alias");
+            assert!(
+                matches!(err_gc, ResolveError::MissingThemeToken { ref name } if name == "--ghost"),
+                "{tag}: expected --ghost, got {err_gc:?}"
+            );
+        }
 
         // 1b. 子节点含本地自定义属性（fast_inherited_only = false）仍须报错。
         let child_with_local = CompiledSheet::parse_css(
@@ -1089,5 +1103,139 @@ fn missing_theme_causes_propagate_across_inheritance_revert_layer_and_typed_inli
                 "kw={kw}: expected --color-success, got {err:?}"
             );
         }
+    }
+
+    // 3. `CompiledSheet::with_theme_defaults` 在 `:root`、独立非根与真实子节点上的严格一致性：
+    //    - 若 `env.theme_vars` 未定义 `--color-success`（即使标为 `missing_required`），显式
+    //      `with_theme_defaults` 须覆盖临时根因，使三者一致求得表默认值（含 `@property` 与 `var(..., fb)`）；
+    //    - 若 `env.theme_vars` 已显式定义损坏主题别名（如 `--shadow-sm: ... var(--color-shadow)`），
+    //      则 `env.theme_vars` 优先遮蔽 `sheet_theme_defaults`，三者一致返回 `MissingThemeToken`。
+    {
+        use crate::token::ShadowToken;
+
+        let mut theme = Theme::empty();
+        theme
+            .set(
+                TokenId::Shadow(ShadowToken::Small),
+                TokenValue::Shadow(ShadowValue::new(0, 1, 2, 0, ColorToken::Shadow)),
+            )
+            .expect("shadow.sm");
+        let mut env = Environment::new();
+        env.theme_vars = Arc::new(theme.to_cascade_theme_vars());
+
+        let root_facts = Facts::standalone(
+            NodeFacts::new("view")
+                .with_class("box")
+                .with_states(PseudoStateFlags::ROOT),
+        );
+        let non_root_facts = Facts::standalone(NodeFacts::new("view").with_class("box"));
+        let clean_root = Resolve::run(ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT)),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("clean root");
+
+        for css in [
+            ".box { background-color: var(--color-success); }",
+            ".box { background-color: var(--color-success, rgb(9, 9, 9)); }",
+            "@property --color-success { syntax: \"*\"; inherits: true; } \
+             .box { background-color: var(--color-success, rgb(9, 9, 9)); }",
+        ] {
+            let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)
+                .expect("sheet")
+                .with_theme_defaults(&[("--color-success", "rgb(1, 2, 3)")])
+                .expect("theme defaults");
+            let layers = StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            };
+            let root_style =
+                Resolve::resolve_layers(&layers, &root_facts, &Inherited::root(&env), None, &env)
+                    .expect("root sheet default");
+            let standalone_style = Resolve::resolve_layers(
+                &layers,
+                &non_root_facts,
+                &Inherited::root(&env),
+                None,
+                &env,
+            )
+            .expect("standalone non-root sheet default");
+            let child_style = Resolve::resolve_layers(
+                &layers,
+                &non_root_facts,
+                &Inherited::from_parent(&clean_root),
+                Some(&clean_root),
+                &env,
+            )
+            .expect("real child sheet default");
+            let expected = ColorRgba::new(1, 2, 3, 255);
+            assert_eq!(root_style.paint.background_color, expected, "css={css}");
+            assert_eq!(
+                standalone_style.paint.background_color, expected,
+                "css={css}"
+            );
+            assert_eq!(child_style.paint.background_color, expected, "css={css}");
+            assert!(
+                standalone_style
+                    .cssom()
+                    .and_then(|c| c.missing_theme_causes.as_ref())
+                    .is_none_or(|m| m.keys().all(|id| id.as_str() != "--color-success")),
+                "valid sheet default must never commit contradictory missing_theme_causes"
+            );
+        }
+
+        // `env.theme_vars` 中的 `--shadow-sm` 损坏别名必须始终遮蔽 `sheet_theme_defaults`。
+        let shadow_sheet = CompiledSheet::parse_css(
+            ".box { box-shadow: var(--shadow-sm); }",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("shadow sheet")
+        .with_theme_defaults(&[("--shadow-sm", "0px 1px 3px 0px rgb(5, 6, 7)")])
+        .expect("shadow sheet default");
+        let shadow_layers = StyleLayers {
+            utilities: &[&shadow_sheet],
+            ..StyleLayers::EMPTY
+        };
+        for (label, facts_ref, inherited_in, parent) in [
+            ("root", &root_facts, Inherited::root(&env), None),
+            ("standalone", &non_root_facts, Inherited::root(&env), None),
+            (
+                "child",
+                &non_root_facts,
+                Inherited::from_parent(&clean_root),
+                Some(&clean_root),
+            ),
+        ] {
+            let err =
+                Resolve::resolve_layers(&shadow_layers, facts_ref, &inherited_in, parent, &env)
+                    .expect_err("theme_vars alias must shadow sheet_theme_defaults");
+            assert!(
+                matches!(err, ResolveError::MissingThemeToken { ref name } if name == "--color-shadow"),
+                "{label}: expected --color-shadow, got {err:?}"
+            );
+        }
+
+        // 4. 非严格模式（`strict_theme_tokens: false`）下未标 `missing_required` 的断裂主题别名不得装箱 `CssomExtras`。
+        let mut non_strict_tv = ThemeVars::new();
+        non_strict_tv
+            .insert("--dangling", "var(--not-required)")
+            .expect("dangling");
+        let mut non_strict_env = Environment::new();
+        non_strict_env.theme_vars = Arc::new(non_strict_tv);
+        let non_strict_root = Resolve::resolve_layers(
+            &StyleLayers::EMPTY,
+            &Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT)),
+            &Inherited::root(&non_strict_env),
+            None,
+            &non_strict_env,
+        )
+        .expect("non-strict root");
+        assert!(
+            non_strict_root.cssom().is_none(),
+            "non-strict missing theme alias must not allocate CssomExtras"
+        );
     }
 }

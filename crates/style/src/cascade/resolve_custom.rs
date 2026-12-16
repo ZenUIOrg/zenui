@@ -736,6 +736,7 @@ impl<'a> CustomResolver<'a> {
             if matches!(val, CustomPropValue::GuaranteedInvalid)
                 && !ancestor_explicitly_set
                 && !reverted_past_author
+                && (self.inherited.from_parent || self.env.theme_vars.get(id).is_none())
                 && def.as_ref().is_none_or(|d| d.inherits)
                 && let Some(&sheet_raw) = self.sheet_theme_defaults.get(&id)
             {
@@ -766,6 +767,7 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
     ) -> Result<(), ResolveError> {
+        self.missing_theme_causes.remove(&id);
         loop {
             if validate_declaration_value_str(&cur_raw, false, true).is_err() {
                 self.winning_source_raw.remove(&id);

@@ -53,7 +53,7 @@ pub(crate) struct CssomExtras {
     pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 携带 `attr()` 污点的自定义属性集合。
     pub(crate) attr_tainted_custom: Option<Arc<BTreeSet<CustomPropId>>>,
-    /// 因缺失主题令牌而退化为 guaranteed-invalid 的自定义属性根因映射（完整主题为 `None`，热路径零开销）。
+    /// 记录与自定义属性关联的缺失主题令牌根因（完整主题为 `None`，热路径零开销）。
     pub(crate) missing_theme_causes: Option<Arc<BTreeMap<CustomPropId, String>>>,
     /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态。
     pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,

@@ -137,6 +137,7 @@ impl<'a> CustomResolver<'a> {
                 tainted_set.insert(id);
             }
             if let Some(cause) = self.missing_theme_causes.get(&id)
+                && self.env.is_strict_missing_var(cause)
                 && (self.prop_defs.contains_key(&id) || !self.sheet_default_only.contains(&id))
             {
                 missing_map.insert(id, cause.clone());

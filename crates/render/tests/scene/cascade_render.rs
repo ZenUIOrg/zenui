@@ -4691,6 +4691,43 @@ fn incomplete_custom_theme_reports_missing_style_token_for_new_engine_classes() 
             }
         );
     }
+    // 4b. 直接通过空 `StyleList` + `SnapshotElement::with_inline_decls` 命中 `legacy_inline.rs` 的缺失色路径
+    //     （绕过旧 `resolve_style`，确保 `Scene::build_with` 端到端走级联 `InlineDecl::new` 报错）。
+    {
+        use zenui::style::{Color, Property, StyleList, StyleValue};
+        use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotSemantics};
+        use zenui_style::cascade::InlineDecl;
+
+        let nid = NodeId::mint(1, NodeRef::new(1, 1).expect("nonzero gen"));
+        let el = SnapshotElement::new(
+            nid,
+            "view",
+            Vec::new(),
+            StyleList::default(),
+            None,
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )
+        .with_inline_decls(vec![InlineDecl::new(
+            Property::Background,
+            StyleValue::Color(Color::Token(ColorToken::Success)),
+        )]);
+        let snap = PresentationSnapshot::new(
+            vec![SnapshotNode::Element(el)],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            1,
+        );
+        assert_eq!(
+            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+                .unwrap_err(),
+            SceneError::MissingStyleToken {
+                node: nid,
+                token: TokenId::Color(ColorToken::Success),
+            }
+        );
+    }
     {
         let mut app = Runtime::new();
         app.mount(|| {
