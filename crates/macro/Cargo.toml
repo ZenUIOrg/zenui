@@ -19,6 +19,7 @@ rstml.workspace = true
 syn.workspace = true
 zenui-css.workspace = true
 zenui-style.workspace = true
+zenui-tailwind.workspace = true
 
 [lints]
 workspace = true

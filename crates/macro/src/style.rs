@@ -5,12 +5,16 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use zenui_style::{Condition, Layer, Property, StyleDeclaration, StyleValue};
 
-use super::{expression, literal_string};
+use super::{data_position, expression, literal_string};
 
 /// `class` 属性的展开结果。
 pub(crate) struct ClassLowering {
-    /// 旧路径的声明列表表达式；class 不是字面量时为 `None`。
+    /// 旧路径的静态声明列表表达式（仅纯旧词表静态元素使用）。
     pub(crate) list: Option<TokenStream>,
+    /// 动态 `class={expr}` 表达式（供 intrinsic 经 `with_class_input` 与组件经 `.class(...)` 使用）。
+    pub(crate) dynamic_expr: Option<TokenStream>,
+    /// 新引擎编译下沉后的 `&'static Sheet` 表达式（`Sheet::interned_lowered_class(...)`）。
+    pub(crate) compiled_sheet: Option<TokenStream>,
     /// 字面量里的全部 token，按书写顺序。
     pub(crate) tokens: Vec<String>,
     /// 需要 const 断言的 class hook。
@@ -23,6 +27,8 @@ impl Default for ClassLowering {
     fn default() -> Self {
         Self {
             list: None,
+            dynamic_expr: None,
+            compiled_sheet: None,
             tokens: Vec::new(),
             hooks: Vec::new(),
             span: Span::call_site(),
@@ -30,86 +36,67 @@ impl Default for ClassLowering {
     }
 }
 
-/// 把 `class` 属性降成声明列表与 token 表。
+/// 把 `class` 属性降成声明列表、已编译下沉表或动态 `IntoClass` 表达式。
 ///
-/// 字面量在展开期按封闭词表解析；表达式位置只接受能转成 `ClassList` 的类型
-/// （`ClassList`、`&'static [StyleDeclaration]` 或 `Vec<StyleDeclaration>`），
-/// 字符串不是其中之一，因此运行时仍然没有 CSS 字符串入口。
-///
-/// token 分三类：`group`/`peer` 标记只进 token 表；词表能解析的是工具类，
-/// 同时进声明列表；其余是 class hook。组件带 `css!` 作用域时 hook 交给
-/// `view!` 的 const 断言对照作用域表；没有作用域时它们只能是拼错的工具类，
-/// 在展开期按词表诊断。
+/// - 表达式位置 `class={expr}`：接受 `ClassList`、`Signal<String>`、`Memo<String>`、
+///   `Read<String>`、`once(...)` 或无参闭包（降为 `memo(...)`）；裸 `&str`/`String` 仍被拒绝。
+/// - 纯旧封闭词表字面量且无 `css!` 作用域、无 `style="..."`、无 `group`/`peer` 标记时，
+///   保留旧 `ClassList` 路径以维持既有黄金与行为零漂移；
+/// - 凡触及 `css!`、`style="..."`、内置标记或新 Tailwind 4.3.5 语法的静态字面量，
+///   整条 `class` 走 `DesignSystem::zenui` + `CapabilityMatrix::CURRENT` 统一级联（单元素单引擎）。
 pub(crate) fn lower_class(
     attribute: &rstml::node::KeyedAttribute,
     root: &syn::Path,
     scoped: bool,
+    has_raw_style: bool,
 ) -> syn::Result<ClassLowering> {
-    let expression = expression(attribute)?;
-    let span = expression.span();
+    let expr = expression(attribute)?;
+    let span = expr.span();
     let Some(text) = literal_string(attribute) else {
+        let value = data_position(expr, root)?;
         return Ok(ClassLowering {
-            list: Some(quote_spanned! {span=> #expression }),
+            dynamic_expr: Some(quote_spanned! {span=> #value }),
+            span,
             ..ClassLowering::default()
         });
     };
-    // 宏在编译期驻留字面量：展开后的数据属性条件值是 `&'static str`，驻留量
-    // 等于被编译单元里的 class 字面量数，不进入产物运行时。
-    let text: &'static str = Box::leak(text.into_boxed_str());
-    let found = tokens_with_offsets(text);
+    let found = tokens_with_offsets(&text);
     let tokens: Vec<String> = found.iter().map(|(_, token)| (*token).to_owned()).collect();
-    let mut declarations = Vec::new();
-    let mut hooks = Vec::new();
-    let mut errors = Vec::new();
-    if !scoped && found.iter().all(|(_, token)| !is_marker(token)) {
-        // 没有作用域表也没有标记：整串交给词表，诊断与旧路径逐字一致。
-        match zenui_style::parse_class_literal(text) {
-            Ok(parsed) => {
-                declarations.extend(
-                    parsed
-                        .iter()
-                        .map(|declaration| declaration_tokens(declaration, root)),
-                );
-            }
-            Err(found) => {
-                return Err(class_errors(
-                    span,
-                    text,
-                    &found
-                        .into_iter()
-                        .map(|error| (error.offset(), error))
-                        .collect::<Vec<_>>(),
-                ));
-            }
-        }
-    } else {
-        for (offset, token) in &found {
-            if is_marker(token) {
-                continue;
-            }
-            match zenui_style::parse_class_literal(token) {
-                Ok(parsed) => {
-                    declarations.extend(
-                        parsed
-                            .iter()
-                            .map(|declaration| declaration_tokens(declaration, root)),
-                    );
-                }
-                Err(_) if scoped => hooks.push((*token).to_owned()),
-                Err(found) => errors.extend(found.into_iter().map(|error| (*offset, error))),
-            }
-        }
-        if !errors.is_empty() {
-            return Err(class_errors(span, text, &errors));
+    if tokens.is_empty() {
+        return Ok(ClassLowering {
+            span,
+            ..ClassLowering::default()
+        });
+    }
+
+    let has_markers = found.iter().any(|(_, token)| is_marker(token));
+    if !scoped && !has_raw_style && !has_markers {
+        // 宏在编译期驻留字面量：仅当整串完全命中既有封闭词表时走零漂移旧路径。
+        let leaked: &'static str = Box::leak(text.clone().into_boxed_str());
+        if let Ok(parsed) = zenui_style::parse_class_literal(leaked) {
+            let declarations = parsed
+                .iter()
+                .map(|declaration| declaration_tokens(declaration, root));
+            return Ok(ClassLowering {
+                list: Some(quote! {
+                    #root::view::ClassList::from_static(const { &[#(#declarations),*] })
+                }),
+                tokens,
+                span,
+                ..ClassLowering::default()
+            });
         }
     }
+
+    let lowered = crate::inline_style::lower_tailwind_class_sheet(
+        &text, &found, &tokens, root, scoped, span,
+    )?;
     Ok(ClassLowering {
-        list: Some(quote! {
-            #root::view::ClassList::from_static(const { &[#(#declarations),*] })
-        }),
+        compiled_sheet: Some(lowered.sheet_expr),
         tokens,
-        hooks,
+        hooks: lowered.hooks,
         span,
+        ..ClassLowering::default()
     })
 }
 
@@ -139,57 +126,6 @@ fn tokens_with_offsets(text: &str) -> Vec<(usize, &str)> {
         found.push((begin, &text[begin_byte..]));
     }
     found
-}
-
-/// 字面量里的全部坏 token 合成一条诊断，保持它们在字面量中的顺序。
-/// 所有消息共享同一个字面量 span；表达式位置的 `view!` 不能展开成多条
-/// 并列的 `compile_error!`，否则后续 token 会被当成宏展开的一部分解析。
-fn class_errors(span: Span, text: &str, errors: &[(usize, zenui_style::ClassError)]) -> syn::Error {
-    let message = errors
-        .iter()
-        .map(|(offset, error)| class_error_message(*offset, error))
-        .collect::<Vec<_>>()
-        .join("\n");
-    syn::Error::new(span, format!("{message}\n{}", class_snippet(text, errors)))
-}
-
-fn class_error_message(offset: usize, error: &zenui_style::ClassError) -> String {
-    format!(
-        "{} `{}` at 0-based character offset {} in the class string",
-        error.message(),
-        error.token(),
-        offset
-    )
-}
-
-/// 在诊断文本里重复 class 原文，并用 `^` 标出全部坏 token。
-///
-/// 稳定的 `proc_macro` 没有字面量子范围 span，源码下划线只能覆盖整个字面量；
-/// 这里是 token 级定位的呈现层补充，不虚构 proc_macro span。
-fn class_snippet(text: &str, errors: &[(usize, zenui_style::ClassError)]) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    let mut marks = vec![' '; characters.len()];
-    for (offset, error) in errors {
-        let start = (*offset).min(characters.len());
-        let end = (offset + error.token().chars().count()).min(characters.len());
-        for (index, character) in characters.iter().enumerate().take(end).skip(start) {
-            marks[index] = if *character == '\t' { '\t' } else { '^' };
-        }
-    }
-    let display: String = characters
-        .iter()
-        .map(|character| {
-            if *character == '\t' {
-                '\t'
-            } else if character.is_control() {
-                ' '
-            } else {
-                *character
-            }
-        })
-        .collect();
-    let caret: String = marks.into_iter().collect();
-    format!("  {}\n  {}", display.trim_end(), caret.trim_end())
 }
 
 fn declaration_tokens(declaration: &StyleDeclaration, root: &syn::Path) -> TokenStream {
@@ -382,7 +318,7 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
                 Scroll,
                 Auto
             );
-            quote! { ::zenui::style::StyleValue::Overflow(::zenui::style::Overflow::#overflow) }
+            quote! { #root::style::StyleValue::Overflow(#root::style::Overflow::#overflow) }
         }
         StyleValue::AspectRatio(ratio) => {
             let numerator = ratio.numerator();

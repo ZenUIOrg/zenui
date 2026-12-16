@@ -18,19 +18,13 @@ fn Card() -> MountResult<MountPlan> {
             [data-slot="rows"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
 
-        [data-slot="progress"]::after {
-            content: "";
+        [data-slot="progress"] {
             position: absolute;
             inset: 0;
-            background: linear-gradient(90deg, transparent, var(--sheen), transparent);
-            animation: sheen 1.6s linear infinite;
+            background-color: var(--sheen);
         }
         @media (prefers-reduced-motion: reduce) {
-            [data-slot="progress"]::after { animation: none; }
-        }
-        @keyframes sheen {
-            from { translate: -100% 0; }
-            to { translate: 100% 0; }
+            [data-slot="progress"] { animation: none; }
         }
     }
     view! {

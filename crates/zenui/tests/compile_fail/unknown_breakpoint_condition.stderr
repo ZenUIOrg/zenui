@@ -1,4 +1,4 @@
-error: unknown class condition `xxl:flex-row` at 0-based character offset 0 in the class string
+error: unknown class token `xxl:flex-row` at 0-based character offset 0 in the class string
          xxl:flex-row
          ^^^^^^^^^^^^
  --> tests/compile_fail/unknown_breakpoint_condition.rs:4:57

@@ -111,7 +111,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 rstml = "=0.13.1"
 syn = { version = "3", features = ["full", "visit-mut"] }

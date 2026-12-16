@@ -11,7 +11,7 @@ error[E0277]: `role` expects a typed `Role` value or a read source of `Role`
   = help: the trait `IntoRoleRead` is not implemented for `Signal<String>`
   = note: write a registered role literal such as `role="dialog"`, or pass `Role::Dialog`, `once(Role::Dialog)` or a `Signal<Role>`
 help: the trait `IntoRoleRead` is implemented for `Signal<zenui::prelude::Role>`
- --> $WORKSPACE/crates/runtime/src/signal.rs
+ --> $WORKSPACE/crates/runtime/src/signal_view.rs
   |
   | impl zenui_view::IntoRoleRead for Signal<zenui_style::vocabulary::Role> {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

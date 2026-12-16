@@ -1,4 +1,4 @@
-error: unknown class condition `pressed:bg-accent` at 0-based character offset 0 in the class string
+error: unknown class token `pressed:bg-accent` at 0-based character offset 0 in the class string
          pressed:bg-accent
          ^^^^^^^^^^^^^^^^^
  --> tests/compile_fail/unsupported_condition.rs:4:59
