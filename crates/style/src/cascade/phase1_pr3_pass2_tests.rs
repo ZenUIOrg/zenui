@@ -1,0 +1,753 @@
+//! Pass 2 继承限定重算、`LegacyCoexistence::container_type`、直接父级容器字体度量与无损行高回归测试。
+
+use std::sync::Arc;
+
+use crate::cascade::{
+    BoxEdges, CapabilityMatrix, ColorRgba, CompiledSheet, Compose, ComposeInput, ContainerTypeFact,
+    ContainerTypeVal, ElementTree, Environment, Facts, FixedPx, ForcedColorsPref, Inherited,
+    InlineDecl, LegacyCoexistence, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve,
+    ResolveInput, Sheet, SheetRef, SizeValue, StandardProperty, StyleSet, SystemColorPalette,
+    ThemeGeneration, ZIndexVal,
+};
+use crate::{Color, Property, StyleValue};
+
+fn style_set_from_sheet(sheet: CompiledSheet) -> StyleSet {
+    let sheet_ref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern sheet"));
+    let mut compose = ComposeInput::new();
+    compose.push_scope(sheet_ref);
+    Compose::run(compose).expect("compose")
+}
+
+#[test]
+fn pass2_preserves_non_inherited_current_color_and_isolates_inherited_current_color() {
+    let red = ColorRgba([220, 38, 38, 255]);
+    let black = ColorRgba([0, 0, 0, 255]);
+    let blue = ColorRgba([0, 0, 255, 255]);
+
+    for (env, matrix) in [
+        (Environment::new(), CapabilityMatrix::CURRENT),
+        (Environment::full_cascade(), CapabilityMatrix::FULL_CASCADE),
+    ] {
+        let css = if matrix == CapabilityMatrix::FULL_CASCADE {
+            ".p { border: 2px solid; outline: 2px solid; text-decoration-line: underline; background-color: currentColor; box-shadow: 0 2px 4px currentColor; fill: currentColor; text-shadow: 1px 1px currentColor; }"
+        } else {
+            ".p { border: 2px solid; outline: 2px solid; text-decoration-line: underline; background-color: currentColor; box-shadow: 0 2px 4px currentColor; }"
+        };
+        let parent_sheet = CompiledSheet::parse_css(css, matrix).expect("parent css");
+        let parent = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                style_set_from_sheet(parent_sheet),
+                &Facts::standalone(NodeFacts::new("view").with_class("p")),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                color: Some(red.0),
+                ..LegacyCoexistence::EMPTY
+            },
+            &[],
+        )
+        .expect("parent resolve");
+
+        assert_eq!(parent.style.text.color, red);
+        assert_eq!(parent.style.paint.border_color, BoxEdges::all(red));
+        assert_eq!(parent.style.paint.outline_color, red);
+        assert_eq!(parent.style.text.text_decoration_color, red);
+        assert_eq!(parent.style.paint.background_color, red);
+        assert_eq!(
+            parent.style.paint.box_shadow.as_deref().unwrap()[0].color,
+            red
+        );
+
+        // Pass 2 完整保留全部非继承 `currentColor` 计算结果与符号模板，同时严格抑制继承属性。
+        let desc = parent.descendant_style();
+        assert_eq!(desc.paint.border_color, parent.style.paint.border_color);
+        assert_eq!(desc.paint.outline_color, parent.style.paint.outline_color);
+        assert_eq!(
+            desc.text.text_decoration_color,
+            parent.style.text.text_decoration_color
+        );
+        assert_eq!(
+            desc.paint.background_color,
+            parent.style.paint.background_color
+        );
+        assert_eq!(desc.paint.box_shadow, parent.style.paint.box_shadow);
+        assert_eq!(desc.text.color, black);
+        if matrix == CapabilityMatrix::FULL_CASCADE {
+            assert_eq!(desc.paint.fill, Some(black));
+            assert_eq!(desc.paint.text_shadow.as_deref().unwrap()[0].color, black);
+        }
+
+        // 子元素覆盖 `color: blue` 并显式继承非继承 `currentColor` 属性：按 CSS Color 4 保留符号 `currentColor` 并解析至 `blue`。
+        let child_css = if matrix == CapabilityMatrix::FULL_CASCADE {
+            ".c { color: rgb(0, 0, 255); border-top-color: inherit; outline-color: inherit; background-color: inherit; box-shadow: inherit; }"
+        } else {
+            ".c { color: rgb(0, 0, 255); border-color: inherit; outline-color: inherit; background-color: inherit; box-shadow: inherit; }"
+        };
+        let child_sheet = CompiledSheet::parse_css(child_css, matrix).expect("child css");
+        let child = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                style_set_from_sheet(child_sheet),
+                &Facts::standalone(NodeFacts::new("view").with_class("c")),
+                &Inherited::from_parent(desc),
+                &env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(desc),
+            LegacyCoexistence::EMPTY,
+            &[],
+        )
+        .expect("child resolve");
+        assert_eq!(child.style.paint.border_color.top, blue);
+        assert_eq!(child.style.paint.outline_color, blue);
+        assert_eq!(child.style.paint.background_color, blue);
+        assert_eq!(
+            child.style.paint.box_shadow.as_deref().unwrap()[0].color,
+            blue
+        );
+        if matrix == CapabilityMatrix::FULL_CASCADE {
+            assert_eq!(child.style.paint.fill, Some(blue));
+        }
+
+        // `color-mix(in srgb, currentColor 50%, white)` 与孤立旧通道 `style:color` 均与主样式一致且不泄漏 `color`。
+        let mix_decls = InlineDecl::parse_css(
+            "background-color: color-mix(in srgb, currentColor 50%, white)",
+            matrix,
+        )
+        .expect("mix decl");
+        let mut combined = vec![InlineDecl::new(
+            Property::TextColor,
+            StyleValue::Color(Color::Literal(red.0)),
+        )];
+        combined.extend(mix_decls);
+        let iso = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &Facts::standalone(NodeFacts::new("view")),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                isolate_typed_inline: true,
+                ..LegacyCoexistence::EMPTY
+            },
+            &combined,
+        )
+        .expect("isolated color-mix");
+        assert_eq!(iso.style.text.color, red);
+        assert_eq!(iso.descendant_style().text.color, black);
+        assert_eq!(
+            iso.descendant_style().paint.background_color,
+            iso.style.paint.background_color
+        );
+    }
+}
+
+#[test]
+fn pass2_forced_colors_preserves_non_inherited_and_isolates_inherited_system_color() {
+    let mut env = Environment::full_cascade();
+    env.forced_colors = ForcedColorsPref::Active;
+    env.system_colors = SystemColorPalette::light();
+    let link_text = env.system_colors.link_text;
+    let canvas_text = env.system_colors.canvas_text;
+    let canvas = env.system_colors.canvas;
+
+    let gp_sheet =
+        CompiledSheet::parse_css(".gp { color: LinkText; }", CapabilityMatrix::FULL_CASCADE)
+            .expect("gp");
+    let gp = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(gp_sheet),
+            &Facts::standalone(NodeFacts::new("view").with_class("gp")),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("gp resolve");
+    assert_eq!(gp.style.text.color, link_text);
+
+    let p_sheet = CompiledSheet::parse_css(
+        ".p { forced-color-adjust: auto; background-color: rgb(0, 0, 255); border: 1px solid rgb(0, 128, 0); fill: rgb(255, 255, 0); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("p");
+    let p_inherited = Inherited::from_parent(gp.descendant_style());
+    let p = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(p_sheet),
+            &Facts::standalone(NodeFacts::new("view").with_class("p")),
+            &p_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(gp.descendant_style()),
+        LegacyCoexistence {
+            color: Some([220, 38, 38, 255]),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("p resolve");
+
+    // Pass 1：作者旧 sRGB `color` 触发强制系统色 `CanvasText`；非继承背景与边框配对 `Canvas` / `CanvasText`。
+    assert_eq!(p.style.text.color, canvas_text);
+    assert_eq!(p.style.paint.background_color, canvas);
+    assert_eq!(p.style.paint.border_color, BoxEdges::all(canvas_text));
+
+    // Pass 2：保留 Pass 1 非继承背景与边框，同时继承属性回退至祖父级系统色 `LinkText`，绝不把旧红色塞进 `unforced_color`。
+    let desc = p.descendant_style();
+    assert_eq!(desc.paint.background_color, p.style.paint.background_color);
+    assert_eq!(desc.paint.border_color, p.style.paint.border_color);
+    assert_eq!(desc.text.color, link_text);
+    assert_eq!(desc.paint.fill, Some(link_text));
+
+    let gc_sheet = CompiledSheet::parse_css(
+        ".gc { forced-color-adjust: none; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("gc");
+    let gc = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(gc_sheet),
+            &Facts::standalone(NodeFacts::new("view").with_class("gc")),
+            &Inherited::from_parent(desc),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(desc),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("gc resolve");
+    assert_eq!(gc.style.text.color, link_text);
+}
+
+#[test]
+fn legacy_container_type_coexistence_precedence_revert_and_strict_tokens() {
+    let mut env = Environment::new();
+    env.strict_theme_tokens = true;
+
+    // 1. 旧 `container`（Utilities 级 `InlineSize`）胜出 `Components` 的 `size`、`inherit`（继承根 `normal`）及 `var(--missing)`（不触发 strict_theme_tokens 报错）。
+    for css in [
+        ".c { container-type: size; }",
+        ".c { container-type: inherit; }",
+        ".c { container-type: var(--missing-container-token); }",
+    ] {
+        let comp = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("comp");
+        let comp_ref = SheetRef::new(Sheet::try_intern_compiled(comp).expect("intern"));
+        let mut compose = ComposeInput::new();
+        compose.push_scope(comp_ref);
+        let ss = Compose::run(compose).expect("compose");
+
+        let out = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                ss,
+                &Facts::standalone(NodeFacts::new("view").with_class("c").with_container(
+                    ContainerTypeFact::Normal,
+                    Vec::new(),
+                    Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200))),
+                )),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                color: Some([220, 38, 38, 255]),
+                container_type: Some(ContainerTypeVal::InlineSize),
+                ..LegacyCoexistence::EMPTY
+            },
+            &[],
+        )
+        .expect("legacy container must beat components");
+        assert_eq!(out.style.props.container_type, ContainerTypeVal::InlineSize);
+        assert_eq!(
+            out.descendant_style().props.container_type,
+            ContainerTypeVal::InlineSize
+        );
+        assert!(
+            !out.written_utilities_or_above
+                .contains(StandardProperty::ContainerType)
+        );
+        let child_sheet = CompiledSheet::parse_css(
+            "@container (min-width: 200px) { .item { opacity: 0.5; } }
+             @container (min-height: 100px) { .item { z-index: 9; } }",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("child cq");
+        let child = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                style_set_from_sheet(child_sheet),
+                &Facts::standalone(NodeFacts::new("view").with_class("item")),
+                &Inherited::from_parent(out.descendant_style()),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence::EMPTY,
+            &[],
+        )
+        .expect("child cq resolve");
+        assert_eq!(child.style.paint.opacity.to_f32(), 0.5);
+        assert_eq!(child.style.layout.z_index, ZIndexVal::Auto);
+    }
+
+    // 2. Utilities / Inline / !important / revert / revert-layer 优先级矩阵。
+    let comp_size =
+        CompiledSheet::parse_css(".c { container-type: size; }", CapabilityMatrix::CURRENT)
+            .expect("comp size");
+    let comp_imp = CompiledSheet::parse_css(
+        ".c { container-type: size !important; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("comp imp");
+    let util_size =
+        CompiledSheet::parse_css(".c { container-type: size; }", CapabilityMatrix::CURRENT)
+            .expect("util size");
+    let util_rev_layer = CompiledSheet::parse_css(
+        ".c { container-type: revert-layer; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("util rev-layer");
+
+    let run = |comp: Option<&CompiledSheet>, util: Option<&CompiledSheet>, inline: &str| {
+        let mut compose = ComposeInput::new();
+        if let Some(s) = comp {
+            compose.push_scope(SheetRef::new(
+                Sheet::try_intern_compiled(s.clone()).expect("intern"),
+            ));
+        }
+        if let Some(s) = util {
+            compose.push_caller(SheetRef::new(
+                Sheet::try_intern_compiled(s.clone()).expect("intern"),
+            ));
+        }
+        let ss = Compose::run(compose).expect("compose");
+        let decls = if inline.is_empty() {
+            Vec::new()
+        } else {
+            InlineDecl::parse_css(inline, CapabilityMatrix::CURRENT).expect("inline")
+        };
+        Resolve::run_with_coexistence(
+            ResolveInput::new(
+                ss,
+                &Facts::standalone(NodeFacts::new("view").with_class("c")),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                container_type: Some(ContainerTypeVal::InlineSize),
+                ..LegacyCoexistence::EMPTY
+            },
+            &decls,
+        )
+        .expect("resolve")
+    };
+
+    assert_eq!(
+        run(Some(&comp_size), Some(&util_size), "")
+            .style
+            .props
+            .container_type,
+        ContainerTypeVal::Size
+    );
+    assert_eq!(
+        run(Some(&comp_size), None, "container-type: revert-layer")
+            .style
+            .props
+            .container_type,
+        ContainerTypeVal::InlineSize
+    );
+    let rev_to_comp = run(Some(&comp_size), Some(&util_rev_layer), "");
+    assert_eq!(
+        rev_to_comp.style.props.container_type,
+        ContainerTypeVal::Size
+    );
+    assert!(
+        rev_to_comp
+            .reverted_utilities_or_above
+            .contains(StandardProperty::ContainerType)
+    );
+    assert_eq!(
+        run(Some(&comp_imp), None, "").style.props.container_type,
+        ContainerTypeVal::Size
+    );
+
+    // 3. `FULL_CASCADE` 下 `Components` `container-type: normal` 不覆盖旧 `InlineSize`，
+    //    `Utilities` `container-type: normal` 与 `revert` 可覆盖/回退旧 `InlineSize`。
+    let full_env = Environment::full_cascade();
+    let full_comp_normal = CompiledSheet::parse_css(
+        ".c { container-type: normal; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("full comp normal");
+    let full_comp_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(full_comp_normal.clone()),
+            &Facts::standalone(NodeFacts::new("view").with_class("c")),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            container_type: Some(ContainerTypeVal::InlineSize),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("full comp normal");
+    assert_eq!(
+        full_comp_out.style.props.container_type,
+        ContainerTypeVal::InlineSize
+    );
+    let mut util_compose = ComposeInput::new();
+    util_compose.push_caller(SheetRef::new(
+        Sheet::try_intern_compiled(full_comp_normal).expect("intern"),
+    ));
+    let full_util_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            Compose::run(util_compose).expect("compose"),
+            &Facts::standalone(NodeFacts::new("view").with_class("c")),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            container_type: Some(ContainerTypeVal::InlineSize),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("full util normal");
+    assert_eq!(
+        full_util_out.style.props.container_type,
+        ContainerTypeVal::Normal
+    );
+    let full_util_rev = CompiledSheet::parse_css(
+        ".c { container-type: revert; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("full util rev");
+    let mut rev_compose = ComposeInput::new();
+    rev_compose.push_scope(SheetRef::new(
+        Sheet::try_intern_compiled(comp_size).expect("intern"),
+    ));
+    rev_compose.push_caller(SheetRef::new(
+        Sheet::try_intern_compiled(full_util_rev).expect("intern"),
+    ));
+    let rev_all = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            Compose::run(rev_compose).expect("compose"),
+            &Facts::standalone(NodeFacts::new("view").with_class("c")),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            container_type: Some(ContainerTypeVal::InlineSize),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("full util rev");
+    assert_eq!(rev_all.style.props.container_type, ContainerTypeVal::Normal);
+    assert!(
+        rev_all
+            .reverted_utilities_or_above
+            .contains(StandardProperty::ContainerType)
+    );
+}
+
+#[test]
+fn direct_parent_container_font_metrics_and_style_query_lossless_precision() {
+    // 1. `CURRENT` 与 `FULL_CASCADE` 树内两遍测量回写（`container_font_size == None`）：
+    //    直接子节点与孙节点均按容器实际 24px（而非被抑制的 16px）求值 `@container (min-width: 10em/15em)`。
+    for (env, matrix) in [
+        (Environment::new(), CapabilityMatrix::CURRENT),
+        (Environment::full_cascade(), CapabilityMatrix::FULL_CASCADE),
+    ] {
+        let mut tree = ElementTree::new();
+        let p_id = tree
+            .add_node(
+                None,
+                NodeFacts::new("view").with_class("host").with_container(
+                    ContainerTypeFact::InlineSize,
+                    Vec::new(),
+                    None,
+                ),
+            )
+            .expect("add parent");
+        let c_id = tree
+            .add_node(Some(p_id), NodeFacts::new("view").with_class("item"))
+            .expect("add child");
+        let g_id = tree
+            .add_node(Some(c_id), NodeFacts::new("view").with_class("item"))
+            .expect("add grandchild");
+        let mut tree = Arc::new(tree);
+
+        let p_out = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &Facts::in_tree(Arc::clone(&tree), p_id),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                font_size_unscaled: Some(24.0),
+                ..LegacyCoexistence::EMPTY
+            },
+            &[],
+        )
+        .expect("parent");
+        let p_inherited = Inherited::from_parent(p_out.descendant_style());
+        assert_eq!(p_inherited.font_size, FixedPx::from_px_i32(16));
+
+        // 模拟两遍布局回写测量尺寸（递增 `tree.instance_id()`，保持 `container_font_size == None`）。
+        Arc::make_mut(&mut tree)
+            .node_mut(p_id)
+            .unwrap()
+            .container_size = Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(100)));
+
+        let cq_sheet = CompiledSheet::parse_css(
+            "@container (min-width: 10em) { .item { opacity: 0.5; } }
+             @container (min-width: 15em) { .item { opacity: 0.25; } }",
+            matrix,
+        )
+        .expect("cq");
+        let cq_ss = style_set_from_sheet(cq_sheet);
+        let child = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                cq_ss,
+                &Facts::in_tree(Arc::clone(&tree), c_id),
+                &p_inherited,
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence::EMPTY,
+            &[],
+        )
+        .expect("direct child");
+        assert_eq!(
+            child.style.paint.opacity.to_f32(),
+            0.5,
+            "direct child must evaluate em against 24px (10em=240<=300, 15em=360>300)"
+        );
+        let grandchild = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                cq_ss,
+                &Facts::in_tree(Arc::clone(&tree), g_id),
+                &Inherited::from_parent(child.descendant_style()),
+                &env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence::EMPTY,
+            &[],
+        )
+        .expect("grandchild");
+        assert_eq!(grandchild.style.paint.opacity.to_f32(), 0.5);
+    }
+
+    // 2. `FULL_CASCADE` 直接父级组合 `(min-width: 10em) and style(--len: 2em)` 与非容器未具名 `@container style(...)`。
+    let full_env = Environment::full_cascade();
+    let style_cq_sheet = CompiledSheet::parse_css(
+        "@property --len { syntax: '<length>'; inherits: true; initial-value: 0px; }
+         @property --lhlen { syntax: '<length>'; inherits: true; initial-value: 0px; }
+         .card { container-type: inline-size; container-name: card; --len: 2em; --lhlen: 1lh; }
+         .plain { --len: 2em; --lhlen: 1lh; }
+         @container card (min-width: 10em) and style(--len: 2em) and style(--lhlen: 1lh) { .child { opacity: 0.5; } }
+         @container style(--len: 2em) and style(--lhlen: 1lh) { .child { z-index: 7; } }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("style cq");
+    let style_ss = style_set_from_sheet(style_cq_sheet);
+    for (cls, expect_opacity, expect_z) in [
+        ("card", 0.5_f32, ZIndexVal::Integer(7)),
+        ("plain", 1.0_f32, ZIndexVal::Integer(7)),
+    ] {
+        let p = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                style_ss,
+                &Facts::standalone(NodeFacts::new("view").with_class(cls).with_container(
+                    ContainerTypeFact::Normal,
+                    Vec::new(),
+                    Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(100))),
+                )),
+                &Inherited::root(&full_env),
+                &full_env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence {
+                font_size_unscaled: Some(24.0),
+                line_height: Some(2.5),
+                ..LegacyCoexistence::EMPTY
+            },
+            &[],
+        )
+        .expect("parent");
+        let c = Resolve::run_with_coexistence(
+            ResolveInput::new(
+                style_ss,
+                &Facts::standalone(NodeFacts::new("view").with_class("child")),
+                &Inherited::from_parent(p.descendant_style()),
+                &full_env,
+                ThemeGeneration::INITIAL,
+            ),
+            LegacyCoexistence::EMPTY,
+            &[],
+        )
+        .expect("child");
+        assert_eq!(c.style.paint.opacity.to_f32(), expect_opacity);
+        assert_eq!(c.style.layout.z_index, expect_z);
+    }
+
+    // 3. 无关旧 `color` 触发 Pass 2 时无 `FixedPx` 量化漂移：`16px * 1.23 = 19.68px`，`10lh == 196.8px` 精确命中且 `Inherited` 逐位相等。
+    let lh_cq_sheet = CompiledSheet::parse_css(
+        ".box { container-type: inline-size; font-size: 16px; line-height: 1.23; }
+         @container (min-width: 10lh) { .item { opacity: 0.5; } }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("lh cq");
+    let lh_ss = style_set_from_sheet(lh_cq_sheet);
+    let box_facts = Facts::standalone(NodeFacts::new("view").with_class("box").with_container(
+        ContainerTypeFact::Normal,
+        Vec::new(),
+        Some((FixedPx::from_f64_px(196.8), FixedPx::from_px_i32(100))),
+    ));
+    let clean_box = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            lh_ss,
+            &box_facts,
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("clean box");
+    let colored_box = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            lh_ss,
+            &box_facts,
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            color: Some([255, 0, 0, 255]),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("colored box");
+    assert_eq!(
+        Inherited::from_parent(colored_box.descendant_style()),
+        Inherited::from_parent(clean_box.descendant_style()),
+        "unrelated legacy color must not quantize or drift container Inherited metrics"
+    );
+    let item = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            lh_ss,
+            &Facts::standalone(NodeFacts::new("view").with_class("item")),
+            &Inherited::from_parent(colored_box.descendant_style()),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("item");
+    assert_eq!(item.style.paint.opacity.to_f32(), 0.5);
+}
+
+#[test]
+fn root_isolated_typed_inline_font_size_and_unstyled_root_zero_prop_alloc() {
+    let env = Environment::full_cascade();
+    let root_facts = Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT));
+    let mut decls = vec![InlineDecl::new(Property::FontSize, StyleValue::Points(24))];
+    decls.extend(
+        InlineDecl::parse_css("width: 1rem; height: 1em", CapabilityMatrix::FULL_CASCADE)
+            .expect("rem/em"),
+    );
+    let isolated_root = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &root_facts,
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            isolate_typed_inline: true,
+            ..LegacyCoexistence::EMPTY
+        },
+        &decls,
+    )
+    .expect("isolated root");
+    assert_eq!(
+        isolated_root.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(16)))
+    );
+    assert_eq!(
+        isolated_root.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(24)))
+    );
+    assert_eq!(
+        isolated_root.descendant_style().layout.width,
+        isolated_root.style.layout.width
+    );
+    assert_eq!(
+        isolated_root.descendant_style().layout.height,
+        isolated_root.style.layout.height
+    );
+    let iso_inherited = Inherited::from_parent(isolated_root.descendant_style());
+    assert_eq!(iso_inherited.root_font_size_px, None);
+    assert_eq!(iso_inherited.root_line_height_px, None);
+
+    // 模拟渲染桥未声明字号根节点覆盖 `inherited.font_size = 14px`：`CURRENT` 下不分配 `PropagationState` 且 `1rem`/`1rlh` 保持默认根基准。
+    let cur_env = Environment::new();
+    let mut root_inherited = Inherited::root(&cur_env);
+    root_inherited.font_size = FixedPx::from_px_i32(14);
+    let unstyled_root = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &root_facts,
+            &root_inherited,
+            &cur_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("unstyled root");
+    assert!(
+        unstyled_root.style.prop_state().is_none(),
+        "unstyled CURRENT root must not box PropagationState when inherited.font_size differs"
+    );
+    let child_rem = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::standalone(NodeFacts::new("view")),
+            &Inherited::from_parent(unstyled_root.descendant_style()),
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &InlineDecl::parse_css("width: 1rem; height: 1rlh", CapabilityMatrix::FULL_CASCADE)
+            .expect("rem/rlh"),
+    )
+    .expect("child rem/rlh");
+    assert_eq!(
+        child_rem.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(16)))
+    );
+    assert_eq!(
+        child_rem.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_f64_px(19.2)))
+    );
+}

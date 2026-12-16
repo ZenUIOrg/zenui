@@ -14,13 +14,13 @@ use zenui_presentation::{
     SnapshotNode, SnapshotOrientation, SnapshotSortDirection, SnapshotState, SnapshotValue,
 };
 use zenui_style::cascade::{
-    CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedLineHeight, ComputedStyle,
-    ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
-    FixedFactor, FixedPx, ForcedColorsPref, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags,
-    ReducedMotionPref, SystemColorPalette,
+    CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedStyle, ContainerTypeFact,
+    ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts, FixedFactor, FixedPx,
+    ForcedColorsPref, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags, ReducedMotionPref,
+    SystemColorPalette,
 };
 use zenui_style::vocabulary::{Intrinsic as VocabIntrinsic, Role};
-use zenui_style::{ContainerType, Cursor, Direction};
+use zenui_style::{Cursor, Direction};
 
 use crate::layout::geometry::Viewport;
 
@@ -109,32 +109,17 @@ impl RetainedCascadeTree {
         self.computed.get(&key).map(Arc::as_ref)
     }
 
-    /// 写入某元素的已缓存计算样式，并在容器类型/名称/字体度量变化时同步回 `NodeFacts`。
+    /// 写入某元素的已缓存计算样式，并在容器类型或名称变化时同步回 `NodeFacts`。
     ///
-    /// - 兼容旧 `class="container"` / `class="container-size"`（经 `resolved_container` 传入），
-    ///   让新级联后代的 `@container` 查询可命中旧容器祖先；
-    /// - 非容器节点跳过 `container_font_size`/`container_line_height` 写入，避免对每个普通元素
-    ///   触发 `ElementTree::node_mut`（清除 `TreeIndex` 并递增 `instance_id`）。
-    pub(super) fn set_computed(
-        &mut self,
-        key: PresentationKey,
-        style: ComputedStyle,
-        resolved_container: Option<ContainerType>,
-        self_font_metrics: Option<(FixedPx, FixedPx)>,
-    ) {
-        let mut container_type = match style.props.container_type {
+    /// - 旧 `class="container"` / `class="container-size"` 已通过 `LegacyCoexistence::container_type`
+    ///   进入单源级联决胜，`style.props.container_type` 即最终生效容器类型；
+    /// - 字体与行高度量经 `Inherited` 无损向下传播，不回写 `NodeFacts`，避免跨帧陈旧值与定点量化漂移。
+    pub(super) fn set_computed(&mut self, key: PresentationKey, style: ComputedStyle) {
+        let container_type = match style.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
             ContainerTypeVal::InlineSize => ContainerTypeFact::InlineSize,
             ContainerTypeVal::Size => ContainerTypeFact::Size,
         };
-        if container_type == ContainerTypeFact::Normal
-            && let Some(legacy) = resolved_container
-        {
-            container_type = match legacy {
-                ContainerType::InlineSize => ContainerTypeFact::InlineSize,
-                ContainerType::Size => ContainerTypeFact::Size,
-            };
-        }
         let container_names: Vec<String> = style
             .props
             .container_name
@@ -142,41 +127,60 @@ impl RetainedCascadeTree {
             .filter(|name| !name.eq_ignore_ascii_case("none"))
             .map(|raw| raw.split_ascii_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
-        let is_container =
-            container_type != ContainerTypeFact::Normal || !container_names.is_empty();
-        let (container_font_size, container_line_height) = if is_container {
-            if let Some((fs, lh)) = self_font_metrics {
-                (Some(fs), Some(lh))
-            } else {
-                let lh = match style.text.line_height {
-                    ComputedLineHeight::Normal => {
-                        FixedPx::from_f64_px(style.text.font_size.to_f64_px() * 1.2)
-                    }
-                    ComputedLineHeight::Number(n) => {
-                        FixedPx::from_f64_px(style.text.font_size.to_f64_px() * n.to_f64())
-                    }
-                    ComputedLineHeight::Px(px) => px,
-                };
-                (Some(style.text.font_size), Some(lh))
-            }
-        } else {
-            (None, None)
-        };
         if let Some(&node_id) = self.key_to_node.get(&key) {
             let needs_update = self.tree.node(node_id).is_some_and(|f| {
-                f.container_type != container_type
-                    || f.container_names != container_names
-                    || f.container_font_size != container_font_size
-                    || f.container_line_height != container_line_height
+                f.container_type != container_type || f.container_names != container_names
             });
             if needs_update && let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
                 facts.container_type = container_type;
                 facts.container_names = container_names;
-                facts.container_font_size = container_font_size;
-                facts.container_line_height = container_line_height;
             }
         }
         self.computed.insert(key, Arc::new(style));
+    }
+
+    /// 全树自顶向下重解析前清空派生缓存与上一帧回写的容器类型/名称，仅保留实测 `container_size`。
+    pub(super) fn prepare_top_down_refresh(&mut self) {
+        if !self.any_cascade {
+            return;
+        }
+        self.computed.clear();
+        let to_clear: Vec<CascadeNodeId> = self
+            .key_to_node
+            .values()
+            .copied()
+            .filter(|&node_id| {
+                self.tree.node(node_id).is_some_and(|f| {
+                    f.container_type != ContainerTypeFact::Normal || !f.container_names.is_empty()
+                })
+            })
+            .collect();
+        if !to_clear.is_empty() {
+            let tree = Arc::make_mut(&mut self.tree);
+            for node_id in to_clear {
+                if let Some(facts) = tree.node_mut(node_id) {
+                    facts.container_type = ContainerTypeFact::Normal;
+                    facts.container_names.clear();
+                }
+            }
+        }
+    }
+
+    /// 单节点重解析前清除其上次求值派生的容器类型/名称（保留 `container_size`），防止嵌套容器重算时读回陈旧事实。
+    pub(super) fn clear_derived_container_facts(&mut self, key: PresentationKey) {
+        if !self.any_cascade {
+            return;
+        }
+        let Some(&node_id) = self.key_to_node.get(&key) else {
+            return;
+        };
+        let needs_clear = self.tree.node(node_id).is_some_and(|f| {
+            f.container_type != ContainerTypeFact::Normal || !f.container_names.is_empty()
+        });
+        if needs_clear && let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
+            facts.container_type = ContainerTypeFact::Normal;
+            facts.container_names.clear();
+        }
     }
 
     /// 按当前快照与交互环境就地同步全部元素的伪类状态（零拓扑重建）。
@@ -229,24 +233,10 @@ impl RetainedCascadeTree {
         let is_root = self.tree.parent(node_id).is_none();
         let focus_ancestors = collect_focus_ancestors(snapshot, paths);
         let fresh = build_node_facts(element, is_root, snapshot, env, paths, &focus_ancestors);
-        let existing_container = self.tree.node(node_id).map(|f| {
-            (
-                f.container_type,
-                f.container_names.clone(),
-                f.container_size,
-                f.container_font_size,
-                f.container_line_height,
-            )
-        });
+        let existing_size = self.tree.node(node_id).and_then(|f| f.container_size);
         if let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
             *facts = fresh;
-            if let Some((ctype, names, size, fs, lh)) = existing_container {
-                facts.container_type = ctype;
-                facts.container_names = names;
-                facts.container_size = size;
-                facts.container_font_size = fs;
-                facts.container_line_height = lh;
-            }
+            facts.container_size = existing_size;
         }
     }
 

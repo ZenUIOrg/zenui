@@ -1143,6 +1143,8 @@ mod capability_lowered_selector_tests;
 #[cfg(test)]
 mod capability_tests;
 #[cfg(test)]
+mod phase1_pr3_pass2_tests;
+#[cfg(test)]
 mod phase1_pr3_restore_tests;
 #[cfg(test)]
 mod phase1_pr3_tests;

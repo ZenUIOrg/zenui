@@ -3951,3 +3951,380 @@ fn legacy_sized_parent_preserves_explicit_width_inherit_stroke_em_and_container_
         "@container em query must use legacy-sized container's actual 2xl font size"
     );
 }
+
+#[test]
+fn legacy_container_beats_components_size_and_normal_across_frame2_refresh() {
+    use zenui::style::StyleList;
+    use zenui_presentation::{
+        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef,
+    };
+
+    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+    let make_ss = |css: &str| {
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("css");
+        let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern"));
+        let mut compose = ComposeInput::new();
+        compose.push_scope(sref);
+        Compose::run(compose).expect("compose")
+    };
+
+    // Case A：旧 `class="container"`（Utilities `inline-size`）胜出 `Components` `container-type: size`，
+    // `@container (min-height: 200px)` 在 Frame 1 与 Frame 2 增量刷新后均不得误命中。
+    // Case B：旧 `class="container"` 胜出 `Components` `container-type: var(--missing)` / `inherit`，
+    // `@container (min-width: 200px)` 在 Frame 1 与 Frame 2 增量刷新后必须持续命中。
+    let case_a_host = make_ss("view { container-type: size; }");
+    let case_a_child =
+        make_ss("@container (min-height: 200px) { view[data-cq] { opacity: 0.5; } }");
+    let case_b_host = make_ss("view { container-type: var(--missing-container); }");
+    let case_c_host = make_ss("view { container-type: inherit; }");
+    let case_b_child = make_ss("@container (min-width: 200px) { view[data-cq] { opacity: 0.5; } }");
+
+    for (host_ss, child_ss, expected_opacity, label) in [
+        (
+            case_a_host,
+            case_a_child,
+            1.0_f32,
+            "legacy InlineSize beats Components size",
+        ),
+        (
+            case_b_host,
+            case_b_child,
+            0.5_f32,
+            "legacy InlineSize beats Components var(--missing)",
+        ),
+        (
+            case_c_host,
+            case_b_child,
+            0.5_f32,
+            "legacy InlineSize beats Components inherit",
+        ),
+    ] {
+        let build_snap = |rev: u64, appearance: Appearance| {
+            let child = SnapshotElement::new(
+                nid(2),
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-cq",
+                    SnapshotValue::Text(String::new()),
+                )],
+                StyleList::default(),
+                None,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            )
+            .with_style_set(child_ss)
+            .with_inline_decls(
+                InlineDecl::parse_css("width: 20px; height: 20px", CapabilityMatrix::CURRENT)
+                    .expect("child size"),
+            );
+            let host = SnapshotElement::new(
+                nid(1),
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-host",
+                    SnapshotValue::Text(String::new()),
+                )],
+                StyleList::from_vec(
+                    zenui::style::parse_class_literal("container").expect("container"),
+                ),
+                None,
+                SnapshotSemantics::default(),
+                vec![SnapshotNode::Element(child)],
+            )
+            .with_style_set(host_ss)
+            .with_inline_decls(
+                InlineDecl::parse_css("width: 400px; height: 400px", CapabilityMatrix::CURRENT)
+                    .expect("host size"),
+            );
+            PresentationSnapshot::new(
+                vec![SnapshotNode::Element(host)],
+                None,
+                appearance,
+                Vec::new(),
+                rev,
+            )
+        };
+
+        let mut cache = SceneCache::new();
+        let env = SceneEnv::default();
+        let snap1 = build_snap(1, Appearance::Light);
+        let scene1 = Scene::build_cached(
+            &snap1,
+            vp(500.0, 500.0),
+            &env,
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("frame 1");
+        assert_eq!(
+            scene1.node(nid(2)).unwrap().resolved_style().opacity(),
+            expected_opacity,
+            "{label}: frame 1"
+        );
+
+        let snap2 = build_snap(2, Appearance::Dark);
+        let delta = PresentationDelta::between(&snap1, &snap2);
+        let scene2 = Scene::build_cached_with_delta(
+            &snap2,
+            delta.as_ref(),
+            vp(500.0, 500.0),
+            &env,
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("frame 2");
+        assert_eq!(
+            scene2.node(nid(2)).unwrap().resolved_style().opacity(),
+            expected_opacity,
+            "{label}: frame 2 retained refresh"
+        );
+        let fresh = Scene::build_with(&snap2, vp(500.0, 500.0), &env, &InteractionPaths::default())
+            .expect("frame 2 fresh");
+        assert_eq!(
+            scene2.node(nid(2)).unwrap().resolved_style().opacity(),
+            fresh.node(nid(2)).unwrap().resolved_style().opacity(),
+            "{label}: retained vs full build parity"
+        );
+    }
+}
+
+#[test]
+fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts() {
+    use zenui::style::StyleList;
+    use zenui_presentation::{
+        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef,
+    };
+
+    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+    let child_sheet = CompiledSheet::parse_css(
+        "@container (min-width: 20em) { view[data-cq] { opacity: 0.5; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("cq");
+    let mut compose = ComposeInput::new();
+    compose.push_scope(SheetRef::new(
+        Sheet::try_intern_compiled(child_sheet).expect("intern"),
+    ));
+    let child_ss = Compose::run(compose).expect("compose");
+
+    let build_snap = |rev: u64, host_classes: &'static str| {
+        let child = SnapshotElement::new(
+            nid(2),
+            "view",
+            vec![SnapshotAttr::new(
+                "data-cq",
+                SnapshotValue::Text(String::new()),
+            )],
+            StyleList::default(),
+            None,
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )
+        .with_style_set(child_ss)
+        .with_inline_decls(
+            InlineDecl::parse_css("width: 20px; height: 20px", CapabilityMatrix::CURRENT)
+                .expect("child size"),
+        );
+        let host = SnapshotElement::new(
+            nid(1),
+            "view",
+            Vec::new(),
+            StyleList::from_vec(zenui::style::parse_class_literal(host_classes).expect("classes")),
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Element(child)],
+        )
+        .with_inline_decls(
+            InlineDecl::parse_css("width: 360px; height: 80px", CapabilityMatrix::CURRENT)
+                .expect("host size"),
+        );
+        PresentationSnapshot::new(
+            vec![SnapshotNode::Element(host)],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            rev,
+        )
+    };
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+
+    // Frame 1: `container text-2xl` (24px) => `20em = 480px > 360px` -> 未命中 (`1.0`)。
+    let snap1 = build_snap(1, "container text-2xl");
+    let scene1 = Scene::build_cached(
+        &snap1,
+        vp(400.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("frame 1");
+    assert_eq!(scene1.node(nid(2)).unwrap().resolved_style().opacity(), 1.0);
+
+    // Frame 2: 切至 `container text-sm` (13px/14px) => `20em <= 280px <= 360px` -> 立刻命中 (`0.5`)，无陈旧 24px 污染。
+    let snap2 = build_snap(2, "container text-sm");
+    let delta12 = PresentationDelta::between(&snap1, &snap2);
+    let scene2 = Scene::build_cached_with_delta(
+        &snap2,
+        delta12.as_ref(),
+        vp(400.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("frame 2");
+    assert_eq!(
+        scene2.node(nid(2)).unwrap().resolved_style().opacity(),
+        0.5,
+        "frame 2 font-size shrink must immediately match 20em without stale Frame 1 metrics"
+    );
+
+    // Frame 3: 移除 `container` 类 -> 立刻失配 (`1.0`)，无陈旧 `container_type` 残留。
+    let snap3 = build_snap(3, "text-sm");
+    let delta23 = PresentationDelta::between(&snap2, &snap3);
+    let scene3 = Scene::build_cached_with_delta(
+        &snap3,
+        delta23.as_ref(),
+        vp(400.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("frame 3");
+    assert_eq!(
+        scene3.node(nid(2)).unwrap().resolved_style().opacity(),
+        1.0,
+        "frame 3 container removal must immediately clear derived container_type"
+    );
+}
+
+#[test]
+fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() {
+    use zenui::style::StyleList;
+    use zenui_presentation::{
+        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef,
+    };
+
+    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+    let make_ss = |css: &str| {
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("css");
+        let mut compose = ComposeInput::new();
+        compose.push_scope(SheetRef::new(
+            Sheet::try_intern_compiled(sheet).expect("intern"),
+        ));
+        Compose::run(compose).expect("compose")
+    };
+
+    let middle_ss = make_ss(
+        "view { container-type: inline-size; }
+         @container (min-width: 400px) { view[data-mid] { font-size: 24px; } }",
+    );
+    let inner_ss = make_ss(
+        "@container (min-width: 10em) { view[data-in] { background-color: #00aa00; } }
+         @container (min-width: 15em) { view[data-in] { background-color: #aa0000; } }",
+    );
+
+    let build_snap = |rev: u64, appearance: Appearance| {
+        let inner = SnapshotElement::new(
+            nid(3),
+            "view",
+            vec![SnapshotAttr::new(
+                "data-in",
+                SnapshotValue::Text(String::new()),
+            )],
+            StyleList::default(),
+            None,
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )
+        .with_style_set(inner_ss)
+        .with_inline_decls(
+            InlineDecl::parse_css("width: 20px; height: 20px", CapabilityMatrix::CURRENT)
+                .expect("inner"),
+        );
+        let middle = SnapshotElement::new(
+            nid(2),
+            "view",
+            vec![SnapshotAttr::new(
+                "data-mid",
+                SnapshotValue::Text(String::new()),
+            )],
+            StyleList::default(),
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Element(inner)],
+        )
+        .with_style_set(middle_ss)
+        .with_inline_decls(
+            InlineDecl::parse_css("width: 300px; height: 60px", CapabilityMatrix::CURRENT)
+                .expect("middle"),
+        );
+        let outer = SnapshotElement::new(
+            nid(1),
+            "view",
+            Vec::new(),
+            StyleList::default(),
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Element(middle)],
+        )
+        .with_inline_decls(
+            InlineDecl::parse_css(
+                "container-type: inline-size; width: 500px; height: 100px",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("outer"),
+        );
+        PresentationSnapshot::new(
+            vec![SnapshotNode::Element(outer)],
+            None,
+            appearance,
+            Vec::new(),
+            rev,
+        )
+    };
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let snap1 = build_snap(1, Appearance::Light);
+    let scene1 = Scene::build_cached(
+        &snap1,
+        vp(600.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("nested frame 1");
+    assert_eq!(
+        scene1.node(nid(3)).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x00, 255])),
+        "inner container query must observe middle container's Pass-2 updated 24px font-size"
+    );
+
+    let snap2 = build_snap(2, Appearance::Dark);
+    let delta = PresentationDelta::between(&snap1, &snap2);
+    let scene2 = Scene::build_cached_with_delta(
+        &snap2,
+        delta.as_ref(),
+        vp(600.0, 200.0),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("nested frame 2");
+    assert_eq!(
+        scene2.node(nid(3)).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x00, 255])),
+        "nested container query must remain stable on Frame 2 retained refresh"
+    );
+}

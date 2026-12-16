@@ -491,6 +491,7 @@ impl RetainedLayout {
             }
             Ok(())
         }
+        self.cascade.prepare_top_down_refresh();
         for root in snapshot.roots() {
             walk(
                 self,
@@ -538,6 +539,7 @@ impl RetainedLayout {
             return Ok(());
         }
         let top_level = self.tree.parent(node) == Some(self.root);
+        self.cascade.clear_derived_container_facts(key);
         let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
         let fresh = element_layout(
             snapshot,
@@ -552,12 +554,7 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
         )?;
         if let Some(computed) = fresh.cascade_computed {
-            self.cascade.set_computed(
-                key,
-                computed,
-                fresh.resolved.container(),
-                fresh.cascade_self_font_metrics,
-            );
+            self.cascade.set_computed(key, computed);
         }
         let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
         let new_style = fresh.style;
@@ -988,12 +985,7 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
         )?;
         if let Some(computed) = fresh.cascade_computed {
-            self.cascade.set_computed(
-                key,
-                computed,
-                fresh.resolved.container(),
-                fresh.cascade_self_font_metrics,
-            );
+            self.cascade.set_computed(key, computed);
         }
         let mut layout_changed = meta.style.as_ref() != Some(&fresh.style);
         if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {

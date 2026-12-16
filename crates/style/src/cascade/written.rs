@@ -8,12 +8,13 @@ use std::collections::BTreeMap;
 
 use zenui_css::value::{CssColor, CssValue, Unit};
 
-use super::computed::ComputedStyle;
+use super::computed::{ComputedStyle, ContainerTypeVal};
 use super::property::{PropertyId, StandardProperty};
 use super::resolve::PhysicalCandidate;
 use super::resolve_format::format_computed_property_default;
 use super::sheet::{CascadeKey, CascadeSpecificity};
 use super::shorthand::{ExpandedDecl, canonical_physical_prop};
+use super::types::{FixedPx, MathF64};
 use super::{Importance, Origin};
 
 const BITSET_WORDS: usize = 6;
@@ -215,6 +216,15 @@ impl ResolveOutput {
     }
 }
 
+pub(super) struct Pass2Context<'a> {
+    pub(super) primary: &'a ComputedStyle,
+    pub(super) suppressed_props: WrittenProperties,
+    /// 主求值的无损渲染 `(font_size, line_height_px)`，供 Pass 2 继承属性 `em`/`lh`/`%` 与容器字体度量使用。
+    pub(super) elem_metrics: (FixedPx, MathF64),
+    pub(super) container_type_explicit: bool,
+    pub(super) container_name_explicit: bool,
+}
+
 pub(super) struct CoreResolveResult {
     pub(super) trace: ResolveTrace,
     pub(super) written: WrittenProperties,
@@ -222,6 +232,8 @@ pub(super) struct CoreResolveResult {
     pub(super) written_utilities_or_above: WrittenProperties,
     pub(super) reverted_utilities_or_above: WrittenProperties,
     pub(super) descendant_suppressed: WrittenProperties,
+    pub(super) container_type_explicit: bool,
+    pub(super) container_name_explicit: bool,
 }
 
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。
@@ -309,6 +321,8 @@ pub struct LegacyCoexistence {
     pub border_widths: [Option<f32>; 4],
     /// 旧 `OutlineWidth` 胜出宽度（仅当旧 `OutlineWidth` 胜出时为 `Some`，隐含 `outline-style: solid`）。
     pub outline_width: Option<f32>,
+    /// 旧 `Container` 胜出容器类型（位于 `Origin::Utilities` 底部，与 `Components`/`Utilities` `container-type` 单源决胜）。
+    pub container_type: Option<ContainerTypeVal>,
     /// 本元素处于旧 `StyleList` 孤立通道（未挂载新引擎规则表或原始 CSS `style="..."`）时置为 `true`，
     /// 使类型化 `InlineDecl::new(...)` 写入的继承属性仅作用于本元素，不经 `descendant_style` 向后代传播。
     pub isolate_typed_inline: bool,
@@ -323,6 +337,7 @@ impl LegacyCoexistence {
         border_styles_solid: [None; 4],
         border_widths: [None; 4],
         outline_width: None,
+        container_type: None,
         isolate_typed_inline: false,
     };
 
@@ -345,6 +360,7 @@ impl LegacyCoexistence {
             || self.border_widths[2].is_some()
             || self.border_widths[3].is_some()
             || self.outline_width.is_some()
+            || self.container_type.is_some()
     }
 }
 
@@ -385,11 +401,6 @@ impl WrittenTracker {
         if suppress_descendant && prop.is_inherited() {
             self.descendant_suppressed.insert(prop);
         }
-    }
-
-    /// 该继承属性在本次求值中是否仅由非继承旧类投影胜出（未由作者显式声明写入）。
-    pub(crate) fn legacy_utility_won(&self, prop: StandardProperty) -> bool {
-        self.descendant_suppressed.contains(prop) && !self.explicit.contains(prop)
     }
 }
 
@@ -498,6 +509,12 @@ pub(crate) fn inject_legacy_coexistence(
                 value: f64::from(ow.max(0.0)),
                 unit: Unit::Px,
             },
+        );
+    }
+    if let Some(ctype) = legacy.container_type {
+        push(
+            StandardProperty::ContainerType,
+            CssValue::Ident(ctype.as_css_str().to_owned()),
         );
     }
 }

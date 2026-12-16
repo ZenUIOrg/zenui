@@ -33,9 +33,10 @@ use super::resolve_format::{format_computed_property_default, format_computed_pr
 use super::resolve_inherit::reapply_current_color_expr;
 use super::resolve_layers::apply_layer_list_normalization;
 use super::resolve_reset::{
-    apply_animation_duration_resolution, apply_border_style_width_zeroing, apply_forced_colors,
-    apply_overflow_normalization, canonicalize_sparse_blocks, compute_used_color_scheme,
-    copy_property_from_parent, effective_system_colors, evaluated_color_from_parts,
+    apply_animation_duration_resolution, apply_border_style_width_zeroing,
+    apply_default_current_color_slots, apply_forced_colors, apply_overflow_normalization,
+    canonicalize_sparse_blocks, compute_used_color_scheme, copy_property_from_parent,
+    effective_system_colors, evaluated_color_from_parts, init_pass2_style_from_primary,
     initial_style_from_inherited, is_default_root_color_context, parent_evaluated_color,
     reset_property_to_initial,
 };
@@ -47,7 +48,7 @@ use super::shorthand::{
 };
 use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::{Decl, css_value_contains_attr, css_value_contains_var};
-use super::written::{CoreResolveResult, WrittenTracker, inject_legacy_coexistence};
+use super::written::{CoreResolveResult, Pass2Context, WrittenTracker, inject_legacy_coexistence};
 pub use super::written::{
     LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
 };
@@ -95,7 +96,6 @@ pub(crate) fn resolve_layers_inner(
     let core = resolve_layers_core(
         layers,
         LegacyCoexistence::EMPTY,
-        WrittenProperties::EMPTY,
         None,
         facts,
         inherited,
@@ -136,7 +136,6 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
     let primary = resolve_layers_core(
         layers,
         legacy_coexistence,
-        WrittenProperties::EMPTY,
         None,
         facts,
         inherited,
@@ -144,31 +143,26 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
         env,
         false,
     )?;
-    // 仅在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，以同一套 `resolve_layers_core`
-    // 抑制这些继承属性产出后代传播样式，同时保留非继承旧投影（边框/轮廓）与本元素主求值的
-    // 实际 `(font_size, line_height)` 供 `em`/`lh`/`%` 及容器字体度量保真求值
-    // （不按 `ComputedStyle::eq` 折叠，因 `PropagationCarrier` 不参与 `Eq`）。
+    // 仅在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，基于 `primary.style` 仅重算继承属性
+    // （完整保留主求值的全部非继承属性与无损 `(font_size, line_height_px)` 供 `em`/`lh`/`%` 及容器字体度量保真求值；
+    // 不按 `ComputedStyle::eq` 折叠，因 `PropagationCarrier` 不参与 `Eq`）。
     let descendant_style = if primary.descendant_suppressed.is_empty() {
         None
     } else {
-        let primary_elem_fs_px = primary.trace.style.text.font_size.to_f64_px();
-        let primary_elem_lh_px = computed_line_height_px(
-            primary.trace.style.text.line_height,
-            primary.trace.style.line_height_exact(),
-            primary_elem_fs_px,
-        );
-        let pass2_legacy = LegacyCoexistence {
-            color: None,
-            font_size_unscaled: None,
-            line_height: None,
-            isolate_typed_inline: false,
-            ..legacy_coexistence
+        let pass2 = Pass2Context {
+            primary: &primary.trace.style,
+            suppressed_props: primary.descendant_suppressed,
+            elem_metrics: (
+                primary.trace.style.text.font_size,
+                MathF64::from_f64(primary.trace.style.resolved_line_height_px()),
+            ),
+            container_type_explicit: primary.container_type_explicit,
+            container_name_explicit: primary.container_name_explicit,
         };
         let desc = resolve_layers_core(
             layers,
-            pass2_legacy,
-            primary.descendant_suppressed,
-            Some((primary_elem_fs_px, primary_elem_lh_px)),
+            LegacyCoexistence::EMPTY,
+            Some(pass2),
             facts,
             inherited,
             parent_style,
@@ -199,7 +193,6 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let core = resolve_layers_core(
         layers,
         LegacyCoexistence::EMPTY,
-        WrittenProperties::EMPTY,
         None,
         facts,
         inherited,
@@ -214,14 +207,18 @@ pub(crate) fn resolve_layers_with_trace_inner(
 fn resolve_layers_core(
     layers: &StyleLayers<'_>,
     legacy_coexistence: LegacyCoexistence,
-    suppressed_props: WrittenProperties,
-    elem_metrics_override: Option<(f64, f64)>,
+    pass2: Option<Pass2Context<'_>>,
     facts: &Facts,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
     record_trace: bool,
 ) -> Result<CoreResolveResult, ResolveError> {
+    let is_pass2 = pass2.is_some();
+    let suppressed_props = pass2
+        .as_ref()
+        .map_or(WrittenProperties::EMPTY, |p| p.suppressed_props);
+    let primary_font_metrics = pass2.as_ref().map(|p| p.elem_metrics);
     // `CURRENT` 档位下在构层与规则匹配前对全部未审核样式表执行 fail-closed 准入检查。
     let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if is_current {
@@ -378,7 +375,7 @@ fn resolve_layers_core(
                 ExpandedDecl::Direct { target, .. } => *target,
                 ExpandedDecl::PendingShorthand { target, .. } => *target,
             };
-            if suppressed_props.contains(target) {
+            if suppressed_props.contains(target) || (is_pass2 && !target.is_inherited()) {
                 continue;
             }
             physical_slots
@@ -395,14 +392,21 @@ fn resolve_layers_core(
                 });
         }
     }
-    inject_legacy_coexistence(
-        legacy_coexistence,
-        layer_table.utilities_min_logical_layer(),
-        &mut physical_slots,
-    );
+    if !is_pass2 {
+        inject_legacy_coexistence(
+            legacy_coexistence,
+            layer_table.utilities_min_logical_layer(),
+            &mut physical_slots,
+        );
+    }
 
-    // 初始化 `ComputedStyle`：CSS 初始值 + 继承属性来自 `inherited`。
-    let mut style = initial_style_from_inherited(inherited, resolved_dir, is_current);
+    // 初始化 `ComputedStyle`：主求值从 CSS 初始值 + `inherited` 起步；
+    // Pass 2 从主求值结果克隆，完整保留非继承字段并仅重置继承字段与传播状态。
+    let mut style = if let Some(ref p2) = pass2 {
+        init_pass2_style_from_primary(p2.primary, inherited, resolved_dir, is_current)
+    } else {
+        initial_style_from_inherited(inherited, resolved_dir, is_current)
+    };
 
     let mut prop_traces: BTreeMap<String, PropertyTrace> = BTreeMap::new();
     if let Some(tr) = dir_trace {
@@ -641,7 +645,11 @@ fn resolve_layers_core(
 
     // 用当前元素最终 `font-size` 定稿仅依赖字号的 `@property`（`em`/`ex`/`ch`/`cap`/`ic`
     // 及 `:root` 下 `rem`/`rex`/`rch`/`rcap`/`ric`），供随后的 `line-height` 消费。
-    if facts.is_root() && tracker.explicit.contains(StandardProperty::FontSize) {
+    let prop_root_fs_explicit = tracker.explicit.contains(StandardProperty::FontSize)
+        && !tracker
+            .descendant_suppressed
+            .contains(StandardProperty::FontSize);
+    if facts.is_root() && prop_root_fs_explicit {
         style.prop_state_mut().root_font_size_px =
             Some(MathF64::from_f64(style.text.font_size.to_f64_px()));
     }
@@ -649,8 +657,10 @@ fn resolve_layers_core(
         .prop_state()
         .and_then(|p| p.root_font_size_px)
         .map_or(initial_root_fs_px, MathF64::to_f64);
-    let eval_elem_fs_px =
-        elem_metrics_override.map_or_else(|| style.text.font_size.to_f64_px(), |(fs, _)| fs);
+    let eval_elem_fs_px = primary_font_metrics.map_or_else(
+        || style.text.font_size.to_f64_px(),
+        |(fs, _)| fs.to_f64_px(),
+    );
     let post_fs_calc_ctx = CalcContext {
         root_font_size_px: final_root_fs_px,
         elem_font_size_px: eval_elem_fs_px,
@@ -766,32 +776,30 @@ fn resolve_layers_core(
             tracker.record(StandardProperty::LineHeight, outcome);
         }
     }
-    let elem_lh_px = elem_metrics_override.map_or_else(
-        || {
-            computed_line_height_px(
-                style.text.line_height,
-                style.line_height_exact(),
-                style.text.font_size.to_f64_px(),
-            )
-        },
-        |(_, lh)| lh,
-    );
-    let root_fs_for_rlh = if tracker.legacy_utility_won(StandardProperty::FontSize) {
-        inherited.font_size.to_f64_px()
-    } else {
-        style.text.font_size.to_f64_px()
-    };
-    let (root_lh_val, root_lh_exact) = if tracker.legacy_utility_won(StandardProperty::LineHeight) {
-        (inherited.line_height, inherited.line_height_exact)
-    } else {
-        (style.text.line_height, style.line_height_exact())
-    };
-    let prop_root_lh_px = computed_line_height_px(root_lh_val, root_lh_exact, root_fs_for_rlh);
-    if facts.is_root()
-        && (tracker.explicit.contains(StandardProperty::FontSize)
-            || tracker.explicit.contains(StandardProperty::LineHeight)
-            || (prop_root_lh_px - initial_root_lh_px).abs() > 1e-9)
-    {
+    let elem_lh_px =
+        primary_font_metrics.map_or_else(|| style.resolved_line_height_px(), |(_, lh)| lh.to_f64());
+    let prop_root_lh_explicit = tracker.explicit.contains(StandardProperty::LineHeight)
+        && !tracker
+            .descendant_suppressed
+            .contains(StandardProperty::LineHeight);
+    if facts.is_root() && (prop_root_fs_explicit || prop_root_lh_explicit) {
+        let root_fs_for_rlh = if tracker
+            .descendant_suppressed
+            .contains(StandardProperty::FontSize)
+        {
+            inherited.font_size.to_f64_px()
+        } else {
+            style.text.font_size.to_f64_px()
+        };
+        let (root_lh_val, root_lh_exact) = if tracker
+            .descendant_suppressed
+            .contains(StandardProperty::LineHeight)
+        {
+            (inherited.line_height, inherited.line_height_exact)
+        } else {
+            (style.text.line_height, style.line_height_exact())
+        };
+        let prop_root_lh_px = computed_line_height_px(root_lh_val, root_lh_exact, root_fs_for_rlh);
         style.prop_state_mut().root_line_height_px = Some(MathF64::from_f64(prop_root_lh_px));
     }
     let final_root_lh_px = style
@@ -896,34 +904,9 @@ fn resolve_layers_core(
         style.set_color_exact(None);
     }
 
-    // CSS 初始值：`border-color`、`text-decoration-color` 与 `outline-color` 默认取 `currentColor`。
-    let cur_rgba = resolved_color.to_rgba8();
-    style.paint.border_color = super::types::BoxEdges::all(cur_rgba);
-    style.text.text_decoration_color = cur_rgba;
-    style.paint.outline_color = cur_rgba;
-    if !is_current && let Some(ccss) = style.color_css().cloned() {
-        for p in [
-            StandardProperty::BorderTopColor,
-            StandardProperty::BorderRightColor,
-            StandardProperty::BorderBottomColor,
-            StandardProperty::BorderLeftColor,
-            StandardProperty::OutlineColor,
-            StandardProperty::TextDecorationColor,
-        ] {
-            style.set_text_override(p, Arc::clone(&ccss));
-        }
-    }
-    if let Some(sys) = style.color_system() {
-        for p in [
-            StandardProperty::BorderTopColor,
-            StandardProperty::BorderRightColor,
-            StandardProperty::BorderBottomColor,
-            StandardProperty::BorderLeftColor,
-            StandardProperty::OutlineColor,
-            StandardProperty::TextDecorationColor,
-        ] {
-            style.set_system_color_prop(p, sys);
-        }
+    // Pass 2 仅重算继承属性，非继承默认 `currentColor` 槽完整沿用主求值结果。
+    if !is_pass2 {
+        apply_default_current_color_slots(&mut style, resolved_color, is_current);
     }
 
     let color_ctx = ColorEvalCtx {
@@ -986,18 +969,20 @@ fn resolve_layers_core(
         tracker.record(prop, outcome);
     }
 
-    // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛、`content` 伪元素规范化 + `forced-colors` 强制系统色）。
-    apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
-    apply_overflow_normalization(&mut style, &mut prop_traces, record_trace);
-    if !is_current {
-        apply_animation_duration_resolution(&mut style, &mut prop_traces, record_trace);
+    // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 边框宽度归零、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛、`content` 伪元素规范化 + `forced-colors` 强制系统色）。
+    if !is_pass2 {
+        apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
+        apply_overflow_normalization(&mut style, &mut prop_traces, record_trace);
+        if !is_current {
+            apply_animation_duration_resolution(&mut style, &mut prop_traces, record_trace);
+        }
+        super::resolve_reset::apply_content_normalization(
+            &mut style,
+            facts.pseudo_element,
+            &mut prop_traces,
+            record_trace,
+        );
     }
-    super::resolve_reset::apply_content_normalization(
-        &mut style,
-        facts.pseudo_element,
-        &mut prop_traces,
-        record_trace,
-    );
     apply_forced_colors(
         &mut style,
         inherited,
@@ -1007,12 +992,21 @@ fn resolve_layers_core(
         &current_color_props,
         &mut prop_traces,
         record_trace,
+        is_pass2,
     );
-    if !is_current {
+    if !is_pass2 && !is_current {
         apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
     }
     canonicalize_sparse_blocks(&mut style);
 
+    let container_type_explicit = pass2.as_ref().map_or_else(
+        || physical_slots.contains_key(&StandardProperty::ContainerType),
+        |p| p.container_type_explicit,
+    );
+    let container_name_explicit = pass2.as_ref().map_or_else(
+        || physical_slots.contains_key(&StandardProperty::ContainerName),
+        |p| p.container_name_explicit,
+    );
     // 写入自定义属性槽位与追踪表
     custom_state.commit_into_style(&mut style, &mut prop_traces, record_trace);
     style.finalize_propagation_state(
@@ -1020,13 +1014,13 @@ fn resolve_layers_core(
         inherited,
         outer_cq_w,
         outer_cq_h,
-        physical_slots.contains_key(&StandardProperty::ContainerType),
-        physical_slots.contains_key(&StandardProperty::ContainerName),
+        container_type_explicit,
+        container_name_explicit,
         tracker
             .written
             .union(tracker.reverted_utilities_or_above)
             .inherited_only(),
-        elem_metrics_override,
+        primary_font_metrics,
         is_current,
     );
 
@@ -1041,6 +1035,8 @@ fn resolve_layers_core(
         written_utilities_or_above: tracker.utilities_or_above,
         reverted_utilities_or_above: tracker.reverted_utilities_or_above,
         descendant_suppressed: tracker.descendant_suppressed,
+        container_type_explicit,
+        container_name_explicit,
     })
 }
 

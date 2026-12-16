@@ -886,6 +886,9 @@ pub(crate) fn apply_border_style_width_zeroing(
 }
 
 /// CSS Color Adjust Level 1 强制配色（`forced-colors: active`）used-value 系统色覆盖。
+///
+/// `inherited_only == true`（Pass 2 后代传播求值）仅处理继承色属性与未强制色回溯，
+/// 保持已在主求值中完成的非继承背景、边框、轮廓与盒阴影结果原封不动。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_forced_colors(
     style: &mut ComputedStyle,
@@ -896,6 +899,7 @@ pub(crate) fn apply_forced_colors(
     current_color_props: &BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
+    inherited_only: bool,
 ) {
     // 按 CSS Color Adjust 1：`preserve-parent-color` 仅影响继承而来的 `color`（取父级 used 颜色）
     // 且截断祖先未强制色向下传播，其余全部行为与 `none` 一致（不覆盖显式作者色、背景、边框、轮廓、阴影）。
@@ -946,25 +950,27 @@ pub(crate) fn apply_forced_colors(
 
     // CSS Color Adjust 1：`background-color` 始终配对系统背景色并保留原始 alpha 通道（含 `alpha == 0` 透明底）；
     // 显式 `currentColor` 不视作系统色关键字，即使 `color` 本身为系统色（如 `LinkText`）也须强制配对背景色，避免前背景同色。
-    let bg_eval = exact_colors
-        .get(&StandardProperty::BackgroundColor)
-        .copied();
-    let bg_is_system = !current_color_props.contains(&StandardProperty::BackgroundColor)
-        && (bg_eval.is_some_and(EvaluatedColor::is_system)
-            || style
-                .system_color_prop(StandardProperty::BackgroundColor)
-                .is_some());
-    if !bg_is_system {
-        let orig_alpha = style.paint.background_color.alpha();
-        let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
-        style.paint.background_color = bg_rgba;
-        style.clear_text_override(StandardProperty::BackgroundColor);
-        style.clear_system_color_prop(StandardProperty::BackgroundColor);
-        style.clear_current_color_expr(StandardProperty::BackgroundColor);
-        let forced = EvaluatedColor::from_rgba8(bg_rgba);
-        exact_colors.insert(StandardProperty::BackgroundColor, forced);
-        if record_trace && let Some(tr) = traces.get_mut("background-color") {
-            tr.value = forced.to_css_string();
+    if !inherited_only {
+        let bg_eval = exact_colors
+            .get(&StandardProperty::BackgroundColor)
+            .copied();
+        let bg_is_system = !current_color_props.contains(&StandardProperty::BackgroundColor)
+            && (bg_eval.is_some_and(EvaluatedColor::is_system)
+                || style
+                    .system_color_prop(StandardProperty::BackgroundColor)
+                    .is_some());
+        if !bg_is_system {
+            let orig_alpha = style.paint.background_color.alpha();
+            let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
+            style.paint.background_color = bg_rgba;
+            style.clear_text_override(StandardProperty::BackgroundColor);
+            style.clear_system_color_prop(StandardProperty::BackgroundColor);
+            style.clear_current_color_expr(StandardProperty::BackgroundColor);
+            let forced = EvaluatedColor::from_rgba8(bg_rgba);
+            exact_colors.insert(StandardProperty::BackgroundColor, forced);
+            if record_trace && let Some(tr) = traces.get_mut("background-color") {
+                tr.value = forced.to_css_string();
+            }
         }
     }
 
@@ -973,45 +979,47 @@ pub(crate) fn apply_forced_colors(
     let saved_sys_props = style.cssom().and_then(|c| c.system_color_props.clone());
     let has_saved_sys =
         |p: StandardProperty| saved_sys_props.as_ref().is_some_and(|m| m.contains_key(&p));
-    let border_slots = [
-        (
-            StandardProperty::BorderTopColor,
-            &mut style.paint.border_color.top,
-        ),
-        (
-            StandardProperty::BorderRightColor,
-            &mut style.paint.border_color.right,
-        ),
-        (
-            StandardProperty::BorderBottomColor,
-            &mut style.paint.border_color.bottom,
-        ),
-        (
-            StandardProperty::BorderLeftColor,
-            &mut style.paint.border_color.left,
-        ),
-        (
-            StandardProperty::OutlineColor,
-            &mut style.paint.outline_color,
-        ),
-        (
-            StandardProperty::TextDecorationColor,
-            &mut style.text.text_decoration_color,
-        ),
-    ];
     let mut cleared_overrides = Vec::new();
     let mut sys_updates: Vec<(StandardProperty, Option<CascadeSystemColor>)> = Vec::new();
-    for (prop, field) in border_slots {
-        let is_current_color = current_color_props.contains(&prop);
-        match exact_colors.get(&prop).copied() {
-            Some(eval) if !is_current_color && (eval.is_system() || has_saved_sys(prop)) => {}
-            _ => {
-                *field = final_fg_rgba;
-                cleared_overrides.push(prop);
-                sys_updates.push((prop, Some(fg_sys)));
-                exact_colors.insert(prop, final_fg_eval);
-                if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                    tr.value = final_fg_eval.to_css_string();
+    if !inherited_only {
+        let border_slots = [
+            (
+                StandardProperty::BorderTopColor,
+                &mut style.paint.border_color.top,
+            ),
+            (
+                StandardProperty::BorderRightColor,
+                &mut style.paint.border_color.right,
+            ),
+            (
+                StandardProperty::BorderBottomColor,
+                &mut style.paint.border_color.bottom,
+            ),
+            (
+                StandardProperty::BorderLeftColor,
+                &mut style.paint.border_color.left,
+            ),
+            (
+                StandardProperty::OutlineColor,
+                &mut style.paint.outline_color,
+            ),
+            (
+                StandardProperty::TextDecorationColor,
+                &mut style.text.text_decoration_color,
+            ),
+        ];
+        for (prop, field) in border_slots {
+            let is_current_color = current_color_props.contains(&prop);
+            match exact_colors.get(&prop).copied() {
+                Some(eval) if !is_current_color && (eval.is_system() || has_saved_sys(prop)) => {}
+                _ => {
+                    *field = final_fg_rgba;
+                    cleared_overrides.push(prop);
+                    sys_updates.push((prop, Some(fg_sys)));
+                    exact_colors.insert(prop, final_fg_eval);
+                    if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                        tr.value = final_fg_eval.to_css_string();
+                    }
                 }
             }
         }
@@ -1082,7 +1090,7 @@ pub(crate) fn apply_forced_colors(
     }
 
     // `background-image` 在强制配色下（仅当顶层列表包含 `url()` 图层时保留，嵌套函数如 `image-set(url(...))` 置为 `none`）。
-    if let Some(ref bg_img) = style.paint.background_image {
+    if !inherited_only && let Some(ref bg_img) = style.paint.background_image {
         let has_url = tokenize(bg_img).is_ok_and(|toks| {
             let mut depth = 0usize;
             for t in &toks {
@@ -1127,7 +1135,7 @@ pub(crate) fn apply_forced_colors(
     }
 
     // 强制配色下阴影置空。
-    if style.paint.box_shadow.is_some() {
+    if !inherited_only && style.paint.box_shadow.is_some() {
         style.paint.box_shadow = None;
         style.clear_text_override(StandardProperty::BoxShadow);
         style.clear_current_color_expr(StandardProperty::BoxShadow);
@@ -1269,6 +1277,36 @@ pub(crate) fn apply_content_normalization(
     }
 }
 
+/// CSS 初始值：`border-color`、`text-decoration-color` 与 `outline-color` 默认取 `currentColor`。
+pub(crate) fn apply_default_current_color_slots(
+    style: &mut ComputedStyle,
+    resolved_color: EvaluatedColor,
+    is_current: bool,
+) {
+    let cur_rgba = resolved_color.to_rgba8();
+    style.paint.border_color = super::types::BoxEdges::all(cur_rgba);
+    style.text.text_decoration_color = cur_rgba;
+    style.paint.outline_color = cur_rgba;
+    let props = [
+        StandardProperty::BorderTopColor,
+        StandardProperty::BorderRightColor,
+        StandardProperty::BorderBottomColor,
+        StandardProperty::BorderLeftColor,
+        StandardProperty::OutlineColor,
+        StandardProperty::TextDecorationColor,
+    ];
+    if !is_current && let Some(ccss) = style.color_css().cloned() {
+        for p in props {
+            style.set_text_override(p, Arc::clone(&ccss));
+        }
+    }
+    if let Some(sys) = style.color_system() {
+        for p in props {
+            style.set_system_color_prop(p, sys);
+        }
+    }
+}
+
 /// 将全默认值的稀疏块折叠回 `None`，保证 `ComputedStyle` 对等价 CSS 初始值满足结构 `Eq`。
 pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
     if style.grid.as_deref() == Some(&GridTracks::default()) {
@@ -1280,26 +1318,18 @@ pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
     style.collapse_default_cssom();
 }
 
-/// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，
-/// 随后由 `apply_border_style_width_zeroing` 对 `border-style: none|hidden` 侧归零）。
-pub(crate) fn initial_style_from_inherited(
+/// 将父级继承字段、写掩码与祖先传播链写入目标样式（由初态构造与 Pass 2 共用，单源防漂移）。
+fn apply_inherited_fields(
+    style: &mut ComputedStyle,
     inherited: &Inherited,
     dir: CascadeDirection,
     is_current: bool,
-) -> ComputedStyle {
-    let mut style = ComputedStyle::initial();
-    style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
+) {
     style.props.direction = dir;
     style.text.color = inherited.color;
     style.set_color_css(inherited.color_css.clone());
     style.set_color_system(inherited.color_system);
     style.set_color_exact(inherited.color_exact);
-    if inherited.inherited_text_overrides.is_some() {
-        style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
-    }
-    if inherited.inherited_system_colors.is_some() {
-        style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
-    }
     style.set_written_inherited(inherited.written_inherited);
     let needs_prop_state = inherited.root_font_size_px.is_some()
         || inherited.root_line_height_px.is_some()
@@ -1365,9 +1395,87 @@ pub(crate) fn initial_style_from_inherited(
     style.props.user_select = inherited.user_select;
     style.props.font_feature_settings = inherited.font_feature_settings.clone();
     style.props.font_variation_settings = inherited.font_variation_settings.clone();
+}
+
+fn retain_non_inherited_and_merge<V: Clone>(
+    slot: &mut Option<Arc<BTreeMap<StandardProperty, V>>>,
+    from_inherited: Option<&Arc<BTreeMap<StandardProperty, V>>>,
+) {
+    let mut kept: BTreeMap<StandardProperty, V> = slot
+        .as_ref()
+        .map(|map| {
+            map.iter()
+                .filter(|(p, _)| !p.is_inherited())
+                .map(|(&p, v)| (p, v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(inherited_map) = from_inherited {
+        for (&p, v) in inherited_map.as_ref() {
+            kept.insert(p, v.clone());
+        }
+    }
+    *slot = (!kept.is_empty()).then(|| Arc::new(kept));
+}
+
+/// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，
+/// 随后由 `apply_border_style_width_zeroing` 对 `border-style: none|hidden` 侧归零）。
+pub(crate) fn initial_style_from_inherited(
+    inherited: &Inherited,
+    dir: CascadeDirection,
+    is_current: bool,
+) -> ComputedStyle {
+    let mut style = ComputedStyle::initial();
+    style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
+    if inherited.inherited_text_overrides.is_some() {
+        style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
+    }
+    if inherited.inherited_system_colors.is_some() {
+        style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
+    }
+    apply_inherited_fields(&mut style, inherited, dir, is_current);
     if let Some(leg) = inherited.legacy_justify_items {
         style.layout.justify_items = leg.to_align_val();
         style.set_legacy_justify_items(Some(leg));
     }
+    style
+}
+
+/// 由主求值结果构造 Pass 2 初态样式：完整保留全部非继承计算字段与非继承 CSSOM 辅助表，
+/// 仅将继承字段、继承 CSSOM 辅助表与传播状态重置为父级继承初态，确保后代传播样式与主样式在非继承属性上零漂移。
+pub(crate) fn init_pass2_style_from_primary(
+    primary: &ComputedStyle,
+    inherited: &Inherited,
+    dir: CascadeDirection,
+    is_current: bool,
+) -> ComputedStyle {
+    let mut style = primary.clone();
+    style.slots = None;
+    style.custom = None;
+    style.propagation.0 = None;
+    if let Some(cssom) = style.cssom.as_deref_mut() {
+        cssom.inherited_registered = None;
+        cssom.font_size_custom_unscaled = None;
+        cssom.unforced_color = None;
+        cssom.attr_tainted_custom = None;
+        retain_non_inherited_and_merge(
+            &mut cssom.computed_text_overrides,
+            inherited.inherited_text_overrides.as_ref(),
+        );
+        retain_non_inherited_and_merge(
+            &mut cssom.system_color_props,
+            inherited.inherited_system_colors.as_ref(),
+        );
+        retain_non_inherited_and_merge(&mut cssom.current_color_exprs, None);
+    } else {
+        if inherited.inherited_text_overrides.is_some() {
+            style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
+        }
+        if inherited.inherited_system_colors.is_some() {
+            style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
+        }
+    }
+    apply_inherited_fields(&mut style, inherited, dir, is_current);
+    style.collapse_default_cssom();
     style
 }

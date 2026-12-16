@@ -103,9 +103,6 @@ pub(super) struct ElementLayout {
     pub(super) hit_transparent: bool,
     /// 若本快照激活了新级联引擎，保存该元素的计算样式以供后代继承与保留缓存。
     pub(super) cascade_computed: Option<ComputedStyle>,
-    /// 本元素主求值的实际 `(font_size, line_height_px)`，供容器查询 `em`/`lh` 阈值使用。
-    pub(super) cascade_self_font_metrics:
-        Option<(zenui_style::cascade::FixedPx, zenui_style::cascade::FixedPx)>,
     /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
 }
@@ -236,28 +233,21 @@ pub(super) fn element_layout(
         &mut resolved,
         &mut declared_cursor,
     )?;
-    let (
-        cascade_computed,
-        cascade_self_font_metrics,
-        cascade_written,
-        cascade_reverted,
-        cascade_transform,
-    ) = match cascade_overlay {
-        Some(res) => (
-            Some(res.computed),
-            Some(res.self_font_metrics),
-            res.written,
-            res.reverted_utilities_or_above,
-            res.cascade_transform,
-        ),
-        None => (
-            None,
-            None,
-            WrittenProperties::EMPTY,
-            WrittenProperties::EMPTY,
-            None,
-        ),
-    };
+    let (cascade_computed, cascade_written, cascade_reverted, cascade_transform) =
+        match cascade_overlay {
+            Some(res) => (
+                Some(res.computed),
+                res.written,
+                res.reverted_utilities_or_above,
+                res.cascade_transform,
+            ),
+            None => (
+                None,
+                WrittenProperties::EMPTY,
+                WrittenProperties::EMPTY,
+                None,
+            ),
+        };
     // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
     // 显式高度与溢出声明仍由作者赢；仅统计当前激活且未被高优先级 `revert`/`revert-layer` 回退的
     // 旧声明与级联写入，避免未激活的条件变体或已回退旧类误屏蔽默认行数高度。
@@ -342,7 +332,6 @@ pub(super) fn element_layout(
         slide,
         hit_transparent,
         cascade_computed,
-        cascade_self_font_metrics,
         cascade_transform,
     })
 }
@@ -554,12 +543,7 @@ impl<'a> Builder<'a> {
         )?;
         let key = element.key();
         if let Some(computed) = layout.cascade_computed {
-            self.cascade.set_computed(
-                key,
-                computed,
-                layout.resolved.container(),
-                layout.cascade_self_font_metrics,
-            );
+            self.cascade.set_computed(key, computed);
         }
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {

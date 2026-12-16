@@ -11,7 +11,7 @@ use zenui_css::at_rule::{StyleCondition, StyleFeature};
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
-use super::calc_eval::{CalcContext, computed_line_height_px};
+use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
 use super::color_spaces::ExactColor;
 use super::computed::{ContainerStyleSnapshot, CustomProps, Inherited, RegisteredProps};
@@ -67,17 +67,12 @@ impl<'a> StyleContainerContext<'a> {
     pub(crate) fn from_direct_parent(
         inherited: &'a Inherited,
         attrs: Option<ContainerAttrs<'a>>,
+        (font_size_px, line_height_px): (f64, f64),
         root_font_size_px: f64,
         root_line_height_px: f64,
         outer_cq_w_px: f64,
         outer_cq_h_px: f64,
     ) -> Self {
-        let font_size_px = inherited.font_size.to_f64_px();
-        let line_height_px = computed_line_height_px(
-            inherited.line_height,
-            inherited.line_height_exact,
-            font_size_px,
-        );
         Self {
             custom_props: inherited.custom_props.as_deref(),
             slots: inherited.parent_slots.as_deref(),

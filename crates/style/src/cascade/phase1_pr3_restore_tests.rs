@@ -70,11 +70,30 @@ fn root_descendant_style_matches_clean_resolve_in_current_and_full_cascade() {
             with_legacy.descendant_style(),
             &with_legacy.style
         ));
-        assert_eq!(
-            Inherited::from_parent(with_legacy.descendant_style()),
-            Inherited::from_parent(clean.descendant_style()),
-            "root descendant Inherited must match clean resolve bit-for-bit"
-        );
+        let legacy_inherited = Inherited::from_parent(with_legacy.descendant_style());
+        let clean_inherited = Inherited::from_parent(clean.descendant_style());
+        if matrix == CapabilityMatrix::CURRENT {
+            assert_eq!(
+                legacy_inherited, clean_inherited,
+                "CURRENT non-container root descendant Inherited must match clean resolve bit-for-bit"
+            );
+        } else {
+            // `FULL_CASCADE` 下任意元素均为直接子元素的隐式样式容器，保留无损主渲染字号/行高度量
+            // 供 `@container style(--len: 2em)` / `style(--lh: 1lh)` 使用，其余全部继承字段与干净根逐位一致。
+            assert_eq!(
+                legacy_inherited.direct_parent_container_metrics,
+                Some((
+                    FixedPx::from_px_i32(24),
+                    crate::cascade::types::MathF64::from_f64(54.0)
+                ))
+            );
+            let mut normalized = legacy_inherited;
+            normalized.direct_parent_container_metrics = None;
+            assert_eq!(
+                normalized, clean_inherited,
+                "FULL_CASCADE root descendant inherited fields must match clean resolve bit-for-bit"
+            );
+        }
 
         // 2. 孤立旧通道根节点即使声明与默认值同值的 `FontSize(16)`，也不得折叠掉 Pass 2，
         //    确保 `written_inherited` 与 `root_font_size_px` 均与干净根节点一致。

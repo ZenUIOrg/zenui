@@ -122,6 +122,9 @@ pub(crate) struct PropagationState {
     pub(crate) facts_container_size: Option<(FixedPx, FixedPx)>,
     /// `NodeFacts` 显式提供的容器字体度量覆盖。
     pub(crate) facts_container_font: Option<(FixedPx, Option<FixedPx>)>,
+    /// Pass 2 后代传播样式与主求值实际渲染字号/行高不一致时保存的无损主渲染度量
+    /// （供容器查询 `em`/`lh` 与直接父级 `@container style(...)` 无损读取，避免量化漂移）。
+    pub(crate) primary_font_metrics: Option<(FixedPx, MathF64)>,
     /// 本元素在所属 `ElementTree` 中的节点标识。
     pub(crate) resolved_node_id: Option<NodeId>,
     /// 本条连续已解析祖先链在所属 `ElementTree` 中的最高已解析节点标识。
@@ -261,7 +264,7 @@ impl ComputedStyle {
         container_type_explicit: bool,
         container_name_explicit: bool,
         written_inherited: WrittenProperties,
-        elem_metrics_override: Option<(f64, f64)>,
+        primary_font_metrics: Option<(FixedPx, MathF64)>,
         is_current: bool,
     ) {
         self.written_inherited.0 = CompactInheritedWritten::from_written(written_inherited);
@@ -286,6 +289,8 @@ impl ComputedStyle {
         if !subject_needs_prop && !has_container_chain && self.propagation.0.is_none() {
             return;
         }
+        let self_fs = self.text.font_size;
+        let self_lh_exact = MathF64::from_f64(self.resolved_line_height_px());
         let p = self.prop_state_mut();
         p.is_current_profile = is_current;
         if facts.pseudo_element.is_none()
@@ -304,18 +309,15 @@ impl ComputedStyle {
             p.outer_cq_w = outer_cq_w;
             p.outer_cq_h = outer_cq_h;
             p.facts_container_size = subject.container_size;
+            p.facts_container_font = subject
+                .container_font_size
+                .map(|fs| (fs, subject.container_line_height));
             let is_container = self_is_container
                 || p.facts_container_type != ContainerTypeVal::Normal
                 || p.facts_container_names.is_some();
-            p.facts_container_font = subject
-                .container_font_size
-                .map(|fs| (fs, subject.container_line_height))
-                .or_else(|| {
-                    is_container
-                        .then_some(elem_metrics_override)
-                        .flatten()
-                        .map(|(fs, lh)| (FixedPx::from_f64_px(fs), Some(FixedPx::from_f64_px(lh))))
-                });
+            p.primary_font_metrics = primary_font_metrics.filter(|&(fs, lh)| {
+                (!is_current || is_container) && (fs != self_fs || lh != self_lh_exact)
+            });
             if !is_current && subject.has_effective_attrs() {
                 p.container_attrs = Some(Arc::new(subject.snapshot_attrs()));
             }

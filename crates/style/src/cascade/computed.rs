@@ -659,10 +659,29 @@ pub(crate) enum LineHeightExact {
     Px(MathF64),
 }
 
+impl From<crate::ContainerType> for ContainerTypeVal {
+    fn from(value: crate::ContainerType) -> Self {
+        match value {
+            crate::ContainerType::InlineSize => Self::InlineSize,
+            crate::ContainerType::Size => Self::Size,
+        }
+    }
+}
+
 impl ComputedStyle {
     /// 构造带 CSS 规范初始值的计算样式。
     pub fn initial() -> Self {
         Self::default()
+    }
+
+    /// 返回本元素结合无损 `line_height_exact` 计算得到的实际行高像素值（单源口径，供 `lh` 与容器查询共用）。
+    #[must_use]
+    pub fn resolved_line_height_px(&self) -> f64 {
+        super::calc_eval::computed_line_height_px(
+            self.text.line_height,
+            self.line_height_exact(),
+            self.text.font_size.to_f64_px(),
+        )
     }
 
     /// 返回指定边框边在 `border-style: none|hidden` 归零前的宽度（供子元素 `border-*-width: inherit` 读取）。
@@ -948,6 +967,9 @@ pub struct Inherited {
     pub(crate) inherited_current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 祖先容器（含自身为容器的父级）的字体度量链（从最近祖先向外迭代，供 `@container` 内 `em`/`lh` 求值）。
     pub(crate) container_fonts: AncestorChain<ContainerFontMetrics>,
+    /// 直接父级作为尺寸容器或隐式样式容器时的实际无损 `(font_size, line_height_px)` 覆盖
+    /// （仅当 `NodeFacts` 显式覆盖或并存隔离导致父级实际渲染度量不同于继承度量时为 `Some`）。
+    pub(crate) direct_parent_container_metrics: Option<(FixedPx, MathF64)>,
     /// 直接父级全部已注册 `@property` 槽位（含 `inherits: false`，供未具名 `@container style(...)` 直接查询父级）。
     pub(crate) parent_slots: Option<Arc<RegisteredProps>>,
     /// 直接父级的自定义属性父值（即祖父级，供 `@container style(--x: inherit)` 查询直接父级）。
@@ -1063,6 +1085,7 @@ impl Inherited {
             inherited_system_colors: None,
             inherited_current_color_exprs: None,
             container_fonts: AncestorChain::default(),
+            direct_parent_container_metrics: None,
             parent_slots: None,
             parent_parent_custom_props: None,
             parent_parent_slots: None,
@@ -1183,20 +1206,15 @@ impl Inherited {
                 .or_else(|| facts_container_names.cloned())
         };
         let line_height_exact = p_cssom.and_then(|c| c.line_height_exact);
-        let parent_fs_px = parent.text.font_size.to_f64_px();
-        let parent_lh_px = super::calc_eval::computed_line_height_px(
-            parent.text.line_height,
-            line_height_exact,
-            parent_fs_px,
-        );
-        let (entry_font_size, entry_line_height_px) =
-            if let Some((fs, lh_opt)) = facts_container_font {
-                let fs_px = fs.to_f64_px();
-                let lh_px = lh_opt.map_or(fs_px * 1.2, FixedPx::to_f64_px);
-                (fs, MathF64::from_f64(lh_px))
-            } else {
-                (parent.text.font_size, MathF64::from_f64(parent_lh_px))
-            };
+        let parent_lh_px = parent.resolved_line_height_px();
+        let facts_font_metrics = facts_container_font.map(|(fs, lh_opt)| {
+            let lh_px = lh_opt.map_or(fs.to_f64_px() * 1.2, FixedPx::to_f64_px);
+            (fs, MathF64::from_f64(lh_px))
+        });
+        let primary_font_metrics = p_prop.and_then(|p| p.primary_font_metrics);
+        let (entry_font_size, entry_line_height_px) = facts_font_metrics
+            .or(primary_font_metrics)
+            .unwrap_or((parent.text.font_size, MathF64::from_f64(parent_lh_px)));
         let base_container_fonts = p_prop
             .map(|p| p.ancestor_container_fonts.clone())
             .unwrap_or_default();
@@ -1212,6 +1230,13 @@ impl Inherited {
         };
         let parent_is_resolved_container =
             eff_container_type != ContainerTypeVal::Normal || eff_container_names.is_some();
+        let is_current_profile = p_prop.is_some_and(|p| p.is_current_profile);
+        let direct_parent_container_metrics = if !is_current_profile || parent_is_resolved_container
+        {
+            facts_font_metrics.or(primary_font_metrics)
+        } else {
+            None
+        };
         let base_resolved_containers = p_prop
             .map(|p| p.ancestor_resolved_containers.clone())
             .unwrap_or_default();
@@ -1228,7 +1253,6 @@ impl Inherited {
         } else {
             base_resolved_containers
         };
-        let is_current_profile = p_prop.is_some_and(|p| p.is_current_profile);
         let base_style_containers = p_prop
             .map(|p| p.ancestor_style_containers.clone())
             .unwrap_or_default();
@@ -1339,6 +1363,7 @@ impl Inherited {
             inherited_system_colors,
             inherited_current_color_exprs,
             container_fonts,
+            direct_parent_container_metrics,
             parent_slots: parent.slots.clone(),
             parent_parent_custom_props: p_prop.and_then(|p| p.parent_custom_props_snapshot.clone()),
             parent_parent_slots: p_prop.and_then(|p| p.parent_slots_snapshot.clone()),
