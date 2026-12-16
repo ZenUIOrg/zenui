@@ -120,6 +120,7 @@ impl RetainedCascadeTree {
         key: PresentationKey,
         style: ComputedStyle,
         resolved_container: Option<ContainerType>,
+        self_font_metrics: Option<(FixedPx, FixedPx)>,
     ) {
         let mut container_type = match style.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
@@ -144,16 +145,20 @@ impl RetainedCascadeTree {
         let is_container =
             container_type != ContainerTypeFact::Normal || !container_names.is_empty();
         let (container_font_size, container_line_height) = if is_container {
-            let lh = match style.text.line_height {
-                ComputedLineHeight::Normal => {
-                    FixedPx::from_f64_px(style.text.font_size.to_f64_px() * 1.2)
-                }
-                ComputedLineHeight::Number(n) => {
-                    FixedPx::from_f64_px(style.text.font_size.to_f64_px() * n.to_f64())
-                }
-                ComputedLineHeight::Px(px) => px,
-            };
-            (Some(style.text.font_size), Some(lh))
+            if let Some((fs, lh)) = self_font_metrics {
+                (Some(fs), Some(lh))
+            } else {
+                let lh = match style.text.line_height {
+                    ComputedLineHeight::Normal => {
+                        FixedPx::from_f64_px(style.text.font_size.to_f64_px() * 1.2)
+                    }
+                    ComputedLineHeight::Number(n) => {
+                        FixedPx::from_f64_px(style.text.font_size.to_f64_px() * n.to_f64())
+                    }
+                    ComputedLineHeight::Px(px) => px,
+                };
+                (Some(style.text.font_size), Some(lh))
+            }
         } else {
             (None, None)
         };

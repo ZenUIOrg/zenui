@@ -1204,8 +1204,8 @@ impl Inherited {
             base_container_fonts.push(ContainerFontMetrics {
                 container_type: eff_container_type,
                 names: eff_container_names.clone(),
-                font_size: parent.text.font_size,
-                line_height_px: MathF64::from_f64(parent_lh_px),
+                font_size: entry_font_size,
+                line_height_px: entry_line_height_px,
             })
         } else {
             base_container_fonts
@@ -1241,8 +1241,8 @@ impl Inherited {
                 parent_custom_props: p_prop.and_then(|p| p.parent_custom_props_snapshot.clone()),
                 parent_slots: p_prop.and_then(|p| p.parent_slots_snapshot.clone()),
                 has_parent: p_prop.is_some_and(|p| p.has_parent),
-                font_size: parent.text.font_size,
-                line_height_px: MathF64::from_f64(parent_lh_px),
+                font_size: entry_font_size,
+                line_height_px: entry_line_height_px,
                 color: parent.text.color,
                 color_css: p_cssom.and_then(|c| c.color_css.clone()),
                 color_system: p_cssom.and_then(|c| c.color_system),

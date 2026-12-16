@@ -229,27 +229,20 @@ fn non_root_standalone_preserves_inherited_color_and_never_fabricates_root_metri
         ColorRgba([10, 20, 30, 255])
     );
 
-    // 3. 带容器的 `CURRENT` 与 `FULL_CASCADE` 非根独立节点：不伪造 `root_line_height_px`。
+    // 3. 带容器的 `CURRENT` 非根独立节点：不伪造 `root_line_height_px`，不泄漏 `font_size`，
+    //    同时容器查询 `em` 阈值使用容器自身实际渲染字号 `24px`（300px 容器满足 `10em=240px` 但不满足 `15em=360px`）。
     let cq_sheet = CompiledSheet::parse_css(
         ".c { container-type: inline-size; line-height: 2; }",
         CapabilityMatrix::CURRENT,
     )
     .expect("cq sheet");
     let cq_set = style_set_from_sheet(cq_sheet);
-    let cq_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
+    let cq_facts = Facts::standalone(NodeFacts::new("div").with_class("c").with_container(
+        crate::cascade::ContainerTypeFact::Normal,
+        Vec::new(),
+        Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(100))),
+    ));
     let cq_root = Inherited::root(&light_env);
-    let cq_plain = Resolve::run_with_coexistence(
-        ResolveInput::new(
-            cq_set,
-            &cq_facts,
-            &cq_root,
-            &light_env,
-            ThemeGeneration::INITIAL,
-        ),
-        LegacyCoexistence::EMPTY,
-        &[],
-    )
-    .expect("cq plain");
     let cq_legacy = Resolve::run_with_coexistence(
         ResolveInput::new(
             cq_set,
@@ -267,9 +260,29 @@ fn non_root_standalone_preserves_inherited_color_and_never_fabricates_root_metri
     .expect("cq legacy");
     let cq_desc_inherited = Inherited::from_parent(cq_legacy.descendant_style());
     assert_eq!(cq_desc_inherited.root_line_height_px, None);
+    assert_eq!(cq_desc_inherited.font_size, cq_root.font_size);
+    let cq_child_sheet = CompiledSheet::parse_css(
+        "@container (min-width: 10em) { .item { opacity: 0.5; } }
+         @container (min-width: 15em) { .item { opacity: 0.25; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("cq child sheet");
+    let cq_child = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(cq_child_sheet),
+            &Facts::standalone(NodeFacts::new("div").with_class("item")),
+            &cq_desc_inherited,
+            &light_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("cq child");
     assert_eq!(
-        cq_desc_inherited,
-        Inherited::from_parent(cq_plain.descendant_style())
+        cq_child.style.paint.opacity.to_f32(),
+        0.5,
+        "@container em threshold must evaluate against container's actual 24px font-size (10em=240<=300, 15em=360>300)"
     );
 }
 
@@ -611,5 +624,248 @@ fn defeated_shorthand_cycle_all_initial_fast_path_ptr_eq_and_cyclic_font_revert_
             .reverted_utilities_or_above
             .contains(StandardProperty::FontSize),
         "line-height utilities revert-layer must not leak into FontSize reverted_utilities_or_above"
+    );
+}
+
+#[test]
+fn pass2_preserves_non_inherited_legacy_coexistence_and_elem_em_lh_percent_metrics() {
+    use crate::cascade::{ComputedLineHeight, SizeValue, SpacingVal};
+
+    // 1A. `strict_theme_tokens: true` 下，旧边框宽度已击败 `Components` 缺失 token 时，
+    //     叠加不相关的旧 `color` 触发 Pass 2 不得复活被击败声明并误报 `MissingThemeToken`。
+    let mut strict_env = Environment::new();
+    strict_env.strict_theme_tokens = true;
+    let missing_sheet = CompiledSheet::parse_css(
+        ".card { border-top-width: var(--missing-token); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("missing sheet");
+    let strict_out = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(missing_sheet),
+            &Facts::standalone(NodeFacts::new("view").with_class("card")),
+            &Inherited::root(&strict_env),
+            &strict_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            color: Some([220, 38, 38, 255]),
+            border_styles_solid: [Some(true), None, None, None],
+            border_widths: [Some(2.0), None, None, None],
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("Pass 2 must not resurrect defeated border-top-width var(--missing-token)");
+    assert_eq!(
+        strict_out.descendant_style().layout.border_width.top,
+        FixedPx::from_px_i32(2)
+    );
+
+    // 1B. 旧 `color` + 旧边框/轮廓宽度共同存在时，Pass 2 保留非继承旧投影，不复活被击败的 `Components` 规则。
+    let env = Environment::new();
+    let root_inherited = Inherited::root(&env);
+    let comp_border_sheet = CompiledSheet::parse_css(
+        ".card { border-style: solid; border-top-width: 10px; outline-style: solid; outline-width: 8px; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("comp border sheet");
+    let parent_border = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(comp_border_sheet),
+            &Facts::standalone(NodeFacts::new("view").with_class("card")),
+            &root_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            color: Some([255, 0, 0, 255]),
+            border_styles_solid: [Some(true); 4],
+            border_widths: [Some(2.0); 4],
+            outline_width: Some(7.0),
+            ..LegacyCoexistence::EMPTY
+        },
+        &[],
+    )
+    .expect("parent border");
+    let child_inherit_sheet = CompiledSheet::parse_css(
+        ".c { border-style: solid; border-top-width: inherit; outline-style: solid; outline-width: inherit; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("child inherit sheet");
+    let child_border = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            style_set_from_sheet(child_inherit_sheet),
+            &Facts::standalone(NodeFacts::new("view").with_class("c")),
+            &Inherited::from_parent(parent_border.descendant_style()),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(parent_border.descendant_style()),
+        LegacyCoexistence::EMPTY,
+        &[],
+    )
+    .expect("child border");
+    assert_eq!(
+        child_border.style.layout.border_width.top,
+        FixedPx::from_px_i32(2)
+    );
+    assert_eq!(
+        child_border.style.paint.outline_width,
+        FixedPx::from_px_i32(7)
+    );
+
+    // 2A. 旧字号 `24px` + 非抑制 `em`/`%` 属性：`descendant_style` 抑制 `font_size` 为 `16px`，
+    //     但保留本元素按 `24px` 算出的 `width: 48px`、`padding-left: 24px`、`letter-spacing: 24px`、
+    //     `line-height: 36px`、`stroke-width: 12px`，供子元素自然继承与显式 `inherit` 使用。
+    let em_decls = InlineDecl::parse_css(
+        "width: 2em; padding-left: 1em; letter-spacing: 1em; line-height: 150%; stroke-width: 0.5em",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("em decls");
+    let em_parent = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::standalone(NodeFacts::new("view")),
+            &root_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            font_size_unscaled: Some(24.0),
+            ..LegacyCoexistence::EMPTY
+        },
+        &em_decls,
+    )
+    .expect("em parent");
+    assert_eq!(
+        em_parent.descendant_style().text.font_size,
+        FixedPx::from_px_i32(16)
+    );
+    assert_eq!(
+        em_parent.descendant_style().layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(48)))
+    );
+    assert_eq!(
+        em_parent.descendant_style().layout.padding.left,
+        LengthPercentage::Px(FixedPx::from_px_i32(24))
+    );
+    assert_eq!(
+        em_parent.descendant_style().text.letter_spacing,
+        SpacingVal::Px(FixedPx::from_px_i32(24))
+    );
+    assert_eq!(
+        em_parent.descendant_style().text.line_height,
+        ComputedLineHeight::Px(FixedPx::from_px_i32(36))
+    );
+    assert_eq!(
+        em_parent.descendant_style().paint.stroke_width,
+        LengthPercentage::Px(FixedPx::from_px_i32(12))
+    );
+    let child_inherit_decls = InlineDecl::parse_css(
+        "width: inherit; padding-left: inherit",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("child inherit decls");
+    let em_child = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::standalone(NodeFacts::new("view")),
+            &Inherited::from_parent(em_parent.descendant_style()),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(em_parent.descendant_style()),
+        LegacyCoexistence::EMPTY,
+        &child_inherit_decls,
+    )
+    .expect("em child");
+    assert_eq!(
+        em_child.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(48)))
+    );
+    assert_eq!(
+        em_child.style.layout.padding.left,
+        LengthPercentage::Px(FixedPx::from_px_i32(24))
+    );
+    assert_eq!(em_child.style.text.font_size, FixedPx::from_px_i32(16));
+    assert_eq!(
+        em_child.style.text.letter_spacing,
+        SpacingVal::Px(FixedPx::from_px_i32(24))
+    );
+    assert_eq!(
+        em_child.style.text.line_height,
+        ComputedLineHeight::Px(FixedPx::from_px_i32(36))
+    );
+    assert_eq!(
+        em_child.style.paint.stroke_width,
+        LengthPercentage::Px(FixedPx::from_px_i32(12))
+    );
+
+    // 2B. 旧行高 `2.0`（`16px` 下 `1lh = 32px`）+ `1lh` 属性：`descendant_style` 抑制 `line_height` 为 `Normal`，
+    //     但保留按 `32px` 算出的 `letter-spacing`、`stroke-width` 与 `padding-left`。
+    let full_env = Environment::full_cascade();
+    let lh_decls = InlineDecl::parse_css(
+        "letter-spacing: 1lh; stroke-width: 1lh; padding-left: 1lh",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("lh decls");
+    let lh_parent = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::standalone(NodeFacts::new("view")),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            line_height: Some(2.0),
+            ..LegacyCoexistence::EMPTY
+        },
+        &lh_decls,
+    )
+    .expect("lh parent");
+    assert_eq!(
+        lh_parent.descendant_style().text.line_height,
+        ComputedLineHeight::Normal
+    );
+    assert_eq!(
+        lh_parent.descendant_style().text.letter_spacing,
+        SpacingVal::Px(FixedPx::from_px_i32(32))
+    );
+    assert_eq!(
+        lh_parent.descendant_style().paint.stroke_width,
+        LengthPercentage::Px(FixedPx::from_px_i32(32))
+    );
+    assert_eq!(
+        lh_parent.descendant_style().layout.padding.left,
+        LengthPercentage::Px(FixedPx::from_px_i32(32))
+    );
+
+    // 2C. `:root` 旧字号 `24px` + 作者 `line-height: 150%`：`root_font_size_px` 保持 `None`，
+    //     而 `line-height: 150%` 在 Pass 1 与 Pass 2 均算出 `36px` 并传播 `root_line_height_px == Some(36.0)`。
+    let root_facts = Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT));
+    let root_lh_decls =
+        InlineDecl::parse_css("line-height: 150%", CapabilityMatrix::FULL_CASCADE).expect("lh");
+    let root_lh = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &root_facts,
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        ),
+        LegacyCoexistence {
+            font_size_unscaled: Some(24.0),
+            ..LegacyCoexistence::EMPTY
+        },
+        &root_lh_decls,
+    )
+    .expect("root lh 150%");
+    let root_lh_inherited = Inherited::from_parent(root_lh.descendant_style());
+    assert_eq!(root_lh_inherited.root_font_size_px, None);
+    assert_eq!(
+        root_lh_inherited.root_line_height_px.map(|m| m.to_f64()),
+        Some(36.0)
     );
 }

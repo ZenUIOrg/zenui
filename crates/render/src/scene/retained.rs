@@ -552,8 +552,12 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
         )?;
         if let Some(computed) = fresh.cascade_computed {
-            self.cascade
-                .set_computed(key, computed, fresh.resolved.container());
+            self.cascade.set_computed(
+                key,
+                computed,
+                fresh.resolved.container(),
+                fresh.cascade_self_font_metrics,
+            );
         }
         let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
         let new_style = fresh.style;
@@ -984,8 +988,12 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
         )?;
         if let Some(computed) = fresh.cascade_computed {
-            self.cascade
-                .set_computed(key, computed, fresh.resolved.container());
+            self.cascade.set_computed(
+                key,
+                computed,
+                fresh.resolved.container(),
+                fresh.cascade_self_font_metrics,
+            );
         }
         let mut layout_changed = meta.style.as_ref() != Some(&fresh.style);
         if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {

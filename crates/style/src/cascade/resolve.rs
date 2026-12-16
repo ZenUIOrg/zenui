@@ -96,6 +96,7 @@ pub(crate) fn resolve_layers_inner(
         layers,
         LegacyCoexistence::EMPTY,
         WrittenProperties::EMPTY,
+        None,
         facts,
         inherited,
         parent_style,
@@ -136,6 +137,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
         layers,
         legacy_coexistence,
         WrittenProperties::EMPTY,
+        None,
         facts,
         inherited,
         parent_style,
@@ -143,14 +145,30 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
         false,
     )?;
     // 仅在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，以同一套 `resolve_layers_core`
-    // 抑制这些属性产出后代传播样式（不按 `ComputedStyle::eq` 折叠，因 `PropagationCarrier` 不参与 `Eq`）。
+    // 抑制这些继承属性产出后代传播样式，同时保留非继承旧投影（边框/轮廓）与本元素主求值的
+    // 实际 `(font_size, line_height)` 供 `em`/`lh`/`%` 及容器字体度量保真求值
+    // （不按 `ComputedStyle::eq` 折叠，因 `PropagationCarrier` 不参与 `Eq`）。
     let descendant_style = if primary.descendant_suppressed.is_empty() {
         None
     } else {
+        let primary_elem_fs_px = primary.trace.style.text.font_size.to_f64_px();
+        let primary_elem_lh_px = computed_line_height_px(
+            primary.trace.style.text.line_height,
+            primary.trace.style.line_height_exact(),
+            primary_elem_fs_px,
+        );
+        let pass2_legacy = LegacyCoexistence {
+            color: None,
+            font_size_unscaled: None,
+            line_height: None,
+            isolate_typed_inline: false,
+            ..legacy_coexistence
+        };
         let desc = resolve_layers_core(
             layers,
-            LegacyCoexistence::EMPTY,
+            pass2_legacy,
             primary.descendant_suppressed,
+            Some((primary_elem_fs_px, primary_elem_lh_px)),
             facts,
             inherited,
             parent_style,
@@ -182,6 +200,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         layers,
         LegacyCoexistence::EMPTY,
         WrittenProperties::EMPTY,
+        None,
         facts,
         inherited,
         parent_style,
@@ -196,6 +215,7 @@ fn resolve_layers_core(
     layers: &StyleLayers<'_>,
     legacy_coexistence: LegacyCoexistence,
     suppressed_props: WrittenProperties,
+    elem_metrics_override: Option<(f64, f64)>,
     facts: &Facts,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
@@ -629,9 +649,11 @@ fn resolve_layers_core(
         .prop_state()
         .and_then(|p| p.root_font_size_px)
         .map_or(initial_root_fs_px, MathF64::to_f64);
+    let eval_elem_fs_px =
+        elem_metrics_override.map_or_else(|| style.text.font_size.to_f64_px(), |(fs, _)| fs);
     let post_fs_calc_ctx = CalcContext {
         root_font_size_px: final_root_fs_px,
-        elem_font_size_px: style.text.font_size.to_f64_px(),
+        elem_font_size_px: eval_elem_fs_px,
         root_line_height_px: initial_root_lh_px,
         elem_line_height_px: parent_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
@@ -652,7 +674,7 @@ fn resolve_layers_core(
 
     // 阶段 5b½：求值 `line-height`（`em`/`%` 基于自身 `font-size`，`lh` 基于父级 `line-height`；
     // 检测并打断 `line-height` 与含 `lh` 的已注册属性循环）。
-    let line_height_ctx = post_fs_calc_ctx.with_percent_basis(style.text.font_size.to_f64_px());
+    let line_height_ctx = post_fs_calc_ctx.with_percent_basis(eval_elem_fs_px);
     let color_ctx_for_lh = ColorEvalCtx {
         current_color: parent_eval_color,
         system_colors: effective_palette,
@@ -744,10 +766,15 @@ fn resolve_layers_core(
             tracker.record(StandardProperty::LineHeight, outcome);
         }
     }
-    let elem_lh_px = computed_line_height_px(
-        style.text.line_height,
-        style.line_height_exact(),
-        style.text.font_size.to_f64_px(),
+    let elem_lh_px = elem_metrics_override.map_or_else(
+        || {
+            computed_line_height_px(
+                style.text.line_height,
+                style.line_height_exact(),
+                style.text.font_size.to_f64_px(),
+            )
+        },
+        |(_, lh)| lh,
     );
     let root_fs_for_rlh = if tracker.legacy_utility_won(StandardProperty::FontSize) {
         inherited.font_size.to_f64_px()
@@ -775,7 +802,7 @@ fn resolve_layers_core(
     // 阶段 5c：用当前元素最终 `font-size` 与 `line-height` 完成含 `lh` 的延迟已注册 `@property` 绝对化。
     let elem_calc_ctx = CalcContext {
         root_font_size_px: final_root_fs_px,
-        elem_font_size_px: style.text.font_size.to_f64_px(),
+        elem_font_size_px: eval_elem_fs_px,
         root_line_height_px: final_root_lh_px,
         elem_line_height_px: elem_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
@@ -999,6 +1026,7 @@ fn resolve_layers_core(
             .written
             .union(tracker.reverted_utilities_or_above)
             .inherited_only(),
+        elem_metrics_override,
         is_current,
     );
 

@@ -18,12 +18,12 @@ use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
     AspectRatioVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
-    ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
-    GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence, LengthPercentage,
-    ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveInput, ResolveOutput,
-    ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal, TextDecorationLineFlags,
-    TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp, TransitionEasing,
-    TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
+    ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FixedPx, FlexDirectionVal,
+    FlexWrapVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
+    LengthPercentage, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveInput,
+    ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
+    TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
+    TransitionEasing, TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
 };
 use zenui_style::{
     BorderStyle, Color, ContainerType, Cursor, LetterSpacing, LoopAnimation, ObjectFit,
@@ -50,6 +50,8 @@ use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
 pub(super) struct CascadeOverlayResult {
     /// 已解析的计算样式，供缓存后传递给子元素做 `Inherited::from_parent`。
     pub(super) computed: ComputedStyle,
+    /// 本节点主求值的实际 `(font_size, line_height_px)`，供容器查询 `em`/`lh` 阈值使用。
+    pub(super) self_font_metrics: (FixedPx, FixedPx),
     /// 本节点写入的全部标准物理属性（含祖先继承），用于多行 `TextInput` 等显式声明判定。
     pub(super) written: WrittenProperties,
     /// 本节点由高优先级 `revert`/`revert-layer` 回退旧 `utilities` 声明的标准属性掩码。
@@ -127,10 +129,17 @@ pub(super) fn apply_cascade_overlay(
             declared_cursor,
         );
     }
+    let self_fs = out.style.text.font_size;
+    let self_lh = match out.style.text.line_height {
+        ComputedLineHeight::Normal => FixedPx::from_f64_px(self_fs.to_f64_px() * 1.2),
+        ComputedLineHeight::Number(n) => FixedPx::from_f64_px(self_fs.to_f64_px() * n.to_f64()),
+        ComputedLineHeight::Px(px) => px,
+    };
     let written = out.written;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
     Ok(Some(CascadeOverlayResult {
         computed: out.into_descendant_style(),
+        self_font_metrics: (self_fs, self_lh),
         written,
         reverted_utilities_or_above,
         cascade_transform,

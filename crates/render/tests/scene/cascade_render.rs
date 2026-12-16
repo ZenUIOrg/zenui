@@ -3811,3 +3811,143 @@ fn isolated_legacy_stroke_width_and_root_font_size_do_not_leak_and_manual_raw_in
         Some(Color::Literal([255, 0, 0, 255]))
     );
 }
+
+#[component]
+fn LegacyEmAndExplicitInheritProbe() -> MountResult<MountPlan> {
+    view! {
+        <view style="width: 400px; height: 300px">
+            <view
+                aria:label="LegacyEmParent"
+                class={legacy_class("text-2xl")}
+                style="width: 2em; stroke-width: 0.5em"
+            >
+                <view aria:label="InheritWidthChild" style="width: inherit; height: 10px" />
+                <icon aria:label="InheritStrokeIcon" name="check" />
+                <text aria:label="NoFontSizeLeak">"Hi"</text>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn legacy_sized_parent_preserves_explicit_width_inherit_stroke_em_and_container_em_thresholds() {
+    use zenui::style::StyleList;
+    use zenui_presentation::{
+        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef,
+    };
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <LegacyEmAndExplicitInheritProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let env = SceneEnv::default();
+    let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
+        .expect("scene");
+
+    let fs_2xl = env
+        .theme()
+        .font_size(zenui_style::token::FontSizeToken::XXLarge)
+        .expect("2xl") as f32;
+    let child_w = scene
+        .node(snap.find_label("InheritWidthChild").unwrap().id())
+        .unwrap()
+        .rect()
+        .width;
+    assert!(
+        (child_w - fs_2xl * 2.0).abs() < 0.01,
+        "width: inherit must copy parent's 2em width ({}) rather than suppressed default; got {child_w}",
+        fs_2xl * 2.0
+    );
+    let icon_stroke = scene
+        .node(snap.find_label("InheritStrokeIcon").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .icon_stroke();
+    assert!(
+        (icon_stroke - fs_2xl * 0.5).abs() < 0.01,
+        "stroke-width: 0.5em on legacy-sized parent must inherit as {}px, got {icon_stroke}",
+        fs_2xl * 0.5
+    );
+    let no_leak_fs = scene
+        .node(snap.find_label("NoFontSizeLeak").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .font_size();
+    assert!(
+        (no_leak_fs - fs_2xl).abs() > 1.0,
+        "legacy text-2xl must still not leak font-size to child text; got {no_leak_fs}"
+    );
+
+    // 300px 旧容器（`container text-2xl`，字号 24px）：10em = 240px <= 300px（命中绿色），15em = 360px > 300px（不命中红色）。
+    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+    let cq_sheet = CompiledSheet::parse_css(
+        "@container (min-width: 10em) { view[data-cq] { background-color: #00aa00; } }
+         @container (min-width: 15em) { view[data-cq] { background-color: #aa0000; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("cq em sheet");
+    let cq_ref = SheetRef::new(Sheet::try_intern_compiled(cq_sheet).expect("intern cq"));
+    let mut compose = ComposeInput::new();
+    compose.push_scope(cq_ref);
+    let cq_style_set = Compose::run(compose).expect("compose cq");
+    let cq_child = SnapshotElement::new(
+        nid(2),
+        "view",
+        vec![SnapshotAttr::new(
+            "data-cq",
+            SnapshotValue::Text(String::new()),
+        )],
+        StyleList::default(),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    )
+    .with_style_set(cq_style_set)
+    .with_inline_decls(
+        InlineDecl::parse_css("width: 20px; height: 20px", CapabilityMatrix::CURRENT)
+            .expect("child size"),
+    );
+    let cq_parent = SnapshotElement::new(
+        nid(1),
+        "view",
+        Vec::new(),
+        StyleList::from_vec(
+            zenui::style::parse_class_literal("container text-2xl").expect("container 2xl"),
+        ),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Element(cq_child)],
+    )
+    .with_inline_decls(
+        InlineDecl::parse_css("width: 300px; height: 60px", CapabilityMatrix::CURRENT)
+            .expect("parent size"),
+    );
+    let cq_snap = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(cq_parent)],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let cq_scene = Scene::build_with(
+        &cq_snap,
+        vp(400.0, 300.0),
+        &env,
+        &InteractionPaths::default(),
+    )
+    .expect("cq scene");
+    let cq_child_bg = cq_scene
+        .node(nid(2))
+        .expect("cq child")
+        .resolved_style()
+        .background();
+    assert_eq!(
+        cq_child_bg,
+        Some(Color::Literal([0x00, 0xaa, 0x00, 255])),
+        "@container em query must use legacy-sized container's actual 2xl font size"
+    );
+}

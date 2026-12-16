@@ -261,9 +261,12 @@ impl ComputedStyle {
         container_type_explicit: bool,
         container_name_explicit: bool,
         written_inherited: WrittenProperties,
+        elem_metrics_override: Option<(f64, f64)>,
         is_current: bool,
     ) {
         self.written_inherited.0 = CompactInheritedWritten::from_written(written_inherited);
+        let self_is_container = self.props.container_type != ContainerTypeVal::Normal
+            || self.props.container_name.is_some();
         let subject_needs_prop = facts.pseudo_element.is_none()
             && facts.subject().is_some_and(|s| {
                 !is_current
@@ -271,8 +274,7 @@ impl ComputedStyle {
                     || !s.container_names.is_empty()
                     || container_type_explicit
                     || container_name_explicit
-                    || self.props.container_type != ContainerTypeVal::Normal
-                    || self.props.container_name.is_some()
+                    || self_is_container
                     || outer_cq_w.is_some()
                     || outer_cq_h.is_some()
                     || s.container_size.is_some()
@@ -302,9 +304,18 @@ impl ComputedStyle {
             p.outer_cq_w = outer_cq_w;
             p.outer_cq_h = outer_cq_h;
             p.facts_container_size = subject.container_size;
+            let is_container = self_is_container
+                || p.facts_container_type != ContainerTypeVal::Normal
+                || p.facts_container_names.is_some();
             p.facts_container_font = subject
                 .container_font_size
-                .map(|fs| (fs, subject.container_line_height));
+                .map(|fs| (fs, subject.container_line_height))
+                .or_else(|| {
+                    is_container
+                        .then_some(elem_metrics_override)
+                        .flatten()
+                        .map(|(fs, lh)| (FixedPx::from_f64_px(fs), Some(FixedPx::from_f64_px(lh))))
+                });
             if !is_current && subject.has_effective_attrs() {
                 p.container_attrs = Some(Arc::new(subject.snapshot_attrs()));
             }
