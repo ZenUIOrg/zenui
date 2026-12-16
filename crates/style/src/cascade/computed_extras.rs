@@ -270,11 +270,13 @@ impl ComputedStyle {
         self.written_inherited.0 = CompactInheritedWritten::from_written(written_inherited);
         let self_is_container = self.props.container_type != ContainerTypeVal::Normal
             || self.props.container_name.is_some();
+        let ignore_subj_container = facts.ignore_subject_container_facts;
         let subject_needs_prop = facts.pseudo_element.is_none()
             && facts.subject().is_some_and(|s| {
                 !is_current
-                    || s.container_type != super::facts::ContainerTypeFact::Normal
-                    || !s.container_names.is_empty()
+                    || (!ignore_subj_container
+                        && (s.container_type != super::facts::ContainerTypeFact::Normal
+                            || !s.container_names.is_empty()))
                     || container_type_explicit
                     || container_name_explicit
                     || self_is_container
@@ -296,13 +298,15 @@ impl ComputedStyle {
         if facts.pseudo_element.is_none()
             && let Some(subject) = facts.subject()
         {
-            p.facts_container_type = match subject.container_type {
-                super::facts::ContainerTypeFact::Normal => ContainerTypeVal::Normal,
-                super::facts::ContainerTypeFact::InlineSize => ContainerTypeVal::InlineSize,
-                super::facts::ContainerTypeFact::Size => ContainerTypeVal::Size,
-            };
-            if !subject.container_names.is_empty() {
-                p.facts_container_names = Some(Arc::from(subject.container_names.join(" ")));
+            if !ignore_subj_container {
+                p.facts_container_type = match subject.container_type {
+                    super::facts::ContainerTypeFact::Normal => ContainerTypeVal::Normal,
+                    super::facts::ContainerTypeFact::InlineSize => ContainerTypeVal::InlineSize,
+                    super::facts::ContainerTypeFact::Size => ContainerTypeVal::Size,
+                };
+                if !subject.container_names.is_empty() {
+                    p.facts_container_names = Some(Arc::from(subject.container_names.join(" ")));
+                }
             }
             p.container_type_explicit = container_type_explicit;
             p.container_name_explicit = container_name_explicit;

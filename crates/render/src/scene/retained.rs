@@ -539,7 +539,6 @@ impl RetainedLayout {
             return Ok(());
         }
         let top_level = self.tree.parent(node) == Some(self.root);
-        self.cascade.clear_derived_container_facts(key);
         let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
         let fresh = element_layout(
             snapshot,
@@ -984,9 +983,7 @@ impl RetainedLayout {
             parent_computed,
             self.tree.calcs_mut(),
         )?;
-        if let Some(computed) = fresh.cascade_computed {
-            self.cascade.set_computed(key, computed);
-        }
+        debug_assert!(!self.cascade.is_active());
         let mut layout_changed = meta.style.as_ref() != Some(&fresh.style);
         if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {
             layout_changed = true;
@@ -1476,5 +1473,12 @@ impl super::SceneCache {
             RetainedLayout::full(snapshot, viewport, env, paths, &mut self.shaper)?;
         self.layout = Some(state);
         Ok(super::LayoutStats::full(nodes))
+    }
+
+    #[cfg(test)]
+    pub(super) fn cascade_tree_arc(
+        &self,
+    ) -> Option<std::sync::Arc<zenui_style::cascade::ElementTree>> {
+        self.layout.as_ref().map(|state| state.cascade.tree_arc())
     }
 }

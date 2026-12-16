@@ -572,6 +572,9 @@ impl ElementTree {
 pub struct Facts {
     pub(crate) inner: FactsInner,
     pub(crate) pseudo_element: Option<CascadePseudoElement>,
+    /// 为 `true` 时忽略主体节点 `NodeFacts` 中上一轮派生回写的 `container_type`/`container_names`
+    /// （由本次 `Resolve` 单源产出，保留实测 `container_size` 与祖先树事实，避免保留刷新预清空树引发反复重建 `TreeIndex`）。
+    pub(crate) ignore_subject_container_facts: bool,
 }
 
 pub(crate) enum FactsInner {
@@ -653,6 +656,7 @@ impl Facts {
                 class_index: OnceLock::new(),
             },
             pseudo_element: None,
+            ignore_subject_container_facts: false,
         }
     }
 
@@ -661,6 +665,7 @@ impl Facts {
         Self {
             inner: FactsInner::InTree { tree, node },
             pseudo_element: None,
+            ignore_subject_container_facts: false,
         }
     }
 
@@ -668,6 +673,14 @@ impl Facts {
     #[must_use]
     pub const fn with_pseudo_element(mut self, pseudo: Option<CascadePseudoElement>) -> Self {
         self.pseudo_element = pseudo;
+        self
+    }
+
+    /// 指示 resolve 忽略主体节点 `NodeFacts` 中上一轮派生回写的 `container_type` / `container_names`，
+    /// 仅以本次级联结果为准（保留实测 `container_size` 与祖先容器事实）。
+    #[must_use]
+    pub const fn with_ignore_subject_container_facts(mut self, ignore: bool) -> Self {
+        self.ignore_subject_container_facts = ignore;
         self
     }
 

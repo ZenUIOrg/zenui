@@ -98,10 +98,15 @@ impl RetainedCascadeTree {
         self.any_cascade
     }
 
-    /// 构造指定元素的树内 [`Facts`]。
+    /// 构造指定元素的树内 [`Facts`]（主体派生容器类型/名称由本次 `Resolve` 单源产出）。
     pub(super) fn facts_for(&self, key: PresentationKey) -> Option<Facts> {
         let &node = self.key_to_node.get(&key)?;
-        Some(Facts::in_tree(Arc::clone(&self.tree), node))
+        Some(Facts::in_tree(Arc::clone(&self.tree), node).with_ignore_subject_container_facts(true))
+    }
+
+    #[cfg(test)]
+    pub(super) fn tree_arc(&self) -> Arc<ElementTree> {
+        Arc::clone(&self.tree)
     }
 
     /// 读取父节点的已缓存计算样式（供子元素构造 `Inherited::from_parent`）。
@@ -120,12 +125,14 @@ impl RetainedCascadeTree {
             ContainerTypeVal::InlineSize => ContainerTypeFact::InlineSize,
             ContainerTypeVal::Size => ContainerTypeFact::Size,
         };
+        // 保留 CSSOM 转义后的完整 `container-name` 串为单条记录，避免按 ASCII 空白拆分
+        // 破坏 `\31 card` / `Foo\ Bar` 等带转义空格的合法 `<custom-ident>`。
         let container_names: Vec<String> = style
             .props
             .container_name
             .as_deref()
-            .filter(|name| !name.eq_ignore_ascii_case("none"))
-            .map(|raw| raw.split_ascii_whitespace().map(str::to_owned).collect())
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("none"))
+            .map(|raw| vec![raw.to_owned()])
             .unwrap_or_default();
         if let Some(&node_id) = self.key_to_node.get(&key) {
             let needs_update = self.tree.node(node_id).is_some_and(|f| {
@@ -139,48 +146,12 @@ impl RetainedCascadeTree {
         self.computed.insert(key, Arc::new(style));
     }
 
-    /// 全树自顶向下重解析前清空派生缓存与上一帧回写的容器类型/名称，仅保留实测 `container_size`。
+    /// 全树自顶向下重解析前仅清空样式缓存：不预改写 `ElementTree`，确保不变容器链复用既有 `TreeIndex`。
     pub(super) fn prepare_top_down_refresh(&mut self) {
         if !self.any_cascade {
             return;
         }
         self.computed.clear();
-        let to_clear: Vec<CascadeNodeId> = self
-            .key_to_node
-            .values()
-            .copied()
-            .filter(|&node_id| {
-                self.tree.node(node_id).is_some_and(|f| {
-                    f.container_type != ContainerTypeFact::Normal || !f.container_names.is_empty()
-                })
-            })
-            .collect();
-        if !to_clear.is_empty() {
-            let tree = Arc::make_mut(&mut self.tree);
-            for node_id in to_clear {
-                if let Some(facts) = tree.node_mut(node_id) {
-                    facts.container_type = ContainerTypeFact::Normal;
-                    facts.container_names.clear();
-                }
-            }
-        }
-    }
-
-    /// 单节点重解析前清除其上次求值派生的容器类型/名称（保留 `container_size`），防止嵌套容器重算时读回陈旧事实。
-    pub(super) fn clear_derived_container_facts(&mut self, key: PresentationKey) {
-        if !self.any_cascade {
-            return;
-        }
-        let Some(&node_id) = self.key_to_node.get(&key) else {
-            return;
-        };
-        let needs_clear = self.tree.node(node_id).is_some_and(|f| {
-            f.container_type != ContainerTypeFact::Normal || !f.container_names.is_empty()
-        });
-        if needs_clear && let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
-            facts.container_type = ContainerTypeFact::Normal;
-            facts.container_names.clear();
-        }
     }
 
     /// 按当前快照与交互环境就地同步全部元素的伪类状态（零拓扑重建）。
@@ -233,10 +204,20 @@ impl RetainedCascadeTree {
         let is_root = self.tree.parent(node_id).is_none();
         let focus_ancestors = collect_focus_ancestors(snapshot, paths);
         let fresh = build_node_facts(element, is_root, snapshot, env, paths, &focus_ancestors);
-        let existing_size = self.tree.node(node_id).and_then(|f| f.container_size);
+        let existing_container = self.tree.node(node_id).map(|f| {
+            (
+                f.container_type,
+                f.container_names.clone(),
+                f.container_size,
+            )
+        });
         if let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
             *facts = fresh;
-            facts.container_size = existing_size;
+            if let Some((ctype, names, size)) = existing_container {
+                facts.container_type = ctype;
+                facts.container_names = names;
+                facts.container_size = size;
+            }
         }
     }
 
@@ -694,4 +675,113 @@ fn collect_focus_ancestors(
         }
     }
     set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Scene, SceneCache};
+    use zenui_presentation::{NodeRef, PresentationDelta, SnapshotSemantics};
+    use zenui_style::StyleList;
+    use zenui_style::cascade::{CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef};
+
+    #[test]
+    fn unchanged_container_chain_retained_refresh_never_mutates_element_tree_or_rebuilds_index() {
+        let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+        let leaf_sheet = CompiledSheet::parse_css(
+            "@container (min-width: 1px) { view[data-leaf] { opacity: 0.5; } }",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("leaf cq");
+        let mut compose = ComposeInput::new();
+        compose.push_scope(SheetRef::new(
+            Sheet::try_intern_compiled(leaf_sheet).expect("intern"),
+        ));
+        let leaf_ss = Compose::run(compose).expect("compose");
+
+        let build_chain = |rev: u64, appearance: Appearance| {
+            let mut node = SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(33),
+                    "view",
+                    vec![SnapshotAttr::new(
+                        "data-leaf",
+                        SnapshotValue::Text(String::new()),
+                    )],
+                    StyleList::default(),
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(leaf_ss)
+                .with_inline_decls(
+                    InlineDecl::parse_css("width: 1px; height: 1px", CapabilityMatrix::CURRENT)
+                        .expect("leaf size"),
+                ),
+            );
+            for slot in (1..=32u32).rev() {
+                node = SnapshotNode::Element(
+                    SnapshotElement::new(
+                        nid(slot),
+                        "view",
+                        Vec::new(),
+                        StyleList::default(),
+                        None,
+                        SnapshotSemantics::default(),
+                        vec![node],
+                    )
+                    .with_inline_decls(
+                        InlineDecl::parse_css(
+                            "container-type: inline-size; width: 100px; height: 10px",
+                            CapabilityMatrix::CURRENT,
+                        )
+                        .expect("container decl"),
+                    ),
+                );
+            }
+            PresentationSnapshot::new(vec![node], None, appearance, Vec::new(), rev)
+        };
+
+        let mut cache = SceneCache::new();
+        let env = SceneEnv::default();
+        let viewport = Viewport::new(200.0, 200.0, 1.0).expect("viewport");
+        let snap1 = build_chain(1, Appearance::Light);
+        let scene1 = Scene::build_cached(
+            &snap1,
+            viewport,
+            &env,
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("frame 1");
+        assert_eq!(
+            scene1.node(nid(33)).unwrap().resolved_style().opacity(),
+            0.5
+        );
+
+        // 额外持有一份 `Arc<ElementTree>`：若 Frame 2 增量刷新对 32 个不变容器中的任何一个调用 `node_mut`，
+        // `Arc::make_mut` 都会分配新树并导致 `Arc::ptr_eq` 失败（同时避免 O(N²) `TreeIndex` 重建）。
+        let tree_before = cache.cascade_tree_arc().expect("active cascade tree");
+        let snap2 = build_chain(2, Appearance::Dark);
+        let delta = PresentationDelta::between(&snap1, &snap2).expect("appearance delta");
+        let scene2 = Scene::build_cached_with_delta(
+            &snap2,
+            Some(&delta),
+            viewport,
+            &env,
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("frame 2");
+        assert_eq!(scene2.layout_stats().full_rebuilds(), 0);
+        assert_eq!(
+            scene2.node(nid(33)).unwrap().resolved_style().opacity(),
+            0.5
+        );
+        let tree_after = cache.cascade_tree_arc().expect("active cascade tree");
+        assert!(
+            Arc::ptr_eq(&tree_before, &tree_after),
+            "appearance-only retained refresh over unchanged containers must not mutate ElementTree or rebuild TreeIndex"
+        );
+    }
 }

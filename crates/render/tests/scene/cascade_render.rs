@@ -4066,16 +4066,21 @@ fn legacy_container_beats_components_size_and_normal_across_frame2_refresh() {
         );
 
         let snap2 = build_snap(2, Appearance::Dark);
-        let delta = PresentationDelta::between(&snap1, &snap2);
+        let delta = PresentationDelta::between(&snap1, &snap2).expect("appearance delta");
         let scene2 = Scene::build_cached_with_delta(
             &snap2,
-            delta.as_ref(),
+            Some(&delta),
             vp(500.0, 500.0),
             &env,
             &InteractionPaths::default(),
             &mut cache,
         )
         .expect("frame 2");
+        assert_eq!(
+            scene2.layout_stats().full_rebuilds(),
+            0,
+            "{label}: frame 2 must use retained refresh"
+        );
         assert_eq!(
             scene2.node(nid(2)).unwrap().resolved_style().opacity(),
             expected_opacity,
@@ -4170,16 +4175,17 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
 
     // Frame 2: 切至 `container text-sm` (13px/14px) => `20em <= 280px <= 360px` -> 立刻命中 (`0.5`)，无陈旧 24px 污染。
     let snap2 = build_snap(2, "container text-sm");
-    let delta12 = PresentationDelta::between(&snap1, &snap2);
+    let delta12 = PresentationDelta::between(&snap1, &snap2).expect("font-size delta");
     let scene2 = Scene::build_cached_with_delta(
         &snap2,
-        delta12.as_ref(),
+        Some(&delta12),
         vp(400.0, 200.0),
         &env,
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("frame 2");
+    assert_eq!(scene2.layout_stats().full_rebuilds(), 0);
     assert_eq!(
         scene2.node(nid(2)).unwrap().resolved_style().opacity(),
         0.5,
@@ -4188,16 +4194,17 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
 
     // Frame 3: 移除 `container` 类 -> 立刻失配 (`1.0`)，无陈旧 `container_type` 残留。
     let snap3 = build_snap(3, "text-sm");
-    let delta23 = PresentationDelta::between(&snap2, &snap3);
+    let delta23 = PresentationDelta::between(&snap2, &snap3).expect("container removal delta");
     let scene3 = Scene::build_cached_with_delta(
         &snap3,
-        delta23.as_ref(),
+        Some(&delta23),
         vp(400.0, 200.0),
         &env,
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("frame 3");
+    assert_eq!(scene3.layout_stats().full_rebuilds(), 0);
     assert_eq!(
         scene3.node(nid(2)).unwrap().resolved_style().opacity(),
         1.0,
@@ -4227,7 +4234,10 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
 
     let middle_ss = make_ss(
         "view { container-type: inline-size; }
-         @container (min-width: 400px) { view[data-mid] { font-size: 24px; } }",
+         @container (min-width: 400px) { view[data-mid] { font-size: 24px; } }
+         @media (prefers-color-scheme: dark) {
+             @container (min-width: 400px) { view[data-mid] { font-size: 16px; } }
+         }",
     );
     let inner_ss = make_ss(
         "@container (min-width: 10em) { view[data-in] { background-color: #00aa00; } }
@@ -4311,20 +4321,145 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
         "inner container query must observe middle container's Pass-2 updated 24px font-size"
     );
 
+    // Frame 2 切换至深色模式：中间容器在 `@container (min-width: 400px)` 内字号由 24px 降为 16px，
+    // 内层 `15em = 240px <= 300px` 必须立刻翻转命中 `#aa0000`（且保持增量刷新零全量重建）。
     let snap2 = build_snap(2, Appearance::Dark);
-    let delta = PresentationDelta::between(&snap1, &snap2);
+    let delta = PresentationDelta::between(&snap1, &snap2).expect("nested dark delta");
     let scene2 = Scene::build_cached_with_delta(
         &snap2,
-        delta.as_ref(),
+        Some(&delta),
         vp(600.0, 200.0),
         &env,
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("nested frame 2");
+    assert_eq!(scene2.layout_stats().full_rebuilds(), 0);
     assert_eq!(
         scene2.node(nid(3)).unwrap().resolved_style().background(),
-        Some(Color::Literal([0x00, 0xaa, 0x00, 255])),
-        "nested container query must remain stable on Frame 2 retained refresh"
+        Some(Color::Literal([0xaa, 0x00, 0x00, 255])),
+        "nested container query must observe Frame 2 middle font-size flip to 16px"
     );
+}
+
+#[test]
+fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh() {
+    use zenui::style::StyleList;
+    use zenui_presentation::{
+        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef,
+    };
+
+    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+    let make_ss = |css: &str| {
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("css");
+        let mut compose = ComposeInput::new();
+        compose.push_scope(SheetRef::new(
+            Sheet::try_intern_compiled(sheet).expect("intern"),
+        ));
+        Compose::run(compose).expect("compose")
+    };
+
+    for (host_decl, child_css, label) in [
+        (
+            r"container-type: inline-size; container-name: \31 card; width: 300px; height: 100px",
+            r"@container \31 card (min-width: 200px) { view[data-cq] { opacity: 0.5; } }
+              @container card (min-width: 200px) { view[data-cq] { z-index: 9; } }",
+            r"hex-escaped \31 card",
+        ),
+        (
+            r"container-type: inline-size; container-name: Foo\ Bar; width: 300px; height: 100px",
+            r"@container Foo\ Bar (min-width: 200px) { view[data-cq] { opacity: 0.5; } }
+              @container Bar (min-width: 200px) { view[data-cq] { z-index: 9; } }",
+            r"space-escaped Foo\ Bar",
+        ),
+    ] {
+        let child_ss = make_ss(child_css);
+        let host_decls = InlineDecl::parse_css(host_decl, CapabilityMatrix::CURRENT).expect("host");
+        let build_snap = |rev: u64, appearance: Appearance| {
+            let child = SnapshotElement::new(
+                nid(2),
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-cq",
+                    SnapshotValue::Text(String::new()),
+                )],
+                StyleList::default(),
+                None,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            )
+            .with_style_set(child_ss)
+            .with_inline_decls(
+                InlineDecl::parse_css("width: 20px; height: 20px", CapabilityMatrix::CURRENT)
+                    .expect("child"),
+            );
+            let host = SnapshotElement::new(
+                nid(1),
+                "view",
+                Vec::new(),
+                StyleList::default(),
+                None,
+                SnapshotSemantics::default(),
+                vec![SnapshotNode::Element(child)],
+            )
+            .with_inline_decls(host_decls.clone());
+            PresentationSnapshot::new(
+                vec![SnapshotNode::Element(host)],
+                None,
+                appearance,
+                Vec::new(),
+                rev,
+            )
+        };
+
+        let mut cache = SceneCache::new();
+        let env = SceneEnv::default();
+        let snap1 = build_snap(1, Appearance::Light);
+        let scene1 = Scene::build_cached(
+            &snap1,
+            vp(400.0, 200.0),
+            &env,
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("frame 1");
+        let n1 = scene1.node(nid(2)).unwrap().resolved_style();
+        assert_eq!(
+            n1.opacity(),
+            0.5,
+            "{label}: frame 1 exact escaped name must match"
+        );
+        assert_eq!(
+            n1.z_index(),
+            None,
+            "{label}: frame 1 split suffix must not false-positive"
+        );
+
+        let snap2 = build_snap(2, Appearance::Dark);
+        let delta = PresentationDelta::between(&snap1, &snap2).expect("appearance delta");
+        let scene2 = Scene::build_cached_with_delta(
+            &snap2,
+            Some(&delta),
+            vp(400.0, 200.0),
+            &env,
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("frame 2");
+        assert_eq!(scene2.layout_stats().full_rebuilds(), 0);
+        let n2 = scene2.node(nid(2)).unwrap().resolved_style();
+        assert_eq!(
+            n2.opacity(),
+            0.5,
+            "{label}: frame 2 exact escaped name must match"
+        );
+        assert_eq!(
+            n2.z_index(),
+            None,
+            "{label}: frame 2 split suffix must not false-positive"
+        );
+    }
 }
