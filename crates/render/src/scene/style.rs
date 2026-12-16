@@ -73,49 +73,49 @@ impl Intrinsic {
 /// 或倍数。绘制因此只看到主题解析后的字面值，不再有第二套颜色分派。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedStyle {
-    background: Option<Color>,
-    text_color: Option<Color>,
-    border_color: Option<Color>,
+    pub(super) background: Option<Color>,
+    pub(super) text_color: Option<Color>,
+    pub(super) border_color: Option<Color>,
     /// 每边声明的边框宽度，顺序为上、右、下、左；`None` 表示沿用 intrinsic。
-    border_widths: [Option<f32>; 4],
-    border_style: BorderStyle,
+    pub(super) border_widths: [Option<f32>; 4],
+    pub(super) border_style: BorderStyle,
     /// 外轮廓宽度（逻辑点）；0 表示不绘制。
-    outline_width: f32,
+    pub(super) outline_width: f32,
     /// 外轮廓颜色；`None` 表示使用调色板的 ring 颜色。
-    outline_color: Option<Color>,
+    pub(super) outline_color: Option<Color>,
     /// 外轮廓与边框盒之间的间隙（逻辑点）。
-    outline_offset: f32,
+    pub(super) outline_offset: f32,
     /// 声明的外轮廓圆角（逻辑点）；`None` 表示跟随元素圆角外扩。
-    outline_radius: Option<f32>,
+    pub(super) outline_radius: Option<f32>,
     /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
-    outline_radius_full: bool,
-    radius: f32,
-    radius_full: bool,
-    opacity: f32,
-    z_index: Option<i32>,
-    overflow_x: Overflow,
-    overflow_y: Overflow,
-    scrollbar_width: Option<f32>,
-    mirrored: bool,
+    pub(super) outline_radius_full: bool,
+    pub(super) radius: f32,
+    pub(super) radius_full: bool,
+    pub(super) opacity: f32,
+    pub(super) z_index: Option<i32>,
+    pub(super) overflow_x: Overflow,
+    pub(super) overflow_y: Overflow,
+    pub(super) scrollbar_width: Option<f32>,
+    pub(super) mirrored: bool,
     /// 图标描边宽度；单位是图标 24 单位设计坐标。
-    icon_stroke: f32,
+    pub(super) icon_stroke: f32,
     /// 图像适配方式；只影响图像绘制。
-    object_fit: ObjectFit,
+    pub(super) object_fit: ObjectFit,
     /// 图像水平放置；`start`/`end` 在布局时按环境方向解析。
-    image_align_x: ImageAlignX,
+    pub(super) image_align_x: ImageAlignX,
     /// 图像垂直放置。
-    image_align_y: ImageAlignY,
+    pub(super) image_align_y: ImageAlignY,
     /// 主题解析后的绘制阴影；`None` 表示不绘制。
-    shadow: Option<Shadow>,
+    pub(super) shadow: Option<Shadow>,
     /// 绘制变换；只影响像素位置与 damage。
-    transform: PaintTransform,
+    pub(super) transform: PaintTransform,
     /// 声明并解析后的 paint 过渡；`None` 表示直接跳到目标值。
-    transition: Option<PaintTransition>,
+    pub(super) transition: Option<PaintTransition>,
     /// 声明的循环绘制动画；静止值表示不循环。
-    animation: LoopAnimation,
+    pub(super) animation: LoopAnimation,
     /// 元素是否声明为尺寸条件的查询容器。
-    container: Option<ContainerType>,
-    text: text::TextStyle,
+    pub(super) container: Option<ContainerType>,
+    pub(super) text: text::TextStyle,
 }
 
 /// 未声明 `stroke-*` 时图标使用的设计单位描边宽度。

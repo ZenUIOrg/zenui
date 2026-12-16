@@ -16,6 +16,7 @@ use zenui_presentation::{
     NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
 use zenui_style::ContainerType;
+use zenui_style::cascade::Environment;
 
 use crate::SceneError;
 use crate::layout::geometry::Viewport;
@@ -23,6 +24,7 @@ use crate::layout::layout_error;
 use crate::text::TextShaper;
 
 use super::build::{Kind, element_layout, is_overlay_element};
+use super::cascade_tree::build_cascade_environment;
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, compute_layout};
 use super::style::{ResolvedStyle, SizeContext};
@@ -39,12 +41,13 @@ pub(super) fn has_container_conditions(snapshot: &PresentationSnapshot) -> bool 
     snapshot.elements().any(element_has_container_condition)
 }
 
-/// 单个元素是否声明了 container 尺寸条件。
+/// 单个元素是否声明了 container 尺寸条件（旧 `Condition` 或新级联 `@container` 规则）。
 pub(super) fn element_has_container_condition(element: &SnapshotElement) -> bool {
     element
         .styles()
         .iter()
         .any(|declaration| declaration.condition().is_container_size())
+        || element.style_set().has_container_queries()
 }
 
 /// 解析一个元素的尺寸环境：当前视口 + 最近合格容器的测量。
@@ -114,8 +117,16 @@ impl RetainedLayout {
         reject_overlay_conditions(snapshot)?;
         let index = SnapshotIndex::new(snapshot);
         let measured = self.measure_containers(snapshot)?;
+        let cascade_active = self.cascade.is_active();
+        let cascade_env = if cascade_active {
+            self.cascade.apply_container_measures(&measured);
+            build_cascade_environment(snapshot, viewport, env)
+        } else {
+            Environment::default()
+        };
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
         let mut changed = false;
+        let measures_changed = self.measures != measured;
         for element in snapshot.elements() {
             if !element_has_container_condition(element) {
                 continue;
@@ -134,10 +145,20 @@ impl RetainedLayout {
             let Some(applied) = self.meta.get(&node).map(|meta| meta.size_context) else {
                 continue;
             };
-            if applied == context {
+            let cascade_cq = element.style_set().has_container_queries();
+            if applied == context && !(cascade_cq && measures_changed) {
                 continue;
             }
-            self.refresh_element(snapshot, element, context, env, paths, &mut invalidated)?;
+            self.refresh_element(
+                snapshot,
+                element,
+                context,
+                env,
+                paths,
+                &index,
+                &cascade_env,
+                &mut invalidated,
+            )?;
             changed = true;
         }
         if !invalidated.is_empty() {
@@ -147,6 +168,9 @@ impl RetainedLayout {
             // 第二次布局后重新测量；条件若依赖它自己控制的尺寸，激活集合会
             // 再次改变，这里显式拒绝，不进入无界迭代。
             let settled = self.measure_containers(snapshot)?;
+            if cascade_active {
+                self.cascade.apply_container_measures(&settled);
+            }
             for element in snapshot.elements() {
                 if !element_has_container_condition(element) {
                     continue;
@@ -159,7 +183,15 @@ impl RetainedLayout {
                     viewport,
                     &settled,
                 );
-                self.verify_condition(snapshot, element, context, env, paths, &index)?;
+                self.verify_condition(
+                    snapshot,
+                    element,
+                    context,
+                    env,
+                    paths,
+                    &index,
+                    &cascade_env,
+                )?;
             }
             self.measures = settled;
         } else {
@@ -169,6 +201,7 @@ impl RetainedLayout {
     }
 
     /// 第二次布局后的固定点校验；结果变化即条件循环。
+    #[allow(clippy::too_many_arguments)]
     fn verify_condition(
         &mut self,
         snapshot: &PresentationSnapshot,
@@ -177,6 +210,7 @@ impl RetainedLayout {
         env: &SceneEnv,
         paths: &InteractionPaths,
         index: &SnapshotIndex<'_>,
+        cascade_env: &Environment,
     ) -> Result<(), SceneError> {
         let Some(&node) = self.nodes.get(&element.key()) else {
             return Ok(());
@@ -185,7 +219,21 @@ impl RetainedLayout {
             return Ok(());
         };
         let top_level = self.tree.parent(node) == Some(self.root);
-        let fresh = element_layout(snapshot, env, paths, element, top_level, context)?;
+        let parent_computed = index
+            .parent(element.key())
+            .and_then(|pk| self.cascade.computed(pk));
+        let fresh = element_layout(
+            snapshot,
+            env,
+            paths,
+            element,
+            top_level,
+            context,
+            &self.cascade,
+            cascade_env,
+            parent_computed,
+            self.tree.calcs_mut(),
+        )?;
         let stable =
             meta.style.as_ref() == Some(&fresh.style) && meta.resolved == Some(fresh.resolved);
         if stable {

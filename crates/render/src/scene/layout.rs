@@ -447,6 +447,14 @@ impl Emitter<'_> {
         let Kind::Element(id) = meta.kind else {
             return Ok(());
         };
+        // `display: none` 节点不参与布局、绘制、命中与辅助功能树，整棵子树直接跳过。
+        if meta
+            .style
+            .as_ref()
+            .is_some_and(|s| s.display == taffy::prelude::Display::None)
+        {
+            return Ok(());
+        }
         let element = self
             .elements
             .get(&id)
@@ -1131,7 +1139,9 @@ impl Emitter<'_> {
                         width: AvailableSpace::MaxContent,
                         height: AvailableSpace::MaxContent,
                     },
-                    |inputs, _node, context, style| measure_leaf(shaper, inputs, context, style),
+                    |inputs, _node, context, style, calcs| {
+                        measure_leaf(shaper, inputs, context, style, calcs)
+                    },
                 )
                 .map_err(layout_error)?;
                 (
@@ -1162,8 +1172,8 @@ impl Emitter<'_> {
                                 width: AvailableSpace::MaxContent,
                                 height: AvailableSpace::MaxContent,
                             },
-                            |inputs, _node, context, style| {
-                                measure_leaf(shaper, inputs, context, style)
+                            |inputs, _node, context, style, calcs| {
+                                measure_leaf(shaper, inputs, context, style, calcs)
                             },
                         )
                         .map_err(layout_error)?;

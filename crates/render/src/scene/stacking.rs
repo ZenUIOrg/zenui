@@ -200,6 +200,12 @@ fn collect(
     out: &mut Vec<LiftedRoot>,
     hidden: &mut HashSet<NodeId>,
 ) -> Result<(), SceneError> {
+    if layout
+        .element_node(element.id())
+        .is_some_and(|node| layout.is_node_display_none(node))
+    {
+        return Ok(());
+    }
     if element.tag() == "overlay" {
         let open = ancestors_open && OverlaySpec::open_of(element)?;
         if !open {
@@ -322,6 +328,13 @@ pub(super) fn paint_children(
             let Kind::Element(_) = meta.kind else {
                 return None;
             };
+            if meta
+                .style
+                .as_ref()
+                .is_some_and(|s| s.display == taffy::prelude::Display::None)
+            {
+                return None;
+            }
             Some((z_index_of(layout, *child), index, *child))
         })
         .collect();

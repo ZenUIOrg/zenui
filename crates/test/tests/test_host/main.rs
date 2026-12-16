@@ -3,6 +3,7 @@
 mod apg;
 mod calendar;
 mod calendar_time;
+mod cascade_integration;
 mod combobox_autocomplete;
 mod command_palette;
 mod data_grid;

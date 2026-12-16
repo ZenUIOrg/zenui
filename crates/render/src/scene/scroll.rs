@@ -380,6 +380,9 @@ fn assign_origins(
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
     origins: &mut HashMap<TaffyNodeId, Point>,
 ) {
+    if layout.is_node_display_none(node) {
+        return;
+    }
     origins.insert(node, origin);
     let Ok(children) = layout.tree.children(node) else {
         return;
@@ -420,6 +423,12 @@ fn measure(
     extents: &mut HashMap<TaffyNodeId, Extent>,
 ) -> Extent {
     let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
+    if layout.is_node_display_none(node) {
+        return Extent {
+            right: origin.x,
+            bottom: origin.y,
+        };
+    }
     let node_layout = layout
         .tree
         .layout(node)
@@ -483,6 +492,9 @@ fn collect_containers(
     shaper: &mut TextShaper,
     containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
 ) {
+    if layout.is_node_display_none(node) {
+        return;
+    }
     if let Some(meta) = layout.meta.get(&node)
         && let (Some(resolved), super::build::Kind::Element(id)) = (meta.resolved, meta.kind)
     {

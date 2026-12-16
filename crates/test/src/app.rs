@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use zenui::presentation::{Appearance, NodeId, PresentationSnapshot};
+use zenui::presentation::{Appearance, NodeId, PresentationSnapshot, SnapshotNode};
 use zenui::view::{PartContext, PartRenderer};
 use zenui::{
     CatalogError, DeliveryReport, FakeClock, FileDialogOutcome, FileDialogRequest, MountError,
@@ -16,7 +16,7 @@ use zenui_render::{
     TextAssets,
 };
 
-use crate::host::TreeId;
+use crate::host::{TreeHostState, TreeId};
 use crate::{TestError, TestHost, TestWindow};
 
 /// 随 `zenui-test` 分发的固定字体；测试不依赖系统字体。
@@ -707,8 +707,9 @@ impl TestApp {
             None => (900, 700),
         };
         self.host.ensure_tree(id, width, height);
-        let (viewport, scroll, container_offsets, env_generation) = {
-            let state = self.host.tree(id).expect("tree state was just ensured");
+        let (viewport, scroll, container_offsets, env_generation, hovered, pressed, paths) = {
+            let state = self.host.tree_state(id);
+            refresh_interaction_paths(&snapshot, state);
             (
                 state.viewport,
                 state.scroll,
@@ -718,9 +719,12 @@ impl TestApp {
                     .map(|(node, offset)| (*node, *offset))
                     .collect::<Vec<_>>(),
                 state.env_generation,
+                state.hovered,
+                state.pressed,
+                state.interaction.clone(),
             )
         };
-        let key = SceneKey::new(snapshot.revision(), env_generation, 0);
+        let key = SceneKey::new(snapshot.revision(), env_generation, paths.generation());
         if self.host.tree(id).and_then(|state| state.scene_key) == Some(key) {
             return Ok(self
                 .host
@@ -735,6 +739,8 @@ impl TestApp {
             Appearance::Light => zenui::style::theme::Theme::light(),
         };
         let env = SceneEnv::default()
+            .with_hovered(hovered)
+            .with_pressed(pressed)
             .with_direction(self.host.direction())
             .with_icons(self.host.icons().clone())
             .with_images(self.host.images().clone())
@@ -745,7 +751,6 @@ impl TestApp {
             .with_reduced_motion(preferences.reduced_motion())
             .with_env_generation(env_generation)
             .with_theme(theme);
-        let paths = InteractionPaths::default();
         // 测试宿主也是 presentation 消费者：发布单位携带 delta，保留布局
         // 因此与真实宿主走同一条路径。
         let update = match target {
@@ -902,4 +907,87 @@ impl TestApp {
             state.env_generation += 1;
         }
     }
+
+    /// 记录指针事件产生的 hover / press 瞬态（供场景 `InteractionPaths` 与 `:hover`/`:active` 读取）。
+    pub(crate) fn update_pointer_interaction(
+        &mut self,
+        target: Option<WindowCtx>,
+        kind: zenui::view::PointerEventKind,
+        hit: Option<NodeId>,
+    ) {
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        let state = self.host.tree_state(id);
+        match kind {
+            zenui::view::PointerEventKind::Move | zenui::view::PointerEventKind::Enter => {
+                state.hovered = hit;
+            }
+            zenui::view::PointerEventKind::Down => {
+                state.hovered = hit;
+                state.pressed = hit;
+            }
+            zenui::view::PointerEventKind::Up => {
+                state.hovered = hit;
+                state.pressed = None;
+            }
+            zenui::view::PointerEventKind::Cancel => {
+                state.pressed = None;
+            }
+            zenui::view::PointerEventKind::Leave => {
+                state.hovered = None;
+                state.pressed = None;
+            }
+        }
+    }
+}
+
+/// 从已提交快照推导最深节点到根的元素路径（与窗口宿主交互路径规则一致）。
+fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>) -> Vec<NodeId> {
+    fn find_node(node: &SnapshotNode, target: NodeId, path: &mut Vec<NodeId>) -> bool {
+        let SnapshotNode::Element(element) = node else {
+            return false;
+        };
+        path.push(element.id());
+        if element.id() == target
+            || element
+                .children()
+                .any(|child| find_node(child, target, path))
+        {
+            return true;
+        }
+        path.pop();
+        false
+    }
+
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    let mut path = Vec::new();
+    if snapshot
+        .roots()
+        .iter()
+        .any(|node| find_node(node, target, &mut path))
+    {
+        path.reverse();
+        path
+    } else {
+        Vec::new()
+    }
+}
+
+/// 用当前快照与指针瞬态刷新交互路径；任一路径变化时推进 `generation`。
+fn refresh_interaction_paths(snapshot: &PresentationSnapshot, state: &mut TreeHostState) {
+    let hover = node_path(snapshot, state.hovered);
+    let press = node_path(snapshot, state.pressed);
+    let focus = node_path(snapshot, snapshot.focus());
+    if state.interaction.hover_path() == hover.as_slice()
+        && state.interaction.press_path() == press.as_slice()
+        && state.interaction.focus_path() == focus.as_slice()
+    {
+        return;
+    }
+    let generation = state.interaction.generation().wrapping_add(1);
+    state.interaction = InteractionPaths::new(hover, press, focus, generation);
 }
