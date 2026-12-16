@@ -19,11 +19,11 @@ use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
     AspectRatioVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
     ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
-    GridAutoFlowVal, GridLinePlacement, Inherited, LengthPercentage, ObjectFitVal, OverflowWrapVal,
-    PositionVal, Resolve, ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal,
-    StandardProperty, TextAlignVal, TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal,
-    ThemeGeneration, Transform2dOp, TransitionEasing, TransitionPropertyMask, WordBreakVal,
-    WrittenProperties, ZIndexVal,
+    GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence, LengthPercentage,
+    ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveInput, ResolveOutput,
+    ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal, TextDecorationLineFlags,
+    TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp, TransitionEasing,
+    TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
 };
 use zenui_style::{
     BorderStyle, Color, ContainerType, Cursor, LetterSpacing, LoopAnimation, ObjectFit,
@@ -52,11 +52,13 @@ pub(super) struct CascadeOverlayResult {
     pub(super) computed: ComputedStyle,
     /// 本节点写入的全部标准物理属性（含祖先继承），用于多行 `TextInput` 等显式声明判定。
     pub(super) written: WrittenProperties,
+    /// 本节点由高优先级 `revert`/`revert-layer` 回退旧 `utilities` 声明的标准属性掩码。
+    pub(super) reverted_utilities_or_above: WrittenProperties,
     /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
 }
 
-/// 若级联树处于激活状态，为该元素运行 [`Resolve::run_with_extra_inline`] 并叠加到布局/绘制样式上。
+/// 若级联树处于激活状态，为该元素运行 [`Resolve::run_with_coexistence`] 并叠加到布局/绘制样式上。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_cascade_overlay(
     cascade: &RetainedCascadeTree,
@@ -64,6 +66,7 @@ pub(super) fn apply_cascade_overlay(
     element: &SnapshotElement,
     parent_computed: Option<&ComputedStyle>,
     legacy_winners: LegacyWinners,
+    legacy_coexistence: LegacyCoexistence,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -79,14 +82,16 @@ pub(super) fn apply_cascade_overlay(
         Some(parent) => Inherited::from_parent(parent),
         None => Inherited::root(cascade_env),
     };
-    // 若祖先级联未显式写入 `font-size`，`em` 基准沿用元素当前已解析字号（S01 默认 14pt 或
-    // 既有 `text-*` 字号），同时 `env.root_font_size` 保持 16px 供 `rem` / Tailwind 间距使用。
+    // 若祖先级联未显式写入 `font-size`，`em` 基准沿用 S01 默认未声明字号（14pt × text_scale）；
+    // 本元素自身的旧 `text-*` 字号通过 `legacy_coexistence` 作为 `Origin::Utilities` 候选参与决胜，
+    // 既避免误把本元素自身旧字号当父级 `font-size: 2em` 基准，又让同元素 `width: 2em` 消费真实胜出字号。
     if !inherited
         .written_inherited()
         .contains(StandardProperty::FontSize)
     {
-        inherited.font_size =
-            zenui_style::cascade::FixedPx::from_f64_px(f64::from(resolved.font_size()));
+        let default_px = f64::from(ResolvedStyle::initial().font_size())
+            * f64::from(cascade_env.text_scale.to_f32());
+        inherited.font_size = zenui_style::cascade::FixedPx::from_f64_px(default_px);
     }
     let mut input = ResolveInput::new(
         element.style_set(),
@@ -98,11 +103,10 @@ pub(super) fn apply_cascade_overlay(
     if let Some(parent) = parent_computed {
         input = input.with_parent_style(parent);
     }
-    let out = Resolve::run_with_extra_inline(input, element.inline_decls()).map_err(|err| {
-        SceneError::Layout {
+    let out = Resolve::run_with_coexistence(input, legacy_coexistence, element.inline_decls())
+        .map_err(|err| SceneError::Layout {
             message: format!("style cascade failed for node {:?}: {err}", element.id()),
-        }
-    })?;
+        })?;
 
     let mut cascade_transform = None;
     if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
@@ -129,6 +133,7 @@ pub(super) fn apply_cascade_overlay(
     Ok(Some(CascadeOverlayResult {
         computed,
         written: out.written,
+        reverted_utilities_or_above: out.reverted_utilities_or_above,
         cascade_transform,
     }))
 }
@@ -610,12 +615,13 @@ fn overlay_borders_and_paint(
     ) {
         resolved.background = Some(Color::Literal(p.background_color.0));
     }
-    if should_apply(
+    let color_applies = should_apply(
         out,
         StandardProperty::Color,
         legacy_winners,
         &[Property::TextColor],
-    ) {
+    );
+    if color_applies {
         resolved.text_color = Some(Color::Literal(out.style.text.color.0));
     }
 
@@ -719,6 +725,7 @@ fn overlay_borders_and_paint(
         };
     }
 
+    let mut border_color_applied = false;
     if should_apply(
         out,
         StandardProperty::BorderTopColor,
@@ -726,6 +733,7 @@ fn overlay_borders_and_paint(
         &[Property::BorderColor],
     ) {
         resolved.border_color = Some(Color::Literal(p.border_color.top.0));
+        border_color_applied = true;
     } else if should_apply(
         out,
         StandardProperty::BorderRightColor,
@@ -733,6 +741,7 @@ fn overlay_borders_and_paint(
         &[Property::BorderColor],
     ) {
         resolved.border_color = Some(Color::Literal(p.border_color.right.0));
+        border_color_applied = true;
     } else if should_apply(
         out,
         StandardProperty::BorderBottomColor,
@@ -740,6 +749,7 @@ fn overlay_borders_and_paint(
         &[Property::BorderColor],
     ) {
         resolved.border_color = Some(Color::Literal(p.border_color.bottom.0));
+        border_color_applied = true;
     } else if should_apply(
         out,
         StandardProperty::BorderLeftColor,
@@ -747,6 +757,21 @@ fn overlay_borders_and_paint(
         &[Property::BorderColor],
     ) {
         resolved.border_color = Some(Color::Literal(p.border_color.left.0));
+        border_color_applied = true;
+    }
+    // CSS 初始 `border-color` 为 `currentColor`：级联驱动了可见边框或前景 `color` 且未声明
+    // 显式边框色（旧类亦无显式 `BorderColor`）时，将计算出的 `currentColor` 落入 `border_color`，
+    // 防止绘制层回落到旧默认 `palette.border`（例如 `class="text-red-500 border"`）。
+    if !border_color_applied
+        && !legacy_winners.contains(Property::BorderColor)
+        && resolved.border_style != BorderStyle::None
+        && resolved
+            .border_widths
+            .iter()
+            .any(|w| w.is_some_and(|v| v > 0.0))
+        && (any_border_style || bt_w || br_w || bb_w || bl_w || color_applies)
+    {
+        resolved.border_color = Some(Color::Literal(p.border_color.top.0));
     }
 
     if should_apply(
@@ -831,6 +856,13 @@ fn overlay_borders_and_paint(
         legacy_winners,
         &[Property::OutlineColor],
     ) {
+        resolved.outline_color = Some(Color::Literal(p.outline_color.0));
+    } else if !legacy_winners.contains(Property::OutlineColor)
+        && resolved.outline_width > 0.0
+        && (outline_s || outline_w || color_applies)
+    {
+        // CSS 初始 `outline-color` 为 `currentColor`：级联驱动了可见轮廓或前景 `color` 且未显式
+        // 声明轮廓色时落入计算 `currentColor`，防止绘制层回落到旧默认 `palette.ring`。
         resolved.outline_color = Some(Color::Literal(p.outline_color.0));
     }
     if should_apply(

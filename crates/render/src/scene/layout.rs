@@ -109,22 +109,22 @@ impl SceneCache {
         // 无论成功或失败都把保留状态放回缓存，下一次构建仍能复用页面布局。
         let mut layout = self.layout.take().expect("a layout state after building");
         // container 尺寸条件需要先测量容器内容盒，再对受影响子树做第二次
-        // 布局；没有 container 条件时这一步是空操作。
-        let result = layout
-            .resolve_size_conditions(snapshot, viewport, env, paths, &mut self.shaper)
-            .and_then(|conditional| {
-                emit(
-                    &mut layout,
-                    &mut self.motion,
-                    snapshot,
-                    viewport,
-                    env,
-                    paths,
-                    &mut self.shaper,
-                    stats.plus_nodes(conditional),
-                    palette,
-                )
-            });
+        // 布局；没有 container 条件时这一步是空操作。若条件重算在中途失败，
+        // 部分节点已写入新样式但尚未完成二次 `compute_layout`，必须保持
+        // `self.layout = None` 丢弃半更新缓存。
+        let conditional =
+            layout.resolve_size_conditions(snapshot, viewport, env, paths, &mut self.shaper)?;
+        let result = emit(
+            &mut layout,
+            &mut self.motion,
+            snapshot,
+            viewport,
+            env,
+            paths,
+            &mut self.shaper,
+            stats.plus_nodes(conditional),
+            palette,
+        );
         self.layout = Some(layout);
         result
     }
@@ -565,7 +565,7 @@ impl Emitter<'_> {
                 child_layout.size.width,
                 child_layout.size.height,
             );
-            let child_visible = if has_transform {
+            let child_visible = if has_transform || content_paint_clip != content_clip {
                 intersects(child_rect, content_clip)
                     || intersects(world.map_rect(child_content), content_paint_clip)
             } else {
@@ -614,7 +614,7 @@ impl Emitter<'_> {
         let mut caret = None;
         let mut caret_stops = None;
         let mut word_ranges = None;
-        let input_visible = if has_transform {
+        let input_visible = if has_transform || paint_clip != clip {
             intersects(rect, clip) || intersects(world.map_rect(content_rect), paint_clip)
         } else {
             intersects(rect, clip)
@@ -804,7 +804,7 @@ impl Emitter<'_> {
         // 无变换元素严格按布局边框盒 `rect` 判定可见性；带变换元素额外纳入精确变换后的边框盒
         // `world.map_rect(content_rect)`（不含 1px AA damage 边距），既保证离屏布局盒被平移/
         // 旋转/缩放进入视口后正常绘制与进入可见索引，又避免紧贴视口外沿的元素因 AA 边距误入可见集。
-        let visible = if has_transform {
+        let visible = if has_transform || paint_clip != clip {
             let transformed_rect = world.map_rect(content_rect);
             (viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip))
                 || (viewport_intersects(transformed_rect, self.viewport)

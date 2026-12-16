@@ -822,6 +822,17 @@ pub(crate) fn split_var_args<'a>(
     Some((name.clone(), Some(fb_slice)))
 }
 
+/// 判断该 `(origin, importance)` 位置上的 `revert-layer` 是否会回滚 `Origin::Utilities`（及同级旧类声明）：
+/// `Utilities(Normal)`、`Utilities(Important)`、`Components(Important)`、`Base(Important)` 均满足；
+/// `Inline(Normal)` / `Inline(Important)` 仅回滚 `Inline` 层，回落保留 `Utilities` 层。
+pub(crate) const fn reverts_utilities_layer(origin_importance: u8) -> bool {
+    let util_normal = super::Origin::Utilities.precedence(super::Importance::Normal);
+    let util_imp = super::Origin::Utilities.precedence(super::Importance::Important);
+    let inline_imp = super::Origin::Inline.precedence(super::Importance::Important);
+    origin_importance == util_normal
+        || (origin_importance >= util_imp && origin_importance < inline_imp)
+}
+
 /// 优先求值 `direction` 并同时返回追踪记录（支持 `var()` 展开为 `revert`/`revert-layer`、
 /// `NodeFacts.direction` / `dir` 属性提示与 `strict_theme_tokens`）。
 pub(crate) fn resolve_direction(
@@ -839,7 +850,6 @@ pub(crate) fn resolve_direction(
     active.sort_by_key(|&i| cands[i].key);
 
     let util_normal = super::Origin::Utilities.precedence(super::Importance::Normal);
-    let util_imp = super::Origin::Utilities.precedence(super::Importance::Important);
     let mut chosen: Option<(usize, CssValue, bool)> = None;
     let mut reverted_past_author = false;
     let mut reverted_legacy = false;
@@ -852,9 +862,7 @@ pub(crate) fn resolve_direction(
         if let Value::Wide(kw) = cand.decl.value {
             match kw.to_css() {
                 CssWideKeyword::RevertLayer => {
-                    if cand.key.origin_importance == util_normal
-                        || cand.key.origin_importance == util_imp
-                    {
+                    if reverts_utilities_layer(cand.key.origin_importance) {
                         reverted_legacy = true;
                     }
                     max_ll = Some(cand.logical_layer);
@@ -897,9 +905,7 @@ pub(crate) fn resolve_direction(
                     {
                         match parsed_val {
                             CssValue::Wide(CssWideKeyword::RevertLayer) => {
-                                if cand.key.origin_importance == util_normal
-                                    || cand.key.origin_importance == util_imp
-                                {
+                                if reverts_utilities_layer(cand.key.origin_importance) {
                                     reverted_legacy = true;
                                 }
                                 max_ll = Some(cand.logical_layer);
@@ -1320,12 +1326,21 @@ pub(super) fn winning_candidate_var_raw(
 ) -> Result<Option<WinningVarRaw>, ResolveError> {
     let include_font_rel = target_prop == StandardProperty::FontSize;
     let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| cands[i].key);
+    active.sort_by_key(|&i| {
+        (
+            cands[i].key.origin_importance,
+            !cands[i].from_legacy_utility,
+            cands[i].key,
+        )
+    });
     let mut max_ll: Option<u32> = None;
+    let mut reverted_legacy = false;
 
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
-        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim)
+            || (cand.from_legacy_utility && reverted_legacy)
+        {
             continue;
         }
         match &cand.expanded {
@@ -1333,6 +1348,9 @@ pub(super) fn winning_candidate_var_raw(
                 value: CssValue::Wide(CssWideKeyword::RevertLayer),
                 ..
             } => {
+                if reverts_utilities_layer(cand.key.origin_importance) {
+                    reverted_legacy = true;
+                }
                 max_ll = Some(cand.logical_layer);
                 continue;
             }
@@ -1358,6 +1376,9 @@ pub(super) fn winning_candidate_var_raw(
                 {
                     match reparse_substituted_value(target_prop.css_name(), &sub.text) {
                         Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
+                            if reverts_utilities_layer(cand.key.origin_importance) {
+                                reverted_legacy = true;
+                            }
                             max_ll = Some(cand.logical_layer);
                             continue;
                         }
@@ -1391,6 +1412,9 @@ pub(super) fn winning_candidate_var_raw(
                 {
                     match val {
                         CssValue::Wide(CssWideKeyword::RevertLayer) => {
+                            if reverts_utilities_layer(cand.key.origin_importance) {
+                                reverted_legacy = true;
+                            }
                             max_ll = Some(cand.logical_layer);
                             continue;
                         }

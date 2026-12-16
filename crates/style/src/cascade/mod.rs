@@ -101,12 +101,14 @@ pub use facts::{
     ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, NodeFacts, NodeId,
     PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
 };
-pub use legacy_inline::lower_typed_inline_to_decls;
+pub use legacy_inline::{lower_typed_inline_to_decls, supports_typed_inline_decl};
 pub use property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, PropertyInternError,
     StandardProperty,
 };
-pub use resolve::{PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties};
+pub use resolve::{
+    LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
+};
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
     LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
@@ -376,6 +378,9 @@ impl InlineDecl {
 
     /// 供 `view!` 宏静态 `style="…"` 字面量使用的零 panic 懒缓存解析入口：首次成功时驻留于
     /// 调用点静态 [`OnceLock`]，后续挂载零锁借用，错误不污染缓存。
+    ///
+    /// 调用方须保证同一 `cache` 始终绑定固定不变的 `(input, matrix)` 组合（`view!` 宏为每处字面量
+    /// 独立生成静态 `OnceLock`）。
     ///
     /// # Errors
     ///
@@ -972,6 +977,20 @@ impl Resolve {
         input: ResolveInput<'_>,
         extra_inline: &[InlineDecl],
     ) -> Result<ResolveOutput, ResolveError> {
+        Self::run_with_coexistence(input, LegacyCoexistence::EMPTY, extra_inline)
+    }
+
+    /// 按 [`StyleSet`] 借用内容、并存期旧 `StyleList` 跨属性依赖胜出值与节点动态 `inline` 声明执行
+    /// resolve，使 `currentColor`、`em`/`lh`、边框归零与跨原点 `revert`/`revert-layer` 在求值期单源一致。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::run`]。
+    pub fn run_with_coexistence(
+        input: ResolveInput<'_>,
+        legacy_coexistence: LegacyCoexistence,
+        extra_inline: &[InlineDecl],
+    ) -> Result<ResolveOutput, ResolveError> {
         input.style_set.with_parts(|parts| {
             let mut base_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.base().len());
             for s in parts.base() {
@@ -1019,8 +1038,9 @@ impl Resolve {
                 utilities: &util_refs,
                 inline: &combined_inline,
             };
-            resolve::resolve_layers_with_written_inner(
+            resolve::resolve_layers_with_coexistence_inner(
                 &layers,
+                legacy_coexistence,
                 input.facts,
                 input.inherited,
                 input.parent_style,

@@ -28,16 +28,15 @@ fn is_s01_paint_transition_target(name: &str) -> bool {
 }
 
 /// Tailwind 4.3.5 `transition-colors` 附带的伴随属性与渐变槽位（仅在同列表包含真实 S01 绘制属性时放行）。
+///
+/// CSS 自定义属性名区分大小写，因此 `--tw-gradient-*` 仅精确匹配小写原名，标准属性按 ASCII 忽略大小写匹配。
 fn is_tailwind_transition_color_companion(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "text-decoration-color"
-            | "fill"
-            | "stroke"
-            | "--tw-gradient-from"
-            | "--tw-gradient-via"
-            | "--tw-gradient-to"
-    )
+        name,
+        "--tw-gradient-from" | "--tw-gradient-via" | "--tw-gradient-to"
+    ) || name.eq_ignore_ascii_case("text-decoration-color")
+        || name.eq_ignore_ascii_case("fill")
+        || name.eq_ignore_ascii_case("stroke")
 }
 
 fn check_single_transition_property_item(

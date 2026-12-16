@@ -21,7 +21,7 @@ use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::{conditions_active, match_selector_list};
-use super::matcher_conditions::{document_conditions_active, resolve_container_unit_basis_opt};
+use super::matcher_conditions::resolve_container_unit_basis_opt;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_apply_eval::eval_font_size;
@@ -49,7 +49,10 @@ use super::shorthand::{
 };
 use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::{Decl, css_value_contains_attr, css_value_contains_var};
-pub use super::written::{PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties};
+pub use super::written::{
+    LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
+};
+use super::written::{WrittenTracker, inject_legacy_coexistence};
 use super::{Importance, Origin};
 
 /// `var()` 嵌套展开最大深度（防止指数级展开 DoS）。
@@ -78,6 +81,7 @@ pub(super) struct PhysicalCandidate {
     pub(super) logical_layer: u32,
     pub(super) expanded: ExpandedDecl,
     pub(super) label: Option<String>,
+    pub(super) from_legacy_utility: bool,
 }
 
 /// 不带追踪信息的生产求值入口。
@@ -88,8 +92,15 @@ pub(crate) fn resolve_layers_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ComputedStyle, ResolveError> {
-    let (trace, _, _, _, _) =
-        resolve_layers_core(layers, facts, inherited, parent_style, env, false)?;
+    let (trace, _, _, _, _) = resolve_layers_core(
+        layers,
+        LegacyCoexistence::EMPTY,
+        facts,
+        inherited,
+        parent_style,
+        env,
+        false,
+    )?;
     Ok(trace.style)
 }
 
@@ -101,8 +112,35 @@ pub(crate) fn resolve_layers_with_written_inner(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
 ) -> Result<ResolveOutput, ResolveError> {
+    resolve_layers_with_coexistence_inner(
+        layers,
+        LegacyCoexistence::EMPTY,
+        facts,
+        inherited,
+        parent_style,
+        env,
+    )
+}
+
+/// 携带并存期已解析旧类跨属性依赖值的求值入口，确保 `currentColor`、`em`/`lh` 与边框归零单源一致。
+pub(crate) fn resolve_layers_with_coexistence_inner(
+    layers: &StyleLayers<'_>,
+    legacy_coexistence: LegacyCoexistence,
+    facts: &Facts,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+    env: &Environment,
+) -> Result<ResolveOutput, ResolveError> {
     let (trace, written, written_explicit, written_utilities_or_above, reverted_utilities_or_above) =
-        resolve_layers_core(layers, facts, inherited, parent_style, env, false)?;
+        resolve_layers_core(
+            layers,
+            legacy_coexistence,
+            facts,
+            inherited,
+            parent_style,
+            env,
+            false,
+        )?;
     Ok(ResolveOutput {
         style: trace.style,
         written,
@@ -121,14 +159,22 @@ pub(crate) fn resolve_layers_with_trace_inner(
     env: &Environment,
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
-    let (trace, _, _, _, _) =
-        resolve_layers_core(layers, facts, inherited, parent_style, env, record_trace)?;
+    let (trace, _, _, _, _) = resolve_layers_core(
+        layers,
+        LegacyCoexistence::EMPTY,
+        facts,
+        inherited,
+        parent_style,
+        env,
+        record_trace,
+    )?;
     Ok(trace)
 }
 
 #[allow(clippy::type_complexity)]
 fn resolve_layers_core(
     layers: &StyleLayers<'_>,
+    legacy_coexistence: LegacyCoexistence,
     facts: &Facts,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
@@ -160,7 +206,7 @@ fn resolve_layers_core(
         (Origin::Components, layers.components),
         (Origin::Utilities, layers.utilities),
     ] {
-        collect_origin_properties(origin, sheets, &layer_table, env, &mut prop_defs_ranked);
+        layer_table.collect_origin_properties(origin, sheets, env, &mut prop_defs_ranked);
     }
     let prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = prop_defs_ranked
         .into_iter()
@@ -298,9 +344,15 @@ fn resolve_layers_core(
                     logical_layer: cand.logical_layer,
                     expanded,
                     label: cand.label.clone(),
+                    from_legacy_utility: false,
                 });
         }
     }
+    inject_legacy_coexistence(
+        legacy_coexistence,
+        layer_table.utilities_min_logical_layer(),
+        &mut physical_slots,
+    );
 
     // 初始化 `ComputedStyle`：CSS 初始值 + 继承属性来自 `inherited`。
     let mut style = initial_style_from_inherited(inherited, resolved_dir, is_current);
@@ -889,7 +941,10 @@ fn resolve_layers_core(
         outer_cq_h,
         physical_slots.contains_key(&StandardProperty::ContainerType),
         physical_slots.contains_key(&StandardProperty::ContainerName),
-        tracker.written.inherited_only(),
+        tracker
+            .written
+            .union(tracker.reverted_utilities_or_above)
+            .inherited_only(),
         is_current,
     );
 
@@ -904,68 +959,6 @@ fn resolve_layers_core(
         tracker.utilities_or_above,
         tracker.reverted_utilities_or_above,
     ))
-}
-
-struct WrittenTracker {
-    written: WrittenProperties,
-    explicit: WrittenProperties,
-    utilities_or_above: WrittenProperties,
-    reverted_utilities_or_above: WrittenProperties,
-}
-
-impl WrittenTracker {
-    fn new(written_inherited: WrittenProperties) -> Self {
-        Self {
-            written: written_inherited,
-            explicit: WrittenProperties::EMPTY,
-            utilities_or_above: WrittenProperties::EMPTY,
-            reverted_utilities_or_above: WrittenProperties::EMPTY,
-        }
-    }
-
-    fn record(
-        &mut self,
-        prop: StandardProperty,
-        (won, util_or_above, rev_legacy): (bool, bool, bool),
-    ) {
-        if won {
-            self.written.insert(prop);
-            self.explicit.insert(prop);
-            if util_or_above {
-                self.utilities_or_above.insert(prop);
-            }
-        } else if rev_legacy {
-            self.reverted_utilities_or_above.insert(prop);
-        }
-    }
-}
-
-fn collect_origin_properties(
-    origin: Origin,
-    sheets: &[&CompiledSheet],
-    layer_table: &OriginLayerTable,
-    env: &Environment,
-    prop_defs: &mut BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)>,
-) {
-    for (sheet_idx, sheet) in sheets.iter().enumerate() {
-        for (prop_idx, prop_rule) in sheet.data.properties.iter().enumerate() {
-            if document_conditions_active(&prop_rule.conditions, env) {
-                let (_, logical_layer) = layer_table.resolve_rank(
-                    origin,
-                    sheet_idx,
-                    prop_rule.layer.as_deref(),
-                    Importance::Normal,
-                );
-                let rank = (logical_layer, sheet_idx, prop_idx);
-                let replace = prop_defs
-                    .get(&prop_rule.prop.name)
-                    .is_none_or(|(prev, _)| rank >= *prev);
-                if replace {
-                    prop_defs.insert(prop_rule.prop.name, (rank, prop_rule.prop.clone()));
-                }
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1039,7 +1032,7 @@ fn collect_origin_sheets(
     }
 }
 
-use super::resolve_var::winning_candidate_var_raw;
+use super::resolve_var::{reverts_utilities_layer, winning_candidate_var_raw};
 
 #[allow(clippy::too_many_arguments)]
 fn eval_physical_slot(
@@ -1070,17 +1063,24 @@ fn eval_physical_slot(
     };
 
     let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| cands[i].key);
+    active.sort_by_key(|&i| {
+        (
+            cands[i].key.origin_importance,
+            !cands[i].from_legacy_utility,
+            cands[i].key,
+        )
+    });
 
     let util_normal = Origin::Utilities.precedence(Importance::Normal);
-    let util_imp = Origin::Utilities.precedence(Importance::Important);
     let mut chosen: Option<(usize, Option<CssValue>)> = None;
     let mut max_ll: Option<u32> = None;
     let mut rolled_back_kw: Option<CssWideKeyword> = None;
     let mut reverted_legacy = false;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
-        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim)
+            || (cand.from_legacy_utility && reverted_legacy)
+        {
             continue;
         }
         if let ExpandedDecl::Direct {
@@ -1090,9 +1090,7 @@ fn eval_physical_slot(
         {
             match kw {
                 CssWideKeyword::RevertLayer => {
-                    if cand.key.origin_importance == util_normal
-                        || cand.key.origin_importance == util_imp
-                    {
+                    if reverts_utilities_layer(cand.key.origin_importance) {
                         reverted_legacy = true;
                     }
                     rolled_back_kw = Some(CssWideKeyword::RevertLayer);
@@ -1208,7 +1206,7 @@ fn eval_physical_slot(
             }
         };
         if let Some(CssValue::Wide(CssWideKeyword::RevertLayer)) = resolved {
-            if cand.key.origin_importance == util_normal || cand.key.origin_importance == util_imp {
+            if reverts_utilities_layer(cand.key.origin_importance) {
                 reverted_legacy = true;
             }
             rolled_back_kw = Some(CssWideKeyword::RevertLayer);
@@ -1459,6 +1457,11 @@ fn eval_physical_slot(
                 invalid_at_computed_value_time: iacvt,
             },
         );
+    }
+    // 若胜出候选来自并存期旧 `StyleList` 投影，其计算值已落入 `style` 供同元素
+    // `currentColor`/`em`/`lh` 与边框归零消费，但不标记为级联写入以免破坏非继承旧类语义。
+    if cands[idx].from_legacy_utility {
+        return Ok((false, false, false));
     }
     // `chosen` 为 `Some` 表示存在作者胜出候选；即使 IACVT 回退为 `unset` 也属于已写入属性，
     // 确保并存渲染桥用 `unset` 覆盖旧声明并向后代传播继承复位。

@@ -2,7 +2,7 @@
 //!
 //! 本模块隔离了 runtime 对 `zenui-tailwind` 的唯一前端调用点，保证：
 //! - 动态 `class` 的每个规范化排序 token 集合仅编译一次（线程内有界缓存 + 全局
-//!   `Sheet::try_intern_compiled_class_with` 驻留共享）；
+//!   `Sheet::try_intern_lowered_class_with` 驻留共享）；
 //! - 未知/未在 `css!` 作用域表声明的 token 全量收集进 `StyleMountError::UnknownClasses`，
 //!   绝不 panic、不污染缓存，刷新期保留上一次已提交的 `StyleSet`；
 //! - 静态 `style:*` 进入 `ComposeInput::inline`（纯静态 inline 不再退回 `StyleSet::EMPTY`），
@@ -19,6 +19,7 @@ use zenui_style::cascade::{
     CapabilityMatrix, Compose, ComposeInput, DeclInternError, Environment, Facts, Inherited,
     InlineDecl, NodeFacts, OverflowVal, Resolve, ResolveInput, Sheet, SheetParseError, SheetRef,
     StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration, lower_typed_inline_to_decls,
+    supports_typed_inline_decl,
 };
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
@@ -29,6 +30,10 @@ use super::*;
 
 /// 线程局部动态 class 编译缓存的条目上限，避免异常动态输入导致内存无界增长。
 const MAX_RUNTIME_CLASS_CACHE_ENTRIES: usize = 4_096;
+
+/// 单次动态 `class={expr}` 求值允许的最大字节数与 token 数，防止畸形输入在切分阶段触发超大分配。
+const MAX_DYNAMIC_CLASS_BYTES: usize = 65_536;
+const MAX_DYNAMIC_CLASS_TOKENS: usize = 4_096;
 
 /// 带动态 `class={expr}` 绑定的元素在 runtime 中的稀疏状态。
 #[derive(Clone, Debug)]
@@ -176,7 +181,20 @@ pub(crate) fn compile_dynamic_class_set(
     base_compose: &ComposeInput,
     caller_insert_idx: usize,
 ) -> Result<StyleSet, StyleMountError> {
-    let raw_tokens: Vec<&str> = raw.split_whitespace().collect();
+    if raw.len() > MAX_DYNAMIC_CLASS_BYTES {
+        return Err(StyleMountError::Capacity(
+            "dynamic class string exceeded byte budget",
+        ));
+    }
+    let mut raw_tokens = Vec::new();
+    for tok in raw.split_whitespace() {
+        if raw_tokens.len() >= MAX_DYNAMIC_CLASS_TOKENS {
+            return Err(StyleMountError::Capacity(
+                "dynamic class string exceeded token budget",
+            ));
+        }
+        raw_tokens.push(tok);
+    }
     if raw_tokens.is_empty() {
         return Compose::run(base_compose.clone()).map_err(intern_error_to_style_error);
     }
@@ -269,7 +287,7 @@ pub(crate) fn snapshot_dynamic_inline_decls(state: &State, element: usize) -> Ve
         let Some(value) = table.inline_style(style.binding) else {
             continue;
         };
-        if lower_typed_inline_to_decls(style.property, value, false).is_ok() {
+        if supports_typed_inline_decl(style.property, value) {
             out.push(InlineDecl::new(style.property, value));
         }
     }
@@ -308,6 +326,9 @@ pub(crate) fn element_style_set_overflow(
     for attr in attrs {
         match attr.value() {
             SnapshotValue::Text(text) => {
+                if attr.name() == "id" {
+                    node = node.with_id(text.as_str());
+                }
                 node = node.with_attr(attr.name(), text.as_str());
             }
             SnapshotValue::Bool(true) => {
@@ -852,5 +873,41 @@ mod tests {
             !clips,
             "cascade `overflow: visible` must override legacy `overflow-hidden` in vertical-clip detection"
         );
+    }
+
+    #[test]
+    fn element_style_set_overflow_matches_id_selector_and_important_revert_layer() {
+        let sheet = Sheet::try_intern_compiled_class(
+            &["id-overflow-revert-probe"],
+            CompiledSheet::parse_css(
+                "#scroll-box { overflow: revert-layer !important; }",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("parse"),
+        )
+        .expect("intern");
+        let mut compose = ComposeInput::default();
+        compose.push_scope(SheetRef::new(sheet));
+        let style_set = Compose::run(compose).expect("compose");
+        let attrs = vec![SnapshotAttr::new(
+            "id",
+            SnapshotValue::Text(String::from("scroll-box")),
+        )];
+        let (ox, oy) = element_style_set_overflow("view", &attrs, style_set, &[], true, true);
+        assert_eq!(ox, Some(OverflowVal::Visible));
+        assert_eq!(oy, Some(OverflowVal::Visible));
+
+        // 校验动态 class 超长字节与超量 token 防护，防止恶意超长输入放大分配。
+        let empty_base = ComposeInput::default();
+        let oversized_bytes = "a ".repeat(MAX_DYNAMIC_CLASS_BYTES / 2 + 1);
+        assert!(matches!(
+            compile_dynamic_class_set(&oversized_bytes, &empty_base, 0),
+            Err(StyleMountError::Capacity(_))
+        ));
+        let oversized_tokens = "a ".repeat(MAX_DYNAMIC_CLASS_TOKENS + 1);
+        assert!(matches!(
+            compile_dynamic_class_set(&oversized_tokens, &empty_base, 0),
+            Err(StyleMountError::Capacity(_))
+        ));
     }
 }

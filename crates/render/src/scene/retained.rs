@@ -661,9 +661,7 @@ impl RetainedLayout {
         }
         // 有界回收 `CalcArena`：若增量变更反复驻留大量不同 `calc()` 表达式导致表膨胀，
         // 回退全量重建以清空历史无效槽位。
-        if self.tree.calc_arena_len() > 4096
-            && self.tree.calc_arena_len() > self.nodes.len().saturating_mul(4)
-        {
+        if self.calc_arena_oversized() {
             return Ok(None);
         }
         let index = SnapshotIndex::new(snapshot);
@@ -1364,6 +1362,12 @@ impl RetainedLayout {
         ancestors
     }
 
+    /// 判断保留布局树中的 `CalcArena` 是否已超出有界复用阈值，需要回退全量重建以清空历史槽位。
+    fn calc_arena_oversized(&self) -> bool {
+        self.tree.calc_arena_len() > 4096
+            && self.tree.calc_arena_len() > self.nodes.len().saturating_mul(4)
+    }
+
     /// 一个元素样式解析时的尺寸环境。
     ///
     /// 视口尺寸总是当前构建的输入；container 尺寸取上次测量的最近合格
@@ -1445,7 +1449,7 @@ impl super::SceneCache {
             && state.direction == env.direction()
         {
             if state.snapshot.revision() == snapshot.revision() {
-                if state.snapshot == *snapshot {
+                if state.snapshot == *snapshot && !state.calc_arena_oversized() {
                     return match state.refresh(snapshot, viewport, env, paths, &mut self.shaper) {
                         Ok(nodes) => Ok(super::LayoutStats::incremental(nodes)),
                         Err(err) => {
@@ -1454,10 +1458,13 @@ impl super::SceneCache {
                         }
                     };
                 }
+                self.layout = None;
             } else if let Some(delta) = delta {
                 match state.try_apply(snapshot, delta, viewport, env, paths, &mut self.shaper) {
                     Ok(Some(nodes)) => return Ok(super::LayoutStats::incremental(nodes)),
-                    Ok(None) => {}
+                    Ok(None) => {
+                        self.layout = None;
+                    }
                     Err(err) => {
                         self.layout = None;
                         return Err(err);

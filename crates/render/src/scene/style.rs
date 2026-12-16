@@ -14,7 +14,8 @@ use taffy::style::{
 };
 use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
 use zenui_style::cascade::{
-    FixedPercent, FixedPx, LengthPercentage, TransitionEasing, TransitionPropertyMask,
+    FixedPercent, FixedPx, LegacyCoexistence, LengthPercentage, TransitionEasing,
+    TransitionPropertyMask,
 };
 use zenui_style::theme::Theme;
 use zenui_style::token::{LineHeight, RadiusValue, TokenId, TokenValue};
@@ -139,7 +140,7 @@ impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
     /// 未声明同级绘制顺序，文本使用 14 点、400 字重、1.35 倍行高与方向
     /// 相关起始对齐。
-    const fn initial() -> Self {
+    pub(super) const fn initial() -> Self {
         Self {
             background: None,
             text_color: None,
@@ -752,7 +753,16 @@ pub(super) fn resolve_style(
     theme: &Theme,
     text_scale_percent: u16,
     direction: Direction,
-) -> Result<(Style, ResolvedStyle, Option<Cursor>, LegacyWinners), SceneError> {
+) -> Result<
+    (
+        Style,
+        ResolvedStyle,
+        Option<Cursor>,
+        LegacyWinners,
+        LegacyCoexistence,
+    ),
+    SceneError,
+> {
     style.direction = taffy_direction(direction);
     let mut resolved = ResolvedStyle::initial();
     let mut width = None;
@@ -822,7 +832,8 @@ pub(super) fn resolve_style(
     resolved.text.align = physical_text_align(resolved.text.align, direction);
     resolved.mirrored &= direction.is_rtl();
     // 文本缩放放大最终字号；固定 px 长度保持逻辑像素，`em` 宽度与高度
-    // 因此要等这里缩放之后再解析。
+    // 因此要等这里缩放之后再解析。缩放前记录未缩放字号供级联并存投影（避免双重缩放）。
+    let unscaled_font_size = resolved.text.size;
     resolved.text.size *= f32::from(text_scale_percent) / 100.0;
     if let Some(width) = width {
         style.size.width = extent_dimension(width, resolved.text.size);
@@ -846,7 +857,35 @@ pub(super) fn resolve_style(
     for &property in winners.keys() {
         active_winners.insert(property);
     }
-    Ok((style, resolved, cursor, active_winners))
+    let any_border_width = active_winners.contains(Property::BorderWidth)
+        || active_winners.contains(Property::BorderTop)
+        || active_winners.contains(Property::BorderRight)
+        || active_winners.contains(Property::BorderBottom)
+        || active_winners.contains(Property::BorderLeft);
+    let legacy_coexistence = LegacyCoexistence {
+        color: active_winners
+            .contains(Property::TextColor)
+            .then_some(resolved.text_color)
+            .flatten()
+            .and_then(|c| match c {
+                Color::Literal(rgba) => Some(rgba),
+                Color::Token(_) | Color::TokenAlpha(_, _) => None,
+            }),
+        font_size_unscaled: active_winners
+            .contains(Property::FontSize)
+            .then_some(unscaled_font_size),
+        line_height: active_winners
+            .contains(Property::LineHeight)
+            .then_some(resolved.text.line_height),
+        border_style_solid: (any_border_width || active_winners.contains(Property::BorderStyle))
+            .then_some(resolved.border_style != BorderStyle::None),
+        border_widths: any_border_width
+            .then(|| resolved.border_widths.map(|w| w.unwrap_or(0.0).max(0.0))),
+        outline_width: active_winners
+            .contains(Property::OutlineWidth)
+            .then_some(resolved.outline_width),
+    };
+    Ok((style, resolved, cursor, active_winners, legacy_coexistence))
 }
 
 /// 动态宽度/高度的 Taffy 尺寸：百分比相对包含块，其余单位解析成逻辑点。

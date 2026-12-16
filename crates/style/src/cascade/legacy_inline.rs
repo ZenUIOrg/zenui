@@ -40,6 +40,16 @@ enum LoweredDecl {
     },
 }
 
+/// 无锁检查一条旧类型化 `(Property, StyleValue)` 是否存在对应的统一级联 [`Decl`] 降级映射。
+///
+/// 不触碰全局 `VALUE_POOL` 或属性驻留池，供快照阶段轻量过滤响应式 `style:*` 声明。
+#[must_use]
+pub fn supports_typed_inline_decl(property: Property, raw_value: StyleValue) -> bool {
+    unwrap_token(property, raw_value)
+        .and_then(|value| lower_legacy_pair(property, value))
+        .is_ok()
+}
+
 /// 将单条类型化 `(Property, StyleValue, important)` 直接降级为统一级联 [`Decl`] 列表（零 CSS 文本解析）。
 ///
 /// # Errors

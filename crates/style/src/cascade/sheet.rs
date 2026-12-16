@@ -453,6 +453,38 @@ impl OriginLayerTable {
     pub(crate) const fn inline_logical_layer(&self) -> u32 {
         self.inline_logical_layer
     }
+
+    pub(crate) const fn utilities_min_logical_layer(&self) -> u32 {
+        self.offsets[2]
+    }
+
+    pub(crate) fn collect_origin_properties(
+        &self,
+        origin: Origin,
+        sheets: &[&CompiledSheet],
+        env: &Environment,
+        prop_defs: &mut BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)>,
+    ) {
+        for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            for (prop_idx, prop_rule) in sheet.data.properties.iter().enumerate() {
+                if document_conditions_active(&prop_rule.conditions, env) {
+                    let (_, logical_layer) = self.resolve_rank(
+                        origin,
+                        sheet_idx,
+                        prop_rule.layer.as_deref(),
+                        Importance::Normal,
+                    );
+                    let rank = (logical_layer, sheet_idx, prop_idx);
+                    let replace = prop_defs
+                        .get(&prop_rule.prop.name)
+                        .is_none_or(|(prev, _)| rank >= *prev);
+                    if replace {
+                        prop_defs.insert(prop_rule.prop.name, (rank, prop_rule.prop.clone()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn qualify_builder_anon_layer(full: &str, batch_id: u32) -> String {

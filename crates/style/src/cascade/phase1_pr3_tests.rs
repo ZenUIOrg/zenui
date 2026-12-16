@@ -1063,3 +1063,256 @@ fn current_rejects_standalone_svg_or_decoration_transition_targets_while_allowin
         "Tailwind transition-colors companion list must remain accepted in CURRENT"
     );
 }
+
+#[test]
+fn components_and_base_important_revert_layer_sets_reverted_utilities_or_above_even_with_base_fallback()
+ {
+    let env = Environment::new();
+    let base_green = CompiledSheet::parse_css(
+        ".box { background-color: rgb(0, 128, 0); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("base_green");
+    let comp_rev_imp = CompiledSheet::parse_css(
+        ".box { background-color: revert-layer !important; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("comp_rev_imp");
+    let comp_dir_rev_imp = CompiledSheet::parse_css(
+        ".box { direction: revert-layer !important; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("comp_dir_rev_imp");
+    let base_rev_imp = CompiledSheet::parse_css(
+        ".box { background-color: revert-layer !important; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("base_rev_imp");
+    let inline_rev_imp = InlineDecl::parse_css(
+        "background-color: revert-layer !important; color: revert-layer !important",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("inline_rev_imp");
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+
+    // Components !important revert-layer without Base rule still marks reverted_utilities_or_above.
+    let out_comp_only = Resolve::resolve_layers_with_written(
+        &StyleLayers {
+            base: &[],
+            components: &[&comp_rev_imp],
+            utilities: &[],
+            inline: &[],
+        },
+        &facts,
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("comp_only");
+    assert!(
+        out_comp_only
+            .reverted_utilities_or_above
+            .contains(StandardProperty::BackgroundColor)
+    );
+    let out_dir_rev = Resolve::resolve_layers_with_written(
+        &StyleLayers {
+            base: &[],
+            components: &[&comp_dir_rev_imp],
+            utilities: &[],
+            inline: &[],
+        },
+        &facts,
+        &Inherited::default(),
+        None,
+        &Environment::full_cascade(),
+    )
+    .expect("dir_rev");
+    assert!(
+        out_dir_rev
+            .reverted_utilities_or_above
+            .contains(StandardProperty::Direction)
+    );
+
+    // Components !important revert-layer with a lower Base fallback rule wins Base AND marks reverted_utilities_or_above.
+    let out_with_base = Resolve::resolve_layers_with_written(
+        &StyleLayers {
+            base: &[&base_green],
+            components: &[&comp_rev_imp],
+            utilities: &[],
+            inline: &[],
+        },
+        &facts,
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("with_base");
+    assert_eq!(
+        out_with_base.style.paint.background_color.0,
+        [0, 128, 0, 255]
+    );
+    assert!(
+        out_with_base
+            .written
+            .contains(StandardProperty::BackgroundColor)
+    );
+    assert!(
+        out_with_base
+            .written_utilities_or_above
+            .contains(StandardProperty::BackgroundColor)
+    );
+    assert!(
+        out_with_base
+            .reverted_utilities_or_above
+            .contains(StandardProperty::BackgroundColor)
+    );
+
+    // Base !important revert-layer also reverts Utilities/legacy.
+    let out_base_imp = Resolve::resolve_layers_with_written(
+        &StyleLayers {
+            base: &[&base_rev_imp],
+            components: &[],
+            utilities: &[],
+            inline: &[],
+        },
+        &facts,
+        &Inherited::default(),
+        None,
+        &env,
+    )
+    .expect("base_imp");
+    assert!(
+        out_base_imp
+            .reverted_utilities_or_above
+            .contains(StandardProperty::BackgroundColor)
+    );
+
+    // Negative control: Inline !important revert-layer reverts only Inline, NOT Utilities/legacy.
+    let mut legacy = super::LegacyCoexistence::EMPTY;
+    legacy.color = Some([12, 34, 56, 255]);
+    let ss = StyleSet::EMPTY;
+    let out_inline_imp = Resolve::run_with_coexistence(
+        ResolveInput::new(
+            ss,
+            &facts,
+            &Inherited::default(),
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        legacy,
+        &inline_rev_imp,
+    )
+    .expect("inline_imp");
+    assert!(
+        !out_inline_imp
+            .reverted_utilities_or_above
+            .contains(StandardProperty::BackgroundColor)
+    );
+    assert!(
+        !out_inline_imp
+            .reverted_utilities_or_above
+            .contains(StandardProperty::Color)
+    );
+    assert_eq!(out_inline_imp.style.text.color.0, [12, 34, 56, 255]);
+}
+
+#[test]
+fn current_transition_property_gradient_custom_props_are_case_sensitive_and_supports_typed_inline_matches_lowering()
+ {
+    assert!(
+        CompiledSheet::parse_css(
+            ".t { transition-property: color, --TW-GRADIENT-FROM; }",
+            CapabilityMatrix::CURRENT,
+        )
+        .is_err(),
+        "custom property names are case-sensitive in CSS so uppercase --TW-GRADIENT-FROM must be rejected"
+    );
+    assert!(
+        CompiledSheet::parse_css(
+            ".t { transition-property: color, TEXT-DECORATION-COLOR, --tw-gradient-from; }",
+            CapabilityMatrix::CURRENT,
+        )
+        .is_ok(),
+        "standard CSS identifiers remain ASCII case-insensitive while lowercase --tw-gradient-from is accepted"
+    );
+
+    use crate::token::ShadowToken;
+    use crate::{Color, ContainerType, Length, Overflow, Property, StyleValue};
+    let samples = [
+        (Property::Opacity, StyleValue::Opacity(50)),
+        (Property::Width, StyleValue::Length(Length::px(24.0))),
+        (
+            Property::TextColor,
+            StyleValue::Color(Color::Literal([1, 2, 3, 255])),
+        ),
+        (Property::OverflowX, StyleValue::Overflow(Overflow::Hidden)),
+        (
+            Property::TextColor,
+            StyleValue::Color(Color::Token(crate::ColorToken::Foreground)),
+        ),
+        (
+            Property::Shadow,
+            StyleValue::Token(crate::TokenId::Shadow(ShadowToken::Medium)),
+        ),
+        (
+            Property::Container,
+            StyleValue::Container(ContainerType::InlineSize),
+        ),
+        (Property::Opacity, StyleValue::Opacity(80)),
+    ];
+    for (prop, val) in samples {
+        let supported = super::supports_typed_inline_decl(prop, val);
+        let lowered = !super::lower_typed_inline_to_decls(prop, val, false)
+            .expect("lower_typed_inline_to_decls must not fail on small sample")
+            .is_empty();
+        assert_eq!(
+            supported, lowered,
+            "supports_typed_inline_decl must agree with lower_typed_inline_to_decls for ({prop:?}, {val:?})"
+        );
+    }
+}
+
+#[test]
+fn reverted_inherited_color_propagates_to_descendants_via_written_inherited() {
+    let mut env = Environment::new();
+    env.color_scheme = super::ColorSchemePref::Dark;
+    let rev_inline =
+        InlineDecl::parse_css("color: revert", CapabilityMatrix::CURRENT).expect("rev");
+    let parent_out = Resolve::run_with_extra_inline(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::standalone(NodeFacts::new("div")),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        &rev_inline,
+    )
+    .expect("parent");
+    assert!(
+        parent_out
+            .reverted_utilities_or_above
+            .contains(StandardProperty::Color)
+    );
+    assert!(
+        parent_out
+            .style
+            .written_inherited()
+            .contains(StandardProperty::Color),
+        "reverted inherited `color` must propagate via `written_inherited` to descendants"
+    );
+    let child_inherited = Inherited::from_parent(&parent_out.style);
+    let child_out = Resolve::run_with_written(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::standalone(NodeFacts::new("span")),
+            &child_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_parent_style(&parent_out.style),
+    )
+    .expect("child");
+    assert!(child_out.written.contains(StandardProperty::Color));
+    assert_eq!(child_out.style.text.color, parent_out.style.text.color);
+}

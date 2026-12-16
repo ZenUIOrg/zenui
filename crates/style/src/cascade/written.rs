@@ -6,11 +6,15 @@
 
 use std::collections::BTreeMap;
 
+use zenui_css::value::{CssColor, CssValue, Unit};
+
 use super::computed::ComputedStyle;
 use super::property::{PropertyId, StandardProperty};
+use super::resolve::PhysicalCandidate;
 use super::resolve_format::format_computed_property_default;
-use super::sheet::CascadeSpecificity;
-use super::shorthand::canonical_physical_prop;
+use super::sheet::{CascadeKey, CascadeSpecificity};
+use super::shorthand::{ExpandedDecl, canonical_physical_prop};
+use super::{Importance, Origin};
 
 const BITSET_WORDS: usize = 6;
 const _: () = assert!(StandardProperty::ALL.len() <= BITSET_WORDS * 64);
@@ -170,8 +174,9 @@ pub struct ResolveOutput {
     /// 本节点由 `Utilities`、`Inline` 或任意 `!important` 规则胜出写入的标准属性掩码
     /// （不含 `Base`/`Components` 普通规则与纯祖先继承，供 S01 并存桥按原点优先序裁决旧类声明）。
     pub written_utilities_or_above: WrittenProperties,
-    /// 本节点由 `Utilities`/`Inline`/`!important` `revert` 或 `Utilities` `revert-layer` 回滚
-    /// 旧 `utilities` 声明的标准属性掩码（即使级联最终无胜出候选，也覆盖同属性旧类声明）。
+    /// 本节点由高优先级 `revert`（`>= Utilities(Normal)`）或回滚 `Utilities` 的 `revert-layer`
+    /// （`Utilities(Normal | Important)`、`Components(Important)`、`Base(Important)`）回退旧
+    /// `utilities` 声明的标准属性掩码（即使级联最终无胜出候选或由更低原点 `Base` 兜底，也覆盖同属性旧类声明）。
     pub reverted_utilities_or_above: WrittenProperties,
 }
 
@@ -238,5 +243,191 @@ impl ResolveTrace {
             }
             None => String::new(),
         }
+    }
+}
+
+/// S01 并存期旧 `StyleList` 跨属性依赖胜出值（零堆分配、零值池锁）。
+///
+/// 在渲染桥调用 [`super::Resolve::run_with_coexistence`] 时传入，使 `currentColor`、
+/// `em`/`lh`、`border-style: none` 归零与跨原点 `revert`/`revert-layer` 在求值期直接消费
+/// 同元素真实胜出的旧声明，而不把非继承旧类泄漏到后代或破坏旧黄金基线。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LegacyCoexistence {
+    /// 旧 `TextColor` 胜出 sRGB RGBA8（参与 `currentColor` 解析）。
+    pub color: Option<[u8; 4]>,
+    /// 旧 `FontSize` 胜出未缩放逻辑字号（pt/px，由 resolve 按 `text_scale` 缩放一次，参与 `em`/`lh`）。
+    pub font_size_unscaled: Option<f32>,
+    /// 旧 `LineHeight` 胜出无单位倍数（参与 `lh`）。
+    pub line_height: Option<f32>,
+    /// 旧边框样式（仅当旧边框样式或任一边宽度胜出时为 `Some`：`true` 表示实线，`false` 表示 `none`）。
+    pub border_style_solid: Option<bool>,
+    /// 旧边框四边宽度 `[top, right, bottom, left]`（仅当旧边框宽度或任一边宽度胜出时为 `Some`）。
+    pub border_widths: Option<[f32; 4]>,
+    /// 旧 `OutlineWidth` 胜出宽度（仅当旧 `OutlineWidth` 胜出时为 `Some`，隐含 `outline-style: solid`）。
+    pub outline_width: Option<f32>,
+}
+
+impl LegacyCoexistence {
+    /// 空并存输入（无需要注入的旧跨属性胜出声明）。
+    pub const EMPTY: Self = Self {
+        color: None,
+        font_size_unscaled: None,
+        line_height: None,
+        border_style_solid: None,
+        border_widths: None,
+        outline_width: None,
+    };
+
+    /// 是否未携带任何旧并存跨属性声明。
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.color.is_none()
+            && self.font_size_unscaled.is_none()
+            && self.line_height.is_none()
+            && self.border_style_solid.is_none()
+            && self.border_widths.is_none()
+            && self.outline_width.is_none()
+    }
+}
+
+pub(crate) struct WrittenTracker {
+    pub(crate) written: WrittenProperties,
+    pub(crate) explicit: WrittenProperties,
+    pub(crate) utilities_or_above: WrittenProperties,
+    pub(crate) reverted_utilities_or_above: WrittenProperties,
+}
+
+impl WrittenTracker {
+    pub(crate) fn new(written_inherited: WrittenProperties) -> Self {
+        Self {
+            written: written_inherited,
+            explicit: WrittenProperties::EMPTY,
+            utilities_or_above: WrittenProperties::EMPTY,
+            reverted_utilities_or_above: WrittenProperties::EMPTY,
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        prop: StandardProperty,
+        (won, util_or_above, rev_legacy): (bool, bool, bool),
+    ) {
+        if won {
+            self.written.insert(prop);
+            self.explicit.insert(prop);
+            if util_or_above {
+                self.utilities_or_above.insert(prop);
+            }
+        }
+        if rev_legacy {
+            self.reverted_utilities_or_above.insert(prop);
+        }
+    }
+}
+
+/// 将旧 `StyleList` 跨属性依赖胜出值直接注入 `physical_slots`（零值池锁，位于 `Origin::Utilities` 底部）。
+pub(crate) fn inject_legacy_coexistence(
+    legacy: LegacyCoexistence,
+    utilities_logical_layer: u32,
+    physical_slots: &mut BTreeMap<StandardProperty, Vec<PhysicalCandidate>>,
+) {
+    if legacy.is_empty() {
+        return;
+    }
+    let key = CascadeKey::new(
+        Origin::Utilities,
+        Importance::Normal,
+        0,
+        CascadeSpecificity::ZERO,
+        0,
+        0,
+        0,
+    );
+    let mut push = |target: StandardProperty, value: CssValue| {
+        physical_slots
+            .entry(target)
+            .or_default()
+            .push(PhysicalCandidate {
+                key,
+                logical_layer: utilities_logical_layer,
+                expanded: ExpandedDecl::Direct {
+                    target,
+                    value,
+                    raw_var_text: None,
+                },
+                label: None,
+                from_legacy_utility: true,
+            });
+    };
+    if let Some(rgba) = legacy.color {
+        push(
+            StandardProperty::Color,
+            CssValue::Color(CssColor::Hex(rgba)),
+        );
+    }
+    if let Some(fs) = legacy.font_size_unscaled
+        && fs.is_finite()
+        && fs >= 0.0
+    {
+        push(
+            StandardProperty::FontSize,
+            CssValue::Dimension {
+                value: f64::from(fs),
+                unit: Unit::Px,
+            },
+        );
+    }
+    if let Some(lh) = legacy.line_height
+        && lh.is_finite()
+        && lh >= 0.0
+    {
+        push(
+            StandardProperty::LineHeight,
+            CssValue::Number(f64::from(lh)),
+        );
+    }
+    if let Some(solid) = legacy.border_style_solid {
+        let ident = if solid { "solid" } else { "none" };
+        for prop in [
+            StandardProperty::BorderTopStyle,
+            StandardProperty::BorderRightStyle,
+            StandardProperty::BorderBottomStyle,
+            StandardProperty::BorderLeftStyle,
+        ] {
+            push(prop, CssValue::Ident(ident.to_owned()));
+        }
+    }
+    if let Some(widths) = legacy.border_widths {
+        let props = [
+            StandardProperty::BorderTopWidth,
+            StandardProperty::BorderRightWidth,
+            StandardProperty::BorderBottomWidth,
+            StandardProperty::BorderLeftWidth,
+        ];
+        for (prop, w) in props.into_iter().zip(widths) {
+            let px = if w.is_finite() { w.max(0.0) } else { 0.0 };
+            push(
+                prop,
+                CssValue::Dimension {
+                    value: f64::from(px),
+                    unit: Unit::Px,
+                },
+            );
+        }
+    }
+    if let Some(ow) = legacy.outline_width
+        && ow.is_finite()
+    {
+        push(
+            StandardProperty::OutlineStyle,
+            CssValue::Ident("solid".to_owned()),
+        );
+        push(
+            StandardProperty::OutlineWidth,
+            CssValue::Dimension {
+                value: f64::from(ow.max(0.0)),
+                unit: Unit::Px,
+            },
+        );
     }
 }

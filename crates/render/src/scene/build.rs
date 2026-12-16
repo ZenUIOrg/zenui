@@ -205,36 +205,51 @@ pub(super) fn element_layout(
         invalid: state_flag(SnapshotState::Invalid),
         size,
     };
-    let (mut style, mut resolved, mut declared_cursor, legacy_winners) = resolve_style(
-        with_grow(base, top_level),
-        element.id(),
-        element.styles(),
-        element.attrs(),
-        state,
-        env.theme(),
-        env.text_scale_percent(),
-        env.direction(),
-    )?;
+    let (mut style, mut resolved, mut declared_cursor, legacy_winners, legacy_coexistence) =
+        resolve_style(
+            with_grow(base, top_level),
+            element.id(),
+            element.styles(),
+            element.attrs(),
+            state,
+            env.theme(),
+            env.text_scale_percent(),
+            env.direction(),
+        )?;
     let cascade_overlay = apply_cascade_overlay(
         cascade,
         cascade_env,
         element,
         parent_computed,
         legacy_winners,
+        legacy_coexistence,
         calcs,
         &mut style,
         &mut resolved,
         &mut declared_cursor,
     )?;
-    let (cascade_computed, cascade_written, cascade_transform) = match cascade_overlay {
-        Some(res) => (Some(res.computed), res.written, res.cascade_transform),
-        None => (None, WrittenProperties::EMPTY, None),
-    };
+    let (cascade_computed, cascade_written, cascade_reverted, cascade_transform) =
+        match cascade_overlay {
+            Some(res) => (
+                Some(res.computed),
+                res.written,
+                res.reverted_utilities_or_above,
+                res.cascade_transform,
+            ),
+            None => (
+                None,
+                WrittenProperties::EMPTY,
+                WrittenProperties::EMPTY,
+                None,
+            ),
+        };
     // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
-    // 显式高度与溢出声明仍由作者赢；仅统计当前激活的旧声明与级联写入，避免未激活的条件变体误屏蔽默认行数高度。
+    // 显式高度与溢出声明仍由作者赢；仅统计当前激活且未被高优先级 `revert`/`revert-layer` 回退的
+    // 旧声明与级联写入，避免未激活的条件变体或已回退旧类误屏蔽默认行数高度。
     if intrinsic == Intrinsic::TextInput && element.multiline() {
         let declared = |property, cascade_prop| {
-            legacy_winners.contains(property) || cascade_written.contains(cascade_prop)
+            cascade_written.contains(cascade_prop)
+                || (legacy_winners.contains(property) && !cascade_reverted.contains(cascade_prop))
         };
         if !declared(zenui_style::Property::Height, StandardProperty::Height) {
             let resolve_calc = |val: *const (), basis: f32| calcs.resolve(val, basis);

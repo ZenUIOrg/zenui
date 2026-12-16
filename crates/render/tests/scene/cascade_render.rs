@@ -2302,7 +2302,9 @@ fn MixedLegacyBorderOutlineFlexRevertProbe() -> MountResult<MountPlan> {
             </view>
             <view class={legacy_class("border-0")} style="border-style: solid" aria:label="LegacyBorder0StyleSolid" />
             <view class={legacy_class("border-2")} style="border-style: solid" aria:label="LegacyBorder2StyleSolid" />
-            <view class={legacy_class("border")} style="border-style: solid" aria:label="LegacyBorderTopStyleSolid" />
+            <view class={legacy_class("border-t")} style="border-style: solid; width: 20px; height: 20px" aria:label="LegacyBorderTopStyleSolid">
+                <view style="width: 10px; height: 10px" aria:label="LegacyBorderTopInner" />
+            </view>
             <view class={legacy_class("border-2")} style="border-style: none" aria:label="LegacyBorder2StyleNone" />
             <view class={legacy_class("outline-0")} style="outline-style: solid" aria:label="LegacyOutline0StyleSolid" />
             <view class={legacy_class("outline-2")} style="outline-style: solid" aria:label="LegacyOutline2StyleSolid" />
@@ -2355,12 +2357,27 @@ fn mixed_legacy_border_outline_flex_and_revert_precedence_invariants() {
     assert_eq!(b2.border_style(), zenui_style::BorderStyle::Solid);
     assert_eq!(b2.border_width(), Some(2.0));
 
-    let b1_top = scene
+    let b1_top_node = scene
         .node(snap.find_label("LegacyBorderTopStyleSolid").unwrap().id())
-        .unwrap()
-        .resolved_style();
+        .unwrap();
+    let b1_top = b1_top_node.resolved_style();
     assert_eq!(b1_top.border_style(), zenui_style::BorderStyle::Solid);
-    assert_eq!(b1_top.border_width(), Some(1.0));
+    assert_eq!(
+        b1_top.border_width(),
+        None,
+        "border-t with border-style: solid must keep asymmetric [1,0,0,0] borders instead of CSS initial 3px"
+    );
+    let b1_inner = scene
+        .node(snap.find_label("LegacyBorderTopInner").unwrap().id())
+        .unwrap();
+    assert!(
+        (b1_inner.rect().y - b1_top_node.rect().y).abs() < 0.01,
+        "legacy border-t stays out of Taffy layout border (not overridden by CSS initial 3px)"
+    );
+    assert!(
+        (b1_inner.rect().x - b1_top_node.rect().x).abs() < 0.01,
+        "left border must stay 0px (not CSS initial 3px)"
+    );
 
     let b2_none = scene
         .node(snap.find_label("LegacyBorder2StyleNone").unwrap().id())
@@ -2986,4 +3003,498 @@ fn incremental_cascade_delta_with_lifo_slot_reuse_resolves_parent_before_child_f
         s3_fresh.node(child_el.id()).unwrap().cursor()
     );
     assert!((s3.node(child_el.id()).unwrap().resolved_style().opacity() - 0.5).abs() < 0.01);
+}
+
+#[component]
+fn MixedCoexistenceProbe() -> MountResult<MountPlan> {
+    css! {
+        view[data-cc] {
+            color: rgb(255, 0, 0);
+            border-width: 4px;
+            border-style: solid;
+            border-color: currentColor;
+        }
+        view[data-em] {
+            font-size: 24px;
+        }
+    }
+    view! {
+        <view style="width: 300px; height: 300px">
+            <view aria:label="MixedCurrentColor" class={legacy_class("text-muted")} data:cc="" />
+            <view aria:label="MixedEm" class={legacy_class("text-lg")} data:em="" style="width: 2em; height: 10px" />
+            <view aria:label="MixedInlineEm" class={legacy_class("text-lg")} style="font-size: 2em; width: 1em; height: 10px" />
+            <view aria:label="WidthOverLegacySolid" class={legacy_class("border-solid")} style="border-width: 2px; width: 40px; height: 20px">
+                <view aria:label="WidthOverLegacySolidChild" style="width: 10px; height: 10px" />
+            </view>
+            <view aria:label="WidthOverLegacyBorder2" class={legacy_class("border-2")} style="border-width: 4px; border-color: #ff0000; width: 40px; height: 20px">
+                <view aria:label="WidthOverLegacyBorder2Child" style="width: 10px; height: 10px" />
+            </view>
+            <view aria:label="WidthOverLegacyOutline2" class={legacy_class("outline-2")} style="outline-width: 4px" />
+        </view>
+    }
+}
+
+#[test]
+fn mixed_legacy_coexistence_feeds_current_color_em_lh_and_width_only_borders() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <MixedCoexistenceProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let scene = Scene::build_with(&snap, vp(400.0, 400.0), &env, &paths).expect("scene");
+
+    let muted = env
+        .theme()
+        .color(zenui_style::token::ColorToken::MutedForeground)
+        .expect("muted");
+    let cc = scene
+        .node(snap.find_label("MixedCurrentColor").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(cc.text_color(), Some(Color::Literal(muted)));
+    assert_eq!(
+        cc.border_color(),
+        cc.text_color(),
+        "border-color: currentColor must resolve against winning legacy text-muted color"
+    );
+
+    let lg = env
+        .theme()
+        .font_size(zenui_style::token::FontSizeToken::Large)
+        .expect("lg") as f32;
+    let em_node = scene
+        .node(snap.find_label("MixedEm").unwrap().id())
+        .unwrap();
+    assert!((em_node.resolved_style().font_size() - lg).abs() < 0.01);
+    assert!(
+        (em_node.rect().width - 2.0 * lg).abs() < 0.01,
+        "width: 2em must resolve against winning legacy text-lg ({lg}pt), got {}",
+        em_node.rect().width
+    );
+
+    // 校验非 100% 文本缩放下 legacy font-size 只缩放一次。
+    let scaled_env = SceneEnv::default().with_text_scale_percent(150);
+    let scaled_scene =
+        Scene::build_with(&snap, vp(400.0, 400.0), &scaled_env, &paths).expect("scaled");
+    let scaled_em = scaled_scene
+        .node(snap.find_label("MixedEm").unwrap().id())
+        .unwrap();
+    assert!((scaled_em.resolved_style().font_size() - lg * 1.5).abs() < 0.01);
+    assert!((scaled_em.rect().width - 3.0 * lg).abs() < 0.01);
+
+    let inline_em = scene
+        .node(snap.find_label("MixedInlineEm").unwrap().id())
+        .unwrap();
+    assert!(
+        (inline_em.resolved_style().font_size() - 28.0).abs() < 0.01,
+        "inline font-size: 2em must resolve against default parent 14pt, not own legacy text-lg"
+    );
+    assert!((inline_em.rect().width - 28.0).abs() < 0.01);
+
+    let solid_outer = scene
+        .node(snap.find_label("WidthOverLegacySolid").unwrap().id())
+        .unwrap();
+    let solid_inner = scene
+        .node(snap.find_label("WidthOverLegacySolidChild").unwrap().id())
+        .unwrap();
+    assert_eq!(
+        solid_outer.resolved_style().border_style(),
+        zenui_style::BorderStyle::Solid
+    );
+    assert_eq!(solid_outer.resolved_style().border_width(), Some(2.0));
+    assert!((solid_inner.rect().x - solid_outer.rect().x - 2.0).abs() < 0.01);
+
+    let b2_outer = scene
+        .node(snap.find_label("WidthOverLegacyBorder2").unwrap().id())
+        .unwrap();
+    let b2_inner = scene
+        .node(snap.find_label("WidthOverLegacyBorder2Child").unwrap().id())
+        .unwrap();
+    assert_eq!(
+        b2_outer.resolved_style().border_style(),
+        zenui_style::BorderStyle::Solid
+    );
+    assert_eq!(b2_outer.resolved_style().border_width(), Some(4.0));
+    assert_eq!(
+        b2_outer.resolved_style().border_color(),
+        Some(Color::Literal([255, 0, 0, 255]))
+    );
+    assert!((b2_inner.rect().x - b2_outer.rect().x - 4.0).abs() < 0.01);
+
+    let outline2 = scene
+        .node(snap.find_label("WidthOverLegacyOutline2").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert!((outline2.outline_width() - 4.0).abs() < 0.01);
+}
+
+#[component]
+fn ImplicitCurrentColorProbe() -> MountResult<MountPlan> {
+    view! {
+        <view style="width: 200px; height: 200px">
+            <view aria:label="TwBorder" class="text-red-500 border" />
+            <view aria:label="CssOutline" style="outline-width: 1px; outline-style: solid; color: rgb(220, 38, 38)" />
+            <view aria:label="LegacyBareBorder" class={legacy_class("border")} />
+            <view aria:label="LegacyBareOutline" class={legacy_class("outline")} />
+        </view>
+    }
+}
+
+#[test]
+fn cascade_implicit_current_color_populates_border_and_outline_without_affecting_legacy_defaults() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <ImplicitCurrentColorProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(300.0, 300.0)).expect("scene");
+
+    let tw_border = scene
+        .node(snap.find_label("TwBorder").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert!(tw_border.text_color().is_some());
+    assert_eq!(
+        tw_border.border_color(),
+        tw_border.text_color(),
+        "class=\"text-red-500 border\" must resolve implicit border-color to currentColor"
+    );
+
+    let css_outline = scene
+        .node(snap.find_label("CssOutline").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(
+        css_outline.outline_color(),
+        Some(Color::Literal([220, 38, 38, 255])),
+        "cascade outline without explicit outline-color must resolve to currentColor"
+    );
+
+    let legacy_border = scene
+        .node(snap.find_label("LegacyBareBorder").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(
+        legacy_border.border_color(),
+        None,
+        "pure legacy border without cascade color/border must keep palette.border default"
+    );
+
+    let legacy_outline = scene
+        .node(snap.find_label("LegacyBareOutline").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(
+        legacy_outline.outline_color(),
+        None,
+        "pure legacy outline without cascade color/outline must keep palette.ring default"
+    );
+}
+
+#[component]
+fn RevertPropagationAndMultilineProbe() -> MountResult<MountPlan> {
+    css! {
+        view[data-rev-imp] {
+            background-color: revert-layer !important;
+        }
+    }
+    view! {
+        <view style="width: 300px; height: 300px">
+            <view aria:label="CompImpRevertBg" class={legacy_class("bg-danger")} data:rev-imp="" />
+            <view aria:label="RevertedColorParent" style="color: revert">
+                <view aria:label="ImplicitColorChild" />
+                <view aria:label="ExplicitInheritColorChild" style="color: inherit" />
+            </view>
+            <text-input aria:label="PlainMultiline" multiline={true} rows={4} />
+            <text-input aria:label="RevertedHeightMultiline" multiline={true} rows={4} class={legacy_class("h-20")} style="height: revert" />
+        </view>
+    }
+}
+
+#[test]
+fn components_important_revert_layer_reverted_parent_color_and_multiline_revert_height() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime.set_appearance(Appearance::Dark).expect("dark");
+    runtime
+        .mount(|| view! { <RevertPropagationAndMultilineProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 400.0)).expect("scene");
+
+    let rev_bg = scene
+        .node(snap.find_label("CompImpRevertBg").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(
+        rev_bg.background(),
+        Some(Color::Literal([0, 0, 0, 0])),
+        "Components !important revert-layer must revert legacy bg-danger"
+    );
+
+    let parent_c = scene
+        .node(snap.find_label("RevertedColorParent").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .text_color();
+    let implicit_c = scene
+        .node(snap.find_label("ImplicitColorChild").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .text_color();
+    let explicit_c = scene
+        .node(snap.find_label("ExplicitInheritColorChild").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .text_color();
+    assert!(parent_c.is_some());
+    assert_eq!(
+        implicit_c, explicit_c,
+        "child implicitly inheriting parent's reverted color must match explicit color: inherit"
+    );
+    assert_eq!(implicit_c, parent_c);
+
+    let plain_ml = scene
+        .node(snap.find_label("PlainMultiline").unwrap().id())
+        .unwrap()
+        .rect()
+        .height;
+    let rev_ml = scene
+        .node(snap.find_label("RevertedHeightMultiline").unwrap().id())
+        .unwrap()
+        .rect()
+        .height;
+    assert!(
+        (plain_ml - rev_ml).abs() < 0.01,
+        "reverted legacy h-20 on multiline TextInput must restore default rows height ({plain_ml}), got {rev_ml}"
+    );
+}
+
+#[component]
+fn SizeConditionErrorRecoveryProbe() -> MountResult<MountPlan> {
+    css! {
+        .cq-host {
+            container-type: inline-size;
+            width: 400px;
+            height: 100px;
+        }
+        @container (min-width: 100px) {
+            .cq-first {
+                width: 200px;
+                height: 20px;
+            }
+            .cq-second[data-boom="true"] {
+                --d0: 12345678901234567890123456789012;
+                --d1: var(--d0) var(--d0);
+                --d2: var(--d1) var(--d1);
+                --d3: var(--d2) var(--d2);
+                --d4: var(--d3) var(--d3);
+                --d5: var(--d4) var(--d4);
+                --d6: var(--d5) var(--d5);
+                --d7: var(--d6) var(--d6);
+                --d8: var(--d7) var(--d7);
+                --d9: var(--d8) var(--d8);
+                --d10: var(--d9) var(--d9);
+                --d11: var(--d10) var(--d10);
+                --d12: var(--d11) var(--d11);
+                color: var(--d12);
+            }
+        }
+    }
+    let boom = signal(true);
+    view! {
+        <view class="cq-host">
+            <view aria:label="CqFirst" class="cq-first" />
+            <view
+                aria:label="CqSecond"
+                class="cq-second"
+                data:boom={memo(move || if boom.get() { "true".to_owned() } else { "false".to_owned() })}
+            />
+            <button aria:label="FixBoom" on:click={move || boom.set(false)}>"Fix"</button>
+        </view>
+    }
+}
+
+#[test]
+fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_errors() {
+    use zenui_presentation::{
+        NodeId, NodeRef, PresentationDelta, PresentationSnapshot, SnapshotAttr, SnapshotElement,
+        SnapshotNode, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::StyleList;
+
+    let mk_id = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
+
+    // 路径 A：`try_apply` 移除被删节点后因 tag 变化回退 `Ok(None)`，随后全量重建失败；
+    // 缓存必须被清空，后续重绘 `S1` 不得丢失已删节点。
+    let mut cache_a = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let el_a = SnapshotElement::new(
+        mk_id(2),
+        "view",
+        Vec::new(),
+        StyleList::empty(),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    );
+    let el_b_v1 = SnapshotElement::new(
+        mk_id(3),
+        "view",
+        Vec::new(),
+        StyleList::empty(),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    );
+    let root_v1 = SnapshotElement::new(
+        mk_id(1),
+        "view",
+        Vec::new(),
+        StyleList::empty(),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Element(el_a), SnapshotNode::Element(el_b_v1)],
+    );
+    let snap1 = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(root_v1)],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+
+    let s1 =
+        Scene::build_cached_with_delta(&snap1, None, vp(300.0, 200.0), &env, &paths, &mut cache_a)
+            .expect("s1");
+    assert!(s1.node(mk_id(2)).is_some());
+
+    let el_b_v2_bad = SnapshotElement::new(
+        mk_id(3),
+        "button",
+        vec![SnapshotAttr::new(
+            "slide-from",
+            SnapshotValue::Text(String::from("bogus")),
+        )],
+        StyleList::empty(),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    );
+    let root_v2 = SnapshotElement::new(
+        mk_id(1),
+        "view",
+        Vec::new(),
+        StyleList::empty(),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Element(el_b_v2_bad)],
+    );
+    let snap2 = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(root_v2)],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        2,
+    );
+    let delta12 = PresentationDelta::between(&snap1, &snap2).expect("contiguous delta");
+    assert!(
+        Scene::build_cached_with_delta(
+            &snap2,
+            Some(&delta12),
+            vp(300.0, 200.0),
+            &env,
+            &paths,
+            &mut cache_a,
+        )
+        .is_err(),
+        "invalid S2 must fail full rebuild after try_apply Ok(None)"
+    );
+    let s1_again =
+        Scene::build_cached_with_delta(&snap1, None, vp(300.0, 200.0), &env, &paths, &mut cache_a)
+            .expect("s1 rebuild after failed fallback");
+    assert!(
+        s1_again.node(mk_id(2)).is_some(),
+        "cache must not retain post-removal corrupted RetainedLayout after Ok(None) fallback failure"
+    );
+
+    // 路径 B：`resolve_size_conditions` 中途失败后必须丢弃半更新缓存，修复后 `CqFirst` 宽度正确为 200px。
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <SizeConditionErrorRecoveryProbe /> })
+        .expect("mount cq");
+    let mut cache_b = SceneCache::new();
+    let u0 = runtime.presentation_update().expect("u0");
+    assert!(
+        Scene::build_cached_with_delta(
+            u0.snapshot(),
+            u0.delta(),
+            vp(500.0, 300.0),
+            &env,
+            &paths,
+            &mut cache_b,
+        )
+        .is_err(),
+        "mid-loop @container expansion overflow must fail resolve_size_conditions"
+    );
+    runtime.click_label("FixBoom").expect("fix boom");
+    let u1 = runtime.presentation_update().expect("u1");
+    let recovered = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(500.0, 300.0),
+        &env,
+        &paths,
+        &mut cache_b,
+    )
+    .expect("recovered scene after fixing @container error");
+    let cq_first = recovered
+        .node(u1.snapshot().find_label("CqFirst").unwrap().id())
+        .unwrap();
+    assert!(
+        (cq_first.rect().width - 200.0).abs() < 0.01,
+        "CqFirst must be laid out at 200px after cache discard, got {}",
+        cq_first.rect().width
+    );
+}
+
+#[component]
+fn CancellingTransformVisibilityProbe() -> MountResult<MountPlan> {
+    view! {
+        <view style="width: 100px; height: 100px; transform: translateX(200px); overflow: hidden">
+            <view style="position: absolute; left: 200px; top: 0px; width: 100px; height: 100px; transform: translateX(-200px)">
+                <view aria:label="CancelledDescendant" style="width: 100px; height: 100px; background-color: #ff0000">
+                    <text aria:label="CancelledText">"Visible"</text>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn cancelling_ancestor_transforms_preserve_non_transformed_descendant_and_text_visibility() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <CancellingTransformVisibilityProbe /> })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 200.0)).expect("scene");
+
+    let desc_id = snap.find_label("CancelledDescendant").unwrap().id();
+    let text_id = snap.find_label("CancelledText").unwrap().id();
+    assert!(
+        scene.visible_elements().any(|n| n.id() == desc_id),
+        "non-transformed descendant under cancelling ancestor transforms must stay visible"
+    );
+    let text_node = scene.node(text_id).expect("text node");
+    assert!(
+        scene.visible_elements().any(|n| n.id() == text_id),
+        "text container under cancelling ancestor transforms must stay visible"
+    );
+    assert!(
+        !text_node.text().is_empty(),
+        "text leaf under cancelling ancestor transforms must not be skipped during shaping"
+    );
 }
