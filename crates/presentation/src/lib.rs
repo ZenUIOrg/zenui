@@ -62,6 +62,7 @@ pub(crate) struct SnapshotRoot {
     pub(crate) focus: Option<NodeId>,
     pub(crate) appearance: Appearance,
     pub(crate) row_bands: Vec<SnapshotRowBand>,
+    pub(crate) row_band_rows: Vec<Arc<[SnapshotMountedRow]>>,
     pub(crate) revision: u64,
 }
 
@@ -72,6 +73,7 @@ impl PartialEq for SnapshotRoot {
             && self.focus == other.focus
             && self.appearance == other.appearance
             && self.row_bands == other.row_bands
+            && self.row_band_rows == other.row_band_rows
     }
 }
 
@@ -89,11 +91,12 @@ pub struct PresentationSnapshot {
 
 /// 一个窗口化 `For` 的行带元数据；宿主据此把容器滚动偏移换算成行窗口。
 ///
-/// `top` 是行带起点处的 spacer 元素，`container` 是按基础声明推导的滚动
-/// 容器（尺寸条件可以按环境设置溢出，运行时无法求值；场景发布的
-/// `SceneRowBand` 按解析后的样式重新解析容器），`first_row` 是当前已挂载的
-/// 起始行，`total_rows` 是完整行数。行高是已声明的外层行槽高度；几何在场景
-/// 构建时才解析成逻辑点。
+/// `top` 与 `bottom` 分别是行带起点与终点处的 spacer 元素，`container` 是按基础声明
+/// 推导的滚动容器（尺寸条件可以按环境设置溢出，运行时无法求值；场景发布的
+/// `SceneRowBand` 按解析后的样式重新解析容器），`first_row` 是当前窗口的起始行，
+/// `mounted_rows` 是当前窗口内实际已挂载的行数，`total_rows` 是完整行数。逐行的精确
+/// 逻辑下标与直接根元素数通过 [`PresentationSnapshot::row_band_mounted_rows`] 读取。
+/// 行高是已声明的外层行槽高度；几何在场景构建时才解析成逻辑点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotRowBand {
     pub(crate) key: u64,
@@ -176,6 +179,34 @@ impl SnapshotRowBand {
     }
 }
 
+/// 窗口化 `For` 中单个已挂载行的 0-based 逻辑行下标与直接根元素数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SnapshotMountedRow {
+    pub(crate) row_index: usize,
+    pub(crate) element_count: usize,
+}
+
+impl SnapshotMountedRow {
+    /// runtime 专用：构造单个已挂载行的逻辑位置与直接根元素数记录。
+    #[doc(hidden)]
+    pub const fn new(row_index: usize, element_count: usize) -> Self {
+        Self {
+            row_index,
+            element_count,
+        }
+    }
+
+    /// 本行在完整行集中的 0-based 逻辑行下标。
+    pub const fn row_index(self) -> usize {
+        self.row_index
+    }
+
+    /// 本行直接贡献到父元素快照子序列中的元素节点数（不含纯文本节点）。
+    pub const fn element_count(self) -> usize {
+        self.element_count
+    }
+}
+
 impl PresentationSnapshot {
     /// runtime 专用：发布一次已提交树的完整呈现数据。
     #[doc(hidden)]
@@ -192,8 +223,29 @@ impl PresentationSnapshot {
                 focus,
                 appearance,
                 row_bands,
+                row_band_rows: Vec::new(),
                 revision,
             }),
+        }
+    }
+
+    /// runtime 专用：为快照附加各窗口化 `For` 行带的逐行逻辑下标与直接根元素数。
+    #[doc(hidden)]
+    pub fn with_row_band_rows(self, row_band_rows: Vec<Arc<[SnapshotMountedRow]>>) -> Self {
+        let mut root = match Arc::try_unwrap(self.root) {
+            Ok(root) => root,
+            Err(shared) => SnapshotRoot {
+                roots: shared.roots.clone(),
+                focus: shared.focus,
+                appearance: shared.appearance,
+                row_bands: shared.row_bands.clone(),
+                row_band_rows: shared.row_band_rows.clone(),
+                revision: shared.revision,
+            },
+        };
+        root.row_band_rows = row_band_rows;
+        Self {
+            root: Arc::new(root),
         }
     }
 
@@ -233,6 +285,23 @@ impl PresentationSnapshot {
     /// 窗口化 `For` 的行带，保持挂载顺序；没有窗口化 `For` 时为空。
     pub fn row_bands(&self) -> &[SnapshotRowBand] {
         &self.root.row_bands
+    }
+
+    /// 按行带下标读取该窗口化 `For` 的逐行逻辑下标与直接根元素数；未提供时为 `None`。
+    pub fn row_band_mounted_rows(&self, band_index: usize) -> Option<&[SnapshotMountedRow]> {
+        self.root.row_band_rows.get(band_index).map(Arc::as_ref)
+    }
+
+    /// runtime 专用：O(1) 共享复制逐行元数据表供未变帧复用。
+    #[doc(hidden)]
+    pub fn row_band_rows_cloned(&self) -> Vec<Arc<[SnapshotMountedRow]>> {
+        self.root.row_band_rows.clone()
+    }
+
+    /// 比较两份快照的全部行带元数据及逐行逻辑下标/元素计数是否完全一致。
+    pub fn row_bands_eq(&self, other: &Self) -> bool {
+        self.root.row_bands == other.root.row_bands
+            && self.root.row_band_rows == other.root.row_band_rows
     }
 
     /// 先序遍历全部已提交元素。
@@ -478,7 +547,7 @@ impl PresentationDelta {
             layout_roots,
             focus_changed: previous.focus() != current.focus(),
             appearance_changed: previous.appearance() != current.appearance(),
-            row_bands_changed: previous.row_bands() != current.row_bands(),
+            row_bands_changed: !previous.row_bands_eq(current),
         })
     }
 }

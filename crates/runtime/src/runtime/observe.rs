@@ -870,7 +870,8 @@ pub(super) fn collect_committed_presentation(
                 // 未窗口化 For 的这两个字段不在快照里；静态行集里从未挂载
                 // 的已删除行消失只改变 `total_rows`。`window_count` 只是
                 // 宿主请求的跨度，快照不暴露、也不标脏，同样不能进入指纹。
-                if for_node.host_row_band().is_some() {
+                let has_row_band = for_node.host_row_band().is_some();
+                if has_row_band {
                     for_node.first_row.hash(structure);
                     for_node.total_rows.hash(structure);
                 }
@@ -884,6 +885,9 @@ pub(super) fn collect_committed_presentation(
                 for key in &for_node.order {
                     key.hash(structure);
                     if let Some(item) = for_node.items.get(key) {
+                        if has_row_band {
+                            item.row_index.hash(structure);
+                        }
                         collect_committed_presentation(
                             state,
                             &item.children,
@@ -1107,68 +1111,11 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
     }
 }
 
-/// 收集窗口化 For 的行带元数据；窗口外行没有节点，几何全靠这条记录定位。
-///
-/// `container` 是正在遍历的子树最近的垂直裁剪祖先元素。这里只读基础 class
-/// 声明：状态变体只能设置绘制属性，宏与场景两侧都会拒绝；尺寸条件可以设置
-/// 溢出，但运行时没有视口或容器尺寸，无法在这里求值。场景的 `SceneRowBand`
-/// 按实际解析后的样式重新解析容器，场景几何才是权威。
-pub(super) fn collect_row_bands(
-    state: &State,
-    nodes: &[MountedNode],
-    container: Option<NodeId>,
-    out: &mut Vec<SnapshotRowBand>,
-) {
-    for node in nodes {
-        match node {
-            MountedNode::Text(_) => {}
-            MountedNode::Element(element) => {
-                let id = state.elements[*element].id;
-                let container = if element_clips_vertically(state, *element) {
-                    Some(id)
-                } else {
-                    container
-                };
-                collect_row_bands(state, &state.elements[*element].children, container, out);
-            }
-            MountedNode::Component(id) => {
-                collect_row_bands(state, &state.components[*id].children, container, out);
-            }
-            MountedNode::Show(payload) => {
-                let show = state.nodes.show(*payload);
-                if let Some(branch) = &show.active {
-                    collect_row_bands(state, &branch.children, container, out);
-                }
-            }
-            MountedNode::For(payload) => {
-                let for_node = state.nodes.for_node(*payload);
-                if let Some((row_height, top, bottom)) = for_node.host_row_band() {
-                    out.push(SnapshotRowBand::new(
-                        for_node.band,
-                        state.elements[top].id,
-                        state.elements[bottom].id,
-                        container,
-                        row_height,
-                        for_node.first_row,
-                        for_node.order.len(),
-                        for_node.total_rows,
-                    ));
-                }
-                for key in &for_node.order {
-                    if let Some(item) = for_node.items.get(key) {
-                        collect_row_bands(state, &item.children, container, out);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// 元素按声明溢出是否在垂直轴上裁剪。
 ///
 /// 任一轴非 `visible` 时两轴都生效（`visible` 轴按 CSS 规则变成 `auto`），
 /// 因此垂直裁剪等价于“至少一个轴不是 `visible`”。
-fn element_clips_vertically(state: &State, element: usize) -> bool {
+pub(super) fn element_clips_vertically(state: &State, element: usize) -> bool {
     let mut overflow_x = zenui_style::Overflow::Visible;
     let mut overflow_y = zenui_style::Overflow::Visible;
     let mut legacy_has_ox = false;

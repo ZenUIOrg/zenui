@@ -1466,3 +1466,30 @@ fn a_container_publishes_scroll_once_its_content_outgrows_the_viewport() {
         "the grown container reports vertical scrollability"
     );
 }
+
+#[test]
+fn adopt_container_offsets_eviction_bumps_env_generation() {
+    let mut host = growing_host();
+    let scene = host.scene(MAIN).expect("rendered scene").clone();
+    let stale_node = scene.elements()[0].id();
+    let window = host.windows.get_mut(MAIN).expect("main window");
+    window
+        .container_offsets
+        .insert(stale_node, ScrollOffset::new(0, 48));
+    let gen_before = window.env_generation;
+
+    super::super::scroll::adopt_container_offsets(window, &scene);
+    assert!(
+        window.container_offsets.is_empty(),
+        "stale container entry not in scene.scroll_containers() must be evicted"
+    );
+    assert_eq!(
+        window.env_generation,
+        gen_before + 1,
+        "evicting a stale container offset must bump env_generation"
+    );
+
+    // 再次调用无变化时不得虚增 env_generation。
+    super::super::scroll::adopt_container_offsets(window, &scene);
+    assert_eq!(window.env_generation, gen_before + 1);
+}

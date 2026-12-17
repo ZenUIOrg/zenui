@@ -21,7 +21,7 @@ use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 use super::computed::Inherited;
 use super::decl_validate::is_valid_full_cascade_decl;
 use super::deps::{
-    MatchDepRecorder, RelationDeps, RuleRelationPlan, complex_static_subject_may_match,
+    MatchDepRecorder, RelationDeps, RuleRelationPlan, StagedRelationCompounds,
     selector_list_static_subject_may_match,
 };
 use super::facts::{Environment, Facts, NodeFacts};
@@ -31,7 +31,7 @@ use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
 };
 use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
-use super::relation::RelationCapacityError;
+use super::relation::{CompoundId, RelationCapacityError};
 use super::resolve::RawCandidate;
 use super::value::{Decl, DeclInternError};
 use super::{Importance, Origin};
@@ -725,12 +725,14 @@ impl CompiledSheet {
         for rule in &self.data.rules {
             if rule.match_subject_directly {
                 out.union_with(&rule.plan.deps);
-            } else if let Some(branches) = rule.plan.branch_deps.as_deref() {
-                for (complex, branch_dep) in rule.selector.selectors.iter().zip(branches.iter()) {
-                    if complex_static_subject_may_match(complex, node, class_index) {
-                        out.union_with(branch_dep);
-                    }
-                }
+            } else if rule.plan.has_filterable_subbranches {
+                rule.plan.collect_effective_deps_for_node(
+                    &rule.selector,
+                    &rule.conditions,
+                    node,
+                    class_index,
+                    &mut out,
+                );
             } else if selector_list_static_subject_may_match(&rule.selector, node, class_index) {
                 out.union_with(&rule.plan.deps);
             }
@@ -960,6 +962,8 @@ pub struct SheetBuilder {
     allow_lowered_selectors: bool,
     ignore_unknown_standard_props: bool,
     pending_rules: Vec<(u32, u32, CompiledRule)>,
+    staged_relations: StagedRelationCompounds,
+    committed_relation_ids: Vec<CompoundId>,
     properties: Vec<CompiledPropertyRule>,
     latest_unlayered_prop_slot: HashMap<CustomPropId, usize>,
     keyframes: Vec<KeyframesDef>,
@@ -987,6 +991,8 @@ impl SheetBuilder {
             allow_lowered_selectors: false,
             ignore_unknown_standard_props: is_full,
             pending_rules: Vec::new(),
+            staged_relations: StagedRelationCompounds::default(),
+            committed_relation_ids: Vec::new(),
             properties: Vec::new(),
             latest_unlayered_prop_slot: HashMap::new(),
             keyframes: Vec::new(),

@@ -1228,9 +1228,13 @@ impl Runtime {
         for (id, item) in fresh {
             for_node.items.insert(id, item);
         }
+        let mut row_indices_changed = false;
         for (id, index) in row_indices {
-            if let Some(item) = for_node.items.get_mut(&id) {
+            if let Some(item) = for_node.items.get_mut(&id)
+                && item.row_index != index
+            {
                 item.row_index = index;
+                row_indices_changed = true;
             }
         }
         for_node.order = order;
@@ -1241,7 +1245,8 @@ impl Runtime {
         // 静态行集里从未挂载的已删除行消失不能提交新 revision。
         let row_band = for_node.host_row_band().is_some();
         let structural_changed = previous_order != for_node.order
-            || (row_band && (previous_first != first || previous_total != total))
+            || (row_band
+                && (previous_first != first || previous_total != total || row_indices_changed))
             || (!had_spacers && for_node.spacers.is_some());
         if structural_changed {
             let node = for_node.node;

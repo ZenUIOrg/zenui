@@ -616,14 +616,15 @@ fn match_simple_in_tree(
                     && child_position(tree, node_id).is_some_and(|(_, total)| total == 1)
             }
             PseudoClass::FirstOfType => {
-                ctx.take_step() && type_position(tree, node_id).is_some_and(|(idx, _)| idx == 1)
+                ctx.take_step() && type_index_from_start(tree, node_id) == Some(1)
             }
             PseudoClass::LastOfType => {
-                ctx.take_step()
-                    && type_position(tree, node_id).is_some_and(|(idx, total)| idx == total)
+                ctx.take_step() && type_index_from_end(tree, node_id) == Some(1)
             }
             PseudoClass::OnlyOfType => {
-                ctx.take_step() && type_position(tree, node_id).is_some_and(|(_, total)| total == 1)
+                ctx.take_step()
+                    && type_index_from_start(tree, node_id) == Some(1)
+                    && type_index_from_end(tree, node_id) == Some(1)
             }
             PseudoClass::NthChild(ab) => {
                 ctx.take_step()
@@ -642,12 +643,11 @@ fn match_simple_in_tree(
                 .is_some_and(|(idx, total)| ab.matches(total - idx + 1)),
             PseudoClass::NthOfType(ab) => {
                 ctx.take_step()
-                    && type_position(tree, node_id).is_some_and(|(idx, _)| ab.matches(idx))
+                    && type_index_from_start(tree, node_id).is_some_and(|idx| ab.matches(idx))
             }
             PseudoClass::NthLastOfType(ab) => {
                 ctx.take_step()
-                    && type_position(tree, node_id)
-                        .is_some_and(|(idx, total)| ab.matches(total - idx + 1))
+                    && type_index_from_end(tree, node_id).is_some_and(|idx| ab.matches(idx))
             }
             PseudoClass::Root => {
                 t_node.parent.is_none() || node.states.contains(PseudoStateFlags::ROOT)
@@ -1195,15 +1195,22 @@ fn filtered_child_position(
     (idx > 0).then_some((idx, total))
 }
 
-fn type_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {
-    if let Some(of_type) = tree
-        .tree_node(node_id)
-        .and_then(|tn| tn.logical_position)
-        .and_then(|pos| pos.of_type)
-    {
-        return Some(of_type);
+/// 返回节点自起端起的 1-based 同标签顺位；存在逻辑位置覆盖时绝不回退物理挂载窗口序号。
+fn type_index_from_start(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
+    if let Some(pos) = tree.tree_node(node_id).and_then(|tn| tn.logical_position) {
+        return pos.of_type_from_start;
     }
-    tree.tree_index().type_position(node_id)
+    tree.tree_index().type_position(node_id).map(|(idx, _)| idx)
+}
+
+/// 返回节点自末端起的 1-based 同标签倒序位；存在逻辑位置覆盖时绝不回退物理挂载窗口序号。
+fn type_index_from_end(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
+    if let Some(pos) = tree.tree_node(node_id).and_then(|tn| tn.logical_position) {
+        return pos.of_type_from_end;
+    }
+    tree.tree_index()
+        .type_position(node_id)
+        .map(|(idx, total)| total - idx + 1)
 }
 
 pub(crate) fn pseudo_state_flag(pc: &PseudoClass) -> Option<PseudoStateFlags> {

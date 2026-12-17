@@ -611,7 +611,7 @@ impl RetainedLayout {
                     .copied()
                     .ne(el.children().map(SnapshotNode::key))
         });
-        let row_bands_changed = self.snapshot.row_bands() != snapshot.row_bands();
+        let row_bands_changed = !self.snapshot.row_bands_eq(snapshot);
 
         if was_cascade_active
             && snapshot_has_cascade

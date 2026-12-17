@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotRowBand, SnapshotState, SnapshotValue,
+    SnapshotMountedRow, SnapshotNode, SnapshotRowBand, SnapshotState, SnapshotValue,
 };
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedStyle, ContainerTypeFact,
@@ -141,7 +141,7 @@ impl RetainedCascadeTree {
             }
         }
         if !snapshot.row_bands().is_empty() {
-            apply_windowed_row_bands(&mut tree, snapshot.row_bands(), &id_to_node, &root_nodes);
+            apply_windowed_row_bands(&mut tree, snapshot, &id_to_node, &root_nodes);
         }
         let len = tree.len();
         let mut node_deps: Vec<RelationDeps> = Vec::with_capacity(len);
@@ -1059,21 +1059,22 @@ fn legacy_interaction_deps(element: &SnapshotElement) -> (PseudoStateFlags, bool
 
 /// 将快照中的全部窗口化 `For` 行带应用到 [`ElementTree`]：
 /// - 将上下 spacer 标记为合成占位节点（摘出兄弟链与 `:empty`/`:nth-*` 计数）；
-/// - 在存在未挂载行的窗口边界截断兄弟链并分段，阻止 `+`/`~`/`peer-*`/`:has(+)`/`:has(~)` 跨断档误匹配；
-/// - 为同父容器内的已挂载行及混排静态兄弟写入真实逻辑 `(1-based, total, of_type)` 序号。
+/// - 在未挂载窗口边界及已删除/跳过行断档处截断兄弟链并分段，阻止 `+`/`~`/`peer-*`/`:has(+)`/`:has(~)` 跨断档误匹配；
+/// - 为同父容器内的已挂载行及混排静态兄弟写入真实逻辑 `(1-based, total)` 与有向 `:*-of-type` 序号
+///   （仅在无断档侧提供精确值，绝不跨未挂载行外推标签或泄漏物理窗口位置）。
 fn apply_windowed_row_bands(
     tree: &mut ElementTree,
-    bands: &[SnapshotRowBand],
+    snapshot: &PresentationSnapshot,
     id_to_node: &HashMap<NodeId, CascadeNodeId>,
     root_nodes: &[CascadeNodeId],
 ) {
-    let mut top_to_band: HashMap<CascadeNodeId, SnapshotRowBand> = HashMap::new();
+    let mut top_to_band: HashMap<CascadeNodeId, (usize, SnapshotRowBand)> = HashMap::new();
     let mut parents: Vec<Option<CascadeNodeId>> = Vec::new();
-    for &band in bands {
+    for (band_idx, &band) in snapshot.row_bands().iter().enumerate() {
         let Some(&top_nid) = id_to_node.get(&band.top()) else {
             continue;
         };
-        top_to_band.insert(top_nid, band);
+        top_to_band.insert(top_nid, (band_idx, band));
         let parent = tree.parent(top_nid);
         if !parents.contains(&parent) {
             parents.push(parent);
@@ -1084,7 +1085,7 @@ fn apply_windowed_row_bands(
             Some(p) => tree.children(p).to_vec(),
             None => root_nodes.to_vec(),
         };
-        apply_bands_in_sibling_list(tree, &children, &top_to_band, id_to_node);
+        apply_bands_in_sibling_list(tree, snapshot, &children, &top_to_band, id_to_node);
     }
 }
 
@@ -1094,65 +1095,101 @@ enum SiblingSegment {
         top: CascadeNodeId,
         bottom: CascadeNodeId,
         mounted: Vec<CascadeNodeId>,
-        band: SnapshotRowBand,
-        stride: usize,
+        mounted_rows: Vec<SnapshotMountedRow>,
+        total_rows: usize,
+        uniform_stride: Option<usize>,
         logical_total: usize,
-        uniform_tag: Option<String>,
     },
+}
+
+fn next_of_type_index(
+    tree: &ElementTree,
+    nid: CascadeNodeId,
+    seen_gap: bool,
+    counts: &mut HashMap<String, usize>,
+) -> Option<usize> {
+    if seen_gap {
+        return None;
+    }
+    let tag = tree
+        .node(nid)
+        .map(|f| f.tag.to_ascii_lowercase())
+        .unwrap_or_default();
+    let entry = counts.entry(tag).or_insert(0);
+    *entry += 1;
+    Some(*entry)
 }
 
 fn apply_bands_in_sibling_list(
     tree: &mut ElementTree,
+    snapshot: &PresentationSnapshot,
     children: &[CascadeNodeId],
-    top_to_band: &HashMap<CascadeNodeId, SnapshotRowBand>,
+    top_to_band: &HashMap<CascadeNodeId, (usize, SnapshotRowBand)>,
     id_to_node: &HashMap<NodeId, CascadeNodeId>,
 ) {
     let mut segments: Vec<SiblingSegment> = Vec::new();
     let mut i = 0usize;
     while i < children.len() {
         let cid = children[i];
-        if let Some(&band) = top_to_band.get(&cid)
+        if let Some(&(band_idx, band)) = top_to_band.get(&cid)
             && let Some(&bot_nid) = id_to_node.get(&band.bottom())
             && let Some(rel_end) = children[i + 1..].iter().position(|&n| n == bot_nid)
         {
             let bot_idx = i + 1 + rel_end;
             let mounted = children[i + 1..bot_idx].to_vec();
-            let (stride, logical_total) = if band.mounted_rows() > 0
-                && !mounted.is_empty()
-                && mounted.len().is_multiple_of(band.mounted_rows())
+            let mounted_rows: Vec<SnapshotMountedRow> = match snapshot
+                .row_band_mounted_rows(band_idx)
             {
-                let s = mounted.len() / band.mounted_rows();
-                (s, band.total_rows().saturating_mul(s))
-            } else {
-                (
-                    1,
-                    band.total_rows()
-                        .max(band.first_row().saturating_add(mounted.len())),
-                )
-            };
-            let uniform_tag = if mounted.is_empty() {
-                None
-            } else {
-                let first_tag = tree.node(mounted[0]).map(|f| f.tag.to_ascii_lowercase());
-                if let Some(ref tag) = first_tag
-                    && mounted.iter().all(|&m| {
-                        tree.node(m)
-                            .is_some_and(|f| f.tag.eq_ignore_ascii_case(tag))
-                    })
+                Some(rows)
+                    if rows.len() == band.mounted_rows()
+                        && rows.iter().map(|r| r.element_count()).sum::<usize>()
+                            == mounted.len()
+                        && rows.windows(2).all(|w| w[0].row_index() < w[1].row_index())
+                        && rows
+                            .last()
+                            .is_none_or(|r| r.row_index() < band.total_rows()) =>
                 {
-                    first_tag
-                } else {
-                    None
+                    rows.to_vec()
                 }
+                _ => {
+                    if band.mounted_rows() > 0
+                        && !mounted.is_empty()
+                        && mounted.len().is_multiple_of(band.mounted_rows())
+                    {
+                        let s = mounted.len() / band.mounted_rows();
+                        (0..band.mounted_rows())
+                            .map(|k| SnapshotMountedRow::new(band.first_row().saturating_add(k), s))
+                            .collect()
+                    } else {
+                        (0..mounted.len())
+                            .map(|k| SnapshotMountedRow::new(band.first_row().saturating_add(k), 1))
+                            .collect()
+                    }
+                }
+            };
+            let uniform_stride = mounted_rows
+                .first()
+                .map(|r| r.element_count())
+                .filter(|&s| s > 0 && mounted_rows.iter().all(|r| r.element_count() == s));
+            let total_rows = band.total_rows().max(
+                mounted_rows
+                    .last()
+                    .map_or(0, |r| r.row_index().saturating_add(1)),
+            );
+            let logical_total = if let Some(s) = uniform_stride {
+                total_rows.saturating_mul(s)
+            } else {
+                let unmounted_slots = total_rows.saturating_sub(mounted_rows.len());
+                mounted.len().saturating_add(unmounted_slots)
             };
             segments.push(SiblingSegment::Band {
                 top: cid,
                 bottom: bot_nid,
                 mounted,
-                band,
-                stride,
+                mounted_rows,
+                total_rows,
+                uniform_stride,
                 logical_total,
-                uniform_tag,
             });
             i = bot_idx + 1;
             continue;
@@ -1161,41 +1198,31 @@ fn apply_bands_in_sibling_list(
         i += 1;
     }
 
-    // 第一遍：标记全部合成 spacer，统计父级逻辑总长度与各标签总数（若遇异构行带则该标签禁用 of-type 覆盖）。
+    // 第一遍：标记全部合成 spacer 并汇总父级逻辑子元素总数。
     let mut total_logical = 0usize;
-    let mut tag_totals: HashMap<String, usize> = HashMap::new();
-    let mut has_non_uniform_band = false;
     for seg in &segments {
         match seg {
-            SiblingSegment::Static(nid) => {
-                total_logical += 1;
-                if let Some(tag) = tree.node(*nid).map(|f| f.tag.to_ascii_lowercase()) {
-                    *tag_totals.entry(tag).or_insert(0) += 1;
-                }
-            }
+            SiblingSegment::Static(_) => total_logical += 1,
             SiblingSegment::Band {
                 top,
                 bottom,
                 logical_total,
-                uniform_tag,
                 ..
             } => {
                 tree.set_synthetic_spacer(*top);
                 tree.set_synthetic_spacer(*bottom);
                 total_logical += *logical_total;
-                if let Some(tag) = uniform_tag {
-                    *tag_totals.entry(tag.clone()).or_insert(0) += *logical_total;
-                } else if *logical_total > 0 {
-                    has_non_uniform_band = true;
-                }
             }
         }
     }
 
-    // 第二遍：在未挂载断档处截断兄弟链，并写入全部作者子节点的逻辑 `(1-based, total, of_type)`。
+    // 第二遍（正向）：在每一处未挂载或跳过行断档后截断兄弟链，并计算精确 `index_1based` 与 `of_type_from_start`。
     let mut pos_0based = 0usize;
-    let mut tag_seen: HashMap<String, usize> = HashMap::new();
     let mut pending_break = false;
+    let mut seen_gap_before = false;
+    let mut tag_from_start: HashMap<String, usize> = HashMap::new();
+    let mut forward_entries: Vec<(CascadeNodeId, usize, Option<usize>)> = Vec::new();
+
     for seg in &segments {
         match seg {
             SiblingSegment::Static(nid) => {
@@ -1204,77 +1231,151 @@ fn apply_bands_in_sibling_list(
                     pending_break = false;
                 }
                 pos_0based += 1;
-                let of_type = if has_non_uniform_band {
-                    None
-                } else {
-                    tree.node(*nid).map(|f| {
-                        let tag = f.tag.to_ascii_lowercase();
-                        let total = tag_totals.get(&tag).copied().unwrap_or(1);
-                        let entry = tag_seen.entry(tag).or_insert(0);
-                        *entry += 1;
-                        (*entry, total)
-                    })
-                };
-                tree.set_logical_sibling_position(
-                    *nid,
-                    LogicalSiblingPosition {
-                        index_1based: pos_0based,
-                        total: total_logical,
-                        of_type,
-                    },
-                );
+                let of_type_from_start =
+                    next_of_type_index(tree, *nid, seen_gap_before, &mut tag_from_start);
+                forward_entries.push((*nid, pos_0based, of_type_from_start));
             }
             SiblingSegment::Band {
                 mounted,
-                band,
-                stride,
+                mounted_rows,
+                total_rows,
+                uniform_stride,
                 logical_total,
-                uniform_tag,
                 ..
             } => {
-                let unmounted_before = band.first_row() > 0;
-                let unmounted_after =
-                    band.first_row().saturating_add(band.mounted_rows()) < band.total_rows();
-                if (pending_break || unmounted_before)
-                    && let Some(&first_mounted) = mounted.first()
-                {
-                    tree.break_sibling_chain_before(first_mounted);
-                    pending_break = false;
-                } else if mounted.is_empty() && *logical_total > 0 {
-                    pending_break = true;
-                }
-
-                let offset = band.first_row().saturating_mul(*stride);
-                let type_base = if !has_non_uniform_band && let Some(tag) = uniform_tag {
-                    let base = tag_seen.get(tag).copied().unwrap_or(0);
-                    let total = tag_totals.get(tag).copied().unwrap_or(*logical_total);
-                    Some((base, total))
+                if mounted_rows.is_empty() {
+                    if *total_rows > 0 {
+                        pending_break = true;
+                        seen_gap_before = true;
+                    }
                 } else {
-                    None
-                };
-
-                for (k, &nid) in mounted.iter().enumerate() {
-                    let logical_1based = pos_0based + offset + k + 1;
-                    let of_type = type_base.map(|(base, total)| (base + offset + k + 1, total));
-                    tree.set_logical_sibling_position(
-                        nid,
-                        LogicalSiblingPosition {
-                            index_1based: logical_1based,
-                            total: total_logical,
-                            of_type,
-                        },
-                    );
+                    let mut elem_cursor = 0usize;
+                    let mut elements_before = 0usize;
+                    for (row_pos, row) in mounted_rows.iter().enumerate() {
+                        let gap_before_row = if row_pos == 0 {
+                            row.row_index() > 0
+                        } else {
+                            row.row_index()
+                                != mounted_rows[row_pos - 1].row_index().saturating_add(1)
+                        };
+                        if gap_before_row {
+                            pending_break = true;
+                            seen_gap_before = true;
+                        }
+                        let row_offset = if let Some(s) = uniform_stride {
+                            row.row_index().saturating_mul(*s)
+                        } else {
+                            row.row_index()
+                                .saturating_sub(row_pos)
+                                .saturating_add(elements_before)
+                        };
+                        let count = row.element_count();
+                        for j in 0..count {
+                            let nid = mounted[elem_cursor + j];
+                            if pending_break {
+                                tree.break_sibling_chain_before(nid);
+                                pending_break = false;
+                            }
+                            let of_type_from_start =
+                                next_of_type_index(tree, nid, seen_gap_before, &mut tag_from_start);
+                            forward_entries.push((
+                                nid,
+                                pos_0based + row_offset + j + 1,
+                                of_type_from_start,
+                            ));
+                        }
+                        elem_cursor += count;
+                        elements_before += count;
+                    }
+                    if mounted_rows
+                        .last()
+                        .is_some_and(|last| last.row_index().saturating_add(1) < *total_rows)
+                    {
+                        pending_break = true;
+                        seen_gap_before = true;
+                    }
                 }
-
                 pos_0based += *logical_total;
-                if let Some(tag) = uniform_tag {
-                    *tag_seen.entry(tag.clone()).or_insert(0) += *logical_total;
-                }
-                if unmounted_after {
-                    pending_break = true;
+            }
+        }
+    }
+
+    // 第三遍（反向）：对称计算 `of_type_from_end`，跨任意尾/中/首断档后置 `None`。
+    let mut seen_gap_after = false;
+    let mut tag_from_end: HashMap<String, usize> = HashMap::new();
+    let mut from_end_rev: Vec<Option<usize>> = Vec::with_capacity(forward_entries.len());
+
+    for seg in segments.iter().rev() {
+        match seg {
+            SiblingSegment::Static(nid) => {
+                from_end_rev.push(next_of_type_index(
+                    tree,
+                    *nid,
+                    seen_gap_after,
+                    &mut tag_from_end,
+                ));
+            }
+            SiblingSegment::Band {
+                mounted,
+                mounted_rows,
+                total_rows,
+                ..
+            } => {
+                if mounted_rows.is_empty() {
+                    if *total_rows > 0 {
+                        seen_gap_after = true;
+                    }
+                } else {
+                    if mounted_rows
+                        .last()
+                        .is_some_and(|last| last.row_index().saturating_add(1) < *total_rows)
+                    {
+                        seen_gap_after = true;
+                    }
+                    let mut elem_end = mounted.len();
+                    for (row_pos, row) in mounted_rows.iter().enumerate().rev() {
+                        if row_pos + 1 < mounted_rows.len()
+                            && mounted_rows[row_pos + 1].row_index()
+                                != row.row_index().saturating_add(1)
+                        {
+                            seen_gap_after = true;
+                        }
+                        let elem_start = elem_end - row.element_count();
+                        for &nid in mounted[elem_start..elem_end].iter().rev() {
+                            from_end_rev.push(next_of_type_index(
+                                tree,
+                                nid,
+                                seen_gap_after,
+                                &mut tag_from_end,
+                            ));
+                        }
+                        elem_end = elem_start;
+                    }
+                    if mounted_rows
+                        .first()
+                        .is_some_and(|first| first.row_index() > 0)
+                    {
+                        seen_gap_after = true;
+                    }
                 }
             }
         }
+    }
+
+    debug_assert_eq!(forward_entries.len(), from_end_rev.len());
+    for ((nid, index_1based, of_type_from_start), of_type_from_end) in forward_entries
+        .into_iter()
+        .zip(from_end_rev.into_iter().rev())
+    {
+        tree.set_logical_sibling_position(
+            nid,
+            LogicalSiblingPosition {
+                index_1based,
+                total: total_logical,
+                of_type_from_start,
+                of_type_from_end,
+            },
+        );
     }
 }
 

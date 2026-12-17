@@ -1160,3 +1160,512 @@ fn hover_convergence_two_pass_oscillation_lock_and_unlock() {
     assert_eq!(out_unlocked.hovered, Some(stable_grow));
     assert!(out_unlocked.oscillation.is_none());
 }
+
+#[component]
+fn SelfReentryHoverFixture() -> MountResult<MountPlan> {
+    css! {
+        .prev:has(+ .target:hover) + .target {
+            opacity: 0.5;
+        }
+    }
+    view! {
+        <view class="flex flex-col">
+            <view class="prev w-[20px] h-[20px]" />
+            <view aria:label="CssTarget" class="target w-[20px] h-[20px]" />
+            <view aria:label="TwGroup" class="group flex flex-col w-[60px] h-[40px]">
+                <view
+                    aria:label="TwTarget"
+                    class="w-[20px] h-[20px] bg-[#111111] group-has-[:hover]:bg-[#00ff00]"
+                />
+                <view aria:label="TwOther" class="w-[20px] h-[20px] bg-[#222222]" />
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn structural_self_reentry_css_and_tailwind_group_has_hover_matches_fresh_oracle() {
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("self-reentry", |_| view! { <SelfReentryHoverFixture /> })
+        .expect("open self-reentry");
+    let snap = app.presentation_of(window).expect("snap");
+    let css_target = snap.find_label("CssTarget").expect("CssTarget").id();
+    let tw_group = snap.find_label("TwGroup").expect("TwGroup").id();
+    let tw_target = snap.find_label("TwTarget").expect("TwTarget").id();
+    let tw_other = snap.find_label("TwOther").expect("TwOther").id();
+
+    let viewport = vp(300.0, 200.0);
+    let mut cache = SceneCache::new();
+
+    // Case A (`CURRENT` css!): Frame 1 unhovered -> Frame 2 hover CssTarget -> Frame 3 unhover.
+    let env0 = SceneEnv::default();
+    let paths0 = InteractionPaths::new(vec![], vec![], vec![], 1);
+    let s0 = Scene::build_cached(&snap, viewport, &env0, &paths0, &mut cache).expect("s0");
+    assert_eq!(s0.node(css_target).unwrap().resolved_style().opacity(), 1.0);
+
+    let env1 = SceneEnv::default().with_hovered(Some(css_target));
+    let paths1 = InteractionPaths::new(path_to_root(&snap, Some(css_target)), vec![], vec![], 2);
+    let s1 = Scene::build_cached(&snap, viewport, &env1, &paths1, &mut cache).expect("s1");
+    assert!(s1.layout_stats().styles_resolved() >= 1);
+    assert_eq!(s1.node(css_target).unwrap().resolved_style().opacity(), 0.5);
+    assert_scene_matches_fresh(
+        &s1,
+        &snap,
+        viewport,
+        &env1,
+        &paths1,
+        "css self-reentry hover",
+    );
+
+    let env2 = SceneEnv::default();
+    let paths2 = InteractionPaths::new(vec![], vec![], vec![], 3);
+    let s2 = Scene::build_cached(&snap, viewport, &env2, &paths2, &mut cache).expect("s2");
+    assert_eq!(s2.node(css_target).unwrap().resolved_style().opacity(), 1.0);
+    assert_scene_matches_fresh(
+        &s2,
+        &snap,
+        viewport,
+        &env2,
+        &paths2,
+        "css self-reentry unhover",
+    );
+
+    // Case B (`CURRENT` Tailwind `group-has-[:hover]:bg-[#00ff00]`):
+    // Frame 1 hovers `TwGroup` empty area (`hover_path = [TwGroup]`),
+    // Frame 2 moves onto `TwTarget` (`hover_path = [TwTarget, TwGroup]`, diff = `[TwTarget]`),
+    // Frame 3 moves back to `TwGroup` empty area.
+    let env_g = SceneEnv::default().with_hovered(Some(tw_group));
+    let paths_g = InteractionPaths::new(path_to_root(&snap, Some(tw_group)), vec![], vec![], 4);
+    let sg = Scene::build_cached(&snap, viewport, &env_g, &paths_g, &mut cache).expect("sg");
+    assert_eq!(
+        sg.node(tw_target).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255]))
+    );
+    assert_scene_matches_fresh(
+        &sg,
+        &snap,
+        viewport,
+        &env_g,
+        &paths_g,
+        "group-has group only",
+    );
+
+    let env_t = SceneEnv::default().with_hovered(Some(tw_target));
+    let paths_t = InteractionPaths::new(path_to_root(&snap, Some(tw_target)), vec![], vec![], 5);
+    let st = Scene::build_cached(&snap, viewport, &env_t, &paths_t, &mut cache).expect("st");
+    assert!(
+        st.layout_stats().styles_resolved() >= 1,
+        "hover moving from TwGroup onto TwTarget must re-resolve TwTarget"
+    );
+    assert_eq!(
+        st.node(tw_target).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xff, 0x00, 255]))
+    );
+    assert_eq!(
+        st.node(tw_other).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x22, 0x22, 0x22, 255]))
+    );
+    assert_scene_matches_fresh(
+        &st,
+        &snap,
+        viewport,
+        &env_t,
+        &paths_t,
+        "group-has onto target",
+    );
+
+    let paths_g2 = InteractionPaths::new(path_to_root(&snap, Some(tw_group)), vec![], vec![], 6);
+    let sg2 = Scene::build_cached(&snap, viewport, &env_g, &paths_g2, &mut cache).expect("sg2");
+    assert_eq!(
+        sg2.node(tw_target).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255]))
+    );
+    assert_scene_matches_fresh(
+        &sg2,
+        &snap,
+        viewport,
+        &env_g,
+        &paths_g2,
+        "group-has leave target",
+    );
+}
+
+#[component]
+fn WindowedGhostAndOfTypeFixture(store: Store) -> MountResult<MountPlan> {
+    css! {
+        .row { background-color: #101010; color: #111111; }
+        .row:first-child { background-color: #11aa11; }
+        .row:last-child { background-color: #2222cc; }
+        .row:nth-child(2) { border-color: #202020; }
+        .row:nth-child(55) { border-color: #555555; }
+        .row:nth-child(57) { border-color: #575757; }
+        .row:nth-child(41) { border-color: #414141; }
+        .r54 + .r56 { opacity: 0.25; }
+        .r54 ~ .r56 { opacity: 0.25; }
+        view.row:first-of-type { color: #aa0000; }
+        view.row:last-of-type { color: #00aa00; }
+        view.row:nth-of-type(2) { color: #aaaa00; }
+        view.row:nth-last-of-type(2) { color: #00aaaa; }
+        button.row:first-of-type { color: #aa00aa; }
+        button.row:last-of-type { color: #0000aa; }
+    }
+    let rows = signal(store.rows(Filter::All));
+    let saved_a = signal(None::<RowSet>);
+    let saved_b = signal(None::<RowSet>);
+    let hide_zero = signal(false);
+    let mixed_tags = signal(false);
+    let visible = memo(move || rows.get());
+    view! {
+        <view class="flex flex-col">
+            <button
+                aria:label="seed100"
+                on:click={move || {
+                    let mut tx = Transaction::new();
+                    for i in 0..100 {
+                        tx = tx.write(store.insert(format!("{i}")));
+                    }
+                    let _ = tx.finish();
+                }}
+            >"seed100"</button>
+            <button
+                aria:label="freeze_ghosts"
+                on:click={move || {
+                    let frozen = store.rows(Filter::All);
+                    rows.set(frozen);
+                    let keys = store.keys(Filter::All);
+                    let _ = Transaction::new()
+                        .write(store.remove(keys[55]))
+                        .write(store.remove(keys[95]))
+                        .finish();
+                }}
+            >"freeze_ghosts"</button>
+            <button
+                aria:label="shift_step1"
+                on:click={move || {
+                    let mut tx = Transaction::new();
+                    for key in store.keys(Filter::All) {
+                        tx = tx.write(store.remove(key));
+                    }
+                    tx = tx
+                        .write(store.insert("g0"))
+                        .write(store.insert("1"))
+                        .write(store.insert("2"));
+                    let _ = tx.finish();
+                }}
+            >"shift1"</button>
+            <button
+                aria:label="shift_step2"
+                on:click={move || {
+                    saved_a.set(Some(store.rows(Filter::All)));
+                    let g0 = store.keys(Filter::All)[0];
+                    let _ = Transaction::new()
+                        .write(store.remove(g0))
+                        .write(store.insert("g3"))
+                        .finish();
+                }}
+            >"shift2"</button>
+            <button
+                aria:label="shift_step3"
+                on:click={move || {
+                    saved_b.set(Some(store.rows(Filter::All)));
+                    let g3 = *store.keys(Filter::All).last().unwrap();
+                    let _ = Transaction::new().write(store.remove(g3)).finish();
+                    if let Some(a) = saved_a.get() {
+                        rows.set(a);
+                    }
+                }}
+            >"shift3"</button>
+            <button
+                aria:label="apply_shift_b"
+                on:click={move || {
+                    if let Some(b) = saved_b.get() {
+                        rows.set(b);
+                    }
+                }}
+            >"apply_shift_b"</button>
+            <button
+                aria:label="seed10"
+                on:click={move || {
+                    let mut tx = Transaction::new();
+                    for key in store.keys(Filter::All) {
+                        tx = tx.write(store.remove(key));
+                    }
+                    for i in 0..10 {
+                        tx = tx.write(store.insert(format!("{i}")));
+                    }
+                    let _ = tx.finish();
+                }}
+            >"seed10"</button>
+            <button
+                aria:label="use_10_var"
+                on:click={move || {
+                    hide_zero.set(true);
+                    mixed_tags.set(false);
+                    rows.set(store.rows(Filter::All));
+                }}
+            >"use_10_var"</button>
+            <button
+                aria:label="use_10_mixed"
+                on:click={move || {
+                    hide_zero.set(false);
+                    mixed_tags.set(true);
+                }}
+            >"use_10_mixed"</button>
+            <view class="gap-0">
+                <For each={visible} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| {
+                        let title = row.get().title.clone();
+                        let label = format!("r-{title}");
+                        let cls = match title.as_str() {
+                            "54" => "row r54 h-[20px]".to_owned(),
+                            "56" => "row r56 h-[20px]".to_owned(),
+                            _ => "row h-[20px]".to_owned(),
+                        };
+                        let is_zero = title == "0";
+                        let is_odd = title.parse::<usize>().is_ok_and(|n| n % 2 == 1);
+                        let show_zero = memo(move || !hide_zero.get());
+                        let show_btn = memo(move || mixed_tags.get());
+                        let show_view = memo(move || !mixed_tags.get());
+                        if is_zero {
+                            view! {
+                                <Show when={show_zero}>
+                                    <view aria:label={once(label.clone())} class={once(cls.clone())} />
+                                </Show>
+                            }
+                        } else if is_odd {
+                            let label_v = label.clone();
+                            let cls_v = cls.clone();
+                            view! {
+                                <Show when={show_btn}>
+                                    <button
+                                        aria:label={once(label.clone())}
+                                        class={once(cls.clone())}
+                                        on:click={move || {}}
+                                    />
+                                </Show>
+                                <Show when={show_view}>
+                                    <view aria:label={once(label_v.clone())} class={once(cls_v.clone())} />
+                                </Show>
+                            }
+                        } else {
+                            view! {
+                                <view aria:label={once(label)} class={once(cls)} />
+                            }
+                        }
+                    }}
+                </For>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn windowed_for_ghost_rows_shifted_indices_variable_rows_and_honest_of_type() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let store = app.setup(Store::new).expect("store");
+    let window = app
+        .open_window("ghost-for", move |_| {
+            view! { <WindowedGhostAndOfTypeFixture store={store} /> }
+        })
+        .expect("open windowed ghost fixture");
+
+    // 1. 静态 RowSet 含 100 行，删除 55 与 95 形成幽灵行断档。
+    app.click_label("seed100").expect("seed100");
+    app.click_label("freeze_ghosts").expect("freeze_ghosts");
+    let band_key = app.presentation_of(window).expect("snap").row_bands()[0].key();
+
+    // 窗口 (50, 10)：row 54 为 :nth-child(55)，row 56 为 :nth-child(57)，且 .r54 + .r56 / .r54 ~ .r56 不穿透断档。
+    app.set_row_window(window, band_key, 50, 10)
+        .expect("win 50..60");
+    let snap50 = app.presentation_of(window).expect("snap50");
+    let sc50 = Scene::build(&snap50, vp(300.0, 300.0)).expect("sc50");
+    let r54 = snap50.find_label("r-54").expect("r-54").id();
+    let r56 = snap50.find_label("r-56").expect("r-56").id();
+    assert_eq!(
+        sc50.node(r54).unwrap().resolved_style().border_color(),
+        Some(Color::Literal([0x55, 0x55, 0x55, 255])),
+        "row 54 must match :nth-child(55)"
+    );
+    assert_eq!(
+        sc50.node(r56).unwrap().resolved_style().border_color(),
+        Some(Color::Literal([0x57, 0x57, 0x57, 255])),
+        "row 56 after deleted ghost row 55 must match :nth-child(57), not compressed 56"
+    );
+    assert_eq!(
+        sc50.node(r56).unwrap().resolved_style().opacity(),
+        1.0,
+        "deleted ghost row 55 must break sibling chain between r54 and r56"
+    );
+
+    // 窗口 (90, 10)：删除 row 95 后，row 99 仍是逻辑 100/100（:last-child 与 view:last-of-type 成立），
+    // 且 row 90 不得误报 view:first-of-type。
+    app.set_row_window(window, band_key, 90, 10)
+        .expect("win 90..100");
+    let snap90 = app.presentation_of(window).expect("snap90");
+    let sc90 = Scene::build(&snap90, vp(300.0, 300.0)).expect("sc90");
+    let r90 = snap90.find_label("r-90").expect("r-90").id();
+    let r99 = snap90.find_label("r-99").expect("r-99").id();
+    assert_eq!(
+        sc90.node(r99).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x22, 0x22, 0xcc, 255])),
+        "row 99 must match :last-child even with ghost row 95 earlier in window"
+    );
+    assert_eq!(
+        sc90.node(r99).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x00, 0xaa, 0x00, 255])),
+        "row 99 with no gap after it must match view:last-of-type"
+    );
+    assert_eq!(
+        sc90.node(r90).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255])),
+        "row 90 after unmounted prefix must NOT leak physical :first-of-type"
+    );
+
+    // 窗口 (0, 10)：row 0 匹配 view:first-of-type；row 9 不得外推或泄漏 view:last-of-type。
+    app.set_row_window(window, band_key, 0, 10)
+        .expect("win 0..10");
+    let snap0 = app.presentation_of(window).expect("snap0");
+    let sc0 = Scene::build(&snap0, vp(300.0, 300.0)).expect("sc0");
+    let r0 = snap0.find_label("r-0").expect("r-0").id();
+    let r9 = snap0.find_label("r-9").expect("r-9").id();
+    assert_eq!(
+        sc0.node(r0).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0xaa, 0x00, 0x00, 255])),
+        "row 0 with no leading gap must match view:first-of-type"
+    );
+    assert_eq!(
+        sc0.node(r9).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255])),
+        "row 9 before unmounted suffix must NOT match view:last-of-type"
+    );
+
+    // 中间窗口 (40, 10)：无任一行匹配 :*-of-type，但 row 40 精确匹配 :nth-child(41)。
+    app.set_row_window(window, band_key, 40, 10)
+        .expect("win 40..50");
+    let snap40 = app.presentation_of(window).expect("snap40");
+    let sc40 = Scene::build(&snap40, vp(300.0, 300.0)).expect("sc40");
+    let r40 = snap40.find_label("r-40").expect("r-40").id();
+    let r49 = snap40.find_label("r-49").expect("r-49").id();
+    assert_eq!(
+        sc40.node(r40).unwrap().resolved_style().border_color(),
+        Some(Color::Literal([0x41, 0x41, 0x41, 255])),
+        "row 40 must match :nth-child(41)"
+    );
+    assert_eq!(
+        sc40.node(r40).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255])),
+        "middle window row 40 must not match any :*-of-type"
+    );
+    assert_eq!(
+        sc40.node(r49).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255])),
+        "middle window row 49 must not match any :*-of-type"
+    );
+
+    // 2. 幽灵行平移：[ghost_0, r1, r2] -> [r1, r2, ghost_3]（order/first/total 全不变，仅 row_index 平移）。
+    app.click_label("shift_step1").expect("shift1");
+    app.click_label("shift_step2").expect("shift2");
+    app.click_label("shift_step3").expect("shift3");
+    app.set_row_window(window, band_key, 0, 10)
+        .expect("win shift a");
+    let _ = app.presentation_update_of(window);
+    let snap_a = app.presentation_of(window).expect("snap_a");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let sc_a =
+        Scene::build_cached(&snap_a, vp(300.0, 200.0), &env, &paths, &mut cache).expect("sc_a");
+    let r1_id = snap_a.find_label("r-1").expect("r-1").id();
+    assert_eq!(
+        sc_a.node(r1_id).unwrap().resolved_style().border_color(),
+        Some(Color::Literal([0x20, 0x20, 0x20, 255])),
+        "in [ghost_0, r1, r2], r1 must be :nth-child(2)"
+    );
+    assert_eq!(
+        sc_a.node(r1_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x10, 0x10, 0x10, 255])),
+        "in [ghost_0, r1, r2], r1 must NOT be :first-child"
+    );
+
+    app.click_label("apply_shift_b").expect("apply_shift_b");
+    let upd_b = app
+        .presentation_update_of(window)
+        .expect("update after shift");
+    assert!(
+        upd_b.delta().is_some_and(|d| d.row_bands_changed()),
+        "shifted row_index [1,2]->[0,1] with identical order/first/total must set row_bands_changed"
+    );
+    let sc_b = Scene::build_cached_with_delta(
+        upd_b.snapshot(),
+        upd_b.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("sc_b");
+    assert_eq!(
+        sc_b.node(r1_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0xaa, 0x11, 255])),
+        "in [r1, r2, ghost_3], r1 must update to :first-child"
+    );
+    assert_scene_matches_fresh(
+        &sc_b,
+        upd_b.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        "shifted ghost",
+    );
+
+    // 3. 变长/0-元素行（row 0 为 <Show when={false}/>）与全挂载异构 <view>/<button> 的精确 :*-of-type。
+    app.click_label("seed10").expect("seed10");
+    app.click_label("use_10_var").expect("use_10_var");
+    app.set_row_window(window, band_key, 0, 10)
+        .expect("win 0..10 var");
+    let snap_var = app.presentation_of(window).expect("snap_var");
+    let sc_var = Scene::build(&snap_var, vp(300.0, 300.0)).expect("sc_var");
+    let v1 = snap_var.find_label("r-1").expect("r-1").id();
+    let v9 = snap_var.find_label("r-9").expect("r-9").id();
+    assert_eq!(
+        sc_var.node(v1).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0xaa, 0x11, 255])),
+        "when mounted row 0 renders 0 elements, row 1 is logical :first-child (1/9)"
+    );
+    assert_eq!(
+        sc_var.node(v9).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x22, 0x22, 0xcc, 255])),
+        "when mounted row 0 renders 0 elements, row 9 is logical :last-child (9/9)"
+    );
+
+    // 切为全挂载异构标签（偶 <view> / 奇 <button>），全部 :*-of-type 与真实 DOM 完全一致。
+    app.click_label("use_10_mixed").expect("use_10_mixed");
+    let snap_mix = app.presentation_of(window).expect("snap_mix");
+    let sc_mix = Scene::build(&snap_mix, vp(300.0, 300.0)).expect("sc_mix");
+    let m0 = snap_mix.find_label("r-0").expect("r-0").id();
+    let m1 = snap_mix.find_label("r-1").expect("r-1").id();
+    let m2 = snap_mix.find_label("r-2").expect("r-2").id();
+    let m8 = snap_mix.find_label("r-8").expect("r-8").id();
+    let m9 = snap_mix.find_label("r-9").expect("r-9").id();
+    assert_eq!(
+        sc_mix.node(m0).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0xaa, 0x00, 0x00, 255]))
+    );
+    assert_eq!(
+        sc_mix.node(m1).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0xaa, 0x00, 0xaa, 255]))
+    );
+    assert_eq!(
+        sc_mix.node(m2).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0xaa, 0xaa, 0x00, 255]))
+    );
+    assert_eq!(
+        sc_mix.node(m8).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x00, 0xaa, 0x00, 255]))
+    );
+    assert_eq!(
+        sc_mix.node(m9).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x00, 0x00, 0xaa, 255]))
+    );
+}

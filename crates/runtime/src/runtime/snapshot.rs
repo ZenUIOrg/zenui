@@ -207,19 +207,24 @@ impl State {
             .set(self.snapshot_nodes_copied.get().wrapping_add(copied));
         self.snapshot_subtrees_reused
             .set(self.snapshot_subtrees_reused.get().wrapping_add(reused));
-        let row_bands = match previous.as_ref() {
-            Some(previous) if !full && !track.row_bands_dirty => previous.row_bands().to_vec(),
+        let (row_bands, row_band_rows) = match previous.as_ref() {
+            Some(previous) if !full && !track.row_bands_dirty => (
+                previous.row_bands().to_vec(),
+                previous.row_band_rows_cloned(),
+            ),
             _ => {
                 let mut row_bands = Vec::new();
-                collect_row_bands(self, &tree.nodes, None, &mut row_bands);
-                row_bands
+                let mut row_band_rows = Vec::new();
+                collect_row_bands(self, &tree.nodes, None, &mut row_bands, &mut row_band_rows);
+                (row_bands, row_band_rows)
             }
         };
         let focus = self
             .presented_focus_in(key)
             .map(|element| self.elements[element].id);
         let snapshot =
-            PresentationSnapshot::new(roots, focus, self.appearance, row_bands, tree.revision);
+            PresentationSnapshot::new(roots, focus, self.appearance, row_bands, tree.revision)
+                .with_row_band_rows(row_band_rows);
         let delta = match previous.as_ref() {
             Some(previous) if !full => build_delta(&builder, &track, previous, &snapshot),
             _ => None,
@@ -514,6 +519,123 @@ fn build_delta(
         layout_roots,
         previous.focus() != current.focus(),
         previous.appearance() != current.appearance(),
-        previous.row_bands() != current.row_bands(),
+        !previous.row_bands_eq(current),
     ))
+}
+
+/// 收集窗口化 For 的行带元数据与逐行逻辑下标/直接元素计数。
+///
+/// `container` 是正在遍历的子树最近的垂直裁剪祖先元素；场景的 `SceneRowBand`
+/// 会在布局后按解析样式复核权威视口容器。
+fn collect_row_bands(
+    state: &State,
+    nodes: &[MountedNode],
+    container: Option<NodeId>,
+    out: &mut Vec<SnapshotRowBand>,
+    out_rows: &mut Vec<Arc<[zenui_presentation::SnapshotMountedRow]>>,
+) {
+    for node in nodes {
+        match node {
+            MountedNode::Text(_) => {}
+            MountedNode::Element(element) => {
+                let id = state.elements[*element].id;
+                let container = if element_clips_vertically(state, *element) {
+                    Some(id)
+                } else {
+                    container
+                };
+                collect_row_bands(
+                    state,
+                    &state.elements[*element].children,
+                    container,
+                    out,
+                    out_rows,
+                );
+            }
+            MountedNode::Component(id) => {
+                collect_row_bands(
+                    state,
+                    &state.components[*id].children,
+                    container,
+                    out,
+                    out_rows,
+                );
+            }
+            MountedNode::Show(payload) => {
+                let show = state.nodes.show(*payload);
+                if let Some(branch) = &show.active {
+                    collect_row_bands(state, &branch.children, container, out, out_rows);
+                }
+            }
+            MountedNode::For(payload) => {
+                let for_node = state.nodes.for_node(*payload);
+                if let Some((row_height, top, bottom)) = for_node.host_row_band() {
+                    let mut mounted_rows = Vec::with_capacity(for_node.order.len());
+                    for key in &for_node.order {
+                        if let Some(item) = for_node.items.get(key) {
+                            let elems = count_direct_snapshot_elements(state, &item.children);
+                            mounted_rows.push(zenui_presentation::SnapshotMountedRow::new(
+                                item.row_index,
+                                elems,
+                            ));
+                        }
+                    }
+                    out.push(SnapshotRowBand::new(
+                        for_node.band,
+                        state.elements[top].id,
+                        state.elements[bottom].id,
+                        container,
+                        row_height,
+                        for_node.first_row,
+                        mounted_rows.len(),
+                        for_node.total_rows,
+                    ));
+                    out_rows.push(Arc::from(mounted_rows));
+                }
+                for key in &for_node.order {
+                    if let Some(item) = for_node.items.get(key) {
+                        collect_row_bands(state, &item.children, container, out, out_rows);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 统计已挂载节点切片在快照同级展开时直接贡献的元素节点数（不含纯文本节点）。
+///
+/// 与 `SnapshotBuilder::collect` 保持完全同源的透明节点展开规则：
+/// `Element` 计 `1`，`Text` 计 `0`，`Component`/`Show`/`For` 迭代展开，嵌套 `For` 携带
+/// `spacers` 时计入其上下两个 spacer 元素。
+fn count_direct_snapshot_elements(state: &State, nodes: &[MountedNode]) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<&[MountedNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for node in slice {
+            match node {
+                MountedNode::Text(_) => {}
+                MountedNode::Element(_) => count += 1,
+                MountedNode::Component(id) => {
+                    stack.push(&state.components[*id].children);
+                }
+                MountedNode::Show(payload) => {
+                    if let Some(branch) = &state.nodes.show(*payload).active {
+                        stack.push(&branch.children);
+                    }
+                }
+                MountedNode::For(payload) => {
+                    let for_node = state.nodes.for_node(*payload);
+                    if for_node.spacers.is_some() {
+                        count += 2;
+                    }
+                    for key in &for_node.order {
+                        if let Some(item) = for_node.items.get(key) {
+                            stack.push(&item.children);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
 }

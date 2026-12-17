@@ -386,16 +386,19 @@ impl NodeId {
 /// 逻辑兄弟序号覆盖（供窗口化 `For` 为已挂载行提供逻辑索引与总数）。
 ///
 /// 挂接于 [`ElementTree::set_logical_sibling_position`] 后，`:first-child`、`:last-child`、
-/// `:only-child`、`:nth-child()`、`:nth-last-child()` 以及（当 `of_type` 为 `Some` 时）
-/// `:*-of-type` 均读取逻辑序号而非物理挂载窗口位置。
+/// `:only-child`、`:nth-child()` 与 `:nth-last-child()` 读取逻辑序号；`:*-of-type` 严格
+/// 读取 `of_type_from_start` / `of_type_from_end`，在跨未挂载或跳过行断档侧保持 `None`
+/// 而不外推标签也不泄漏物理挂载窗口下标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LogicalSiblingPosition {
     /// 1-based 逻辑子元素位置。
     pub index_1based: usize,
     /// 逻辑兄弟总数（含未挂载行，不含合成定位 spacer）。
     pub total: usize,
-    /// 可选同标签 1-based `(位置, 总数)`；`None` 时 `:*-of-type` 回退物理同标签序号。
-    pub of_type: Option<(usize, usize)>,
+    /// 仅当本节点之前不存在任何未挂载或跳过行断档时为 `Some(1-based 同标签顺位)`；否则 `None`。
+    pub of_type_from_start: Option<usize>,
+    /// 仅当本节点之后不存在任何未挂载或跳过行断档时为 `Some(1-based 同标签倒序位)`；否则 `None`。
+    pub of_type_from_end: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

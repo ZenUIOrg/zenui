@@ -1266,6 +1266,8 @@ mod phase1_pr3_restore_tests;
 #[cfg(test)]
 mod phase1_pr3_tests;
 #[cfg(test)]
+mod phase1_pr4_oracle_tests;
+#[cfg(test)]
 mod phase1_pr4_tests;
 #[cfg(test)]
 mod resolve_attr_color_vendor_tests;

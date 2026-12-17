@@ -465,7 +465,8 @@ fn logical_sibling_position_spacer_exclusion_and_windowed_segment_isolation() {
         LogicalSiblingPosition {
             index_1based: 11,
             total: 100,
-            of_type: Some((11, 100)),
+            of_type_from_start: None,
+            of_type_from_end: None,
         },
     );
     tree.set_logical_sibling_position(
@@ -473,7 +474,8 @@ fn logical_sibling_position_spacer_exclusion_and_windowed_segment_isolation() {
         LogicalSiblingPosition {
             index_1based: 12,
             total: 100,
-            of_type: Some((12, 100)),
+            of_type_from_start: None,
+            of_type_from_end: None,
         },
     );
 
