@@ -1881,29 +1881,42 @@ fn directly_nested_windowed_for_marks_inner_spacers_synthetic_and_preserves_logi
 }
 
 #[component]
-fn ContainerSettledInheritProbe() -> MountResult<MountPlan> {
-    let bg = signal(Color::Literal([0x11, 0x22, 0x33, 255]));
+fn SettledInheritSubtree() -> MountResult<MountPlan> {
+    // `P` 与 `C` 共享带 `@container mid` 的 `css!`，而祖先 `.stable` 位于外层且无 `@container` 查询：
+    // 第一次布局的 Pass 1 仅刷新 `P`/`C`（不刷新 `.stable`），使 `P` 在 Pass 1 便是非连续起点
+    // （`ancestor_resolved_containers` 已为空），从而第二帧仅变更 `P` 底色时 `Inherited::from_parent`
+    // 保持相等，唯一依赖 `verify_condition` 提交的 `read_parent_non_inherited = true` 传播到 `C`。
     css! {
-        .outer { container-type: inline-size; width: 100px; height: 40px; }
-        .inner { container-type: inline-size; width: 200px; height: 20px; }
-        @container (max-width: 150px) {
-            .inner { width: 50px; }
-        }
-        .parent { width: 50px; height: 20px; }
+        .sib    { flex-shrink: 0; width: 10px; height: 10px; }
+        .parent { flex-shrink: 0; width: 20px; height: 20px; background-color: #112233; }
+        .sib:focus-visible + .parent { background-color: #445566; }
         .child  { width: 10px; height: 10px; background-color: #112233; }
-        @container (min-width: 100px) {
+        @container mid (min-width: 100px) {
             .child { background-color: #112233; }
         }
-        @container (max-width: 99px) {
+        @container mid (max-width: 99px) {
             .child { background-color: inherit; }
         }
     }
     view! {
-        <view class="outer">
-            <view aria:label="toggle-bg" on:click={move || bg.set(Color::Literal([0x44, 0x55, 0x66, 255]))} />
-            <view class="inner">
-                <view aria:label="P" class="parent" style:background={bg}>
-                    <view aria:label="C" class="child" />
+        <button aria:label="S" class="sib" />
+        <view aria:label="P" class="parent">
+            <view aria:label="C" class="child" />
+        </view>
+    }
+}
+
+#[component]
+fn ContainerSettledInheritProbe() -> MountResult<MountPlan> {
+    // `.shifter` 作为 `.mid` 的同级弹性项在 Pass 1 从 0px 扩到 150px，把 `.mid` 从 200px 挤压到 50px，
+    // 而 `.mid` 与 `.stable` 本身都不挂 `@container` 查询且不在 `.shifter` 子树内：
+    // `.stable` 恒定 20px 阻断 `SizeContext` 漂移，同时保持在初始树快照 `T0` 上。
+    view! {
+        <view class="@container flex flex-row w-[200px] h-[40px]">
+            <view class="shrink-0 w-0 h-[20px] @max-[250px]:w-[150px]" />
+            <view class="@container/mid flex-1 h-[20px]">
+                <view class="@container shrink-0 w-[20px] h-[20px]">
+                    <SettledInheritSubtree />
                 </view>
             </view>
         </view>
@@ -1918,46 +1931,42 @@ fn container_fixed_point_verification_commits_settled_read_parent_non_inherited(
             view! { <ContainerSettledInheritProbe /> }
         })
         .expect("open probe");
-    let snap1 = app.presentation_of(window).expect("snap1");
-    let env = SceneEnv::default();
+    app.focus("S").expect("focus sibling trigger");
+    let snap = app.presentation_of(window).expect("snap");
+    let parent_id = snap.find_label("P").expect("P").id();
+    let child_id = snap.find_label("C").expect("C").id();
+    let env_idle = SceneEnv::default();
     let paths = InteractionPaths::default();
     let mut cache = SceneCache::new();
-    let s1 =
-        Scene::build_cached_with_delta(&snap1, None, vp(300.0, 200.0), &env, &paths, &mut cache)
-            .expect("initial build");
-    let child_id = snap1.find_label("C").expect("C").id();
+    let s1 = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 200.0),
+        &env_idle,
+        &paths,
+        &mut cache,
+    )
+    .expect("initial build");
     assert_eq!(
         s1.node(child_id).unwrap().resolved_style().background(),
         Some(Color::Literal([0x11, 0x22, 0x33, 255]))
     );
     assert_scene_matches_fresh(
         &s1,
-        &snap1,
+        &snap,
         vp(300.0, 200.0),
-        &env,
+        &env_idle,
         &paths,
         "settled-inherit-initial",
     );
 
-    // 仅变更父节点非继承 `style:background`（无拓扑/class/属性/焦点/row-band 变化）；
-    // 固定点校验阶段必须已写回收敛后的 `read_parent_non_inherited = true`，增量工作表不得剪枝子节点。
-    app.click_label("toggle-bg").expect("toggle-bg");
-    let snap2 = app.presentation_of(window).expect("snap2");
-    let delta = PresentationDelta::between(&snap1, &snap2);
-    assert!(
-        delta.is_some(),
-        "bg signal update must produce incremental delta"
-    );
-    let s2 = Scene::build_cached_with_delta(
-        &snap2,
-        delta.as_ref(),
-        vp(300.0, 200.0),
-        &env,
-        &paths,
-        &mut cache,
-    )
-    .expect("incremental build");
-    let parent_id = snap2.find_label("P").expect("P").id();
+    // 同一快照下仅开启 `focus_visible`：只有已聚焦兄弟 `S` 翻转 `FOCUS_VISIBLE`（不触及任何祖先态或 delta），
+    // `.sib:focus-visible + .parent` 只把 `P` 标脏并改变其非继承底色；
+    // 仅当固定点校验阶段已提交收敛后的 `read_parent_non_inherited = true`，增量工作表才会继续重算 `C`。
+    let env_fv = SceneEnv::default().with_focus_visible(true);
+    let s2 =
+        Scene::build_cached_with_delta(&snap, None, vp(300.0, 200.0), &env_fv, &paths, &mut cache)
+            .expect("incremental build");
     assert_eq!(
         s2.layout_stats().full_rebuilds(),
         0,
@@ -1972,30 +1981,46 @@ fn container_fixed_point_verification_commits_settled_read_parent_non_inherited(
         Some(Color::Literal([0x44, 0x55, 0x66, 255])),
         "child switching from literal to inherit during container settlement must update when parent background changes"
     );
+    assert_eq!(
+        s2.layout_stats().styles_resolved(),
+        2,
+        "exact incremental resolve count: only parent + child (no masking container-condition refresh)"
+    );
+}
+
+#[component]
+fn SettledDepsChildProbe() -> MountResult<MountPlan> {
+    css! {
+        .box   { width: 20px; height: 20px; }
+        .flag  { width: 10px; height: 10px; }
+        .child { width: 10px; height: 10px; background-color: #112233; }
+        @container mid (max-width: 99px) {
+            .box:has(.flag:focus-visible) .child { background-color: #aa0000; }
+        }
+    }
+    view! {
+        <view aria:label="B" class="box">
+            <button aria:label="F" class="flag" />
+            <view aria:label="C" class="child" />
+        </view>
+    }
+}
+
+#[component]
+fn SettledStableDepsHost() -> MountResult<MountPlan> {
+    view! {
+        <view class="@container shrink-0 w-[20px] h-[20px]">
+            <SettledDepsChildProbe />
+        </view>
+    }
 }
 
 #[component]
 fn ContainerSettledDepsProbe() -> MountResult<MountPlan> {
-    css! {
-        .outer { container-type: inline-size; width: 100px; height: 40px; }
-        .inner { container-type: inline-size; width: 200px; height: 20px; }
-        @container (max-width: 150px) {
-            .inner { width: 50px; }
-        }
-        .box   { width: 50px; height: 20px; }
-        .flag  { width: 10px; height: 10px; }
-        .child { width: 10px; height: 10px; background-color: #112233; }
-        @container (max-width: 99px) {
-            .box:has(.flag:hover) .child { background-color: #aa0000; }
-        }
-    }
     view! {
-        <view class="outer">
-            <view class="inner">
-                <view aria:label="B" class="box">
-                    <view aria:label="F" class="flag" />
-                    <view aria:label="C" class="child" />
-                </view>
+        <view class="@container w-[100px] h-[40px]">
+            <view class="@container/mid w-[200px] h-[20px] @max-[150px]:w-[50px]">
+                <SettledStableDepsHost />
             </view>
         </view>
     }
@@ -2009,18 +2034,18 @@ fn container_fixed_point_verification_commits_settled_match_deps() {
             view! { <ContainerSettledDepsProbe /> }
         })
         .expect("open deps probe");
+    app.focus("F").expect("focus flag");
     let snap = app.presentation_of(window).expect("snap");
-    let flag_id = snap.find_label("F").expect("F").id();
     let child_id = snap.find_label("C").expect("C").id();
     let env_idle = SceneEnv::default();
-    let paths_idle = InteractionPaths::default();
+    let paths = InteractionPaths::default();
     let mut cache = SceneCache::new();
     let s1 = Scene::build_cached_with_delta(
         &snap,
         None,
         vp(300.0, 200.0),
         &env_idle,
-        &paths_idle,
+        &paths,
         &mut cache,
     )
     .expect("initial build");
@@ -2033,59 +2058,60 @@ fn container_fixed_point_verification_commits_settled_match_deps() {
         &snap,
         vp(300.0, 200.0),
         &env_idle,
-        &paths_idle,
+        &paths,
         "settled-deps-initial",
     );
 
-    // 悬停 `.flag`：仅当固定点校验阶段记录并写回了收敛后新激活 `@container` 规则内的 `:has()` 依赖边，
-    // 增量路径才会把 `.child` 标脏并更新为悬停红色。
-    let env_hover = SceneEnv::default().with_hovered(Some(flag_id));
-    let paths_hover = InteractionPaths::new(path_to_root(&snap, Some(flag_id)), vec![], vec![], 1);
-    let s2 = Scene::build_cached_with_delta(
-        &snap,
-        None,
-        vp(300.0, 200.0),
-        &env_hover,
-        &paths_hover,
-        &mut cache,
-    )
-    .expect("hover build");
+    // 同一快照下仅开启 `focus_visible`：仅 `F` 翻转 `FOCUS_VISIBLE`（不触及任何祖先态，
+    // 最近容器恒为 20px 跳过 `resolve_size_conditions`）；
+    // 仅当固定点校验阶段记录并写回了收敛后新激活 `@container mid` 规则内的 `:has()` 依赖边，
+    // 增量路径才会把 `.child` 标脏并更新为激活红色。
+    let env_fv = SceneEnv::default().with_focus_visible(true);
+    let s2 =
+        Scene::build_cached_with_delta(&snap, None, vp(300.0, 200.0), &env_fv, &paths, &mut cache)
+            .expect("focus-visible build");
     assert_eq!(
         s2.layout_stats().full_rebuilds(),
         0,
-        "hover update must stay on incremental cascade path"
+        "focus-visible update must stay on incremental cascade path"
     );
     assert_eq!(
         s2.node(child_id).unwrap().resolved_style().background(),
         Some(Color::Literal([0xaa, 0x00, 0x00, 255])),
         "settled container query must commit MatchDepRecorder reverse deps for newly active :has() rule"
     );
+    assert_eq!(
+        s2.layout_stats().styles_resolved(),
+        1,
+        "exact incremental resolve count: only child via committed reverse_deps[F]"
+    );
 
-    // 取消悬停 `.flag`：反向依赖边持续生效，`.child` 须恢复为初始底色且不触发全量重建。
+    // 关闭 `focus_visible`：反向依赖边持续生效，`.child` 须恢复为初始底色且不触发全量重建。
     let s3 = Scene::build_cached_with_delta(
         &snap,
         None,
         vp(300.0, 200.0),
         &env_idle,
-        &paths_idle,
+        &paths,
         &mut cache,
     )
-    .expect("unhover build");
+    .expect("unfocus-visible build");
     assert_eq!(
         s3.layout_stats().full_rebuilds(),
         0,
-        "unhover update must stay on incremental cascade path"
+        "reset update must stay on incremental cascade path"
     );
     assert_eq!(
         s3.node(child_id).unwrap().resolved_style().background(),
         Some(Color::Literal([0x11, 0x22, 0x33, 255]))
     );
+    assert_eq!(s3.layout_stats().styles_resolved(), 1);
     assert_scene_matches_fresh(
         &s3,
         &snap,
         vp(300.0, 200.0),
         &env_idle,
-        &paths_idle,
-        "settled-deps-unhover",
+        &paths,
+        "settled-deps-reset",
     );
 }
