@@ -1879,3 +1879,213 @@ fn directly_nested_windowed_for_marks_inner_spacers_synthetic_and_preserves_logi
         "inner band's trailing unmounted rows must break sibling chain between .i19 and .after"
     );
 }
+
+#[component]
+fn ContainerSettledInheritProbe() -> MountResult<MountPlan> {
+    let bg = signal(Color::Literal([0x11, 0x22, 0x33, 255]));
+    css! {
+        .outer { container-type: inline-size; width: 100px; height: 40px; }
+        .inner { container-type: inline-size; width: 200px; height: 20px; }
+        @container (max-width: 150px) {
+            .inner { width: 50px; }
+        }
+        .parent { width: 50px; height: 20px; }
+        .child  { width: 10px; height: 10px; background-color: #112233; }
+        @container (min-width: 100px) {
+            .child { background-color: #112233; }
+        }
+        @container (max-width: 99px) {
+            .child { background-color: inherit; }
+        }
+    }
+    view! {
+        <view class="outer">
+            <view aria:label="toggle-bg" on:click={move || bg.set(Color::Literal([0x44, 0x55, 0x66, 255]))} />
+            <view class="inner">
+                <view aria:label="P" class="parent" style:background={bg}>
+                    <view aria:label="C" class="child" />
+                </view>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn container_fixed_point_verification_commits_settled_read_parent_non_inherited() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let window = app
+        .open_window("cq-settled-inherit", |_| {
+            view! { <ContainerSettledInheritProbe /> }
+        })
+        .expect("open probe");
+    let snap1 = app.presentation_of(window).expect("snap1");
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let s1 =
+        Scene::build_cached_with_delta(&snap1, None, vp(300.0, 200.0), &env, &paths, &mut cache)
+            .expect("initial build");
+    let child_id = snap1.find_label("C").expect("C").id();
+    assert_eq!(
+        s1.node(child_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x22, 0x33, 255]))
+    );
+    assert_scene_matches_fresh(
+        &s1,
+        &snap1,
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        "settled-inherit-initial",
+    );
+
+    // 仅变更父节点非继承 `style:background`（无拓扑/class/属性/焦点/row-band 变化）；
+    // 固定点校验阶段必须已写回收敛后的 `read_parent_non_inherited = true`，增量工作表不得剪枝子节点。
+    app.click_label("toggle-bg").expect("toggle-bg");
+    let snap2 = app.presentation_of(window).expect("snap2");
+    let delta = PresentationDelta::between(&snap1, &snap2);
+    assert!(
+        delta.is_some(),
+        "bg signal update must produce incremental delta"
+    );
+    let s2 = Scene::build_cached_with_delta(
+        &snap2,
+        delta.as_ref(),
+        vp(300.0, 200.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("incremental build");
+    let parent_id = snap2.find_label("P").expect("P").id();
+    assert_eq!(
+        s2.layout_stats().full_rebuilds(),
+        0,
+        "must stay on incremental cascade path without full rebuild"
+    );
+    assert_eq!(
+        s2.node(parent_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x44, 0x55, 0x66, 255]))
+    );
+    assert_eq!(
+        s2.node(child_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x44, 0x55, 0x66, 255])),
+        "child switching from literal to inherit during container settlement must update when parent background changes"
+    );
+}
+
+#[component]
+fn ContainerSettledDepsProbe() -> MountResult<MountPlan> {
+    css! {
+        .outer { container-type: inline-size; width: 100px; height: 40px; }
+        .inner { container-type: inline-size; width: 200px; height: 20px; }
+        @container (max-width: 150px) {
+            .inner { width: 50px; }
+        }
+        .box   { width: 50px; height: 20px; }
+        .flag  { width: 10px; height: 10px; }
+        .child { width: 10px; height: 10px; background-color: #112233; }
+        @container (max-width: 99px) {
+            .box:has(.flag:hover) .child { background-color: #aa0000; }
+        }
+    }
+    view! {
+        <view class="outer">
+            <view class="inner">
+                <view aria:label="B" class="box">
+                    <view aria:label="F" class="flag" />
+                    <view aria:label="C" class="child" />
+                </view>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn container_fixed_point_verification_commits_settled_match_deps() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let window = app
+        .open_window("cq-settled-deps", |_| {
+            view! { <ContainerSettledDepsProbe /> }
+        })
+        .expect("open deps probe");
+    let snap = app.presentation_of(window).expect("snap");
+    let flag_id = snap.find_label("F").expect("F").id();
+    let child_id = snap.find_label("C").expect("C").id();
+    let env_idle = SceneEnv::default();
+    let paths_idle = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let s1 = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 200.0),
+        &env_idle,
+        &paths_idle,
+        &mut cache,
+    )
+    .expect("initial build");
+    assert_eq!(
+        s1.node(child_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x22, 0x33, 255]))
+    );
+    assert_scene_matches_fresh(
+        &s1,
+        &snap,
+        vp(300.0, 200.0),
+        &env_idle,
+        &paths_idle,
+        "settled-deps-initial",
+    );
+
+    // 悬停 `.flag`：仅当固定点校验阶段记录并写回了收敛后新激活 `@container` 规则内的 `:has()` 依赖边，
+    // 增量路径才会把 `.child` 标脏并更新为悬停红色。
+    let env_hover = SceneEnv::default().with_hovered(Some(flag_id));
+    let paths_hover = InteractionPaths::new(path_to_root(&snap, Some(flag_id)), vec![], vec![], 1);
+    let s2 = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 200.0),
+        &env_hover,
+        &paths_hover,
+        &mut cache,
+    )
+    .expect("hover build");
+    assert_eq!(
+        s2.layout_stats().full_rebuilds(),
+        0,
+        "hover update must stay on incremental cascade path"
+    );
+    assert_eq!(
+        s2.node(child_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0xaa, 0x00, 0x00, 255])),
+        "settled container query must commit MatchDepRecorder reverse deps for newly active :has() rule"
+    );
+
+    // 取消悬停 `.flag`：反向依赖边持续生效，`.child` 须恢复为初始底色且不触发全量重建。
+    let s3 = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 200.0),
+        &env_idle,
+        &paths_idle,
+        &mut cache,
+    )
+    .expect("unhover build");
+    assert_eq!(
+        s3.layout_stats().full_rebuilds(),
+        0,
+        "unhover update must stay on incremental cascade path"
+    );
+    assert_eq!(
+        s3.node(child_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x22, 0x33, 255]))
+    );
+    assert_scene_matches_fresh(
+        &s3,
+        &snap,
+        vp(300.0, 200.0),
+        &env_idle,
+        &paths_idle,
+        "settled-deps-unhover",
+    );
+}

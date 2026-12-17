@@ -10,13 +10,14 @@
 //! viewport 输入，保留布局按现有规则全量重建。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::{
     NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
 use zenui_style::ContainerType;
-use zenui_style::cascade::Environment;
+use zenui_style::cascade::{ComputedStyle, Environment, MatchDepRecorder};
 
 use crate::SceneError;
 use crate::layout::geometry::Viewport;
@@ -33,6 +34,15 @@ use super::style::{ResolvedStyle, SizeContext};
 pub(super) struct ContainerMeasure {
     pub(super) width: f32,
     pub(super) height: f32,
+}
+
+/// 固定点校验通过后待原子写回的收敛元数据。
+struct VerifiedCondition {
+    key: PresentationKey,
+    node: TaffyNodeId,
+    size_context: SizeContext,
+    cascade_computed: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, bool)>,
+    dep_recorder: Option<MatchDepRecorder>,
 }
 
 /// 快照里是否有 container 尺寸条件；没有时场景跳过整个第二次布局。
@@ -184,6 +194,7 @@ impl RetainedLayout {
             if cascade_active {
                 self.cascade.apply_container_measures(&settled);
             }
+            let mut verified = Vec::new();
             for element in snapshot.elements() {
                 if !element_has_container_condition(element) {
                     continue;
@@ -196,7 +207,7 @@ impl RetainedLayout {
                     viewport,
                     &settled,
                 );
-                self.verify_condition(
+                if let Some(update) = self.verify_condition(
                     snapshot,
                     element,
                     context,
@@ -204,8 +215,28 @@ impl RetainedLayout {
                     paths,
                     &index,
                     &cascade_env,
-                )?;
+                )? {
+                    verified.push(update);
+                }
                 styles_resolved += 1;
+            }
+            // 全部固定点校验通过后再原子写回收敛容器尺寸下的依赖元数据与 `SizeContext`，
+            // 避免初始值碰巧相同却从字面值切到 `inherit` 或激活新结构规则时残留旧依赖边。
+            for update in verified {
+                if let Some((primary, descendant, read_parent_non_inherited)) =
+                    update.cascade_computed
+                {
+                    self.cascade.set_computed_cached(
+                        update.key,
+                        primary,
+                        descendant,
+                        read_parent_non_inherited,
+                        update.dep_recorder,
+                    );
+                }
+                if let Some(meta) = self.meta.get_mut(&update.node) {
+                    meta.size_context = update.size_context;
+                }
             }
             self.measures = settled;
         } else {
@@ -225,17 +256,18 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         index: &SnapshotIndex<'_>,
         cascade_env: &Environment,
-    ) -> Result<(), SceneError> {
+    ) -> Result<Option<VerifiedCondition>, SceneError> {
         let Some(&node) = self.nodes.get(&element.key()) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(meta) = self.meta.get(&node) else {
-            return Ok(());
+            return Ok(None);
         };
         let top_level = self.tree.parent(node) == Some(self.root);
         let parent_computed = index
             .parent(element.key())
             .and_then(|pk| self.cascade.computed(pk));
+        let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
         let fresh = element_layout(
             snapshot,
             env,
@@ -247,7 +279,7 @@ impl RetainedLayout {
             cascade_env,
             parent_computed,
             self.tree.calcs_mut(),
-            None,
+            dep_recorder.as_mut(),
         )?;
         let stable = meta.style.as_ref() == Some(&fresh.style)
             && meta.resolved == Some(fresh.resolved)
@@ -266,7 +298,13 @@ impl RetainedLayout {
                     _ => false,
                 });
         if stable {
-            return Ok(());
+            return Ok(Some(VerifiedCondition {
+                key: element.key(),
+                node,
+                size_context: context,
+                cascade_computed: fresh.cascade_computed,
+                dep_recorder,
+            }));
         }
         let container = nearest_container(&self.nodes, &self.meta, index, element.key());
         // 上一次构建的状态不再是可信的固定点；下一次构建必须重新验算，
