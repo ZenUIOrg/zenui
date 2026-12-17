@@ -359,14 +359,11 @@ fn build_paint_order(
             }
             return;
         }
-        let children: Vec<&zenui_presentation::SnapshotElement> = element
-            .children()
-            .filter_map(|child| match child {
-                SnapshotNode::Element(child_el) => Some(child_el),
-                _ => None,
-            })
-            .collect();
-        let ordered = crate::layout::calc_tree::reorder_in_flow_slots(&children, |child_el| {
+        let children: Vec<&SnapshotNode> = element.children().collect();
+        let ordered = crate::layout::calc_tree::reorder_in_flow_slots(&children, |child| {
+            let SnapshotNode::Element(child_el) = child else {
+                return Some(0);
+            };
             if child_el.tag() == "overlay" {
                 return None;
             }
@@ -380,8 +377,10 @@ fn build_paint_order(
                 Some(meta.order)
             }
         });
-        for child_el in ordered.as_deref().unwrap_or(&children) {
-            walk(child_el, layout, next, out);
+        for child in ordered.as_deref().unwrap_or(&children) {
+            if let SnapshotNode::Element(child_el) = child {
+                walk(child_el, layout, next, out);
+            }
         }
     }
 

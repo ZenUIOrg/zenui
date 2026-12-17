@@ -91,6 +91,7 @@ pub(crate) fn resolve_layers_inner(
     let core = resolve_layers_core(
         layers,
         (0, 0),
+        0,
         LegacyCoexistence::EMPTY,
         None,
         facts,
@@ -135,6 +136,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
     resolve_layers_with_coexistence_and_defaults_inner(
         layers,
         (0, 0),
+        0,
         legacy_coexistence,
         facts,
         inherited,
@@ -148,6 +150,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
 pub(crate) fn resolve_layers_with_coexistence_and_defaults_inner(
     layers: &StyleLayers<'_>,
     default_counts: (usize, usize),
+    ancestor_utility_count: usize,
     legacy_coexistence: LegacyCoexistence,
     facts: &Facts,
     inherited: &Inherited,
@@ -158,6 +161,7 @@ pub(crate) fn resolve_layers_with_coexistence_and_defaults_inner(
     let primary = resolve_layers_core(
         layers,
         default_counts,
+        ancestor_utility_count,
         legacy_coexistence,
         None,
         facts,
@@ -183,6 +187,7 @@ pub(crate) fn resolve_layers_with_coexistence_and_defaults_inner(
         let desc = resolve_layers_core(
             layers,
             default_counts,
+            ancestor_utility_count,
             LegacyCoexistence::EMPTY,
             Some(pass2),
             facts,
@@ -218,6 +223,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let core = resolve_layers_core(
         layers,
         (0, 0),
+        0,
         LegacyCoexistence::EMPTY,
         None,
         facts,
@@ -234,6 +240,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
 fn resolve_layers_core(
     layers: &StyleLayers<'_>,
     default_counts: (usize, usize),
+    ancestor_utility_count: usize,
     legacy_coexistence: LegacyCoexistence,
     pass2: Option<Pass2Context<'_>>,
     facts: &Facts,
@@ -276,15 +283,21 @@ fn resolve_layers_core(
     let mut raw_standard: Vec<RawCandidate> = Vec::new();
     let mut matched_specificity: BTreeMap<String, CascadeSpecificity> = BTreeMap::new();
 
-    for (origin, sheets, default_cnt) in [
-        (Origin::Base, layers.base, default_counts.0),
-        (Origin::Components, layers.components, default_counts.1),
-        (Origin::Utilities, layers.utilities, 0),
+    for (origin, sheets, default_cnt, ancestor_cnt) in [
+        (Origin::Base, layers.base, default_counts.0, 0),
+        (Origin::Components, layers.components, default_counts.1, 0),
+        (
+            Origin::Utilities,
+            layers.utilities,
+            0,
+            ancestor_utility_count,
+        ),
     ] {
         layer_table.collect_origin_sheets(
             origin,
             sheets,
             default_cnt,
+            ancestor_cnt,
             facts,
             inherited,
             &prop_defs,

@@ -873,7 +873,9 @@ impl StyleSet {
                 .chain(parts.utilities())
             {
                 if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
-                    deps.union_with(&compiled.effective_deps_for_node_with_index(node, class_idx));
+                    deps.union_with(
+                        &compiled.effective_deps_for_node_with_index(node, class_idx, false),
+                    );
                 }
             }
             Ok(deps)
@@ -901,7 +903,9 @@ impl StyleSet {
         let class_idx = tree.tree_index().class_index(node_id);
         for sheet in ancestor_utilities {
             if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
-                deps.union_with(&compiled.effective_deps_for_node_with_index(node, class_idx));
+                deps.union_with(
+                    &compiled.effective_deps_for_node_with_index(node, class_idx, true),
+                );
             }
         }
         Ok(deps)
@@ -1230,6 +1234,7 @@ impl Resolve {
                     util_refs.push(compiled);
                 }
             }
+            let ancestor_utility_count = util_refs.len();
             for s in parts.utilities() {
                 if let Some(compiled) = s
                     .sheet()
@@ -1258,6 +1263,7 @@ impl Resolve {
             resolve::resolve_layers_with_coexistence_and_defaults_inner(
                 &layers,
                 (default_base_count, default_comp_count),
+                ancestor_utility_count,
                 legacy_coexistence,
                 input.facts,
                 input.inherited,

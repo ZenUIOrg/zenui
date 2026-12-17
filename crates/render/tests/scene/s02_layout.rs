@@ -1902,3 +1902,190 @@ fn s02_r2_legacy_text_start_and_logical_float_clear_follow_cascade_direction() {
         "clear: inline-start must resolve against parent RTL direction and clear the right float"
     );
 }
+
+#[test]
+fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
+    // 1. Pure `view!` + Tailwind `*:[&+view]:w-10` propagates from parent to the second child.
+    let mut rt_sib = Runtime::new();
+    rt_sib
+        .mount(|| {
+            view! {
+                <view class="*:[&+view]:w-10" style="width: 300px">
+                    <view aria:label="First" style="width: 20px; height: 20px" />
+                    <view aria:label="Second" style="height: 20px" />
+                </view>
+            }
+        })
+        .expect("mount sibling-of-descendant");
+    let snap_sib = rt_sib.presentation().expect("snap_sib");
+    let scene_sib = Scene::build(&snap_sib, vp(300.0, 200.0)).expect("scene_sib");
+    assert_eq!(
+        scene_sib
+            .node(snap_sib.find_label("First").unwrap().id())
+            .unwrap()
+            .rect()
+            .width,
+        20.0
+    );
+    assert_eq!(
+        scene_sib
+            .node(snap_sib.find_label("Second").unwrap().id())
+            .unwrap()
+            .rect()
+            .width,
+        40.0,
+        "*:[&+view]:w-10 must propagate as descendant utility and size the following sibling child"
+    );
+
+    // 2. `@md:*:[&+overlay]:w-10` targeting `<overlay>` must be rejected with UnsupportedSizeCondition.
+    let mut rt_sib_ov = Runtime::new();
+    rt_sib_ov
+        .mount(|| {
+            view! {
+                <view class="@container space-y-4 @md:*:[&+overlay]:w-10" style="width: 500px">
+                    <view style="width: 10px; height: 10px" />
+                    <overlay open={true} anchor-x={10} anchor-y={10}>
+                        <view style="width: 20px; height: 20px" />
+                    </overlay>
+                </view>
+            }
+        })
+        .expect("mount sib overlay");
+    let err = Scene::build(&rt_sib_ov.presentation().unwrap(), vp(500.0, 300.0))
+        .expect_err("@md:*:[&+overlay]:w-10 must reject matched overlay");
+    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+
+    // 3. `sm:@md:space-y-4` above `<overlay>`: inactive `sm:` (400px < 640px) must NOT falsely reject;
+    //    active `sm:` (800px >= 640px) MUST reject with UnsupportedSizeCondition.
+    let mut rt_media = Runtime::new();
+    rt_media
+        .mount(|| {
+            view! {
+                <view class="@container sm:@md:space-y-4" style="width: 500px">
+                    <overlay open={true} anchor-x={10} anchor-y={10}>
+                        <view style="width: 20px; height: 20px" />
+                    </overlay>
+                    <view style="width: 10px; height: 10px" />
+                </view>
+            }
+        })
+        .expect("mount media+container");
+    let snap_media = rt_media.presentation().expect("snap_media");
+    Scene::build(&snap_media, vp(400.0, 300.0))
+        .expect("inactive sm: media gate must not falsely reject overlay under sm:@md:space-y-4");
+    let err_wide = Scene::build(&snap_media, vp(800.0, 300.0))
+        .expect_err("active sm: media gate must reject matched overlay under sm:@md:space-y-4");
+    assert!(matches!(
+        err_wide,
+        SceneError::UnsupportedSizeCondition { .. }
+    ));
+
+    // 4. Mixed caller CompiledSheet (`.host > view` + `@container { view { width: 50px } }`) on a parent
+    //    above `<overlay><view/></overlay>` inside a 300px `@container`: must succeed AND not leak `width: 50px`
+    //    into the overlay child.
+    let compiled = zenui_style::cascade::CompiledSheet::parse_css(
+        ".host > view { margin-top: 8px; } @container (width >= 200px) { view { width: 50px; } }",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("parse mixed caller sheet");
+    let sheet = zenui_style::cascade::Sheet::try_intern_compiled(compiled).expect("intern");
+    let parent_set = zenui_style::cascade::Compose::run(
+        zenui_style::cascade::ComposeInput::new().with_caller(sheet),
+    )
+    .expect("compose");
+    let container_compiled = zenui_style::cascade::CompiledSheet::parse_css(
+        "view { container-type: inline-size; width: 300px; }",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("parse container sheet");
+    let container_sheet =
+        zenui_style::cascade::Sheet::try_intern_compiled(container_compiled).expect("intern cq");
+    let container_set = zenui_style::cascade::Compose::run(
+        zenui_style::cascade::ComposeInput::new().with_caller(container_sheet),
+    )
+    .expect("compose cq");
+
+    let n = |slot| {
+        zenui_presentation::NodeId::mint(
+            1,
+            zenui_presentation::NodeRef::new(slot, 1).expect("nonzero gen"),
+        )
+    };
+    let ov_child =
+        zenui_presentation::SnapshotNode::Element(zenui_presentation::SnapshotElement::new(
+            n(4),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            Vec::new(),
+        ));
+    let overlay =
+        zenui_presentation::SnapshotNode::Element(zenui_presentation::SnapshotElement::new(
+            n(3),
+            "overlay",
+            vec![
+                zenui_presentation::SnapshotAttr::new(
+                    "open",
+                    zenui_presentation::SnapshotValue::Bool(true),
+                ),
+                zenui_presentation::SnapshotAttr::new(
+                    "anchor-x",
+                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                ),
+                zenui_presentation::SnapshotAttr::new(
+                    "anchor-y",
+                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                ),
+            ],
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![ov_child],
+        ));
+    let host = zenui_presentation::SnapshotNode::Element(
+        zenui_presentation::SnapshotElement::new(
+            n(2),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![overlay],
+        )
+        .with_style_set(parent_set),
+    );
+    let root = zenui_presentation::SnapshotNode::Element(
+        zenui_presentation::SnapshotElement::new(
+            n(1),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![host],
+        )
+        .with_style_set(container_set),
+    );
+    let snap_mixed = zenui_presentation::PresentationSnapshot::new(
+        vec![root],
+        None,
+        zenui_presentation::Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let scene_mixed = Scene::build(&snap_mixed, vp(400.0, 300.0)).expect(
+        "non-descendant @container rule in ancestor sheet must not reject or leak into overlay",
+    );
+    assert_eq!(
+        scene_mixed.node(n(4)).unwrap().rect().width,
+        0.0,
+        "non-descendant `@container` width rule must NOT leak into overlay descendant"
+    );
+    assert_eq!(
+        scene_mixed.node(n(2)).unwrap().rect().width,
+        50.0,
+        "host itself owning the sheet must still match its own `@container` width rule"
+    );
+}

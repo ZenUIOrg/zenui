@@ -29,7 +29,7 @@ use super::deps::{
 };
 use super::facts::{Environment, Facts, NodeFacts};
 use super::matcher::{conditions_active_with_deps, match_selector_list_with_plan};
-use super::matcher_conditions::document_conditions_active;
+use super::matcher_conditions::{conditions_active_without_container, document_conditions_active};
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
 };
@@ -524,6 +524,7 @@ impl OriginLayerTable {
         origin: Origin,
         sheets: &[&CompiledSheet],
         default_sheet_count: usize,
+        ancestor_sheet_count: usize,
         facts: &Facts,
         inherited: &Inherited,
         prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
@@ -535,7 +536,11 @@ impl OriginLayerTable {
         mut dep_recorder: Option<&mut MatchDepRecorder>,
     ) {
         for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            let descendant_only = sheet_idx < ancestor_sheet_count;
             for rule in &sheet.data.rules {
+                if descendant_only && !rule.targets_descendants {
+                    continue;
+                }
                 if !conditions_active_with_deps(
                     &rule.conditions,
                     facts,
@@ -693,9 +698,17 @@ pub(crate) struct CompiledSheetData {
 fn compound_requires_class(comp: &CompoundSelector, cls: &str) -> bool {
     comp.simples.iter().any(|s| match s {
         SimpleSelector::Class(c) => c == cls,
-        SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) => inner
-            .iter()
-            .all(|b| compound_requires_class(b.subject(), cls)),
+        SimpleSelector::PseudoClass(
+            PseudoClass::Is(inner)
+            | PseudoClass::Where(inner)
+            | PseudoClass::NthChildOf(_, inner)
+            | PseudoClass::NthLastChildOf(_, inner),
+        ) => {
+            !inner.is_empty()
+                && inner
+                    .iter()
+                    .all(|b| compound_requires_class(b.subject(), cls))
+        }
         SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
             compound_requires_class(inner, cls)
         }
@@ -703,77 +716,74 @@ fn compound_requires_class(comp: &CompoundSelector, cls: &str) -> bool {
     })
 }
 
-/// 复杂选择器在主体或其祖先（`>` / ` ` 左侧）链上是否提及类名 `cls`。
-fn complex_mentions_class_as_self_or_ancestor(complex: &ComplexSelector, cls: &str) -> bool {
-    if compound_mentions_class(complex.subject(), cls) {
-        return true;
+/// 计算复合选择器对目标锚点（`label = Some(cls)` 为携带 `.cls` 的元素，`None` 为任意祖先）的
+/// `(is_desc, is_anchor)` 可达性：`is_desc` 表示可约束为锚点的严格后代，`is_anchor` 表示可为锚点自身或后代。
+fn compound_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) {
+    let mut is_desc = false;
+    let mut is_anchor = label.is_none();
+    for simple in &comp.simples {
+        match simple {
+            SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
+                is_anchor = true;
+            }
+            SimpleSelector::PseudoClass(
+                PseudoClass::Is(inner)
+                | PseudoClass::Where(inner)
+                | PseudoClass::NthChildOf(_, inner)
+                | PseudoClass::NthLastChildOf(_, inner),
+            ) => {
+                for branch in inner {
+                    let (b_desc, b_anchor) = complex_reach(branch, label);
+                    is_desc |= b_desc;
+                    is_anchor |= b_anchor;
+                }
+            }
+            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                let (h_desc, h_anchor) = compound_reach(inner, label);
+                is_desc |= h_desc;
+                is_anchor |= h_anchor;
+            }
+            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
+                if compound_reach(inner, label).1 =>
+            {
+                is_desc = true;
+                is_anchor = true;
+            }
+            _ => {}
+        }
     }
-    for (i, (comb, _)) in complex.tail.iter().enumerate() {
-        if matches!(comb, Combinator::Child | Combinator::Descendant) {
-            let lhs = if i == 0 {
-                &complex.head
-            } else {
-                &complex.tail[i - 1].1
-            };
-            if compound_mentions_class(lhs, cls) {
-                return true;
+    (is_desc, is_anchor || is_desc)
+}
+
+/// 沿复杂选择器组合符链传播 `(is_desc, is_anchor)`：
+/// 锚点（或其后代）的 `>` / ` ` 到达严格后代；严格后代的 `+` / `~` 共享同一父节点故仍为严格后代，
+/// 而锚点自身的 `+` / `~` 仅为同级兄弟而非后代。
+fn complex_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
+    let (mut is_desc, mut is_anchor) = compound_reach(&complex.head, label);
+    for (comb, next) in &complex.tail {
+        let (next_desc, next_anchor) = compound_reach(next, label);
+        match comb {
+            Combinator::Child | Combinator::Descendant => {
+                is_desc = is_anchor || next_desc;
+                is_anchor = is_desc || next_anchor;
+            }
+            Combinator::NextSibling | Combinator::SubsequentSibling => {
+                is_desc = is_desc || next_desc;
+                is_anchor = is_desc || next_anchor;
             }
         }
     }
-    false
-}
-
-/// 复合选择器（或其内层 `:is`/`:where`/`:host(...)` 分支）是否可匹配携带类名 `cls` 的元素。
-fn compound_mentions_class(comp: &CompoundSelector, cls: &str) -> bool {
-    comp.simples.iter().any(|s| match s {
-        SimpleSelector::Class(c) => c == cls,
-        SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) => inner
-            .iter()
-            .any(|b| complex_mentions_class_as_self_or_ancestor(b, cls)),
-        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-            compound_mentions_class(inner, cls)
-        }
-        _ => false,
-    })
+    (is_desc, is_anchor)
 }
 
 /// 判断选择器列表是否包含将样式作用于后代/子元素（而非仅作用于携带该类名的自身）的规则。
 pub(crate) fn selector_list_targets_descendants(list: &SelectorList, label: Option<&str>) -> bool {
-    let mut stack: Vec<&ComplexSelector> = list.selectors.iter().collect();
-    while let Some(complex) = stack.pop() {
-        let subject = complex.subject();
-        if label.is_some_and(|lbl| compound_requires_class(subject, lbl)) {
-            continue;
+    list.selectors.iter().any(|complex| {
+        if label.is_some_and(|lbl| compound_requires_class(complex.subject(), lbl)) {
+            return false;
         }
-        let targets_desc = match label {
-            Some(lbl) => complex.tail.iter().enumerate().any(|(i, (comb, _))| {
-                if !matches!(comb, Combinator::Child | Combinator::Descendant) {
-                    return false;
-                }
-                let lhs = if i == 0 {
-                    &complex.head
-                } else {
-                    &complex.tail[i - 1].1
-                };
-                compound_mentions_class(lhs, lbl)
-            }),
-            None => complex
-                .tail
-                .iter()
-                .any(|(comb, _)| matches!(comb, Combinator::Child | Combinator::Descendant)),
-        };
-        if targets_desc {
-            return true;
-        }
-        for simple in &subject.simples {
-            if let SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) =
-                simple
-            {
-                stack.extend(inner.iter());
-            }
-        }
-    }
-    false
+        complex_reach(complex, label).0
+    })
 }
 
 /// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记与后代 `@container` 合取标记。
@@ -833,10 +843,11 @@ impl CompiledSheet {
         self.data.descendant_has_container_queries
     }
 
-    /// 以真实选择器匹配器判定本表是否存在命中当前节点的后代 `@container` 规则。
+    /// 以真实选择器匹配器与非容器外层条件（`@media`/`@supports`/`@starting-style`）判定本表是否存在
+    /// 命中当前节点的后代 `@container` 规则。
     ///
-    /// 无后代 `@container` 规则时 O(1) 返回 `false`；复用与求值相同的 `RuleRelationPlan`
-    /// 与匹配路径，杜绝表级粗粒度误报和影子匹配器漂移。
+    /// 无后代 `@container` 规则时 O(1) 返回 `false`；复用与求值相同的 `RuleRelationPlan`、
+    /// 条件门控与匹配路径，杜绝表级粗粒度误报和影子匹配器漂移。
     pub fn matches_descendant_container_query(&self, facts: &Facts, env: &Environment) -> bool {
         if !self.data.descendant_has_container_queries {
             return false;
@@ -844,6 +855,7 @@ impl CompiledSheet {
         self.data.rules.iter().any(|rule| {
             rule.targets_descendants
                 && rule.plan.deps.has_container_queries
+                && conditions_active_without_container(&rule.conditions, facts, env)
                 && match_selector_list_with_plan(&rule.selector, &rule.plan, facts, env, None)
                     .is_some()
         })
@@ -864,16 +876,20 @@ impl CompiledSheet {
     /// 对共享组件 `css!` 作用域表的无关兄弟节点剪除静态主体必不命中的规则订阅，
     /// 避免整组件兄弟因不相关规则的关系变化被错误唤醒。
     pub fn effective_deps_for_node(&self, node: &NodeFacts) -> RelationDeps {
-        self.effective_deps_for_node_with_index(node, None)
+        self.effective_deps_for_node_with_index(node, None, false)
     }
 
     pub(crate) fn effective_deps_for_node_with_index(
         &self,
         node: &NodeFacts,
         class_index: Option<&super::facts_index::ClassIndex>,
+        descendant_only: bool,
     ) -> RelationDeps {
         let mut out = RelationDeps::default();
         for rule in &self.data.rules {
+            if descendant_only && !rule.targets_descendants {
+                continue;
+            }
             if rule.match_subject_directly {
                 out.union_with(&rule.plan.deps);
             } else if rule.plan.has_filterable_subbranches {

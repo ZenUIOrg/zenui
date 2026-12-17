@@ -462,6 +462,10 @@ fn s02_grid_repeat_only_named_lines_and_group_target_descendants_precision() {
             "[&~view]:rtl:w-10",
             r#".\[\&\~view\]\:rtl\:w-10 ~ view:where(:dir(rtl), [dir="rtl"], [dir="rtl"] *)"#,
         ),
+        (
+            "[&+view>text]:w-10",
+            r#".\[\&\+view\>text\]\:w-10 + view > text"#,
+        ),
     ];
     for (label, sel) in self_only_cases {
         let mut b_case =
@@ -495,6 +499,22 @@ fn s02_grid_repeat_only_named_lines_and_group_target_descendants_precision() {
         (
             "[&_.a]:[&_>_.b]:w-10",
             r#":is(.\[\&_\.a\]\:\[\&_\>_\.b\]\:w-10 .a) > .b"#,
+        ),
+        (
+            "*:[&+view]:w-10",
+            r#":is(.\*\:\[\&\+view\]\:w-10 > *) + view"#,
+        ),
+        (
+            "**:[&~view]:w-10",
+            r#":is(.\*\*\:\[\&\~view\]\:w-10 *) ~ view"#,
+        ),
+        (
+            "nested-sibling-desc",
+            r#":is(:is(.nested-sibling-desc > *) + .a) > .b"#,
+        ),
+        (
+            "self-child-sibling",
+            r#":is(.self-child-sibling > .self-child-sibling) + view"#,
         ),
     ];
     for (label, sel) in desc_cases {
@@ -555,5 +575,178 @@ fn s02_font_family_interner_separates_generic_and_quoted_named_keywords() {
     assert_eq!(
         blink_generic.text.font_family.families(),
         &[FontFamilyItem::Generic(GenericFontFamily::SystemUi)]
+    );
+}
+
+#[test]
+fn s02_r3_ancestor_utility_rule_isolation_and_non_container_condition_gate() {
+    use std::sync::Arc;
+
+    use super::{
+        Compose, ComposeInput, ElementTree, Facts, FixedPx, Inherited, LengthPercentage,
+        LengthPercentageOrAuto, NodeFacts, PseudoStateFlags, Resolve, ResolveInput, Sheet,
+        SizeValue, ThemeGeneration,
+    };
+
+    // 1. Unlabeled (`label = None`) sibling-of-descendant `:is(.a > .b) + view` targets descendants
+    //    (in FULL_CASCADE and lowered rules), whereas plain sibling `.a + view` and empty `:is()` do not.
+    let sib_desc = CompiledSheet::parse_css(
+        ":is(.a > .b) + view { width: 40px; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("sib_desc");
+    assert!(sib_desc.targets_descendants());
+    let mut b_unlabeled =
+        super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+    b_unlabeled
+        .push_lowered_rule(
+            0,
+            ":is(.a > .b) + view",
+            &[],
+            &[("width".to_owned(), "40px".to_owned(), false)],
+            None,
+        )
+        .expect("push unlabeled sib_desc");
+    assert!(b_unlabeled.build().targets_descendants());
+    let plain_sib =
+        CompiledSheet::parse_css(".a + view { width: 40px; }", CapabilityMatrix::CURRENT)
+            .expect("plain_sib");
+    assert!(!plain_sib.targets_descendants());
+    let empty_is = zenui_css::selector::SelectorList {
+        selectors: vec![zenui_css::selector::ComplexSelector {
+            head: zenui_css::selector::CompoundSelector {
+                element: None,
+                simples: vec![zenui_css::selector::SimpleSelector::PseudoClass(
+                    zenui_css::selector::PseudoClass::Is(Vec::new()),
+                )],
+                pseudo_element: None,
+            },
+            tail: Vec::new(),
+        }],
+    };
+    assert!(!super::sheet::selector_list_targets_descendants(
+        &empty_is,
+        Some("cls")
+    ));
+    assert!(!super::sheet::selector_list_targets_descendants(
+        &empty_is, None
+    ));
+
+    // 2. Mixed sheet with descendant rule + self-only rule + self-only `@container` rule:
+    //    when passed via `ancestor_utilities`, ONLY the descendant rule may fire in `Resolve`
+    //    and register deps in `try_effective_deps_for_tree_node_with_ancestors`.
+    let mixed_compiled = CompiledSheet::parse_css(
+        ".host > view { margin-top: 8px; } \
+         view { width: 50px; } \
+         @container (width >= 200px) { view:hover { opacity: 0.5; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("mixed sheet");
+    assert!(mixed_compiled.targets_descendants());
+    assert!(mixed_compiled.has_container_queries());
+    assert!(!mixed_compiled.has_descendant_container_queries());
+
+    let mixed_sheet = Sheet::try_intern_compiled(mixed_compiled).expect("intern mixed");
+    let host_set = Compose::run(ComposeInput::new().with_caller(mixed_sheet)).expect("compose");
+    let ancestor_utils = host_set.descendant_utility_sheets();
+    assert_eq!(ancestor_utils.len(), 1);
+
+    let mut tree = ElementTree::new();
+    let container = tree
+        .add_node(
+            None,
+            NodeFacts::new("view").with_container(
+                super::ContainerTypeFact::InlineSize,
+                Vec::new(),
+                Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200))),
+            ),
+        )
+        .expect("container");
+    let host = tree
+        .add_node(Some(container), NodeFacts::new("view").with_class("host"))
+        .expect("host");
+    let child = tree
+        .add_node(
+            Some(host),
+            NodeFacts::new("view").with_states(PseudoStateFlags::HOVER),
+        )
+        .expect("child");
+    let tree = Arc::new(tree);
+
+    let env = Environment::new();
+    let child_deps = super::StyleSet::EMPTY
+        .try_effective_deps_for_tree_node_with_ancestors(&ancestor_utils, &tree, child)
+        .expect("child deps");
+    assert!(
+        !child_deps.has_container_queries,
+        "ancestor_utilities must not subscribe descendant to non-descendant @container rules"
+    );
+    assert!(
+        !child_deps.self_states.contains(PseudoStateFlags::HOVER),
+        "ancestor_utilities must not subscribe descendant to non-descendant :hover rules"
+    );
+
+    let child_facts = Facts::in_tree(Arc::clone(&tree), child);
+    let child_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &child_facts,
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&ancestor_utils),
+    )
+    .expect("resolve child");
+    assert_eq!(
+        child_out.style.layout.margin.top,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(8))),
+        "descendant rule `.host > view` must still apply via ancestor_utilities"
+    );
+    assert_eq!(
+        child_out.style.layout.width,
+        SizeValue::Auto,
+        "non-descendant `view` width rule must NOT leak onto descendants via ancestor_utilities"
+    );
+    assert!(
+        (child_out.style.paint.opacity.to_f32() - 1.0).abs() < 1e-4,
+        "non-descendant `@container` `:hover` opacity rule must NOT leak via ancestor_utilities"
+    );
+
+    // Host itself (owning `mixed_sheet` in its own utilities) still applies `view { width: 50px }`.
+    let host_facts = Facts::in_tree(Arc::clone(&tree), host);
+    let host_out = Resolve::run_with_written(ResolveInput::new(
+        host_set,
+        &host_facts,
+        &Inherited::root(&env),
+        &env,
+        ThemeGeneration::INITIAL,
+    ))
+    .expect("resolve host");
+    assert_eq!(
+        host_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(50)))
+    );
+
+    // 3. `matches_descendant_container_query` must gate on outer non-container conditions (`@media`).
+    let gated = CompiledSheet::parse_css(
+        "@media (width >= 640px) { @container (width >= 200px) { .host > view { width: 40px; } } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("gated sheet");
+    assert!(gated.has_descendant_container_queries());
+    let mut narrow_env = Environment::new();
+    narrow_env.viewport_width = FixedPx::from_px_i32(400);
+    narrow_env.viewport_height = FixedPx::from_px_i32(300);
+    let mut wide_env = Environment::new();
+    wide_env.viewport_width = FixedPx::from_px_i32(800);
+    wide_env.viewport_height = FixedPx::from_px_i32(300);
+    assert!(
+        !gated.matches_descendant_container_query(&child_facts, &narrow_env),
+        "inactive @media must suppress matches_descendant_container_query"
+    );
+    assert!(
+        gated.matches_descendant_container_query(&child_facts, &wide_env),
+        "active @media + matching descendant selector must trigger matches_descendant_container_query"
     );
 }
