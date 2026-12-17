@@ -138,7 +138,7 @@ fn node_menu_host(
                     .on_command("edit.remove", move |_| open.set(false))
                     .expect("register edit.remove");
                 view! {
-                    <view aria:label="shell">
+                    <view aria:label="shell" style:height={once(px(400.0))}>
                         <Show when={open}>
                             <view
                                 aria:label="row"

@@ -322,7 +322,14 @@ fn s02_tailwind_layout_vocabulary_and_space_utilities_lower_and_resolve() {
     assert!(lowered.sheet.rule_count() >= s02_utils.len());
 
     // Rejected utilities fail explicitly with `CapabilityStatus::Unsupported`.
-    for bad in ["inline", "inline-block", "inline-flex", "inline-grid", "min-w-fit", "max-w-min"] {
+    for bad in [
+        "inline",
+        "inline-block",
+        "inline-flex",
+        "inline-grid",
+        "min-w-fit",
+        "max-w-min",
+    ] {
         let err = ds
             .lower_candidates_checked(&[bad], CapabilityMatrix::CURRENT)
             .expect_err(&format!("must reject `{bad}` in CURRENT"));
@@ -340,14 +347,20 @@ fn s02_tailwind_layout_vocabulary_and_space_utilities_lower_and_resolve() {
     let env = Environment::new();
     let mut tree = ElementTree::new();
     let parent = tree
-        .add_node(None, NodeFacts::new("view").with_classes(["flex", "space-x-4"]))
+        .add_node(
+            None,
+            NodeFacts::new("view").with_classes(["flex", "space-x-4"]),
+        )
         .unwrap();
     let c1 = tree.add_node(Some(parent), NodeFacts::new("view")).unwrap();
     let c2 = tree.add_node(Some(parent), NodeFacts::new("view")).unwrap();
     let tree = Arc::new(tree);
 
     let space_sheet = ds
-        .lower_candidates_with_defaults(&["space-x-4", "space-x-reverse"], CapabilityMatrix::CURRENT)
+        .lower_candidates_with_defaults(
+            &["space-x-4", "space-x-reverse"],
+            CapabilityMatrix::CURRENT,
+        )
         .expect("space-x lowering")
         .sheet;
     let layers = StyleLayers {
@@ -393,8 +406,12 @@ fn s02_tailwind_layout_vocabulary_and_space_utilities_lower_and_resolve() {
             NodeFacts::new("view").with_classes(["flex", "space-x-4", "space-x-reverse"]),
         )
         .unwrap();
-    let r1 = tree_rev.add_node(Some(p_rev), NodeFacts::new("view")).unwrap();
-    let _r2 = tree_rev.add_node(Some(p_rev), NodeFacts::new("view")).unwrap();
+    let r1 = tree_rev
+        .add_node(Some(p_rev), NodeFacts::new("view"))
+        .unwrap();
+    let _r2 = tree_rev
+        .add_node(Some(p_rev), NodeFacts::new("view"))
+        .unwrap();
     let tree_rev = Arc::new(tree_rev);
     let out_r1 = Resolve::resolve_layers(
         &layers,

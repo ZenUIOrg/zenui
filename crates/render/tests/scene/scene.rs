@@ -592,8 +592,8 @@ fn a_viewport_resize_relayouts_while_node_ids_stay_stable() {
         Viewport::new(900.0, 900.0, 1.0).expect("viewport"),
     )
     .expect("scene");
-    assert_eq!(short.elements()[0].rect().height, 300.0);
-    assert_eq!(tall.elements()[0].rect().height, 900.0);
+    assert_eq!(short.content_extent().height, 300.0);
+    assert_eq!(tall.content_extent().height, 900.0);
     assert_eq!(short.elements()[0].id(), tall.elements()[0].id());
 }
 
@@ -833,7 +833,7 @@ fn class_padding_and_gap_change_the_row_geometry() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="flex-row items-center gap-3">
+            <view class="flex flex-row items-center gap-3">
                 <button class="px-4 py-2">"Padded"</button>
                 <button>"Plain"</button>
             </view>
@@ -872,7 +872,7 @@ fn flex_grow_and_justify_between_use_the_remaining_space() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="flex-row items-center justify-between">
+            <view class="flex flex-row items-center justify-between">
                 <button class="flex-1">"Grow"</button>
                 <button>"Fixed"</button>
             </view>
@@ -1369,7 +1369,7 @@ fn px_and_em_widths_produce_expected_geometry() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="flex-row">
+            <view class="flex flex-row">
                 <view aria:label="px" style:width={once(px(100.0))} />
                 <view aria:label="em" style:width={once(em(2.0))} />
             </view>
@@ -1387,8 +1387,8 @@ fn px_and_em_widths_produce_expected_geometry() {
     };
     assert!((width("px") - 100.0).abs() < 0.01, "px is logical points");
     assert!(
-        (width("em") - 28.0).abs() < 0.01,
-        "em resolves against the 14-point font size"
+        (width("em") - 32.0).abs() < 0.01,
+        "em resolves against the 16-point font size"
     );
 }
 
@@ -1433,7 +1433,7 @@ fn text_classes_change_glyph_size_height_and_caret_geometry() {
                 <button aria:label="bold" class="font-semibold">"Bold"</button>
                 <button aria:label="normal" class="font-semibold font-normal">"Normal"</button>
                 <text-input aria:label="base" value="abc" />
-                <text-input aria:label="large-input" class="text-lg" value="abc" />
+                <text-input aria:label="large-input" class="text-xl" value="abc" />
                 <view aria:label="em" class="text-lg" style:width={once(em(2.0))} />
             </view>
         }
@@ -2655,9 +2655,10 @@ fn visible_hit_testing_matches_a_full_reverse_scan_at_half_open_edges() {
 fn the_synthetic_root_gap_is_not_hit_testable() {
     let mut app = Runtime::new();
     app.mount(|| {
-        let first = zenui::view::element("view", Vec::new(), (0..40).map(row).collect::<Vec<_>>());
-        let second = zenui::view::element("view", Vec::new(), vec![row(1000)]);
-        Ok(MountPlan::new(vec![first, second]))
+        view! {
+            <view style="height: 900px" />
+            <view style="margin-top: 8px; height: 24px" />
+        }
     })
     .expect("mount two roots");
     let snapshot = app.presentation().expect("snapshot");
@@ -2682,7 +2683,10 @@ fn the_synthetic_root_gap_is_not_hit_testable() {
         .expect("second root scene")
         .rect();
     let gap = second.y - first.bottom();
-    assert!((gap - 8.0).abs() < 0.01, "the synthetic root keeps its gap");
+    assert!(
+        (gap - 8.0).abs() < 0.01,
+        "the explicit margin leaves an 8px gap on the synthetic root"
+    );
     let gap_point = Point::new(10.0, first.bottom() + gap / 2.0);
     assert!(
         gap_point.y > 0.0 && gap_point.y < 300.0,
@@ -2703,7 +2707,7 @@ fn a_windowed_list_keeps_its_declared_extent_and_band_geometry() {
     let band = base.row_bands()[0];
     assert_eq!(band.total_rows(), 100);
     assert_eq!(band.first_row(), 0);
-    assert!((band.row_height() - em(2.5).resolve(14.0)).abs() < 0.001);
+    assert!((band.row_height() - em(2.5).resolve(16.0)).abs() < 0.001);
     let top = band.top();
     let extent = base.content_extent().height;
     assert!(
@@ -2740,7 +2744,7 @@ fn a_windowed_list_keeps_its_declared_extent_and_band_geometry() {
         .node(snapshot.row_bands()[0].top())
         .expect("the top spacer has geometry");
     assert!(
-        (top_spacer.rect().height - 40.0 * 35.0).abs() < 0.01,
+        (top_spacer.rect().height - 40.0 * 40.0).abs() < 0.01,
         "the top spacer covers every row before the window"
     );
     let bottom_spacer = scene
@@ -2754,7 +2758,7 @@ fn a_windowed_list_keeps_its_declared_extent_and_band_geometry() {
         })
         .expect("the bottom spacer has geometry");
     assert!(
-        (bottom_spacer.rect().height - 50.0 * 35.0).abs() < 0.01,
+        (bottom_spacer.rect().height - 50.0 * 40.0).abs() < 0.01,
         "the bottom spacer covers every row after the window"
     );
 
@@ -2824,10 +2828,10 @@ fn text_scale_enlarges_fonts_controls_and_glyph_metrics() {
     let base_text = base.node(id).expect("base text");
     let large_text = large.node(id).expect("scaled text");
 
-    assert!((base_text.resolved_style().font_size() - 14.0).abs() < 0.01);
+    assert!((base_text.resolved_style().font_size() - 16.0).abs() < 0.01);
     assert!(
-        (large_text.resolved_style().font_size() - 31.5).abs() < 0.01,
-        "225% scales the default 14-point text to 31.5"
+        (large_text.resolved_style().font_size() - 36.0).abs() < 0.01,
+        "225% scales the default 16-point text to 36.0"
     );
     assert!(large_text.rect().height > base_text.rect().height);
     let glyph = large_text
@@ -3385,7 +3389,7 @@ fn a_custom_theme_override_changes_token_geometry() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="flex-row">
+            <view class="flex flex-row">
                 <view aria:label="padded" class="p-2" />
             </view>
         }
@@ -3555,13 +3559,13 @@ fn per_side_box_properties_and_alignment_reach_layout() {
     app.mount(|| {
         view! {
             <view>
-                <view class="flex-row">
+                <view class="flex flex-row">
                     <view aria:label="sides" class="self-start pt-4 pr-2 pb-1 pl-3" />
                 </view>
-                <view aria:label="self-row" class="flex-row" style:height={once(px(100.0))}>
+                <view aria:label="self-row" class="flex flex-row" style:height={once(px(100.0))}>
                     <view aria:label="bottom" class="self-end p-1" />
                 </view>
-                <view class="flex-row">
+                <view class="flex flex-row">
                     <view aria:label="bounded" class="w-full max-w-10" />
                 </view>
             </view>

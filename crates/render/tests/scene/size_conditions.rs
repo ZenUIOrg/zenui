@@ -107,7 +107,10 @@ fn assert_column(scene: &Scene) {
 /// 视口宽 600 小于默认 `sm`（640），宽 700 落在 `sm` 与 `md`（768）之间。
 #[test]
 fn viewport_width_breakpoints_select_layout() {
-    let scene = snapshot(1, vec![two_boxes(1, "flex-col md:flex-row", Vec::new())]);
+    let scene = snapshot(
+        1,
+        vec![two_boxes(1, "flex flex-col md:flex-row", Vec::new())],
+    );
     let narrow = build(&scene, viewport(700.0, 400.0));
     assert_column(&narrow);
     let wide = build(&scene, viewport(800.0, 400.0));
@@ -117,7 +120,10 @@ fn viewport_width_breakpoints_select_layout() {
 /// 高度断点独立于宽度：宽 700 不动，视口高从 600 跨过默认 `sm`。
 #[test]
 fn viewport_height_breakpoints_select_layout() {
-    let scene = snapshot(1, vec![two_boxes(1, "flex-col h-sm:flex-row", Vec::new())]);
+    let scene = snapshot(
+        1,
+        vec![two_boxes(1, "flex flex-col h-sm:flex-row", Vec::new())],
+    );
     let short = build(&scene, viewport(700.0, 600.0));
     assert_column(&short);
     let tall = build(&scene, viewport(700.0, 700.0));
@@ -127,11 +133,17 @@ fn viewport_height_breakpoints_select_layout() {
 /// `3xl` 与 `4xl` 按登记的阈值解析：1599 不成立，1600 与 2000 成立。
 #[test]
 fn the_wide_breakpoint_tiers_resolve_through_the_theme() {
-    let three = snapshot(1, vec![two_boxes(1, "flex-col 3xl:flex-row", Vec::new())]);
+    let three = snapshot(
+        1,
+        vec![two_boxes(1, "flex flex-col 3xl:flex-row", Vec::new())],
+    );
     assert_column(&build(&three, viewport(1599.0, 400.0)));
     assert_row(&build(&three, viewport(1600.0, 400.0)));
 
-    let four = snapshot(1, vec![two_boxes(1, "flex-col 4xl:flex-row", Vec::new())]);
+    let four = snapshot(
+        1,
+        vec![two_boxes(1, "flex flex-col 4xl:flex-row", Vec::new())],
+    );
     assert_column(&build(&four, viewport(1999.0, 400.0)));
     assert_row(&build(&four, viewport(2000.0, 400.0)));
 }
@@ -145,7 +157,7 @@ fn container_width_breakpoints_use_the_declared_container() {
             1,
             "container",
             vec![width(700.0)],
-            vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
     assert_row(&build(&wide, viewport(800.0, 400.0)));
@@ -155,7 +167,7 @@ fn container_width_breakpoints_use_the_declared_container() {
             1,
             "container",
             vec![width(500.0)],
-            vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
     assert_column(&build(&narrow, viewport(800.0, 400.0)));
@@ -170,7 +182,7 @@ fn container_conditions_require_a_declared_container() {
             1,
             "",
             vec![width(700.0)],
-            vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
     assert_column(&build(&scene, viewport(800.0, 400.0)));
@@ -189,7 +201,7 @@ fn nested_containers_resolve_against_the_nearest_ancestor() {
                 4,
                 "container",
                 vec![width(400.0)],
-                vec![two_boxes(5, "flex-col @sm:flex-row", Vec::new())],
+                vec![two_boxes(5, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )],
     );
@@ -205,7 +217,7 @@ fn container_height_conditions_need_a_size_container() {
             1,
             "container",
             vec![width(700.0), height(700.0)],
-            vec![two_boxes(4, "flex-col @h-sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @h-sm:flex-row", Vec::new())],
         )],
     );
     assert_column(&build(&inline_only, viewport(800.0, 400.0)));
@@ -215,7 +227,7 @@ fn container_height_conditions_need_a_size_container() {
             1,
             "container-size",
             vec![width(700.0), height(700.0)],
-            vec![two_boxes(4, "flex-col @h-sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @h-sm:flex-row", Vec::new())],
         )],
     );
     assert_row(&build(&sized, viewport(800.0, 400.0)));
@@ -231,7 +243,7 @@ fn breakpoint_boundaries_are_inclusive_min_sizes() {
                 1,
                 "container",
                 vec![width(container_width)],
-                vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+                vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )
     };
@@ -249,7 +261,7 @@ fn container_conditions_keep_rtl_mirroring() {
             1,
             "container",
             vec![width(700.0)],
-            vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
     let viewport = viewport(800.0, 400.0);
@@ -300,7 +312,7 @@ fn a_container_condition_that_controls_its_own_size_is_a_cycle() {
         1,
         vec![element(
             1,
-            "",
+            "flex flex-col",
             Vec::new(),
             vec![element(
                 4,
@@ -342,7 +354,7 @@ fn a_delta_that_resizes_a_container_updates_conditions_incrementally() {
                 1,
                 "container",
                 vec![width(container_width)],
-                vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+                vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )
     }
@@ -386,7 +398,7 @@ fn a_delta_can_introduce_the_first_container_condition() {
             1,
             "container",
             vec![width(700.0)],
-            vec![two_boxes(4, "flex-col", Vec::new())],
+            vec![two_boxes(4, "flex flex-col", Vec::new())],
         )],
     );
     let after = snapshot(
@@ -395,7 +407,7 @@ fn a_delta_can_introduce_the_first_container_condition() {
             1,
             "container",
             vec![width(700.0)],
-            vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
     let delta = PresentationDelta::between(&before, &after).expect("a contiguous delta");
@@ -467,7 +479,7 @@ fn resolved_conditions_are_cached_and_identities_are_stable() {
             1,
             "container",
             vec![width(700.0)],
-            vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
     let viewport = viewport(800.0, 400.0);
@@ -513,7 +525,7 @@ fn resize_re_resolves_container_conditions_without_changing_identities() {
             1,
             "container w-full",
             Vec::new(),
-            vec![two_boxes(4, "flex-col @md:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @md:flex-row", Vec::new())],
         )],
     );
     let env = SceneEnv::default();
@@ -563,7 +575,7 @@ fn resized_conditions_produce_damage_for_the_changed_subtree() {
             1,
             "container w-full",
             Vec::new(),
-            vec![two_boxes(4, "flex-col @md:flex-row", Vec::new())],
+            vec![two_boxes(4, "flex flex-col @md:flex-row", Vec::new())],
         )],
     );
     let env = SceneEnv::default();
@@ -637,7 +649,10 @@ fn a_theme_without_breakpoints_reports_the_missing_token() {
 /// 零尺寸与超大视口都稳定：没有任何断点成立，或全部断点成立。
 #[test]
 fn zero_and_oversized_viewports_are_stable() {
-    let scene = snapshot(1, vec![two_boxes(1, "flex-col sm:flex-row", Vec::new())]);
+    let scene = snapshot(
+        1,
+        vec![two_boxes(1, "flex flex-col sm:flex-row", Vec::new())],
+    );
     assert_column(&build(&scene, viewport(0.0, 0.0)));
     assert_row(&build(&scene, viewport(10_000.0, 10_000.0)));
 }
@@ -652,12 +667,14 @@ fn container_queries_use_the_content_box_and_ignore_scroll() {
                 1,
                 "container overflow-auto p-2 border",
                 vec![width(outer_width), height(100.0)],
-                vec![two_boxes(4, "flex-col @sm:flex-row", Vec::new())],
+                vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )
     }
-    // 内容宽 = 边框盒 - 2 × 内边距(8)；边框只参与绘制，不缩小 Taffy 内容盒。
+    // 内容宽 = 边框盒 - 2 × 内边距(8) - 2 × 边框(1)。
     assert_row(&build(&page(660.0), viewport(800.0, 400.0)));
+    assert_row(&build(&page(658.0), viewport(800.0, 400.0)));
+    assert_column(&build(&page(657.0), viewport(800.0, 400.0)));
     assert_column(&build(&page(655.0), viewport(800.0, 400.0)));
     let env = SceneEnv::default().with_scroll_offsets(vec![(node(1), ScrollOffset::new(0, 50))]);
     let scrolled = Scene::build_with(

@@ -313,7 +313,7 @@ fn a_settings_broadcast_applies_a_new_text_scale() {
             .expect("draft geometry")
             .resolved_style()
             .font_size()
-            - 31.5)
+            - 36.0)
             .abs()
             < 0.01,
         "the render uses the sampled scale"
@@ -365,9 +365,9 @@ fn a_text_scale_change_rebuilds_text_and_preserves_edit_state() {
     host.render().expect("render at 225%");
     let scene = host.scene(MAIN).expect("scaled scene");
     let scaled = scene.node(node).expect("scaled draft");
-    assert!((base_size - 14.0).abs() < 0.01);
+    assert!((base_size - 16.0).abs() < 0.01);
     assert!(
-        (scaled.resolved_style().font_size() - 31.5).abs() < 0.01,
+        (scaled.resolved_style().font_size() - 36.0).abs() < 0.01,
         "225% scales the draft text"
     );
     assert!(scaled.rect().height > base_height);

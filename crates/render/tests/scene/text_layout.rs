@@ -657,7 +657,7 @@ fn resizing_reclamps_text_without_moving_caret_or_uia_offsets() {
     let input = input_element(1, "line-clamp-2", Vec::new(), value, characters, None);
     let snapshot = focused_snapshot(1, node(1), vec![input]);
     let mut heights = Vec::new();
-    for viewport_width in [360.0, 160.0] {
+    for viewport_width in [200.0, 100.0] {
         let scene = build(&snapshot, viewport(viewport_width, 300.0));
         let rect = scene_element(&scene, 1).rect();
         let caret = scene.caret(node(1)).expect("caret");

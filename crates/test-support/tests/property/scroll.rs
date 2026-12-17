@@ -39,6 +39,7 @@ fn overflow_name(overflow: Overflow) -> &'static str {
     match overflow {
         Overflow::Visible => "visible",
         Overflow::Hidden => "hidden",
+        Overflow::Clip => "clip",
         Overflow::Scroll => "scroll",
         Overflow::Auto => "auto",
     }
@@ -53,6 +54,7 @@ fn overflow_from_name(name: &str) -> Result<Overflow, String> {
     Ok(match name {
         "visible" => Overflow::Visible,
         "hidden" => Overflow::Hidden,
+        "clip" => Overflow::Clip,
         "scroll" => Overflow::Scroll,
         "auto" => Overflow::Auto,
         other => return Err(format!("unknown overflow mode {other:?}")),

@@ -1340,21 +1340,21 @@ fn RefScrollHost() -> MountResult<MountPlan> {
             </view>
             <button
                 aria:label="to"
-                class="absolute left-0 top-12"
+                style="position: absolute; left: 0; top: 110px"
                 on:click={move || {
                     let _ = viewport.scroll_to(0, 10_000);
                 }}
             >"To"</button>
             <button
                 aria:label="by"
-                class="absolute left-0 top-16"
+                style="position: absolute; left: 0; top: 150px"
                 on:click={move || {
                     let _ = viewport.scroll_by(0, -40);
                 }}
             >"By"</button>
             <button
                 aria:label="negative"
-                class="absolute left-0 top-20"
+                style="position: absolute; left: 0; top: 190px"
                 on:click={move || {
                     let _ = viewport.scroll_to(0, -50);
                 }}

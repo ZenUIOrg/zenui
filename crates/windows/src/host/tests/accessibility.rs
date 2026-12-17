@@ -3770,7 +3770,7 @@ fn UiaStructureProbe() -> MountResult<MountPlan> {
                         role="treeitem"
                         aria:label="src"
                         expanded={src_expanded}
-                        style:height={once(px(40.0))}
+                        style:height={once(px(60.0))}
                         on:change={move |expanded: bool| src_expanded.set(expanded)}
                     >
                         <view role="treeitem" aria:label="main.rs" style:height={once(px(40.0))} />

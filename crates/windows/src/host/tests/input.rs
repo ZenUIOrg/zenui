@@ -212,7 +212,7 @@ fn input_scene_follows_the_environment_generation_without_a_render() {
             .expect("draft geometry")
             .resolved_style()
             .font_size()
-            - 31.5)
+            - 36.0)
             .abs()
             < 0.01,
         "input hit testing uses the scaled scene"
