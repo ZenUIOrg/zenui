@@ -41,7 +41,7 @@ pub use tree::{TestBand, TestEdit, TestNode, TestTree};
 pub use window::TestWindow;
 pub use zenui::view::{PartContext, PartRenderer};
 pub use zenui_render::{
-    AccessibilitySnapshot, AccessibleNode, BuiltinIcon, ControlType, Direction, IconCommand,
-    IconPath, IconPoint, IconRegistry, IconShape, ImageAlphaMode, ImageAsset, ImageInfo,
-    ImageRegistry, LiveRegion, ScrollOffset,
+    AccessibilitySnapshot, AccessibleNode, BuiltinIcon, ControlType, Direction,
+    HoverOscillationDiagnostic, IconCommand, IconPath, IconPoint, IconRegistry, IconShape,
+    ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry, LiveRegion, ScrollOffset,
 };

@@ -20,10 +20,10 @@ use zenui_style::cascade::{
     AspectRatioVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
     ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
     GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence, LengthPercentage,
-    ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError, ResolveInput, ResolveOutput,
-    ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal, TextDecorationLineFlags,
-    TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp, TransitionEasing,
-    TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
+    MatchDepRecorder, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError,
+    ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
+    TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
+    TransitionEasing, TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
 };
 use zenui_style::{
     BorderStyle, Color, ContainerType, Cursor, LetterSpacing, LoopAnimation, ObjectFit,
@@ -48,8 +48,12 @@ use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
 
 /// 一次级联求值并叠加到 `(Style, ResolvedStyle, Cursor)` 的输出。
 pub(super) struct CascadeOverlayResult {
-    /// 已解析的计算样式，供缓存后传递给子元素做 `Inherited::from_parent`。
-    pub(super) computed: ComputedStyle,
+    /// 本元素主计算样式（零拷贝共享 `Arc`）。
+    pub(super) primary: Arc<ComputedStyle>,
+    /// 向后代传播的计算样式（无并存隔离时与 `primary` 共享同一份 `Arc`）。
+    pub(super) descendant: Arc<ComputedStyle>,
+    /// 本次求值是否存在非继承标准属性通过显式 `inherit` 读取了父节点计算样式。
+    pub(super) read_parent_non_inherited: bool,
     /// 本节点写入的全部标准物理属性（含祖先继承），用于多行 `TextInput` 等显式声明判定。
     pub(super) written: WrittenProperties,
     /// 本节点由高优先级 `revert`/`revert-layer` 回退旧 `utilities` 声明的标准属性掩码。
@@ -58,7 +62,7 @@ pub(super) struct CascadeOverlayResult {
     pub(super) cascade_transform: Option<CascadeTransform>,
 }
 
-/// 若级联树处于激活状态，为该元素运行 [`Resolve::run_with_coexistence`] 并叠加到布局/绘制样式上。
+/// 若级联树处于激活状态，为该元素运行 [`Resolve::run_with_coexistence_and_deps`] 并叠加到布局/绘制样式上。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_cascade_overlay(
     cascade: &RetainedCascadeTree,
@@ -73,6 +77,7 @@ pub(super) fn apply_cascade_overlay(
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     declared_cursor: &mut Option<Cursor>,
+    dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<CascadeOverlayResult>, SceneError> {
     if !cascade.is_active() {
         if let Some((_, err)) = legacy_missing_tokens.into_iter().next() {
@@ -117,24 +122,29 @@ pub(super) fn apply_cascade_overlay(
         && !element.style_set().has_compiled_sheets()
         && !element.style_set().has_raw_inline_decls()
         && !element.inline_decls().iter().any(|d| d.as_decl().is_some());
-    let out = Resolve::run_with_coexistence(input, legacy_coexistence, element.inline_decls())
-        .map_err(|err| match err {
-            ResolveError::MissingThemeToken { ref name } => {
-                if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
-                    SceneError::MissingStyleToken {
-                        node: element.id(),
-                        token: zenui_style::token::TokenId::Color(token),
-                    }
-                } else {
-                    SceneError::Layout {
-                        message: format!("style cascade failed for node {:?}: {err}", element.id()),
-                    }
+    let out = Resolve::run_with_coexistence_and_deps(
+        input,
+        legacy_coexistence,
+        element.inline_decls(),
+        dep_recorder,
+    )
+    .map_err(|err| match err {
+        ResolveError::MissingThemeToken { ref name } => {
+            if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
+                SceneError::MissingStyleToken {
+                    node: element.id(),
+                    token: zenui_style::token::TokenId::Color(token),
+                }
+            } else {
+                SceneError::Layout {
+                    message: format!("style cascade failed for node {:?}: {err}", element.id()),
                 }
             }
-            other => SceneError::Layout {
-                message: format!("style cascade failed for node {:?}: {other}", element.id()),
-            },
-        })?;
+        }
+        other => SceneError::Layout {
+            message: format!("style cascade failed for node {:?}: {other}", element.id()),
+        },
+    })?;
 
     // 若高优先级级联声明（`utilities` / `inline` / `!important`）或 `revert`/`revert-layer`
     // 覆盖了某旧属性对应的全部物理长手，则落败旧声明的缺失主题令牌错误不再触发；否则原样报错。
@@ -158,8 +168,12 @@ pub(super) fn apply_cascade_overlay(
     }
     let written = out.written;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
+    let read_parent_non_inherited = out.read_parent_non_inherited;
+    let (primary, descendant) = out.into_primary_and_descendant();
     Ok(Some(CascadeOverlayResult {
-        computed: out.into_descendant_style(),
+        primary,
+        descendant,
+        read_parent_non_inherited,
         written,
         reverted_utilities_or_above,
         cascade_transform,

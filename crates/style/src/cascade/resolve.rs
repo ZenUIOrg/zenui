@@ -19,6 +19,7 @@ use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
+use super::deps::MatchDepRecorder;
 use super::facts::{Environment, Facts, ResolveError, StrictMissing};
 use super::matcher_conditions::resolve_container_unit_basis_opt;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
@@ -48,7 +49,9 @@ use super::shorthand::{
 };
 use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::{Decl, css_value_contains_attr, css_value_contains_var};
-use super::written::{CoreResolveResult, Pass2Context, WrittenTracker, inject_legacy_coexistence};
+use super::written::{
+    CoreResolveResult, Pass2Context, SlotEvalOutcome, WrittenTracker, inject_legacy_coexistence,
+};
 pub use super::written::{
     LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
 };
@@ -102,6 +105,7 @@ pub(crate) fn resolve_layers_inner(
         parent_style,
         env,
         false,
+        None,
     )?;
     Ok(core.trace.style)
 }
@@ -121,6 +125,7 @@ pub(crate) fn resolve_layers_with_written_inner(
         inherited,
         parent_style,
         env,
+        None,
     )
 }
 
@@ -132,6 +137,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
+    dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<ResolveOutput, ResolveError> {
     let primary = resolve_layers_core(
         layers,
@@ -142,6 +148,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
         parent_style,
         env,
         false,
+        dep_recorder,
     )?;
     // 仅在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，基于 `primary.style` 仅重算继承属性
     // （完整保留主求值的全部非继承属性与无损 `(font_size, line_height_px)` 供 `em`/`lh`/`%` 及容器字体度量保真求值；
@@ -168,6 +175,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
             parent_style,
             env,
             false,
+            None,
         )?;
         Some(Box::new(desc.trace.style))
     };
@@ -178,6 +186,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
         primary.written_utilities_or_above,
         primary.reverted_utilities_or_above,
         descendant_style,
+        primary.read_parent_non_inherited,
     ))
 }
 
@@ -199,6 +208,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         parent_style,
         env,
         record_trace,
+        None,
     )?;
     Ok(core.trace)
 }
@@ -213,6 +223,7 @@ fn resolve_layers_core(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
     record_trace: bool,
+    mut dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<CoreResolveResult, ResolveError> {
     let is_pass2 = pass2.is_some();
     let suppressed_props = pass2
@@ -263,45 +274,20 @@ fn resolve_layers_core(
             &mut raw_standard,
             &mut matched_specificity,
             record_trace,
+            dep_recorder.as_deref_mut(),
         );
     }
 
     // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
     let inline_ll = layer_table.inline_logical_layer();
-    let lowered_inline =
-        super::legacy_inline::lower_inline_batch(layers.inline, env.theme_vars.as_ref())?;
-    for (order, decl, is_legacy) in lowered_inline {
-        if is_current {
-            super::capability_resolve::check_compiled_decl_for_current(decl, is_legacy)?;
-        } else if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
-            continue;
-        }
-        let importance = if decl.important {
-            Importance::Important
-        } else {
-            Importance::Normal
-        };
-        let key = CascadeKey::new(
-            Origin::Inline,
-            importance,
-            0,
-            CascadeSpecificity::ZERO,
-            0,
-            0,
-            order,
-        );
-        let cand = RawCandidate {
-            key,
-            logical_layer: inline_ll,
-            decl,
-            label: None,
-            from_legacy_inline: is_legacy,
-        };
-        match decl.property {
-            PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
-            PropertyId::Standard(_) => raw_standard.push(cand),
-        }
-    }
+    super::legacy_inline::collect_inline_candidates(
+        layers.inline,
+        env.theme_vars.as_ref(),
+        is_current,
+        inline_ll,
+        &mut raw_custom,
+        &mut raw_standard,
+    )?;
 
     // 阶段 2：求值自定义属性（确定性活跃依赖图 + Tarjan SCC 循环检测 + 记号级 `var()`/`attr()` 代换）。
     let mut sheet_theme_defaults: BTreeMap<CustomPropId, &str> = BTreeMap::new();
@@ -350,10 +336,11 @@ fn resolve_layers_core(
         )?;
     tracker.record(
         StandardProperty::Direction,
-        (
+        SlotEvalOutcome::new(
             dir_author_won,
             dir_util_or_above,
             dir_reverted_legacy,
+            false,
             false,
         ),
     );
@@ -600,7 +587,7 @@ fn resolve_layers_core(
                 });
             tracker.record(
                 StandardProperty::FontSize,
-                (true, util_or_above, fs_cyclic_reverted_legacy, false),
+                SlotEvalOutcome::new(true, util_or_above, fs_cyclic_reverted_legacy, false, false),
             );
             if record_trace {
                 let mut matched: Vec<String> =
@@ -734,7 +721,7 @@ fn resolve_layers_core(
                 });
             tracker.record(
                 StandardProperty::LineHeight,
-                (true, util_or_above, lh_cyclic_reverted_legacy, false),
+                SlotEvalOutcome::new(true, util_or_above, lh_cyclic_reverted_legacy, false, false),
             );
             if record_trace {
                 let mut matched: Vec<String> =
@@ -1038,6 +1025,7 @@ fn resolve_layers_core(
         descendant_suppressed: tracker.descendant_suppressed,
         container_type_explicit,
         container_name_explicit,
+        read_parent_non_inherited: tracker.read_parent_non_inherited,
     })
 }
 
@@ -1061,7 +1049,7 @@ fn eval_physical_slot(
     current_color_props: &mut BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
-) -> Result<(bool, bool, bool, bool), ResolveError> {
+) -> Result<SlotEvalOutcome, ResolveError> {
     let mut matched: Vec<String> = if record_trace {
         let mut m: Vec<String> = cands.iter().filter_map(|c| c.label.clone()).collect();
         m.sort();
@@ -1253,13 +1241,20 @@ fn eval_physical_slot(
                 },
             );
         }
-        return Ok((false, false, reverted_legacy, false));
+        return Ok(SlotEvalOutcome::new(
+            false,
+            false,
+            reverted_legacy,
+            false,
+            false,
+        ));
     };
 
     let winner = &cands[idx];
     let winner_utilities_or_above = winner.key.origin_importance >= util_normal || reverted_legacy;
     let winner_label = winner.label.clone();
     let mut iacvt = false;
+    let mut read_parent_non_inherited = false;
 
     let applied_wide_kw = match &resolved_css_val {
         Some(CssValue::Wide(kw @ (CssWideKeyword::Inherit | CssWideKeyword::Unset))) => Some(*kw),
@@ -1285,6 +1280,9 @@ fn eval_physical_slot(
             ));
         }
         Some(CssValue::Wide(CssWideKeyword::Inherit)) => {
+            if !prop.is_inherited() {
+                read_parent_non_inherited = true;
+            }
             copy_property_from_parent(
                 prop,
                 style,
@@ -1466,14 +1464,21 @@ fn eval_physical_slot(
     // 若胜出候选来自并存期旧 `StyleList` 投影，其计算值已落入 `style` 供同元素
     // `currentColor`/`em`/`lh` 与边框归零消费，但不标记为级联写入以免破坏非继承旧类语义。
     if cands[idx].from_legacy_utility {
-        return Ok((false, false, false, true));
+        return Ok(SlotEvalOutcome::new(
+            false,
+            false,
+            false,
+            true,
+            read_parent_non_inherited,
+        ));
     }
     // `chosen` 为 `Some` 表示存在作者胜出候选；即使 IACVT 回退为 `unset` 也属于已写入属性，
     // 确保并存渲染桥用 `unset` 覆盖旧声明并向后代传播继承复位。
-    Ok((
+    Ok(SlotEvalOutcome::new(
         true,
         winner_utilities_or_above,
         reverted_legacy,
         cands[idx].from_isolated_legacy_inline,
+        read_parent_non_inherited,
     ))
 }

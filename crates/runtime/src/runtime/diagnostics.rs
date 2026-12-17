@@ -83,6 +83,18 @@ pub enum RuntimeDiagnostic {
         /// 具体的样式校验/驻留失败原因（保留全部非法 token）。
         error: StyleMountError,
     },
+    /// 窗口化 `For` 的直接行根元素声明了跨行兄弟关系选择器（`+`、`~`、`peer-*`、
+    /// `:has(+)`、`:has(~)`）；视口外未挂载行不参与兄弟匹配，且未挂载断档处会自动截断兄弟链。
+    ///
+    /// 每个窗口化 `For` 仅在挂载或刷新首次命中直接行根时报告一次；行内部元素的兄弟关系不触发本诊断。
+    WindowedForSiblingRelation {
+        /// 声明跨行兄弟关系选择器的直接行根元素节点身份。
+        node: NodeId,
+        /// 所属窗口化 `For` 的行带键。
+        band: u64,
+        /// 该 `For` 的逻辑总行数。
+        total_rows: usize,
+    },
 }
 
 /// 一条待交付的开发诊断及其产生时的窗口归属。
@@ -108,6 +120,10 @@ impl RuntimeDiagnostic {
             Self::MemoValueBinding { .. } => Some(
                 "bind `value` to a Signal<String> instead: `value={draft}` with \
                  `on:input={move |value: String| draft.set(value)}`",
+            ),
+            Self::WindowedForSiblingRelation { .. } => Some(
+                "use reactive state or logical row selectors (`first:`, `last:`, `odd:`, `even:`) \
+                 on windowed `For` row roots instead of cross-row sibling selectors (`peer-*`, `+`, `~`)",
             ),
             Self::NonWindowedFor { .. }
             | Self::StaleSource { .. }
@@ -157,6 +173,16 @@ impl fmt::Display for RuntimeDiagnostic {
             Self::StyleUpdateFailed { node, error } => {
                 write!(f, "dynamic style update failed for {node:?}: {error}")
             }
+            Self::WindowedForSiblingRelation {
+                node,
+                band,
+                total_rows,
+            } => write!(
+                f,
+                "windowed For row root {node:?} (band {band}, {total_rows} rows) declares a \
+                 sibling-relation selector; unmounted rows outside the window do not participate \
+                 in sibling matching"
+            ),
         }?;
         // 建议只有一份来源：Display 附加 suggestion() 的文本，不另写一份。
         if let Some(suggestion) = self.suggestion() {

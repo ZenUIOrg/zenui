@@ -6,6 +6,7 @@
 //! 供 delta 应用时比较。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
 use taffy::ResolveOrZero;
@@ -15,7 +16,9 @@ use zenui_presentation::{
     SnapshotNode, SnapshotOrientation, SnapshotState,
 };
 use zenui_style::Cursor;
-use zenui_style::cascade::{ComputedStyle, Environment, StandardProperty, WrittenProperties};
+use zenui_style::cascade::{
+    ComputedStyle, Environment, MatchDepRecorder, StandardProperty, ThemeVars, WrittenProperties,
+};
 use zenui_style::vocabulary::{DataKey, Role};
 
 use crate::SceneError;
@@ -30,7 +33,7 @@ use crate::layout::{
 use crate::text::TextContext;
 
 use super::cascade_bridge::apply_cascade_overlay;
-use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment};
+use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
 use super::motion::{CascadeTransform, SlideSide};
@@ -101,8 +104,8 @@ pub(super) struct ElementLayout {
     pub(super) slide: Option<SlideSide>,
     /// `hit-transparent`：元素矩形不参与指针命中，子元素仍然命中。
     pub(super) hit_transparent: bool,
-    /// 若本快照激活了新级联引擎，保存该元素的计算样式以供后代继承与保留缓存。
-    pub(super) cascade_computed: Option<ComputedStyle>,
+    /// 若本快照激活了新级联引擎，保存该元素的 `(主样式, 后代样式, 是否读取父级非继承属性)` 以供保留缓存。
+    pub(super) cascade_computed: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, bool)>,
     /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
 }
@@ -123,6 +126,7 @@ pub(super) fn element_layout(
     cascade_env: &Environment,
     parent_computed: Option<&ComputedStyle>,
     calcs: &mut CalcArena,
+    dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<ElementLayout, SceneError> {
     let intrinsic =
         Intrinsic::from_tag(element.tag()).ok_or_else(|| SceneError::UnsupportedTag {
@@ -239,11 +243,12 @@ pub(super) fn element_layout(
         &mut style,
         &mut resolved,
         &mut declared_cursor,
+        dep_recorder,
     )?;
     let (cascade_computed, cascade_written, cascade_reverted, cascade_transform) =
         match cascade_overlay {
             Some(res) => (
-                Some(res.computed),
+                Some((res.primary, res.descendant, res.read_parent_non_inherited)),
                 res.written,
                 res.reverted_utilities_or_above,
                 res.cascade_transform,
@@ -460,6 +465,10 @@ pub(super) struct Builder<'a> {
     pub(super) tree: CalcTaffyTree<TextContext>,
     /// 保留式级联元素树（纯旧快照时为空，零开销）。
     pub(super) cascade: RetainedCascadeTree,
+    /// 缓存的级联主题变量表（供 `RetainedLayout` 跨交互刷新零分配复用）。
+    pub(super) theme_vars: Arc<ThemeVars>,
+    /// 本次全量构建调用样式解析的元素次数。
+    pub(super) styles_resolved: u64,
     /// 本次构建对应的级联环境（主题变量 + 媒体偏好 + 视口）。
     cascade_env: Environment,
     /// key → Taffy 节点；文本与元素都登记。
@@ -482,11 +491,26 @@ impl<'a> Builder<'a> {
         paths: &'a InteractionPaths,
         viewport: Viewport,
     ) -> Self {
-        let cascade = RetainedCascadeTree::build(snapshot, env, paths);
-        let cascade_env = if cascade.is_active() {
-            build_cascade_environment(snapshot, viewport, env)
+        let uses_cascade = RetainedCascadeTree::snapshot_uses_cascade(snapshot);
+        let theme_vars = if uses_cascade {
+            Arc::new(env.theme().to_cascade_theme_vars())
+        } else {
+            Arc::new(ThemeVars::new())
+        };
+        let cascade_env = if uses_cascade {
+            build_cascade_environment_with_theme_vars(
+                snapshot,
+                viewport,
+                env,
+                Arc::clone(&theme_vars),
+            )
         } else {
             Environment::default()
+        };
+        let cascade = if uses_cascade {
+            RetainedCascadeTree::build(snapshot, env, paths, &cascade_env)
+        } else {
+            RetainedCascadeTree::empty()
         };
         Self {
             snapshot,
@@ -495,6 +519,8 @@ impl<'a> Builder<'a> {
             viewport,
             tree: CalcTaffyTree::new(),
             cascade,
+            theme_vars,
+            styles_resolved: 0,
             cascade_env,
             nodes: HashMap::new(),
             meta: HashMap::new(),
@@ -506,17 +532,17 @@ impl<'a> Builder<'a> {
     pub(super) fn build_roots(&mut self) -> Result<TaffyNodeId, SceneError> {
         let viewport = self.viewport;
         let mut roots = Vec::new();
-        for root in self.snapshot.roots() {
+        for (idx, root) in self.snapshot.roots().iter().enumerate() {
             match root {
                 SnapshotNode::Element(element) if is_overlay_element(element) => {
-                    let node = self.build_element(element, false, None)?;
+                    let node = self.build_element(element, false, None, idx)?;
                     self.overlays.push(OverlayRoot {
                         key: element.key(),
                         node,
                     });
                 }
                 SnapshotNode::Element(element) => {
-                    roots.push(self.build_element(element, true, None)?)
+                    roots.push(self.build_element(element, true, None, idx)?)
                 }
                 SnapshotNode::Text(_) => return Err(SceneError::BareRootText),
             }
@@ -531,11 +557,13 @@ impl<'a> Builder<'a> {
         element: &SnapshotElement,
         top_level: bool,
         parent_key: Option<PresentationKey>,
+        child_index: usize,
     ) -> Result<TaffyNodeId, SceneError> {
         // 第一次布局只有视口尺寸；container 条件在测量后由场景的第二次
         // 布局解析，因此这里不激活任何容器条件。
         let size = SizeContext::viewport(self.viewport.width(), self.viewport.height());
         let parent_computed = parent_key.and_then(|pk| self.cascade.computed(pk));
+        let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
         let layout = element_layout(
             self.snapshot,
             self.env,
@@ -547,10 +575,18 @@ impl<'a> Builder<'a> {
             &self.cascade_env,
             parent_computed,
             self.tree.calcs_mut(),
+            dep_recorder.as_mut(),
         )?;
+        self.styles_resolved += 1;
         let key = element.key();
-        if let Some(computed) = layout.cascade_computed {
-            self.cascade.set_computed(key, computed);
+        if let Some((primary, descendant, read_parent_non_inherited)) = layout.cascade_computed {
+            self.cascade.set_computed_cached(
+                key,
+                primary,
+                descendant,
+                read_parent_non_inherited,
+                dep_recorder,
+            );
         }
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {
@@ -586,6 +622,7 @@ impl<'a> Builder<'a> {
                 resolved: Some(layout.resolved),
                 cascade_transform: layout.cascade_transform,
                 logical_parent: parent_key,
+                child_index,
                 icon: layout.icon,
                 image: layout.image,
                 cursor: layout.cursor,
@@ -607,22 +644,26 @@ impl<'a> Builder<'a> {
     ) -> Result<TaffyNodeId, SceneError> {
         let parent_key = Some(element.key());
         let mut children = Vec::new();
-        for child in element.children() {
+        for (idx, child) in element.children().enumerate() {
             match child {
                 SnapshotNode::Element(element) if is_overlay_element(element) => {
                     // overlay 子树的布局坐标由放置决定，不属于父级的 Taffy 流。
-                    let node = self.build_element(element, false, parent_key)?;
+                    let node = self.build_element(element, false, parent_key, idx)?;
                     self.overlays.push(OverlayRoot {
                         key: element.key(),
                         node,
                     });
                 }
                 SnapshotNode::Element(element) => {
-                    children.push(self.build_element(element, false, parent_key)?)
+                    children.push(self.build_element(element, false, parent_key, idx)?)
                 }
-                SnapshotNode::Text(text) => {
-                    children.push(self.build_text(text.key(), text.text(), resolved)?)
-                }
+                SnapshotNode::Text(text) => children.push(self.build_text(
+                    text.key(),
+                    text.text(),
+                    resolved,
+                    parent_key,
+                    idx,
+                )?),
             }
         }
         self.tree
@@ -635,6 +676,8 @@ impl<'a> Builder<'a> {
         key: PresentationKey,
         text: &str,
         resolved: ResolvedStyle,
+        parent_key: Option<PresentationKey>,
+        child_index: usize,
     ) -> Result<TaffyNodeId, SceneError> {
         let context = TextContext::new(text.to_owned(), resolved.text_style());
         let node = self
@@ -651,7 +694,8 @@ impl<'a> Builder<'a> {
                 text: Some(context),
                 resolved: None,
                 cascade_transform: None,
-                logical_parent: None,
+                logical_parent: parent_key,
+                child_index,
                 icon: None,
                 image: None,
                 cursor: None,

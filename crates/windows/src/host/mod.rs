@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -89,10 +90,10 @@ use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
-    Cursor, Direction, GpuRenderer, HighContrastColors, IconRegistry, ImageRegistry,
-    InteractionPaths, PaintCache, PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache,
-    SceneEnv, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets,
-    Viewport, Visual, wgpu,
+    Cursor, Direction, GpuRenderer, HighContrastColors, HoverConvergence, HoverConvergenceKey,
+    HoverOscillationDiagnostic, IconRegistry, ImageRegistry, InteractionPaths, PaintCache,
+    PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand,
+    ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets, Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -204,6 +205,11 @@ impl HostDiagnostic {
         self.kind.runtime()
     }
 
+    /// 悬停改变布局发生静止指针振荡时的诊断载荷；其余类型返回 `None`。
+    pub fn hover_oscillation(&self) -> Option<&HoverOscillationDiagnostic> {
+        self.kind.hover_oscillation()
+    }
+
     fn note_diagnostic(window: Option<&'static str>, message: String) -> Self {
         Self {
             window,
@@ -217,10 +223,21 @@ impl HostDiagnostic {
             kind: HostDiagnosticKind::Runtime(diagnostic),
         }
     }
+
+    fn hover_oscillation_diagnostic(
+        window: Option<&'static str>,
+        diagnostic: HoverOscillationDiagnostic,
+    ) -> Self {
+        Self {
+            window,
+            kind: HostDiagnosticKind::HoverOscillation(diagnostic),
+        }
+    }
 }
 
 /// [`HostDiagnostic`] 的类别。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HostDiagnosticKind {
     /// 宿主自身的可恢复诊断；文本自包含，窗口键另见 [`HostDiagnostic::window`]。
     Note(String),
@@ -232,22 +249,32 @@ pub enum HostDiagnosticKind {
     /// `RuntimeDiagnostic` 实现 `Display`，输出自包含的英文开发者消息；
     /// `MemoValueBinding` 的修复建议附在消息末尾，与 `suggestion()` 同源。
     Runtime(RuntimeDiagnostic),
+    /// 静止指针下 `:hover` 改变布局导致两遍未收敛，已锁定悬停目标并停止振荡。
+    HoverOscillation(HoverOscillationDiagnostic),
 }
 
 impl HostDiagnosticKind {
-    /// 宿主说明文本；运行时诊断返回 `None`。
+    /// 宿主说明文本；非宿主说明返回 `None`。
     pub fn note(&self) -> Option<&str> {
         match self {
             Self::Note(message) => Some(message),
-            Self::Runtime(_) => None,
+            Self::Runtime(_) | Self::HoverOscillation(_) => None,
         }
     }
 
-    /// 运行时诊断载荷；宿主说明返回 `None`。
+    /// 运行时诊断载荷；非运行时诊断返回 `None`。
     pub fn runtime(&self) -> Option<&RuntimeDiagnostic> {
         match self {
             Self::Runtime(diagnostic) => Some(diagnostic),
-            Self::Note(_) => None,
+            Self::Note(_) | Self::HoverOscillation(_) => None,
+        }
+    }
+
+    /// 悬停布局振荡诊断载荷；其余类别返回 `None`。
+    pub fn hover_oscillation(&self) -> Option<&HoverOscillationDiagnostic> {
+        match self {
+            Self::HoverOscillation(diagnostic) => Some(diagnostic),
+            Self::Note(_) | Self::Runtime(_) => None,
         }
     }
 }
@@ -509,6 +536,8 @@ struct WindowHost {
     env_generation: u64,
     /// 最近一次场景构建使用的交互路径；路径变化时推进 generation。
     interaction: InteractionPaths,
+    /// 悬停改变布局的两遍收敛与静止指针振荡锁定器。
+    hover_convergence: HoverConvergence,
     /// 滚动触发的本次帧（首遍与行窗口第二遍）只更新 hover，不清除
     /// capture-based 的按压目标；在场景提交后复位。
     preserve_press_on_next_rebuild: bool,
@@ -584,6 +613,44 @@ impl WindowHost {
     const fn hwnd(&self) -> HWND {
         self.native.hwnd
     }
+}
+
+/// 为悬停收敛锁计算窗口级确定性非指针环境签名（刻意排除 `window.hovered`）。
+fn window_non_pointer_env_sig(
+    window: &WindowHost,
+    snapshot: &PresentationSnapshot,
+    direction: Direction,
+    preferences: SystemPreferences,
+) -> u64 {
+    struct Fnv1a(u64);
+    impl Hasher for Fnv1a {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let mut hasher = Fnv1a(0xcbf2_9ce4_8422_2325);
+    window.env_generation.hash(&mut hasher);
+    window.scroll_offset.hash(&mut hasher);
+    for (node, offset) in &window.container_offsets {
+        node.hash(&mut hasher);
+        offset.x().hash(&mut hasher);
+        offset.y().hash(&mut hasher);
+    }
+    window.pressed.hash(&mut hasher);
+    window.drag_over.hash(&mut hasher);
+    snapshot.focus().hash(&mut hasher);
+    (snapshot.appearance() == Appearance::Dark).hash(&mut hasher);
+    (direction == Direction::Rtl).hash(&mut hasher);
+    preferences.text_scale_percent().hash(&mut hasher);
+    preferences.high_contrast().hash(&mut hasher);
+    preferences.reduced_motion().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// 测试期渲染计数；空闲窗口不应重建场景或呈现（caret 闪烁只呈现缓存场景）。

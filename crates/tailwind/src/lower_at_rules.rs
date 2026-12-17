@@ -106,7 +106,7 @@ pub(crate) struct RecordedLowered {
 /// 统一驱动下沉构建与干跑校验的单一真值源目标槽（消除影子预算器与真实 `SheetBuilder` 的双份漂移）。
 pub(crate) enum LowerSink {
     Build {
-        builder: LoweredSheetBuilder,
+        builder: Box<LoweredSheetBuilder>,
         conflict_rules: Vec<NormalizedConflictRule>,
         next_rule_order: u32,
         recorded: Option<Box<RecordedLowered>>,
@@ -119,7 +119,7 @@ pub(crate) enum LowerSink {
 impl LowerSink {
     pub(crate) fn build(matrix: CapabilityMatrix) -> Self {
         Self::Build {
-            builder: LoweredSheetBuilder::new(matrix),
+            builder: Box::new(LoweredSheetBuilder::new(matrix)),
             conflict_rules: Vec::new(),
             next_rule_order: 0,
             recorded: None,
@@ -128,7 +128,7 @@ impl LowerSink {
 
     pub(crate) fn build_recording(matrix: CapabilityMatrix) -> Self {
         Self::Build {
-            builder: LoweredSheetBuilder::new(matrix),
+            builder: Box::new(LoweredSheetBuilder::new(matrix)),
             conflict_rules: Vec::new(),
             next_rule_order: 0,
             recorded: Some(Box::new(RecordedLowered::default())),

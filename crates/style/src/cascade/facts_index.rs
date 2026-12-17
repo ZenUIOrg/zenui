@@ -4,9 +4,13 @@
 //! 冻结树上的单次前向迭代即可在 O(N) 时间内建立全部兄弟类型序号、`:scope`/`:lang()`/`:dir()`
 //! 继承结果以及最近 inline/block/具名容器链，将全树 resolve 期间的全部祖先与兄弟扫描降为 O(1)。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use super::facts::{ContainerTypeFact, NodeFacts, NodeId, PseudoStateFlags, TreeNode};
+use super::deps::{RelationDeps, TreeRelationFacts};
+use super::facts::{
+    ContainerTypeFact, ElementTree, Environment, LogicalSiblingPosition, NodeFacts, NodeId,
+    PseudoStateFlags, TreeNode, next_tree_instance_id,
+};
 use super::types::CascadeDirection;
 
 /// 节点 class 数量达到该阈值时建立排序下标/字节区间索引，将高频 `.class` 匹配从 O(K) 降至 O(log K)。
@@ -83,7 +87,9 @@ pub(crate) fn has_class_for_node(
 /// 单棵 [`ElementTree`](super::facts::ElementTree) 的只读 O(1) 关系索引快照。
 #[derive(Debug)]
 pub(crate) struct TreeIndex {
-    /// 每个节点在同父同 ASCII 小写标签兄弟中的 `(1-based 位置, 总数)`。
+    /// 每个作者节点在同父非合成 spacer 兄弟中的 `(1-based 位置, 总数)`。
+    author_child_pos: Vec<(usize, usize)>,
+    /// 每个节点在同父同 ASCII 小写标签兄弟中的 `(1-based 位置, 总数)`（自动跳过合成 spacer）。
     type_pos: Vec<(usize, usize)>,
     /// 节点自身或任一祖先是否带有 `PseudoStateFlags::SCOPE`。
     has_scope_chain: Vec<bool>,
@@ -152,6 +158,7 @@ impl TreeIndex {
     /// 以单次 O(N) 自顶向下迭代为完整 `nodes` 切片构建索引。
     pub(crate) fn build(nodes: &[TreeNode]) -> Self {
         let len = nodes.len();
+        let mut author_child_pos = vec![(1usize, 1usize); len];
         let mut type_pos = vec![(1usize, 1usize); len];
         let mut has_scope_chain = vec![false; len];
         let mut resolved_lang_node = vec![None; len];
@@ -236,24 +243,34 @@ impl TreeIndex {
                 };
             }
 
-            // 为每个父节点的直接子集一次性计算同标签兄弟的 `(1-based idx, total)`。
+            // 为每个父节点的直接子集一次性计算作者兄弟序号与同标签兄弟的 `(1-based idx, total)`（跳过合成 spacer）。
             if !node.children.is_empty() {
                 if node.children.len() == 1 {
                     let only = node.children[0].index();
-                    if only < len {
+                    if only < len && !nodes[only].synthetic_spacer {
+                        author_child_pos[only] = (1, 1);
                         type_pos[only] = (1, 1);
                     }
                 } else {
                     tag_counts.clear();
                     tag_seen.clear();
+                    let mut author_total = 0usize;
                     for &child in &node.children {
-                        if let Some(cn) = nodes.get(child.index()) {
+                        if let Some(cn) = nodes.get(child.index())
+                            && !cn.synthetic_spacer
+                        {
+                            author_total += 1;
                             let key = cn.facts.tag.to_ascii_lowercase();
                             *tag_counts.entry(key).or_insert(0) += 1;
                         }
                     }
+                    let mut author_seen = 0usize;
                     for &child in &node.children {
-                        if let Some(cn) = nodes.get(child.index()) {
+                        if let Some(cn) = nodes.get(child.index())
+                            && !cn.synthetic_spacer
+                        {
+                            author_seen += 1;
+                            author_child_pos[child.index()] = (author_seen, author_total);
                             let key = cn.facts.tag.to_ascii_lowercase();
                             let total = tag_counts.get(&key).copied().unwrap_or(1);
                             let entry = tag_seen.entry(key).or_insert(0);
@@ -266,6 +283,7 @@ impl TreeIndex {
         }
 
         Self {
+            author_child_pos,
             type_pos,
             has_scope_chain,
             resolved_lang_node,
@@ -281,9 +299,17 @@ impl TreeIndex {
         }
     }
 
+    pub(crate) fn class_index(&self, id: NodeId) -> Option<&ClassIndex> {
+        self.class_indices.get(id.index()).and_then(Option::as_ref)
+    }
+
     pub(crate) fn has_class(&self, id: NodeId, node: &NodeFacts, target: &str) -> bool {
-        let idx = self.class_indices.get(id.index()).and_then(Option::as_ref);
+        let idx = self.class_index(id);
         has_class_for_node(node, idx, target)
+    }
+
+    pub(crate) fn author_child_position(&self, id: NodeId) -> Option<(usize, usize)> {
+        self.author_child_pos.get(id.index()).copied()
     }
 
     pub(crate) fn type_position(&self, id: NodeId) -> Option<(usize, usize)> {
@@ -352,5 +378,222 @@ impl TreeIndex {
             .get(id.index())
             .copied()
             .flatten()
+    }
+}
+
+impl ElementTree {
+    /// 为指定节点配置逻辑兄弟序号（供窗口化 `For` 已挂载行覆盖 `:nth-child`/`first`/`last`/`odd`/`even`）。
+    pub fn set_logical_sibling_position(&mut self, id: NodeId, position: LogicalSiblingPosition) {
+        if let Some(node) = self.nodes.get_mut(id.index()) {
+            node.logical_position = Some(position);
+        }
+    }
+
+    /// 将节点标记为窗口化 `For` 合成定位 spacer：将其从兄弟链表摘除并重新衔接相邻真实兄弟，
+    /// 使 `:first-child`/`:last-child`/`:nth-child`/`:empty`/`+`/`~` 完全不可见该占位元素。
+    pub fn set_synthetic_spacer(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(id.index()) else {
+            return;
+        };
+        if node.synthetic_spacer {
+            return;
+        }
+        node.synthetic_spacer = true;
+        let prev = node.prev_sibling.take();
+        let next = node.next_sibling.take();
+        if let Some(p) = prev
+            && let Some(pn) = self.nodes.get_mut(p.index())
+        {
+            pn.next_sibling = next;
+        }
+        if let Some(n) = next
+            && let Some(nn) = self.nodes.get_mut(n.index())
+        {
+            nn.prev_sibling = prev;
+        }
+        let _ = self.index.take();
+        self.relation_facts = None;
+        self.instance_id = next_tree_instance_id();
+    }
+
+    /// 在 `id` 之前截断同父兄弟链并开启新的兄弟分段（用于窗口化 `For` 未挂载行边界，
+    /// 阻止 `+`/`~`/`peer-*`/`:has(+)`/`:has(~)` 跨越未挂载断档错误匹配）。
+    ///
+    /// 独立根节点（`parent == None`）不存在兄弟链，调用本方法为安全空操作。
+    pub fn break_sibling_chain_before(&mut self, id: NodeId) {
+        let Some(parent_id) = self.nodes.get(id.index()).and_then(|n| n.parent) else {
+            return;
+        };
+        let siblings = self.nodes[parent_id.index()].children.clone();
+        let mut after = false;
+        let mut first_author: Option<NodeId> = None;
+        for sib in siblings {
+            if sib == id {
+                after = true;
+            }
+            if after && let Some(sn) = self.nodes.get_mut(sib.index()) {
+                sn.sibling_segment = sn.sibling_segment.saturating_add(1);
+                if first_author.is_none() && !sn.synthetic_spacer {
+                    first_author = Some(sib);
+                }
+            }
+        }
+        if let Some(first_id) = first_author {
+            let prev = self.nodes[first_id.index()].prev_sibling.take();
+            if let Some(p) = prev
+                && let Some(pn) = self.nodes.get_mut(p.index())
+            {
+                pn.next_sibling = None;
+            }
+        }
+        let _ = self.index.take();
+        self.relation_facts = None;
+        self.instance_id = next_tree_instance_id();
+    }
+
+    /// 为当前冻结拓扑构建树级关系位集索引；若树内无任何关系位集订阅则返回 `false`（零分配）。
+    pub fn init_relation_facts(&mut self, node_deps: Vec<RelationDeps>, env: &Environment) -> bool {
+        if node_deps.len() != self.nodes.len() {
+            self.relation_facts = None;
+            return false;
+        }
+        let tree_index = self.index.get_or_init(|| TreeIndex::build(&self.nodes));
+        self.relation_facts = TreeRelationFacts::build(&self.nodes, tree_index, node_deps, env);
+        self.relation_facts.is_some()
+    }
+
+    /// 就地更新节点交互伪类状态位集并增量同步关系位集，保留未受影响的 `TreeIndex` 与树实例标识。
+    ///
+    /// 返回实际翻转的状态位掩码（`old ^ new`），并将关系位集受影响节点写入 `dirty_out`。
+    pub fn set_interaction_states(
+        &mut self,
+        id: NodeId,
+        states: PseudoStateFlags,
+        env: &Environment,
+        dirty_out: &mut BTreeSet<NodeId>,
+    ) -> PseudoStateFlags {
+        let Some(node) = self.nodes.get_mut(id.index()) else {
+            return PseudoStateFlags::EMPTY;
+        };
+        let old = node.facts.states;
+        let changed_bits = old.bits() ^ states.bits();
+        if changed_bits == 0 {
+            return PseudoStateFlags::EMPTY;
+        }
+        node.facts.states = states;
+        let changed = PseudoStateFlags::from_bits_raw(changed_bits);
+        let index_sensitive = PseudoStateFlags::SCOPE.bits() | PseudoStateFlags::DISABLED.bits();
+        if (changed_bits & index_sensitive) != 0 {
+            let _ = self.index.take();
+        }
+        if let Some(mut rel) = self.relation_facts.take() {
+            let tree_index = self.index.get_or_init(|| TreeIndex::build(&self.nodes));
+            rel.update_node(id, changed, false, &self.nodes, tree_index, env, dirty_out);
+            self.relation_facts = Some(rel);
+        }
+        changed
+    }
+
+    /// 就地替换节点事实并保留未受影响的 `TreeIndex` 与关系位集索引；返回事实是否实际变化。
+    pub fn update_node_facts_in_place(
+        &mut self,
+        id: NodeId,
+        fresh: NodeFacts,
+        env: &Environment,
+        dirty_out: &mut BTreeSet<NodeId>,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(id.index()) else {
+            return false;
+        };
+        if node.facts == fresh {
+            return false;
+        }
+        let state_xor = node.facts.states.bits() ^ fresh.states.bits();
+        let container_changed = node.facts.container_type != fresh.container_type
+            || node.facts.container_names != fresh.container_names
+            || node.facts.container_size != fresh.container_size
+            || node.facts.container_font_size != fresh.container_font_size
+            || node.facts.container_line_height != fresh.container_line_height;
+        let index_changed = node.facts.tag != fresh.tag
+            || node.facts.classes != fresh.classes
+            || node.facts.attrs != fresh.attrs
+            || node.facts.direction != fresh.direction
+            || node.facts.container_type != fresh.container_type
+            || node.facts.container_names != fresh.container_names
+            || (state_xor & (PseudoStateFlags::SCOPE.bits() | PseudoStateFlags::DISABLED.bits()))
+                != 0;
+        let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
+        let bump_instance = container_changed
+            || (!is_current
+                && (node.facts.attrs != fresh.attrs
+                    || node.facts.id != fresh.id
+                    || node.facts.classes != fresh.classes));
+        node.facts = fresh;
+        if index_changed {
+            let _ = self.index.take();
+        }
+        if bump_instance {
+            self.instance_id = next_tree_instance_id();
+        }
+        if let Some(mut rel) = self.relation_facts.take() {
+            let tree_index = self.index.get_or_init(|| TreeIndex::build(&self.nodes));
+            rel.update_node(
+                id,
+                PseudoStateFlags::EMPTY,
+                true,
+                &self.nodes,
+                tree_index,
+                env,
+                dirty_out,
+            );
+            self.relation_facts = Some(rel);
+        }
+        true
+    }
+
+    /// 就地回写派生容器元数据（`container_type` / `container_names`），保留关系位集索引；
+    /// 返回元数据是否实际变化。
+    pub fn set_container_metadata(
+        &mut self,
+        id: NodeId,
+        container_type: ContainerTypeFact,
+        container_names: Vec<String>,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(id.index()) else {
+            return false;
+        };
+        if node.facts.container_type == container_type
+            && node.facts.container_names == container_names
+        {
+            return false;
+        }
+        node.facts.container_type = container_type;
+        node.facts.container_names = container_names;
+        let _ = self.index.take();
+        self.instance_id = next_tree_instance_id();
+        true
+    }
+
+    /// 就地回写已测量的容器内容盒尺寸，同时保留 `TreeIndex` 与关系位集索引；
+    /// 返回尺寸是否实际变化。
+    pub fn set_container_size(
+        &mut self,
+        id: NodeId,
+        size: Option<(super::FixedPx, super::FixedPx)>,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(id.index()) else {
+            return false;
+        };
+        if node.facts.container_size == size {
+            return false;
+        }
+        node.facts.container_size = size;
+        self.instance_id = next_tree_instance_id();
+        true
+    }
+
+    /// 读取已初始化关系位集索引中登记的节点依赖摘要。
+    pub fn node_relation_deps(&self, id: NodeId) -> Option<&RelationDeps> {
+        self.relation_facts.as_ref().and_then(|rf| rf.node_deps(id))
     }
 }

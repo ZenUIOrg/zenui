@@ -112,7 +112,7 @@ impl SceneCache {
         // 布局；没有 container 条件时这一步是空操作。若条件重算在中途失败，
         // 部分节点已写入新样式但尚未完成二次 `compute_layout`，必须保持
         // `self.layout = None` 丢弃半更新缓存。
-        let conditional =
+        let (conditional_nodes, conditional_styles) =
             layout.resolve_size_conditions(snapshot, viewport, env, paths, &mut self.shaper)?;
         let result = emit(
             &mut layout,
@@ -122,7 +122,7 @@ impl SceneCache {
             env,
             paths,
             &mut self.shaper,
-            stats.plus_nodes(conditional),
+            stats.plus_nodes(conditional_nodes, conditional_styles),
             palette,
         );
         self.layout = Some(layout);

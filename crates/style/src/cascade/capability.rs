@@ -1184,38 +1184,39 @@ impl CapabilityMatrix {
         self.check_and_prune_sheet_with_selector_mode(sheet, SelectorCheckMode::Strict)
     }
 
-    /// 按指定 [`SelectorCheckMode`] 静态裁剪并校验样式表（供前端下沉构造器复用）。
+    /// 按指定 [`SelectorCheckMode`] 静态裁剪并校验样式表能力门禁（不把单表关系复合容量上限折叠为 `CapabilityError`，
+    /// 使样式表构造器在后续暂存阶段统一返回 [`super::sheet::SheetParseError::RelationCapacity`]）。
     pub(crate) fn check_and_prune_sheet_with_selector_mode(
         self,
         sheet: &mut ParsedSheet,
         selector_mode: SelectorCheckMode,
     ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet, false);
         }
         sheet.rules.retain(|rule| self.rule_supports_active(rule));
         sheet.rebuild_hooks();
-        self.check_sheet_with_selector_mode(sheet, selector_mode)
+        self.check_sheet_capabilities(sheet, selector_mode)
     }
 
-    /// 校验整张样式表（不修改表内容；调用方需配合 [`Self::rule_supports_active`] 或
-    /// [`Self::check_and_prune_sheet`] 丢弃不成立的 `@supports` 分支）。
+    /// 校验整张样式表（含能力门禁与单表关系复合容量上限；不修改表内容）。
     ///
     /// # Errors
     ///
-    /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
+    /// 任一活动规则不满足当前能力矩阵或单表关系复合总数超限时返回第一条 [`CapabilityError`]。
     pub(crate) fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
-        self.check_sheet_with_selector_mode(sheet, SelectorCheckMode::Strict)
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet, true);
+        }
+        self.check_sheet_capabilities(sheet, SelectorCheckMode::Strict)?;
+        self.check_sheet_relation_capacity(sheet)
     }
 
-    fn check_sheet_with_selector_mode(
+    fn check_sheet_capabilities(
         self,
         sheet: &ParsedSheet,
         selector_mode: SelectorCheckMode,
     ) -> Result<(), CapabilityError> {
-        if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
-        }
         if !sheet.layer_decls.is_empty() || !sheet.layer_order.is_empty() {
             return Err(CapabilityError::new(
                 "@layer",
@@ -1226,7 +1227,40 @@ impl CapabilityMatrix {
             ));
         }
         for rule in &sheet.rules {
+            if !self.rule_supports_active(rule) {
+                continue;
+            }
             self.check_rule_with_selector_mode(rule, selector_mode)?;
+        }
+        Ok(())
+    }
+
+    fn check_sheet_relation_capacity(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
+        let mut staged_relations = super::deps::StagedRelationCompounds::default();
+        for rule in &sheet.rules {
+            if !self.rule_supports_active(rule) {
+                continue;
+            }
+            if let ParsedRule::Style {
+                selector,
+                declarations,
+                conditions,
+                ..
+            } = rule
+                && !declarations.is_empty()
+            {
+                staged_relations
+                    .stage_rule(selector, conditions, false)
+                    .map_err(|_| {
+                        CapabilityError::new(
+                            "stylesheet",
+                            CapabilityStatus::Unsupported {
+                                reason: "stylesheet exceeds maximum unique relation compound count (4096)",
+                                suggestion: "reduce the number of distinct relation selector compounds in the stylesheet",
+                            },
+                        )
+                    })?;
+            }
         }
         Ok(())
     }

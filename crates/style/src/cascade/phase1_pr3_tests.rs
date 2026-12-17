@@ -1362,6 +1362,7 @@ fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utiliti
         &inherited,
         None,
         &env,
+        None,
     )
     .expect("resolve fs cycle");
     assert!(
@@ -1394,6 +1395,7 @@ fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utiliti
         &inherited,
         None,
         &full_env,
+        None,
     )
     .expect("resolve lh cycle");
     assert!(
@@ -1424,6 +1426,7 @@ fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utiliti
         &root_inherited,
         None,
         &env,
+        None,
     )
     .expect("clean root");
     let root_out = super::resolve::resolve_layers_with_coexistence_inner(
@@ -1437,6 +1440,7 @@ fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utiliti
         &root_inherited,
         None,
         &env,
+        None,
     )
     .expect("root legacy");
     assert_eq!(root_out.style.text.font_size, FixedPx::from_px_i32(24));

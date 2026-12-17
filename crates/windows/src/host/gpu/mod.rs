@@ -1020,68 +1020,181 @@ impl Host {
         if snapshot_changed {
             window.wheel.reset();
         }
-        // 构建前用上一份场景重命中最后指针位置：场景变化后，悬停路径必须
-        // 从当前可命中的节点重新开始，而不是沿用旧目标。
-        self.rehit_hover(window);
-        refresh_interaction_paths(snapshot, window);
-        sync_motion_clock(window);
-        let requested = window.scroll_offset;
         let preserve_press = window.preserve_press_on_next_rebuild;
-        let mut scene = Scene::build_cached_with_delta(
-            snapshot,
-            delta,
-            viewport,
-            &scene_env(
-                window,
-                self.direction,
-                &self.icons,
-                &self.images,
-                self.system_preferences,
-                snapshot.appearance(),
-                high_contrast_colors,
-            ),
-            &window.interaction,
-            &mut window.scene_cache,
-        )
-        .map_err(HostError::Scene)?;
-        adopt_scroll_offset(window, &scene, requested);
-        adopt_container_offsets(window, &scene);
-        // 新场景可能已经移走或卸载了指针下的节点；失效目标不能继续高亮。
-        // 滚动触发的重建保留 capture-based 的按压目标。
-        if self.revalidate_pointer(window, &scene, !preserve_press) {
-            #[cfg(test)]
-            {
-                self.counters.scene_builds += 1;
-            }
-            refresh_interaction_paths(snapshot, window);
-            scene = Scene::build_cached_with_delta(
+        let mut saw_full_rebuild = false;
+        let mut build_once = |host: &Self,
+                              win: &mut WindowHost,
+                              pass_delta: Option<&PresentationDelta>|
+         -> Result<Scene, HostError> {
+            let requested = win.scroll_offset;
+            let built = Scene::build_cached_with_delta(
                 snapshot,
-                None,
+                pass_delta,
                 viewport,
                 &scene_env(
-                    window,
-                    self.direction,
-                    &self.icons,
-                    &self.images,
-                    self.system_preferences,
+                    win,
+                    host.direction,
+                    &host.icons,
+                    &host.images,
+                    host.system_preferences,
                     snapshot.appearance(),
                     high_contrast_colors,
                 ),
-                &window.interaction,
-                &mut window.scene_cache,
+                &win.interaction,
+                &mut win.scene_cache,
             )
             .map_err(HostError::Scene)?;
-            let requested = window.scroll_offset;
-            adopt_scroll_offset(window, &scene, requested);
-            adopt_container_offsets(window, &scene);
-        }
+            saw_full_rebuild |= built.layout_stats().full_rebuilds() > 0;
+            adopt_scroll_offset(win, &built, requested);
+            adopt_container_offsets(win, &built);
+            Ok(built)
+        };
+        let mut scene = if let Some(point) = window.pointer {
+            let sig = window_non_pointer_env_sig(
+                window,
+                snapshot,
+                self.direction,
+                self.system_preferences,
+            );
+            let conv_key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
+            window.hover_convergence.unlock_if_key_differs(conv_key);
+            // 未锁定当前静止点时，先按上一帧场景重命中指针位置，避免旧 hover 残留。
+            if window
+                .hover_convergence
+                .locked_hover_for(conv_key)
+                .is_none()
+            {
+                self.rehit_hover(window);
+            }
+            let saved_hovered = window.hovered;
+            let initial_candidate = window.hovered;
+            let mut convergence = std::mem::take(&mut window.hover_convergence);
+            #[cfg(test)]
+            let mut total_builds = 0usize;
+            let host_ref: &Self = self;
+            let first_result = convergence.resolve_with(
+                conv_key,
+                initial_candidate,
+                |candidate, first_pass| {
+                    #[cfg(test)]
+                    {
+                        total_builds += 1;
+                    }
+                    window.hovered = candidate;
+                    refresh_interaction_paths(snapshot, window);
+                    if first_pass {
+                        sync_motion_clock(window);
+                    }
+                    build_once(host_ref, window, first_pass.then_some(delta).flatten())
+                },
+                |built| host_ref.hover_hit_at(built, point),
+                |built, node| host_ref.is_valid_hover_target(built, node),
+            );
+            window.hover_convergence = convergence;
+            #[cfg(test)]
+            {
+                self.counters.scene_builds += total_builds.saturating_sub(1);
+            }
+            let mut outcome = match first_result {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    window.hovered = saved_hovered;
+                    refresh_interaction_paths(snapshot, window);
+                    return Err(err);
+                }
+            };
+            window.hovered = outcome.hovered;
+            refresh_interaction_paths(snapshot, window);
+            let mut active_sig = sig;
+
+            // 对最终候选场景统一复核 capture-based 按压目标（覆盖第 1 遍、第 2 遍、锁定与自隐藏回退）：
+            // 若按压目标已失效，清除 `window.pressed` 并执行至多一次有界悬停再收敛，确保 `:active` 与 `:hover` 严格一致。
+            if self.is_press_cleared(window, &outcome.scene, point, !preserve_press) {
+                let saved_after_first = window.hovered;
+                window.pressed = None;
+                let post_sig = window_non_pointer_env_sig(
+                    window,
+                    snapshot,
+                    self.direction,
+                    self.system_preferences,
+                );
+                let post_key =
+                    HoverConvergenceKey::new(point, snapshot.revision(), viewport, post_sig);
+                window.hover_convergence.unlock_if_key_differs(post_key);
+                let post_candidate = self.hover_hit_at(&outcome.scene, point);
+                let mut post_conv = std::mem::take(&mut window.hover_convergence);
+                #[cfg(test)]
+                let mut post_builds = 0usize;
+                let host_ref: &Self = self;
+                let post_result = post_conv.resolve_with(
+                    post_key,
+                    post_candidate,
+                    |candidate, _first_pass| {
+                        #[cfg(test)]
+                        {
+                            post_builds += 1;
+                        }
+                        window.hovered = candidate;
+                        refresh_interaction_paths(snapshot, window);
+                        build_once(host_ref, window, None)
+                    },
+                    |built| host_ref.hover_hit_at(built, point),
+                    |built, node| host_ref.is_valid_hover_target(built, node),
+                );
+                window.hover_convergence = post_conv;
+                #[cfg(test)]
+                {
+                    self.counters.scene_builds += post_builds;
+                }
+                outcome = match post_result {
+                    Ok(post_outcome) => post_outcome,
+                    Err(err) => {
+                        window.hovered = saved_after_first;
+                        refresh_interaction_paths(snapshot, window);
+                        return Err(err);
+                    }
+                };
+                window.hovered = outcome.hovered;
+                refresh_interaction_paths(snapshot, window);
+                active_sig = post_sig;
+            }
+
+            if let Some(diag) = outcome.oscillation {
+                let settled_sig = window_non_pointer_env_sig(
+                    window,
+                    snapshot,
+                    self.direction,
+                    self.system_preferences,
+                );
+                if settled_sig != active_sig {
+                    window
+                        .hover_convergence
+                        .rekey_lock(HoverConvergenceKey::new(
+                            point,
+                            snapshot.revision(),
+                            viewport,
+                            settled_sig,
+                        ));
+                }
+                self.push_diagnostic(HostDiagnostic::hover_oscillation_diagnostic(
+                    Some(window.ctx.key()),
+                    diag,
+                ));
+            }
+            outcome.scene
+        } else {
+            window.hover_convergence.reset();
+            refresh_interaction_paths(snapshot, window);
+            sync_motion_clock(window);
+            build_once(self, window, delta)?
+        };
         // 组合期间不绘制 caret，草稿由 preedit 下划线标识；闪烁只在非组合状态生效。
         let composing = focused_composition(snapshot);
         scene.set_caret_visible(window.caret_visible && !composing);
         // 本次构建丢弃了保留布局：delta 断档、缺失或首次构建，绘制记录无法
         // 逐元素证明与已应用帧对应。即使最终场景是后续增量构建（例如输入
         // 路径先构建了一次），下一次呈现也按整个客户区回退（ADR-0042）。
-        if scene.layout_stats().full_rebuilds() > 0 {
+        if saw_full_rebuild {
             window.paint.invalidate();
         }
         Ok(scene)

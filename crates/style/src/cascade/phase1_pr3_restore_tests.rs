@@ -631,6 +631,7 @@ fn defeated_shorthand_cycle_all_initial_fast_path_ptr_eq_and_cyclic_font_revert_
         &root_inherited,
         None,
         &full_env,
+        None,
     )
     .expect("cyc resolve");
     assert!(

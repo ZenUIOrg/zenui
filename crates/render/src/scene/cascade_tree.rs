@@ -6,37 +6,72 @@
 //! 当整份快照没有任何元素携带已编译级联表或动态 `InlineDecl` 时，快速路径跳过
 //! 全部级联树构建，确保纯旧路径零开销且黄金基线零漂移。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotOrientation, SnapshotSortDirection, SnapshotState, SnapshotValue,
+    SnapshotNode, SnapshotState, SnapshotValue,
 };
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedStyle, ContainerTypeFact,
     ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts, FixedFactor, FixedPx,
-    ForcedColorsPref, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags, ReducedMotionPref,
-    SystemColorPalette,
+    ForcedColorsPref, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags,
+    ReducedMotionPref, RelationDeps, SystemColorPalette, ThemeVars,
 };
 use zenui_style::vocabulary::{Intrinsic as VocabIntrinsic, Role};
-use zenui_style::{Cursor, Direction};
+use zenui_style::{Cursor, Direction, Layer};
 
 use crate::layout::geometry::Viewport;
 
+use super::cascade_bands::apply_windowed_row_bands;
 use super::conditions::ContainerMeasure;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
 use super::style::Intrinsic;
 
-/// 保留在 `RetainedLayout` 中的级联元素树与键映射。
+/// 交互瞬态伪类位掩码（与 `SCOPE`/`DISABLED` 互斥，就地更新时不触发 `TreeIndex` 重建）。
+const INTERACTION_STATE_BITS: u64 = PseudoStateFlags::HOVER.bits()
+    | PseudoStateFlags::ACTIVE.bits()
+    | PseudoStateFlags::FOCUS.bits()
+    | PseudoStateFlags::FOCUS_VISIBLE.bits()
+    | PseudoStateFlags::FOCUS_WITHIN.bits();
+
+/// 单个元素的双 `Arc` 级联计算样式缓存（无并存隔离时 `primary` 与 `descendant` 共享同一份 `Arc`）。
+#[derive(Clone)]
+pub(super) struct CachedComputed {
+    pub(super) primary: Arc<ComputedStyle>,
+    pub(super) descendant: Arc<ComputedStyle>,
+    pub(super) read_parent_non_inherited: bool,
+}
+
+/// 保留在 `RetainedLayout` 中的级联元素树、依赖索引与双 `Arc` 样式缓存。
 pub(super) struct RetainedCascadeTree {
     tree: Arc<ElementTree>,
     key_to_node: HashMap<PresentationKey, CascadeNodeId>,
     id_to_node: HashMap<NodeId, CascadeNodeId>,
+    node_to_key: Vec<PresentationKey>,
+    node_to_id: Vec<NodeId>,
+    /// 每节点自身订阅的伪类状态位（新级联 `self_states` ∪ 旧 `StyleList` 状态条件位）。
+    node_self_states: Vec<PseudoStateFlags>,
+    /// 每节点旧 `StyleList` 是否声明了 `drag-over:` 条件。
+    node_legacy_drag_over: Vec<bool>,
+    /// 每节点最近一次结构匹配咨询的非主体节点（用于维护反向依赖边）。
+    node_consulted: Vec<Vec<CascadeNodeId>>,
+    /// 结构匹配反向依赖边：`dep -> {订阅 dep 的主体节点集合}`。
+    reverse_deps: HashMap<CascadeNodeId, BTreeSet<CascadeNodeId>>,
+    /// 曾触发匹配步数预算上限的主体节点（保守随任意变更失效）。
+    budget_fallback_nodes: BTreeSet<CascadeNodeId>,
     /// 当前快照是否存在至少一个走新级联引擎的元素。
     any_cascade: bool,
-    /// 已解析的级联计算样式缓存（按 `PresentationKey` 索引），供父子继承与增量刷新读取。
-    computed: HashMap<PresentationKey, Arc<ComputedStyle>>,
+    /// 已解析的级联计算样式双 `Arc` 缓存（按 `PresentationKey` 索引）。
+    computed: HashMap<PresentationKey, CachedComputed>,
+    /// 上一帧生效的交互成员列表（用于对称差增量失效，零全树扫描）。
+    last_hover_members: Vec<NodeId>,
+    last_press_members: Vec<NodeId>,
+    last_focus_members: Vec<NodeId>,
+    last_focus_target: Option<NodeId>,
+    last_focus_visible: bool,
+    last_drag_over: Option<NodeId>,
 }
 
 impl RetainedCascadeTree {
@@ -46,8 +81,21 @@ impl RetainedCascadeTree {
             tree: Arc::new(ElementTree::new()),
             key_to_node: HashMap::new(),
             id_to_node: HashMap::new(),
+            node_to_key: Vec::new(),
+            node_to_id: Vec::new(),
+            node_self_states: Vec::new(),
+            node_legacy_drag_over: Vec::new(),
+            node_consulted: Vec::new(),
+            reverse_deps: HashMap::new(),
+            budget_fallback_nodes: BTreeSet::new(),
             any_cascade: false,
             computed: HashMap::new(),
+            last_hover_members: Vec::new(),
+            last_press_members: Vec::new(),
+            last_focus_members: Vec::new(),
+            last_focus_target: None,
+            last_focus_visible: false,
+            last_drag_over: None,
         }
     }
 
@@ -56,11 +104,12 @@ impl RetainedCascadeTree {
         snapshot.elements().any(element_uses_cascade)
     }
 
-    /// 从完整快照构建保留级联树；纯旧路径快照直接返回零开销空树。
+    /// 从完整快照构建保留级联树、窗口化 `For` 逻辑行事实与树级关系位集；纯旧路径快照返回零开销空树。
     pub(super) fn build(
         snapshot: &PresentationSnapshot,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        cascade_env: &Environment,
     ) -> Self {
         if !Self::snapshot_uses_cascade(snapshot) {
             return Self::empty();
@@ -69,9 +118,13 @@ impl RetainedCascadeTree {
         let mut tree = ElementTree::new();
         let mut key_to_node = HashMap::new();
         let mut id_to_node = HashMap::new();
+        let mut node_to_key = Vec::new();
+        let mut node_to_id = Vec::new();
+        let mut elements_by_node: Vec<&SnapshotElement> = Vec::new();
+        let mut root_nodes: Vec<CascadeNodeId> = Vec::new();
         for root in snapshot.roots() {
             if let SnapshotNode::Element(element) = root {
-                insert_subtree(
+                let root_id = insert_subtree(
                     element,
                     None,
                     snapshot,
@@ -81,15 +134,56 @@ impl RetainedCascadeTree {
                     &mut tree,
                     &mut key_to_node,
                     &mut id_to_node,
+                    &mut node_to_key,
+                    &mut node_to_id,
+                    &mut elements_by_node,
                 );
+                root_nodes.push(root_id);
             }
         }
+        if !snapshot.row_bands().is_empty() {
+            apply_windowed_row_bands(&mut tree, snapshot, &id_to_node, &root_nodes);
+        }
+        let len = tree.len();
+        let mut node_deps: Vec<RelationDeps> = Vec::with_capacity(len);
+        let mut node_self_states: Vec<PseudoStateFlags> = Vec::with_capacity(len);
+        let mut node_legacy_drag_over: Vec<bool> = Vec::with_capacity(len);
+        for (i, element) in elements_by_node.iter().enumerate() {
+            let nid = key_to_node[&node_to_key[i]];
+            let deps = element
+                .style_set()
+                .try_effective_deps_for_tree_node(&tree, nid)
+                .unwrap_or_default();
+            let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
+            node_self_states.push(deps.self_states.union(legacy_states));
+            node_legacy_drag_over.push(legacy_drag);
+            node_deps.push(deps);
+        }
+        tree.init_relation_facts(node_deps, cascade_env);
+
+        let last_hover_members = effective_hover_members(env, paths);
+        let last_press_members = effective_press_members(env, paths);
+        let last_focus_members =
+            collect_focus_members_in_tree(snapshot, paths, &tree, &id_to_node, &node_to_id);
         Self {
             tree: Arc::new(tree),
             key_to_node,
             id_to_node,
+            node_to_key,
+            node_to_id,
+            node_self_states,
+            node_legacy_drag_over,
+            node_consulted: vec![Vec::new(); len],
+            reverse_deps: HashMap::new(),
+            budget_fallback_nodes: BTreeSet::new(),
             any_cascade: true,
             computed: HashMap::new(),
+            last_hover_members,
+            last_press_members,
+            last_focus_members,
+            last_focus_target: snapshot.focus(),
+            last_focus_visible: env.focus_visible(),
+            last_drag_over: env.drag_over(),
         }
     }
 
@@ -109,41 +203,126 @@ impl RetainedCascadeTree {
         Arc::clone(&self.tree)
     }
 
-    /// 读取父节点的已缓存计算样式（供子元素构造 `Inherited::from_parent`）。
-    pub(super) fn computed(&self, key: PresentationKey) -> Option<&ComputedStyle> {
-        self.computed.get(&key).map(Arc::as_ref)
+    pub(super) fn node_of_key(&self, key: PresentationKey) -> Option<CascadeNodeId> {
+        self.key_to_node.get(&key).copied()
     }
 
-    /// 写入某元素的已缓存计算样式，并在容器类型或名称变化时同步回 `NodeFacts`。
-    ///
-    /// - 旧 `class="container"` / `class="container-size"` 已通过 `LegacyCoexistence::container_type`
-    ///   进入单源级联决胜，`style.props.container_type` 即最终生效容器类型；
-    /// - 字体与行高度量经 `Inherited` 无损向下传播，不回写 `NodeFacts`，避免跨帧陈旧值与定点量化漂移。
-    pub(super) fn set_computed(&mut self, key: PresentationKey, style: ComputedStyle) {
-        let container_type = match style.props.container_type {
+    pub(super) fn key_of(&self, nid: CascadeNodeId) -> Option<PresentationKey> {
+        self.node_to_key.get(nid.index()).copied()
+    }
+
+    pub(super) fn children_of(&self, nid: CascadeNodeId) -> &[CascadeNodeId] {
+        self.tree.children(nid)
+    }
+
+    /// 读取父节点的已缓存后代传播计算样式（供子元素构造 `Inherited::from_parent`）。
+    pub(super) fn computed(&self, key: PresentationKey) -> Option<&ComputedStyle> {
+        self.computed.get(&key).map(|c| c.descendant.as_ref())
+    }
+
+    /// 读取元素的完整双 `Arc` 缓存条目。
+    pub(super) fn cached(&self, key: PresentationKey) -> Option<&CachedComputed> {
+        self.computed.get(&key)
+    }
+
+    /// 写入某元素的双 `Arc` 计算样式与本次结构依赖边，并在容器类型或名称变化时同步回 `NodeFacts`
+    /// （保留树级关系位集索引）；返回 `(旧缓存条目, 容器元数据是否变化)`。
+    pub(super) fn set_computed_cached(
+        &mut self,
+        key: PresentationKey,
+        primary: Arc<ComputedStyle>,
+        descendant: Arc<ComputedStyle>,
+        read_parent_non_inherited: bool,
+        dep_recorder: Option<MatchDepRecorder>,
+    ) -> (Option<CachedComputed>, bool) {
+        let container_type = match descendant.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
             ContainerTypeVal::InlineSize => ContainerTypeFact::InlineSize,
             ContainerTypeVal::Size => ContainerTypeFact::Size,
         };
         // 保留 CSSOM 转义后的完整 `container-name` 串为单条记录，避免按 ASCII 空白拆分
         // 破坏 `\31 card` / `Foo\ Bar` 等带转义空格的合法 `<custom-ident>`。
-        let container_names: Vec<String> = style
+        let container_names: Vec<String> = descendant
             .props
             .container_name
             .as_deref()
             .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("none"))
             .map(|raw| vec![raw.to_owned()])
             .unwrap_or_default();
+        let mut container_meta_changed = false;
         if let Some(&node_id) = self.key_to_node.get(&key) {
             let needs_update = self.tree.node(node_id).is_some_and(|f| {
                 f.container_type != container_type || f.container_names != container_names
             });
-            if needs_update && let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
-                facts.container_type = container_type;
-                facts.container_names = container_names;
+            if needs_update {
+                container_meta_changed = Arc::make_mut(&mut self.tree).set_container_metadata(
+                    node_id,
+                    container_type,
+                    container_names,
+                );
+            }
+            if let Some(recorder) = dep_recorder {
+                self.record_match_deps(node_id, recorder);
             }
         }
-        self.computed.insert(key, Arc::new(style));
+        let prev = self.computed.insert(
+            key,
+            CachedComputed {
+                primary,
+                descendant,
+                read_parent_non_inherited,
+            },
+        );
+        (prev, container_meta_changed)
+    }
+
+    fn record_match_deps(&mut self, subject: CascadeNodeId, recorder: MatchDepRecorder) {
+        let idx = subject.index();
+        if idx >= self.node_consulted.len() {
+            return;
+        }
+        if recorder.raw_consulted().is_empty()
+            && !recorder.budget_exhausted()
+            && self.node_consulted[idx].is_empty()
+            && !self.budget_fallback_nodes.contains(&subject)
+        {
+            return;
+        }
+        let (new_consulted, exhausted) = recorder.into_consulted_excluding(subject);
+        if exhausted {
+            self.budget_fallback_nodes.insert(subject);
+        } else {
+            self.budget_fallback_nodes.remove(&subject);
+        }
+        if self.node_consulted[idx] == new_consulted {
+            return;
+        }
+        for &old_dep in &self.node_consulted[idx] {
+            if let Some(set) = self.reverse_deps.get_mut(&old_dep) {
+                set.remove(&subject);
+                if set.is_empty() {
+                    self.reverse_deps.remove(&old_dep);
+                }
+            }
+        }
+        for &dep in &new_consulted {
+            self.reverse_deps.entry(dep).or_default().insert(subject);
+        }
+        self.node_consulted[idx] = new_consulted;
+    }
+
+    /// 将依赖 `changed` 的全部结构反向边订阅者与步数预算回退节点并入 `dirty`。
+    pub(super) fn push_structural_dependents(
+        &self,
+        changed: CascadeNodeId,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) {
+        if let Some(deps) = self.reverse_deps.get(&changed) {
+            dirty.extend(deps.iter().copied());
+        }
+        if !self.budget_fallback_nodes.is_empty() {
+            dirty.extend(self.budget_fallback_nodes.iter().copied());
+        }
     }
 
     /// 全树自顶向下重解析前仅清空样式缓存：不预改写 `ElementTree`，确保不变容器链复用既有 `TreeIndex`。
@@ -154,67 +333,251 @@ impl RetainedCascadeTree {
         self.computed.clear();
     }
 
-    /// 按当前快照与交互环境就地同步全部元素的伪类状态（零拓扑重建）。
-    pub(super) fn sync_interaction_states(
+    /// 按对称差增量同步悬停/按下/焦点/拖放状态：零全树扫描、零 `TreeIndex` 重建，
+    /// 并将全部受影响节点写入 `dirty`。返回是否存在任意交互成员或焦点可见性变化。
+    pub(super) fn sync_interaction_incremental(
         &mut self,
         snapshot: &PresentationSnapshot,
         env: &SceneEnv,
         paths: &InteractionPaths,
-    ) {
+        cascade_env: &Environment,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) -> bool {
         if !self.any_cascade {
-            return;
+            return false;
         }
-        let focus_ancestors = collect_focus_ancestors(snapshot, paths);
+        let new_hover = effective_hover_members(env, paths);
+        let new_press = effective_press_members(env, paths);
+        let new_focus_target = snapshot.focus();
+        let new_focus_visible = env.focus_visible();
+        let new_drag_over = env.drag_over();
+        let new_focus_members = collect_focus_members_in_tree(
+            snapshot,
+            paths,
+            &self.tree,
+            &self.id_to_node,
+            &self.node_to_id,
+        );
+
+        let hover_changed = self.last_hover_members != new_hover;
+        let press_changed = self.last_press_members != new_press;
+        let focus_target_changed = self.last_focus_target != new_focus_target;
+        let focus_visible_changed = self.last_focus_visible != new_focus_visible;
+        let focus_members_changed = self.last_focus_members != new_focus_members;
+        let drag_changed = self.last_drag_over != new_drag_over;
+
+        if !hover_changed
+            && !press_changed
+            && !focus_target_changed
+            && !focus_visible_changed
+            && !focus_members_changed
+            && !drag_changed
+        {
+            return false;
+        }
+
+        let mut candidates: Vec<NodeId> = Vec::new();
+        if hover_changed {
+            push_symmetric_diff(&self.last_hover_members, &new_hover, &mut candidates);
+        }
+        if press_changed {
+            push_symmetric_diff(&self.last_press_members, &new_press, &mut candidates);
+        }
+        if focus_members_changed {
+            push_symmetric_diff(
+                &self.last_focus_members,
+                &new_focus_members,
+                &mut candidates,
+            );
+        }
+        if focus_target_changed {
+            if let Some(id) = self.last_focus_target {
+                candidates.push(id);
+            }
+            if let Some(id) = new_focus_target {
+                candidates.push(id);
+            }
+        } else if focus_visible_changed && let Some(id) = new_focus_target {
+            candidates.push(id);
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        // 计算需要就地写入的 `(CascadeNodeId, next_states)`（先只读判定，无变化绝不触发 `Arc::make_mut`）。
         let mut updates: Vec<(CascadeNodeId, PseudoStateFlags)> = Vec::new();
-        for element in snapshot.elements() {
-            let Some(&node_id) = self.key_to_node.get(&element.key()) else {
+        for id in candidates {
+            let Some(&nid) = self.id_to_node.get(&id) else {
                 continue;
             };
-            let is_root = self.tree.parent(node_id).is_none();
-            let states =
-                compute_pseudo_states(element, is_root, snapshot, env, paths, &focus_ancestors);
-            if self.tree.node(node_id).is_some_and(|f| f.states != states) {
-                updates.push((node_id, states));
+            let Some(cur_states) = self.tree.node(nid).map(|f| f.states) else {
+                continue;
+            };
+            let base_bits = cur_states.bits() & !INTERACTION_STATE_BITS;
+            let mut inter = PseudoStateFlags::EMPTY;
+            if new_hover.contains(&id) {
+                inter = inter.union(PseudoStateFlags::HOVER);
+            }
+            if new_press.contains(&id) {
+                inter = inter.union(PseudoStateFlags::ACTIVE);
+            }
+            if new_focus_target == Some(id) {
+                inter = inter.union(PseudoStateFlags::FOCUS);
+                if new_focus_visible {
+                    inter = inter.union(PseudoStateFlags::FOCUS_VISIBLE);
+                }
+            }
+            if new_focus_members.contains(&id) {
+                inter = inter.union(PseudoStateFlags::FOCUS_WITHIN);
+            }
+            let desired_bits = base_bits | inter.bits();
+            if desired_bits != cur_states.bits() {
+                let next = cur_states
+                    .without(PseudoStateFlags::HOVER)
+                    .without(PseudoStateFlags::ACTIVE)
+                    .without(PseudoStateFlags::FOCUS)
+                    .without(PseudoStateFlags::FOCUS_VISIBLE)
+                    .without(PseudoStateFlags::FOCUS_WITHIN)
+                    .union(inter);
+                updates.push((nid, next));
             }
         }
+
         if !updates.is_empty() {
-            let tree = Arc::make_mut(&mut self.tree);
-            for (node_id, states) in updates {
-                if let Some(facts) = tree.node_mut(node_id) {
-                    facts.states = states;
+            let mut flipped_nodes = Vec::with_capacity(updates.len());
+            {
+                let tree = Arc::make_mut(&mut self.tree);
+                for (nid, next_states) in updates {
+                    let flipped = tree.set_interaction_states(nid, next_states, cascade_env, dirty);
+                    if flipped != PseudoStateFlags::EMPTY {
+                        flipped_nodes.push((nid, flipped));
+                    }
+                }
+            }
+            for (nid, flipped) in flipped_nodes {
+                if (flipped.bits() & self.node_self_states[nid.index()].bits()) != 0 {
+                    dirty.insert(nid);
+                }
+                self.push_structural_dependents(nid, dirty);
+            }
+        }
+
+        if drag_changed {
+            for id in [self.last_drag_over, new_drag_over].into_iter().flatten() {
+                if let Some(&nid) = self.id_to_node.get(&id)
+                    && self.node_legacy_drag_over[nid.index()]
+                {
+                    dirty.insert(nid);
                 }
             }
         }
+
+        self.last_hover_members = new_hover;
+        self.last_press_members = new_press;
+        self.last_focus_members = new_focus_members;
+        self.last_focus_target = new_focus_target;
+        self.last_focus_visible = new_focus_visible;
+        self.last_drag_over = new_drag_over;
+        true
     }
 
-    /// 就地更新单个变化元素的属性、class 列表与状态（无拓扑增删时复用整棵树）。
-    pub(super) fn sync_element_facts(
+    /// 就地更新单个变化元素的属性、class 列表与状态（无拓扑增删时复用整棵树与关系位集）；
+    /// 返回该元素的有效 [`RelationDeps`] 是否发生变化（需要重初始化树级关系位集）。
+    pub(super) fn sync_element_facts_incremental(
         &mut self,
         element: &SnapshotElement,
         snapshot: &PresentationSnapshot,
         env: &SceneEnv,
         paths: &InteractionPaths,
-    ) {
+        cascade_env: &Environment,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) -> bool {
         if !self.any_cascade {
-            return;
+            return false;
         }
         let Some(&node_id) = self.key_to_node.get(&element.key()) else {
-            return;
+            return false;
         };
         let is_root = self.tree.parent(node_id).is_none();
-        let focus_ancestors = collect_focus_ancestors(snapshot, paths);
-        let mut fresh = build_node_facts(element, is_root, snapshot, env, paths, &focus_ancestors);
+        let focus_members = collect_focus_members_in_tree(
+            snapshot,
+            paths,
+            &self.tree,
+            &self.id_to_node,
+            &self.node_to_id,
+        );
+        let focus_set: HashSet<NodeId> = focus_members.into_iter().collect();
+        let mut fresh = build_node_facts(element, is_root, snapshot, env, paths, &focus_set);
         if let Some(existing) = self.tree.node(node_id) {
             fresh.container_type = existing.container_type;
             fresh.container_names.clone_from(&existing.container_names);
             fresh.container_size = existing.container_size;
-            if existing == &fresh {
-                return;
+        }
+        fn attr_val<'a>(facts: &'a NodeFacts, key: &str) -> Option<&'a str> {
+            facts
+                .attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str())
+        }
+        let inherited_tree_attr_changed = self.tree.node(node_id).is_some_and(|existing| {
+            existing.direction != fresh.direction
+                || attr_val(existing, "dir") != attr_val(&fresh, "dir")
+                || attr_val(existing, "lang") != attr_val(&fresh, "lang")
+                || attr_val(existing, "contenteditable") != attr_val(&fresh, "contenteditable")
+        });
+        let facts_changed = if self.tree.node(node_id) == Some(&fresh) {
+            false
+        } else {
+            Arc::make_mut(&mut self.tree).update_node_facts_in_place(
+                node_id,
+                fresh,
+                cascade_env,
+                dirty,
+            )
+        };
+        if facts_changed {
+            self.push_structural_dependents(node_id, dirty);
+            if inherited_tree_attr_changed {
+                self.enqueue_subtree(node_id, dirty);
             }
         }
-        if let Some(facts) = Arc::make_mut(&mut self.tree).node_mut(node_id) {
-            *facts = fresh;
+        let new_deps = element
+            .style_set()
+            .try_effective_deps_for_tree_node(&self.tree, node_id)
+            .unwrap_or_default();
+        let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
+        self.node_self_states[node_id.index()] = new_deps.self_states.union(legacy_states);
+        self.node_legacy_drag_over[node_id.index()] = legacy_drag;
+        match self.tree.node_relation_deps(node_id) {
+            Some(old) => *old != new_deps,
+            None => !new_deps.all_relation_compounds().is_empty(),
         }
+    }
+
+    /// 当非拓扑增量变更修改了某个节点的动态 `class` 关系订阅时，原位重建树级关系位集索引。
+    pub(super) fn rebuild_relation_facts(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        cascade_env: &Environment,
+    ) {
+        if !self.any_cascade {
+            return;
+        }
+        let len = self.tree.len();
+        let mut node_deps = vec![RelationDeps::default(); len];
+        for element in snapshot.elements() {
+            if let Some(&nid) = self.key_to_node.get(&element.key()) {
+                let deps = element
+                    .style_set()
+                    .try_effective_deps_for_tree_node(&self.tree, nid)
+                    .unwrap_or_default();
+                let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
+                self.node_self_states[nid.index()] = deps.self_states.union(legacy_states);
+                self.node_legacy_drag_over[nid.index()] = legacy_drag;
+                node_deps[nid.index()] = deps;
+            }
+        }
+        Arc::make_mut(&mut self.tree).init_relation_facts(node_deps, cascade_env);
     }
 
     /// 将 `@container` 第一次布局测量到的内容盒尺寸回写到对应容器节点的 [`NodeFacts`]，
@@ -247,11 +610,18 @@ impl RetainedCascadeTree {
         }
         let tree = Arc::make_mut(&mut self.tree);
         for (node_id, size) in updates {
-            if let Some(facts) = tree.node_mut(node_id) {
-                facts.container_size = size;
-            }
+            tree.set_container_size(node_id, size);
         }
         true
+    }
+
+    /// 将 `root` 的全部后代节点加入脏工作集（用于容器元数据或可继承树属性变化）。
+    pub(super) fn enqueue_subtree(&self, root: CascadeNodeId, dirty: &mut BTreeSet<CascadeNodeId>) {
+        let mut stack: Vec<CascadeNodeId> = self.tree.children(root).to_vec();
+        while let Some(child) = stack.pop() {
+            dirty.insert(child);
+            stack.extend_from_slice(self.tree.children(child));
+        }
     }
 
     /// 清除全部容器节点上缓存的测量尺寸（用于条件循环报错后强制下次重算）。
@@ -272,9 +642,7 @@ impl RetainedCascadeTree {
         if !to_clear.is_empty() {
             let tree = Arc::make_mut(&mut self.tree);
             for node_id in to_clear {
-                if let Some(facts) = tree.node_mut(node_id) {
-                    facts.container_size = None;
-                }
+                tree.set_container_size(node_id, None);
             }
         }
     }
@@ -285,11 +653,12 @@ pub(super) fn element_uses_cascade(element: &SnapshotElement) -> bool {
     element.style_set().has_compiled_cascade() || !element.inline_decls().is_empty()
 }
 
-/// 从 `PresentationSnapshot`、`Viewport` 与 `SceneEnv` 构造级联求值 [`Environment`]。
-pub(super) fn build_cascade_environment(
+/// 使用保留缓存的 `Arc<ThemeVars>` 构造级联求值 [`Environment`]（悬停/交互刷新零主题表分配）。
+pub(super) fn build_cascade_environment_with_theme_vars(
     snapshot: &PresentationSnapshot,
     viewport: Viewport,
     env: &SceneEnv,
+    theme_vars: Arc<ThemeVars>,
 ) -> Environment {
     let dark = snapshot.appearance() == Appearance::Dark;
     let color_scheme = if dark {
@@ -320,7 +689,6 @@ pub(super) fn build_cascade_environment(
     };
     let forced_colors = ForcedColorsPref::None;
     let text_scale = FixedFactor::from_f64(f64::from(env.text_scale_percent()) / 100.0);
-    let theme_vars = Arc::new(env.theme().to_cascade_theme_vars());
     Environment {
         viewport_width: FixedPx::from_f64_px(f64::from(viewport.width())),
         viewport_height: FixedPx::from_f64_px(f64::from(viewport.height())),
@@ -339,8 +707,8 @@ pub(super) fn build_cascade_environment(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_subtree(
-    element: &SnapshotElement,
+fn insert_subtree<'a>(
+    element: &'a SnapshotElement,
     parent: Option<CascadeNodeId>,
     snapshot: &PresentationSnapshot,
     env: &SceneEnv,
@@ -349,7 +717,10 @@ fn insert_subtree(
     tree: &mut ElementTree,
     key_to_node: &mut HashMap<PresentationKey, CascadeNodeId>,
     id_to_node: &mut HashMap<NodeId, CascadeNodeId>,
-) {
+    node_to_key: &mut Vec<PresentationKey>,
+    node_to_id: &mut Vec<NodeId>,
+    elements_by_node: &mut Vec<&'a SnapshotElement>,
+) -> CascadeNodeId {
     let facts = build_node_facts(
         element,
         parent.is_none(),
@@ -361,8 +732,12 @@ fn insert_subtree(
     let node_id = tree
         .add_node(parent, facts)
         .expect("parent cascade node was inserted before its children");
+    debug_assert_eq!(node_id.index(), node_to_key.len());
     key_to_node.insert(element.key(), node_id);
     id_to_node.insert(element.id(), node_id);
+    node_to_key.push(element.key());
+    node_to_id.push(element.id());
+    elements_by_node.push(element);
     for child in element.children() {
         if let SnapshotNode::Element(child_el) = child {
             insert_subtree(
@@ -375,9 +750,13 @@ fn insert_subtree(
                 tree,
                 key_to_node,
                 id_to_node,
+                node_to_key,
+                node_to_id,
+                elements_by_node,
             );
         }
     }
+    node_id
 }
 
 fn build_node_facts(
@@ -443,80 +822,15 @@ fn build_node_facts(
     }
 }
 
-/// 将类型化无障碍语义投影为对应标准属性，使 `[aria-*]` 与 `[role="..."]` 选择器可直接命中。
+/// 将类型化无障碍语义投影为对应标准属性，使 `[aria-*]`、`[role="..."]` 与 `[data-state="..."]` 选择器可直接命中。
 fn project_semantics_attrs(element: &SnapshotElement, attrs: &mut BTreeMap<String, String>) {
-    let sem = element.semantics();
-    if let Some(role) = sem.role() {
-        attrs
-            .entry("role".to_owned())
-            .or_insert_with(|| role.name().to_owned());
-    }
-    let bool_state = |state: SnapshotState, name: &str, attrs: &mut BTreeMap<String, String>| {
-        if let Some(v) = sem.state(state) {
+    element
+        .semantics()
+        .for_each_projected_css_attr(element.disabled(), |name, value| {
             attrs
                 .entry(name.to_owned())
-                .or_insert_with(|| if v { "true" } else { "false" }.to_owned());
-        }
-    };
-    bool_state(SnapshotState::Expanded, "aria-expanded", attrs);
-    bool_state(SnapshotState::Selected, "aria-selected", attrs);
-    bool_state(SnapshotState::Pressed, "aria-pressed", attrs);
-    bool_state(SnapshotState::Invalid, "aria-invalid", attrs);
-    bool_state(SnapshotState::ReadOnly, "aria-readonly", attrs);
-    bool_state(SnapshotState::Required, "aria-required", attrs);
-    bool_state(SnapshotState::Modal, "aria-modal", attrs);
-    if sem.state(SnapshotState::Indeterminate) == Some(true) {
-        attrs
-            .entry("aria-checked".to_owned())
-            .or_insert_with(|| "mixed".to_owned());
-    } else if let Some(checked) = sem.state(SnapshotState::Checked) {
-        attrs
-            .entry("aria-checked".to_owned())
-            .or_insert_with(|| if checked { "true" } else { "false" }.to_owned());
-    }
-    if element.disabled() {
-        attrs
-            .entry("aria-disabled".to_owned())
-            .or_insert_with(|| "true".to_owned());
-    }
-    if let Some(orient) = sem.orientation() {
-        let val = match orient {
-            SnapshotOrientation::Horizontal => "horizontal",
-            SnapshotOrientation::Vertical => "vertical",
-        };
-        attrs
-            .entry("aria-orientation".to_owned())
-            .or_insert_with(|| val.to_owned());
-    }
-    if let Some(sort) = sem.sort_direction() {
-        let val = match sort {
-            SnapshotSortDirection::Ascending => "ascending",
-            SnapshotSortDirection::Descending => "descending",
-        };
-        attrs
-            .entry("aria-sort".to_owned())
-            .or_insert_with(|| val.to_owned());
-    }
-    // 语义状态同时投影为 `data-state` 属性事实（显式 `data:state` 优先不被覆盖），
-    // 使 `[data-state="open"]` 与 Tailwind `data-[state=open]:` 变体直接匹配类型化语义。
-    let projected_state = if let Some(expanded) = sem.state(SnapshotState::Expanded) {
-        Some(if expanded { "open" } else { "closed" })
-    } else if sem.state(SnapshotState::Indeterminate) == Some(true) {
-        Some("indeterminate")
-    } else if let Some(checked) = sem.state(SnapshotState::Checked) {
-        Some(if checked { "checked" } else { "unchecked" })
-    } else if let Some(pressed) = sem.state(SnapshotState::Pressed) {
-        Some(if pressed { "on" } else { "off" })
-    } else if let Some(selected) = sem.state(SnapshotState::Selected) {
-        Some(if selected { "active" } else { "inactive" })
-    } else {
-        None
-    };
-    if let Some(state_str) = projected_state {
-        attrs
-            .entry("data-state".to_owned())
-            .or_insert_with(|| state_str.to_owned());
-    }
+                .or_insert_with(|| value.to_owned());
+        });
 }
 
 fn compute_pseudo_states(
@@ -671,6 +985,77 @@ fn collect_focus_ancestors(
         }
     }
     set
+}
+
+fn effective_hover_members(env: &SceneEnv, paths: &InteractionPaths) -> Vec<NodeId> {
+    if paths.hover_path().is_empty() {
+        env.hovered().into_iter().collect()
+    } else {
+        paths.hover_path().to_vec()
+    }
+}
+
+fn effective_press_members(env: &SceneEnv, paths: &InteractionPaths) -> Vec<NodeId> {
+    if paths.press_path().is_empty() {
+        env.pressed().into_iter().collect()
+    } else {
+        paths.press_path().to_vec()
+    }
+}
+
+fn collect_focus_members_in_tree(
+    snapshot: &PresentationSnapshot,
+    paths: &InteractionPaths,
+    tree: &ElementTree,
+    id_to_node: &HashMap<NodeId, CascadeNodeId>,
+    node_to_id: &[NodeId],
+) -> Vec<NodeId> {
+    let Some(target) = snapshot.focus() else {
+        return Vec::new();
+    };
+    if paths.focused() == Some(target) {
+        return paths.focus_path().to_vec();
+    }
+    let mut out = Vec::new();
+    let mut cur = id_to_node.get(&target).copied();
+    while let Some(nid) = cur {
+        if let Some(&id) = node_to_id.get(nid.index()) {
+            out.push(id);
+        }
+        cur = tree.parent(nid);
+    }
+    out
+}
+
+fn push_symmetric_diff(old: &[NodeId], new: &[NodeId], out: &mut Vec<NodeId>) {
+    for &id in old {
+        if !new.contains(&id) {
+            out.push(id);
+        }
+    }
+    for &id in new {
+        if !old.contains(&id) {
+            out.push(id);
+        }
+    }
+}
+
+fn legacy_interaction_deps(element: &SnapshotElement) -> (PseudoStateFlags, bool) {
+    let mut states = PseudoStateFlags::EMPTY;
+    let mut drag_over = false;
+    for decl in element.styles().iter() {
+        for layer in decl.condition().layers() {
+            match *layer {
+                Layer::Hover => states = states.union(PseudoStateFlags::HOVER),
+                Layer::Focus => states = states.union(PseudoStateFlags::FOCUS),
+                Layer::FocusVisible => states = states.union(PseudoStateFlags::FOCUS_VISIBLE),
+                Layer::Active => states = states.union(PseudoStateFlags::ACTIVE),
+                Layer::DragOver => drag_over = true,
+                _ => {}
+            }
+        }
+    }
+    (states, drag_over)
 }
 
 #[cfg(test)]

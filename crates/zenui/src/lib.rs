@@ -86,8 +86,8 @@ pub mod prelude {
     pub use crate::presentation::{
         Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
         PresentationUpdate, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-        SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotState, SnapshotText,
-        SnapshotValue, TextEditState,
+        SnapshotMountedRow, SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotState,
+        SnapshotText, SnapshotValue, TextEditState,
     };
     pub use crate::style::vocabulary::Role;
     pub use crate::style::{

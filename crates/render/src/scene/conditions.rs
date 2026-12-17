@@ -10,13 +10,14 @@
 //! viewport 输入，保留布局按现有规则全量重建。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::{
     NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
 use zenui_style::ContainerType;
-use zenui_style::cascade::Environment;
+use zenui_style::cascade::{ComputedStyle, Environment, MatchDepRecorder};
 
 use crate::SceneError;
 use crate::layout::geometry::Viewport;
@@ -24,7 +25,6 @@ use crate::layout::layout_error;
 use crate::text::TextShaper;
 
 use super::build::{Kind, element_layout, is_overlay_element};
-use super::cascade_tree::build_cascade_environment;
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, compute_layout};
 use super::style::{ResolvedStyle, SizeContext};
@@ -34,6 +34,15 @@ use super::style::{ResolvedStyle, SizeContext};
 pub(super) struct ContainerMeasure {
     pub(super) width: f32,
     pub(super) height: f32,
+}
+
+/// 固定点校验通过后待原子写回的收敛元数据。
+struct VerifiedCondition {
+    key: PresentationKey,
+    node: TaffyNodeId,
+    size_context: SizeContext,
+    cascade_computed: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, bool)>,
+    dep_recorder: Option<MatchDepRecorder>,
 }
 
 /// 快照里是否有 container 尺寸条件；没有时场景跳过整个第二次布局。
@@ -101,7 +110,7 @@ fn element_id(meta: &NodeMeta) -> Option<NodeId> {
 impl RetainedLayout {
     /// 解析 container 尺寸条件并做有界的第二次布局。
     ///
-    /// 返回本次因条件变化而失效的布局节点数。没有 container 条件时不解码
+    /// 返回本次因条件变化而失效的 `(布局节点数, 样式解析次数)`。没有 container 条件时不解码
     /// 任何声明；第一次布局已经是最终结果。
     pub(super) fn resolve_size_conditions(
         &mut self,
@@ -110,9 +119,9 @@ impl RetainedLayout {
         env: &SceneEnv,
         paths: &InteractionPaths,
         shaper: &mut TextShaper,
-    ) -> Result<u64, SceneError> {
+    ) -> Result<(u64, u64), SceneError> {
         if !self.size_conditions {
-            return Ok(0);
+            return Ok((0, 0));
         }
         reject_overlay_conditions(snapshot)?;
         let index = SnapshotIndex::new(snapshot);
@@ -120,11 +129,12 @@ impl RetainedLayout {
         let cascade_active = self.cascade.is_active();
         let (cascade_env, cascade_measures_changed) = if cascade_active {
             let updated = self.cascade.apply_container_measures(&measured);
-            (build_cascade_environment(snapshot, viewport, env), updated)
+            (self.cascade_env_for(snapshot, viewport, env), updated)
         } else {
             (Environment::default(), false)
         };
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
+        let mut styles_resolved = 0u64;
         let mut changed = false;
         let mut cascade_refreshed: HashSet<PresentationKey> = HashSet::new();
         let measures_changed = self.measures != measured;
@@ -168,6 +178,7 @@ impl RetainedLayout {
                 &cascade_env,
                 &mut invalidated,
             )?;
+            styles_resolved += 1;
             if cascade_active {
                 cascade_refreshed.insert(element.key());
             }
@@ -183,6 +194,7 @@ impl RetainedLayout {
             if cascade_active {
                 self.cascade.apply_container_measures(&settled);
             }
+            let mut verified = Vec::new();
             for element in snapshot.elements() {
                 if !element_has_container_condition(element) {
                     continue;
@@ -195,7 +207,7 @@ impl RetainedLayout {
                     viewport,
                     &settled,
                 );
-                self.verify_condition(
+                if let Some(update) = self.verify_condition(
                     snapshot,
                     element,
                     context,
@@ -203,13 +215,34 @@ impl RetainedLayout {
                     paths,
                     &index,
                     &cascade_env,
-                )?;
+                )? {
+                    verified.push(update);
+                }
+                styles_resolved += 1;
+            }
+            // 全部固定点校验通过后再原子写回收敛容器尺寸下的依赖元数据与 `SizeContext`，
+            // 避免初始值碰巧相同却从字面值切到 `inherit` 或激活新结构规则时残留旧依赖边。
+            for update in verified {
+                if let Some((primary, descendant, read_parent_non_inherited)) =
+                    update.cascade_computed
+                {
+                    self.cascade.set_computed_cached(
+                        update.key,
+                        primary,
+                        descendant,
+                        read_parent_non_inherited,
+                        update.dep_recorder,
+                    );
+                }
+                if let Some(meta) = self.meta.get_mut(&update.node) {
+                    meta.size_context = update.size_context;
+                }
             }
             self.measures = settled;
         } else {
             self.measures = measured;
         }
-        Ok(invalidated.len() as u64)
+        Ok((invalidated.len() as u64, styles_resolved))
     }
 
     /// 第二次布局后的固定点校验；结果变化即条件循环。
@@ -223,17 +256,18 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         index: &SnapshotIndex<'_>,
         cascade_env: &Environment,
-    ) -> Result<(), SceneError> {
+    ) -> Result<Option<VerifiedCondition>, SceneError> {
         let Some(&node) = self.nodes.get(&element.key()) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(meta) = self.meta.get(&node) else {
-            return Ok(());
+            return Ok(None);
         };
         let top_level = self.tree.parent(node) == Some(self.root);
         let parent_computed = index
             .parent(element.key())
             .and_then(|pk| self.cascade.computed(pk));
+        let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
         let fresh = element_layout(
             snapshot,
             env,
@@ -245,15 +279,32 @@ impl RetainedLayout {
             cascade_env,
             parent_computed,
             self.tree.calcs_mut(),
+            dep_recorder.as_mut(),
         )?;
         let stable = meta.style.as_ref() == Some(&fresh.style)
             && meta.resolved == Some(fresh.resolved)
             && meta.cascade_transform == fresh.cascade_transform
             && meta.cursor == fresh.cursor
             && (!self.cascade.is_active()
-                || self.cascade.computed(element.key()) == fresh.cascade_computed.as_ref());
+                || match (
+                    self.cascade.cached(element.key()),
+                    fresh.cascade_computed.as_ref(),
+                ) {
+                    (Some(prev), Some((primary, descendant, _))) => {
+                        prev.primary.as_ref() == primary.as_ref()
+                            && prev.descendant.as_ref() == descendant.as_ref()
+                    }
+                    (None, None) => true,
+                    _ => false,
+                });
         if stable {
-            return Ok(());
+            return Ok(Some(VerifiedCondition {
+                key: element.key(),
+                node,
+                size_context: context,
+                cascade_computed: fresh.cascade_computed,
+                dep_recorder,
+            }));
         }
         let container = nearest_container(&self.nodes, &self.meta, index, element.key());
         // 上一次构建的状态不再是可信的固定点；下一次构建必须重新验算，

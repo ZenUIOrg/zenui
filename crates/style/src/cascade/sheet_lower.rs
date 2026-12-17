@@ -26,6 +26,7 @@ use zenui_css::value::CssValue;
 use super::super::CapabilityStatus;
 use super::super::capability::SelectorCheckMode;
 use super::super::decl_validate::is_valid_full_cascade_decl;
+use super::super::deps::{PreparedRuleRelationPlan, RelationDeps, StagedRelationCompounds};
 use super::super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::super::value::{Decl, DeclInternError, PreparedDecl};
 use super::{
@@ -45,6 +46,7 @@ struct StagedStyleRule {
     decl_len: usize,
     layer: Option<Arc<str>>,
     label: Option<String>,
+    prepared_plan: PreparedRuleRelationPlan,
 }
 
 struct StagedPropertyRule {
@@ -133,126 +135,149 @@ impl SheetBuilder {
         let mut staged_rules: Vec<StagedStyleRule> = Vec::new();
         let mut staged_props: Vec<StagedPropertyRule> = Vec::new();
         let mut staged_keyframes: Vec<StagedKeyframesRule> = Vec::new();
+        let saved_relations = self.staged_relations.checkpoint();
 
-        for rule in parsed.rules {
-            match rule {
-                ParsedRule::Style {
-                    selector,
-                    declarations,
-                    conditions,
-                    layer,
-                } => {
-                    let decl_start = all_prepared_decls.len();
-                    self.prepare_declarations_into(&declarations, &mut all_prepared_decls)?;
-                    let decl_len = all_prepared_decls.len() - decl_start;
-                    if decl_len == 0 {
-                        continue;
-                    }
-                    let primary_order = match explicit_order {
-                        Some(base) => {
-                            next_auto_order = next_auto_order.max(base.saturating_add(1));
-                            base
-                        }
-                        None => {
-                            let assigned = next_auto_order;
-                            next_auto_order = next_auto_order.saturating_add(1);
-                            assigned
-                        }
-                    };
-                    let seq = next_insertion_seq;
-                    next_insertion_seq = next_insertion_seq.saturating_add(1);
-                    if self.pending_rules.len().saturating_add(staged_rules.len()) >= max_rules {
-                        return Err(SheetParseError::Parse(format!(
-                            "stylesheet exceeds maximum rule count ({max_rules})"
-                        )));
-                    }
-                    staged_rules.push(StagedStyleRule {
-                        primary_order,
-                        seq,
+        let staged_batch = (|| -> Result<_, SheetParseError> {
+            for rule in parsed.rules {
+                match rule {
+                    ParsedRule::Style {
                         selector,
+                        declarations,
                         conditions,
-                        decl_start,
-                        decl_len,
-                        layer: layer.map(&mut qualify_shared_layer),
-                        label: label.map(str::to_owned),
-                    });
-                }
-                ParsedRule::Property {
-                    rule,
-                    conditions,
-                    layer,
-                } => {
-                    if let Some(prep) =
-                        prepare_property_rule(&rule, self.ignore_unknown_standard_props, true)?
-                    {
-                        if self.properties.len().saturating_add(staged_props.len()) >= max_rules {
-                            return Err(SheetParseError::Parse(format!(
-                                "stylesheet exceeds maximum `@property` count ({max_rules})"
-                            )));
-                        }
-                        let prop_idx = all_prop_names.len();
-                        all_prop_names.push(prep.name.clone());
-                        staged_props.push(StagedPropertyRule {
-                            prop_idx,
-                            prep,
-                            conditions,
-                            layer: layer.map(&mut qualify_shared_layer),
-                        });
-                    }
-                }
-                ParsedRule::Keyframes { rule, conditions } => {
-                    let mut stops = Vec::with_capacity(rule.stops.len());
-                    let mut total_kf_decls = 0usize;
-                    for stop in &rule.stops {
+                        layer,
+                    } => {
                         let decl_start = all_prepared_decls.len();
-                        for (property, raw_value, value) in &stop.declarations {
-                            self.prepare_decl_parts_into(
-                                property,
-                                value,
-                                raw_value,
-                                false,
-                                &mut all_prepared_decls,
-                            )?;
-                        }
+                        self.prepare_declarations_into(&declarations, &mut all_prepared_decls)?;
                         let decl_len = all_prepared_decls.len() - decl_start;
-                        total_kf_decls = total_kf_decls.saturating_add(decl_len);
-                        if total_kf_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                        if decl_len == 0 {
+                            continue;
+                        }
+                        let primary_order = match explicit_order {
+                            Some(base) => {
+                                next_auto_order = next_auto_order.max(base.saturating_add(1));
+                                base
+                            }
+                            None => {
+                                let assigned = next_auto_order;
+                                next_auto_order = next_auto_order.saturating_add(1);
+                                assigned
+                            }
+                        };
+                        let seq = next_insertion_seq;
+                        next_insertion_seq = next_insertion_seq.saturating_add(1);
+                        if self.pending_rules.len().saturating_add(staged_rules.len()) >= max_rules
+                        {
                             return Err(SheetParseError::Parse(format!(
-                                "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
+                                "stylesheet exceeds maximum rule count ({max_rules})"
                             )));
                         }
-                        let offsets_bp: Vec<u32> = stop
-                            .offsets
-                            .iter()
-                            .map(|&offset| {
-                                (offset * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32
-                            })
-                            .collect();
-                        stops.push(StagedKeyframeStop {
-                            offsets_bp,
+                        let prepared_plan =
+                            self.staged_relations
+                                .stage_rule(&selector, &conditions, false)?;
+                        staged_rules.push(StagedStyleRule {
+                            primary_order,
+                            seq,
+                            selector,
+                            conditions,
                             decl_start,
                             decl_len,
+                            layer: layer.map(&mut qualify_shared_layer),
+                            label: label.map(str::to_owned),
+                            prepared_plan,
                         });
                     }
-                    if self.keyframes.len().saturating_add(staged_keyframes.len()) >= max_rules {
-                        return Err(SheetParseError::Parse(format!(
-                            "stylesheet exceeds maximum `@keyframes` count ({max_rules})"
-                        )));
-                    }
-                    staged_keyframes.push(StagedKeyframesRule {
-                        name: rule.name,
-                        stops,
+                    ParsedRule::Property {
+                        rule,
                         conditions,
-                    });
+                        layer,
+                    } => {
+                        if let Some(prep) =
+                            prepare_property_rule(&rule, self.ignore_unknown_standard_props, true)?
+                        {
+                            if self.properties.len().saturating_add(staged_props.len()) >= max_rules
+                            {
+                                return Err(SheetParseError::Parse(format!(
+                                    "stylesheet exceeds maximum `@property` count ({max_rules})"
+                                )));
+                            }
+                            let prop_idx = all_prop_names.len();
+                            all_prop_names.push(prep.name.clone());
+                            staged_props.push(StagedPropertyRule {
+                                prop_idx,
+                                prep,
+                                conditions,
+                                layer: layer.map(&mut qualify_shared_layer),
+                            });
+                        }
+                    }
+                    ParsedRule::Keyframes { rule, conditions } => {
+                        let mut stops = Vec::with_capacity(rule.stops.len());
+                        let mut total_kf_decls = 0usize;
+                        for stop in &rule.stops {
+                            let decl_start = all_prepared_decls.len();
+                            for (property, raw_value, value) in &stop.declarations {
+                                self.prepare_decl_parts_into(
+                                    property,
+                                    value,
+                                    raw_value,
+                                    false,
+                                    &mut all_prepared_decls,
+                                )?;
+                            }
+                            let decl_len = all_prepared_decls.len() - decl_start;
+                            total_kf_decls = total_kf_decls.saturating_add(decl_len);
+                            if total_kf_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                                return Err(SheetParseError::Parse(format!(
+                                    "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
+                                )));
+                            }
+                            let offsets_bp: Vec<u32> = stop
+                                .offsets
+                                .iter()
+                                .map(|&offset| {
+                                    (offset * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32
+                                })
+                                .collect();
+                            stops.push(StagedKeyframeStop {
+                                offsets_bp,
+                                decl_start,
+                                decl_len,
+                            });
+                        }
+                        if self.keyframes.len().saturating_add(staged_keyframes.len()) >= max_rules
+                        {
+                            return Err(SheetParseError::Parse(format!(
+                                "stylesheet exceeds maximum `@keyframes` count ({max_rules})"
+                            )));
+                        }
+                        staged_keyframes.push(StagedKeyframesRule {
+                            name: rule.name,
+                            stops,
+                            conditions,
+                        });
+                    }
                 }
             }
-        }
 
-        let prop_name_refs: Vec<&str> = all_prop_names.iter().map(String::as_str).collect();
-        let (committed_decls, committed_prop_ids) =
-            Decl::commit_prepared_batch(all_prepared_decls, &prop_name_refs)?;
+            let prop_name_refs: Vec<&str> = all_prop_names.iter().map(String::as_str).collect();
+            let new_compounds = &self.staged_relations.as_slice()[saved_relations..];
+            Decl::commit_prepared_sheet_batch(all_prepared_decls, &prop_name_refs, new_compounds)
+        })();
+
+        let (committed_decls, committed_prop_ids, new_compound_ids) = match staged_batch {
+            Ok(committed) => committed,
+            Err(err) => {
+                self.staged_relations.rollback(saved_relations);
+                return Err(err);
+            }
+        };
 
         // 以下阶段全部不可失败，安全写入构造器状态。
+        self.committed_relation_ids.extend(new_compound_ids);
+        debug_assert_eq!(
+            self.committed_relation_ids.len(),
+            self.staged_relations.as_slice().len()
+        );
         if staged_layer_order
             .iter()
             .any(|decl| decl.name.contains("(anonymous#"))
@@ -278,6 +303,10 @@ impl SheetBuilder {
         }
         for staged in staged_rules {
             let decls = &committed_decls[staged.decl_start..staged.decl_start + staged.decl_len];
+            let plan = staged.prepared_plan.commit(
+                &self.committed_relation_ids,
+                self.staged_relations.as_slice(),
+            );
             self.pending_rules.push((
                 staged.primary_order,
                 staged.seq,
@@ -289,6 +318,7 @@ impl SheetBuilder {
                     layer: staged.layer,
                     label: staged.label,
                     match_subject_directly: false,
+                    plan,
                 },
             ));
         }
@@ -908,13 +938,37 @@ impl LoweredSinkState for SheetBuilder {
             )));
         }
 
-        let (accepted_decls, _) = Decl::commit_prepared_batch(prepared.prepared_decls, &[])?;
+        let saved_relations = self.staged_relations.checkpoint();
+        let prepared_plan = if prepared.prepared_decls.is_empty() {
+            PreparedRuleRelationPlan::default()
+        } else {
+            self.staged_relations
+                .stage_rule(&prepared.selector, &prepared.all_conds, false)?
+        };
+        let new_compounds = &self.staged_relations.as_slice()[saved_relations..];
+        let (accepted_decls, _, new_compound_ids) =
+            match Decl::commit_prepared_sheet_batch(prepared.prepared_decls, &[], new_compounds) {
+                Ok(committed) => committed,
+                Err(err) => {
+                    self.staged_relations.rollback(saved_relations);
+                    return Err(err);
+                }
+            };
+        self.committed_relation_ids.extend(new_compound_ids);
+        debug_assert_eq!(
+            self.committed_relation_ids.len(),
+            self.staged_relations.as_slice().len()
+        );
         self.apply_staged_layers(staged_layers);
 
         if accepted_decls.is_empty() {
             return Ok(Vec::new());
         }
 
+        let plan = prepared_plan.commit(
+            &self.committed_relation_ids,
+            self.staged_relations.as_slice(),
+        );
         prepared
             .selector
             .collect_class_hooks_into(&mut self.hooks, &mut self.hooks_seen);
@@ -934,6 +988,7 @@ impl LoweredSinkState for SheetBuilder {
                 layer: prepared.layer_path.map(Arc::from),
                 label: prepared.label.map(str::to_owned),
                 match_subject_directly: false,
+                plan,
             },
         ));
         Ok(prepared.surviving_indices)
@@ -1043,6 +1098,7 @@ pub(super) struct LoweredStaged {
     config: LoweredConfig,
     layers: LoweredLayerTracker,
     all_prepared_decls: Vec<PreparedDecl>,
+    staged_relations: StagedRelationCompounds,
     staged_rules: Vec<StagedStyleRule>,
     staged_props: Vec<PreparedPropertyRule>,
     unlayered_prop_slot: HashMap<String, usize>,
@@ -1057,6 +1113,7 @@ impl LoweredStaged {
             config: LoweredConfig::for_lowered(matrix, false),
             layers: LoweredLayerTracker::default(),
             all_prepared_decls: Vec::new(),
+            staged_relations: StagedRelationCompounds::default(),
             staged_rules: Vec::new(),
             staged_props: Vec::new(),
             unlayered_prop_slot: HashMap::new(),
@@ -1087,11 +1144,16 @@ impl LoweredStaged {
 
     pub(super) fn finish(mut self) -> Result<CompiledSheet, SheetParseError> {
         let prop_name_refs: Vec<&str> = self.staged_props.iter().map(|p| p.name.as_str()).collect();
-        let (committed_decls, committed_prop_ids) =
-            Decl::commit_prepared_batch(self.all_prepared_decls, &prop_name_refs)?;
+        let (committed_decls, committed_prop_ids, committed_compound_ids) =
+            Decl::commit_prepared_sheet_batch(
+                self.all_prepared_decls,
+                &prop_name_refs,
+                self.staged_relations.as_slice(),
+            )?;
 
         self.staged_rules
             .sort_by_key(|rule| (rule.primary_order, rule.seq));
+        let mut deps = RelationDeps::default();
         let rules: Vec<CompiledRule> = self
             .staged_rules
             .into_iter()
@@ -1099,6 +1161,10 @@ impl LoweredStaged {
             .map(|(dense_idx, staged)| {
                 let decls =
                     &committed_decls[staged.decl_start..staged.decl_start + staged.decl_len];
+                let plan = staged
+                    .prepared_plan
+                    .commit(&committed_compound_ids, self.staged_relations.as_slice());
+                deps.union_with(&plan.deps);
                 CompiledRule {
                     selector: staged.selector,
                     conditions: staged.conditions,
@@ -1107,6 +1173,7 @@ impl LoweredStaged {
                     layer: staged.layer,
                     label: staged.label,
                     match_subject_directly: false,
+                    plan,
                 }
             })
             .collect();
@@ -1135,6 +1202,7 @@ impl LoweredStaged {
                 layer_order: self.layers.layer_order,
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
                 theme_defaults: Arc::from([]),
+                deps,
             }),
         })
     }
@@ -1168,10 +1236,14 @@ impl LoweredSinkState for LoweredStaged {
                 "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
             )));
         }
-        self.layers.apply(staged_layers, true);
         if prepared.prepared_decls.is_empty() {
+            self.layers.apply(staged_layers, true);
             return Ok(Vec::new());
         }
+        let prepared_plan =
+            self.staged_relations
+                .stage_rule(&prepared.selector, &prepared.all_conds, false)?;
+        self.layers.apply(staged_layers, true);
         let decl_start = self.all_prepared_decls.len();
         let decl_len = prepared.prepared_decls.len();
         self.all_prepared_decls.extend(prepared.prepared_decls);
@@ -1189,6 +1261,7 @@ impl LoweredSinkState for LoweredStaged {
             decl_len,
             layer: prepared.layer_path.map(Arc::from),
             label: prepared.label.map(str::to_owned),
+            prepared_plan,
         });
         Ok(prepared.surviving_indices)
     }
@@ -1217,6 +1290,7 @@ impl LoweredSinkState for LoweredStaged {
 pub(super) struct LoweredDryRun {
     config: LoweredConfig,
     layers: LoweredLayerTracker,
+    staged_relations: StagedRelationCompounds,
     rule_count: usize,
     unlayered_props: HashSet<String>,
 }
@@ -1226,6 +1300,7 @@ impl LoweredDryRun {
         Self {
             config: LoweredConfig::for_lowered(matrix, false),
             layers: LoweredLayerTracker::default(),
+            staged_relations: StagedRelationCompounds::default(),
             rule_count: 0,
             unlayered_props: HashSet::new(),
         }
@@ -1276,10 +1351,13 @@ impl LoweredSinkState for LoweredDryRun {
                 "stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"
             )));
         }
-        self.layers.apply(staged_layers, false);
         if !prepared.prepared_decls.is_empty() {
+            let _ =
+                self.staged_relations
+                    .stage_rule(&prepared.selector, &prepared.all_conds, false)?;
             self.rule_count = self.rule_count.saturating_add(1);
         }
+        self.layers.apply(staged_layers, false);
         Ok(prepared.surviving_indices)
     }
 

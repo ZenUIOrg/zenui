@@ -19,6 +19,7 @@ use super::computed::{
     ContainerFontMetrics, ContainerStyleSnapshot, ContainerTypeVal, Inherited,
     ResolvedContainerEntry,
 };
+use super::deps::MatchDepRecorder;
 use super::facts::{
     ContainerTypeFact, ElementTree, Environment, Facts, FactsInner, NodeId, PseudoStateFlags,
 };
@@ -70,20 +71,32 @@ impl TriBool {
     }
 }
 
-/// 判断规则的全部外层条件（`@media`、`@container`、`@supports`、`@starting-style`）是否同时成立。
-pub(crate) fn conditions_active(
+/// 判断规则的全部外层条件（`@media`、`@container`、`@supports`、`@starting-style`）是否同时成立，
+/// 并在存在 `@container` 条件时将咨询的祖先链记入 [`MatchDepRecorder`]。
+pub(crate) fn conditions_active_with_deps(
     conditions: &[Arc<RuleCondition>],
     facts: &Facts,
     inherited: &Inherited,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     env: &Environment,
+    mut dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> bool {
     conditions.iter().all(|cond| match cond.as_ref() {
         RuleCondition::Media(list) => eval_media_query_list(list, env),
-        RuleCondition::Container(list) => list
-            .queries
-            .iter()
-            .any(|query| eval_container_query(query, facts, inherited, prop_defs, env)),
+        RuleCondition::Container(list) => {
+            if let Some(rec) = dep_recorder.as_deref_mut()
+                && let FactsInner::InTree { tree, node } = &facts.inner
+            {
+                let mut ancestor = tree.parent(*node);
+                while let Some(a) = ancestor {
+                    rec.record(a);
+                    ancestor = tree.parent(a);
+                }
+            }
+            list.queries
+                .iter()
+                .any(|query| eval_container_query(query, facts, inherited, prop_defs, env))
+        }
         RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
         RuleCondition::StartingStyle => facts
             .subject()

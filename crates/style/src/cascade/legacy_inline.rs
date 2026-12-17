@@ -1076,3 +1076,51 @@ fn paint_transform_ast(tr: PaintTransform) -> (CssValue, String) {
         ),
     }
 }
+
+/// 将 `layers.inline` 下沉为标准/自定义属性的 `RawCandidate` 并按当前能力矩阵校验。
+pub(crate) fn collect_inline_candidates(
+    inline: &[InlineDecl],
+    theme_vars: &ThemeVars,
+    is_current: bool,
+    inline_ll: u32,
+    raw_custom: &mut std::collections::BTreeMap<
+        super::property::CustomPropId,
+        Vec<super::resolve::RawCandidate>,
+    >,
+    raw_standard: &mut Vec<super::resolve::RawCandidate>,
+) -> Result<(), ResolveError> {
+    let lowered_inline = lower_inline_batch(inline, theme_vars)?;
+    for (order, decl, is_legacy) in lowered_inline {
+        if is_current {
+            super::capability_resolve::check_compiled_decl_for_current(decl, is_legacy)?;
+        } else if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
+            continue;
+        }
+        let importance = if decl.important {
+            super::Importance::Important
+        } else {
+            super::Importance::Normal
+        };
+        let key = super::sheet::CascadeKey::new(
+            super::Origin::Inline,
+            importance,
+            0,
+            super::sheet::CascadeSpecificity::ZERO,
+            0,
+            0,
+            order,
+        );
+        let cand = super::resolve::RawCandidate {
+            key,
+            logical_layer: inline_ll,
+            decl,
+            label: None,
+            from_legacy_inline: is_legacy,
+        };
+        match decl.property {
+            PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
+            PropertyId::Standard(_) => raw_standard.push(cand),
+        }
+    }
+    Ok(())
+}

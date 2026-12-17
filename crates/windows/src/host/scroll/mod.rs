@@ -1015,9 +1015,13 @@ pub(super) fn adopt_container_offsets(window: &mut WindowHost, scene: &Scene) {
         .iter()
         .filter_map(|container| container.node().map(|node| (node, container.offset())))
         .collect();
+    let before = window.container_offsets.len();
     window
         .container_offsets
         .retain(|node, _| live.iter().any(|(candidate, _)| candidate == node));
+    if window.container_offsets.len() != before {
+        changed = true;
+    }
     for (node, offset) in live {
         match window.container_offsets.get_mut(&node) {
             Some(previous) => {

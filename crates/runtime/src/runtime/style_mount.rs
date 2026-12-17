@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 
-use zenui_presentation::{SnapshotAttr, SnapshotValue};
+use zenui_presentation::{SnapshotAttr, SnapshotSemantics, SnapshotValue};
 use zenui_style::StyleValue;
 use zenui_style::cascade::{
     CapabilityMatrix, Compose, ComposeInput, DeclInternError, Environment, Facts, Inherited,
@@ -296,21 +296,13 @@ pub(crate) fn snapshot_dynamic_inline_decls(state: &State, element: usize) -> Ve
     out
 }
 
-/// 解析由级联 `StyleSet` 或动态 `inline_decls` 显式写入的 `(overflow-x, overflow-y)`。
-///
-/// 仅在对应物理轴出现在 `out.written` 时返回 `Some(...)`，使并存期 `observe.rs` 能用级联
-/// `overflow: visible` 覆盖旧 class `overflow-hidden`，同时不破坏未覆盖轴上的旧声明。
-pub(crate) fn element_style_set_overflow(
+fn build_runtime_element_node_facts(
     tag: &str,
     attrs: &[SnapshotAttr],
+    semantics: &SnapshotSemantics,
+    disabled: bool,
     style_set: StyleSet,
-    inline_decls: &[InlineDecl],
-    legacy_has_ox: bool,
-    legacy_has_oy: bool,
-) -> (Option<OverflowVal>, Option<OverflowVal>) {
-    if !style_set.has_compiled_cascade() && inline_decls.is_empty() {
-        return (None, None);
-    }
+) -> NodeFacts {
     let mut node = NodeFacts::new(tag);
     let tokens: Vec<&'static str> = style_set.with_parts(|parts| {
         parts
@@ -339,6 +331,52 @@ pub(crate) fn element_style_set_overflow(
             SnapshotValue::Bool(false) => {}
         }
     }
+    semantics.for_each_projected_css_attr(disabled, |name, value| {
+        node.attrs
+            .entry(name.to_owned())
+            .or_insert_with(|| value.to_owned());
+    });
+    node
+}
+
+/// 判定单个运行时元素自身是否实际匹配至少一条兄弟关系选择器（`+`/`~`/`peer-*`/`:has(+)`/`:has(~)`）。
+///
+/// 先经 O(1) 样式集汇总位快路径剪枝，再按元素静态主体（含投影后的 `role`/`aria-*`/`data-state`）
+/// 过滤共享 `css!` 作用域表，确保组件内面向行内部子元素的规则不会误报到窗口化 `For` 直接行根上。
+pub(crate) fn element_has_effective_sibling_relation(
+    tag: &str,
+    attrs: &[SnapshotAttr],
+    semantics: &SnapshotSemantics,
+    disabled: bool,
+    style_set: StyleSet,
+) -> bool {
+    if !style_set.has_sibling_relation_selectors() {
+        return false;
+    }
+    let node = build_runtime_element_node_facts(tag, attrs, semantics, disabled, style_set);
+    style_set
+        .try_effective_deps_for_node(&node)
+        .is_ok_and(|deps| deps.has_sibling_relation_selectors)
+}
+
+/// 解析由级联 `StyleSet` 或动态 `inline_decls` 显式写入的 `(overflow-x, overflow-y)`。
+///
+/// 仅在对应物理轴出现在 `out.written` 时返回 `Some(...)`，使并存期 `observe.rs` 能用级联
+/// `overflow: visible` 覆盖旧 class `overflow-hidden`，同时不破坏未覆盖轴上的旧声明。
+pub(crate) fn element_style_set_overflow(
+    tag: &str,
+    attrs: &[SnapshotAttr],
+    semantics: &SnapshotSemantics,
+    disabled: bool,
+    style_set: StyleSet,
+    inline_decls: &[InlineDecl],
+    legacy_axes: (bool, bool),
+) -> (Option<OverflowVal>, Option<OverflowVal>) {
+    let (legacy_has_ox, legacy_has_oy) = legacy_axes;
+    if !style_set.has_compiled_cascade() && inline_decls.is_empty() {
+        return (None, None);
+    }
+    let node = build_runtime_element_node_facts(tag, attrs, semantics, disabled, style_set);
     let facts = Facts::standalone(node);
     let env = Environment::new();
     let Ok(out) = Resolve::run_with_extra_inline(
@@ -895,7 +933,15 @@ mod tests {
             "id",
             SnapshotValue::Text(String::from("scroll-box")),
         )];
-        let (ox, oy) = element_style_set_overflow("view", &attrs, style_set, &[], true, true);
+        let (ox, oy) = element_style_set_overflow(
+            "view",
+            &attrs,
+            &SnapshotSemantics::default(),
+            false,
+            style_set,
+            &[],
+            (true, true),
+        );
         assert_eq!(ox, Some(OverflowVal::Visible));
         assert_eq!(oy, Some(OverflowVal::Visible));
 

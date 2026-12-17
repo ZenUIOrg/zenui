@@ -154,6 +154,9 @@ impl Host {
         };
         if window.pointer.is_none() {
             window.pointer = system_pointer(window);
+            if let Some(point) = window.pointer {
+                window.hover_convergence.unlock_if_point_differs(point);
+            }
         }
         let cursor = window_cursor(&self.runtime, window);
         window.cursor = cursor;

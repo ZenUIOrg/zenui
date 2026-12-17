@@ -9,8 +9,8 @@ use zenui::WindowCtx;
 use zenui::presentation::NodeId;
 use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
 use zenui_render::{
-    AccessibilitySnapshot, Direction, IconRegistry, ImageRegistry, InteractionPaths, Scene,
-    SceneCache, SceneKey, ScrollOffset, Viewport,
+    AccessibilitySnapshot, Direction, HoverConvergence, HoverOscillationDiagnostic, IconRegistry,
+    ImageRegistry, InteractionPaths, Point, Scene, SceneCache, SceneKey, ScrollOffset, Viewport,
 };
 
 /// 测试宿主。
@@ -55,9 +55,12 @@ pub(crate) struct TreeHostState {
     /// 元素滚动容器的呈现偏移；与真实宿主一样按 NodeId 持久，不进入快照。
     pub(crate) container_offsets: BTreeMap<NodeId, ScrollOffset>,
     /// 指针瞬态与交互路径（hover / press / focus），与真实窗口宿主保持同一契约。
+    pub(crate) pointer: Option<Point>,
     pub(crate) hovered: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pub(crate) interaction: InteractionPaths,
+    pub(crate) hover_convergence: HoverConvergence,
+    pub(crate) hover_diagnostics: Vec<HoverOscillationDiagnostic>,
     pub(crate) env_generation: u64,
     pub(crate) scene: Option<Scene>,
     pub(crate) scene_key: Option<SceneKey>,
@@ -77,9 +80,12 @@ impl TestHost {
     /// 关闭的子树。下一次读取按当前已提交快照完整重建。
     pub(crate) fn clear_tree_visuals(&mut self, id: TreeId) {
         if let Some(state) = self.trees.get_mut(&id) {
+            state.pointer = None;
             state.hovered = None;
             state.pressed = None;
             state.interaction = InteractionPaths::default();
+            state.hover_convergence.reset();
+            state.hover_diagnostics.clear();
             state.scene = None;
             state.scene_key = None;
             state.a11y = None;
@@ -169,9 +175,12 @@ impl TestHost {
                 .unwrap_or_else(|_| Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport")),
             scroll: 0,
             container_offsets: BTreeMap::new(),
+            pointer: None,
             hovered: None,
             pressed: None,
             interaction: InteractionPaths::default(),
+            hover_convergence: HoverConvergence::new(),
+            hover_diagnostics: Vec::new(),
             env_generation: 0,
             scene: None,
             scene_key: None,
@@ -190,9 +199,12 @@ impl TestHost {
             viewport: Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport"),
             scroll: 0,
             container_offsets: BTreeMap::new(),
+            pointer: None,
             hovered: None,
             pressed: None,
             interaction: InteractionPaths::default(),
+            hover_convergence: HoverConvergence::new(),
+            hover_diagnostics: Vec::new(),
             env_generation: 0,
             scene: None,
             scene_key: None,
