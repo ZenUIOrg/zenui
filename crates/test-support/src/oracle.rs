@@ -1406,14 +1406,18 @@ fn observed(snapshot: &PresentationSnapshot) -> Observed {
         row_bands: snapshot
             .row_bands()
             .iter()
-            .map(|band| {
+            .enumerate()
+            .map(|(idx, band)| {
+                let rows = snapshot.row_band_mounted_rows(idx).unwrap_or(&[]);
                 format!(
-                    "{}:{:?}:{:?}:{}:{}",
+                    "{}:{:?}:{:?}:{}:{}:{}:{:?}",
                     band.key(),
                     band.container(),
                     band.row_height(),
                     band.first_row(),
-                    band.total_rows()
+                    band.mounted_rows(),
+                    band.total_rows(),
+                    rows
                 )
             })
             .collect(),

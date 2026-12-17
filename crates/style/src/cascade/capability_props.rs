@@ -144,6 +144,7 @@ fn check_full_cascade_surviving_decl(
 /// `@property` 上限及关键帧声明总数），同时保持未知属性与无效静态字面量的规范容错语义。
 pub(crate) fn check_full_cascade_sheet_resource_limits(
     sheet: &ParsedSheet,
+    check_relation_capacity: bool,
 ) -> Result<(), CapabilityError> {
     let mut style_rules = 0usize;
     let mut prop_rules = 0usize;
@@ -178,17 +179,19 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                             },
                         ));
                     }
-                    staged_relations
-                        .stage_rule(selector, conditions, false)
-                        .map_err(|_| {
-                            CapabilityError::new(
-                                "stylesheet",
-                                CapabilityStatus::Unsupported {
-                                    reason: "stylesheet exceeds maximum unique relation compound count (4096)",
-                                    suggestion: "reduce the number of distinct relation selector compounds in the stylesheet",
-                                },
-                            )
-                        })?;
+                    if check_relation_capacity {
+                        staged_relations
+                            .stage_rule(selector, conditions, false)
+                            .map_err(|_| {
+                                CapabilityError::new(
+                                    "stylesheet",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "stylesheet exceeds maximum unique relation compound count (4096)",
+                                        suggestion: "reduce the number of distinct relation selector compounds in the stylesheet",
+                                    },
+                                )
+                            })?;
+                    }
                 }
             }
             ParsedRule::Property { rule, .. } => {

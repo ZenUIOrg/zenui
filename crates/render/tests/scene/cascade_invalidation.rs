@@ -1619,27 +1619,81 @@ fn windowed_for_ghost_rows_shifted_indices_variable_rows_and_honest_of_type() {
         "shifted ghost",
     );
 
-    // 3. 变长/0-元素行（row 0 为 <Show when={false}/>）与全挂载异构 <view>/<button> 的精确 :*-of-type。
+    // 3. 零元素行（row 0 为 <Show when={false}/>）：无论全挂载窗口 (0, 10) 还是局部窗口 (1, 1) / (1, 9)，
+    //    row 1 恒占逻辑位 2/10（不匹配 :first-child，匹配 :nth-child(2)），row 9 恒匹配 :last-child，
+    //    确保滚动离屏绝不翻转行自身的 `:first-child` / `:nth-child` 结果。
     app.click_label("seed10").expect("seed10");
     app.click_label("use_10_var").expect("use_10_var");
     app.set_row_window(window, band_key, 0, 10)
         .expect("win 0..10 var");
-    let snap_var = app.presentation_of(window).expect("snap_var");
-    let sc_var = Scene::build(&snap_var, vp(300.0, 300.0)).expect("sc_var");
-    let v1 = snap_var.find_label("r-1").expect("r-1").id();
-    let v9 = snap_var.find_label("r-9").expect("r-9").id();
+    let snap_var_full = app.presentation_of(window).expect("snap_var_full");
+    let sc_var_full = Scene::build(&snap_var_full, vp(300.0, 300.0)).expect("sc_var_full");
+    let v1_full = snap_var_full.find_label("r-1").expect("r-1").id();
+    let v9_full = snap_var_full.find_label("r-9").expect("r-9").id();
     assert_eq!(
-        sc_var.node(v1).unwrap().resolved_style().background(),
-        Some(Color::Literal([0x11, 0xaa, 0x11, 255])),
-        "when mounted row 0 renders 0 elements, row 1 is logical :first-child (1/9)"
+        sc_var_full
+            .node(v1_full)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x10, 0x10, 0x10, 255])),
+        "full window (0, 10) with 0-element row 0 must keep row 1 non-first-child (slot 2/10)"
     );
     assert_eq!(
-        sc_var.node(v9).unwrap().resolved_style().background(),
+        sc_var_full
+            .node(v1_full)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        Some(Color::Literal([0x20, 0x20, 0x20, 255])),
+        "full window (0, 10) with 0-element row 0 must assign row 1 :nth-child(2)"
+    );
+    assert_eq!(
+        sc_var_full
+            .node(v9_full)
+            .unwrap()
+            .resolved_style()
+            .background(),
         Some(Color::Literal([0x22, 0x22, 0xcc, 255])),
-        "when mounted row 0 renders 0 elements, row 9 is logical :last-child (9/9)"
+        "full window (0, 10) must keep row 9 as :last-child (10/10)"
     );
 
-    // 切为全挂载异构标签（偶 <view> / 奇 <button>），全部 :*-of-type 与真实 DOM 完全一致。
+    // 切为局部窗口 (1, 1) 卸载零元素 row 0：row 1 的 `:first-child` / `:nth-child(2)` 与全挂载窗口完全一致。
+    app.set_row_window(window, band_key, 1, 1)
+        .expect("win 1..2 var");
+    let snap_var_part = app.presentation_of(window).expect("snap_var_part");
+    let sc_var_part = Scene::build(&snap_var_part, vp(300.0, 300.0)).expect("sc_var_part");
+    let v1_part = snap_var_part.find_label("r-1").expect("r-1").id();
+    assert_eq!(
+        sc_var_part
+            .node(v1_part)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        sc_var_full
+            .node(v1_full)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        "partial window (1, 1) must match full window (0, 10) on :first-child for row 1"
+    );
+    assert_eq!(
+        sc_var_part
+            .node(v1_part)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        sc_var_full
+            .node(v1_full)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        "partial window (1, 1) must match full window (0, 10) on :nth-child(2) for row 1"
+    );
+
+    // 切回全挂载并启用异构标签（偶 <view> / 奇 <button>），全部 :*-of-type 与真实 DOM 完全一致。
+    app.set_row_window(window, band_key, 0, 10)
+        .expect("win 0..10 mix");
     app.click_label("use_10_mixed").expect("use_10_mixed");
     let snap_mix = app.presentation_of(window).expect("snap_mix");
     let sc_mix = Scene::build(&snap_mix, vp(300.0, 300.0)).expect("sc_mix");
@@ -1667,5 +1721,161 @@ fn windowed_for_ghost_rows_shifted_indices_variable_rows_and_honest_of_type() {
     assert_eq!(
         sc_mix.node(m9).unwrap().resolved_style().text_color(),
         Some(Color::Literal([0x00, 0x00, 0xaa, 255]))
+    );
+}
+
+#[component]
+fn DirectNestedWindowedForFixture(store: Store) -> MountResult<MountPlan> {
+    css! {
+        .after { opacity: 1.0; background-color: #101010; color: #111111; }
+        .after:first-child { opacity: 0.5; }
+        .after:last-child { background-color: #2222cc; }
+        .after:last-of-type { color: #00aa00; }
+        .inner-row { background-color: #303030; }
+        .inner-row:first-child { background-color: #aa1111; }
+        .inner-row:nth-child(11) { border-color: #11aa11; }
+        .i19 + .after { opacity: 0.25; }
+        .i19 ~ .after { opacity: 0.25; }
+    }
+    let outer = memo(move || store.rows(Filter::Active));
+    let inner = memo(move || store.rows(Filter::Completed));
+    view! {
+        <view class="flex flex-col">
+            <button
+                aria:label="seed_outer"
+                on:click={move || {
+                    let _ = Transaction::new().write(store.insert("outer-0")).finish();
+                }}
+            >"seed_outer"</button>
+            <button
+                aria:label="seed_inner_100"
+                on:click={move || {
+                    let mut tx = Transaction::new();
+                    for i in 0..100 {
+                        tx = tx.write(store.insert(format!("inner-{i}")));
+                    }
+                    let _ = tx.finish();
+                    let mut tx2 = Transaction::new();
+                    for key in store.keys(Filter::Active) {
+                        if store.title(key).get().ok().as_deref() != Some("outer-0") {
+                            tx2 = tx2.write(store.set_completed(key, true));
+                        }
+                    }
+                    let _ = tx2.finish();
+                }}
+            >"seed_inner_100"</button>
+            <view class="gap-0">
+                <For each={outer} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |_row: RowView<TodoRow>| view! {
+                        <For each={inner} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                            {move |inner_row: RowView<TodoRow>| {
+                                let title = inner_row.get().title.clone();
+                                let cls = if title == "inner-19" {
+                                    "inner-row i19 h-[20px]".to_owned()
+                                } else {
+                                    "inner-row h-[20px]".to_owned()
+                                };
+                                view! {
+                                    <view aria:label={once(title)} class={once(cls)} />
+                                }
+                            }}
+                        </For>
+                        <view aria:label="AfterNested" class="after h-[20px]" />
+                    }}
+                </For>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn directly_nested_windowed_for_marks_inner_spacers_synthetic_and_preserves_logical_positions() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let store = app.setup(Store::new).expect("store");
+    let window = app
+        .open_window("direct-nested-for", move |_| {
+            view! { <DirectNestedWindowedForFixture store={store} /> }
+        })
+        .expect("open nested fixture");
+
+    // Case 1: 外层 1 行直接透明返回空内层窗口化 For + `.after`（共享同一父容器）。
+    // 内层上下 spacer 必须标记为合成占位符，使 `.after` 成为逻辑第 1/1 个子节点并命中 `:first-child`。
+    app.click_label("seed_outer").expect("seed_outer");
+    let snap_empty = app.presentation_of(window).expect("snap_empty");
+    assert_eq!(snap_empty.row_bands().len(), 2);
+    let sc_empty = Scene::build(&snap_empty, vp(300.0, 200.0)).expect("sc_empty");
+    let after_empty = snap_empty
+        .find_label("AfterNested")
+        .expect("AfterNested")
+        .id();
+    assert_eq!(
+        sc_empty
+            .node(after_empty)
+            .unwrap()
+            .resolved_style()
+            .opacity(),
+        0.5,
+        "inner empty windowed For spacers must be synthetic so `.after` matches :first-child"
+    );
+    assert_eq!(
+        sc_empty
+            .node(after_empty)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x22, 0x22, 0xcc, 255])),
+        "`.after` must also match :last-child (1/1)"
+    );
+
+    // Case 2: 内层写入 100 行并将内层窗口滚到 (10, 10)：
+    // inner-10 须为逻辑 11/101（不命中 :first-child，命中 :nth-child(11)），
+    // `.after` 须为逻辑 101/101（命中 :last-child 与 :last-of-type），且不得跨未挂载断档命中 `.i19 + .after` / `.i19 ~ .after`。
+    app.click_label("seed_inner_100").expect("seed_inner_100");
+    let inner_band_key = app.presentation_of(window).expect("snap").row_bands()[1].key();
+    app.set_row_window(window, inner_band_key, 10, 10)
+        .expect("inner window 10..20");
+    let snap_nested = app.presentation_of(window).expect("snap_nested");
+    let sc_nested = Scene::build(&snap_nested, vp(300.0, 300.0)).expect("sc_nested");
+    let i10 = snap_nested.find_label("inner-10").expect("inner-10").id();
+    let after_nested = snap_nested
+        .find_label("AfterNested")
+        .expect("AfterNested")
+        .id();
+    assert_eq!(
+        sc_nested.node(i10).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x30, 0x30, 0x30, 255])),
+        "inner-10 (logical 11/101) must NOT match :first-child"
+    );
+    assert_eq!(
+        sc_nested.node(i10).unwrap().resolved_style().border_color(),
+        Some(Color::Literal([0x11, 0xaa, 0x11, 255])),
+        "inner-10 must match :nth-child(11) using inner band's own logical row_index"
+    );
+    assert_eq!(
+        sc_nested
+            .node(after_nested)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x22, 0x22, 0xcc, 255])),
+        "`.after` after 100-row inner band must match :last-child (101/101)"
+    );
+    assert_eq!(
+        sc_nested
+            .node(after_nested)
+            .unwrap()
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0x00, 0xaa, 0x00, 255])),
+        "`.after` with no gap after it must match :last-of-type"
+    );
+    assert_eq!(
+        sc_nested
+            .node(after_nested)
+            .unwrap()
+            .resolved_style()
+            .opacity(),
+        1.0,
+        "inner band's trailing unmounted rows must break sibling chain between .i19 and .after"
     );
 }

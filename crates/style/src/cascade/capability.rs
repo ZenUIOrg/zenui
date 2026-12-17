@@ -1192,7 +1192,7 @@ impl CapabilityMatrix {
         selector_mode: SelectorCheckMode,
     ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet, false);
         }
         sheet.rules.retain(|rule| self.rule_supports_active(rule));
         sheet.rebuild_hooks();
@@ -1206,7 +1206,7 @@ impl CapabilityMatrix {
     /// 任一活动规则不满足当前能力矩阵或单表关系复合总数超限时返回第一条 [`CapabilityError`]。
     pub(crate) fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
-            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet);
+            return super::capability_props::check_full_cascade_sheet_resource_limits(sheet, true);
         }
         self.check_sheet_capabilities(sheet, SelectorCheckMode::Strict)?;
         self.check_sheet_relation_capacity(sheet)

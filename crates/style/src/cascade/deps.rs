@@ -127,32 +127,17 @@ impl RelationDeps {
 
     /// 向指定关系轴登记一个复合选择器位。
     pub(crate) fn insert_axis(&mut self, axis: RelationAxis, id: CompoundId) {
-        match axis {
-            RelationAxis::Parent => {
-                self.parent_bits.insert(id);
-            }
-            RelationAxis::Ancestor => {
-                self.ancestor_bits.insert(id);
-            }
-            RelationAxis::PrevSibling => {
-                self.prev_sibling_bits.insert(id);
-            }
-            RelationAxis::Preceding => {
-                self.preceding_bits.insert(id);
-            }
-            RelationAxis::Child => {
-                self.child_bits.insert(id);
-            }
-            RelationAxis::Descendant => {
-                self.descendant_bits.insert(id);
-            }
-            RelationAxis::NextSibling => {
-                self.next_sibling_bits.insert(id);
-            }
-            RelationAxis::Following => {
-                self.following_bits.insert(id);
-            }
-        }
+        let bits = match axis {
+            RelationAxis::Parent => &mut self.parent_bits,
+            RelationAxis::Ancestor => &mut self.ancestor_bits,
+            RelationAxis::PrevSibling => &mut self.prev_sibling_bits,
+            RelationAxis::Preceding => &mut self.preceding_bits,
+            RelationAxis::Child => &mut self.child_bits,
+            RelationAxis::Descendant => &mut self.descendant_bits,
+            RelationAxis::NextSibling => &mut self.next_sibling_bits,
+            RelationAxis::Following => &mut self.following_bits,
+        };
+        bits.insert(id);
     }
 }
 
@@ -442,6 +427,19 @@ enum WorkItem<'a> {
 /// `:nth-*-child(... of S)`、`:host-context()` 或 `:has()` 内反向组合符回环重入主体），
 /// 均必然纳入该节点的 `self_states`；纯单向无回环关系规则（如 `.group:hover .row`、`.card:has(> .badge:hover)`）
 /// 则保持 `self_states` 为空，避免悬停热路径产生多余重解析。
+#[inline]
+fn is_sibling_combinator(comb: Combinator) -> bool {
+    matches!(
+        comb,
+        Combinator::NextSibling | Combinator::SubsequentSibling
+    )
+}
+
+#[inline]
+fn has_sibling_combinator(tail: &[(Combinator, CompoundSelector)]) -> bool {
+    tail.iter().any(|&(c, _)| is_sibling_combinator(c))
+}
+
 fn analyze_selector_list_core(
     selector: &SelectorList,
     conditions: &[std::sync::Arc<RuleCondition>],
@@ -496,13 +494,8 @@ fn analyze_selector_list_core(
                 }
                 any_branch_matched = true;
                 if !complex.tail.is_empty() {
-                    for (comb, _) in &complex.tail {
-                        if matches!(
-                            comb,
-                            Combinator::NextSibling | Combinator::SubsequentSibling
-                        ) {
-                            sink.mark_sibling_relation();
-                        }
+                    if has_sibling_combinator(&complex.tail) {
+                        sink.mark_sibling_relation();
                     }
                     if complex.tail.len() == 1
                         && let Some(canonical) = try_canonicalize_local_compound(&complex.head)
@@ -520,9 +513,11 @@ fn analyze_selector_list_core(
                             &complex.head,
                             AnalyzeMode::NonSubjectBackward,
                         ));
-                        for (_, mid) in &complex.tail[..complex.tail.len() - 1] {
-                            stack.push(WorkItem::Compound(mid, AnalyzeMode::NonSubjectBackward));
-                        }
+                        stack.extend(
+                            complex.tail[..complex.tail.len() - 1].iter().map(|(_, m)| {
+                                WorkItem::Compound(m, AnalyzeMode::NonSubjectBackward)
+                            }),
+                        );
                     }
                 }
                 stack.push(WorkItem::Compound(complex.subject(), AnalyzeMode::Subject));
@@ -531,6 +526,9 @@ fn analyze_selector_list_core(
                 complex,
                 mode @ (AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry),
             ) => {
+                if has_sibling_combinator(&complex.tail) {
+                    sink.mark_sibling_relation();
+                }
                 stack.push(WorkItem::Compound(&complex.head, mode));
                 stack.extend(
                     complex
@@ -540,6 +538,9 @@ fn analyze_selector_list_core(
                 );
             }
             WorkItem::Complex(complex, AnalyzeMode::NonSubjectForward) => {
+                if has_sibling_combinator(&complex.tail) {
+                    sink.mark_sibling_relation();
+                }
                 stack.push(WorkItem::Compound(
                     complex.subject(),
                     AnalyzeMode::NonSubjectForward,
@@ -579,10 +580,9 @@ fn analyze_selector_list_core(
                         PseudoClass::Has(rels) => {
                             for rel in rels {
                                 let leading = rel.leading.unwrap_or(Combinator::Descendant);
-                                if matches!(
-                                    leading,
-                                    Combinator::NextSibling | Combinator::SubsequentSibling
-                                ) {
+                                if is_sibling_combinator(leading)
+                                    || has_sibling_combinator(&rel.selector.tail)
+                                {
                                     sink.mark_sibling_relation();
                                 }
                                 if rel.selector.tail.is_empty()
@@ -602,12 +602,9 @@ fn analyze_selector_list_core(
                                         &rel.selector.head,
                                         AnalyzeMode::NonSubjectForward,
                                     ));
-                                    for (_, comp) in &rel.selector.tail {
-                                        stack.push(WorkItem::Compound(
-                                            comp,
-                                            AnalyzeMode::NonSubjectForward,
-                                        ));
-                                    }
+                                    stack.extend(rel.selector.tail.iter().map(|(_, c)| {
+                                        WorkItem::Compound(c, AnalyzeMode::NonSubjectForward)
+                                    }));
                                 }
                             }
                         }
@@ -625,17 +622,11 @@ fn analyze_selector_list_core(
                         | PseudoClass::NthLastChildOf(_, filter) => {
                             sink.mark_structural();
                             sink.mark_filterable_subbranches();
-                            for branch in filter {
-                                if branch.tail.iter().any(|(c, _)| {
-                                    matches!(
-                                        c,
-                                        Combinator::NextSibling | Combinator::SubsequentSibling
-                                    )
-                                }) {
-                                    sink.mark_sibling_relation();
-                                }
-                                stack.push(WorkItem::Complex(branch, AnalyzeMode::SelfReentry));
-                            }
+                            stack.extend(
+                                filter
+                                    .iter()
+                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
+                            );
                         }
                         PseudoClass::Empty
                         | PseudoClass::Scope
@@ -663,21 +654,49 @@ fn analyze_selector_list_core(
                     }
                 }
             }
-            WorkItem::Compound(comp, AnalyzeMode::NonSubjectBackward) => {
+            WorkItem::Compound(
+                comp,
+                mode @ (AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry),
+            ) => {
+                let is_reentry = matches!(mode, AnalyzeMode::SelfReentry);
+                let local_may_hit_subject = is_reentry
+                    && filter_node
+                        .is_none_or(|(node, ci)| compound_static_may_match(comp, node, ci));
                 for simple in &comp.simples {
                     let SimpleSelector::PseudoClass(pc) = simple else {
                         continue;
                     };
+                    if is_reentry {
+                        if local_may_hit_subject {
+                            sink.add_self_states(direct_pseudo_state_deps(pc));
+                        } else if matches!(pc, PseudoClass::Scope) {
+                            sink.add_self_states(PseudoStateFlags::SCOPE);
+                        } else if matches!(pc, PseudoClass::ReadOnly | PseudoClass::ReadWrite) {
+                            sink.add_self_states(PseudoStateFlags::DISABLED);
+                        }
+                    }
                     match pc {
                         PseudoClass::Has(rels) => {
-                            sink.mark_filterable_subbranches();
-                            stack.extend(rels.iter().map(|rel| {
-                                WorkItem::Complex(&rel.selector, AnalyzeMode::SelfReentry)
-                            }));
+                            if !is_reentry {
+                                sink.mark_filterable_subbranches();
+                            }
+                            for rel in rels {
+                                if is_sibling_combinator(
+                                    rel.leading.unwrap_or(Combinator::Descendant),
+                                ) {
+                                    sink.mark_sibling_relation();
+                                }
+                                stack.push(WorkItem::Complex(
+                                    &rel.selector,
+                                    AnalyzeMode::SelfReentry,
+                                ));
+                            }
                         }
                         PseudoClass::NthChildOf(_, filter)
                         | PseudoClass::NthLastChildOf(_, filter) => {
-                            sink.mark_filterable_subbranches();
+                            if !is_reentry {
+                                sink.mark_filterable_subbranches();
+                            }
                             stack.extend(
                                 filter
                                     .iter()
@@ -687,13 +706,10 @@ fn analyze_selector_list_core(
                         PseudoClass::Is(list)
                         | PseudoClass::Where(list)
                         | PseudoClass::Not(list) => {
-                            stack
-                                .extend(list.iter().map(|b| {
-                                    WorkItem::Complex(b, AnalyzeMode::NonSubjectBackward)
-                                }));
+                            stack.extend(list.iter().map(|b| WorkItem::Complex(b, mode)));
                         }
                         PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
-                            stack.push(WorkItem::Compound(inner, AnalyzeMode::NonSubjectBackward));
+                            stack.push(WorkItem::Compound(inner, mode));
                         }
                         _ => {}
                     }
@@ -715,6 +731,12 @@ fn analyze_selector_list_core(
                         }
                         PseudoClass::Has(rels) => {
                             for rel in rels {
+                                if is_sibling_combinator(
+                                    rel.leading.unwrap_or(Combinator::Descendant),
+                                ) || has_sibling_combinator(&rel.selector.tail)
+                                {
+                                    sink.mark_sibling_relation();
+                                }
                                 stack.push(WorkItem::Compound(
                                     &rel.selector.head,
                                     AnalyzeMode::NonSubjectForward,
@@ -740,62 +762,9 @@ fn analyze_selector_list_core(
                                     .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
                             );
                         }
-                        PseudoClass::Scope => {
-                            sink.add_self_states(PseudoStateFlags::SCOPE);
-                        }
+                        PseudoClass::Scope => sink.add_self_states(PseudoStateFlags::SCOPE),
                         PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
                             sink.add_self_states(PseudoStateFlags::DISABLED);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            WorkItem::Compound(comp, AnalyzeMode::SelfReentry) => {
-                let local_may_hit_subject =
-                    filter_node.is_none_or(|(node, ci)| compound_static_may_match(comp, node, ci));
-                for simple in &comp.simples {
-                    let SimpleSelector::PseudoClass(pc) = simple else {
-                        continue;
-                    };
-                    if local_may_hit_subject {
-                        sink.add_self_states(direct_pseudo_state_deps(pc));
-                    } else {
-                        // 即使本复合选择器本身不直接命中主体，若其作为主体后代求值，
-                        // `:scope` 与 `:read-only`/`:read-write` 仍会向上读取主体的 `SCOPE` / `DISABLED`。
-                        match pc {
-                            PseudoClass::Scope => {
-                                sink.add_self_states(PseudoStateFlags::SCOPE);
-                            }
-                            PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
-                                sink.add_self_states(PseudoStateFlags::DISABLED);
-                            }
-                            _ => {}
-                        }
-                    }
-                    match pc {
-                        PseudoClass::Is(list)
-                        | PseudoClass::Where(list)
-                        | PseudoClass::Not(list) => {
-                            stack.extend(
-                                list.iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
-                        }
-                        PseudoClass::Has(rels) => {
-                            stack.extend(rels.iter().map(|rel| {
-                                WorkItem::Complex(&rel.selector, AnalyzeMode::SelfReentry)
-                            }));
-                        }
-                        PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
-                            stack.push(WorkItem::Compound(inner, AnalyzeMode::SelfReentry));
-                        }
-                        PseudoClass::NthChildOf(_, filter)
-                        | PseudoClass::NthLastChildOf(_, filter) => {
-                            stack.extend(
-                                filter
-                                    .iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
                         }
                         _ => {}
                     }

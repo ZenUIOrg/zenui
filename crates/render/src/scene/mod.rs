@@ -14,6 +14,7 @@
 
 mod build;
 mod caret;
+mod cascade_bands;
 mod cascade_bridge;
 mod cascade_bridge_conv;
 mod cascade_invalidation;

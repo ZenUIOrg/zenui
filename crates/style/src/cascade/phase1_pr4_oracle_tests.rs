@@ -3,6 +3,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use zenui_css::selector::{SelectorProfile, parse_selector_list};
+
+use super::relation::{lookup_existing_compound, try_canonicalize_local_compound};
 use super::{
     CapabilityMatrix, CompiledSheet, ElementTree, Environment, Facts, Inherited,
     LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_RELATION_COMPOUNDS, NodeFacts,
@@ -250,6 +253,32 @@ fn nested_is_where_not_branch_filtering_prunes_unrelated_sibling_deps() {
     );
     assert!(both_not.has_sibling_relation_selectors);
     assert!(!both_not.prev_sibling_bits.is_empty());
+
+    // 嵌套于非主体或回环伪类内的兄弟组合符与 `:has(+/~)` 也应一致上报 `has_sibling_relation_selectors`。
+    for (css, cls) in [
+        (":is(.a + .b) .c { opacity: 0.5; }", "c"),
+        (".group:has(+ .other) .row { opacity: 0.5; }", "row"),
+        (
+            ".row:nth-child(1 of .a:has(+ .row)) { opacity: 0.5; }",
+            "row",
+        ),
+        (
+            ".row:nth-child(1 of :is(.a ~ .row)) { opacity: 0.5; }",
+            "row",
+        ),
+        (".card:has(.a + .b) { opacity: 0.5; }", "card"),
+    ] {
+        let s = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).expect(css);
+        assert!(
+            s.relation_deps().has_sibling_relation_selectors,
+            "sheet relation_deps must mark sibling relation for `{css}`"
+        );
+        assert!(
+            s.effective_deps_for_node(&NodeFacts::new("view").with_class(cls))
+                .has_sibling_relation_selectors,
+            "effective deps on `.{cls}` must mark sibling relation for `{css}`"
+        );
+    }
 }
 
 #[test]
@@ -514,28 +543,30 @@ fn relation_capacity_error_classification_and_multi_call_sheet_builder_parity() 
         }
     );
 
-    // 单条 4,097 分支下沉规则在 CURRENT 下同样必须返回 RelationCapacity。
+    // 单条 4,097 分支下沉规则在 CURRENT 与 FULL_CASCADE 下同样必须返回 RelationCapacity。
     let single_rule_sel = (0..=MAX_INTERNED_RELATION_COMPOUNDS)
         .map(|i| format!(".sr-{i}:hover .t"))
         .collect::<Vec<_>>()
         .join(", ");
     let decls = [(String::from("opacity"), String::from("0.5"), false)];
-    assert_eq!(
-        LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)
-            .push_lowered_rule(0, &single_rule_sel, &[], &decls, None)
-            .unwrap_err(),
-        SheetParseError::RelationCapacity {
-            limit: MAX_INTERNED_RELATION_COMPOUNDS,
-        }
-    );
-    assert_eq!(
-        LoweredSheetChecker::new(CapabilityMatrix::CURRENT)
-            .check_lowered_rule(&single_rule_sel, &[], &decls)
-            .unwrap_err(),
-        SheetParseError::RelationCapacity {
-            limit: MAX_INTERNED_RELATION_COMPOUNDS,
-        }
-    );
+    for matrix in [CapabilityMatrix::CURRENT, CapabilityMatrix::FULL_CASCADE] {
+        assert_eq!(
+            LoweredSheetBuilder::new(matrix)
+                .push_lowered_rule(0, &single_rule_sel, &[], &decls, None)
+                .unwrap_err(),
+            SheetParseError::RelationCapacity {
+                limit: MAX_INTERNED_RELATION_COMPOUNDS,
+            }
+        );
+        assert_eq!(
+            LoweredSheetChecker::new(matrix)
+                .check_lowered_rule(&single_rule_sel, &[], &decls)
+                .unwrap_err(),
+            SheetParseError::RelationCapacity {
+                limit: MAX_INTERNED_RELATION_COMPOUNDS,
+            }
+        );
+    }
 
     // 多次调用 SheetBuilder::push_lowered_rule / push_css_rule 跨调用累计 4,096 上限且失败原子回滚：
     // 先提交 1 个复合选择器，再单批传入 4,096 个互异新复合选择器（累计 1 + 4,096 = 4,097 > 4,096），
@@ -573,6 +604,15 @@ fn relation_capacity_error_classification_and_multi_call_sheet_builder_parity() 
         },
         "1 committed + 4096 new compounds must fail cumulative SheetBuilder::push_stylesheet cap"
     );
+    // 只读探测全局池：溢出批次中的新复合选择器零写入全局池。
+    for probe in [".mc-b-0:hover", ".mc-c-0:hover"] {
+        let parsed = parse_selector_list(probe, SelectorProfile::FullCascade).expect("probe");
+        let canonical = try_canonicalize_local_compound(&parsed.selectors[0].head).expect("local");
+        assert!(
+            lookup_existing_compound(&canonical).is_none(),
+            "rejected overflow compound `{probe}` must never pollute the global relation pool"
+        );
+    }
     // 回滚后复用已提交复合选择器仍可成功追加并构建，且先前规则完好无损。
     sb_lowered
         .push_lowered_rule(2, ".mc-seed:hover .t", &[], &decls, None)
