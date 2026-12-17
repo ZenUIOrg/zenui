@@ -156,7 +156,7 @@ impl RetainedCascadeTree {
         for (i, element) in elements_by_node.iter().enumerate() {
             let nid = key_to_node[&node_to_key[i]];
             let own = element.style_set().descendant_utility_sheets();
-            let anc = match tree.parent(nid) {
+            let ancestor_utils = match tree.parent(nid) {
                 Some(parent_id) => merge_sheet_refs(
                     &node_ancestor_utils[parent_id.index()],
                     &node_own_desc_utils[parent_id.index()],
@@ -164,7 +164,7 @@ impl RetainedCascadeTree {
                 None => Vec::new(),
             };
             node_own_desc_utils.push(own);
-            node_ancestor_utils.push(anc);
+            node_ancestor_utils.push(ancestor_utils);
         }
         let mut node_deps: Vec<RelationDeps> = Vec::with_capacity(len);
         let mut node_self_states: Vec<PseudoStateFlags> = Vec::with_capacity(len);
