@@ -381,8 +381,16 @@ fn eval_container_query(
                 .as_deref()
                 .map(ContainerAttrs::Map)
                 .or_else(|| direct_parent_facts_attrs(facts));
+            let font_metrics =
+                direct_parent_font_metrics(direct_parent_facts_node(facts), inherited);
             StyleContainerContext::from_direct_parent(
-                inherited, attrs, root_fs, root_lh, outer_cq_w, outer_cq_h,
+                inherited,
+                attrs,
+                font_metrics,
+                root_fs,
+                root_lh,
+                outer_cq_w,
+                outer_cq_h,
             )
         };
         (None, Some(style_ctx))
@@ -412,6 +420,7 @@ fn eval_container_query(
                 Some(StyleContainerContext::from_direct_parent(
                     inherited,
                     attrs,
+                    (container.font_size_px, container.line_height_px),
                     container.root_font_size_px,
                     container.root_line_height_px,
                     container.outer_cq_w_px,
@@ -537,6 +546,25 @@ fn container_font_entry_matches(entry: &ContainerFontMetrics, filter: ContainerF
     axis_ok && name_ok
 }
 
+fn direct_parent_font_metrics(
+    node: Option<&super::facts::NodeFacts>,
+    inherited: &Inherited,
+) -> (f64, f64) {
+    if let Some(fs) = node.and_then(|n| n.container_font_size) {
+        let fs_px = fs.to_f64_px();
+        let lh_px = node
+            .and_then(|n| n.container_line_height)
+            .map_or(fs_px * 1.2, FixedPx::to_f64_px);
+        return (fs_px, lh_px);
+    }
+    if let Some((fs, lh_px)) = inherited.direct_parent_container_metrics {
+        return (fs.to_f64_px(), lh_px.to_f64());
+    }
+    let fs_px = inherited.font_size.to_f64_px();
+    let lh_px = computed_line_height_px(inherited.line_height, inherited.line_height_exact, fs_px);
+    (fs_px, lh_px)
+}
+
 fn resolve_container_font_metrics(
     matched_node: &super::facts::NodeFacts,
     matched_is_inherited_parent: bool,
@@ -552,10 +580,7 @@ fn resolve_container_font_metrics(
         return (fs_px, lh_px);
     }
     if matched_is_inherited_parent && inherited.from_parent {
-        let fs_px = inherited.font_size.to_f64_px();
-        let lh_px =
-            computed_line_height_px(inherited.line_height, inherited.line_height_exact, fs_px);
-        return (fs_px, lh_px);
+        return direct_parent_font_metrics(Some(matched_node), inherited);
     }
     if let Some(entry) = inherited
         .container_fonts
@@ -569,21 +594,20 @@ fn resolve_container_font_metrics(
     (fallback_fs, fallback_fs * 1.2)
 }
 
-fn direct_parent_facts_attrs(facts: &Facts) -> Option<ContainerAttrs<'_>> {
+fn direct_parent_facts_node(facts: &Facts) -> Option<&super::facts::NodeFacts> {
     if facts.pseudo_element.is_some() {
-        return facts
-            .subject()
-            .filter(|n| n.has_effective_attrs())
-            .map(ContainerAttrs::Node);
+        return facts.subject();
     }
     if let FactsInner::InTree { tree, node } = &facts.inner {
-        return tree
-            .parent(*node)
-            .and_then(|p| tree.node(p))
-            .filter(|n| n.has_effective_attrs())
-            .map(ContainerAttrs::Node);
+        return tree.parent(*node).and_then(|p| tree.node(p));
     }
     None
+}
+
+fn direct_parent_facts_attrs(facts: &Facts) -> Option<ContainerAttrs<'_>> {
+    direct_parent_facts_node(facts)
+        .filter(|n| n.has_effective_attrs())
+        .map(ContainerAttrs::Node)
 }
 
 fn find_outer_cq_basis_opt(

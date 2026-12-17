@@ -36,6 +36,10 @@ pub mod utility;
 mod utility_capability;
 mod utility_capability_slots;
 mod value_ast;
+mod zenui_theme;
+
+pub use lower_at_rules::{OwnedLoweredProperty, OwnedLoweredRule};
+pub use zenui_theme::{LoweredStaticSpec, default_theme_vars, is_builtin_marker_class};
 
 #[cfg(test)]
 pub(crate) mod digest;
@@ -72,3 +76,6 @@ mod lower_query_conflict_tests;
 
 #[cfg(test)]
 mod variant_parity_tests;
+
+#[cfg(test)]
+mod zenui_theme_tests;

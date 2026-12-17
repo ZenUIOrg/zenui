@@ -2590,6 +2590,7 @@ dependencies = [
  "syn 3.0.10",
  "zenui-css",
  "zenui-style",
+ "zenui-tailwind",
 ]
 
 [[package]]
@@ -2651,6 +2652,7 @@ dependencies = [
  "zenui-macro",
  "zenui-presentation",
  "zenui-style",
+ "zenui-tailwind",
  "zenui-view",
 ]
 

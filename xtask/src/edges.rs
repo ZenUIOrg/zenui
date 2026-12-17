@@ -54,7 +54,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("zenui-css", &[]),
     ("zenui-style", &["zenui-css"]),
     ("zenui-tailwind", &["zenui-css", "zenui-style"]),
-    ("zenui-macro", &["zenui-style", "zenui-css"]),
+    (
+        "zenui-macro",
+        &["zenui-style", "zenui-css", "zenui-tailwind"],
+    ),
     ("zenui-presentation", &["zenui-style"]),
     (
         "zenui-view",
@@ -65,6 +68,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "zenui-core",
             "zenui-style",
+            "zenui-tailwind",
             "zenui-presentation",
             "zenui-view",
         ],

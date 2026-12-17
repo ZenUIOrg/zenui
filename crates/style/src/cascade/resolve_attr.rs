@@ -6,7 +6,7 @@ use zenui_css::lexer::{CssToken, Span, SpannedToken, tokenize};
 use zenui_css::value::{parse_value, validate_declaration_value_str};
 
 use super::calc_eval::format_css_number;
-use super::facts::{Facts, ResolveError};
+use super::facts::{Facts, ResolveError, StrictMissing};
 use super::property::CustomPropId;
 use super::property_syntax::{matches_public_syntax_runtime, parse_attr_type_syntax_tokens};
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
@@ -362,7 +362,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
     inner: &'a [SpannedToken],
     custom: &CustomResolver<'_>,
     facts: &Facts,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     for_font_size: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
@@ -461,7 +461,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             };
             let sub_text = if has_real_var_or_attr_token(&prepared) {
                 active_attrs.push(attr_name.to_owned());
-                let inner_strict = strict_missing && fallback_raw.is_none();
+                let inner_strict = strict_missing.when(fallback_raw.is_none());
                 let res = substitute_resolved_vars_with_attrs(
                     &prepared,
                     custom,
@@ -529,7 +529,7 @@ fn substitute_inside_attr_custom(
     input: &str,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
     active_attrs: &mut Vec<String>,
@@ -599,7 +599,7 @@ fn substitute_inside_attr_custom(
                             fb_raw,
                             facts,
                             lookup_var,
-                            strict_missing && pending_deps.is_empty(),
+                            strict_missing.when(pending_deps.is_empty()),
                             from_theme,
                             full_cascade,
                             active_attrs,
@@ -633,7 +633,7 @@ fn substitute_inside_attr_custom(
                             if from_theme {
                                 return Ok(CustomInnerSub::MissingTheme(missing_name));
                             }
-                            if strict_missing {
+                            if strict_missing.is_strict(&missing_name) {
                                 return Err(ResolveError::MissingThemeToken { name: missing_name });
                             }
                             return Ok(CustomInnerSub::Invalid);
@@ -665,7 +665,7 @@ fn substitute_inside_attr_custom(
                 inner,
                 facts,
                 lookup_var,
-                strict_missing && pending_deps.is_empty(),
+                strict_missing.when(pending_deps.is_empty()),
                 from_theme,
                 full_cascade,
                 active_attrs,
@@ -752,7 +752,7 @@ fn eval_custom_attr_fallback(
     fallback: Option<AttrFallback<'_>>,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
     active_attrs: &mut Vec<String>,
@@ -819,7 +819,7 @@ fn eval_attr_in_custom_step_inner(
     inner: &[SpannedToken],
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
     active_attrs: &mut Vec<String>,
@@ -934,7 +934,7 @@ fn eval_attr_in_custom_step_inner(
             };
             let sub_text = if has_real_var_or_attr_token(&prepared) {
                 active_attrs.push(attr_name.to_owned());
-                let inner_strict = strict_missing && fallback_raw.is_none();
+                let inner_strict = strict_missing.when(fallback_raw.is_none());
                 let res = substitute_inside_attr_custom(
                     &prepared,
                     facts,
@@ -986,7 +986,7 @@ pub(crate) fn eval_attr_in_custom_step(
     inner: &[SpannedToken],
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
-    strict_missing: bool,
+    strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
     steps: usize,
@@ -1041,7 +1041,7 @@ pub(crate) fn probe_attr_type_syntax_active(
             trimmed,
             facts,
             lookup_var,
-            false,
+            StrictMissing::DISABLED,
             false,
             full_cascade,
             active_attrs,
@@ -1165,7 +1165,7 @@ fn collect_pending_targets(
                 inner,
                 facts,
                 lookup_var,
-                false,
+                StrictMissing::DISABLED,
                 false,
                 full_cascade,
                 active_attrs,
@@ -1429,7 +1429,7 @@ pub(crate) fn expand_non_deferred_attr_for_font(
                     &sub,
                     facts,
                     &|name| lookup_var(name),
-                    false,
+                    StrictMissing::DISABLED,
                     from_theme,
                     full_cascade,
                     active_attrs,

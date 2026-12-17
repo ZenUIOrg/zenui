@@ -15,14 +15,11 @@
 //! item。名字比较不看原始标识符的写法：`r#css!` 与 `css!`、`r#view!` 与 `view!`
 //! 各是同一个宏。带属性的外层报属性诊断，token 树里 `#[…]` 之后的第一个括号组也算。
 
-use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::visit_mut::{self, VisitMut};
 use syn::{Attribute, Block, Expr, Stmt, spanned::Spanned};
-use zenui_css::syntax::{
-    Delimiter as CssDelimiter, Spacing as CssSpacing, SyntaxError, Token as CssToken,
-};
 
 /// 作用域表 `static` 的名字；`#[component]` 声明它，`view!` 的展开引用它。
 pub(crate) const SCOPE_CONST: &str = "__ZENUI_SCOPE";
@@ -408,7 +405,9 @@ pub(crate) fn rewrite_component_body(
     let mut validator = HiddenCssValidator::new();
     validator.visit_block_mut(&mut probe);
     validator.finish()?;
-    let hooks = hooks_of(&blocks)?;
+    let compiled = crate::css_block::compile_css_blocks(&blocks)?;
+    let hooks = &compiled.hooks;
+    let css = &compiled.css;
     let scope: syn::Path = syn::parse_str(SCOPE_CONST).expect("a plain identifier is a path");
     let mut injector = ScopeInjector::new((!blocks.is_empty()).then_some(&scope));
     injector.visit_block_mut(block);
@@ -417,13 +416,18 @@ pub(crate) fn rewrite_component_body(
         return Ok(TokenStream::new());
     }
     let name = format_ident!("{SCOPE_CONST}");
+    let cache_name = format_ident!("{SCOPE_CONST}_CACHE");
     Ok(quote! {
         // 只有函数体里的 `view!` 引用这张表；表是组件级的 static：函数体里每个
         // `view!` 根引用的是同一张表。宏生成的 static 不触发 dead_code，
         // `pass/css_without_view.rs` 在 `#![deny(dead_code)]` 下钉住这一点。
         #[doc(hidden)]
+        #[allow(dead_code)]
+        static #cache_name: ::std::sync::OnceLock<#root::style::cascade::CompiledSheet> =
+            ::std::sync::OnceLock::new();
+        #[doc(hidden)]
         static #name: #root::style::cascade::Sheet =
-            #root::style::cascade::Sheet::scope(&[#(#hooks),*]);
+            #root::style::cascade::Sheet::scope_css(&[#(#hooks),*], #css, &#cache_name);
     })
 }
 
@@ -590,77 +594,6 @@ pub(crate) fn inject_into_tokens(
         return Err(error);
     }
     rewrite_tokens(stream, Some(scope))
-}
-
-/// 全部 `css!` 块声明的 class hook，按首次出现的顺序去重。
-fn hooks_of(blocks: &[syn::Macro]) -> syn::Result<Vec<String>> {
-    let mut hooks: Vec<String> = Vec::new();
-    for block in blocks {
-        let tokens = syntax_tokens(block.tokens.clone())?;
-        let found =
-            zenui_css::syntax::scan(&tokens).map_err(|error| syntax_error(block, &error))?;
-        for name in found {
-            if !hooks.contains(&name) {
-                hooks.push(name);
-            }
-        }
-    }
-    Ok(hooks)
-}
-
-/// 把过程宏的 token 流一对一地转成 `zenui-css` 的词法单元；下标因此可以在
-/// 两个表示之间互查，扫描器报错时用它定位到出错的源码 token。
-fn syntax_tokens(stream: TokenStream) -> syn::Result<Vec<CssToken>> {
-    let mut tokens = Vec::new();
-    for tree in stream {
-        tokens.push(match tree {
-            TokenTree::Ident(ident) => CssToken::Ident(ident.to_string()),
-            TokenTree::Punct(punct) => CssToken::Punct {
-                ch: punct.as_char(),
-                spacing: match punct.spacing() {
-                    Spacing::Joint => CssSpacing::Joint,
-                    Spacing::Alone => CssSpacing::Alone,
-                },
-            },
-            TokenTree::Literal(literal) => CssToken::Literal(literal.to_string()),
-            TokenTree::Group(group) => CssToken::Group {
-                delimiter: match group.delimiter() {
-                    Delimiter::Parenthesis => CssDelimiter::Parenthesis,
-                    Delimiter::Bracket => CssDelimiter::Bracket,
-                    Delimiter::Brace => CssDelimiter::Brace,
-                    Delimiter::None => {
-                        return Err(syn::Error::new(
-                            group.span(),
-                            "`css!` does not accept interpolated token groups",
-                        ));
-                    }
-                },
-                tokens: syntax_tokens(group.stream())?,
-            },
-        });
-    }
-    Ok(tokens)
-}
-
-/// 把扫描器的 token 路径映射回源码 token 的 span。
-fn syntax_error(block: &syn::Macro, error: &SyntaxError) -> syn::Error {
-    let span = token_span(block.tokens.clone(), error.path()).unwrap_or_else(|| block.span());
-    syn::Error::new(span, format!("invalid `css!` block: {}", error.message()))
-}
-
-fn token_span(stream: TokenStream, path: &[usize]) -> Option<proc_macro2::Span> {
-    let mut current = stream;
-    for (depth, index) in path.iter().enumerate() {
-        let tree = current.into_iter().nth(*index)?;
-        if depth + 1 == path.len() {
-            return Some(tree.span());
-        }
-        match tree {
-            TokenTree::Group(group) => current = group.stream(),
-            _ => return None,
-        }
-    }
-    None
 }
 
 /// token 流是否以 `scope =` 开头；`r#scope` 是同一个名字。

@@ -1,15 +1,15 @@
 //! `view!` 与 `component` 的过程宏实现（Tier 1）。
 //!
-//! 宏依赖 `zenui-style` 的编译期词表与 `zenui-css` 的 `css!` 块扫描器，生成
-//! 宏根下的 `view::*`、`style::*` 与根类型/函数（`MountPlan`、`MountError`、
-//! `MountResult`、`memo`、`once`）的绝对路径。默认宏根是 `::zenui` facade；
-//! 内部 crate 用 `view! { root = ::zenui_runtime; … }` 或
+//! 宏依赖 `zenui-style` 的编译期词表与级联、`zenui-css` 的统一词法还原与
+//! `zenui-tailwind` 的静态类降级，生成宏根下的 `view::*`、`style::*` 与根类型/函数
+//! （`MountPlan`、`MountError`、`MountResult`、`memo`、`once`）的绝对路径。默认宏根是
+//! `::zenui` facade；内部 crate 用 `view! { root = ::zenui_runtime; … }` 或
 //! `#[component(root = ::zenui_runtime)]` 显式指定自己的根，不需要
 //! `extern crate … as zenui` 别名。宏不依赖 runtime、view、render、host 或
 //! facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成编译错误。
 //! 展开产物里带进程级状态的地方只有 `zenui-style` 的驻留表调用
-//! （`Sheet::interned_class_tokens`），以及 `#[component]` 声明的组件级作用域表
-//! `static`。
+//! （`Sheet::interned_lowered_class` / `Sheet::interned_class_tokens`），以及
+//! `#[component]` 声明的组件级作用域表与懒编译缓存 `static`。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -22,11 +22,15 @@ use rstml::node::{
 };
 use syn::parse::{Parse, ParseStream};
 use syn::{Block, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type, spanned::Spanned};
-use zenui_style::vocabulary::{AttrKey, EventKey, Intrinsic, Role};
+use zenui_style::vocabulary::Intrinsic;
 
+mod attr;
+mod css_block;
+mod inline_style;
 mod scope;
 mod style;
 
+use attr::lower_attribute;
 use style::{ClassLowering, lower_class};
 
 /// 把 `view!` 输入展开为挂载计划构造代码。
@@ -328,9 +332,13 @@ fn lower_intrinsic(
     let mut element_ref = None;
     let mut class_styles = None;
     let mut inline_styles = Vec::new();
+    let mut raw_style: Option<TokenStream> = None;
     let mut class_seen = false;
     let mut style_names = Vec::new();
     let mut event_names = Vec::new();
+    let has_raw_style = element.attributes().iter().any(
+        |attr| matches!(attr, NodeAttribute::Attribute(attr) if attr.key.to_string() == "style"),
+    );
     for attribute in element.attributes() {
         if let NodeAttribute::Attribute(attribute) = attribute {
             let key = attribute.key.to_string();
@@ -360,10 +368,37 @@ fn lower_intrinsic(
                     ));
                 }
                 class_seen = true;
-                class_styles = Some(lower_class(attribute, root, scope.is_some())?);
+                class_styles = Some(lower_class(
+                    attribute,
+                    root,
+                    scope.is_some(),
+                    has_raw_style,
+                )?);
+                continue;
+            }
+            if key == "style" {
+                if raw_style.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &attribute.key,
+                        "duplicate style attribute",
+                    ));
+                }
+                if !style_names.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        &attribute.key,
+                        "cannot combine raw `style=\"...\"` with typed `style:*` attributes on the same element",
+                    ));
+                }
+                raw_style = Some(inline_style::lower_raw_style(attribute, root)?);
                 continue;
             }
             if key.starts_with("style:") {
+                if raw_style.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &attribute.key,
+                        "cannot combine raw `style=\"...\"` with typed `style:*` attributes on the same element",
+                    ));
+                }
                 if style_names.contains(&key) {
                     return Err(syn::Error::new_spanned(
                         &attribute.key,
@@ -428,6 +463,16 @@ fn lower_intrinsic(
             }
         }
     };
+    let node = if let Some(dyn_expr) = &class.dynamic_expr {
+        quote! { #root::view::PlanNode::with_class_input(#node, #dyn_expr) }
+    } else {
+        node
+    };
+    let node = if let Some(inline_expr) = &raw_style {
+        quote! { #root::view::PlanNode::with_inline_decls_result(#node, #inline_expr) }
+    } else {
+        node
+    };
     Ok(scoped(&node, root, scope, &class))
 }
 
@@ -459,7 +504,11 @@ fn scoped(
             const _: () = assert!(#hook_sheet.declares_hook(#hook), #message);
         }
     });
-    let node = if class.tokens.is_empty() {
+    let node = if let Some(compiled) = &class.compiled_sheet {
+        quote! {
+            #root::view::PlanNode::with_caller_sheet(#node, #compiled)
+        }
+    } else if class.tokens.is_empty() {
         node.clone()
     } else {
         let tokens = &class.tokens;
@@ -474,7 +523,11 @@ fn scoped(
         Some(path) => quote! { #root::view::PlanNode::in_scope(#node, &#path) },
         None => node,
     };
-    if scope.is_none() && class.tokens.is_empty() && class.hooks.is_empty() {
+    if scope.is_none()
+        && class.tokens.is_empty()
+        && class.compiled_sheet.is_none()
+        && class.hooks.is_empty()
+    {
         return node;
     }
     quote! { { #(#assertions)* #node } }
@@ -494,67 +547,6 @@ fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
         Intrinsic::Image => quote! { Image },
     };
     quote! { #root::style::vocabulary::Intrinsic::#variant }
-}
-
-/// 属性键枚举值到宏根路径的 token。
-fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
-    let variant = match key {
-        AttrKey::Value => quote! { Value },
-        AttrKey::Checked => quote! { Checked },
-        AttrKey::Disabled => quote! { Disabled },
-        AttrKey::Role => quote! { Role },
-        AttrKey::Id => quote! { Id },
-        AttrKey::Type => quote! { Type },
-        AttrKey::Name => quote! { Name },
-        AttrKey::Alt => quote! { Alt },
-        AttrKey::Handle => quote! { Handle },
-        AttrKey::Multiline => quote! { Multiline },
-        AttrKey::Rows => quote! { Rows },
-        AttrKey::Placeholder => quote! { Placeholder },
-        AttrKey::Password => quote! { Password },
-        AttrKey::MaxLength => quote! { MaxLength },
-        AttrKey::TabIndex => quote! { TabIndex },
-        AttrKey::AccessKey => quote! { AccessKey },
-        AttrKey::Label => quote! { Label },
-        AttrKey::Pressed => quote! { Pressed },
-        AttrKey::Highlighted => quote! { Highlighted },
-        AttrKey::Indeterminate => quote! { Indeterminate },
-        AttrKey::Selected => quote! { Selected },
-        AttrKey::MultiSelectable => quote! { MultiSelectable },
-        AttrKey::Expanded => quote! { Expanded },
-        AttrKey::ReadOnly => quote! { ReadOnly },
-        AttrKey::Required => quote! { Required },
-        AttrKey::Invalid => quote! { Invalid },
-        AttrKey::ValueMin => quote! { ValueMin },
-        AttrKey::ValueMax => quote! { ValueMax },
-        AttrKey::ValueStep => quote! { ValueStep },
-        AttrKey::Level => quote! { Level },
-        AttrKey::Orientation => quote! { Orientation },
-        AttrKey::LabelledBy => quote! { LabelledBy },
-        AttrKey::DescribedBy => quote! { DescribedBy },
-        AttrKey::Controls => quote! { Controls },
-        AttrKey::ActiveDescendant => quote! { ActiveDescendant },
-        AttrKey::Anchor => quote! { Anchor },
-        AttrKey::Modal => quote! { Modal },
-        AttrKey::Open => quote! { Open },
-        AttrKey::Side => quote! { Side },
-        AttrKey::Align => quote! { Align },
-        AttrKey::Offset => quote! { Offset },
-        AttrKey::AlignOffset => quote! { AlignOffset },
-        AttrKey::Collision => quote! { Collision },
-        AttrKey::CollisionPadding => quote! { CollisionPadding },
-        AttrKey::ArrowPadding => quote! { ArrowPadding },
-        AttrKey::AnchorX => quote! { AnchorX },
-        AttrKey::AnchorY => quote! { AnchorY },
-        AttrKey::Frame => quote! { Frame },
-        AttrKey::AnchorFacts => quote! { AnchorFacts },
-        AttrKey::SlideFrom => quote! { SlideFrom },
-        AttrKey::HitTransparent => quote! { HitTransparent },
-        AttrKey::ColumnIndex => quote! { ColumnIndex },
-        AttrKey::ColumnCount => quote! { ColumnCount },
-        AttrKey::Sort => quote! { Sort },
-    };
-    quote! { #root::style::vocabulary::AttrKey::#variant }
 }
 
 /// 把 `style:<property>` 降到对应的类型化构造器；属性名与字面量类型在展开期校验。
@@ -626,7 +618,7 @@ fn reject_style_literal(
 }
 
 /// 识别字面量（含一元负号、括号与宏分组），返回面向用户的字面量种类。
-fn literal_kind(expression: &Expr) -> Option<&'static str> {
+pub(crate) fn literal_kind(expression: &Expr) -> Option<&'static str> {
     match expression {
         Expr::Lit(literal) => Some(match &literal.lit {
             syn::Lit::Str(_) => "a string literal",
@@ -648,7 +640,7 @@ fn literal_kind(expression: &Expr) -> Option<&'static str> {
 
 /// `style:width={value}` 的块表达式只包一层；直接传递内层表达式，
 /// 避免生成代码触发 `unused_braces`。
-fn unbraced(expression: &Expr) -> &Expr {
+pub(crate) fn unbraced(expression: &Expr) -> &Expr {
     if let Expr::Block(block) = expression
         && let [syn::Stmt::Expr(inner, None)] = block.block.stmts.as_slice()
     {
@@ -658,531 +650,12 @@ fn unbraced(expression: &Expr) -> &Expr {
     }
 }
 
-fn lower_attribute(attribute: &NodeAttribute, root: &syn::Path) -> syn::Result<TokenStream> {
-    let NodeAttribute::Attribute(attribute) = attribute else {
-        return Err(syn::Error::new_spanned(
-            attribute,
-            "view! does not implement spread attributes",
-        ));
-    };
-    let key = attribute.key.to_string();
-    if let Some(event) = key.strip_prefix("on:") {
-        // `on:` 属于属性语法，不进事件键；登记校验只接受名字，事件名到
-        // 构造器与参数形状的分派仍在下面按既有规则进行。
-        EventKey::from_name(event)
-            .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
-        let expression = expression(attribute)?;
-        let param = closure_param(expression);
-        let constructor = match event {
-            "click" if closure_arity(expression) == Some(0) => quote! { on_click0 },
-            "click" => quote! { on_click },
-            "click_capture" => quote! { on_click_capture },
-            "click_bubble" => quote! { on_click_bubble },
-            "dblclick" => quote! { on_dblclick },
-            "contextmenu" => quote! { on_contextmenu },
-            "contextmenu_capture" => quote! { on_contextmenu_capture },
-            "contextmenu_bubble" => quote! { on_contextmenu_bubble },
-            "input" if matches!(&param, Some(Param::Value(name)) if name == "String") => {
-                quote! { on_input_string }
-            }
-            "input" => quote! { on_input },
-            "change" if matches!(&param, Some(Param::Value(name)) if name == "bool") => {
-                quote! { on_change_bool }
-            }
-            "change" => quote! { on_change },
-            "submit" => quote! { on_submit },
-            "keydown" => quote! { on_keydown },
-            "keydown_capture" => quote! { on_keydown_capture },
-            "keydown_bubble" => quote! { on_keydown_bubble },
-            "focus" if matches!(&param, Some(Param::Value(name)) if name == "FocusEvent") => {
-                quote! { on_focus_value }
-            }
-            "focus" => quote! { on_focus },
-            "blur" if matches!(&param, Some(Param::Value(name)) if name == "BlurEvent") => {
-                quote! { on_blur_value }
-            }
-            "blur" => quote! { on_blur },
-            "compositionstart" if matches!(&param, Some(Param::Value(name)) if name == "CompositionEvent") =>
-            {
-                quote! { on_composition_start_value }
-            }
-            "compositionstart" => quote! { on_composition_start },
-            "compositionupdate" if matches!(&param, Some(Param::Value(name)) if name == "CompositionEvent") =>
-            {
-                quote! { on_composition_update_value }
-            }
-            "compositionupdate" => quote! { on_composition_update },
-            "compositionend" if matches!(&param, Some(Param::Value(name)) if name == "CompositionEvent") =>
-            {
-                quote! { on_composition_end_value }
-            }
-            "compositionend" => quote! { on_composition_end },
-            "compositioncancel" if matches!(&param, Some(Param::Value(name)) if name == "CompositionEvent") =>
-            {
-                quote! { on_composition_cancel_value }
-            }
-            "compositioncancel" => quote! { on_composition_cancel },
-            "tap" => quote! { on_tap },
-            "longpress" => quote! { on_long_press },
-            "panstart" => quote! { on_pan_start },
-            "panmove" => quote! { on_pan_move },
-            "panend" => quote! { on_pan_end },
-            "pancancel" => quote! { on_pan_cancel },
-            "pinchstart" => quote! { on_pinch_start },
-            "pinchmove" => quote! { on_pinch_move },
-            "pinchend" => quote! { on_pinch_end },
-            "pinchcancel" => quote! { on_pinch_cancel },
-            "anchorvisibility" => quote! { on_anchor_visibility },
-            "anchorlost" => quote! { on_anchor_lost },
-            "enterfinished" => quote! { on_enter_finished },
-            "exitfinished" => quote! { on_exit_finished },
-            "windowhidden" => quote! { on_window_hidden },
-            "windowclosed" => quote! { on_window_closed },
-            // 指针与滚轮构造器名由事件名机械派生：`pointerdown` →
-            // `on_pointer_down`，`wheel_capture` → `on_wheel_capture`。
-            other if other.starts_with("pointer") => {
-                let constructor = format_ident!("on_{}", other.replacen("pointer", "pointer_", 1));
-                quote! { #constructor }
-            }
-            other if other.starts_with("wheel") => {
-                let constructor = format_ident!("on_{other}");
-                quote! { #constructor }
-            }
-            other => {
-                return Err(syn::Error::new_spanned(
-                    &attribute.key,
-                    format!("unsupported event `{other}`"),
-                ));
-            }
-        };
-        // 零参数处理器按实际事件类型包装；包装后的闭包仍只在事件派发时调用
-        // 用户闭包，且不能 consume/prevent_default。`on:click` 使用专门的
-        // `on_click0`，其余事件槽在这里包一层 `&mut Payload`。
-        let zero_argument = closure_arity(expression) == Some(0) && event != "click";
-        // 按值 payload 的兼容适配器已废弃（按值副本无法传播 flow）；
-        // `view!` 的兼容写法继续可用，因此只在它们上面局部压制废弃警告。
-        let value_adapter = match (&event, &param) {
-            (&"focus", Some(Param::Value(name))) => name == "FocusEvent",
-            (&"blur", Some(Param::Value(name))) => name == "BlurEvent",
-            (
-                &"compositionstart" | &"compositionupdate" | &"compositionend"
-                | &"compositioncancel",
-                Some(Param::Value(name)),
-            ) => name == "CompositionEvent",
-            _ => false,
-        };
-        let call = if zero_argument {
-            let payload = event_payload(event, root);
-            quote! {{
-                let mut zenui_zero_argument = #expression;
-                #root::view::#constructor(move |_event: &mut #payload| zenui_zero_argument())
-            }}
-        } else {
-            quote! { #root::view::#constructor(#expression) }
-        };
-        return Ok(if value_adapter {
-            quote_spanned! {expression.span()=>
-                {
-                    #[allow(deprecated)]
-                    let zenui_event_attr = #call;
-                    zenui_event_attr
-                }
-            }
-        } else {
-            quote_spanned! {expression.span()=> #call }
-        });
-    }
-    // 其余键必须是词汇登记里的数据/语义属性；`class` 与 `style:*` 已在
-    // 调用方分流，不会到达这里。
-    let attr_key = match AttrKey::from_name(&key) {
-        Ok(key) => key,
-        // 未登记的 `aria:*` 给出迁移指引，而不是把它当成普通未知属性。
-        Err(_) if key.starts_with("aria:") => {
-            return Err(syn::Error::new_spanned(
-                &attribute.key,
-                aria_name_error(&key),
-            ));
-        }
-        Err(error) => {
-            return Err(syn::Error::new_spanned(&attribute.key, error.to_string()));
-        }
-    };
-    // 角色与状态/名称等语义键使用独立的类型化值形状；数据键继续走
-    // `keyed_attr`，其源码拼写保留在快照属性列表里。
-    if attr_key == AttrKey::Role {
-        return lower_role(attribute, root);
-    }
-    if attr_key.is_semantic() {
-        return lower_semantic(attribute, attr_key, root);
-    }
-    let key_tokens = attr_key_tokens(attr_key, root);
-    match literal_string(attribute) {
-        Some(string) => Ok(quote! { #root::view::keyed_attr(#key, #key_tokens, #string) }),
-        None => {
-            let expression = expression(attribute)?;
-            if let Some(literal) = bool_literal(expression) {
-                // 布尔字面量是字面量数据位；显式 once 保留“快照”语义，
-                // 变量/表达式仍必须自己选择 once 或读句柄。
-                return Ok(quote_spanned! {literal.span()=>
-                    #root::view::keyed_attr(#key, #key_tokens, #root::once(#literal))
-                });
-            }
-            let value = if closure_sugar_attribute(attr_key) {
-                data_position(expression, root)?
-            } else {
-                quote! { #expression }
-            };
-            Ok(quote_spanned! {expression.span()=>
-                #root::view::keyed_attr(#key, #key_tokens, #value)
-            })
-        }
-    }
-}
-
-/// 未登记 `aria:*` 的迁移诊断：已知的 ARIA 拼写只有名称与按下状态，
-/// 其余语义使用不带前缀的类型化键。
-fn aria_name_error(key: &str) -> String {
-    format!(
-        "unknown aria attribute `{key}`; only `aria:label` and `aria:pressed` map to typed semantics, other state uses typed keys such as `selected`, `expanded` or `level`"
-    )
-}
-
-/// `role` 的字面量值：直接字符串字面量或单表达式块里的字符串字面量。
-fn role_literal(attribute: &rstml::node::KeyedAttribute) -> Option<String> {
-    if let Some(literal) = literal_string(attribute) {
-        return Some(literal);
-    }
-    match unbraced(expression(attribute).ok()?) {
-        Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(string),
-            ..
-        }) => Some(string.value()),
-        _ => None,
-    }
-}
-
-/// 角色数据位置：登记字面量降为类型化 `Role`，其他表达式必须是 `Role`
-/// 读源。字符串表达式不再接受，类型错误由 `IntoRoleRead` 的诊断给出。
-fn lower_role(
-    attribute: &rstml::node::KeyedAttribute,
-    root: &syn::Path,
-) -> syn::Result<TokenStream> {
-    if let Some(literal) = role_literal(attribute) {
-        let role = Role::from_name(&literal)
-            .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
-        let role = vocabulary_role_tokens(role, root);
-        return Ok(quote! { #root::view::semantic_role(#role) });
-    }
-    let expression = expression(attribute)?;
-    if let Some(kind) = literal_kind(unbraced(expression)) {
-        return Err(syn::Error::new_spanned(
-            unbraced(expression),
-            format!(
-                "role expects a registered role name or a typed `Role`, not {kind}; use `role=\"dialog\"` or `Role::Dialog`"
-            ),
-        ));
-    }
-    Ok(quote_spanned! {expression.span()=>
-        #root::view::semantic_role(#expression)
-    })
-}
-
-/// 一条类型化语义属性；值形状在展开期按登记键选择。
-fn lower_semantic(
-    attribute: &rstml::node::KeyedAttribute,
-    key: AttrKey,
-    root: &syn::Path,
-) -> syn::Result<TokenStream> {
-    let expression = expression(attribute)?;
-    match key {
-        AttrKey::Label => {
-            reject_non_text_literal(key, expression)?;
-            let value = semantic_value(expression, key, root)?;
-            Ok(quote_spanned! {expression.span()=>
-                #root::view::semantic_label(#value)
-            })
-        }
-        AttrKey::Pressed
-        | AttrKey::Highlighted
-        | AttrKey::Indeterminate
-        | AttrKey::Selected
-        | AttrKey::MultiSelectable
-        | AttrKey::Expanded
-        | AttrKey::ReadOnly
-        | AttrKey::Required
-        | AttrKey::Invalid
-        | AttrKey::Modal => {
-            let key_tokens = attr_key_tokens(key, root);
-            if let Some(literal) = bool_literal(expression) {
-                // 裸布尔与数据属性一致：显式 once 保留“快照”语义。
-                return Ok(quote_spanned! {literal.span()=>
-                    #root::view::semantic_state(#key_tokens, #root::once(#literal))
-                });
-            }
-            if let Some(kind) = literal_kind(unbraced(expression)) {
-                return Err(syn::Error::new_spanned(
-                    unbraced(expression),
-                    format!(
-                        "{} expects a bool, not {kind}; use `true`, `once(true)` or a `Signal<bool>`",
-                        key.name()
-                    ),
-                ));
-            }
-            let value = semantic_value(expression, key, root)?;
-            Ok(quote_spanned! {expression.span()=>
-                #root::view::semantic_state(#key_tokens, #value)
-            })
-        }
-        AttrKey::LabelledBy
-        | AttrKey::DescribedBy
-        | AttrKey::Controls
-        | AttrKey::ActiveDescendant
-        | AttrKey::Anchor => {
-            // 关系目标只有元素引用：字符串、布尔、数字与闭包都不是身份，
-            // 展开期直接拒绝，避免运行期按文本或结构猜测目标。
-            let value = unbraced(expression);
-            if let Some(kind) = literal_kind(value) {
-                return Err(syn::Error::new_spanned(
-                    value,
-                    format!(
-                        "{} expects an ElementRef, not {kind}; create one with element_ref() in component setup and pass the same handle",
-                        key.name()
-                    ),
-                ));
-            }
-            if matches!(value, Expr::Closure(_)) {
-                return Err(syn::Error::new_spanned(
-                    value,
-                    format!(
-                        "{} expects an ElementRef, not a closure; bind the reference with a ref attribute and pass the handle",
-                        key.name()
-                    ),
-                ));
-            }
-            let key_tokens = attr_key_tokens(key, root);
-            Ok(quote_spanned! {expression.span()=>
-                #root::view::semantic_relation(#key_tokens, #value)
-            })
-        }
-        AttrKey::Orientation
-        | AttrKey::Level
-        | AttrKey::ValueMin
-        | AttrKey::ValueMax
-        | AttrKey::ValueStep
-        | AttrKey::ColumnIndex
-        | AttrKey::ColumnCount
-        | AttrKey::Sort => {
-            reject_non_text_literal(key, expression)?;
-            let key_tokens = attr_key_tokens(key, root);
-            let value = semantic_value(expression, key, root)?;
-            Ok(quote_spanned! {expression.span()=>
-                #root::view::semantic_text(#key_tokens, #value)
-            })
-        }
-        AttrKey::Role
-        | AttrKey::Value
-        | AttrKey::Checked
-        | AttrKey::Disabled
-        | AttrKey::Id
-        | AttrKey::Type
-        | AttrKey::Name
-        | AttrKey::Alt
-        | AttrKey::Handle
-        | AttrKey::Multiline
-        | AttrKey::Rows
-        | AttrKey::Placeholder
-        | AttrKey::Password
-        | AttrKey::MaxLength
-        | AttrKey::TabIndex
-        | AttrKey::AccessKey
-        | AttrKey::Open
-        | AttrKey::Side
-        | AttrKey::Align
-        | AttrKey::Offset
-        | AttrKey::AlignOffset
-        | AttrKey::Collision
-        | AttrKey::CollisionPadding
-        | AttrKey::ArrowPadding
-        | AttrKey::AnchorX
-        | AttrKey::AnchorY
-        | AttrKey::Frame
-        | AttrKey::SlideFrom
-        | AttrKey::HitTransparent
-        | AttrKey::AnchorFacts => unreachable!("data and role keys have dedicated paths"),
-    }
-}
-
-/// 文本语义的数据位置；闭包字面量降为隐式 memo。
-fn semantic_value(expression: &Expr, key: AttrKey, root: &syn::Path) -> syn::Result<TokenStream> {
-    if closure_sugar_attribute(key) {
-        data_position(expression, root)
-    } else {
-        Ok(quote! { #expression })
-    }
-}
-
-/// 文本语义键拒绝除字符串之外的字面量；非字面量表达式交给类型检查。
-fn reject_non_text_literal(key: AttrKey, expression: &Expr) -> syn::Result<()> {
-    let expression = unbraced(expression);
-    let Some(kind) = literal_kind(expression) else {
-        return Ok(());
-    };
-    if kind == "a string literal" {
-        return Ok(());
-    }
-    Err(syn::Error::new_spanned(
-        expression,
-        format!(
-            "{} expects text, not {kind}; use a string literal or a `Read<String>` source",
-            key.name()
-        ),
-    ))
-}
-
-/// 数据键与语义键闭包位置：`value`/`checked`/`disabled` 与文本/状态语义键
-/// 把零参数闭包降为隐式 memo；`role`/`id`/`type` 只接受 read 句柄，关系键
-/// 只接受 `ElementRef`，都不走闭包降级。
-fn closure_sugar_attribute(key: AttrKey) -> bool {
-    matches!(key, AttrKey::Value | AttrKey::Checked | AttrKey::Disabled)
-        || (key.is_semantic()
-            && !matches!(
-                key,
-                AttrKey::Role
-                    | AttrKey::LabelledBy
-                    | AttrKey::DescribedBy
-                    | AttrKey::Controls
-                    | AttrKey::ActiveDescendant
-                    | AttrKey::Anchor
-            ))
-}
-
-/// 登记角色到宏根路径的 token；展开只引用根下的路径。
-fn vocabulary_role_tokens(role: Role, root: &syn::Path) -> TokenStream {
-    let variant = match role {
-        Role::Presentation => quote! { Presentation },
-        Role::Button => quote! { Button },
-        Role::Checkbox => quote! { Checkbox },
-        Role::Radio => quote! { Radio },
-        Role::Switch => quote! { Switch },
-        Role::RadioGroup => quote! { RadioGroup },
-        Role::Combobox => quote! { Combobox },
-        Role::List => quote! { List },
-        Role::ListItem => quote! { ListItem },
-        Role::TabList => quote! { TabList },
-        Role::Tab => quote! { Tab },
-        Role::TabPanel => quote! { TabPanel },
-        Role::Dialog => quote! { Dialog },
-        Role::AlertDialog => quote! { AlertDialog },
-        Role::Tooltip => quote! { Tooltip },
-        Role::ProgressBar => quote! { ProgressBar },
-        Role::Meter => quote! { Meter },
-        Role::Slider => quote! { Slider },
-        Role::Separator => quote! { Separator },
-        Role::Group => quote! { Group },
-        Role::Toolbar => quote! { Toolbar },
-        Role::Text => quote! { Text },
-        Role::Kbd => quote! { Kbd },
-        Role::SearchBox => quote! { SearchBox },
-        Role::Heading => quote! { Heading },
-        Role::Status => quote! { Status },
-        Role::Alert => quote! { Alert },
-        Role::Tree => quote! { Tree },
-        Role::TreeItem => quote! { TreeItem },
-        Role::Table => quote! { Table },
-        Role::Row => quote! { Row },
-        Role::Cell => quote! { Cell },
-        Role::RowHeader => quote! { RowHeader },
-        Role::ColumnHeader => quote! { ColumnHeader },
-        Role::ScrollView => quote! { ScrollView },
-        Role::Image => quote! { Image },
-        Role::Link => quote! { Link },
-        Role::Menu => quote! { Menu },
-        Role::MenuItem => quote! { MenuItem },
-        Role::Main => quote! { Main },
-        Role::Spacer => quote! { Spacer },
-    };
-    quote! { #root::style::vocabulary::Role::#variant }
-}
-
-/// 闭包第一个参数的类型形状；用于兼容旧的按值 payload 与 `String`/`bool` 签名。
-enum Param {
-    Value(String),
-    Reference,
-}
-
-fn closure_param(expression: &Expr) -> Option<Param> {
-    let closure = closure_expression(expression)?;
-    let syn::Pat::Type(typed) = closure.inputs.first()? else {
-        return None;
-    };
-    match typed.ty.as_ref() {
-        syn::Type::Path(path) => path
-            .path
-            .segments
-            .last()
-            .map(|segment| Param::Value(segment.ident.to_string())),
-        syn::Type::Reference(reference) => match reference.elem.as_ref() {
-            syn::Type::Path(_) => Some(Param::Reference),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// 闭包字面量的参数个数；命名函数与其它表达式返回 `None`。
-fn closure_arity(expression: &Expr) -> Option<usize> {
-    closure_expression(expression).map(|closure| closure.inputs.len())
-}
-
-/// 事件槽的 `&mut` payload 类型；零参数闭包按它包装成 typed handler。
-fn event_payload(event: &str, root: &syn::Path) -> TokenStream {
-    match event {
-        "click" | "click_capture" | "click_bubble" | "dblclick" => {
-            quote! { #root::view::ClickEvent }
-        }
-        "contextmenu" | "contextmenu_capture" | "contextmenu_bubble" => {
-            quote! { #root::view::ContextMenuEvent }
-        }
-        "input" => quote! { #root::view::InputEvent },
-        "change" => quote! { #root::view::ChangeEvent },
-        "submit" => quote! { #root::view::SubmitEvent },
-        "keydown" | "keydown_capture" | "keydown_bubble" => quote! { #root::view::KeyEvent },
-        "focus" => quote! { #root::view::FocusEvent },
-        "blur" => quote! { #root::view::BlurEvent },
-        "compositionstart" | "compositionupdate" | "compositionend" | "compositioncancel" => {
-            quote! { #root::view::CompositionEvent }
-        }
-        "tap" | "longpress" | "panstart" | "panmove" | "panend" | "pancancel" | "pinchstart"
-        | "pinchmove" | "pinchend" | "pinchcancel" => {
-            quote! { #root::view::GestureEvent }
-        }
-        "anchorvisibility" => quote! { #root::view::AnchorVisibilityEvent },
-        "anchorlost" => quote! { #root::view::AnchorLostEvent },
-        "windowhidden" => quote! { #root::view::WindowHiddenEvent },
-        "windowclosed" => quote! { #root::view::WindowClosedEvent },
-        event if event.starts_with("pointer") => quote! { #root::view::PointerEvent },
-        event if event.starts_with("wheel") => quote! { #root::view::WheelEvent },
-        other => unreachable!("every supported event has a payload: {other}"),
-    }
-}
-
-fn closure_expression(expression: &Expr) -> Option<&syn::ExprClosure> {
-    match unbraced(expression) {
-        Expr::Closure(closure) => Some(closure),
-        Expr::Block(block) => match block.block.stmts.last()? {
-            syn::Stmt::Expr(expr, _) => closure_expression(expr),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// 数据位置的闭包字面量在挂载时按位置表降为隐式 `memo`。
 ///
 /// 只认字面闭包本身；带语句或多语句的块保持原表达式，交给类型检查。
 /// 闭包按 `move` 捕获：`memo` 要求 `'static`，而句柄（Signal/Memo/Field）
 /// 是 `Copy`，移动捕获后仍可在其他位置使用。
-fn data_position(expression: &Expr, root: &syn::Path) -> syn::Result<TokenStream> {
+pub(crate) fn data_position(expression: &Expr, root: &syn::Path) -> syn::Result<TokenStream> {
     let Some(closure) = closure_literal(expression) else {
         return Ok(quote! { #expression });
     };
@@ -1208,7 +681,7 @@ fn closure_literal(expression: &Expr) -> Option<&syn::ExprClosure> {
 }
 
 /// `{true}` 与裸 `true` 都是布尔字面量；其他表达式返回 `None`。
-fn bool_literal(expression: &Expr) -> Option<syn::LitBool> {
+pub(crate) fn bool_literal(expression: &Expr) -> Option<syn::LitBool> {
     match unbraced(expression) {
         Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Bool(value),
@@ -1296,13 +769,27 @@ fn lower_component(
             // 组件的 class 与 intrinsic 走同一套降级：字面量在展开期校验，表达式
             // 位置只接受能转成 `ClassList` 的类型；配方与调用方 class 的合并顺序
             // 由组件决定。
-            class = lower_class(attribute, root, scope.is_some())?;
+            class = lower_class(attribute, root, scope.is_some(), false)?;
             if let Some(list) = &class.list {
                 setters.push(quote! { .class(#list) });
+            } else if let Some(expr) = &class.dynamic_expr {
+                setters.push(quote! { .class(#expr) });
+            } else {
+                setters
+                    .push(quote_spanned! {class.span=> .class(#root::view::ClassList::empty()) });
             }
             continue;
         }
-        let key = format_ident!("{}", key_text);
+        let key = syn::parse_str::<syn::Ident>(&key_text).map_err(|_| {
+            let message = if key_text.contains(':') {
+                format!(
+                    "`{key_text}` binds intrinsic elements; PascalCase components accept typed Rust props rather than namespace attributes"
+                )
+            } else {
+                format!("`{key_text}` is not a valid Rust prop identifier on component `{tag}`")
+            };
+            syn::Error::new_spanned(&attribute.key, message)
+        })?;
         if let Some(string) = literal_string(attribute) {
             setters.push(quote! { .#key(#string) });
         } else {
@@ -1310,7 +797,12 @@ fn lower_component(
             setters.push(quote_spanned! {expression.span()=> .#key(#expression) });
         }
     }
-    let component = format_ident!("{tag}");
+    let component = syn::parse_str::<syn::Ident>(tag).map_err(|_| {
+        syn::Error::new_spanned(
+            &element.open_tag.name,
+            format!("`{tag}` is not a valid Rust component identifier"),
+        )
+    })?;
     let label = tag;
     let children = if element.children.is_empty() {
         quote! {}

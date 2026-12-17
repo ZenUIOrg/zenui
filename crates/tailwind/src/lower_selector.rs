@@ -894,3 +894,97 @@ pub(crate) fn desugar_nested_parent_for_amp(
         Ok(live.join(", "))
     }
 }
+
+/// 将 `not-*` 复合变体按 Tailwind 4.3.5 De Morgan 规则下沉到选择器或 at-rule 包装器。
+pub(crate) fn apply_not_compound(
+    wrapper: crate::lower::RuleWrapper,
+    inner_wrappers: &[crate::lower::RuleWrapper],
+) -> Result<Vec<crate::lower::RuleWrapper>, SheetParseError> {
+    use crate::lower::RuleWrapper;
+    use crate::utility_capability_slots::toggle_not_at_rule_prelude;
+
+    if inner_wrappers.len() != 1 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for iw in inner_wrappers {
+        // 不可取反的 at-rule（如 `@starting-style`）与伪元素选择器不得生成 `not-*` 规则。
+        if iw
+            .at_rules
+            .iter()
+            .any(|(name, _)| !matches!(name.as_str(), "@media" | "@supports" | "@container"))
+            || has_unquoted_double_colon(&iw.selector)
+        {
+            continue;
+        }
+        // Tailwind 4.3.5 De Morgan 双分支下沉：凡内层含 `@media (hover: hover)` 的变体
+        // （含 `not-hover:`、`not-group-hover:`、`not-peer-hover:`、`not-in-hover:`、`not-has-hover:`），
+        // 统一包裹在 `& { ... }` 内产出：
+        // 1. `&:not(<inner_cond>)`（剥离 `@media (hover: hover)`）
+        // 2. `@media not (hover: hover) { & }`
+        if let Some(hover_pos) = iw
+            .at_rules
+            .iter()
+            .position(|(n, p)| n == "@media" && p == "(hover: hover)")
+        {
+            let mut other_at = wrapper.at_rules.clone();
+            for (idx, at) in iw.at_rules.iter().enumerate() {
+                if idx != hover_pos {
+                    other_at.push(at.clone());
+                }
+            }
+            let inner_cond = strip_amp_for_compound(&iw.selector);
+            out.push(RuleWrapper {
+                selector: substitute_amp_checked(
+                    &format!("&:not({inner_cond})"),
+                    &wrapper.selector,
+                )?,
+                at_rules: other_at.clone(),
+                is_style_rule: true,
+                wraps_in_amp_rule: true,
+            });
+            let mut neg_at = other_at;
+            neg_at.push(("@media".to_owned(), "not (hover: hover)".to_owned()));
+            out.push(RuleWrapper {
+                selector: wrapper.selector.clone(),
+                at_rules: neg_at,
+                is_style_rule: true,
+                wraps_in_amp_rule: true,
+            });
+            continue;
+        }
+        // 纯静态 at-rule 变体（如 `not-dark:`、`not-print:`、`not-motion-reduce:`）。
+        if !iw.is_style_rule && iw.at_rules.len() == 1 {
+            let (ref name, ref params) = iw.at_rules[0];
+            let kw = match name.as_str() {
+                "@media" => Some("media"),
+                "@supports" => Some("supports"),
+                "@container" => Some("container"),
+                _ => None,
+            };
+            if let Some(kw) = kw {
+                let mut neg_at = wrapper.at_rules.clone();
+                neg_at.push((name.clone(), toggle_not_at_rule_prelude(kw, params, 1)));
+                out.push(RuleWrapper {
+                    selector: wrapper.selector.clone(),
+                    at_rules: neg_at,
+                    is_style_rule: wrapper.is_style_rule,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
+                });
+                continue;
+            }
+        }
+        // 常规选择器取反（如 `not-disabled:`、`not-[.foo]:`、`not-open:`、`not-[&]:`）。
+        let inner_cond = strip_amp_for_compound(&iw.selector);
+        let combined = substitute_amp_checked(&format!("&:not({inner_cond})"), &wrapper.selector)?;
+        let mut at_rules = wrapper.at_rules.clone();
+        at_rules.extend(iw.at_rules.clone());
+        out.push(RuleWrapper {
+            selector: combined,
+            at_rules,
+            is_style_rule: true,
+            wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
+        });
+    }
+    Ok(out)
+}

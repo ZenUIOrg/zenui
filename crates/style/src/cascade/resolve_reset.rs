@@ -183,6 +183,7 @@ pub(crate) fn reset_property_to_initial(
 ) {
     use StandardProperty as P;
     let init = ComputedStyle::initial();
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     let cur = current_color.to_rgba8();
     exact_colors.remove(&prop);
     current_color_props.remove(&prop);
@@ -244,10 +245,10 @@ pub(crate) fn reset_property_to_initial(
         P::JustifyItems => {
             if let Some(leg) = inherited.legacy_justify_items {
                 style.layout.justify_items = leg.to_align_val();
-                style.legacy_justify_items = Some(leg);
+                style.set_legacy_justify_items(Some(leg));
             } else {
                 style.layout.justify_items = init.layout.justify_items;
-                style.legacy_justify_items = None;
+                style.set_legacy_justify_items(None);
             }
         }
         P::JustifySelf => style.layout.justify_self = init.layout.justify_self,
@@ -258,12 +259,16 @@ pub(crate) fn reset_property_to_initial(
         // --- 稀疏网格轨道 ---
         P::GridTemplateColumns => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).template_columns = None;
+                let g = Arc::make_mut(g);
+                g.template_columns = None;
+                g.template_columns_typed = None;
             }
         }
         P::GridTemplateRows => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).template_rows = None;
+                let g = Arc::make_mut(g);
+                g.template_rows = None;
+                g.template_rows_typed = None;
             }
         }
         P::GridTemplateAreas => {
@@ -273,32 +278,44 @@ pub(crate) fn reset_property_to_initial(
         }
         P::GridAutoColumns => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).auto_columns = None;
+                let g = Arc::make_mut(g);
+                g.auto_columns = None;
+                g.auto_columns_typed = None;
             }
         }
         P::GridAutoRows => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).auto_rows = None;
+                let g = Arc::make_mut(g);
+                g.auto_rows = None;
+                g.auto_rows_typed = None;
             }
         }
         P::GridColumnStart => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).column_start = None;
+                let g = Arc::make_mut(g);
+                g.column_start = None;
+                g.column_start_typed = Default::default();
             }
         }
         P::GridColumnEnd => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).column_end = None;
+                let g = Arc::make_mut(g);
+                g.column_end = None;
+                g.column_end_typed = Default::default();
             }
         }
         P::GridRowStart => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).row_start = None;
+                let g = Arc::make_mut(g);
+                g.row_start = None;
+                g.row_start_typed = Default::default();
             }
         }
         P::GridRowEnd => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).row_end = None;
+                let g = Arc::make_mut(g);
+                g.row_end = None;
+                g.row_end_typed = Default::default();
             }
         }
 
@@ -307,16 +324,16 @@ pub(crate) fn reset_property_to_initial(
             // CSS Color 4：`color` 初始值为 `CanvasText`，按当前元素使用态配色方案解析。
             let init_color = system_colors.canvas_text;
             style.text.color = init_color;
-            style.color_css = None;
-            style.color_system = None;
-            style.color_exact = None;
+            style.set_color_css(None);
+            style.set_color_system(None);
+            style.set_color_exact(None);
             exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(init_color));
         }
         P::FontFamily => style.text.font_family = init.text.font_family,
         P::FontSize => style.text.font_size = env.scaled_root_font_size(),
         P::FontWeight => {
             style.text.font_weight = init.text.font_weight;
-            style.font_weight_exact = None;
+            style.set_font_weight_exact(None);
         }
         P::FontStyle => style.text.font_style = init.text.font_style,
         P::FontStretch => style.text.font_stretch = init.text.font_stretch,
@@ -324,7 +341,7 @@ pub(crate) fn reset_property_to_initial(
         P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
         P::LineHeight => {
             style.text.line_height = init.text.line_height;
-            style.line_height_exact = None;
+            style.set_line_height_exact(None);
         }
         P::LetterSpacing => style.text.letter_spacing = init.text.letter_spacing,
         P::WordSpacing => style.text.word_spacing = init.text.word_spacing,
@@ -337,7 +354,7 @@ pub(crate) fn reset_property_to_initial(
             style.text.text_decoration_color = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -387,7 +404,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.top = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -398,7 +415,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.right = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -409,7 +426,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.bottom = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -420,7 +437,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.left = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -435,7 +452,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.top_left = init.paint.border_radius.top_left;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.top_left = init.paint.border_radius.top_left;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -444,7 +461,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.top_right = init.paint.border_radius.top_right;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.top_right = init.paint.border_radius.top_right;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -453,7 +470,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.bottom_right = init.paint.border_radius.bottom_right;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.bottom_right = init.paint.border_radius.bottom_right;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -462,7 +479,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_radius.bottom_left = init.paint.border_radius.bottom_left;
             if let Some(ref mut y) = style.paint.border_radius_y {
                 y.bottom_left = init.paint.border_radius.bottom_left;
-                if *y == style.paint.border_radius {
+                if **y == style.paint.border_radius {
                     style.paint.border_radius_y = None;
                 }
             }
@@ -471,7 +488,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.outline_color = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
-            if current_color.needs_exact_css_text() {
+            if !is_current && current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
             if let Some(sys) = current_color.system_kind() {
@@ -490,12 +507,17 @@ pub(crate) fn reset_property_to_initial(
         P::Stroke => style.paint.stroke = init.paint.stroke,
         P::StrokeWidth => style.paint.stroke_width = init.paint.stroke_width,
         P::ObjectFit => style.paint.object_fit = init.paint.object_fit,
-        P::ObjectPosition => style.paint.object_position = None,
+        P::ObjectPosition => {
+            style.paint.object_position = None;
+            style.paint.object_position_val = Default::default();
+        }
 
         // --- 稀疏效果 ---
         P::Transform => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transform = None;
+                let e = Arc::make_mut(e);
+                e.transform = None;
+                e.transform_ops = None;
             }
         }
         P::TransformOrigin => {
@@ -545,7 +567,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::TransitionProperty => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transition_property = None;
+                let e = Arc::make_mut(e);
+                e.transition_property = None;
+                e.transition_property_mask = Default::default();
             }
         }
         P::TransitionDuration => {
@@ -555,7 +579,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::TransitionTimingFunction => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transition_timing_function = None;
+                let e = Arc::make_mut(e);
+                e.transition_timing_function = None;
+                e.transition_easing = None;
             }
         }
         P::TransitionDelay => {
@@ -565,19 +591,25 @@ pub(crate) fn reset_property_to_initial(
         }
         P::AnimationName => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_name = None;
+                let e = Arc::make_mut(e);
+                e.animation_name = None;
+                e.builtin_animation = Default::default();
             }
         }
         P::AnimationDuration => {
             if let Some(ref mut e) = style.effects {
                 Arc::make_mut(e).animation_duration = Default::default();
             }
-            style.animation_duration_explicit = false;
-            style.animation_duration_unresolved = None;
+            if let Some(c) = style.cssom.as_deref_mut() {
+                c.animation_duration_explicit = false;
+                c.animation_duration_unresolved = None;
+            }
         }
         P::AnimationTimingFunction => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_timing_function = None;
+                let e = Arc::make_mut(e);
+                e.animation_timing_function = None;
+                e.animation_easing = None;
             }
         }
         P::AnimationDelay => {
@@ -850,10 +882,13 @@ pub(crate) fn apply_border_style_width_zeroing(
     for prop in zeroed_props {
         style.clear_text_override(prop);
     }
-    style.border_width_unzeroed = has_non_default_suppressed.then_some(raw);
+    style.set_border_width_unzeroed(has_non_default_suppressed.then_some(raw));
 }
 
 /// CSS Color Adjust Level 1 强制配色（`forced-colors: active`）used-value 系统色覆盖。
+///
+/// `inherited_only == true`（Pass 2 后代传播求值）仅处理继承色属性与未强制色回溯，
+/// 保持已在主求值中完成的非继承背景、边框、轮廓与盒阴影结果原封不动。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_forced_colors(
     style: &mut ComputedStyle,
@@ -864,6 +899,7 @@ pub(crate) fn apply_forced_colors(
     current_color_props: &BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
+    inherited_only: bool,
 ) {
     // 按 CSS Color Adjust 1：`preserve-parent-color` 仅影响继承而来的 `color`（取父级 used 颜色）
     // 且截断祖先未强制色向下传播，其余全部行为与 `none` 一致（不覆盖显式作者色、背景、边框、轮廓、阴影）。
@@ -877,23 +913,25 @@ pub(crate) fn apply_forced_colors(
     }
     let palette = env.system_colors;
     let color_eval = exact_colors.get(&StandardProperty::Color).copied();
+    let cur_sys = style.color_system();
     let fg_sys = color_eval
         .and_then(EvaluatedColor::system_kind)
-        .or(style.color_system)
+        .or(cur_sys)
         .unwrap_or(CascadeSystemColor::CanvasText);
 
-    if !color_eval.is_some_and(EvaluatedColor::is_system) && style.color_system.is_none() {
-        style.unforced_color = Some((
+    if !color_eval.is_some_and(EvaluatedColor::is_system) && cur_sys.is_none() {
+        let saved = (
             style.text.color,
-            style.color_css.clone(),
-            style.color_system,
-            style.color_exact,
-        ));
+            style.color_css().cloned(),
+            cur_sys,
+            style.color_exact(),
+        );
+        style.set_unforced_color(Some(saved));
         style.text.color = palette.canvas_text;
-        style.color_css = None;
-        style.color_system = Some(CascadeSystemColor::CanvasText);
+        style.set_color_css(None);
+        style.set_color_system(Some(CascadeSystemColor::CanvasText));
         let forced = EvaluatedColor::System(CascadeSystemColor::CanvasText, palette.canvas_text);
-        style.color_exact = Some(forced.to_exact());
+        style.set_color_exact(Some(forced.to_exact()));
         exact_colors.insert(StandardProperty::Color, forced);
         if record_trace && let Some(tr) = traces.get_mut("color") {
             tr.value = forced.to_css_string();
@@ -901,7 +939,7 @@ pub(crate) fn apply_forced_colors(
     } else if color_inherited_from_parent {
         // 中间 `forced-color-adjust: auto` 祖先继承父级已被强制为 `CanvasText` 的 `color` 时，
         // 必须向后代透传 `inherited.unforced_color`，确保任意深度的 `forced-color-adjust: none` 后代取到未强制色。
-        style.unforced_color = inherited.unforced_color.clone();
+        style.set_unforced_color(inherited.unforced_color.clone());
     }
 
     let final_fg_rgba = style.text.color;
@@ -912,72 +950,76 @@ pub(crate) fn apply_forced_colors(
 
     // CSS Color Adjust 1：`background-color` 始终配对系统背景色并保留原始 alpha 通道（含 `alpha == 0` 透明底）；
     // 显式 `currentColor` 不视作系统色关键字，即使 `color` 本身为系统色（如 `LinkText`）也须强制配对背景色，避免前背景同色。
-    let bg_eval = exact_colors
-        .get(&StandardProperty::BackgroundColor)
-        .copied();
-    let bg_is_system = !current_color_props.contains(&StandardProperty::BackgroundColor)
-        && (bg_eval.is_some_and(EvaluatedColor::is_system)
-            || style
-                .system_color_prop(StandardProperty::BackgroundColor)
-                .is_some());
-    if !bg_is_system {
-        let orig_alpha = style.paint.background_color.alpha();
-        let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
-        style.paint.background_color = bg_rgba;
-        style.clear_text_override(StandardProperty::BackgroundColor);
-        style.clear_system_color_prop(StandardProperty::BackgroundColor);
-        style.clear_current_color_expr(StandardProperty::BackgroundColor);
-        let forced = EvaluatedColor::from_rgba8(bg_rgba);
-        exact_colors.insert(StandardProperty::BackgroundColor, forced);
-        if record_trace && let Some(tr) = traces.get_mut("background-color") {
-            tr.value = forced.to_css_string();
+    if !inherited_only {
+        let bg_eval = exact_colors
+            .get(&StandardProperty::BackgroundColor)
+            .copied();
+        let bg_is_system = !current_color_props.contains(&StandardProperty::BackgroundColor)
+            && (bg_eval.is_some_and(EvaluatedColor::is_system)
+                || style
+                    .system_color_prop(StandardProperty::BackgroundColor)
+                    .is_some());
+        if !bg_is_system {
+            let orig_alpha = style.paint.background_color.alpha();
+            let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
+            style.paint.background_color = bg_rgba;
+            style.clear_text_override(StandardProperty::BackgroundColor);
+            style.clear_system_color_prop(StandardProperty::BackgroundColor);
+            style.clear_current_color_expr(StandardProperty::BackgroundColor);
+            let forced = EvaluatedColor::from_rgba8(bg_rgba);
+            exact_colors.insert(StandardProperty::BackgroundColor, forced);
+            if record_trace && let Some(tr) = traces.get_mut("background-color") {
+                tr.value = forced.to_css_string();
+            }
         }
     }
 
     // CSS Color Adjust 1：非背景颜色槽（边框、轮廓、文字装饰）除显式系统色外一律回退为不透明 `currentColor`
     // （同步到最终前景色 `final_fg_rgba` 与 `fg_sys`，不保留作者 alpha，确保透明边框在强制配色下仍可见）。
-    let saved_sys_props = style.system_color_props.clone();
+    let saved_sys_props = style.cssom().and_then(|c| c.system_color_props.clone());
     let has_saved_sys =
         |p: StandardProperty| saved_sys_props.as_ref().is_some_and(|m| m.contains_key(&p));
-    let border_slots = [
-        (
-            StandardProperty::BorderTopColor,
-            &mut style.paint.border_color.top,
-        ),
-        (
-            StandardProperty::BorderRightColor,
-            &mut style.paint.border_color.right,
-        ),
-        (
-            StandardProperty::BorderBottomColor,
-            &mut style.paint.border_color.bottom,
-        ),
-        (
-            StandardProperty::BorderLeftColor,
-            &mut style.paint.border_color.left,
-        ),
-        (
-            StandardProperty::OutlineColor,
-            &mut style.paint.outline_color,
-        ),
-        (
-            StandardProperty::TextDecorationColor,
-            &mut style.text.text_decoration_color,
-        ),
-    ];
     let mut cleared_overrides = Vec::new();
     let mut sys_updates: Vec<(StandardProperty, Option<CascadeSystemColor>)> = Vec::new();
-    for (prop, field) in border_slots {
-        let is_current_color = current_color_props.contains(&prop);
-        match exact_colors.get(&prop).copied() {
-            Some(eval) if !is_current_color && (eval.is_system() || has_saved_sys(prop)) => {}
-            _ => {
-                *field = final_fg_rgba;
-                cleared_overrides.push(prop);
-                sys_updates.push((prop, Some(fg_sys)));
-                exact_colors.insert(prop, final_fg_eval);
-                if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                    tr.value = final_fg_eval.to_css_string();
+    if !inherited_only {
+        let border_slots = [
+            (
+                StandardProperty::BorderTopColor,
+                &mut style.paint.border_color.top,
+            ),
+            (
+                StandardProperty::BorderRightColor,
+                &mut style.paint.border_color.right,
+            ),
+            (
+                StandardProperty::BorderBottomColor,
+                &mut style.paint.border_color.bottom,
+            ),
+            (
+                StandardProperty::BorderLeftColor,
+                &mut style.paint.border_color.left,
+            ),
+            (
+                StandardProperty::OutlineColor,
+                &mut style.paint.outline_color,
+            ),
+            (
+                StandardProperty::TextDecorationColor,
+                &mut style.text.text_decoration_color,
+            ),
+        ];
+        for (prop, field) in border_slots {
+            let is_current_color = current_color_props.contains(&prop);
+            match exact_colors.get(&prop).copied() {
+                Some(eval) if !is_current_color && (eval.is_system() || has_saved_sys(prop)) => {}
+                _ => {
+                    *field = final_fg_rgba;
+                    cleared_overrides.push(prop);
+                    sys_updates.push((prop, Some(fg_sys)));
+                    exact_colors.insert(prop, final_fg_eval);
+                    if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                        tr.value = final_fg_eval.to_css_string();
+                    }
                 }
             }
         }
@@ -1048,7 +1090,7 @@ pub(crate) fn apply_forced_colors(
     }
 
     // `background-image` 在强制配色下（仅当顶层列表包含 `url()` 图层时保留，嵌套函数如 `image-set(url(...))` 置为 `none`）。
-    if let Some(ref bg_img) = style.paint.background_image {
+    if !inherited_only && let Some(ref bg_img) = style.paint.background_image {
         let has_url = tokenize(bg_img).is_ok_and(|toks| {
             let mut depth = 0usize;
             for t in &toks {
@@ -1093,7 +1135,7 @@ pub(crate) fn apply_forced_colors(
     }
 
     // 强制配色下阴影置空。
-    if style.paint.box_shadow.is_some() {
+    if !inherited_only && style.paint.box_shadow.is_some() {
         style.paint.box_shadow = None;
         style.clear_text_override(StandardProperty::BoxShadow);
         style.clear_current_color_expr(StandardProperty::BoxShadow);
@@ -1154,11 +1196,11 @@ pub(crate) fn apply_animation_duration_resolution(
     record_trace: bool,
 ) {
     let timeline_is_single_auto = style
-        .computed_text_overrides
-        .as_ref()
+        .computed_text_overrides()
         .and_then(|m| m.get(&StandardProperty::AnimationTimeline))
         .is_none_or(|v| v.as_ref() == "auto");
-    if !style.animation_duration_explicit {
+    let anim_explicit = style.cssom().is_some_and(|c| c.animation_duration_explicit);
+    if !anim_explicit {
         if timeline_is_single_auto {
             style.clear_text_override(StandardProperty::AnimationDuration);
             if record_trace && let Some(tr) = traces.get_mut("animation-duration") {
@@ -1172,7 +1214,10 @@ pub(crate) fn apply_animation_duration_resolution(
         }
         return;
     }
-    if let Some(raw) = style.animation_duration_unresolved.clone() {
+    let raw_unres = style
+        .cssom()
+        .and_then(|c| c.animation_duration_unresolved.clone());
+    if let Some(raw) = raw_unres {
         let resolved = if timeline_is_single_auto {
             raw.split(", ")
                 .map(|part| if part == "auto" { "0s" } else { part })
@@ -1232,6 +1277,36 @@ pub(crate) fn apply_content_normalization(
     }
 }
 
+/// CSS 初始值：`border-color`、`text-decoration-color` 与 `outline-color` 默认取 `currentColor`。
+pub(crate) fn apply_default_current_color_slots(
+    style: &mut ComputedStyle,
+    resolved_color: EvaluatedColor,
+    is_current: bool,
+) {
+    let cur_rgba = resolved_color.to_rgba8();
+    style.paint.border_color = super::types::BoxEdges::all(cur_rgba);
+    style.text.text_decoration_color = cur_rgba;
+    style.paint.outline_color = cur_rgba;
+    let props = [
+        StandardProperty::BorderTopColor,
+        StandardProperty::BorderRightColor,
+        StandardProperty::BorderBottomColor,
+        StandardProperty::BorderLeftColor,
+        StandardProperty::OutlineColor,
+        StandardProperty::TextDecorationColor,
+    ];
+    if !is_current && let Some(ccss) = style.color_css().cloned() {
+        for p in props {
+            style.set_text_override(p, Arc::clone(&ccss));
+        }
+    }
+    if let Some(sys) = style.color_system() {
+        for p in props {
+            style.set_system_color_prop(p, sys);
+        }
+    }
+}
+
 /// 将全默认值的稀疏块折叠回 `None`，保证 `ComputedStyle` 对等价 CSS 初始值满足结构 `Eq`。
 pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
     if style.grid.as_deref() == Some(&GridTracks::default()) {
@@ -1240,41 +1315,54 @@ pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
     if style.effects.as_deref() == Some(&Effects::default()) {
         style.effects = None;
     }
+    style.collapse_default_cssom();
 }
 
-/// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，
-/// 随后由 `apply_border_style_width_zeroing` 对 `border-style: none|hidden` 侧归零）。
-pub(crate) fn initial_style_from_inherited(
+/// 将父级继承字段、写掩码与祖先传播链写入目标样式（由初态构造与 Pass 2 共用，单源防漂移）。
+fn apply_inherited_fields(
+    style: &mut ComputedStyle,
     inherited: &Inherited,
     dir: CascadeDirection,
-) -> ComputedStyle {
-    let mut style = ComputedStyle::initial();
-    style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
+    is_current: bool,
+) {
     style.props.direction = dir;
     style.text.color = inherited.color;
-    style.color_css = inherited.color_css.clone();
-    style.color_system = inherited.color_system;
-    style.color_exact = inherited.color_exact;
-    style.root_font_size_px.0 = inherited.root_font_size_px;
-    style.root_line_height_px.0 = inherited.root_line_height_px;
-    style.computed_text_overrides = inherited.inherited_text_overrides.clone();
-    style.system_color_props = inherited.inherited_system_colors.clone();
-    style.ancestor_container_fonts.0 = inherited.container_fonts.clone();
-    style.ancestor_style_containers.0 = inherited.ancestor_style_containers.clone();
-    style.ancestor_resolved_containers.0 = inherited.resolved_containers.clone();
-    style.parent_custom_props_snapshot.0 = inherited.custom_props.clone();
-    style.parent_slots_snapshot.0 = inherited.parent_slots.clone();
-    style.has_parent.0 = inherited.from_parent;
+    style.set_color_css(inherited.color_css.clone());
+    style.set_color_system(inherited.color_system);
+    style.set_color_exact(inherited.color_exact);
+    style.set_written_inherited(inherited.written_inherited);
+    let needs_prop_state = inherited.root_font_size_px.is_some()
+        || inherited.root_line_height_px.is_some()
+        || inherited.container_fonts.iter().next().is_some()
+        || inherited.ancestor_style_containers.iter().next().is_some()
+        || inherited.resolved_containers.iter().next().is_some()
+        || (!is_current
+            && (inherited.custom_props.is_some()
+                || inherited.parent_slots.is_some()
+                || inherited.from_parent));
+    if needs_prop_state {
+        let p = style.prop_state_mut();
+        p.root_font_size_px = inherited.root_font_size_px;
+        p.root_line_height_px = inherited.root_line_height_px;
+        p.ancestor_container_fonts = inherited.container_fonts.clone();
+        p.ancestor_style_containers = inherited.ancestor_style_containers.clone();
+        p.ancestor_resolved_containers = inherited.resolved_containers.clone();
+        if !is_current {
+            p.parent_custom_props_snapshot = inherited.custom_props.clone();
+            p.parent_slots_snapshot = inherited.parent_slots.clone();
+            p.has_parent = inherited.from_parent;
+        }
+    }
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;
-    style.font_weight_exact = inherited.font_weight_exact;
+    style.set_font_weight_exact(inherited.font_weight_exact);
     style.text.font_style = inherited.font_style;
     style.text.font_stretch = inherited.font_stretch;
     style.text.font_variant_caps = inherited.font_variant_caps;
     style.text.font_variant_numeric = inherited.font_variant_numeric;
     style.text.line_height = inherited.line_height;
-    style.line_height_exact = inherited.line_height_exact;
+    style.set_line_height_exact(inherited.line_height_exact);
     style.text.letter_spacing = inherited.letter_spacing;
     style.text.word_spacing = inherited.word_spacing;
     style.text.text_align = inherited.text_align;
@@ -1307,9 +1395,88 @@ pub(crate) fn initial_style_from_inherited(
     style.props.user_select = inherited.user_select;
     style.props.font_feature_settings = inherited.font_feature_settings.clone();
     style.props.font_variation_settings = inherited.font_variation_settings.clone();
+}
+
+fn retain_non_inherited_and_merge<V: Clone>(
+    slot: &mut Option<Arc<BTreeMap<StandardProperty, V>>>,
+    from_inherited: Option<&Arc<BTreeMap<StandardProperty, V>>>,
+) {
+    let mut kept: BTreeMap<StandardProperty, V> = slot
+        .as_ref()
+        .map(|map| {
+            map.iter()
+                .filter(|(p, _)| !p.is_inherited())
+                .map(|(&p, v)| (p, v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(inherited_map) = from_inherited {
+        for (&p, v) in inherited_map.as_ref() {
+            kept.insert(p, v.clone());
+        }
+    }
+    *slot = (!kept.is_empty()).then(|| Arc::new(kept));
+}
+
+/// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，
+/// 随后由 `apply_border_style_width_zeroing` 对 `border-style: none|hidden` 侧归零）。
+pub(crate) fn initial_style_from_inherited(
+    inherited: &Inherited,
+    dir: CascadeDirection,
+    is_current: bool,
+) -> ComputedStyle {
+    let mut style = ComputedStyle::initial();
+    style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
+    if inherited.inherited_text_overrides.is_some() {
+        style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
+    }
+    if inherited.inherited_system_colors.is_some() {
+        style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
+    }
+    apply_inherited_fields(&mut style, inherited, dir, is_current);
     if let Some(leg) = inherited.legacy_justify_items {
         style.layout.justify_items = leg.to_align_val();
-        style.legacy_justify_items = Some(leg);
+        style.set_legacy_justify_items(Some(leg));
     }
+    style
+}
+
+/// 由主求值结果构造 Pass 2 初态样式：完整保留全部非继承计算字段与非继承 CSSOM 辅助表，
+/// 仅将继承字段、继承 CSSOM 辅助表与传播状态重置为父级继承初态，确保后代传播样式与主样式在非继承属性上零漂移。
+pub(crate) fn init_pass2_style_from_primary(
+    primary: &ComputedStyle,
+    inherited: &Inherited,
+    dir: CascadeDirection,
+    is_current: bool,
+) -> ComputedStyle {
+    let mut style = primary.clone();
+    style.slots = None;
+    style.custom = None;
+    style.propagation.0 = None;
+    if let Some(cssom) = style.cssom.as_deref_mut() {
+        cssom.inherited_registered = None;
+        cssom.font_size_custom_unscaled = None;
+        cssom.unforced_color = None;
+        cssom.attr_tainted_custom = None;
+        cssom.missing_theme_causes = None;
+        retain_non_inherited_and_merge(
+            &mut cssom.computed_text_overrides,
+            inherited.inherited_text_overrides.as_ref(),
+        );
+        retain_non_inherited_and_merge(
+            &mut cssom.system_color_props,
+            inherited.inherited_system_colors.as_ref(),
+        );
+        retain_non_inherited_and_merge(&mut cssom.current_color_exprs, None);
+    } else {
+        if inherited.inherited_text_overrides.is_some() {
+            style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
+        }
+        if inherited.inherited_system_colors.is_some() {
+            style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
+        }
+    }
+    apply_inherited_fields(&mut style, inherited, dir, is_current);
+    style.collapse_default_cssom();
     style
 }

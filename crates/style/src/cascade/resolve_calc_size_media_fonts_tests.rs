@@ -563,8 +563,8 @@ fn calc_size_computed_serialization_var_inherit_eq_and_interpolate_size() {
         eq_trace.computed_value("width")
     );
     assert_eq!(
-        parent_trace.style.computed_text_overrides,
-        eq_trace.style.computed_text_overrides
+        parent_trace.style.computed_text_overrides(),
+        eq_trace.style.computed_text_overrides()
     );
     let auto_trace = resolve_full(
         "div { width: auto; }",

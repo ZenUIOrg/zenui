@@ -2,6 +2,6 @@ use zenui::prelude::*;
 
 fn main() {
     let _: MountResult<MountPlan> = view! {
-        <view class="dark:hover:focus:active:disabled:bg-accent">"Bad"</view>
+        <view style="width: 100px" style:height={once(px(20.0))} />
     };
 }

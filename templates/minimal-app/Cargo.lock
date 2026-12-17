@@ -2441,6 +2441,7 @@ dependencies = [
  "syn 3.0.10",
  "zenui-css",
  "zenui-style",
+ "zenui-tailwind",
 ]
 
 [[package]]
@@ -2473,6 +2474,7 @@ dependencies = [
  "zenui-core",
  "zenui-presentation",
  "zenui-style",
+ "zenui-tailwind",
  "zenui-view",
 ]
 
@@ -2491,6 +2493,14 @@ name = "zenui-style"
 version = "0.1.0"
 dependencies = [
  "zenui-css",
+]
+
+[[package]]
+name = "zenui-tailwind"
+version = "0.1.0"
+dependencies = [
+ "zenui-css",
+ "zenui-style",
 ]
 
 [[package]]

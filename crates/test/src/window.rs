@@ -392,6 +392,7 @@ impl<'a> TestWindow<'a> {
         .with_buttons(buttons)
         .with_modifiers(modifiers)
         .with_pressure(if buttons.is_empty() { 0.0 } else { 1.0 });
+        let hit = path.as_ref().and_then(zenui::view::HitPath::target);
         if let Some(path) = path {
             input = input.with_hit_path(Some(path));
         }
@@ -401,6 +402,8 @@ impl<'a> TestWindow<'a> {
                 window.activation_id(),
             ));
         }
+        self.app
+            .update_pointer_interaction(self.window_ctx(), kind, hit);
         let report = self.app.runtime_mut().dispatch_pointer(input)?;
         self.app.settle_checked()?;
         Ok(report)

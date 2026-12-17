@@ -380,6 +380,9 @@ fn assign_origins(
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
     origins: &mut HashMap<TaffyNodeId, Point>,
 ) {
+    if layout.is_node_display_none(node) {
+        return;
+    }
     origins.insert(node, origin);
     let Ok(children) = layout.tree.children(node) else {
         return;
@@ -420,6 +423,12 @@ fn measure(
     extents: &mut HashMap<TaffyNodeId, Extent>,
 ) -> Extent {
     let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
+    if layout.is_node_display_none(node) {
+        return Extent {
+            right: origin.x,
+            bottom: origin.y,
+        };
+    }
     let node_layout = layout
         .tree
         .layout(node)
@@ -435,6 +444,9 @@ fn measure(
         .map(|children| children.to_vec())
         .unwrap_or_default();
     for child in children {
+        if layout.is_node_display_none(child) {
+            continue;
+        }
         let child_extent = measure(layout, child, bases, origins, extents);
         // 绝对定位子节点归属它的包含块；只有包含块自己聚合它们。
         if bases.get(&child).is_some_and(|base| *base != node) {
@@ -483,6 +495,9 @@ fn collect_containers(
     shaper: &mut TextShaper,
     containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
 ) {
+    if layout.is_node_display_none(node) {
+        return;
+    }
     if let Some(meta) = layout.meta.get(&node)
         && let (Some(resolved), super::build::Kind::Element(id)) = (meta.resolved, meta.kind)
     {

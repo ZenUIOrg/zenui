@@ -14,18 +14,23 @@
 
 mod build;
 mod caret;
+mod cascade_bridge;
+mod cascade_bridge_conv;
+mod cascade_tree;
 mod conditions;
 mod damage;
 mod error;
 mod interaction;
 mod layout;
 mod motion;
+mod motion_transform;
 mod overlay;
 mod placement;
 mod retained;
 mod scroll;
 mod stacking;
 mod style;
+mod style_interp;
 mod view;
 
 pub use caret::CaretMotion;

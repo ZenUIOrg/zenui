@@ -1,0 +1,1414 @@
+//! `ComputedStyle` → `taffy::Style` + `ResolvedStyle` 零解析类型化桥接层。
+//!
+//! 本模块仅读取 [`ComputedStyle`] 中的紧凑定点/类型化字段，绝不在帧路径解析任何
+//! CSS 字符串。配合 [`WrittenProperties`]、`written_utilities_or_above` 与 [`LegacyWinners`]
+//! 实现 S01 并存期精确叠加：
+//! - 纯新引擎元素（`legacy_winners.is_empty()`）：叠加全部 `out.written`（含祖先继承）；
+//! - 混合过渡元素：先跑既有 `resolve_style`，再按原点序叠加级联结果（旧 `ClassList` 位于
+//!   `utilities` 级，仅级联 `utilities`/`inline`/`!important` 可覆盖同属性旧胜出声明，
+//!   避免 `components` 原点或纯继承反压旧类），同时保留既有黄金基线逐字节零漂移。
+
+use std::sync::Arc;
+
+use taffy::prelude::{
+    Display as TaffyDisplay, FlexDirection, FlexWrap, GridAutoFlow as TaffyGridAutoFlow,
+    LengthPercentage as TaffyLP, Position as TaffyPosition, Style,
+};
+use taffy::style::Direction as TaffyDirection;
+use zenui_presentation::SnapshotElement;
+use zenui_style::cascade::{
+    AspectRatioVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
+    ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
+    GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence, LengthPercentage,
+    ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError, ResolveInput, ResolveOutput,
+    ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal, TextDecorationLineFlags,
+    TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp, TransitionEasing,
+    TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
+};
+use zenui_style::{
+    BorderStyle, Color, ContainerType, Cursor, LetterSpacing, LoopAnimation, ObjectFit,
+    OverflowWrap, PaintTransform, Property, TextAlign, TextDecoration, TextOverflow, TextWrapMode,
+    WordBreak,
+};
+
+use crate::SceneError;
+use crate::layout::calc_tree::CalcArena;
+
+use super::cascade_bridge_conv::{
+    align_content_to_taffy, align_items_to_taffy, align_self_to_taffy, align_x_from_lp,
+    align_y_from_lp, append_legacy_transform_ops, cursor_to_zenui, grid_entry_to_taffy,
+    grid_line_to_taffy, grid_track_size_to_taffy, justify_content_to_taffy, justify_items_to_taffy,
+    justify_self_to_taffy, lp_to_taffy, lpa_to_taffy, overflow_to_zenui, size_to_lpa,
+    size_to_taffy, try_pack_legacy_transform,
+};
+
+use super::cascade_tree::RetainedCascadeTree;
+use super::motion::CascadeTransform;
+use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
+
+/// 一次级联求值并叠加到 `(Style, ResolvedStyle, Cursor)` 的输出。
+pub(super) struct CascadeOverlayResult {
+    /// 已解析的计算样式，供缓存后传递给子元素做 `Inherited::from_parent`。
+    pub(super) computed: ComputedStyle,
+    /// 本节点写入的全部标准物理属性（含祖先继承），用于多行 `TextInput` 等显式声明判定。
+    pub(super) written: WrittenProperties,
+    /// 本节点由高优先级 `revert`/`revert-layer` 回退旧 `utilities` 声明的标准属性掩码。
+    pub(super) reverted_utilities_or_above: WrittenProperties,
+    /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
+    pub(super) cascade_transform: Option<CascadeTransform>,
+}
+
+/// 若级联树处于激活状态，为该元素运行 [`Resolve::run_with_coexistence`] 并叠加到布局/绘制样式上。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_cascade_overlay(
+    cascade: &RetainedCascadeTree,
+    cascade_env: &Environment,
+    element: &SnapshotElement,
+    parent_computed: Option<&ComputedStyle>,
+    has_intrinsic_border: bool,
+    legacy_winners: LegacyWinners,
+    mut legacy_coexistence: LegacyCoexistence,
+    legacy_missing_tokens: Vec<(Property, SceneError)>,
+    calcs: &mut CalcArena,
+    style: &mut Style,
+    resolved: &mut ResolvedStyle,
+    declared_cursor: &mut Option<Cursor>,
+) -> Result<Option<CascadeOverlayResult>, SceneError> {
+    if !cascade.is_active() {
+        if let Some((_, err)) = legacy_missing_tokens.into_iter().next() {
+            return Err(err);
+        }
+        return Ok(None);
+    }
+    let Some(facts) = cascade.facts_for(element.key()) else {
+        if let Some((_, err)) = legacy_missing_tokens.into_iter().next() {
+            return Err(err);
+        }
+        return Ok(None);
+    };
+    let mut inherited = match parent_computed {
+        Some(parent) => Inherited::from_parent(parent),
+        None => Inherited::root(cascade_env),
+    };
+    // 若祖先级联未显式写入 `font-size`，`em` 基准沿用 S01 默认未声明字号（14pt × text_scale）；
+    // 本元素自身的旧 `text-*` 字号通过 `legacy_coexistence` 作为 `Origin::Utilities` 候选参与决胜，
+    // 既避免误把本元素自身旧字号当父级 `font-size: 2em` 基准，又让同元素 `width: 2em` 消费真实胜出字号。
+    if !inherited
+        .written_inherited()
+        .contains(StandardProperty::FontSize)
+    {
+        let default_px = f64::from(ResolvedStyle::initial().font_size())
+            * f64::from(cascade_env.text_scale.to_f32());
+        inherited.font_size = zenui_style::cascade::FixedPx::from_f64_px(default_px);
+    }
+    let mut input = ResolveInput::new(
+        element.style_set(),
+        &facts,
+        &inherited,
+        cascade_env,
+        ThemeGeneration::new(0),
+    );
+    if let Some(parent) = parent_computed {
+        input = input.with_parent_style(parent);
+    }
+    // S01 并存隔离：仍在旧 `StyleList` 通道、未挂载任何新引擎规则表或原始 CSS `style="..."` 的既有元素，
+    // 其类型化 `style:*` 声明仅作用于本元素，由 `Resolve` 单源产出不泄漏的后代传播样式。
+    legacy_coexistence.isolate_typed_inline = !element.styles().is_empty()
+        && !element.style_set().has_compiled_sheets()
+        && !element.style_set().has_raw_inline_decls()
+        && !element.inline_decls().iter().any(|d| d.as_decl().is_some());
+    let out = Resolve::run_with_coexistence(input, legacy_coexistence, element.inline_decls())
+        .map_err(|err| match err {
+            ResolveError::MissingThemeToken { ref name } => {
+                if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
+                    SceneError::MissingStyleToken {
+                        node: element.id(),
+                        token: zenui_style::token::TokenId::Color(token),
+                    }
+                } else {
+                    SceneError::Layout {
+                        message: format!("style cascade failed for node {:?}: {err}", element.id()),
+                    }
+                }
+            }
+            other => SceneError::Layout {
+                message: format!("style cascade failed for node {:?}: {other}", element.id()),
+            },
+        })?;
+
+    // 若高优先级级联声明（`utilities` / `inline` / `!important`）或 `revert`/`revert-layer`
+    // 覆盖了某旧属性对应的全部物理长手，则落败旧声明的缺失主题令牌错误不再触发；否则原样报错。
+    for (prop, err) in legacy_missing_tokens {
+        if !legacy_property_superseded_by_cascade(prop, &out) {
+            return Err(err);
+        }
+    }
+
+    let mut cascade_transform = None;
+    if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
+        cascade_transform = overlay_computed_style(
+            &out,
+            has_intrinsic_border,
+            legacy_winners,
+            calcs,
+            style,
+            resolved,
+            declared_cursor,
+        );
+    }
+    let written = out.written;
+    let reverted_utilities_or_above = out.reverted_utilities_or_above;
+    Ok(Some(CascadeOverlayResult {
+        computed: out.into_descendant_style(),
+        written,
+        reverted_utilities_or_above,
+        cascade_transform,
+    }))
+}
+
+/// 判断旧 `StyleList` 中因缺失主题令牌而延后的属性是否已被级联 `utilities` 以上写入或回退完全覆盖。
+fn legacy_property_superseded_by_cascade(prop: Property, out: &ResolveOutput) -> bool {
+    let targets: &[StandardProperty] = match prop {
+        Property::PaddingX => &[
+            StandardProperty::PaddingLeft,
+            StandardProperty::PaddingRight,
+        ],
+        Property::PaddingY => &[
+            StandardProperty::PaddingTop,
+            StandardProperty::PaddingBottom,
+        ],
+        Property::PaddingTop => &[StandardProperty::PaddingTop],
+        Property::PaddingRight => &[StandardProperty::PaddingRight],
+        Property::PaddingBottom => &[StandardProperty::PaddingBottom],
+        Property::PaddingLeft => &[StandardProperty::PaddingLeft],
+        Property::Gap => &[StandardProperty::RowGap, StandardProperty::ColumnGap],
+        Property::RowGap => &[StandardProperty::RowGap],
+        Property::ColumnGap => &[StandardProperty::ColumnGap],
+        Property::Width => &[StandardProperty::Width],
+        Property::Height => &[StandardProperty::Height],
+        Property::MinWidth => &[StandardProperty::MinWidth],
+        Property::MinHeight => &[StandardProperty::MinHeight],
+        Property::MaxWidth => &[StandardProperty::MaxWidth],
+        Property::MaxHeight => &[StandardProperty::MaxHeight],
+        Property::InsetTop => &[StandardProperty::Top],
+        Property::InsetRight => &[StandardProperty::Right],
+        Property::InsetBottom => &[StandardProperty::Bottom],
+        Property::InsetLeft => &[StandardProperty::Left],
+        Property::GridTemplateColumns => &[StandardProperty::GridTemplateColumns],
+        Property::GridTemplateRows => &[StandardProperty::GridTemplateRows],
+        Property::GridAutoColumns => &[StandardProperty::GridAutoColumns],
+        Property::GridAutoRows => &[StandardProperty::GridAutoRows],
+        Property::Radius => &[
+            StandardProperty::BorderTopLeftRadius,
+            StandardProperty::BorderTopRightRadius,
+            StandardProperty::BorderBottomRightRadius,
+            StandardProperty::BorderBottomLeftRadius,
+        ],
+        Property::ZIndex => &[StandardProperty::ZIndex],
+        Property::ScrollbarWidth => &[StandardProperty::ScrollbarWidth],
+        Property::FontSize => &[StandardProperty::FontSize],
+        Property::FontWeight => &[StandardProperty::FontWeight],
+        Property::LineHeight => &[StandardProperty::LineHeight],
+        Property::LetterSpacing => &[StandardProperty::LetterSpacing],
+        Property::BorderWidth => &[
+            StandardProperty::BorderTopWidth,
+            StandardProperty::BorderRightWidth,
+            StandardProperty::BorderBottomWidth,
+            StandardProperty::BorderLeftWidth,
+        ],
+        Property::BorderTop => &[StandardProperty::BorderTopWidth],
+        Property::BorderRight => &[StandardProperty::BorderRightWidth],
+        Property::BorderBottom => &[StandardProperty::BorderBottomWidth],
+        Property::BorderLeft => &[StandardProperty::BorderLeftWidth],
+        Property::IconStroke => &[StandardProperty::StrokeWidth],
+        Property::OutlineWidth => &[StandardProperty::OutlineWidth],
+        Property::OutlineOffset => &[StandardProperty::OutlineOffset],
+        Property::Background => &[StandardProperty::BackgroundColor],
+        Property::TextColor => &[StandardProperty::Color],
+        Property::BorderColor => &[
+            StandardProperty::BorderTopColor,
+            StandardProperty::BorderRightColor,
+            StandardProperty::BorderBottomColor,
+            StandardProperty::BorderLeftColor,
+        ],
+        Property::OutlineColor => &[StandardProperty::OutlineColor],
+        Property::Shadow => &[StandardProperty::BoxShadow],
+        Property::Opacity => &[StandardProperty::Opacity],
+        Property::Transform => &[StandardProperty::Transform],
+        Property::Transition => &[
+            StandardProperty::TransitionDuration,
+            StandardProperty::TransitionTimingFunction,
+        ],
+        _ => &[],
+    };
+    !targets.is_empty()
+        && targets.iter().all(|&sp| {
+            out.written_utilities_or_above.contains(sp)
+                || out.reverted_utilities_or_above.contains(sp)
+        })
+}
+
+/// 判断属性 `prop` 是否应写入本次叠加（严格对齐 ADR-0074 `base < components < utilities < inline`）：
+/// - 旧 `StyleList` 未在冲突集合中胜出时，只要级联写入（含继承）即生效；
+/// - 旧 `StyleList` 逻辑上属于 `utilities` 原点：当其胜出时，仅级联 `utilities`、`inline` 或 `!important`
+///   （`written_utilities_or_above`）可覆盖旧声明，避免 `css!`（`components`）或纯祖先继承反压旧工具类。
+fn should_apply(
+    out: &ResolveOutput,
+    prop: StandardProperty,
+    legacy_winners: LegacyWinners,
+    legacy_conflicts: &[Property],
+) -> bool {
+    if out.reverted_utilities_or_above.contains(prop) {
+        return true;
+    }
+    if !out.written.contains(prop) {
+        return false;
+    }
+    if legacy_conflicts.is_empty()
+        || legacy_conflicts
+            .iter()
+            .all(|&p| !legacy_winners.contains(p))
+    {
+        return true;
+    }
+    out.written_utilities_or_above.contains(prop)
+}
+
+fn overlay_computed_style(
+    out: &ResolveOutput,
+    has_intrinsic_border: bool,
+    legacy_winners: LegacyWinners,
+    calcs: &mut CalcArena,
+    style: &mut Style,
+    resolved: &mut ResolvedStyle,
+    declared_cursor: &mut Option<Cursor>,
+) -> Option<CascadeTransform> {
+    let computed = &out.style;
+
+    overlay_layout(out, legacy_winners, calcs, style);
+    overlay_borders_and_paint(out, has_intrinsic_border, legacy_winners, style, resolved);
+    overlay_typography(out, legacy_winners, resolved);
+    let cascade_transform =
+        overlay_effects_and_misc(out, legacy_winners, resolved, declared_cursor);
+
+    // 显式容器声明同步到 `ResolvedStyle.container`，驱动 `@container` 第二次布局测量。
+    if should_apply(
+        out,
+        StandardProperty::ContainerType,
+        legacy_winners,
+        &[Property::Container],
+    ) {
+        resolved.container = match computed.props.container_type {
+            ContainerTypeVal::Normal => None,
+            ContainerTypeVal::InlineSize => Some(ContainerType::InlineSize),
+            ContainerTypeVal::Size => Some(ContainerType::Size),
+        };
+    }
+    cascade_transform
+}
+
+fn overlay_layout(
+    out: &ResolveOutput,
+    legacy_winners: LegacyWinners,
+    calcs: &mut CalcArena,
+    style: &mut Style,
+) {
+    let l = &out.style.layout;
+
+    if should_apply(out, StandardProperty::Direction, legacy_winners, &[]) {
+        style.direction = match out.style.props.direction {
+            CascadeDirection::Ltr => TaffyDirection::Ltr,
+            CascadeDirection::Rtl => TaffyDirection::Rtl,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::Display,
+        legacy_winners,
+        &[Property::Display],
+    ) {
+        style.display = match l.display {
+            DisplayVal::None => TaffyDisplay::None,
+            // S01 尚未切换 CSS `block`/`inline` 盒模型默认；`display: var(--missing)` 等 IACVT
+            // 回退至 `DisplayVal::Inline` 时回落到 S01 默认 `Flex`，避免静默泄露 S02 `Block`。
+            DisplayVal::Flex | DisplayVal::InlineFlex | DisplayVal::Inline => TaffyDisplay::Flex,
+            DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
+            DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
+            _ => TaffyDisplay::Block,
+        };
+        // `display: flex` 在 CSS 中默认主轴为 `row`；S01 intrinsic `view` 基底是 `column`，
+        // 当作者显式声明 `display: flex` 且级联与激活的旧声明均未指定 `flex-direction` 时恢复 `row`。
+        if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
+            && !out.written.contains(StandardProperty::FlexDirection)
+            && !legacy_winners.contains(Property::FlexDirection)
+        {
+            style.flex_direction = FlexDirection::Row;
+        }
+    }
+    if should_apply(
+        out,
+        StandardProperty::Position,
+        legacy_winners,
+        &[Property::Position],
+    ) {
+        style.position = match l.position {
+            PositionVal::Absolute | PositionVal::Fixed => TaffyPosition::Absolute,
+            PositionVal::Relative | PositionVal::Sticky => TaffyPosition::Relative,
+            PositionVal::Static => TaffyPosition::Static,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::Top,
+        legacy_winners,
+        &[Property::InsetTop],
+    ) {
+        style.inset.top = lpa_to_taffy(l.insets.top, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::Right,
+        legacy_winners,
+        &[Property::InsetRight],
+    ) {
+        style.inset.right = lpa_to_taffy(l.insets.right, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::Bottom,
+        legacy_winners,
+        &[Property::InsetBottom],
+    ) {
+        style.inset.bottom = lpa_to_taffy(l.insets.bottom, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::Left,
+        legacy_winners,
+        &[Property::InsetLeft],
+    ) {
+        style.inset.left = lpa_to_taffy(l.insets.left, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::Width,
+        legacy_winners,
+        &[Property::Width],
+    ) {
+        style.size.width = size_to_taffy(l.width, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::Height,
+        legacy_winners,
+        &[Property::Height],
+    ) {
+        style.size.height = size_to_taffy(l.height, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::MinWidth,
+        legacy_winners,
+        &[Property::MinWidth],
+    ) {
+        style.min_size.width = size_to_lpa(l.min_width, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::MaxWidth,
+        legacy_winners,
+        &[Property::MaxWidth],
+    ) {
+        style.max_size.width = size_to_lpa(l.max_width, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::MinHeight,
+        legacy_winners,
+        &[Property::MinHeight],
+    ) {
+        style.min_size.height = size_to_lpa(l.min_height, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::MaxHeight,
+        legacy_winners,
+        &[Property::MaxHeight],
+    ) {
+        style.max_size.height = size_to_lpa(l.max_height, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::AspectRatio,
+        legacy_winners,
+        &[Property::AspectRatio],
+    ) {
+        style.aspect_ratio = match l.aspect_ratio {
+            AspectRatioVal::Auto => None,
+            AspectRatioVal::Ratio(n, d) | AspectRatioVal::AutoRatio(n, d) => {
+                let denom = d.to_f32();
+                (denom > 0.0).then_some(n.to_f32() / denom)
+            }
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::PaddingTop,
+        legacy_winners,
+        &[Property::PaddingY, Property::PaddingTop],
+    ) {
+        style.padding.top = lp_to_taffy(l.padding.top, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::PaddingRight,
+        legacy_winners,
+        &[Property::PaddingX, Property::PaddingRight],
+    ) {
+        style.padding.right = lp_to_taffy(l.padding.right, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::PaddingBottom,
+        legacy_winners,
+        &[Property::PaddingY, Property::PaddingBottom],
+    ) {
+        style.padding.bottom = lp_to_taffy(l.padding.bottom, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::PaddingLeft,
+        legacy_winners,
+        &[Property::PaddingX, Property::PaddingLeft],
+    ) {
+        style.padding.left = lp_to_taffy(l.padding.left, calcs);
+    }
+    if should_apply(out, StandardProperty::MarginTop, legacy_winners, &[]) {
+        style.margin.top = lpa_to_taffy(l.margin.top, calcs);
+    }
+    if should_apply(out, StandardProperty::MarginRight, legacy_winners, &[]) {
+        style.margin.right = lpa_to_taffy(l.margin.right, calcs);
+    }
+    if should_apply(out, StandardProperty::MarginBottom, legacy_winners, &[]) {
+        style.margin.bottom = lpa_to_taffy(l.margin.bottom, calcs);
+    }
+    if should_apply(out, StandardProperty::MarginLeft, legacy_winners, &[]) {
+        style.margin.left = lpa_to_taffy(l.margin.left, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::FlexDirection,
+        legacy_winners,
+        &[Property::FlexDirection],
+    ) {
+        style.flex_direction = match l.flex_direction {
+            FlexDirectionVal::Row => FlexDirection::Row,
+            FlexDirectionVal::RowReverse => FlexDirection::RowReverse,
+            FlexDirectionVal::Column => FlexDirection::Column,
+            FlexDirectionVal::ColumnReverse => FlexDirection::ColumnReverse,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::FlexWrap,
+        legacy_winners,
+        &[Property::FlexWrap],
+    ) {
+        style.flex_wrap = match l.flex_wrap {
+            FlexWrapVal::Nowrap => FlexWrap::NoWrap,
+            FlexWrapVal::Wrap => FlexWrap::Wrap,
+            FlexWrapVal::WrapReverse => FlexWrap::WrapReverse,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::FlexGrow,
+        legacy_winners,
+        &[Property::FlexGrow],
+    ) {
+        style.flex_grow = l.flex_grow.to_f32().max(0.0);
+    }
+    if should_apply(
+        out,
+        StandardProperty::FlexShrink,
+        legacy_winners,
+        &[Property::FlexShrink, Property::FlexGrow],
+    ) {
+        style.flex_shrink = l.flex_shrink.to_f32().max(0.0);
+    }
+    if should_apply(
+        out,
+        StandardProperty::FlexBasis,
+        legacy_winners,
+        &[Property::FlexGrow],
+    ) {
+        style.flex_basis = size_to_taffy(l.flex_basis, calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::AlignItems,
+        legacy_winners,
+        &[Property::AlignItems],
+    ) {
+        style.align_items = align_items_to_taffy(l.align_items);
+    }
+    if should_apply(
+        out,
+        StandardProperty::AlignSelf,
+        legacy_winners,
+        &[Property::AlignSelf],
+    ) {
+        style.align_self = align_self_to_taffy(l.align_self);
+    }
+    if should_apply(out, StandardProperty::AlignContent, legacy_winners, &[]) {
+        style.align_content = align_content_to_taffy(l.align_content);
+    }
+    if should_apply(
+        out,
+        StandardProperty::JustifyContent,
+        legacy_winners,
+        &[Property::JustifyContent],
+    ) {
+        style.justify_content = justify_content_to_taffy(l.justify_content);
+    }
+    if should_apply(out, StandardProperty::JustifyItems, legacy_winners, &[]) {
+        style.justify_items = justify_items_to_taffy(l.justify_items);
+    }
+    if should_apply(out, StandardProperty::JustifySelf, legacy_winners, &[]) {
+        style.justify_self = justify_self_to_taffy(l.justify_self);
+    }
+    if should_apply(
+        out,
+        StandardProperty::RowGap,
+        legacy_winners,
+        &[Property::Gap, Property::RowGap],
+    ) {
+        style.gap.height = lp_to_taffy(l.row_gap.to_length_percentage(), calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::ColumnGap,
+        legacy_winners,
+        &[Property::Gap, Property::ColumnGap],
+    ) {
+        style.gap.width = lp_to_taffy(l.column_gap.to_length_percentage(), calcs);
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridAutoFlow,
+        legacy_winners,
+        &[Property::GridAutoFlow],
+    ) {
+        style.grid_auto_flow = match l.grid_auto_flow {
+            GridAutoFlowVal::Row => TaffyGridAutoFlow::Row,
+            GridAutoFlowVal::Column => TaffyGridAutoFlow::Column,
+            GridAutoFlowVal::RowDense => TaffyGridAutoFlow::RowDense,
+            GridAutoFlowVal::ColumnDense => TaffyGridAutoFlow::ColumnDense,
+        };
+    }
+    let grid = out.style.grid.as_deref();
+    if should_apply(
+        out,
+        StandardProperty::GridTemplateColumns,
+        legacy_winners,
+        &[Property::GridTemplateColumns],
+    ) {
+        style.grid_template_columns = grid
+            .and_then(|g| g.template_columns_typed.as_deref())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| grid_entry_to_taffy(e, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridTemplateRows,
+        legacy_winners,
+        &[Property::GridTemplateRows],
+    ) {
+        style.grid_template_rows = grid
+            .and_then(|g| g.template_rows_typed.as_deref())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| grid_entry_to_taffy(e, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridAutoColumns,
+        legacy_winners,
+        &[Property::GridAutoColumns],
+    ) {
+        style.grid_auto_columns = grid
+            .and_then(|g| g.auto_columns_typed.as_deref())
+            .map(|tracks| {
+                tracks
+                    .iter()
+                    .map(|t| grid_track_size_to_taffy(*t, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridAutoRows,
+        legacy_winners,
+        &[Property::GridAutoRows],
+    ) {
+        style.grid_auto_rows = grid
+            .and_then(|g| g.auto_rows_typed.as_deref())
+            .map(|tracks| {
+                tracks
+                    .iter()
+                    .map(|t| grid_track_size_to_taffy(*t, calcs))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridColumnStart,
+        legacy_winners,
+        &[Property::GridColumn],
+    ) {
+        style.grid_column.start =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_start_typed));
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridColumnEnd,
+        legacy_winners,
+        &[Property::GridColumn],
+    ) {
+        style.grid_column.end =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_end_typed));
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridRowStart,
+        legacy_winners,
+        &[Property::GridRow],
+    ) {
+        style.grid_row.start =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_start_typed));
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridRowEnd,
+        legacy_winners,
+        &[Property::GridRow],
+    ) {
+        style.grid_row.end =
+            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_end_typed));
+    }
+}
+
+fn overlay_borders_and_paint(
+    out: &ResolveOutput,
+    has_intrinsic_border: bool,
+    legacy_winners: LegacyWinners,
+    style: &mut Style,
+    resolved: &mut ResolvedStyle,
+) {
+    let l = &out.style.layout;
+    let p = &out.style.paint;
+
+    if should_apply(
+        out,
+        StandardProperty::BackgroundColor,
+        legacy_winners,
+        &[Property::Background],
+    ) {
+        resolved.background = Some(Color::Literal(p.background_color.0));
+    }
+    let color_applies = should_apply(
+        out,
+        StandardProperty::Color,
+        legacy_winners,
+        &[Property::TextColor],
+    );
+    if color_applies {
+        resolved.text_color = Some(Color::Literal(out.style.text.color.0));
+    }
+
+    let bt_w = should_apply(
+        out,
+        StandardProperty::BorderTopWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderTop],
+    );
+    let bt_s = should_apply(
+        out,
+        StandardProperty::BorderTopStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderTop,
+        ],
+    );
+    let br_w = should_apply(
+        out,
+        StandardProperty::BorderRightWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderRight],
+    );
+    let br_s = should_apply(
+        out,
+        StandardProperty::BorderRightStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderRight,
+        ],
+    );
+    let bb_w = should_apply(
+        out,
+        StandardProperty::BorderBottomWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderBottom],
+    );
+    let bb_s = should_apply(
+        out,
+        StandardProperty::BorderBottomStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderBottom,
+        ],
+    );
+    let bl_w = should_apply(
+        out,
+        StandardProperty::BorderLeftWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderLeft],
+    );
+    let bl_s = should_apply(
+        out,
+        StandardProperty::BorderLeftStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderLeft,
+        ],
+    );
+    let any_border_style = bt_s || br_s || bb_s || bl_s;
+    let any_legacy_border_w = legacy_winners.contains(Property::BorderWidth)
+        || legacy_winners.contains(Property::BorderTop)
+        || legacy_winners.contains(Property::BorderRight)
+        || legacy_winners.contains(Property::BorderBottom)
+        || legacy_winners.contains(Property::BorderLeft);
+    let apply_side_width =
+        |w_ok: bool, s_ok: bool, side_style: BorderStyleVal, legacy_side: Property| -> bool {
+            let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
+            let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
+                || legacy_winners.contains(legacy_side);
+            w_ok || (s_ok && (suppressed || (!legacy_has_w && !any_legacy_border_w)))
+        };
+    if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
+        let v = l.border_width.top.to_f32_px().max(0.0);
+        style.border.top = TaffyLP::length(v);
+        resolved.border_widths[0] = Some(v);
+    }
+    if apply_side_width(br_w, br_s, p.border_style.right, Property::BorderRight) {
+        let v = l.border_width.right.to_f32_px().max(0.0);
+        style.border.right = TaffyLP::length(v);
+        resolved.border_widths[1] = Some(v);
+    }
+    if apply_side_width(bb_w, bb_s, p.border_style.bottom, Property::BorderBottom) {
+        let v = l.border_width.bottom.to_f32_px().max(0.0);
+        style.border.bottom = TaffyLP::length(v);
+        resolved.border_widths[2] = Some(v);
+    }
+    if apply_side_width(bl_w, bl_s, p.border_style.left, Property::BorderLeft) {
+        let v = l.border_width.left.to_f32_px().max(0.0);
+        style.border.left = TaffyLP::length(v);
+        resolved.border_widths[3] = Some(v);
+    }
+    if any_border_style {
+        let visible = [
+            p.border_style.top,
+            p.border_style.right,
+            p.border_style.bottom,
+            p.border_style.left,
+        ]
+        .into_iter()
+        .any(|bs| !matches!(bs, BorderStyleVal::None | BorderStyleVal::Hidden));
+        resolved.border_style = if visible {
+            BorderStyle::Solid
+        } else {
+            BorderStyle::None
+        };
+    }
+
+    let mut border_color_applied = false;
+    if should_apply(
+        out,
+        StandardProperty::BorderTopColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    ) {
+        resolved.border_color = Some(Color::Literal(p.border_color.top.0));
+        border_color_applied = true;
+    } else if should_apply(
+        out,
+        StandardProperty::BorderRightColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    ) {
+        resolved.border_color = Some(Color::Literal(p.border_color.right.0));
+        border_color_applied = true;
+    } else if should_apply(
+        out,
+        StandardProperty::BorderBottomColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    ) {
+        resolved.border_color = Some(Color::Literal(p.border_color.bottom.0));
+        border_color_applied = true;
+    } else if should_apply(
+        out,
+        StandardProperty::BorderLeftColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    ) {
+        resolved.border_color = Some(Color::Literal(p.border_color.left.0));
+        border_color_applied = true;
+    }
+    // CSS 初始 `border-color` 为 `currentColor`：级联驱动了可见边框或前景 `color` 且未声明
+    // 显式边框色（旧类亦无显式 `BorderColor`）时，将计算出的 `currentColor` 落入 `border_color`，
+    // 同时按 `paint_border` 规则计入内建控件默认 1px 边框，防止绘制层回落到旧默认 `palette.border`。
+    let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
+    if !border_color_applied
+        && !legacy_winners.contains(Property::BorderColor)
+        && resolved.border_style != BorderStyle::None
+        && resolved
+            .border_widths
+            .iter()
+            .any(|w| w.unwrap_or(default_border_w) > 0.0)
+        && (any_border_style || bt_w || br_w || bb_w || bl_w || color_applies)
+    {
+        resolved.border_color = Some(Color::Literal(p.border_color.top.0));
+    }
+
+    if should_apply(
+        out,
+        StandardProperty::BorderTopLeftRadius,
+        legacy_winners,
+        &[Property::Radius],
+    ) || should_apply(
+        out,
+        StandardProperty::BorderTopRightRadius,
+        legacy_winners,
+        &[Property::Radius],
+    ) || should_apply(
+        out,
+        StandardProperty::BorderBottomRightRadius,
+        legacy_winners,
+        &[Property::Radius],
+    ) || should_apply(
+        out,
+        StandardProperty::BorderBottomLeftRadius,
+        legacy_winners,
+        &[Property::Radius],
+    ) {
+        // `CapabilityMatrix::CURRENT` 仅接受统一圆角，直接按 `top_left` 保留定长、胶囊或百分比/`calc()`。
+        match p.border_radius.top_left {
+            LengthPercentage::Px(px) => {
+                let v = px.to_f32_px().max(0.0);
+                if v >= 9999.0 {
+                    resolved.radius_full = true;
+                    resolved.radius = 0.0;
+                    resolved.radius_lp = None;
+                } else {
+                    resolved.radius_full = false;
+                    resolved.radius = v;
+                    resolved.radius_lp = None;
+                }
+            }
+            other => {
+                resolved.radius_full = false;
+                resolved.radius = 0.0;
+                resolved.radius_lp = Some(other);
+            }
+        }
+    }
+
+    // CSS `outline-style: none|hidden` 抑制轮廓绘制，即使 `outline-width` 非零；
+    // 仅声明可见 `outline-style: solid` 而未写 `outline-width` 时不得用 CSS 初始 `3px` 覆写旧 `outline-*` 宽度。
+    let outline_s = should_apply(
+        out,
+        StandardProperty::OutlineStyle,
+        legacy_winners,
+        &[Property::OutlineWidth],
+    );
+    let outline_w = should_apply(
+        out,
+        StandardProperty::OutlineWidth,
+        legacy_winners,
+        &[Property::OutlineWidth],
+    );
+    if outline_s || outline_w {
+        let suppressed = matches!(
+            p.outline_style,
+            BorderStyleVal::None | BorderStyleVal::Hidden
+        );
+        if suppressed && outline_s {
+            resolved.outline_width = 0.0;
+        } else if outline_w {
+            let active =
+                !suppressed || (legacy_winners.contains(Property::OutlineWidth) && !outline_s);
+            resolved.outline_width = if active {
+                p.outline_width.to_f32_px().max(0.0)
+            } else {
+                0.0
+            };
+        } else if !legacy_winners.contains(Property::OutlineWidth) {
+            resolved.outline_width = p.outline_width.to_f32_px().max(0.0);
+        }
+    }
+    if should_apply(
+        out,
+        StandardProperty::OutlineColor,
+        legacy_winners,
+        &[Property::OutlineColor],
+    ) {
+        resolved.outline_color = Some(Color::Literal(p.outline_color.0));
+    } else if !legacy_winners.contains(Property::OutlineColor)
+        && resolved.outline_width > 0.0
+        && (outline_s || outline_w || color_applies)
+    {
+        // CSS 初始 `outline-color` 为 `currentColor`：级联驱动了可见轮廓或前景 `color` 且未显式
+        // 声明轮廓色时落入计算 `currentColor`，防止绘制层回落到旧默认 `palette.ring`。
+        resolved.outline_color = Some(Color::Literal(p.outline_color.0));
+    }
+    if should_apply(
+        out,
+        StandardProperty::OutlineOffset,
+        legacy_winners,
+        &[Property::OutlineOffset],
+    ) {
+        resolved.outline_offset = p.outline_offset.to_f32_px();
+    }
+    if should_apply(
+        out,
+        StandardProperty::Opacity,
+        legacy_winners,
+        &[Property::Opacity],
+    ) {
+        resolved.opacity = p.opacity.to_f32().clamp(0.0, 1.0);
+    }
+    if should_apply(
+        out,
+        StandardProperty::ZIndex,
+        legacy_winners,
+        &[Property::ZIndex],
+    ) {
+        resolved.z_index = match l.z_index {
+            ZIndexVal::Auto => None,
+            ZIndexVal::Integer(n) => Some(n),
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::OverflowX,
+        legacy_winners,
+        &[Property::OverflowX],
+    ) {
+        resolved.overflow_x = overflow_to_zenui(l.overflow_x);
+    }
+    if should_apply(
+        out,
+        StandardProperty::OverflowY,
+        legacy_winners,
+        &[Property::OverflowY],
+    ) {
+        resolved.overflow_y = overflow_to_zenui(l.overflow_y);
+    }
+    if should_apply(
+        out,
+        StandardProperty::ScrollbarWidth,
+        legacy_winners,
+        &[Property::ScrollbarWidth],
+    ) {
+        resolved.scrollbar_width = match out.style.props.scrollbar_width {
+            ScrollbarWidthVal::Auto => None,
+            ScrollbarWidthVal::Thin => Some(6.0),
+            ScrollbarWidthVal::None => Some(0.0),
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::BoxShadow,
+        legacy_winners,
+        &[Property::Shadow],
+    ) {
+        resolved.shadow = p.box_shadow.as_deref().and_then(|layers| {
+            layers.iter().find(|layer| !layer.inset).map(|layer| {
+                Shadow::new(
+                    layer.offset_x.to_f32_px(),
+                    layer.offset_y.to_f32_px(),
+                    layer.blur_radius.to_f32_px().max(0.0),
+                    layer.spread_radius.to_f32_px(),
+                    layer.color.0,
+                )
+            })
+        });
+    }
+    if should_apply(
+        out,
+        StandardProperty::StrokeWidth,
+        legacy_winners,
+        &[Property::IconStroke],
+    ) {
+        resolved.icon_stroke = p.stroke_width.resolve_px(24.0).max(0.0);
+    }
+    if should_apply(
+        out,
+        StandardProperty::ObjectFit,
+        legacy_winners,
+        &[Property::ObjectFit],
+    ) {
+        resolved.object_fit = match p.object_fit {
+            ObjectFitVal::Contain => ObjectFit::Contain,
+            ObjectFitVal::Cover => ObjectFit::Cover,
+            ObjectFitVal::Fill => ObjectFit::Fill,
+            ObjectFitVal::None => ObjectFit::None,
+            ObjectFitVal::ScaleDown => ObjectFit::ScaleDown,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::ObjectPosition,
+        legacy_winners,
+        &[Property::ObjectPositionX, Property::ObjectPositionY],
+    ) {
+        let pos = p.object_position_val;
+        resolved.image_align_x = align_x_from_lp(pos.x);
+        resolved.image_align_y = align_y_from_lp(pos.y);
+    }
+}
+
+fn overlay_typography(
+    out: &ResolveOutput,
+    legacy_winners: LegacyWinners,
+    resolved: &mut ResolvedStyle,
+) {
+    let t = &out.style.text;
+    // `Resolve` 已将 `env.text_scale` 应用于 `font_size`，此处直接使用，绝不二次缩放。
+    if should_apply(
+        out,
+        StandardProperty::FontSize,
+        legacy_winners,
+        &[Property::FontSize],
+    ) {
+        resolved.text.size = t.font_size.to_f32_px().max(0.0);
+    }
+    if should_apply(
+        out,
+        StandardProperty::FontWeight,
+        legacy_winners,
+        &[Property::FontWeight],
+    ) {
+        resolved.text.weight = t.font_weight;
+    }
+    if should_apply(
+        out,
+        StandardProperty::LineHeight,
+        legacy_winners,
+        &[Property::LineHeight],
+    ) {
+        resolved.text.line_height = match t.line_height {
+            ComputedLineHeight::Normal => 1.35,
+            ComputedLineHeight::Number(n) => n.to_f32().max(0.0),
+            ComputedLineHeight::Px(px) => {
+                if resolved.text.size > 0.0 {
+                    (px.to_f32_px() / resolved.text.size).max(0.0)
+                } else {
+                    0.0
+                }
+            }
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::LetterSpacing,
+        legacy_winners,
+        &[Property::LetterSpacing],
+    ) {
+        resolved.text.letter_spacing = match t.letter_spacing {
+            SpacingVal::Normal => LetterSpacing::from_fixed(0),
+            SpacingVal::Px(px) => {
+                let em = px.to_f32_px() / resolved.text.size.max(1.0);
+                let fixed = (em * 64.0)
+                    .round()
+                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                    as i16;
+                LetterSpacing::from_fixed(fixed)
+            }
+            SpacingVal::Percent(pct) => {
+                let fixed = (pct.to_f32_ratio() * 64.0)
+                    .round()
+                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                    as i16;
+                LetterSpacing::from_fixed(fixed)
+            }
+            SpacingVal::Calc(lp) => {
+                let px = lp.resolve_px(resolved.text.size.max(1.0));
+                let em = px / resolved.text.size.max(1.0);
+                let fixed = (em * 64.0)
+                    .round()
+                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                    as i16;
+                LetterSpacing::from_fixed(fixed)
+            }
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::TextAlign,
+        legacy_winners,
+        &[Property::TextAlign],
+    ) {
+        let dir = out.style.props.direction;
+        resolved.text.align = match t.text_align {
+            TextAlignVal::Start | TextAlignVal::Justify => match dir {
+                CascadeDirection::Ltr => TextAlign::Left,
+                CascadeDirection::Rtl => TextAlign::Right,
+            },
+            TextAlignVal::End => match dir {
+                CascadeDirection::Ltr => TextAlign::Right,
+                CascadeDirection::Rtl => TextAlign::Left,
+            },
+            TextAlignVal::Left => TextAlign::Left,
+            TextAlignVal::Right => TextAlign::Right,
+            TextAlignVal::Center => TextAlign::Center,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::TextDecorationLine,
+        legacy_winners,
+        &[Property::TextDecoration],
+    ) {
+        resolved.text.decoration = if t
+            .text_decoration_line
+            .contains(TextDecorationLineFlags::UNDERLINE)
+        {
+            TextDecoration::Underline
+        } else if t
+            .text_decoration_line
+            .contains(TextDecorationLineFlags::LINE_THROUGH)
+        {
+            TextDecoration::LineThrough
+        } else {
+            TextDecoration::None
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::TextOverflow,
+        legacy_winners,
+        &[Property::TextOverflow],
+    ) {
+        resolved.text.text_overflow = match t.text_overflow {
+            TextOverflowVal::Clip => TextOverflow::Clip,
+            TextOverflowVal::Ellipsis => TextOverflow::Ellipsis,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::TextWrapMode,
+        legacy_winners,
+        &[Property::TextWrap],
+    ) {
+        resolved.text.text_wrap = match t.text_wrap_mode {
+            TextWrapModeVal::Wrap => TextWrapMode::Wrap,
+            TextWrapModeVal::Nowrap => TextWrapMode::NoWrap,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::WordBreak,
+        legacy_winners,
+        &[Property::WordBreak],
+    ) {
+        resolved.text.word_break = match t.word_break {
+            WordBreakVal::Normal | WordBreakVal::AutoPhrase => WordBreak::Normal,
+            WordBreakVal::BreakAll => WordBreak::BreakAll,
+            WordBreakVal::KeepAll => WordBreak::KeepAll,
+        };
+    }
+    if should_apply(
+        out,
+        StandardProperty::OverflowWrap,
+        legacy_winners,
+        &[Property::OverflowWrap],
+    ) {
+        resolved.text.overflow_wrap = match t.overflow_wrap {
+            OverflowWrapVal::Normal => OverflowWrap::Normal,
+            OverflowWrapVal::BreakWord => OverflowWrap::BreakWord,
+            OverflowWrapVal::Anywhere => OverflowWrap::Anywhere,
+        };
+    }
+}
+
+fn overlay_effects_and_misc(
+    out: &ResolveOutput,
+    legacy_winners: LegacyWinners,
+    resolved: &mut ResolvedStyle,
+    declared_cursor: &mut Option<Cursor>,
+) -> Option<CascadeTransform> {
+    if should_apply(
+        out,
+        StandardProperty::Cursor,
+        legacy_winners,
+        &[Property::Cursor],
+    ) {
+        *declared_cursor = cursor_to_zenui(out.style.props.cursor);
+    }
+    let effects = out.style.effects.as_deref();
+    let mut cascade_transform = None;
+    let apply_tr = should_apply(
+        out,
+        StandardProperty::Transform,
+        legacy_winners,
+        &[Property::Transform],
+    );
+    let apply_tl = should_apply(out, StandardProperty::Translate, legacy_winners, &[]);
+    let apply_rt = should_apply(out, StandardProperty::Rotate, legacy_winners, &[]);
+    let apply_sc = should_apply(out, StandardProperty::Scale, legacy_winners, &[]);
+    if apply_tr || apply_tl || apply_rt || apply_sc {
+        // CSS Transforms 2 组合顺序：`translate` → `rotate` → `scale` → `transform` 声明列。
+        // 若级联仅声明独立长手（`translate`/`rotate`/`scale`）而未覆盖 `transform`，保留旧类 `resolved.transform` 作为末尾阶段。
+        let mut ops: Vec<Transform2dOp> = Vec::new();
+        if let Some(effects) = effects {
+            if apply_tl && let Some((lx, ly)) = effects.translate {
+                ops.push(Transform2dOp::Translate(lx, ly));
+            }
+            if apply_rt && let Some(deg) = effects.rotate {
+                ops.push(Transform2dOp::Rotate(deg));
+            }
+            if apply_sc && let Some((fx, fy)) = effects.scale {
+                ops.push(Transform2dOp::Scale(fx, fy));
+            }
+            if apply_tr && let Some(list) = effects.transform_ops.as_deref() {
+                ops.extend_from_slice(list);
+            }
+        }
+        if !apply_tr && !resolved.transform.is_identity() {
+            append_legacy_transform_ops(resolved.transform, &mut ops);
+        }
+        if ops.is_empty() {
+            resolved.transform = PaintTransform::IDENTITY;
+        } else {
+            resolved.transform =
+                try_pack_legacy_transform(&ops).unwrap_or(PaintTransform::IDENTITY);
+            cascade_transform = Some(CascadeTransform::new(Arc::from(ops.into_boxed_slice())));
+        }
+    }
+    let apply_dur = should_apply(
+        out,
+        StandardProperty::TransitionDuration,
+        legacy_winners,
+        &[Property::Transition],
+    );
+    let apply_tf = should_apply(
+        out,
+        StandardProperty::TransitionTimingFunction,
+        legacy_winners,
+        &[Property::Transition],
+    );
+    let apply_prop = should_apply(
+        out,
+        StandardProperty::TransitionProperty,
+        legacy_winners,
+        &[Property::Transition],
+    );
+    if apply_dur || apply_tf || apply_prop {
+        let prev = resolved.transition;
+        let duration_ms = if apply_dur {
+            effects.map_or(0, |e| e.transition_duration.millis().max(0) as u32)
+        } else {
+            prev.map_or(0, PaintTransition::duration_millis)
+        };
+        let mask = if apply_prop {
+            effects.map_or(TransitionPropertyMask::ALL, |e| e.transition_property_mask)
+        } else {
+            prev.map_or(TransitionPropertyMask::ALL, PaintTransition::properties)
+        };
+        let easing = if apply_tf {
+            effects
+                .and_then(|e| e.transition_easing)
+                .unwrap_or(TransitionEasing::EASE)
+        } else {
+            prev.map_or(TransitionEasing::EASE, PaintTransition::to_exact_easing)
+        };
+        if duration_ms > 0 && mask != TransitionPropertyMask::NONE {
+            resolved.transition = Some(PaintTransition::from_cascade(duration_ms, easing, mask));
+        } else {
+            resolved.transition = None;
+        }
+    }
+    let apply_anim_name = should_apply(
+        out,
+        StandardProperty::AnimationName,
+        legacy_winners,
+        &[Property::Animation],
+    );
+    let apply_anim_dur = should_apply(
+        out,
+        StandardProperty::AnimationDuration,
+        legacy_winners,
+        &[Property::Animation],
+    );
+    let apply_anim_tf = should_apply(
+        out,
+        StandardProperty::AnimationTimingFunction,
+        legacy_winners,
+        &[Property::Animation],
+    );
+    if apply_anim_name {
+        resolved.animation =
+            match effects.map_or(BuiltinAnimationVal::None, |e| e.builtin_animation) {
+                BuiltinAnimationVal::None => LoopAnimation::None,
+                BuiltinAnimationVal::Spin => LoopAnimation::Spin,
+                BuiltinAnimationVal::Pulse => LoopAnimation::Pulse,
+            };
+        if !resolved.animation.is_running() {
+            resolved.loop_period_ms = None;
+            resolved.loop_easing = None;
+        }
+    }
+    if resolved.animation.is_running() {
+        if apply_anim_dur {
+            resolved.loop_period_ms =
+                Some(effects.map_or(0, |e| e.animation_duration.millis().max(0) as u32));
+            // 仅覆盖周期而未覆写缓动函数时保留旧内建动画的默认缓动曲线（spin=linear, pulse=ease-in-out）。
+            if !apply_anim_tf && resolved.loop_easing.is_none() {
+                resolved.loop_easing = Some(match resolved.animation {
+                    LoopAnimation::Spin => TransitionEasing::LINEAR,
+                    LoopAnimation::Pulse => TransitionEasing::EASE_IN_OUT,
+                    LoopAnimation::None => TransitionEasing::EASE,
+                });
+            }
+        }
+        if apply_anim_tf {
+            resolved.loop_easing = Some(
+                effects
+                    .and_then(|e| e.animation_easing)
+                    .unwrap_or(TransitionEasing::EASE),
+            );
+        }
+    }
+    cascade_transform
+}

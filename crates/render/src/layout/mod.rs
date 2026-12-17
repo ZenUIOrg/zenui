@@ -3,7 +3,10 @@
 //! 场景构建把快照元素映射成 Taffy 树；本模块只放与布局引擎交互的默认样式、
 //! 约束与测量，不持有快照、文本缓存或场景状态。
 
+pub(crate) mod calc_tree;
 pub(crate) mod geometry;
+
+use self::calc_tree::CalcArena;
 
 use taffy::prelude::{
     AlignItems, Display, FlexDirection, JustifyContent, Style, auto, length, zero,
@@ -26,16 +29,18 @@ pub(crate) fn measure_leaf(
     inputs: LayoutInput,
     context: Option<&mut TextContext>,
     style: &Style,
+    calcs: &CalcArena,
 ) -> LayoutOutput {
+    let resolve_calc = |val: *const (), basis: f32| calcs.resolve(val, basis);
     let Some(context) = context else {
-        return compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| TaffySize::ZERO);
+        return compute_leaf_layout(inputs, style, resolve_calc, |_, _| TaffySize::ZERO);
     };
     let padding = style
         .padding
-        .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0);
+        .resolve_or_zero(inputs.parent_size.width, resolve_calc);
     let border = style
         .border
-        .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0);
+        .resolve_or_zero(inputs.parent_size.width, resolve_calc);
     // Taffy 的 known dimension 是 border box；文本按 content box 断行，
     // 否则带 padding 的文本（如 text-input）会按更宽的盒子测量，
     // 却在更窄的内容盒里绘制，行数和高度都对不上。
@@ -55,7 +60,7 @@ pub(crate) fn measure_leaf(
     };
     let (size, baseline) =
         shaper.measure(&context.text, known, inputs.available_space, context.style);
-    let mut output = compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| size);
+    let mut output = compute_leaf_layout(inputs, style, resolve_calc, |_, _| size);
     output.baselines = Baselines::from_first(Some(baseline + padding.top + border.top));
     output
 }

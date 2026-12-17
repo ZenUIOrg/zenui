@@ -1,21 +1,20 @@
 //! 自定义属性延迟求值（`color-scheme`/`font-size`/`line-height`）、间接循环消解、脏集重算与主题回退展开。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize, trim_css_ascii_ws};
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::CssWideKeyword;
 
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
-use super::computed::{ComputedStyle, CustomPropValue, CustomProps, RegisteredProps};
+use super::computed::CustomPropValue;
 use super::facts::ResolveError;
 use super::property::{CustomPropId, StandardProperty};
 use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
     contains_root_font_relative_unit, validate_syntax_value,
 };
-use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace};
+use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_attr::{
     FontDeferSubOutcome, expand_non_deferred_attr_for_font, extract_active_pending_targets,
 };
@@ -162,8 +161,8 @@ impl<'a> CustomResolver<'a> {
     }
 
     fn finalize_theme_failure(&self, id: CustomPropId, failed: ThemeResolved) -> ThemeResolved {
-        if let ThemeResolved::MissingTheme(_) = failed
-            && self.env.strict_theme_tokens
+        if let ThemeResolved::MissingTheme(ref missing) = failed
+            && self.env.is_strict_missing_var(missing)
         {
             return failed;
         }
@@ -184,8 +183,8 @@ impl<'a> CustomResolver<'a> {
         Ok(())
     }
 
-    /// 一次性按 O(V + E) 拓扑就绪队列 + Tarjan SCC 求值纯主题层（仅读 `env.theme_vars` 与 `prop_defs`，
-    /// 绝不混入元素局部声明或非根祖先的 `inherited.custom_props`），并强制受控于单元素自定义属性总字节预算。
+    /// 一次性按 O(V + E) 拓扑就绪队列 + Tarjan SCC 求值纯主题层（合并 `env.theme_vars` 与低优先级
+    /// `sheet_theme_defaults`，绝不混入元素局部声明或非根祖先覆盖），并受控于单元素自定义属性字节预算。
     fn compute_resolved_theme(
         &self,
         override_calc: Option<&CalcContext>,
@@ -216,7 +215,13 @@ impl<'a> CustomResolver<'a> {
         let mut theme_revert_depth: BTreeMap<CustomPropId, usize> = BTreeMap::new();
 
         let track_fs = self.needs_text_scale_track();
-        for (id, raw) in self.env.theme_vars.iter() {
+        let theme_entries = self.env.theme_vars.iter().chain(
+            self.sheet_theme_defaults
+                .iter()
+                .filter(|&(&id, _)| self.env.theme_vars.get(id).is_none())
+                .map(|(&id, &raw)| (id, raw)),
+        );
+        for (id, raw) in theme_entries {
             if self.theme_cycle_broken.contains(&id) {
                 let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
                 insert_theme_slot(
@@ -1316,12 +1321,17 @@ impl<'a> CustomResolver<'a> {
             self.font_size_custom_unscaled.remove(&id);
             self.attr_tainted.remove(&id);
             self.clear_deferred(id);
-            if let Some(entry) = self.winners.get_mut(&id) {
-                entry.2 = false;
-            }
             let Some(src) = self.winning_source_raw.get(&id).cloned() else {
+                if let Some(entry) = self.winners.get_mut(&id) {
+                    entry.2 = false;
+                }
                 continue;
             };
+            if !(src.from_theme && self.winner_layers.contains_key(&id))
+                && let Some(entry) = self.winners.get_mut(&id)
+            {
+                entry.2 = false;
+            }
             let def = self.prop_defs.get(&id).cloned();
             if has_real_var_or_attr_token(&src.raw) {
                 self.insert_state(
@@ -1349,6 +1359,7 @@ impl<'a> CustomResolver<'a> {
         self.run_reduction_fixpoint(Some(calc), Some(color_ctx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update_font_size_unscaled(
         &mut self,
         id: CustomPropId,
@@ -1357,6 +1368,7 @@ impl<'a> CustomResolver<'a> {
         def: Option<&RegisteredProperty>,
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
+        from_theme: bool,
     ) {
         if !self.needs_text_scale_track() {
             return;
@@ -1364,14 +1376,20 @@ impl<'a> CustomResolver<'a> {
         let src_raw = self
             .winning_source_raw
             .get(&id)
+            .filter(|s| s.from_theme == from_theme)
             .map_or(fallback_raw, |s| s.raw.as_str())
             .to_owned();
-        let fs_expanded =
-            substitute_resolved_vars_for_font_size(&src_raw, self, self.facts, false, 0)
-                .ok()
-                .flatten()
-                .map(|sub| sub.text)
-                .unwrap_or_else(|| fallback_raw.to_owned());
+        let fs_expanded = substitute_resolved_vars_for_font_size(
+            &src_raw,
+            self,
+            self.facts,
+            super::facts::StrictMissing::DISABLED,
+            0,
+        )
+        .ok()
+        .flatten()
+        .map(|sub| sub.text)
+        .unwrap_or_else(|| fallback_raw.to_owned());
         if let Some(d) = def
             && d.syntax != PropertySyntax::Universal
         {
@@ -1414,10 +1432,25 @@ impl<'a> CustomResolver<'a> {
     ) {
         let from_parent = explicit_inherit
             .then(|| {
-                self.parent_style
-                    .and_then(|p| p.font_size_custom_unscaled.as_ref())
-                    .and_then(|m| m.get(&id))
-                    .cloned()
+                if let Some(parent) = self.parent_style
+                    && parent
+                        .slots
+                        .as_ref()
+                        .is_some_and(|s| s.values.contains_key(&id))
+                {
+                    parent
+                        .cssom()
+                        .and_then(|c| c.font_size_custom_unscaled.as_ref())
+                        .and_then(|m| m.get(&id))
+                        .cloned()
+                } else {
+                    self.inherited
+                        .parent_slot_meta
+                        .as_ref()
+                        .and_then(|meta| meta.font_size_custom_unscaled.as_ref())
+                        .and_then(|m| m.get(&id))
+                        .cloned()
+                }
             })
             .flatten()
             .or_else(|| {
@@ -1431,61 +1464,6 @@ impl<'a> CustomResolver<'a> {
             self.font_size_custom_unscaled.insert(id, val);
         } else {
             self.font_size_custom_unscaled.remove(&id);
-        }
-    }
-
-    pub(crate) fn commit_into_style(
-        &self,
-        style: &mut ComputedStyle,
-        traces: &mut BTreeMap<String, PropertyTrace>,
-        record_trace: bool,
-    ) {
-        let mut reg_map = BTreeMap::new();
-        let mut inherited_reg_map = BTreeMap::new();
-        let mut custom_map = BTreeMap::new();
-        let mut tainted_set = BTreeSet::new();
-        for (&id, state) in &self.states {
-            let SlotState::Done(val) = state else {
-                continue;
-            };
-            if matches!(val, CustomPropValue::Valid(_)) && self.attr_tainted.contains(&id) {
-                tainted_set.insert(id);
-            }
-            if let Some(def) = self.prop_defs.get(&id) {
-                reg_map.insert(id, val.clone());
-                if def.inherits {
-                    inherited_reg_map.insert(id, val.clone());
-                }
-            } else {
-                custom_map.insert(id, val.clone());
-            }
-            if record_trace && let Some((winner, matched, iacvt)) = self.winners.get(&id) {
-                traces.insert(
-                    id.as_str().to_owned(),
-                    PropertyTrace {
-                        value: trim_css_ascii_ws(val.as_valid().unwrap_or("")).to_owned(),
-                        winner: winner.clone(),
-                        matched: matched.clone(),
-                        invalid_at_computed_value_time: *iacvt,
-                    },
-                );
-            }
-        }
-        if !reg_map.is_empty() {
-            style.slots = Some(Arc::new(RegisteredProps { values: reg_map }));
-        }
-        if !inherited_reg_map.is_empty() {
-            style.inherited_registered = Some(Arc::new(inherited_reg_map));
-        }
-        if !custom_map.is_empty() {
-            style.custom = Some(Arc::new(CustomProps { values: custom_map }));
-        }
-        if !self.font_size_custom_unscaled.is_empty() {
-            style.font_size_custom_unscaled =
-                Some(Arc::new(self.font_size_custom_unscaled.clone()));
-        }
-        if !tainted_set.is_empty() {
-            style.attr_tainted_custom = Some(Arc::new(tainted_set));
         }
     }
 }

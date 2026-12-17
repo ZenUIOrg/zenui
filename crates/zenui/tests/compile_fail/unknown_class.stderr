@@ -1,4 +1,4 @@
-error: unknown spacing step `p--2` at 0-based character offset 0 in the class string
+error: unknown class token `p--2` at 0-based character offset 0 in the class string
          p--2
          ^^^^
  --> tests/compile_fail/unknown_class.rs:4:59

@@ -13,8 +13,12 @@ use taffy::style::{
     LengthPercentageAuto, RepetitionCount,
 };
 use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
+use zenui_style::cascade::{
+    FixedPercent, FixedPx, LegacyCoexistence, LengthPercentage, TransitionEasing,
+    TransitionPropertyMask,
+};
 use zenui_style::theme::Theme;
-use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenId, TokenValue};
+use zenui_style::token::{LineHeight, RadiusValue, TokenId, TokenValue};
 use zenui_style::{
     AlignSelf, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor, Direction,
     Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Layer,
@@ -27,6 +31,9 @@ use crate::SceneError;
 use crate::text;
 
 use super::Visual;
+pub(crate) use super::style_interp::{LegacyWinners, RadiusEndpoint, sample_cubic_bezier_f64};
+pub use super::style_interp::{PaintTransition, Shadow};
+use super::style_interp::{lerp, lerp_declared_color};
 
 /// 场景理解的 intrinsic；其他 tag 是显式错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,209 +80,67 @@ impl Intrinsic {
 /// 或倍数。绘制因此只看到主题解析后的字面值，不再有第二套颜色分派。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedStyle {
-    background: Option<Color>,
-    text_color: Option<Color>,
-    border_color: Option<Color>,
+    pub(super) background: Option<Color>,
+    pub(super) text_color: Option<Color>,
+    pub(super) border_color: Option<Color>,
     /// 每边声明的边框宽度，顺序为上、右、下、左；`None` 表示沿用 intrinsic。
-    border_widths: [Option<f32>; 4],
-    border_style: BorderStyle,
+    pub(super) border_widths: [Option<f32>; 4],
+    pub(super) border_style: BorderStyle,
     /// 外轮廓宽度（逻辑点）；0 表示不绘制。
-    outline_width: f32,
+    pub(super) outline_width: f32,
     /// 外轮廓颜色；`None` 表示使用调色板的 ring 颜色。
-    outline_color: Option<Color>,
+    pub(super) outline_color: Option<Color>,
     /// 外轮廓与边框盒之间的间隙（逻辑点）。
-    outline_offset: f32,
+    pub(super) outline_offset: f32,
     /// 声明的外轮廓圆角（逻辑点）；`None` 表示跟随元素圆角外扩。
-    outline_radius: Option<f32>,
+    pub(super) outline_radius: Option<f32>,
     /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
-    outline_radius_full: bool,
-    radius: f32,
-    radius_full: bool,
-    opacity: f32,
-    z_index: Option<i32>,
-    overflow_x: Overflow,
-    overflow_y: Overflow,
-    scrollbar_width: Option<f32>,
-    mirrored: bool,
+    pub(super) outline_radius_full: bool,
+    pub(super) radius: f32,
+    pub(super) radius_full: bool,
+    /// CSS 百分比或 `calc()`/`min()`/`max()`/`clamp()` 圆角；非 `None` 时在绘制阶段按边框盒宽高求值。
+    pub(super) radius_lp: Option<LengthPercentage>,
+    /// 非线性圆角（`full` / `Math`）的过渡中间帧端点与进度；稳态为 `None`。
+    pub(super) radius_blend: Option<(RadiusEndpoint, RadiusEndpoint, f32)>,
+    pub(super) opacity: f32,
+    pub(super) z_index: Option<i32>,
+    pub(super) overflow_x: Overflow,
+    pub(super) overflow_y: Overflow,
+    pub(super) scrollbar_width: Option<f32>,
+    pub(super) mirrored: bool,
     /// 图标描边宽度；单位是图标 24 单位设计坐标。
-    icon_stroke: f32,
+    pub(super) icon_stroke: f32,
     /// 图像适配方式；只影响图像绘制。
-    object_fit: ObjectFit,
+    pub(super) object_fit: ObjectFit,
     /// 图像水平放置；`start`/`end` 在布局时按环境方向解析。
-    image_align_x: ImageAlignX,
+    pub(super) image_align_x: ImageAlignX,
     /// 图像垂直放置。
-    image_align_y: ImageAlignY,
+    pub(super) image_align_y: ImageAlignY,
     /// 主题解析后的绘制阴影；`None` 表示不绘制。
-    shadow: Option<Shadow>,
+    pub(super) shadow: Option<Shadow>,
     /// 绘制变换；只影响像素位置与 damage。
-    transform: PaintTransform,
+    pub(super) transform: PaintTransform,
     /// 声明并解析后的 paint 过渡；`None` 表示直接跳到目标值。
-    transition: Option<PaintTransition>,
+    pub(super) transition: Option<PaintTransition>,
     /// 声明的循环绘制动画；静止值表示不循环。
-    animation: LoopAnimation,
+    pub(super) animation: LoopAnimation,
+    /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）；`None` 沿用旧内建周期。
+    pub(super) loop_period_ms: Option<u32>,
+    /// 级联 `animation-timing-function` 覆盖的循环动画缓动；`None` 沿用旧内建曲线。
+    pub(super) loop_easing: Option<TransitionEasing>,
     /// 元素是否声明为尺寸条件的查询容器。
-    container: Option<ContainerType>,
-    text: text::TextStyle,
+    pub(super) container: Option<ContainerType>,
+    pub(super) text: text::TextStyle,
 }
 
 /// 未声明 `stroke-*` 时图标使用的设计单位描边宽度。
 const DEFAULT_ICON_STROKE: f32 = 2.0;
 
-/// 主题 `shadow.*` token 解析后的绘制阴影。
-///
-/// 几何以逻辑点表示；颜色是主题 `color.shadow` 解析后的 RGBA 字节。阴影画在
-/// 元素边框盒之下，不进入布局、命中或辅助功能边界。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Shadow {
-    offset_x: f32,
-    offset_y: f32,
-    blur: f32,
-    spread: f32,
-    color: [u8; 4],
-}
-
-impl Shadow {
-    /// 以逻辑点几何与 RGBA 颜色构造。
-    pub const fn new(offset_x: f32, offset_y: f32, blur: f32, spread: f32, color: [u8; 4]) -> Self {
-        Self {
-            offset_x,
-            offset_y,
-            blur,
-            spread,
-            color,
-        }
-    }
-
-    /// 水平偏移（逻辑点）。
-    pub const fn offset_x(self) -> f32 {
-        self.offset_x
-    }
-
-    /// 垂直偏移（逻辑点）。
-    pub const fn offset_y(self) -> f32 {
-        self.offset_y
-    }
-
-    /// 模糊半径（逻辑点）；0 表示硬边。
-    pub const fn blur(self) -> f32 {
-        self.blur
-    }
-
-    /// 扩散半径（逻辑点）；负值收缩。
-    pub const fn spread(self) -> f32 {
-        self.spread
-    }
-
-    /// 阴影颜色（RGBA 字节）。
-    pub const fn color(self) -> [u8; 4] {
-        self.color
-    }
-
-    /// 两个可选阴影之间的插值；`None` 按同几何的透明阴影处理。
-    pub(super) fn lerp(from: Option<Self>, to: Option<Self>, progress: f32) -> Option<Self> {
-        let transparent = |shadow: Self| {
-            Self::new(
-                shadow.offset_x,
-                shadow.offset_y,
-                shadow.blur,
-                shadow.spread,
-                [shadow.color[0], shadow.color[1], shadow.color[2], 0],
-            )
-        };
-        match (from, to) {
-            (None, None) => None,
-            (Some(from), Some(to)) => Some(Self::new(
-                lerp(from.offset_x, to.offset_x, progress),
-                lerp(from.offset_y, to.offset_y, progress),
-                lerp(from.blur, to.blur, progress),
-                lerp(from.spread, to.spread, progress),
-                lerp_color(from.color, to.color, progress),
-            )),
-            (None, Some(to)) => {
-                let from = transparent(to);
-                Some(Self::new(
-                    to.offset_x,
-                    to.offset_y,
-                    to.blur,
-                    to.spread,
-                    lerp_color(from.color, to.color, progress),
-                ))
-            }
-            (Some(from), None) => {
-                let to = transparent(from);
-                Some(Self::new(
-                    from.offset_x,
-                    from.offset_y,
-                    from.blur,
-                    from.spread,
-                    lerp_color(from.color, to.color, progress),
-                ))
-            }
-        }
-    }
-}
-
-/// 一条已解析的 paint 过渡：毫秒时长与缓动曲线。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PaintTransition {
-    duration_ms: u16,
-    easing: CubicBezier,
-}
-
-impl PaintTransition {
-    /// 以毫秒时长与曲线构造。
-    pub const fn new(duration_ms: u16, easing: CubicBezier) -> Self {
-        Self {
-            duration_ms,
-            easing,
-        }
-    }
-
-    /// 动画时长（毫秒）；0 表示没有中间帧。
-    pub const fn duration_ms(self) -> u16 {
-        self.duration_ms
-    }
-
-    /// 缓动曲线。
-    pub const fn easing(self) -> CubicBezier {
-        self.easing
-    }
-}
-
-fn lerp(from: f32, to: f32, progress: f32) -> f32 {
-    from + (to - from) * progress
-}
-
-fn lerp_color(from: [u8; 4], to: [u8; 4], progress: f32) -> [u8; 4] {
-    let channel = |from: u8, to: u8| {
-        lerp(f32::from(from), f32::from(to), progress)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    [
-        channel(from[0], to[0]),
-        channel(from[1], to[1]),
-        channel(from[2], to[2]),
-        channel(from[3], to[3]),
-    ]
-}
-
-/// 声明颜色之间的插值；任一端未声明时跳到目标值。
-///
-/// 未声明的颜色由 intrinsic 视觉与调色板在绘制阶段决定，场景值无法表达
-/// 它的中间帧，因此不猜测起点。
-fn lerp_declared_color(from: Option<Color>, to: Option<Color>, progress: f32) -> Option<Color> {
-    let (Some(Color::Literal(from)), Some(Color::Literal(to))) = (from, to) else {
-        return to;
-    };
-    Some(Color::Literal(lerp_color(from, to, progress)))
-}
-
 impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
     /// 未声明同级绘制顺序，文本使用 14 点、400 字重、1.35 倍行高与方向
     /// 相关起始对齐。
-    const fn initial() -> Self {
+    pub(super) const fn initial() -> Self {
         Self {
             background: None,
             text_color: None,
@@ -289,6 +154,8 @@ impl ResolvedStyle {
             outline_radius_full: false,
             radius: 0.0,
             radius_full: false,
+            radius_lp: None,
+            radius_blend: None,
             opacity: 1.0,
             z_index: None,
             overflow_x: Overflow::Visible,
@@ -303,6 +170,8 @@ impl ResolvedStyle {
             transform: PaintTransform::IDENTITY,
             transition: None,
             animation: LoopAnimation::None,
+            loop_period_ms: None,
+            loop_easing: None,
             container: None,
             text: text::TextStyle::DEFAULT,
         }
@@ -384,6 +253,96 @@ impl ResolvedStyle {
         self.radius_full
     }
 
+    /// 百分比或 `calc()`/`min()`/`max()`/`clamp()` 延迟圆角；`None` 表示使用定长或胶囊圆角。
+    pub(crate) const fn radius_lp(self) -> Option<LengthPercentage> {
+        self.radius_lp
+    }
+
+    /// 非线性圆角过渡状态（`full` / `Math` 端点插值）。
+    pub(crate) const fn radius_blend(self) -> Option<(RadiusEndpoint, RadiusEndpoint, f32)> {
+        self.radius_blend
+    }
+
+    /// 是否使用需按边框盒宽高求值的动态圆角（百分比、`calc()`、`Math` 或混合过渡）。
+    pub(crate) const fn has_dynamic_radius(self) -> bool {
+        self.radius_lp.is_some() || self.radius_blend.is_some()
+    }
+
+    /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）。
+    pub(crate) const fn loop_period_ms(self) -> Option<u32> {
+        self.loop_period_ms
+    }
+
+    /// 级联 `animation-timing-function` 覆盖的循环动画缓动控制点。
+    pub(crate) const fn loop_easing(self) -> Option<TransitionEasing> {
+        self.loop_easing
+    }
+
+    fn to_radius_endpoint(self) -> RadiusEndpoint {
+        if let Some((from, _, t)) = self.radius_blend
+            && t <= 0.0
+        {
+            return from;
+        }
+        if let Some((_, to, t)) = self.radius_blend
+            && t >= 1.0
+        {
+            return to;
+        }
+        if let Some(lp) = self.radius_lp {
+            RadiusEndpoint::Lp(lp)
+        } else if self.radius_full {
+            RadiusEndpoint::Full
+        } else {
+            RadiusEndpoint::Px(self.radius)
+        }
+    }
+
+    /// 中途改目标时按当前边框盒拍平非线性 `radius_blend`，保证连续过渡且不递归嵌套。
+    pub(super) fn snapshot_radius_for_retarget(&mut self, width: f32, height: f32) {
+        if let Some((from, to, t)) = self.radius_blend {
+            let (fx, fy) = from.eval(width.max(0.0), height.max(0.0));
+            let (tx, ty) = to.eval(width.max(0.0), height.max(0.0));
+            let rx = lerp(fx, tx, t).max(0.0);
+            let ry = lerp(fy, ty, t).max(0.0);
+            let ep = RadiusEndpoint::Resolved(rx, ry);
+            self.radius_blend = Some((ep, ep, 1.0));
+        }
+    }
+
+    /// 在给定逻辑边框盒宽高下求值有效的水平/垂直圆角半径 `(rx, ry)`（含 CSS 叠角缩减）。
+    ///
+    /// - 百分比与 `calc()` 圆角分别按盒宽、盒高解析水平与垂直半径（非正方形盒产生真实椭圆圆角）；
+    /// - 胶囊圆角取较短边一半；
+    /// - 按 CSS Backgrounds & Borders 3 规则对超界角半径做统一比例缩放。
+    pub fn effective_radii(self, width: f32, height: f32) -> (f32, f32) {
+        let width = width.max(0.0);
+        let height = height.max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (rx, ry) = if let Some((from, to, t)) = self.radius_blend {
+            let (fx, fy) = from.eval(width, height);
+            let (tx, ty) = to.eval(width, height);
+            (lerp(fx, tx, t).max(0.0), lerp(fy, ty, t).max(0.0))
+        } else if let Some(lp) = self.radius_lp {
+            (
+                lp.resolve_px(width).max(0.0),
+                lp.resolve_px(height).max(0.0),
+            )
+        } else if self.radius_full {
+            let r = width.min(height) * 0.5;
+            (r, r)
+        } else {
+            let r = self.radius.max(0.0);
+            (r, r)
+        };
+        let scale_x = if rx > 0.0 { width / (2.0 * rx) } else { 1.0 };
+        let scale_y = if ry > 0.0 { height / (2.0 * ry) } else { 1.0 };
+        let f = 1.0_f32.min(scale_x).min(scale_y);
+        (rx * f, ry * f)
+    }
+
     /// 元素自身绘制的不透明度（0–1）；不作用于子节点。
     pub const fn opacity(self) -> f32 {
         self.opacity
@@ -417,26 +376,94 @@ impl ResolvedStyle {
         self
     }
 
-    /// 绘制属性在两个已解析样式之间的中间值。
+    /// 绘制属性在两个已解析样式之间的中间值，按 [`TransitionPropertyMask`] 逐项门控。
     ///
-    /// 只有颜色、不透明度、圆角、阴影与绘制变换参与插值；布局、排版与边框
-    /// 宽度始终取目标值。未声明的颜色没有可插值的起点，直接使用目标值。
-    pub(super) fn interpolate_paint(self, target: Self, progress: f32) -> Self {
-        let progress = progress.clamp(0.0, 1.0);
+    /// 仅位于 `mask` 内的绘制属性参与插值，其余绘制属性及全部布局/排版/边框宽度始终立即取目标值；
+    /// 未声明的颜色没有可插值的起点，直接使用目标值。
+    pub(super) fn interpolate_paint(
+        self,
+        target: Self,
+        progress: f32,
+        mask: TransitionPropertyMask,
+    ) -> Self {
         let mut result = target;
-        result.background = lerp_declared_color(self.background, target.background, progress);
-        result.text_color = lerp_declared_color(self.text_color, target.text_color, progress);
-        result.border_color = lerp_declared_color(self.border_color, target.border_color, progress);
-        result.outline_color =
-            lerp_declared_color(self.outline_color, target.outline_color, progress);
-        result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
-        result.radius = if self.radius_full == target.radius_full {
-            lerp(self.radius, target.radius, progress)
-        } else {
-            target.radius
-        };
-        result.shadow = Shadow::lerp(self.shadow, target.shadow, progress);
-        result.transform = self.transform.lerp(target.transform, progress);
+        if mask.contains(TransitionPropertyMask::BACKGROUND_COLOR) {
+            result.background = lerp_declared_color(self.background, target.background, progress);
+        }
+        if mask.contains(TransitionPropertyMask::COLOR) {
+            result.text_color = lerp_declared_color(self.text_color, target.text_color, progress);
+        }
+        if mask.contains(TransitionPropertyMask::BORDER_COLOR) {
+            result.border_color =
+                lerp_declared_color(self.border_color, target.border_color, progress);
+        }
+        if mask.contains(TransitionPropertyMask::OUTLINE_COLOR) {
+            result.outline_color =
+                lerp_declared_color(self.outline_color, target.outline_color, progress);
+        }
+        if mask.contains(TransitionPropertyMask::OPACITY) {
+            result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
+        }
+        if mask.contains(TransitionPropertyMask::BORDER_RADIUS) {
+            let split_linear = |st: Self| -> Option<(f64, f64)> {
+                if st.radius_full || st.radius_blend.is_some() {
+                    return None;
+                }
+                match st.radius_lp {
+                    None => Some((0.0, f64::from(st.radius.max(0.0)))),
+                    Some(LengthPercentage::Px(px)) => Some((0.0, px.to_f64_px().max(0.0))),
+                    Some(LengthPercentage::Percent(p)) => Some((p.to_f64_percent().max(0.0), 0.0)),
+                    Some(LengthPercentage::Calc { percent, px }) => {
+                        Some((percent.to_f64_percent(), px.to_f64_px()))
+                    }
+                    Some(LengthPercentage::Math(_)) => None,
+                }
+            };
+            if self.radius_lp.is_none()
+                && target.radius_lp.is_none()
+                && self.radius_blend.is_none()
+                && target.radius_blend.is_none()
+                && self.radius_full == target.radius_full
+            {
+                result.radius = lerp(self.radius, target.radius, progress).max(0.0);
+                result.radius_lp = None;
+                result.radius_blend = None;
+            } else if let (Some((p0, x0)), Some((p1, x1))) =
+                (split_linear(self), split_linear(target))
+            {
+                let t = f64::from(progress);
+                let p = p0 + (p1 - p0) * t;
+                let x = x0 + (x1 - x0) * t;
+                result.radius_full = false;
+                result.radius = 0.0;
+                result.radius_blend = None;
+                result.radius_lp = Some(if p.abs() <= 1e-9 {
+                    LengthPercentage::Px(FixedPx::from_f64_px(x.max(0.0)))
+                } else if x.abs() <= 1e-9 {
+                    LengthPercentage::Percent(FixedPercent::from_f64_percent(p.max(0.0)))
+                } else {
+                    LengthPercentage::Calc {
+                        percent: FixedPercent::from_f64_percent(p),
+                        px: FixedPx::from_f64_px(x),
+                    }
+                });
+            } else {
+                result.radius_full = false;
+                result.radius = 0.0;
+                result.radius_lp = None;
+                result.radius_blend = Some((
+                    self.to_radius_endpoint(),
+                    target.to_radius_endpoint(),
+                    progress,
+                ));
+            }
+        }
+        if mask.contains(TransitionPropertyMask::BOX_SHADOW) {
+            result.shadow = Shadow::lerp(self.shadow, target.shadow, progress);
+        }
+        if mask.contains(TransitionPropertyMask::TRANSFORM) {
+            result.transform = self.transform.lerp(target.transform, progress);
+        }
         result
     }
 
@@ -711,6 +738,27 @@ impl ElementState {
     }
 }
 
+#[derive(Default)]
+struct ExtentOverrides {
+    width: Option<Length>,
+    height: Option<Length>,
+    min_width: Option<Length>,
+    min_height: Option<Length>,
+    max_width: Option<Length>,
+    max_height: Option<Length>,
+}
+
+pub(super) type LegacyMissingTokens = Vec<(Property, SceneError)>;
+
+pub(super) type LegacyStyleOutput = (
+    Style,
+    ResolvedStyle,
+    Option<Cursor>,
+    LegacyWinners,
+    LegacyCoexistence,
+    LegacyMissingTokens,
+);
+
 /// 按条件优先级与源码顺序把活动声明合并到 intrinsic 默认样式上。
 ///
 /// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。class 的 token
@@ -726,30 +774,21 @@ pub(super) fn resolve_style(
     theme: &Theme,
     text_scale_percent: u16,
     direction: Direction,
-) -> Result<(Style, ResolvedStyle, Option<Cursor>), SceneError> {
+) -> Result<LegacyStyleOutput, SceneError> {
     style.direction = taffy_direction(direction);
     let mut resolved = ResolvedStyle::initial();
-    let mut width = None;
-    let mut height = None;
-    let mut min_width = None;
-    let mut min_height = None;
-    let mut max_width = None;
-    let mut max_height = None;
+    let mut extents = ExtentOverrides::default();
     let mut cursor = None;
     let mut winners: HashMap<Property, (StyleOrigin, Condition)> = HashMap::new();
+    let mut deferred_missing: Vec<(Property, SceneError)> = Vec::new();
     for declaration in declarations {
         let condition = declaration.condition();
         // 宏在展开期就拒绝状态变体里的布局属性；手工构造的快照必须由场景
         // 守同一规则，否则一次 hover 会改变几何。容器声明决定后代条件的
         // 查询目标，任何条件变体都会让拓扑随环境漂移，同样只允许基础声明。
-        if condition.is_state_variant() && !declaration.property().is_paint() {
-            return Err(SceneError::UnsupportedStyle {
-                node,
-                property: declaration.property(),
-                value: declaration.value(),
-            });
-        }
-        if declaration.property() == Property::Container && condition != Condition::BASE {
+        if (condition.is_state_variant() && !declaration.property().is_paint())
+            || (declaration.property() == Property::Container && condition != Condition::BASE)
+        {
             return Err(SceneError::UnsupportedStyle {
                 node,
                 property: declaration.property(),
@@ -771,24 +810,27 @@ pub(super) fn resolve_style(
         if !beats {
             continue;
         }
-        winners.insert(declaration.property(), (origin, condition));
-        let value = resolve_token(declaration.property(), declaration.value(), theme, node)?;
-        let value = resolve_color_token(value, theme, node)?;
-        if let Some(value) = apply_declaration(
-            &mut style,
-            &mut resolved,
-            &mut width,
-            &mut height,
-            &mut min_width,
-            &mut min_height,
-            &mut max_width,
-            &mut max_height,
-            node,
-            declaration.property(),
-            value,
-            theme,
-        )? {
-            cursor = Some(value);
+        let prop = declaration.property();
+        winners.insert(prop, (origin, condition));
+        deferred_missing.retain(|(p, _)| *p != prop);
+        let applied = resolve_token(prop, declaration.value(), theme, node)
+            .and_then(|value| resolve_color_token(value, theme, node))
+            .and_then(|value| {
+                apply_declaration(
+                    &mut style,
+                    &mut resolved,
+                    &mut extents,
+                    node,
+                    prop,
+                    value,
+                    theme,
+                )
+            });
+        match applied {
+            Ok(Some(value)) => cursor = Some(value),
+            Ok(None) => {}
+            Err(err @ SceneError::MissingStyleToken { .. }) => deferred_missing.push((prop, err)),
+            Err(err) => return Err(err),
         }
     }
     // 逻辑文本对齐与方向性图形在声明合并完成后一次解析：环境方向是输入，
@@ -796,27 +838,79 @@ pub(super) fn resolve_style(
     resolved.text.align = physical_text_align(resolved.text.align, direction);
     resolved.mirrored &= direction.is_rtl();
     // 文本缩放放大最终字号；固定 px 长度保持逻辑像素，`em` 宽度与高度
-    // 因此要等这里缩放之后再解析。
+    // 因此要等这里缩放之后再解析。缩放前记录未缩放字号供级联并存投影（避免双重缩放）。
+    let unscaled_font_size = resolved.text.size;
     resolved.text.size *= f32::from(text_scale_percent) / 100.0;
-    if let Some(width) = width {
+    if let Some(width) = extents.width {
         style.size.width = extent_dimension(width, resolved.text.size);
     }
-    if let Some(height) = height {
+    if let Some(height) = extents.height {
         style.size.height = extent_dimension(height, resolved.text.size);
     }
-    if let Some(min_width) = min_width {
+    if let Some(min_width) = extents.min_width {
         style.min_size.width = extent_limit(min_width, resolved.text.size);
     }
-    if let Some(min_height) = min_height {
+    if let Some(min_height) = extents.min_height {
         style.min_size.height = extent_limit(min_height, resolved.text.size);
     }
-    if let Some(max_width) = max_width {
+    if let Some(max_width) = extents.max_width {
         style.max_size.width = extent_limit(max_width, resolved.text.size);
     }
-    if let Some(max_height) = max_height {
+    if let Some(max_height) = extents.max_height {
         style.max_size.height = extent_limit(max_height, resolved.text.size);
     }
-    Ok((style, resolved, cursor))
+    let mut active_winners = LegacyWinners::default();
+    for &property in winners.keys() {
+        active_winners.insert(property);
+    }
+    let resolved_winner =
+        |p| active_winners.contains(p) && !deferred_missing.iter().any(|(mp, _)| *mp == p);
+    let has_all_style = resolved_winner(Property::BorderStyle);
+    let side_props = [
+        Property::BorderTop,
+        Property::BorderRight,
+        Property::BorderBottom,
+        Property::BorderLeft,
+    ];
+    let mut border_styles_solid = [None; 4];
+    let mut border_widths = [None; 4];
+    let solid = resolved.border_style != BorderStyle::None;
+    for (i, side_prop) in side_props.into_iter().enumerate() {
+        if has_all_style
+            || active_winners.contains(Property::BorderWidth)
+            || active_winners.contains(side_prop)
+        {
+            border_styles_solid[i] = Some(solid);
+        }
+        if resolved_winner(Property::BorderWidth) || resolved_winner(side_prop) {
+            border_widths[i] = Some(resolved.border_widths[i].unwrap_or(0.0).max(0.0));
+        }
+    }
+    let legacy_coexistence = LegacyCoexistence {
+        color: resolved_winner(Property::TextColor)
+            .then_some(resolved.text_color)
+            .flatten()
+            .and_then(|c| match c {
+                Color::Literal(rgba) => Some(rgba),
+                Color::Token(_) | Color::TokenAlpha(_, _) => None,
+            }),
+        font_size_unscaled: resolved_winner(Property::FontSize).then_some(unscaled_font_size),
+        line_height: resolved_winner(Property::LineHeight).then_some(resolved.text.line_height),
+        border_styles_solid,
+        border_widths,
+        outline_width: resolved_winner(Property::OutlineWidth).then_some(resolved.outline_width),
+        outline_style_solid: active_winners.contains(Property::OutlineWidth),
+        container_type: resolved.container.map(Into::into),
+        ..LegacyCoexistence::EMPTY
+    };
+    Ok((
+        style,
+        resolved,
+        cursor,
+        active_winners,
+        legacy_coexistence,
+        deferred_missing,
+    ))
 }
 
 /// 动态宽度/高度的 Taffy 尺寸：百分比相对包含块，其余单位解析成逻辑点。
@@ -962,16 +1056,10 @@ fn scale_alpha(alpha: u8, percent: u8) -> u8 {
     u8::try_from(scaled).unwrap_or(u8::MAX)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_declaration(
     style: &mut Style,
     resolved: &mut ResolvedStyle,
-    width: &mut Option<zenui_style::Length>,
-    height: &mut Option<zenui_style::Length>,
-    min_width: &mut Option<zenui_style::Length>,
-    min_height: &mut Option<zenui_style::Length>,
-    max_width: &mut Option<zenui_style::Length>,
-    max_height: &mut Option<zenui_style::Length>,
+    extents: &mut ExtentOverrides,
     node: NodeId,
     property: Property,
     value: StyleValue,
@@ -1065,39 +1153,39 @@ fn apply_declaration(
         }
         (Property::Width, StyleValue::FullWidth) => {
             style.size.width = percent(1.0);
-            *width = None;
+            extents.width = None;
         }
         (Property::Height, StyleValue::FullHeight) => {
             style.size.height = percent(1.0);
-            *height = None;
+            extents.height = None;
         }
         (Property::Width, StyleValue::Points(points)) => {
             style.size.width = length(points as f32);
-            *width = None;
+            extents.width = None;
         }
         (Property::Height, StyleValue::Points(points)) => {
             style.size.height = length(points as f32);
-            *height = None;
+            extents.height = None;
         }
-        (Property::Width, StyleValue::Length(extent)) => *width = Some(extent),
-        (Property::Height, StyleValue::Length(extent)) => *height = Some(extent),
-        (Property::MaxHeight, StyleValue::Length(extent)) => *max_height = Some(extent),
+        (Property::Width, StyleValue::Length(extent)) => extents.width = Some(extent),
+        (Property::Height, StyleValue::Length(extent)) => extents.height = Some(extent),
+        (Property::MaxHeight, StyleValue::Length(extent)) => extents.max_height = Some(extent),
         (Property::MinWidth, StyleValue::Points(points)) => {
             style.min_size.width = length(points as f32);
         }
         (Property::MinHeight, StyleValue::Points(points)) => {
             style.min_size.height = length(points as f32);
         }
-        (Property::MinWidth, StyleValue::Length(extent)) => *min_width = Some(extent),
-        (Property::MinHeight, StyleValue::Length(extent)) => *min_height = Some(extent),
+        (Property::MinWidth, StyleValue::Length(extent)) => extents.min_width = Some(extent),
+        (Property::MinHeight, StyleValue::Length(extent)) => extents.min_height = Some(extent),
         (Property::MaxWidth, StyleValue::Points(points)) => {
             style.max_size.width = length(points as f32);
         }
         (Property::MaxHeight, StyleValue::Points(points)) => {
             style.max_size.height = length(points as f32);
-            *max_height = None;
+            extents.max_height = None;
         }
-        (Property::MaxWidth, StyleValue::Length(extent)) => *max_width = Some(extent),
+        (Property::MaxWidth, StyleValue::Length(extent)) => extents.max_width = Some(extent),
         (Property::Position, StyleValue::Position(position)) => {
             style.position = match position {
                 Position::Static => TaffyPosition::Static,

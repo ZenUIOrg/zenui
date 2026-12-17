@@ -991,6 +991,16 @@ pub(super) fn hash_committed_element_content(
         style.value().hash(hasher);
         style.condition().hash(hasher);
     }
+    let style_set = state.element_style_set(element);
+    if style_set != zenui_style::cascade::StyleSet::EMPTY {
+        11u8.hash(hasher);
+        style_set.hash(hasher);
+    }
+    let dyn_inline = style_mount::snapshot_dynamic_inline_decls(state, element);
+    for decl in &dyn_inline {
+        12u8.hash(hasher);
+        decl.hash(hasher);
+    }
     let Some(table) = table else {
         return;
     };
@@ -1159,6 +1169,8 @@ pub(super) fn collect_row_bands(
 fn element_clips_vertically(state: &State, element: usize) -> bool {
     let mut overflow_x = zenui_style::Overflow::Visible;
     let mut overflow_y = zenui_style::Overflow::Visible;
+    let mut legacy_has_ox = false;
+    let mut legacy_has_oy = false;
     for declaration in state.element_class_styles(element) {
         if declaration.condition() != zenui_style::Condition::BASE {
             continue;
@@ -1167,13 +1179,44 @@ fn element_clips_vertically(state: &State, element: usize) -> bool {
             continue;
         };
         match declaration.property() {
-            zenui_style::Property::OverflowX => overflow_x = value,
-            zenui_style::Property::OverflowY => overflow_y = value,
+            zenui_style::Property::OverflowX => {
+                overflow_x = value;
+                legacy_has_ox = true;
+            }
+            zenui_style::Property::OverflowY => {
+                overflow_y = value;
+                legacy_has_oy = true;
+            }
             _ => {}
         }
     }
-    !matches!(overflow_x, zenui_style::Overflow::Visible)
-        || !matches!(overflow_y, zenui_style::Overflow::Visible)
+    let style_set = state.element_style_set(element);
+    let dyn_inline = style_mount::snapshot_dynamic_inline_decls(state, element);
+    let mut x_clips = !matches!(overflow_x, zenui_style::Overflow::Visible);
+    let mut y_clips = !matches!(overflow_y, zenui_style::Overflow::Visible);
+    if style_set.has_compiled_cascade() || !dyn_inline.is_empty() {
+        let attrs = snapshot_attrs(state, element).attrs;
+        let (cascade_ox, cascade_oy) = style_mount::element_style_set_overflow(
+            state.element_tag(element),
+            &attrs,
+            style_set,
+            &dyn_inline,
+            legacy_has_ox,
+            legacy_has_oy,
+        );
+        if let Some(ox) = cascade_ox {
+            x_clips = !matches!(ox, zenui_style::cascade::OverflowVal::Visible);
+        }
+        if let Some(oy) = cascade_oy {
+            y_clips = !matches!(oy, zenui_style::cascade::OverflowVal::Visible);
+        }
+    }
+    x_clips || y_clips
+}
+
+#[cfg(test)]
+pub(crate) fn element_clips_vertically_for_test(state: &State, element: usize) -> bool {
+    element_clips_vertically(state, element)
 }
 
 pub(super) fn snapshot_edit(local: &LocalState) -> Option<TextEditState> {

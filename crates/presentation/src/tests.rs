@@ -462,3 +462,47 @@ fn value_range_equality_is_bitwise_for_nan_and_signed_zero() {
         SnapshotValueRange::new(None, Some(1.5))
     );
 }
+
+#[test]
+fn presentation_delta_detects_style_set_and_inline_decl_changes() {
+    use super::PresentationDelta;
+    use zenui_style::cascade::{CapabilityMatrix, Compose, ComposeInput, InlineDecl};
+
+    let base_el = element(SnapshotSemantics::default());
+    let key = base_el.key();
+    let base_snap = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(base_el.clone())],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+
+    let decls = InlineDecl::parse_css("padding: 8px", CapabilityMatrix::CURRENT).expect("parse");
+    let set = Compose::run(ComposeInput::new().with_inline_decls(decls.clone())).expect("compose");
+    let with_set_snap = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(base_el.clone().with_style_set(set))],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        2,
+    );
+    let delta_set = PresentationDelta::between(&base_snap, &with_set_snap).expect("delta");
+    assert!(
+        delta_set.changed().contains(&key),
+        "style_set change must appear in PresentationDelta::changed"
+    );
+
+    let with_inline_snap = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(base_el.with_inline_decls(decls))],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        3,
+    );
+    let delta_inline = PresentationDelta::between(&base_snap, &with_inline_snap).expect("delta");
+    assert!(
+        delta_inline.changed().contains(&key),
+        "dynamic inline_decls change must appear in PresentationDelta::changed"
+    );
+}

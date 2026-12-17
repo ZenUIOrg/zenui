@@ -5,11 +5,13 @@ use std::ops::Deref;
 
 use zenui_style::{StyleDeclaration, StyleList};
 
-/// 一个元素的 class 声明列表。
+use crate::Read;
+
+/// 一个元素的旧封闭词表 class 声明列表（S01 并存期兼容通道）。
 ///
 /// 组件配方是 `&'static` 切片，直接借用；配方与调用方 class 合并时转为拥有。
-/// 列表顺序即声明顺序：同一属性在同一条件下的冲突由场景按“后来者胜”解决，
-/// 因此调用方 class 必须追加在配方之后才能覆盖配方。
+/// 在旧通道内列表顺序即声明顺序，同一属性在同一条件下的冲突按“后来者胜”解决；
+/// 新引擎样式表与 `StyleSet` 遵循 `base < components < utilities < inline` 原点与特异性级联。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClassList(Cow<'static, [StyleDeclaration]>);
 
@@ -108,6 +110,85 @@ impl From<Vec<StyleDeclaration>> for ClassList {
 impl From<Cow<'static, [StyleDeclaration]>> for ClassList {
     fn from(declarations: Cow<'static, [StyleDeclaration]>) -> Self {
         Self(declarations)
+    }
+}
+
+/// 元素 `class={expr}` 位置接受的输入：类型化 `ClassList` 或动态字符串读源 `Read<String>`。
+pub enum ClassInput {
+    /// 类型化声明列表（`ClassList`、`&'static [StyleDeclaration]`、`Vec<StyleDeclaration>`）。
+    StaticList(ClassList),
+    /// 响应式或显式一次性字符串读源（`Signal<String>`、`Memo<String>`、`Read<String>`、`once(...)`）。
+    Dynamic(Read<String>),
+}
+
+impl Default for ClassInput {
+    fn default() -> Self {
+        Self::StaticList(ClassList::empty())
+    }
+}
+
+impl From<ClassList> for ClassInput {
+    fn from(list: ClassList) -> Self {
+        Self::StaticList(list)
+    }
+}
+
+impl From<Read<String>> for ClassInput {
+    fn from(read: Read<String>) -> Self {
+        Self::Dynamic(read)
+    }
+}
+
+/// 元素 `class={expr}` 位置的归一契约；裸 `&str`/`String` 不会隐式成为静态快照。
+#[diagnostic::on_unimplemented(
+    message = "`class` expects a string literal, `ClassList`, `Signal<String>`, `Memo<String>`, `once(...)`, or a closure",
+    label = "this value cannot be used as a `class` source",
+    note = "write a literal `class=\"p-2\"`, `once(\"p-2\")`, a `Signal<String>`/`Memo<String>`/`Read<String>`, or a `ClassList`"
+)]
+pub trait IntoClass {
+    /// 消费本值并归一为 [`ClassInput`]。
+    fn into_class(self) -> ClassInput;
+}
+
+impl IntoClass for ClassInput {
+    fn into_class(self) -> ClassInput {
+        self
+    }
+}
+
+impl IntoClass for ClassList {
+    fn into_class(self) -> ClassInput {
+        ClassInput::StaticList(self)
+    }
+}
+
+impl IntoClass for &'static [StyleDeclaration] {
+    fn into_class(self) -> ClassInput {
+        ClassInput::StaticList(self.into())
+    }
+}
+
+impl<const N: usize> IntoClass for &'static [StyleDeclaration; N] {
+    fn into_class(self) -> ClassInput {
+        ClassInput::StaticList(self.into())
+    }
+}
+
+impl IntoClass for Vec<StyleDeclaration> {
+    fn into_class(self) -> ClassInput {
+        ClassInput::StaticList(self.into())
+    }
+}
+
+impl IntoClass for Cow<'static, [StyleDeclaration]> {
+    fn into_class(self) -> ClassInput {
+        ClassInput::StaticList(self.into())
+    }
+}
+
+impl IntoClass for Read<String> {
+    fn into_class(self) -> ClassInput {
+        ClassInput::Dynamic(self)
     }
 }
 

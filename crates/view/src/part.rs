@@ -5,6 +5,7 @@
 //! 元素，用 [`PartContext::apply_to`] 合并。存在性仍由 root 用 children 或
 //! `Show` 表达，退出动画属于 renderer 的 presence，不在这里。
 
+use zenui_style::cascade::{Sheet, SheetRef};
 use zenui_style::vocabulary::AttrKey;
 
 use crate::event::chain_events;
@@ -18,12 +19,13 @@ use crate::{
 ///
 /// - **属性**：部件属性是默认值；元素已经声明同名数据属性或同键语义时保留调用方的。
 /// - **事件**：同种事件链式合并，先运行调用方处理器，失败时停止，再运行部件处理器。
-/// - **class**：部件 class 在前、调用方 class 在后；同属性同条件按“后来者胜”，调用方覆盖部件。
+/// - **class / sheet**：部件通过 [`PartContext::sheet`] 注入的样式表进入 `StyleSet` 的 `components` 原点，由调用方 `utilities` 与 `inline` 按 CSS 级联原点优先序覆盖；并存期的旧 `ClassList` 仍按部件在前、调用方在后合并。
 /// - **引用**：部件与调用方的引用全部绑定到同一个元素。
 #[derive(Default)]
 pub struct PartContext {
     attrs: Vec<Attr>,
     class: ClassList,
+    sheets: Vec<SheetRef>,
     refs: Vec<ElementRefId>,
 }
 
@@ -47,6 +49,13 @@ impl PartContext {
         self
     }
 
+    /// 追加部件级联配方表；合并后落入目标元素的 `components` 原点，低于调用方 `utilities`。
+    #[must_use]
+    pub fn sheet(mut self, sheet: &'static Sheet) -> Self {
+        self.sheets.push(SheetRef::new(sheet));
+        self
+    }
+
     /// 绑定一个引用到调用方渲染的元素。
     #[must_use]
     pub fn bind(mut self, reference: impl IntoElementRef) -> Self {
@@ -62,6 +71,11 @@ impl PartContext {
     /// 部件 class。
     pub fn class_styles(&self) -> &ClassList {
         &self.class
+    }
+
+    /// 部件级联配方表，按追加顺序。
+    pub fn sheets(&self) -> &[SheetRef] {
+        &self.sheets
     }
 
     /// 部件绑定的引用。
@@ -85,6 +99,13 @@ impl PartContext {
         let mut class = self.class;
         class.extend(element.class_styles);
         element.class_styles = class;
+
+        if !self.sheets.is_empty() {
+            let compose = element.compose_mut();
+            for sheet in self.sheets {
+                compose.push_recipe(sheet);
+            }
+        }
 
         let mut refs = self.refs;
         refs.extend(element.element_refs.iter().copied());

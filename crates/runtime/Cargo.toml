@@ -13,6 +13,7 @@ description = "Headless ZenUI runtime: reactive handles, mounting, turns, window
 zenui-core.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true
+zenui-tailwind.workspace = true
 zenui-view.workspace = true
 unicode-segmentation.workspace = true
 

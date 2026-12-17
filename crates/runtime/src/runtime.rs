@@ -85,6 +85,9 @@ mod input;
 mod intent;
 mod mount_attr;
 mod spacers;
+mod style_mount;
+use self::diagnostics::DiagnosticEntry;
+pub use self::diagnostics::RuntimeDiagnostic;
 pub(crate) use element_ref::{CapabilityCommand, ElementRefLookup};
 pub use gesture::{GestureSettings, LongPressMenuRequest};
 pub(crate) use mount_attr::{push_mounted_attr, push_relation_attr};
@@ -788,6 +791,8 @@ pub(crate) struct State {
     building_tree: Option<TreeSlot>,
     /// 统一 UI 节点身份；旧 payload 存储仍由 elements/components/trees 承担。
     nodes: NodeArena,
+    /// 带动态 `class={expr}` 绑定的稀疏元素状态表（随元素卸载清理）。
+    pub(super) dynamic_classes: BTreeMap<usize, style_mount::DynamicClassState>,
     /// runtime 树槽位到 arena 树键的映射。
     arena_trees: BTreeMap<TreeSlot, TreeKey>,
     /// 反向映射：从节点槽位的 TreeKey 解析回 runtime 树槽位。
@@ -1136,90 +1141,6 @@ pub struct FocusInfo {
     /// 焦点元素的可访问标签；没有标签时为 `None`，此时只能按 tag 与遍历
     /// 顺序识别。
     pub label: Option<String>,
-}
-
-/// Runtime 开发诊断；由下一次公开刷新报告或显式排空交付。
-///
-/// 非穷尽：诊断随运行时检查项增加；下游匹配必须保留通配分支。`Display`
-/// 给出自包含的英文开发者消息，`MemoValueBinding` 的修复建议附在消息末尾，
-/// 内容与 [`RuntimeDiagnostic::suggestion`] 共用同一来源。
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RuntimeDiagnostic {
-    /// 未声明 `row-height` 的 `For` 超过 [`NON_WINDOWED_FOR_WARN_ROWS`]；
-    /// 仍会全量挂载，诊断只提示 O(总行数) 的挂载成本。
-    NonWindowedFor {
-        /// 该 `For` 的全量行数。
-        total_rows: usize,
-    },
-    /// 旧代际的 Signal/Memo 句柄读取了已经复用或退役的槽位；读取已拒绝。
-    StaleSource {
-        /// 旧句柄指向的槽位下标。
-        slot: u32,
-    },
-    /// owner cleanup 回调或释放批次中的用户值析构 panic；释放链继续，
-    /// panic 被收敛。
-    CleanupPanicked(PanicInfo),
-    /// 排队窗口请求、会话 `Show`、hide、关闭协议或应用级 `Quit` 的应用
-    /// 契约失败：factory/首帧刷新、hide 或关闭协议被拒绝。请求已经结算，
-    /// 宿主继续消息循环。失败发生在关闭之前时窗口保持失败前状态；关闭或
-    /// quit 的 cleanup 失败是在窗口已经关闭（quit 时还会话已经结束）之后
-    /// 报告的，不保证窗口仍存活。目标或来源窗口见
-    /// `take_diagnostics_with_windows` 的归属。
-    WindowRequestFailed(WindowError),
-    /// `Confirm` 关闭处理器返回 `Pending`，但声明的确认窗口在关闭 turn
-    /// 结束后仍不可见；父窗口按 `Deny` 失败关闭（fail closed），保持打开
-    /// 并恢复输入。运行时在关闭请求结算时直接记录这条诊断，宿主据此继续
-    /// 消息循环；它不经过 [`TurnReport`]。
-    CloseConfirmationNotShown {
-        /// 父窗口 activation。
-        window: ActivationId,
-        /// 父窗口目录键。
-        key: String,
-    },
-    /// `text-input` 的 `value` 绑定来自 `Memo`（显式 `memo(...)` 或无参数
-    /// 闭包降级的隐式 memo），同时声明了 `on:input`。
-    ///
-    /// `value` 直接绑定 `Signal<String>` 时，写入尝试代数让编辑器能结算一次
-    /// 相等写回；memo 没有写入尝试代数，相等重算不推进值变化代数，编辑器
-    /// 因此无法确认这次编辑已被处理。把 `value` 换成 `Signal<String>` 才能
-    /// 观察相等写入；推荐写法见 [`RuntimeDiagnostic::suggestion`]。
-    ///
-    /// 每个绑定节点在挂载时只报告一次；同一窗口里的不同编辑器各自一条。
-    MemoValueBinding {
-        /// 把 `value` 绑定到 memo 的 `text-input` 节点；每个绑定节点在挂载
-        /// 时报告一次。
-        node: NodeId,
-    },
-    /// 焦点作用域关闭时要恢复的元素已经卸载或被复用；运行时按身份拒绝
-    /// 恢复，按显式诊断报告，不回退到相邻节点。
-    FocusRestoreStale {
-        /// 打开作用域前保存的焦点身份；它已不是当前已提交元素。
-        node: NodeId,
-    },
-    /// 宿主截止查询中一个来源失败；登记已转为 Faulted，不再参与后续查询。
-    ///
-    /// 宿主聚合查询产生它；tick 中来源的同类失效进入 [`TurnReport::errors`]
-    /// 的 [`TurnError::Schedule`]，不重复记入诊断。
-    DeadlineFault(DeadlineFault),
-    /// 一个窗口生命周期事实接收槽失败（返回 `Err`、panic）或该批事实 turn
-    /// 的 flush 失败。
-    ///
-    /// 隐藏/最终关闭本身已经生效，其他独立接收者继续收到同一事实；这是一条
-    /// 可恢复诊断，宿主继续消息循环。
-    FactDeliveryFailed(FactFailure),
-}
-
-/// 一条待交付的开发诊断及其产生时的窗口归属。
-///
-/// 归属在诊断产生时由当前生命周期动作决定，宿主排空时不需要再按 turn
-/// 猜测窗口；同一队列仍由 `Runtime::take_diagnostics`、
-/// `Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics`
-/// 共享，每条诊断只交付一次。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DiagnosticEntry {
-    pub(crate) window: Option<&'static str>,
-    pub(crate) diagnostic: RuntimeDiagnostic,
 }
 
 /// 自上次公开 [`Runtime::refresh`] 报告以来的有效呈现变化。

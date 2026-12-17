@@ -115,7 +115,7 @@ pub(crate) fn apply_typography_and_effects(
             };
             let rounded = w.round();
             style.text.font_weight = rounded as u16;
-            style.font_weight_exact = ((w - rounded).abs() > 1e-9).then(|| MathF64::from_f64(w));
+            style.set_font_weight_exact(((w - rounded).abs() > 1e-9).then(|| MathF64::from_f64(w)));
             AppliedOutcome {
                 color: None,
                 css_text: format_css_number(w),
@@ -210,7 +210,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             };
             style.text.line_height = lh;
-            style.line_height_exact = exact;
+            style.set_line_height_exact(exact);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -749,7 +749,9 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = eval_transform_text(value, calc_ctx);
+            let ops = super::computed_typed::eval_transform_2d_ops(value, calc_ctx);
             set_eff_str(style, &txt, "none", |e, x| e.transform = x);
+            set_eff_opt(style, ops, |e, x| e.transform_ops = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -814,18 +816,25 @@ pub(crate) fn apply_typography_and_effects(
                 P::TransitionDuration => set_eff_val(style, ms, |e, x| e.transition_duration = x),
                 P::TransitionDelay => set_eff_val(style, ms, |e, x| e.transition_delay = x),
                 P::AnimationDuration => {
+                    let is_current =
+                        env.capability.profile() == super::capability::CapabilityProfile::Current;
                     // 单层 `auto` 是 CSS Animations 2 初始值，归一回未显式声明态以保持 `ComputedStyle` 结构 `Eq`。
                     if txt == "auto" {
                         set_eff_val(style, FixedMs::ZERO, |e, x| e.animation_duration = x);
-                        style.animation_duration_explicit = false;
-                        style.animation_duration_unresolved = None;
+                        if let Some(c) = style.cssom.as_deref_mut() {
+                            c.animation_duration_explicit = false;
+                            c.animation_duration_unresolved = None;
+                        }
                     } else {
                         set_eff_val(style, ms, |e, x| e.animation_duration = x);
-                        style.animation_duration_explicit = true;
-                        style.animation_duration_unresolved = txt
-                            .split(", ")
-                            .any(|part| part == "auto")
-                            .then(|| Arc::from(txt.as_str()));
+                        if !is_current {
+                            let c = style.cssom_mut();
+                            c.animation_duration_explicit = true;
+                            c.animation_duration_unresolved = txt
+                                .split(", ")
+                                .any(|part| part == "auto")
+                                .then(|| Arc::from(txt.as_str()));
+                        }
                     }
                 }
                 P::AnimationDelay => set_eff_val(style, ms, |e, x| e.animation_delay = x),
@@ -841,7 +850,9 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_transition_property(value);
+            let mask = super::computed_typed::eval_transition_property_mask(value);
             set_eff_str(style, &txt, "all", |e, x| e.transition_property = x);
+            set_eff_val(style, mask, |e, x| e.transition_property_mask = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -852,13 +863,17 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_timing_fn(value, calc_ctx);
-            set_eff_str(style, &txt, "ease", |e, x| {
-                if prop == P::TransitionTimingFunction {
-                    e.transition_timing_function = x;
-                } else {
-                    e.animation_timing_function = x;
-                }
-            });
+            if prop == P::TransitionTimingFunction {
+                let easing = super::computed_typed::eval_transition_easing_typed(value, calc_ctx)
+                    .filter(|e| *e != super::computed_typed::TransitionEasing::EASE);
+                set_eff_str(style, &txt, "ease", |e, x| e.transition_timing_function = x);
+                set_eff_opt(style, easing, |e, x| e.transition_easing = x);
+            } else {
+                let easing = super::computed_typed::eval_transition_easing_typed(value, calc_ctx)
+                    .filter(|e| *e != super::computed_typed::TransitionEasing::EASE);
+                set_eff_str(style, &txt, "ease", |e, x| e.animation_timing_function = x);
+                set_eff_opt(style, easing, |e, x| e.animation_easing = x);
+            }
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -869,7 +884,9 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_animation_name(value);
+            let builtin = super::computed_typed::eval_builtin_animation_name(value);
             set_eff_str(style, &txt, "none", |e, x| e.animation_name = x);
+            set_eff_val(style, builtin, |e, x| e.builtin_animation = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1193,6 +1210,9 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             };
             style.paint.object_position = (txt != "50% 50%").then(|| Arc::from(txt.as_str()));
+            style.paint.object_position_val =
+                super::computed_typed::eval_object_position_typed(value, calc_ctx)
+                    .unwrap_or_default();
             AppliedOutcome {
                 color: None,
                 css_text: txt,

@@ -1,0 +1,202 @@
+//! 自定义属性最终提交到 [`ComputedStyle`] 与供标准属性求值查表的只读视图。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use zenui_css::lexer::trim_css_ascii_ws;
+
+use super::computed::{ComputedStyle, CustomPropValue, CustomProps, RegisteredProps};
+use super::property::CustomPropId;
+use super::resolve_custom::{CustomResolver, SlotState};
+use super::written::PropertyTrace;
+
+pub(super) enum CustomLookup {
+    Pending,
+    Valid { value: String, attr_tainted: bool },
+    GuaranteedInvalid,
+    Missing(String),
+}
+
+pub(crate) enum VarLookup {
+    Valid { value: String, attr_tainted: bool },
+    GuaranteedInvalid,
+    Missing(String),
+}
+
+impl<'a> CustomResolver<'a> {
+    pub(crate) fn lookup_font_size_unscaled(&self, name: &str) -> Option<&str> {
+        let id = CustomPropId::lookup_existing(name)?;
+        if self.fast_inherited_only {
+            return self
+                .inherited
+                .font_size_custom_unscaled
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                .map(String::as_str);
+        }
+        self.font_size_custom_unscaled.get(&id).map(String::as_str)
+    }
+
+    /// 供标准属性 `var()` 代换查表：区分已定义合法值、已定义但 GI 与完全缺失（含嵌套缺失主题令牌）。
+    pub(crate) fn lookup_for_var(&self, name: &str) -> VarLookup {
+        let Some(id) = CustomPropId::lookup_existing(name) else {
+            return VarLookup::Missing(name.to_owned());
+        };
+        if self.fast_inherited_only {
+            if let Some(missing) = self
+                .inherited
+                .missing_theme_causes
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                && self.env.is_strict_missing_var(missing)
+            {
+                return VarLookup::Missing(missing.clone());
+            }
+            return match self
+                .inherited
+                .custom_props
+                .as_ref()
+                .and_then(|c| c.values.get(&id))
+            {
+                Some(CustomPropValue::Valid(s)) => VarLookup::Valid {
+                    value: s.clone(),
+                    attr_tainted: self
+                        .inherited
+                        .attr_tainted_custom
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&id)),
+                },
+                Some(CustomPropValue::GuaranteedInvalid) => VarLookup::GuaranteedInvalid,
+                None => VarLookup::Missing(name.to_owned()),
+            };
+        }
+        if let Some(missing) = self.missing_theme_causes.get(&id)
+            && self.env.is_strict_missing_var(missing)
+        {
+            return VarLookup::Missing(missing.clone());
+        }
+        match self.states.get(&id) {
+            Some(SlotState::Done(CustomPropValue::Valid(s))) => VarLookup::Valid {
+                value: s.clone(),
+                attr_tainted: self.attr_tainted.contains(&id),
+            },
+            Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
+            | Some(SlotState::Pending { .. }) => VarLookup::GuaranteedInvalid,
+            None => VarLookup::Missing(name.to_owned()),
+        }
+    }
+
+    pub(crate) fn commit_into_style(
+        &self,
+        style: &mut ComputedStyle,
+        traces: &mut BTreeMap<String, PropertyTrace>,
+        record_trace: bool,
+    ) {
+        if self.fast_inherited_only {
+            if let Some(ref custom) = self.inherited.custom_props
+                && !custom.values.is_empty()
+            {
+                style.custom = Some(Arc::clone(custom));
+            }
+            if let Some(ref unscaled) = self.inherited.font_size_custom_unscaled
+                && !unscaled.is_empty()
+            {
+                style.cssom_mut().font_size_custom_unscaled = Some(Arc::clone(unscaled));
+            }
+            if let Some(ref tainted) = self.inherited.attr_tainted_custom
+                && !tainted.is_empty()
+            {
+                style.cssom_mut().attr_tainted_custom = Some(Arc::clone(tainted));
+            }
+            if let Some(ref causes) = self.inherited.missing_theme_causes
+                && !causes.is_empty()
+            {
+                if causes.values().all(|c| self.env.is_strict_missing_var(c)) {
+                    style.cssom_mut().missing_theme_causes = Some(Arc::clone(causes));
+                } else {
+                    let filtered: BTreeMap<CustomPropId, String> = causes
+                        .iter()
+                        .filter(|(_, c)| self.env.is_strict_missing_var(c))
+                        .map(|(&k, v)| (k, v.clone()))
+                        .collect();
+                    if !filtered.is_empty() {
+                        style.cssom_mut().missing_theme_causes = Some(Arc::new(filtered));
+                    }
+                }
+            }
+            return;
+        }
+        let reuse_inherited_custom = !self.facts.is_root()
+            && self.inherited.from_parent
+            && self
+                .raw_custom
+                .keys()
+                .all(|id| self.prop_defs.contains_key(id))
+            && self.inherited.custom_props.as_ref().is_some_and(|c| {
+                !c.values.is_empty() && !c.values.keys().any(|id| self.prop_defs.contains_key(id))
+            });
+        let mut reg_map = BTreeMap::new();
+        let mut inherited_reg_map = BTreeMap::new();
+        let mut custom_map = BTreeMap::new();
+        let mut tainted_set = BTreeSet::new();
+        let mut missing_map = BTreeMap::new();
+        for (&id, state) in &self.states {
+            let SlotState::Done(val) = state else {
+                continue;
+            };
+            if matches!(val, CustomPropValue::Valid(_)) && self.attr_tainted.contains(&id) {
+                tainted_set.insert(id);
+            }
+            if let Some(cause) = self.missing_theme_causes.get(&id)
+                && self.env.is_strict_missing_var(cause)
+                && (self.prop_defs.contains_key(&id) || !self.sheet_default_only.contains(&id))
+            {
+                missing_map.insert(id, cause.clone());
+            }
+            if let Some(def) = self.prop_defs.get(&id) {
+                reg_map.insert(id, val.clone());
+                if def.inherits {
+                    inherited_reg_map.insert(id, val.clone());
+                }
+            } else if !reuse_inherited_custom && !self.sheet_default_only.contains(&id) {
+                custom_map.insert(id, val.clone());
+            }
+            if record_trace && let Some((winner, matched, iacvt)) = self.winners.get(&id) {
+                traces.insert(
+                    id.as_str().to_owned(),
+                    PropertyTrace {
+                        value: trim_css_ascii_ws(val.as_valid().unwrap_or("")).to_owned(),
+                        winner: winner.clone(),
+                        matched: matched.clone(),
+                        invalid_at_computed_value_time: *iacvt,
+                    },
+                );
+            }
+        }
+        if !reg_map.is_empty() {
+            style.slots = Some(Arc::new(RegisteredProps { values: reg_map }));
+        }
+        if !inherited_reg_map.is_empty() {
+            style.cssom_mut().inherited_registered = Some(Arc::new(inherited_reg_map));
+        }
+        if reuse_inherited_custom {
+            style.custom = self.inherited.custom_props.clone();
+        } else if !custom_map.is_empty() {
+            style.custom = Some(Arc::new(CustomProps { values: custom_map }));
+        }
+        if !self.font_size_custom_unscaled.is_empty() {
+            style.cssom_mut().font_size_custom_unscaled =
+                Some(Arc::new(self.font_size_custom_unscaled.clone()));
+        }
+        if !tainted_set.is_empty() {
+            style.cssom_mut().attr_tainted_custom = Some(Arc::new(tainted_set));
+        }
+        if !missing_map.is_empty() {
+            let arc = match self.inherited.missing_theme_causes.as_ref() {
+                Some(inherited) if inherited.as_ref() == &missing_map => Arc::clone(inherited),
+                _ => Arc::new(missing_map),
+            };
+            style.cssom_mut().missing_theme_causes = Some(arc);
+        }
+    }
+}

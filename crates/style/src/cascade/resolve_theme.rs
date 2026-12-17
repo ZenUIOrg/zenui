@@ -4,14 +4,20 @@ use std::collections::BTreeMap;
 
 use zenui_css::lexer::{CssToken, tokenize};
 
+use super::calc_eval::{CalcContext, computed_line_height_px};
+use super::color_eval::{ColorEvalCtx, EvaluatedColor};
+use super::computed::CustomPropValue;
+use super::facts::ResolveError;
 use super::property::CustomPropId;
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_attr::{CustomAttrOutcome, eval_attr_in_custom_step};
-use super::resolve_custom::{CustomLookup, CustomResolver};
+use super::resolve_custom::{CustomLookup, CustomResolver, WinningSource};
 use super::resolve_var::{
-    TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, split_var_args,
+    TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword,
+    split_var_args,
 };
 use super::sheet::RegisteredProperty;
+use super::types::MathF64;
 
 pub(super) const DEFER_COLOR_SCHEME: u8 = 1 << 0;
 pub(super) const DEFER_FONT_REL: u8 = 1 << 1;
@@ -306,7 +312,7 @@ fn reduce_theme_stream(
                 inner,
                 resolver.facts,
                 &lookup_fn,
-                false,
+                super::facts::StrictMissing::DISABLED,
                 true,
                 resolver.is_full_cascade(),
                 steps,
@@ -450,5 +456,173 @@ pub(super) fn reduce_theme_slot_once(
             steps: next_steps,
             attr_tainted: next_tainted,
         })
+    }
+}
+
+impl CustomResolver<'_> {
+    /// 显式 `inherit` 时优先从直接父级已注册 `@property` 槽位继承值与完整伴随元信息
+    /// （优先读取 `parent_style`，缺省时回退 `inherited.parent_slots` 与 `parent_slot_meta`）。
+    pub(super) fn try_inherit_parent_slot(&mut self, id: CustomPropId) -> Option<CustomPropValue> {
+        let from_parent_style = self
+            .parent_style
+            .and_then(|p| p.slots.as_ref())
+            .and_then(|slots| slots.values.get(&id));
+        let slot_val = from_parent_style.or_else(|| {
+            self.inherited
+                .parent_slots
+                .as_ref()
+                .and_then(|slots| slots.values.get(&id))
+        })?;
+        let val = slot_val.clone();
+        let use_parent_style = from_parent_style.is_some();
+        self.sync_inherited_font_size_unscaled(id, true);
+        let parent_tainted = if use_parent_style {
+            self.parent_style
+                .and_then(|p| p.cssom())
+                .and_then(|c| c.attr_tainted_custom.as_ref())
+                .is_some_and(|set| set.contains(&id))
+        } else {
+            self.inherited
+                .parent_slot_meta
+                .as_ref()
+                .and_then(|meta| meta.attr_tainted_custom.as_ref())
+                .is_some_and(|set| set.contains(&id))
+        };
+        self.set_attr_tainted(id, parent_tainted);
+        let cause = if use_parent_style {
+            self.parent_style
+                .and_then(|p| p.cssom())
+                .and_then(|c| c.missing_theme_causes.as_ref())
+                .and_then(|m| m.get(&id))
+                .cloned()
+        } else {
+            self.inherited
+                .parent_slot_meta
+                .as_ref()
+                .and_then(|meta| meta.missing_theme_causes.as_ref())
+                .and_then(|m| m.get(&id))
+                .cloned()
+        };
+        if let Some(cause) = cause {
+            self.missing_theme_causes.insert(id, cause);
+        } else {
+            self.missing_theme_causes.remove(&id);
+        }
+        Some(val)
+    }
+
+    /// 非根元素无祖先覆盖时从虚拟根 `@layer theme`（`env.theme_vars` 优先于 `sheet_theme_defaults`）回退。
+    pub(super) fn try_resolve_virtual_theme_inherit(
+        &mut self,
+        id: CustomPropId,
+        def: Option<&RegisteredProperty>,
+        explicit_inherit: bool,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
+    ) -> Result<Option<CustomPropValue>, ResolveError> {
+        let use_env_theme = !self.inherited.from_parent && self.env.theme_vars.get(id).is_some();
+        let can_inherit_virtual_root_sheet =
+            def.is_none_or(|d| d.inherits) || (explicit_inherit && !self.inherited.from_parent);
+        let sheet_raw = if !use_env_theme
+            && self.env.theme_vars.get(id).is_none()
+            && can_inherit_virtual_root_sheet
+        {
+            self.sheet_theme_defaults.get(&id).copied()
+        } else {
+            None
+        };
+        if !use_env_theme && sheet_raw.is_none() {
+            return Ok(None);
+        }
+        if let Some(raw) = sheet_raw {
+            if !self.winner_layers.contains_key(&id) {
+                self.sheet_default_only.insert(id);
+            }
+            if !self.theme_cycle_broken.contains(&id)
+                && !has_real_var_or_attr_token(raw)
+                && parse_single_wide_keyword(raw).is_none()
+                && zenui_css::value::validate_declaration_value_str(raw, false, true).is_ok()
+            {
+                self.missing_theme_causes.remove(&id);
+                self.clear_deferred(id);
+                let (val, failed) = self.finalize_raw_value(
+                    id,
+                    raw,
+                    def,
+                    override_calc,
+                    override_color,
+                    true,
+                    false,
+                )?;
+                if failed && !self.winner_layers.contains_key(&id) {
+                    self.set_winner_trace(id, None, true);
+                }
+                if !failed
+                    && (self.deferred_color_scheme.contains(&id)
+                        || self.deferred_font_rel.contains(&id)
+                        || self.deferred_lh_rel.contains(&id))
+                {
+                    self.winning_source_raw.insert(
+                        id,
+                        WinningSource {
+                            raw: raw.to_owned(),
+                            from_theme: true,
+                            base_attr_tainted: false,
+                        },
+                    );
+                }
+                return Ok(Some(val));
+            }
+        }
+        self.resolve_theme_var_fallback(id, def, override_calc, override_color)
+            .map(Some)
+    }
+
+    pub(super) fn default_typed_calc(&self) -> CalcContext {
+        let root_fs = self.inherited.root_font_size_px.map_or_else(
+            || self.env.scaled_root_font_size().to_f64_px(),
+            MathF64::to_f64,
+        );
+        let (cq_w, cq_h) = super::matcher_conditions::resolve_container_unit_basis(
+            self.facts,
+            self.inherited,
+            self.env,
+        );
+        CalcContext {
+            root_font_size_px: root_fs,
+            elem_font_size_px: self.inherited.font_size.to_f64_px(),
+            root_line_height_px: self
+                .inherited
+                .root_line_height_px
+                .map_or(root_fs * 1.2, MathF64::to_f64),
+            elem_line_height_px: computed_line_height_px(
+                self.inherited.line_height,
+                self.inherited.line_height_exact,
+                self.inherited.font_size.to_f64_px(),
+            ),
+            viewport_width_px: self.env.viewport_width.to_f64_px(),
+            viewport_height_px: self.env.viewport_height.to_f64_px(),
+            container_width_px: Some(cq_w),
+            container_height_px: Some(cq_h),
+            text_scale: self.env.text_scale.to_f64(),
+            scale_absolute_lengths: false,
+            percent_basis_px: None,
+        }
+    }
+
+    pub(super) fn default_typed_color(&self, calc: CalcContext) -> ColorEvalCtx {
+        let used_color_scheme = super::resolve_reset::compute_used_color_scheme(
+            self.inherited.color_scheme.as_deref(),
+            self.env.color_scheme,
+        );
+        ColorEvalCtx {
+            current_color: EvaluatedColor::from_rgba8(self.inherited.color),
+            system_colors: super::resolve_reset::effective_system_colors(
+                self.env,
+                used_color_scheme,
+            ),
+            used_color_scheme,
+            calc,
+        }
     }
 }

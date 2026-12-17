@@ -1068,15 +1068,27 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
     }
 }
 
+fn in_nonzero_grid_line_range(n: f64) -> bool {
+    n.is_finite()
+        && n.fract() == 0.0
+        && n != 0.0
+        && n >= f64::from(i16::MIN)
+        && n <= f64::from(i16::MAX)
+}
+
+fn in_positive_grid_count_range(n: f64) -> bool {
+    n.is_finite() && n.fract() == 0.0 && n >= 1.0 && n <= f64::from(u16::MAX)
+}
+
 fn is_nonzero_grid_integer(v: &CssValue) -> bool {
-    matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n != 0.0)
-        || matches!(v, CssValue::Calc(e) if is_valid_calc_integer(e, |n| n != 0.0))
+    matches!(v, CssValue::Number(n) if in_nonzero_grid_line_range(*n))
+        || matches!(v, CssValue::Calc(e) if is_valid_calc_integer(e, in_nonzero_grid_line_range))
         || matches!(v, CssValue::Var { .. })
 }
 
 fn is_positive_grid_integer(v: &CssValue) -> bool {
-    matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
-        || matches!(v, CssValue::Calc(e) if is_valid_calc_integer(e, |n| n >= 1.0))
+    matches!(v, CssValue::Number(n) if in_positive_grid_count_range(*n))
+        || matches!(v, CssValue::Calc(e) if is_valid_calc_integer(e, in_positive_grid_count_range))
         || matches!(v, CssValue::Var { .. })
 }
 
@@ -1100,12 +1112,8 @@ pub(super) fn check_s01_grid_placement(
             numerator,
             denominator,
         } = value
-        && numerator.is_finite()
-        && numerator.fract() == 0.0
-        && *numerator != 0.0
-        && denominator.is_finite()
-        && denominator.fract() == 0.0
-        && *denominator != 0.0
+        && in_nonzero_grid_line_range(*numerator)
+        && in_nonzero_grid_line_range(*denominator)
     {
         return Ok(());
     }

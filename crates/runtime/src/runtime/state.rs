@@ -259,6 +259,10 @@ impl NodeArena {
         self.elements.get(slot).and_then(Option::as_ref)
     }
 
+    pub(super) fn element_data_mut(&mut self, slot: usize) -> Option<&mut ElementData> {
+        self.elements.get_mut(slot).and_then(Option::as_mut)
+    }
+
     pub(super) fn reserve_element_aux(&mut self, seed: AuxSeed) -> AuxHandles {
         self.aux.reserve(seed)
     }
@@ -325,117 +329,6 @@ impl NodeArena {
     #[cfg(test)]
     pub(super) fn aux_live(&self) -> usize {
         self.aux.live()
-    }
-}
-
-impl AuxArenas {
-    pub(super) const fn new() -> Self {
-        Self {
-            attrs: Pool::new(),
-            class_styles: Pool::new(),
-            inline_styles: Pool::new(),
-            events: Pool::new(),
-            edits: Pool::new(),
-            binding_lists: Pool::new(),
-            semantics: Pool::new(),
-        }
-    }
-
-    pub(super) fn reserve(&mut self, seed: AuxSeed) -> AuxHandles {
-        AuxHandles {
-            attrs: AttrListId::from_raw(self.attrs.reserve(seed.attrs)),
-            class_styles: StyleListId::from_raw(
-                self.class_styles
-                    .reserve(seed.class_styles.into_style_list()),
-            ),
-            inline_styles: StyleListId::from_raw(self.inline_styles.reserve(seed.inline_styles)),
-            style_set: seed.style_set,
-            events: EventListId::from_raw(self.events.reserve(seed.events)),
-            edit: EditStateId::from_raw(self.edits.reserve(seed.edit)),
-            bindings: BindingListId::from_raw(self.binding_lists.reserve(BindingList::default())),
-            semantics: SemanticsId::from_raw(self.semantics.reserve(seed.semantics)),
-        }
-    }
-
-    pub(super) fn release(&mut self, handles: AuxHandles) {
-        self.attrs.release(handles.attrs.raw());
-        self.class_styles.release(handles.class_styles.raw());
-        self.inline_styles.release(handles.inline_styles.raw());
-        self.events.release(handles.events.raw());
-        self.edits.release(handles.edit.raw());
-        self.binding_lists.release(handles.bindings.raw());
-        self.semantics.release(handles.semantics.raw());
-    }
-
-    pub(super) fn live(&self) -> usize {
-        self.attrs.live()
-            + self.class_styles.live()
-            + self.inline_styles.live()
-            + self.events.live()
-            + self.edits.live()
-            + self.binding_lists.live()
-            + self.semantics.live()
-    }
-
-    /// live 辅助列表的堆字节；class 样式切片是进程级静态数据，只计句柄。
-    pub(super) fn memory_bytes(&self) -> usize {
-        let attrs: usize = self
-            .attrs
-            .live_values()
-            .map(|list| {
-                std::mem::size_of::<Vec<MountedAttr>>()
-                    + list.capacity() * std::mem::size_of::<MountedAttr>()
-            })
-            .sum();
-        let class_styles = self.class_styles.live()
-            * std::mem::size_of::<&'static [zenui_style::StyleDeclaration]>();
-        let inline_styles: usize = self
-            .inline_styles
-            .live_values()
-            .map(|list| {
-                std::mem::size_of::<Vec<MountedInlineStyle>>()
-                    + list.capacity() * std::mem::size_of::<MountedInlineStyle>()
-            })
-            .sum();
-        let events: usize = self
-            .events
-            .live_values()
-            .map(|list| {
-                std::mem::size_of::<Vec<usize>>() + list.capacity() * std::mem::size_of::<usize>()
-            })
-            .sum();
-        let edits: usize = self
-            .edits
-            .live_values()
-            .map(|local| {
-                std::mem::size_of::<LocalState>()
-                    + match local {
-                        LocalState::TextInput(editor) => {
-                            editor.value.capacity()
-                                + editor.history.undo_bytes
-                                + editor.history.redo_bytes
-                        }
-                        LocalState::None | LocalState::Checkbox { .. } => 0,
-                    }
-            })
-            .sum();
-        let binding_lists: usize = self
-            .binding_lists
-            .live_values()
-            .map(crate::node::BindingList::heap_bytes)
-            .sum();
-        let semantics = self.semantics.live() * std::mem::size_of::<SnapshotSemantics>();
-        attrs + class_styles + inline_styles + events + edits + binding_lists + semantics
-    }
-
-    pub(super) fn storage_slots(&self) -> usize {
-        self.attrs.storage_len()
-            + self.class_styles.storage_len()
-            + self.inline_styles.storage_len()
-            + self.events.storage_len()
-            + self.edits.storage_len()
-            + self.binding_lists.storage_len()
-            + self.semantics.storage_len()
     }
 }
 
@@ -1006,6 +899,9 @@ impl State {
                         for style in self.element_inline_styles(*id) {
                             collect_slot_memo(table.read_slot(style.binding), live);
                         }
+                        if let Some(dyn_class) = self.dynamic_classes.get(id) {
+                            collect_slot_memo(table.read_slot(dyn_class.binding), live);
+                        }
                     }
                     self.collect_node_memos(tree, &self.elements[*id].children, quarantined, live);
                 }
@@ -1072,6 +968,7 @@ impl State {
             pending_value_drops: Vec::new(),
             building_tree: None,
             nodes: NodeArena::new(),
+            dynamic_classes: BTreeMap::new(),
             arena_trees: BTreeMap::new(),
             arena_tree_slots: BTreeMap::new(),
             next_tree_revision: 1,
@@ -1268,8 +1165,9 @@ impl State {
         for (reference_slot, generation) in element_refs {
             self.release_element_ref_binding(reference_slot, generation, id.node());
         }
-        // 事实订阅随元素卸载退订；槽位复用后旧登记不会命中新元素。
+        // 事实订阅与动态 class 状态随元素卸载退订；槽位复用后旧登记不会命中新元素。
         self.remove_fact_receivers(id.node());
+        self.dynamic_classes.remove(&slot);
         if let Some(element) = self.elements.get_mut(slot) {
             *element = MountedElement {
                 id,
@@ -1467,7 +1365,10 @@ impl State {
         self.binding_patches
             .record(tree, node, part, old, new, fault);
         match part {
-            BindingPart::Text | BindingPart::Attr(_) | BindingPart::Style(_) => {
+            BindingPart::Text
+            | BindingPart::Attr(_)
+            | BindingPart::Style(_)
+            | BindingPart::Class => {
                 self.mark_snapshot_node(node);
             }
             BindingPart::ShowWhen | BindingPart::ForEach => {

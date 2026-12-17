@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
-use super::calc_eval::{CalcContext, computed_line_height_px};
+use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, CustomPropValue, Inherited};
-use super::facts::{Environment, Facts, ResolveError};
+use super::facts::{Environment, Facts, ResolveError, StrictMissing};
 use super::property::CustomPropId;
 use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
@@ -21,6 +21,8 @@ use super::resolve::{
 use super::resolve_attr::{
     CustomAttrOutcome, eval_attr_in_custom_step, extract_active_pending_targets,
 };
+pub(super) use super::resolve_custom_commit::CustomLookup;
+pub(crate) use super::resolve_custom_commit::VarLookup;
 use super::resolve_theme::ThemeResolved;
 use super::resolve_var::{
     TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword,
@@ -32,7 +34,7 @@ pub(crate) use super::resolve_var::{
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::shorthand::serialize_css_value_raw;
-use super::types::{ColorSchemePref, MathF64};
+use super::types::ColorSchemePref;
 use super::value::Value;
 
 /// 仅非通用语法（`syntax != "*"`）的 `@property` 才在 IACVT 时回退至 `unset`/`initial-value`；
@@ -62,15 +64,17 @@ pub(super) struct WinningSource {
 
 pub(crate) struct CustomResolver<'a> {
     pub(super) prop_defs: &'a BTreeMap<CustomPropId, RegisteredProperty>,
-    raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
+    pub(super) raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
     pub(super) facts: &'a Facts,
     pub(super) inherited: &'a Inherited,
     pub(super) parent_style: Option<&'a ComputedStyle>,
     pub(super) env: &'a Environment,
+    pub(super) sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
+    pub(super) sheet_default_only: BTreeSet<CustomPropId>,
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
     total_state_bytes: usize,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
-    winner_layers: BTreeMap<CustomPropId, u32>,
+    pub(super) winner_layers: BTreeMap<CustomPropId, u32>,
     sorted_custom_order: BTreeMap<CustomPropId, Vec<usize>>,
     theme_revert_depth: BTreeMap<CustomPropId, usize>,
     /// 每个参与求值的自定义属性当前的原始胜出源文本与来源/污点元数据（回退为空/关键字/破环时移除）。
@@ -93,25 +97,43 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) font_size_finalized: bool,
     pub(super) line_height_finalized: bool,
     pub(super) resolved_theme: Option<BTreeMap<CustomPropId, ThemeResolved>>,
+    pub(super) fast_inherited_only: bool,
 }
 
 impl<'a> CustomResolver<'a> {
     pub(crate) fn new(
         prop_defs: &'a BTreeMap<CustomPropId, RegisteredProperty>,
         raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
+        sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
         facts: &'a Facts,
         inherited: &'a Inherited,
         parent_style: Option<&'a ComputedStyle>,
         env: &'a Environment,
     ) -> Self {
-        let font_size_custom_unscaled = inherited
-            .font_size_custom_unscaled
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
+        let fast_inherited_only = !facts.is_root()
+            && inherited.from_parent
+            && raw_custom.is_empty()
+            && prop_defs.is_empty()
+            && sheet_theme_defaults.keys().all(|id| {
+                inherited
+                    .custom_props
+                    .as_ref()
+                    .is_some_and(|c| c.values.contains_key(id))
+            });
+        let font_size_custom_unscaled = if fast_inherited_only {
+            BTreeMap::new()
+        } else {
+            inherited
+                .font_size_custom_unscaled
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()
+        };
         Self {
             prop_defs,
             raw_custom,
+            sheet_theme_defaults,
+            sheet_default_only: BTreeSet::new(),
             facts,
             inherited,
             parent_style,
@@ -134,6 +156,7 @@ impl<'a> CustomResolver<'a> {
             font_size_finalized: false,
             line_height_finalized: false,
             resolved_theme: None,
+            fast_inherited_only,
         }
     }
 
@@ -175,6 +198,9 @@ impl<'a> CustomResolver<'a> {
     /// 以迭代活跃依赖图归约 + Tarjan 强连通分量检测解析全部自定义属性，
     /// 保证循环失效结果完全不依赖全局 `CustomPropId` 驻留次序且回退不会破坏循环判定。
     pub(crate) fn resolve_all(&mut self) -> Result<(), ResolveError> {
+        if self.fast_inherited_only {
+            return Ok(());
+        }
         let mut all_ids: BTreeSet<CustomPropId> = BTreeSet::new();
         all_ids.extend(self.raw_custom.keys().copied());
         all_ids.extend(self.prop_defs.keys().copied());
@@ -186,6 +212,7 @@ impl<'a> CustomResolver<'a> {
                 all_ids.insert(id);
             }
         }
+        all_ids.extend(self.sheet_theme_defaults.keys().copied());
 
         // 1. 种子初始化：完成各自定义属性级联胜出选择、CSS-wide 关键字及不含 `var()` 的直接值。
         for id in all_ids {
@@ -493,7 +520,12 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
-    fn set_winner_trace(&mut self, id: CustomPropId, winner: Option<String>, iacvt: bool) {
+    pub(super) fn set_winner_trace(
+        &mut self,
+        id: CustomPropId,
+        winner: Option<String>,
+        iacvt: bool,
+    ) {
         let Some(list) = self.raw_custom.get(&id) else {
             return;
         };
@@ -661,7 +693,16 @@ impl<'a> CustomResolver<'a> {
             self.set_winner_trace(id, None, false);
             // 文档根元素直接拥有 `@layer theme { :root, :host { … } }` 最低层声明；
             // 仅当作者 `revert` 回退越过作者源（或无主题声明）时退回初始值，`revert-layer` 可回落至主题层。
-            if !reverted_past_author && let Some(theme_raw) = self.env.theme_vars.get(id) {
+            if !reverted_past_author
+                && let Some(theme_raw) = self
+                    .env
+                    .theme_vars
+                    .get(id)
+                    .or_else(|| self.sheet_theme_defaults.get(&id).copied())
+            {
+                if self.env.theme_vars.get(id).is_none() && !has_real_var_or_attr_token(theme_raw) {
+                    self.sheet_default_only.insert(id);
+                }
                 self.seed_theme_raw(
                     id,
                     theme_raw.to_owned(),
@@ -672,11 +713,19 @@ impl<'a> CustomResolver<'a> {
                 return Ok(());
             }
             self.winning_source_raw.remove(&id);
-            SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
+            let val = self.resolve_initial_value(id, def.as_ref());
+            if !reverted_past_author
+                && matches!(val, CustomPropValue::GuaranteedInvalid)
+                && !is_typed_registration(def.as_ref())
+                && self.env.theme_vars.is_missing_required(id.as_str())
+            {
+                self.missing_theme_causes.insert(id, id.as_str().to_owned());
+            }
+            SlotState::Done(val)
         } else {
             self.winner_layers.remove(&id);
             self.set_winner_trace(id, None, false);
-            // 非根无作者声明时与 `unset` 走同一继承/虚拟根主题/初始值路径，杜绝直接与回退路径分裂。
+            // 非根无作者声明（含 `revert` / `revert-layer` 落空）与 `unset` 走同一继承/虚拟根主题/初始值路径。
             self.winning_source_raw.remove(&id);
             let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)?;
             SlotState::Done(val)
@@ -696,6 +745,7 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
     ) -> Result<(), ResolveError> {
+        self.missing_theme_causes.remove(&id);
         loop {
             if validate_declaration_value_str(&cur_raw, false, true).is_err() {
                 self.winning_source_raw.remove(&id);
@@ -952,7 +1002,7 @@ impl<'a> CustomResolver<'a> {
                             if from_theme {
                                 return Ok(StepOutcome::MissingTheme(missing_name));
                             }
-                            if self.env.strict_theme_tokens {
+                            if self.env.is_strict_missing_var(&missing_name) {
                                 return Err(ResolveError::MissingThemeToken { name: missing_name });
                             }
                         }
@@ -972,7 +1022,7 @@ impl<'a> CustomResolver<'a> {
                     inner,
                     self.facts,
                     &lookup_fn,
-                    self.env.strict_theme_tokens,
+                    StrictMissing::from_env(self.env),
                     from_theme,
                     self.is_full_cascade(),
                     steps,
@@ -1164,6 +1214,7 @@ impl<'a> CustomResolver<'a> {
                             Some(d),
                             Some(calc),
                             Some(color),
+                            from_theme,
                         );
                         Ok((CustomPropValue::Valid(typed), false))
                     }
@@ -1183,11 +1234,19 @@ impl<'a> CustomResolver<'a> {
                 self.deferred_font_rel.insert(id);
             }
             self.set_attr_tainted(id, attr_tainted);
-            self.update_font_size_unscaled(id, &preliminary, raw, Some(d), None, None);
+            self.update_font_size_unscaled(id, &preliminary, raw, Some(d), None, None, from_theme);
             return Ok((CustomPropValue::Valid(preliminary), false));
         }
         self.set_attr_tainted(id, attr_tainted);
-        self.update_font_size_unscaled(id, substituted, raw, None, override_calc, override_color);
+        self.update_font_size_unscaled(
+            id,
+            substituted,
+            raw,
+            None,
+            override_calc,
+            override_color,
+            from_theme,
+        );
         Ok((CustomPropValue::Valid(substituted.to_owned()), false))
     }
 
@@ -1203,8 +1262,8 @@ impl<'a> CustomResolver<'a> {
         let Some(cid) = CustomPropId::lookup_existing(name) else {
             return CustomLookup::Missing(name.to_owned());
         };
-        if self.env.strict_theme_tokens
-            && let Some(missing) = self.missing_theme_causes.get(&cid)
+        if let Some(missing) = self.missing_theme_causes.get(&cid)
+            && self.env.is_strict_missing_var(missing)
         {
             return CustomLookup::Missing(missing.clone());
         }
@@ -1244,7 +1303,7 @@ impl<'a> CustomResolver<'a> {
                     value: value.clone(),
                     attr_tainted: *attr_tainted,
                 },
-                ThemeResolved::MissingTheme(m) if self.env.strict_theme_tokens => {
+                ThemeResolved::MissingTheme(m) if self.env.is_strict_missing_var(m) => {
                     CustomLookup::Missing(m.clone())
                 }
                 ThemeResolved::MissingTheme(_) | ThemeResolved::Invalid => {
@@ -1289,18 +1348,8 @@ impl<'a> CustomResolver<'a> {
         if self.facts.is_root() {
             return Ok(self.resolve_initial_value(id, def));
         }
-        if explicit_inherit
-            && let Some(parent) = self.parent_style
-            && let Some(ref slots) = parent.slots
-            && let Some(val) = slots.values.get(&id)
-        {
-            self.sync_inherited_font_size_unscaled(id, true);
-            let parent_tainted = parent
-                .attr_tainted_custom
-                .as_ref()
-                .is_some_and(|set| set.contains(&id));
-            self.set_attr_tainted(id, parent_tainted);
-            return Ok(val.clone());
+        if explicit_inherit && let Some(val) = self.try_inherit_parent_slot(id) {
+            return Ok(val);
         }
         if let Some(ref inherited_props) = self.inherited.custom_props
             && let Some(val) = inherited_props.values.get(&id)
@@ -1312,12 +1361,35 @@ impl<'a> CustomResolver<'a> {
                 .as_ref()
                 .is_some_and(|set| set.contains(&id));
             self.set_attr_tainted(id, inherited_tainted);
+            if let Some(cause) = self
+                .inherited
+                .missing_theme_causes
+                .as_ref()
+                .and_then(|m| m.get(&id))
+            {
+                self.missing_theme_causes.insert(id, cause.clone());
+            } else {
+                self.missing_theme_causes.remove(&id);
+            }
             return Ok(val.clone());
         }
-        if !self.inherited.from_parent && self.env.theme_vars.get(id).is_some() {
-            return self.resolve_theme_var_fallback(id, def, override_calc, override_color);
+        if let Some(val) = self.try_resolve_virtual_theme_inherit(
+            id,
+            def,
+            explicit_inherit,
+            override_calc,
+            override_color,
+        )? {
+            return Ok(val);
         }
-        Ok(self.resolve_initial_value(id, def))
+        let val = self.resolve_initial_value(id, def);
+        if matches!(val, CustomPropValue::GuaranteedInvalid)
+            && !is_typed_registration(def)
+            && self.env.theme_vars.is_missing_required(id.as_str())
+        {
+            self.missing_theme_causes.insert(id, id.as_str().to_owned());
+        }
+        Ok(val)
     }
 
     pub(super) fn resolve_unset_value(
@@ -1333,54 +1405,6 @@ impl<'a> CustomResolver<'a> {
             return Ok(self.resolve_initial_value(id, Some(d)));
         }
         self.resolve_inherit_value(id, def, false, override_calc, override_color)
-    }
-
-    pub(super) fn default_typed_calc(&self) -> CalcContext {
-        let root_fs = self.inherited.root_font_size_px.map_or_else(
-            || self.env.scaled_root_font_size().to_f64_px(),
-            MathF64::to_f64,
-        );
-        let (cq_w, cq_h) = super::matcher_conditions::resolve_container_unit_basis(
-            self.facts,
-            self.inherited,
-            self.env,
-        );
-        CalcContext {
-            root_font_size_px: root_fs,
-            elem_font_size_px: self.inherited.font_size.to_f64_px(),
-            root_line_height_px: self
-                .inherited
-                .root_line_height_px
-                .map_or(root_fs * 1.2, MathF64::to_f64),
-            elem_line_height_px: computed_line_height_px(
-                self.inherited.line_height,
-                self.inherited.line_height_exact,
-                self.inherited.font_size.to_f64_px(),
-            ),
-            viewport_width_px: self.env.viewport_width.to_f64_px(),
-            viewport_height_px: self.env.viewport_height.to_f64_px(),
-            container_width_px: Some(cq_w),
-            container_height_px: Some(cq_h),
-            text_scale: self.env.text_scale.to_f64(),
-            scale_absolute_lengths: false,
-            percent_basis_px: None,
-        }
-    }
-
-    pub(super) fn default_typed_color(&self, calc: CalcContext) -> ColorEvalCtx {
-        let used_color_scheme = super::resolve_reset::compute_used_color_scheme(
-            self.inherited.color_scheme.as_deref(),
-            self.env.color_scheme,
-        );
-        ColorEvalCtx {
-            current_color: EvaluatedColor::from_rgba8(self.inherited.color),
-            system_colors: super::resolve_reset::effective_system_colors(
-                self.env,
-                used_color_scheme,
-            ),
-            used_color_scheme,
-            calc,
-        }
     }
 
     pub(crate) fn is_full_cascade(&self) -> bool {
@@ -1418,32 +1442,6 @@ impl<'a> CustomResolver<'a> {
         };
         validate_syntax_value(syntax, raw, &calc, &color_ctx, self.is_full_cascade())
     }
-
-    pub(crate) fn lookup_font_size_unscaled(&self, name: &str) -> Option<&str> {
-        let id = CustomPropId::lookup_existing(name)?;
-        self.font_size_custom_unscaled.get(&id).map(String::as_str)
-    }
-
-    /// 供标准属性 `var()` 代换查表：区分已定义合法值、已定义但 GI 与完全缺失（含嵌套缺失主题令牌）。
-    pub(crate) fn lookup_for_var(&self, name: &str) -> VarLookup {
-        let Some(id) = CustomPropId::lookup_existing(name) else {
-            return VarLookup::Missing(name.to_owned());
-        };
-        if self.env.strict_theme_tokens
-            && let Some(missing) = self.missing_theme_causes.get(&id)
-        {
-            return VarLookup::Missing(missing.clone());
-        }
-        match self.states.get(&id) {
-            Some(SlotState::Done(CustomPropValue::Valid(s))) => VarLookup::Valid {
-                value: s.clone(),
-                attr_tainted: self.attr_tainted.contains(&id),
-            },
-            Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
-            | Some(SlotState::Pending { .. }) => VarLookup::GuaranteedInvalid,
-            None => VarLookup::Missing(name.to_owned()),
-        }
-    }
 }
 
 enum StepOutcome {
@@ -1459,17 +1457,4 @@ enum StepOutcome {
     },
     MissingTheme(String),
     Invalid,
-}
-
-pub(super) enum CustomLookup {
-    Pending,
-    Valid { value: String, attr_tainted: bool },
-    GuaranteedInvalid,
-    Missing(String),
-}
-
-pub(crate) enum VarLookup {
-    Valid { value: String, attr_tainted: bool },
-    GuaranteedInvalid,
-    Missing(String),
 }

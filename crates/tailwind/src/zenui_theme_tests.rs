@@ -1,0 +1,272 @@
+//! `DesignSystem::zenui`、`lower_candidates_with_defaults` 与内置标记类的 Phase 1 测试。
+
+use std::sync::Arc;
+
+use zenui_style::cascade::{
+    BuiltinAnimationVal, CapabilityMatrix, ColorRgba, Environment, Facts, FixedPx, Inherited,
+    LengthPercentage, NodeFacts, PropertyId, Resolve, StyleLayers, TransitionPropertyMask,
+};
+use zenui_style::theme::{Theme, ZENUI_COLOR_TOKENS};
+use zenui_style::token::{ColorToken, TokenId, TokenValue};
+
+use crate::utility::DesignSystem;
+use crate::{default_theme_vars, is_builtin_marker_class};
+
+#[test]
+fn zenui_design_system_lowers_all_semantic_color_tokens_and_opacity_modifiers() {
+    let mut ds = DesignSystem::zenui();
+    for &(token, var_name) in ZENUI_COLOR_TOKENS {
+        let slug = var_name
+            .strip_prefix("--color-")
+            .expect("semantic color var starts with --color-");
+        let bg_class = format!("bg-{slug}");
+        let lowered = ds
+            .lower_candidates_with_defaults(&[&bg_class], CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("failed to lower `{bg_class}` for {token:?}: {e}"));
+        assert!(
+            lowered.unknown.is_empty(),
+            "`{bg_class}` must be recognized as a Tailwind color utility"
+        );
+        assert!(
+            lowered.sheet.rule_count() >= 1,
+            "`{bg_class}` must emit at least one rule"
+        );
+    }
+
+    // 透明度修饰符 + 实时 Theme 切换（Light -> Dark -> Custom）。
+    let lowered = ds
+        .lower_candidates_with_defaults(
+            &["bg-primary/50", "text-card-foreground", "border-border"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("lower semantic utilities with opacity");
+    assert!(lowered.unknown.is_empty());
+
+    let facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_class("bg-primary/50")
+            .with_class("text-card-foreground")
+            .with_class("border-border"),
+    );
+    let layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&lowered.sheet],
+        inline: &[],
+    };
+
+    let custom_primary = [200, 40, 80, 255];
+    let mut custom_theme = Theme::light();
+    custom_theme
+        .set(
+            TokenId::Color(ColorToken::Primary),
+            TokenValue::Color(custom_primary),
+        )
+        .expect("set primary");
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(custom_theme.to_cascade_theme_vars());
+    let style = Resolve::resolve_layers(&layers, &facts, &Inherited::default(), None, &env)
+        .expect("resolve custom theme");
+    // alpha 50% 应产生半透明主色（非完全不透明也非透明）。
+    let bg = style.paint.background_color.0;
+    assert!(
+        bg[3] > 100 && bg[3] < 160,
+        "expected ~50% alpha for bg-primary/50, got {bg:?}"
+    );
+    assert!(
+        bg[0] > 170,
+        "expected red channel from custom primary, got {bg:?}"
+    );
+
+    // 切换到暗色主题后 text-card-foreground 实时变化。
+    let mut dark_env = Environment::new();
+    dark_env.theme_vars = Arc::new(Theme::dark().to_cascade_theme_vars());
+    let dark_style =
+        Resolve::resolve_layers(&layers, &facts, &Inherited::default(), None, &dark_env)
+            .expect("resolve dark theme");
+    let dark_fg = Theme::dark()
+        .color(ColorToken::CardForeground)
+        .expect("dark card foreground");
+    assert_eq!(dark_style.text.color, ColorRgba(dark_fg));
+}
+
+#[test]
+fn lower_candidates_with_defaults_resolves_palette_spacing_and_animation_standalone() {
+    let mut ds = DesignSystem::zenui();
+    let lowered = ds
+        .lower_candidates_with_defaults(
+            &[
+                "p-4",
+                "bg-red-500",
+                "rounded-lg",
+                "text-sm",
+                "animate-spin",
+                "transition-colors",
+            ],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("lower standard tailwind utilities");
+    assert!(lowered.unknown.is_empty());
+    assert!(!lowered.sheet.theme_defaults().is_empty());
+
+    let facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_class("p-4")
+            .with_class("bg-red-500")
+            .with_class("rounded-lg")
+            .with_class("text-sm")
+            .with_class("animate-spin")
+            .with_class("transition-colors"),
+    );
+    let layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&lowered.sheet],
+        inline: &[],
+    };
+    let style = Resolve::resolve_layers(
+        &layers,
+        &facts,
+        &Inherited::default(),
+        None,
+        &Environment::new(),
+    )
+    .expect("resolve standalone");
+
+    assert_eq!(
+        style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_ne!(style.paint.background_color, ColorRgba::TRANSPARENT);
+    assert!(style.paint.background_color.0[0] > 200);
+    assert_eq!(
+        style.paint.border_radius.top_left,
+        LengthPercentage::Px(FixedPx::from_px_i32(8))
+    );
+    assert_eq!(style.text.font_size, FixedPx::from_px_i32(14));
+    let fx = style.effects.as_ref().expect("effects");
+    assert_eq!(fx.builtin_animation, BuiltinAnimationVal::Spin);
+    assert!(
+        fx.transition_property_mask
+            .contains(TransitionPropertyMask::BACKGROUND_COLOR)
+    );
+    assert!(
+        style.custom.is_none(),
+        "theme_defaults must not allocate ComputedStyle::custom"
+    );
+
+    // 验证 default_theme_vars 导出包含基础 --spacing 与 --color-red-500。
+    let all_defaults = default_theme_vars();
+    let PropertyId::Custom(spacing_id) =
+        PropertyId::try_from_css_name("--spacing").expect("intern --spacing")
+    else {
+        panic!("expected custom prop");
+    };
+    let PropertyId::Custom(red_id) =
+        PropertyId::try_from_css_name("--color-red-500").expect("intern --color-red-500")
+    else {
+        panic!("expected custom prop");
+    };
+    assert!(all_defaults.get(spacing_id).is_some());
+    assert!(all_defaults.get(red_id).is_some());
+}
+
+#[test]
+fn builtin_marker_classes_and_lowered_unknown_classification() {
+    assert!(is_builtin_marker_class("group"));
+    assert!(is_builtin_marker_class("peer"));
+    assert!(is_builtin_marker_class("group/card"));
+    assert!(is_builtin_marker_class("peer/input"));
+    assert!(!is_builtin_marker_class("group/"));
+    assert!(!is_builtin_marker_class("peer/"));
+    assert!(!is_builtin_marker_class("card"));
+    assert!(!is_builtin_marker_class("group-hover:bg-primary"));
+
+    let mut ds = DesignSystem::zenui();
+    let lowered = ds
+        .lower_candidates_with_defaults(&["group", "p-2", "custom-hook"], CapabilityMatrix::CURRENT)
+        .expect("lower");
+    assert!(lowered.unknown.iter().any(|u| u == "group"));
+    assert!(lowered.unknown.iter().any(|u| u == "custom-hook"));
+}
+
+#[test]
+fn static_spec_validated_rejects_unknown_before_global_pool_commit() {
+    let mut ds = DesignSystem::zenui();
+    // 使用任意自定义属性哨兵：若未在入池前拦截未知 token，该自定义属性会被驻留进全局属性池。
+    let rejected = ds
+        .lower_candidates_static_spec_validated(
+            &["[--z-pr3-d4-sentinel-7731:12px]", "not-a-real-class-7731"],
+            CapabilityMatrix::CURRENT,
+            is_builtin_marker_class,
+        )
+        .expect("should not fail capability/parse");
+    assert_eq!(
+        rejected.err().as_deref(),
+        Some(&["not-a-real-class-7731".to_owned()][..])
+    );
+    assert!(
+        zenui_style::cascade::CustomPropId::lookup_existing("--z-pr3-d4-sentinel-7731").is_none(),
+        "rejected mixed static class must not intern custom properties into global pool"
+    );
+}
+
+#[test]
+fn zenui_semantic_colors_are_omitted_from_sheet_theme_defaults_and_report_missing() {
+    let mut ds = DesignSystem::zenui();
+    let lowered = ds
+        .lower_candidates_with_defaults(
+            &["bg-success", "bg-primary/50", "bg-red-500", "p-4"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("lower mixed zenui + tailwind utilities");
+
+    // ZenUI 语义色不得烘焙进 sheet_theme_defaults，必须完全由实时 Theme 或作者声明提供。
+    let default_names: Vec<&str> = lowered
+        .sheet
+        .theme_defaults()
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert!(
+        !default_names.contains(&"--color-success"),
+        "sheet defaults must omit --color-success, got {default_names:?}"
+    );
+    assert!(
+        !default_names.contains(&"--color-primary"),
+        "sheet defaults must omit --color-primary, got {default_names:?}"
+    );
+    assert!(
+        default_names.contains(&"--color-red-500") && default_names.contains(&"--spacing"),
+        "standard Tailwind palette/spacing defaults must remain present: {default_names:?}"
+    );
+
+    // 不完整自定义 Theme 缺少 ColorToken::Success 时，Resolve 显式报 MissingThemeToken。
+    let mut incomplete = Theme::empty();
+    for descriptor in ColorToken::tokens() {
+        if descriptor.id() != TokenId::Color(ColorToken::Success) {
+            incomplete
+                .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+                .expect("set color");
+        }
+    }
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(incomplete.to_cascade_theme_vars());
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("bg-success"));
+    let layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&lowered.sheet],
+        inline: &[],
+    };
+    let err = Resolve::resolve_layers(&layers, &facts, &Inherited::default(), None, &env)
+        .expect_err("incomplete custom theme must fail on bg-success");
+    assert!(
+        matches!(
+            err,
+            zenui_style::cascade::ResolveError::MissingThemeToken { ref name }
+                if name == "--color-success"
+        ),
+        "expected MissingThemeToken(--color-success), got {err:?}"
+    );
+}

@@ -1,0 +1,161 @@
+//! `Signal`、`Memo` 与 `Once` 到 `zenui-view` 契约转换的 trait 实现。
+
+use super::{Memo, Once, Signal};
+
+impl zenui_view::IntoText for Once<String> {
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::Once(zenui_view::OnceRead::new(self.into_inner()))
+    }
+}
+
+impl zenui_view::IntoText for Once<&'static str> {
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoText for Signal<String> {
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoText for Memo<String> {
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoClass for Once<String> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::Dynamic(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoClass for Once<&'static str> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::Dynamic(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoClass for Signal<String> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::Dynamic(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoClass for Memo<String> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::Dynamic(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<String> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<&'static str> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<bool> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Bool(zenui_view::Read::Once(zenui_view::OnceRead::new(
+            self.into_inner(),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<String> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<String> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<bool> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Bool(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<bool> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Bool(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoRoleRead for Signal<zenui_style::vocabulary::Role> {
+    fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoRoleRead for Memo<zenui_style::vocabulary::Role> {
+    fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoRoleRead for Once<zenui_style::vocabulary::Role> {
+    fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoStateRead for Signal<bool> {
+    fn into_state_read(self) -> zenui_view::Read<bool> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoStateRead for Memo<bool> {
+    fn into_state_read(self) -> zenui_view::Read<bool> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoStateRead for Once<bool> {
+    fn into_state_read(self) -> zenui_view::Read<bool> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoNode for Once<String> {
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoNode for Once<&'static str> {
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoNode for Signal<String> {
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoNode for Memo<String> {
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl From<crate::runtime::ReactiveError> for zenui_view::HandlerError {
+    fn from(error: crate::runtime::ReactiveError) -> Self {
+        Self::new(error.to_string())
+    }
+}

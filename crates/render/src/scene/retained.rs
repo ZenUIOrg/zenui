@@ -13,21 +13,24 @@ use std::collections::{HashMap, HashSet};
 
 use taffy::NodeId as TaffyNodeId;
 use taffy::Size as TaffySize;
-use taffy::prelude::{AvailableSpace, Style, TaffyTree};
+use taffy::prelude::{AvailableSpace, Style};
 use zenui_presentation::{
     NodeId, PresentationDelta, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
 use zenui_style::Cursor;
+use zenui_style::cascade::Environment;
 use zenui_style::theme::Theme;
 
 use crate::SceneError;
 use crate::icon::{IconRegistry, IconShape};
 use crate::image::{ImageRegistry, ResolvedImage};
+use crate::layout::calc_tree::CalcTaffyTree;
 use crate::layout::geometry::Viewport;
 use crate::layout::{layout_error, measure_leaf, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
 use super::build::{Builder, Kind, OverlayRoot, element_layout, is_overlay_element};
+use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment};
 use super::conditions::{ContainerMeasure, has_container_conditions};
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::style::{Intrinsic, ResolvedStyle, SizeContext};
@@ -47,6 +50,10 @@ pub(super) struct NodeMeta {
     pub(super) text: Option<TextContext>,
     /// 元素的绘制样式；文本 leaf 沿用父元素的文本样式。
     pub(super) resolved: Option<ResolvedStyle>,
+    /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
+    pub(super) cascade_transform: Option<crate::scene::motion::CascadeTransform>,
+    /// 快照逻辑父键（跨脱离 Taffy 流的 `<overlay>` 边界保留真实逻辑祖先链）。
+    pub(super) logical_parent: Option<PresentationKey>,
     /// `icon` 已解析的字形；变化只影响绘制，不弄脏布局。
     pub(super) icon: Option<IconShape>,
     /// `image` 已解析的内容；资产变化只影响绘制与纹理上传。
@@ -68,6 +75,54 @@ pub(super) struct NodeMeta {
     pub(super) size_context: SizeContext,
 }
 
+impl NodeMeta {
+    fn element_skeleton(
+        id: NodeId,
+        intrinsic: Intrinsic,
+        logical_parent: Option<PresentationKey>,
+        child_keys: Vec<PresentationKey>,
+        size_context: SizeContext,
+    ) -> Self {
+        Self {
+            kind: Kind::Element(id),
+            intrinsic: Some(intrinsic),
+            style: None,
+            text: None,
+            resolved: None,
+            cascade_transform: None,
+            logical_parent,
+            icon: None,
+            image: None,
+            cursor: None,
+            cursor_control: false,
+            slide: None,
+            hit_transparent: false,
+            child_keys,
+            size_context,
+        }
+    }
+
+    fn text_leaf(context: TextContext, size_context: SizeContext) -> Self {
+        Self {
+            kind: Kind::Text,
+            intrinsic: None,
+            style: None,
+            text: Some(context),
+            resolved: None,
+            cascade_transform: None,
+            logical_parent: None,
+            icon: None,
+            image: None,
+            cursor: None,
+            cursor_control: false,
+            slide: None,
+            hit_transparent: false,
+            child_keys: Vec::new(),
+            size_context,
+        }
+    }
+}
+
 /// 一棵树的保留布局状态；随 `SceneCache` 与窗口树同生共死。
 pub(super) struct RetainedLayout {
     /// 这份状态对应的已应用快照根；相等性用 `Arc` 快路径。
@@ -77,6 +132,9 @@ pub(super) struct RetainedLayout {
     text_scale: u16,
     /// 界面方向是布局与文本对齐输入；变化走全量重建。
     direction: zenui_style::Direction,
+    /// 高对比度与减少动态偏好驱动 `@media (prefers-contrast)` / `(prefers-reduced-motion)`。
+    high_contrast: bool,
+    reduced_motion: bool,
     /// 上次构建的焦点可见性、指针瞬态与交互路径，用于只重解析受影响的样式。
     focus_visible: bool,
     hovered: Option<NodeId>,
@@ -90,6 +148,8 @@ pub(super) struct RetainedLayout {
     icons: IconRegistry,
     /// 图像登记表；变化时重解析全部元素（内容身份是绘制输入）。
     images: ImageRegistry,
+    /// 保留式级联元素树；快照不含任何新级联元素时保持空树零开销。
+    pub(super) cascade: RetainedCascadeTree,
     /// 上次尺寸条件解析使用的声明容器内容盒；视口尺寸条件不读取它。
     ///
     /// 映射按容器 Node ID 索引，只含 `container`/`container-size` 元素。
@@ -101,7 +161,7 @@ pub(super) struct RetainedLayout {
     root_keys: Vec<PresentationKey>,
     /// 合成根；它不进入 `meta`，也不计入重算节点数。
     pub(super) root: TaffyNodeId,
-    pub(super) tree: TaffyTree<TextContext>,
+    pub(super) tree: CalcTaffyTree<TextContext>,
     /// key → Taffy 节点。
     pub(super) nodes: HashMap<PresentationKey, TaffyNodeId>,
     /// Taffy 节点 → 布局输入；只含元素与文本节点。
@@ -176,6 +236,8 @@ impl RetainedLayout {
             viewport,
             text_scale: env.text_scale_percent(),
             direction: env.direction(),
+            high_contrast: env.high_contrast(),
+            reduced_motion: env.reduced_motion(),
             focus_visible: env.focus_visible(),
             hovered: env.hovered(),
             pressed: env.pressed(),
@@ -183,6 +245,7 @@ impl RetainedLayout {
             theme: env.theme().clone(),
             icons: env.icons().clone(),
             images: env.images().clone(),
+            cascade: builder.cascade,
             hover_path: paths.hover_path().to_vec(),
             press_path: paths.press_path().to_vec(),
             measures: HashMap::new(),
@@ -227,6 +290,8 @@ impl RetainedLayout {
     ) {
         self.snapshot = snapshot.clone();
         self.direction = env.direction();
+        self.high_contrast = env.high_contrast();
+        self.reduced_motion = env.reduced_motion();
         self.focus_visible = env.focus_visible();
         self.hovered = env.hovered();
         self.pressed = env.pressed();
@@ -256,21 +321,12 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
-        // 外观驱动 `dark:`，主题驱动 token 取值，图标登记表驱动字形解析，
-        // 图像登记表驱动内容解析；这些输入都可能改变已解析结果，因此都触发
-        // 全量重解析。
-        if self.snapshot.appearance() != snapshot.appearance()
+        let global_changed = self.snapshot.appearance() != snapshot.appearance()
             || self.theme != *env.theme()
             || self.icons != *env.icons()
             || self.images != *env.images()
-        {
-            let index = SnapshotIndex::new(snapshot);
-            for element in snapshot.elements() {
-                let size = self.size_context_for(&index, element.key(), viewport);
-                self.refresh_element(snapshot, element, size, env, paths, invalidated)?;
-            }
-            return Ok(());
-        }
+            || self.high_contrast != env.high_contrast()
+            || self.reduced_motion != env.reduced_motion();
         let old_focus = self.snapshot.focus();
         let new_focus = snapshot.focus();
         let focus_changed = old_focus != new_focus || self.focus_visible != env.focus_visible();
@@ -279,6 +335,44 @@ impl RetainedLayout {
         let pointer_changed = self.hovered != env.hovered()
             || self.pressed != env.pressed()
             || self.drag_over != env.drag_over();
+
+        if self.cascade.is_active() {
+            if !global_changed && !focus_changed && !paths_changed && !pointer_changed {
+                return Ok(());
+            }
+            self.cascade.sync_interaction_states(snapshot, env, paths);
+            let index = SnapshotIndex::new(snapshot);
+            let cascade_env = build_cascade_environment(snapshot, viewport, env);
+            self.refresh_all_top_down(
+                snapshot,
+                viewport,
+                env,
+                paths,
+                &index,
+                &cascade_env,
+                invalidated,
+            )?;
+            return Ok(());
+        }
+
+        if global_changed {
+            let index = SnapshotIndex::new(snapshot);
+            let cascade_env = Environment::default();
+            for element in snapshot.elements() {
+                let size = self.size_context_for(&index, element.key(), viewport);
+                self.refresh_element(
+                    snapshot,
+                    element,
+                    size,
+                    env,
+                    paths,
+                    &index,
+                    &cascade_env,
+                    invalidated,
+                )?;
+            }
+            return Ok(());
+        }
         if !focus_changed && !paths_changed && !pointer_changed {
             return Ok(());
         }
@@ -322,6 +416,7 @@ impl RetainedLayout {
             }
         }
         let index = SnapshotIndex::new(snapshot);
+        let cascade_env = Environment::default();
         let elements: HashMap<NodeId, &SnapshotElement> = snapshot
             .elements()
             .map(|element| (element.id(), element))
@@ -329,13 +424,92 @@ impl RetainedLayout {
         for id in affected {
             if let Some(element) = elements.get(&id) {
                 let size = self.size_context_for(&index, element.key(), viewport);
-                self.refresh_element(snapshot, element, size, env, paths, invalidated)?;
+                self.refresh_element(
+                    snapshot,
+                    element,
+                    size,
+                    env,
+                    paths,
+                    &index,
+                    &cascade_env,
+                    invalidated,
+                )?;
             }
         }
         Ok(())
     }
 
+    /// 按快照自顶向下刷新全部元素（确保父级继承与关系选择器结果与全量构建严格一致）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refresh_all_top_down(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        index: &SnapshotIndex<'_>,
+        cascade_env: &Environment,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        fn walk(
+            retained: &mut RetainedLayout,
+            node: &SnapshotNode,
+            snapshot: &PresentationSnapshot,
+            viewport: Viewport,
+            env: &SceneEnv,
+            paths: &InteractionPaths,
+            index: &SnapshotIndex<'_>,
+            cascade_env: &Environment,
+            invalidated: &mut HashSet<TaffyNodeId>,
+        ) -> Result<(), SceneError> {
+            let SnapshotNode::Element(element) = node else {
+                return Ok(());
+            };
+            let size = retained.size_context_for(index, element.key(), viewport);
+            retained.refresh_element(
+                snapshot,
+                element,
+                size,
+                env,
+                paths,
+                index,
+                cascade_env,
+                invalidated,
+            )?;
+            for child in element.children() {
+                walk(
+                    retained,
+                    child,
+                    snapshot,
+                    viewport,
+                    env,
+                    paths,
+                    index,
+                    cascade_env,
+                    invalidated,
+                )?;
+            }
+            Ok(())
+        }
+        self.cascade.prepare_top_down_refresh();
+        for root in snapshot.roots() {
+            walk(
+                self,
+                root,
+                snapshot,
+                viewport,
+                env,
+                paths,
+                index,
+                cascade_env,
+                invalidated,
+            )?;
+        }
+        Ok(())
+    }
+
     /// 重解析一个元素的样式；只有 Taffy 输入变化才失效几何。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn refresh_element(
         &mut self,
         snapshot: &PresentationSnapshot,
@@ -343,6 +517,8 @@ impl RetainedLayout {
         size: SizeContext,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        index: &SnapshotIndex<'_>,
+        cascade_env: &Environment,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
         let key = element.key();
@@ -363,7 +539,22 @@ impl RetainedLayout {
             return Ok(());
         }
         let top_level = self.tree.parent(node) == Some(self.root);
-        let fresh = element_layout(snapshot, env, paths, element, top_level, size)?;
+        let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
+        let fresh = element_layout(
+            snapshot,
+            env,
+            paths,
+            element,
+            top_level,
+            size,
+            &self.cascade,
+            cascade_env,
+            parent_computed,
+            self.tree.calcs_mut(),
+        )?;
+        if let Some(computed) = fresh.cascade_computed {
+            self.cascade.set_computed(key, computed);
+        }
         let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
         let new_style = fresh.style;
         let style_changed = meta.style.as_ref() != Some(&new_style);
@@ -392,14 +583,20 @@ impl RetainedLayout {
                 meta.text = Some(desired);
             }
         }
-        if text_style_changed {
+        if text_style_changed || self.cascade.is_active() {
             self.refresh_text_children(element, fresh.resolved, invalidated)?;
         }
         if let Some(meta) = self.meta.get_mut(&node) {
             meta.style = Some(new_style);
             meta.resolved = Some(fresh.resolved);
+            meta.cascade_transform = fresh.cascade_transform;
+            meta.logical_parent = index.parent(key);
             meta.icon = fresh.icon;
             meta.image = fresh.image;
+            meta.cursor = fresh.cursor;
+            meta.cursor_control = fresh.cursor_control;
+            meta.slide = fresh.slide;
+            meta.hit_transparent = fresh.hit_transparent;
             meta.size_context = size;
         }
         Ok(())
@@ -460,6 +657,11 @@ impl RetainedLayout {
         let root_keys: Vec<PresentationKey> =
             snapshot.roots().iter().map(SnapshotNode::key).collect();
         if root_keys != self.root_keys {
+            return Ok(None);
+        }
+        // 有界回收 `CalcArena`：若增量变更反复驻留大量不同 `calc()` 表达式导致表膨胀，
+        // 回退全量重建以清空历史无效槽位。
+        if self.calc_arena_oversized() {
             return Ok(None);
         }
         let index = SnapshotIndex::new(snapshot);
@@ -527,6 +729,66 @@ impl RetainedLayout {
         self.overlays
             .retain(|overlay| self.nodes.contains_key(&overlay.key));
 
+        // 同步保留级联元素树：拓扑增删、纯子序重排或首次启用新引擎时重建树，
+        // 仅属性/状态/文本变更时就地更新（文本变更同步刷新父元素的 `:empty` 事实）；
+        // 若最后一个级联样式已就地清空，立即退回空保留树并由下方 `was_cascade_active` 完成最后一次清理刷新。
+        let was_cascade_active = self.cascade.is_active();
+        let snapshot_has_cascade = RetainedCascadeTree::snapshot_uses_cascade(snapshot);
+        if !snapshot_has_cascade {
+            if was_cascade_active {
+                self.cascade = RetainedCascadeTree::empty();
+            }
+        } else {
+            let child_order_changed = delta.changed().iter().any(|key| {
+                let Some(SnapshotNode::Element(el)) = index.nodes.get(key).copied() else {
+                    return false;
+                };
+                let Some(&tnode) = self.nodes.get(key) else {
+                    return false;
+                };
+                let Some(meta) = self.meta.get(&tnode) else {
+                    return false;
+                };
+                meta.child_keys.len() != el.child_count()
+                    || meta
+                        .child_keys
+                        .iter()
+                        .copied()
+                        .ne(el.children().map(SnapshotNode::key))
+            });
+            if !was_cascade_active
+                || !delta.inserted().is_empty()
+                || !delta.removed().is_empty()
+                || child_order_changed
+            {
+                self.cascade = RetainedCascadeTree::build(snapshot, env, paths);
+            } else {
+                for key in delta.changed() {
+                    match index.nodes.get(key).copied() {
+                        Some(SnapshotNode::Element(el)) => {
+                            self.cascade.sync_element_facts(el, snapshot, env, paths);
+                        }
+                        Some(SnapshotNode::Text(_)) => {
+                            if let Some(parent_key) = index.parent(*key)
+                                && let Some(SnapshotNode::Element(parent_el)) =
+                                    index.nodes.get(&parent_key).copied()
+                            {
+                                self.cascade
+                                    .sync_element_facts(parent_el, snapshot, env, paths);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                self.cascade.sync_interaction_states(snapshot, env, paths);
+            }
+        }
+        let cascade_env = if self.cascade.is_active() {
+            build_cascade_environment(snapshot, viewport, env)
+        } else {
+            Environment::default()
+        };
+
         let mut dirty: HashSet<PresentationKey> = HashSet::new();
         let mut candidates: Vec<PresentationKey> = delta
             .changed()
@@ -546,23 +808,57 @@ impl RetainedLayout {
             };
             match node {
                 SnapshotNode::Element(element) => {
-                    let mut layout_changed = match self
-                        .compare_element(snapshot, viewport, env, paths, &index, key, element)?
-                    {
-                        Some(changed) => changed,
-                        None => return Ok(None),
-                    };
-                    if self.meta.get(&self.nodes[&key]).is_some_and(|meta| {
-                        meta.child_keys
-                            != element
-                                .children()
-                                .map(SnapshotNode::key)
-                                .collect::<Vec<_>>()
-                    }) {
-                        layout_changed = true;
-                    }
-                    if layout_changed {
-                        dirty.insert(key);
+                    if self.cascade.is_active() {
+                        // 级联激活时由下方 `refresh_all_top_down` 按严格自顶向下树序一次性解析全树，
+                        // 此处仅做 intrinsic 兼容性校验、逻辑父指针更新与子序变化探测，避免按键序提前
+                        // 解析子元素时读到过期/空 `parent_computed`。
+                        let tnode = self.nodes[&key];
+                        let intrinsic = Intrinsic::from_tag(element.tag()).ok_or_else(|| {
+                            SceneError::UnsupportedTag {
+                                node: element.id(),
+                                tag: element.tag(),
+                            }
+                        })?;
+                        let meta = self.meta.get_mut(&tnode).expect("a retained element node");
+                        if meta.intrinsic != Some(intrinsic) {
+                            return Ok(None);
+                        }
+                        meta.logical_parent = index.parent(key);
+                        if meta.child_keys.len() != element.child_count()
+                            || meta
+                                .child_keys
+                                .iter()
+                                .copied()
+                                .ne(element.children().map(SnapshotNode::key))
+                        {
+                            dirty.insert(key);
+                        }
+                    } else {
+                        let mut layout_changed = match self.compare_element(
+                            snapshot,
+                            viewport,
+                            env,
+                            paths,
+                            &index,
+                            &cascade_env,
+                            key,
+                            element,
+                        )? {
+                            Some(changed) => changed,
+                            None => return Ok(None),
+                        };
+                        if self.meta.get(&self.nodes[&key]).is_some_and(|meta| {
+                            meta.child_keys
+                                != element
+                                    .children()
+                                    .map(SnapshotNode::key)
+                                    .collect::<Vec<_>>()
+                        }) {
+                            layout_changed = true;
+                        }
+                        if layout_changed {
+                            dirty.insert(key);
+                        }
                     }
                 }
                 SnapshotNode::Text(text) => texts.push((key, text.text().to_owned())),
@@ -599,7 +895,9 @@ impl RetainedLayout {
         }
 
         let mut created = 0_u64;
-        self.refresh_styles(snapshot, viewport, env, paths, &mut invalidated)?;
+        if !self.cascade.is_active() {
+            self.refresh_styles(snapshot, viewport, env, paths, &mut invalidated)?;
+        }
         for key in dirty {
             let Some(node) = index.nodes.get(&key).copied() else {
                 continue;
@@ -611,6 +909,7 @@ impl RetainedLayout {
                     env,
                     paths,
                     &index,
+                    &cascade_env,
                     key,
                     element,
                     &mut invalidated,
@@ -618,6 +917,20 @@ impl RetainedLayout {
                 )?,
                 SnapshotNode::Text(_) => self.sync_text(key, &mut invalidated)?,
             }
+        }
+        if self.cascade.is_active() || was_cascade_active {
+            // 全部插入节点就位后按自顶向下顺序执行确定性全树重解析，
+            // 确保 `:has()`、兄弟/后代组合符与继承属性（含最后一个级联祖先退出时
+            // 清除后代残留继承样式）与全量构建严格一致。
+            self.refresh_all_top_down(
+                snapshot,
+                viewport,
+                env,
+                paths,
+                &index,
+                &cascade_env,
+                &mut invalidated,
+            )?;
         }
         if !invalidated.is_empty() || created > 0 {
             compute_layout(&mut self.tree, self.root, viewport, shaper)?;
@@ -641,6 +954,7 @@ impl RetainedLayout {
         env: &SceneEnv,
         paths: &InteractionPaths,
         index: &SnapshotIndex<'_>,
+        cascade_env: &Environment,
         key: PresentationKey,
         element: &SnapshotElement,
     ) -> Result<Option<bool>, SceneError> {
@@ -656,7 +970,20 @@ impl RetainedLayout {
         }
         let top_level = !index.parents.contains_key(&key);
         let size = self.size_context_for(index, key, viewport);
-        let fresh = element_layout(snapshot, env, paths, element, top_level, size)?;
+        let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
+        let fresh = element_layout(
+            snapshot,
+            env,
+            paths,
+            element,
+            top_level,
+            size,
+            &self.cascade,
+            cascade_env,
+            parent_computed,
+            self.tree.calcs_mut(),
+        )?;
+        debug_assert!(!self.cascade.is_active());
         let mut layout_changed = meta.style.as_ref() != Some(&fresh.style);
         if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {
             layout_changed = true;
@@ -674,6 +1001,8 @@ impl RetainedLayout {
         let meta = self.meta.get_mut(&tnode).expect("a retained element node");
         meta.style = Some(fresh.style);
         meta.resolved = Some(fresh.resolved);
+        meta.cascade_transform = fresh.cascade_transform;
+        meta.logical_parent = index.parent(key);
         meta.icon = fresh.icon;
         meta.image = fresh.image;
         meta.cursor = fresh.cursor;
@@ -696,68 +1025,59 @@ impl RetainedLayout {
         env: &SceneEnv,
         paths: &InteractionPaths,
         index: &SnapshotIndex<'_>,
+        cascade_env: &Environment,
         key: PresentationKey,
         element: &SnapshotElement,
         invalidated: &mut HashSet<TaffyNodeId>,
         created: &mut u64,
     ) -> Result<(), SceneError> {
         let tnode = self.nodes[&key];
-        let meta = self.meta.get(&tnode).expect("a retained element node");
-        let desired_style = meta.style.clone().expect("an element has a style");
-        let desired_text = meta.text.clone();
-        let text_style = meta
-            .resolved
-            .expect("an element has a resolved style")
-            .text_style();
-        if self.tree.style(tnode).map_err(layout_error)? != &desired_style {
-            self.tree
-                .set_style(tnode, desired_style)
-                .map_err(layout_error)?;
-            invalidate(&self.tree, self.root, tnode, invalidated);
-        }
-        let current = self.tree.get_node_context(tnode);
-        let context_changed = match (&current, &desired_text) {
-            (Some(current), Some(desired)) => {
-                current.text != desired.text || current.style != desired.style
-            }
-            (None, None) => false,
-            _ => true,
-        };
-        if context_changed {
-            self.tree
-                .set_node_context(tnode, desired_text)
-                .map_err(layout_error)?;
-            invalidate(&self.tree, self.root, tnode, invalidated);
-        }
-        for child in element.children() {
-            let SnapshotNode::Text(text) = child else {
-                continue;
-            };
-            let Some(&child_node) = self.nodes.get(&text.key()) else {
-                continue;
-            };
-            let desired = TextContext::new(text.text().to_owned(), text_style);
-            let current = self.tree.get_node_context(child_node);
-            let equal = current.is_some_and(|context| {
-                context.text == desired.text && context.style == desired.style
-            });
-            if !equal {
+        // 级联激活时仅同步节点骨架与子序；完整样式与文本上下文由随后的 `refresh_all_top_down` 统一写入。
+        let text_style = if self.cascade.is_active() {
+            TextStyle::DEFAULT
+        } else {
+            let meta = self.meta.get(&tnode).expect("a retained element node");
+            let desired_style = meta.style.clone().expect("an element has a style");
+            let desired_text = meta.text.clone();
+            let resolved = meta.resolved.expect("an element has a resolved style");
+            if self.tree.style(tnode).map_err(layout_error)? != &desired_style {
                 self.tree
-                    .set_node_context(child_node, Some(desired.clone()))
+                    .set_style(tnode, desired_style)
                     .map_err(layout_error)?;
-                invalidate(&self.tree, self.root, child_node, invalidated);
+                invalidate(&self.tree, self.root, tnode, invalidated);
             }
-            if let Some(meta) = self.meta.get_mut(&child_node) {
-                meta.text = Some(desired);
+            let current = self.tree.get_node_context(tnode);
+            let context_changed = match (&current, &desired_text) {
+                (Some(current), Some(desired)) => {
+                    current.text != desired.text || current.style != desired.style
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            if context_changed {
+                self.tree
+                    .set_node_context(tnode, desired_text)
+                    .map_err(layout_error)?;
+                invalidate(&self.tree, self.root, tnode, invalidated);
             }
-        }
+            self.refresh_text_children(element, resolved, invalidated)?;
+            resolved.text_style()
+        };
         let mut children = Vec::with_capacity(element.child_count());
         for child in element.children() {
             let child_key = child.key();
             let child_node = match self.nodes.get(&child_key) {
                 Some(node) => *node,
                 None => self.create_node(
-                    snapshot, viewport, env, paths, index, child, text_style, created,
+                    snapshot,
+                    viewport,
+                    env,
+                    paths,
+                    index,
+                    cascade_env,
+                    child,
+                    text_style,
+                    created,
                 )?,
             };
             if matches!(child, SnapshotNode::Element(element) if is_overlay_element(element)) {
@@ -806,6 +1126,9 @@ impl RetainedLayout {
     }
 
     /// 从新快照重新创建一个插入子树；每个新节点计入重算数。
+    ///
+    /// 当 `self.cascade.is_active()` 为真时仅构建 Taffy 骨架与基础元数据，
+    /// 把样式解析推迟到随后的自顶向下全树刷新，避免子元素先于父元素求值时读到空 `parent_computed`。
     #[allow(clippy::too_many_arguments)]
     fn create_node(
         &mut self,
@@ -814,26 +1137,72 @@ impl RetainedLayout {
         env: &SceneEnv,
         paths: &InteractionPaths,
         index: &SnapshotIndex<'_>,
+        cascade_env: &Environment,
         node: &SnapshotNode,
         parent_text: TextStyle,
         created: &mut u64,
     ) -> Result<TaffyNodeId, SceneError> {
+        let skeleton = self.cascade.is_active();
+        let viewport_size = SizeContext::viewport(viewport.width(), viewport.height());
         match node {
             SnapshotNode::Element(element) => {
-                let size = self.size_context_for(index, element.key(), viewport);
-                let layout = element_layout(snapshot, env, paths, element, false, size)?;
-                let made = match layout.intrinsic {
+                let (intrinsic, style, child_text_style, display_text, full_layout, size) =
+                    if skeleton {
+                        let intrinsic = Intrinsic::from_tag(element.tag()).ok_or_else(|| {
+                            SceneError::UnsupportedTag {
+                                node: element.id(),
+                                tag: element.tag(),
+                            }
+                        })?;
+                        (
+                            intrinsic,
+                            Style::DEFAULT,
+                            TextStyle::DEFAULT,
+                            (intrinsic == Intrinsic::TextInput).then(String::new),
+                            None,
+                            viewport_size,
+                        )
+                    } else {
+                        let size = self.size_context_for(index, element.key(), viewport);
+                        let parent_computed = index
+                            .parent(element.key())
+                            .and_then(|pk| self.cascade.computed(pk));
+                        let layout = element_layout(
+                            snapshot,
+                            env,
+                            paths,
+                            element,
+                            false,
+                            size,
+                            &self.cascade,
+                            cascade_env,
+                            parent_computed,
+                            self.tree.calcs_mut(),
+                        )?;
+                        let intrinsic = layout.intrinsic;
+                        let style = layout.style.clone();
+                        let child_text_style = layout.resolved.text_style();
+                        let display_text = layout.display_text.clone();
+                        (
+                            intrinsic,
+                            style,
+                            child_text_style,
+                            display_text,
+                            Some(layout),
+                            size,
+                        )
+                    };
+                let made = match intrinsic {
                     Intrinsic::TextInput => {
-                        let display = layout.display_text.clone().unwrap_or_default();
-                        let context = TextContext::new(display, layout.resolved.text_style());
+                        let context =
+                            TextContext::new(display_text.unwrap_or_default(), child_text_style);
                         self.tree
-                            .new_leaf_with_context(layout.style.clone(), context)
+                            .new_leaf_with_context(style, context)
                             .map_err(layout_error)?
                     }
-                    Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => self
-                        .tree
-                        .new_leaf(layout.style.clone())
-                        .map_err(layout_error)?,
+                    Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => {
+                        self.tree.new_leaf(style).map_err(layout_error)?
+                    }
                     Intrinsic::Button
                     | Intrinsic::Text
                     | Intrinsic::View
@@ -847,52 +1216,73 @@ impl RetainedLayout {
                                 env,
                                 paths,
                                 index,
+                                cascade_env,
                                 child,
-                                layout.resolved.text_style(),
+                                child_text_style,
                                 created,
                             )?;
-                            if matches!(child, SnapshotNode::Element(element) if is_overlay_element(element))
+                            if matches!(child, SnapshotNode::Element(el) if is_overlay_element(el))
                             {
                                 continue;
                             }
                             children.push(made);
                         }
                         self.tree
-                            .new_with_children(layout.style.clone(), &children)
+                            .new_with_children(style, &children)
                             .map_err(layout_error)?
                     }
                 };
                 *created += 1;
                 let key = element.key();
-                if layout.intrinsic == Intrinsic::Overlay {
+                if intrinsic == Intrinsic::Overlay {
                     self.overlays.push(OverlayRoot { key, node: made });
                 }
-                let text = layout
-                    .display_text
-                    .map(|display| TextContext::new(display, layout.resolved.text_style()));
+                let child_keys: Vec<PresentationKey> =
+                    element.children().map(SnapshotNode::key).collect();
+                let meta = match full_layout {
+                    Some(layout) => {
+                        let text = layout
+                            .display_text
+                            .map(|display| TextContext::new(display, layout.resolved.text_style()));
+                        NodeMeta {
+                            kind: Kind::Element(element.id()),
+                            intrinsic: Some(layout.intrinsic),
+                            style: Some(layout.style),
+                            text,
+                            resolved: Some(layout.resolved),
+                            cascade_transform: layout.cascade_transform,
+                            logical_parent: index.parent(key),
+                            icon: layout.icon,
+                            image: layout.image,
+                            cursor: layout.cursor,
+                            cursor_control: layout.cursor_control,
+                            slide: layout.slide,
+                            hit_transparent: layout.hit_transparent,
+                            child_keys,
+                            size_context: size,
+                        }
+                    }
+                    None => NodeMeta::element_skeleton(
+                        element.id(),
+                        intrinsic,
+                        index.parent(key),
+                        child_keys,
+                        size,
+                    ),
+                };
                 self.nodes.insert(key, made);
-                self.meta.insert(
-                    made,
-                    NodeMeta {
-                        kind: Kind::Element(element.id()),
-                        intrinsic: Some(layout.intrinsic),
-                        style: Some(layout.style),
-                        text,
-                        resolved: Some(layout.resolved),
-                        icon: layout.icon,
-                        image: layout.image,
-                        cursor: layout.cursor,
-                        cursor_control: layout.cursor_control,
-                        slide: layout.slide,
-                        hit_transparent: layout.hit_transparent,
-                        child_keys: element.children().map(SnapshotNode::key).collect(),
-                        size_context: size,
-                    },
-                );
+                self.meta.insert(made, meta);
                 Ok(made)
             }
             SnapshotNode::Text(text) => {
-                let context = TextContext::new(text.text().to_owned(), parent_text);
+                let context = TextContext::new(
+                    text.text().to_owned(),
+                    if skeleton {
+                        TextStyle::DEFAULT
+                    } else {
+                        parent_text
+                    },
+                );
                 let made = self
                     .tree
                     .new_leaf_with_context(text_leaf_style(), context.clone())
@@ -900,24 +1290,8 @@ impl RetainedLayout {
                 *created += 1;
                 let key = text.key();
                 self.nodes.insert(key, made);
-                self.meta.insert(
-                    made,
-                    NodeMeta {
-                        kind: Kind::Text,
-                        intrinsic: None,
-                        style: None,
-                        text: Some(context),
-                        resolved: None,
-                        icon: None,
-                        image: None,
-                        cursor: None,
-                        cursor_control: false,
-                        slide: None,
-                        hit_transparent: false,
-                        child_keys: Vec::new(),
-                        size_context: SizeContext::viewport(viewport.width(), viewport.height()),
-                    },
-                );
+                self.meta
+                    .insert(made, NodeMeta::text_leaf(context, viewport_size));
                 Ok(made)
             }
         }
@@ -928,6 +1302,67 @@ impl RetainedLayout {
 impl RetainedLayout {
     pub(super) fn element_node(&self, id: NodeId) -> Option<TaffyNodeId> {
         self.nodes.get(&id.presentation_key()).copied()
+    }
+
+    /// 检查给定 Taffy 节点是否声明了 `display: none`。
+    pub(super) fn is_node_display_none(&self, node: TaffyNodeId) -> bool {
+        self.meta.get(&node).is_some_and(|meta| {
+            meta.style
+                .as_ref()
+                .is_some_and(|s| s.display == taffy::prelude::Display::None)
+        })
+    }
+
+    /// 检查给定 Taffy 节点自身或其任意逻辑祖先（跨越脱离 Taffy 流的 `<overlay>` 根）是否声明了 `display: none`。
+    pub(super) fn is_node_in_display_none_subtree(&self, mut node: TaffyNodeId) -> bool {
+        loop {
+            if node == self.root {
+                return false;
+            }
+            if self.is_node_display_none(node) {
+                return true;
+            }
+            let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) else {
+                return false;
+            };
+            let Some(&parent_node) = self.nodes.get(&parent_key) else {
+                return false;
+            };
+            node = parent_node;
+        }
+    }
+
+    /// 检查给定元素自身或其任意逻辑祖先是否声明了 `display: none`。
+    pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
+        self.element_node(id)
+            .is_some_and(|node| self.is_node_in_display_none_subtree(node))
+    }
+
+    /// 返回给定元素沿逻辑父链向上的全部祖先元素 ID（不含自身）。
+    pub(super) fn logical_ancestors(&self, id: NodeId) -> Vec<NodeId> {
+        let mut ancestors = Vec::new();
+        let Some(mut node) = self.element_node(id) else {
+            return ancestors;
+        };
+        while let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) {
+            let Some(&parent_node) = self.nodes.get(&parent_key) else {
+                break;
+            };
+            if parent_node == self.root {
+                break;
+            }
+            if let Some(Kind::Element(parent_id)) = self.meta.get(&parent_node).map(|m| m.kind) {
+                ancestors.push(parent_id);
+            }
+            node = parent_node;
+        }
+        ancestors
+    }
+
+    /// 判断保留布局树中的 `CalcArena` 是否已超出有界复用阈值，需要回退全量重建以清空历史槽位。
+    fn calc_arena_oversized(&self) -> bool {
+        self.tree.calc_arena_len() > 4096
+            && self.tree.calc_arena_len() > self.nodes.len().saturating_mul(4)
     }
 
     /// 一个元素样式解析时的尺寸环境。
@@ -952,7 +1387,7 @@ impl RetainedLayout {
 }
 
 /// 一个 Taffy 子树（含根）的节点数；用于把 overlay 测量计入 `LayoutStats`。
-pub(super) fn count_nodes(tree: &TaffyTree<TextContext>, node: TaffyNodeId) -> u64 {
+pub(super) fn count_nodes(tree: &CalcTaffyTree<TextContext>, node: TaffyNodeId) -> u64 {
     let mut count = 1;
     if let Ok(children) = tree.children(node) {
         for child in children {
@@ -964,7 +1399,7 @@ pub(super) fn count_nodes(tree: &TaffyTree<TextContext>, node: TaffyNodeId) -> u
 
 /// 从 `node` 沿父链标记失效节点；合成根不计入重算数。
 pub(super) fn invalidate(
-    tree: &TaffyTree<TextContext>,
+    tree: &CalcTaffyTree<TextContext>,
     root: TaffyNodeId,
     node: TaffyNodeId,
     invalidated: &mut HashSet<TaffyNodeId>,
@@ -980,7 +1415,7 @@ pub(super) fn invalidate(
 }
 
 pub(super) fn compute_layout(
-    tree: &mut TaffyTree<TextContext>,
+    tree: &mut CalcTaffyTree<TextContext>,
     root: TaffyNodeId,
     viewport: Viewport,
     shaper: &mut TextShaper,
@@ -989,8 +1424,8 @@ pub(super) fn compute_layout(
         width: AvailableSpace::Definite(viewport.width()),
         height: AvailableSpace::MaxContent,
     };
-    tree.compute_layout_with_measure(root, available, |inputs, _node, context, style| {
-        measure_leaf(shaper, inputs, context, style)
+    tree.compute_layout_with_measure(root, available, |inputs, _node, context, style, calcs| {
+        measure_leaf(shaper, inputs, context, style, calcs)
     })
     .map_err(layout_error)
 }
@@ -1011,20 +1446,39 @@ impl super::SceneCache {
             && state.direction == env.direction()
         {
             if state.snapshot.revision() == snapshot.revision() {
-                if state.snapshot == *snapshot {
-                    let nodes = state.refresh(snapshot, viewport, env, paths, &mut self.shaper)?;
-                    return Ok(super::LayoutStats::incremental(nodes));
+                if state.snapshot == *snapshot && !state.calc_arena_oversized() {
+                    return match state.refresh(snapshot, viewport, env, paths, &mut self.shaper) {
+                        Ok(nodes) => Ok(super::LayoutStats::incremental(nodes)),
+                        Err(err) => {
+                            self.layout = None;
+                            Err(err)
+                        }
+                    };
                 }
-            } else if let Some(delta) = delta
-                && let Some(nodes) =
-                    state.try_apply(snapshot, delta, viewport, env, paths, &mut self.shaper)?
-            {
-                return Ok(super::LayoutStats::incremental(nodes));
+                self.layout = None;
+            } else if let Some(delta) = delta {
+                match state.try_apply(snapshot, delta, viewport, env, paths, &mut self.shaper) {
+                    Ok(Some(nodes)) => return Ok(super::LayoutStats::incremental(nodes)),
+                    Ok(None) => {
+                        self.layout = None;
+                    }
+                    Err(err) => {
+                        self.layout = None;
+                        return Err(err);
+                    }
+                }
             }
         }
         let (state, nodes) =
             RetainedLayout::full(snapshot, viewport, env, paths, &mut self.shaper)?;
         self.layout = Some(state);
         Ok(super::LayoutStats::full(nodes))
+    }
+
+    #[cfg(test)]
+    pub(super) fn cascade_tree_arc(
+        &self,
+    ) -> Option<std::sync::Arc<zenui_style::cascade::ElementTree>> {
+        self.layout.as_ref().map(|state| state.cascade.tree_arc())
     }
 }

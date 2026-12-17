@@ -469,7 +469,9 @@ impl Runtime {
                 state.record_read_fault(fault);
             }
         });
-        if had_fault {
+        let (class_changed, class_fault) =
+            style_mount::refresh_element_dynamic_class(tree, node, id);
+        if had_fault || class_fault {
             // 带 fault 的槽保留最后值，并在下一帧继续重试。
             with_state(|state| state.mark_value_node_dirty(tree, node));
         }
@@ -541,7 +543,7 @@ impl Runtime {
                 );
                 state.push_text_trace(event);
             }
-            if attrs_changed || styles_changed || local_changed {
+            if attrs_changed || styles_changed || local_changed || class_changed {
                 state.mark_element_changed(id);
             }
         });

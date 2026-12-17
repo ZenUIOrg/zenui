@@ -13,7 +13,12 @@ pub(crate) use super::computed_ancestors::{
     ResolvedContainerEntry,
 };
 pub use super::computed_enums::*;
-use super::facts::{Environment, NodeId};
+pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};
+pub use super::computed_typed::{
+    BuiltinAnimationVal, GridLinePlacement, GridRepeatCount, GridTrackBreadth, GridTrackEntry,
+    GridTrackSize, ObjectPositionVal, Transform2dOp, TransitionEasing, TransitionPropertyMask,
+};
+use super::facts::Environment;
 use super::property::{CustomPropId, StandardProperty};
 use super::types::{
     BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedDeg, FixedFactor, FixedMs,
@@ -21,6 +26,7 @@ use super::types::{
     LengthPercentageOrAuto, MathF64, SizeValue,
 };
 use super::value::CascadeSystemColor;
+use super::written::{CompactInheritedWritten, WrittenProperties};
 
 /// 布局计算样式（全部 `Copy + Eq + Hash` 定点字段，供布局引擎按值差分）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -278,8 +284,8 @@ pub struct PaintStyle {
     pub border_style: BoxEdges<BorderStyleVal>,
     /// 四角圆角半径（水平轴；等圆角时垂直轴与之相同）。
     pub border_radius: BorderRadii,
-    /// 四角垂直圆角半径（仅存在椭圆角 `x / y` 或 `x y` 且任一角 `y != x` 时分配）。
-    pub(crate) border_radius_y: Option<BorderRadii>,
+    /// 四角垂直圆角半径（仅存在椭圆角 `x / y` 或 `x y` 且任一角 `y != x` 时装箱分配）。
+    pub(crate) border_radius_y: Option<Box<BorderRadii>>,
     /// `outline-color`（RGBA8）
     pub outline_color: ColorRgba,
     /// `outline-style`
@@ -308,6 +314,8 @@ pub struct PaintStyle {
     pub object_fit: ObjectFitVal,
     /// `object-position`（`None` 表示默认 `50% 50%`）
     pub object_position: Option<Arc<str>>,
+    /// `object-position` 的类型化二维偏移（默认 `50% 50%`，供渲染器直接读取，零字符串解析）。
+    pub object_position_val: ObjectPositionVal,
 }
 
 impl Default for PaintStyle {
@@ -341,6 +349,7 @@ impl Default for PaintStyle {
             stroke_width: LengthPercentage::Px(FixedPx::from_px_i32(1)),
             object_fit: ObjectFitVal::Fill,
             object_position: None,
+            object_position_val: ObjectPositionVal::CENTER,
         }
     }
 }
@@ -350,22 +359,38 @@ impl Default for PaintStyle {
 pub struct GridTracks {
     /// `grid-template-columns`
     pub template_columns: Option<Arc<str>>,
+    /// `grid-template-columns` 的类型化轨道列表（供渲染器零解析直接映射到 Taffy）。
+    pub template_columns_typed: Option<Arc<[GridTrackEntry]>>,
     /// `grid-template-rows`
     pub template_rows: Option<Arc<str>>,
+    /// `grid-template-rows` 的类型化轨道列表（供渲染器零解析直接映射到 Taffy）。
+    pub template_rows_typed: Option<Arc<[GridTrackEntry]>>,
     /// `grid-template-areas`
     pub template_areas: Option<Arc<str>>,
     /// `grid-auto-columns`
     pub auto_columns: Option<Arc<str>>,
+    /// `grid-auto-columns` 的类型化轨道列表。
+    pub auto_columns_typed: Option<Arc<[GridTrackSize]>>,
     /// `grid-auto-rows`
     pub auto_rows: Option<Arc<str>>,
+    /// `grid-auto-rows` 的类型化轨道列表。
+    pub auto_rows_typed: Option<Arc<[GridTrackSize]>>,
     /// `grid-column-start`
     pub column_start: Option<Arc<str>>,
+    /// `grid-column-start` 的类型化网格线定位。
+    pub column_start_typed: GridLinePlacement,
     /// `grid-column-end`
     pub column_end: Option<Arc<str>>,
+    /// `grid-column-end` 的类型化网格线定位。
+    pub column_end_typed: GridLinePlacement,
     /// `grid-row-start`
     pub row_start: Option<Arc<str>>,
+    /// `grid-row-start` 的类型化网格线定位。
+    pub row_start_typed: GridLinePlacement,
     /// `grid-row-end`
     pub row_end: Option<Arc<str>>,
+    /// `grid-row-end` 的类型化网格线定位。
+    pub row_end_typed: GridLinePlacement,
 }
 
 /// 变换、滤镜、混合、裁剪与过渡/动画稀疏效果块。
@@ -373,6 +398,8 @@ pub struct GridTracks {
 pub struct Effects {
     /// `transform`
     pub transform: Option<Arc<str>>,
+    /// 2D `transform` 的类型化操作列表（保持声明顺序，供渲染器直接求值）。
+    pub transform_ops: Option<Arc<[Transform2dOp]>>,
     /// `transform-origin`
     pub transform_origin: Option<(LengthPercentage, LengthPercentage)>,
     /// `translate`（独立个体变换）
@@ -393,18 +420,26 @@ pub struct Effects {
     pub will_change: Option<Arc<str>>,
     /// `transition-property`
     pub transition_property: Option<Arc<str>>,
+    /// S01 绘制过渡目标位掩码（默认 [`TransitionPropertyMask::ALL`]）。
+    pub transition_property_mask: TransitionPropertyMask,
     /// `transition-duration`
     pub transition_duration: FixedMs,
     /// `transition-timing-function`
     pub transition_timing_function: Option<Arc<str>>,
+    /// 类型化三次贝塞尔缓动控制点（`None` 表示默认 `ease`）。
+    pub transition_easing: Option<TransitionEasing>,
     /// `transition-delay`
     pub transition_delay: FixedMs,
     /// `animation-name`
     pub animation_name: Option<Arc<str>>,
+    /// S01 内置循环动画类型（`None` / `Spin` / `Pulse`）。
+    pub builtin_animation: BuiltinAnimationVal,
     /// `animation-duration`
     pub animation_duration: FixedMs,
     /// `animation-timing-function`
     pub animation_timing_function: Option<Arc<str>>,
+    /// 类型化动画缓动控制点（`None` 表示默认 `ease`）。
+    pub animation_easing: Option<TransitionEasing>,
     /// `animation-delay`
     pub animation_delay: FixedMs,
     /// `animation-iteration-count`
@@ -528,92 +563,14 @@ pub struct ComputedStyle {
     pub custom: Option<Arc<CustomProps>>,
     /// 交互、滚动与高对比度节点属性。
     pub props: NodeProps,
-    /// 供显式 `inherit` 与 `@property` 传播的可继承已注册属性缓存。
-    pub(crate) inherited_registered: Option<Arc<BTreeMap<CustomPropId, CustomPropValue>>>,
-    /// 非 sRGB `color`（如 `oklch(...)` / `oklab(...)`）的规范 CSS 文本，确保子元素继承
-    /// `currentColor` 时保持 CSS Color 4 全精度（纯字符串，满足 `Eq` 且无浮点漂移）。
-    pub(crate) color_css: Option<Arc<str>>,
-    /// 若 `color` 为 CSS Color 4 系统色，则保留系统色语义以在 `forced-colors` 下正确继承与配对。
-    pub(crate) color_system: Option<CascadeSystemColor>,
-    /// `color` 的无损全精度快照（供 `currentColor` 与相对色继承，避免经显示字符串回解析失真）。
-    pub(crate) color_exact: Option<ExactColor>,
-    /// 当 `text_scale != 1.0` 时，为需要避免与 `font-size` 绝对单位二次缩放的自定义属性保存
-    /// 预除回 `text_scale` 的精确字体轨道串，确保混合 `calc(1rem + 1px)` 及多跳链代数无损。
-    pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
-    /// `:root` 元素计算得出的无损字号像素值（仅沿继承链传播供后代 `rem`/`rex`/`rch`/`rcap`/`ric` 使用，不参与本元素 `Eq`）。
-    pub(crate) root_font_size_px: PropagationCarrier<Option<MathF64>>,
-    /// `:root` 元素计算得出的无损行高像素值（仅沿继承链传播供后代 `rlh` 使用，不参与本元素 `Eq`）。
-    pub(crate) root_line_height_px: PropagationCarrier<Option<MathF64>>,
-    /// `forced-colors: active` 且 `forced-color-adjust: auto` 覆盖作者 `color` 前的未强制计算色
-    ///（供 `forced-color-adjust: none` 子元素按 CSS Color Adjust 1 继承未强制计算色，区别于 `preserve-parent-color`）。
-    pub(crate) unforced_color: Option<UnforcedColorSnapshot>,
-    /// 非整数 `font-weight`（如 `402.5`、`1.25`）的无损精确值，供 `bolder`/`lighter` 阈值判定与 CSS 格式化保真。
-    pub(crate) font_weight_exact: Option<MathF64>,
-    /// 超出定点范围的无单位/百分比 `line-height` 精确保真值（用于 `1lh`/`1rlh`、子元素继承与规范像素格式化）。
-    pub(crate) line_height_exact: Option<LineHeightExact>,
-    /// 仅在强类型字段无法无损重建规范 CSS 串时按需记录的稀疏覆盖表（涵盖 35 个无独立槽位长手、
-    /// 3D 变换、`cursor` 图像前缀、斜体角度、多图层时长、宽色域长手与折叠关键字），确保 `inherit` 与
-    /// `ResolveTrace::computed_value` 零信息丢失且常规路径零分配。
-    pub(crate) computed_text_overrides: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
-    /// 非 `color` 颜色属性保留的 CSS Color 4 系统色身份（稀疏表，仅出现系统色时分配，
-    /// 供 `forced-colors: active` 继承与显式 `inherit` 保持系统色语义）。
-    pub(crate) system_color_props: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
+    /// 稀疏 CSSOM 文本保真、非 sRGB 颜色与 Tier-B 精确回退装箱块（常态 `None`）。
+    pub(crate) cssom: Option<Box<CssomExtras>>,
     /// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
     pub(crate) initial_current_color_mask: InitialCurrentColorMask,
-    /// 非 `color` 颜色属性保留的符号 `currentColor` 表达式模板（稀疏表，仅出现 `currentColor`
-    /// 依赖时分配，确保自动继承与显式 `inherit` 按子元素自身 `color` 重新求值）。
-    pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
-    /// 祖先容器的字体度量链（$O(1)$ 持久化共享，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) ancestor_container_fonts: PropagationCarrier<AncestorChain<ContainerFontMetrics>>,
-    /// 祖先容器样式查询快照链（$O(1)$ 持久化共享，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) ancestor_style_containers: PropagationCarrier<AncestorChain<ContainerStyleSnapshot>>,
-    /// 已解析祖先容器链（$O(1)$ 持久化共享，统一尺寸与具名容器查询，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) ancestor_resolved_containers:
-        PropagationCarrier<AncestorChain<ResolvedContainerEntry>>,
-    /// 当前节点父级的继承自定义属性快照（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) parent_custom_props_snapshot: PropagationCarrier<Option<Arc<CustomProps>>>,
-    /// 当前节点父级的已注册 `@property` 槽位快照（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) parent_slots_snapshot: PropagationCarrier<Option<Arc<RegisteredProps>>>,
-    /// 当前节点是否拥有真实父元素（`:root` 为 `false`，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) has_parent: PropagationCarrier<bool>,
-    /// CSS 是否显式声明了 `container-type`（含 `container` 简写、`all`、`initial`/`unset`/`revert` 与 IACVT；不参与本元素 `Eq`）。
-    pub(crate) container_type_explicit: PropagationCarrier<bool>,
-    /// CSS 是否显式声明了 `container-name`（含 `container` 简写、`all`、`initial`/`unset`/`revert` 与 IACVT；不参与本元素 `Eq`）。
-    pub(crate) container_name_explicit: PropagationCarrier<bool>,
-    /// `NodeFacts` 显式提供的容器类型回退（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) facts_container_type: PropagationCarrier<ContainerTypeVal>,
-    /// `NodeFacts` 显式提供的容器名回退（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) facts_container_names: PropagationCarrier<Option<Arc<str>>>,
-    /// 本元素自身的外层尺寸容器基数（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) outer_cq_w: PropagationCarrier<Option<FixedPx>>,
-    /// 本元素自身的外层块轴尺寸容器基数（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) outer_cq_h: PropagationCarrier<Option<FixedPx>>,
-    /// `NodeFacts` 提供的本元素容器实测尺寸（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) facts_container_size: PropagationCarrier<Option<(FixedPx, FixedPx)>>,
-    /// `NodeFacts` 显式提供的容器字体度量覆盖（仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) facts_container_font: PropagationCarrier<Option<(FixedPx, Option<FixedPx>)>>,
-    /// 本元素在所属 `ElementTree` 中的节点标识（仅供 `Inherited::from_parent` 连续性校验，不参与本元素 `Eq`）。
-    pub(crate) resolved_node_id: PropagationCarrier<Option<NodeId>>,
-    /// 本条连续已解析祖先链在所属 `ElementTree` 中的最高已解析节点标识（不参与本元素 `Eq`）。
-    pub(crate) resolved_ancestor_root: PropagationCarrier<Option<NodeId>>,
-    /// 所属 `ElementTree` 快照的单调唯一实例标识（仅供连续性校验，不参与本元素 `Eq`）。
-    pub(crate) resolved_tree_id: PropagationCarrier<Option<u64>>,
-    /// 本元素属性快照（稀疏分配：仅属性表或 `id`/`classes` 非空时写入，仅供 `Inherited::from_parent` 传播，不参与本元素 `Eq`）。
-    pub(crate) container_attrs: PropagationCarrier<Option<Arc<BTreeMap<String, String>>>>,
-    /// 携带 `attr()` 污点的自定义属性集合（稀疏表，用于向下游 `<url>` 消费方传播 W3C CSS Values 5 安全污点）。
-    pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
-    /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态（供后代 `legacy` / 初始值解析）。
-    pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
-    /// `animation-duration` 是否被显式声明或继承（用于区分未声明初始 `auto` 与显式 `0s`）。
-    pub(crate) animation_duration_explicit: bool,
-    /// `animation-duration` 中尚未随 `animation-timeline` 折叠的含 `auto` 原值串（供跨属性阶段与子元素 `inherit` 复用）。
-    pub(crate) animation_duration_unresolved: Option<Arc<str>>,
-    /// 当任一被 `border-style: none|hidden` 归零的边声明了非 `medium`(3px) 宽度时保存归零前原始四边宽度
-    ///（供子元素 `border-*-width: inherit` 在 Chrome 158 语义下还原父级未归零宽度，常态保持 `None`）。
-    pub(crate) border_width_unzeroed: Option<BoxEdges<FixedPx>>,
-    /// 多图层 `background-*`/`mask-*` 当保留长度 `K < N` 且列表存在不同项时保存未展开的 `K` 项种子，
-    /// 保证多跳 `inherit` 精确对齐 Blink `FillLayer` 语义，同时单调/全同列表保持零额外堆分配与 `Eq` 等价。
-    pub(crate) layer_inherit_seeds: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    /// 本节点及祖先已写入的继承标准属性 8 B 紧凑位掩码（内联零堆分配，不参与本元素 `Eq`）。
+    pub(crate) written_inherited: PropagationCarrier<CompactInheritedWritten>,
+    /// 仅供 `Inherited::from_parent` 沿树传播的容器/宿主/祖先元数据装箱块（不参与本元素 `Eq`）。
+    pub(crate) propagation: PropagationCarrier<Option<Box<PropagationState>>>,
 }
 
 /// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
@@ -702,34 +659,54 @@ pub(crate) enum LineHeightExact {
     Px(MathF64),
 }
 
+impl From<crate::ContainerType> for ContainerTypeVal {
+    fn from(value: crate::ContainerType) -> Self {
+        match value {
+            crate::ContainerType::InlineSize => Self::InlineSize,
+            crate::ContainerType::Size => Self::Size,
+        }
+    }
+}
+
 impl ComputedStyle {
     /// 构造带 CSS 规范初始值的计算样式。
     pub fn initial() -> Self {
         Self::default()
     }
 
+    /// 返回本元素结合无损 `line_height_exact` 计算得到的实际行高像素值（单源口径，供 `lh` 与容器查询共用）。
+    #[must_use]
+    pub fn resolved_line_height_px(&self) -> f64 {
+        super::calc_eval::computed_line_height_px(
+            self.text.line_height,
+            self.line_height_exact(),
+            self.text.font_size.to_f64_px(),
+        )
+    }
+
     /// 返回指定边框边在 `border-style: none|hidden` 归零前的宽度（供子元素 `border-*-width: inherit` 读取）。
     pub(crate) fn unzeroed_border_width_side(&self, prop: StandardProperty) -> FixedPx {
+        let raw_edges = self.border_width_unzeroed();
         let (suppressed, current, raw) = match prop {
             StandardProperty::BorderTopWidth => (
                 self.paint.border_style.top.suppresses_border_width(),
                 self.layout.border_width.top,
-                self.border_width_unzeroed.map(|b| b.top),
+                raw_edges.map(|b| b.top),
             ),
             StandardProperty::BorderRightWidth => (
                 self.paint.border_style.right.suppresses_border_width(),
                 self.layout.border_width.right,
-                self.border_width_unzeroed.map(|b| b.right),
+                raw_edges.map(|b| b.right),
             ),
             StandardProperty::BorderBottomWidth => (
                 self.paint.border_style.bottom.suppresses_border_width(),
                 self.layout.border_width.bottom,
-                self.border_width_unzeroed.map(|b| b.bottom),
+                raw_edges.map(|b| b.bottom),
             ),
             StandardProperty::BorderLeftWidth => (
                 self.paint.border_style.left.suppresses_border_width(),
                 self.layout.border_width.left,
-                self.border_width_unzeroed.map(|b| b.left),
+                raw_edges.map(|b| b.left),
             ),
             _ => return FixedPx::ZERO,
         };
@@ -742,44 +719,50 @@ impl ComputedStyle {
 
     pub(crate) fn set_text_override(&mut self, prop: StandardProperty, text: Arc<str>) {
         Arc::make_mut(
-            self.computed_text_overrides
+            self.cssom_mut()
+                .computed_text_overrides
                 .get_or_insert_with(|| Arc::new(BTreeMap::new())),
         )
         .insert(prop, text);
     }
 
     pub(crate) fn clear_text_override(&mut self, prop: StandardProperty) {
-        if let Some(ref mut map) = self.computed_text_overrides
+        if let Some(cssom) = self.cssom.as_deref_mut()
+            && let Some(ref mut map) = cssom.computed_text_overrides
             && map.contains_key(&prop)
         {
             Arc::make_mut(map).remove(&prop);
             if map.is_empty() {
-                self.computed_text_overrides = None;
+                cssom.computed_text_overrides = None;
             }
         }
     }
 
     pub(crate) fn set_layer_inherit_seed(&mut self, prop: StandardProperty, seed: Arc<str>) {
         Arc::make_mut(
-            self.layer_inherit_seeds
+            self.cssom_mut()
+                .layer_inherit_seeds
                 .get_or_insert_with(|| Arc::new(BTreeMap::new())),
         )
         .insert(prop, seed);
     }
 
     pub(crate) fn clear_layer_inherit_seed(&mut self, prop: StandardProperty) {
-        if let Some(ref mut map) = self.layer_inherit_seeds
+        if let Some(cssom) = self.cssom.as_deref_mut()
+            && let Some(ref mut map) = cssom.layer_inherit_seeds
             && map.contains_key(&prop)
         {
             Arc::make_mut(map).remove(&prop);
             if map.is_empty() {
-                self.layer_inherit_seeds = None;
+                cssom.layer_inherit_seeds = None;
             }
         }
     }
 
     pub(crate) fn layer_inherit_seed(&self, prop: StandardProperty) -> Option<&Arc<str>> {
-        self.layer_inherit_seeds.as_ref().and_then(|m| m.get(&prop))
+        self.cssom()
+            .and_then(|c| c.layer_inherit_seeds.as_ref())
+            .and_then(|m| m.get(&prop))
     }
 
     pub(crate) fn set_system_color_prop(
@@ -788,26 +771,28 @@ impl ComputedStyle {
         sys: CascadeSystemColor,
     ) {
         Arc::make_mut(
-            self.system_color_props
+            self.cssom_mut()
+                .system_color_props
                 .get_or_insert_with(|| Arc::new(BTreeMap::new())),
         )
         .insert(prop, sys);
     }
 
     pub(crate) fn clear_system_color_prop(&mut self, prop: StandardProperty) {
-        if let Some(ref mut map) = self.system_color_props
+        if let Some(cssom) = self.cssom.as_deref_mut()
+            && let Some(ref mut map) = cssom.system_color_props
             && map.contains_key(&prop)
         {
             Arc::make_mut(map).remove(&prop);
             if map.is_empty() {
-                self.system_color_props = None;
+                cssom.system_color_props = None;
             }
         }
     }
 
     pub(crate) fn system_color_prop(&self, prop: StandardProperty) -> Option<CascadeSystemColor> {
-        self.system_color_props
-            .as_ref()
+        self.cssom()
+            .and_then(|c| c.system_color_props.as_ref())
             .and_then(|m| m.get(&prop).copied())
     }
 
@@ -819,7 +804,8 @@ impl ComputedStyle {
         }
         self.initial_current_color_mask.remove(prop);
         Arc::make_mut(
-            self.current_color_exprs
+            self.cssom_mut()
+                .current_color_exprs
                 .get_or_insert_with(|| Arc::new(BTreeMap::new())),
         )
         .insert(prop, expr);
@@ -840,18 +826,23 @@ impl ComputedStyle {
     }
 
     fn remove_current_color_map_entry(&mut self, prop: StandardProperty) {
-        if let Some(ref mut map) = self.current_color_exprs
+        if let Some(cssom) = self.cssom.as_deref_mut()
+            && let Some(ref mut map) = cssom.current_color_exprs
             && map.contains_key(&prop)
         {
             Arc::make_mut(map).remove(&prop);
             if map.is_empty() {
-                self.current_color_exprs = None;
+                cssom.current_color_exprs = None;
             }
         }
     }
 
     pub(crate) fn current_color_expr(&self, prop: StandardProperty) -> Option<&str> {
-        if let Some(expr) = self.current_color_exprs.as_ref().and_then(|m| m.get(&prop)) {
+        if let Some(expr) = self
+            .cssom()
+            .and_then(|c| c.current_color_exprs.as_ref())
+            .and_then(|m| m.get(&prop))
+        {
             return Some(expr.as_ref());
         }
         if self.initial_current_color_mask.contains(prop) {
@@ -976,8 +967,13 @@ pub struct Inherited {
     pub(crate) inherited_current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 祖先容器（含自身为容器的父级）的字体度量链（从最近祖先向外迭代，供 `@container` 内 `em`/`lh` 求值）。
     pub(crate) container_fonts: AncestorChain<ContainerFontMetrics>,
-    /// 直接父级全部已注册 `@property` 槽位（含 `inherits: false`，供未具名 `@container style(...)` 直接查询父级）。
+    /// 直接父级作为尺寸容器或隐式样式容器时的实际无损 `(font_size, line_height_px)` 覆盖
+    /// （仅当 `NodeFacts` 显式覆盖或并存隔离导致父级实际渲染度量不同于继承度量时为 `Some`）。
+    pub(crate) direct_parent_container_metrics: Option<(FixedPx, MathF64)>,
+    /// 直接父级全部已注册 `@property` 槽位（含 `inherits: false`，供未具名 `@container style(...)` 与显式 `inherit` 直接查询父级）。
     pub(crate) parent_slots: Option<Arc<RegisteredProps>>,
+    /// 直接父级已注册 `@property` 槽位的伴随元信息（预去缩放字号、`attr()` 污点、缺失主题根因；无条目时为 `None`）。
+    pub(crate) parent_slot_meta: Option<Arc<ParentSlotMeta>>,
     /// 直接父级的自定义属性父值（即祖父级，供 `@container style(--x: inherit)` 查询直接父级）。
     pub(crate) parent_parent_custom_props: Option<Arc<CustomProps>>,
     /// 直接父级的已注册槽位父值（即祖父级，供非继承属性 `style(--x: inherit)`）。
@@ -991,9 +987,9 @@ pub struct Inherited {
     /// 直接父级自身是否为 `resolved_containers` 栈顶条目（供判定 `matched_is_parent`）。
     pub(crate) parent_is_resolved_container: bool,
     /// 直接父级在所属 `ElementTree` 中的节点标识（仅用于连续树身份校验，不参与 [`Inherited`] 结构 `Eq`）。
-    pub(crate) resolved_parent_node_id: PropagationCarrier<Option<NodeId>>,
+    pub(crate) resolved_parent_node_id: PropagationCarrier<Option<super::facts::NodeId>>,
     /// 本条连续已解析祖先链在所属 `ElementTree` 中的最高已解析节点标识（不参与 [`Inherited`] 结构 `Eq`）。
-    pub(crate) resolved_ancestor_root: PropagationCarrier<Option<NodeId>>,
+    pub(crate) resolved_ancestor_root: PropagationCarrier<Option<super::facts::NodeId>>,
     /// 所属 `ElementTree` 快照的单调唯一实例标识（仅用于连续树身份校验，不参与 [`Inherited`] 结构 `Eq`）。
     pub(crate) resolved_tree_id: PropagationCarrier<Option<u64>>,
     /// 直接父级自身的外层内联尺寸容器基数（供独立节点未具名 `@container style(...)` 求值 `cq*`）。
@@ -1008,10 +1004,14 @@ pub struct Inherited {
     pub(crate) parent_attrs: Option<Arc<BTreeMap<String, String>>>,
     /// 沿树继承且携带 `attr()` 污点的自定义属性集合（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
+    /// 沿树继承的缺失主题令牌根因映射（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
+    pub(crate) missing_theme_causes: Option<Arc<BTreeMap<CustomPropId, String>>>,
     /// 父级 `justify-items` 若为 `legacy <left|center|right>`，沿继承链传播给后代的 `legacy` / 初始值。
     pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
     /// 区分真实父元素投影（`Inherited::from_parent`，`true`）与默认根主题继承基线（`Inherited::root`，`false`）。
     pub(crate) from_parent: bool,
+    /// 从祖先链继承下来的已写入继承标准属性掩码（供 S01 渲染桥辨别作者/继承声明与默认初值）。
+    pub(crate) written_inherited: WrittenProperties,
 }
 
 impl Default for Inherited {
@@ -1021,6 +1021,11 @@ impl Default for Inherited {
 }
 
 impl Inherited {
+    /// 读取从祖先链继承下来的已写入继承标准属性掩码。
+    pub const fn written_inherited(&self) -> WrittenProperties {
+        self.written_inherited
+    }
+
     /// 构造默认根主题基线的继承输入：字号取环境缩放后的根字号、方向取环境方向，
     /// 解析非根独立节点时代表自默认 `@layer theme { :root { … } }` 继承；解析 `:root` 自身时代表无父级。
     pub fn root(env: &Environment) -> Self {
@@ -1084,7 +1089,9 @@ impl Inherited {
             inherited_system_colors: None,
             inherited_current_color_exprs: None,
             container_fonts: AncestorChain::default(),
+            direct_parent_container_metrics: None,
             parent_slots: None,
+            parent_slot_meta: None,
             parent_parent_custom_props: None,
             parent_parent_slots: None,
             parent_has_grandparent: false,
@@ -1100,14 +1107,19 @@ impl Inherited {
             nearest_block_cq_h: None,
             parent_attrs: None,
             attr_tainted_custom: None,
+            missing_theme_causes: None,
             legacy_justify_items: None,
             from_parent: false,
+            written_inherited: WrittenProperties::EMPTY,
         }
     }
 
     /// 从父节点的 [`ComputedStyle`] 投影出子节点的继承输入。
     pub fn from_parent(parent: &ComputedStyle) -> Self {
-        let custom_props = match (&parent.custom, &parent.inherited_registered) {
+        let p_cssom = parent.cssom();
+        let p_prop = parent.prop_state();
+        let inherited_registered = p_cssom.and_then(|c| c.inherited_registered.as_ref());
+        let custom_props = match (&parent.custom, inherited_registered) {
             (None, None) => None,
             (Some(c), None) if c.values.is_empty() => None,
             (Some(c), None) => Some(Arc::clone(c)),
@@ -1122,163 +1134,198 @@ impl Inherited {
                 (!merged.is_empty()).then(|| Arc::new(CustomProps { values: merged }))
             }
         };
-        let font_size_custom_unscaled = parent.font_size_custom_unscaled.as_ref().and_then(|map| {
-            let cp = custom_props.as_ref()?;
-            if map.keys().all(|id| cp.values.contains_key(id)) {
-                return (!map.is_empty()).then(|| Arc::clone(map));
-            }
-            let kept: BTreeMap<CustomPropId, String> = map
-                .iter()
-                .filter(|(id, _)| cp.values.contains_key(id))
-                .map(|(&id, v)| (id, v.clone()))
-                .collect();
-            (!kept.is_empty()).then(|| Arc::new(kept))
-        });
-        let inherited_text_overrides = parent.computed_text_overrides.as_ref().and_then(|map| {
-            if map.keys().all(|prop| prop.is_inherited()) {
-                return (!map.is_empty()).then(|| Arc::clone(map));
-            }
-            let kept: BTreeMap<StandardProperty, Arc<str>> = map
-                .iter()
-                .filter(|(prop, _)| prop.is_inherited())
-                .map(|(&prop, v)| (prop, Arc::clone(v)))
-                .collect();
-            (!kept.is_empty()).then(|| Arc::new(kept))
-        });
-        let inherited_system_colors = parent.system_color_props.as_ref().and_then(|map| {
-            if map.keys().all(|prop| prop.is_inherited()) {
-                return (!map.is_empty()).then(|| Arc::clone(map));
-            }
-            let kept: BTreeMap<StandardProperty, CascadeSystemColor> = map
-                .iter()
-                .filter(|(prop, _)| prop.is_inherited())
-                .map(|(&prop, &v)| (prop, v))
-                .collect();
-            (!kept.is_empty()).then(|| Arc::new(kept))
-        });
-        let inherited_current_color_exprs = parent.current_color_exprs.as_ref().and_then(|map| {
-            if map.keys().all(|prop| prop.is_inherited()) {
-                return (!map.is_empty()).then(|| Arc::clone(map));
-            }
-            let kept: BTreeMap<StandardProperty, Arc<str>> = map
-                .iter()
-                .filter(|(prop, _)| prop.is_inherited())
-                .map(|(&prop, v)| (prop, Arc::clone(v)))
-                .collect();
-            (!kept.is_empty()).then(|| Arc::new(kept))
-        });
-        let eff_container_type = if parent.container_type_explicit.0
-            || parent.props.container_type != ContainerTypeVal::Normal
-        {
-            parent.props.container_type
-        } else {
-            parent.facts_container_type.0
-        };
-        let eff_container_names = if parent.container_name_explicit.0 {
+        let font_size_custom_unscaled = p_cssom
+            .and_then(|c| c.font_size_custom_unscaled.as_ref())
+            .and_then(|map| {
+                let cp = custom_props.as_ref()?;
+                if map.keys().all(|id| cp.values.contains_key(id)) {
+                    return (!map.is_empty()).then(|| Arc::clone(map));
+                }
+                let kept: BTreeMap<CustomPropId, String> = map
+                    .iter()
+                    .filter(|(id, _)| cp.values.contains_key(id))
+                    .map(|(&id, v)| (id, v.clone()))
+                    .collect();
+                (!kept.is_empty()).then(|| Arc::new(kept))
+            });
+        let inherited_text_overrides = p_cssom
+            .and_then(|c| c.computed_text_overrides.as_ref())
+            .and_then(|map| {
+                if map.keys().all(|prop| prop.is_inherited()) {
+                    return (!map.is_empty()).then(|| Arc::clone(map));
+                }
+                let kept: BTreeMap<StandardProperty, Arc<str>> = map
+                    .iter()
+                    .filter(|(prop, _)| prop.is_inherited())
+                    .map(|(&prop, v)| (prop, Arc::clone(v)))
+                    .collect();
+                (!kept.is_empty()).then(|| Arc::new(kept))
+            });
+        let inherited_system_colors = p_cssom
+            .and_then(|c| c.system_color_props.as_ref())
+            .and_then(|map| {
+                if map.keys().all(|prop| prop.is_inherited()) {
+                    return (!map.is_empty()).then(|| Arc::clone(map));
+                }
+                let kept: BTreeMap<StandardProperty, CascadeSystemColor> = map
+                    .iter()
+                    .filter(|(prop, _)| prop.is_inherited())
+                    .map(|(&prop, &v)| (prop, v))
+                    .collect();
+                (!kept.is_empty()).then(|| Arc::new(kept))
+            });
+        let inherited_current_color_exprs = p_cssom
+            .and_then(|c| c.current_color_exprs.as_ref())
+            .and_then(|map| {
+                if map.keys().all(|prop| prop.is_inherited()) {
+                    return (!map.is_empty()).then(|| Arc::clone(map));
+                }
+                let kept: BTreeMap<StandardProperty, Arc<str>> = map
+                    .iter()
+                    .filter(|(prop, _)| prop.is_inherited())
+                    .map(|(&prop, v)| (prop, Arc::clone(v)))
+                    .collect();
+                (!kept.is_empty()).then(|| Arc::new(kept))
+            });
+        let container_type_explicit = p_prop.is_some_and(|p| p.container_type_explicit);
+        let container_name_explicit = p_prop.is_some_and(|p| p.container_name_explicit);
+        let facts_container_type =
+            p_prop.map_or(ContainerTypeVal::Normal, |p| p.facts_container_type);
+        let facts_container_names = p_prop.and_then(|p| p.facts_container_names.as_ref());
+        let outer_cq_w = p_prop.and_then(|p| p.outer_cq_w);
+        let outer_cq_h = p_prop.and_then(|p| p.outer_cq_h);
+        let facts_container_size = p_prop.and_then(|p| p.facts_container_size);
+        let facts_container_font = p_prop.and_then(|p| p.facts_container_font);
+        let eff_container_type =
+            if container_type_explicit || parent.props.container_type != ContainerTypeVal::Normal {
+                parent.props.container_type
+            } else {
+                facts_container_type
+            };
+        let eff_container_names = if container_name_explicit {
             parent.props.container_name.clone()
         } else {
             parent
                 .props
                 .container_name
                 .clone()
-                .or_else(|| parent.facts_container_names.0.clone())
+                .or_else(|| facts_container_names.cloned())
         };
-        let parent_fs_px = parent.text.font_size.to_f64_px();
-        let parent_lh_px = super::calc_eval::computed_line_height_px(
-            parent.text.line_height,
-            parent.line_height_exact,
-            parent_fs_px,
-        );
-        let (entry_font_size, entry_line_height_px) =
-            if let Some((fs, lh_opt)) = parent.facts_container_font.0 {
-                let fs_px = fs.to_f64_px();
-                let lh_px = lh_opt.map_or(fs_px * 1.2, FixedPx::to_f64_px);
-                (fs, MathF64::from_f64(lh_px))
-            } else {
-                (parent.text.font_size, MathF64::from_f64(parent_lh_px))
-            };
+        let line_height_exact = p_cssom.and_then(|c| c.line_height_exact);
+        let parent_lh_px = parent.resolved_line_height_px();
+        let facts_font_metrics = facts_container_font.map(|(fs, lh_opt)| {
+            let lh_px = lh_opt.map_or(fs.to_f64_px() * 1.2, FixedPx::to_f64_px);
+            (fs, MathF64::from_f64(lh_px))
+        });
+        let primary_font_metrics = p_prop.and_then(|p| p.primary_font_metrics);
+        let (entry_font_size, entry_line_height_px) = facts_font_metrics
+            .or(primary_font_metrics)
+            .unwrap_or((parent.text.font_size, MathF64::from_f64(parent_lh_px)));
+        let base_container_fonts = p_prop
+            .map(|p| p.ancestor_container_fonts.clone())
+            .unwrap_or_default();
         let container_fonts = if eff_container_type != ContainerTypeVal::Normal {
-            parent
-                .ancestor_container_fonts
-                .0
-                .push(ContainerFontMetrics {
-                    container_type: eff_container_type,
-                    names: eff_container_names.clone(),
-                    font_size: parent.text.font_size,
-                    line_height_px: MathF64::from_f64(parent_lh_px),
-                })
+            base_container_fonts.push(ContainerFontMetrics {
+                container_type: eff_container_type,
+                names: eff_container_names.clone(),
+                font_size: entry_font_size,
+                line_height_px: entry_line_height_px,
+            })
         } else {
-            parent.ancestor_container_fonts.0.clone()
+            base_container_fonts
         };
         let parent_is_resolved_container =
             eff_container_type != ContainerTypeVal::Normal || eff_container_names.is_some();
-        let resolved_containers = if parent_is_resolved_container {
-            parent
-                .ancestor_resolved_containers
-                .0
-                .push(ResolvedContainerEntry {
-                    container_type: eff_container_type,
-                    names: eff_container_names.clone(),
-                    size: parent.facts_container_size.0,
-                    font_size: entry_font_size,
-                    line_height_px: entry_line_height_px,
-                    outer_cq_w: parent.outer_cq_w.0,
-                    outer_cq_h: parent.outer_cq_h.0,
-                })
+        let is_current_profile = p_prop.is_some_and(|p| p.is_current_profile);
+        let direct_parent_container_metrics = if !is_current_profile || parent_is_resolved_container
+        {
+            facts_font_metrics.or(primary_font_metrics)
         } else {
-            parent.ancestor_resolved_containers.0.clone()
+            None
         };
-        let ancestor_style_containers = if parent_is_resolved_container {
-            parent
-                .ancestor_style_containers
-                .0
-                .push(ContainerStyleSnapshot {
-                    container_type: eff_container_type,
-                    names: eff_container_names,
-                    custom_props: custom_props.clone(),
-                    slots: parent.slots.clone(),
-                    parent_custom_props: parent.parent_custom_props_snapshot.0.clone(),
-                    parent_slots: parent.parent_slots_snapshot.0.clone(),
-                    has_parent: parent.has_parent.0,
-                    font_size: parent.text.font_size,
-                    line_height_px: MathF64::from_f64(parent_lh_px),
-                    color: parent.text.color,
-                    color_css: parent.color_css.clone(),
-                    color_system: parent.color_system,
-                    color_exact: parent.color_exact,
-                    color_scheme: parent.props.color_scheme.clone(),
-                    outer_cq_w: parent.outer_cq_w.0,
-                    outer_cq_h: parent.outer_cq_h.0,
-                    attrs: parent.container_attrs.0.clone(),
-                })
+        let base_resolved_containers = p_prop
+            .map(|p| p.ancestor_resolved_containers.clone())
+            .unwrap_or_default();
+        let resolved_containers = if parent_is_resolved_container {
+            base_resolved_containers.push(ResolvedContainerEntry {
+                container_type: eff_container_type,
+                names: eff_container_names.clone(),
+                size: facts_container_size,
+                font_size: entry_font_size,
+                line_height_px: entry_line_height_px,
+                outer_cq_w,
+                outer_cq_h,
+            })
         } else {
-            parent.ancestor_style_containers.0.clone()
+            base_resolved_containers
+        };
+        let base_style_containers = p_prop
+            .map(|p| p.ancestor_style_containers.clone())
+            .unwrap_or_default();
+        let ancestor_style_containers = if parent_is_resolved_container && !is_current_profile {
+            base_style_containers.push(ContainerStyleSnapshot {
+                container_type: eff_container_type,
+                names: eff_container_names,
+                custom_props: custom_props.clone(),
+                slots: parent.slots.clone(),
+                parent_custom_props: p_prop.and_then(|p| p.parent_custom_props_snapshot.clone()),
+                parent_slots: p_prop.and_then(|p| p.parent_slots_snapshot.clone()),
+                has_parent: p_prop.is_some_and(|p| p.has_parent),
+                font_size: entry_font_size,
+                line_height_px: entry_line_height_px,
+                color: parent.text.color,
+                color_css: p_cssom.and_then(|c| c.color_css.clone()),
+                color_system: p_cssom.and_then(|c| c.color_system),
+                color_exact: p_cssom.and_then(|c| c.color_exact),
+                color_scheme: parent.props.color_scheme.clone(),
+                outer_cq_w,
+                outer_cq_h,
+                attrs: p_prop.and_then(|p| p.container_attrs.clone()),
+            })
+        } else {
+            base_style_containers
         };
         let nearest_inline_cq_w = if matches!(
             eff_container_type,
             ContainerTypeVal::InlineSize | ContainerTypeVal::Size
         ) {
-            parent.facts_container_size.0.map(|(w, _)| w)
+            facts_container_size.map(|(w, _)| w)
         } else {
-            parent.outer_cq_w.0
+            outer_cq_w
         };
         let nearest_block_cq_h = if eff_container_type == ContainerTypeVal::Size {
-            parent.facts_container_size.0.map(|(_, h)| h)
+            facts_container_size.map(|(_, h)| h)
         } else {
-            parent.outer_cq_h.0
+            outer_cq_h
         };
-        let attr_tainted_custom = parent.attr_tainted_custom.as_ref().and_then(|set| {
-            let cp = custom_props.as_ref()?;
-            if set.iter().all(|id| cp.values.contains_key(id)) {
-                return (!set.is_empty()).then(|| Arc::clone(set));
-            }
-            let kept: std::collections::BTreeSet<CustomPropId> = set
-                .iter()
-                .copied()
-                .filter(|id| cp.values.contains_key(id))
-                .collect();
-            (!kept.is_empty()).then(|| Arc::new(kept))
-        });
+        let attr_tainted_custom = p_cssom
+            .and_then(|c| c.attr_tainted_custom.as_ref())
+            .and_then(|set| {
+                let cp = custom_props.as_ref()?;
+                if set.iter().all(|id| cp.values.contains_key(id)) {
+                    return (!set.is_empty()).then(|| Arc::clone(set));
+                }
+                let kept: std::collections::BTreeSet<CustomPropId> = set
+                    .iter()
+                    .copied()
+                    .filter(|id| cp.values.contains_key(id))
+                    .collect();
+                (!kept.is_empty()).then(|| Arc::new(kept))
+            });
+        let missing_theme_causes = p_cssom
+            .and_then(|c| c.missing_theme_causes.as_ref())
+            .and_then(|map| {
+                let cp = custom_props.as_ref()?;
+                if map.keys().all(|id| cp.values.contains_key(id)) {
+                    return (!map.is_empty()).then(|| Arc::clone(map));
+                }
+                let kept: BTreeMap<CustomPropId, String> = map
+                    .iter()
+                    .filter(|(id, _)| cp.values.contains_key(id))
+                    .map(|(&id, cause)| (id, cause.clone()))
+                    .collect();
+                (!kept.is_empty()).then(|| Arc::new(kept))
+            });
         Self {
             color: parent.text.color,
             direction: parent.props.direction,
@@ -1323,37 +1370,46 @@ impl Inherited {
             list_style_position: parent.props.list_style_position,
             user_select: parent.props.user_select,
             custom_props,
-            color_css: parent.color_css.clone(),
-            color_system: parent.color_system,
-            color_exact: parent.color_exact,
+            color_css: p_cssom.and_then(|c| c.color_css.clone()),
+            color_system: p_cssom.and_then(|c| c.color_system),
+            color_exact: p_cssom.and_then(|c| c.color_exact),
             font_size_custom_unscaled,
-            root_font_size_px: parent.root_font_size_px.0,
-            root_line_height_px: parent.root_line_height_px.0,
-            unforced_color: parent.unforced_color.clone(),
-            font_weight_exact: parent.font_weight_exact,
-            line_height_exact: parent.line_height_exact,
+            root_font_size_px: p_prop.and_then(|p| p.root_font_size_px),
+            root_line_height_px: p_prop.and_then(|p| p.root_line_height_px),
+            unforced_color: p_cssom.and_then(|c| c.unforced_color.clone()),
+            font_weight_exact: p_cssom.and_then(|c| c.font_weight_exact),
+            line_height_exact,
             inherited_text_overrides,
             inherited_system_colors,
             inherited_current_color_exprs,
             container_fonts,
+            direct_parent_container_metrics,
             parent_slots: parent.slots.clone(),
-            parent_parent_custom_props: parent.parent_custom_props_snapshot.0.clone(),
-            parent_parent_slots: parent.parent_slots_snapshot.0.clone(),
-            parent_has_grandparent: parent.has_parent.0,
+            parent_slot_meta: parent
+                .slots
+                .as_deref()
+                .and_then(|s| p_cssom.and_then(|c| ParentSlotMeta::from_parent(s, c))),
+            parent_parent_custom_props: p_prop.and_then(|p| p.parent_custom_props_snapshot.clone()),
+            parent_parent_slots: p_prop.and_then(|p| p.parent_slots_snapshot.clone()),
+            parent_has_grandparent: p_prop.is_some_and(|p| p.has_parent),
             ancestor_style_containers,
             resolved_containers,
             parent_is_resolved_container,
-            resolved_parent_node_id: parent.resolved_node_id,
-            resolved_ancestor_root: parent.resolved_ancestor_root,
-            resolved_tree_id: parent.resolved_tree_id,
-            parent_outer_cq_w: parent.outer_cq_w.0,
-            parent_outer_cq_h: parent.outer_cq_h.0,
+            resolved_parent_node_id: PropagationCarrier(p_prop.and_then(|p| p.resolved_node_id)),
+            resolved_ancestor_root: PropagationCarrier(
+                p_prop.and_then(|p| p.resolved_ancestor_root),
+            ),
+            resolved_tree_id: PropagationCarrier(p_prop.and_then(|p| p.resolved_tree_id)),
+            parent_outer_cq_w: outer_cq_w,
+            parent_outer_cq_h: outer_cq_h,
             nearest_inline_cq_w,
             nearest_block_cq_h,
-            parent_attrs: parent.container_attrs.0.clone(),
+            parent_attrs: p_prop.and_then(|p| p.container_attrs.clone()),
             attr_tainted_custom,
-            legacy_justify_items: parent.legacy_justify_items,
+            missing_theme_causes,
+            legacy_justify_items: p_cssom.and_then(|c| c.legacy_justify_items),
             from_parent: true,
+            written_inherited: parent.written_inherited(),
         }
     }
 }

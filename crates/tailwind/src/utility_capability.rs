@@ -683,11 +683,13 @@ pub(crate) fn check_variant_capability_ctx(
                 | "first-line" | "marker" | "file" | "backdrop" | "details-content" => {
                     check_pe(matrix, root, &format!("::{root}"))
                 }
-                "visited" | "target" | "autofill" => Err(unsupported(
-                    format!("{root}:"),
-                    "browser navigation/autofill variants do not apply in ZenUI",
-                    "use `data-*` attributes or supported state variants",
-                )),
+                "visited" | "target" | "autofill" | "default" | "user-valid" | "user-invalid" => {
+                    Err(unsupported(
+                        format!("{root}:"),
+                        "unsupported or unwired browser/form pseudo-class variant in ZenUI",
+                        "use `data-*` attributes or supported state variants",
+                    ))
+                }
                 "open" => Err(unsupported(
                     "open:",
                     "Tailwind `open:` lowers to `:popover-open` which is outside ZenUI's selector model",

@@ -1002,6 +1002,25 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
+                    PseudoClass::Default
+                    | PseudoClass::UserValid
+                    | PseudoClass::UserInvalid
+                    | PseudoClass::Inert => {
+                        let name = match pc {
+                            PseudoClass::Default => ":default",
+                            PseudoClass::UserValid => ":user-valid",
+                            PseudoClass::UserInvalid => ":user-invalid",
+                            PseudoClass::Inert => ":inert",
+                            _ => unreachable!(),
+                        };
+                        return Err(CapabilityError::new(
+                            name,
+                            CapabilityStatus::Unsupported {
+                                reason: "this pseudo-class has no committed semantic fact in ZenUI's S01 snapshot",
+                                suggestion: "use explicit `data-*` attributes or supported interactive/form pseudo-classes",
+                            },
+                        ));
+                    }
                     PseudoClass::Host
                     | PseudoClass::HostSelector(_)
                     | PseudoClass::HostContext(_) => {

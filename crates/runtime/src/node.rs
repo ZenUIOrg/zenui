@@ -525,6 +525,7 @@ pub(crate) enum BindingPart {
     Text,
     Attr(&'static str),
     Style(Property),
+    Class,
 }
 
 impl BindingPart {
@@ -535,6 +536,7 @@ impl BindingPart {
             Self::Text => 2,
             Self::Attr(_) => 3,
             Self::Style(_) => 4,
+            Self::Class => 5,
         }
     }
 }

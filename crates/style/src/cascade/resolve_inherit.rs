@@ -55,11 +55,16 @@ pub(crate) fn reapply_current_color_expr(
         exact_colors.remove(&prop);
         style.clear_system_color_prop(prop);
     }
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
-        let typed_text = format_computed_property_typed(prop, style, None);
-        if outcome.css_text != typed_text {
-            style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
-        } else {
+        if !is_current {
+            let typed_text = format_computed_property_typed(prop, style, None);
+            if outcome.css_text != typed_text {
+                style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
+            } else {
+                style.clear_text_override(prop);
+            }
+        } else if style.computed_text_overrides().is_some() {
             style.clear_text_override(prop);
         }
     }
@@ -122,8 +127,7 @@ pub(crate) fn copy_property_from_parent(
     } else if prop != P::BackgroundSize {
         parent_style.and_then(|p| {
             p.layer_inherit_seed(prop).cloned().or_else(|| {
-                p.computed_text_overrides
-                    .as_ref()
+                p.computed_text_overrides()
                     .and_then(|m| m.get(&prop).cloned())
             })
         })
@@ -138,10 +142,15 @@ pub(crate) fn copy_property_from_parent(
     } else {
         parent_style.and_then(|p| p.system_color_prop(prop))
     };
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     let override_str = parent_override.as_deref().map(str::to_owned);
-    if let Some(ov) = parent_override {
-        style.set_text_override(prop, ov);
-    } else {
+    if !is_current {
+        if let Some(ov) = parent_override {
+            style.set_text_override(prop, ov);
+        } else {
+            style.clear_text_override(prop);
+        }
+    } else if style.computed_text_overrides().is_some() {
         style.clear_text_override(prop);
     }
     if prop != P::Color {
@@ -161,9 +170,9 @@ pub(crate) fn copy_property_from_parent(
                 && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color
             {
                 style.text.color = uc;
-                style.color_css = ucss.clone();
-                style.color_system = usys;
-                style.color_exact = uexact;
+                style.set_color_css(ucss.clone());
+                style.set_color_system(usys);
+                style.set_color_exact(uexact);
                 exact_colors.insert(
                     P::Color,
                     evaluated_color_from_parts(
@@ -179,9 +188,9 @@ pub(crate) fn copy_property_from_parent(
                 return;
             }
             style.text.color = inherited.color;
-            style.color_css = inherited.color_css.clone();
-            style.color_system = inherited.color_system;
-            style.color_exact = inherited.color_exact;
+            style.set_color_css(inherited.color_css.clone());
+            style.set_color_system(inherited.color_system);
+            style.set_color_exact(inherited.color_exact);
             exact_colors.insert(
                 P::Color,
                 parent_evaluated_color(inherited, env, used_color_scheme),
@@ -202,7 +211,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::FontWeight => {
             style.text.font_weight = inherited.font_weight;
-            style.font_weight_exact = inherited.font_weight_exact;
+            style.set_font_weight_exact(inherited.font_weight_exact);
             return;
         }
         P::FontStyle => {
@@ -231,7 +240,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::LineHeight => {
             style.text.line_height = inherited.line_height;
-            style.line_height_exact = inherited.line_height_exact;
+            style.set_line_height_exact(inherited.line_height_exact);
             return;
         }
         P::LetterSpacing => {
@@ -495,7 +504,7 @@ pub(crate) fn copy_property_from_parent(
         P::JustifyContent => style.layout.justify_content = parent.layout.justify_content,
         P::JustifyItems => {
             style.layout.justify_items = parent.layout.justify_items;
-            style.legacy_justify_items = parent.legacy_justify_items;
+            style.set_legacy_justify_items(parent.cssom().and_then(|c| c.legacy_justify_items));
         }
         P::JustifySelf => style.layout.justify_self = parent.layout.justify_self,
         P::RowGap => style.layout.row_gap = parent.layout.row_gap,
@@ -503,42 +512,149 @@ pub(crate) fn copy_property_from_parent(
         P::GridAutoFlow => style.layout.grid_auto_flow = parent.layout.grid_auto_flow,
 
         // --- 网格轨道 ---
-        P::GridTemplateColumns => copy_grid_field(
-            style,
-            parent,
-            |g| &g.template_columns,
-            |g, v| g.template_columns = v,
-        ),
-        P::GridTemplateRows => copy_grid_field(
-            style,
-            parent,
-            |g| &g.template_rows,
-            |g, v| g.template_rows = v,
-        ),
+        P::GridTemplateColumns => {
+            copy_grid_field(
+                style,
+                parent,
+                |g| &g.template_columns,
+                |g, v| g.template_columns = v,
+            );
+            let typed = parent
+                .grid
+                .as_ref()
+                .and_then(|g| g.template_columns_typed.clone());
+            if typed.is_some() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .template_columns_typed = typed;
+            }
+        }
+        P::GridTemplateRows => {
+            copy_grid_field(
+                style,
+                parent,
+                |g| &g.template_rows,
+                |g, v| g.template_rows = v,
+            );
+            let typed = parent
+                .grid
+                .as_ref()
+                .and_then(|g| g.template_rows_typed.clone());
+            if typed.is_some() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .template_rows_typed = typed;
+            }
+        }
         P::GridTemplateAreas => copy_grid_field(
             style,
             parent,
             |g| &g.template_areas,
             |g, v| g.template_areas = v,
         ),
-        P::GridAutoColumns => copy_grid_field(
-            style,
-            parent,
-            |g| &g.auto_columns,
-            |g, v| g.auto_columns = v,
-        ),
-        P::GridAutoRows => copy_grid_field(style, parent, |g| &g.auto_rows, |g, v| g.auto_rows = v),
-        P::GridColumnStart => copy_grid_field(
-            style,
-            parent,
-            |g| &g.column_start,
-            |g, v| g.column_start = v,
-        ),
-        P::GridColumnEnd => {
-            copy_grid_field(style, parent, |g| &g.column_end, |g, v| g.column_end = v)
+        P::GridAutoColumns => {
+            copy_grid_field(
+                style,
+                parent,
+                |g| &g.auto_columns,
+                |g, v| g.auto_columns = v,
+            );
+            let typed = parent
+                .grid
+                .as_ref()
+                .and_then(|g| g.auto_columns_typed.clone());
+            if typed.is_some() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .auto_columns_typed = typed;
+            }
         }
-        P::GridRowStart => copy_grid_field(style, parent, |g| &g.row_start, |g, v| g.row_start = v),
-        P::GridRowEnd => copy_grid_field(style, parent, |g| &g.row_end, |g, v| g.row_end = v),
+        P::GridAutoRows => {
+            copy_grid_field(style, parent, |g| &g.auto_rows, |g, v| g.auto_rows = v);
+            let typed = parent.grid.as_ref().and_then(|g| g.auto_rows_typed.clone());
+            if typed.is_some() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .auto_rows_typed = typed;
+            }
+        }
+        P::GridColumnStart => {
+            copy_grid_field(
+                style,
+                parent,
+                |g| &g.column_start,
+                |g, v| g.column_start = v,
+            );
+            let typed = parent
+                .grid
+                .as_ref()
+                .map_or_else(Default::default, |g| g.column_start_typed);
+            if typed != Default::default() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .column_start_typed = typed;
+            }
+        }
+        P::GridColumnEnd => {
+            copy_grid_field(style, parent, |g| &g.column_end, |g, v| g.column_end = v);
+            let typed = parent
+                .grid
+                .as_ref()
+                .map_or_else(Default::default, |g| g.column_end_typed);
+            if typed != Default::default() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .column_end_typed = typed;
+            }
+        }
+        P::GridRowStart => {
+            copy_grid_field(style, parent, |g| &g.row_start, |g, v| g.row_start = v);
+            let typed = parent
+                .grid
+                .as_ref()
+                .map_or_else(Default::default, |g| g.row_start_typed);
+            if typed != Default::default() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .row_start_typed = typed;
+            }
+        }
+        P::GridRowEnd => {
+            copy_grid_field(style, parent, |g| &g.row_end, |g, v| g.row_end = v);
+            let typed = parent
+                .grid
+                .as_ref()
+                .map_or_else(Default::default, |g| g.row_end_typed);
+            if typed != Default::default() || style.grid.is_some() {
+                Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                )
+                .row_end_typed = typed;
+            }
+        }
 
         // --- 非继承文本 ---
         P::TextOverflow => style.text.text_overflow = parent.text.text_overflow,
@@ -670,46 +786,82 @@ pub(crate) fn copy_property_from_parent(
         P::BorderLeftStyle => style.paint.border_style.left = parent.paint.border_style.left,
         P::BorderTopLeftRadius => {
             let rx = parent.paint.border_radius.top_left;
-            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.top_left);
+            let ry = parent
+                .paint
+                .border_radius_y
+                .as_deref()
+                .map_or(rx, |y| y.top_left);
             let prev = style.paint.border_radius;
             style.paint.border_radius.top_left = rx;
             if rx != ry || style.paint.border_radius_y.is_some() {
-                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                let mut y = style
+                    .paint
+                    .border_radius_y
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(prev);
                 y.top_left = ry;
-                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+                style.paint.border_radius_y = (y != style.paint.border_radius).then(|| Box::new(y));
             }
         }
         P::BorderTopRightRadius => {
             let rx = parent.paint.border_radius.top_right;
-            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.top_right);
+            let ry = parent
+                .paint
+                .border_radius_y
+                .as_deref()
+                .map_or(rx, |y| y.top_right);
             let prev = style.paint.border_radius;
             style.paint.border_radius.top_right = rx;
             if rx != ry || style.paint.border_radius_y.is_some() {
-                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                let mut y = style
+                    .paint
+                    .border_radius_y
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(prev);
                 y.top_right = ry;
-                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+                style.paint.border_radius_y = (y != style.paint.border_radius).then(|| Box::new(y));
             }
         }
         P::BorderBottomRightRadius => {
             let rx = parent.paint.border_radius.bottom_right;
-            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.bottom_right);
+            let ry = parent
+                .paint
+                .border_radius_y
+                .as_deref()
+                .map_or(rx, |y| y.bottom_right);
             let prev = style.paint.border_radius;
             style.paint.border_radius.bottom_right = rx;
             if rx != ry || style.paint.border_radius_y.is_some() {
-                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                let mut y = style
+                    .paint
+                    .border_radius_y
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(prev);
                 y.bottom_right = ry;
-                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+                style.paint.border_radius_y = (y != style.paint.border_radius).then(|| Box::new(y));
             }
         }
         P::BorderBottomLeftRadius => {
             let rx = parent.paint.border_radius.bottom_left;
-            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.bottom_left);
+            let ry = parent
+                .paint
+                .border_radius_y
+                .as_deref()
+                .map_or(rx, |y| y.bottom_left);
             let prev = style.paint.border_radius;
             style.paint.border_radius.bottom_left = rx;
             if rx != ry || style.paint.border_radius_y.is_some() {
-                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                let mut y = style
+                    .paint
+                    .border_radius_y
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(prev);
                 y.bottom_left = ry;
-                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+                style.paint.border_radius_y = (y != style.paint.border_radius).then(|| Box::new(y));
             }
         }
         P::OutlineColor => {
@@ -733,15 +885,26 @@ pub(crate) fn copy_property_from_parent(
         P::BoxShadow => style.paint.box_shadow = parent.paint.box_shadow.clone(),
         P::Opacity => style.paint.opacity = parent.paint.opacity,
         P::ObjectFit => style.paint.object_fit = parent.paint.object_fit,
-        P::ObjectPosition => style.paint.object_position = parent.paint.object_position.clone(),
+        P::ObjectPosition => {
+            style.paint.object_position = parent.paint.object_position.clone();
+            style.paint.object_position_val = parent.paint.object_position_val;
+        }
 
         // --- 稀疏效果 ---
-        P::Transform => copy_eff_opt(
-            style,
-            parent,
-            |e| e.transform.clone(),
-            |e, v| e.transform = v,
-        ),
+        P::Transform => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.transform.clone(),
+                |e, v| e.transform = v,
+            );
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.transform_ops.clone(),
+                |e, v| e.transform_ops = v,
+            );
+        }
         P::TransformOrigin => copy_eff_opt(
             style,
             parent,
@@ -785,36 +948,60 @@ pub(crate) fn copy_property_from_parent(
             |e| e.will_change.clone(),
             |e, v| e.will_change = v,
         ),
-        P::TransitionProperty => copy_eff_opt(
-            style,
-            parent,
-            |e| e.transition_property.clone(),
-            |e, v| e.transition_property = v,
-        ),
+        P::TransitionProperty => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.transition_property.clone(),
+                |e, v| e.transition_property = v,
+            );
+            copy_eff_val(
+                style,
+                parent,
+                |e| e.transition_property_mask,
+                |e, v| e.transition_property_mask = v,
+            );
+        }
         P::TransitionDuration => copy_eff_val(
             style,
             parent,
             |e| e.transition_duration,
             |e, v| e.transition_duration = v,
         ),
-        P::TransitionTimingFunction => copy_eff_opt(
-            style,
-            parent,
-            |e| e.transition_timing_function.clone(),
-            |e, v| e.transition_timing_function = v,
-        ),
+        P::TransitionTimingFunction => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.transition_timing_function.clone(),
+                |e, v| e.transition_timing_function = v,
+            );
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.transition_easing,
+                |e, v| e.transition_easing = v,
+            );
+        }
         P::TransitionDelay => copy_eff_val(
             style,
             parent,
             |e| e.transition_delay,
             |e, v| e.transition_delay = v,
         ),
-        P::AnimationName => copy_eff_opt(
-            style,
-            parent,
-            |e| e.animation_name.clone(),
-            |e, v| e.animation_name = v,
-        ),
+        P::AnimationName => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.animation_name.clone(),
+                |e, v| e.animation_name = v,
+            );
+            copy_eff_val(
+                style,
+                parent,
+                |e| e.builtin_animation,
+                |e, v| e.builtin_animation = v,
+            );
+        }
         P::AnimationDuration => {
             copy_eff_val(
                 style,
@@ -822,18 +1009,37 @@ pub(crate) fn copy_property_from_parent(
                 |e| e.animation_duration,
                 |e, v| e.animation_duration = v,
             );
-            style.animation_duration_explicit = parent.animation_duration_explicit;
-            style.animation_duration_unresolved = parent.animation_duration_unresolved.clone();
-            if let Some(raw) = &parent.animation_duration_unresolved {
-                style.set_text_override(P::AnimationDuration, Arc::clone(raw));
+            if !is_current {
+                let p_exp = parent
+                    .cssom()
+                    .is_some_and(|c| c.animation_duration_explicit);
+                let p_unres = parent
+                    .cssom()
+                    .and_then(|c| c.animation_duration_unresolved.clone());
+                if p_exp || p_unres.is_some() || style.cssom.is_some() {
+                    let c = style.cssom_mut();
+                    c.animation_duration_explicit = p_exp;
+                    c.animation_duration_unresolved = p_unres.clone();
+                }
+                if let Some(raw) = &p_unres {
+                    style.set_text_override(P::AnimationDuration, Arc::clone(raw));
+                }
             }
         }
-        P::AnimationTimingFunction => copy_eff_opt(
-            style,
-            parent,
-            |e| e.animation_timing_function.clone(),
-            |e, v| e.animation_timing_function = v,
-        ),
+        P::AnimationTimingFunction => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.animation_timing_function.clone(),
+                |e, v| e.animation_timing_function = v,
+            );
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.animation_easing,
+                |e, v| e.animation_easing = v,
+            );
+        }
         P::AnimationDelay => copy_eff_val(
             style,
             parent,

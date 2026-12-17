@@ -7,8 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::Arc;
 
 use zenui_css::at_rule::PropertyRule;
 use zenui_css::parser::{
@@ -19,15 +18,22 @@ use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_sele
 use zenui_css::value::validate_declaration_value_str;
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
+use super::computed::Inherited;
 use super::decl_validate::is_valid_full_cascade_decl;
-use super::facts::Environment;
+use super::facts::{Environment, Facts};
+use super::matcher::{conditions_active, match_selector_list};
 use super::matcher_conditions::document_conditions_active;
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
 };
 use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
+use super::resolve::RawCandidate;
 use super::value::{Decl, DeclInternError};
-use super::{Importance, InlineDecl, Origin};
+use super::{Importance, Origin};
+
+pub use super::sheet_intern::{
+    Sheet, SheetRef, StaticLoweredProperty, StaticLoweredRule, StyleLayers,
+};
 
 #[path = "sheet_lower.rs"]
 mod sheet_lower;
@@ -450,6 +456,110 @@ impl OriginLayerTable {
     pub(crate) const fn inline_logical_layer(&self) -> u32 {
         self.inline_logical_layer
     }
+
+    pub(crate) const fn utilities_min_logical_layer(&self) -> u32 {
+        self.offsets[2]
+    }
+
+    pub(crate) fn collect_origin_properties(
+        &self,
+        origin: Origin,
+        sheets: &[&CompiledSheet],
+        env: &Environment,
+        prop_defs: &mut BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)>,
+    ) {
+        for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            for (prop_idx, prop_rule) in sheet.data.properties.iter().enumerate() {
+                if document_conditions_active(&prop_rule.conditions, env) {
+                    let (_, logical_layer) = self.resolve_rank(
+                        origin,
+                        sheet_idx,
+                        prop_rule.layer.as_deref(),
+                        Importance::Normal,
+                    );
+                    let rank = (logical_layer, sheet_idx, prop_idx);
+                    let replace = prop_defs
+                        .get(&prop_rule.prop.name)
+                        .is_none_or(|(prev, _)| rank >= *prev);
+                    if replace {
+                        prop_defs.insert(prop_rule.prop.name, (rank, prop_rule.prop.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_origin_sheets(
+        &self,
+        origin: Origin,
+        sheets: &[&CompiledSheet],
+        facts: &Facts,
+        inherited: &Inherited,
+        prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+        env: &Environment,
+        raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
+        raw_standard: &mut Vec<RawCandidate>,
+        matched_specificity: &mut BTreeMap<String, CascadeSpecificity>,
+        record_trace: bool,
+    ) {
+        for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            for rule in &sheet.data.rules {
+                if !conditions_active(&rule.conditions, facts, inherited, prop_defs, env) {
+                    continue;
+                }
+                let Some(spec) = (if rule.match_subject_directly {
+                    facts
+                        .pseudo_element
+                        .is_none()
+                        .then_some(CascadeSpecificity::new(0, 1, 0))
+                } else {
+                    match_selector_list(&rule.selector, facts, env)
+                }) else {
+                    continue;
+                };
+                if record_trace && let Some(ref lbl) = rule.label {
+                    matched_specificity
+                        .entry(lbl.clone())
+                        .and_modify(|prev| {
+                            if spec > *prev {
+                                *prev = spec;
+                            }
+                        })
+                        .or_insert(spec);
+                }
+                for (decl_idx, &decl) in rule.decls.iter().enumerate() {
+                    let importance = if decl.important {
+                        Importance::Important
+                    } else {
+                        Importance::Normal
+                    };
+                    let (layer_rank, logical_layer) =
+                        self.resolve_rank(origin, sheet_idx, rule.layer.as_deref(), importance);
+                    let key = CascadeKey::new(
+                        origin,
+                        importance,
+                        layer_rank,
+                        spec,
+                        sheet_idx as u32,
+                        rule.rule_order,
+                        decl_idx as u32,
+                    );
+                    let cand = RawCandidate {
+                        key,
+                        logical_layer,
+                        decl,
+                        label: rule.label.clone(),
+                        from_legacy_inline: false,
+                    };
+                    match decl.property {
+                        PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
+                        PropertyId::Standard(_) => raw_standard.push(cand),
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn qualify_builder_anon_layer(full: &str, batch_id: u32) -> String {
@@ -519,6 +629,9 @@ pub(crate) struct CompiledSheetData {
     pub(crate) hooks: Vec<String>,
     pub(crate) layer_order: Vec<LayerOrderDecl>,
     pub(crate) checked_current: bool,
+    /// 前端附加的最低优先级主题默认值（如 Tailwind `@theme default` 调色板与间距变量）；
+    /// 优先级低于作者规则、祖先继承与 `Environment.theme_vars`。
+    pub(crate) theme_defaults: Arc<[(CustomPropId, Arc<str>)]>,
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -539,8 +652,93 @@ impl CompiledSheet {
                 hooks: Vec::new(),
                 layer_order: Vec::new(),
                 checked_current: true,
+                theme_defaults: Arc::from([]),
             }),
         }
+    }
+
+    /// 样式表内是否存在 `@container` 条件规则。
+    pub fn has_container_queries(&self) -> bool {
+        self.data.rules.iter().any(|rule| {
+            rule.conditions
+                .iter()
+                .any(|c| matches!(c.as_ref(), RuleCondition::Container(_)))
+        })
+    }
+
+    /// 附加最低优先级主题默认值表（两阶段原子驻留属性名，任一非法或超限时零写入）。
+    ///
+    /// # Errors
+    ///
+    /// 属性名非法（非 `--*`）或属性驻留表容量耗尽时返回 [`SheetParseError`]。
+    pub fn with_theme_defaults(self, pairs: &[(&str, &str)]) -> Result<Self, SheetParseError> {
+        if pairs.is_empty() {
+            return Ok(self);
+        }
+        for &(name, val) in pairs {
+            if !PropertyId::is_valid_custom_name(name) {
+                return Err(SheetParseError::Intern(DeclInternError::UnknownProperty(
+                    name.to_owned(),
+                )));
+            }
+            if name.len() > MAX_INTERNED_NAME_BYTES {
+                return Err(SheetParseError::Intern(DeclInternError::PropertyCapacity(
+                    InternCapacityError,
+                )));
+            }
+            if val.len() > super::value::MAX_INTERNED_VALUE_BYTES {
+                return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+            }
+        }
+        let names: Vec<&str> = pairs.iter().map(|&(n, _)| n).collect();
+        let ids = CustomPropId::try_intern_batch(&names)
+            .map_err(|e| SheetParseError::Intern(DeclInternError::PropertyCapacity(e)))?;
+        let mut merged: BTreeMap<CustomPropId, Arc<str>> = self
+            .data
+            .theme_defaults
+            .iter()
+            .map(|(id, v)| (*id, Arc::clone(v)))
+            .collect();
+        for (id, &(_, val)) in ids.into_iter().zip(pairs) {
+            merged.insert(id, Arc::from(val));
+        }
+        let defaults: Arc<[(CustomPropId, Arc<str>)]> =
+            Arc::from(merged.into_iter().collect::<Vec<_>>());
+        let mut data = match Arc::try_unwrap(self.data) {
+            Ok(inner) => inner,
+            Err(shared) => CompiledSheetData {
+                rules: shared.rules.clone(),
+                properties: shared.properties.clone(),
+                keyframes: shared.keyframes.clone(),
+                keyframe_conditions: shared.keyframe_conditions.clone(),
+                hooks: shared.hooks.clone(),
+                layer_order: shared.layer_order.clone(),
+                checked_current: shared.checked_current,
+                theme_defaults: Arc::clone(&shared.theme_defaults),
+            },
+        };
+        data.theme_defaults = defaults;
+        Ok(Self {
+            data: Arc::new(data),
+        })
+    }
+
+    /// 枚举本表声明中引用的全部 `var(--...)` 自定义属性名（去重排序，供前端收集最小主题默认值表）。
+    pub fn referenced_var_names(&self) -> Vec<String> {
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for rule in &self.data.rules {
+            for decl in rule.decls.iter() {
+                if let Some(raw) = decl.value.raw_var_text() {
+                    collect_var_names_from_text(&raw, &mut names);
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// 表内附加的最低优先级主题默认值切片。
+    pub fn theme_defaults(&self) -> &[(CustomPropId, Arc<str>)] {
+        &self.data.theme_defaults
     }
 
     /// 解析完整 CSS 样式表文本并按能力矩阵校验。
@@ -663,6 +861,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             hooks: Vec::new(),
             layer_order: Vec::new(),
             checked_current: matrix.profile() == CapabilityProfile::Current,
+            theme_defaults: Arc::from([]),
         }),
     })
 }
@@ -808,6 +1007,7 @@ impl SheetBuilder {
                 hooks: self.hooks,
                 layer_order: self.layer_order,
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
+                theme_defaults: Arc::from([]),
             }),
         }
     }
@@ -974,300 +1174,29 @@ fn prepare_property_rule(
     }))
 }
 
-/// 已编译样式表全局驻留池的紧凑 `Copy` 句柄。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct CompiledSheetId(u32);
-
-/// 一张样式表：保持 `Copy` 与零 `Drop` 胶水，支持 `const` 作用域表与已编译样式表句柄。
-#[derive(Clone, Copy, Debug)]
-pub struct Sheet {
-    source: SheetSource,
-    hooks: &'static [&'static str],
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SheetSource {
-    /// `css!` 作用域表（S00 常量占位）。
-    Scope,
-    /// 一个 class 属性里的规范化 token 列表。
-    ClassTokens(&'static [&'static str]),
-    /// 已解析并驻留在有界编译表池中的完整规则表。
-    Compiled(CompiledSheetId),
-    /// class token 驻留池满载时的零分配哨兵：由 [`super::Compose::run`] 与
-    /// [`super::StyleSet::try_intern`] 拒绝为 [`super::StyleSetInternError::ClassSheetCapacity`]，
-    /// 避免静默丢弃或 panic。
-    ClassPoolOverflow,
-}
-
-impl Sheet {
-    /// 不声明任何 hook 的作用域表。
-    pub const EMPTY: Self = Self::scope(&[]);
-
-    /// class token 驻留池达到 [`MAX_INTERNED_CLASS_SHEETS`] 上限时的静态错误哨兵。
-    const CLASS_POOL_OVERFLOW: Self = Self {
-        source: SheetSource::ClassPoolOverflow,
-        hooks: &[],
+/// 经统一 CSS 词法器从声明文本提取全部顶层与嵌套 `var(--name ...)` 的解码后自定义属性名。
+pub(crate) fn collect_var_names_from_text(raw: &str, out: &mut std::collections::BTreeSet<String>) {
+    let Ok(tokens) = zenui_css::lexer::tokenize(raw) else {
+        return;
     };
-
-    /// `css!` 作用域表；`hooks` 是它的选择器声明的 class hook。
-    pub const fn scope(hooks: &'static [&'static str]) -> Self {
-        Self {
-            source: SheetSource::Scope,
-            hooks,
-        }
-    }
-
-    /// 一个 class 属性的 token 表。
-    ///
-    /// 只给 crate 内部用：公开的入口是 [`Sheet::try_interned_class_tokens`] 与
-    /// [`Sheet::interned_class_tokens`]。
-    pub(crate) const fn class_tokens(tokens: &'static [&'static str]) -> Self {
-        Self {
-            source: SheetSource::ClassTokens(tokens),
-            hooks: &[],
-        }
-    }
-
-    /// 规范化（排序去重）并按内容驻留 class token 表：顺序无关且受容量上限保护。
-    ///
-    /// `["flex", "p-4"]`、`["p-4", "flex"]` 与 `["flex", "p-4", "flex"]` 得到同一张
-    /// `&'static Sheet`（指针相等）。
-    ///
-    /// # Errors
-    ///
-    /// 当表池达到 [`MAX_INTERNED_CLASS_SHEETS`] 上限时返回 [`SheetInternError::Capacity`]。
-    pub fn try_interned_class_tokens(
-        tokens: &'static [&'static str],
-    ) -> Result<&'static Sheet, SheetInternError> {
-        let mut sheets = class_sheet_interner();
-        Self::try_interned_class_tokens_in(&mut sheets, tokens, MAX_INTERNED_CLASS_SHEETS)
-    }
-
-    pub(crate) fn try_interned_class_tokens_in(
-        sheets: &mut HashMap<Vec<&'static str>, &'static Sheet>,
-        tokens: &'static [&'static str],
-        limit: usize,
-    ) -> Result<&'static Sheet, SheetInternError> {
-        let mut canonical: Vec<&'static str> = tokens.to_vec();
-        canonical.sort_unstable();
-        canonical.dedup();
-
-        if let Some(&sheet) = sheets.get(&canonical) {
-            return Ok(sheet);
-        }
-        if sheets.len() >= limit {
-            return Err(SheetInternError::Capacity { limit });
-        }
-        let leaked_tokens: &'static [&'static str] =
-            Box::leak(canonical.clone().into_boxed_slice());
-        let sheet: &'static Sheet = Box::leak(Box::new(Self::class_tokens(leaked_tokens)));
-        sheets.insert(canonical, sheet);
-        Ok(sheet)
-    }
-
-    /// 供现有 `view!` 宏桥接使用的顺序无关 class token 驻留入口（公开调用应优先使用
-    /// [`Self::try_interned_class_tokens`]）。
-    ///
-    /// 若触及 [`MAX_INTERNED_CLASS_SHEETS`] 容量上限，返回零分配的容量溢出哨兵而不 panic
-    /// 也不静默回退为空表；该哨兵在进入 [`super::Compose::run`] 或 [`super::StyleSet::try_intern`]
-    /// 时会被显式拒绝为 [`super::StyleSetInternError::ClassSheetCapacity`]。
-    pub fn interned_class_tokens(tokens: &'static [&'static str]) -> &'static Sheet {
-        Self::try_interned_class_tokens(tokens).unwrap_or(&Self::CLASS_POOL_OVERFLOW)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn interned_class_tokens_in_for_test(
-        sheets: &mut HashMap<Vec<&'static str>, &'static Sheet>,
-        tokens: &'static [&'static str],
-        limit: usize,
-    ) -> &'static Sheet {
-        Self::try_interned_class_tokens_in(sheets, tokens, limit)
-            .unwrap_or(&Self::CLASS_POOL_OVERFLOW)
-    }
-
-    /// 将一张已编译样式表驻留到有界池中，供 [`super::ComposeInput`] 以 [`SheetRef`] 持有。
-    ///
-    /// 每次调用均在静态有界池中分配一个新槽位而不按内容去重；调用方应对同一份
-    /// [`CompiledSheet`] 只驻留一次并复用返回的 `&'static Sheet`。
-    ///
-    /// # Errors
-    ///
-    /// 池容量达到 [`MAX_INTERNED_COMPILED_SHEETS`] 时返回 [`SheetInternError::Capacity`]。
-    pub fn try_intern_compiled(sheet: CompiledSheet) -> Result<&'static Sheet, SheetInternError> {
-        let mut pool = compiled_sheet_pool();
-        if pool.sheets.len() >= MAX_INTERNED_COMPILED_SHEETS {
-            return Err(SheetInternError::Capacity {
-                limit: MAX_INTERNED_COMPILED_SHEETS,
-            });
-        }
-        let id = CompiledSheetId(pool.sheets.len() as u32);
-        let static_sheet: &'static Sheet = Box::leak(Box::new(Self {
-            source: SheetSource::Compiled(id),
-            hooks: &[],
-        }));
-        pool.sheets.push(sheet);
-        Ok(static_sheet)
-    }
-
-    /// 若本表承载已编译规则表，按 `Arc` 克隆引用计数返回（不复制规则数组）。
-    pub fn compiled(&self) -> Option<CompiledSheet> {
-        match self.source {
-            SheetSource::Compiled(id) => compiled_sheet_pool().sheets.get(id.0 as usize).cloned(),
-            SheetSource::Scope | SheetSource::ClassTokens(_) | SheetSource::ClassPoolOverflow => {
-                None
+    let mut i = 0;
+    while i < tokens.len() {
+        if let zenui_css::lexer::CssToken::Function(ref fname) = tokens[i].token
+            && fname.eq_ignore_ascii_case("var")
+        {
+            let mut j = i + 1;
+            while j < tokens.len()
+                && matches!(tokens[j].token, zenui_css::lexer::CssToken::Whitespace)
+            {
+                j += 1;
+            }
+            if j < tokens.len()
+                && let zenui_css::lexer::CssToken::Ident(ref name) = tokens[j].token
+                && PropertyId::is_valid_custom_name(name)
+            {
+                out.insert(name.clone());
             }
         }
+        i += 1;
     }
-
-    /// 表是否声明了这个 class hook（可在 `const` 上下文调用）。
-    pub const fn declares_hook(&self, name: &str) -> bool {
-        let mut index = 0;
-        while index < self.hooks.len() {
-            if same_text(self.hooks[index], name) {
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
-    /// 运行时检查表（含已编译样式表）是否声明了指定 class hook。
-    pub fn declares_hook_runtime(&self, name: &str) -> bool {
-        if self.declares_hook(name) {
-            return true;
-        }
-        self.compiled()
-            .is_some_and(|compiled| compiled.declares_hook(name))
-    }
-
-    /// 表声明的静态 class hook。
-    pub const fn hooks(&self) -> &'static [&'static str] {
-        self.hooks
-    }
-
-    /// 是否是 `css!` 作用域表。
-    pub const fn is_scope(&self) -> bool {
-        matches!(self.source, SheetSource::Scope)
-    }
-
-    /// 是否承载已编译 CSS 规则。
-    pub const fn is_compiled(&self) -> bool {
-        matches!(self.source, SheetSource::Compiled(_))
-    }
-
-    /// 是否因 class token 驻留池达到容量上限而处于溢出哨兵状态。
-    ///
-    /// 返回 `true` 的表不会静默生效，在 [`super::Compose::run`] 与
-    /// [`super::StyleSet::try_intern`] 中均会被显式拒绝。
-    pub const fn is_capacity_exceeded(&self) -> bool {
-        matches!(self.source, SheetSource::ClassPoolOverflow)
-    }
-
-    /// class 属性表的规范化 token 列表；作用域表、已编译规则表与溢出哨兵返回 `None`。
-    pub const fn tokens(&self) -> Option<&'static [&'static str]> {
-        match self.source {
-            SheetSource::ClassTokens(tokens) => Some(tokens),
-            SheetSource::Scope | SheetSource::Compiled(_) | SheetSource::ClassPoolOverflow => None,
-        }
-    }
-}
-
-const fn same_text(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-static CLASS_SHEETS: OnceLock<Mutex<HashMap<Vec<&'static str>, &'static Sheet>>> = OnceLock::new();
-
-fn class_sheet_interner()
--> std::sync::MutexGuard<'static, HashMap<Vec<&'static str>, &'static Sheet>> {
-    CLASS_SHEETS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-struct CompiledSheetPool {
-    sheets: Vec<CompiledSheet>,
-}
-
-static COMPILED_SHEETS: OnceLock<Mutex<CompiledSheetPool>> = OnceLock::new();
-
-fn compiled_sheet_pool() -> std::sync::MutexGuard<'static, CompiledSheetPool> {
-    COMPILED_SHEETS
-        .get_or_init(|| Mutex::new(CompiledSheetPool { sheets: Vec::new() }))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-/// 指向一个 `static` sheet 的句柄（`Copy + Eq + Hash`，按地址比较）。
-#[derive(Clone, Copy)]
-pub struct SheetRef(&'static Sheet);
-
-impl SheetRef {
-    /// 引用一张 `static` sheet。
-    pub const fn new(sheet: &'static Sheet) -> Self {
-        Self(sheet)
-    }
-
-    /// 被引用的 sheet。
-    pub const fn sheet(self) -> &'static Sheet {
-        self.0
-    }
-}
-
-impl PartialEq for SheetRef {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
-    }
-}
-
-impl Eq for SheetRef {}
-
-impl Hash for SheetRef {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.0 as *const Sheet).hash(state);
-    }
-}
-
-impl fmt::Debug for SheetRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("SheetRef")
-            .field(&(self.0 as *const Sheet))
-            .finish()
-    }
-}
-
-/// 零全局驻留的借用样式分层视图，供 [`super::Resolve::resolve_layers`] 直接消费。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StyleLayers<'a> {
-    /// `base` 原点样式表列表。
-    pub base: &'a [&'a CompiledSheet],
-    /// `components` 原点样式表列表（部件配方在前，子作用域次之，父作用域在后）。
-    pub components: &'a [&'a CompiledSheet],
-    /// `utilities` 原点样式表列表。
-    pub utilities: &'a [&'a CompiledSheet],
-    /// `inline` 原点声明列表。
-    pub inline: &'a [InlineDecl],
-}
-
-impl<'a> StyleLayers<'a> {
-    /// 空分层输入。
-    pub const EMPTY: Self = Self {
-        base: &[],
-        components: &[],
-        utilities: &[],
-        inline: &[],
-    };
 }

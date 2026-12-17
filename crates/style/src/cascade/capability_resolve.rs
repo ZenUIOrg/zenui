@@ -20,7 +20,7 @@ use super::capability::{
 use super::capability_motion::check_substituted_s01_animation;
 use super::capability_props::standard_property_status;
 use super::capability_values::check_property_value;
-use super::computed::{ComputedStyle, ContainerTypeVal, CursorVal, DisplayVal};
+use super::computed::{ComputedStyle, ContainerTypeVal, CursorVal, DisplayVal, Inherited};
 use super::property::{PropertyId, StandardProperty};
 use super::property_syntax::check_registered_property_for_current;
 use super::sheet::{CompiledSheet, StyleLayers};
@@ -220,8 +220,7 @@ pub(super) fn check_compiled_decl_for_current(
 
 fn has_text_override(style: &ComputedStyle, prop: StandardProperty) -> bool {
     style
-        .computed_text_overrides
-        .as_ref()
+        .computed_text_overrides()
         .is_some_and(|map| map.contains_key(&prop))
 }
 
@@ -264,6 +263,7 @@ fn is_s01_inherited_flex_basis(parent_style: Option<&ComputedStyle>) -> bool {
 pub(super) fn check_resolved_s01_wide_outcome(
     prop: StandardProperty,
     style: &ComputedStyle,
+    inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
     kw: CssWideKeyword,
 ) -> Result<(), CapabilityError> {
@@ -293,8 +293,14 @@ pub(super) fn check_resolved_s01_wide_outcome(
             }
         }
         StandardProperty::Cursor => {
+            let has_inherited_override = inherited
+                .inherited_text_overrides
+                .as_deref()
+                .is_some_and(|map| map.contains_key(&StandardProperty::Cursor))
+                || parent_style.is_some_and(|p| has_text_override(p, StandardProperty::Cursor));
             if is_s01_cursor(style.props.cursor)
                 && !has_text_override(style, StandardProperty::Cursor)
+                && !has_inherited_override
             {
                 Ok(())
             } else {

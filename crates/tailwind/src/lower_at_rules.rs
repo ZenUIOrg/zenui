@@ -72,12 +72,44 @@ pub(crate) fn has_layer_at_rule(at_rules: &[(String, String)]) -> bool {
         .any(|(name, _)| name.trim_ascii().eq_ignore_ascii_case("@layer"))
 }
 
+/// 供编译期宏序列化为 `StaticLoweredRule` 的拥有型规则记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLoweredRule {
+    /// 确定性级联排序号。
+    pub rule_order: u32,
+    /// 下沉后的 CSS 选择器。
+    pub selector: String,
+    /// 外层 `@media`/`@container`/`@supports` 条件列表。
+    pub at_rules: Vec<(String, String)>,
+    /// 存活声明列表 `(property, value, important)`。
+    pub decls: Vec<(String, String, bool)>,
+    /// 可选源类名标签。
+    pub label: Option<String>,
+}
+
+/// 供编译期宏序列化为 `StaticLoweredProperty` 的拥有型 `@property` 记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLoweredProperty {
+    /// 自定义属性名。
+    pub name: String,
+    /// 描述符列表。
+    pub descriptors: Vec<(String, String)>,
+}
+
+/// 供 `LowerSink::Build` 可选录制的规则与 `@property` 列表。
+#[derive(Default)]
+pub(crate) struct RecordedLowered {
+    pub(crate) rules: Vec<OwnedLoweredRule>,
+    pub(crate) properties: Vec<OwnedLoweredProperty>,
+}
+
 /// 统一驱动下沉构建与干跑校验的单一真值源目标槽（消除影子预算器与真实 `SheetBuilder` 的双份漂移）。
 pub(crate) enum LowerSink {
     Build {
         builder: LoweredSheetBuilder,
         conflict_rules: Vec<NormalizedConflictRule>,
         next_rule_order: u32,
+        recorded: Option<Box<RecordedLowered>>,
     },
     Check {
         checker: LoweredSheetChecker,
@@ -90,6 +122,16 @@ impl LowerSink {
             builder: LoweredSheetBuilder::new(matrix),
             conflict_rules: Vec::new(),
             next_rule_order: 0,
+            recorded: None,
+        }
+    }
+
+    pub(crate) fn build_recording(matrix: CapabilityMatrix) -> Self {
+        Self::Build {
+            builder: LoweredSheetBuilder::new(matrix),
+            conflict_rules: Vec::new(),
+            next_rule_order: 0,
+            recorded: Some(Box::new(RecordedLowered::default())),
         }
     }
 
@@ -105,8 +147,16 @@ impl LowerSink {
         descriptors: &[(String, String)],
     ) -> Result<(), SheetParseError> {
         match self {
-            Self::Build { builder, .. } => {
+            Self::Build {
+                builder, recorded, ..
+            } => {
                 builder.push_lowered_property(name, descriptors)?;
+                if let Some(rec) = recorded {
+                    rec.properties.push(OwnedLoweredProperty {
+                        name: name.to_owned(),
+                        descriptors: descriptors.to_vec(),
+                    });
+                }
             }
             Self::Check { checker } => {
                 checker.check_lowered_property(name, descriptors)?;
@@ -160,9 +210,11 @@ impl LowerSink {
                 builder,
                 conflict_rules,
                 next_rule_order,
+                recorded,
             } => {
+                let order = *next_rule_order;
                 let surviving = builder.push_lowered_rule(
-                    *next_rule_order,
+                    order,
                     &rule.selector,
                     &rule.at_rules,
                     &rule.decls,
@@ -176,6 +228,15 @@ impl LowerSink {
                     .into_iter()
                     .filter_map(|idx| rule.decls.get(idx).cloned())
                     .collect();
+                if let Some(rec) = recorded {
+                    rec.rules.push(OwnedLoweredRule {
+                        rule_order: order,
+                        selector: rule.selector.clone(),
+                        at_rules: rule.at_rules.clone(),
+                        decls: surviving_decls.clone(),
+                        label: Some(raw.to_owned()),
+                    });
+                }
                 let mut sorted_at = rule.at_rules;
                 sorted_at.sort();
                 conflict_rules.push(NormalizedConflictRule {

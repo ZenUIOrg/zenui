@@ -377,7 +377,12 @@ pub(crate) fn apply_standard_longhand(
                 _ => {}
             }
             if rx != ry || style.paint.border_radius_y.is_some() {
-                let mut y_radii = style.paint.border_radius_y.unwrap_or(prev_x);
+                let mut y_radii = style
+                    .paint
+                    .border_radius_y
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(prev_x);
                 match prop {
                     P::BorderTopLeftRadius => y_radii.top_left = ry,
                     P::BorderTopRightRadius => y_radii.top_right = ry,
@@ -386,7 +391,7 @@ pub(crate) fn apply_standard_longhand(
                     _ => {}
                 }
                 style.paint.border_radius_y =
-                    (y_radii != style.paint.border_radius).then_some(y_radii);
+                    (y_radii != style.paint.border_radius).then(|| Box::new(y_radii));
             }
             AppliedOutcome {
                 color: None,
@@ -471,29 +476,29 @@ pub(crate) fn apply_standard_longhand(
                         "legacy" => {
                             if let Some(leg) = inherited.legacy_justify_items {
                                 style.layout.justify_items = leg.to_align_val();
-                                style.legacy_justify_items = Some(leg);
+                                style.set_legacy_justify_items(Some(leg));
                                 txt = leg.as_css_str().to_owned();
                             } else {
                                 style.layout.justify_items = AlignVal::Normal;
-                                style.legacy_justify_items = None;
+                                style.set_legacy_justify_items(None);
                                 txt = "normal".to_owned();
                             }
                         }
                         "legacy left" => {
                             style.layout.justify_items = AlignVal::Left;
-                            style.legacy_justify_items = Some(LegacyJustifyItems::Left);
+                            style.set_legacy_justify_items(Some(LegacyJustifyItems::Left));
                         }
                         "legacy center" => {
                             style.layout.justify_items = AlignVal::Center;
-                            style.legacy_justify_items = Some(LegacyJustifyItems::Center);
+                            style.set_legacy_justify_items(Some(LegacyJustifyItems::Center));
                         }
                         "legacy right" => {
                             style.layout.justify_items = AlignVal::Right;
-                            style.legacy_justify_items = Some(LegacyJustifyItems::Right);
+                            style.set_legacy_justify_items(Some(LegacyJustifyItems::Right));
                         }
                         _ => {
                             style.layout.justify_items = al;
-                            style.legacy_justify_items = None;
+                            style.set_legacy_justify_items(None);
                         }
                     }
                 }
@@ -631,14 +636,46 @@ pub(crate) fn apply_standard_longhand(
                         .get_or_insert_with(|| Arc::new(GridTracks::default())),
                 );
                 match prop {
-                    P::GridTemplateColumns => grid.template_columns = stored,
-                    P::GridTemplateRows => grid.template_rows = stored,
-                    P::GridAutoColumns => grid.auto_columns = stored,
-                    P::GridAutoRows => grid.auto_rows = stored,
-                    P::GridColumnStart => grid.column_start = stored,
-                    P::GridColumnEnd => grid.column_end = stored,
-                    P::GridRowStart => grid.row_start = stored,
-                    P::GridRowEnd => grid.row_end = stored,
+                    P::GridTemplateColumns => {
+                        grid.template_columns = stored;
+                        grid.template_columns_typed =
+                            super::computed_typed::eval_grid_template_typed(value, calc_ctx);
+                    }
+                    P::GridTemplateRows => {
+                        grid.template_rows = stored;
+                        grid.template_rows_typed =
+                            super::computed_typed::eval_grid_template_typed(value, calc_ctx);
+                    }
+                    P::GridAutoColumns => {
+                        grid.auto_columns = stored;
+                        grid.auto_columns_typed =
+                            super::computed_typed::eval_grid_auto_tracks_typed(value, calc_ctx);
+                    }
+                    P::GridAutoRows => {
+                        grid.auto_rows = stored;
+                        grid.auto_rows_typed =
+                            super::computed_typed::eval_grid_auto_tracks_typed(value, calc_ctx);
+                    }
+                    P::GridColumnStart => {
+                        grid.column_start = stored;
+                        grid.column_start_typed =
+                            super::computed_typed::eval_grid_line_typed(value, calc_ctx);
+                    }
+                    P::GridColumnEnd => {
+                        grid.column_end = stored;
+                        grid.column_end_typed =
+                            super::computed_typed::eval_grid_line_typed(value, calc_ctx);
+                    }
+                    P::GridRowStart => {
+                        grid.row_start = stored;
+                        grid.row_start_typed =
+                            super::computed_typed::eval_grid_line_typed(value, calc_ctx);
+                    }
+                    P::GridRowEnd => {
+                        grid.row_end = stored;
+                        grid.row_end_typed =
+                            super::computed_typed::eval_grid_line_typed(value, calc_ctx);
+                    }
                     _ => {}
                 }
             }

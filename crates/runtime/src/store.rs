@@ -896,6 +896,12 @@ impl zenui_view::IntoText for Field<String> {
     }
 }
 
+impl zenui_view::IntoClass for Field<String> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::Dynamic(zenui_view::Read::from(self))
+    }
+}
+
 impl zenui_view::IntoAttr for Field<String> {
     fn into_attr(self) -> zenui_view::AttrValue {
         zenui_view::AttrValue::Text(zenui_view::Read::from(self))

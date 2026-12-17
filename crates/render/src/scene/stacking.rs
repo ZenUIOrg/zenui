@@ -45,6 +45,8 @@ pub(super) struct PendingOverlay {
     pub(super) parent: Option<NodeId>,
     /// 提升前实际生效的祖先裁剪；环境标记的 overlay 根保持页面裁剪。
     pub(super) clip: Rect,
+    /// 提升前在世界绘制坐标系下实际生效的祖先裁剪（无变换祖先时与 `clip` 相同）。
+    pub(super) paint_clip: Rect,
     /// 提升前已合成的祖先绘制变换；提升只改变发射顺序，不丢弃绘制效果。
     pub(super) ancestor: PaintMatrix,
 }
@@ -86,11 +88,19 @@ impl Stacking {
             .elements()
             .any(|element| element.tag() == "overlay");
         if overlay_roots.is_empty() && !has_intrinsic {
+            let mut hidden = HashSet::new();
+            if layout.cascade.is_active() {
+                for root in snapshot.roots() {
+                    if let SnapshotNode::Element(element) = root {
+                        collect_display_none_hidden(element, layout, &mut hidden);
+                    }
+                }
+            }
             return Ok(Self {
                 overlay_roots,
                 pending: Vec::new(),
                 units: Vec::new(),
-                hidden: HashSet::new(),
+                hidden,
             });
         }
         let logical_order: HashMap<NodeId, u64> = snapshot
@@ -134,6 +144,7 @@ impl Stacking {
     }
 
     /// 记下一个推迟到 overlay 层发射的页面根。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn defer(
         &mut self,
         node: TaffyNodeId,
@@ -141,6 +152,7 @@ impl Stacking {
         content_origin: Point,
         id: NodeId,
         clip: Rect,
+        paint_clip: Rect,
         ancestor: PaintMatrix,
     ) {
         self.pending.push(PendingOverlay {
@@ -150,6 +162,7 @@ impl Stacking {
             content_origin,
             parent: None,
             clip,
+            paint_clip,
             ancestor,
         });
     }
@@ -200,6 +213,13 @@ fn collect(
     out: &mut Vec<LiftedRoot>,
     hidden: &mut HashSet<NodeId>,
 ) -> Result<(), SceneError> {
+    if layout
+        .element_node(element.id())
+        .is_some_and(|node| layout.is_node_display_none(node))
+    {
+        collect_hidden(element, hidden);
+        return Ok(());
+    }
     if element.tag() == "overlay" {
         let open = ancestors_open && OverlaySpec::open_of(element)?;
         if !open {
@@ -283,6 +303,25 @@ fn collect(
 }
 
 /// 收集一个关闭 overlay 子树里的全部元素身份（含根）。
+fn collect_display_none_hidden(
+    element: &zenui_presentation::SnapshotElement,
+    layout: &RetainedLayout,
+    hidden: &mut HashSet<NodeId>,
+) {
+    if layout
+        .element_node(element.id())
+        .is_some_and(|node| layout.is_node_display_none(node))
+    {
+        collect_hidden(element, hidden);
+        return;
+    }
+    for child in element.children() {
+        if let SnapshotNode::Element(child) = child {
+            collect_display_none_hidden(child, layout, hidden);
+        }
+    }
+}
+
 fn collect_hidden(element: &zenui_presentation::SnapshotElement, hidden: &mut HashSet<NodeId>) {
     hidden.insert(element.id());
     for child in element.children() {
@@ -322,6 +361,13 @@ pub(super) fn paint_children(
             let Kind::Element(_) = meta.kind else {
                 return None;
             };
+            if meta
+                .style
+                .as_ref()
+                .is_some_and(|s| s.display == taffy::prelude::Display::None)
+            {
+                return None;
+            }
             Some((z_index_of(layout, *child), index, *child))
         })
         .collect();

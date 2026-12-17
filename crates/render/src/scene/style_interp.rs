@@ -1,0 +1,328 @@
+//! 场景绘制样式的阴影、过渡、圆角插值端点与旧胜出位集类型。
+
+use zenui_style::cascade::{
+    FixedFactor, LengthPercentage, TransitionEasing, TransitionPropertyMask,
+};
+use zenui_style::token::CubicBezier;
+use zenui_style::{Color, Property};
+
+/// 非线性圆角过渡（`full` 或 `Math`）的端点快照，绘制时按边框盒宽高求值后插值。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RadiusEndpoint {
+    Px(f32),
+    Full,
+    Lp(LengthPercentage),
+    Resolved(f32, f32),
+}
+
+impl RadiusEndpoint {
+    pub(super) fn eval(self, width: f32, height: f32) -> (f32, f32) {
+        match self {
+            Self::Px(r) => {
+                let r = r.max(0.0);
+                (r, r)
+            }
+            Self::Full => {
+                let r = width.min(height) * 0.5;
+                (r, r)
+            }
+            Self::Lp(lp) => (
+                lp.resolve_px(width).max(0.0),
+                lp.resolve_px(height).max(0.0),
+            ),
+            Self::Resolved(rx, ry) => (rx.max(0.0), ry.max(0.0)),
+        }
+    }
+}
+
+/// 主题 `shadow.*` token 解析后的绘制阴影。
+///
+/// 几何以逻辑点表示；颜色是主题 `color.shadow` 解析后的 RGBA 字节。阴影画在
+/// 元素边框盒之下，不进入布局、命中或辅助功能边界。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    spread: f32,
+    color: [u8; 4],
+}
+
+impl Shadow {
+    /// 以逻辑点几何与 RGBA 颜色构造。
+    pub const fn new(offset_x: f32, offset_y: f32, blur: f32, spread: f32, color: [u8; 4]) -> Self {
+        Self {
+            offset_x,
+            offset_y,
+            blur,
+            spread,
+            color,
+        }
+    }
+
+    /// 水平偏移（逻辑点）。
+    pub const fn offset_x(self) -> f32 {
+        self.offset_x
+    }
+
+    /// 垂直偏移（逻辑点）。
+    pub const fn offset_y(self) -> f32 {
+        self.offset_y
+    }
+
+    /// 模糊半径（逻辑点）；0 表示硬边。
+    pub const fn blur(self) -> f32 {
+        self.blur
+    }
+
+    /// 扩散半径（逻辑点）；负值收缩。
+    pub const fn spread(self) -> f32 {
+        self.spread
+    }
+
+    /// 阴影颜色（RGBA 字节）。
+    pub const fn color(self) -> [u8; 4] {
+        self.color
+    }
+
+    /// 两个可选阴影之间的插值；`None` 按同几何的透明阴影处理。
+    pub(super) fn lerp(from: Option<Self>, to: Option<Self>, progress: f32) -> Option<Self> {
+        let transparent = |shadow: Self| {
+            Self::new(
+                shadow.offset_x,
+                shadow.offset_y,
+                shadow.blur,
+                shadow.spread,
+                [shadow.color[0], shadow.color[1], shadow.color[2], 0],
+            )
+        };
+        match (from, to) {
+            (None, None) => None,
+            (Some(from), Some(to)) => Some(Self::new(
+                lerp(from.offset_x, to.offset_x, progress),
+                lerp(from.offset_y, to.offset_y, progress),
+                lerp(from.blur, to.blur, progress).max(0.0),
+                lerp(from.spread, to.spread, progress),
+                lerp_color(from.color, to.color, progress),
+            )),
+            (None, Some(to)) => {
+                let from = transparent(to);
+                Some(Self::new(
+                    to.offset_x,
+                    to.offset_y,
+                    to.blur,
+                    to.spread,
+                    lerp_color(from.color, to.color, progress),
+                ))
+            }
+            (Some(from), None) => {
+                let to = transparent(from);
+                Some(Self::new(
+                    from.offset_x,
+                    from.offset_y,
+                    from.blur,
+                    from.spread,
+                    lerp_color(from.color, to.color, progress),
+                ))
+            }
+        }
+    }
+}
+
+/// 确定性 32 步二分三次贝塞尔曲线采样器（支持越界回弹 `y` 控制点）。
+pub(crate) fn sample_cubic_bezier_f64(x1: f64, y1: f64, x2: f64, y2: f64, progress: f32) -> f32 {
+    let x = f64::from(progress.clamp(0.0, 1.0));
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let curve = |t: f64| {
+        let inv = 1.0 - t;
+        3.0 * inv * inv * t * x1 + 3.0 * inv * t * t * x2 + t * t * t
+    };
+    let mut low = 0.0_f64;
+    let mut high = 1.0_f64;
+    for _ in 0..32 {
+        let mid = (low + high) * 0.5;
+        if curve(mid) < x {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let t = (low + high) * 0.5;
+    let inv = 1.0 - t;
+    (3.0 * inv * inv * t * y1 + 3.0 * inv * t * t * y2 + t * t * t) as f32
+}
+
+/// 一条已解析的 paint 过渡：毫秒时长、缓动曲线与目标属性掩码。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintTransition {
+    duration_ms: u32,
+    easing: CubicBezier,
+    exact_easing: Option<TransitionEasing>,
+    properties: TransitionPropertyMask,
+}
+
+impl PaintTransition {
+    /// 以毫秒时长与曲线构造（默认作用于全部 S01 绘制过渡属性）。
+    pub const fn new(duration_ms: u16, easing: CubicBezier) -> Self {
+        Self::with_properties(duration_ms, easing, TransitionPropertyMask::ALL)
+    }
+
+    /// 以毫秒时长、缓动曲线与目标属性掩码构造。
+    pub const fn with_properties(
+        duration_ms: u16,
+        easing: CubicBezier,
+        properties: TransitionPropertyMask,
+    ) -> Self {
+        Self {
+            duration_ms: duration_ms as u32,
+            easing,
+            exact_easing: None,
+            properties,
+        }
+    }
+
+    /// 以无截断的级联时长（`u32` 毫秒）与精确三次贝塞尔控制点构造。
+    pub(crate) fn from_cascade(
+        duration_ms: u32,
+        exact: TransitionEasing,
+        properties: TransitionPropertyMask,
+    ) -> Self {
+        let to_permille = |f: FixedFactor| -> i16 {
+            (f.to_f32() * 1000.0)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+        };
+        let easing = CubicBezier::new(
+            to_permille(exact.x1),
+            to_permille(exact.y1),
+            to_permille(exact.x2),
+            to_permille(exact.y2),
+        );
+        Self {
+            duration_ms,
+            easing,
+            exact_easing: Some(exact),
+            properties,
+        }
+    }
+
+    /// 动画时长（毫秒，`u16` 兼容视图；超过 65,535 ms 时饱和，精确值请用 [`Self::duration_millis`]）。
+    pub const fn duration_ms(self) -> u16 {
+        if self.duration_ms > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            self.duration_ms as u16
+        }
+    }
+
+    /// 动画时长（毫秒，无 `u16` 截断）；0 表示没有中间帧。
+    pub const fn duration_millis(self) -> u32 {
+        self.duration_ms
+    }
+
+    /// 缓动曲线（千分比兼容视图；大越界控制点精确值请用 [`Self::easing_points`]）。
+    pub const fn easing(self) -> CubicBezier {
+        self.easing
+    }
+
+    /// 无截断的三次贝塞尔控制点 `(x1, y1, x2, y2)`。
+    pub fn easing_points(self) -> (f32, f32, f32, f32) {
+        if let Some(te) = self.exact_easing {
+            (
+                te.x1.to_f32(),
+                te.y1.to_f32(),
+                te.x2.to_f32(),
+                te.y2.to_f32(),
+            )
+        } else {
+            (
+                f32::from(self.easing.x1()) / 1_000.0,
+                f32::from(self.easing.y1()) / 1_000.0,
+                f32::from(self.easing.x2()) / 1_000.0,
+                f32::from(self.easing.y2()) / 1_000.0,
+            )
+        }
+    }
+
+    /// 转为级联精确缓动控制点，供级联长手合并继承旧过渡曲线时使用。
+    pub(crate) fn to_exact_easing(self) -> TransitionEasing {
+        if let Some(te) = self.exact_easing {
+            te
+        } else {
+            TransitionEasing {
+                x1: FixedFactor::from_f64(f64::from(self.easing.x1()) / 1_000.0),
+                y1: FixedFactor::from_f64(f64::from(self.easing.y1()) / 1_000.0),
+                x2: FixedFactor::from_f64(f64::from(self.easing.x2()) / 1_000.0),
+                y2: FixedFactor::from_f64(f64::from(self.easing.y2()) / 1_000.0),
+            }
+        }
+    }
+
+    /// 级联精确缓动覆盖（用于无截断采样）。
+    pub(crate) const fn exact_easing(self) -> Option<TransitionEasing> {
+        self.exact_easing
+    }
+
+    /// 参与本过渡的 S01 绘制属性掩码。
+    pub const fn properties(self) -> TransitionPropertyMask {
+        self.properties
+    }
+}
+
+/// 旧 `resolve_style` 在当前条件与状态环境下的实际胜出属性集合（零堆分配位集）。
+///
+/// 供并存期级联桥区分「当前激活的旧声明」与「未激活的条件变体声明（如未悬停的 `hover:*`）」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LegacyWinners(u128);
+
+const _: () = assert!((Property::Animation as usize) < 128);
+
+impl LegacyWinners {
+    #[inline]
+    pub(crate) fn insert(&mut self, property: Property) {
+        self.0 |= 1u128 << (property as usize);
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, property: Property) -> bool {
+        (self.0 & (1u128 << (property as usize))) != 0
+    }
+}
+
+pub(super) fn lerp(from: f32, to: f32, progress: f32) -> f32 {
+    from + (to - from) * progress
+}
+
+pub(super) fn lerp_color(from: [u8; 4], to: [u8; 4], progress: f32) -> [u8; 4] {
+    let channel = |from: u8, to: u8| {
+        lerp(f32::from(from), f32::from(to), progress)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        channel(from[0], to[0]),
+        channel(from[1], to[1]),
+        channel(from[2], to[2]),
+        channel(from[3], to[3]),
+    ]
+}
+
+/// 声明颜色之间的插值；任一端未声明时跳到目标值。
+///
+/// 未声明的颜色由 intrinsic 视觉与调色板在绘制阶段决定，场景值无法表达
+/// 它的中间帧，因此不猜测起点。
+pub(super) fn lerp_declared_color(
+    from: Option<Color>,
+    to: Option<Color>,
+    progress: f32,
+) -> Option<Color> {
+    let (Some(Color::Literal(from)), Some(Color::Literal(to))) = (from, to) else {
+        return to;
+    };
+    Some(Color::Literal(lerp_color(from, to, progress)))
+}

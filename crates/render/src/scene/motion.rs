@@ -18,14 +18,18 @@ use std::time::Duration;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::NodeId;
-use zenui_style::{Direction, LoopAnimation, LoopFrame, PaintTransform};
+use zenui_style::cascade::{TransitionEasing, TransitionPropertyMask};
+use zenui_style::{Direction, LoopAnimation, PaintTransform};
 
 use crate::layout::geometry::{Point, Rect};
 
 use super::interaction::SceneEnv;
+use super::motion_transform::{flatten_matching_cascade_blend, interpolate_transform_local};
 use super::retained::RetainedLayout;
-use super::style::{PaintTransition, ResolvedStyle};
+use super::style::{PaintTransition, ResolvedStyle, sample_cubic_bezier_f64};
 use super::{PaintEntry, Scene};
+
+pub(crate) use super::motion_transform::{CascadeTransform, PaintMatrix, SampledTransform};
 
 /// 有活动动画时相邻两帧的最大间隔。
 pub const MOTION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -59,152 +63,6 @@ impl Ticker {
     /// 推进时钟；亚毫秒部分按整毫秒截断，负向时间不存在。
     pub fn advance(&mut self, delta: Duration) {
         self.now_ms = self.now_ms.saturating_add(delta.as_millis() as u64);
-    }
-}
-
-/// 一个 `PaintEntry` 的 2D 仿射变换：内容坐标 → 场景坐标。
-///
-/// 与 kurbo 的 `Affine` 分量顺序一致：`x' = a·x + c·y + tx`，
-/// `y' = b·x + d·y + ty`。场景用它在发射阶段合成祖先变换，绘制与 damage
-/// 用同一份矩阵。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PaintMatrix {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    tx: f32,
-    ty: f32,
-}
-
-impl PaintMatrix {
-    /// 恒等变换。
-    pub(crate) const IDENTITY: Self = Self {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-        tx: 0.0,
-        ty: 0.0,
-    };
-
-    /// 纯平移。
-    pub(crate) const fn translate(x: f32, y: f32) -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            tx: x,
-            ty: y,
-        }
-    }
-
-    /// 以 `origin` 为原点缩放；`sx`/`sy` 是倍数。
-    fn scale_at(origin: Point, sx: f32, sy: f32) -> Self {
-        Self {
-            a: sx,
-            b: 0.0,
-            c: 0.0,
-            d: sy,
-            tx: origin.x * (1.0 - sx),
-            ty: origin.y * (1.0 - sy),
-        }
-    }
-
-    /// 以 `origin` 为原点旋转；角度是弧度。
-    fn rotate_at(origin: Point, radians: f32) -> Self {
-        let (sin, cos) = radians.sin_cos();
-        Self {
-            a: cos,
-            b: sin,
-            c: -sin,
-            d: cos,
-            tx: origin.x - cos * origin.x + sin * origin.y,
-            ty: origin.y - sin * origin.x - cos * origin.y,
-        }
-    }
-
-    /// 先应用 `other`，再应用 `self`。
-    pub(crate) fn then(self, other: Self) -> Self {
-        Self {
-            a: self.a * other.a + self.c * other.b,
-            b: self.b * other.a + self.d * other.b,
-            c: self.a * other.c + self.c * other.d,
-            d: self.b * other.c + self.d * other.d,
-            tx: self.a * other.tx + self.c * other.ty + self.tx,
-            ty: self.b * other.tx + self.d * other.ty + self.ty,
-        }
-    }
-
-    /// 元素声明的绘制变换：先绕 `origin` 缩放与旋转，再平移。
-    pub(crate) fn from_transform(transform: PaintTransform, origin: Point) -> Self {
-        if transform.is_identity() {
-            return Self::IDENTITY;
-        }
-        Self::translate(transform.translate_x(), transform.translate_y())
-            .then(Self::rotate_at(
-                origin,
-                transform.rotate_degrees().to_radians(),
-            ))
-            .then(Self::scale_at(
-                origin,
-                transform.scale_x(),
-                transform.scale_y(),
-            ))
-    }
-
-    /// overlay 进入中间帧：从略小的尺寸落到最终尺寸。
-    ///
-    /// 只缩放不位移：缩放围绕放置原点、向矩形内部收敛，内容始终落在最终
-    /// 矩形的裁剪里，不会在进入阶段被自己的稳定裁剪切掉一条边。
-    fn overlay_enter(origin: Point, progress: f32) -> Self {
-        let scale = 0.94 + 0.06 * progress;
-        Self::scale_at(origin, scale, scale)
-    }
-
-    /// overlay 退出中间帧：向放置原点缩小；淡出由调用方乘到不透明度上。
-    fn overlay_exit(origin: Point, progress: f32) -> Self {
-        let scale = 1.0 - 0.06 * progress;
-        Self::scale_at(origin, scale, scale)
-    }
-
-    /// 把一个矩形映射成其四个角点的轴对齐包围盒。
-    pub(crate) fn map_rect(self, rect: Rect) -> Rect {
-        let points = [
-            self.map_point(Point::new(rect.x, rect.y)),
-            self.map_point(Point::new(rect.right(), rect.y)),
-            self.map_point(Point::new(rect.x, rect.bottom())),
-            self.map_point(Point::new(rect.right(), rect.bottom())),
-        ];
-        let mut left = points[0].x;
-        let mut top = points[0].y;
-        let mut right = points[0].x;
-        let mut bottom = points[0].y;
-        for point in &points[1..] {
-            left = left.min(point.x);
-            top = top.min(point.y);
-            right = right.max(point.x);
-            bottom = bottom.max(point.y);
-        }
-        Rect::new(left, top, right - left, bottom - top)
-    }
-
-    fn map_point(self, point: Point) -> Point {
-        Point::new(
-            self.a * point.x + self.c * point.y + self.tx,
-            self.b * point.x + self.d * point.y + self.ty,
-        )
-    }
-
-    /// 与 kurbo 的 `Affine::new` 相同的分量顺序；绘制按窗口 scale 缩放一次。
-    pub(crate) const fn components(self) -> [f32; 6] {
-        [self.a, self.b, self.c, self.d, self.tx, self.ty]
-    }
-
-    /// 是否是恒等变换；编码可以跳过设置变换。
-    pub(crate) fn is_identity(self) -> bool {
-        self == Self::IDENTITY
     }
 }
 
@@ -266,20 +124,28 @@ impl SlideSide {
 struct StyleTrack {
     from: ResolvedStyle,
     to: ResolvedStyle,
+    from_transform: Option<CascadeTransform>,
+    to_transform: Option<CascadeTransform>,
     start_ms: u64,
-    duration_ms: u16,
+    duration_ms: u32,
     easing: zenui_style::token::CubicBezier,
+    exact_easing: Option<TransitionEasing>,
+    properties: TransitionPropertyMask,
 }
 
 impl StyleTrack {
-    fn settled(style: ResolvedStyle, now_ms: u64) -> Self {
+    fn settled(style: ResolvedStyle, transform: Option<CascadeTransform>, now_ms: u64) -> Self {
         Self {
             from: style,
             to: style,
+            from_transform: transform.clone(),
+            to_transform: transform,
             start_ms: now_ms,
             duration_ms: 0,
             // 零时长不读取曲线；用内建 standard 值填满字段。
             easing: zenui_style::token::CubicBezier::new(400, 0, 200, 1_000),
+            exact_easing: None,
+            properties: TransitionPropertyMask::ALL,
         }
     }
 
@@ -291,26 +157,133 @@ impl StyleTrack {
         self.duration_ms > 0 && now_ms < self.end_ms()
     }
 
-    fn sample(&self, now_ms: u64) -> ResolvedStyle {
-        if !self.is_running(now_ms) {
-            return self.to;
-        }
+    fn eased_progress(&self, now_ms: u64) -> f32 {
         let elapsed = now_ms - self.start_ms;
-        let progress = elapsed as f32 / f32::from(self.duration_ms);
-        self.from
-            .interpolate_paint(self.to, self.easing.sample(progress))
+        let progress = (elapsed as f64 / f64::from(self.duration_ms)) as f32;
+        if let Some(te) = self.exact_easing {
+            sample_cubic_bezier_f64(
+                te.x1.to_f64(),
+                te.y1.to_f64(),
+                te.x2.to_f64(),
+                te.y2.to_f64(),
+                progress,
+            )
+        } else {
+            self.easing.sample(progress)
+        }
     }
+
+    fn sample(&self, now_ms: u64) -> (ResolvedStyle, SampledTransform) {
+        if !self.is_running(now_ms) {
+            return (
+                self.to,
+                SampledTransform::from_pair(self.to.transform(), self.to_transform.clone()),
+            );
+        }
+        let eased = self.eased_progress(now_ms);
+        let style = self.from.interpolate_paint(self.to, eased, self.properties);
+        let transform = if self.properties.contains(TransitionPropertyMask::TRANSFORM)
+            && (self.from_transform.is_some() || self.to_transform.is_some())
+        {
+            SampledTransform::Blend {
+                from: self.from_transform.clone(),
+                from_legacy: self.from.transform(),
+                to: self.to_transform.clone(),
+                to_legacy: self.to.transform(),
+                progress: eased,
+            }
+        } else {
+            SampledTransform::from_pair(style.transform(), self.to_transform.clone())
+        };
+        (style, transform)
+    }
+
+    /// 供中途改目标时捕获当前已插值起点（平坦化级联变换与非线性圆角，避免递归嵌套或跳变）。
+    fn snapshot_current(
+        &self,
+        now_ms: u64,
+        rect: Rect,
+    ) -> (ResolvedStyle, Option<CascadeTransform>) {
+        if !self.is_running(now_ms) {
+            return (self.to, self.to_transform.clone());
+        }
+        let eased = self.eased_progress(now_ms);
+        let mut style = self.from.interpolate_paint(self.to, eased, self.properties);
+        style.snapshot_radius_for_retarget(rect.width, rect.height);
+        let transform = if !self.properties.contains(TransitionPropertyMask::TRANSFORM) {
+            self.to_transform.clone()
+        } else if self.from_transform.is_none() && self.to_transform.is_none() {
+            None
+        } else {
+            flatten_matching_cascade_blend(
+                self.from_transform.as_ref(),
+                self.from.transform(),
+                self.to_transform.as_ref(),
+                self.to.transform(),
+                eased,
+            )
+            .or_else(|| {
+                let local = interpolate_transform_local(
+                    self.from_transform.as_ref(),
+                    self.from.transform(),
+                    self.to_transform.as_ref(),
+                    self.to.transform(),
+                    rect,
+                    eased,
+                );
+                Some(CascadeTransform::from_matrix(local))
+            })
+        };
+        (style, transform)
+    }
+}
+
+/// 检查在 `mask` 门控范围内是否存在至少一项实际变化的绘制属性，避免非过渡属性变化时
+/// 误启动空闲动画帧循环。
+fn paint_differs_in_mask(
+    from: ResolvedStyle,
+    to: ResolvedStyle,
+    from_transform: Option<&CascadeTransform>,
+    to_transform: Option<&CascadeTransform>,
+    mask: TransitionPropertyMask,
+) -> bool {
+    (mask.contains(TransitionPropertyMask::BACKGROUND_COLOR)
+        && from.background() != to.background())
+        || (mask.contains(TransitionPropertyMask::COLOR) && from.text_color() != to.text_color())
+        || (mask.contains(TransitionPropertyMask::BORDER_COLOR)
+            && from.border_color() != to.border_color())
+        || (mask.contains(TransitionPropertyMask::OUTLINE_COLOR)
+            && from.outline_color() != to.outline_color())
+        || (mask.contains(TransitionPropertyMask::OPACITY) && from.opacity() != to.opacity())
+        || (mask.contains(TransitionPropertyMask::BORDER_RADIUS)
+            && (from.radius() != to.radius()
+                || from.is_radius_full() != to.is_radius_full()
+                || from.radius_lp() != to.radius_lp()
+                || from.radius_blend() != to.radius_blend()))
+        || (mask.contains(TransitionPropertyMask::BOX_SHADOW) && from.shadow() != to.shadow())
+        || (mask.contains(TransitionPropertyMask::TRANSFORM)
+            && (from.transform() != to.transform() || from_transform != to_transform))
 }
 
 /// overlay 的动画状态：进入中或退出中的时间与曲线。
 #[derive(Clone, Copy, Debug)]
 struct OverlayAnimation {
     start_ms: u64,
-    duration_ms: u16,
+    duration_ms: u32,
     easing: zenui_style::token::CubicBezier,
+    exact_easing: Option<TransitionEasing>,
 }
 
 impl OverlayAnimation {
+    fn from_transition(start_ms: u64, transition: PaintTransition) -> Self {
+        Self {
+            start_ms,
+            duration_ms: transition.duration_millis(),
+            easing: transition.easing(),
+            exact_easing: transition.exact_easing(),
+        }
+    }
+
     fn end_ms(self) -> u64 {
         self.start_ms.saturating_add(u64::from(self.duration_ms))
     }
@@ -324,9 +297,26 @@ impl OverlayAnimation {
             return 1.0;
         }
         let elapsed = now_ms - self.start_ms;
-        self.easing
-            .sample(elapsed as f32 / f32::from(self.duration_ms))
+        let p = (elapsed as f64 / f64::from(self.duration_ms)) as f32;
+        if let Some(te) = self.exact_easing {
+            sample_cubic_bezier_f64(
+                te.x1.to_f64(),
+                te.y1.to_f64(),
+                te.x2.to_f64(),
+                te.y2.to_f64(),
+                p,
+            )
+        } else {
+            self.easing.sample(p)
+        }
     }
+}
+
+/// 本帧采样得到的循环动画变换与不透明度系数。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SampledLoopFrame {
+    pub(super) rotation: Option<PaintTransform>,
+    pub(super) opacity: f32,
 }
 
 /// 上一帧仍在打开的 overlay 子树；退出时从这里恢复绘制记录。
@@ -338,6 +328,8 @@ struct OverlayRetention {
     slides: Vec<Point>,
     /// 子树至少有一个非零滑动偏移；退出时跳过整根缩放。
     slide: bool,
+    /// 打开时沿逻辑树向上的祖先链，用于在 overlay 节点已被条件卸载后仍检测祖先变为 `display: none`。
+    ancestors: Vec<NodeId>,
 }
 
 /// 一个正在退出的 overlay。
@@ -349,6 +341,8 @@ struct OverlayExit {
     slides: Vec<Point>,
     /// 源 overlay 子树有滑动标记；退出只淡出，不缩放。
     slide: bool,
+    /// 源 overlay 打开时的逻辑祖先链；任一存活祖先变为 `display: none` 时立即中止退出动画。
+    ancestors: Vec<NodeId>,
 }
 
 /// 每棵树的动画状态：时钟、paint 过渡与 overlay 生命周期。
@@ -469,17 +463,11 @@ impl Motion {
                         .and_then(|meta| meta.resolved)
                         .and_then(ResolvedStyle::transition);
                     if let Some(transition) = transition
-                        && transition.duration_ms() > 0
+                        && transition.duration_millis() > 0
                         && !self.entering.contains_key(root)
                     {
-                        self.entering.insert(
-                            *root,
-                            OverlayAnimation {
-                                start_ms: now,
-                                duration_ms: transition.duration_ms(),
-                                easing: transition.easing(),
-                            },
-                        );
+                        self.entering
+                            .insert(*root, OverlayAnimation::from_transition(now, transition));
                     } else {
                         // 没有过渡或时长为零：本帧就是最终状态。
                         self.entered.push(*root);
@@ -491,7 +479,21 @@ impl Motion {
                     continue;
                 }
                 self.entering.remove(&root);
-                let Some(retention) = self.retention.remove(&root) else {
+                let retention = self.retention.remove(&root);
+                // 逻辑祖先变为 `display: none` 时立即从界面移除，绝不启动 overlay 退出动画
+                // （即使 overlay 节点自身已在同一 delta 中被条件移除，也通过保留的祖先链检查）。
+                let hidden_by_ancestor = layout.is_in_display_none_subtree(root)
+                    || retention.as_ref().is_some_and(|retained| {
+                        retained
+                            .ancestors
+                            .iter()
+                            .any(|&ancestor| layout.is_in_display_none_subtree(ancestor))
+                    });
+                if hidden_by_ancestor {
+                    self.exited.push(root);
+                    continue;
+                }
+                let Some(retention) = retention else {
                     // 从未绘制过的根也报告一次完成，避免状态机停在 Closing。
                     self.exited.push(root);
                     continue;
@@ -500,21 +502,18 @@ impl Motion {
                     self.exited.push(root);
                     continue;
                 };
-                if transition.duration_ms() == 0 {
+                if transition.duration_millis() == 0 {
                     self.exited.push(root);
                     continue;
                 }
                 self.exits.push(OverlayExit {
                     root,
                     origin: retention.origin,
-                    animation: OverlayAnimation {
-                        start_ms: now,
-                        duration_ms: transition.duration_ms(),
-                        easing: transition.easing(),
-                    },
+                    animation: OverlayAnimation::from_transition(now, transition),
                     entries: retention.entries,
                     slides: retention.slides,
                     slide: retention.slide,
+                    ancestors: retention.ancestors,
                 });
             }
         } else {
@@ -522,10 +521,15 @@ impl Motion {
             self.entered.extend(self.current_roots.iter().copied());
         }
         self.seen_build = true;
-        // 已经结束的退出不再参与绘制；持续中的退出保留到 `append_exits`。
+        // 已经结束的退出或祖先变为 `display: none` 的退出不再参与绘制；持续中的退出保留到 `append_exits`。
         let mut finished_exits = Vec::new();
         self.exits.retain(|exit| {
-            if exit.animation.is_running(now) {
+            let hidden = layout.is_in_display_none_subtree(exit.root)
+                || exit
+                    .ancestors
+                    .iter()
+                    .any(|&ancestor| layout.is_in_display_none_subtree(ancestor));
+            if !hidden && exit.animation.is_running(now) {
                 true
             } else {
                 finished_exits.push(exit.root);
@@ -553,39 +557,75 @@ impl Motion {
     pub(super) fn style(
         &mut self,
         id: NodeId,
+        rect: Rect,
         target: ResolvedStyle,
+        target_transform: Option<CascadeTransform>,
         env: &SceneEnv,
-    ) -> ResolvedStyle {
+    ) -> (ResolvedStyle, SampledTransform) {
         self.touched.insert(id);
         let now = self.ticker.now_millis();
-        let transition = target
-            .transition()
-            .filter(|transition| animations_allowed(env) && transition.duration_ms() > 0);
-        let current = match self.tracks.get_mut(&id) {
+        let transition = target.transition().filter(|transition| {
+            animations_allowed(env)
+                && transition.duration_millis() > 0
+                && transition.properties() != TransitionPropertyMask::NONE
+        });
+        let (current, current_transform) = match self.tracks.get_mut(&id) {
             None => {
                 if transition.is_some() {
-                    self.tracks.insert(id, StyleTrack::settled(target, now));
+                    self.tracks.insert(
+                        id,
+                        StyleTrack::settled(target, target_transform.clone(), now),
+                    );
                 }
-                return target;
+                return (
+                    target,
+                    SampledTransform::from_pair(target.transform(), target_transform),
+                );
             }
-            Some(track) if track.to == target => return track.sample(now),
-            Some(track) => track.sample(now),
+            Some(track) if track.to == target && track.to_transform == target_transform => {
+                return track.sample(now);
+            }
+            Some(track) => track.snapshot_current(now, rect),
         };
         let Some(transition) = transition else {
             self.tracks.remove(&id);
-            return target;
+            return (
+                target,
+                SampledTransform::from_pair(target.transform(), target_transform),
+            );
         };
-        self.tracks.insert(
-            id,
-            StyleTrack {
-                from: current,
-                to: target,
-                start_ms: now,
-                duration_ms: transition.duration_ms(),
-                easing: transition.easing(),
-            },
-        );
-        current
+        let mask = transition.properties();
+        if !paint_differs_in_mask(
+            current,
+            target,
+            current_transform.as_ref(),
+            target_transform.as_ref(),
+            mask,
+        ) {
+            self.tracks.insert(
+                id,
+                StyleTrack::settled(target, target_transform.clone(), now),
+            );
+            return (
+                target,
+                SampledTransform::from_pair(target.transform(), target_transform),
+            );
+        }
+        let track = StyleTrack {
+            from: current,
+            to: target,
+            from_transform: current_transform,
+            to_transform: target_transform,
+            start_ms: now,
+            duration_ms: transition.duration_millis(),
+            easing: transition.easing(),
+            exact_easing: transition.exact_easing(),
+            properties: mask,
+        };
+        // 在起始帧（`t = 0`）即经 `sample(now)` 门控输出：未列在 `transition-property` 中的属性立即生效。
+        let sampled = track.sample(now);
+        self.tracks.insert(id, track);
+        sampled
     }
 
     /// 采样一个元素的循环动画。
@@ -594,14 +634,58 @@ impl Motion {
     /// 元素直接使用声明值与静止不透明度，同时不参与帧调度。
     pub(super) fn loop_frame(
         &mut self,
-        animation: LoopAnimation,
+        style: ResolvedStyle,
         env: &SceneEnv,
-    ) -> Option<LoopFrame> {
+    ) -> Option<SampledLoopFrame> {
+        let animation = style.animation();
         if !animation.is_running() || !animations_allowed(env) {
             return None;
         }
+        if let Some(period_ms) = style.loop_period_ms() {
+            if period_ms == 0 {
+                return None;
+            }
+            self.looping = true;
+            let phase = ((self.ticker.now_millis() % u64::from(period_ms)) as f64
+                / f64::from(period_ms)) as f32;
+            let te = style.loop_easing().unwrap_or(TransitionEasing::EASE);
+            let sample_ease = |p: f32| {
+                sample_cubic_bezier_f64(
+                    te.x1.to_f64(),
+                    te.y1.to_f64(),
+                    te.x2.to_f64(),
+                    te.y2.to_f64(),
+                    p,
+                )
+            };
+            return Some(match animation {
+                LoopAnimation::None => SampledLoopFrame {
+                    rotation: None,
+                    opacity: 1.0,
+                },
+                LoopAnimation::Spin => SampledLoopFrame {
+                    rotation: Some(PaintTransform::rotate(sample_ease(phase) * 360.0)),
+                    opacity: 1.0,
+                },
+                LoopAnimation::Pulse => {
+                    let opacity = if phase <= 0.5 {
+                        1.0 - 0.5 * sample_ease(phase * 2.0)
+                    } else {
+                        0.5 + 0.5 * sample_ease((phase - 0.5) * 2.0)
+                    };
+                    SampledLoopFrame {
+                        rotation: None,
+                        opacity: opacity.clamp(0.0, 1.0),
+                    }
+                }
+            });
+        }
         self.looping = true;
-        Some(animation.sample(self.ticker.now()))
+        let frame = animation.sample(self.ticker.now());
+        Some(SampledLoopFrame {
+            rotation: frame.rotation(),
+            opacity: frame.opacity(),
+        })
     }
 
     /// overlay 根的进入状态；不在进入中或已经完成时返回 `None`。
@@ -621,7 +705,7 @@ impl Motion {
             } else {
                 PaintMatrix::overlay_enter(origin, progress)
             },
-            opacity: progress,
+            opacity: progress.clamp(0.0, 1.0),
         })
     }
 
@@ -644,7 +728,7 @@ impl Motion {
                 entry.element.resolved = entry
                     .element
                     .resolved
-                    .with_opacity(opacity * (1.0 - progress));
+                    .with_opacity((opacity * (1.0 - progress)).clamp(0.0, 1.0));
                 let slide = exit
                     .slides
                     .get(index)
@@ -663,7 +747,7 @@ impl Motion {
     }
 
     /// 记录本帧仍在打开的 overlay 子树，供下一次退出使用。
-    pub(super) fn retain(&mut self, scene: &Scene) {
+    pub(super) fn retain(&mut self, scene: &Scene, layout: &RetainedLayout) {
         self.retention.clear();
         for root in &self.current_roots {
             let Some(element) = scene.node(*root) else {
@@ -696,6 +780,7 @@ impl Motion {
             let slide = slides
                 .iter()
                 .any(|offset| offset.x != 0.0 || offset.y != 0.0);
+            let ancestors = layout.logical_ancestors(*root);
             self.retention.insert(
                 *root,
                 OverlayRetention {
@@ -704,6 +789,7 @@ impl Motion {
                     entries,
                     slides,
                     slide,
+                    ancestors,
                 },
             );
         }
