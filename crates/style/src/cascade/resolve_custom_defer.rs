@@ -1321,12 +1321,17 @@ impl<'a> CustomResolver<'a> {
             self.font_size_custom_unscaled.remove(&id);
             self.attr_tainted.remove(&id);
             self.clear_deferred(id);
-            if let Some(entry) = self.winners.get_mut(&id) {
-                entry.2 = false;
-            }
             let Some(src) = self.winning_source_raw.get(&id).cloned() else {
+                if let Some(entry) = self.winners.get_mut(&id) {
+                    entry.2 = false;
+                }
                 continue;
             };
+            if !(src.from_theme && self.winner_layers.contains_key(&id))
+                && let Some(entry) = self.winners.get_mut(&id)
+            {
+                entry.2 = false;
+            }
             let def = self.prop_defs.get(&id).cloned();
             if has_real_var_or_attr_token(&src.raw) {
                 self.insert_state(
@@ -1427,11 +1432,25 @@ impl<'a> CustomResolver<'a> {
     ) {
         let from_parent = explicit_inherit
             .then(|| {
-                self.parent_style
-                    .and_then(|p| p.cssom())
-                    .and_then(|c| c.font_size_custom_unscaled.as_ref())
-                    .and_then(|m| m.get(&id))
-                    .cloned()
+                if let Some(parent) = self.parent_style
+                    && parent
+                        .slots
+                        .as_ref()
+                        .is_some_and(|s| s.values.contains_key(&id))
+                {
+                    parent
+                        .cssom()
+                        .and_then(|c| c.font_size_custom_unscaled.as_ref())
+                        .and_then(|m| m.get(&id))
+                        .cloned()
+                } else {
+                    self.inherited
+                        .parent_slot_meta
+                        .as_ref()
+                        .and_then(|meta| meta.font_size_custom_unscaled.as_ref())
+                        .and_then(|m| m.get(&id))
+                        .cloned()
+                }
             })
             .flatten()
             .or_else(|| {

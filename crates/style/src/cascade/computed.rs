@@ -13,7 +13,7 @@ pub(crate) use super::computed_ancestors::{
     ResolvedContainerEntry,
 };
 pub use super::computed_enums::*;
-pub(crate) use super::computed_extras::{CssomExtras, PropagationState};
+pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};
 pub use super::computed_typed::{
     BuiltinAnimationVal, GridLinePlacement, GridRepeatCount, GridTrackBreadth, GridTrackEntry,
     GridTrackSize, ObjectPositionVal, Transform2dOp, TransitionEasing, TransitionPropertyMask,
@@ -970,8 +970,10 @@ pub struct Inherited {
     /// 直接父级作为尺寸容器或隐式样式容器时的实际无损 `(font_size, line_height_px)` 覆盖
     /// （仅当 `NodeFacts` 显式覆盖或并存隔离导致父级实际渲染度量不同于继承度量时为 `Some`）。
     pub(crate) direct_parent_container_metrics: Option<(FixedPx, MathF64)>,
-    /// 直接父级全部已注册 `@property` 槽位（含 `inherits: false`，供未具名 `@container style(...)` 直接查询父级）。
+    /// 直接父级全部已注册 `@property` 槽位（含 `inherits: false`，供未具名 `@container style(...)` 与显式 `inherit` 直接查询父级）。
     pub(crate) parent_slots: Option<Arc<RegisteredProps>>,
+    /// 直接父级已注册 `@property` 槽位的伴随元信息（预去缩放字号、`attr()` 污点、缺失主题根因；无条目时为 `None`）。
+    pub(crate) parent_slot_meta: Option<Arc<ParentSlotMeta>>,
     /// 直接父级的自定义属性父值（即祖父级，供 `@container style(--x: inherit)` 查询直接父级）。
     pub(crate) parent_parent_custom_props: Option<Arc<CustomProps>>,
     /// 直接父级的已注册槽位父值（即祖父级，供非继承属性 `style(--x: inherit)`）。
@@ -1089,6 +1091,7 @@ impl Inherited {
             container_fonts: AncestorChain::default(),
             direct_parent_container_metrics: None,
             parent_slots: None,
+            parent_slot_meta: None,
             parent_parent_custom_props: None,
             parent_parent_slots: None,
             parent_has_grandparent: false,
@@ -1382,6 +1385,10 @@ impl Inherited {
             container_fonts,
             direct_parent_container_metrics,
             parent_slots: parent.slots.clone(),
+            parent_slot_meta: parent
+                .slots
+                .as_deref()
+                .and_then(|s| p_cssom.and_then(|c| ParentSlotMeta::from_parent(s, c))),
             parent_parent_custom_props: p_prop.and_then(|p| p.parent_custom_props_snapshot.clone()),
             parent_parent_slots: p_prop.and_then(|p| p.parent_slots_snapshot.clone()),
             parent_has_grandparent: p_prop.is_some_and(|p| p.has_parent),

@@ -23,6 +23,70 @@ use super::types::{BoxEdges, FixedPx, MathF64};
 use super::value::CascadeSystemColor;
 use super::written::{CompactInheritedWritten, WrittenProperties};
 
+/// 直接父级已注册 `@property` 槽位（含 `inherits: false`）伴随元信息快照。
+///
+/// 仅在父级存在 `slots` 且 `CssomExtras` 含至少一条落在 `slots` 中的伴随元信息时按需分配，
+/// 保证 `CURRENT` 无 `@property` 热路径零分配，同时让未传 `parent_style` 的显式 `inherit`
+/// 完整保留预去缩放字号、`attr()` 污点与缺失主题令牌根因且不向隐式继承泄漏。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParentSlotMeta {
+    pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
+    pub(crate) attr_tainted_custom: Option<Arc<BTreeSet<CustomPropId>>>,
+    pub(crate) missing_theme_causes: Option<Arc<BTreeMap<CustomPropId, String>>>,
+}
+
+impl ParentSlotMeta {
+    pub(crate) fn from_parent(slots: &RegisteredProps, cssom: &CssomExtras) -> Option<Arc<Self>> {
+        if slots.values.is_empty() {
+            return None;
+        }
+        let font_size_custom_unscaled = cssom.font_size_custom_unscaled.as_ref().and_then(|map| {
+            if map.keys().all(|id| slots.values.contains_key(id)) {
+                return (!map.is_empty()).then(|| Arc::clone(map));
+            }
+            let kept: BTreeMap<CustomPropId, String> = map
+                .iter()
+                .filter(|(id, _)| slots.values.contains_key(id))
+                .map(|(&id, v)| (id, v.clone()))
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
+        let attr_tainted_custom = cssom.attr_tainted_custom.as_ref().and_then(|set| {
+            if set.iter().all(|id| slots.values.contains_key(id)) {
+                return (!set.is_empty()).then(|| Arc::clone(set));
+            }
+            let kept: BTreeSet<CustomPropId> = set
+                .iter()
+                .copied()
+                .filter(|id| slots.values.contains_key(id))
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
+        let missing_theme_causes = cssom.missing_theme_causes.as_ref().and_then(|map| {
+            if map.keys().all(|id| slots.values.contains_key(id)) {
+                return (!map.is_empty()).then(|| Arc::clone(map));
+            }
+            let kept: BTreeMap<CustomPropId, String> = map
+                .iter()
+                .filter(|(id, _)| slots.values.contains_key(id))
+                .map(|(&id, v)| (id, v.clone()))
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
+        if font_size_custom_unscaled.is_none()
+            && attr_tainted_custom.is_none()
+            && missing_theme_causes.is_none()
+        {
+            return None;
+        }
+        Some(Arc::new(Self {
+            font_size_custom_unscaled,
+            attr_tainted_custom,
+            missing_theme_causes,
+        }))
+    }
+}
+
 /// 仅服务 CSSOM 文本保真、非 sRGB/系统色精确继承与 Tier-B 规则回退的稀疏装箱块。
 ///
 /// 全默认值时由 `canonicalize_sparse_blocks` 折叠回 `None`，维持 `ComputedStyle` 严格 `Eq`。

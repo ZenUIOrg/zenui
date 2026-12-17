@@ -1348,37 +1348,8 @@ impl<'a> CustomResolver<'a> {
         if self.facts.is_root() {
             return Ok(self.resolve_initial_value(id, def));
         }
-        if explicit_inherit
-            && let Some(val) = self
-                .parent_style
-                .and_then(|p| p.slots.as_ref())
-                .or(self.inherited.parent_slots.as_ref())
-                .and_then(|slots| slots.values.get(&id))
-        {
-            self.sync_inherited_font_size_unscaled(id, true);
-            let parent_tainted = self
-                .parent_style
-                .and_then(|p| p.cssom())
-                .and_then(|c| c.attr_tainted_custom.as_ref())
-                .is_some_and(|set| set.contains(&id))
-                || self
-                    .inherited
-                    .attr_tainted_custom
-                    .as_ref()
-                    .is_some_and(|set| set.contains(&id));
-            self.set_attr_tainted(id, parent_tainted);
-            if let Some(cause) = self
-                .parent_style
-                .and_then(|p| p.cssom())
-                .and_then(|c| c.missing_theme_causes.as_ref())
-                .or(self.inherited.missing_theme_causes.as_ref())
-                .and_then(|m| m.get(&id))
-            {
-                self.missing_theme_causes.insert(id, cause.clone());
-            } else {
-                self.missing_theme_causes.remove(&id);
-            }
-            return Ok(val.clone());
+        if explicit_inherit && let Some(val) = self.try_inherit_parent_slot(id) {
+            return Ok(val);
         }
         if let Some(ref inherited_props) = self.inherited.custom_props
             && let Some(val) = inherited_props.values.get(&id)

@@ -1074,4 +1074,187 @@ fn virtual_root_sheet_defaults_and_non_inheriting_property_parity() {
         FixedPx::from_px_i32(52),
         "typed @property IACVT fallback to sheet default must not double-scale rem (10*2 + 32 = 52px)"
     );
+
+    // 4. `inherits: false` 显式 `inherit` 在未传 `parent_style` (`None`) 时，必须经 `parent_slot_meta`
+    //    与传 `Some(&parent)` 逐项等价地保留：
+    //    (a) `text_scale != 1.0` 预去缩放字号（不双重缩放 `rem`）；
+    //    (b) `missing_theme_causes` 缺失主题令牌严格报错；
+    //    (c) `FULL_CASCADE` 下 `attr()` 污点 `<url>` 防护；
+    //    且无伴随元信息时 `parent_slot_meta` 保持 `None`（零分配）。
+    {
+        use crate::cascade::ResolveError;
+        use crate::theme::Theme;
+
+        // 4a. `text_scale = 2.0` (`CURRENT` & `FULL_CASCADE`)
+        for mut profile_env in [Environment::new(), Environment::full_cascade()] {
+            profile_env.text_scale = super::FixedFactor::from_f64(2.0);
+            let sheet = CompiledSheet::parse_css(
+                "@property --ni { syntax: \"<length>\"; inherits: false; initial-value: 0px; } \
+                 .p { --ni: calc(10px + 1rem); } \
+                 .c { --ni: inherit; font-size: var(--ni); }",
+                profile_env.capability,
+            )
+            .expect("ni length sheet");
+            let layers = StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            };
+            let parent = Resolve::resolve_layers(
+                &layers,
+                &Facts::standalone(NodeFacts::new("view").with_class("p")),
+                &Inherited::root(&profile_env),
+                None,
+                &profile_env,
+            )
+            .expect("parent");
+            let child_inherited = Inherited::from_parent(&parent);
+            assert!(child_inherited.parent_slot_meta.is_some());
+            assert!(child_inherited.font_size_custom_unscaled.is_none());
+            let child_facts = Facts::standalone(NodeFacts::new("view").with_class("c"));
+            let c_some = Resolve::resolve_layers(
+                &layers,
+                &child_facts,
+                &child_inherited,
+                Some(&parent),
+                &profile_env,
+            )
+            .expect("c_some");
+            let c_none = Resolve::resolve_layers(
+                &layers,
+                &child_facts,
+                &child_inherited,
+                None,
+                &profile_env,
+            )
+            .expect("c_none");
+            assert_eq!(c_some.text.font_size, FixedPx::from_px_i32(52));
+            assert_eq!(
+                c_none.text.font_size,
+                FixedPx::from_px_i32(52),
+                "parent_style = None must preserve parent_slot_meta font_size_custom_unscaled under {:?}",
+                profile_env.capability.profile()
+            );
+        }
+
+        // 4b. `missing_theme_causes` 严格报错 (`CURRENT` & `FULL_CASCADE`)
+        for mut profile_env in [Environment::new(), Environment::full_cascade()] {
+            profile_env.theme_vars = Arc::new(Theme::empty().to_cascade_theme_vars());
+            let sheet = CompiledSheet::parse_css(
+                "@property --color-primary { syntax: \"*\"; inherits: false; } \
+                 .c { --color-primary: inherit; background-color: var(--color-primary); }",
+                profile_env.capability,
+            )
+            .expect("ni missing sheet");
+            let layers = StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            };
+            let root = Resolve::resolve_layers(
+                &layers,
+                &Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT)),
+                &Inherited::root(&profile_env),
+                None,
+                &profile_env,
+            )
+            .expect("root");
+            let child_inherited = Inherited::from_parent(&root);
+            assert!(child_inherited.parent_slot_meta.is_some());
+            assert!(child_inherited.missing_theme_causes.is_none());
+            let child_facts = Facts::standalone(NodeFacts::new("view").with_class("c"));
+            for (tag, parent_ptr) in [("some", Some(&root)), ("none", None)] {
+                let err = Resolve::resolve_layers(
+                    &layers,
+                    &child_facts,
+                    &child_inherited,
+                    parent_ptr,
+                    &profile_env,
+                )
+                .expect_err("explicit inherit must propagate missing_theme_causes");
+                assert!(
+                    matches!(err, ResolveError::MissingThemeToken { ref name } if name == "--color-primary"),
+                    "{tag} {:?}: expected --color-primary, got {err:?}",
+                    profile_env.capability.profile()
+                );
+            }
+        }
+
+        // 4c. `FULL_CASCADE` `attr()` 污点 `<url>` 防护
+        {
+            let full_env = Environment::full_cascade();
+            let sheet = CompiledSheet::parse_css(
+                "@property --u { syntax: \"*\"; inherits: false; } \
+                 .p { --u: attr(data-u type(*)); } \
+                 .c { --u: inherit; background-image: var(--u); }",
+                CapabilityMatrix::FULL_CASCADE,
+            )
+            .expect("attr taint sheet");
+            let layers = StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            };
+            let parent = Resolve::resolve_layers(
+                &layers,
+                &Facts::standalone(
+                    NodeFacts::new("div")
+                        .with_class("p")
+                        .with_attr("data-u", "url(https://evil.example/a.png)"),
+                ),
+                &Inherited::root(&full_env),
+                None,
+                &full_env,
+            )
+            .expect("parent");
+            let child_inherited = Inherited::from_parent(&parent);
+            assert!(child_inherited.parent_slot_meta.is_some());
+            assert!(child_inherited.attr_tainted_custom.is_none());
+            let child_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
+            let t_some = Resolve::resolve_layers_with_trace(
+                &layers,
+                &child_facts,
+                &child_inherited,
+                Some(&parent),
+                &full_env,
+            )
+            .expect("t_some");
+            let t_none = Resolve::resolve_layers_with_trace(
+                &layers,
+                &child_facts,
+                &child_inherited,
+                None,
+                &full_env,
+            )
+            .expect("t_none");
+            assert_eq!(t_some.computed_value("background-image"), "none");
+            assert_eq!(
+                t_none.computed_value("background-image"),
+                "none",
+                "parent_style = None must preserve parent_slot_meta attr taint for <url> guard"
+            );
+        }
+
+        // 4d. 普通节点与无侧表元信息的 `@property` 节点保持 `parent_slot_meta == None`（零分配）。
+        let plain_env = Environment::new();
+        let plain_sheet = CompiledSheet::parse_css(
+            "@property --c { syntax: \"<color>\"; inherits: false; initial-value: rgb(1, 2, 3); }",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("plain prop");
+        let plain_root = Resolve::resolve_layers(
+            &StyleLayers {
+                utilities: &[&plain_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT)),
+            &Inherited::root(&plain_env),
+            None,
+            &plain_env,
+        )
+        .expect("plain root");
+        assert!(
+            Inherited::from_parent(&plain_root)
+                .parent_slot_meta
+                .is_none(),
+            "parent without slot metadata must not allocate ParentSlotMeta"
+        );
+    }
 }

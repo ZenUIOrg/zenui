@@ -460,6 +460,57 @@ pub(super) fn reduce_theme_slot_once(
 }
 
 impl CustomResolver<'_> {
+    /// 显式 `inherit` 时优先从直接父级已注册 `@property` 槽位继承值与完整伴随元信息
+    /// （优先读取 `parent_style`，缺省时回退 `inherited.parent_slots` 与 `parent_slot_meta`）。
+    pub(super) fn try_inherit_parent_slot(&mut self, id: CustomPropId) -> Option<CustomPropValue> {
+        let from_parent_style = self
+            .parent_style
+            .and_then(|p| p.slots.as_ref())
+            .and_then(|slots| slots.values.get(&id));
+        let slot_val = from_parent_style.or_else(|| {
+            self.inherited
+                .parent_slots
+                .as_ref()
+                .and_then(|slots| slots.values.get(&id))
+        })?;
+        let val = slot_val.clone();
+        let use_parent_style = from_parent_style.is_some();
+        self.sync_inherited_font_size_unscaled(id, true);
+        let parent_tainted = if use_parent_style {
+            self.parent_style
+                .and_then(|p| p.cssom())
+                .and_then(|c| c.attr_tainted_custom.as_ref())
+                .is_some_and(|set| set.contains(&id))
+        } else {
+            self.inherited
+                .parent_slot_meta
+                .as_ref()
+                .and_then(|meta| meta.attr_tainted_custom.as_ref())
+                .is_some_and(|set| set.contains(&id))
+        };
+        self.set_attr_tainted(id, parent_tainted);
+        let cause = if use_parent_style {
+            self.parent_style
+                .and_then(|p| p.cssom())
+                .and_then(|c| c.missing_theme_causes.as_ref())
+                .and_then(|m| m.get(&id))
+                .cloned()
+        } else {
+            self.inherited
+                .parent_slot_meta
+                .as_ref()
+                .and_then(|meta| meta.missing_theme_causes.as_ref())
+                .and_then(|m| m.get(&id))
+                .cloned()
+        };
+        if let Some(cause) = cause {
+            self.missing_theme_causes.insert(id, cause);
+        } else {
+            self.missing_theme_causes.remove(&id);
+        }
+        Some(val)
+    }
+
     /// 非根元素无祖先覆盖时从虚拟根 `@layer theme`（`env.theme_vars` 优先于 `sheet_theme_defaults`）回退。
     pub(super) fn try_resolve_virtual_theme_inherit(
         &mut self,
