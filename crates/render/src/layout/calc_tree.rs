@@ -12,7 +12,7 @@ use std::ptr;
 use taffy::compute::BlockContext;
 use taffy::geometry::Size;
 use taffy::prelude::{AvailableSpace, Display, Layout, NodeId, Style};
-use taffy::style::ContainingBlockClaims;
+use taffy::style::{ContainingBlockClaims, Direction as TaffyDirection};
 use taffy::tree::traits::CacheTree;
 use taffy::tree::{
     Cache, ClearState, DetailedLayoutInfo, LayoutBlockContainer, LayoutContainingBlock,
@@ -93,21 +93,50 @@ impl CalcArena {
     }
 }
 
+/// 对 `items` 中参与流内排序的槽位按 `order` 稳定重排，同时把不参与流内排序的项
+/// （`None`，如 `absolute`/`fixed`、`display: none` 或 `<overlay>`）钉在原 DOM 槽位不动。
+///
+/// 流内子项已呈单调非降序时返回 `None`（零分配、零冗余重排），由 `CalcTaffyTree` 与
+/// `stacking::build_paint_order` 单源共用。
+pub(crate) fn reorder_in_flow_slots<T: Copy>(
+    items: &[T],
+    in_flow_order: impl Fn(T) -> Option<i32>,
+) -> Option<Vec<T>> {
+    let mut in_flow: Vec<(usize, i32, T)> = Vec::new();
+    for (idx, &item) in items.iter().enumerate() {
+        if let Some(order) = in_flow_order(item) {
+            in_flow.push((idx, order, item));
+        }
+    }
+    if in_flow.windows(2).all(|w| w[0].1 <= w[1].1) {
+        return None;
+    }
+    let slots: Vec<usize> = in_flow.iter().map(|&(idx, _, _)| idx).collect();
+    in_flow.sort_by_key(|&(_, order, _)| order);
+    let mut out = items.to_vec();
+    for (slot_idx, (_, _, item)) in slots.into_iter().zip(in_flow) {
+        out[slot_idx] = item;
+    }
+    Some(out)
+}
+
 struct NodeSlot<NodeContext> {
     generation: u32,
     live: bool,
     style: Style,
     order: i32,
     children: Vec<NodeId>,
-    /// Flex/Grid 容器在存在非零 `order` 子项时的稳定重排视图；为空时直接借用 `children`（零分配）。
+    /// Flex/Grid 容器在存在需要重排的流内 `order` 子项时的稳定重排视图；为空时直接借用 `children`（零分配）。
     ordered_children: Option<Vec<NodeId>>,
     hoisted_children: Vec<NodeId>,
+    /// 当前托管本节点的包含块（与包含块的 `hoisted_children` 互为双射，防止隐藏/删除留下悬空 `NodeId`）。
+    hoisted_by: Option<NodeId>,
     parent: Option<NodeId>,
     unrounded_layout: Layout,
     final_layout: Layout,
     detailed_layout_info: DetailedLayoutInfo,
     cache: Cache,
-    last_fixed_icb: Option<Size<f32>>,
+    last_fixed_icb: Option<(Size<f32>, TaffyDirection)>,
     context: Option<NodeContext>,
 }
 
@@ -189,6 +218,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slot.children.clear();
             slot.ordered_children = None;
             slot.hoisted_children.clear();
+            slot.hoisted_by = None;
             slot.parent = None;
             slot.unrounded_layout = Layout::new();
             slot.final_layout = Layout::new();
@@ -208,6 +238,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 children: Vec::new(),
                 ordered_children: None,
                 hoisted_children: Vec::new(),
+                hoisted_by: None,
                 parent: None,
                 unrounded_layout: Layout::new(),
                 final_layout: Layout::new(),
@@ -220,38 +251,81 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         }
     }
 
-    /// 有效排序键：按 CSS Flexbox/Grid 规范，脱离文档流的子项（`absolute`/`fixed`）
-    /// 不受 `order` 重排，按 `order: 0` 参与相对流内子项的稳定绘制序。
-    fn effective_order_of_id(&self, node: NodeId) -> i32 {
-        self.slot_index(node).map_or(0, |idx| {
-            let slot = &self.slots[idx];
-            if slot.style.position.is_out_of_flow() {
-                0
-            } else {
-                slot.order
+    fn clear_hoisted_children_idx(&mut self, cb_idx: usize) {
+        let cb_id = Self::encode_id(cb_idx, self.slots[cb_idx].generation);
+        let prev = std::mem::take(&mut self.slots[cb_idx].hoisted_children);
+        for child in prev {
+            if let Some(child_idx) = self.slot_index(child)
+                && self.slots[child_idx].hoisted_by == Some(cb_id)
+            {
+                self.slots[child_idx].hoisted_by = None;
             }
-        })
+        }
     }
 
-    fn refresh_ordered_children(&mut self, parent_idx: usize) {
+    fn detach_hoisted_idx(&mut self, child_idx: usize) {
+        let child_id = Self::encode_id(child_idx, self.slots[child_idx].generation);
+        if let Some(old_cb) = self.slots[child_idx].hoisted_by.take()
+            && let Some(old_cb_idx) = self.slot_index(old_cb)
+        {
+            self.slots[old_cb_idx]
+                .hoisted_children
+                .retain(|&c| c != child_id);
+            if self.slots[child_idx].parent.is_none() {
+                self.mark_dirty_idx(old_cb_idx);
+            }
+        }
+    }
+
+    fn add_hoisted_children_idx(&mut self, cb_idx: usize, hoisted: &[NodeId]) {
+        let cb_id = Self::encode_id(cb_idx, self.slots[cb_idx].generation);
+        for &child in hoisted {
+            let Some(child_idx) = self.slot_index(child) else {
+                continue;
+            };
+            if let Some(old_cb) = self.slots[child_idx].hoisted_by
+                && old_cb != cb_id
+                && let Some(old_cb_idx) = self.slot_index(old_cb)
+            {
+                self.slots[old_cb_idx]
+                    .hoisted_children
+                    .retain(|&c| c != child);
+            }
+            self.slots[child_idx].hoisted_by = Some(cb_id);
+            if !self.slots[cb_idx].hoisted_children.contains(&child) {
+                self.slots[cb_idx].hoisted_children.push(child);
+            }
+        }
+    }
+
+    /// 参与 Flex/Grid 流内 `order` 重排的有效排序键；脱离文档流或 `display: none` 节点返回 `None`。
+    fn in_flow_order_of_id(&self, node: NodeId) -> Option<i32> {
+        let idx = self.slot_index(node)?;
+        let slot = &self.slots[idx];
+        if slot.style.position.is_out_of_flow() || slot.style.display == Display::None {
+            None
+        } else {
+            Some(slot.order)
+        }
+    }
+
+    fn refresh_ordered_children(&mut self, parent_idx: usize) -> bool {
         let reorderable = matches!(
             self.slots[parent_idx].style.display,
             Display::Flex | Display::Grid
         );
-        if !reorderable {
-            self.slots[parent_idx].ordered_children = None;
-            return;
-        }
-        let needs_sort = self.slots[parent_idx]
-            .children
-            .iter()
-            .any(|&child| self.effective_order_of_id(child) != 0);
-        if needs_sort {
-            let mut ordered = self.slots[parent_idx].children.clone();
-            ordered.sort_by_key(|&child| self.effective_order_of_id(child));
-            self.slots[parent_idx].ordered_children = Some(ordered);
+        let next = if reorderable {
+            reorder_in_flow_slots(&self.slots[parent_idx].children, |child| {
+                self.in_flow_order_of_id(child)
+            })
         } else {
-            self.slots[parent_idx].ordered_children = None;
+            None
+        };
+        if self.slots[parent_idx].ordered_children == next {
+            false
+        } else {
+            self.slots[parent_idx].ordered_children = next;
+            true
         }
     }
 
@@ -306,10 +380,20 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             .slot_index(node)
             .ok_or(TaffyError::InvalidInputNode(node))?;
         let was_oof = self.slots[idx].style.position.is_out_of_flow();
+        let was_none = self.slots[idx].style.display == Display::None;
         let is_oof = style.position.is_out_of_flow();
+        let is_none = style.display == Display::None;
+        let was_participating = !was_oof && !was_none;
+        let is_participating = !is_oof && !is_none;
         self.slots[idx].style = style;
+        if is_none {
+            self.clear_hoisted_children_idx(idx);
+            self.detach_hoisted_idx(idx);
+        } else if was_oof && !is_oof {
+            self.detach_hoisted_idx(idx);
+        }
         self.refresh_ordered_children(idx);
-        if was_oof != is_oof
+        if was_participating != is_participating
             && let Some(parent) = self.slots[idx].parent
             && let Some(parent_idx) = self.slot_index(parent)
         {
@@ -319,7 +403,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(())
     }
 
-    /// 设置节点的 CSS `order`（仅 Flex/Grid 父容器按 `(order, DOM 顺序)` 重排）；返回是否发生变化。
+    /// 设置节点的 CSS `order`（仅 Flex/Grid 父容器按流内 `(order, DOM 顺序)` 稳定重排）；
+    /// 仅当父容器的实际有效子序发生变化时标脏并返回 `Ok(true)`。
     pub(crate) fn set_order(&mut self, node: NodeId, order: i32) -> TaffyResult<bool> {
         let idx = self
             .slot_index(node)
@@ -328,13 +413,18 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             return Ok(false);
         }
         self.slots[idx].order = order;
-        if let Some(parent) = self.slots[idx].parent
+        let reordered = if let Some(parent) = self.slots[idx].parent
             && let Some(parent_idx) = self.slot_index(parent)
         {
-            self.refresh_ordered_children(parent_idx);
-            self.mark_dirty_idx(parent_idx);
-        }
-        Ok(true)
+            let changed = self.refresh_ordered_children(parent_idx);
+            if changed {
+                self.mark_dirty_idx(parent_idx);
+            }
+            changed
+        } else {
+            false
+        };
+        Ok(reordered)
     }
 
     /// 读取用于布局与绘制的子节点序列（Flex/Grid 容器含非零 `order` 时按稳定重排序，否则为 DOM 序）。
@@ -390,7 +480,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             }
         }
         let old = std::mem::take(&mut self.slots[idx].children);
-        for old_child in old {
+        for &old_child in &old {
             if let Some(child_idx) = self.slot_index(old_child)
                 && self.slots[child_idx].parent == Some(node)
             {
@@ -404,6 +494,13 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         for &child in children {
             if let Some(child_idx) = self.slot_index(child) {
                 self.slots[child_idx].parent = Some(node);
+            }
+        }
+        for old_child in old {
+            if let Some(child_idx) = self.slot_index(old_child)
+                && self.slots[child_idx].parent.is_none()
+            {
+                self.detach_hoisted_idx(child_idx);
             }
         }
         self.refresh_ordered_children(idx);
@@ -423,6 +520,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             self.refresh_ordered_children(parent_idx);
             self.mark_dirty_idx(parent_idx);
         }
+        self.detach_hoisted_idx(idx);
+        self.clear_hoisted_children_idx(idx);
         let children = std::mem::take(&mut self.slots[idx].children);
         self.slots[idx].ordered_children = None;
         for child in children {
@@ -432,7 +531,6 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 self.slots[child_idx].parent = None;
             }
         }
-        self.slots[idx].hoisted_children.clear();
         self.slots[idx].context = None;
         self.slots[idx].live = false;
         self.free.push(idx);
@@ -481,15 +579,17 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         self.compute_layout_inner(root, available_space, None, measure_function)
     }
 
-    /// 以显式视口尺寸作为 `position: fixed` 初始包含块运行页面根布局与像素取整。
+    /// 以显式视口尺寸与方向作为 `position: fixed` 初始包含块运行页面根或独立 overlay 布局与像素取整。
     ///
     /// 页面根按 `AvailableSpace::MaxContent` 允许文档纵向超出视口以支持整页滚动；
-    /// 单独传入 `fixed_icb` 使 `position: fixed` 始终相对视口宽高（而非文档总高）定位。
+    /// 单独传入 `(fixed_icb, fixed_icb_direction)` 使 `position: fixed` 始终相对视口宽高与方向
+    /// （而非文档总高或 overlay 的 grid/overflow/direction）定位。
     pub(crate) fn compute_layout_with_viewport<MeasureFn>(
         &mut self,
         root: NodeId,
         available_space: Size<AvailableSpace>,
         fixed_icb: Size<f32>,
+        fixed_icb_direction: TaffyDirection,
         measure_function: MeasureFn,
     ) -> TaffyResult<()>
     where
@@ -501,14 +601,19 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             &CalcArena,
         ) -> LayoutOutput,
     {
-        self.compute_layout_inner(root, available_space, Some(fixed_icb), measure_function)
+        self.compute_layout_inner(
+            root,
+            available_space,
+            Some((fixed_icb, fixed_icb_direction)),
+            measure_function,
+        )
     }
 
     fn compute_layout_inner<MeasureFn>(
         &mut self,
         root: NodeId,
         available_space: Size<AvailableSpace>,
-        fixed_icb: Option<Size<f32>>,
+        fixed_icb: Option<(Size<f32>, TaffyDirection)>,
         measure_function: MeasureFn,
     ) -> TaffyResult<()>
     where
@@ -533,7 +638,10 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             tree: self,
             root_id: fixed_icb.map(|_| root),
             root_available_space: available_space,
-            fixed_icb,
+            fixed_icb: fixed_icb.map(|(size, _)| size),
+            fixed_icb_direction: fixed_icb.map_or(TaffyDirection::Ltr, |(_, dir)| dir),
+            in_fixed_icb_pass: false,
+            fixed_icb_style: Style::DEFAULT,
             measure_function,
         };
         compute_root_layout(&mut view, root, available_space);
@@ -547,6 +655,9 @@ struct CalcTaffyView<'a, NodeContext, MeasureFn> {
     root_id: Option<NodeId>,
     root_available_space: Size<AvailableSpace>,
     fixed_icb: Option<Size<f32>>,
+    fixed_icb_direction: TaffyDirection,
+    in_fixed_icb_pass: bool,
+    fixed_icb_style: Style,
     measure_function: MeasureFn,
 }
 
@@ -569,6 +680,8 @@ where
     ) -> LayoutOutput {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             let idx = self.slot_idx(node_id);
+            self.tree.clear_hoisted_children_idx(idx);
+            self.tree.detach_hoisted_idx(idx);
             self.tree.slots[idx].final_layout = Layout::with_order(0);
             return compute_hidden_layout(self, node_id);
         }
@@ -577,16 +690,20 @@ where
             let display_mode = view.tree.slots[idx].style.display;
             let has_children = !view.tree.slots[idx].children.is_empty();
             let mut output = match (display_mode, has_children) {
-                (Display::None, _) => compute_hidden_layout(view, node_id),
+                (Display::None, _) => {
+                    view.tree.clear_hoisted_children_idx(idx);
+                    view.tree.detach_hoisted_idx(idx);
+                    compute_hidden_layout(view, node_id)
+                }
                 (Display::Block, true) => compute_block_layout(view, node_id, inputs, block_ctx),
                 (Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, None),
                 (Display::Flex, true) => compute_flexbox_layout(view, node_id, inputs),
                 (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
                 (_, false) => {
-                    let slot = &mut view.tree.slots[idx];
                     if inputs.run_mode == RunMode::PerformLayout {
-                        slot.hoisted_children.clear();
+                        view.tree.clear_hoisted_children_idx(idx);
                     }
+                    let slot = &mut view.tree.slots[idx];
                     (view.measure_function)(
                         inputs,
                         node_id,
@@ -602,9 +719,9 @@ where
                     && let Some(icb) = view.fixed_icb
                     && !output.oof_candidates.is_empty()
                 {
-                    // 根节点的 `position: fixed` 候选始终相对视口 ICB 定位，`position: absolute`
-                    // 候选仍按根可用区/内容区定位；循环交错清扫确保 `absolute` 子树中浮出的
-                    // `fixed` 后代同样落到视口 ICB，而不被 `compute_root_layout` 接管。
+                    // 根节点的 `position: fixed` 候选始终相对视口 ICB（独立于根自身 grid/overflow/direction）
+                    // 定位，`position: absolute` 候选仍按根可用区/内容区定位；循环交错清扫确保 `absolute`
+                    // 子树中浮出的 `fixed` 后代同样落到视口 ICB，而不被 `compute_root_layout` 接管。
                     let direction = view.tree.slots[view.slot_idx(node_id)].style.direction;
                     let fallback = output.oof_positioning_area.unwrap_or(OofPositioningArea {
                         size: output.size,
@@ -624,17 +741,19 @@ where
                     };
                     let mut candidates = output.oof_candidates.take();
                     while !candidates.is_empty() {
+                        view.in_fixed_icb_pass = true;
                         let fixed_res = compute_oof_layout_for_area(
                             view,
                             node_id,
                             candidates.as_slice(),
                             fixed_area,
-                            direction,
+                            view.fixed_icb_direction,
                             ContainingBlockClaims {
                                 absolute: false,
                                 fixed: true,
                             },
                         );
+                        view.in_fixed_icb_pass = false;
                         view.add_hoisted_children(node_id, &fixed_res.hoisted);
                         if fixed_res.unclaimed.is_empty() {
                             break;
@@ -715,6 +834,9 @@ where
     type CustomIdent = String;
 
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
+        if self.in_fixed_icb_pass && Some(node_id) == self.root_id {
+            return &self.fixed_icb_style;
+        }
         let idx = self.slot_idx(node_id);
         &self.tree.slots[idx].style
     }
@@ -750,17 +872,18 @@ where
 
     fn clear_hoisted_children(&mut self, node_id: NodeId) {
         let idx = self.slot_idx(node_id);
-        self.tree.slots[idx].hoisted_children.clear();
+        self.tree.clear_hoisted_children_idx(idx);
     }
 
     fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
         let idx = self.slot_idx(node_id);
-        self.tree.slots[idx]
-            .hoisted_children
-            .extend_from_slice(hoisted);
+        self.tree.add_hoisted_children_idx(idx, hoisted);
     }
 
     fn get_detailed_layout_info(&self, node_id: NodeId) -> &DetailedLayoutInfo {
+        if self.in_fixed_icb_pass && Some(node_id) == self.root_id {
+            return &DetailedLayoutInfo::None;
+        }
         let idx = self.slot_idx(node_id);
         &self.tree.slots[idx].detailed_layout_info
     }
@@ -1119,6 +1242,7 @@ mod tests {
                 width: 400.0,
                 height: 300.0,
             },
+            TaffyDirection::Ltr,
             measure,
         )
         .expect("layout 1");
@@ -1140,10 +1264,142 @@ mod tests {
                 width: 400.0,
                 height: 500.0,
             },
+            TaffyDirection::Ltr,
             measure,
         )
         .expect("layout 2");
         assert_eq!(tree.layout(fixed_direct).unwrap().location.y, 450.0);
         assert_eq!(tree.layout(fixed_in_abs).unwrap().location.y, 465.0);
+    }
+
+    #[test]
+    fn hoisted_children_bijection_prevents_round_layout_panic_on_display_none_and_remove() {
+        use taffy::prelude::{Position, Rect, length};
+
+        let mut tree: CalcTaffyTree<()> = CalcTaffyTree::new();
+        let abs = tree
+            .new_leaf(Style {
+                position: Position::Absolute,
+                inset: Rect {
+                    top: length(0.0),
+                    left: length(0.0),
+                    ..Rect::auto()
+                },
+                size: Size {
+                    width: length(20.0),
+                    height: length(20.0),
+                },
+                ..Style::default()
+            })
+            .expect("abs");
+        let cb = tree
+            .new_with_children(
+                Style {
+                    position: Position::Relative,
+                    size: Size {
+                        width: length(100.0),
+                        height: length(100.0),
+                    },
+                    ..Style::default()
+                },
+                &[abs],
+            )
+            .expect("cb");
+        let outer = tree
+            .new_with_children(Style::default(), &[cb])
+            .expect("outer");
+        let root = tree
+            .new_with_children(Style::default(), &[outer])
+            .expect("root");
+        let measure = |inputs, _, _: Option<&mut ()>, style: &Style, calcs: &CalcArena| {
+            taffy::compute_leaf_layout(
+                inputs,
+                style,
+                |val, basis| calcs.resolve(val, basis),
+                |_, _| Size::ZERO,
+            )
+        };
+        let avail = Size {
+            width: AvailableSpace::Definite(200.0),
+            height: AvailableSpace::Definite(200.0),
+        };
+        let icb = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        tree.compute_layout_with_viewport(root, avail, icb, TaffyDirection::Ltr, measure)
+            .expect("frame 1");
+        assert_eq!(tree.hoisted_children(cb).unwrap(), &[abs]);
+
+        // Frame 2: hide `outer` (`PerformHiddenLayout` reaches `cb`), then remove `abs` -> must not panic!
+        tree.set_style(
+            outer,
+            Style {
+                display: Display::None,
+                ..Style::default()
+            },
+        )
+        .expect("hide outer");
+        tree.compute_layout_with_viewport(root, avail, icb, TaffyDirection::Ltr, measure)
+            .expect("frame 2 hidden");
+        assert!(tree.hoisted_children(cb).unwrap().is_empty());
+
+        tree.remove(abs).expect("remove abs");
+        tree.compute_layout_with_viewport(root, avail, icb, TaffyDirection::Ltr, measure)
+            .expect("frame 3 after remove");
+    }
+
+    #[test]
+    fn reorder_in_flow_slots_pins_oof_and_avoids_spurious_order_dirty() {
+        use taffy::prelude::Position;
+
+        let mut tree: CalcTaffyTree<()> = CalcTaffyTree::new();
+        let a = tree.new_leaf(Style::default()).expect("a");
+        let abs1 = tree
+            .new_leaf(Style {
+                position: Position::Absolute,
+                ..Style::default()
+            })
+            .expect("abs1");
+        let b = tree.new_leaf(Style::default()).expect("b");
+        let abs2 = tree
+            .new_leaf(Style {
+                position: Position::Absolute,
+                ..Style::default()
+            })
+            .expect("abs2");
+        let flex = tree
+            .new_with_children(
+                Style {
+                    display: Display::Flex,
+                    ..Style::default()
+                },
+                &[a, abs1, b, abs2],
+            )
+            .expect("flex");
+
+        // Changing OOF order or monotonic in-flow order must NOT reorder or return true.
+        assert!(!tree.set_order(abs1, 99).unwrap());
+        assert!(!tree.set_order(b, 5).unwrap());
+        assert_eq!(tree.layout_children(flex).unwrap(), &[a, abs1, b, abs2]);
+
+        // Only when `a` gets a larger order than `b` do the in-flow slots swap while OOF slots stay pinned!
+        assert!(tree.set_order(a, 10).unwrap());
+        assert_eq!(tree.layout_children(flex).unwrap(), &[b, abs1, a, abs2]);
+
+        // Non-flex/grid block container: `set_order` never dirties layout.
+        let c1 = tree.new_leaf(Style::default()).expect("c1");
+        let c2 = tree.new_leaf(Style::default()).expect("c2");
+        let block = tree
+            .new_with_children(
+                Style {
+                    display: Display::Block,
+                    ..Style::default()
+                },
+                &[c1, c2],
+            )
+            .expect("block");
+        assert!(!tree.set_order(c1, 2).unwrap());
+        assert_eq!(tree.layout_children(block).unwrap(), &[c1, c2]);
     }
 }

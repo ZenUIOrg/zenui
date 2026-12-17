@@ -26,7 +26,7 @@ use zenui_css::value::CssValue;
 use super::super::CapabilityStatus;
 use super::super::capability::SelectorCheckMode;
 use super::super::decl_validate::is_valid_full_cascade_decl;
-use super::super::deps::{PreparedRuleRelationPlan, RelationDeps, StagedRelationCompounds};
+use super::super::deps::{PreparedRuleRelationPlan, StagedRelationCompounds};
 use super::super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::super::value::{Decl, DeclInternError, PreparedDecl};
 use super::{
@@ -318,6 +318,7 @@ impl SheetBuilder {
                     layer: staged.layer,
                     label: staged.label,
                     match_subject_directly: false,
+                    targets_descendants: false,
                     plan,
                 },
             ));
@@ -988,6 +989,7 @@ impl LoweredSinkState for SheetBuilder {
                 layer: prepared.layer_path.map(Arc::from),
                 label: prepared.label.map(str::to_owned),
                 match_subject_directly: false,
+                targets_descendants: false,
                 plan,
             },
         ));
@@ -1153,30 +1155,30 @@ impl LoweredStaged {
 
         self.staged_rules
             .sort_by_key(|rule| (rule.primary_order, rule.seq));
-        let mut deps = RelationDeps::default();
-        let rules: Vec<CompiledRule> = self
+        let mut rules: Vec<CompiledRule> = self
             .staged_rules
             .into_iter()
-            .enumerate()
-            .map(|(dense_idx, staged)| {
+            .map(|staged| {
                 let decls =
                     &committed_decls[staged.decl_start..staged.decl_start + staged.decl_len];
                 let plan = staged
                     .prepared_plan
                     .commit(&committed_compound_ids, self.staged_relations.as_slice());
-                deps.union_with(&plan.deps);
                 CompiledRule {
                     selector: staged.selector,
                     conditions: staged.conditions,
                     decls: Arc::from(decls),
-                    rule_order: dense_idx as u32,
+                    rule_order: 0,
                     layer: staged.layer,
                     label: staged.label,
                     match_subject_directly: false,
+                    targets_descendants: false,
                     plan,
                 }
             })
             .collect();
+        let (deps, targets_descendants, descendant_has_container_queries) =
+            super::finalize_compiled_rules(&mut rules);
         let properties: Vec<CompiledPropertyRule> = self
             .staged_props
             .into_iter()
@@ -1192,10 +1194,6 @@ impl LoweredStaged {
                 layer: None,
             })
             .collect();
-        let targets_descendants = rules.iter().any(|rule| {
-            !rule.match_subject_directly
-                && super::selector_list_targets_descendants(&rule.selector, rule.label.as_deref())
-        });
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
@@ -1208,6 +1206,7 @@ impl LoweredStaged {
                 theme_defaults: Arc::from([]),
                 deps,
                 targets_descendants,
+                descendant_has_container_queries,
             }),
         })
     }

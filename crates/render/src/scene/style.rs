@@ -30,8 +30,8 @@ pub(super) use super::style_interp::visual;
 pub(crate) use super::style_interp::{LegacyWinners, RadiusEndpoint, sample_cubic_bezier_f64};
 pub use super::style_interp::{PaintTransition, Shadow};
 use super::style_interp::{
-    grid_line, grid_template, lerp, lerp_declared_color, line_multiplier, physical_text_align,
-    taffy_direction, taffy_track,
+    grid_line, grid_template, lerp, lerp_declared_color, line_multiplier, taffy_direction,
+    taffy_track,
 };
 
 /// 场景理解的 intrinsic；其他 tag 是显式错误。
@@ -858,9 +858,8 @@ pub(super) fn resolve_style(
             Err(err) => return Err(err),
         }
     }
-    // 逻辑文本对齐先按环境方向解析（级联若覆盖逐元素 `direction` 则在 `cascade_bridge` 中同步）；
-    // `resolved.mirrored` 暂保留声明标记，待级联最终确定 `resolved.direction` 后再按 RTL 收敛。
-    resolved.text.align = physical_text_align(resolved.text.align, direction);
+    // 逻辑文本对齐（`Start`/`End`）与方向性图形镜像标记暂保留逻辑声明，待 `build::element_layout`
+    // 在级联确定最终逐元素 `resolved.direction()` 后统一按方向收敛。
     // 文本缩放放大最终字号；固定 px 长度保持逻辑像素，`em` 宽度与高度
     // 因此要等这里缩放之后再解析。缩放前记录未缩放字号供级联并存投影（避免双重缩放）。
     let unscaled_font_size = resolved.text.size;

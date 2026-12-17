@@ -43,6 +43,7 @@ use super::scroll::{
 };
 use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
 use super::style::{Intrinsic, ResolvedStyle, visual};
+use super::style_interp::taffy_direction;
 use super::style_interp::{paint_bounds, text_decorations, translated_rect, translated_runs};
 use super::{
     CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, Scene,
@@ -514,7 +515,7 @@ impl Emitter<'_> {
         // 稳定矩形、命中与辅助功能边界仍读最终几何。偏移同时记入动画状态，
         // 退出保留据此让同一子树滑出。
         if let Some(side) = slide {
-            let offset = side.offset(rect, self.env.direction());
+            let offset = side.offset(rect, resolved.direction());
             self.motion.record_slide(id, offset);
             if enter_opacity < 1.0 {
                 let reveal = 1.0 - enter_opacity;
@@ -1253,6 +1254,7 @@ impl Emitter<'_> {
                 if tree.style(root).map_err(layout_error)? != &style {
                     tree.set_style(root, style).map_err(layout_error)?;
                 }
+                let fixed_icb_dir = taffy_direction(self.env.direction());
                 tree.compute_layout_with_viewport(
                     root,
                     TaffySize {
@@ -1263,6 +1265,7 @@ impl Emitter<'_> {
                         width: viewport.width(),
                         height: viewport.height(),
                     },
+                    fixed_icb_dir,
                     |inputs, _node, context, style, calcs| {
                         measure_leaf(shaper, inputs, context, style, calcs)
                     },
@@ -1290,6 +1293,7 @@ impl Emitter<'_> {
                         if tree.style(root).map_err(layout_error)? != &style {
                             tree.set_style(root, style).map_err(layout_error)?;
                         }
+                        let fixed_icb_dir = taffy_direction(direction);
                         tree.compute_layout_with_viewport(
                             root,
                             TaffySize {
@@ -1300,6 +1304,7 @@ impl Emitter<'_> {
                                 width: viewport.width(),
                                 height: viewport.height(),
                             },
+                            fixed_icb_dir,
                             |inputs, _node, context, style, calcs| {
                                 measure_leaf(shaper, inputs, context, style, calcs)
                             },

@@ -405,4 +405,155 @@ fn s02_grid_repeat_only_named_lines_and_group_target_descendants_precision() {
         space_sheet.targets_descendants(),
         "space-x-4 must propagate to descendants"
     );
+    assert!(
+        !space_sheet.has_descendant_container_queries(),
+        "unconditional space-x-4 must not report descendant container queries"
+    );
+
+    // Combined sheet with unconditional descendant utility + self-only `@container` utility:
+    // must set `targets_descendants()` and `has_container_queries()`, but NOT `has_descendant_container_queries()`.
+    let mut b_mixed = super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+    b_mixed
+        .push_lowered_rule(
+            0,
+            ":where(.space-y-4 > :not(:last-child))",
+            &[],
+            &[("margin-block-end".to_owned(), "16px".to_owned(), false)],
+            Some("space-y-4"),
+        )
+        .expect("push space-y-4");
+    b_mixed
+        .push_lowered_rule(
+            1,
+            r#".\@md\:flex-row"#,
+            &[("@container".to_owned(), "(width >= 28rem)".to_owned())],
+            &[("flex-direction".to_owned(), "row".to_owned(), false)],
+            Some("@md:flex-row"),
+        )
+        .expect("push @md:flex-row");
+    let mixed = b_mixed.build();
+    assert!(mixed.targets_descendants());
+    assert!(mixed.has_container_queries());
+    assert!(
+        !mixed.has_descendant_container_queries(),
+        "disjoint descendant rule and self-only @container rule must not conflate"
+    );
+
+    // Own-label wrapped in `:is(...)` alongside `:where(..., [dir="rtl"] *)` / `[inert] *` / ancestor combinator
+    // must NOT be classified as targeting descendants.
+    let self_only_cases = [
+        (
+            "@md:group-hover:rtl:w-10",
+            r#":is(:where(.group):hover .\@md\:group-hover\:rtl\:w-10):where(:dir(rtl), [dir="rtl"], [dir="rtl"] *)"#,
+        ),
+        (
+            "@md:peer-checked:rtl:w-10",
+            r#":is(:where(.peer):checked ~ .\@md\:peer-checked\:rtl\:w-10):where(:dir(rtl), [dir="rtl"], [dir="rtl"] *)"#,
+        ),
+        (
+            "@md:group-hover:inert:w-10",
+            r#":is(:where(.group):hover .\@md\:group-hover\:inert\:w-10):where([inert], [inert] *)"#,
+        ),
+        (
+            "@md:group-hover:in-[.card]:w-10",
+            r#":where(.card) :is(:where(.group):hover .\@md\:group-hover\:in-\[\.card\]\:w-10)"#,
+        ),
+        (
+            "[&~view]:rtl:w-10",
+            r#".\[\&\~view\]\:rtl\:w-10 ~ view:where(:dir(rtl), [dir="rtl"], [dir="rtl"] *)"#,
+        ),
+    ];
+    for (label, sel) in self_only_cases {
+        let mut b_case =
+            super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+        b_case
+            .push_lowered_rule(
+                0,
+                sel,
+                &[("@container".to_owned(), "(width >= 28rem)".to_owned())],
+                &[("width".to_owned(), "40px".to_owned(), false)],
+                Some(label),
+            )
+            .unwrap_or_else(|e| panic!("push {label}: {e:?}"));
+        let sheet = b_case.build();
+        assert!(
+            !sheet.targets_descendants(),
+            "{label} ({sel}) must NOT target descendants"
+        );
+        assert!(
+            !sheet.has_descendant_container_queries(),
+            "{label} must NOT report descendant container queries"
+        );
+    }
+
+    // Genuine descendant-targeting combinations (including `:is(.cls .a) > .b` and `group-hover:space-x-4`) MUST return true.
+    let desc_cases = [
+        (
+            "group-hover:space-x-4",
+            r#":where(:is(:where(.group):hover .group-hover\:space-x-4) > :not(:last-child))"#,
+        ),
+        (
+            "[&_.a]:[&_>_.b]:w-10",
+            r#":is(.\[\&_\.a\]\:\[\&_\>_\.b\]\:w-10 .a) > .b"#,
+        ),
+    ];
+    for (label, sel) in desc_cases {
+        let mut b_case =
+            super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+        b_case
+            .push_lowered_rule(
+                0,
+                sel,
+                &[("@container".to_owned(), "(width >= 28rem)".to_owned())],
+                &[("width".to_owned(), "40px".to_owned(), false)],
+                Some(label),
+            )
+            .unwrap_or_else(|e| panic!("push {label}: {e:?}"));
+        let sheet = b_case.build();
+        assert!(
+            sheet.targets_descendants(),
+            "{label} ({sel}) MUST target descendants"
+        );
+        assert!(
+            sheet.has_descendant_container_queries(),
+            "{label} MUST report descendant container queries"
+        );
+    }
+}
+
+#[test]
+fn s02_font_family_interner_separates_generic_and_quoted_named_keywords() {
+    use super::{FontFamilyItem, GenericFontFamily};
+
+    let env = Environment::new();
+    // Resolve unquoted generic `-apple-system` then quoted named `"-apple-system"`, and verify both retain distinct IDs & kinds.
+    let generic_out = resolve_css(".box { font-family: -apple-system; }", &env).expect("generic");
+    let named_out = resolve_css(".box { font-family: \"-apple-system\"; }", &env).expect("named");
+    assert_ne!(
+        generic_out.text.font_family, named_out.text.font_family,
+        "generic -apple-system and quoted \"-apple-system\" must not collide in FontFamilyTable"
+    );
+    assert_eq!(
+        generic_out.text.font_family.families(),
+        &[FontFamilyItem::Generic(GenericFontFamily::SystemUi)]
+    );
+    assert_eq!(
+        named_out.text.font_family.families(),
+        &[FontFamilyItem::Named("-apple-system")]
+    );
+
+    // Reverse order with `BlinkMacSystemFont`: quoted Named first, then unquoted Generic.
+    let blink_named =
+        resolve_css(".box { font-family: \"BlinkMacSystemFont\"; }", &env).expect("blink named");
+    let blink_generic =
+        resolve_css(".box { font-family: BlinkMacSystemFont; }", &env).expect("blink generic");
+    assert_ne!(blink_named.text.font_family, blink_generic.text.font_family);
+    assert_eq!(
+        blink_named.text.font_family.families(),
+        &[FontFamilyItem::Named("BlinkMacSystemFont")]
+    );
+    assert_eq!(
+        blink_generic.text.font_family.families(),
+        &[FontFamilyItem::Generic(GenericFontFamily::SystemUi)]
+    );
 }

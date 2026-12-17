@@ -359,36 +359,28 @@ fn build_paint_order(
             }
             return;
         }
-        let mut children: Vec<(i32, usize, &zenui_presentation::SnapshotElement)> = element
+        let children: Vec<&zenui_presentation::SnapshotElement> = element
             .children()
-            .enumerate()
-            .filter_map(|(idx, child)| {
-                let SnapshotNode::Element(child_el) = child else {
-                    return None;
-                };
-                let order = if child_el.tag() == "overlay" {
-                    0
-                } else {
-                    layout
-                        .element_node(child_el.id())
-                        .and_then(|node| layout.meta.get(&node))
-                        .map_or(0, |meta| {
-                            if meta
-                                .style
-                                .as_ref()
-                                .is_some_and(|s| s.position.is_out_of_flow())
-                            {
-                                0
-                            } else {
-                                meta.order
-                            }
-                        })
-                };
-                Some((order, idx, child_el))
+            .filter_map(|child| match child {
+                SnapshotNode::Element(child_el) => Some(child_el),
+                _ => None,
             })
             .collect();
-        children.sort_by_key(|(order, idx, _)| (*order, *idx));
-        for (_, _, child_el) in children {
+        let ordered = crate::layout::calc_tree::reorder_in_flow_slots(&children, |child_el| {
+            if child_el.tag() == "overlay" {
+                return None;
+            }
+            let node = layout.element_node(child_el.id())?;
+            let meta = layout.meta.get(&node)?;
+            if meta.style.as_ref().is_some_and(|s| {
+                s.position.is_out_of_flow() || s.display == taffy::prelude::Display::None
+            }) {
+                None
+            } else {
+                Some(meta.order)
+            }
+        });
+        for child_el in ordered.as_deref().unwrap_or(&children) {
             walk(child_el, layout, next, out);
         }
     }

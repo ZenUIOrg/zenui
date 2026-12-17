@@ -40,6 +40,7 @@ use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, pres
 use super::motion::{CascadeTransform, SlideSide};
 use super::retained::NodeMeta;
 use super::style::{ElementState, Intrinsic, ResolvedStyle, SizeContext, resolve_style};
+use super::style_interp::physical_text_align;
 
 /// 快照发布的数据属性。class 与 style:* 不在其中：场景 seam 不理解它们，
 /// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
@@ -249,7 +250,8 @@ pub(super) fn element_layout(
         &mut declared_cursor,
         dep_recorder,
     )?;
-    // 方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
+    // 逻辑文本对齐与方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
+    resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
     resolved.mirrored &= resolved.direction().is_rtl();
     let (cascade_computed, cascade_written, cascade_reverted, cascade_transform, order) =
         match cascade_overlay {

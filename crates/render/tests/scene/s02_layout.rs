@@ -1007,15 +1007,21 @@ fn s02_physical_left_right_alignment_respects_rtl_and_vertical_flex() {
                 <view style="direction: rtl; display: flex; flex-direction: row; width: 200px; justify-content: left">
                     <view aria:label="FlexRtlLeft" style="width: 40px; height: 20px" />
                 </view>
-                <view style="display: flex; flex-direction: column; width: 100px; height: 120px; justify-content: right">
+                <view aria:label="ColLtr" style="display: flex; flex-direction: column; width: 100px; height: 120px; justify-content: right">
                     <view aria:label="ColRight" style="width: 40px; height: 20px" />
+                </view>
+                <view aria:label="ColRtl" style="direction: rtl; display: flex; flex-direction: column; width: 100px; height: 120px; justify-content: left">
+                    <view aria:label="ColRtlLeft" style="width: 40px; height: 20px" />
+                </view>
+                <view aria:label="ColRev" style="display: flex; flex-direction: column-reverse; width: 100px; height: 120px; justify-content: right">
+                    <view aria:label="ColRevRight" style="width: 40px; height: 20px" />
                 </view>
             </view>
         }
     })
     .expect("mount");
     let snap = rt.presentation().expect("snap");
-    let scene = Scene::build(&snap, vp(300.0, 400.0)).expect("scene");
+    let scene = Scene::build(&snap, vp(300.0, 500.0)).expect("scene");
     let grid_left = scene
         .node(snap.find_label("GridLeft").unwrap().id())
         .unwrap()
@@ -1032,8 +1038,28 @@ fn s02_physical_left_right_alignment_respects_rtl_and_vertical_flex() {
         .node(snap.find_label("FlexRtlLeft").unwrap().id())
         .unwrap()
         .rect();
+    let col_ltr = scene
+        .node(snap.find_label("ColLtr").unwrap().id())
+        .unwrap()
+        .rect();
     let col_right = scene
         .node(snap.find_label("ColRight").unwrap().id())
+        .unwrap()
+        .rect();
+    let col_rtl = scene
+        .node(snap.find_label("ColRtl").unwrap().id())
+        .unwrap()
+        .rect();
+    let col_rtl_left = scene
+        .node(snap.find_label("ColRtlLeft").unwrap().id())
+        .unwrap()
+        .rect();
+    let col_rev = scene
+        .node(snap.find_label("ColRev").unwrap().id())
+        .unwrap()
+        .rect();
+    let col_rev_right = scene
+        .node(snap.find_label("ColRevRight").unwrap().id())
         .unwrap()
         .rect();
     assert_eq!(
@@ -1053,9 +1079,16 @@ fn s02_physical_left_right_alignment_respects_rtl_and_vertical_flex() {
         "justify-content: left in RTL row flex must stay physical left"
     );
     assert_eq!(
-        col_right.y,
-        grid_left.height * 3.0 + flex_left.height,
+        col_right.y, col_ltr.y,
         "justify-content: right on vertical column flex must fall back to start (top of column)"
+    );
+    assert_eq!(
+        col_rtl_left.y, col_rtl.y,
+        "justify-content: left on RTL vertical column flex must fall back to start (top of column)"
+    );
+    assert_eq!(
+        col_rev_right.y, col_rev.y,
+        "justify-content: right on column-reverse flex must fall back to physical start (top of column)"
     );
 }
 
@@ -1081,6 +1114,15 @@ fn s02_components_revert_layer_and_revert_clear_intrinsic_defaults() {
                 min-width: revert-layer;
                 flex-grow: revert-layer;
             }
+            button.shrink-btn {
+                flex-shrink: revert-layer;
+            }
+            image.shrink-img-layer {
+                flex-shrink: revert-layer;
+            }
+            image.shrink-img-rev {
+                flex-shrink: revert;
+            }
         }
         view! {
             <view>
@@ -1090,6 +1132,18 @@ fn s02_components_revert_layer_and_revert_clear_intrinsic_defaults() {
                 <checkbox aria:label="ResetCb" class="reset-cb" />
                 <view class="flex flex-row" style="width: 200px">
                     <text-input aria:label="ResetInp" class="reset-inp" />
+                </view>
+                <view class="flex flex-row" style="width: 40px">
+                    <button aria:label="ShrinkBtnA" class="shrink-btn" style="width: 30px; min-width: 0; padding: 0; border-width: 0" />
+                    <button aria:label="ShrinkBtnB" class="shrink-btn" style="width: 30px; min-width: 0; padding: 0; border-width: 0" />
+                </view>
+                <view class="flex flex-row" style="width: 40px">
+                    <image aria:label="DefaultImg" style="width: 30px; height: 10px" />
+                    <image aria:label="DefaultImg2" style="width: 30px; height: 10px" />
+                </view>
+                <view class="flex flex-row" style="width: 40px">
+                    <image aria:label="ShrinkImgLayer" class="shrink-img-layer" style="width: 30px; height: 10px" />
+                    <image aria:label="ShrinkImgRev" class="shrink-img-rev" style="width: 30px; height: 10px" />
                 </view>
             </view>
         }
@@ -1117,6 +1171,22 @@ fn s02_components_revert_layer_and_revert_clear_intrinsic_defaults() {
         .node(snap.find_label("ResetInp").unwrap().id())
         .unwrap()
         .rect();
+    let shrink_btn_a = scene
+        .node(snap.find_label("ShrinkBtnA").unwrap().id())
+        .unwrap()
+        .rect();
+    let default_img = scene
+        .node(snap.find_label("DefaultImg").unwrap().id())
+        .unwrap()
+        .rect();
+    let shrink_img_layer = scene
+        .node(snap.find_label("ShrinkImgLayer").unwrap().id())
+        .unwrap()
+        .rect();
+    let shrink_img_rev = scene
+        .node(snap.find_label("ShrinkImgRev").unwrap().id())
+        .unwrap()
+        .rect();
 
     // `button { display: revert-layer }` reverts to `Origin::Base` `block` (full 300px width) and clears 24px min-height.
     assert_eq!(
@@ -1141,6 +1211,23 @@ fn s02_components_revert_layer_and_revert_clear_intrinsic_defaults() {
     assert!(
         reset_inp.width < 80.0,
         "text-input min-width/flex-grow revert-layer must clear 80px & flex-grow: {reset_inp:?}"
+    );
+    // `button { flex-shrink: revert-layer }` & `image { flex-shrink: revert-layer | revert }` clear `flex-shrink: 0` to `1`.
+    assert_eq!(
+        shrink_btn_a.width, 20.0,
+        "button flex-shrink: revert-layer must shrink two 30px buttons to 20px inside 40px flex row"
+    );
+    assert_eq!(
+        default_img.width, 30.0,
+        "default image must keep intrinsic flex-shrink: 0 (30px)"
+    );
+    assert_eq!(
+        shrink_img_layer.width, 20.0,
+        "image flex-shrink: revert-layer must clear intrinsic flex-shrink: 0 to 1"
+    );
+    assert_eq!(
+        shrink_img_rev.width, 20.0,
+        "image flex-shrink: revert must clear intrinsic flex-shrink: 0 to 1"
     );
 }
 
@@ -1350,4 +1437,468 @@ fn s02_overflow_x_clip_does_not_bind_windowed_for_and_keeps_clip_scroll_parity()
         .resolved_style();
     assert_eq!(cs.effective_overflow_x(), zenui_style::Overflow::Clip);
     assert_eq!(cs.effective_overflow_y(), zenui_style::Overflow::Scroll);
+}
+
+#[test]
+fn s02_r2_overlay_cq_precision_and_no_false_rejections() {
+    // 1. Disjoint `space-y-4 @md:flex-row` parent above `<overlay>` must NOT reject.
+    let mut rt_disjoint = Runtime::new();
+    rt_disjoint
+        .mount(|| {
+            view! {
+                <view class="@container" style="width: 500px">
+                    <view class="space-y-4 @md:flex-row">
+                        <text>"Card"</text>
+                        <overlay open={true} anchor-x={10} anchor-y={10}>
+                            <view style="width: 20px; height: 20px" />
+                        </overlay>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount disjoint");
+    Scene::build(&rt_disjoint.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("disjoint space-y-4 + @md:flex-row must not reject overlay");
+
+    // 2. `@md:group-hover:rtl:w-10` parent above `<overlay>` must NOT reject.
+    let mut rt_group = Runtime::new();
+    rt_group
+        .mount(|| {
+            view! {
+                <view class="group @container" style="width: 500px">
+                    <view class="@md:group-hover:rtl:w-10">
+                        <overlay open={true} anchor-x={10} anchor-y={10}>
+                            <view style="width: 20px; height: 20px" />
+                        </overlay>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount group-rtl");
+    Scene::build(&rt_group.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("@md:group-hover:rtl:w-10 must not reject child overlay");
+
+    // 3. `@md:[&>:not(overlay)]:w-10` excludes `<overlay>` and does not reach its children.
+    let mut rt_not_ov = Runtime::new();
+    rt_not_ov
+        .mount(|| {
+            view! {
+                <view class="@container @md:[&>:not(overlay)]:w-10" style="width: 500px">
+                    <overlay open={true} anchor-x={10} anchor-y={10}>
+                        <view style="width: 20px; height: 20px" />
+                    </overlay>
+                </view>
+            }
+        })
+        .expect("mount not-overlay");
+    Scene::build(&rt_not_ov.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("@md:[&>:not(overlay)]:w-10 must not reject overlay subtree");
+
+    // 4. Grandparent child-only `@md:*:w-10` above `<view><overlay/></view>` does not match overlay.
+    let mut rt_grandparent = Runtime::new();
+    rt_grandparent
+        .mount(|| {
+            view! {
+                <view class="@container @md:*:w-10" style="width: 500px">
+                    <view>
+                        <overlay open={true} anchor-x={10} anchor-y={10}>
+                            <view style="width: 20px; height: 20px" />
+                        </overlay>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount grandparent");
+    Scene::build(&rt_grandparent.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("child-only @md:*:w-10 on grandparent must not reject grandchild overlay");
+
+    // 5. `@md:space-x-4`: `<overlay>` as `:last-child` is unaffected, while non-last-child `<overlay>` IS rejected.
+    let mut rt_last = Runtime::new();
+    rt_last
+        .mount(|| {
+            view! {
+                <view class="@container @md:space-x-4" style="width: 500px">
+                    <view style="width: 10px; height: 10px" />
+                    <overlay open={true} anchor-x={10} anchor-y={10}>
+                        <view style="width: 20px; height: 20px" />
+                    </overlay>
+                </view>
+            }
+        })
+        .expect("mount last");
+    Scene::build(&rt_last.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("@md:space-x-4 must not reject last-child overlay");
+
+    let mut rt_non_last = Runtime::new();
+    rt_non_last
+        .mount(|| {
+            view! {
+                <view class="@container @md:space-x-4" style="width: 500px">
+                    <overlay open={true} anchor-x={10} anchor-y={10}>
+                        <view style="width: 20px; height: 20px" />
+                    </overlay>
+                    <view style="width: 10px; height: 10px" />
+                </view>
+            }
+        })
+        .expect("mount non-last");
+    let err = Scene::build(&rt_non_last.presentation().unwrap(), vp(500.0, 300.0))
+        .expect_err("non-last-child overlay matched by @md:space-x-4 must reject");
+    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+}
+
+#[test]
+fn s02_r2_fixed_in_grid_rtl_overflow_overlay_and_hoisted_delta_safety() {
+    // 1. `position: fixed` inside a `display: grid; direction: rtl; overflow: auto` `<overlay>` must still
+    //    pin against the LTR viewport ICB (400x300), ignoring the overlay's grid tracks, RTL direction, and overflow.
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="width: 400px; height: 300px">
+                <overlay
+                    open={true}
+                    anchor-x={60}
+                    anchor-y={40}
+                    style="display: grid; grid-template-columns: 50px 50px; grid-template-rows: 25px 25px; direction: rtl; overflow: auto; width: 100px; height: 50px"
+                >
+                    <view
+                        aria:label="FixedGrid"
+                        style="position: fixed; grid-column: 2 / 3; grid-row: 2 / 3; right: 10px; bottom: 10px; width: 30px; height: 20px"
+                    />
+                    <view
+                        aria:label="FixedDir"
+                        style="position: fixed; left: 0; right: 0; top: 0; width: 40px; height: 20px; justify-self: start"
+                    />
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount grid overlay");
+    let snap = rt.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(400.0, 300.0)).expect("scene");
+    let fixed_grid = scene
+        .node(snap.find_label("FixedGrid").unwrap().id())
+        .unwrap()
+        .rect();
+    let fixed_dir = scene
+        .node(snap.find_label("FixedDir").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        (
+            fixed_grid.x,
+            fixed_grid.y,
+            fixed_grid.width,
+            fixed_grid.height
+        ),
+        (360.0, 270.0, 30.0, 20.0),
+        "fixed inside grid overlay must ignore overlay grid tracks and pin to 400x300 viewport ICB"
+    );
+    assert_eq!(
+        fixed_dir.x, 0.0,
+        "fixed justify-self: start inside RTL overlay must follow LTR viewport ICB direction"
+    );
+
+    // 2. Incremental delta: `display: none` on CB + removing its hoisted OOF child in one delta must not panic.
+    let mut rt_delta = Runtime::new();
+    rt_delta
+        .mount(|| {
+            let open = signal(true);
+            let show_child = memo(move || open.get());
+            let cls =
+                memo(move || if open.get() { "relative" } else { "relative hidden" }.to_owned());
+            view! {
+                <view>
+                    <button aria:label="collapse" on:click={move || open.set(false)}>"Collapse"</button>
+                    <view class={cls} style="width: 100px; height: 100px">
+                        <Show when={show_child}>
+                            <view aria:label="AbsChild" style="position: absolute; top: 0; left: 0; width: 20px; height: 20px" />
+                        </Show>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount delta");
+    let mut cache = SceneCache::new();
+    let u1 = rt_delta.presentation_update().expect("u1");
+    let abs_id = u1.snapshot().find_label("AbsChild").unwrap().id();
+    Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(300.0, 300.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("frame 1");
+    rt_delta.click_label("collapse").expect("collapse");
+    let u2 = rt_delta.presentation_update().expect("u2");
+    assert!(u2.delta().is_some());
+    let scene2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 300.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("frame 2 must not panic on removed hoisted OOF child under display: none");
+    assert_eq!(scene2.layout_stats().full_rebuilds(), 0);
+    assert!(scene2.node(abs_id).is_none());
+}
+
+#[test]
+fn s02_r2_order_pins_oof_slots_and_avoids_spurious_layout_dirtying() {
+    // 1. `[Flow(order: 1), Abs]` keeps paint/hit order `[Flow, Abs]`, and
+    //    `[FlowA(order: 2), Abs1, FlowB(order: 1), Abs2]` becomes `[FlowB, Abs1, FlowA, Abs2]`.
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view>
+                <view class="relative flex flex-row" style="width: 100px; height: 40px">
+                    <view aria:label="FlowOnly" style="width: 50px; height: 40px; order: 1" />
+                    <view aria:label="AbsAfter" style="position: absolute; left: 0; top: 0; width: 50px; height: 40px" />
+                </view>
+                <view class="relative flex flex-row" style="width: 100px; height: 40px">
+                    <view aria:label="FlowA" style="width: 40px; height: 40px; order: 2" />
+                    <view aria:label="Abs1" style="position: absolute; left: 0; top: 0; width: 20px; height: 40px" />
+                    <view aria:label="FlowB" style="width: 40px; height: 40px; order: 1" />
+                    <view aria:label="Abs2" style="position: absolute; left: 0; top: 0; width: 20px; height: 40px" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount order oof");
+    let snap = rt.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(200.0, 120.0)).expect("scene");
+    let abs_after = snap.find_label("AbsAfter").unwrap().id();
+    assert_eq!(
+        scene.hit_test(Point::new(10.0, 10.0)),
+        Some(abs_after),
+        "AbsAfter (DOM index 1) must stay painted and hittable above FlowOnly (order: 1)"
+    );
+    let flow_a = snap.find_label("FlowA").unwrap().id();
+    let abs1 = snap.find_label("Abs1").unwrap().id();
+    let flow_b = snap.find_label("FlowB").unwrap().id();
+    let abs2 = snap.find_label("Abs2").unwrap().id();
+    let painted: Vec<_> = scene
+        .visible_elements()
+        .map(|el| el.id())
+        .filter(|id| {
+            [*id == flow_a, *id == abs1, *id == flow_b, *id == abs2]
+                .iter()
+                .any(|&b| b)
+        })
+        .collect();
+    assert_eq!(
+        painted,
+        vec![flow_b, abs1, flow_a, abs2],
+        "in-flow slots swap [FlowB, FlowA] while OOF slots [Abs1, Abs2] stay pinned at original DOM slots"
+    );
+
+    // 2. Incremental `order` updates on non-Flex/Grid block parent, OOF child, and monotonic flex child
+    //    must NOT dirty layout (`nodes_recomputed() == 0`), while real reordering MUST recompute.
+    let mut rt_inc = Runtime::new();
+    rt_inc
+        .mount(|| {
+            let step = signal(0u8);
+            let block_cls = memo(move || if step.get() >= 1 { "order-2" } else { "order-1" }.to_owned());
+            let oof_cls = memo(move || if step.get() >= 2 { "order-3" } else { "order-1" }.to_owned());
+            let flex_b_cls = memo(move || match step.get() {
+                0..=2 => "order-1".to_owned(),
+                3 => "order-5".to_owned(),
+                _ => "-order-1".to_owned(),
+            });
+            view! {
+                <view>
+                    <button aria:label="next" on:click={move || step.set(step.get() + 1)}>"Next"</button>
+                    <view style="width: 100px">
+                        <view class={block_cls} style="width: 40px; height: 20px" />
+                    </view>
+                    <view class="relative flex flex-row" style="width: 100px; height: 20px">
+                        <view aria:label="FlexFirst" style="width: 40px; height: 20px" />
+                        <view aria:label="FlexSecond" class={flex_b_cls} style="width: 40px; height: 20px" />
+                        <view class={oof_cls} style="position: absolute; left: 0; top: 0; width: 10px; height: 10px" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount inc");
+    let mut cache = SceneCache::new();
+    let u0 = rt_inc.presentation_update().expect("u0");
+    Scene::build_cached_with_delta(
+        u0.snapshot(),
+        u0.delta(),
+        vp(200.0, 200.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("f0");
+    for label in [
+        "block child order",
+        "OOF child order",
+        "monotonic flex order",
+    ] {
+        rt_inc.click_label("next").expect(label);
+        let un = rt_inc.presentation_update().expect(label);
+        assert!(un.delta().is_some(), "{label} must yield incremental delta");
+        let sc = Scene::build_cached_with_delta(
+            un.snapshot(),
+            un.delta(),
+            vp(200.0, 200.0),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect(label);
+        assert_eq!(sc.layout_stats().full_rebuilds(), 0);
+        assert_eq!(
+            sc.layout_stats().nodes_recomputed(),
+            0,
+            "{label} must not dirty layout"
+        );
+    }
+    // Step 4: FlexSecond flips to `-order-1` (< FlexFirst's 0) -> MUST recompute and swap X coordinates.
+    rt_inc.click_label("next").expect("real reorder");
+    let u4 = rt_inc.presentation_update().expect("u4");
+    assert!(u4.delta().is_some());
+    let sc4 = Scene::build_cached_with_delta(
+        u4.snapshot(),
+        u4.delta(),
+        vp(200.0, 200.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("f4");
+    assert_eq!(sc4.layout_stats().full_rebuilds(), 0);
+    assert!(sc4.layout_stats().nodes_recomputed() > 0);
+    assert_eq!(
+        sc4.node(u4.snapshot().find_label("FlexSecond").unwrap().id())
+            .unwrap()
+            .rect()
+            .x,
+        0.0
+    );
+    assert_eq!(
+        sc4.node(u4.snapshot().find_label("FlexFirst").unwrap().id())
+            .unwrap()
+            .rect()
+            .x,
+        40.0
+    );
+}
+
+#[test]
+fn s02_r2_legacy_text_start_and_logical_float_clear_follow_cascade_direction() {
+    #[component]
+    fn DirectionCoexistenceProbe() -> MountResult<MountPlan> {
+        css! {
+            .dir-rtl { direction: rtl; }
+            .dir-ltr { direction: ltr; }
+        }
+        let rtl = signal(false);
+        let dir_cls = memo(move || if rtl.get() { "dir-rtl" } else { "dir-ltr" }.to_owned());
+        view! {
+            <view>
+                <button aria:label="flip_dir" on:click={move || rtl.set(true)}>"Flip"</button>
+                <view class={dir_cls} style="width: 200px">
+                    <text aria:label="LegacyStart" class="text-start" style="width: 200px">"hello"</text>
+                    <text aria:label="LegacyEnd" class="text-end" style="width: 200px">"hello"</text>
+                    <text aria:label="LegacyLeft" class="text-left" style="width: 200px">"hello"</text>
+                    <view style="display: flow-root; width: 200px">
+                        <view aria:label="FloatStart" style="direction: ltr; float: inline-start; width: 40px; height: 20px" />
+                        <view aria:label="ClearedStart" style="direction: ltr; clear: inline-start; height: 20px" />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <DirectionCoexistenceProbe /> })
+        .expect("mount dir");
+
+    let mut cache = SceneCache::new();
+    let u1 = rt.presentation_update().expect("u1");
+    let sc1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(300.0, 300.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("ltr frame");
+    assert_eq!(
+        sc1.node(u1.snapshot().find_label("LegacyStart").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .text_align(),
+        zenui_style::TextAlign::Left
+    );
+    assert_eq!(
+        sc1.node(u1.snapshot().find_label("FloatStart").unwrap().id())
+            .unwrap()
+            .rect()
+            .x,
+        0.0
+    );
+
+    // Flip ancestor to `direction: rtl` incrementally under LTR SceneEnv:
+    // - legacy `text-start` -> Right, `text-end` -> Left, `text-left` stays Left;
+    // - `direction: ltr; float: inline-start` resolves against parent RTL -> physical right (x = 160);
+    // - `direction: ltr; clear: inline-start` clears right float -> y = float.y + 20.
+    rt.click_label("flip_dir").expect("flip dir");
+    let u2 = rt.presentation_update().expect("u2");
+    assert!(u2.delta().is_some());
+    let sc2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 300.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("rtl frame");
+    assert_eq!(sc2.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        sc2.node(u2.snapshot().find_label("LegacyStart").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .text_align(),
+        zenui_style::TextAlign::Right
+    );
+    assert_eq!(
+        sc2.node(u2.snapshot().find_label("LegacyEnd").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .text_align(),
+        zenui_style::TextAlign::Left
+    );
+    assert_eq!(
+        sc2.node(u2.snapshot().find_label("LegacyLeft").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .text_align(),
+        zenui_style::TextAlign::Left
+    );
+    let fl = sc2
+        .node(u2.snapshot().find_label("FloatStart").unwrap().id())
+        .unwrap()
+        .rect();
+    let cl = sc2
+        .node(u2.snapshot().find_label("ClearedStart").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        fl.x, 160.0,
+        "float: inline-start must resolve against parent RTL direction (x=160), not own direction: ltr"
+    );
+    assert_eq!(
+        cl.y,
+        fl.y + 20.0,
+        "clear: inline-start must resolve against parent RTL direction and clear the right float"
+    );
 }

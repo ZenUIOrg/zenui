@@ -48,7 +48,6 @@ use super::cascade_tree::RetainedCascadeTree;
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::motion::CascadeTransform;
 use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
-use super::style_interp::physical_text_align;
 
 /// 一次级联求值并叠加到 `(Style, ResolvedStyle, Cursor)` 的输出。
 pub(super) struct CascadeOverlayResult {
@@ -326,10 +325,10 @@ fn overlay_layout(
         };
     }
     if should_apply(out, StandardProperty::Float, legacy_winners, &[]) {
-        style.float = float_to_taffy(l.float, dir);
+        style.float = float_to_taffy(l.float, parent_dir);
     }
     if should_apply(out, StandardProperty::Clear, legacy_winners, &[]) {
-        style.clear = clear_to_taffy(l.clear, dir);
+        style.clear = clear_to_taffy(l.clear, parent_dir);
     }
     if should_apply(
         out,
@@ -1201,24 +1200,13 @@ fn overlay_typography(
         legacy_winners,
         &[Property::TextAlign],
     ) {
-        let dir = out.style.props.direction;
         resolved.text.align = match t.text_align {
-            TextAlignVal::Start | TextAlignVal::Justify => match dir {
-                CascadeDirection::Ltr => TextAlign::Left,
-                CascadeDirection::Rtl => TextAlign::Right,
-            },
-            TextAlignVal::End => match dir {
-                CascadeDirection::Ltr => TextAlign::Right,
-                CascadeDirection::Rtl => TextAlign::Left,
-            },
+            TextAlignVal::Start | TextAlignVal::Justify => TextAlign::Start,
+            TextAlignVal::End => TextAlign::End,
             TextAlignVal::Left => TextAlign::Left,
             TextAlignVal::Right => TextAlign::Right,
             TextAlignVal::Center => TextAlign::Center,
         };
-    } else if should_apply(out, StandardProperty::Direction, legacy_winners, &[])
-        && !legacy_winners.contains(Property::TextAlign)
-    {
-        resolved.text.align = physical_text_align(TextAlign::Start, resolved.direction);
     }
     if should_apply(
         out,

@@ -108,26 +108,89 @@ fn element_id(meta: &NodeMeta) -> Option<NodeId> {
 }
 
 impl RetainedLayout {
-    /// 元素自身或从祖先传播的后代工具类表是否含级联 `@container` 查询。
-    fn element_has_cascade_container_query(&self, element: &SnapshotElement) -> bool {
+    /// 祖先传播的后代工具类表是否存在真实命中当前元素的 `@container` 规则。
+    fn ancestor_matches_descendant_container_query(
+        &self,
+        key: PresentationKey,
+        cascade_env: &Environment,
+    ) -> bool {
+        if !self.cascade.is_active() {
+            return false;
+        }
+        let utils = self.cascade.ancestor_utilities(key);
+        if !utils.iter().any(|s| {
+            s.sheet()
+                .try_compiled_ref()
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.has_descendant_container_queries())
+        }) {
+            return false;
+        }
+        let Some(facts) = self.cascade.facts_for(key) else {
+            return false;
+        };
+        utils.iter().any(|s| {
+            s.sheet()
+                .try_compiled_ref()
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.matches_descendant_container_query(&facts, cascade_env))
+        })
+    }
+
+    /// 元素自身或从祖先传播的后代工具类表是否含实际作用于本元素的级联 `@container` 查询。
+    fn element_has_cascade_container_query(
+        &self,
+        element: &SnapshotElement,
+        cascade_env: &Environment,
+    ) -> bool {
         element.style_set().has_container_queries()
-            || self
-                .cascade
-                .ancestor_utilities(element.key())
-                .iter()
-                .any(|s| {
-                    s.sheet()
-                        .try_compiled_ref()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|c| c.has_container_queries())
-                })
+            || self.ancestor_matches_descendant_container_query(element.key(), cascade_env)
     }
 
     /// 元素自身声明或经祖先工具类传播是否受 container 尺寸条件影响。
-    fn element_has_effective_container_condition(&self, element: &SnapshotElement) -> bool {
+    fn element_has_effective_container_condition(
+        &self,
+        element: &SnapshotElement,
+        cascade_env: &Environment,
+    ) -> bool {
         element_has_container_condition(element)
-            || self.element_has_cascade_container_query(element)
+            || self.element_has_cascade_container_query(element, cascade_env)
+    }
+
+    /// 拒绝 overlay 子树里的 container 条件：overlay 的尺寸由放置阶段独立测量，
+    /// 无法参与页面布局的有界两次布局；显式报错而不是把条件当作不成立。
+    fn reject_overlay_conditions(
+        &self,
+        snapshot: &PresentationSnapshot,
+        cascade_env: &Environment,
+    ) -> Result<(), SceneError> {
+        fn check(
+            layout: &RetainedLayout,
+            node: &SnapshotNode,
+            inside_overlay: bool,
+            cascade_env: &Environment,
+        ) -> Result<(), SceneError> {
+            let SnapshotNode::Element(element) = node else {
+                return Ok(());
+            };
+            let inside = inside_overlay || is_overlay_element(element);
+            if inside && layout.element_has_effective_container_condition(element, cascade_env) {
+                return Err(SceneError::UnsupportedSizeCondition {
+                    node: element.id(),
+                    reason: "container size conditions cannot resolve inside an overlay subtree",
+                });
+            }
+            for child in element.children() {
+                check(layout, child, inside, cascade_env)?;
+            }
+            Ok(())
+        }
+        for root in snapshot.roots() {
+            check(self, root, false, cascade_env)?;
+        }
+        Ok(())
     }
 
     /// 解析 container 尺寸条件并做有界的第二次布局。
@@ -145,15 +208,19 @@ impl RetainedLayout {
         if !self.size_conditions {
             return Ok((0, 0));
         }
-        reject_overlay_conditions(snapshot)?;
+        let cascade_active = self.cascade.is_active();
+        let cascade_env = if cascade_active {
+            self.cascade_env_for(snapshot, viewport, env)
+        } else {
+            Environment::default()
+        };
+        self.reject_overlay_conditions(snapshot, &cascade_env)?;
         let index = SnapshotIndex::new(snapshot);
         let measured = self.measure_containers(snapshot)?;
-        let cascade_active = self.cascade.is_active();
-        let (cascade_env, cascade_measures_changed) = if cascade_active {
-            let updated = self.cascade.apply_container_measures(&measured);
-            (self.cascade_env_for(snapshot, viewport, env), updated)
+        let cascade_measures_changed = if cascade_active {
+            self.cascade.apply_container_measures(&measured)
         } else {
-            (Environment::default(), false)
+            false
         };
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
         let mut styles_resolved = 0u64;
@@ -161,7 +228,7 @@ impl RetainedLayout {
         let mut cascade_refreshed: HashSet<PresentationKey> = HashSet::new();
         let measures_changed = self.measures != measured;
         for element in snapshot.elements() {
-            let has_cq = self.element_has_effective_container_condition(element);
+            let has_cq = self.element_has_effective_container_condition(element, &cascade_env);
             let ancestor_refreshed = cascade_active
                 && index
                     .parent(element.key())
@@ -183,7 +250,7 @@ impl RetainedLayout {
             let Some(applied) = self.meta.get(&node).map(|meta| meta.size_context) else {
                 continue;
             };
-            let cascade_cq = self.element_has_cascade_container_query(element);
+            let cascade_cq = self.element_has_cascade_container_query(element, &cascade_env);
             if !ancestor_refreshed
                 && applied == context
                 && !(cascade_cq && (measures_changed || cascade_measures_changed))
@@ -218,7 +285,7 @@ impl RetainedLayout {
             }
             let mut verified = Vec::new();
             for element in snapshot.elements() {
-                if !self.element_has_effective_container_condition(element)
+                if !self.element_has_effective_container_condition(element, &cascade_env)
                     && !cascade_refreshed.contains(&element.key())
                 {
                     continue;
@@ -395,45 +462,4 @@ fn nearest_container(
         current = index.parent(parent);
     }
     None
-}
-
-/// 拒绝 overlay 子树里的 container 条件：overlay 的尺寸由放置阶段独立测量，
-/// 无法参与页面布局的有界两次布局；显式报错而不是把条件当作不成立。
-fn reject_overlay_conditions(snapshot: &PresentationSnapshot) -> Result<(), SceneError> {
-    fn check(
-        node: &SnapshotNode,
-        inside_overlay: bool,
-        ancestor_desc_cq: bool,
-    ) -> Result<(), SceneError> {
-        let SnapshotNode::Element(element) = node else {
-            return Ok(());
-        };
-        let inside = inside_overlay || is_overlay_element(element);
-        if inside && (element_has_container_condition(element) || ancestor_desc_cq) {
-            return Err(SceneError::UnsupportedSizeCondition {
-                node: element.id(),
-                reason: "container size conditions cannot resolve inside an overlay subtree",
-            });
-        }
-        let own_desc_cq = element
-            .style_set()
-            .descendant_utility_sheets()
-            .into_iter()
-            .any(|s| {
-                s.sheet()
-                    .try_compiled_ref()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|c| c.has_container_queries())
-            });
-        let next_ancestor_desc_cq = ancestor_desc_cq || own_desc_cq;
-        for child in element.children() {
-            check(child, inside, next_ancestor_desc_cq)?;
-        }
-        Ok(())
-    }
-    for root in snapshot.roots() {
-        check(root, false, false)?;
-    }
-    Ok(())
 }

@@ -1111,10 +1111,12 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
     }
 }
 
-/// 元素是否对垂直轴建立裁剪（与渲染层 `ResolvedStyle::effective_overflow_y().clips()` 单源一致）。
+/// 元素是否按独立静态事实对垂直轴建立裁剪（规则与渲染层 `ResolvedStyle::effective_overflow_y().clips()` 一致）。
 ///
 /// 按 CSS Overflow 3：任一轴为 `hidden` / `scroll` / `auto` 时另一轴的 `visible` 计算为 `auto`
 /// 因而两轴都裁剪；但 `overflow-x: clip; overflow-y: visible` 仅裁剪水平轴，不裁剪垂直轴。
+/// 运行时侧仅基于元素自身静态样式集与默认环境做最佳努力归属；依赖祖先传播工具类或尺寸条件的
+/// 溢出由渲染层 `SceneRowBand` 在最终场景构建时权威重解析。
 pub(super) fn element_clips_vertically(state: &State, element: usize) -> bool {
     let mut overflow_x = zenui_style::Overflow::Visible;
     let mut overflow_y = zenui_style::Overflow::Visible;

@@ -1443,7 +1443,7 @@ impl Scene {
     /// 不可见时返回 `None`。
     ///
     /// 指针捕获期间宿主用捕获目标调用本方法，因此捕获目标在指针离开其
-    /// 矩形后仍保持同一光标；元素失效或隐藏时宿主回退到 [`Scene::cursor_at`]。
+    /// 矩形后仍保持同一光标；元素失效或隐藏时宿主回退到默认光标（[`Cursor::Default`]）。
     pub fn cursor_for(&self, node: NodeId, pointer_down: bool) -> Option<Cursor> {
         self.node(node)
             .filter(|element| element.resolved_style().is_css_visible())

@@ -367,33 +367,38 @@ impl FontFamilyId {
 
     /// 驻留一条字体族链字符串；超容量或超出字节上限时返回 [`InternCapacityError`]。
     pub fn try_intern(family: &str) -> Result<Self, InternCapacityError> {
-        Self::try_intern_with_items(family, || parse_font_family_items_fallback(family))
+        if family == DEFAULT_FONT_SANS {
+            return Ok(Self::DEFAULT_SANS);
+        }
+        Self::try_intern_entries(family, parse_font_family_items_fallback(family))
     }
 
-    /// 以结构化 AST 项驻留一条已格式化字体族链（仅首次未命中时写入表，零帧路径重解析）。
+    /// 以结构化 AST 项驻留一条已格式化字体族链（按键名 + 结构化项种类区分具名与通用关键字，避免冲突）。
     pub(crate) fn try_intern_entries(
         family: &str,
         items: Vec<OwnedFontFamilyItem>,
-    ) -> Result<Self, InternCapacityError> {
-        Self::try_intern_with_items(family, || items)
-    }
-
-    fn try_intern_with_items(
-        family: &str,
-        build_items: impl FnOnce() -> Vec<OwnedFontFamilyItem>,
     ) -> Result<Self, InternCapacityError> {
         if family.len() > MAX_INTERNED_FONT_FAMILY_BYTES {
             return Err(InternCapacityError);
         }
         let mut table = font_family_table();
-        if let Some(&id) = table.by_name.get(family) {
-            return Ok(Self(id));
+        if let Some(bucket) = table.by_name.get(family) {
+            for &id in bucket {
+                if font_family_items_match(table.items[id as usize], &items) {
+                    return Ok(Self(id));
+                }
+            }
         }
         if table.names.len() >= MAX_INTERNED_FONT_FAMILIES {
             return Err(InternCapacityError);
         }
-        let leaked: &'static str = Box::leak(family.to_owned().into_boxed_str());
-        let parsed: Vec<FontFamilyItem> = build_items()
+        let existing_key: Option<&'static str> = table
+            .by_name
+            .get(family)
+            .and_then(|bucket| bucket.first().map(|&id| table.names[id as usize]));
+        let leaked: &'static str =
+            existing_key.unwrap_or_else(|| Box::leak(family.to_owned().into_boxed_str()));
+        let parsed: Vec<FontFamilyItem> = items
             .into_iter()
             .map(|item| match item {
                 OwnedFontFamilyItem::Named(name) => {
@@ -406,7 +411,7 @@ impl FontFamilyId {
         let id = table.names.len() as u32;
         table.names.push(leaked);
         table.items.push(leaked_items);
-        table.by_name.insert(leaked, id);
+        table.by_name.entry(leaked).or_default().push(id);
         Ok(Self(id))
     }
 
@@ -488,8 +493,17 @@ fn parse_font_family_items_fallback(raw: &str) -> Vec<OwnedFontFamilyItem> {
     out
 }
 
+fn font_family_items_match(stored: &[FontFamilyItem], cand: &[OwnedFontFamilyItem]) -> bool {
+    stored.len() == cand.len()
+        && stored.iter().zip(cand.iter()).all(|(a, b)| match (a, b) {
+            (FontFamilyItem::Named(na), OwnedFontFamilyItem::Named(nb)) => *na == nb.as_str(),
+            (FontFamilyItem::Generic(ga), OwnedFontFamilyItem::Generic(gb)) => ga == gb,
+            _ => false,
+        })
+}
+
 struct FontFamilyTable {
-    by_name: HashMap<&'static str, u32>,
+    by_name: HashMap<&'static str, Vec<u32>>,
     names: Vec<&'static str>,
     items: Vec<&'static [FontFamilyItem]>,
 }
@@ -500,7 +514,7 @@ fn font_family_table() -> std::sync::MutexGuard<'static, FontFamilyTable> {
     FONT_FAMILIES
         .get_or_init(|| {
             Mutex::new(FontFamilyTable {
-                by_name: HashMap::from([(DEFAULT_FONT_SANS, 0)]),
+                by_name: HashMap::from([(DEFAULT_FONT_SANS, vec![0])]),
                 names: vec![DEFAULT_FONT_SANS],
                 items: vec![DEFAULT_FONT_SANS_ITEMS],
             })

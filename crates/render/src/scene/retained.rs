@@ -974,8 +974,9 @@ impl RetainedLayout {
                 .tree
                 .set_order(tnode, desired_order)
                 .map_err(layout_error)?
+                && let Some(parent) = self.tree.parent(tnode)
             {
-                invalidate(&self.tree, self.root, tnode, invalidated);
+                invalidate(&self.tree, self.root, parent, invalidated);
             }
             let current = self.tree.get_node_context(tnode);
             let context_changed = match (&current, &desired_text) {
@@ -1382,10 +1383,12 @@ pub(super) fn compute_layout(
         width: viewport.width(),
         height: viewport.height(),
     };
+    let fixed_icb_direction = tree.style(root).map_err(layout_error)?.direction;
     tree.compute_layout_with_viewport(
         root,
         available,
         fixed_icb,
+        fixed_icb_direction,
         |inputs, _node, context, style, calcs| measure_leaf(shaper, inputs, context, style, calcs),
     )
     .map_err(layout_error)

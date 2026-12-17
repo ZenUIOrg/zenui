@@ -393,11 +393,14 @@ impl RetainedLayout {
                     .map_err(layout_error)?;
                 invalidate(&self.tree, self.root, tnode, invalidated);
             }
-            if order_changed {
-                self.tree
+            if order_changed
+                && self
+                    .tree
                     .set_order(tnode, fresh.order)
-                    .map_err(layout_error)?;
-                invalidate(&self.tree, self.root, tnode, invalidated);
+                    .map_err(layout_error)?
+                && let Some(parent) = self.tree.parent(tnode)
+            {
+                invalidate(&self.tree, self.root, parent, invalidated);
             }
             let desired_text = fresh
                 .display_text
@@ -576,11 +579,14 @@ impl RetainedLayout {
                 .map_err(layout_error)?;
             invalidate(&self.tree, self.root, node, invalidated);
         }
-        if order_changed {
-            self.tree
+        if order_changed
+            && self
+                .tree
                 .set_order(node, fresh.order)
-                .map_err(layout_error)?;
-            invalidate(&self.tree, self.root, node, invalidated);
+                .map_err(layout_error)?
+            && let Some(parent) = self.tree.parent(node)
+        {
+            invalidate(&self.tree, self.root, parent, invalidated);
         }
         let desired_text = fresh
             .display_text

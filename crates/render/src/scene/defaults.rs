@@ -71,6 +71,9 @@ icon {\
   width: 16px;\
   height: 16px;\
   flex-shrink: 0;\
+}\
+image {\
+  flex-shrink: 0;\
 }";
 
 /// 返回内置 `Origin::Base` preflight 已编译样式表。
