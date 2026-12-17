@@ -1125,18 +1125,30 @@ pub(super) fn check_s01_grid_placement(
             "use `auto`, a non-zero integer, `span <n>`, or `/` separated grid lines",
         ));
     };
+    let is_grid_ident = |v: &CssValue| -> bool {
+        matches!(v, CssValue::Var { .. })
+            || super::value::extract_custom_ident_excluding(v, &["auto", "span"]).is_some()
+    };
     let is_valid_side = |side: &[CssValue]| -> bool {
         match side {
             [CssValue::Var { .. }] => true,
             [v] if as_ident_lower(v).as_deref() == Some("auto") => true,
-            [v] if is_nonzero_grid_integer(v) => true,
-            [a, b]
-                if (as_ident_lower(a).as_deref() == Some("span")
-                    && is_positive_grid_integer(b))
-                    || (is_positive_grid_integer(a)
-                        && as_ident_lower(b).as_deref() == Some("span")) =>
-            {
-                true
+            [v] if is_nonzero_grid_integer(v) || is_grid_ident(v) => true,
+            [a, b] => {
+                (is_nonzero_grid_integer(a) && is_grid_ident(b))
+                    || (is_grid_ident(a) && is_nonzero_grid_integer(b))
+                    || (as_ident_lower(a).as_deref() == Some("span")
+                        && (is_positive_grid_integer(b) || is_grid_ident(b)))
+                    || ((is_positive_grid_integer(a) || is_grid_ident(a))
+                        && as_ident_lower(b).as_deref() == Some("span"))
+            }
+            [a, b, c] => {
+                let pair_ok = |x: &CssValue, y: &CssValue| {
+                    (is_positive_grid_integer(x) && is_grid_ident(y))
+                        || (is_grid_ident(x) && is_positive_grid_integer(y))
+                };
+                (as_ident_lower(a).as_deref() == Some("span") && pair_ok(b, c))
+                    || (pair_ok(a, b) && as_ident_lower(c).as_deref() == Some("span"))
             }
             _ => false,
         }
@@ -1261,10 +1273,22 @@ fn is_grid_track_item(v: &CssValue, allow_repeat: bool, fixed_only: bool) -> boo
             };
             // CSS Grid 1 `<auto-repeat>` 内部轨道以及含 `<auto-repeat>` 列表中的固定 `repeat()` 都只能含 `<fixed-size>`。
             let inner_fixed_only = fixed_only || is_auto;
-            !track_list.is_empty()
-                && track_list
-                    .iter()
-                    .all(|it| is_grid_track_item(it, false, inner_fixed_only))
+            let mut prev_bracket = false;
+            let mut inner_tracks = 0usize;
+            for it in track_list {
+                if super::decl_validate_fn::is_valid_line_names_block(it) {
+                    if prev_bracket {
+                        return false;
+                    }
+                    prev_bracket = true;
+                } else if is_grid_track_item(it, false, inner_fixed_only) {
+                    inner_tracks += 1;
+                    prev_bracket = false;
+                } else {
+                    return false;
+                }
+            }
+            inner_tracks > 0
         }
         _ => false,
     }
@@ -1306,11 +1330,25 @@ pub(super) fn check_s01_grid_tracks(
     }
     // CSS Grid 1：轨道列表包含 `<auto-repeat>` 时，整条列表中其余所有轨道与固定 `repeat()` 都必须为 `<fixed-size>`。
     let require_fixed = is_template && auto_repeat_count == 1;
-    if !items.is_empty()
-        && items
-            .iter()
-            .all(|it| is_grid_track_item(it, is_template, require_fixed))
-    {
+    let mut prev_bracket = false;
+    let mut track_count = 0usize;
+    let mut all_valid = !items.is_empty();
+    for it in items {
+        if is_template && super::decl_validate_fn::is_valid_line_names_block(it) {
+            if prev_bracket {
+                all_valid = false;
+                break;
+            }
+            prev_bracket = true;
+        } else if is_grid_track_item(it, is_template, require_fixed) {
+            track_count += 1;
+            prev_bracket = false;
+        } else {
+            all_valid = false;
+            break;
+        }
+    }
+    if all_valid && track_count > 0 {
         Ok(())
     } else {
         Err(unsupported(

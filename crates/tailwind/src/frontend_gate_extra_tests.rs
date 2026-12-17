@@ -56,12 +56,11 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             ..
         } if property == "columns" && v == "0"
     )));
-    assert!(matches!(
+    assert!(
         ds.compile_checked("flex-[calc(var(--x))_1_1]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S02", .. }
-    ));
+            .unwrap()
+            .is_some()
+    );
 
     // 重复与非前导 `&` 任意变体通过 `CURRENT`，`[::before&]` 被拒；
     // `js_parse_float` 维持 ECMAScript `StrWhiteSpace` 语义（包含 NBSP/BOM，排除 U+0085 NEL）。
@@ -1291,15 +1290,18 @@ fn legacy_single_colon_variants_and_paint_sizing_utilities_match_tailwind_4_3_5(
             "CURRENT must reject `{rejected_current}`"
         );
     }
-    let stretch_err = ds
-        .compile_checked("w-[stretch]", CapabilityMatrix::CURRENT)
+    assert!(
+        ds.compile_checked("w-[stretch]", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some(),
+        "S02 must allow w-[stretch] under CURRENT"
+    );
+    let max_stretch_err = ds
+        .compile_checked("max-w-[stretch]", CapabilityMatrix::CURRENT)
         .unwrap_err();
     assert!(
-        matches!(
-            stretch_err.status,
-            CapabilityStatus::Deferred { step: "S02", .. }
-        ),
-        "expected S02 deferred for w-[stretch], got {stretch_err:?}"
+        matches!(max_stretch_err.status, CapabilityStatus::Unsupported { .. }),
+        "expected Unsupported for max-w-[stretch], got {max_stretch_err:?}"
     );
     let paint_err = ds
         .compile_checked("fill-[url(#g)_red]", CapabilityMatrix::CURRENT)

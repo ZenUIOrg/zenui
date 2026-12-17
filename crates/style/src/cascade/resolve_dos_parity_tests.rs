@@ -1060,12 +1060,32 @@ fn attr_substitution_rejects_oversized_attributes_before_allocation() {
 #[test]
 fn direction_var_substitution_enforces_current_capability_matrix() {
     use super::{CapabilityError, CapabilityStatus};
-    let sheet = CompiledSheet::parse_css(
-        ".box { --d: revert-layer; direction: var(--d); }",
-        CapabilityMatrix::FULL_CASCADE,
+    // S02 已解锁 `direction`；此处继续验证未审 FULL_CASCADE 表中的 S04/S05 延后属性（`isolation`）
+    // 含 `var()` 时绝不绕过 CURRENT 门禁，同时验证 `direction: var(--d)` 走 S02 正常解析。
+    let dir_sheet = CompiledSheet::parse_css(
+        ".box { --d: rtl; direction: var(--d); }",
+        CapabilityMatrix::CURRENT,
     )
     .unwrap();
     let env_cur = Environment::new();
+    let dir_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&dir_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class("box")),
+        &Inherited::root(&env_cur),
+        None,
+        &env_cur,
+    )
+    .expect("S02 direction: var(--d) resolves cleanly");
+    assert_eq!(dir_tr.computed_value("direction"), "rtl");
+
+    let sheet = CompiledSheet::parse_css(
+        ".box { --i: revert-layer; isolation: var(--i); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
     let layers = StyleLayers {
         utilities: &[&sheet],
         ..StyleLayers::EMPTY
@@ -1078,17 +1098,17 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
         &env_cur,
     )
     .expect_err(
-        "unchecked FULL_CASCADE sheet with Deferred(S02) `direction` must fail CURRENT resolve",
+        "unchecked FULL_CASCADE sheet with Deferred(S04) `isolation` must fail CURRENT resolve",
     );
     assert!(
         matches!(
             err,
             ResolveError::Capability(CapabilityError {
-                status: CapabilityStatus::Deferred { step: "S02", .. },
+                status: CapabilityStatus::Deferred { step: "S04", .. },
                 ..
             })
         ),
-        "expected Deferred(S02) CapabilityError for `direction`, got {err:?}"
+        "expected Deferred(S04) CapabilityError for `isolation`, got {err:?}"
     );
 }
 

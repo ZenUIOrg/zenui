@@ -522,18 +522,19 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S02–S09），在 FULL_CASCADE 中放行。
+    // S02 解锁项在 CURRENT 中放行。
+    let s02_ok_decls = parse_inline_style(
+        "margin-top: 8px; margin-inline: auto -4px; direction: rtl; box-sizing: content-box; position: fixed; visibility: hidden; flex-basis: 50%; flex-basis: content; flex: auto; flex: 1 0 200px; float: left; clear: both; order: -1; align-content: space-between; justify-items: center; justify-self: end; place-items: center start; inline-size: fit-content; block-size: min-content; overflow: clip; overflow-inline: auto; display: block; display: flow-root; font-family: \"Inter\", sans-serif; color-scheme: dark; aspect-ratio: auto 16 / 9; container-type: normal; container: sidebar; grid-template-areas: \"h h\" \"a b\"; grid-area: h;",
+    )
+    .unwrap();
+    for decl in &s02_ok_decls {
+        CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .unwrap_or_else(|err| panic!("unexpected S02 rejection for {}: {err}", decl.property));
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S03–S09），在 FULL_CASCADE 中放行。
     let deferred_cases = [
-        ("margin-top: 8px;", "S02"),
-        ("direction: rtl;", "S02"),
-        ("box-sizing: content-box;", "S02"),
-        ("position: fixed;", "S02"),
-        ("visibility: hidden;", "S02"),
-        ("flex-basis: 50%;", "S02"),
-        ("float: left;", "S02"),
-        ("display: flow-root;", "S02"),
-        ("font-family: sans-serif;", "S02"),
-        ("color-scheme: dark;", "S02"),
         ("border-start-start-radius: 8px;", "S03"),
         ("pointer-events: none;", "S04"),
         ("border-style: dashed;", "S03"),
@@ -567,13 +568,6 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("contain: layout;", "S07"),
         ("text-wrap: balance;", "S08"),
         ("text-wrap-style: pretty;", "S08"),
-        ("display: block;", "S02"),
-        ("display: flow-root;", "S02"),
-        ("width: min-content;", "S02"),
-        ("container-type: normal;", "S02"),
-        ("overflow: clip;", "S02"),
-        ("flex: 1 0 200px;", "S02"),
-        ("flex: auto;", "S02"),
         ("border-radius: 4px 8px 12px 16px;", "S03"),
         ("border-radius: 8px / 16px;", "S03"),
         ("border-color: red blue;", "S03"),
@@ -613,7 +607,6 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("display: inline-flex;", true),
         ("display: inline flex;", true),
         ("display: inline grid;", true),
-        ("display: block flow-root;", true),
         ("display: 123px;", false),
         ("display: inline;", true),
         ("display: table;", true),

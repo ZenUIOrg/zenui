@@ -1022,13 +1022,13 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
                 .expect("supports")
         );
 
+        // S02 已解锁 `container-type: normal` 与 `flex-basis: auto`，这三个属性上的 CSS-wide 重置放行。
         for prop in ["container-type", "container", "flex"] {
-            let err = CapabilityMatrix::CURRENT
-                .check_declaration_css(prop, kw)
-                .expect_err("S02-initial wide reset must fail CURRENT");
             assert!(
-                matches!(err.status, CapabilityStatus::Deferred { step: "S02", .. }),
-                "`{prop}: {kw}` expected Deferred(S02), got {err:?}"
+                CapabilityMatrix::CURRENT
+                    .check_declaration_css(prop, kw)
+                    .is_ok(),
+                "`{prop}: {kw}` must pass CURRENT in S02"
             );
         }
 
@@ -1118,13 +1118,7 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
         &env,
     )
     .expect("resolve var() under CURRENT");
-    for prop in [
-        "display",
-        "container-type",
-        "flex-grow",
-        "cursor",
-        "transition-property",
-    ] {
+    for prop in ["display", "cursor", "transition-property"] {
         assert!(
             trace
                 .properties
@@ -1133,6 +1127,8 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
             "`{prop}` should be marked IACVT when substituted with blocked CSS-wide keyword"
         );
     }
+    assert_eq!(trace.computed_value("container-type"), "normal");
+    assert_eq!(trace.computed_value("flex-basis"), "auto");
 
     // Tier 2（resolve 期）：有合法下层/父级 S01 值时，`revert-layer`/`inherit`/继承 `cursor: unset|revert` 正常求值。
     let comp_sheet = CompiledSheet::parse_css(
@@ -1259,11 +1255,6 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
             "view { cursor: pointer; cursor: var(--missing, revert-layer); }",
             None,
         ),
-        ("view { container-type: revert-layer; }", Some("S02")),
-        ("view { container: revert-layer; }", Some("S02")),
-        ("view { container-type: inherit; }", Some("S02")),
-        ("view { flex: revert-layer; }", Some("S02")),
-        ("view { flex: inherit; }", Some("S02")),
         ("view { transition-property: revert-layer; }", Some("S06")),
         ("view { transition: revert-layer; }", Some("S06")),
         ("view { transition-property: inherit; }", Some("S06")),

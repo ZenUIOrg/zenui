@@ -44,14 +44,10 @@ pub(crate) fn check_tailwind_internal_prop(
             check_tw_slot_as_property(property, target, val, matrix)?;
             Ok(true)
         }
-        "--tw-space-x-reverse" | "--tw-space-y-reverse" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S02",
-                reason: "`space-x-*`/`space-y-*` margin spacing utilities land with margins in step S02",
-                suggestion: Some("use `gap` on the parent container in S01"),
-            },
-        )),
+        "--tw-space-x-reverse" | "--tw-space-y-reverse" => {
+            check_tw_slot_as_property(property, "flex-grow", val, matrix)?;
+            Ok(true)
+        }
         "--tw-skew-x" | "--tw-skew-y" => Err(CapabilityError::new(
             property.to_owned(),
             CapabilityStatus::Deferred {

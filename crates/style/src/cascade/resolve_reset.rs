@@ -262,6 +262,7 @@ pub(crate) fn reset_property_to_initial(
                 let g = Arc::make_mut(g);
                 g.template_columns = None;
                 g.template_columns_typed = None;
+                g.template_column_names_typed = None;
             }
         }
         P::GridTemplateRows => {
@@ -269,11 +270,14 @@ pub(crate) fn reset_property_to_initial(
                 let g = Arc::make_mut(g);
                 g.template_rows = None;
                 g.template_rows_typed = None;
+                g.template_row_names_typed = None;
             }
         }
         P::GridTemplateAreas => {
             if let Some(ref mut g) = style.grid {
-                Arc::make_mut(g).template_areas = None;
+                let g = Arc::make_mut(g);
+                g.template_areas = None;
+                g.template_areas_typed = None;
             }
         }
         P::GridAutoColumns => {

@@ -824,12 +824,12 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{ok_s01_util}` should compile and pass CURRENT"
         );
     }
-    assert!(matches!(
+    assert!(
         ds.compile_checked("order-[5]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S02", .. }
-    ));
+            .unwrap()
+            .is_some(),
+        "`order-[5]` should pass CURRENT in S02"
+    );
     for scroll_tw in ["scroll-mx-4", "-scroll-mt-2", "scroll-px-4"] {
         assert!(
             ds.compile_candidate(scroll_tw).is_some(),

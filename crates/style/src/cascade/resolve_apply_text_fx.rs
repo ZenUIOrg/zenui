@@ -38,8 +38,7 @@ use super::resolve_apply_eval::{
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
     eval_scroll_snap_align, eval_scrollbar_gutter, eval_text_indent, eval_text_shadow,
-    eval_touch_action, extract_font_family_name, is_generic_font_family,
-    is_predefined_list_style_keyword,
+    eval_touch_action, extract_font_family_name, is_predefined_list_style_keyword,
 };
 use super::resolve_current_color::scrollbar_color_template;
 use super::resolve_format::format_timing_fn;
@@ -50,7 +49,7 @@ use super::resolve_format_fx::{
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
     CascadeDirection, FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
-    LengthPercentage, LengthPercentageOrAuto, MathF64,
+    GenericFontFamily, LengthPercentage, LengthPercentageOrAuto, MathF64, OwnedFontFamilyItem,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -70,25 +69,34 @@ pub(crate) fn apply_typography_and_effects(
         // --- Typography ---
         P::FontFamily => {
             let txt = format_font_family(value);
-            if let Some(ref allowed) = env.registered_fonts {
-                let family_items = match value {
-                    CssValue::List {
-                        separator: ListSeparator::Comma,
-                        items,
-                    } => items.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                for item in family_items {
-                    let fam = extract_font_family_name(item);
-                    if fam.is_empty() || is_generic_font_family(&fam) {
-                        continue;
-                    }
-                    if !allowed.iter().any(|f| f.eq_ignore_ascii_case(&fam)) {
-                        return Err(ResolveError::UnknownFontFamily { family: fam });
-                    }
+            let family_items = match value {
+                CssValue::List {
+                    separator: ListSeparator::Comma,
+                    items,
+                } => items.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            let mut entries = Vec::with_capacity(family_items.len());
+            for item in family_items {
+                let fam = extract_font_family_name(item);
+                if fam.is_empty() {
+                    continue;
                 }
+                let is_quoted = matches!(item, CssValue::String(_));
+                if !is_quoted
+                    && let Some(generic) = GenericFontFamily::from_css_keyword(&fam)
+                {
+                    entries.push(OwnedFontFamilyItem::Generic(generic));
+                    continue;
+                }
+                if let Some(ref allowed) = env.registered_fonts
+                    && !allowed.iter().any(|f| f.eq_ignore_ascii_case(&fam))
+                {
+                    return Err(ResolveError::UnknownFontFamily { family: fam });
+                }
+                entries.push(OwnedFontFamilyItem::Named(fam));
             }
-            let id = FontFamilyId::try_intern(&txt)
+            let id = FontFamilyId::try_intern_entries(&txt, entries)
                 .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
             style.text.font_family = id;
             AppliedOutcome {

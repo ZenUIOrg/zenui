@@ -846,15 +846,13 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
 
     // 1. Deferred/Unsupported `var()` and `attr()` declarations never short-circuit under CURRENT.
     for (decl_css, expected_step) in [
-        ("inline-size: var(--w, 123px)", Some("S02")),
-        ("overflow-inline: var(--o, hidden)", Some("S02")),
         ("all: var(--a, unset)", Some("S07")),
-        ("flex-basis: var(--missing)", Some("S02")),
         ("border-top-color: var(--missing)", Some("S03")),
         ("border-top-left-radius: var(--missing)", Some("S03")),
         ("border-top: var(--b, 1px solid blue)", Some("S03")),
         ("font: var(--f, 12px sans-serif)", Some("S03")),
-        ("direction: var(--d, rtl)", Some("S02")),
+        ("isolation: var(--i, isolate)", Some("S04")),
+        ("filter: var(--fl, blur(4px))", Some("S05")),
         (
             "animation: var(--evil, spin 1s linear infinite)",
             Some("S06"),
@@ -1018,7 +1016,7 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
 
     // 3. Valid dead `@supports` branch in a FULL_CASCADE sheet behaves identically to `parse_css(..., CURRENT)`.
     let dead_supports = CompiledSheet::parse_css(
-        "@supports (display: block) { view::before { color: red; } } view { color: rgb(1, 2, 3); }",
+        "@supports (display: inline-flex) { view::before { color: red; } } view { color: rgb(1, 2, 3); }",
         CapabilityMatrix::FULL_CASCADE,
     )
     .expect("dead supports sheet");
@@ -1410,7 +1408,7 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
     // 3. `@keyframes` dead/live/invalid `@supports` & `@media` parity on unchecked FULL_CASCADE sheets.
     let dead_kf = CompiledSheet::parse_css(
         r#"
-            @supports (display: block) {
+            @supports (display: inline-flex) {
                 @keyframes dead { from { opacity: 0; } to { opacity: 1; } }
             }
             view { color: rgb(1, 2, 3); }
@@ -1433,7 +1431,7 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
 
     let dead_then_live_kf = CompiledSheet::parse_css(
         r#"
-            @supports (display: block) { @keyframes dead { from { opacity: 0; } } }
+            @supports (display: inline-flex) { @keyframes dead { from { opacity: 0; } } }
             @keyframes live { from { opacity: 0; } to { opacity: 1; } }
         "#,
         CapabilityMatrix::FULL_CASCADE,

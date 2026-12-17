@@ -90,8 +90,9 @@ pub use computed::{
     BlendModeVal, BorderStyleVal, BoxShadowLayer, BuiltinAnimationVal, ClearVal,
     ComputedLineHeight, ComputedStyle, ContainerTypeVal, CursorVal, CustomPropValue, CustomProps,
     DisplayVal, Effects, FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal,
-    FontVariantCapsVal, FontVariantNumericFlags, GridAutoFlowVal, GridLinePlacement,
-    GridRepeatCount, GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal,
+    FontVariantCapsVal, FontVariantNumericFlags, GridAutoFlowVal, GridLineNameList, GridLineNames,
+    GridLinePlacement, GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal,
+    GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal,
     ImageRenderingVal, Inherited, IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps,
     ObjectFitVal, ObjectPositionVal, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle,
     PointerEventsVal, PositionVal, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal,
@@ -127,10 +128,11 @@ pub use sheet::{
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,
     CascadePseudoElement, ColorRgba, ColorSchemePref, ContrastPref, DEFAULT_FONT_SANS, FixedDeg,
-    FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, ForcedColorsPref,
-    GapVal, HoverPref, LengthPercentage, LengthPercentageOrAuto, MAX_CSS_PX_VALUE,
-    MAX_INTERNED_FONT_FAMILIES, MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS,
-    MathLengthId, PointerPref, ReducedMotionPref, SizeValue,
+    FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, FontFamilyItem, ForcedColorAdjust,
+    ForcedColorsPref, GapVal, GenericFontFamily, HoverPref, LengthPercentage,
+    LengthPercentageOrAuto, MAX_CSS_PX_VALUE, MAX_INTERNED_FONT_FAMILIES,
+    MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
+    ReducedMotionPref, SizeValue,
 };
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
@@ -1319,5 +1321,7 @@ mod resolve_values_and_invariants_tests;
 mod resolve_var_attr_syntax_tests;
 #[cfg(test)]
 mod resolve_vendor_scheme_canon_tests;
+#[cfg(test)]
+mod s02_vocabulary_tests;
 #[cfg(test)]
 mod tests;

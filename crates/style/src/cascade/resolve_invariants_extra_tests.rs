@@ -1172,7 +1172,7 @@ fn post_var_capability_matrix_current_enforces_iacvt_without_blocking_valid_s01(
     // 2. 长手经 `var()` 偷渡非 S01 值 -> IACVT。
     for (css, check_prop) in [
         (
-            ".box { --d: block; display: flex; display: var(--d); }",
+            ".box { --d: inline-flex; display: flex; display: var(--d); }",
             "display",
         ),
         (

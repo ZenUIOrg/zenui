@@ -1,8 +1,11 @@
 //! Flex、Grid（`grid-area`/`grid-template`/`grid`/`grid-template-areas`）、`animation-range` 与 `mask` 简写展开辅助。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator};
+
+use super::computed_typed::{GridTemplateAreaRect, GridTemplateAreasVal};
 
 use super::decl_validate_fn::{is_track_size, is_valid_line_names_block};
 use super::property::StandardProperty;
@@ -163,12 +166,14 @@ fn tokenize_grid_area_row(row: &str) -> Option<Vec<String>> {
     if cells.is_empty() { None } else { Some(cells) }
 }
 
-/// 校验并按 CSS Grid 2 规范序列化 `grid-template-areas`（`none | <string>+`）。
+/// 校验并单源产出 `grid-template-areas` 的规范 CSS 文本与类型化矩形表（`none | <string>+`）。
 ///
 /// 强制每行非空、列数完全一致，且每个具名区域覆盖连续轴对齐矩形（拒绝 L 形或分裂同名区域）。
-pub(crate) fn parse_and_format_grid_template_areas(value: &CssValue) -> Option<String> {
+pub(crate) fn parse_grid_template_areas(
+    value: &CssValue,
+) -> Option<(String, Option<GridTemplateAreasVal>)> {
     if kw(value, &["none"]) {
-        return Some("none".to_owned());
+        return Some(("none".to_owned(), None));
     }
     let items: &[CssValue] = match value {
         CssValue::List {
@@ -215,17 +220,46 @@ pub(crate) fn parse_and_format_grid_template_areas(value: &CssValue) -> Option<S
         }
         rows.push(row_cells);
     }
-    for (min_r, max_r, min_c, max_c, count) in bounds.values() {
+    let row_count = u16::try_from(rows.len()).ok()?;
+    let column_count = u16::try_from(expected_cols?).ok()?;
+    let mut areas = Vec::with_capacity(bounds.len());
+    for (name, (min_r, max_r, min_c, max_c, count)) in bounds {
         let area = (max_r - min_r + 1).checked_mul(max_c - min_c + 1)?;
-        if area != *count {
+        if area != count {
             return None;
         }
+        areas.push(GridTemplateAreaRect {
+            name: Arc::from(name.as_str()),
+            row_start: u16::try_from(min_r.checked_add(1)?).ok()?,
+            row_end: u16::try_from(max_r.checked_add(2)?).ok()?,
+            column_start: u16::try_from(min_c.checked_add(1)?).ok()?,
+            column_end: u16::try_from(max_c.checked_add(2)?).ok()?,
+        });
     }
+    areas.sort_by(|a, b| {
+        (a.row_start, a.column_start, a.name.as_ref()).cmp(&(
+            b.row_start,
+            b.column_start,
+            b.name.as_ref(),
+        ))
+    });
     let formatted: Vec<String> = rows
         .into_iter()
         .map(|cells| escape_css_string_literal(&cells.join(" ")))
         .collect();
-    Some(formatted.join(" "))
+    Some((
+        formatted.join(" "),
+        Some(GridTemplateAreasVal {
+            areas: Arc::from(areas),
+            row_count,
+            column_count,
+        }),
+    ))
+}
+
+/// 校验并按 CSS Grid 2 规范序列化 `grid-template-areas`（`none | <string>+`）。
+pub(crate) fn parse_and_format_grid_template_areas(value: &CssValue) -> Option<String> {
+    parse_grid_template_areas(value).map(|(txt, _)| txt)
 }
 
 fn extract_line_names(block: &CssValue) -> Vec<CssValue> {

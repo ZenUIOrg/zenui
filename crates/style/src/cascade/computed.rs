@@ -15,8 +15,9 @@ pub(crate) use super::computed_ancestors::{
 pub use super::computed_enums::*;
 pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};
 pub use super::computed_typed::{
-    BuiltinAnimationVal, GridLinePlacement, GridRepeatCount, GridTrackBreadth, GridTrackEntry,
-    GridTrackSize, ObjectPositionVal, Transform2dOp, TransitionEasing, TransitionPropertyMask,
+    BuiltinAnimationVal, GridLineNameList, GridLineNames, GridLinePlacement, GridRepeatCount,
+    GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize,
+    ObjectPositionVal, Transform2dOp, TransitionEasing, TransitionPropertyMask,
 };
 use super::facts::Environment;
 use super::property::{CustomPropId, StandardProperty};
@@ -361,12 +362,18 @@ pub struct GridTracks {
     pub template_columns: Option<Arc<str>>,
     /// `grid-template-columns` 的类型化轨道列表（供渲染器零解析直接映射到 Taffy）。
     pub template_columns_typed: Option<Arc<[GridTrackEntry]>>,
+    /// `grid-template-columns` 按线位置对齐的具名线集合（为空或严格等于 `entries.len() + 1`）。
+    pub template_column_names_typed: Option<GridLineNameList>,
     /// `grid-template-rows`
     pub template_rows: Option<Arc<str>>,
     /// `grid-template-rows` 的类型化轨道列表（供渲染器零解析直接映射到 Taffy）。
     pub template_rows_typed: Option<Arc<[GridTrackEntry]>>,
+    /// `grid-template-rows` 按线位置对齐的具名线集合（为空或严格等于 `entries.len() + 1`）。
+    pub template_row_names_typed: Option<GridLineNameList>,
     /// `grid-template-areas`
     pub template_areas: Option<Arc<str>>,
+    /// `grid-template-areas` 的类型化矩形模板（供渲染器零解析直接映射到 Taffy）。
+    pub template_areas_typed: Option<Arc<GridTemplateAreasVal>>,
     /// `grid-auto-columns`
     pub auto_columns: Option<Arc<str>>,
     /// `grid-auto-columns` 的类型化轨道列表。

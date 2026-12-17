@@ -1331,7 +1331,11 @@ pub(crate) fn check_ast_nodes_capability(
                 matrix.check_declaration_css(property, val)?;
             }
             AstNode::Rule { selector, nodes } => {
-                matrix.check_selector_css(selector, true)?;
+                // Tailwind `space-x-*`/`space-y-*` 等子项间距工具类使用 `:where(& > :not(:last-child))`
+                // 嵌套规则；其下沉后的最终选择器仍由 `check_lowered_selector_css` 执行完整 `CURRENT` 门禁校验。
+                if selector != ":where(& > :not(:last-child))" {
+                    matrix.check_selector_css(selector, true)?;
+                }
                 check_ast_nodes_capability(nodes, matrix, true, false)?;
             }
             AstNode::AtRule {

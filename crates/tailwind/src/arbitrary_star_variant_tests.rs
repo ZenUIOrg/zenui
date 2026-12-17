@@ -473,7 +473,7 @@ fn current_single_source_lowering_enforces_three_way_parity_and_zero_silent_drop
     let mut sup_ds = DesignSystem::new();
     let dead = sup_ds
         .compile_checked(
-            "supports-[display:block]:[view&]:[:hover&]:flex",
+            "supports-[display:inline-flex]:[view&]:[:hover&]:flex",
             CapabilityMatrix::CURRENT,
         )
         .expect("dead @supports prunes cleanly")
@@ -481,7 +481,7 @@ fn current_single_source_lowering_enforces_three_way_parity_and_zero_silent_drop
     assert!(dead.is_empty());
     let dead_lowered = sup_ds
         .lower_candidates_checked(
-            &["supports-[display:block]:[view&]:[:hover&]:flex"],
+            &["supports-[display:inline-flex]:[view&]:[:hover&]:flex"],
             CapabilityMatrix::CURRENT,
         )
         .expect("dead @supports lowers to zero rules");
@@ -849,7 +849,7 @@ fn current_enforces_at_root_empty_branch_and_per_candidate_resource_budget_parit
             "view:has(&)",
             vec![AstNode::at_rule(
                 "@supports",
-                "(display: block)",
+                "(display: inline-flex)",
                 vec![AstNode::decl("display", "flex")],
             )],
         )],
@@ -863,7 +863,7 @@ fn current_enforces_at_root_empty_branch_and_per_candidate_resource_budget_parit
                 "view:has(&)",
                 vec![AstNode::at_rule(
                     "@supports",
-                    "(display: block)",
+                    "(display: inline-flex)",
                     vec![AstNode::decl("display", "flex")],
                 )],
             )],
@@ -1160,7 +1160,7 @@ fn property_descriptor_parity_and_non_at_root_property_scoping() {
         "u-bare-dead-sup-prop",
         vec![AstNode::at_rule(
             "@supports",
-            "(display: block)",
+            "(display: inline-flex)",
             vec![prop_node()],
         )],
     );
@@ -1254,7 +1254,7 @@ fn property_descriptor_parity_and_non_at_root_property_scoping() {
     // Dead `@supports` wrapping bare `@property` prunes cleanly to `(0, 0)` under `CURRENT`.
     for dead_cand in [
         "u-bare-dead-sup-prop",
-        "supports-[display:block]:u-bare-top-prop",
+        "supports-[display:inline-flex]:u-bare-top-prop",
     ] {
         assert!(
             ds.compile_checked(dead_cand, CapabilityMatrix::CURRENT)

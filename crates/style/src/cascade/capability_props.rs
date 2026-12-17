@@ -268,11 +268,16 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
 pub(crate) const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
     use StandardProperty as P;
     match prop {
-        // S01 引擎核心支持的属性（均匀圆角、均匀边框色/样式、逐边边框宽度、单阴影、2D 变换、具名容器查询等；
-        // 逐节点 `direction`/`box-sizing` 随 S02 盒模型落地，`pointer-events` 随 S04 命中几何落地）
+        // S01–S02 引擎核心支持的属性（含 S02 盒模型、margin、box-sizing、逐节点 direction/color-scheme、
+        // visibility、flex-basis、float/clear、order/place-*、逻辑尺寸/溢出、grid-template-areas/grid、font-family）
         P::Container
         | P::ContainerType
         | P::ContainerName
+        | P::Direction
+        | P::BoxSizing
+        | P::FontFamily
+        | P::ColorScheme
+        | P::Visibility
         | P::Position
         | P::Inset
         | P::InsetInline
@@ -285,7 +290,24 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::Right
         | P::Bottom
         | P::Left
+        | P::Margin
+        | P::MarginInline
+        | P::MarginBlock
+        | P::MarginInlineStart
+        | P::MarginInlineEnd
+        | P::MarginBlockStart
+        | P::MarginBlockEnd
+        | P::MarginTop
+        | P::MarginRight
+        | P::MarginBottom
+        | P::MarginLeft
         | P::ZIndex
+        | P::Order
+        | P::Float
+        | P::Clear
+        | P::Grid
+        | P::GridTemplate
+        | P::GridTemplateAreas
         | P::GridArea
         | P::GridColumn
         | P::GridColumnStart
@@ -301,7 +323,14 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::Width
         | P::MaxWidth
         | P::MinWidth
+        | P::InlineSize
+        | P::BlockSize
+        | P::MinInlineSize
+        | P::MaxInlineSize
+        | P::MinBlockSize
+        | P::MaxBlockSize
         | P::Flex
+        | P::FlexBasis
         | P::FlexShrink
         | P::FlexGrow
         | P::Translate
@@ -319,13 +348,21 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::FlexFlow
         | P::FlexDirection
         | P::FlexWrap
+        | P::PlaceContent
+        | P::PlaceItems
+        | P::PlaceSelf
+        | P::AlignContent
         | P::AlignItems
         | P::JustifyContent
+        | P::JustifyItems
         | P::Gap
         | P::ColumnGap
         | P::RowGap
         | P::AlignSelf
+        | P::JustifySelf
         | P::Overflow
+        | P::OverflowInline
+        | P::OverflowBlock
         | P::OverflowX
         | P::OverflowY
         | P::BorderRadius
@@ -384,88 +421,6 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::TransitionProperty
         | P::TransitionDuration
         | P::TransitionTimingFunction => CapabilityStatus::Supported,
-
-        // S02：盒模型与布局词表补齐（margin、box-sizing、逐节点 direction、visibility、flex-basis、float/clear、order/place-*、字体族与配色方案）
-        P::Direction => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "per-element `direction` inheritance lands with the S02 box model and logical-property cutover (S01 uses application-level `Direction`)",
-            suggestion: Some("configure layout direction at the application/scene level in S01"),
-        },
-        P::BoxSizing => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "`box-sizing` lands with border-in-layout sizing and CSS defaults in step S02",
-            suggestion: None,
-        },
-        P::FontFamily => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "per-element `font-family` selection lands with typography defaults in step S02",
-            suggestion: None,
-        },
-        P::ColorScheme => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "per-element `color-scheme` resolution lands in step S02",
-            suggestion: Some("configure light/dark mode at the application theme level in S01"),
-        },
-        P::Margin
-        | P::MarginInline
-        | P::MarginBlock
-        | P::MarginInlineStart
-        | P::MarginInlineEnd
-        | P::MarginBlockStart
-        | P::MarginBlockEnd
-        | P::MarginTop
-        | P::MarginRight
-        | P::MarginBottom
-        | P::MarginLeft => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "external margins are wired into layout in step S02",
-            suggestion: Some("use `gap` on the parent container or `padding` in S01"),
-        },
-        P::Visibility => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "`visibility` inheritance and hit-test/UIA hiding land in step S02",
-            suggestion: Some("use `display: none` or `opacity: 0` in S01"),
-        },
-        P::FlexBasis => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "`flex-basis` lands with the S02 layout sizing model",
-            suggestion: Some("use `width` / `height` with `flex-grow` / `flex-shrink` in S01"),
-        },
-        P::Float | P::Clear => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "CSS float/clear layout is scheduled for step S02",
-            suggestion: Some("use `display: flex` or `display: grid` in S01"),
-        },
-        P::Order
-        | P::PlaceContent
-        | P::PlaceItems
-        | P::PlaceSelf
-        | P::AlignContent
-        | P::JustifyItems
-        | P::JustifySelf => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "extended flex/grid alignment properties land in step S02",
-            suggestion: Some("use `align-items`, `align-self`, or `justify-content` in S01"),
-        },
-        P::InlineSize
-        | P::BlockSize
-        | P::MinInlineSize
-        | P::MaxInlineSize
-        | P::MinBlockSize
-        | P::MaxBlockSize
-        | P::OverflowInline
-        | P::OverflowBlock => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "logical sizing and overflow properties land with the S02 box model",
-            suggestion: Some("use `width`/`height` and `overflow-x`/`overflow-y` in S01"),
-        },
-        P::GridTemplateAreas | P::GridTemplate | P::Grid => CapabilityStatus::Deferred {
-            step: "S02",
-            reason: "`grid-template-areas`, `grid-template`, and `grid` shorthands land in step S02",
-            suggestion: Some(
-                "use `grid-template-columns`, `grid-template-rows`, and `grid-auto-*` in S01",
-            ),
-        },
 
         // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
         P::BorderStartStartRadius

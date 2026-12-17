@@ -1019,6 +1019,7 @@ fn overflow_name(value: zenui::style::Overflow) -> &'static str {
     match value {
         zenui::style::Overflow::Visible => "visible",
         zenui::style::Overflow::Hidden => "hidden",
+        zenui::style::Overflow::Clip => "clip",
         zenui::style::Overflow::Scroll => "scroll",
         zenui::style::Overflow::Auto => "auto",
     }
