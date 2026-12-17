@@ -888,3 +888,190 @@ fn pass2_preserves_non_inherited_legacy_coexistence_and_elem_em_lh_percent_metri
         Some(36.0)
     );
 }
+
+#[test]
+fn virtual_root_sheet_defaults_and_non_inheriting_property_parity() {
+    let root_facts = Facts::standalone(
+        NodeFacts::new("view")
+            .with_class("box")
+            .with_states(PseudoStateFlags::ROOT),
+    );
+    let non_root_facts = Facts::standalone(NodeFacts::new("view").with_class("box"));
+    let chain_env = Environment::new();
+
+    // 1. `:root` 上依赖作者声明的链式 `sheet_theme_defaults` 必须提交至 `root.custom`，
+    //    使子节点精确继承 `:root` 计算值而非重算孤立表默认。
+    let root_chain_sheet = CompiledSheet::parse_css(
+        ":root { --a: rgb(9, 9, 9); background-color: var(--b); } \
+         .box { background-color: var(--b); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("root chain sheet")
+    .with_theme_defaults(&[("--a", "rgb(1, 2, 3)"), ("--b", "var(--a)")])
+    .expect("root chain defaults");
+    let root_chain_layers = StyleLayers {
+        utilities: &[&root_chain_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let rc_root = Resolve::resolve_layers(
+        &root_chain_layers,
+        &root_facts,
+        &Inherited::root(&chain_env),
+        None,
+        &chain_env,
+    )
+    .expect("root chain");
+    let rc_child = Resolve::resolve_layers(
+        &root_chain_layers,
+        &non_root_facts,
+        &Inherited::from_parent(&rc_root),
+        Some(&rc_root),
+        &chain_env,
+    )
+    .expect("child chain");
+    assert_eq!(rc_root.paint.background_color, ColorRgba::new(9, 9, 9, 255));
+    assert_eq!(
+        rc_child.paint.background_color,
+        ColorRgba::new(9, 9, 9, 255),
+        "child must inherit :root-evaluated chained sheet_theme_defaults"
+    );
+
+    // 2. `inherits: false` 的显式 `inherit` 在 `CURRENT` 与 `FULL_CASCADE` 下对孙节点严格一致：
+    //    仅独立非根可回退虚拟根表默认；真实后代优先读父级 `slots`（含未传 `parent_style` 的 `parent_slots`），
+    //    父级未携带该属性时回退注册 `initial-value` / GI，绝不泄漏表默认。
+    for profile_env in [Environment::new(), Environment::full_cascade()] {
+        let mut tree = ElementTree::new();
+        let root_n = tree
+            .add_node(
+                None,
+                NodeFacts::new("view").with_states(PseudoStateFlags::ROOT),
+            )
+            .expect("root");
+        let mid_n = tree
+            .add_node(Some(root_n), NodeFacts::new("view"))
+            .expect("mid");
+        let grand_n = tree
+            .add_node(Some(mid_n), NodeFacts::new("view").with_class("box"))
+            .expect("grand");
+        let tree = Arc::new(tree);
+
+        let no_inherit_sheet = CompiledSheet::parse_css(
+            "@property --ni { syntax: \"<color>\"; inherits: false; initial-value: rgb(0, 0, 0); } \
+             .box { --ni: inherit; background-color: var(--ni); }",
+            profile_env.capability,
+        )
+        .expect("no-inherit sheet")
+        .with_theme_defaults(&[("--ni", "rgb(1, 2, 3)")])
+        .expect("no-inherit default");
+        let no_inherit_layers = StyleLayers {
+            utilities: &[&no_inherit_sheet],
+            ..StyleLayers::EMPTY
+        };
+        // 父级未挂载该表时，孙节点显式 `inherit` 必须落回 `initial-value` (`rgb(0,0,0)`)。
+        let r_empty = Resolve::resolve_layers(
+            &StyleLayers::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree), root_n),
+            &Inherited::root(&profile_env),
+            None,
+            &profile_env,
+        )
+        .expect("r_empty");
+        let m_empty = Resolve::resolve_layers(
+            &StyleLayers::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree), mid_n),
+            &Inherited::from_parent(&r_empty),
+            Some(&r_empty),
+            &profile_env,
+        )
+        .expect("m_empty");
+        let g_from_empty = Resolve::resolve_layers(
+            &no_inherit_layers,
+            &Facts::in_tree(Arc::clone(&tree), grand_n),
+            &Inherited::from_parent(&m_empty),
+            Some(&m_empty),
+            &profile_env,
+        )
+        .expect("g_from_empty");
+        assert_eq!(
+            g_from_empty.paint.background_color,
+            ColorRgba::new(0, 0, 0, 255),
+            "grandchild inherits:false explicit inherit must not leak sheet default under {:?}",
+            profile_env.capability.profile()
+        );
+
+        // `:root` 挂载该表时，直接子节点即使未传 `parent_style` 也经 `parent_slots` 继承 `:root` 的 `rgb(1,2,3)`，
+        // 而孙节点同样经 `parent_slots` 继承中间节点的 `rgb(0,0,0)`。
+        let r_with = Resolve::resolve_layers(
+            &no_inherit_layers,
+            &Facts::in_tree(Arc::clone(&tree), root_n),
+            &Inherited::root(&profile_env),
+            None,
+            &profile_env,
+        )
+        .expect("r_with");
+        let mid_with = Resolve::resolve_layers(
+            &no_inherit_layers,
+            &Facts::in_tree(Arc::clone(&tree), mid_n),
+            &Inherited::from_parent(&r_with),
+            None,
+            &profile_env,
+        )
+        .expect("mid_with");
+        let g_no_parent_ptr = Resolve::resolve_layers(
+            &no_inherit_layers,
+            &Facts::in_tree(Arc::clone(&tree), grand_n),
+            &Inherited::from_parent(&mid_with),
+            None,
+            &profile_env,
+        )
+        .expect("g_no_parent_ptr");
+        assert_eq!(
+            g_no_parent_ptr.paint.background_color,
+            ColorRgba::new(0, 0, 0, 255),
+            "grandchild without parent_style must inherit mid's initial slot via parent_slots"
+        );
+        let direct_box_child = Resolve::resolve_layers(
+            &no_inherit_layers,
+            &non_root_facts,
+            &Inherited::from_parent(&r_with),
+            None,
+            &profile_env,
+        )
+        .expect("direct box child without parent_style");
+        assert_eq!(
+            direct_box_child.paint.background_color,
+            ColorRgba::new(1, 2, 3, 255),
+            "direct child without parent_style must inherit :root slot via parent_slots"
+        );
+    }
+
+    // 3. 类型化 `@property` 作者值 IACVT 回退到虚拟根 `sheet_theme_defaults` 时，
+    //    `update_font_size_unscaled` 必须忽略已失效的作者源串，不得在 `text_scale != 1.0` 下双重缩放 `rem`。
+    let mut scaled_env = Environment::new();
+    scaled_env.text_scale = super::FixedFactor::from_f64(2.0);
+    let scaled_sheet = CompiledSheet::parse_css(
+        "@property --sz { syntax: \"<length>\"; inherits: true; initial-value: 0px; } \
+         .box { --sz: not-a-length; font-size: var(--sz); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("scaled sheet")
+    .with_theme_defaults(&[("--sz", "calc(10px + 1rem)")])
+    .expect("scaled default");
+    let scaled_layers = StyleLayers {
+        utilities: &[&scaled_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let scaled_st = Resolve::resolve_layers(
+        &scaled_layers,
+        &non_root_facts,
+        &Inherited::root(&scaled_env),
+        None,
+        &scaled_env,
+    )
+    .expect("scaled IACVT fallback");
+    assert_eq!(
+        scaled_st.text.font_size,
+        FixedPx::from_px_i32(52),
+        "typed @property IACVT fallback to sheet default must not double-scale rem (10*2 + 32 = 52px)"
+    );
+}

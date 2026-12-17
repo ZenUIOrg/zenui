@@ -866,7 +866,6 @@ pub(super) fn resolve_style(
     let resolved_winner =
         |p| active_winners.contains(p) && !deferred_missing.iter().any(|(mp, _)| *mp == p);
     let has_all_style = resolved_winner(Property::BorderStyle);
-    let has_all_width = resolved_winner(Property::BorderWidth);
     let side_props = [
         Property::BorderTop,
         Property::BorderRight,
@@ -877,11 +876,13 @@ pub(super) fn resolve_style(
     let mut border_widths = [None; 4];
     let solid = resolved.border_style != BorderStyle::None;
     for (i, side_prop) in side_props.into_iter().enumerate() {
-        let has_side_w = has_all_width || resolved_winner(side_prop);
-        if has_all_style || has_side_w {
+        if has_all_style
+            || active_winners.contains(Property::BorderWidth)
+            || active_winners.contains(side_prop)
+        {
             border_styles_solid[i] = Some(solid);
         }
-        if has_side_w {
+        if resolved_winner(Property::BorderWidth) || resolved_winner(side_prop) {
             border_widths[i] = Some(resolved.border_widths[i].unwrap_or(0.0).max(0.0));
         }
     }
@@ -898,8 +899,9 @@ pub(super) fn resolve_style(
         border_styles_solid,
         border_widths,
         outline_width: resolved_winner(Property::OutlineWidth).then_some(resolved.outline_width),
+        outline_style_solid: active_winners.contains(Property::OutlineWidth),
         container_type: resolved.container.map(Into::into),
-        isolate_typed_inline: false,
+        ..LegacyCoexistence::EMPTY
     };
     Ok((
         style,

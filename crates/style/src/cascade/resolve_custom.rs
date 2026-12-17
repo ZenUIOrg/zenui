@@ -520,7 +520,12 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
-    fn set_winner_trace(&mut self, id: CustomPropId, winner: Option<String>, iacvt: bool) {
+    pub(super) fn set_winner_trace(
+        &mut self,
+        id: CustomPropId,
+        winner: Option<String>,
+        iacvt: bool,
+    ) {
         let Some(list) = self.raw_custom.get(&id) else {
             return;
         };
@@ -695,7 +700,7 @@ impl<'a> CustomResolver<'a> {
                     .get(id)
                     .or_else(|| self.sheet_theme_defaults.get(&id).copied())
             {
-                if self.env.theme_vars.get(id).is_none() {
+                if self.env.theme_vars.get(id).is_none() && !has_real_var_or_attr_token(theme_raw) {
                     self.sheet_default_only.insert(id);
                 }
                 self.seed_theme_raw(
@@ -1209,6 +1214,7 @@ impl<'a> CustomResolver<'a> {
                             Some(d),
                             Some(calc),
                             Some(color),
+                            from_theme,
                         );
                         Ok((CustomPropValue::Valid(typed), false))
                     }
@@ -1228,11 +1234,19 @@ impl<'a> CustomResolver<'a> {
                 self.deferred_font_rel.insert(id);
             }
             self.set_attr_tainted(id, attr_tainted);
-            self.update_font_size_unscaled(id, &preliminary, raw, Some(d), None, None);
+            self.update_font_size_unscaled(id, &preliminary, raw, Some(d), None, None, from_theme);
             return Ok((CustomPropValue::Valid(preliminary), false));
         }
         self.set_attr_tainted(id, attr_tainted);
-        self.update_font_size_unscaled(id, substituted, raw, None, override_calc, override_color);
+        self.update_font_size_unscaled(
+            id,
+            substituted,
+            raw,
+            None,
+            override_calc,
+            override_color,
+            from_theme,
+        );
         Ok((CustomPropValue::Valid(substituted.to_owned()), false))
     }
 
@@ -1335,19 +1349,29 @@ impl<'a> CustomResolver<'a> {
             return Ok(self.resolve_initial_value(id, def));
         }
         if explicit_inherit
-            && let Some(parent) = self.parent_style
-            && let Some(ref slots) = parent.slots
-            && let Some(val) = slots.values.get(&id)
+            && let Some(val) = self
+                .parent_style
+                .and_then(|p| p.slots.as_ref())
+                .or(self.inherited.parent_slots.as_ref())
+                .and_then(|slots| slots.values.get(&id))
         {
             self.sync_inherited_font_size_unscaled(id, true);
-            let parent_tainted = parent
-                .cssom()
+            let parent_tainted = self
+                .parent_style
+                .and_then(|p| p.cssom())
                 .and_then(|c| c.attr_tainted_custom.as_ref())
-                .is_some_and(|set| set.contains(&id));
+                .is_some_and(|set| set.contains(&id))
+                || self
+                    .inherited
+                    .attr_tainted_custom
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&id));
             self.set_attr_tainted(id, parent_tainted);
-            if let Some(cause) = parent
-                .cssom()
+            if let Some(cause) = self
+                .parent_style
+                .and_then(|p| p.cssom())
                 .and_then(|c| c.missing_theme_causes.as_ref())
+                .or(self.inherited.missing_theme_causes.as_ref())
                 .and_then(|m| m.get(&id))
             {
                 self.missing_theme_causes.insert(id, cause.clone());

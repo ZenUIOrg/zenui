@@ -1354,6 +1354,7 @@ impl<'a> CustomResolver<'a> {
         self.run_reduction_fixpoint(Some(calc), Some(color_ctx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update_font_size_unscaled(
         &mut self,
         id: CustomPropId,
@@ -1362,6 +1363,7 @@ impl<'a> CustomResolver<'a> {
         def: Option<&RegisteredProperty>,
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
+        from_theme: bool,
     ) {
         if !self.needs_text_scale_track() {
             return;
@@ -1369,6 +1371,7 @@ impl<'a> CustomResolver<'a> {
         let src_raw = self
             .winning_source_raw
             .get(&id)
+            .filter(|s| s.from_theme == from_theme)
             .map_or(fallback_raw, |s| s.raw.as_str())
             .to_owned();
         let fs_expanded = substitute_resolved_vars_for_font_size(

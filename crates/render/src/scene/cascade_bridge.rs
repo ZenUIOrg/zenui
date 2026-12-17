@@ -238,7 +238,6 @@ fn legacy_property_superseded_by_cascade(prop: Property, out: &ResolveOutput) ->
         Property::Transition => &[
             StandardProperty::TransitionDuration,
             StandardProperty::TransitionTimingFunction,
-            StandardProperty::TransitionProperty,
         ],
         _ => &[],
     };

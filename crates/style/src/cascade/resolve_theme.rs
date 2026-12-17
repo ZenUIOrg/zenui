@@ -470,9 +470,8 @@ impl CustomResolver<'_> {
         override_color: Option<&ColorEvalCtx>,
     ) -> Result<Option<CustomPropValue>, ResolveError> {
         let use_env_theme = !self.inherited.from_parent && self.env.theme_vars.get(id).is_some();
-        let can_inherit_virtual_root_sheet = def.is_none_or(|d| d.inherits)
-            || (explicit_inherit
-                && (!self.inherited.from_parent || !self.inherited.parent_has_grandparent));
+        let can_inherit_virtual_root_sheet =
+            def.is_none_or(|d| d.inherits) || (explicit_inherit && !self.inherited.from_parent);
         let sheet_raw = if !use_env_theme
             && self.env.theme_vars.get(id).is_none()
             && can_inherit_virtual_root_sheet
@@ -504,6 +503,9 @@ impl CustomResolver<'_> {
                     true,
                     false,
                 )?;
+                if failed && !self.winner_layers.contains_key(&id) {
+                    self.set_winner_trace(id, None, true);
+                }
                 if !failed
                     && (self.deferred_color_scheme.contains(&id)
                         || self.deferred_font_rel.contains(&id)

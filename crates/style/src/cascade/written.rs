@@ -319,8 +319,10 @@ pub struct LegacyCoexistence {
     pub border_styles_solid: [Option<bool>; 4],
     /// 逐边旧边框宽度 `[top, right, bottom, left]`（仅实际声明该边或全边宽度的边为 `Some`）。
     pub border_widths: [Option<f32>; 4],
-    /// 旧 `OutlineWidth` 胜出宽度（仅当旧 `OutlineWidth` 胜出时为 `Some`，隐含 `outline-style: solid`）。
+    /// 旧 `OutlineWidth` 胜出宽度（仅当旧 `OutlineWidth` 胜出且解析成功时为 `Some`，隐含 `outline-style: solid`）。
     pub outline_width: Option<f32>,
+    /// 旧 `OutlineWidth` 是否激活并隐含 `outline-style: solid`（当旧宽度因缺失令牌延后但被级联覆盖时保持可见）。
+    pub outline_style_solid: bool,
     /// 旧 `Container` 胜出容器类型（位于 `Origin::Utilities` 底部，与 `Components`/`Utilities` `container-type` 单源决胜）。
     pub container_type: Option<ContainerTypeVal>,
     /// 本元素处于旧 `StyleList` 孤立通道（未挂载新引擎规则表或原始 CSS `style="..."`）时置为 `true`，
@@ -337,6 +339,7 @@ impl LegacyCoexistence {
         border_styles_solid: [None; 4],
         border_widths: [None; 4],
         outline_width: None,
+        outline_style_solid: false,
         container_type: None,
         isolate_typed_inline: false,
     };
@@ -360,6 +363,7 @@ impl LegacyCoexistence {
             || self.border_widths[2].is_some()
             || self.border_widths[3].is_some()
             || self.outline_width.is_some()
+            || self.outline_style_solid
             || self.container_type.is_some()
     }
 }
@@ -496,13 +500,15 @@ pub(crate) fn inject_legacy_coexistence(
             );
         }
     }
-    if let Some(ow) = legacy.outline_width
-        && ow.is_finite()
-    {
+    if legacy.outline_style_solid || legacy.outline_width.is_some_and(f32::is_finite) {
         push(
             StandardProperty::OutlineStyle,
             CssValue::Ident("solid".to_owned()),
         );
+    }
+    if let Some(ow) = legacy.outline_width
+        && ow.is_finite()
+    {
         push(
             StandardProperty::OutlineWidth,
             CssValue::Dimension {

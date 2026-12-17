@@ -5140,5 +5140,134 @@ fn incomplete_custom_theme_reports_missing_style_token_for_new_engine_classes() 
             &InteractionPaths::default(),
         )
         .expect("overriding both row-gap and column-gap must suppress legacy gap-4 missing token");
+
+        // 6g. 延后的旧边框/轮廓宽度缺失令牌被级联宽度覆写时，必须保留隐含实线样式，不得归零为 0px；
+        //     `transition-fast` 仅需 `transition-duration` + `transition-timing-function` 即完全覆写。
+        {
+            use zenui::style::token::BorderWidthToken;
+
+            let mut no_thick_theme = Theme::empty();
+            for descriptor in ColorToken::tokens() {
+                no_thick_theme
+                    .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+                    .expect("set color");
+            }
+            no_thick_theme
+                .set(
+                    TokenId::BorderWidth(BorderWidthToken::Thin),
+                    TokenValue::BorderWidth(1),
+                )
+                .expect("set thin");
+            let no_thick_env = SceneEnv::default().with_theme(no_thick_theme);
+
+            let legacy_border2 = ClassList::from_vec(
+                zenui::style::parse_class_literal("border-2").expect("legacy border-2"),
+            );
+            let mut app = Runtime::new();
+            app.mount(move || {
+                view! {
+                    <view aria:label="b_ov" class={legacy_border2.clone()} style="border-width: 1px" />
+                }
+            })
+            .expect("mount");
+            let snap = app.presentation().expect("snap");
+            let scene = Scene::build_with(
+                &snap,
+                vp(400.0, 300.0),
+                &no_thick_env,
+                &InteractionPaths::default(),
+            )
+            .expect("border-width: 1px must supersede missing border-2 and keep solid border");
+            let id = snap.find_label("b_ov").unwrap().id();
+            assert_eq!(
+                scene.node(id).unwrap().resolved_style().border_width(),
+                Some(1.0)
+            );
+
+            let legacy_border_mix = ClassList::from_vec(
+                zenui::style::parse_class_literal("border-2 border-t")
+                    .expect("legacy border-2 border-t"),
+            );
+            let mut app = Runtime::new();
+            app.mount(move || {
+                view! {
+                    <view aria:label="b_mix" class={legacy_border_mix.clone()} style="border-width: 4px" />
+                }
+            })
+            .expect("mount");
+            let snap = app.presentation().expect("snap");
+            let scene = Scene::build_with(
+                &snap,
+                vp(400.0, 300.0),
+                &no_thick_env,
+                &InteractionPaths::default(),
+            )
+            .expect("border-width: 4px over border-2 + border-t must stay symmetric");
+            let id = snap.find_label("b_mix").unwrap().id();
+            assert_eq!(
+                scene.node(id).unwrap().resolved_style().border_width(),
+                Some(4.0)
+            );
+
+            let legacy_outline2 = ClassList::from_vec(
+                zenui::style::parse_class_literal("outline-2").expect("legacy outline-2"),
+            );
+            let mut app = Runtime::new();
+            app.mount(move || {
+                view! {
+                    <view aria:label="o_ov" class={legacy_outline2.clone()} style="outline-width: 1px" />
+                }
+            })
+            .expect("mount");
+            let snap = app.presentation().expect("snap");
+            let scene = Scene::build_with(
+                &snap,
+                vp(400.0, 300.0),
+                &no_thick_env,
+                &InteractionPaths::default(),
+            )
+            .expect("outline-width: 1px must supersede missing outline-2 and keep solid outline");
+            let id = snap.find_label("o_ov").unwrap().id();
+            assert_eq!(
+                scene.node(id).unwrap().resolved_style().outline_width(),
+                1.0
+            );
+
+            let legacy_tr = ClassList::from_vec(
+                zenui::style::parse_class_literal("transition-fast")
+                    .expect("legacy transition-fast"),
+            );
+            let mut app = Runtime::new();
+            app.mount(move || {
+                view! {
+                    <view
+                        aria:label="tr_ov"
+                        class={legacy_tr.clone()}
+                        style="transition-duration: 100ms; transition-timing-function: ease"
+                    />
+                }
+            })
+            .expect("mount");
+            let snap = app.presentation().expect("snap");
+            let scene = Scene::build_with(
+                &snap,
+                vp(400.0, 300.0),
+                &no_thick_env,
+                &InteractionPaths::default(),
+            )
+            .expect(
+                "transition-duration + transition-timing-function must supersede transition-fast",
+            );
+            let id = snap.find_label("tr_ov").unwrap().id();
+            assert_eq!(
+                scene
+                    .node(id)
+                    .unwrap()
+                    .resolved_style()
+                    .transition()
+                    .map(|t| t.duration_millis()),
+                Some(100)
+            );
+        }
     }
 }
