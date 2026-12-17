@@ -298,9 +298,7 @@ fn overlay_layout(
             DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
             DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
             DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
-            DisplayVal::Block | DisplayVal::Inline | DisplayVal::InlineBlock | _ => {
-                TaffyDisplay::Block
-            }
+            _ => TaffyDisplay::Block,
         };
         if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
             && !out.written.contains(StandardProperty::FlexDirection)

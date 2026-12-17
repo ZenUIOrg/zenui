@@ -191,6 +191,7 @@ pub struct ResolveOutput {
 }
 
 impl ResolveOutput {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         style: ComputedStyle,
         written: WrittenProperties,
