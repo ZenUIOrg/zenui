@@ -263,7 +263,6 @@ impl RetainedLayout {
         let Some(meta) = self.meta.get(&node) else {
             return Ok(None);
         };
-        let top_level = self.tree.parent(node) == Some(self.root);
         let parent_computed = index
             .parent(element.key())
             .and_then(|pk| self.cascade.computed(pk));
@@ -273,7 +272,6 @@ impl RetainedLayout {
             env,
             paths,
             element,
-            top_level,
             context,
             &self.cascade,
             cascade_env,
@@ -282,6 +280,7 @@ impl RetainedLayout {
             dep_recorder.as_mut(),
         )?;
         let stable = meta.style.as_ref() == Some(&fresh.style)
+            && meta.order == fresh.order
             && meta.resolved == Some(fresh.resolved)
             && meta.cascade_transform == fresh.cascade_transform
             && meta.cursor == fresh.cursor

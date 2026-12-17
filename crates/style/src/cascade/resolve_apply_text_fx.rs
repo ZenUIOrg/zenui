@@ -83,9 +83,7 @@ pub(crate) fn apply_typography_and_effects(
                     continue;
                 }
                 let is_quoted = matches!(item, CssValue::String(_));
-                if !is_quoted
-                    && let Some(generic) = GenericFontFamily::from_css_keyword(&fam)
-                {
+                if !is_quoted && let Some(generic) = GenericFontFamily::from_css_keyword(&fam) {
                     entries.push(OwnedFontFamilyItem::Generic(generic));
                     continue;
                 }
@@ -1420,39 +1418,39 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::MaskRepeat => {
-            let Some((_, txt)) = eval_background_repeat_list(value) else {
+            let Some((_, css_text)) = eval_background_repeat_list(value) else {
                 return Ok(None);
             };
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text,
             }
         }
         P::ScrollbarGutter => {
-            let Some(txt) = eval_scrollbar_gutter(value) else {
+            let Some(css_text) = eval_scrollbar_gutter(value) else {
                 return Ok(None);
             };
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text,
             }
         }
         P::Perspective => {
-            let Some(txt) = eval_perspective_value(value, calc_ctx) else {
+            let Some(css_text) = eval_perspective_value(value, calc_ctx) else {
                 return Ok(None);
             };
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text,
             }
         }
         P::PerspectiveOrigin => {
-            let Some(txt) = eval_object_position_value(value, calc_ctx) else {
+            let Some(css_text) = eval_object_position_value(value, calc_ctx) else {
                 return Ok(None);
             };
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text,
             }
         }
         P::Appearance
@@ -1491,10 +1489,9 @@ pub(crate) fn apply_typography_and_effects(
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
                 return Ok(None);
             }
-            let txt = format_value_with_lengths(value, calc_ctx);
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: format_value_with_lengths(value, calc_ctx),
             }
         }
     };

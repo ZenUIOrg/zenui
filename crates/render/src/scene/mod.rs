@@ -21,6 +21,7 @@ mod cascade_invalidation;
 mod cascade_tree;
 mod conditions;
 mod damage;
+mod defaults;
 mod error;
 mod hover_stability;
 mod interaction;
@@ -1284,6 +1285,9 @@ impl Scene {
     /// 锚点是否仍在自己的有效视口内，不是通用像素可见性 API。
     pub fn anchor_visibility(&self, anchor: NodeId) -> AnchorVisibility {
         if let Some(element) = self.node(anchor) {
+            if !element.resolved_style().is_css_visible() {
+                return AnchorVisibility::Hidden;
+            }
             return if compute_anchor_visible(element.rect(), element.clip()) {
                 AnchorVisibility::Visible
             } else {

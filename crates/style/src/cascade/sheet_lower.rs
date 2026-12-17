@@ -1192,6 +1192,10 @@ impl LoweredStaged {
                 layer: None,
             })
             .collect();
+        let targets_descendants = rules.iter().any(|rule| {
+            !rule.match_subject_directly
+                && super::selector_list_targets_descendants(&rule.selector, rule.label.as_deref())
+        });
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
@@ -1203,6 +1207,7 @@ impl LoweredStaged {
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
                 theme_defaults: Arc::from([]),
                 deps,
+                targets_descendants,
             }),
         })
     }

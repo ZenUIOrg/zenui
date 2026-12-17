@@ -13,11 +13,12 @@ use parley::layout::ContentWidths;
 use parley::layout::PositionedLayoutItem;
 use parley::{
     Affinity, Alignment, AlignmentOptions, Cursor, DictionaryProvider, FontContext, FontFamily,
-    FontFamilyName, Layout, LayoutContext, OverflowWrap as ParleyOverflowWrap, Selection,
-    StyleProperty, TextWrapMode as ParleyWrapMode, WordBreak as ParleyWordBreak,
+    FontFamilyName, GenericFamily, Layout, LayoutContext, OverflowWrap as ParleyOverflowWrap,
+    Selection, StyleProperty, TextWrapMode as ParleyWrapMode, WordBreak as ParleyWordBreak,
 };
 use taffy::prelude::{AvailableSpace, Size as TaffySize};
 
+use zenui_style::cascade::{FontFamilyId, FontFamilyItem, GenericFontFamily};
 use zenui_style::{
     LetterSpacing as StyleLetterSpacing, OverflowWrap, TextAlign, TextDecoration, TextOverflow,
     TextWrapMode, WordBreak,
@@ -27,11 +28,11 @@ use crate::assets::{TextAssetError, TextAssets};
 use crate::layout::geometry::{Point, Rect};
 use crate::scene::{PositionedGlyph, TextRun};
 
-/// 正文与控件的默认字号；所有几何使用逻辑像素。
-pub(crate) const FONT_SIZE: f32 = 14.0;
+/// 正文与控件的默认字号（ADR-0075：默认 `16pt`）；所有几何使用逻辑像素。
+pub(crate) const FONT_SIZE: f32 = 16.0;
 /// 未声明字重时的默认值。
 pub(crate) const FONT_WEIGHT: u16 = 400;
-const LINE_HEIGHT: f32 = 1.35;
+const LINE_HEIGHT: f32 = 1.5;
 
 /// 一次整形使用的全部排版输入。
 ///
@@ -60,6 +61,8 @@ pub(crate) struct TextStyle {
     pub(crate) line_clamp: Option<u16>,
     /// 溢出收尾方式。
     pub(crate) text_overflow: TextOverflow,
+    /// 驻留字体族回退链句柄（`FontFamilyId::DEFAULT_SANS` 表示沿用默认/资产主家族）。
+    pub(crate) font_family: FontFamilyId,
 }
 
 impl TextStyle {
@@ -75,6 +78,7 @@ impl TextStyle {
         overflow_wrap: OverflowWrap::Normal,
         line_clamp: None,
         text_overflow: TextOverflow::Clip,
+        font_family: FontFamilyId::DEFAULT_SANS,
     };
 
     /// 生效的行数上限：显式 `line-clamp`，或 `truncate` 的“不换行 + 省略号”。
@@ -130,6 +134,30 @@ fn parley_overflow_wrap(overflow_wrap: OverflowWrap) -> ParleyOverflowWrap {
     }
 }
 
+fn parley_font_families(id: FontFamilyId) -> Vec<FontFamilyName<'static>> {
+    id.families()
+        .iter()
+        .map(|item| match *item {
+            FontFamilyItem::Named(name) => FontFamilyName::Named(Cow::Borrowed(name)),
+            FontFamilyItem::Generic(generic) => FontFamilyName::Generic(match generic {
+                GenericFontFamily::Serif => GenericFamily::Serif,
+                GenericFontFamily::SansSerif => GenericFamily::SansSerif,
+                GenericFontFamily::Monospace => GenericFamily::Monospace,
+                GenericFontFamily::Cursive => GenericFamily::Cursive,
+                GenericFontFamily::Fantasy => GenericFamily::Fantasy,
+                GenericFontFamily::SystemUi => GenericFamily::SystemUi,
+                GenericFontFamily::UiSerif => GenericFamily::UiSerif,
+                GenericFontFamily::UiSansSerif => GenericFamily::UiSansSerif,
+                GenericFontFamily::UiMonospace => GenericFamily::UiMonospace,
+                GenericFontFamily::UiRounded => GenericFamily::UiRounded,
+                GenericFontFamily::Emoji => GenericFamily::Emoji,
+                GenericFontFamily::Math => GenericFamily::Math,
+                GenericFontFamily::FangSong => GenericFamily::FangSong,
+            }),
+        })
+        .collect()
+}
+
 /// Taffy 文本 leaf 的测量上下文：文本内容与整形样式。
 #[derive(Clone)]
 pub(crate) struct TextContext {
@@ -180,6 +208,10 @@ pub(crate) struct TextShaper {
     layouts: LayoutContext<()>,
     /// 配置资产时的家族列表；`None` 表示沿用集合的默认家族。
     family: Option<Vec<FontFamilyName<'static>>>,
+    /// 通过 `TextAssets` 显式登记的字体族白名单；`None` 表示未配置资产（沿用系统集合）。
+    registered_fonts: Option<Arc<[String]>>,
+    /// 逐 `FontFamilyId` 缓存的 Parley 家族列表（从结构化 `FontFamilyId::families()` 零解析投影）。
+    family_lists: HashMap<FontFamilyId, Vec<FontFamilyName<'static>>>,
     /// 应用提供的分词语料；`None` 表示使用编译进二进制的词典。
     dictionary: Option<Arc<dyn DictionaryProvider>>,
     /// 未断行 layout 与内容宽度；键包含文本、字号与字重。
@@ -209,6 +241,7 @@ struct TextKey {
     overflow_wrap: OverflowWrap,
     text_overflow: TextOverflow,
     line_clamp: Option<u16>,
+    font_family: FontFamilyId,
 }
 
 impl TextKey {
@@ -226,6 +259,7 @@ impl TextKey {
             overflow_wrap: style.overflow_wrap,
             text_overflow: style.text_overflow,
             line_clamp: style.line_clamp,
+            font_family: style.font_family,
         }
     }
 }
@@ -474,7 +508,7 @@ const MEASURE_LIMIT: usize = 65536;
 
 impl TextShaper {
     pub(crate) fn new() -> Self {
-        Self::from_fonts(FontContext::new(), None, None)
+        Self::from_fonts(FontContext::new(), None, None, None)
     }
 
     /// 注册并校验应用资产；失败发生在构造期，不会推迟到绘制。
@@ -483,19 +517,28 @@ impl TextShaper {
         Ok(Self::from_fonts(
             fonts.context,
             Some(fonts.families),
+            Some(fonts.registered_families),
             fonts.dictionary,
         ))
+    }
+
+    /// 返回通过 `TextAssets` 注册的字体族白名单（未配置资产时为 `None`）。
+    pub(crate) fn registered_fonts(&self) -> Option<Arc<[String]>> {
+        self.registered_fonts.as_ref().map(Arc::clone)
     }
 
     fn from_fonts(
         fonts: FontContext,
         family: Option<Vec<FontFamilyName<'static>>>,
+        registered_fonts: Option<Arc<[String]>>,
         dictionary: Option<Arc<dyn DictionaryProvider>>,
     ) -> Self {
         Self {
             fonts,
             layouts: LayoutContext::new(),
             family,
+            registered_fonts,
+            family_lists: HashMap::new(),
             dictionary,
             metrics: HashMap::new(),
             shaped: HashMap::new(),
@@ -508,11 +551,22 @@ impl TextShaper {
             fonts,
             layouts,
             family,
+            family_lists,
             dictionary,
             ..
         } = self;
+        let explicit_family = (style.font_family != FontFamilyId::DEFAULT_SANS).then(|| {
+            family_lists
+                .entry(style.font_family)
+                .or_insert_with(|| parley_font_families(style.font_family))
+                .as_slice()
+        });
         let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
-        if let Some(family) = family {
+        if let Some(list) = explicit_family
+            && !list.is_empty()
+        {
+            builder.push_default(FontFamily::List(Cow::Borrowed(list)));
+        } else if let Some(family) = family {
             builder.push_default(FontFamily::List(Cow::Borrowed(family.as_slice())));
         }
         if let Some(dictionary) = dictionary.as_deref() {
@@ -830,13 +884,13 @@ mod tests {
             "hello",
             100.0,
             TextStyle {
-                size: 16.0,
+                size: 18.0,
                 ..TextStyle::DEFAULT
             },
         );
         assert_eq!(shaper.shaped.len(), 3, "a different style is a new entry");
 
-        // 新增排版属性都进入缓存身份：装饰、字距、断行、换行与行数限制。
+        // 新增排版属性都进入缓存身份：装饰、字距、断行、换行、行数限制与字体族。
         for (index, style) in [
             TextStyle {
                 decoration: TextDecoration::Underline,
@@ -856,6 +910,10 @@ mod tests {
             },
             TextStyle {
                 line_clamp: Some(2),
+                ..TextStyle::DEFAULT
+            },
+            TextStyle {
+                font_family: FontFamilyId::try_intern("monospace").expect("mono"),
                 ..TextStyle::DEFAULT
             },
         ]

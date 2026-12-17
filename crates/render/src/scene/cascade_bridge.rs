@@ -26,7 +26,7 @@ use zenui_style::cascade::{
     TransitionEasing, TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
 };
 use zenui_style::{
-    BorderStyle, Color, ContainerType, Cursor, LetterSpacing, LoopAnimation, ObjectFit,
+    BorderStyle, Color, ContainerType, Cursor, Direction, LetterSpacing, LoopAnimation, ObjectFit,
     OverflowWrap, PaintTransform, Property, TextAlign, TextDecoration, TextOverflow, TextWrapMode,
     WordBreak,
 };
@@ -36,15 +36,19 @@ use crate::layout::calc_tree::CalcArena;
 
 use super::cascade_bridge_conv::{
     align_content_to_taffy, align_items_to_taffy, align_self_to_taffy, align_x_from_lp,
-    align_y_from_lp, append_legacy_transform_ops, cursor_to_zenui, grid_entry_to_taffy,
-    grid_line_to_taffy, grid_track_size_to_taffy, justify_content_to_taffy, justify_items_to_taffy,
-    justify_self_to_taffy, lp_to_taffy, lpa_to_taffy, overflow_to_zenui, size_to_lpa,
-    size_to_taffy, try_pack_legacy_transform,
+    align_y_from_lp, append_legacy_transform_ops, box_sizing_to_taffy, clear_to_taffy,
+    cursor_to_zenui, float_to_taffy, grid_areas_to_taffy, grid_entry_to_taffy,
+    grid_line_names_to_taffy, grid_line_to_taffy, grid_track_size_to_taffy,
+    justify_content_to_taffy, justify_items_to_taffy, justify_self_to_taffy,
+    legacy_property_superseded_by_cascade, lp_to_taffy, lpa_to_taffy, overflow_to_zenui,
+    size_to_lpa, size_to_taffy, try_pack_legacy_transform,
 };
 
 use super::cascade_tree::RetainedCascadeTree;
+use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::motion::CascadeTransform;
 use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
+use super::style_interp::physical_text_align;
 
 /// 一次级联求值并叠加到 `(Style, ResolvedStyle, Cursor)` 的输出。
 pub(super) struct CascadeOverlayResult {
@@ -60,6 +64,8 @@ pub(super) struct CascadeOverlayResult {
     pub(super) reverted_utilities_or_above: WrittenProperties,
     /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
+    /// 本元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
+    pub(super) order: i32,
 }
 
 /// 若级联树处于激活状态，为该元素运行 [`Resolve::run_with_coexistence_and_deps`] 并叠加到布局/绘制样式上。
@@ -70,6 +76,7 @@ pub(super) fn apply_cascade_overlay(
     element: &SnapshotElement,
     parent_computed: Option<&ComputedStyle>,
     has_intrinsic_border: bool,
+    intrinsic_aspect_ratio: Option<f32>,
     legacy_winners: LegacyWinners,
     mut legacy_coexistence: LegacyCoexistence,
     legacy_missing_tokens: Vec<(Property, SceneError)>,
@@ -91,28 +98,22 @@ pub(super) fn apply_cascade_overlay(
         }
         return Ok(None);
     };
-    let mut inherited = match parent_computed {
+    let inherited = match parent_computed {
         Some(parent) => Inherited::from_parent(parent),
         None => Inherited::root(cascade_env),
     };
-    // 若祖先级联未显式写入 `font-size`，`em` 基准沿用 S01 默认未声明字号（14pt × text_scale）；
-    // 本元素自身的旧 `text-*` 字号通过 `legacy_coexistence` 作为 `Origin::Utilities` 候选参与决胜，
-    // 既避免误把本元素自身旧字号当父级 `font-size: 2em` 基准，又让同元素 `width: 2em` 消费真实胜出字号。
-    if !inherited
-        .written_inherited()
-        .contains(StandardProperty::FontSize)
-    {
-        let default_px = f64::from(ResolvedStyle::initial().font_size())
-            * f64::from(cascade_env.text_scale.to_f32());
-        inherited.font_size = zenui_style::cascade::FixedPx::from_f64_px(default_px);
-    }
     let mut input = ResolveInput::new(
         element.style_set(),
         &facts,
         &inherited,
         cascade_env,
         ThemeGeneration::new(0),
-    );
+    )
+    .with_default_sheets(
+        Some(preflight_base_sheet()),
+        Some(intrinsic_components_sheet()),
+    )
+    .with_ancestor_utilities(cascade.ancestor_utilities(element.key()));
     if let Some(parent) = parent_computed {
         input = input.with_parent_style(parent);
     }
@@ -141,6 +142,10 @@ pub(super) fn apply_cascade_overlay(
                 }
             }
         }
+        ResolveError::UnknownFontFamily { family } => SceneError::UnknownFontFamily {
+            node: element.id(),
+            family,
+        },
         other => SceneError::Layout {
             message: format!("style cascade failed for node {:?}: {other}", element.id()),
         },
@@ -155,16 +160,20 @@ pub(super) fn apply_cascade_overlay(
     }
 
     let mut cascade_transform = None;
+    let mut order = 0;
     if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
-        cascade_transform = overlay_computed_style(
+        let (tr, ord) = overlay_computed_style(
             &out,
             has_intrinsic_border,
+            intrinsic_aspect_ratio,
             legacy_winners,
             calcs,
             style,
             resolved,
             declared_cursor,
         );
+        cascade_transform = tr;
+        order = ord;
     }
     let written = out.written;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
@@ -177,89 +186,8 @@ pub(super) fn apply_cascade_overlay(
         written,
         reverted_utilities_or_above,
         cascade_transform,
+        order,
     }))
-}
-
-/// 判断旧 `StyleList` 中因缺失主题令牌而延后的属性是否已被级联 `utilities` 以上写入或回退完全覆盖。
-fn legacy_property_superseded_by_cascade(prop: Property, out: &ResolveOutput) -> bool {
-    let targets: &[StandardProperty] = match prop {
-        Property::PaddingX => &[
-            StandardProperty::PaddingLeft,
-            StandardProperty::PaddingRight,
-        ],
-        Property::PaddingY => &[
-            StandardProperty::PaddingTop,
-            StandardProperty::PaddingBottom,
-        ],
-        Property::PaddingTop => &[StandardProperty::PaddingTop],
-        Property::PaddingRight => &[StandardProperty::PaddingRight],
-        Property::PaddingBottom => &[StandardProperty::PaddingBottom],
-        Property::PaddingLeft => &[StandardProperty::PaddingLeft],
-        Property::Gap => &[StandardProperty::RowGap, StandardProperty::ColumnGap],
-        Property::RowGap => &[StandardProperty::RowGap],
-        Property::ColumnGap => &[StandardProperty::ColumnGap],
-        Property::Width => &[StandardProperty::Width],
-        Property::Height => &[StandardProperty::Height],
-        Property::MinWidth => &[StandardProperty::MinWidth],
-        Property::MinHeight => &[StandardProperty::MinHeight],
-        Property::MaxWidth => &[StandardProperty::MaxWidth],
-        Property::MaxHeight => &[StandardProperty::MaxHeight],
-        Property::InsetTop => &[StandardProperty::Top],
-        Property::InsetRight => &[StandardProperty::Right],
-        Property::InsetBottom => &[StandardProperty::Bottom],
-        Property::InsetLeft => &[StandardProperty::Left],
-        Property::GridTemplateColumns => &[StandardProperty::GridTemplateColumns],
-        Property::GridTemplateRows => &[StandardProperty::GridTemplateRows],
-        Property::GridAutoColumns => &[StandardProperty::GridAutoColumns],
-        Property::GridAutoRows => &[StandardProperty::GridAutoRows],
-        Property::Radius => &[
-            StandardProperty::BorderTopLeftRadius,
-            StandardProperty::BorderTopRightRadius,
-            StandardProperty::BorderBottomRightRadius,
-            StandardProperty::BorderBottomLeftRadius,
-        ],
-        Property::ZIndex => &[StandardProperty::ZIndex],
-        Property::ScrollbarWidth => &[StandardProperty::ScrollbarWidth],
-        Property::FontSize => &[StandardProperty::FontSize],
-        Property::FontWeight => &[StandardProperty::FontWeight],
-        Property::LineHeight => &[StandardProperty::LineHeight],
-        Property::LetterSpacing => &[StandardProperty::LetterSpacing],
-        Property::BorderWidth => &[
-            StandardProperty::BorderTopWidth,
-            StandardProperty::BorderRightWidth,
-            StandardProperty::BorderBottomWidth,
-            StandardProperty::BorderLeftWidth,
-        ],
-        Property::BorderTop => &[StandardProperty::BorderTopWidth],
-        Property::BorderRight => &[StandardProperty::BorderRightWidth],
-        Property::BorderBottom => &[StandardProperty::BorderBottomWidth],
-        Property::BorderLeft => &[StandardProperty::BorderLeftWidth],
-        Property::IconStroke => &[StandardProperty::StrokeWidth],
-        Property::OutlineWidth => &[StandardProperty::OutlineWidth],
-        Property::OutlineOffset => &[StandardProperty::OutlineOffset],
-        Property::Background => &[StandardProperty::BackgroundColor],
-        Property::TextColor => &[StandardProperty::Color],
-        Property::BorderColor => &[
-            StandardProperty::BorderTopColor,
-            StandardProperty::BorderRightColor,
-            StandardProperty::BorderBottomColor,
-            StandardProperty::BorderLeftColor,
-        ],
-        Property::OutlineColor => &[StandardProperty::OutlineColor],
-        Property::Shadow => &[StandardProperty::BoxShadow],
-        Property::Opacity => &[StandardProperty::Opacity],
-        Property::Transform => &[StandardProperty::Transform],
-        Property::Transition => &[
-            StandardProperty::TransitionDuration,
-            StandardProperty::TransitionTimingFunction,
-        ],
-        _ => &[],
-    };
-    !targets.is_empty()
-        && targets.iter().all(|&sp| {
-            out.written_utilities_or_above.contains(sp)
-                || out.reverted_utilities_or_above.contains(sp)
-        })
 }
 
 /// 判断属性 `prop` 是否应写入本次叠加（严格对齐 ADR-0074 `base < components < utilities < inline`）：
@@ -288,18 +216,27 @@ fn should_apply(
     out.written_utilities_or_above.contains(prop)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overlay_computed_style(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
+    intrinsic_aspect_ratio: Option<f32>,
     legacy_winners: LegacyWinners,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     declared_cursor: &mut Option<Cursor>,
-) -> Option<CascadeTransform> {
+) -> (Option<CascadeTransform>, i32) {
     let computed = &out.style;
 
-    overlay_layout(out, legacy_winners, calcs, style);
+    let order = overlay_layout(
+        out,
+        intrinsic_aspect_ratio,
+        legacy_winners,
+        calcs,
+        style,
+        resolved,
+    );
     overlay_borders_and_paint(out, has_intrinsic_border, legacy_winners, style, resolved);
     overlay_typography(out, legacy_winners, resolved);
     let cascade_transform =
@@ -318,22 +255,37 @@ fn overlay_computed_style(
             ContainerTypeVal::Size => Some(ContainerType::Size),
         };
     }
-    cascade_transform
+    (cascade_transform, order)
 }
 
 fn overlay_layout(
     out: &ResolveOutput,
+    intrinsic_aspect_ratio: Option<f32>,
     legacy_winners: LegacyWinners,
     calcs: &mut CalcArena,
     style: &mut Style,
-) {
+    resolved: &mut ResolvedStyle,
+) -> i32 {
     let l = &out.style.layout;
+    let dir = out.style.props.direction;
 
     if should_apply(out, StandardProperty::Direction, legacy_winners, &[]) {
-        style.direction = match out.style.props.direction {
-            CascadeDirection::Ltr => TaffyDirection::Ltr,
-            CascadeDirection::Rtl => TaffyDirection::Rtl,
-        };
+        match dir {
+            CascadeDirection::Ltr => {
+                style.direction = TaffyDirection::Ltr;
+                resolved.direction = Direction::Ltr;
+            }
+            CascadeDirection::Rtl => {
+                style.direction = TaffyDirection::Rtl;
+                resolved.direction = Direction::Rtl;
+            }
+        }
+    }
+    if should_apply(out, StandardProperty::BoxSizing, legacy_winners, &[]) {
+        style.box_sizing = box_sizing_to_taffy(l.box_sizing);
+    }
+    if should_apply(out, StandardProperty::Visibility, legacy_winners, &[]) {
+        resolved.visibility = l.visibility;
     }
     if should_apply(
         out,
@@ -343,15 +295,13 @@ fn overlay_layout(
     ) {
         style.display = match l.display {
             DisplayVal::None => TaffyDisplay::None,
-            // S01 尚未切换 CSS `block`/`inline` 盒模型默认；`display: var(--missing)` 等 IACVT
-            // 回退至 `DisplayVal::Inline` 时回落到 S01 默认 `Flex`，避免静默泄露 S02 `Block`。
-            DisplayVal::Flex | DisplayVal::InlineFlex | DisplayVal::Inline => TaffyDisplay::Flex,
+            DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
             DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
             DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
-            _ => TaffyDisplay::Block,
+            DisplayVal::Block | DisplayVal::Inline | DisplayVal::InlineBlock | _ => {
+                TaffyDisplay::Block
+            }
         };
-        // `display: flex` 在 CSS 中默认主轴为 `row`；S01 intrinsic `view` 基底是 `column`，
-        // 当作者显式声明 `display: flex` 且级联与激活的旧声明均未指定 `flex-direction` 时恢复 `row`。
         if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
             && !out.written.contains(StandardProperty::FlexDirection)
             && !legacy_winners.contains(Property::FlexDirection)
@@ -366,10 +316,17 @@ fn overlay_layout(
         &[Property::Position],
     ) {
         style.position = match l.position {
-            PositionVal::Absolute | PositionVal::Fixed => TaffyPosition::Absolute,
+            PositionVal::Fixed => TaffyPosition::Fixed,
+            PositionVal::Absolute => TaffyPosition::Absolute,
             PositionVal::Relative | PositionVal::Sticky => TaffyPosition::Relative,
             PositionVal::Static => TaffyPosition::Static,
         };
+    }
+    if should_apply(out, StandardProperty::Float, legacy_winners, &[]) {
+        style.float = float_to_taffy(l.float, dir);
+    }
+    if should_apply(out, StandardProperty::Clear, legacy_winners, &[]) {
+        style.clear = clear_to_taffy(l.clear, dir);
     }
     if should_apply(
         out,
@@ -459,10 +416,14 @@ fn overlay_layout(
     ) {
         style.aspect_ratio = match l.aspect_ratio {
             AspectRatioVal::Auto => None,
-            AspectRatioVal::Ratio(n, d) | AspectRatioVal::AutoRatio(n, d) => {
+            AspectRatioVal::Ratio(n, d) => {
                 let denom = d.to_f32();
                 (denom > 0.0).then_some(n.to_f32() / denom)
             }
+            AspectRatioVal::AutoRatio(n, d) => intrinsic_aspect_ratio.or_else(|| {
+                let denom = d.to_f32();
+                (denom > 0.0).then_some(n.to_f32() / denom)
+            }),
         };
     }
     if should_apply(
@@ -636,6 +597,10 @@ fn overlay_layout(
                     .collect()
             })
             .unwrap_or_default();
+        style.grid_template_column_names = grid
+            .and_then(|g| g.template_column_names_typed.as_ref())
+            .map(grid_line_names_to_taffy)
+            .unwrap_or_default();
     }
     if should_apply(
         out,
@@ -652,6 +617,20 @@ fn overlay_layout(
                     .collect()
             })
             .unwrap_or_default();
+        style.grid_template_row_names = grid
+            .and_then(|g| g.template_row_names_typed.as_ref())
+            .map(grid_line_names_to_taffy)
+            .unwrap_or_default();
+    }
+    if should_apply(
+        out,
+        StandardProperty::GridTemplateAreas,
+        legacy_winners,
+        &[],
+    ) {
+        style.grid_template_areas = grid
+            .and_then(|g| g.template_areas_typed.as_deref())
+            .map(grid_areas_to_taffy);
     }
     if should_apply(
         out,
@@ -685,6 +664,7 @@ fn overlay_layout(
             })
             .unwrap_or_default();
     }
+    let default_line = GridLinePlacement::Auto;
     if should_apply(
         out,
         StandardProperty::GridColumnStart,
@@ -692,7 +672,7 @@ fn overlay_layout(
         &[Property::GridColumn],
     ) {
         style.grid_column.start =
-            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_start_typed));
+            grid_line_to_taffy(grid.map_or(&default_line, |g| &g.column_start_typed));
     }
     if should_apply(
         out,
@@ -701,7 +681,7 @@ fn overlay_layout(
         &[Property::GridColumn],
     ) {
         style.grid_column.end =
-            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.column_end_typed));
+            grid_line_to_taffy(grid.map_or(&default_line, |g| &g.column_end_typed));
     }
     if should_apply(
         out,
@@ -710,7 +690,7 @@ fn overlay_layout(
         &[Property::GridRow],
     ) {
         style.grid_row.start =
-            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_start_typed));
+            grid_line_to_taffy(grid.map_or(&default_line, |g| &g.row_start_typed));
     }
     if should_apply(
         out,
@@ -718,8 +698,12 @@ fn overlay_layout(
         legacy_winners,
         &[Property::GridRow],
     ) {
-        style.grid_row.end =
-            grid_line_to_taffy(grid.map_or(GridLinePlacement::Auto, |g| g.row_end_typed));
+        style.grid_row.end = grid_line_to_taffy(grid.map_or(&default_line, |g| &g.row_end_typed));
+    }
+    if should_apply(out, StandardProperty::Order, legacy_winners, &[]) {
+        l.order
+    } else {
+        0
     }
 }
 
@@ -902,6 +886,18 @@ fn overlay_borders_and_paint(
     // 显式边框色（旧类亦无显式 `BorderColor`）时，将计算出的 `currentColor` 落入 `border_color`，
     // 同时按 `paint_border` 规则计入内建控件默认 1px 边框，防止绘制层回落到旧默认 `palette.border`。
     let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
+    let any_author_border = [
+        (bt_w, StandardProperty::BorderTopWidth),
+        (br_w, StandardProperty::BorderRightWidth),
+        (bb_w, StandardProperty::BorderBottomWidth),
+        (bl_w, StandardProperty::BorderLeftWidth),
+        (bt_s, StandardProperty::BorderTopStyle),
+        (br_s, StandardProperty::BorderRightStyle),
+        (bb_s, StandardProperty::BorderBottomStyle),
+        (bl_s, StandardProperty::BorderLeftStyle),
+    ]
+    .into_iter()
+    .any(|(applied, prop)| applied && out.written_non_default.contains(prop));
     if !border_color_applied
         && !legacy_winners.contains(Property::BorderColor)
         && resolved.border_style != BorderStyle::None
@@ -909,7 +905,7 @@ fn overlay_borders_and_paint(
             .border_widths
             .iter()
             .any(|w| w.unwrap_or(default_border_w) > 0.0)
-        && (any_border_style || bt_w || br_w || bb_w || bl_w || color_applies)
+        && (any_author_border || color_applies)
     {
         resolved.border_color = Some(Color::Literal(p.border_color.top.0));
     }
@@ -1118,6 +1114,9 @@ fn overlay_typography(
     resolved: &mut ResolvedStyle,
 ) {
     let t = &out.style.text;
+    if should_apply(out, StandardProperty::FontFamily, legacy_winners, &[]) {
+        resolved.text.font_family = t.font_family;
+    }
     // `Resolve` 已将 `env.text_scale` 应用于 `font_size`，此处直接使用，绝不二次缩放。
     if should_apply(
         out,
@@ -1142,7 +1141,7 @@ fn overlay_typography(
         &[Property::LineHeight],
     ) {
         resolved.text.line_height = match t.line_height {
-            ComputedLineHeight::Normal => 1.35,
+            ComputedLineHeight::Normal => 1.5,
             ComputedLineHeight::Number(n) => n.to_f32().max(0.0),
             ComputedLineHeight::Px(px) => {
                 if resolved.text.size > 0.0 {
@@ -1207,6 +1206,10 @@ fn overlay_typography(
             TextAlignVal::Right => TextAlign::Right,
             TextAlignVal::Center => TextAlign::Center,
         };
+    } else if should_apply(out, StandardProperty::Direction, legacy_winners, &[])
+        && !legacy_winners.contains(Property::TextAlign)
+    {
+        resolved.text.align = physical_text_align(TextAlign::Start, resolved.direction);
     }
     if should_apply(
         out,

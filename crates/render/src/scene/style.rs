@@ -4,25 +4,21 @@ use std::collections::HashMap;
 
 use taffy::prelude::{
     AlignItems, AlignSelf as TaffyAlignSelf, Display as TaffyDisplay, FlexDirection, FlexWrap,
-    FromFr, FromLength, GridAutoFlow as TaffyGridAutoFlow, GridPlacement, JustifyContent, Line,
-    MaxTrackSizingFunction, MinTrackSizingFunction, Position as TaffyPosition, Style, TaffyAuto,
-    TaffyMaxContent, TaffyMinContent, TaffyZero, TrackSizingFunction, length, percent,
+    GridAutoFlow as TaffyGridAutoFlow, JustifyContent, Position as TaffyPosition, Style, length,
+    percent,
 };
-use taffy::style::{
-    Direction as TaffyDirection, GridTemplateComponent, GridTemplateRepetition,
-    LengthPercentageAuto, RepetitionCount,
-};
-use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
+use taffy::style::LengthPercentageAuto;
+use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
-    FixedPercent, FixedPx, LegacyCoexistence, LengthPercentage, TransitionEasing,
-    TransitionPropertyMask,
+    FixedPercent, FixedPx, FontFamilyId, LegacyCoexistence, LengthPercentage, TransitionEasing,
+    TransitionPropertyMask, VisibilityVal,
 };
 use zenui_style::theme::Theme;
-use zenui_style::token::{LineHeight, RadiusValue, TokenId, TokenValue};
+use zenui_style::token::{RadiusValue, TokenId, TokenValue};
 use zenui_style::{
     AlignSelf, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor, Direction,
-    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Layer,
-    Length, LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property,
+    Display, GridAutoFlow, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Layer, Length,
+    LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property,
     StyleDeclaration, StyleOrigin, StyleValue, TextAlign, TextDecoration, TextOverflow,
     TextWrapMode, WordBreak,
 };
@@ -30,10 +26,13 @@ use zenui_style::{
 use crate::SceneError;
 use crate::text;
 
-use super::Visual;
+pub(super) use super::style_interp::visual;
 pub(crate) use super::style_interp::{LegacyWinners, RadiusEndpoint, sample_cubic_bezier_f64};
 pub use super::style_interp::{PaintTransition, Shadow};
-use super::style_interp::{lerp, lerp_declared_color};
+use super::style_interp::{
+    grid_line, grid_template, lerp, lerp_declared_color, line_multiplier, physical_text_align,
+    taffy_direction, taffy_track,
+};
 
 /// 场景理解的 intrinsic；其他 tag 是显式错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +129,10 @@ pub struct ResolvedStyle {
     pub(super) loop_easing: Option<TransitionEasing>,
     /// 元素是否声明为尺寸条件的查询容器。
     pub(super) container: Option<ContainerType>,
+    /// CSS `visibility` 计算值；`Hidden` / `Collapse` 保留布局盒但跳过绘制、命中与 UIA。
+    pub(super) visibility: VisibilityVal,
+    /// 元素生效的书写方向（默认继承环境方向，可由 CSS `direction` 逐元素覆盖）。
+    pub(super) direction: Direction,
     pub(super) text: text::TextStyle,
 }
 
@@ -173,6 +176,8 @@ impl ResolvedStyle {
             loop_period_ms: None,
             loop_easing: None,
             container: None,
+            visibility: VisibilityVal::Visible,
+            direction: Direction::Ltr,
             text: text::TextStyle::DEFAULT,
         }
     }
@@ -490,27 +495,52 @@ impl ResolvedStyle {
         self.overflow_y
     }
 
-    /// 水平轴实际生效的溢出：另一个轴非 `visible` 时，`visible` 轴计算成
-    /// `auto`（与 CSS 的 visible→auto 规则一致），否则保持声明值。
+    /// 水平轴实际生效的溢出：遵循 CSS Overflow 3，另一轴为滚动容器
+    /// （`hidden` / `scroll` / `auto`）时 `visible` 计算为 `auto`、`clip` 计算为 `hidden`；
+    /// 另一轴为 `visible` 或 `clip` 时保持声明值。
     pub const fn effective_overflow_x(self) -> Overflow {
-        if matches!(self.overflow_x, Overflow::Visible)
-            && !matches!(self.overflow_y, Overflow::Visible)
-        {
-            Overflow::Auto
-        } else {
-            self.overflow_x
+        match (self.overflow_x, self.overflow_y) {
+            (Overflow::Visible, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
+                Overflow::Auto
+            }
+            (Overflow::Clip, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
+                Overflow::Hidden
+            }
+            (x, _) => x,
         }
     }
 
-    /// 垂直轴实际生效的溢出。
+    /// 垂直轴实际生效的溢出（与 [`Self::effective_overflow_x`] 对称）。
     pub const fn effective_overflow_y(self) -> Overflow {
-        if matches!(self.overflow_y, Overflow::Visible)
-            && !matches!(self.overflow_x, Overflow::Visible)
-        {
-            Overflow::Auto
-        } else {
-            self.overflow_y
+        match (self.overflow_y, self.overflow_x) {
+            (Overflow::Visible, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
+                Overflow::Auto
+            }
+            (Overflow::Clip, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
+                Overflow::Hidden
+            }
+            (y, _) => y,
         }
+    }
+
+    /// 元素的 CSS `visibility` 计算值。
+    pub const fn visibility(self) -> VisibilityVal {
+        self.visibility
+    }
+
+    /// 元素自身是否按 CSS `visibility` 可见（仅 `Visible` 为真）。
+    pub const fn is_css_visible(self) -> bool {
+        matches!(self.visibility, VisibilityVal::Visible)
+    }
+
+    /// 元素生效的书写方向（默认继承场景环境，可由 CSS `direction` 覆盖）。
+    pub const fn direction(self) -> Direction {
+        self.direction
+    }
+
+    /// 元素解析后的驻留字体族回退链句柄。
+    pub const fn font_family(self) -> FontFamilyId {
+        self.text.font_family
     }
 
     /// 声明的覆盖式滚动条厚度（逻辑点）；`None` 表示使用默认厚度。
@@ -777,6 +807,7 @@ pub(super) fn resolve_style(
 ) -> Result<LegacyStyleOutput, SceneError> {
     style.direction = taffy_direction(direction);
     let mut resolved = ResolvedStyle::initial();
+    resolved.direction = direction;
     let mut extents = ExtentOverrides::default();
     let mut cursor = None;
     let mut winners: HashMap<Property, (StyleOrigin, Condition)> = HashMap::new();
@@ -884,6 +915,23 @@ pub(super) fn resolve_style(
         }
         if resolved_winner(Property::BorderWidth) || resolved_winner(side_prop) {
             border_widths[i] = Some(resolved.border_widths[i].unwrap_or(0.0).max(0.0));
+        }
+    }
+    // ADR-0075：旧声明通道的边框宽度同样进入布局输入；`border-style: none` 时 used width 归零。
+    if !solid {
+        style.border = taffy::Rect::length(0.0);
+    } else {
+        if let Some(top) = border_widths[0] {
+            style.border.top = length(top);
+        }
+        if let Some(right) = border_widths[1] {
+            style.border.right = length(right);
+        }
+        if let Some(bottom) = border_widths[2] {
+            style.border.bottom = length(bottom);
+        }
+        if let Some(left) = border_widths[3] {
+            style.border.left = length(left);
         }
     }
     let legacy_coexistence = LegacyCoexistence {
@@ -1392,109 +1440,4 @@ fn apply_declaration(
         }
     }
     Ok(None)
-}
-
-/// 显式网格模板到 Taffy 轨道组件。
-///
-/// 场景是封闭词汇与 Taffy 之间的唯一映射点：模板只含显式轨道，放不下的
-/// 项由 Taffy 的自动放置生成隐式轨道。手工构造的 0 次重复按无模板处理，
-/// 与 class 词表的 1–12 约束一致。
-fn grid_template<S: taffy::CheapCloneStr>(template: GridTemplate) -> Vec<GridTemplateComponent<S>> {
-    match template {
-        GridTemplate::None => Vec::new(),
-        GridTemplate::Single(track) => vec![GridTemplateComponent::Single(taffy_track(track))],
-        GridTemplate::Repeat { count, track } => {
-            if count == 0 {
-                return Vec::new();
-            }
-            vec![GridTemplateComponent::Repeat(GridTemplateRepetition {
-                count: RepetitionCount::Count(u16::from(count)),
-                tracks: vec![taffy_track(track)],
-                line_names: Vec::new(),
-            })]
-        }
-    }
-}
-
-/// 一个轨道尺寸到 Taffy 尺寸函数。
-///
-/// 弹性轨道映射为 `minmax(0, Nfr)`：轨道最小为 0，内容不得把等宽轨道撑破；
-/// 手工构造的 0 份额按 1 处理，避免除零；负的固定长度按 0 处理，class
-/// 词表只产生非负间距 token。
-fn taffy_track(track: GridTrack) -> TrackSizingFunction {
-    match track {
-        GridTrack::Auto => TrackSizingFunction::AUTO,
-        GridTrack::MinContent => TrackSizingFunction::MIN_CONTENT,
-        GridTrack::MaxContent => TrackSizingFunction::MAX_CONTENT,
-        GridTrack::Fixed(points) => TrackSizingFunction::from_length(points.max(0) as f32),
-        GridTrack::Fraction(fraction) => TrackSizingFunction {
-            min: MinTrackSizingFunction::ZERO,
-            max: MaxTrackSizingFunction::from_fr(f64::from(fraction.max(1))),
-        },
-    }
-}
-
-/// 一个轴上的跨度到 Taffy 线放置。
-///
-/// `Full` 用 CSS 的 `1 / -1` 语义跨过整个显式网格；Taffy 按容器方向把逻辑
-/// 线号解析成物理边，因此 RTL 不需要额外镜像。
-fn grid_line<S: taffy::CheapCloneStr>(span: GridSpan) -> Line<GridPlacement<S>> {
-    match span {
-        GridSpan::Tracks(0) => Line {
-            start: GridPlacement::Auto,
-            end: GridPlacement::Auto,
-        },
-        GridSpan::Tracks(tracks) => Line {
-            start: GridPlacement::Span(tracks),
-            end: GridPlacement::Auto,
-        },
-        GridSpan::Full => Line {
-            start: taffy::style_helpers::line(1),
-            end: taffy::style_helpers::line(-1),
-        },
-    }
-}
-
-fn line_multiplier(line: LineHeight) -> f32 {
-    line.fixed() as f32 / 64.0
-}
-
-/// 把环境方向映射到 Taffy 的布局方向。
-///
-/// Taffy 按节点的 `direction` 反转 flex 行的主轴与 column 的交叉轴，并让
-/// `start`/`end` 对齐落在书写方向对应的边；每个节点的样式都携带这份方向，
-/// 因此布局不依赖隐式继承。
-pub(super) const fn taffy_direction(direction: Direction) -> TaffyDirection {
-    match direction {
-        Direction::Ltr => TaffyDirection::Ltr,
-        Direction::Rtl => TaffyDirection::Rtl,
-    }
-}
-
-/// 逻辑文本对齐到物理边；显式 left/right 不随方向翻转。
-pub(super) const fn physical_text_align(align: TextAlign, direction: Direction) -> TextAlign {
-    match align {
-        TextAlign::Start if direction.is_rtl() => TextAlign::Right,
-        TextAlign::Start => TextAlign::Left,
-        TextAlign::End if direction.is_rtl() => TextAlign::Left,
-        TextAlign::End => TextAlign::Right,
-        TextAlign::Left | TextAlign::Center | TextAlign::Right => align,
-    }
-}
-
-/// 后端为该元素绘制哪一种内建视觉。
-pub(super) fn visual(intrinsic: Intrinsic, element: &SnapshotElement) -> Visual {
-    match intrinsic {
-        Intrinsic::Text => Visual::Text,
-        Intrinsic::Button => Visual::Button {
-            pressed: element.pressed(),
-        },
-        Intrinsic::Checkbox => Visual::Checkbox {
-            checked: element.checked().unwrap_or(false),
-        },
-        Intrinsic::TextInput => Visual::TextInput,
-        Intrinsic::Icon => Visual::Icon,
-        Intrinsic::Image => Visual::Image,
-        Intrinsic::View | Intrinsic::Form | Intrinsic::Overlay => Visual::Container,
-    }
 }

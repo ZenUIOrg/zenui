@@ -393,10 +393,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         check_decl("outline: 1px hidden red").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(matches!(
-        check_decl("border-style: hidden").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("border-style: hidden").is_ok());
     assert!(matches!(
         check_decl("text-decoration: underline none")
             .unwrap_err()

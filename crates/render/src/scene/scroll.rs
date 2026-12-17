@@ -471,13 +471,16 @@ fn measure(
     extent
 }
 
-/// 节点的 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
+/// 节点的有效 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
 fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, Overflow) {
     match layout.meta.get(&node) {
         Some(meta) => meta
             .resolved
             .map_or((Overflow::Visible, Overflow::Visible), |resolved| {
-                (resolved.overflow_x(), resolved.overflow_y())
+                (
+                    resolved.effective_overflow_x(),
+                    resolved.effective_overflow_y(),
+                )
             }),
         None => (Overflow::Visible, Overflow::Visible),
     }

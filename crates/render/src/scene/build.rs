@@ -28,11 +28,12 @@ use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
 use crate::layout::geometry::Viewport;
 use crate::layout::{
     button_style, checkbox_style, container_style, icon_style, image_style, input_style,
-    layout_error, overlay_style, root_style, text_container_style, text_leaf_style, with_grow,
+    layout_error, overlay_style, root_style, text_container_style, text_leaf_style,
 };
 use crate::text::TextContext;
 
 use super::cascade_bridge::apply_cascade_overlay;
+use super::cascade_bridge_conv::overflow_to_taffy;
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
@@ -108,9 +109,11 @@ pub(super) struct ElementLayout {
     pub(super) cascade_computed: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, bool)>,
     /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
+    /// 元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
+    pub(super) order: i32,
 }
 
-/// 解析一个元素；`top_level` 决定合成根下的元素是否占满交叉轴。
+/// 解析一个元素。
 ///
 /// 这是全量构建与增量重解析的唯一入口：两处必须看到同一组布局输入，
 /// 否则保留树与全量构建会在样式边界上分叉。
@@ -120,7 +123,6 @@ pub(super) fn element_layout(
     env: &SceneEnv,
     paths: &InteractionPaths,
     element: &SnapshotElement,
-    top_level: bool,
     size: SizeContext,
     cascade: &RetainedCascadeTree,
     cascade_env: &Environment,
@@ -160,9 +162,6 @@ pub(super) fn element_layout(
     }
 
     let role = element.semantics().role();
-    let row = intrinsic == Intrinsic::Form
-        || matches!(role, Some(Role::Group | Role::Toolbar | Role::ListItem));
-    let main = role == Some(Role::Main);
     // 图像内容必须先解析再决定默认尺寸：命名资产按固有像素尺寸布局，
     // 占位使用 64×64 的逻辑点盒子。两者都可以被宽高声明覆盖。
     let image = (intrinsic == Intrinsic::Image)
@@ -181,7 +180,7 @@ pub(super) fn element_layout(
         Intrinsic::Image => image_style(image_width, image_height),
         Intrinsic::Button => button_style(),
         Intrinsic::Text => text_container_style(),
-        Intrinsic::View | Intrinsic::Form => container_style(row, main),
+        Intrinsic::View | Intrinsic::Form => container_style(),
         Intrinsic::Overlay => overlay_style(),
     };
     // 条件读取类型化三态语义，不重新解析属性字符串；手工快照没有类型化
@@ -217,7 +216,7 @@ pub(super) fn element_layout(
         legacy_coexistence,
         legacy_missing_tokens,
     ) = resolve_style(
-        with_grow(base, top_level),
+        base,
         element.id(),
         element.styles(),
         element.attrs(),
@@ -230,12 +229,17 @@ pub(super) fn element_layout(
         intrinsic,
         Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput
     );
+    let intrinsic_aspect_ratio = image
+        .as_ref()
+        .and_then(ResolvedImage::size)
+        .and_then(|(w, h)| (h > 0).then_some(w as f32 / h as f32));
     let cascade_overlay = apply_cascade_overlay(
         cascade,
         cascade_env,
         element,
         parent_computed,
         has_intrinsic_border,
+        intrinsic_aspect_ratio,
         legacy_winners,
         legacy_coexistence,
         legacy_missing_tokens,
@@ -245,19 +249,21 @@ pub(super) fn element_layout(
         &mut declared_cursor,
         dep_recorder,
     )?;
-    let (cascade_computed, cascade_written, cascade_reverted, cascade_transform) =
+    let (cascade_computed, cascade_written, cascade_reverted, cascade_transform, order) =
         match cascade_overlay {
             Some(res) => (
                 Some((res.primary, res.descendant, res.read_parent_non_inherited)),
                 res.written,
                 res.reverted_utilities_or_above,
                 res.cascade_transform,
+                res.order,
             ),
             None => (
                 None,
                 WrittenProperties::EMPTY,
                 WrittenProperties::EMPTY,
                 None,
+                0,
             ),
         };
     // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
@@ -285,6 +291,11 @@ pub(super) fn element_layout(
             resolved.set_overflow_y(zenui_style::Overflow::Auto);
         }
     }
+    // 单源同步 `taffy::Style.overflow`（含 `auto | scroll -> Scroll` 与 `clip -> Clip`）；
+    // ZenUI 使用覆盖式滚动条（ADR-0075），布局期不预留传统滚动条槽宽。
+    style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
+    style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
+    style.scrollbar_width = 0.0;
     // 声明值覆盖默认；分隔条按语义方向细化默认，方向环境不参与。
     let vocabulary_intrinsic = cursor_intrinsic(intrinsic);
     let cursor = declared_cursor.or_else(|| {
@@ -345,6 +356,7 @@ pub(super) fn element_layout(
         hit_transparent,
         cascade_computed,
         cascade_transform,
+        order,
     })
 }
 
@@ -490,6 +502,7 @@ impl<'a> Builder<'a> {
         env: &'a SceneEnv,
         paths: &'a InteractionPaths,
         viewport: Viewport,
+        registered_fonts: Option<Arc<[String]>>,
     ) -> Self {
         let uses_cascade = RetainedCascadeTree::snapshot_uses_cascade(snapshot);
         let theme_vars = if uses_cascade {
@@ -503,6 +516,7 @@ impl<'a> Builder<'a> {
                 viewport,
                 env,
                 Arc::clone(&theme_vars),
+                registered_fonts,
             )
         } else {
             Environment::default()
@@ -535,14 +549,14 @@ impl<'a> Builder<'a> {
         for (idx, root) in self.snapshot.roots().iter().enumerate() {
             match root {
                 SnapshotNode::Element(element) if is_overlay_element(element) => {
-                    let node = self.build_element(element, false, None, idx)?;
+                    let node = self.build_element(element, None, idx)?;
                     self.overlays.push(OverlayRoot {
                         key: element.key(),
                         node,
                     });
                 }
                 SnapshotNode::Element(element) => {
-                    roots.push(self.build_element(element, true, None, idx)?)
+                    roots.push(self.build_element(element, None, idx)?)
                 }
                 SnapshotNode::Text(_) => return Err(SceneError::BareRootText),
             }
@@ -555,7 +569,6 @@ impl<'a> Builder<'a> {
     pub(super) fn build_element(
         &mut self,
         element: &SnapshotElement,
-        top_level: bool,
         parent_key: Option<PresentationKey>,
         child_index: usize,
     ) -> Result<TaffyNodeId, SceneError> {
@@ -569,7 +582,6 @@ impl<'a> Builder<'a> {
             self.env,
             self.paths,
             element,
-            top_level,
             size,
             &self.cascade,
             &self.cascade_env,
@@ -611,6 +623,11 @@ impl<'a> Builder<'a> {
         let text = layout
             .display_text
             .map(|display| TextContext::new(display, layout.resolved.text_style()));
+        if layout.order != 0 {
+            self.tree
+                .set_order(node, layout.order)
+                .map_err(layout_error)?;
+        }
         self.nodes.insert(key, node);
         self.meta.insert(
             node,
@@ -618,6 +635,7 @@ impl<'a> Builder<'a> {
                 kind: Kind::Element(element.id()),
                 intrinsic: Some(layout.intrinsic),
                 style: Some(layout.style),
+                order: layout.order,
                 text,
                 resolved: Some(layout.resolved),
                 cascade_transform: layout.cascade_transform,
@@ -648,14 +666,14 @@ impl<'a> Builder<'a> {
             match child {
                 SnapshotNode::Element(element) if is_overlay_element(element) => {
                     // overlay 子树的布局坐标由放置决定，不属于父级的 Taffy 流。
-                    let node = self.build_element(element, false, parent_key, idx)?;
+                    let node = self.build_element(element, parent_key, idx)?;
                     self.overlays.push(OverlayRoot {
                         key: element.key(),
                         node,
                     });
                 }
                 SnapshotNode::Element(element) => {
-                    children.push(self.build_element(element, false, parent_key, idx)?)
+                    children.push(self.build_element(element, parent_key, idx)?)
                 }
                 SnapshotNode::Text(text) => children.push(self.build_text(
                     text.key(),
@@ -691,6 +709,7 @@ impl<'a> Builder<'a> {
                 kind: Kind::Text,
                 intrinsic: None,
                 style: None,
+                order: 0,
                 text: Some(context),
                 resolved: None,
                 cascade_transform: None,

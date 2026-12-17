@@ -479,9 +479,7 @@ fn parse_font_family_items_fallback(raw: &str) -> Vec<OwnedFontFamilyItem> {
             continue;
         }
         let is_quoted = matches!(item, zenui_css::value::CssValue::String(_));
-        if !is_quoted
-            && let Some(generic) = GenericFontFamily::from_css_keyword(&name)
-        {
+        if !is_quoted && let Some(generic) = GenericFontFamily::from_css_keyword(&name) {
             out.push(OwnedFontFamilyItem::Generic(generic));
         } else {
             out.push(OwnedFontFamilyItem::Named(name));

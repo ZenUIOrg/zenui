@@ -352,7 +352,7 @@ pub(super) fn paint_children(
     layout: &RetainedLayout,
     node: TaffyNodeId,
 ) -> Result<Vec<TaffyNodeId>, SceneError> {
-    let children = layout.tree.children(node).map_err(layout_error)?;
+    let children = layout.tree.layout_children(node).map_err(layout_error)?;
     let mut elements: Vec<(i32, usize, TaffyNodeId)> = children
         .iter()
         .enumerate()

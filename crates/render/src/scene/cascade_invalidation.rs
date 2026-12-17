@@ -324,7 +324,7 @@ impl RetainedLayout {
             let parent_key = meta.logical_parent;
             let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
             let old_style = meta.style.clone();
-            let top_level = self.tree.parent(tnode) == Some(self.root);
+            let old_order = meta.order;
             let size = self.size_context_fast(key, viewport);
             let parent_computed = parent_key.and_then(|pk| self.cascade.computed(pk));
 
@@ -334,7 +334,6 @@ impl RetainedLayout {
                 env,
                 paths,
                 element,
-                top_level,
                 size,
                 &self.cascade,
                 cascade_env,
@@ -386,10 +385,17 @@ impl RetainedLayout {
 
             let new_style = fresh.style;
             let style_changed = old_style.as_ref() != Some(&new_style);
+            let order_changed = old_order != fresh.order;
             let text_style_changed = old_text_style != Some(fresh.resolved.text_style());
             if style_changed {
                 self.tree
                     .set_style(tnode, new_style.clone())
+                    .map_err(layout_error)?;
+                invalidate(&self.tree, self.root, tnode, invalidated);
+            }
+            if order_changed {
+                self.tree
+                    .set_order(tnode, fresh.order)
                     .map_err(layout_error)?;
                 invalidate(&self.tree, self.root, tnode, invalidated);
             }
@@ -416,6 +422,7 @@ impl RetainedLayout {
             }
             if let Some(meta) = self.meta.get_mut(&tnode) {
                 meta.style = Some(new_style);
+                meta.order = fresh.order;
                 meta.resolved = Some(fresh.resolved);
                 meta.cascade_transform = fresh.cascade_transform;
                 meta.icon = fresh.icon;
@@ -535,7 +542,6 @@ impl RetainedLayout {
         {
             return Ok(());
         }
-        let top_level = self.tree.parent(node) == Some(self.root);
         let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
         let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
         let fresh = element_layout(
@@ -543,7 +549,6 @@ impl RetainedLayout {
             env,
             paths,
             element,
-            top_level,
             size,
             &self.cascade,
             cascade_env,
@@ -563,10 +568,17 @@ impl RetainedLayout {
         let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
         let new_style = fresh.style;
         let style_changed = meta.style.as_ref() != Some(&new_style);
+        let order_changed = meta.order != fresh.order;
         let text_style_changed = old_text_style != Some(fresh.resolved.text_style());
         if style_changed {
             self.tree
                 .set_style(node, new_style.clone())
+                .map_err(layout_error)?;
+            invalidate(&self.tree, self.root, node, invalidated);
+        }
+        if order_changed {
+            self.tree
+                .set_order(node, fresh.order)
                 .map_err(layout_error)?;
             invalidate(&self.tree, self.root, node, invalidated);
         }
@@ -593,6 +605,7 @@ impl RetainedLayout {
         }
         if let Some(meta) = self.meta.get_mut(&node) {
             meta.style = Some(new_style);
+            meta.order = fresh.order;
             meta.resolved = Some(fresh.resolved);
             meta.cascade_transform = fresh.cascade_transform;
             meta.logical_parent = index.parent(key);

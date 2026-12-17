@@ -1117,6 +1117,7 @@ pub(crate) fn collect_inline_candidates(
             decl,
             label: None,
             from_legacy_inline: is_legacy,
+            from_default_sheet: false,
         };
         match decl.property {
             PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),

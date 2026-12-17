@@ -103,21 +103,22 @@ pub(super) fn check_s01_stroke_style_only(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "solid" | "none") {
+        if matches!(kw.as_str(), "solid" | "none")
+            || (kw == "hidden" && prop_name != "outline-style")
+        {
             return Ok(());
         }
         if matches!(
             kw.as_str(),
             "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-        ) || (kw == "hidden" && prop_name != "outline-style")
-            || (kw == "auto" && prop_name == "outline-style")
+        ) || (kw == "auto" && prop_name == "outline-style")
         {
             return Err(deferred(
                 prop_name,
                 raw_value,
                 "S03",
                 "non-solid border and outline strokes land in step S03",
-                Some("use `solid` or `none` in S01"),
+                Some("use `solid`, `none`, or `hidden` (for borders)"),
             ));
         }
     }
@@ -191,14 +192,14 @@ pub(super) fn check_s01_stroke_shorthand(
             continue;
         }
         if let Some(kw) = as_ident_lower(item) {
-            let is_supported_style = matches!(kw.as_str(), "solid" | "none");
+            let is_supported_style =
+                matches!(kw.as_str(), "solid" | "none") || (!is_outline && kw == "hidden");
             // 按 CSS UI Level 4 与 Chrome：`outline` 简写中的 `auto` 属于 `<outline-style>`（如 `outline: auto` / `outline: 2px auto red`），
-            // 而 `hidden` 仅对 `border` 有效。
+            // 而 `hidden` 仅对 `border` 有效（S02 起 `border-style: hidden` 将边框宽度归零）。
             let is_deferred_style = matches!(
                 kw.as_str(),
                 "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-            ) || (!is_outline && kw == "hidden")
-                || (is_outline && kw == "auto");
+            ) || (is_outline && kw == "auto");
             if is_supported_style || is_deferred_style {
                 if saw_style {
                     return Err(unsupported(

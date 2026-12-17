@@ -12,16 +12,17 @@ use std::ptr;
 use taffy::compute::BlockContext;
 use taffy::geometry::Size;
 use taffy::prelude::{AvailableSpace, Display, Layout, NodeId, Style};
+use taffy::style::ContainingBlockClaims;
 use taffy::tree::traits::CacheTree;
 use taffy::tree::{
     Cache, ClearState, DetailedLayoutInfo, LayoutBlockContainer, LayoutContainingBlock,
-    LayoutFlexboxContainer, LayoutGridContainer, LayoutPartialTree, RoundTree, TaffyError,
-    TaffyResult, TraversePartialTree, TraverseTree,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutPartialTree, OofPositioningArea, RoundTree,
+    TaffyError, TaffyResult, TraversePartialTree, TraverseTree,
 };
 use taffy::{
     DetailedGridInfo, LayoutInput, LayoutOutput, RunMode, compute_block_layout,
     compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_oof_layout, compute_root_layout, round_layout,
+    compute_oof_layout, compute_oof_layout_for_area, compute_root_layout, round_layout,
 };
 use zenui_style::cascade::{FixedPercent, FixedPx, MathLengthId};
 
@@ -96,7 +97,10 @@ struct NodeSlot<NodeContext> {
     generation: u32,
     live: bool,
     style: Style,
+    order: i32,
     children: Vec<NodeId>,
+    /// Flex/Grid 容器在存在非零 `order` 子项时的稳定重排视图；为空时直接借用 `children`（零分配）。
+    ordered_children: Option<Vec<NodeId>>,
     hoisted_children: Vec<NodeId>,
     parent: Option<NodeId>,
     unrounded_layout: Layout,
@@ -111,6 +115,8 @@ pub(crate) struct CalcTaffyTree<NodeContext = ()> {
     slots: Vec<NodeSlot<NodeContext>>,
     free: Vec<usize>,
     calcs: CalcArena,
+    /// 上一次以显式视口 ICB 计算根布局时的 `(root, icb)`；视口变化时强制刷新根 OOF 缓存。
+    last_fixed_icb: Option<(NodeId, Size<f32>)>,
 }
 
 impl<NodeContext> Default for CalcTaffyTree<NodeContext> {
@@ -126,6 +132,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slots: Vec::new(),
             free: Vec::new(),
             calcs: CalcArena::default(),
+            last_fixed_icb: None,
         }
     }
 
@@ -148,6 +155,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             && let Some(prev_idx) = self.slot_index(prev_parent)
         {
             self.slots[prev_idx].children.retain(|&c| c != child);
+            self.refresh_ordered_children(prev_idx);
             self.mark_dirty_idx(prev_idx);
         }
     }
@@ -179,7 +187,9 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slot.generation = slot.generation.wrapping_add(1).max(1);
             slot.live = true;
             slot.style = style;
+            slot.order = 0;
             slot.children.clear();
+            slot.ordered_children = None;
             slot.hoisted_children.clear();
             slot.parent = None;
             slot.unrounded_layout = Layout::new();
@@ -195,7 +205,9 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 generation,
                 live: true,
                 style,
+                order: 0,
                 children: Vec::new(),
+                ordered_children: None,
                 hoisted_children: Vec::new(),
                 parent: None,
                 unrounded_layout: Layout::new(),
@@ -205,6 +217,32 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 context,
             });
             Self::encode_id(index, generation)
+        }
+    }
+
+    fn order_of_id(&self, node: NodeId) -> i32 {
+        self.slot_index(node).map_or(0, |idx| self.slots[idx].order)
+    }
+
+    fn refresh_ordered_children(&mut self, parent_idx: usize) {
+        let reorderable = matches!(
+            self.slots[parent_idx].style.display,
+            Display::Flex | Display::Grid
+        );
+        if !reorderable {
+            self.slots[parent_idx].ordered_children = None;
+            return;
+        }
+        let needs_sort = self.slots[parent_idx]
+            .children
+            .iter()
+            .any(|&child| self.order_of_id(child) != 0);
+        if needs_sort {
+            let mut ordered = self.slots[parent_idx].children.clone();
+            ordered.sort_by_key(|&child| self.order_of_id(child));
+            self.slots[parent_idx].ordered_children = Some(ordered);
+        } else {
+            self.slots[parent_idx].ordered_children = None;
         }
     }
 
@@ -244,6 +282,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 self.slots[child_idx].parent = Some(id);
             }
         }
+        self.refresh_ordered_children(idx);
         Ok(id)
     }
 
@@ -258,8 +297,33 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             .slot_index(node)
             .ok_or(TaffyError::InvalidInputNode(node))?;
         self.slots[idx].style = style;
+        self.refresh_ordered_children(idx);
         self.mark_dirty_idx(idx);
         Ok(())
+    }
+
+    /// 设置节点的 CSS `order`（仅 Flex/Grid 父容器按 `(order, DOM 顺序)` 重排）；返回是否发生变化。
+    pub(crate) fn set_order(&mut self, node: NodeId, order: i32) -> TaffyResult<bool> {
+        let idx = self
+            .slot_index(node)
+            .ok_or(TaffyError::InvalidInputNode(node))?;
+        if self.slots[idx].order == order {
+            return Ok(false);
+        }
+        self.slots[idx].order = order;
+        if let Some(parent) = self.slots[idx].parent
+            && let Some(parent_idx) = self.slot_index(parent)
+        {
+            self.refresh_ordered_children(parent_idx);
+            self.mark_dirty_idx(parent_idx);
+        }
+        Ok(true)
+    }
+
+    /// 读取用于布局与绘制的子节点序列（Flex/Grid 容器含非零 `order` 时按稳定重排序，否则为 DOM 序）。
+    pub(crate) fn layout_children(&self, node: NodeId) -> TaffyResult<&[NodeId]> {
+        let slot = self.slot(node)?;
+        Ok(slot.ordered_children.as_deref().unwrap_or(&slot.children))
     }
 
     /// 读取节点上下文。
@@ -325,6 +389,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 self.slots[child_idx].parent = Some(node);
             }
         }
+        self.refresh_ordered_children(idx);
         self.mark_dirty_idx(idx);
         Ok(())
     }
@@ -338,9 +403,11 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             && let Some(parent_idx) = self.slot_index(parent)
         {
             self.slots[parent_idx].children.retain(|&c| c != node);
+            self.refresh_ordered_children(parent_idx);
             self.mark_dirty_idx(parent_idx);
         }
         let children = std::mem::take(&mut self.slots[idx].children);
+        self.slots[idx].ordered_children = None;
         for child in children {
             if let Some(child_idx) = self.slot_index(child)
                 && self.slots[child_idx].parent == Some(node)
@@ -393,9 +460,62 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             &CalcArena,
         ) -> LayoutOutput,
     {
-        let _ = self.slot(root)?;
+        self.compute_layout_inner(root, available_space, None, measure_function)
+    }
+
+    /// 以显式视口尺寸作为 `position: fixed` 初始包含块运行页面根布局与像素取整。
+    ///
+    /// 页面根按 `AvailableSpace::MaxContent` 允许文档纵向超出视口以支持整页滚动；
+    /// 单独传入 `fixed_icb` 使 `position: fixed` 始终相对视口宽高（而非文档总高）定位。
+    pub(crate) fn compute_layout_with_viewport<MeasureFn>(
+        &mut self,
+        root: NodeId,
+        available_space: Size<AvailableSpace>,
+        fixed_icb: Size<f32>,
+        measure_function: MeasureFn,
+    ) -> TaffyResult<()>
+    where
+        MeasureFn: FnMut(
+            LayoutInput,
+            NodeId,
+            Option<&mut NodeContext>,
+            &Style,
+            &CalcArena,
+        ) -> LayoutOutput,
+    {
+        self.compute_layout_inner(root, available_space, Some(fixed_icb), measure_function)
+    }
+
+    fn compute_layout_inner<MeasureFn>(
+        &mut self,
+        root: NodeId,
+        available_space: Size<AvailableSpace>,
+        fixed_icb: Option<Size<f32>>,
+        measure_function: MeasureFn,
+    ) -> TaffyResult<()>
+    where
+        MeasureFn: FnMut(
+            LayoutInput,
+            NodeId,
+            Option<&mut NodeContext>,
+            &Style,
+            &CalcArena,
+        ) -> LayoutOutput,
+    {
+        let root_idx = self
+            .slot_index(root)
+            .ok_or(TaffyError::InvalidInputNode(root))?;
+        if let Some(icb) = fixed_icb
+            && self.last_fixed_icb != Some((root, icb))
+        {
+            self.mark_dirty_idx(root_idx);
+            self.last_fixed_icb = Some((root, icb));
+        }
         let mut view = CalcTaffyView {
             tree: self,
+            root_id: fixed_icb.map(|_| root),
+            root_available_space: available_space,
+            fixed_icb,
             measure_function,
         };
         compute_root_layout(&mut view, root, available_space);
@@ -406,6 +526,9 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
 
 struct CalcTaffyView<'a, NodeContext, MeasureFn> {
     tree: &'a mut CalcTaffyTree<NodeContext>,
+    root_id: Option<NodeId>,
+    root_available_space: Size<AvailableSpace>,
+    fixed_icb: Option<Size<f32>>,
     measure_function: MeasureFn,
 }
 
@@ -454,6 +577,62 @@ where
             };
             if inputs.run_mode == RunMode::PerformLayout {
                 compute_oof_layout(view, node_id, &mut output);
+                if Some(node_id) == view.root_id
+                    && let Some(icb) = view.fixed_icb
+                    && !output.oof_candidates.is_empty()
+                {
+                    // 根节点的 `position: fixed` 候选始终相对视口 ICB 定位，`position: absolute`
+                    // 候选仍按根可用区/内容区定位；循环交错清扫确保 `absolute` 子树中浮出的
+                    // `fixed` 后代同样落到视口 ICB，而不被 `compute_root_layout` 接管。
+                    let direction = view.tree.slots[view.slot_idx(node_id)].style.direction;
+                    let fallback = output.oof_positioning_area.unwrap_or(OofPositioningArea {
+                        size: output.size,
+                        offset: taffy::Point::ZERO,
+                    });
+                    let icb_opts = view.root_available_space.into_options();
+                    let abs_area = OofPositioningArea {
+                        size: Size {
+                            width: icb_opts.width.unwrap_or(fallback.size.width),
+                            height: icb_opts.height.unwrap_or(fallback.size.height),
+                        },
+                        offset: fallback.offset,
+                    };
+                    let fixed_area = OofPositioningArea {
+                        size: icb,
+                        offset: taffy::Point::ZERO,
+                    };
+                    let mut candidates = output.oof_candidates.take();
+                    while !candidates.is_empty() {
+                        let fixed_res = compute_oof_layout_for_area(
+                            view,
+                            node_id,
+                            candidates.as_slice(),
+                            fixed_area,
+                            direction,
+                            ContainingBlockClaims {
+                                absolute: false,
+                                fixed: true,
+                            },
+                        );
+                        view.add_hoisted_children(node_id, &fixed_res.hoisted);
+                        if fixed_res.unclaimed.is_empty() {
+                            break;
+                        }
+                        let abs_res = compute_oof_layout_for_area(
+                            view,
+                            node_id,
+                            fixed_res.unclaimed.as_slice(),
+                            abs_area,
+                            direction,
+                            ContainingBlockClaims {
+                                absolute: true,
+                                fixed: false,
+                            },
+                        );
+                        view.add_hoisted_children(node_id, &abs_res.hoisted);
+                        candidates = abs_res.unclaimed;
+                    }
+                }
             }
             output
         })
@@ -472,17 +651,27 @@ where
 
     fn child_ids(&self, parent_node_id: NodeId) -> Self::ChildIter<'_> {
         let idx = self.slot_idx(parent_node_id);
-        self.tree.slots[idx].children.iter().copied()
+        let slot = &self.tree.slots[idx];
+        slot.ordered_children
+            .as_deref()
+            .unwrap_or(&slot.children)
+            .iter()
+            .copied()
     }
 
     fn child_count(&self, parent_node_id: NodeId) -> usize {
         let idx = self.slot_idx(parent_node_id);
-        self.tree.slots[idx].children.len()
+        let slot = &self.tree.slots[idx];
+        slot.ordered_children
+            .as_deref()
+            .unwrap_or(&slot.children)
+            .len()
     }
 
     fn get_child_id(&self, parent_node_id: NodeId, child_index: usize) -> NodeId {
         let idx = self.slot_idx(parent_node_id);
-        self.tree.slots[idx].children[child_index]
+        let slot = &self.tree.slots[idx];
+        slot.ordered_children.as_deref().unwrap_or(&slot.children)[child_index]
     }
 }
 
@@ -729,5 +918,211 @@ mod tests {
             "new_with_children must detach child from previous parent"
         );
         assert_eq!(tree.children(p3).expect("p3 children"), vec![child]);
+    }
+
+    #[test]
+    fn css_order_reorders_flex_and_grid_stably_and_ignores_block() {
+        use taffy::prelude::{FlexDirection, length};
+
+        let mut tree: CalcTaffyTree<()> = CalcTaffyTree::new();
+        let make_box = |tree: &mut CalcTaffyTree<()>, w: f32| {
+            tree.new_leaf(Style {
+                size: Size {
+                    width: length(w),
+                    height: length(20.0),
+                },
+                ..Style::default()
+            })
+            .expect("leaf")
+        };
+        let a = make_box(&mut tree, 30.0);
+        let b = make_box(&mut tree, 40.0);
+        let c = make_box(&mut tree, 50.0);
+        let flex = tree
+            .new_with_children(
+                Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    size: Size {
+                        width: length(200.0),
+                        height: length(40.0),
+                    },
+                    ..Style::default()
+                },
+                &[a, b, c],
+            )
+            .expect("flex");
+        tree.set_order(a, 2).expect("order a");
+        tree.set_order(b, -1).expect("order b");
+        tree.set_order(c, 2).expect("order c");
+
+        // DOM order stays [a, b, c]; layout order is stable-sorted [b (-1), a (2), c (2)].
+        assert_eq!(tree.children(flex).unwrap(), vec![a, b, c]);
+        assert_eq!(tree.layout_children(flex).unwrap(), vec![b, a, c]);
+
+        tree.compute_layout_with_measure(
+            flex,
+            Size {
+                width: AvailableSpace::Definite(200.0),
+                height: AvailableSpace::Definite(40.0),
+            },
+            |inputs, _, _, style, calcs| {
+                taffy::compute_leaf_layout(
+                    inputs,
+                    style,
+                    |val, basis| calcs.resolve(val, basis),
+                    |_, _| Size::ZERO,
+                )
+            },
+        )
+        .expect("layout");
+        assert_eq!(tree.layout(b).unwrap().location.x, 0.0);
+        assert_eq!(tree.layout(a).unwrap().location.x, 40.0);
+        assert_eq!(tree.layout(c).unwrap().location.x, 70.0);
+
+        // Changing container to Block ignores `order` and uses DOM order [a, b, c].
+        tree.set_style(
+            flex,
+            Style {
+                display: Display::Block,
+                size: Size {
+                    width: length(200.0),
+                    height: length(100.0),
+                },
+                ..Style::default()
+            },
+        )
+        .expect("set block");
+        assert_eq!(tree.layout_children(flex).unwrap(), vec![a, b, c]);
+    }
+
+    #[test]
+    fn compute_layout_with_viewport_positions_fixed_against_icb_even_inside_absolute() {
+        use taffy::prelude::{Position, auto, length};
+
+        let mut tree: CalcTaffyTree<()> = CalcTaffyTree::new();
+        let fixed_direct = tree
+            .new_leaf(Style {
+                position: Position::Fixed,
+                inset: taffy::Rect {
+                    left: length(10.0),
+                    right: auto(),
+                    top: auto(),
+                    bottom: length(20.0),
+                },
+                size: Size {
+                    width: length(80.0),
+                    height: length(30.0),
+                },
+                ..Style::default()
+            })
+            .expect("fixed_direct");
+        let fixed_in_abs = tree
+            .new_leaf(Style {
+                position: Position::Fixed,
+                inset: taffy::Rect {
+                    left: auto(),
+                    right: length(15.0),
+                    top: auto(),
+                    bottom: length(10.0),
+                },
+                size: Size {
+                    width: length(50.0),
+                    height: length(25.0),
+                },
+                ..Style::default()
+            })
+            .expect("fixed_in_abs");
+        let abs_box = tree
+            .new_with_children(
+                Style {
+                    display: Display::Block,
+                    position: Position::Absolute,
+                    inset: taffy::Rect {
+                        left: length(0.0),
+                        right: auto(),
+                        top: length(0.0),
+                        bottom: auto(),
+                    },
+                    size: Size {
+                        width: length(100.0),
+                        height: length(100.0),
+                    },
+                    ..Style::default()
+                },
+                &[fixed_in_abs],
+            )
+            .expect("abs_box");
+        let tall = tree
+            .new_leaf(Style {
+                size: Size {
+                    width: length(400.0),
+                    height: length(2000.0),
+                },
+                ..Style::default()
+            })
+            .expect("tall");
+        let root = tree
+            .new_with_children(
+                Style {
+                    display: Display::Block,
+                    size: Size {
+                        width: length(400.0),
+                        height: auto(),
+                    },
+                    min_size: Size {
+                        width: auto(),
+                        height: length(300.0),
+                    },
+                    ..Style::default()
+                },
+                &[tall, fixed_direct, abs_box],
+            )
+            .expect("root");
+
+        let measure = |inputs, _, _: Option<&mut ()>, style: &Style, calcs: &CalcArena| {
+            taffy::compute_leaf_layout(
+                inputs,
+                style,
+                |val, basis| calcs.resolve(val, basis),
+                |_, _| Size::ZERO,
+            )
+        };
+        tree.compute_layout_with_viewport(
+            root,
+            Size {
+                width: AvailableSpace::Definite(400.0),
+                height: AvailableSpace::MaxContent,
+            },
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            measure,
+        )
+        .expect("layout 1");
+
+        // Document is 2000px tall, but both fixed elements pin to the 300px viewport bottom!
+        assert_eq!(tree.layout(root).unwrap().size.height, 2000.0);
+        assert_eq!(tree.layout(fixed_direct).unwrap().location.y, 250.0);
+        assert_eq!(tree.layout(fixed_in_abs).unwrap().location.x, 335.0);
+        assert_eq!(tree.layout(fixed_in_abs).unwrap().location.y, 265.0);
+
+        // Changing viewport height to 500px without mutating root style refreshes fixed ICB.
+        tree.compute_layout_with_viewport(
+            root,
+            Size {
+                width: AvailableSpace::Definite(400.0),
+                height: AvailableSpace::MaxContent,
+            },
+            Size {
+                width: 400.0,
+                height: 500.0,
+            },
+            measure,
+        )
+        .expect("layout 2");
+        assert_eq!(tree.layout(fixed_direct).unwrap().location.y, 450.0);
+        assert_eq!(tree.layout(fixed_in_abs).unwrap().location.y, 465.0);
     }
 }

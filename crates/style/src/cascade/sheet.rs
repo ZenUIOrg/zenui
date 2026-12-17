@@ -14,7 +14,10 @@ use zenui_css::parser::{
     LayerOrderDecl, RuleCondition, parse_inline_style, parse_inline_style_full_cascade,
     parse_stylesheet,
 };
-use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_selector_list};
+use zenui_css::selector::{
+    Combinator, PseudoClass, SelectorList, SelectorProfile, SimpleSelector, Specificity,
+    parse_selector_list,
+};
 use zenui_css::value::validate_declaration_value_str;
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
@@ -518,6 +521,7 @@ impl OriginLayerTable {
         &self,
         origin: Origin,
         sheets: &[&CompiledSheet],
+        default_sheet_count: usize,
         facts: &Facts,
         inherited: &Inherited,
         prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
@@ -589,6 +593,7 @@ impl OriginLayerTable {
                         decl,
                         label: rule.label.clone(),
                         from_legacy_inline: false,
+                        from_default_sheet: sheet_idx < default_sheet_count,
                     };
                     match decl.property {
                         PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
@@ -672,6 +677,40 @@ pub(crate) struct CompiledSheetData {
     pub(crate) theme_defaults: Arc<[(CustomPropId, Arc<str>)]>,
     /// 本表全部规则合并后的关系与状态依赖摘要。
     pub(crate) deps: RelationDeps,
+    /// 是否包含针对后代/子元素的组合符规则（如 `space-x-*`、`space-y-*`、`*:*`、`**:*`），
+    /// 需沿渲染树向后代元素的 `Origin::Utilities` 传播以使子元素匹配父级工具类。
+    pub(crate) targets_descendants: bool,
+}
+
+/// 判断选择器列表是否包含将样式作用于后代/子元素（而非仅作用于携带该类名的自身）的规则。
+pub(crate) fn selector_list_targets_descendants(list: &SelectorList, label: Option<&str>) -> bool {
+    let mut stack: Vec<&zenui_css::selector::ComplexSelector> = list.selectors.iter().collect();
+    while let Some(complex) = stack.pop() {
+        let has_ancestor_comb = complex
+            .tail
+            .iter()
+            .any(|(comb, _)| matches!(comb, Combinator::Child | Combinator::Descendant));
+        if has_ancestor_comb {
+            let subject = complex.subject();
+            let subject_has_own_label = label.is_some_and(|lbl| {
+                subject
+                    .simples
+                    .iter()
+                    .any(|s| matches!(s, SimpleSelector::Class(c) if c == lbl))
+            });
+            if !subject_has_own_label {
+                return true;
+            }
+        }
+        for simple in &complex.subject().simples {
+            if let SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) =
+                simple
+            {
+                stack.extend(inner.iter());
+            }
+        }
+    }
+    false
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -694,8 +733,14 @@ impl CompiledSheet {
                 checked_current: true,
                 theme_defaults: Arc::from([]),
                 deps: RelationDeps::default(),
+                targets_descendants: false,
             }),
         }
+    }
+
+    /// 是否包含作用于后代/子元素的组合符规则（如 `space-x-*`、`space-y-*`、`*:*`、`**:*`）。
+    pub fn targets_descendants(&self) -> bool {
+        self.data.targets_descendants
     }
 
     /// 样式表全部规则合并后的关系与状态依赖摘要。
@@ -795,6 +840,7 @@ impl CompiledSheet {
                 checked_current: shared.checked_current,
                 theme_defaults: Arc::clone(&shared.theme_defaults),
                 deps: shared.deps.clone(),
+                targets_descendants: shared.targets_descendants,
             },
         };
         data.theme_defaults = defaults;
@@ -944,6 +990,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             checked_current: matrix.profile() == CapabilityProfile::Current,
             theme_defaults: Arc::from([]),
             deps: RelationDeps::default(),
+            targets_descendants: false,
         }),
     })
 }
@@ -1076,6 +1123,7 @@ impl SheetBuilder {
     pub fn build(mut self) -> CompiledSheet {
         self.pending_rules.sort_by_key(|(ord, seq, _)| (*ord, *seq));
         let mut deps = RelationDeps::default();
+        let mut targets_descendants = false;
         let rules: Vec<CompiledRule> = self
             .pending_rules
             .into_iter()
@@ -1083,6 +1131,11 @@ impl SheetBuilder {
             .map(|(dense_idx, (_, _, mut rule))| {
                 rule.rule_order = dense_idx as u32;
                 deps.union_with(&rule.plan.deps);
+                if !rule.match_subject_directly
+                    && selector_list_targets_descendants(&rule.selector, rule.label.as_deref())
+                {
+                    targets_descendants = true;
+                }
                 rule
             })
             .collect();
@@ -1097,6 +1150,7 @@ impl SheetBuilder {
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
                 theme_defaults: Arc::from([]),
                 deps,
+                targets_descendants,
             }),
         }
     }

@@ -1,10 +1,27 @@
 //! 场景绘制样式的阴影、过渡、圆角插值端点与旧胜出位集类型。
 
+use taffy::prelude::{
+    FromFr, FromLength, GridPlacement, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
+    TaffyAuto, TaffyMaxContent, TaffyMinContent, TaffyZero, TrackSizingFunction,
+};
+use taffy::style::{
+    Direction as TaffyDirection, GridTemplateComponent, GridTemplateRepetition, RepetitionCount,
+};
+use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
     FixedFactor, LengthPercentage, TransitionEasing, TransitionPropertyMask,
 };
-use zenui_style::token::CubicBezier;
-use zenui_style::{Color, Property};
+use zenui_style::token::{CubicBezier, LineHeight};
+use zenui_style::{
+    Color, Direction, GridSpan, GridTemplate, GridTrack, Property, TextAlign, TextDecoration,
+};
+
+use crate::icon::IconElement;
+use crate::layout::geometry::{Point, Rect};
+use crate::text::{ShapedText, TextStyle, line_geometry};
+
+use super::style::Intrinsic;
+use super::{DecorationKind, PositionedGlyph, TextRun, Visual};
 
 /// 非线性圆角过渡（`full` 或 `Math`）的端点快照，绘制时按边框盒宽高求值后插值。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -325,4 +342,219 @@ pub(super) fn lerp_declared_color(
         return to;
     };
     Some(Color::Literal(lerp_color(from, to, progress)))
+}
+
+/// 显式网格模板到 Taffy 轨道组件。
+pub(super) fn grid_template<S: taffy::CheapCloneStr>(
+    template: GridTemplate,
+) -> Vec<GridTemplateComponent<S>> {
+    match template {
+        GridTemplate::None => Vec::new(),
+        GridTemplate::Single(track) => vec![GridTemplateComponent::Single(taffy_track(track))],
+        GridTemplate::Repeat { count, track } => {
+            if count == 0 {
+                return Vec::new();
+            }
+            vec![GridTemplateComponent::Repeat(GridTemplateRepetition {
+                count: RepetitionCount::Count(u16::from(count)),
+                tracks: vec![taffy_track(track)],
+                line_names: Vec::new(),
+            })]
+        }
+    }
+}
+
+/// 一个轨道尺寸到 Taffy 尺寸函数。
+pub(super) fn taffy_track(track: GridTrack) -> TrackSizingFunction {
+    match track {
+        GridTrack::Auto => TrackSizingFunction::AUTO,
+        GridTrack::MinContent => TrackSizingFunction::MIN_CONTENT,
+        GridTrack::MaxContent => TrackSizingFunction::MAX_CONTENT,
+        GridTrack::Fixed(points) => TrackSizingFunction::from_length(points.max(0) as f32),
+        GridTrack::Fraction(fraction) => TrackSizingFunction {
+            min: MinTrackSizingFunction::ZERO,
+            max: MaxTrackSizingFunction::from_fr(f64::from(fraction.max(1))),
+        },
+    }
+}
+
+/// 一个轴上的跨度到 Taffy 线放置。
+pub(super) fn grid_line<S: taffy::CheapCloneStr>(span: GridSpan) -> Line<GridPlacement<S>> {
+    match span {
+        GridSpan::Tracks(0) => Line {
+            start: GridPlacement::Auto,
+            end: GridPlacement::Auto,
+        },
+        GridSpan::Tracks(tracks) => Line {
+            start: GridPlacement::Span(tracks),
+            end: GridPlacement::Auto,
+        },
+        GridSpan::Full => Line {
+            start: taffy::style_helpers::line(1),
+            end: taffy::style_helpers::line(-1),
+        },
+    }
+}
+
+pub(super) fn line_multiplier(line: LineHeight) -> f32 {
+    line.fixed() as f32 / 64.0
+}
+
+/// 把环境或元素方向映射到 Taffy 的布局方向。
+pub(super) const fn taffy_direction(direction: Direction) -> TaffyDirection {
+    match direction {
+        Direction::Ltr => TaffyDirection::Ltr,
+        Direction::Rtl => TaffyDirection::Rtl,
+    }
+}
+
+/// 逻辑文本对齐到物理边；显式 left/right 不随方向翻转。
+pub(super) const fn physical_text_align(align: TextAlign, direction: Direction) -> TextAlign {
+    match align {
+        TextAlign::Start if direction.is_rtl() => TextAlign::Right,
+        TextAlign::Start => TextAlign::Left,
+        TextAlign::End if direction.is_rtl() => TextAlign::Left,
+        TextAlign::End => TextAlign::Right,
+        TextAlign::Left | TextAlign::Center | TextAlign::Right => align,
+    }
+}
+
+/// 后端为该元素绘制哪一种内建视觉。
+pub(super) fn visual(intrinsic: Intrinsic, element: &SnapshotElement) -> Visual {
+    match intrinsic {
+        Intrinsic::Text => Visual::Text,
+        Intrinsic::Button => Visual::Button {
+            pressed: element.pressed(),
+        },
+        Intrinsic::Checkbox => Visual::Checkbox {
+            checked: element.checked().unwrap_or(false),
+        },
+        Intrinsic::TextInput => Visual::TextInput,
+        Intrinsic::Icon => Visual::Icon,
+        Intrinsic::Image => Visual::Image,
+        Intrinsic::View | Intrinsic::Form | Intrinsic::Overlay => Visual::Container,
+    }
+}
+
+/// 场景坐标下的 run：内容坐标统一平移；shaping 本身与偏移无关。
+pub(super) fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextRun> {
+    runs.iter()
+        .map(|run| {
+            TextRun::new(
+                run.font().clone(),
+                run.font_size(),
+                run.normalized_coords().to_vec(),
+                run.baseline() + translation.y,
+                run.glyphs()
+                    .iter()
+                    .map(|glyph| PositionedGlyph {
+                        id: glyph.id,
+                        x: glyph.x + translation.x,
+                        y: glyph.y + translation.y,
+                        advance: glyph.advance,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+pub(super) fn translated_rect(rect: Rect, translation: Point) -> Rect {
+    Rect::new(
+        rect.x + translation.x,
+        rect.y + translation.y,
+        rect.width,
+        rect.height,
+    )
+}
+
+/// 一个元素可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。
+pub(super) fn paint_bounds(
+    rect: Rect,
+    runs: &[TextRun],
+    decorations: &[(DecorationKind, Rect)],
+    caret: Option<Rect>,
+    icon: Option<&IconElement>,
+    outline_extent: f32,
+    shadow: Option<Shadow>,
+) -> Rect {
+    let mut left = rect.x;
+    let mut top = rect.y;
+    let mut right = rect.right();
+    let mut bottom = rect.bottom();
+    let mut include = |candidate: Rect| {
+        left = left.min(candidate.x);
+        top = top.min(candidate.y);
+        right = right.max(candidate.right());
+        bottom = bottom.max(candidate.bottom());
+    };
+    for run in runs {
+        let size = run.font_size();
+        include(Rect::new(
+            run.glyphs()
+                .iter()
+                .map(|glyph| glyph.x)
+                .fold(f32::MAX, f32::min),
+            run.baseline() - size,
+            0.0,
+            size * 2.0,
+        ));
+        for glyph in run.glyphs() {
+            include(Rect::new(
+                glyph.x.min(glyph.x + glyph.advance),
+                run.baseline() - size,
+                glyph.advance.abs(),
+                size * 2.0,
+            ));
+        }
+    }
+    for (_, decoration) in decorations {
+        include(*decoration);
+    }
+    if let Some(caret) = caret {
+        include(caret);
+    }
+    if let Some(shadow) = shadow {
+        let reach = shadow.blur().max(0.0) * 2.0 + shadow.spread();
+        include(Rect::new(
+            rect.x + shadow.offset_x() - reach,
+            rect.y + shadow.offset_y() - reach,
+            rect.width + reach * 2.0,
+            rect.height + reach * 2.0,
+        ));
+    }
+    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0 + outline_extent;
+    Rect::new(
+        left - margin,
+        top - margin,
+        right - left + margin * 2.0,
+        bottom - top + margin * 2.0,
+    )
+}
+
+/// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局。
+pub(super) fn text_decorations(
+    style: TextStyle,
+    shaped: &ShapedText,
+    origin: Point,
+) -> Vec<(DecorationKind, Rect)> {
+    let kind = match style.decoration {
+        TextDecoration::None => return Vec::new(),
+        TextDecoration::Underline => DecorationKind::Underline,
+        TextDecoration::LineThrough => DecorationKind::Strikethrough,
+    };
+    let thickness = (style.size * 0.08).max(1.0);
+    line_geometry(shaped.layout(), origin)
+        .into_iter()
+        .map(|line| {
+            let y = match kind {
+                DecorationKind::Underline => line.baseline + (style.size * 0.1).max(1.0),
+                _ => line.baseline - style.size * 0.3,
+            };
+            (
+                kind,
+                Rect::new(line.left, y, line.right - line.left, thickness),
+            )
+        })
+        .collect()
 }

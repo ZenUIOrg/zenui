@@ -8,7 +8,9 @@ use super::computed::{
 };
 use super::facts::{Environment, Facts, NodeFacts, ResolveError};
 use super::sheet::{CompiledSheet, StyleLayers};
-use super::types::{CascadeDirection, FixedPx, LengthPercentage, LengthPercentageOrAuto, SizeValue};
+use super::types::{
+    CascadeDirection, FixedPx, LengthPercentage, LengthPercentageOrAuto, SizeValue,
+};
 
 fn resolve_css(css: &str, env: &Environment) -> Result<ComputedStyle, ResolveError> {
     let sheet = CompiledSheet::parse_css(css, env.capability).expect("css should parse");
@@ -136,17 +138,17 @@ fn s02_display_values_inline_hints_and_revert_layer_parity() {
     }
 
     // `display: revert` escapes `Origin::Base` to CSS initial `inline` and is rejected statically.
-    assert!(CompiledSheet::parse_css(".box { display: revert; }", CapabilityMatrix::CURRENT).is_err());
+    assert!(
+        CompiledSheet::parse_css(".box { display: revert; }", CapabilityMatrix::CURRENT).is_err()
+    );
 
     // `display: revert-layer` succeeds when rolling back to an `Origin::Base` `block` rule,
     // and fails explicitly if no lower layer provides a supported display value.
     let base = CompiledSheet::parse_css("* { display: block; }", CapabilityMatrix::CURRENT)
         .expect("base sheet");
-    let util = CompiledSheet::parse_css(
-        ".box { display: revert-layer; }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("revert-layer sheet");
+    let util =
+        CompiledSheet::parse_css(".box { display: revert-layer; }", CapabilityMatrix::CURRENT)
+            .expect("revert-layer sheet");
     let facts = Facts::standalone(NodeFacts::new("view").with_class("box"));
     let inherited = Inherited::root(&env);
     let ok = Resolve::resolve_layers(
@@ -327,11 +329,9 @@ fn s02_layout_vocabulary_logical_sides_visibility_fixed_float_order_alignment() 
     // Inheritance: child inherits `visibility: hidden` and `direction: rtl`, and can override `visibility: visible`.
     let child_inherited = Inherited::from_parent(&out);
     let child_facts = Facts::standalone(NodeFacts::new("view").with_class("child"));
-    let child_sheet = CompiledSheet::parse_css(
-        ".child { visibility: visible; }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("child sheet");
+    let child_sheet =
+        CompiledSheet::parse_css(".child { visibility: visible; }", CapabilityMatrix::CURRENT)
+            .expect("child sheet");
     let child_out = Resolve::resolve_layers(
         &StyleLayers {
             utilities: &[&child_sheet],

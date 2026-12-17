@@ -4,7 +4,7 @@
 //! 焦点/离屏、toggle、动作、值、组合状态及文本几何。它不分配 UIA provider
 //! id，也不接触 COM；Windows 宿主在它之上附加 provider 身份与物理坐标。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
@@ -989,14 +989,14 @@ pub fn build(
     // 名称与 `described-by` 的 HelpText 都读取目标节点，而不是字符串 id 或
     // 结构位置。目标还必须出现在已提交场景里：关闭的 overlay 子树不在场景
     // 中，它的文本不能经关系读取暴露给辅助技术。
-    let visible: HashSet<NodeId> = scene
+    let in_scene_visibility: HashMap<NodeId, bool> = scene
         .elements()
         .iter()
-        .map(|element| element.id())
+        .map(|element| (element.id(), element.resolved_style().is_css_visible()))
         .collect();
     let mut name_sources = HashMap::new();
     for node in snapshot.roots() {
-        collect_name_sources(node, &visible, &mut name_sources);
+        collect_name_sources(node, &in_scene_visibility, &mut name_sources);
     }
     let mut builder = TreeBuilder {
         nodes: Vec::new(),
@@ -1005,6 +1005,7 @@ pub fn build(
         window_enabled,
         focus: snapshot.focus(),
         viewport,
+        in_scene_visibility: &in_scene_visibility,
         name_sources: &name_sources,
     };
     builder.nodes.push(AccessibleNode {
@@ -1098,6 +1099,8 @@ struct TreeBuilder<'a> {
     window_enabled: bool,
     focus: Option<NodeId>,
     viewport: Viewport,
+    /// 场景元素是否按 CSS `visibility` 可见（缺席表示 `display: none` 或关闭 overlay）。
+    in_scene_visibility: &'a HashMap<NodeId, bool>,
     /// 已提交节点的名称文本：`labelled-by` 与 `described-by` 的解析来源。
     name_sources: &'a HashMap<NodeId, String>,
 }
@@ -1119,6 +1122,12 @@ impl TreeBuilder<'_> {
             self.push_children(element, parent);
             return;
         };
+        if !scene_element.resolved_style().is_css_visible() {
+            // `visibility: hidden | collapse` 省略本节点，但仍递归后代，
+            // 使声明 `visibility: visible` 的后代正常进入辅助功能树。
+            self.push_children(element, parent);
+            return;
+        }
         let text_input = element.tag() == "text-input";
         let control_type = control_type(element);
         let rect = scene_element.clipped_rect();
@@ -1171,7 +1180,7 @@ impl TreeBuilder<'_> {
         let role = semantics.role();
         let live = live_region(role);
         let live_text = if live.is_some() {
-            live_text(element)
+            live_text(element, self.in_scene_visibility)
         } else {
             String::new()
         };
@@ -1184,7 +1193,7 @@ impl TreeBuilder<'_> {
             live,
             live_text,
             tag: element.tag(),
-            name: accessible_name(element, self.name_sources),
+            name: accessible_name(element, self.name_sources, self.in_scene_visibility),
             automation_id: element
                 .attr("id")
                 .and_then(SnapshotAttr::as_text)
@@ -1274,34 +1283,34 @@ fn scroll_geometry(scene: &Scene, node: Option<NodeId>) -> Option<ScrollGeometry
 ///
 /// 关系目标（`labelled-by`/`described-by`）指向的是元素而不是文本；
 /// 目标自身的 `label` 与内容共同构成它提供给其他节点的文本。
-fn relation_text(element: &SnapshotElement) -> Option<String> {
+fn relation_text(element: &SnapshotElement, visibility: &HashMap<NodeId, bool>) -> Option<String> {
     if let Some(label) = element.label() {
         let label = label.trim();
         if !label.is_empty() {
             return Some(label.to_owned());
         }
     }
-    let text = live_text(element);
+    let text = live_text(element, visibility);
     (!text.trim().is_empty()).then(|| text.trim().to_owned())
 }
 
 fn collect_name_sources(
     node: &SnapshotNode,
-    visible: &HashSet<NodeId>,
+    visibility: &HashMap<NodeId, bool>,
     sources: &mut HashMap<NodeId, String>,
 ) {
     let SnapshotNode::Element(element) = node else {
         return;
     };
-    if !visible.contains(&element.id()) {
-        // 关闭的 overlay 子树整棵不在场景里，后代同样不可见。
+    let Some(&css_visible) = visibility.get(&element.id()) else {
+        // 关闭的 overlay 或 `display: none` 子树整棵不在场景里，后代同样不可见。
         return;
-    }
-    if let Some(text) = relation_text(element) {
+    };
+    if css_visible && let Some(text) = relation_text(element, visibility) {
         sources.insert(element.id(), text);
     }
     for child in element.children() {
-        collect_name_sources(child, visible, sources);
+        collect_name_sources(child, visibility, sources);
     }
 }
 
@@ -1317,7 +1326,11 @@ fn described_help(element: &SnapshotElement, sources: &HashMap<NodeId, String>) 
 /// 顺序：自身 `label` → `labelled-by` 目标的已提交文本 → 实时区域内容 →
 /// 直接文本子节点 → `alt`。关系目标优先于控件内容，因为字段控件的内容
 /// 通常是值而不是名称。
-fn accessible_name(element: &SnapshotElement, sources: &HashMap<NodeId, String>) -> String {
+fn accessible_name(
+    element: &SnapshotElement,
+    sources: &HashMap<NodeId, String>,
+    visibility: &HashMap<NodeId, bool>,
+) -> String {
     if let Some(label) = element.label() {
         let label = label.trim();
         if !label.is_empty() {
@@ -1336,7 +1349,7 @@ fn accessible_name(element: &SnapshotElement, sources: &HashMap<NodeId, String>)
     // 实时区域的名称来自其内容：`status`/`alert` 通常只包含文本子节点，
     // 名称是读屏收到 LiveRegionChanged 后朗读的主要属性。
     if live_region(element.semantics().role()).is_some() {
-        let text = live_text(element);
+        let text = live_text(element, visibility);
         if !text.is_empty() {
             return text;
         }
@@ -1365,13 +1378,13 @@ fn live_region(role: Option<Role>) -> Option<LiveRegion> {
     }
 }
 
-/// 实时区域的播报文本：子树全部文本按出现顺序以空格连接，空时回退到 label。
+/// 实时区域的播报文本：子树全部可见文本按出现顺序以空格连接，空时回退到 label。
 ///
 /// 读屏播报的是内容而不是名称；容器带 `label` 且没有文本内容时，label 是
 /// 唯一可播报的文本。
-fn live_text(element: &SnapshotElement) -> String {
+fn live_text(element: &SnapshotElement, visibility: &HashMap<NodeId, bool>) -> String {
     let mut segments = Vec::new();
-    collect_live_text(element, &mut segments);
+    collect_live_text(element, true, visibility, &mut segments);
     if segments.is_empty() {
         return element
             .label()
@@ -1382,16 +1395,26 @@ fn live_text(element: &SnapshotElement) -> String {
     segments.join(" ")
 }
 
-fn collect_live_text(element: &SnapshotElement, segments: &mut Vec<String>) {
+fn collect_live_text(
+    element: &SnapshotElement,
+    self_visible: bool,
+    visibility: &HashMap<NodeId, bool>,
+    segments: &mut Vec<String>,
+) {
     for child in element.children() {
         match child {
-            SnapshotNode::Text(text) => {
+            SnapshotNode::Text(text) if self_visible => {
                 let trimmed = text.text().trim();
                 if !trimmed.is_empty() {
                     segments.push(trimmed.to_owned());
                 }
             }
-            SnapshotNode::Element(child) => collect_live_text(child, segments),
+            SnapshotNode::Text(_) => {}
+            SnapshotNode::Element(child) => {
+                if let Some(&child_visible) = visibility.get(&child.id()) {
+                    collect_live_text(child, child_visible, visibility, segments);
+                }
+            }
         }
     }
 }
@@ -1419,7 +1442,7 @@ fn intrinsic_control_type(tag: &str) -> ControlType {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use zenui_style::StyleList;
 
     use zenui_presentation::{
@@ -1725,6 +1748,23 @@ mod tests {
         assert_eq!(live_region(None), None);
     }
 
+    fn all_visible(element: &SnapshotElement) -> HashMap<NodeId, bool> {
+        fn collect(node: &SnapshotNode, out: &mut HashMap<NodeId, bool>) {
+            if let SnapshotNode::Element(el) = node {
+                out.insert(el.id(), true);
+                for child in el.children() {
+                    collect(child, out);
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        out.insert(element.id(), true);
+        for child in element.children() {
+            collect(child, &mut out);
+        }
+        out
+    }
+
     #[test]
     fn a_live_region_reads_descendant_text_and_falls_back_to_the_label() {
         let status = element_with_children(
@@ -1732,28 +1772,34 @@ mod tests {
             role_semantics(Role::Status),
             vec![text_node(10, " Saved "), text_node(11, "2 items")],
         );
-        assert_eq!(live_text(&status), "Saved 2 items");
-        assert_eq!(accessible_name(&status, &no_sources()), "Saved 2 items");
+        let vis = all_visible(&status);
+        assert_eq!(live_text(&status, &vis), "Saved 2 items");
+        assert_eq!(
+            accessible_name(&status, &no_sources(), &vis),
+            "Saved 2 items"
+        );
 
         let nested = element_with_children(
             "view",
             role_semantics(Role::Status),
             vec![text_element(20, "Nested status")],
         );
+        let vis = all_visible(&nested);
         assert_eq!(
-            accessible_name(&nested, &no_sources()),
+            accessible_name(&nested, &no_sources(), &vis),
             "Nested status",
             "live regions read descendant text, not only direct text children"
         );
-        assert_eq!(live_text(&nested), "Nested status");
+        assert_eq!(live_text(&nested, &vis), "Nested status");
 
         let plain = element_with_children(
             "view",
             SnapshotSemantics::default(),
             vec![text_element(30, "nested")],
         );
+        let vis = all_visible(&plain);
         assert_eq!(
-            accessible_name(&plain, &no_sources()),
+            accessible_name(&plain, &no_sources(), &vis),
             "",
             "other roles keep the direct-text name rule"
         );
@@ -1763,20 +1809,25 @@ mod tests {
             role_semantics(Role::Alert).with_label("Error"),
             Vec::new(),
         );
-        assert_eq!(live_text(&labelled), "Error");
-        assert_eq!(accessible_name(&labelled, &no_sources()), "Error");
+        let vis = all_visible(&labelled);
+        assert_eq!(live_text(&labelled, &vis), "Error");
+        assert_eq!(accessible_name(&labelled, &no_sources(), &vis), "Error");
 
         let labelled_with_text = element_with_children(
             "view",
             role_semantics(Role::Alert).with_label("Error"),
             vec![text_node(40, "Connection lost")],
         );
+        let vis = all_visible(&labelled_with_text);
         assert_eq!(
-            live_text(&labelled_with_text),
+            live_text(&labelled_with_text, &vis),
             "Connection lost",
             "the announcement text is the content, not the name"
         );
-        assert_eq!(accessible_name(&labelled_with_text, &no_sources()), "Error");
+        assert_eq!(
+            accessible_name(&labelled_with_text, &no_sources(), &vis),
+            "Error"
+        );
     }
 
     #[test]
@@ -1785,15 +1836,16 @@ mod tests {
         let mut semantics = SnapshotSemantics::default();
         semantics.apply_relation_node(AttrKey::LabelledBy, target);
         let control = element_with_children("text-input", semantics, vec![text_node(1, "value")]);
+        let vis = all_visible(&control);
         let mut sources = HashMap::new();
         sources.insert(target, String::from("Email address"));
         assert_eq!(
-            accessible_name(&control, &sources),
+            accessible_name(&control, &sources, &vis),
             "Email address",
             "the relation target names the control instead of its value text"
         );
         assert_eq!(
-            accessible_name(&control, &no_sources()),
+            accessible_name(&control, &no_sources(), &vis),
             "value",
             "an unresolved target falls back to the control's own text"
         );
@@ -1801,8 +1853,9 @@ mod tests {
         let mut labelled = SnapshotSemantics::default().with_label("Direct");
         labelled.apply_relation_node(AttrKey::LabelledBy, target);
         let direct = element_with_children("text-input", labelled, Vec::new());
+        let vis = all_visible(&direct);
         assert_eq!(
-            accessible_name(&direct, &sources),
+            accessible_name(&direct, &sources, &vis),
             "Direct",
             "an own label wins over the relation"
         );
@@ -1841,39 +1894,47 @@ mod tests {
         let id = element.id();
         let node = SnapshotNode::Element(element);
         let mut sources = HashMap::new();
-        collect_name_sources(&node, &HashSet::new(), &mut sources);
+        collect_name_sources(&node, &HashMap::new(), &mut sources);
         assert!(
             sources.is_empty(),
             "a closed overlay subtree supplies no name or description text"
         );
 
-        let mut visible = HashSet::new();
-        visible.insert(id);
+        let mut visible = HashMap::new();
+        visible.insert(id, true);
         collect_name_sources(&node, &visible, &mut sources);
         assert_eq!(sources.get(&id).map(String::as_str), Some("Hidden"));
     }
 
     #[test]
     fn relation_text_prefers_the_target_label_then_its_content() {
+        let vis = HashMap::new();
         let labelled = element_with_children(
             "view",
             SnapshotSemantics::default().with_label("Caption"),
             Vec::new(),
         );
-        assert_eq!(relation_text(&labelled).as_deref(), Some("Caption"));
+        assert_eq!(relation_text(&labelled, &vis).as_deref(), Some("Caption"));
 
+        let content_child = text_element(2, "More");
+        let child_id = match &content_child {
+            SnapshotNode::Element(el) => el.id(),
+            _ => unreachable!(),
+        };
+        let mut child_vis = HashMap::new();
+        child_vis.insert(child_id, true);
         let content = element_with_children(
             "view",
             SnapshotSemantics::default(),
-            vec![text_node(1, " Help "), text_element(2, "More")],
+            vec![text_node(1, " Help "), content_child],
         );
         assert_eq!(
-            relation_text(&content).as_deref(),
+            relation_text(&content, &child_vis).as_deref(),
             Some("Help More"),
             "target content is joined like a live region's text"
         );
 
         let empty = element_with_children("view", SnapshotSemantics::default(), Vec::new());
-        assert_eq!(relation_text(&empty), None);
+        assert_eq!(relation_text(&empty, &vis), None);
     }
 }
