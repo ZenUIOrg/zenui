@@ -21,7 +21,8 @@ use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 use super::computed::Inherited;
 use super::decl_validate::is_valid_full_cascade_decl;
 use super::deps::{
-    MatchDepRecorder, RelationDeps, RuleRelationPlan, selector_list_static_subject_may_match,
+    MatchDepRecorder, RelationDeps, RuleRelationPlan, complex_static_subject_may_match,
+    selector_list_static_subject_may_match,
 };
 use super::facts::{Environment, Facts, NodeFacts};
 use super::matcher::{conditions_active_with_deps, match_selector_list_with_plan};
@@ -722,9 +723,15 @@ impl CompiledSheet {
     ) -> RelationDeps {
         let mut out = RelationDeps::default();
         for rule in &self.data.rules {
-            if rule.match_subject_directly
-                || selector_list_static_subject_may_match(&rule.selector, node, class_index)
-            {
+            if rule.match_subject_directly {
+                out.union_with(&rule.plan.deps);
+            } else if let Some(branches) = rule.plan.branch_deps.as_deref() {
+                for (complex, branch_dep) in rule.selector.selectors.iter().zip(branches.iter()) {
+                    if complex_static_subject_may_match(complex, node, class_index) {
+                        out.union_with(branch_dep);
+                    }
+                }
+            } else if selector_list_static_subject_may_match(&rule.selector, node, class_index) {
                 out.union_with(&rule.plan.deps);
             }
         }

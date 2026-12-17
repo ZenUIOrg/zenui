@@ -564,7 +564,7 @@ fn WindowedDirectRowSiblingPeer(store: Store) -> MountResult<MountPlan> {
 #[component]
 fn WindowedInternalPeerAndSharedCss(store: Store) -> MountResult<MountPlan> {
     css! {
-        .inner-a:hover + .inner-b {
+        .inner-a:hover + .inner-b, .row-shell {
             opacity: 0.5;
         }
         .row-shell {
@@ -648,5 +648,110 @@ fn windowed_for_direct_row_root_sibling_relation_emits_diagnostic_once_and_skips
             .iter()
             .all(|d| !matches!(d, RuntimeDiagnostic::WindowedForSiblingRelation { .. })),
         "row-internal peer and scoped inner sibling rules must not false-positive on direct row root, got {clean_diags:?}"
+    );
+}
+
+#[component]
+fn WindowedSemanticAttrRowRootSibling(store: Store) -> MountResult<MountPlan> {
+    css! {
+        [data-state="open"] + [data-state="open"] {
+            opacity: 0.5;
+        }
+    }
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view class="gap-0">
+            <button
+                aria:label="Seed"
+                on:click={move || {
+                    let mut tx = Transaction::new();
+                    for i in 0..20 {
+                        tx = tx.write(store.insert(format!("s{i}")));
+                    }
+                    let _ = tx.finish();
+                }}
+            >"Seed"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                {move |_row: RowView<TodoRow>| view! {
+                    <view expanded={true} class="h-[20px]" />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[component]
+fn WindowedTransparentNestedForSibling(store: Store, inner_store: Store) -> MountResult<MountPlan> {
+    let rows = memo(move || store.rows(Filter::All));
+    let inner_rows = memo(move || inner_store.rows(Filter::All));
+    view! {
+        <view class="gap-0">
+            <button
+                aria:label="Seed"
+                on:click={move || {
+                    let mut tx = Transaction::new();
+                    tx = tx.write(inner_store.insert("item"));
+                    for i in 0..20 {
+                        tx = tx.write(store.insert(format!("n{i}")));
+                    }
+                    let _ = tx.finish();
+                }}
+            >"Seed"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                {move |_row: RowView<TodoRow>| view! {
+                    <For each={inner_rows} store={inner_store} key={|r: &TodoRow| r.id}>
+                        {move |_inner: RowView<TodoRow>| view! {
+                            <view class="peer peer-hover:bg-[#ff0000] h-[20px]" />
+                        }}
+                    </For>
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn windowed_for_sibling_diagnostic_covers_semantic_attrs_and_transparent_nested_for() {
+    let mut sem_app = Runtime::with_clock(FakeClock::new());
+    let sem_store = sem_app.setup(Store::new).expect("sem store");
+    let _w1 = sem_app
+        .open_window("sem", move |_| {
+            view! { <WindowedSemanticAttrRowRootSibling store={sem_store} /> }
+        })
+        .expect("open sem");
+    sem_app.click_label("Seed").expect("seed sem");
+    let sem_diags = sem_app.take_diagnostics();
+    assert_eq!(
+        sem_diags
+            .iter()
+            .filter(|d| matches!(d, RuntimeDiagnostic::WindowedForSiblingRelation { .. }))
+            .count(),
+        1,
+        "projected semantic data-state row root sibling selector must emit diagnostic, got {sem_diags:?}"
+    );
+
+    let mut nested_app = Runtime::with_clock(FakeClock::new());
+    let (nested_store, inner_store) = nested_app
+        .setup(|| (Store::new(), Store::new()))
+        .expect("stores");
+    let _w2 = nested_app
+        .open_window("nested", move |_| {
+            view! {
+                <WindowedTransparentNestedForSibling
+                    store={nested_store}
+                    inner_store={inner_store}
+                />
+            }
+        })
+        .expect("open nested");
+    nested_app.click_label("Seed").expect("seed nested");
+    let nested_diags = nested_app.take_diagnostics();
+    assert_eq!(
+        nested_diags
+            .iter()
+            .filter(|d| matches!(d, RuntimeDiagnostic::WindowedForSiblingRelation { .. }))
+            .count(),
+        1,
+        "transparent nested For emitting direct sibling row roots must emit diagnostic, got {nested_diags:?}"
     );
 }

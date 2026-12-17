@@ -1187,6 +1187,74 @@ impl SnapshotSemantics {
             .and_then(|rich| rich.relations.as_ref())
     }
 
+    /// 将类型化无障碍语义投影为对应的标准 CSS 属性键值对（`role`、`aria-*`、`data-state`），
+    /// 供级联元素树与运行时静态主体过滤共用同一事实源（显式作者属性由调用方保留优先）。
+    pub fn for_each_projected_css_attr(
+        &self,
+        disabled: bool,
+        mut visit: impl FnMut(&'static str, &'static str),
+    ) {
+        if let Some(role) = self.role() {
+            visit("role", role.name());
+        }
+        let bool_pairs = [
+            (SnapshotState::Expanded, "aria-expanded"),
+            (SnapshotState::Selected, "aria-selected"),
+            (SnapshotState::Pressed, "aria-pressed"),
+            (SnapshotState::Invalid, "aria-invalid"),
+            (SnapshotState::ReadOnly, "aria-readonly"),
+            (SnapshotState::Required, "aria-required"),
+            (SnapshotState::Modal, "aria-modal"),
+        ];
+        for (state, name) in bool_pairs {
+            if let Some(v) = self.state(state) {
+                visit(name, if v { "true" } else { "false" });
+            }
+        }
+        if self.state(SnapshotState::Indeterminate) == Some(true) {
+            visit("aria-checked", "mixed");
+        } else if let Some(checked) = self.state(SnapshotState::Checked) {
+            visit("aria-checked", if checked { "true" } else { "false" });
+        }
+        if disabled {
+            visit("aria-disabled", "true");
+        }
+        if let Some(orient) = self.orientation() {
+            visit(
+                "aria-orientation",
+                match orient {
+                    SnapshotOrientation::Horizontal => "horizontal",
+                    SnapshotOrientation::Vertical => "vertical",
+                },
+            );
+        }
+        if let Some(sort) = self.sort_direction() {
+            visit(
+                "aria-sort",
+                match sort {
+                    SnapshotSortDirection::Ascending => "ascending",
+                    SnapshotSortDirection::Descending => "descending",
+                },
+            );
+        }
+        let projected_state = if let Some(expanded) = self.state(SnapshotState::Expanded) {
+            Some(if expanded { "open" } else { "closed" })
+        } else if self.state(SnapshotState::Indeterminate) == Some(true) {
+            Some("indeterminate")
+        } else if let Some(checked) = self.state(SnapshotState::Checked) {
+            Some(if checked { "checked" } else { "unchecked" })
+        } else if let Some(pressed) = self.state(SnapshotState::Pressed) {
+            Some(if pressed { "on" } else { "off" })
+        } else if let Some(selected) = self.state(SnapshotState::Selected) {
+            Some(if selected { "active" } else { "inactive" })
+        } else {
+            None
+        };
+        if let Some(state_str) = projected_state {
+            visit("data-state", state_str);
+        }
+    }
+
     /// runtime 专用：把一条已提交的文本或布尔语义属性投影进语义。
     ///
     /// 角色不经过本方法：类型化 `Role` 绑定由 [`Self::set_role`] 直接写入，

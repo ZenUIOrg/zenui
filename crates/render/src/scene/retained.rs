@@ -622,6 +622,7 @@ impl RetainedLayout {
             && !row_bands_changed
         {
             let cascade_env = self.cascade_env_for(snapshot, viewport, env);
+            self.size_conditions = has_container_conditions(snapshot);
             let Some(styles_resolved) = self.try_apply_cascade_non_topology(
                 snapshot,
                 delta,
@@ -637,7 +638,6 @@ impl RetainedLayout {
             if !invalidated.is_empty() {
                 compute_layout(&mut self.tree, self.root, viewport, shaper)?;
             }
-            self.size_conditions = has_container_conditions(snapshot);
             self.record_inputs(snapshot, env, paths);
             return Ok(Some((invalidated.len() as u64, styles_resolved)));
         }

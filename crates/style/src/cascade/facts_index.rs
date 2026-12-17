@@ -418,35 +418,33 @@ impl ElementTree {
 
     /// 在 `id` 之前截断同父兄弟链并开启新的兄弟分段（用于窗口化 `For` 未挂载行边界，
     /// 阻止 `+`/`~`/`peer-*`/`:has(+)`/`:has(~)` 跨越未挂载断档错误匹配）。
+    ///
+    /// 独立根节点（`parent == None`）不存在兄弟链，调用本方法为安全空操作。
     pub fn break_sibling_chain_before(&mut self, id: NodeId) {
-        let Some(parent) = self.nodes.get(id.index()).map(|n| n.parent) else {
+        let Some(parent_id) = self.nodes.get(id.index()).and_then(|n| n.parent) else {
             return;
         };
-        if let Some(parent_id) = parent {
-            let siblings = self.nodes[parent_id.index()].children.clone();
-            let mut after = false;
-            let mut first_author: Option<NodeId> = None;
-            for sib in siblings {
-                if sib == id {
-                    after = true;
-                }
-                if after && let Some(sn) = self.nodes.get_mut(sib.index()) {
-                    sn.sibling_segment = sn.sibling_segment.saturating_add(1);
-                    if first_author.is_none() && !sn.synthetic_spacer {
-                        first_author = Some(sib);
-                    }
+        let siblings = self.nodes[parent_id.index()].children.clone();
+        let mut after = false;
+        let mut first_author: Option<NodeId> = None;
+        for sib in siblings {
+            if sib == id {
+                after = true;
+            }
+            if after && let Some(sn) = self.nodes.get_mut(sib.index()) {
+                sn.sibling_segment = sn.sibling_segment.saturating_add(1);
+                if first_author.is_none() && !sn.synthetic_spacer {
+                    first_author = Some(sib);
                 }
             }
-            if let Some(first_id) = first_author {
-                let prev = self.nodes[first_id.index()].prev_sibling.take();
-                if let Some(p) = prev
-                    && let Some(pn) = self.nodes.get_mut(p.index())
-                {
-                    pn.next_sibling = None;
-                }
+        }
+        if let Some(first_id) = first_author {
+            let prev = self.nodes[first_id.index()].prev_sibling.take();
+            if let Some(p) = prev
+                && let Some(pn) = self.nodes.get_mut(p.index())
+            {
+                pn.next_sibling = None;
             }
-        } else if let Some(node) = self.nodes.get_mut(id.index()) {
-            node.sibling_segment = node.sibling_segment.saturating_add(1);
         }
         let _ = self.index.take();
         self.relation_facts = None;

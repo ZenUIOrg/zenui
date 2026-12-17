@@ -1057,6 +1057,7 @@ impl Host {
                 self.system_preferences,
             );
             let conv_key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
+            window.hover_convergence.unlock_if_key_differs(conv_key);
             // 未锁定当前静止点时，先按上一帧场景重命中指针位置，避免旧 hover 残留。
             if window
                 .hover_convergence
@@ -1065,45 +1066,99 @@ impl Host {
             {
                 self.rehit_hover(window);
             }
+            let saved_hovered = window.hovered;
             let initial_candidate = window.hovered;
             let mut convergence = std::mem::take(&mut window.hover_convergence);
-            let mut pass1_press_cleared = false;
             #[cfg(test)]
-            let mut extra_scene_builds = 0usize;
+            let mut total_builds = 0usize;
             let host_ref: &Self = self;
-            let outcome = convergence.resolve_with(
+            let first_result = convergence.resolve_with(
                 conv_key,
                 initial_candidate,
                 |candidate, first_pass| {
                     #[cfg(test)]
-                    if !first_pass {
-                        extra_scene_builds += 1;
+                    {
+                        total_builds += 1;
                     }
                     window.hovered = candidate;
                     refresh_interaction_paths(snapshot, window);
                     if first_pass {
                         sync_motion_clock(window);
                     }
-                    let built =
-                        build_once(host_ref, window, first_pass.then_some(delta).flatten())?;
-                    if first_pass
-                        && host_ref.is_press_cleared(window, &built, point, !preserve_press)
-                    {
-                        window.pressed = None;
-                        pass1_press_cleared = true;
-                    }
-                    Ok(built)
+                    build_once(host_ref, window, first_pass.then_some(delta).flatten())
                 },
                 |built| host_ref.hover_hit_at(built, point),
                 |built, node| host_ref.is_valid_hover_target(built, node),
-            )?;
+            );
+            window.hover_convergence = convergence;
             #[cfg(test)]
             {
-                self.counters.scene_builds += extra_scene_builds;
+                self.counters.scene_builds += total_builds.saturating_sub(1);
             }
-            window.hover_convergence = convergence;
+            let mut outcome = match first_result {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    window.hovered = saved_hovered;
+                    refresh_interaction_paths(snapshot, window);
+                    return Err(err);
+                }
+            };
             window.hovered = outcome.hovered;
             refresh_interaction_paths(snapshot, window);
+            let mut active_sig = sig;
+
+            // 对最终候选场景统一复核 capture-based 按压目标（覆盖第 1 遍、第 2 遍、锁定与自隐藏回退）：
+            // 若按压目标已失效，清除 `window.pressed` 并执行至多一次有界悬停再收敛，确保 `:active` 与 `:hover` 严格一致。
+            if self.is_press_cleared(window, &outcome.scene, point, !preserve_press) {
+                let saved_after_first = window.hovered;
+                window.pressed = None;
+                let post_sig = window_non_pointer_env_sig(
+                    window,
+                    snapshot,
+                    self.direction,
+                    self.system_preferences,
+                );
+                let post_key =
+                    HoverConvergenceKey::new(point, snapshot.revision(), viewport, post_sig);
+                window.hover_convergence.unlock_if_key_differs(post_key);
+                let post_candidate = self.hover_hit_at(&outcome.scene, point);
+                let mut post_conv = std::mem::take(&mut window.hover_convergence);
+                #[cfg(test)]
+                let mut post_builds = 0usize;
+                let host_ref: &Self = self;
+                let post_result = post_conv.resolve_with(
+                    post_key,
+                    post_candidate,
+                    |candidate, _first_pass| {
+                        #[cfg(test)]
+                        {
+                            post_builds += 1;
+                        }
+                        window.hovered = candidate;
+                        refresh_interaction_paths(snapshot, window);
+                        build_once(host_ref, window, None)
+                    },
+                    |built| host_ref.hover_hit_at(built, point),
+                    |built, node| host_ref.is_valid_hover_target(built, node),
+                );
+                window.hover_convergence = post_conv;
+                #[cfg(test)]
+                {
+                    self.counters.scene_builds += post_builds;
+                }
+                outcome = match post_result {
+                    Ok(post_outcome) => post_outcome,
+                    Err(err) => {
+                        window.hovered = saved_after_first;
+                        refresh_interaction_paths(snapshot, window);
+                        return Err(err);
+                    }
+                };
+                window.hovered = outcome.hovered;
+                refresh_interaction_paths(snapshot, window);
+                active_sig = post_sig;
+            }
+
             if let Some(diag) = outcome.oscillation {
                 let settled_sig = window_non_pointer_env_sig(
                     window,
@@ -1111,7 +1166,7 @@ impl Host {
                     self.direction,
                     self.system_preferences,
                 );
-                if settled_sig != sig {
+                if settled_sig != active_sig {
                     window
                         .hover_convergence
                         .rekey_lock(HoverConvergenceKey::new(
@@ -1126,16 +1181,7 @@ impl Host {
                     diag,
                 ));
             }
-            let mut built = outcome.scene;
-            if outcome.passes == 1 && pass1_press_cleared {
-                #[cfg(test)]
-                {
-                    self.counters.scene_builds += 1;
-                }
-                refresh_interaction_paths(snapshot, window);
-                built = build_once(self, window, None)?;
-            }
-            built
+            outcome.scene
         } else {
             window.hover_convergence.reset();
             refresh_interaction_paths(snapshot, window);

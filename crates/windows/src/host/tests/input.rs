@@ -3561,4 +3561,119 @@ fn stationary_hover_layout_oscillation_locks_and_surfaces_host_diagnostic_once()
         "moving pointer unlocks and activates stable hover target"
     );
     assert!(host.take_diagnostics().is_empty());
+
+    // 4. 指针从振荡点移到空白根区域（命中同一 locked_hover=root）再回到振荡点：必须自动解锁并重新检测。
+    let root_pt = Point::new(esc_rect.x + 180.0, esc_rect.y + 20.0);
+    {
+        let window = host.windows.get_mut(MAIN).expect("window");
+        window.pointer = Some(esc_pt);
+        window.hovered = Some(esc_id);
+        window.paint_requested = true;
+    }
+    host.render().expect("re-lock oscillation");
+    assert_eq!(host.take_diagnostics().len(), 1);
+    assert!(host.windows[MAIN].hover_convergence.is_locked());
+
+    let scale = host.scene(MAIN).expect("scene").viewport().scale();
+    let pack = |p: Point| {
+        let px = (p.x * scale).round() as i16 as u16 as isize;
+        let py = (p.y * scale).round() as i16 as u16 as isize;
+        LPARAM((py << 16) | px)
+    };
+    let mut moved_win = host.windows.remove(MAIN).expect("remove main");
+    let move_res = host.pointer_moved(&mut moved_win, pack(root_pt));
+    host.windows.insert(MAIN, moved_win);
+    move_res.expect("pointer_moved to root area");
+    assert!(
+        !host.windows[MAIN].hover_convergence.is_locked(),
+        "moving pointer to another coordinate on the same locked target must unlock immediately"
+    );
+
+    let mut back_win = host.windows.remove(MAIN).expect("remove main");
+    let back_res = host.pointer_moved(&mut back_win, pack(esc_pt));
+    host.windows.insert(MAIN, back_win);
+    back_res.expect("pointer_moved back to escaping box");
+    assert!(
+        host.windows[MAIN].paint_requested,
+        "returning to oscillating box after unlock must schedule repaint"
+    );
+    host.render().expect("re-enter oscillation frame");
+    assert_eq!(
+        host.take_diagnostics().len(),
+        1,
+        "re-entering oscillating box after unlock must surface a fresh diagnostic"
+    );
+}
+
+#[test]
+fn pass2_hover_layout_shift_clears_stale_press_and_resyncs_hover() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(400, 200), |_| {
+                view! {
+                    <view class="flex flex-row w-[400px] h-[200px]">
+                        <view
+                            aria:label="ParentP"
+                            class="group flex flex-row h-[40px] bg-[#111111]"
+                            on:click={|| {}}
+                        >
+                            // 初始宽 10px（指针在 x=60 命中 ParentP 其余区域）；
+                            // Pass 1（ParentP 悬停）经 group-hover 展开到 100px 使指针落到 ChildC（click_target 仍为 ParentP）；
+                            // Pass 2（ChildC 自身悬停）经 hover:w-[10px] 收缩，使外部 TargetD 滑到 x=60 指针下。
+                            <view
+                                aria:label="ChildC"
+                                class="w-[10px] h-[40px] group-hover:w-[100px] hover:w-[10px]"
+                            />
+                            <view
+                                aria:label="TailP"
+                                class="w-[90px] h-[40px] group-hover:w-[0px]"
+                            />
+                        </view>
+                        <button
+                            aria:label="TargetD"
+                            class="w-[100px] h-[40px] bg-[#223344] hover:bg-[#00ff00]"
+                            on:click={|| {}}
+                        >"D"</button>
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare pass2 press window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("initial frame");
+
+    let snap = host.runtime.presentation().expect("snapshot");
+    let parent_p = snap.find_label("ParentP").expect("P").id();
+    let tail_p = snap.find_label("TailP").expect("TailP").id();
+    let target_d = snap.find_label("TargetD").expect("D").id();
+    let scene0 = host.scene(MAIN).expect("scene0");
+    let p_rect = scene0.node(parent_p).expect("P rect").rect();
+    // 指针位于 x=60：帧 0 命中 TailP（ParentP 后代，click_target = ParentP）。
+    let pt = Point::new(p_rect.x + 60.0, p_rect.y + 20.0);
+    assert_eq!(host.hover_hit_at(scene0, pt), Some(tail_p));
+
+    {
+        let window = host.windows.get_mut(MAIN).expect("window");
+        window.pointer = Some(pt);
+        window.hovered = Some(parent_p);
+        window.pressed = Some(parent_p);
+        window.paint_requested = true;
+    }
+    host.render().expect("render pass2 press revalidation");
+
+    let win = &host.windows[MAIN];
+    let final_scene = host.scene(MAIN).expect("final scene");
+    assert_eq!(
+        win.pressed, None,
+        "stale press must be cleared when pass-2 hover layout shift moves {target_d:?} under pointer"
+    );
+    let final_hit = host.hover_hit_at(final_scene, pt);
+    if !win.hover_convergence.is_locked() {
+        assert_eq!(
+            win.hovered, final_hit,
+            "converged hovered state must strictly match final committed scene hit target"
+        );
+    }
 }

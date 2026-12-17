@@ -237,6 +237,7 @@ impl HostDiagnostic {
 
 /// [`HostDiagnostic`] 的类别。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HostDiagnosticKind {
     /// 宿主自身的可恢复诊断；文本自包含，窗口键另见 [`HostDiagnostic::window`]。
     Note(String),

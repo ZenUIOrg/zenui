@@ -19,17 +19,15 @@ use zenui_css::parser::{
     parse_single_lowered_declaration_strict,
 };
 use zenui_css::selector::{
-    CompoundSelector, SelectorList, SelectorProfile, parse_selector_list,
-    parse_selector_list_unforgiving,
+    SelectorList, SelectorProfile, parse_selector_list, parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
 
 use super::super::CapabilityStatus;
 use super::super::capability::SelectorCheckMode;
 use super::super::decl_validate::is_valid_full_cascade_decl;
-use super::super::deps::{PreparedRuleRelationPlan, RelationDeps, prepare_rule_relation_plan};
+use super::super::deps::{PreparedRuleRelationPlan, RelationDeps, StagedRelationCompounds};
 use super::super::property::{CustomPropId, PropertyId, StandardProperty};
-use super::super::relation::MAX_INTERNED_RELATION_COMPOUNDS;
 use super::super::value::{Decl, DeclInternError, PreparedDecl};
 use super::{
     BuilderLayerSeen, CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledPropertyRule,
@@ -134,8 +132,7 @@ impl SheetBuilder {
         let mut next_insertion_seq = self.next_insertion_seq;
         let mut all_prepared_decls: Vec<PreparedDecl> = Vec::new();
         let mut all_prop_names: Vec<String> = Vec::new();
-        let mut staged_compounds: Vec<CompoundSelector> = Vec::new();
-        let mut staged_compound_index: HashMap<CompoundSelector, usize> = HashMap::new();
+        let mut staged_relations = StagedRelationCompounds::default();
         let mut staged_rules: Vec<StagedStyleRule> = Vec::new();
         let mut staged_props: Vec<StagedPropertyRule> = Vec::new();
         let mut staged_keyframes: Vec<StagedKeyframesRule> = Vec::new();
@@ -172,18 +169,8 @@ impl SheetBuilder {
                             "stylesheet exceeds maximum rule count ({max_rules})"
                         )));
                     }
-                    let prepared_plan = prepare_rule_relation_plan(
-                        &selector,
-                        &conditions,
-                        false,
-                        &mut staged_compounds,
-                        &mut staged_compound_index,
-                    );
-                    if staged_compounds.len() > MAX_INTERNED_RELATION_COMPOUNDS {
-                        return Err(SheetParseError::RelationCapacity {
-                            limit: MAX_INTERNED_RELATION_COMPOUNDS,
-                        });
-                    }
+                    let prepared_plan =
+                        staged_relations.stage_rule(&selector, &conditions, false)?;
                     staged_rules.push(StagedStyleRule {
                         primary_order,
                         seq,
@@ -268,6 +255,7 @@ impl SheetBuilder {
         }
 
         let prop_name_refs: Vec<&str> = all_prop_names.iter().map(String::as_str).collect();
+        let staged_compounds = staged_relations.into_vec();
         let (committed_decls, committed_prop_ids, committed_compound_ids) =
             Decl::commit_prepared_sheet_batch(
                 all_prepared_decls,
@@ -935,25 +923,13 @@ impl LoweredSinkState for SheetBuilder {
             )));
         }
 
-        let mut staged_compounds: Vec<CompoundSelector> = Vec::new();
-        let mut staged_compound_index: HashMap<CompoundSelector, usize> = HashMap::new();
+        let mut staged_relations = StagedRelationCompounds::default();
         let prepared_plan = if prepared.prepared_decls.is_empty() {
             PreparedRuleRelationPlan::default()
         } else {
-            let p = prepare_rule_relation_plan(
-                &prepared.selector,
-                &prepared.all_conds,
-                false,
-                &mut staged_compounds,
-                &mut staged_compound_index,
-            );
-            if staged_compounds.len() > MAX_INTERNED_RELATION_COMPOUNDS {
-                return Err(SheetParseError::RelationCapacity {
-                    limit: MAX_INTERNED_RELATION_COMPOUNDS,
-                });
-            }
-            p
+            staged_relations.stage_rule(&prepared.selector, &prepared.all_conds, false)?
         };
+        let staged_compounds = staged_relations.into_vec();
 
         let (accepted_decls, _, committed_compound_ids) =
             Decl::commit_prepared_sheet_batch(prepared.prepared_decls, &[], &staged_compounds)?;
@@ -1093,8 +1069,7 @@ pub(super) struct LoweredStaged {
     config: LoweredConfig,
     layers: LoweredLayerTracker,
     all_prepared_decls: Vec<PreparedDecl>,
-    staged_compounds: Vec<CompoundSelector>,
-    staged_compound_index: HashMap<CompoundSelector, usize>,
+    staged_relations: StagedRelationCompounds,
     staged_rules: Vec<StagedStyleRule>,
     staged_props: Vec<PreparedPropertyRule>,
     unlayered_prop_slot: HashMap<String, usize>,
@@ -1109,8 +1084,7 @@ impl LoweredStaged {
             config: LoweredConfig::for_lowered(matrix, false),
             layers: LoweredLayerTracker::default(),
             all_prepared_decls: Vec::new(),
-            staged_compounds: Vec::new(),
-            staged_compound_index: HashMap::new(),
+            staged_relations: StagedRelationCompounds::default(),
             staged_rules: Vec::new(),
             staged_props: Vec::new(),
             unlayered_prop_slot: HashMap::new(),
@@ -1145,7 +1119,7 @@ impl LoweredStaged {
             Decl::commit_prepared_sheet_batch(
                 self.all_prepared_decls,
                 &prop_name_refs,
-                &self.staged_compounds,
+                self.staged_relations.as_slice(),
             )?;
 
         self.staged_rules
@@ -1160,7 +1134,7 @@ impl LoweredStaged {
                     &committed_decls[staged.decl_start..staged.decl_start + staged.decl_len];
                 let plan = staged
                     .prepared_plan
-                    .commit(&committed_compound_ids, &self.staged_compounds);
+                    .commit(&committed_compound_ids, self.staged_relations.as_slice());
                 deps.union_with(&plan.deps);
                 CompiledRule {
                     selector: staged.selector,
@@ -1237,22 +1211,9 @@ impl LoweredSinkState for LoweredStaged {
             self.layers.apply(staged_layers, true);
             return Ok(Vec::new());
         }
-        let saved_compounds_len = self.staged_compounds.len();
-        let prepared_plan = prepare_rule_relation_plan(
-            &prepared.selector,
-            &prepared.all_conds,
-            false,
-            &mut self.staged_compounds,
-            &mut self.staged_compound_index,
-        );
-        if self.staged_compounds.len() > MAX_INTERNED_RELATION_COMPOUNDS {
-            for comp in self.staged_compounds.drain(saved_compounds_len..) {
-                self.staged_compound_index.remove(&comp);
-            }
-            return Err(SheetParseError::RelationCapacity {
-                limit: MAX_INTERNED_RELATION_COMPOUNDS,
-            });
-        }
+        let prepared_plan =
+            self.staged_relations
+                .stage_rule(&prepared.selector, &prepared.all_conds, false)?;
         self.layers.apply(staged_layers, true);
         let decl_start = self.all_prepared_decls.len();
         let decl_len = prepared.prepared_decls.len();
@@ -1300,6 +1261,7 @@ impl LoweredSinkState for LoweredStaged {
 pub(super) struct LoweredDryRun {
     config: LoweredConfig,
     layers: LoweredLayerTracker,
+    staged_relations: StagedRelationCompounds,
     rule_count: usize,
     unlayered_props: HashSet<String>,
 }
@@ -1309,6 +1271,7 @@ impl LoweredDryRun {
         Self {
             config: LoweredConfig::for_lowered(matrix, false),
             layers: LoweredLayerTracker::default(),
+            staged_relations: StagedRelationCompounds::default(),
             rule_count: 0,
             unlayered_props: HashSet::new(),
         }
@@ -1360,6 +1323,9 @@ impl LoweredSinkState for LoweredDryRun {
             )));
         }
         if !prepared.prepared_decls.is_empty() {
+            let _ =
+                self.staged_relations
+                    .stage_rule(&prepared.selector, &prepared.all_conds, false)?;
             self.rule_count = self.rule_count.saturating_add(1);
         }
         self.layers.apply(staged_layers, false);

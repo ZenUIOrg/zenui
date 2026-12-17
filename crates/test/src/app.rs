@@ -726,10 +726,16 @@ impl TestApp {
                 let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
                 HoverConvergenceKey::new(point, snapshot.revision(), state.viewport, sig)
             });
-            if let Some(ck) = conv_key
-                && let Some(locked_hover) = state.hover_convergence.locked_hover_for(ck)
-            {
-                state.hovered = locked_hover;
+            match conv_key {
+                Some(ck) => {
+                    state.hover_convergence.unlock_if_key_differs(ck);
+                    if let Some(locked_hover) = state.hover_convergence.locked_hover_for(ck) {
+                        state.hovered = locked_hover;
+                    }
+                }
+                None => {
+                    state.hover_convergence.reset();
+                }
             }
             refresh_interaction_paths(&snapshot, state);
             (
@@ -785,8 +791,9 @@ impl TestApp {
         let state = self.host.tree_state(id);
         let mut oscillation_recorded = false;
         let scene = if let (Some(point), Some(ck)) = (pointer, conv_key) {
+            let saved_hovered = state.hovered;
             let mut convergence = std::mem::take(&mut state.hover_convergence);
-            let outcome = convergence.resolve_with(
+            let result = convergence.resolve_with(
                 ck,
                 hovered,
                 |candidate, first_pass| {
@@ -808,8 +815,16 @@ impl TestApp {
                 },
                 |scene| scene.hit_test(point),
                 |scene, node| scene.node(node).is_some(),
-            )?;
+            );
             state.hover_convergence = convergence;
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    state.hovered = saved_hovered;
+                    refresh_interaction_paths(update.snapshot(), state);
+                    return Err(err.into());
+                }
+            };
             state.hovered = outcome.hovered;
             refresh_interaction_paths(update.snapshot(), state);
             if let Some(diag) = outcome.oscillation {
@@ -845,9 +860,13 @@ impl TestApp {
             .filter_map(|container| container.node().map(|node| (node, container.offset())))
             .collect();
         let mut adopted = false;
+        let before_offsets = state.container_offsets.len();
         state
             .container_offsets
             .retain(|node, _| live.iter().any(|(candidate, _)| candidate == node));
+        if state.container_offsets.len() != before_offsets {
+            adopted = true;
+        }
         for (node, offset) in live {
             match state.container_offsets.get_mut(&node) {
                 Some(previous) if *previous != offset => {
@@ -1009,15 +1028,18 @@ impl TestApp {
         let state = self.host.tree_state(id);
         match kind {
             zenui::view::PointerEventKind::Move | zenui::view::PointerEventKind::Enter => {
+                state.hover_convergence.unlock_if_point_differs(point);
                 state.pointer = Some(point);
                 state.hovered = hit;
             }
             zenui::view::PointerEventKind::Down => {
+                state.hover_convergence.unlock_if_point_differs(point);
                 state.pointer = Some(point);
                 state.hovered = hit;
                 state.pressed = hit;
             }
             zenui::view::PointerEventKind::Up => {
+                state.hover_convergence.unlock_if_point_differs(point);
                 state.pointer = Some(point);
                 state.hovered = hit;
                 state.pressed = None;

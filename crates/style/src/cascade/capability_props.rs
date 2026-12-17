@@ -10,6 +10,7 @@ use zenui_css::value::CssValue;
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::decl_validate::is_valid_full_cascade_decl;
+use super::deps::StagedRelationCompounds;
 use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty};
 use super::value::{MAX_INTERNED_VALUE_BYTES, check_decl_deterministic_intern_limits};
 
@@ -147,9 +148,15 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
     let mut style_rules = 0usize;
     let mut prop_rules = 0usize;
     let mut kf_rules = 0usize;
+    let mut staged_relations = StagedRelationCompounds::default();
     for rule in &sheet.rules {
         match rule {
-            ParsedRule::Style { declarations, .. } => {
+            ParsedRule::Style {
+                selector,
+                declarations,
+                conditions,
+                ..
+            } => {
                 let mut surviving = 0usize;
                 for decl in declarations {
                     if check_full_cascade_surviving_decl(
@@ -171,6 +178,17 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                             },
                         ));
                     }
+                    staged_relations
+                        .stage_rule(selector, conditions, false)
+                        .map_err(|_| {
+                            CapabilityError::new(
+                                "stylesheet",
+                                CapabilityStatus::Unsupported {
+                                    reason: "stylesheet exceeds maximum unique relation compound count (4096)",
+                                    suggestion: "reduce the number of distinct relation selector compounds in the stylesheet",
+                                },
+                            )
+                        })?;
                 }
             }
             ParsedRule::Property { rule, .. } => {

@@ -1225,8 +1225,32 @@ impl CapabilityMatrix {
                 },
             ));
         }
+        let mut staged_relations = super::deps::StagedRelationCompounds::default();
         for rule in &sheet.rules {
+            if !self.rule_supports_active(rule) {
+                continue;
+            }
             self.check_rule_with_selector_mode(rule, selector_mode)?;
+            if let ParsedRule::Style {
+                selector,
+                declarations,
+                conditions,
+                ..
+            } = rule
+                && !declarations.is_empty()
+            {
+                staged_relations
+                    .stage_rule(selector, conditions, false)
+                    .map_err(|_| {
+                        CapabilityError::new(
+                            "stylesheet",
+                            CapabilityStatus::Unsupported {
+                                reason: "stylesheet exceeds maximum unique relation compound count (4096)",
+                                suggestion: "reduce the number of distinct relation selector compounds in the stylesheet",
+                            },
+                        )
+                    })?;
+            }
         }
         Ok(())
     }

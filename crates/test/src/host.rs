@@ -85,6 +85,7 @@ impl TestHost {
             state.pressed = None;
             state.interaction = InteractionPaths::default();
             state.hover_convergence.reset();
+            state.hover_diagnostics.clear();
             state.scene = None;
             state.scene_key = None;
             state.a11y = None;

@@ -1197,14 +1197,15 @@ fn element_clips_vertically(state: &State, element: usize) -> bool {
     let mut x_clips = !matches!(overflow_x, zenui_style::Overflow::Visible);
     let mut y_clips = !matches!(overflow_y, zenui_style::Overflow::Visible);
     if style_set.has_compiled_cascade() || !dyn_inline.is_empty() {
-        let attrs = snapshot_attrs(state, element).attrs;
+        let elem_attrs = snapshot_attrs(state, element);
         let (cascade_ox, cascade_oy) = style_mount::element_style_set_overflow(
             state.element_tag(element),
-            &attrs,
+            &elem_attrs.attrs,
+            &elem_attrs.semantics,
+            state.element_is_disabled(element),
             style_set,
             &dyn_inline,
-            legacy_has_ox,
-            legacy_has_oy,
+            (legacy_has_ox, legacy_has_oy),
         );
         if let Some(ox) = cascade_ox {
             x_clips = !matches!(ox, zenui_style::cascade::OverflowVal::Visible);

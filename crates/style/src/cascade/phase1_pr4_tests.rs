@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 use zenui_css::selector::{CompoundSelector, SelectorList, SelectorProfile, parse_selector_list};
 
-use super::relation::{CompoundPool, canonicalize_local_compound, lookup_existing_compound};
+use super::relation::{CompoundPool, lookup_existing_compound, try_canonicalize_local_compound};
 use super::{
     CapabilityMatrix, ColorRgba, CompiledSheet, Compose, ComposeInput, CompoundId, ElementTree,
     Environment, Facts, INLINE_RELATION_BITS, Inherited, LegacyCoexistence, LogicalSiblingPosition,
-    LoweredSheetBuilder, MAX_INTERNED_RELATION_COMPOUNDS, MatchDepRecorder, NodeFacts, NodeId,
-    PropertyId, PseudoStateFlags, RelationBitset, RelationCapacityError, RelationDeps, Resolve,
-    ResolveInput, Sheet, SheetParseError, StyleLayers, ThemeGeneration,
+    LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_RELATION_COMPOUNDS, MatchDepRecorder,
+    NodeFacts, NodeId, PropertyId, PseudoStateFlags, RelationBitset, RelationCapacityError,
+    RelationDeps, Resolve, ResolveInput, Sheet, SheetParseError, StyleLayers, ThemeGeneration,
 };
 
 fn parse_compound(sel: &str) -> CompoundSelector {
@@ -74,24 +74,24 @@ fn relation_bitset_inline_256_and_heap_spill_canonical_eq() {
 fn isolated_compound_pool_enforces_hard_cap_and_is_atomic_on_overflow() {
     let mut pool = CompoundPool::new(4);
     let batch1 = vec![
-        canonicalize_local_compound(&parse_compound(".a:hover")),
-        canonicalize_local_compound(&parse_compound(".b:hover")),
-        canonicalize_local_compound(&parse_compound(".c:hover")),
+        try_canonicalize_local_compound(&parse_compound(".a:hover")).expect("local"),
+        try_canonicalize_local_compound(&parse_compound(".b:hover")).expect("local"),
+        try_canonicalize_local_compound(&parse_compound(".c:hover")).expect("local"),
     ];
     let ids1 = pool.try_intern_batch(&batch1).expect("within cap");
     assert_eq!(ids1.len(), 3);
     assert_eq!(pool.len(), 3);
 
     // 重复键不消耗额外槽位。
-    let dup = vec![canonicalize_local_compound(&parse_compound(".b:hover"))];
+    let dup = vec![try_canonicalize_local_compound(&parse_compound(".b:hover")).expect("local")];
     let dup_ids = pool.try_intern_batch(&dup).expect("duplicate fits");
     assert_eq!(dup_ids, vec![ids1[1]]);
     assert_eq!(pool.len(), 3);
 
     // 越界批（需要 2 个新槽但仅剩 1 个）须原子失败且保持长度不变（零污染）。
     let overflow = vec![
-        canonicalize_local_compound(&parse_compound(".d:hover")),
-        canonicalize_local_compound(&parse_compound(".e:hover")),
+        try_canonicalize_local_compound(&parse_compound(".d:hover")).expect("local"),
+        try_canonicalize_local_compound(&parse_compound(".e:hover")).expect("local"),
     ];
     let err = pool.try_intern_batch(&overflow).expect_err("must overflow");
     assert_eq!(err, RelationCapacityError { limit: 4 });
@@ -644,4 +644,506 @@ fn relation_bitset_spills_past_256_compounds_with_oracle_parity_and_static_subje
         };
         assert_eq!(f_out.style.paint.opacity, expected);
     }
+}
+
+#[test]
+fn multi_root_element_tree_never_matches_sibling_relations_and_matches_structural_oracle() {
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        .a ~ .b { opacity: 0.5; }
+        .a + .b { background-color: rgb(255, 0, 0); }
+        .a:has(~ .b) { color: rgb(0, 255, 0); }
+        .a:has(+ .b) { border-top-width: 4px; }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parse multi-root sheet");
+    let env = Environment::full_cascade();
+    let mut fast = ElementTree::new();
+    let r0 = fast
+        .add_node(None, NodeFacts::new("view").with_class("a"))
+        .expect("r0");
+    let r1 = fast
+        .add_node(None, NodeFacts::new("view").with_class("b"))
+        .expect("r1");
+    let r2 = fast
+        .add_node(None, NodeFacts::new("view").with_class("b"))
+        .expect("r2");
+    fast.break_sibling_chain_before(r1);
+    let oracle = fast.clone();
+
+    let deps: Vec<RelationDeps> = [r0, r1, r2]
+        .iter()
+        .map(|&id| sheet.effective_deps_for_node(fast.node(id).unwrap()))
+        .collect();
+    assert!(fast.init_relation_facts(deps, &env));
+
+    let fast_arc = Arc::new(fast);
+    let oracle_arc = Arc::new(oracle);
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let inherited = Inherited::root(&env);
+    for id in [r0, r1, r2] {
+        let f_out = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&fast_arc), id),
+            &inherited,
+            None,
+            &env,
+        )
+        .expect("fast");
+        let o_out = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&oracle_arc), id),
+            &inherited,
+            None,
+            &env,
+        )
+        .expect("oracle");
+        assert_eq!(
+            f_out, o_out,
+            "multi-root node {id:?} must match structural oracle"
+        );
+        assert_eq!(f_out.paint.opacity, super::FixedFactor::ONE);
+    }
+
+    // CURRENT 档位下同样验证独立根节点永不跨根匹配 `~` 与 `+`。
+    let cur_sheet = CompiledSheet::parse_css(
+        ".a ~ .b { opacity: 0.5; } .a + .b { background-color: rgb(255, 0, 0); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse current multi-root");
+    let cur_env = Environment::new();
+    let mut cur_fast = ElementTree::new();
+    let c0 = cur_fast
+        .add_node(None, NodeFacts::new("view").with_class("a"))
+        .unwrap();
+    let c1 = cur_fast
+        .add_node(None, NodeFacts::new("view").with_class("b"))
+        .unwrap();
+    let cur_oracle = cur_fast.clone();
+    let cur_deps = vec![
+        cur_sheet.effective_deps_for_node(cur_fast.node(c0).unwrap()),
+        cur_sheet.effective_deps_for_node(cur_fast.node(c1).unwrap()),
+    ];
+    assert!(cur_fast.init_relation_facts(cur_deps, &cur_env));
+    let cur_layers = StyleLayers {
+        utilities: &[&cur_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let cur_inherited = Inherited::root(&cur_env);
+    let cf = Resolve::resolve_layers(
+        &cur_layers,
+        &Facts::in_tree(Arc::new(cur_fast), c1),
+        &cur_inherited,
+        None,
+        &cur_env,
+    )
+    .unwrap();
+    let co = Resolve::resolve_layers(
+        &cur_layers,
+        &Facts::in_tree(Arc::new(cur_oracle), c1),
+        &cur_inherited,
+        None,
+        &cur_env,
+    )
+    .unwrap();
+    assert_eq!(cf, co);
+    assert_eq!(cf.paint.opacity, super::FixedFactor::ONE);
+}
+
+#[test]
+fn non_local_compound_never_hits_relation_bitset_fast_path() {
+    // 1. CURRENT 下沉剖面允许顶层 `:is()` 内带组合符：非局部头 `:is(.x .y)` 绝不可被降维为 `.x`。
+    let mut builder = LoweredSheetBuilder::new(CapabilityMatrix::CURRENT);
+    builder
+        .push_lowered_rule(
+            0,
+            ":is(.x .y) :is(.x .a)",
+            &[],
+            &[(String::from("opacity"), String::from("0.5"), false)],
+            None,
+        )
+        .expect("push lowered rule");
+    let sheet = builder.finish().expect("finish lowered sheet");
+    let env = Environment::new();
+    let mut fast = ElementTree::new();
+    let x = fast
+        .add_node(None, NodeFacts::new("view").with_class("x"))
+        .expect("x");
+    let a = fast
+        .add_node(Some(x), NodeFacts::new("view").with_class("a"))
+        .expect("a");
+    let oracle = fast.clone();
+    let deps = vec![
+        sheet.effective_deps_for_node(fast.node(x).unwrap()),
+        sheet.effective_deps_for_node(fast.node(a).unwrap()),
+    ];
+    let _ = fast.init_relation_facts(deps, &env);
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let inherited = Inherited::root(&env);
+    let f_out = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::new(fast), a),
+        &inherited,
+        None,
+        &env,
+    )
+    .expect("fast");
+    let o_out = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::new(oracle), a),
+        &inherited,
+        None,
+        &env,
+    )
+    .expect("oracle");
+    assert_eq!(o_out.paint.opacity, super::FixedFactor::ONE);
+    assert_eq!(f_out.paint.opacity, o_out.paint.opacity);
+
+    // 2. FULL_CASCADE 下同规则同时存在纯局部 `.a > .y` 与非局部 `:is(.a .b) > .x`，以及
+    //    同主体 `.a > .x, :is(.a .b) > .x`：校验关系位集激活时假阳性与假阴性两端均与结构匹配器一致。
+    let fc_sheet = CompiledSheet::parse_css(
+        r#"
+        .a > .y, :is(.a .b) > .x { opacity: 0.25; }
+        .a > .z, :is(.a .b) > .z { background-color: rgb(1, 2, 3); }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parse fc");
+    let fc_env = Environment::full_cascade();
+    let mut fc_tree = ElementTree::new();
+    let root_a = fc_tree
+        .add_node(None, NodeFacts::new("view").with_class("a"))
+        .unwrap();
+    let direct_y = fc_tree
+        .add_node(Some(root_a), NodeFacts::new("view").with_class("y"))
+        .unwrap();
+    let direct_x = fc_tree
+        .add_node(Some(root_a), NodeFacts::new("view").with_class("x"))
+        .unwrap();
+    let mid_b = fc_tree
+        .add_node(Some(root_a), NodeFacts::new("view").with_class("b"))
+        .unwrap();
+    let nested_x = fc_tree
+        .add_node(Some(mid_b), NodeFacts::new("view").with_class("x"))
+        .unwrap();
+    let nested_z = fc_tree
+        .add_node(Some(mid_b), NodeFacts::new("view").with_class("z"))
+        .unwrap();
+    let fc_oracle = fc_tree.clone();
+    let fc_deps: Vec<RelationDeps> = [root_a, direct_y, direct_x, mid_b, nested_x, nested_z]
+        .iter()
+        .map(|&id| fc_sheet.effective_deps_for_node(fc_tree.node(id).unwrap()))
+        .collect();
+    assert!(fc_tree.init_relation_facts(fc_deps, &fc_env));
+    let fc_layers = StyleLayers {
+        utilities: &[&fc_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let fc_inherited = Inherited::root(&fc_env);
+    let fc_fast_arc = Arc::new(fc_tree);
+    let fc_oracle_arc = Arc::new(fc_oracle);
+    for (id, expected) in [
+        (direct_x, super::FixedFactor::ONE),
+        (nested_x, super::FixedFactor::from_f64(0.25)),
+    ] {
+        let f = Resolve::resolve_layers(
+            &fc_layers,
+            &Facts::in_tree(Arc::clone(&fc_fast_arc), id),
+            &fc_inherited,
+            None,
+            &fc_env,
+        )
+        .unwrap();
+        let o = Resolve::resolve_layers(
+            &fc_layers,
+            &Facts::in_tree(Arc::clone(&fc_oracle_arc), id),
+            &fc_inherited,
+            None,
+            &fc_env,
+        )
+        .unwrap();
+        assert_eq!(o.paint.opacity, expected);
+        assert_eq!(f.paint.opacity, o.paint.opacity);
+    }
+    let fz = Resolve::resolve_layers(
+        &fc_layers,
+        &Facts::in_tree(Arc::clone(&fc_fast_arc), nested_z),
+        &fc_inherited,
+        None,
+        &fc_env,
+    )
+    .unwrap();
+    let oz = Resolve::resolve_layers(
+        &fc_layers,
+        &Facts::in_tree(Arc::clone(&fc_oracle_arc), nested_z),
+        &fc_inherited,
+        None,
+        &fc_env,
+    )
+    .unwrap();
+    assert_eq!(oz.paint.background_color, ColorRgba::new(1, 2, 3, 255));
+    assert_eq!(fz.paint.background_color, oz.paint.background_color);
+}
+
+#[test]
+fn escaped_selector_keys_and_mixed_case_attrs_stay_injective_against_oracle() {
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        [a="b"][a\=\"b\"] > .c1 { opacity: 0.25; }
+        :where([a\=\"b\"], [a="b"]) > .c2 { opacity: 0.5; }
+        :where(.a\2c .b) > .c3 { opacity: 0.75; }
+        [Data-Mix="yes"] > .c4 { opacity: 0.5; }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse escaped attr sheet");
+    let env = Environment::new();
+    let mut fast = ElementTree::new();
+    let mut parent_facts = NodeFacts::new("view").with_attr("a", "b").with_class("a");
+    parent_facts
+        .attrs
+        .insert(String::from("Data-Mix"), String::from("yes"));
+    let p = fast.add_node(None, parent_facts).unwrap();
+    let c1 = fast
+        .add_node(Some(p), NodeFacts::new("view").with_class("c1"))
+        .unwrap();
+    let c2 = fast
+        .add_node(Some(p), NodeFacts::new("view").with_class("c2"))
+        .unwrap();
+    let c3 = fast
+        .add_node(Some(p), NodeFacts::new("view").with_class("c3"))
+        .unwrap();
+    let c4 = fast
+        .add_node(Some(p), NodeFacts::new("view").with_class("c4"))
+        .unwrap();
+    let oracle = fast.clone();
+    let deps: Vec<RelationDeps> = [p, c1, c2, c3, c4]
+        .iter()
+        .map(|&id| sheet.effective_deps_for_node(fast.node(id).unwrap()))
+        .collect();
+    assert!(fast.init_relation_facts(deps, &env));
+
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let inherited = Inherited::root(&env);
+    let fast_arc = Arc::new(fast);
+    let oracle_arc = Arc::new(oracle);
+    for (id, expected) in [
+        (c1, super::FixedFactor::ONE),
+        (c2, super::FixedFactor::from_f64(0.5)),
+        (c3, super::FixedFactor::ONE),
+        (c4, super::FixedFactor::from_f64(0.5)),
+    ] {
+        let f = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&fast_arc), id),
+            &inherited,
+            None,
+            &env,
+        )
+        .unwrap();
+        let o = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&oracle_arc), id),
+            &inherited,
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(o.paint.opacity, expected, "oracle mismatch for {id:?}");
+        assert_eq!(
+            f.paint.opacity, o.paint.opacity,
+            "bitset diverged for {id:?}"
+        );
+    }
+}
+
+#[test]
+fn add_node_after_synthetic_spacer_and_break_sibling_chain_preserves_links_and_segments() {
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        .a + .b { opacity: 0.5; }
+        .a ~ .c { background-color: rgb(255, 0, 0); }
+        .b ~ .d { opacity: 0.25; }
+        .a ~ .d { color: rgb(0, 255, 0); }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse");
+    let env = Environment::new();
+    let mut fast = ElementTree::new();
+    let root = fast.add_node(None, NodeFacts::new("view")).unwrap();
+    let a = fast
+        .add_node(Some(root), NodeFacts::new("view").with_class("a"))
+        .unwrap();
+    let sp = fast.add_node(Some(root), NodeFacts::new("view")).unwrap();
+    fast.set_synthetic_spacer(sp);
+    // 在 synthetic spacer 后继续追加子节点：应跳过 spacer 直接接在 `a` 之后。
+    let b = fast
+        .add_node(Some(root), NodeFacts::new("view").with_class("b"))
+        .unwrap();
+    // 截断 `b` 之前形成新分段后再追加 `d`：`d` 应继承 `b` 的分段并接在 `b` 后，且与 `a` 隔离。
+    let c = fast
+        .add_node(Some(root), NodeFacts::new("view").with_class("c"))
+        .unwrap();
+    fast.break_sibling_chain_before(c);
+    let d = fast
+        .add_node(Some(root), NodeFacts::new("view").with_class("d"))
+        .unwrap();
+    let oracle = fast.clone();
+
+    let all_ids = [root, a, sp, b, c, d];
+    let deps: Vec<RelationDeps> = all_ids
+        .iter()
+        .map(|&id| sheet.effective_deps_for_node(fast.node(id).unwrap()))
+        .collect();
+    assert!(fast.init_relation_facts(deps, &env));
+
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let inherited = Inherited::root(&env);
+    let fast_arc = Arc::new(fast);
+    let oracle_arc = Arc::new(oracle);
+    for id in [b, c, d] {
+        let f = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&fast_arc), id),
+            &inherited,
+            None,
+            &env,
+        )
+        .unwrap();
+        let o = Resolve::resolve_layers(
+            &layers,
+            &Facts::in_tree(Arc::clone(&oracle_arc), id),
+            &inherited,
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(f, o, "bitset must match structural oracle on {id:?}");
+    }
+    let out_b = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&fast_arc), b),
+        &inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        out_b.paint.opacity,
+        super::FixedFactor::from_f64(0.5),
+        "b appended after synthetic spacer must match `.a + .b`"
+    );
+    let out_d = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&fast_arc), d),
+        &inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        out_d.paint.opacity,
+        super::FixedFactor::ONE,
+        "d appended after break before c must be isolated from b and a"
+    );
+}
+
+#[test]
+fn comma_separated_selector_list_filters_branch_deps_independently() {
+    let sheet = CompiledSheet::parse_css(
+        ".inner-a:hover + .inner-b, .row-shell { opacity: 0.5; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse comma selector list");
+    let shell_deps = sheet.effective_deps_for_node(&NodeFacts::new("view").with_class("row-shell"));
+    assert!(
+        !shell_deps.has_sibling_relation_selectors,
+        "non-sibling branch `.row-shell` must not inherit sibling flag from `.inner-a:hover + .inner-b`"
+    );
+    assert!(shell_deps.prev_sibling_bits.is_empty());
+
+    let inner_b_deps = sheet.effective_deps_for_node(&NodeFacts::new("view").with_class("inner-b"));
+    assert!(
+        inner_b_deps.has_sibling_relation_selectors,
+        "matching sibling branch `.inner-b` must keep sibling flag"
+    );
+    assert!(!inner_b_deps.prev_sibling_bits.is_empty());
+}
+
+#[test]
+fn dry_run_checker_and_check_stylesheet_css_enforce_relation_compound_cap_parity() {
+    let mut checker = LoweredSheetChecker::new(CapabilityMatrix::CURRENT);
+    let mut builder = LoweredSheetBuilder::new(CapabilityMatrix::CURRENT);
+    let mut css = String::new();
+    let decls = [(String::from("opacity"), String::from("0.5"), false)];
+    for i in 0..MAX_INTERNED_RELATION_COMPOUNDS {
+        let sel = format!(".cap-par-{i}:hover .t");
+        checker
+            .check_lowered_rule(&sel, &[], &decls)
+            .expect("within 4096 checker cap");
+        builder
+            .push_lowered_rule(i as u32, &sel, &[], &decls, None)
+            .expect("within 4096 builder cap");
+        css.push_str(&format!(".cap-par-{i}:hover .t {{ opacity: 0.5; }}\n"));
+    }
+    assert!(
+        CapabilityMatrix::CURRENT.check_stylesheet_css(&css).is_ok(),
+        "4096 distinct relation compounds must pass CURRENT check_stylesheet_css"
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_stylesheet_css(&css)
+            .is_ok(),
+        "4096 distinct relation compounds must pass FULL_CASCADE check_stylesheet_css"
+    );
+
+    let overflow_sel = format!(".cap-par-{MAX_INTERNED_RELATION_COMPOUNDS}:hover .t");
+    assert_eq!(
+        checker.check_lowered_rule(&overflow_sel, &[], &decls),
+        Err(SheetParseError::RelationCapacity {
+            limit: MAX_INTERNED_RELATION_COMPOUNDS,
+        }),
+        "LoweredSheetChecker must reject 4097th unique relation compound identically to builder"
+    );
+    assert_eq!(
+        builder.push_lowered_rule(
+            MAX_INTERNED_RELATION_COMPOUNDS as u32,
+            &overflow_sel,
+            &[],
+            &decls,
+            None,
+        ),
+        Err(SheetParseError::RelationCapacity {
+            limit: MAX_INTERNED_RELATION_COMPOUNDS,
+        })
+    );
+    css.push_str(&format!(
+        ".cap-par-{MAX_INTERNED_RELATION_COMPOUNDS}:hover .t {{ opacity: 0.5; }}\n"
+    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(&css)
+            .is_err(),
+        "4097th distinct relation compound must fail CURRENT check_stylesheet_css"
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_stylesheet_css(&css)
+            .is_err(),
+        "4097th distinct relation compound must fail FULL_CASCADE check_stylesheet_css"
+    );
 }

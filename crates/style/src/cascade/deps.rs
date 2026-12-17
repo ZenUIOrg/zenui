@@ -24,8 +24,8 @@ use super::matcher::{
     attr_matches_node, element_matches_tag, match_local_compound, pseudo_state_flag,
 };
 use super::relation::{
-    CompoundId, InternedCompoundEntry, RelationBitset, canonicalize_local_compound,
-    is_purely_local_compound, snapshot_active_compounds,
+    CompoundId, InternedCompoundEntry, MAX_INTERNED_RELATION_COMPOUNDS, RelationBitset,
+    snapshot_active_compounds, try_canonicalize_local_compound,
 };
 
 /// 单复合选择器可经位集 O(1) 回答的八条关系轴。
@@ -156,14 +156,65 @@ impl RelationDeps {
     }
 }
 
-/// Phase 1（无全局锁）暂存的单条规则关系计划；提交批驻留后转为 [`RuleRelationPlan`]。
+/// Phase 1（零全局锁）单表本地关系复合选择器去重与容量护栏。
+///
+/// 全部样式表构建路径与只读 dry-run 校验路径共用本结构体，确保单表
+/// [`MAX_INTERNED_RELATION_COMPOUNDS`] 上限具有单一事实来源且超限时原子回滚。
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PreparedRuleRelationPlan {
+pub(crate) struct StagedRelationCompounds {
+    compounds: Vec<CompoundSelector>,
+    index: HashMap<CompoundSelector, usize>,
+}
+
+impl StagedRelationCompounds {
+    /// 分析单条规则的关系依赖并将新增纯局部复合选择器暂存到本地表；超出 4,096 上限时原子回滚。
+    pub(crate) fn stage_rule(
+        &mut self,
+        selector: &SelectorList,
+        conditions: &[std::sync::Arc<RuleCondition>],
+        match_subject_directly: bool,
+    ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
+        let saved_len = self.compounds.len();
+        let plan = prepare_rule_relation_plan(
+            selector,
+            conditions,
+            match_subject_directly,
+            &mut self.compounds,
+            &mut self.index,
+        );
+        if self.compounds.len() > MAX_INTERNED_RELATION_COMPOUNDS {
+            for comp in self.compounds.drain(saved_len..) {
+                self.index.remove(&comp);
+            }
+            return Err(super::sheet::SheetParseError::RelationCapacity {
+                limit: MAX_INTERNED_RELATION_COMPOUNDS,
+            });
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[CompoundSelector] {
+        &self.compounds
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<CompoundSelector> {
+        self.compounds
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PreparedBranchDeps {
     self_states: PseudoStateFlags,
     staged_axes: Vec<(RelationAxis, usize)>,
     has_structural_selectors: bool,
-    has_container_queries: bool,
     has_sibling_relation_selectors: bool,
+}
+
+/// Phase 1（无全局锁）暂存的单条规则关系计划；提交批驻留后转为 [`RuleRelationPlan`]。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparedRuleRelationPlan {
+    has_container_queries: bool,
+    branches: Vec<PreparedBranchDeps>,
 }
 
 impl PreparedRuleRelationPlan {
@@ -174,22 +225,39 @@ impl PreparedRuleRelationPlan {
         staged_compounds: &[CompoundSelector],
     ) -> RuleRelationPlan {
         let mut deps = RelationDeps {
-            self_states: self.self_states,
-            has_structural_selectors: self.has_structural_selectors,
             has_container_queries: self.has_container_queries,
-            has_sibling_relation_selectors: self.has_sibling_relation_selectors,
             ..RelationDeps::default()
         };
         let mut compound_lookup: HashMap<CompoundSelector, CompoundId> = HashMap::new();
-        for (axis, staged_idx) in self.staged_axes {
-            let cid = committed_ids[staged_idx];
-            deps.insert_axis(axis, cid);
-            compound_lookup
-                .entry(staged_compounds[staged_idx].clone())
-                .or_insert(cid);
+        let multi_branch = self.branches.len() > 1;
+        let mut branch_deps = if multi_branch {
+            Vec::with_capacity(self.branches.len())
+        } else {
+            Vec::new()
+        };
+        for branch in self.branches {
+            let mut b_deps = RelationDeps {
+                self_states: branch.self_states,
+                has_structural_selectors: branch.has_structural_selectors,
+                has_container_queries: self.has_container_queries,
+                has_sibling_relation_selectors: branch.has_sibling_relation_selectors,
+                ..RelationDeps::default()
+            };
+            for (axis, staged_idx) in branch.staged_axes {
+                let cid = committed_ids[staged_idx];
+                b_deps.insert_axis(axis, cid);
+                compound_lookup
+                    .entry(staged_compounds[staged_idx].clone())
+                    .or_insert(cid);
+            }
+            deps.union_with(&b_deps);
+            if multi_branch {
+                branch_deps.push(b_deps);
+            }
         }
         RuleRelationPlan {
             deps,
+            branch_deps: multi_branch.then(|| branch_deps.into_boxed_slice()),
             compound_lookup,
         }
     }
@@ -199,17 +267,19 @@ impl PreparedRuleRelationPlan {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RuleRelationPlan {
     pub(crate) deps: RelationDeps,
+    /// 多分支选择器列表（`selectors.len() > 1`）的逐分支依赖摘要；单分支规则为 `None`（零开销）。
+    pub(crate) branch_deps: Option<Box<[RelationDeps]>>,
     /// 本规则引用的规范纯局部复合选择器到已驻留 [`CompoundId`] 的 O(1) 映射（零锁查询）。
     compound_lookup: HashMap<CompoundSelector, CompoundId>,
 }
 
 impl RuleRelationPlan {
-    /// 零锁查询纯局部复合选择器对应的 [`CompoundId`]。
+    /// 零锁查询纯局部复合选择器对应的 [`CompoundId`]；非纯局部选择器恒返回 `None`。
     pub(crate) fn lookup_compound_id(&self, comp: &CompoundSelector) -> Option<CompoundId> {
         if self.compound_lookup.is_empty() {
             return None;
         }
-        let canonical = canonicalize_local_compound(comp);
+        let canonical = try_canonicalize_local_compound(comp)?;
         self.compound_lookup.get(&canonical).copied()
     }
 }
@@ -222,27 +292,32 @@ pub(crate) fn prepare_rule_relation_plan(
     staged_compounds: &mut Vec<CompoundSelector>,
     staged_index: &mut HashMap<CompoundSelector, usize>,
 ) -> PreparedRuleRelationPlan {
-    let mut plan = PreparedRuleRelationPlan {
-        has_container_queries: conditions
-            .iter()
-            .any(|c| matches!(c.as_ref(), RuleCondition::Container(_))),
-        ..PreparedRuleRelationPlan::default()
-    };
+    let has_container_queries = conditions
+        .iter()
+        .any(|c| matches!(c.as_ref(), RuleCondition::Container(_)));
     if match_subject_directly {
-        return plan;
+        return PreparedRuleRelationPlan {
+            has_container_queries,
+            branches: Vec::new(),
+        };
     }
+    let mut branches = Vec::with_capacity(selector.selectors.len());
     for complex in &selector.selectors {
-        analyze_subject_complex(complex, &mut plan, staged_compounds, staged_index);
+        let mut branch = PreparedBranchDeps::default();
+        analyze_subject_complex(complex, &mut branch, staged_compounds, staged_index);
+        branches.push(branch);
     }
-    plan
+    PreparedRuleRelationPlan {
+        has_container_queries,
+        branches,
+    }
 }
 
-fn intern_staged_compound(
-    comp: &CompoundSelector,
+fn intern_canonical_compound(
+    canonical: CompoundSelector,
     staged_compounds: &mut Vec<CompoundSelector>,
     staged_index: &mut HashMap<CompoundSelector, usize>,
 ) -> usize {
-    let canonical = canonicalize_local_compound(comp);
     if let Some(&idx) = staged_index.get(&canonical) {
         return idx;
     }
@@ -254,7 +329,7 @@ fn intern_staged_compound(
 
 fn analyze_subject_complex(
     complex: &ComplexSelector,
-    plan: &mut PreparedRuleRelationPlan,
+    plan: &mut PreparedBranchDeps,
     staged_compounds: &mut Vec<CompoundSelector>,
     staged_index: &mut HashMap<CompoundSelector, usize>,
 ) {
@@ -285,14 +360,14 @@ fn analyze_subject_complex(
     }
     if complex.tail.len() == 1 {
         let (comb, ref subject) = complex.tail[0];
-        if is_purely_local_compound(&complex.head) {
+        if let Some(canonical) = try_canonicalize_local_compound(&complex.head) {
             let axis = match comb {
                 Combinator::Child => RelationAxis::Parent,
                 Combinator::Descendant => RelationAxis::Ancestor,
                 Combinator::NextSibling => RelationAxis::PrevSibling,
                 Combinator::SubsequentSibling => RelationAxis::Preceding,
             };
-            let idx = intern_staged_compound(&complex.head, staged_compounds, staged_index);
+            let idx = intern_canonical_compound(canonical, staged_compounds, staged_index);
             plan.staged_axes.push((axis, idx));
         } else {
             plan.has_structural_selectors = true;
@@ -307,7 +382,7 @@ fn analyze_subject_complex(
 
 fn analyze_subject_compound(
     comp: &CompoundSelector,
-    plan: &mut PreparedRuleRelationPlan,
+    plan: &mut PreparedBranchDeps,
     staged_compounds: &mut Vec<CompoundSelector>,
     staged_index: &mut HashMap<CompoundSelector, usize>,
 ) {
@@ -330,7 +405,8 @@ fn analyze_subject_compound(
                     ) {
                         plan.has_sibling_relation_selectors = true;
                     }
-                    if rel.selector.tail.is_empty() && is_purely_local_compound(&rel.selector.head)
+                    if rel.selector.tail.is_empty()
+                        && let Some(canonical) = try_canonicalize_local_compound(&rel.selector.head)
                     {
                         let axis = match leading {
                             Combinator::Child => RelationAxis::Child,
@@ -338,11 +414,8 @@ fn analyze_subject_compound(
                             Combinator::NextSibling => RelationAxis::NextSibling,
                             Combinator::SubsequentSibling => RelationAxis::Following,
                         };
-                        let idx = intern_staged_compound(
-                            &rel.selector.head,
-                            staged_compounds,
-                            staged_index,
-                        );
+                        let idx =
+                            intern_canonical_compound(canonical, staged_compounds, staged_index);
                         plan.staged_axes.push((axis, idx));
                     } else {
                         plan.has_structural_selectors = true;
@@ -409,7 +482,16 @@ pub(crate) fn selector_list_static_subject_may_match(
 ) -> bool {
     list.selectors
         .iter()
-        .any(|complex| compound_static_may_match(complex.subject(), node, class_index))
+        .any(|complex| complex_static_subject_may_match(complex, node, class_index))
+}
+
+/// 单条复杂选择器的静态主体保守过滤（供多分支规则逐分支剪除无关依赖）。
+pub(crate) fn complex_static_subject_may_match(
+    complex: &ComplexSelector,
+    node: &NodeFacts,
+    class_index: Option<&ClassIndex>,
+) -> bool {
+    compound_static_may_match(complex.subject(), node, class_index)
 }
 
 fn compound_static_may_match(
@@ -577,37 +659,26 @@ impl TreeRelationFacts {
 
         let active_entries = snapshot_active_compounds(&active_compounds);
 
-        // 1. 计算每个作者节点的分段兄弟坐标（跳过合成 spacer，按 `sibling_segment` 隔离窗口化断档）。
+        // 1. 计算每个有父作者节点的分段兄弟坐标（独立根节点 `parent == None` 不存在兄弟链，
+        //    跳过合成 spacer，按 `sibling_segment` 隔离窗口化断档，与结构匹配器保持严格一致）。
         let mut sibling_coords = vec![None; len];
-        let mut root_segment_ord: HashMap<u32, usize> = HashMap::new();
         for (i, node) in nodes.iter().enumerate() {
-            if node.synthetic_spacer {
+            if node.synthetic_spacer || node.children.is_empty() {
                 continue;
             }
-            if node.parent.is_none() {
-                let ord = root_segment_ord.entry(node.sibling_segment).or_insert(0);
-                sibling_coords[i] = Some(SiblingCoord {
-                    parent: None,
-                    segment: node.sibling_segment,
-                    ordinal: *ord,
-                });
-                *ord += 1;
-            }
-            if !node.children.is_empty() {
-                let mut seg_ord: HashMap<u32, usize> = HashMap::new();
-                for &child in &node.children {
-                    let ci = child.index();
-                    if let Some(cn) = nodes.get(ci)
-                        && !cn.synthetic_spacer
-                    {
-                        let ord = seg_ord.entry(cn.sibling_segment).or_insert(0);
-                        sibling_coords[ci] = Some(SiblingCoord {
-                            parent: Some(NodeId::from_index(i)),
-                            segment: cn.sibling_segment,
-                            ordinal: *ord,
-                        });
-                        *ord += 1;
-                    }
+            let mut seg_ord: HashMap<u32, usize> = HashMap::new();
+            for &child in &node.children {
+                let ci = child.index();
+                if let Some(cn) = nodes.get(ci)
+                    && !cn.synthetic_spacer
+                {
+                    let ord = seg_ord.entry(cn.sibling_segment).or_insert(0);
+                    sibling_coords[ci] = Some(SiblingCoord {
+                        parent: Some(NodeId::from_index(i)),
+                        segment: cn.sibling_segment,
+                        ordinal: *ord,
+                    });
+                    *ord += 1;
                 }
             }
         }
@@ -903,8 +974,9 @@ impl TreeRelationFacts {
             if !prop_delta.is_empty() {
                 let mut stack: Vec<(NodeId, RelationBitset)> = Vec::new();
                 for &child in &node.children {
-                    if self.subtree_ancestor_deps[child.index()].intersects(&prop_delta) {
-                        stack.push((child, prop_delta.clone()));
+                    let child_d = prop_delta.bitand(&self.subtree_ancestor_deps[child.index()]);
+                    if !child_d.is_empty() {
+                        stack.push((child, child_d));
                     }
                 }
                 while let Some((cur, d)) = stack.pop() {
@@ -929,8 +1001,10 @@ impl TreeRelationFacts {
                     }
                     if !next_d.is_empty() {
                         for &grandchild in &nodes[ci].children {
-                            if self.subtree_ancestor_deps[grandchild.index()].intersects(&next_d) {
-                                stack.push((grandchild, next_d.clone()));
+                            let gc_d =
+                                next_d.bitand(&self.subtree_ancestor_deps[grandchild.index()]);
+                            if !gc_d.is_empty() {
+                                stack.push((grandchild, gc_d));
                             }
                         }
                     }

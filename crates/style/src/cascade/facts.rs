@@ -517,12 +517,21 @@ impl ElementTree {
             });
         }
         let id = NodeId(self.nodes.len());
-        let (prev_sibling, child_index) = match parent {
+        let (prev_sibling, child_index, sibling_segment) = match parent {
             Some(p) => {
                 let siblings = &self.nodes[p.0].children;
-                (siblings.last().copied(), siblings.len())
+                let segment = siblings
+                    .last()
+                    .map_or(0, |&last| self.nodes[last.0].sibling_segment);
+                let prev = siblings
+                    .iter()
+                    .rev()
+                    .copied()
+                    .take_while(|&sib| self.nodes[sib.0].sibling_segment == segment)
+                    .find(|&sib| !self.nodes[sib.0].synthetic_spacer);
+                (prev, siblings.len(), segment)
             }
-            None => (None, 0),
+            None => (None, 0, 0),
         };
         let _ = self.index.take();
         self.relation_facts = None;
@@ -535,7 +544,7 @@ impl ElementTree {
             prev_sibling,
             next_sibling: None,
             logical_position: None,
-            sibling_segment: 0,
+            sibling_segment,
             synthetic_spacer: false,
         });
         if let Some(prev) = prev_sibling

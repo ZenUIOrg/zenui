@@ -177,6 +177,33 @@ impl HoverConvergence {
         self.lock = None;
     }
 
+    /// 仅解除当前静止指针振荡锁，保留最近一次已提交的悬停记录。
+    pub fn clear_lock(&mut self) {
+        self.lock = None;
+    }
+
+    /// 当当前收敛键与已锁定键不同时立即解除振荡锁。
+    ///
+    /// 用于指针移动或环境变化但命中目标恰好仍等于 `locked_hover` 的早返回路径，
+    /// 避免旧坐标的静止锁残留到指针移离并再次回到原坐标时。
+    pub fn unlock_if_key_differs(&mut self, key: HoverConvergenceKey) {
+        if self.lock.is_some_and(|lock| lock.key != key) {
+            self.lock = None;
+        }
+    }
+
+    /// 当逻辑指针坐标与已锁定坐标不同时立即解除振荡锁。
+    pub fn unlock_if_point_differs(&mut self, point: Point) {
+        let px = canonical_f32_bits(point.x);
+        let py = canonical_f32_bits(point.y);
+        if self
+            .lock
+            .is_some_and(|lock| lock.key.point_x_bits != px || lock.key.point_y_bits != py)
+        {
+            self.lock = None;
+        }
+    }
+
     /// 若当前已为 `key` 锁定振荡，返回 `Some(locked_hover)`；键不匹配或未锁定时返回 `None`。
     pub fn locked_hover_for(&self, key: HoverConvergenceKey) -> Option<Option<NodeId>> {
         self.lock

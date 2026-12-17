@@ -11,8 +11,7 @@ use std::sync::Arc;
 
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotOrientation, SnapshotRowBand, SnapshotSortDirection, SnapshotState,
-    SnapshotValue,
+    SnapshotNode, SnapshotRowBand, SnapshotState, SnapshotValue,
 };
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedStyle, ContainerTypeFact,
@@ -822,80 +821,15 @@ fn build_node_facts(
     }
 }
 
-/// 将类型化无障碍语义投影为对应标准属性，使 `[aria-*]` 与 `[role="..."]` 选择器可直接命中。
+/// 将类型化无障碍语义投影为对应标准属性，使 `[aria-*]`、`[role="..."]` 与 `[data-state="..."]` 选择器可直接命中。
 fn project_semantics_attrs(element: &SnapshotElement, attrs: &mut BTreeMap<String, String>) {
-    let sem = element.semantics();
-    if let Some(role) = sem.role() {
-        attrs
-            .entry("role".to_owned())
-            .or_insert_with(|| role.name().to_owned());
-    }
-    let bool_state = |state: SnapshotState, name: &str, attrs: &mut BTreeMap<String, String>| {
-        if let Some(v) = sem.state(state) {
+    element
+        .semantics()
+        .for_each_projected_css_attr(element.disabled(), |name, value| {
             attrs
                 .entry(name.to_owned())
-                .or_insert_with(|| if v { "true" } else { "false" }.to_owned());
-        }
-    };
-    bool_state(SnapshotState::Expanded, "aria-expanded", attrs);
-    bool_state(SnapshotState::Selected, "aria-selected", attrs);
-    bool_state(SnapshotState::Pressed, "aria-pressed", attrs);
-    bool_state(SnapshotState::Invalid, "aria-invalid", attrs);
-    bool_state(SnapshotState::ReadOnly, "aria-readonly", attrs);
-    bool_state(SnapshotState::Required, "aria-required", attrs);
-    bool_state(SnapshotState::Modal, "aria-modal", attrs);
-    if sem.state(SnapshotState::Indeterminate) == Some(true) {
-        attrs
-            .entry("aria-checked".to_owned())
-            .or_insert_with(|| "mixed".to_owned());
-    } else if let Some(checked) = sem.state(SnapshotState::Checked) {
-        attrs
-            .entry("aria-checked".to_owned())
-            .or_insert_with(|| if checked { "true" } else { "false" }.to_owned());
-    }
-    if element.disabled() {
-        attrs
-            .entry("aria-disabled".to_owned())
-            .or_insert_with(|| "true".to_owned());
-    }
-    if let Some(orient) = sem.orientation() {
-        let val = match orient {
-            SnapshotOrientation::Horizontal => "horizontal",
-            SnapshotOrientation::Vertical => "vertical",
-        };
-        attrs
-            .entry("aria-orientation".to_owned())
-            .or_insert_with(|| val.to_owned());
-    }
-    if let Some(sort) = sem.sort_direction() {
-        let val = match sort {
-            SnapshotSortDirection::Ascending => "ascending",
-            SnapshotSortDirection::Descending => "descending",
-        };
-        attrs
-            .entry("aria-sort".to_owned())
-            .or_insert_with(|| val.to_owned());
-    }
-    // 语义状态同时投影为 `data-state` 属性事实（显式 `data:state` 优先不被覆盖），
-    // 使 `[data-state="open"]` 与 Tailwind `data-[state=open]:` 变体直接匹配类型化语义。
-    let projected_state = if let Some(expanded) = sem.state(SnapshotState::Expanded) {
-        Some(if expanded { "open" } else { "closed" })
-    } else if sem.state(SnapshotState::Indeterminate) == Some(true) {
-        Some("indeterminate")
-    } else if let Some(checked) = sem.state(SnapshotState::Checked) {
-        Some(if checked { "checked" } else { "unchecked" })
-    } else if let Some(pressed) = sem.state(SnapshotState::Pressed) {
-        Some(if pressed { "on" } else { "off" })
-    } else if let Some(selected) = sem.state(SnapshotState::Selected) {
-        Some(if selected { "active" } else { "inactive" })
-    } else {
-        None
-    };
-    if let Some(state_str) = projected_state {
-        attrs
-            .entry("data-state".to_owned())
-            .or_insert_with(|| state_str.to_owned());
-    }
+                .or_insert_with(|| value.to_owned());
+        });
 }
 
 fn compute_pseudo_states(

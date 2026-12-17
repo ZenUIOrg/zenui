@@ -115,6 +115,7 @@ impl Host {
         // 一次指针按下只属于一个窗口；其它窗口的按压瞬态立即结束。
         self.clear_pressed_except(window.ctx.key());
         window.char_suppression = None;
+        window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
         window.pointer_buttons = sample.buttons;
         window.pointer_id = sample.id;
@@ -235,6 +236,7 @@ impl Host {
             sample.physical.0 as f32 / scale,
             sample.physical.1 as f32 / scale,
         );
+        window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
         window.pointer_buttons = sample.buttons;
         self.arm_leave_tracking(window);
@@ -268,7 +270,8 @@ impl Host {
                     .node_effectively_disabled(*node)
                     .unwrap_or(true)
             });
-        // 静止指针已在同键下锁定悬停振荡时，重复到达的同像素 WM_MOUSEMOVE 不得重新翻转 hover。
+        // 静止指针已在同键下锁定悬停振荡时，重复到达的同像素 WM_MOUSEMOVE 不得重新翻转 hover；
+        // 若环境或坐标已变化，则立即解除旧锁。
         if let (Some(snapshot), Some(viewport)) =
             (window.last_snapshot.as_ref(), window.last_viewport)
         {
@@ -279,6 +282,7 @@ impl Host {
                 self.system_preferences,
             );
             let key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
+            window.hover_convergence.unlock_if_key_differs(key);
             if let Some(locked) = window.hover_convergence.locked_hover_for(key) {
                 hovered = locked;
             }
@@ -363,6 +367,7 @@ impl Host {
             sample.physical.0 as f32 / scale,
             sample.physical.1 as f32 / scale,
         );
+        window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
         window.pointer_buttons = sample.buttons;
         if window.scrollbar_drag.take().is_some() {

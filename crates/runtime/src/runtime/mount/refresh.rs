@@ -1323,20 +1323,32 @@ impl Runtime {
     }
 }
 
-/// 扫描窗口化 `For` 已挂载行的直接行根元素（仅穿透透明控制流 `Component`/`Show`，绝不进入元素子树），
+/// 扫描窗口化 `For` 已挂载行的直接行根元素（穿透透明控制流 `Component`/`Show`/`For`，绝不进入元素子树），
 /// 返回首个实际声明跨行兄弟关系选择器的行根 [`NodeId`]。
 fn find_windowed_row_root_sibling_relation(state: &State, for_node: &ForData) -> Option<NodeId> {
     fn walk_direct_row_roots(state: &State, nodes: &[MountedNode]) -> Option<NodeId> {
         for node in nodes {
             match node {
-                MountedNode::Text(_) | MountedNode::For(_) => {}
+                MountedNode::Text(_) => {}
+                MountedNode::For(payload) => {
+                    let inner_for = state.nodes.for_node(*payload);
+                    for key in &inner_for.order {
+                        if let Some(item) = inner_for.items.get(key)
+                            && let Some(found) = walk_direct_row_roots(state, &item.children)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
                 MountedNode::Element(element) => {
                     let style_set = state.element_style_set(*element);
                     if style_set.has_sibling_relation_selectors() {
-                        let attrs = crate::runtime::observe::snapshot_attrs(state, *element).attrs;
+                        let elem_attrs = crate::runtime::observe::snapshot_attrs(state, *element);
                         if style_mount::element_has_effective_sibling_relation(
                             state.element_tag(*element),
-                            &attrs,
+                            &elem_attrs.attrs,
+                            &elem_attrs.semantics,
+                            state.element_is_disabled(*element),
                             style_set,
                         ) {
                             return Some(state.elements[*element].id);
