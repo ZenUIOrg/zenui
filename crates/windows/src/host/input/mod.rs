@@ -258,7 +258,7 @@ impl Host {
         window.reveal_requested |= reveal;
         window.paint_requested |= reveal;
 
-        let hovered = window
+        let mut hovered = window
             .scene
             .as_ref()
             .and_then(|scene| hover_at(scene, point))
@@ -268,6 +268,21 @@ impl Host {
                     .node_effectively_disabled(*node)
                     .unwrap_or(true)
             });
+        // 静止指针已在同键下锁定悬停振荡时，重复到达的同像素 WM_MOUSEMOVE 不得重新翻转 hover。
+        if let (Some(snapshot), Some(viewport)) =
+            (window.last_snapshot.as_ref(), window.last_viewport)
+        {
+            let sig = window_non_pointer_env_sig(
+                window,
+                snapshot,
+                self.direction,
+                self.system_preferences,
+            );
+            let key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
+            if let Some(locked) = window.hover_convergence.locked_hover_for(key) {
+                hovered = locked;
+            }
+        }
         let mut changed = hovered != window.hovered;
         window.hovered = hovered;
         // 按压目标是路由后的祖先；指针仍在同一目标的子树内时保持按住。
@@ -306,6 +321,7 @@ impl Host {
         window.tracking_leave = false;
         window.pointer = None;
         window.pointer_buttons = PointerButtons::NONE;
+        window.hover_convergence.reset();
         if window.hovered.take().is_some() {
             window.paint_requested = true;
         }
@@ -1314,12 +1330,53 @@ impl Host {
         true
     }
 
+    /// 按窗口宿主的禁用与覆盖层滚动条优先语义计算指定坐标的悬停命中目标。
+    pub(super) fn hover_hit_at(&self, scene: &Scene, point: Point) -> Option<NodeId> {
+        let hit = (!scene.scrollbar().is_some_and(|bar| bar.hit(point)))
+            .then(|| scene.hit_test(point))
+            .flatten();
+        hit.filter(|node| self.is_valid_hover_target(scene, *node))
+    }
+
+    /// 节点在场景中存在且未被运行时/快照禁用时，允许保持悬停目标身份。
+    pub(super) fn is_valid_hover_target(&self, scene: &Scene, node: NodeId) -> bool {
+        scene.node(node).is_some_and(|element| !element.disabled())
+            && !self.runtime.node_effectively_disabled(node).unwrap_or(true)
+    }
+
+    /// 判断新场景下 capture-based 的按压目标是否已失效或离开按压路由目标。
+    pub(super) fn is_press_cleared(
+        &self,
+        window: &WindowHost,
+        scene: &Scene,
+        point: Point,
+        clear_press: bool,
+    ) -> bool {
+        let hit = (!scene.scrollbar().is_some_and(|bar| bar.hit(point)))
+            .then(|| scene.hit_test(point))
+            .flatten();
+        let press_stale = window.pressed.is_some_and(|pressed| {
+            scene.node(pressed).is_none_or(|element| element.disabled())
+                || self
+                    .runtime
+                    .node_effectively_disabled(pressed)
+                    .unwrap_or(true)
+        });
+        press_stale
+            || (clear_press
+                && window.pressed.is_some_and(|pressed| {
+                    hit.and_then(|hit| self.runtime.click_target(hit).ok().flatten())
+                        != Some(pressed)
+                }))
+    }
+
     /// 用新场景重新命中最后的指针位置；返回是否需要按新瞬态重建。
     ///
     /// `clear_press` 为 false 时保留 capture-based 的按压目标，用于滚动触发
     /// 的重建：滚动不按新的 hover 重新评估按压，松开时仍按命中结果决定激活。
     /// 但目标在最新场景中已经不存在、被禁用或已卸载时，按压必须立即清除，
     /// 与是否由滚动触发无关。
+    #[cfg(test)]
     pub(super) fn revalidate_pointer(
         &mut self,
         window: &mut WindowHost,
@@ -1329,31 +1386,9 @@ impl Host {
         let Some(point) = window.pointer else {
             return false;
         };
-        // 覆盖层滚动条优先：指针在它上面时没有元素 hover，按压也不保留。
-        let hit = (!scene.scrollbar().is_some_and(|bar| bar.hit(point)))
-            .then(|| scene.hit_test(point))
-            .flatten();
-        let enabled = hit.filter(|node| {
-            scene.node(*node).is_some_and(|e| !e.disabled())
-                && !self
-                    .runtime
-                    .node_effectively_disabled(*node)
-                    .unwrap_or(true)
-        });
+        let enabled = self.hover_hit_at(scene, point);
         let hover_changed = enabled != window.hovered;
-        let press_stale = window.pressed.is_some_and(|pressed| {
-            scene.node(pressed).is_none_or(|element| element.disabled())
-                || self
-                    .runtime
-                    .node_effectively_disabled(pressed)
-                    .unwrap_or(true)
-        });
-        let press_cleared = press_stale
-            || (clear_press
-                && window.pressed.is_some_and(|pressed| {
-                    hit.and_then(|hit| self.runtime.click_target(hit).ok().flatten())
-                        != Some(pressed)
-                }));
+        let press_cleared = self.is_press_cleared(window, scene, point, clear_press);
         if !hover_changed && !press_cleared {
             return false;
         }

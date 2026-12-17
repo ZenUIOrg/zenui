@@ -2546,16 +2546,16 @@ impl State {
 }
 
 impl ForData {
-    /// 宿主可见行带的几何参数：声明的行高与顶部 spacer 元素槽位。
+    /// 宿主可见行带的几何参数：声明的行高与上下 spacer 元素槽位。
     ///
     /// 只有窗口化 For 才发布行带（[`SnapshotRowBand`]）：行高与 spacer
     /// 同时存在时，快照才携带 `first_row`/`total_rows`，这两个字段也才
     /// 是已提交呈现的一部分。未窗口化 For 的 `total_rows` 会随静态行集
     /// 里从未挂载的已删除行变化，宿主看不到，不构成呈现变化。
-    pub(super) fn host_row_band(&self) -> Option<(Length, usize)> {
+    pub(super) fn host_row_band(&self) -> Option<(Length, usize, usize)> {
         let row_height = self.row_height?;
-        let (top, _) = self.spacers?;
-        Some((row_height, top))
+        let (top, bottom) = self.spacers?;
+        Some((row_height, top, bottom))
     }
 
     /// For 持久簿记：驱动、已挂载行身份与窗口元数据。

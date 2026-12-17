@@ -1,6 +1,7 @@
 //! 测试应用：唯一持有 `Runtime` 与宿主替身。
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use zenui::presentation::{Appearance, NodeId, PresentationSnapshot, SnapshotNode};
@@ -12,8 +13,8 @@ use zenui::{
 };
 use zenui_render::accessibility::{self, AccessibilitySnapshot};
 use zenui_render::{
-    FontAsset, InteractionPaths, LiveRegion, Scene, SceneCache, SceneEnv, SceneKey, ScrollOffset,
-    TextAssets,
+    FontAsset, HoverConvergenceKey, HoverOscillationDiagnostic, InteractionPaths, LiveRegion,
+    Point, Scene, SceneCache, SceneEnv, SceneKey, ScrollOffset, TextAssets,
 };
 
 use crate::host::{TreeHostState, TreeId};
@@ -707,8 +708,29 @@ impl TestApp {
             None => (900, 700),
         };
         self.host.ensure_tree(id, width, height);
-        let (viewport, scroll, container_offsets, env_generation, hovered, pressed, paths) = {
+        let preferences = self.host.preferences();
+        let direction = self.host.direction();
+        let (
+            viewport,
+            scroll,
+            container_offsets,
+            env_generation,
+            pointer,
+            hovered,
+            pressed,
+            paths,
+            conv_key,
+        ) = {
             let state = self.host.tree_state(id);
+            let conv_key = state.pointer.map(|point| {
+                let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
+                HoverConvergenceKey::new(point, snapshot.revision(), state.viewport, sig)
+            });
+            if let Some(ck) = conv_key
+                && let Some(locked_hover) = state.hover_convergence.locked_hover_for(ck)
+            {
+                state.hovered = locked_hover;
+            }
             refresh_interaction_paths(&snapshot, state);
             (
                 state.viewport,
@@ -719,9 +741,11 @@ impl TestApp {
                     .map(|(node, offset)| (*node, *offset))
                     .collect::<Vec<_>>(),
                 state.env_generation,
+                state.pointer,
                 state.hovered,
                 state.pressed,
                 state.interaction.clone(),
+                conv_key,
             )
         };
         let key = SceneKey::new(snapshot.revision(), env_generation, paths.generation());
@@ -732,16 +756,15 @@ impl TestApp {
                 .and_then(|state| state.scene.as_ref())
                 .expect("matching scene key has a cached scene"));
         }
-        let preferences = self.host.preferences();
         // 与真实宿主一致：外观选择内建主题，场景从主题派生绘制调色板。
         let theme = match snapshot.appearance() {
             Appearance::Dark => zenui::style::theme::Theme::dark(),
             Appearance::Light => zenui::style::theme::Theme::light(),
         };
-        let env = SceneEnv::default()
+        let base_env = SceneEnv::default()
             .with_hovered(hovered)
             .with_pressed(pressed)
-            .with_direction(self.host.direction())
+            .with_direction(direction)
             .with_icons(self.host.icons().clone())
             .with_images(self.host.images().clone())
             .with_scroll_offset(scroll)
@@ -760,18 +783,60 @@ impl TestApp {
         debug_assert_eq!(update.snapshot().revision(), snapshot.revision());
         let assets = self.text_assets.clone();
         let state = self.host.tree_state(id);
-        let cache = state.scene_cache.get_or_insert_with(|| {
-            SceneCache::with_text_assets(assets)
-                .expect("text assets were validated when the test app was created")
-        });
-        let scene = Scene::build_cached_with_delta(
-            update.snapshot(),
-            update.delta(),
-            viewport,
-            &env,
-            &paths,
-            cache,
-        )?;
+        let mut oscillation_recorded = false;
+        let scene = if let (Some(point), Some(ck)) = (pointer, conv_key) {
+            let mut convergence = std::mem::take(&mut state.hover_convergence);
+            let outcome = convergence.resolve_with(
+                ck,
+                hovered,
+                |candidate, first_pass| {
+                    state.hovered = candidate;
+                    refresh_interaction_paths(update.snapshot(), state);
+                    let env = base_env.clone().with_hovered(state.hovered);
+                    let cache = state.scene_cache.get_or_insert_with(|| {
+                        SceneCache::with_text_assets(assets.clone())
+                            .expect("text assets were validated when the test app was created")
+                    });
+                    Scene::build_cached_with_delta(
+                        update.snapshot(),
+                        first_pass.then(|| update.delta()).flatten(),
+                        viewport,
+                        &env,
+                        &state.interaction,
+                        cache,
+                    )
+                },
+                |scene| scene.hit_test(point),
+                |scene, node| scene.node(node).is_some(),
+            )?;
+            state.hover_convergence = convergence;
+            state.hovered = outcome.hovered;
+            refresh_interaction_paths(update.snapshot(), state);
+            if let Some(diag) = outcome.oscillation {
+                state.hover_diagnostics.push(diag);
+                oscillation_recorded = true;
+            }
+            outcome.scene
+        } else {
+            state.hover_convergence.reset();
+            let cache = state.scene_cache.get_or_insert_with(|| {
+                SceneCache::with_text_assets(assets)
+                    .expect("text assets were validated when the test app was created")
+            });
+            Scene::build_cached_with_delta(
+                update.snapshot(),
+                update.delta(),
+                viewport,
+                &base_env,
+                &paths,
+                cache,
+            )?
+        };
+        let final_key = SceneKey::new(
+            snapshot.revision(),
+            env_generation,
+            state.interaction.generation(),
+        );
         // 与真实宿主一致：采用场景夹取后的每容器偏移，并丢弃已不在场景中
         // 的条目。值变化推进环境代际，让下一次缓存键跟随实际偏移。
         let live: Vec<(NodeId, ScrollOffset)> = scene
@@ -798,8 +863,17 @@ impl TestApp {
         }
         if adopted {
             state.env_generation += 1;
+            if oscillation_recorded && let Some(point) = pointer {
+                let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
+                state.hover_convergence.rekey_lock(HoverConvergenceKey::new(
+                    point,
+                    snapshot.revision(),
+                    viewport,
+                    sig,
+                ));
+            }
         }
-        state.scene_key = Some(key);
+        state.scene_key = Some(final_key);
         // 场景完成读数在提交后交给 runtime；处理器提交的新状态只让下一次
         // 构建看到更新，不从场景构建路径递归重建。
         let entered: Vec<NodeId> = scene.entered_overlay_roots().to_vec();
@@ -908,11 +982,24 @@ impl TestApp {
         }
     }
 
+    /// 取走指定树自上次读取以来记录的悬停布局振荡诊断。
+    pub(crate) fn take_hover_oscillation_diagnostics_for(
+        &mut self,
+        target: Option<WindowCtx>,
+    ) -> Vec<HoverOscillationDiagnostic> {
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        std::mem::take(&mut self.host.tree_state(id).hover_diagnostics)
+    }
+
     /// 记录指针事件产生的 hover / press 瞬态（供场景 `InteractionPaths` 与 `:hover`/`:active` 读取）。
     pub(crate) fn update_pointer_interaction(
         &mut self,
         target: Option<WindowCtx>,
         kind: zenui::view::PointerEventKind,
+        point: Point,
         hit: Option<NodeId>,
     ) {
         let id = match target {
@@ -922,25 +1009,68 @@ impl TestApp {
         let state = self.host.tree_state(id);
         match kind {
             zenui::view::PointerEventKind::Move | zenui::view::PointerEventKind::Enter => {
+                state.pointer = Some(point);
                 state.hovered = hit;
             }
             zenui::view::PointerEventKind::Down => {
+                state.pointer = Some(point);
                 state.hovered = hit;
                 state.pressed = hit;
             }
             zenui::view::PointerEventKind::Up => {
+                state.pointer = Some(point);
                 state.hovered = hit;
                 state.pressed = None;
             }
             zenui::view::PointerEventKind::Cancel => {
                 state.pressed = None;
+                state.hover_convergence.reset();
             }
             zenui::view::PointerEventKind::Leave => {
+                state.pointer = None;
                 state.hovered = None;
                 state.pressed = None;
+                state.hover_convergence.reset();
             }
         }
     }
+}
+
+/// 为悬停收敛锁计算确定性的非指针环境签名（刻意排除 `hovered`）。
+fn test_non_pointer_env_sig(
+    state: &TreeHostState,
+    snapshot: &PresentationSnapshot,
+    direction: zenui_render::Direction,
+    preferences: zenui_host::SystemPreferences,
+) -> u64 {
+    struct Fnv1a(u64);
+    impl Hasher for Fnv1a {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let mut hasher = Fnv1a(0xcbf2_9ce4_8422_2325);
+    state.env_generation.hash(&mut hasher);
+    state.scroll.hash(&mut hasher);
+    for (node, offset) in &state.container_offsets {
+        node.hash(&mut hasher);
+        offset.x().hash(&mut hasher);
+        offset.y().hash(&mut hasher);
+    }
+    state.pressed.hash(&mut hasher);
+    snapshot.focus().hash(&mut hasher);
+    (snapshot.appearance() == Appearance::Dark).hash(&mut hasher);
+    (direction == zenui_render::Direction::Rtl).hash(&mut hasher);
+    preferences.text_scale_percent().hash(&mut hasher);
+    preferences.high_contrast().hash(&mut hasher);
+    preferences.reduced_motion().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// 从已提交快照推导最深节点到根的元素路径（与窗口宿主交互路径规则一致）。

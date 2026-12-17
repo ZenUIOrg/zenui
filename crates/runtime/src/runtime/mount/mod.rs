@@ -1109,6 +1109,7 @@ impl Runtime {
                         driver,
                         row_height,
                         non_windowed_warned: false,
+                        sibling_relation_warned: false,
                         band,
                         total_rows: 0,
                         first_row: 0,

@@ -98,29 +98,36 @@ pub struct PresentationSnapshot {
 pub struct SnapshotRowBand {
     pub(crate) key: u64,
     pub(crate) top: NodeId,
+    pub(crate) bottom: NodeId,
     pub(crate) container: Option<NodeId>,
     pub(crate) row_height: Length,
     pub(crate) first_row: usize,
+    pub(crate) mounted_rows: usize,
     pub(crate) total_rows: usize,
 }
 
 impl SnapshotRowBand {
     /// runtime 专用：构建已提交行带的元数据。
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         key: u64,
         top: NodeId,
+        bottom: NodeId,
         container: Option<NodeId>,
         row_height: Length,
         first_row: usize,
+        mounted_rows: usize,
         total_rows: usize,
     ) -> Self {
         Self {
             key,
             top,
+            bottom,
             container,
             row_height,
             first_row,
+            mounted_rows,
             total_rows,
         }
     }
@@ -133,6 +140,11 @@ impl SnapshotRowBand {
     /// 行带内容起点处的 spacer 元素。
     pub const fn top(self) -> NodeId {
         self.top
+    }
+
+    /// 行带内容终点处的 spacer 元素。
+    pub const fn bottom(self) -> NodeId {
+        self.bottom
     }
 
     /// 行带所属的滚动容器元素；窗口根为 `None`。
@@ -151,6 +163,11 @@ impl SnapshotRowBand {
     /// 当前已挂载的起始行。
     pub const fn first_row(self) -> usize {
         self.first_row
+    }
+
+    /// 当前窗口内实际已挂载的行数。
+    pub const fn mounted_rows(self) -> usize {
+        self.mounted_rows
     }
 
     /// 完整行数；与当前挂载窗口无关。
@@ -991,6 +1008,11 @@ impl SnapshotElement {
     /// 直接子节点数。
     pub fn child_count(&self) -> usize {
         self.children.len()
+    }
+
+    /// 按呈现顺序下标 O(1) 访问直接子节点；越界返回 `None`。
+    pub fn child(&self, index: usize) -> Option<&SnapshotNode> {
+        self.children.get(index)
     }
 
     /// 已提交子节点，按呈现顺序迭代。

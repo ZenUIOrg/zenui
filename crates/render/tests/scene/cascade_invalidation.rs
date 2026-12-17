@@ -1,0 +1,1162 @@
+//! S01 PR 4 增量样式失效、1,000 节点计数器门禁、窗口化逻辑行位、
+//! 随机差分对拍与悬停布局两遍收敛集成测试。
+
+#![allow(unused_braces)]
+
+use zenui::prelude::*;
+use zenui_render::{
+    HoverConvergence, HoverConvergenceKey, InteractionPaths, Point, Scene, SceneCache, SceneEnv,
+    Viewport,
+};
+
+fn vp(width: f32, height: f32) -> Viewport {
+    Viewport::new(width, height, 1.0).expect("viewport")
+}
+
+/// 断言增量构建场景与全量 `Scene::build_with` 在所有元素几何、解析样式与文本 run 上逐节点一致。
+fn assert_scene_matches_fresh(
+    incremental: &Scene,
+    snapshot: &PresentationSnapshot,
+    viewport: Viewport,
+    env: &SceneEnv,
+    paths: &InteractionPaths,
+    label: &str,
+) {
+    let fresh = Scene::build_with(snapshot, viewport, env, paths).expect("fresh oracle scene");
+    assert_eq!(
+        incremental.elements().len(),
+        fresh.elements().len(),
+        "{label}: element count mismatch"
+    );
+    for (inc_el, fresh_el) in incremental.elements().iter().zip(fresh.elements().iter()) {
+        assert_eq!(
+            inc_el.id(),
+            fresh_el.id(),
+            "{label}: element id order mismatch"
+        );
+        assert_eq!(
+            inc_el.rect(),
+            fresh_el.rect(),
+            "{label}: rect mismatch on {:?}",
+            inc_el.id()
+        );
+        assert_eq!(
+            inc_el.resolved_style(),
+            fresh_el.resolved_style(),
+            "{label}: resolved_style mismatch on {:?}",
+            inc_el.id()
+        );
+        assert_eq!(
+            inc_el.text().len(),
+            fresh_el.text().len(),
+            "{label}: text run count mismatch on {:?}",
+            inc_el.id()
+        );
+        for (a, b) in inc_el.text().iter().zip(fresh_el.text().iter()) {
+            assert_eq!(
+                a.font_size().to_bits(),
+                b.font_size().to_bits(),
+                "{label}: text run font_size mismatch on {:?}",
+                inc_el.id()
+            );
+            assert_eq!(
+                a.baseline().to_bits(),
+                b.baseline().to_bits(),
+                "{label}: text run baseline mismatch on {:?}",
+                inc_el.id()
+            );
+            assert_eq!(
+                a.glyphs().len(),
+                b.glyphs().len(),
+                "{label}: text run glyph count mismatch on {:?}",
+                inc_el.id()
+            );
+        }
+    }
+}
+
+/// 沿着 `PresentationSnapshot` 构造从目标节点到根的交互路径（最深节点在前）。
+fn path_to_root(snapshot: &PresentationSnapshot, target: Option<NodeId>) -> Vec<NodeId> {
+    fn find(node: &SnapshotNode, target: NodeId, out: &mut Vec<NodeId>) -> bool {
+        let SnapshotNode::Element(el) = node else {
+            return false;
+        };
+        out.push(el.id());
+        if el.id() == target || el.children().any(|c| find(c, target, out)) {
+            return true;
+        }
+        out.pop();
+        false
+    }
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if snapshot.roots().iter().any(|r| find(r, target, &mut out)) {
+        out.reverse();
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+#[test]
+fn surface_1k_leaf_hover_resolves_constant_styles_and_zero_relayout() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view class="flex flex-col">
+                <button
+                    aria:label="seed"
+                    on:click={move || {
+                        let mut tx = Transaction::new();
+                        for i in 0..1_000 {
+                            tx = tx.write(store.insert(format!("item-{i}")));
+                        }
+                        let _ = tx.finish();
+                    }}
+                >"Seed"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |row: RowView<TodoRow>| {
+                        let label = row.get().title.clone();
+                        view! {
+                            <view
+                                aria:label={once(label)}
+                                class="w-[120px] h-[20px] bg-[#111111] hover:bg-[#ff0000]"
+                            />
+                        }
+                    }}
+                </For>
+            </view>
+        }
+    })
+    .expect("mount");
+    app.click_label("seed").expect("seed 1000 items");
+    let snapshot = app.presentation().expect("snapshot");
+    let item_500 = snapshot.find_label("item-500").expect("item-500").id();
+    let item_501 = snapshot.find_label("item-501").expect("item-501").id();
+
+    let viewport = vp(600.0, 600.0);
+    let base_env = SceneEnv::default();
+    let mut cache = SceneCache::new();
+    let s0 = Scene::build_cached(
+        &snapshot,
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("frame 1");
+    assert_eq!(s0.layout_stats().full_rebuilds(), 1);
+    assert!(s0.layout_stats().styles_resolved() >= 1_000);
+
+    // 悬停第 500 项：对称差集仅脏节点 500，styles_resolved 必须为 O(1) 且零重排。
+    let env_500 = base_env.clone().with_hovered(Some(item_500));
+    let paths_500 =
+        InteractionPaths::new(path_to_root(&snapshot, Some(item_500)), vec![], vec![], 1);
+    let s1 = Scene::build_cached(&snapshot, viewport, &env_500, &paths_500, &mut cache)
+        .expect("hover 500");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert_eq!(s1.layout_stats().nodes_recomputed(), 0);
+    assert_eq!(
+        s1.layout_stats().styles_resolved(),
+        1,
+        "hovering one leaf in a 1,000-node surface must resolve only that leaf"
+    );
+    assert_eq!(
+        s1.node(item_500)
+            .expect("500")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0xff, 0x00, 0x00, 255]))
+    );
+    assert_scene_matches_fresh(&s1, &snapshot, viewport, &env_500, &paths_500, "hover 500");
+
+    // 从第 500 项移动到第 501 项：对称差集恰好为两项。
+    let env_501 = base_env.clone().with_hovered(Some(item_501));
+    let paths_501 =
+        InteractionPaths::new(path_to_root(&snapshot, Some(item_501)), vec![], vec![], 2);
+    let s2 = Scene::build_cached(&snapshot, viewport, &env_501, &paths_501, &mut cache)
+        .expect("hover 501");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert_eq!(s2.layout_stats().nodes_recomputed(), 0);
+    assert_eq!(
+        s2.layout_stats().styles_resolved(),
+        2,
+        "moving hover between two leaves must resolve exactly 2 nodes"
+    );
+    assert_scene_matches_fresh(&s2, &snapshot, viewport, &env_501, &paths_501, "hover 501");
+}
+
+#[test]
+fn surface_1k_group_peer_and_has_invalidate_only_affected_cluster() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view class="flex flex-col">
+                <button
+                    aria:label="seed"
+                    on:click={move || {
+                        let mut tx = Transaction::new();
+                        for i in 0..200 {
+                            tx = tx.write(store.insert(format!("grp-{i}")));
+                        }
+                        let _ = tx.finish();
+                    }}
+                >"Seed"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |row: RowView<TodoRow>| {
+                        let id = row.key();
+                        let name = row.get().title.clone();
+                        let checked = store.completed(id);
+                        view! {
+                            <view
+                                aria:label={once(format!("{name}-root"))}
+                                class="group flex flex-row bg-[#101010] has-[:checked]:bg-[#004400]"
+                            >
+                                <checkbox
+                                    aria:label={once(format!("{name}-cb"))}
+                                    class="peer"
+                                    checked={checked}
+                                    on:change={move |done: bool| {
+                                        let _ = Transaction::new()
+                                            .write(store.set_completed(id, done))
+                                            .finish();
+                                    }}
+                                />
+                                <view
+                                    aria:label={once(format!("{name}-c1"))}
+                                    class="w-[20px] h-[20px] bg-[#202020] group-hover:bg-[#ff0000] peer-checked:bg-[#0000ff]"
+                                />
+                                <view
+                                    aria:label={once(format!("{name}-c2"))}
+                                    class="w-[20px] h-[20px] bg-[#202020] group-hover:bg-[#00ff00]"
+                                />
+                                <view
+                                    aria:label={once(format!("{name}-c3"))}
+                                    class="w-[20px] h-[20px] bg-[#202020] group-hover:bg-[#ffff00]"
+                                />
+                            </view>
+                        }
+                    }}
+                </For>
+            </view>
+        }
+    })
+    .expect("mount");
+    app.click_label("seed")
+        .expect("seed 200 groups (1000+ nodes)");
+    let update0 = app.presentation_update().expect("update0");
+    let snap0 = update0.snapshot();
+    let grp100_root = snap0.find_label("grp-100-root").expect("grp-100-root").id();
+    let grp100_cb = snap0.find_label("grp-100-cb").expect("grp-100-cb").id();
+    let grp100_c1 = snap0.find_label("grp-100-c1").expect("grp-100-c1").id();
+    let grp100_c2 = snap0.find_label("grp-100-c2").expect("grp-100-c2").id();
+
+    let viewport = vp(600.0, 600.0);
+    let base_env = SceneEnv::default();
+    let mut cache = SceneCache::new();
+    let _ = Scene::build_cached_with_delta(
+        snap0,
+        update0.delta(),
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("frame 1");
+
+    // 1. 悬停 grp-100-root：仅命中该组下 3 个 group-hover 子节点，不波及其他 199 个组。
+    let env_hover = base_env.clone().with_hovered(Some(grp100_root));
+    let paths_hover =
+        InteractionPaths::new(path_to_root(snap0, Some(grp100_root)), vec![], vec![], 1);
+    let s_hover = Scene::build_cached(snap0, viewport, &env_hover, &paths_hover, &mut cache)
+        .expect("group hover");
+    assert_eq!(s_hover.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s_hover.layout_stats().styles_resolved() <= 4,
+        "group-hover in 1 of 200 groups must resolve <= 4 styles, got {}",
+        s_hover.layout_stats().styles_resolved()
+    );
+    assert_eq!(
+        s_hover
+            .node(grp100_c2)
+            .expect("c2")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x00, 0xff, 0x00, 255]))
+    );
+    assert_scene_matches_fresh(
+        &s_hover,
+        snap0,
+        viewport,
+        &env_hover,
+        &paths_hover,
+        "group-hover",
+    );
+
+    // 2. 通过非拓扑 PresentationDelta 勾选 grp-100-cb：同时触发 peer-checked 与祖先 has-[:checked]。
+    app.change_node(grp100_cb, true).expect("check grp-100-cb");
+    let update1 = app.presentation_update().expect("update1");
+    let snap1 = update1.snapshot();
+    assert!(
+        update1.delta().is_some(),
+        "checkbox toggle must produce incremental delta"
+    );
+    let s_checked = Scene::build_cached_with_delta(
+        snap1,
+        update1.delta(),
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("checked delta");
+    assert_eq!(s_checked.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s_checked.layout_stats().styles_resolved() <= 10,
+        "peer-checked + has-[:checked] delta on 1000-node surface must stay sub-O(N), got {}",
+        s_checked.layout_stats().styles_resolved()
+    );
+    assert_eq!(
+        s_checked
+            .node(grp100_root)
+            .expect("root")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x00, 0x44, 0x00, 255])),
+        "has-[:checked] updates ancestor"
+    );
+    assert_eq!(
+        s_checked
+            .node(grp100_c1)
+            .expect("c1")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x00, 0x00, 0xff, 255])),
+        "peer-checked updates following sibling"
+    );
+    assert_scene_matches_fresh(
+        &s_checked,
+        snap1,
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        "peer-checked + has-[:checked]",
+    );
+}
+
+#[component]
+fn StructuralChainSurface() -> MountResult<MountPlan> {
+    css! {
+        .chain-a:hover > .chain-b > .chain-c {
+            background-color: #aa00ff;
+        }
+        .chain-c {
+            width: 80px;
+            height: 20px;
+            background-color: #222222;
+        }
+        .bystander {
+            width: 40px;
+            height: 10px;
+            background-color: #333333;
+        }
+    }
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view>
+            <button
+                aria:label="seed"
+                on:click={move || {
+                    let mut tx = Transaction::new();
+                    for i in 0..500 {
+                        tx = tx.write(store.insert(format!("b-{i}")));
+                    }
+                    let _ = tx.finish();
+                }}
+            >"Seed"</button>
+            <view class="chain-a" aria:label="ChainA">
+                <view class="chain-b" aria:label="ChainB">
+                    <view class="chain-c" aria:label="ChainC" />
+                </view>
+            </view>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |_row: RowView<TodoRow>| view! { <view class="bystander" /> }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn structural_reverse_deps_and_shared_scope_pruning_on_large_tree() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| view! { <StructuralChainSurface /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed 500 bystanders");
+    let snap = app.presentation().expect("snap");
+    let a = snap.find_label("ChainA").expect("A").id();
+    let c = snap.find_label("ChainC").expect("C").id();
+
+    let viewport = vp(400.0, 400.0);
+    let base_env = SceneEnv::default();
+    let mut cache = SceneCache::new();
+    let _ = Scene::build_cached(
+        &snap,
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("initial");
+
+    // 悬停 ChainA：经 MatchDepRecorder 反向依赖边仅重算 ChainC，不波及 500 个共享 css! 的 bystander。
+    let env_a = base_env.clone().with_hovered(Some(a));
+    let paths_a = InteractionPaths::new(path_to_root(&snap, Some(a)), vec![], vec![], 1);
+    let s1 = Scene::build_cached(&snap, viewport, &env_a, &paths_a, &mut cache).expect("hover A");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s1.layout_stats().styles_resolved() <= 4,
+        "structural reverse dep on 500+ node shared css! scope must resolve <= 4, got {}",
+        s1.layout_stats().styles_resolved()
+    );
+    assert_eq!(
+        s1.node(c).expect("C").resolved_style().background(),
+        Some(Color::Literal([0xaa, 0x00, 0xff, 255]))
+    );
+    assert_scene_matches_fresh(&s1, &snap, viewport, &env_a, &paths_a, "structural chain");
+}
+
+#[test]
+fn ancestor_hover_color_propagates_and_prunes_explicit_override_subtree() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view
+                aria:label="HoverParent"
+                class="text-[#111111] hover:text-[#ff0000]"
+            >
+                <button
+                    aria:label="seed"
+                    on:click={move || {
+                        let mut tx = Transaction::new();
+                        for i in 0..80 {
+                            tx = tx.write(store.insert(format!("ov-{i}")));
+                        }
+                        let _ = tx.finish();
+                    }}
+                >"Seed"</button>
+                <text aria:label="InheritedText">"Follows parent"</text>
+                <view aria:label="OverrideRoot" class="text-[#0000ff]">
+                    <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                        {move |row: RowView<TodoRow>| {
+                            let t = row.get().title.clone();
+                            view! { <text>{once(t)}</text> }
+                        }}
+                    </For>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+    app.click_label("seed")
+        .expect("seed 80 overridden descendants");
+    let snap = app.presentation().expect("snap");
+    let parent = snap.find_label("HoverParent").expect("parent").id();
+    let inherited_text = snap.find_label("InheritedText").expect("inherited").id();
+    let override_root = snap.find_label("OverrideRoot").expect("override").id();
+
+    let viewport = vp(400.0, 400.0);
+    let base_env = SceneEnv::default();
+    let mut cache = SceneCache::new();
+    let _ = Scene::build_cached(
+        &snap,
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("initial");
+
+    let env_h = base_env.clone().with_hovered(Some(parent));
+    let paths_h = InteractionPaths::new(path_to_root(&snap, Some(parent)), vec![], vec![], 1);
+    let s1 = Scene::build_cached(&snap, viewport, &env_h, &paths_h, &mut cache).expect("hover");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s1.layout_stats().styles_resolved() <= 6,
+        "explicit color override subtree (80 children) must be pruned, got styles_resolved={}",
+        s1.layout_stats().styles_resolved()
+    );
+    assert_eq!(
+        s1.node(inherited_text)
+            .expect("inherited")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0xff, 0x00, 0x00, 255]))
+    );
+    assert_eq!(
+        s1.node(override_root)
+            .expect("override")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0x00, 0x00, 0xff, 255]))
+    );
+    assert_scene_matches_fresh(
+        &s1,
+        &snap,
+        viewport,
+        &env_h,
+        &paths_h,
+        "inheritance pruning",
+    );
+}
+
+#[test]
+fn parent_non_inherited_explicit_inherit_propagates_without_over_invalidating_siblings() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view
+                aria:label="BgParent"
+                class="bg-[#112233] hover:bg-[#445566]"
+            >
+                <button
+                    aria:label="seed"
+                    on:click={move || {
+                        let mut tx = Transaction::new();
+                        for i in 0..80 {
+                            tx = tx.write(store.insert(format!("sib-{i}")));
+                        }
+                        let _ = tx.finish();
+                    }}
+                >"Seed"</button>
+                <view
+                    aria:label="BgInheritChild"
+                    style="background-color: inherit; width: 40px; height: 20px"
+                />
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |_row: RowView<TodoRow>| view! { <view class="w-[10px] h-[10px]" /> }}
+                </For>
+            </view>
+        }
+    })
+    .expect("mount");
+    app.click_label("seed").expect("seed 80 siblings");
+    let snap = app.presentation().expect("snap");
+    let parent = snap.find_label("BgParent").expect("parent").id();
+    let child = snap.find_label("BgInheritChild").expect("child").id();
+
+    let viewport = vp(400.0, 400.0);
+    let base_env = SceneEnv::default();
+    let mut cache = SceneCache::new();
+    let _ = Scene::build_cached(
+        &snap,
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("initial");
+
+    let env_h = base_env.clone().with_hovered(Some(parent));
+    let paths_h = InteractionPaths::new(path_to_root(&snap, Some(parent)), vec![], vec![], 1);
+    let s1 = Scene::build_cached(&snap, viewport, &env_h, &paths_h, &mut cache).expect("hover");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s1.layout_stats().styles_resolved(),
+        2,
+        "only BgParent and BgInheritChild should resolve; 80 plain siblings must be pruned"
+    );
+    assert_eq!(
+        s1.node(child).expect("child").resolved_style().background(),
+        Some(Color::Literal([0x44, 0x55, 0x66, 255]))
+    );
+    assert_scene_matches_fresh(&s1, &snap, viewport, &env_h, &paths_h, "bg-inherit");
+}
+
+#[test]
+fn non_topology_delta_dynamic_class_and_data_attr_incremental_cascade() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        let dyn_cls = signal("w-[60px] h-[20px] bg-[#111111]".to_owned());
+        let state = signal("idle".to_owned());
+        view! {
+            <view>
+                <button
+                    aria:label="seed"
+                    on:click={move || {
+                        let mut tx = Transaction::new();
+                        for i in 0..300 {
+                            tx = tx.write(store.insert(format!("n-{i}")));
+                        }
+                        let _ = tx.finish();
+                    }}
+                >"Seed"</button>
+                <button
+                    aria:label="flip-class"
+                    on:click={move || dyn_cls.set("w-[120px] h-[20px] bg-[#00cc88]".to_owned())}
+                >"FlipClass"</button>
+                <button
+                    aria:label="flip-data"
+                    on:click={move || state.set("active".to_owned())}
+                >"FlipData"</button>
+                <view aria:label="DynNode" class={dyn_cls} />
+                <view
+                    aria:label="DataNode"
+                    data:mode={state}
+                    class="w-[50px] h-[20px] bg-[#222222] data-[mode=active]:bg-[#ffaa00]"
+                />
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |_row: RowView<TodoRow>| view! { <view class="w-[10px] h-[10px]" /> }}
+                </For>
+            </view>
+        }
+    })
+    .expect("mount");
+    app.click_label("seed").expect("seed 300 nodes");
+    let u0 = app.presentation_update().expect("u0");
+    let viewport = vp(400.0, 400.0);
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let _ = Scene::build_cached_with_delta(
+        u0.snapshot(),
+        u0.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("initial");
+
+    // 1. 仅修改一个元素的动态 class：不得全量重建，且 styles_resolved 保持 O(1)。
+    app.click_label("flip-class").expect("flip class");
+    let u1 = app.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("after class");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s1.layout_stats().styles_resolved() <= 4,
+        "dynamic class delta on 300+ nodes resolved {} styles",
+        s1.layout_stats().styles_resolved()
+    );
+    assert_scene_matches_fresh(&s1, u1.snapshot(), viewport, &env, &paths, "dynamic class");
+
+    // 2. 仅修改一个元素的 data:* 属性：同样增量求值。
+    app.click_label("flip-data").expect("flip data");
+    let u2 = app.presentation_update().expect("u2");
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("after data");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s2.layout_stats().styles_resolved() <= 4,
+        "data attr delta on 300+ nodes resolved {} styles",
+        s2.layout_stats().styles_resolved()
+    );
+    let data_id = u2.snapshot().find_label("DataNode").expect("DataNode").id();
+    assert_eq!(
+        s2.node(data_id)
+            .expect("DataNode")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0xff, 0xaa, 0x00, 255]))
+    );
+    assert_scene_matches_fresh(&s2, u2.snapshot(), viewport, &env, &paths, "data attr");
+}
+
+#[test]
+fn windowed_for_logical_sibling_positions_and_gap_isolation_in_scene() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let store = app.setup(Store::new).expect("store");
+    let window = app
+        .open_window("list", move |_| {
+            let rows = memo(move || store.rows(Filter::All));
+            view! {
+                <view class="flex flex-col">
+                    <button
+                        aria:label="seed"
+                        on:click={move || {
+                            let mut tx = Transaction::new();
+                            for i in 0..100 {
+                                tx = tx.write(store.insert(format!("row-{i}")));
+                            }
+                            let _ = tx.finish();
+                        }}
+                    >"Seed"</button>
+                    <view class="gap-0">
+                        <For
+                            each={rows}
+                            store={store}
+                            key={|row: &TodoRow| row.id}
+                            row-height={px(20.0)}
+                        >
+                            {move |row: RowView<TodoRow>| {
+                                let label = row.get().title.clone();
+                                view! {
+                                    <view
+                                        aria:label={once(label)}
+                                        class="h-[20px] bg-[#101010] first:bg-[#111111] last:bg-[#222222] odd:text-[#333333] even:text-[#444444]"
+                                    />
+                                }
+                            }}
+                        </For>
+                    </view>
+                    <view class="gap-0">
+                        <checkbox aria:label="BeforeBand" class="peer" checked={once(true)} />
+                        <For
+                            each={rows}
+                            store={store}
+                            key={|row: &TodoRow| row.id}
+                            row-height={px(20.0)}
+                        >
+                            {move |row: RowView<TodoRow>| {
+                                let label = format!("g-{}", row.get().title);
+                                view! {
+                                    <view
+                                        aria:label={once(label)}
+                                        class="h-[20px] odd:text-[#333333] even:text-[#444444]"
+                                    />
+                                }
+                            }}
+                        </For>
+                        <view
+                            aria:label="AfterBand"
+                            class="h-[20px] bg-[#555555] peer-checked:bg-[#ff0000]"
+                        />
+                    </view>
+                </view>
+            }
+        })
+        .expect("open window");
+    app.click_label("seed").expect("seed 100 rows");
+    let bands: Vec<_> = app
+        .presentation_of(window)
+        .expect("snap")
+        .row_bands()
+        .iter()
+        .map(|b| b.key())
+        .collect();
+    assert_eq!(bands.len(), 2);
+
+    // 滚动到 [10..20]：纯列表容器内 row-10 为逻辑 11/100（odd，非 first），row-11 为 12/100（even）；
+    // 带前置 BeforeBand 的容器内 g-row-10 为逻辑 12/102（even），且 AfterBand 不得跨未挂载断档命中 peer-checked。
+    app.set_row_windows(
+        window,
+        &[
+            (bands[0], RowWindow::new(10, 10)),
+            (bands[1], RowWindow::new(10, 10)),
+        ],
+    )
+    .expect("window 10..20");
+    let snap_mid = app.presentation_of(window).expect("snap_mid");
+    let scene_mid = Scene::build(&snap_mid, vp(400.0, 400.0)).expect("scene_mid");
+    let r10 = snap_mid.find_label("row-10").expect("row-10").id();
+    let r11 = snap_mid.find_label("row-11").expect("row-11").id();
+    let g_r10 = snap_mid.find_label("g-row-10").expect("g-row-10").id();
+    let after = snap_mid.find_label("AfterBand").expect("AfterBand").id();
+    assert_eq!(
+        scene_mid
+            .node(r10)
+            .expect("r10")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x10, 0x10, 0x10, 255])),
+        "row 10 (logical index 11) must NOT match :first-child"
+    );
+    assert_eq!(
+        scene_mid
+            .node(r10)
+            .expect("r10")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0x33, 0x33, 0x33, 255])),
+        "row 10 (1-based 11 in pure list) must match :nth-child(odd)"
+    );
+    assert_eq!(
+        scene_mid
+            .node(r11)
+            .expect("r11")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0x44, 0x44, 0x44, 255])),
+        "row 11 (1-based 12 in pure list) must match :nth-child(even)"
+    );
+    assert_eq!(
+        scene_mid
+            .node(g_r10)
+            .expect("g_r10")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0x44, 0x44, 0x44, 255])),
+        "g-row-10 after 1 leading sibling has logical index 12 (even)"
+    );
+    assert_eq!(
+        scene_mid
+            .node(after)
+            .expect("after")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x55, 0x55, 0x55, 255])),
+        "peer-checked before windowed band must NOT leak across unmounted gap to AfterBand"
+    );
+
+    // 滚动到末尾 [90..100]：纯列表容器内 row-99 是逻辑 100/100（even 且 :last-child）。
+    app.set_row_window(window, bands[0], 90, 10)
+        .expect("window 90..100");
+    let snap_end = app.presentation_of(window).expect("snap_end");
+    let scene_end = Scene::build(&snap_end, vp(400.0, 400.0)).expect("scene_end");
+    let r99 = snap_end.find_label("row-99").expect("row-99").id();
+    assert_eq!(
+        scene_end
+            .node(r99)
+            .expect("r99")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x22, 0x22, 0x22, 255])),
+        "row 99 (logical 100/100) must match :last-child"
+    );
+    assert_eq!(
+        scene_end
+            .node(r99)
+            .expect("r99")
+            .resolved_style()
+            .text_color(),
+        Some(Color::Literal([0x44, 0x44, 0x44, 255])),
+        "row 99 (logical 100) must match :nth-child(even)"
+    );
+}
+
+#[component]
+fn DifferentialOracleFixture() -> MountResult<MountPlan> {
+    css! {
+        .outer:hover > .mid > .deep {
+            background-color: #9900cc;
+        }
+        .inherited-child {
+            background-color: inherit;
+        }
+    }
+    let checked_a = signal(false);
+    let checked_b = signal(false);
+    let mode = signal("a".to_owned());
+    view! {
+        <view
+            aria:label="Root"
+            class="group flex flex-col bg-[#101010] text-[#eeeeee] hover:text-[#ffcc00] has-[:checked]:border-[#00ff00]"
+            data:mode={mode}
+        >
+            <button
+                aria:label="ToggleMode"
+                on:click={move || {
+                    mode.set(if mode.get() == "a" { "b".to_owned() } else { "a".to_owned() });
+                }}
+            >"Mode"</button>
+            <view
+                aria:label="Outer"
+                class="outer group flex flex-row bg-[#202020] hover:bg-[#303030] active:bg-[#404040] data-[mode=b]:bg-[#505050]"
+                data:mode={mode}
+            >
+                <checkbox
+                    aria:label="CbA"
+                    class="peer"
+                    checked={checked_a}
+                    on:change={move |v: bool| checked_a.set(v)}
+                />
+                <view
+                    aria:label="Mid"
+                    class="mid flex flex-col bg-[#112233] peer-checked:bg-[#223344] group-hover:w-[140px] w-[100px]"
+                >
+                    <view aria:label="Deep" class="deep w-[40px] h-[20px] bg-[#010203]" />
+                    <view aria:label="InheritedChild" class="inherited-child w-[40px] h-[20px]" />
+                    <text aria:label="LeafText">"Oracle"</text>
+                </view>
+                <view aria:label="OverrideBox" class="text-[#00aaaa]">
+                    <checkbox
+                        aria:label="CbB"
+                        checked={checked_b}
+                        on:change={move |v: bool| checked_b.set(v)}
+                    />
+                    <text aria:label="OverrideText">"Fixed"</text>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn randomized_incremental_cascade_matches_fresh_scene_oracle() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| view! { <DifferentialOracleFixture /> })
+        .expect("mount");
+    let viewport = vp(500.0, 400.0);
+    let mut cache = SceneCache::new();
+    let u0 = app.presentation_update().expect("u0");
+    let base_env = SceneEnv::default();
+    let mut generation = 0u64;
+    let _ = Scene::build_cached_with_delta(
+        u0.snapshot(),
+        u0.delta(),
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("initial");
+
+    let labels = [
+        "Root",
+        "Outer",
+        "CbA",
+        "Mid",
+        "Deep",
+        "InheritedChild",
+        "LeafText",
+        "OverrideBox",
+        "CbB",
+        "OverrideText",
+    ];
+    let mut rng: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut hovered_idx: Option<usize> = None;
+    let mut pressed_idx: Option<usize> = None;
+    let mut cb_a = false;
+    let mut cb_b = false;
+
+    for step in 0..64usize {
+        let op = (next_u64() % 6) as usize;
+        let mut had_delta = false;
+        match op {
+            0 => {
+                hovered_idx = Some((next_u64() as usize) % labels.len());
+            }
+            1 => {
+                hovered_idx = None;
+            }
+            2 => {
+                pressed_idx = if next_u64() % 2 == 0 {
+                    Some((next_u64() as usize) % labels.len())
+                } else {
+                    None
+                };
+            }
+            3 => {
+                cb_a = !cb_a;
+                let id = app.presentation().unwrap().find_label("CbA").unwrap().id();
+                app.change_node(id, cb_a).expect("toggle CbA");
+                had_delta = true;
+            }
+            4 => {
+                cb_b = !cb_b;
+                let id = app.presentation().unwrap().find_label("CbB").unwrap().id();
+                app.change_node(id, cb_b).expect("toggle CbB");
+                had_delta = true;
+            }
+            _ => {
+                app.click_label("ToggleMode").expect("toggle mode");
+                had_delta = true;
+            }
+        }
+        generation += 1;
+        let update = app.presentation_update().expect("update");
+        let snap = update.snapshot();
+        let hovered = hovered_idx.and_then(|i| snap.find_label(labels[i]).map(|e| e.id()));
+        let pressed = pressed_idx.and_then(|i| snap.find_label(labels[i]).map(|e| e.id()));
+        let env = base_env.clone().with_hovered(hovered).with_pressed(pressed);
+        let paths = InteractionPaths::new(
+            path_to_root(snap, hovered),
+            path_to_root(snap, pressed),
+            path_to_root(snap, snap.focus()),
+            generation,
+        );
+        let inc = Scene::build_cached_with_delta(
+            snap,
+            if had_delta { update.delta() } else { None },
+            viewport,
+            &env,
+            &paths,
+            &mut cache,
+        )
+        .expect("incremental scene");
+        assert_eq!(inc.layout_stats().full_rebuilds(), 0);
+        assert_scene_matches_fresh(
+            &inc,
+            snap,
+            viewport,
+            &env,
+            &paths,
+            &format!("step={step} op={op}"),
+        );
+    }
+}
+
+#[test]
+fn hover_convergence_two_pass_oscillation_lock_and_unlock() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        view! {
+            <view class="flex flex-col">
+                <view
+                    aria:label="EscapingBox"
+                    class="w-[100px] h-[40px] bg-[#112233] hover:w-[10px] hover:bg-[#ff0000]"
+                />
+                <view
+                    aria:label="StableGrowBox"
+                    class="w-[100px] h-[40px] bg-[#223344] hover:w-[160px] hover:bg-[#00ff00]"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let escaping = snap.find_label("EscapingBox").expect("escaping").id();
+    let stable_grow = snap.find_label("StableGrowBox").expect("stable").id();
+    let viewport = vp(400.0, 200.0);
+    let mut cache = SceneCache::new();
+    let base_scene = Scene::build_cached(
+        &snap,
+        viewport,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("base");
+    let esc_rect = base_scene.node(escaping).expect("esc rect").rect();
+    let esc_pt = Point::new(esc_rect.x + 60.0, esc_rect.y + 20.0);
+    let grow_rect = base_scene.node(stable_grow).expect("grow rect").rect();
+    let grow_pt = Point::new(grow_rect.x + 20.0, grow_rect.y + 20.0);
+
+    let mut conv = HoverConvergence::new();
+    let mut generation = 0u64;
+
+    // 1. 稳定扩展的 hover-changes-layout：1–2 遍收敛，无振荡诊断。
+    let key_grow = HoverConvergenceKey::new(grow_pt, snap.revision(), viewport, 0);
+    let out_grow = conv
+        .resolve_with(
+            key_grow,
+            Some(stable_grow),
+            |cand, _| {
+                generation += 1;
+                let env = SceneEnv::default().with_hovered(cand);
+                let paths =
+                    InteractionPaths::new(path_to_root(&snap, cand), vec![], vec![], generation);
+                Scene::build_cached(&snap, viewport, &env, &paths, &mut cache)
+            },
+            |s| s.hit_test(grow_pt),
+            |s, id| s.node(id).is_some(),
+        )
+        .expect("grow converge");
+    assert_eq!(out_grow.hovered, Some(stable_grow));
+    assert_eq!(out_grow.passes, 1);
+    assert!(out_grow.oscillation.is_none());
+
+    // 2. 自收缩逃逸式 hover:w-[10px]：在静止点上触发两遍未收敛（EscapingBox <-> 父容器）-> 锁定并仅发 1 条诊断。
+    let root_id = snap.roots()[0].id().expect("root element");
+    let key_esc = HoverConvergenceKey::new(esc_pt, snap.revision(), viewport, 0);
+    let out_osc = conv
+        .resolve_with(
+            key_esc,
+            Some(escaping),
+            |cand, _| {
+                generation += 1;
+                let env = SceneEnv::default().with_hovered(cand);
+                let paths =
+                    InteractionPaths::new(path_to_root(&snap, cand), vec![], vec![], generation);
+                Scene::build_cached(&snap, viewport, &env, &paths, &mut cache)
+            },
+            |s| s.hit_test(esc_pt),
+            |s, id| s.node(id).is_some(),
+        )
+        .expect("oscillation lock");
+    assert_eq!(out_osc.passes, 2);
+    assert_eq!(out_osc.hovered, Some(root_id));
+    assert_eq!(
+        out_osc
+            .scene
+            .node(escaping)
+            .expect("esc")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x11, 0x22, 0x33, 255])),
+        "EscapingBox stays stably unhovered under oscillation lock"
+    );
+    let diag = out_osc
+        .oscillation
+        .expect("first oscillation must emit diagnostic");
+    assert_eq!(diag.initial_candidate(), Some(escaping));
+    assert_eq!(diag.pass1_hit(), Some(root_id));
+    assert_eq!(diag.pass2_hit(), Some(escaping));
+    assert_eq!(diag.locked_hover(), Some(root_id));
+    assert!(conv.is_locked());
+
+    // 3. 同一静止点重复帧：保持锁定，1 遍完成，0 翻转，不重复发诊断。
+    let out_repeat = conv
+        .resolve_with(
+            key_esc,
+            Some(escaping),
+            |cand, _| {
+                generation += 1;
+                let env = SceneEnv::default().with_hovered(cand);
+                let paths =
+                    InteractionPaths::new(path_to_root(&snap, cand), vec![], vec![], generation);
+                Scene::build_cached(&snap, viewport, &env, &paths, &mut cache)
+            },
+            |s| s.hit_test(esc_pt),
+            |s, id| s.node(id).is_some(),
+        )
+        .expect("repeat stationary");
+    assert_eq!(out_repeat.passes, 1);
+    assert_eq!(out_repeat.hovered, Some(root_id));
+    assert!(out_repeat.oscillation.is_none());
+
+    // 4. 指针移动或快照版本前进：自动解锁。
+    let key_moved = HoverConvergenceKey::new(grow_pt, snap.revision(), viewport, 0);
+    let out_unlocked = conv
+        .resolve_with(
+            key_moved,
+            Some(stable_grow),
+            |cand, _| {
+                generation += 1;
+                let env = SceneEnv::default().with_hovered(cand);
+                let paths =
+                    InteractionPaths::new(path_to_root(&snap, cand), vec![], vec![], generation);
+                Scene::build_cached(&snap, viewport, &env, &paths, &mut cache)
+            },
+            |s| s.hit_test(grow_pt),
+            |s, id| s.node(id).is_some(),
+        )
+        .expect("unlocked on move");
+    assert!(!conv.is_locked());
+    assert_eq!(out_unlocked.hovered, Some(stable_grow));
+    assert!(out_unlocked.oscillation.is_none());
+}

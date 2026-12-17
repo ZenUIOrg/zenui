@@ -3475,3 +3475,90 @@ fn an_open_overlay_settles_while_the_pointer_rests_on_its_trigger() {
         "the enter transition settles while the pointer rests on the trigger"
     );
 }
+
+#[test]
+fn stationary_hover_layout_oscillation_locks_and_surfaces_host_diagnostic_once() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(400, 200), |_| {
+                view! {
+                    <view class="flex flex-col">
+                        <view
+                            aria:label="EscapingHover"
+                            class="w-[100px] h-[40px] bg-[#112233] hover:w-[10px] hover:bg-[#ff0000]"
+                        />
+                        <view
+                            aria:label="StableHover"
+                            class="w-[100px] h-[40px] bg-[#223344] hover:bg-[#00ff00]"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare oscillation window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("initial frame");
+    let _ = host.take_diagnostics();
+
+    let snap = host.runtime.presentation().expect("snapshot");
+    let esc_id = snap.find_label("EscapingHover").expect("esc").id();
+    let stable_id = snap.find_label("StableHover").expect("stable").id();
+    let scene0 = host.scene(MAIN).expect("scene0");
+    let esc_rect = scene0.node(esc_id).expect("esc rect").rect();
+    let stable_rect = scene0.node(stable_id).expect("stable rect").rect();
+    let esc_pt = Point::new(esc_rect.x + 60.0, esc_rect.y + 20.0);
+    let stable_pt = Point::new(stable_rect.x + 20.0, stable_rect.y + 20.0);
+
+    let root_id = snap.roots()[0].id().expect("root element");
+    // 1. 移入逃逸元素并渲染：两遍收敛检测到振荡 -> 锁定 hover 并记录 1 条 HostDiagnosticKind::HoverOscillation。
+    {
+        let window = host.windows.get_mut(MAIN).expect("window");
+        window.pointer = Some(esc_pt);
+        window.hovered = Some(esc_id);
+        window.paint_requested = true;
+    }
+    host.render().expect("render oscillation frame");
+    assert_eq!(
+        host.windows[MAIN].hovered,
+        Some(root_id),
+        "oscillating hover must lock stably off the escaping element"
+    );
+    let diags = host.take_diagnostics();
+    assert_eq!(
+        diags.len(),
+        1,
+        "first oscillation must surface exactly one host diagnostic, got {diags:?}"
+    );
+    assert_eq!(diags[0].window(), Some(MAIN));
+    let osc = diags[0]
+        .hover_oscillation()
+        .expect("diagnostic must be HoverOscillation");
+    assert_eq!(osc.initial_candidate(), Some(esc_id));
+    assert_eq!(osc.locked_hover(), Some(root_id));
+
+    // 2. 静止指针强制重绘：保持锁定，0 次翻转，不重复发诊断。
+    host.windows.get_mut(MAIN).expect("window").paint_requested = true;
+    host.render().expect("repeat stationary render");
+    assert_eq!(host.windows[MAIN].hovered, Some(root_id));
+    assert!(
+        host.take_diagnostics().is_empty(),
+        "stationary repaint must not emit duplicate hover oscillation diagnostics"
+    );
+
+    // 3. 指针移动到稳定目标：自动解锁并正常激活 :hover。
+    {
+        let window = host.windows.get_mut(MAIN).expect("window");
+        window.pointer = Some(stable_pt);
+        window.hovered = Some(stable_id);
+        window.paint_requested = true;
+    }
+    host.render().expect("render moved pointer");
+    assert_eq!(
+        host.windows[MAIN].hovered,
+        Some(stable_id),
+        "moving pointer unlocks and activates stable hover target"
+    );
+    assert!(host.take_diagnostics().is_empty());
+}

@@ -24,7 +24,6 @@ use crate::layout::layout_error;
 use crate::text::TextShaper;
 
 use super::build::{Kind, element_layout, is_overlay_element};
-use super::cascade_tree::build_cascade_environment;
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, compute_layout};
 use super::style::{ResolvedStyle, SizeContext};
@@ -101,7 +100,7 @@ fn element_id(meta: &NodeMeta) -> Option<NodeId> {
 impl RetainedLayout {
     /// 解析 container 尺寸条件并做有界的第二次布局。
     ///
-    /// 返回本次因条件变化而失效的布局节点数。没有 container 条件时不解码
+    /// 返回本次因条件变化而失效的 `(布局节点数, 样式解析次数)`。没有 container 条件时不解码
     /// 任何声明；第一次布局已经是最终结果。
     pub(super) fn resolve_size_conditions(
         &mut self,
@@ -110,9 +109,9 @@ impl RetainedLayout {
         env: &SceneEnv,
         paths: &InteractionPaths,
         shaper: &mut TextShaper,
-    ) -> Result<u64, SceneError> {
+    ) -> Result<(u64, u64), SceneError> {
         if !self.size_conditions {
-            return Ok(0);
+            return Ok((0, 0));
         }
         reject_overlay_conditions(snapshot)?;
         let index = SnapshotIndex::new(snapshot);
@@ -120,11 +119,12 @@ impl RetainedLayout {
         let cascade_active = self.cascade.is_active();
         let (cascade_env, cascade_measures_changed) = if cascade_active {
             let updated = self.cascade.apply_container_measures(&measured);
-            (build_cascade_environment(snapshot, viewport, env), updated)
+            (self.cascade_env_for(snapshot, viewport, env), updated)
         } else {
             (Environment::default(), false)
         };
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
+        let mut styles_resolved = 0u64;
         let mut changed = false;
         let mut cascade_refreshed: HashSet<PresentationKey> = HashSet::new();
         let measures_changed = self.measures != measured;
@@ -168,6 +168,7 @@ impl RetainedLayout {
                 &cascade_env,
                 &mut invalidated,
             )?;
+            styles_resolved += 1;
             if cascade_active {
                 cascade_refreshed.insert(element.key());
             }
@@ -204,12 +205,13 @@ impl RetainedLayout {
                     &index,
                     &cascade_env,
                 )?;
+                styles_resolved += 1;
             }
             self.measures = settled;
         } else {
             self.measures = measured;
         }
-        Ok(invalidated.len() as u64)
+        Ok((invalidated.len() as u64, styles_resolved))
     }
 
     /// 第二次布局后的固定点校验；结果变化即条件循环。
@@ -245,13 +247,24 @@ impl RetainedLayout {
             cascade_env,
             parent_computed,
             self.tree.calcs_mut(),
+            None,
         )?;
         let stable = meta.style.as_ref() == Some(&fresh.style)
             && meta.resolved == Some(fresh.resolved)
             && meta.cascade_transform == fresh.cascade_transform
             && meta.cursor == fresh.cursor
             && (!self.cascade.is_active()
-                || self.cascade.computed(element.key()) == fresh.cascade_computed.as_ref());
+                || match (
+                    self.cascade.cached(element.key()),
+                    fresh.cascade_computed.as_ref(),
+                ) {
+                    (Some(prev), Some((primary, descendant, _))) => {
+                        prev.primary.as_ref() == primary.as_ref()
+                            && prev.descendant.as_ref() == descendant.as_ref()
+                    }
+                    (None, None) => true,
+                    _ => false,
+                });
         if stable {
             return Ok(());
         }

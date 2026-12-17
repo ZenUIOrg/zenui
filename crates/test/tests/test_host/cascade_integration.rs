@@ -203,3 +203,97 @@ fn test_app_dynamic_class_signal_updates_scene_and_retains_on_invalid_token() {
         "invalid dynamic class records RuntimeDiagnostic::StyleUpdateFailed"
     );
 }
+
+#[test]
+fn test_app_stationary_hover_layout_oscillation_locks_and_reports_once_then_unlocks_on_move() {
+    let mut app = TestApp::new();
+    app.mount_headless(|| {
+        view! {
+            <view class="flex flex-col">
+                <view
+                    aria:label="EscapingHover"
+                    class="w-[100px] h-[40px] bg-[#112233] hover:w-[10px] hover:bg-[#ff0000]"
+                />
+                <view
+                    aria:label="StableTarget"
+                    class="w-[100px] h-[40px] bg-[#223344] hover:bg-[#00ff00]"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let (esc_id, stable_id, esc_pt, stable_pt) = {
+        let mut root = app.root();
+        let snap = root.snapshot().expect("snap");
+        let esc_id = snap.find_label("EscapingHover").expect("esc").id();
+        let stable_id = snap.find_label("StableTarget").expect("stable").id();
+        let scene = root.scene().expect("initial scene");
+        let er = scene.node(esc_id).expect("esc node").rect();
+        let sr = scene.node(stable_id).expect("stable node").rect();
+        (
+            esc_id,
+            stable_id,
+            (er.x + 60.0, er.y + 20.0),
+            (sr.x + 20.0, sr.y + 20.0),
+        )
+    };
+
+    // 1. 移到逃逸元素上：悬停触发两遍收敛检测 -> 锁定为非悬停态并发出 1 条诊断。
+    {
+        let mut root = app.root();
+        root.pointer_move(esc_pt.0, esc_pt.1).expect("move 1");
+        let scene = root.scene().expect("locked scene");
+        assert_eq!(
+            scene
+                .node(esc_id)
+                .expect("esc")
+                .resolved_style()
+                .background(),
+            Some(Color::Literal([0x11, 0x22, 0x33, 255])),
+            "oscillating hover locks stably to unhovered state"
+        );
+        let diags = root.take_hover_oscillation_diagnostics();
+        assert_eq!(diags.len(), 1, "first oscillation records one diagnostic");
+        assert_eq!(diags[0].initial_candidate(), Some(esc_id));
+        assert_ne!(diags[0].locked_hover(), Some(esc_id));
+    }
+
+    // 2. 在同一静止坐标重复 pointer_move：零翻转、零重复诊断。
+    {
+        let mut root = app.root();
+        root.pointer_move(esc_pt.0, esc_pt.1)
+            .expect("stationary move");
+        let scene = root.scene().expect("still locked");
+        assert_eq!(
+            scene
+                .node(esc_id)
+                .expect("esc")
+                .resolved_style()
+                .background(),
+            Some(Color::Literal([0x11, 0x22, 0x33, 255]))
+        );
+        assert!(
+            root.take_hover_oscillation_diagnostics().is_empty(),
+            "stationary frames must not emit duplicate oscillation diagnostics"
+        );
+    }
+
+    // 3. 移到稳定元素上：自动解锁并正常激活 :hover。
+    {
+        let mut root = app.root();
+        root.pointer_move(stable_pt.0, stable_pt.1)
+            .expect("move to stable");
+        let scene = root.scene().expect("stable hover");
+        assert_eq!(
+            scene
+                .node(stable_id)
+                .expect("stable")
+                .resolved_style()
+                .background(),
+            Some(Color::Literal([0x00, 0xff, 0x00, 255])),
+            "moving pointer unlocks and activates hover on stable target"
+        );
+        assert!(root.take_hover_oscillation_diagnostics().is_empty());
+    }
+}

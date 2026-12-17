@@ -1520,6 +1520,8 @@ struct ForData {
     row_height: Option<Length>,
     /// 未窗口化行数超过阈值时只报告一次。
     non_windowed_warned: bool,
+    /// 窗口化 `For` 直接行根声明兄弟关系选择器时只报告一次。
+    sibling_relation_warned: bool,
     /// 跨快照稳定的行带键；宿主按它声明行窗口。
     band: u64,
     total_rows: usize,

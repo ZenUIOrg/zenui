@@ -861,6 +861,7 @@ impl Host {
         let hovered = window.hovered.take().is_some();
         window.pointer = None;
         window.tracking_leave = false;
+        window.hover_convergence.reset();
         if pressed || dragging {
             window.release_capture = true;
         }

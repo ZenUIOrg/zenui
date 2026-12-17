@@ -1573,6 +1573,7 @@ impl WindowHost {
             last_viewport: None,
             env_generation: 0,
             interaction: InteractionPaths::default(),
+            hover_convergence: HoverConvergence::new(),
             preserve_press_on_next_rebuild: false,
             scrollbar_drag: None,
             reveal_requested: false,
@@ -1622,6 +1623,7 @@ impl WindowHost {
         self.scrollbar_drag = None;
         self.release_capture = false;
         self.tracking_leave = false;
+        self.hover_convergence.reset();
     }
 }
 

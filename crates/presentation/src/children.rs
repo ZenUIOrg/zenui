@@ -62,6 +62,13 @@ impl SnapshotChildren {
         self.chunks.is_none()
     }
 
+    /// 按下标 O(1) 随机访问单个子节点；越界返回 `None`。
+    pub fn get(&self, index: usize) -> Option<&SnapshotNode> {
+        let chunks = self.chunks.as_deref()?.as_slice();
+        let chunk = chunks.get(index / CHILD_CHUNK)?;
+        chunk.get(index % CHILD_CHUNK).map(Arc::as_ref)
+    }
+
     /// 按呈现顺序迭代子节点。
     pub fn iter(&self) -> ChildrenIter<'_> {
         ChildrenIter {

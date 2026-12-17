@@ -9,7 +9,9 @@ use zenui::{
     CommandSource, Intent, Modifiers, RowWindow, TextKeyHint, TextPressHint, TurnReport, WindowCtx,
 };
 use zenui_host::{ClipboardProvider, multiline_text, single_line_text};
-use zenui_render::{CaretMotion, Direction, Point, Scene, ScrollOffset};
+use zenui_render::{
+    CaretMotion, Direction, HoverOscillationDiagnostic, Point, Scene, ScrollOffset,
+};
 
 use crate::scene_summary::SceneSummary;
 use crate::{LookupError, TestApp, TestError, TestNode, TestTree};
@@ -403,7 +405,7 @@ impl<'a> TestWindow<'a> {
             ));
         }
         self.app
-            .update_pointer_interaction(self.window_ctx(), kind, hit);
+            .update_pointer_interaction(self.window_ctx(), kind, Point::new(x, y), hit);
         let report = self.app.runtime_mut().dispatch_pointer(input)?;
         self.app.settle_checked()?;
         Ok(report)
@@ -428,6 +430,12 @@ impl<'a> TestWindow<'a> {
                     .collect(),
             )
         }))
+    }
+
+    /// 取走本树自上次读取以来记录的悬停布局振荡诊断。
+    pub fn take_hover_oscillation_diagnostics(&mut self) -> Vec<HoverOscillationDiagnostic> {
+        self.app
+            .take_hover_oscillation_diagnostics_for(self.window_ctx())
     }
 
     /// 当前宿主持有的滚动偏移；`scroll_into_view` 结算后由测试宿主更新。

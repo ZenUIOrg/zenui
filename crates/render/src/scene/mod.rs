@@ -16,10 +16,12 @@ mod build;
 mod caret;
 mod cascade_bridge;
 mod cascade_bridge_conv;
+mod cascade_invalidation;
 mod cascade_tree;
 mod conditions;
 mod damage;
 mod error;
+mod hover_stability;
 mod interaction;
 mod layout;
 mod motion;
@@ -36,6 +38,9 @@ mod view;
 pub use caret::CaretMotion;
 pub use damage::Damage;
 pub use error::SceneError;
+pub use hover_stability::{
+    HoverConvergence, HoverConvergenceKey, HoverConvergenceOutcome, HoverOscillationDiagnostic,
+};
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
@@ -612,20 +617,23 @@ impl PaintEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutStats {
     nodes_recomputed: u64,
+    styles_resolved: u64,
     full_rebuilds: u32,
 }
 
 impl LayoutStats {
-    pub(super) const fn incremental(nodes_recomputed: u64) -> Self {
+    pub(super) const fn incremental(nodes_recomputed: u64, styles_resolved: u64) -> Self {
         Self {
             nodes_recomputed,
+            styles_resolved,
             full_rebuilds: 0,
         }
     }
 
-    pub(super) const fn full(nodes_recomputed: u64) -> Self {
+    pub(super) const fn full(nodes_recomputed: u64, styles_resolved: u64) -> Self {
         Self {
             nodes_recomputed,
+            styles_resolved,
             full_rebuilds: 1,
         }
     }
@@ -633,6 +641,11 @@ impl LayoutStats {
     /// 本次构建失效或新建的保留布局节点数。
     pub const fn nodes_recomputed(self) -> u64 {
         self.nodes_recomputed
+    }
+
+    /// 本次构建期间调用样式解析的元素次数。
+    pub const fn styles_resolved(self) -> u64 {
+        self.styles_resolved
     }
 
     /// 本次构建是否丢弃保留布局并全量重建；0 或 1。
@@ -646,9 +659,10 @@ impl LayoutStats {
         self
     }
 
-    /// 把尺寸条件第二次布局失效的节点并入重算数。
-    pub(super) const fn plus_nodes(mut self, nodes: u64) -> Self {
+    /// 把尺寸条件第二次布局失效的节点与重解析次数并入统计。
+    pub(super) const fn plus_nodes(mut self, nodes: u64, styles_resolved: u64) -> Self {
         self.nodes_recomputed += nodes;
+        self.styles_resolved += styles_resolved;
         self
     }
 }

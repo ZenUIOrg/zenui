@@ -256,6 +256,13 @@ impl WindowHarness {
         self.env = self.env.clone().with_scroll_offset(offset);
     }
 
+    /// 设置悬停目标与对应到根的命中路径；不触发运行时 turn，供增量悬停负载使用。
+    pub fn set_hovered_path(&mut self, hovered: Option<NodeId>, hover_path: Vec<NodeId>) {
+        self.env = self.env.clone().with_hovered(hovered);
+        let next_gen = self.paths.generation().wrapping_add(1);
+        self.paths = InteractionPaths::new(hover_path, Vec::new(), Vec::new(), next_gen);
+    }
+
     /// 设置一个元素滚动容器的环境偏移；不触发运行时 turn。
     ///
     /// 场景构建时逐容器夹到内容范围。负载在样本之间保持请求稳定，因此
@@ -396,6 +403,11 @@ impl WindowHarness {
         );
         put(
             &mut counters,
+            "styles_resolved",
+            layout_stats.styles_resolved(),
+        );
+        put(
+            &mut counters,
             "paint_elements_rebuilt",
             paint_stats.elements_rebuilt(),
         );
@@ -443,6 +455,11 @@ impl WindowHarness {
             &mut counters,
             "layout_full_rebuilds",
             u64::from(layout_stats.full_rebuilds()),
+        );
+        put(
+            &mut counters,
+            "styles_resolved",
+            layout_stats.styles_resolved(),
         );
         put(
             &mut counters,

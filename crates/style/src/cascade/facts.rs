@@ -14,6 +14,7 @@ use zenui_css::value::CssWideKeyword;
 
 use super::Importance;
 use super::capability::{CapabilityError, CapabilityMatrix};
+use super::deps::TreeRelationFacts;
 use super::facts_index::TreeIndex;
 use super::property::{CustomPropId, PropertyId};
 use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
@@ -125,6 +126,10 @@ impl PseudoStateFlags {
     /// 底层位掩码。
     pub const fn bits(self) -> u64 {
         self.0
+    }
+
+    pub(crate) const fn from_bits_raw(bits: u64) -> Self {
+        Self(bits)
     }
 
     /// 按 CSS 伪类名（不含前导 `:`）查找对应状态位。
@@ -378,6 +383,21 @@ impl NodeId {
     }
 }
 
+/// 逻辑兄弟序号覆盖（供窗口化 `For` 为已挂载行提供逻辑索引与总数）。
+///
+/// 挂接于 [`ElementTree::set_logical_sibling_position`] 后，`:first-child`、`:last-child`、
+/// `:only-child`、`:nth-child()`、`:nth-last-child()` 以及（当 `of_type` 为 `Some` 时）
+/// `:*-of-type` 均读取逻辑序号而非物理挂载窗口位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LogicalSiblingPosition {
+    /// 1-based 逻辑子元素位置。
+    pub index_1based: usize,
+    /// 逻辑兄弟总数（含未挂载行，不含合成定位 spacer）。
+    pub total: usize,
+    /// 可选同标签 1-based `(位置, 总数)`；`None` 时 `:*-of-type` 回退物理同标签序号。
+    pub of_type: Option<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TreeNode {
     pub(crate) facts: NodeFacts,
@@ -386,19 +406,23 @@ pub(crate) struct TreeNode {
     pub(crate) child_index: usize,
     pub(crate) prev_sibling: Option<NodeId>,
     pub(crate) next_sibling: Option<NodeId>,
+    pub(crate) logical_position: Option<LogicalSiblingPosition>,
+    pub(crate) sibling_segment: u32,
+    pub(crate) synthetic_spacer: bool,
 }
 
 static NEXT_TREE_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn next_tree_instance_id() -> u64 {
+pub(super) fn next_tree_instance_id() -> u64 {
     NEXT_TREE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 轻量 arena 元素树，支持全部 CSS 结构组合符、`:nth-*`、`:has()` 与最近容器查询。
 pub struct ElementTree {
     pub(crate) nodes: Vec<TreeNode>,
-    index: OnceLock<TreeIndex>,
-    instance_id: u64,
+    pub(super) index: OnceLock<TreeIndex>,
+    pub(super) relation_facts: Option<TreeRelationFacts>,
+    pub(super) instance_id: u64,
 }
 
 impl Default for ElementTree {
@@ -406,6 +430,7 @@ impl Default for ElementTree {
         Self {
             nodes: Vec::new(),
             index: OnceLock::new(),
+            relation_facts: None,
             instance_id: next_tree_instance_id(),
         }
     }
@@ -416,6 +441,7 @@ impl Clone for ElementTree {
         Self {
             nodes: self.nodes.clone(),
             index: OnceLock::new(),
+            relation_facts: None,
             instance_id: next_tree_instance_id(),
         }
     }
@@ -499,6 +525,7 @@ impl ElementTree {
             None => (None, 0),
         };
         let _ = self.index.take();
+        self.relation_facts = None;
         self.instance_id = next_tree_instance_id();
         self.nodes.push(TreeNode {
             facts,
@@ -507,6 +534,9 @@ impl ElementTree {
             child_index,
             prev_sibling,
             next_sibling: None,
+            logical_position: None,
+            sibling_segment: 0,
+            synthetic_spacer: false,
         });
         if let Some(prev) = prev_sibling
             && let Some(prev_node) = self.nodes.get_mut(prev.0)
@@ -529,8 +559,17 @@ impl ElementTree {
     /// 按 [`NodeId`] 可变修改节点事实（例如附加强制伪类或更新容器尺寸）。
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut NodeFacts> {
         let _ = self.index.take();
+        self.relation_facts = None;
         self.instance_id = next_tree_instance_id();
         self.nodes.get_mut(id.0).map(|n| &mut n.facts)
+    }
+
+    pub(crate) fn is_synthetic_spacer(&self, id: NodeId) -> bool {
+        self.nodes.get(id.0).is_some_and(|n| n.synthetic_spacer)
+    }
+
+    pub(crate) fn relation_facts(&self) -> Option<&TreeRelationFacts> {
+        self.relation_facts.as_ref()
     }
 
     /// 返回当前不可变树快照的单调唯一实例标识（每次新建、克隆或可变修改均递增，彻底避免地址 ABA 碰撞）。

@@ -689,6 +689,13 @@ pub struct Decl {
     pub important: bool,
 }
 
+/// 原子提交整张样式表声明、自定义属性名与关系复合选择器后的三元组结果。
+pub(crate) type CommittedSheetBatch = (
+    Vec<Decl>,
+    Vec<CustomPropId>,
+    Vec<super::relation::CompoundId>,
+);
+
 impl Decl {
     /// 直接构造一条级联声明。
     pub const fn new(property: PropertyId, value: Value, important: bool) -> Self {
@@ -775,6 +782,23 @@ impl Decl {
         prepared: Vec<PreparedDecl>,
         extra_custom_props: &[&str],
     ) -> Result<(Vec<Self>, Vec<CustomPropId>), DeclInternError> {
+        let (decls, extra_ids, _) =
+            Self::commit_prepared_sheet_batch(prepared, extra_custom_props, &[]).map_err(
+                |err| match err {
+                    super::sheet::SheetParseError::Intern(e) => e,
+                    _ => unreachable!("empty relation compounds cannot trigger RelationCapacity"),
+                },
+            )?;
+        Ok((decls, extra_ids))
+    }
+
+    /// 按固定锁序（`PROP_INTERNER -> VALUE_POOL -> RELATION_POOL`）原子提交整批声明、
+    /// `@property` 属性名与纯局部关系复合选择器；任一池容量不足时三池均零写入返回 `Err`。
+    pub(crate) fn commit_prepared_sheet_batch(
+        prepared: Vec<PreparedDecl>,
+        extra_custom_props: &[&str],
+        staged_compounds: &[zenui_css::selector::CompoundSelector],
+    ) -> Result<CommittedSheetBatch, super::sheet::SheetParseError> {
         let needs_prop_lock = !extra_custom_props.is_empty()
             || prepared
                 .iter()
@@ -782,6 +806,7 @@ impl Decl {
         let needs_pool_lock = prepared
             .iter()
             .any(|d| matches!(d.value, PreparedValue::Pool { .. }));
+        let needs_rel_lock = !staged_compounds.is_empty();
 
         let mut prop_guard = needs_prop_lock.then(PropInternerBatchGuard::lock);
         if let Some(ref guard) = prop_guard {
@@ -792,7 +817,9 @@ impl Decl {
                     PreparedProp::Standard(_) => None,
                 })
                 .chain(extra_custom_props.iter().copied());
-            guard.check_batch(names)?;
+            guard
+                .check_batch(names)
+                .map_err(|e| super::sheet::SheetParseError::Intern(e.into()))?;
         }
 
         let mut pool_guard = needs_pool_lock.then(value_pool);
@@ -811,8 +838,15 @@ impl Decl {
                 .checked_add(new_keys.len())
                 .is_none_or(|total| total > MAX_INTERNED_VALUES)
             {
-                return Err(DeclInternError::ValueCapacity);
+                return Err(super::sheet::SheetParseError::Intern(
+                    DeclInternError::ValueCapacity,
+                ));
             }
+        }
+
+        let mut rel_guard = needs_rel_lock.then(super::relation::RelationPoolBatchGuard::lock);
+        if let Some(ref guard) = rel_guard {
+            guard.check_batch(staged_compounds)?;
         }
 
         let mut out = Vec::with_capacity(prepared.len());
@@ -850,7 +884,16 @@ impl Decl {
                 extra_ids.push(guard.intern_infallible(name));
             }
         }
-        Ok((out, extra_ids))
+        let mut compound_ids = Vec::with_capacity(staged_compounds.len());
+        if !staged_compounds.is_empty() {
+            let guard = rel_guard
+                .as_mut()
+                .expect("relation guard acquired when staged compounds present");
+            for comp in staged_compounds {
+                compound_ids.push(guard.intern_infallible(comp.clone()));
+            }
+        }
+        Ok((out, extra_ids, compound_ids))
     }
 
     /// 把 `zenui-css` 解析出的 [`ParsedDeclaration`] 转为紧凑 [`Decl`]。

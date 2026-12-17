@@ -1142,13 +1142,15 @@ pub(super) fn collect_row_bands(
             }
             MountedNode::For(payload) => {
                 let for_node = state.nodes.for_node(*payload);
-                if let Some((row_height, top)) = for_node.host_row_band() {
+                if let Some((row_height, top, bottom)) = for_node.host_row_band() {
                     out.push(SnapshotRowBand::new(
                         for_node.band,
                         state.elements[top].id,
+                        state.elements[bottom].id,
                         container,
                         row_height,
                         for_node.first_row,
+                        for_node.order.len(),
                         for_node.total_rows,
                     ));
                 }

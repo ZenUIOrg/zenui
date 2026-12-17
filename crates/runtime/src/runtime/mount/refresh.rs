@@ -1264,6 +1264,21 @@ impl Runtime {
         for_node.first_row = first;
         for_node.window_count = count;
         if for_node.row_height.is_some() {
+            if !for_node.sibling_relation_warned {
+                let offender =
+                    with_state(|state| find_windowed_row_root_sibling_relation(state, for_node));
+                if let Some(node) = offender {
+                    for_node.sibling_relation_warned = true;
+                    let band = for_node.band;
+                    with_state(|state| {
+                        state.push_diagnostic(RuntimeDiagnostic::WindowedForSiblingRelation {
+                            node,
+                            band,
+                            total_rows: total,
+                        });
+                    });
+                }
+            }
             // 本批请求的窗口已经消费并提交；失败的 turn 据此决定是否需要
             // 修复刷新。只有批量 turn 内的刷新才记录，普通刷新不留下标记。
             let band = for_node.band;
@@ -1306,4 +1321,53 @@ impl Runtime {
             });
         }
     }
+}
+
+/// 扫描窗口化 `For` 已挂载行的直接行根元素（仅穿透透明控制流 `Component`/`Show`，绝不进入元素子树），
+/// 返回首个实际声明跨行兄弟关系选择器的行根 [`NodeId`]。
+fn find_windowed_row_root_sibling_relation(state: &State, for_node: &ForData) -> Option<NodeId> {
+    fn walk_direct_row_roots(state: &State, nodes: &[MountedNode]) -> Option<NodeId> {
+        for node in nodes {
+            match node {
+                MountedNode::Text(_) | MountedNode::For(_) => {}
+                MountedNode::Element(element) => {
+                    let style_set = state.element_style_set(*element);
+                    if style_set.has_sibling_relation_selectors() {
+                        let attrs = crate::runtime::observe::snapshot_attrs(state, *element).attrs;
+                        if style_mount::element_has_effective_sibling_relation(
+                            state.element_tag(*element),
+                            &attrs,
+                            style_set,
+                        ) {
+                            return Some(state.elements[*element].id);
+                        }
+                    }
+                }
+                MountedNode::Component(id) => {
+                    if let Some(found) =
+                        walk_direct_row_roots(state, &state.components[*id].children)
+                    {
+                        return Some(found);
+                    }
+                }
+                MountedNode::Show(payload) => {
+                    let show = state.nodes.show(*payload);
+                    if let Some(branch) = &show.active
+                        && let Some(found) = walk_direct_row_roots(state, &branch.children)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+    for key in &for_node.order {
+        if let Some(item) = for_node.items.get(key)
+            && let Some(found) = walk_direct_row_roots(state, &item.children)
+        {
+            return Some(found);
+        }
+    }
+    None
 }

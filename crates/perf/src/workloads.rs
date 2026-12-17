@@ -126,6 +126,10 @@ pub const WORKLOADS: &[Workload] = &[
         run: data_grid_10k_20col,
     },
     Workload {
+        name: "hover_1k",
+        run: hover_1k,
+    },
+    Workload {
         name: "memory_soak",
         run: memory_soak,
     },
@@ -1338,5 +1342,124 @@ fn memory_soak() -> PerfResult<Measurement> {
             String::from("ten churn cycles after a warm-up high-water mark"),
             format!("soak wall time: {elapsed} ns"),
         ],
+    })
+}
+
+fn path_to_root(snapshot: &PresentationSnapshot, target: NodeId) -> Vec<NodeId> {
+    fn find(node: &SnapshotNode, target: NodeId, out: &mut Vec<NodeId>) -> bool {
+        let SnapshotNode::Element(el) = node else {
+            return false;
+        };
+        out.push(el.id());
+        if el.id() == target || el.children().any(|child| find(child, target, out)) {
+            return true;
+        }
+        out.pop();
+        false
+    }
+    let mut out = Vec::new();
+    if snapshot
+        .roots()
+        .iter()
+        .any(|root| find(root, target, &mut out))
+    {
+        out.reverse();
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+fn hover_1k() -> PerfResult<Measurement> {
+    const GROUPS: usize = 200;
+    let mut app = Runtime::new();
+    let store = app
+        .setup(Store::new)
+        .map_err(|error| fail(error.to_string()))?;
+    let window = app
+        .open_window("main", move |_| {
+            let visible = memo(move || store.rows(Filter::All));
+            view! {
+                <view class="flex flex-col">
+                    <button
+                        aria:label="seed"
+                        on:click={move || {
+                            let mut tx = Transaction::new();
+                            for index in 0..GROUPS {
+                                tx = tx.write(store.insert(format!("g-{index}")));
+                            }
+                            let _ = tx.finish();
+                        }}
+                    >"Seed"</button>
+                    <For each={visible} store={store} key={|row: &TodoRow| row.id}>
+                        {move |row: RowView<TodoRow>| {
+                            let name = row.get().title.clone();
+                            view! {
+                                <view
+                                    aria:label={once(format!("{name}-root"))}
+                                    class="group flex flex-row bg-[#101010]"
+                                >
+                                    <view
+                                        aria:label={once(format!("{name}-leaf"))}
+                                        class="w-[24px] h-[16px] bg-[#202020] hover:bg-[#ff0000]"
+                                    />
+                                    <view class="w-[24px] h-[16px] bg-[#202020] group-hover:bg-[#00ff00]" />
+                                    <view class="w-[24px] h-[16px] bg-[#202020] group-hover:bg-[#0000ff]" />
+                                    <view class="w-[24px] h-[16px] bg-[#202020] group-hover:bg-[#ffff00]" />
+                                </view>
+                            }
+                        }}
+                    </For>
+                </view>
+            }
+        })
+        .map_err(|error| fail(error.to_string()))?;
+    app.click_label("seed")
+        .map_err(|error| fail(error.to_string()))?;
+    let mut harness = WindowHarness::new(app, window, true)?;
+    let snapshot = harness
+        .app
+        .presentation_of(harness.window)
+        .map_err(|error| fail(error.to_string()))?;
+    let leaf_a = harness.labeled_node("g-10-leaf")?;
+    let leaf_b = harness.labeled_node("g-11-leaf")?;
+    let group_c = harness.labeled_node("g-12-root")?;
+    let targets = [
+        (leaf_a, path_to_root(&snapshot, leaf_a)),
+        (leaf_b, path_to_root(&snapshot, leaf_b)),
+        (group_c, path_to_root(&snapshot, group_c)),
+    ];
+    let mut step = 0usize;
+    let samples = SampleSet::run(|| {
+        repeat(32, || {
+            let (node, path) = &targets[step % targets.len()];
+            step = step.wrapping_add(1);
+            harness.set_hovered_path(Some(*node), path.clone());
+            harness.measure_scene()
+        })
+    })?;
+    Ok(Measurement {
+        counters: samples.max,
+        limits: limits(&[
+            ("changed_turns", 0),
+            ("snapshot_roots_built", 0),
+            ("snapshot_nodes_rebuilt", 0),
+            ("snapshot_nodes_copied", 0),
+            ("bindings_evaluated", 0),
+            ("memo_recomputed", 0),
+            ("scene_builds", 1),
+            ("layout_nodes_recomputed", 0),
+            ("layout_full_rebuilds", 0),
+            // 1,000+ 节点树上在叶子与 5 节点 group 间切换悬停，单 turn 仅重算受影响节点。
+            ("styles_resolved", 12),
+            ("damage_elements", 32),
+            ("allocations", 4_000),
+        ]),
+        times_ns: samples.times_ns,
+        repeats: 32,
+        clock_ns: samples.clock_ns,
+        notes: vec![String::from(
+            "alternating leaf hover and 5-node group-hover across a 1,000-node cascade surface",
+        )],
     })
 }

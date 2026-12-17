@@ -2707,3 +2707,72 @@ fn a_window_frame_overlay_leaves_the_page_visible() {
         "the overlay's own panel still paints"
     );
 }
+
+#[test]
+fn incremental_ancestor_hover_text_color_matches_fresh_scene_pixel_exact() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="hover-parent"
+                class="w-[240px] h-[80px] bg-[#101010] text-[#ff0000] hover:text-[#00ff00]"
+            >
+                <text aria:label="inherited-child">"Inherited hover text"</text>
+                <view class="text-[#0000ff]">
+                    <text aria:label="overridden-child">"Overridden text"</text>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let parent_id = snapshot.find_label("hover-parent").expect("parent").id();
+    let viewport = Viewport::new(260.0, 100.0, 1.0).expect("viewport");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets.clone()).expect("cache");
+    let base_env = test_env();
+
+    let initial = Scene::build_cached(
+        &snapshot,
+        viewport,
+        &base_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("initial scene");
+    assert_eq!(initial.layout_stats().full_rebuilds(), 1);
+
+    let hover_env = base_env.clone().with_hovered(Some(parent_id));
+    let hover_paths = InteractionPaths::new(vec![parent_id], Vec::new(), Vec::new(), 1);
+    let incremental =
+        Scene::build_cached(&snapshot, viewport, &hover_env, &hover_paths, &mut cache)
+            .expect("incremental hover scene");
+    assert_eq!(incremental.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        incremental.layout_stats().styles_resolved(),
+        3,
+        "hover on parent resolves parent, inherited child, and override wrapper, pruning override's text child"
+    );
+
+    let mut fresh_cache = SceneCache::with_text_assets(assets).expect("fresh cache");
+    let fresh = Scene::build_cached(
+        &snapshot,
+        viewport,
+        &hover_env,
+        &hover_paths,
+        &mut fresh_cache,
+    )
+    .expect("fresh hover scene");
+
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let inc_pixels = render(&context, &incremental, format, 260, 100);
+    let fresh_pixels = render(&context, &fresh, format, 260, 100);
+    assert_eq!(
+        inc_pixels.differing(&fresh_pixels),
+        Vec::new(),
+        "incremental ancestor hover:text-* scene must render pixel-for-pixel identical to fresh build"
+    );
+}

@@ -20,13 +20,17 @@ use zenui_css::value::validate_declaration_value_str;
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 use super::computed::Inherited;
 use super::decl_validate::is_valid_full_cascade_decl;
-use super::facts::{Environment, Facts};
-use super::matcher::{conditions_active, match_selector_list};
+use super::deps::{
+    MatchDepRecorder, RelationDeps, RuleRelationPlan, selector_list_static_subject_may_match,
+};
+use super::facts::{Environment, Facts, NodeFacts};
+use super::matcher::{conditions_active_with_deps, match_selector_list_with_plan};
 use super::matcher_conditions::document_conditions_active;
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
 };
 use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
+use super::relation::RelationCapacityError;
 use super::resolve::RawCandidate;
 use super::value::{Decl, DeclInternError};
 use super::{Importance, Origin};
@@ -139,6 +143,11 @@ pub enum SheetParseError {
     Capability(CapabilityError),
     /// 声明属性名校验或值驻留失败。
     Intern(DeclInternError),
+    /// 关系复合选择器驻留池达到容量上限。
+    RelationCapacity {
+        /// 触发的驻留上限。
+        limit: usize,
+    },
     /// 传入了当前阶段入口不支持的输入形式。
     UnsupportedInput(&'static str),
 }
@@ -155,12 +164,24 @@ impl From<DeclInternError> for SheetParseError {
     }
 }
 
+impl From<RelationCapacityError> for SheetParseError {
+    fn from(err: RelationCapacityError) -> Self {
+        Self::RelationCapacity { limit: err.limit }
+    }
+}
+
 impl fmt::Display for SheetParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parse(msg) => write!(f, "{msg}"),
             Self::Capability(err) => write!(f, "{err}"),
             Self::Intern(err) => write!(f, "{err}"),
+            Self::RelationCapacity { limit } => {
+                write!(
+                    f,
+                    "relation compound selector interner reached its capacity limit ({limit})"
+                )
+            }
             Self::UnsupportedInput(msg) => write!(f, "{msg}"),
         }
     }
@@ -283,6 +304,8 @@ pub(crate) struct CompiledRule {
     pub(crate) label: Option<String>,
     /// 仅 `ParseInput::StyleText` 构造的规则为 `true`，直接命中当前被解析主体节点。
     pub(crate) match_subject_directly: bool,
+    /// 编译期预分析的关系位集与依赖摘要计划。
+    pub(crate) plan: RuleRelationPlan,
 }
 
 /// 已解析的一条条件化 `@property` 登记。
@@ -502,10 +525,18 @@ impl OriginLayerTable {
         raw_standard: &mut Vec<RawCandidate>,
         matched_specificity: &mut BTreeMap<String, CascadeSpecificity>,
         record_trace: bool,
+        mut dep_recorder: Option<&mut MatchDepRecorder>,
     ) {
         for (sheet_idx, sheet) in sheets.iter().enumerate() {
             for rule in &sheet.data.rules {
-                if !conditions_active(&rule.conditions, facts, inherited, prop_defs, env) {
+                if !conditions_active_with_deps(
+                    &rule.conditions,
+                    facts,
+                    inherited,
+                    prop_defs,
+                    env,
+                    dep_recorder.as_deref_mut(),
+                ) {
                     continue;
                 }
                 let Some(spec) = (if rule.match_subject_directly {
@@ -514,7 +545,13 @@ impl OriginLayerTable {
                         .is_none()
                         .then_some(CascadeSpecificity::new(0, 1, 0))
                 } else {
-                    match_selector_list(&rule.selector, facts, env)
+                    match_selector_list_with_plan(
+                        &rule.selector,
+                        &rule.plan,
+                        facts,
+                        env,
+                        dep_recorder.as_deref_mut(),
+                    )
                 }) else {
                     continue;
                 };
@@ -632,6 +669,8 @@ pub(crate) struct CompiledSheetData {
     /// 前端附加的最低优先级主题默认值（如 Tailwind `@theme default` 调色板与间距变量）；
     /// 优先级低于作者规则、祖先继承与 `Environment.theme_vars`。
     pub(crate) theme_defaults: Arc<[(CustomPropId, Arc<str>)]>,
+    /// 本表全部规则合并后的关系与状态依赖摘要。
+    pub(crate) deps: RelationDeps,
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -653,17 +692,48 @@ impl CompiledSheet {
                 layer_order: Vec::new(),
                 checked_current: true,
                 theme_defaults: Arc::from([]),
+                deps: RelationDeps::default(),
             }),
         }
     }
 
+    /// 样式表全部规则合并后的关系与状态依赖摘要。
+    pub fn relation_deps(&self) -> &RelationDeps {
+        &self.data.deps
+    }
+
+    /// 样式表是否包含兄弟关系选择器（`+`、`~`、`peer-*`、`:has(+)`、`:has(~)`）。
+    pub fn has_sibling_relation_selectors(&self) -> bool {
+        self.data.deps.has_sibling_relation_selectors
+    }
+
+    /// 针对具体节点静态事实（tag、`#id`、`.class`、`[attr]`）过滤后的有效依赖摘要。
+    ///
+    /// 对共享组件 `css!` 作用域表的无关兄弟节点剪除静态主体必不命中的规则订阅，
+    /// 避免整组件兄弟因不相关规则的关系变化被错误唤醒。
+    pub fn effective_deps_for_node(&self, node: &NodeFacts) -> RelationDeps {
+        self.effective_deps_for_node_with_index(node, None)
+    }
+
+    pub(crate) fn effective_deps_for_node_with_index(
+        &self,
+        node: &NodeFacts,
+        class_index: Option<&super::facts_index::ClassIndex>,
+    ) -> RelationDeps {
+        let mut out = RelationDeps::default();
+        for rule in &self.data.rules {
+            if rule.match_subject_directly
+                || selector_list_static_subject_may_match(&rule.selector, node, class_index)
+            {
+                out.union_with(&rule.plan.deps);
+            }
+        }
+        out
+    }
+
     /// 样式表内是否存在 `@container` 条件规则。
     pub fn has_container_queries(&self) -> bool {
-        self.data.rules.iter().any(|rule| {
-            rule.conditions
-                .iter()
-                .any(|c| matches!(c.as_ref(), RuleCondition::Container(_)))
-        })
+        self.data.deps.has_container_queries
     }
 
     /// 附加最低优先级主题默认值表（两阶段原子驻留属性名，任一非法或超限时零写入）。
@@ -715,6 +785,7 @@ impl CompiledSheet {
                 layer_order: shared.layer_order.clone(),
                 checked_current: shared.checked_current,
                 theme_defaults: Arc::clone(&shared.theme_defaults),
+                deps: shared.deps.clone(),
             },
         };
         data.theme_defaults = defaults;
@@ -850,6 +921,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             layer: None,
             label: None,
             match_subject_directly: true,
+            plan: RuleRelationPlan::default(),
         });
     }
     Ok(CompiledSheet {
@@ -862,6 +934,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             layer_order: Vec::new(),
             checked_current: matrix.profile() == CapabilityProfile::Current,
             theme_defaults: Arc::from([]),
+            deps: RelationDeps::default(),
         }),
     })
 }
@@ -989,12 +1062,14 @@ impl SheetBuilder {
     /// 完成构建并按 `(rule_order, insertion_seq)` 稳定分配无碰撞稠密排序位产出 [`CompiledSheet`]。
     pub fn build(mut self) -> CompiledSheet {
         self.pending_rules.sort_by_key(|(ord, seq, _)| (*ord, *seq));
+        let mut deps = RelationDeps::default();
         let rules: Vec<CompiledRule> = self
             .pending_rules
             .into_iter()
             .enumerate()
             .map(|(dense_idx, (_, _, mut rule))| {
                 rule.rule_order = dense_idx as u32;
+                deps.union_with(&rule.plan.deps);
                 rule
             })
             .collect();
@@ -1008,6 +1083,7 @@ impl SheetBuilder {
                 layer_order: self.layer_order,
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
                 theme_defaults: Arc::from([]),
+                deps,
             }),
         }
     }

@@ -5,6 +5,7 @@
 //! 并在 S02+ 继续服务显式作者声明判定，零堆分配且严格 `Copy + Eq`。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use zenui_css::value::{CssColor, CssValue, Unit};
 
@@ -182,6 +183,9 @@ pub struct ResolveOutput {
     /// 并存期存在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，由 `Resolve` 单源产出的
     /// 后代传播样式；常规路径为 `None`（零堆分配），直接复用 `style`。
     descendant_style: Option<Box<ComputedStyle>>,
+    /// 本次求值期间是否存在非继承标准属性通过显式 `inherit`（含 `all: inherit` 或 `var()` 展开为
+    /// `inherit`）读取了父节点计算样式；供增量级联引擎精准决定是否绕过 `Inherited` 剪枝向该子节点传播。
+    pub read_parent_non_inherited: bool,
 }
 
 impl ResolveOutput {
@@ -192,6 +196,7 @@ impl ResolveOutput {
         written_utilities_or_above: WrittenProperties,
         reverted_utilities_or_above: WrittenProperties,
         descendant_style: Option<Box<ComputedStyle>>,
+        read_parent_non_inherited: bool,
     ) -> Self {
         Self {
             style,
@@ -200,6 +205,7 @@ impl ResolveOutput {
             written_utilities_or_above,
             reverted_utilities_or_above,
             descendant_style,
+            read_parent_non_inherited,
         }
     }
 
@@ -213,6 +219,19 @@ impl ResolveOutput {
     #[must_use]
     pub fn into_descendant_style(self) -> ComputedStyle {
         self.descendant_style.map_or(self.style, |boxed| *boxed)
+    }
+
+    /// 消费本次求值输出，返回 `(主计算样式, 后代传播计算样式)` 双 `Arc`；
+    /// 无并存隔离时仅分配单份 `Arc` 并零拷贝共享引用，供增量级联缓存复用。
+    #[must_use]
+    pub fn into_primary_and_descendant(self) -> (Arc<ComputedStyle>, Arc<ComputedStyle>) {
+        match self.descendant_style {
+            Some(desc) => (Arc::new(self.style), Arc::new(*desc)),
+            None => {
+                let shared = Arc::new(self.style);
+                (Arc::clone(&shared), shared)
+            }
+        }
     }
 }
 
@@ -234,6 +253,7 @@ pub(super) struct CoreResolveResult {
     pub(super) descendant_suppressed: WrittenProperties,
     pub(super) container_type_explicit: bool,
     pub(super) container_name_explicit: bool,
+    pub(super) read_parent_non_inherited: bool,
 }
 
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。
@@ -374,6 +394,33 @@ pub(crate) struct WrittenTracker {
     pub(crate) utilities_or_above: WrittenProperties,
     pub(crate) reverted_utilities_or_above: WrittenProperties,
     pub(crate) descendant_suppressed: WrittenProperties,
+    pub(crate) read_parent_non_inherited: bool,
+}
+
+pub(crate) struct SlotEvalOutcome {
+    pub(crate) won: bool,
+    pub(crate) util_or_above: bool,
+    pub(crate) reverted_legacy: bool,
+    pub(crate) suppress_descendant: bool,
+    pub(crate) read_parent_non_inherited: bool,
+}
+
+impl SlotEvalOutcome {
+    pub(crate) const fn new(
+        won: bool,
+        util_or_above: bool,
+        reverted_legacy: bool,
+        suppress_descendant: bool,
+        read_parent_non_inherited: bool,
+    ) -> Self {
+        Self {
+            won,
+            util_or_above,
+            reverted_legacy,
+            suppress_descendant,
+            read_parent_non_inherited,
+        }
+    }
 }
 
 impl WrittenTracker {
@@ -384,26 +431,26 @@ impl WrittenTracker {
             utilities_or_above: WrittenProperties::EMPTY,
             reverted_utilities_or_above: WrittenProperties::EMPTY,
             descendant_suppressed: WrittenProperties::EMPTY,
+            read_parent_non_inherited: false,
         }
     }
 
-    pub(crate) fn record(
-        &mut self,
-        prop: StandardProperty,
-        (won, util_or_above, rev_legacy, suppress_descendant): (bool, bool, bool, bool),
-    ) {
-        if won {
+    pub(crate) fn record(&mut self, prop: StandardProperty, outcome: SlotEvalOutcome) {
+        if outcome.won {
             self.written.insert(prop);
             self.explicit.insert(prop);
-            if util_or_above {
+            if outcome.util_or_above {
                 self.utilities_or_above.insert(prop);
             }
         }
-        if rev_legacy {
+        if outcome.reverted_legacy {
             self.reverted_utilities_or_above.insert(prop);
         }
-        if suppress_descendant && prop.is_inherited() {
+        if outcome.suppress_descendant && prop.is_inherited() {
             self.descendant_suppressed.insert(prop);
+        }
+        if outcome.read_parent_non_inherited {
+            self.read_parent_non_inherited = true;
         }
     }
 }

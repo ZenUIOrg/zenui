@@ -40,10 +40,12 @@ mod computed_typed;
 mod decl_validate;
 mod decl_validate_fn;
 mod deferred_math;
+mod deps;
 pub mod facts;
 mod facts_index;
 mod legacy_inline;
 mod matcher;
+mod matcher_attr;
 mod matcher_conditions;
 mod matcher_media_supports;
 mod matcher_style_query;
@@ -51,6 +53,7 @@ mod math_canonical;
 pub mod property;
 mod property_syntax;
 mod property_syntax_traits;
+mod relation;
 pub mod resolve;
 mod resolve_apply;
 mod resolve_apply_bg;
@@ -97,14 +100,19 @@ pub use computed::{
     TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
     WordBreakVal, ZIndexVal,
 };
+pub use deps::{MatchDepRecorder, RelationDeps};
 pub use facts::{
-    ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, NodeFacts, NodeId,
-    PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
+    ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, LogicalSiblingPosition,
+    NodeFacts, NodeId, PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
 };
 pub use legacy_inline::{lower_typed_inline_to_decls, supports_typed_inline_decl};
 pub use property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, PropertyInternError,
     StandardProperty,
+};
+pub use relation::{
+    CompoundId, INLINE_RELATION_BITS, MAX_INTERNED_RELATION_COMPOUNDS, RelationBitset,
+    RelationCapacityError,
 };
 pub use resolve::{
     LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
@@ -775,6 +783,99 @@ impl StyleSet {
         self.try_has_container_queries().unwrap_or(true)
     }
 
+    /// 检查样式集是否声明了兄弟关系选择器（`+`/`~`/`peer-*`/`:has(+)`/`:has(~)`），
+    /// 并显式暴露 `scope_css` 懒编译失败。
+    ///
+    /// # Errors
+    ///
+    /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
+    pub fn try_has_sibling_relation_selectors(self) -> Result<bool, SheetParseError> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        self.with_parts(|parts| {
+            for sheet in parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+            {
+                if let Some(compiled) = sheet.sheet().try_compiled_ref()?
+                    && compiled.has_sibling_relation_selectors()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// 检查样式集是否声明了兄弟关系选择器（懒编译失败时返回 `false`，由后续 `Resolve` 显式报错）。
+    pub fn has_sibling_relation_selectors(self) -> bool {
+        self.try_has_sibling_relation_selectors().unwrap_or(false)
+    }
+
+    /// 按节点静态事实计算样式集对该节点的有效 [`RelationDeps`]（共享 `css!` 作用域表按主体静态过滤剪枝）。
+    ///
+    /// # Errors
+    ///
+    /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
+    pub fn try_effective_deps_for_node(
+        self,
+        node: &NodeFacts,
+    ) -> Result<RelationDeps, SheetParseError> {
+        if self.is_empty() {
+            return Ok(RelationDeps::default());
+        }
+        self.with_parts(|parts| {
+            let mut deps = RelationDeps::default();
+            for sheet in parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+            {
+                if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
+                    deps.union_with(&compiled.effective_deps_for_node(node));
+                }
+            }
+            Ok(deps)
+        })
+    }
+
+    /// 按树内节点及其惰性排序 class 索引计算样式集的有效 [`RelationDeps`]。
+    ///
+    /// # Errors
+    ///
+    /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
+    pub fn try_effective_deps_for_tree_node(
+        self,
+        tree: &ElementTree,
+        node_id: NodeId,
+    ) -> Result<RelationDeps, SheetParseError> {
+        if self.is_empty() {
+            return Ok(RelationDeps::default());
+        }
+        let Some(node) = tree.node(node_id) else {
+            return Ok(RelationDeps::default());
+        };
+        let class_idx = tree.tree_index().class_index(node_id);
+        self.with_parts(|parts| {
+            let mut deps = RelationDeps::default();
+            for sheet in parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+            {
+                if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
+                    deps.union_with(&compiled.effective_deps_for_node_with_index(node, class_idx));
+                }
+            }
+            Ok(deps)
+        })
+    }
+
     /// 是否包含至少一张已编译规则表（`base` / `components` / `utilities`，不含静态 inline 声明）。
     pub fn has_compiled_sheets(self) -> bool {
         if self.is_empty() {
@@ -991,6 +1092,21 @@ impl Resolve {
         legacy_coexistence: LegacyCoexistence,
         extra_inline: &[InlineDecl],
     ) -> Result<ResolveOutput, ResolveError> {
+        Self::run_with_coexistence_and_deps(input, legacy_coexistence, extra_inline, None)
+    }
+
+    /// 在 [`Self::run_with_coexistence`] 基础上附加 [`MatchDepRecorder`]，供保留场景引擎收集
+    /// 多组合符链、`:nth-*`、复杂 `:has(...)` 与 `@container` 的精确反向依赖边。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::run`]。
+    pub fn run_with_coexistence_and_deps(
+        input: ResolveInput<'_>,
+        legacy_coexistence: LegacyCoexistence,
+        extra_inline: &[InlineDecl],
+        dep_recorder: Option<&mut MatchDepRecorder>,
+    ) -> Result<ResolveOutput, ResolveError> {
         input.style_set.with_parts(|parts| {
             let mut base_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.base().len());
             for s in parts.base() {
@@ -1045,6 +1161,7 @@ impl Resolve {
                 input.inherited,
                 input.parent_style,
                 input.environment,
+                dep_recorder,
             )
         })
     }
@@ -1148,6 +1265,8 @@ mod phase1_pr3_pass2_tests;
 mod phase1_pr3_restore_tests;
 #[cfg(test)]
 mod phase1_pr3_tests;
+#[cfg(test)]
+mod phase1_pr4_tests;
 #[cfg(test)]
 mod resolve_attr_color_vendor_tests;
 #[cfg(test)]
