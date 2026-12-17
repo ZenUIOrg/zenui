@@ -2089,3 +2089,221 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
         "host itself owning the sheet must still match its own `@container` width rule"
     );
 }
+
+#[test]
+fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
+    // 1. Comma-separated mixed `@container (width >= 200px) { view, .host > text { width: 50px; } }`
+    //    on `host` above `<overlay><view/></overlay>`: must NOT falsely reject `<overlay><view/></overlay>`
+    //    or leak `width: 50px` onto the overlay's `<view>`, while `host` itself gets `width: 50px`.
+    let comma_compiled = zenui_style::cascade::CompiledSheet::parse_css(
+        "@container (width >= 200px) { view, .host > text { width: 50px; } }",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("parse comma mixed");
+    let comma_sheet =
+        zenui_style::cascade::Sheet::try_intern_compiled(comma_compiled).expect("intern comma");
+    let host_set = zenui_style::cascade::Compose::run(
+        zenui_style::cascade::ComposeInput::new().with_caller(comma_sheet),
+    )
+    .expect("compose host");
+    let cq_compiled = zenui_style::cascade::CompiledSheet::parse_css(
+        "view { container-type: inline-size; width: 300px; }",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("parse cq");
+    let cq_sheet =
+        zenui_style::cascade::Sheet::try_intern_compiled(cq_compiled).expect("intern cq");
+    let cq_set = zenui_style::cascade::Compose::run(
+        zenui_style::cascade::ComposeInput::new().with_caller(cq_sheet),
+    )
+    .expect("compose cq");
+
+    let n = |slot| {
+        zenui_presentation::NodeId::mint(
+            2,
+            zenui_presentation::NodeRef::new(slot, 1).expect("nonzero gen"),
+        )
+    };
+    let ov_view =
+        zenui_presentation::SnapshotNode::Element(zenui_presentation::SnapshotElement::new(
+            n(4),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            Vec::new(),
+        ));
+    let overlay =
+        zenui_presentation::SnapshotNode::Element(zenui_presentation::SnapshotElement::new(
+            n(3),
+            "overlay",
+            vec![
+                zenui_presentation::SnapshotAttr::new(
+                    "open",
+                    zenui_presentation::SnapshotValue::Bool(true),
+                ),
+                zenui_presentation::SnapshotAttr::new(
+                    "anchor-x",
+                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                ),
+                zenui_presentation::SnapshotAttr::new(
+                    "anchor-y",
+                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                ),
+            ],
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![ov_view],
+        ));
+    let host = zenui_presentation::SnapshotNode::Element(
+        zenui_presentation::SnapshotElement::new(
+            n(2),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![overlay],
+        )
+        .with_style_set(host_set),
+    );
+    let root = zenui_presentation::SnapshotNode::Element(
+        zenui_presentation::SnapshotElement::new(
+            n(1),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![host],
+        )
+        .with_style_set(cq_set),
+    );
+    let snap = zenui_presentation::PresentationSnapshot::new(
+        vec![root],
+        None,
+        zenui_presentation::Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let scene = Scene::build(&snap, vp(400.0, 300.0)).expect(
+        "comma-separated self branch `view` must not falsely reject or leak into overlay view",
+    );
+    assert_eq!(scene.node(n(4)).unwrap().rect().width, 0.0);
+    assert_eq!(scene.node(n(2)).unwrap().rect().width, 50.0);
+
+    // 2. Same comma-separated rule with a matching descendant `<text>` inside `<overlay>` (under `.host`)
+    //    MUST reject with UnsupportedSizeCondition.
+    let comma_desc = zenui_style::cascade::CompiledSheet::parse_css(
+        "@container (width >= 200px) { view, view text { width: 50px; } }",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("parse comma desc");
+    let comma_desc_sheet =
+        zenui_style::cascade::Sheet::try_intern_compiled(comma_desc).expect("intern comma desc");
+    let host_desc_set = zenui_style::cascade::Compose::run(
+        zenui_style::cascade::ComposeInput::new().with_caller(comma_desc_sheet),
+    )
+    .expect("compose host desc");
+    let ov_text =
+        zenui_presentation::SnapshotNode::Element(zenui_presentation::SnapshotElement::new(
+            n(14),
+            "text",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            Vec::new(),
+        ));
+    let overlay2 =
+        zenui_presentation::SnapshotNode::Element(zenui_presentation::SnapshotElement::new(
+            n(13),
+            "overlay",
+            vec![
+                zenui_presentation::SnapshotAttr::new(
+                    "open",
+                    zenui_presentation::SnapshotValue::Bool(true),
+                ),
+                zenui_presentation::SnapshotAttr::new(
+                    "anchor-x",
+                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                ),
+                zenui_presentation::SnapshotAttr::new(
+                    "anchor-y",
+                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                ),
+            ],
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![ov_text],
+        ));
+    let host2 = zenui_presentation::SnapshotNode::Element(
+        zenui_presentation::SnapshotElement::new(
+            n(12),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![overlay2],
+        )
+        .with_style_set(host_desc_set),
+    );
+    let root2 = zenui_presentation::SnapshotNode::Element(
+        zenui_presentation::SnapshotElement::new(
+            n(11),
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::empty(),
+            None,
+            zenui_presentation::SnapshotSemantics::default(),
+            vec![host2],
+        )
+        .with_style_set(cq_set),
+    );
+    let snap2 = zenui_presentation::PresentationSnapshot::new(
+        vec![root2],
+        None,
+        zenui_presentation::Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let err = Scene::build(&snap2, vp(400.0, 300.0))
+        .expect_err("matching descendant branch `view text` inside overlay must reject");
+    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+
+    // 3. Interleaved bare Text + pinned OOF (`position: absolute`) + `order: 1` promoted overlay roots:
+    //    `build_paint_order` must keep `Abs` pinned at slot 1 while `Flow(order: 1)` moves past `Text(order: 0)` to slot 2.
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view class="relative flex flex-row" style="width: 200px; height: 40px">
+                <view aria:label="Flow" style="width: 40px; height: 40px; order: 1" />
+                <view aria:label="Abs" style="position: absolute; left: 0; top: 0; width: 40px; height: 40px" />
+                "hi"
+            </view>
+        }
+    })
+    .expect("mount text-slot order");
+    let snap_ord = rt.presentation().expect("snap_ord");
+    let flow_id = snap_ord.find_label("Flow").unwrap().id();
+    let abs_id = snap_ord.find_label("Abs").unwrap().id();
+    let env_ord = SceneEnv::default().with_overlay_roots([flow_id, abs_id]);
+    let scene_ord = Scene::build_with(
+        &snap_ord,
+        vp(200.0, 40.0),
+        &env_ord,
+        &InteractionPaths::default(),
+    )
+    .expect("scene_ord");
+    let ids: Vec<NodeId> = scene_ord.elements().iter().map(|e| e.id()).collect();
+    let abs_pos = ids.iter().position(|&id| id == abs_id).unwrap();
+    let flow_pos = ids.iter().position(|&id| id == flow_id).unwrap();
+    assert!(
+        abs_pos < flow_pos,
+        "pinned Abs at slot 1 must paint before Flow(order: 1) reordered past Text(order: 0) to slot 2 (got abs={abs_pos}, flow={flow_pos})"
+    );
+}

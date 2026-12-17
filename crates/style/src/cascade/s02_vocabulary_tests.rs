@@ -749,4 +749,126 @@ fn s02_r3_ancestor_utility_rule_isolation_and_non_container_condition_gate() {
         gated.matches_descendant_container_query(&child_facts, &wide_env),
         "active @media + matching descendant selector must trigger matches_descendant_container_query"
     );
+
+    // 4. Comma-separated mixed selector list (`view:hover, .host > text`):
+    //    under `ancestor_utilities`, ONLY the descendant branch `.host > text` may match,
+    //    trigger `matches_descendant_container_query`, or register `RelationDeps`.
+    let mixed_list = CompiledSheet::parse_css(
+        "@container (width >= 200px) { view:hover, .host > text { width: 50px; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("mixed comma list");
+    assert!(mixed_list.targets_descendants());
+    assert!(mixed_list.has_descendant_container_queries());
+
+    let mut tree2 = ElementTree::new();
+    let c2 = tree2
+        .add_node(
+            None,
+            NodeFacts::new("view").with_container(
+                super::ContainerTypeFact::InlineSize,
+                Vec::new(),
+                Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200))),
+            ),
+        )
+        .expect("c2");
+    let host2 = tree2
+        .add_node(
+            Some(c2),
+            NodeFacts::new("view")
+                .with_class("host")
+                .with_states(PseudoStateFlags::HOVER),
+        )
+        .expect("host2");
+    let child_view = tree2
+        .add_node(
+            Some(host2),
+            NodeFacts::new("view").with_states(PseudoStateFlags::HOVER),
+        )
+        .expect("child_view");
+    let child_text = tree2
+        .add_node(Some(host2), NodeFacts::new("text"))
+        .expect("child_text");
+    let tree2 = Arc::new(tree2);
+
+    let child_view_facts = Facts::in_tree(Arc::clone(&tree2), child_view);
+    let child_text_facts = Facts::in_tree(Arc::clone(&tree2), child_text);
+    assert!(
+        !mixed_list.matches_descendant_container_query(&child_view_facts, &env),
+        "non-descendant `view:hover` branch must not trigger matches_descendant_container_query"
+    );
+    assert!(
+        mixed_list.matches_descendant_container_query(&child_text_facts, &env),
+        "descendant `.host > text` branch must trigger matches_descendant_container_query on text"
+    );
+
+    let mixed_list_sheet = Sheet::try_intern_compiled(mixed_list).expect("intern mixed list");
+    let host2_set =
+        Compose::run(ComposeInput::new().with_caller(mixed_list_sheet)).expect("compose host2");
+    let host2_ancestors = host2_set.descendant_utility_sheets();
+    assert_eq!(host2_ancestors.len(), 1);
+
+    // Descendant `<view>` gets neither `HOVER`, `has_container_queries`, nor `width: 50px`.
+    let view_deps = super::StyleSet::EMPTY
+        .try_effective_deps_for_tree_node_with_ancestors(&host2_ancestors, &tree2, child_view)
+        .expect("view deps");
+    assert!(!view_deps.has_container_queries);
+    assert!(!view_deps.self_states.contains(PseudoStateFlags::HOVER));
+    let view_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &child_view_facts,
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&host2_ancestors),
+    )
+    .expect("resolve child_view");
+    assert_eq!(view_out.style.layout.width, SizeValue::Auto);
+
+    // Descendant `<text>` gets `.host > text` (`has_container_queries` + `width: 50px`), without `:hover`.
+    let text_deps = super::StyleSet::EMPTY
+        .try_effective_deps_for_tree_node_with_ancestors(&host2_ancestors, &tree2, child_text)
+        .expect("text deps");
+    assert!(text_deps.has_container_queries);
+    assert!(!text_deps.self_states.contains(PseudoStateFlags::HOVER));
+    let text_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &child_text_facts,
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&host2_ancestors),
+    )
+    .expect("resolve child_text");
+    assert_eq!(
+        text_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(50)))
+    );
+
+    // Host itself (owning the sheet) still matches its own `view:hover` branch (`width: 50px`).
+    let host2_facts = Facts::in_tree(Arc::clone(&tree2), host2);
+    let host2_out = Resolve::run_with_written(ResolveInput::new(
+        host2_set,
+        &host2_facts,
+        &Inherited::root(&env),
+        &env,
+        ThemeGeneration::INITIAL,
+    ))
+    .expect("resolve host2");
+    assert_eq!(
+        host2_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(50)))
+    );
+
+    // 5. Unlabeled `:host-context(.a)` (FULL_CASCADE) must not be classified as targeting descendants.
+    let host_ctx = CompiledSheet::parse_css(
+        ":host-context(.a) { width: 20px; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("host_ctx");
+    assert!(!host_ctx.targets_descendants());
 }

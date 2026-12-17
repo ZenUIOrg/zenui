@@ -319,6 +319,7 @@ impl SheetBuilder {
                     label: staged.label,
                     match_subject_directly: false,
                     targets_descendants: false,
+                    descendant_branches: None,
                     plan,
                 },
             ));
@@ -990,6 +991,7 @@ impl LoweredSinkState for SheetBuilder {
                 label: prepared.label.map(str::to_owned),
                 match_subject_directly: false,
                 targets_descendants: false,
+                descendant_branches: None,
                 plan,
             },
         ));
@@ -1173,6 +1175,7 @@ impl LoweredStaged {
                     label: staged.label,
                     match_subject_directly: false,
                     targets_descendants: false,
+                    descendant_branches: None,
                     plan,
                 }
             })

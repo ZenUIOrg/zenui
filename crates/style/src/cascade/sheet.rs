@@ -310,6 +310,8 @@ pub(crate) struct CompiledRule {
     pub(crate) match_subject_directly: bool,
     /// 该条规则是否通过祖先/子代组合符将样式作用于后代元素（供传播与按规则 `@container` 匹配共用）。
     pub(crate) targets_descendants: bool,
+    /// 多分支逗号选择器仅部分分支作用于后代时的逐分支掩码（全同或单分支为 `None`，零堆分配）。
+    pub(crate) descendant_branches: Option<Arc<[bool]>>,
     /// 编译期预分析的关系位集与依赖摘要计划。
     pub(crate) plan: RuleRelationPlan,
 }
@@ -551,6 +553,9 @@ impl OriginLayerTable {
                 ) {
                     continue;
                 }
+                let branch_filter = descendant_only
+                    .then_some(rule.descendant_branches.as_deref())
+                    .flatten();
                 let Some(spec) = (if rule.match_subject_directly {
                     facts
                         .pseudo_element
@@ -562,6 +567,7 @@ impl OriginLayerTable {
                         &rule.plan,
                         facts,
                         env,
+                        branch_filter,
                         dep_recorder.as_deref_mut(),
                     )
                 }) else {
@@ -744,7 +750,7 @@ fn compound_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) 
                 is_anchor |= h_anchor;
             }
             SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
-                if compound_reach(inner, label).1 =>
+                if label.is_some() && compound_reach(inner, label).1 =>
             {
                 is_desc = true;
                 is_anchor = true;
@@ -762,31 +768,31 @@ fn complex_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool)
     let (mut is_desc, mut is_anchor) = compound_reach(&complex.head, label);
     for (comb, next) in &complex.tail {
         let (next_desc, next_anchor) = compound_reach(next, label);
-        match comb {
-            Combinator::Child | Combinator::Descendant => {
-                is_desc = is_anchor || next_desc;
-                is_anchor = is_desc || next_anchor;
-            }
-            Combinator::NextSibling | Combinator::SubsequentSibling => {
-                is_desc = is_desc || next_desc;
-                is_anchor = is_desc || next_anchor;
-            }
-        }
+        let propagated = match comb {
+            Combinator::Child | Combinator::Descendant => is_anchor,
+            Combinator::NextSibling | Combinator::SubsequentSibling => is_desc,
+        };
+        is_desc = propagated || next_desc;
+        is_anchor = is_desc || next_anchor;
     }
     (is_desc, is_anchor)
 }
 
-/// 判断选择器列表是否包含将样式作用于后代/子元素（而非仅作用于携带该类名的自身）的规则。
-pub(crate) fn selector_list_targets_descendants(list: &SelectorList, label: Option<&str>) -> bool {
-    list.selectors.iter().any(|complex| {
-        if label.is_some_and(|lbl| compound_requires_class(complex.subject(), lbl)) {
-            return false;
-        }
-        complex_reach(complex, label).0
-    })
+/// 单条复杂选择器是否作用于锚点的严格后代（而非仅作用于携带该类名的自身）。
+fn complex_targets_descendants(complex: &ComplexSelector, label: Option<&str>) -> bool {
+    !label.is_some_and(|lbl| compound_requires_class(complex.subject(), lbl))
+        && complex_reach(complex, label).0
 }
 
-/// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记与后代 `@container` 合取标记。
+/// 判断选择器列表是否包含将样式作用于后代/子元素（而非仅作用于携带该类名的自身）的规则。
+#[cfg(test)]
+pub(crate) fn selector_list_targets_descendants(list: &SelectorList, label: Option<&str>) -> bool {
+    list.selectors
+        .iter()
+        .any(|complex| complex_targets_descendants(complex, label))
+}
+
+/// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、逐分支掩码与后代 `@container` 合取标记。
 pub(super) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDeps, bool, bool) {
     let mut deps = RelationDeps::default();
     let mut targets_descendants = false;
@@ -794,9 +800,27 @@ pub(super) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDe
     for (dense_idx, rule) in rules.iter_mut().enumerate() {
         rule.rule_order = dense_idx as u32;
         deps.union_with(&rule.plan.deps);
-        let rule_targets_desc = !rule.match_subject_directly
-            && selector_list_targets_descendants(&rule.selector, rule.label.as_deref());
+        if rule.match_subject_directly {
+            rule.targets_descendants = false;
+            rule.descendant_branches = None;
+            continue;
+        }
+        let label = rule.label.as_deref();
+        let (rule_targets_desc, branch_mask) = match rule.selector.selectors.as_slice() {
+            [] => (false, None),
+            [single] => (complex_targets_descendants(single, label), None),
+            many => {
+                let flags: Vec<bool> = many
+                    .iter()
+                    .map(|c| complex_targets_descendants(c, label))
+                    .collect();
+                let any_desc = flags.iter().any(|&b| b);
+                let all_desc = flags.iter().all(|&b| b);
+                (any_desc, (any_desc && !all_desc).then(|| Arc::from(flags)))
+            }
+        };
         rule.targets_descendants = rule_targets_desc;
+        rule.descendant_branches = branch_mask;
         if rule_targets_desc {
             targets_descendants = true;
             if rule.plan.deps.has_container_queries {
@@ -856,8 +880,15 @@ impl CompiledSheet {
             rule.targets_descendants
                 && rule.plan.deps.has_container_queries
                 && conditions_active_without_container(&rule.conditions, facts, env)
-                && match_selector_list_with_plan(&rule.selector, &rule.plan, facts, env, None)
-                    .is_some()
+                && match_selector_list_with_plan(
+                    &rule.selector,
+                    &rule.plan,
+                    facts,
+                    env,
+                    rule.descendant_branches.as_deref(),
+                    None,
+                )
+                .is_some()
         })
     }
 
@@ -890,14 +921,18 @@ impl CompiledSheet {
             if descendant_only && !rule.targets_descendants {
                 continue;
             }
+            let branch_filter = descendant_only
+                .then_some(rule.descendant_branches.as_deref())
+                .flatten();
             if rule.match_subject_directly {
                 out.union_with(&rule.plan.deps);
-            } else if rule.plan.has_filterable_subbranches {
+            } else if rule.plan.has_filterable_subbranches || branch_filter.is_some() {
                 rule.plan.collect_effective_deps_for_node(
                     &rule.selector,
                     &rule.conditions,
                     node,
                     class_index,
+                    branch_filter,
                     &mut out,
                 );
             } else if selector_list_static_subject_may_match(&rule.selector, node, class_index) {
@@ -1100,6 +1135,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             label: None,
             match_subject_directly: true,
             targets_descendants: false,
+            descendant_branches: None,
             plan: RuleRelationPlan::default(),
         });
     }
