@@ -9,7 +9,7 @@ use zenui_style::{StyleDeclaration, parse_class_literal};
 
 const ROOT: &str = "flex flex-row flex-wrap gap-1 p-1 bg-control rounded-md";
 
-const SEGMENT: &str = "flex-row items-center gap-1 px-3 py-1 text-sm whitespace-nowrap rounded-sm bg-surface text-muted border-0 cursor-pointer hover:bg-control focus-visible:ring outline-offset-2 selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled transition-fast";
+const SEGMENT: &str = "flex flex-row items-center gap-1 px-3 py-1 text-sm whitespace-nowrap rounded-sm bg-surface text-muted border-0 cursor-pointer hover:bg-control focus-visible:ring outline-offset-2 selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled transition-fast";
 
 /// 分段组根：横向排列，窄宽度下换行。
 pub(crate) fn root_styles() -> &'static [StyleDeclaration] {

@@ -72,13 +72,13 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
     let read_only_grid = state_grid_store();
     let loading_grid = state_grid_store();
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"States"</text>
             <text class="text-sm text-muted">
                 "Disabled, read-only and invalid are semantic states; loading, progress and spinners live on the feedback page."
             </text>
             <view class="grid grid-cols-3 gap-4">
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Disabled"</text>
                     <button class="bg-control text-disabled rounded-md px-3 py-1" label="Disabled primary" disabled={true}>"Primary"</button>
                     <button class="bg-accent text-inverse rounded-md px-3 py-1 opacity-50" label="Disabled accent" disabled={true}>"Accent"</button>
@@ -102,7 +102,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         on_row_activate={move |_key: TableRowKey| {}}
                     />
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Read-only"</text>
                     <text-input label="Read-only field" value="Selectable text" read-only={true} />
                     <text-input label="Read-only password" value="secret" read-only={true} password={true} />
@@ -112,7 +112,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         on_input={|_next: String| {}}
                         options={TextareaOptions::new().rows(2).read_only(true)}
                     />
-                    <view class="flex-row gap-2 items-center">
+                    <view class="flex flex-row gap-2 items-center">
                         <text class="text-xs text-muted">"Read-only keeps focus and selection."</text>
                     </view>
                     <DataGrid
@@ -128,7 +128,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         on_row_activate={move |_key: TableRowKey| {}}
                     />
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Loading"</text>
                     <DataGrid
                         store={loading_grid}
@@ -142,7 +142,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         on_row_activate={move |_key: TableRowKey| {}}
                     />
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Invalid"</text>
                     <text-input
                         label="Invalid field"
@@ -164,7 +164,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             .error("This field is required.")}
                     />
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Selected and pressed"</text>
                     <button class="bg-control aria-pressed:bg-accent aria-pressed:text-inverse rounded-md px-3 py-1" label="Pressed toggle" pressed={true}>"Pressed"</button>
                     <checkbox label="Checked box" checked={true} />
@@ -172,8 +172,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         <text class="text-sm">"Selected tab"</text>
                     </view>
                 </view>
-                <view class="col-span-3 flex-row gap-4">
-                    <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="col-span-3 flex flex-row gap-4">
+                    <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                         <text class="text-sm font-semibold">"Calendar"</text>
                         <Calendar
                             selected={CalendarValue::Uncontrolled(Some(today))}
@@ -181,7 +181,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             options={CalendarOptions::new().today(today)}
                         />
                     </view>
-                    <view class="flex-col gap-3 p-3 bg-surface border rounded-md">
+                    <view class="flex flex-col gap-3 p-3 bg-surface border rounded-md">
                         <text class="text-sm font-semibold">"Date picker"</text>
                         <DatePicker
                             label="Release date"
@@ -191,7 +191,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         />
                         <text class="text-xs text-muted">"Typed dates accept the locale pattern or YYYY-MM-DD."</text>
                     </view>
-                    <view class="flex-col gap-1 p-2 bg-surface border rounded-md">
+                    <view class="flex flex-col gap-1 p-2 bg-surface border rounded-md">
                         <text class="text-sm font-semibold">"Segmented, toolbar and pagination"</text>
                         <SegmentedControl
                             segments={vec![
@@ -227,7 +227,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             options={PaginationOptions::default()}
                         />
                     </view>
-                    <view class="flex-1 flex-col gap-2 p-3 bg-surface border rounded-md">
+                    <view class="flex-1 flex flex-col gap-2 p-3 bg-surface border rounded-md">
                         <text class="text-sm font-semibold">"Resizable and reorder"</text>
                         <ResizableSplit
                             label="Editor split"
@@ -249,7 +249,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         />
                     </view>
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Select and listbox"</text>
                     <Select
                         items={plan_items()}
@@ -274,7 +274,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                     />
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Tree"</text>
                     <Tree
                         nodes={project_tree()}
@@ -287,7 +287,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                     />
                     <text class="text-xs text-muted">"Expanded rows, one disabled node and one selected leaf."</text>
                 </view>
-                <view class="flex-col gap-3 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-3 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Slider and range"</text>
                     <Slider
                         label="Volume"
@@ -330,7 +330,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         options={SliderOptions::default().disabled(true)}
                     />
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Combobox and autocomplete"</text>
                     <Combobox
                         label="Fruit"
@@ -365,8 +365,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         handle={AutocompleteHandle::new()}
                     />
                 </view>
-                <view class="col-span-3 flex-row gap-4">
-                    <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                <view class="col-span-3 flex flex-row gap-4">
+                    <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                         <text class="text-sm font-semibold">"Checkable and multi-select tree"</text>
                         <Tree
                             nodes={checkable_tree()}
@@ -385,7 +385,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             "One checked leaf makes src and lib partial; two rows stay selected."
                         </text>
                     </view>
-                    <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                    <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md">
                         <text class="text-sm font-semibold">"Range calendar"</text>
                         <RangeCalendar
                             range={DateRange::new(range_start(), range_end())}
@@ -393,7 +393,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             options={RangeCalendarOptions::new().today(range_end())}
                         />
                     </view>
-                    <view class="flex-col gap-3 p-3 bg-surface border rounded-md">
+                    <view class="flex flex-col gap-3 p-3 bg-surface border rounded-md">
                         <text class="text-sm font-semibold">"Date range and time"</text>
                         <DateRangePicker
                             label="Report period"

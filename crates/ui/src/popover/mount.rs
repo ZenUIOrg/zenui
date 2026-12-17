@@ -34,14 +34,14 @@ use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
 const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring z-overlay";
 const PANEL_CLASSES: &str =
-    "flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-3";
+    "flex flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-3";
 const PANEL_MODAL_CLASSES: &str =
-    "flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
+    "flex flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
 // 物理左/右放置的箭头贴物理边，不能使用逻辑 `self-start`/`self-end`：列容器的
 // 逻辑交叉轴在 RTL 中会翻到另一侧。面板因此建立包含块，并为箭头预留顶部
 // 内边距。
-const PANEL_ARROW_CLASSES: &str = "relative flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-3 pt-8";
-const PANEL_MODAL_ARROW_CLASSES: &str = "relative flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-4 pt-8";
+const PANEL_ARROW_CLASSES: &str = "relative flex flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-3 pt-8";
+const PANEL_MODAL_ARROW_CLASSES: &str = "relative flex flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-4 pt-8";
 const DISMISS_CLASSES: &str = "absolute inset-0 z-overlay";
 const OVERLAY_CLASSES: &str = "z-overlay transition-fast";
 // 声明关闭进出场时根不携带过渡，场景据此直接呈现最终状态；与 Sheet 的

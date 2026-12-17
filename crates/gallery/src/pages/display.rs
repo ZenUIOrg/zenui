@@ -10,15 +10,15 @@ use zenui::ui::{
 #[component]
 pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Display"</text>
             <text class="text-sm text-muted">
                 "Typography, elevation, vector icons, images, borders and paint transforms."
             </text>
-            <view class="flex-col gap-1 p-3 bg-surface border rounded-md">
+            <view class="flex flex-col gap-1 p-3 bg-surface border rounded-md">
                 <text class="text-xs text-muted">"Component layer"</text>
                 <Label text="Label component from zenui::ui" />
-                <view class="flex-row gap-2 items-center">
+                <view class="flex flex-row gap-2 items-center">
                     <Avatar name="Ada Lovelace" options={AvatarOptions::default()} />
                     <Avatar
                         name="Grace Hopper"
@@ -41,7 +41,7 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                     />
                 </view>
             </view>
-            <view class="flex-col gap-1">
+            <view class="flex flex-col gap-1">
                 <text class="text-xs text-muted">"Typography"</text>
                 <text class="text-xl font-bold">"Extra large bold"</text>
                 <text class="text-lg font-semibold">"Large semibold"</text>
@@ -49,21 +49,21 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                 <text class="text-sm text-muted">"Small muted text"</text>
                 <text class="text-xs text-muted">"Extra small muted text"</text>
             </view>
-            <view class="flex-row gap-4">
-                <view class="flex-col gap-1 p-4 bg-surface border rounded-md shadow-sm" style:width={once(px(220.0))}>
+            <view class="flex flex-row gap-4">
+                <view class="flex flex-col gap-1 p-4 bg-surface border rounded-md shadow-sm" style:width={once(px(220.0))}>
                     <text class="text-sm font-semibold">"Small shadow"</text>
                     <text class="text-xs text-muted">"shadow-sm rounded-md border"</text>
                 </view>
-                <view class="flex-col gap-1 p-4 bg-surface rounded-md shadow-md" style:width={once(px(220.0))}>
+                <view class="flex flex-col gap-1 p-4 bg-surface rounded-md shadow-md" style:width={once(px(220.0))}>
                     <text class="text-sm font-semibold">"Medium shadow"</text>
                     <text class="text-xs text-muted">"shadow-md rounded-md"</text>
                 </view>
-                <view class="flex-col gap-1 p-4 bg-surface rounded-full shadow-lg" style:width={once(px(220.0))}>
+                <view class="flex flex-col gap-1 p-4 bg-surface rounded-full shadow-lg" style:width={once(px(220.0))}>
                     <text class="text-sm font-semibold">"Full radius"</text>
                     <text class="text-xs text-muted">"shadow-lg rounded-full"</text>
                 </view>
             </view>
-            <view class="flex-col gap-2">
+            <view class="flex flex-col gap-2">
                 <text class="text-xs text-muted">"Vector icons"</text>
                 <view class="grid grid-cols-9 gap-2">
                     <icon name="check" class="w-6 h-6" />
@@ -77,8 +77,8 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                     <icon name="loader" class="w-6 h-6" />
                 </view>
             </view>
-            <view class="flex-row gap-4 items-center">
-                <view class="flex-col gap-1 items-center">
+            <view class="flex flex-row gap-4 items-center">
+                <view class="flex flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"contain"</text>
                     <Image
                         source="checker"
@@ -90,7 +90,7 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                             .height(px(64.0))}
                     />
                 </view>
-                <view class="flex-col gap-1 items-center">
+                <view class="flex flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"cover"</text>
                     <Image
                         source="checker"
@@ -102,7 +102,7 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                             .height(px(72.0))}
                     />
                 </view>
-                <view class="flex-col gap-1 items-center">
+                <view class="flex flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"none"</text>
                     <Image
                         source="checker"
@@ -114,7 +114,7 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                             .decorative()}
                     />
                 </view>
-                <view class="flex-col gap-1 items-center">
+                <view class="flex flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"loading"</text>
                     <Image
                         source=""
@@ -124,7 +124,7 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                             .height(px(40.0))}
                     />
                 </view>
-                <view class="flex-col gap-1 items-center">
+                <view class="flex flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"failed"</text>
                     <Image
                         source="checker"
@@ -136,7 +136,7 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                     />
                 </view>
             </view>
-            <view class="flex-row gap-4 items-center">
+            <view class="flex flex-row gap-4 items-center">
                 <view class="p-3 bg-surface border rounded-md" style:width={once(px(160.0))}>
                     <text class="text-sm">"1 px border"</text>
                 </view>
@@ -150,7 +150,7 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                     <text class="text-sm">"75% opacity"</text>
                 </view>
             </view>
-            <view class="flex-row gap-6 items-center" style:height={once(px(120.0))}>
+            <view class="flex flex-row gap-6 items-center" style:height={once(px(120.0))}>
                 <view class="p-3 bg-control rounded-md translate-x-2" style:width={once(px(120.0))}>
                     <text class="text-xs">"translate-x-2"</text>
                 </view>

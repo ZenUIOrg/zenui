@@ -194,15 +194,15 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
 
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex-col overflow-y-auto p-1 bg-surface rounded-md shadow-md border border-default min-w-24",
+        "flex flex-col overflow-y-auto p-1 bg-surface rounded-md shadow-md border border-default min-w-24",
     )
 });
 static ROW_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex-row items-center gap-2 px-2 py-1 rounded-sm text-sm text-default hover:bg-control focus:bg-control selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled",
+        "flex flex-row items-center shrink-0 gap-2 px-2 py-1 rounded-sm text-sm text-default hover:bg-control focus:bg-control selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled",
     )
 });
 static GROUP_LABEL_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("text-xs text-muted px-2 py-1"));
+    LazyLock::new(|| parsed("shrink-0 text-xs text-muted px-2 py-1"));
 static EMPTY_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("text-sm text-muted px-2 py-1"));

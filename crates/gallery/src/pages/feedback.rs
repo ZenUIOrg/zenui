@@ -15,20 +15,20 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
     let queue = ToastQueue::new(ToastOptions::new(2, ToastPlacement::BottomRight))?;
     let saved_queue = queue.clone();
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Feedback"</text>
             <text class="text-sm text-muted">
                 "Live regions, banners, queued toasts, progress, meters and looping indicators share the same tokens; reduced motion samples the static frame."
             </text>
-            <view role="status" label="Saved status" class="flex-row gap-2 items-center p-3 bg-control rounded-md">
+            <view role="status" label="Saved status" class="flex flex-row gap-2 items-center p-3 bg-control rounded-md">
                 <icon name="check" class="w-4 h-4" />
                 <text class="text-sm">"All changes saved."</text>
             </view>
-            <view role="alert" label="Sync failed" class="flex-row gap-2 items-center p-3 bg-danger text-inverse rounded-md">
+            <view role="alert" label="Sync failed" class="flex flex-row gap-2 items-center p-3 bg-danger text-inverse rounded-md">
                 <icon name="x" class="w-4 h-4" />
                 <text class="text-sm">"Sync failed. The local copy is unchanged."</text>
             </view>
-            <view class="flex-col gap-2">
+            <view class="flex flex-col gap-2">
                 <text class="text-xs text-muted">"Alerts"</text>
                 <Alert
                     title="Information"
@@ -53,7 +53,7 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                     options={AlertOptions::new().variant(AlertVariant::Error).icon("x")}
                 />
             </view>
-            <view class="flex-col gap-2">
+            <view class="flex flex-col gap-2">
                 <text class="text-xs text-muted">"Meters"</text>
                 <Meter
                     label="Disk usage"
@@ -68,13 +68,13 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                         .show_value(true)}
                 />
             </view>
-            <view class="flex-row gap-3 items-center">
+            <view class="flex flex-row gap-3 items-center">
                 <text class="text-xs text-muted">"Keys"</text>
                 <Kbd keys="Ctrl+Shift+P" />
                 <Kbd keys={KbdKeys::keys(["Alt", "Enter"])} />
                 <VisuallyHidden text="Keyboard shortcuts are displayed as keycaps." />
             </view>
-            <view class="flex-row gap-4 items-center">
+            <view class="flex flex-row gap-4 items-center">
                 <button
                     class="bg-control rounded-md px-3 py-1"
                     label="Show toast"
@@ -94,8 +94,8 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                 <text class="text-xs text-muted">"ToastHost renders the fixed lanes and live regions."</text>
                 <ToastHost controller={queue} />
             </view>
-            <view class="flex-col gap-1">
-                <view class="flex-row justify-between items-center">
+            <view class="flex flex-col gap-1">
+                <view class="flex flex-row justify-between items-center">
                     <text class="text-sm font-medium">"Upload progress"</text>
                     <text class="text-xs text-muted">"60%"</text>
                 </view>
@@ -111,13 +111,13 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                 />
             </view>
             <Separator options={SeparatorOptions::default()} />
-            <view class="flex-row gap-4 items-center" style:height={once(px(48.0))}>
-                <view class="flex-row gap-2 items-center">
+            <view class="flex flex-row gap-4 items-center" style:height={once(px(48.0))}>
+                <view class="flex flex-row gap-2 items-center">
                     <Spinner label="Loading workspace" options={SpinnerOptions::default()} />
                     <text class="text-sm">"Loading workspace"</text>
                 </view>
                 <Separator options={SeparatorOptions::default().orientation(SeparatorOrientation::Vertical)} />
-                <view class="flex-row gap-2 items-center">
+                <view class="flex flex-row gap-2 items-center">
                     <Badge content="New" options={BadgeOptions::default()} />
                     <Badge
                         content={BadgeContent::count(7)}
@@ -129,14 +129,14 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                     />
                 </view>
             </view>
-            <view class="flex-row gap-4 items-center">
+            <view class="flex flex-row gap-4 items-center">
                 <Avatar name="Ada Lovelace" options={AvatarOptions::default()} />
                 <Avatar
                     name="Grace Hopper"
                     options={AvatarOptions::default().image("checker")}
                 />
                 <Avatar name="Team" options={AvatarOptions::default().fallback_icon("eye")} />
-                <view class="flex-col gap-2 flex-1">
+                <view class="flex flex-col gap-2 flex-1">
                     <Skeleton options={SkeletonOptions::default()} />
                     <Skeleton
                         options={SkeletonOptions::default()
@@ -144,7 +144,7 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                             .width(Length::percent(60.0))
                             .height(px(12.0))}
                     />
-                    <view class="flex-row gap-2 items-center">
+                    <view class="flex flex-row gap-2 items-center">
                         <Skeleton
                             options={SkeletonOptions::default()
                                 .shape(SkeletonShape::Circle)
@@ -154,7 +154,7 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                     </view>
                 </view>
             </view>
-            <view class="flex-col items-center justify-between gap-2 p-6 bg-surface border rounded-md">
+            <view class="flex flex-col items-center justify-between gap-2 p-6 bg-surface border rounded-md">
                 <icon name="search" class="w-6 h-6 text-muted" />
                 <text class="text-sm font-medium">"No results"</text>
                 <text class="text-xs text-muted">"Try a different query; this empty state is static."</text>

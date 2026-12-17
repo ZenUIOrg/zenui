@@ -43,7 +43,7 @@ pub(crate) fn CommandsPage() -> MountResult<MountPlan> {
             .recents(vec!["save-file"]),
     )?;
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Commands"</text>
             <text class="text-sm text-muted">
                 "A modal command palette with grouped results, shortcut hints, keywords and disabled commands."

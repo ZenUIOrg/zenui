@@ -16,7 +16,7 @@ use zenui_view::{
 
 use super::controller::DropZoneController;
 
-const ROOT_CLASSES: &str = "flex-col items-center justify-center gap-1 p-6 bg-surface text-default border border-default rounded-md hover:bg-control drag-over:border-accent drag-over:bg-control";
+const ROOT_CLASSES: &str = "flex flex-col items-center justify-center gap-1 p-6 bg-surface text-default border border-default rounded-md hover:bg-control drag-over:border-accent drag-over:bg-control";
 const LABEL_CLASSES: &str = "text-sm font-semibold";
 const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
 const STATUS_CLASSES: &str = "text-xs text-muted";

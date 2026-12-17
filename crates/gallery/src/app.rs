@@ -54,8 +54,8 @@ pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
         });
     };
     view! {
-        <view class="flex-row gap-4 p-4 bg-surface">
-            <view class="flex-col gap-2" style:width={once(px(176.0))}>
+        <view class="flex flex-row gap-4 p-4 bg-surface">
+            <view class="flex flex-col gap-2" style:width={once(px(176.0))}>
                 <text class="text-lg font-bold">"ZenUI Gallery"</text>
                 <text class="text-xs text-muted">"Validation pages"</text>
                 <button
@@ -143,8 +143,8 @@ pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
                     on:click={move || page.set(Page::Commands)}
                 >"Commands"</button>
             </view>
-            <view class="flex-col gap-3" style:width={once(px(872.0))}>
-                <view class="flex-row justify-between items-center">
+            <view class="flex flex-col gap-3" style:width={once(px(872.0))}>
+                <view class="flex flex-row justify-between items-center">
                     <text class="text-sm text-muted">{move || page.get().title().to_owned()}</text>
                     <button
                         class="bg-control rounded-md px-3 py-1"

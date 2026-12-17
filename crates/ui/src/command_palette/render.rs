@@ -291,22 +291,24 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
 }
 
 static FRAME_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-col items-center justify-center z-modal transition-fast"));
+    LazyLock::new(|| parsed("flex flex-col items-center justify-center z-modal transition-fast"));
 static BACKDROP_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("absolute inset-0"));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed("flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-3")
+    parsed(
+        "flex flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-3",
+    )
 });
 static INPUT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CONTROL_CLASSES));
 static LIST_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-col overflow-y-auto p-1"));
+    LazyLock::new(|| parsed("flex flex-col overflow-y-auto p-1"));
 static ROW_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex-row items-center gap-2 px-2 py-1 rounded-sm text-sm text-default hover:bg-control highlighted:bg-control highlighted:text-default selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled",
+        "flex flex-row items-center shrink-0 gap-2 px-2 py-1 rounded-sm text-sm text-default hover:bg-control highlighted:bg-control highlighted:text-default selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled",
     )
 });
 static GROUP_LABEL_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("text-xs text-muted px-2 py-1"));
+    LazyLock::new(|| parsed("shrink-0 text-xs text-muted px-2 py-1"));
 static SHORTCUT_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("text-xs text-muted"));
 static SPACER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex-1"));

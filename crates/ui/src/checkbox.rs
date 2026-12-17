@@ -233,7 +233,7 @@ pub fn Checkbox(
         <view
             ref={root}
             role="checkbox"
-            class="flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
+            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
             aria:label={label}
             checked={checked_read.clone()}
             indeterminate={indeterminate_read.clone()}
@@ -263,7 +263,7 @@ pub fn Checkbox(
         >
             <view
                 role="presentation"
-                class="w-4 h-4 items-center border border-default rounded-sm checked:bg-accent checked:border-accent indeterminate:bg-accent indeterminate:border-accent disabled:opacity-50"
+                class="w-4 h-4 flex items-center justify-center border border-default rounded-sm checked:bg-accent checked:border-accent indeterminate:bg-accent indeterminate:border-accent disabled:opacity-50"
                 checked={checked_read}
                 indeterminate={indeterminate_read.clone()}
                 disabled={indicator_disabled}

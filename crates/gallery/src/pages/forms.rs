@@ -51,12 +51,12 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
     )?;
 
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Forms"</text>
             <text class="text-sm text-muted">
                 "Fields cover labels, values, required, invalid, disabled, read-only, password, search and multiline; the Field composition owns label, description and error relations."
             </text>
-            <view class="flex-col gap-1" style:width={once(px(360.0))}>
+            <view class="flex flex-col gap-1" style:width={once(px(360.0))}>
                 <SearchInput
                     label="Search components"
                     value={TextFieldValue::Controlled(search)}
@@ -67,7 +67,7 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                         .on_search(move || submitted.set(submitted.get() + 1))}
                 />
             </view>
-            <view class="flex-col gap-2 p-3 bg-control rounded-md">
+            <view class="flex flex-col gap-2 p-3 bg-control rounded-md">
                 <text class="text-sm font-medium">"Form composition"</text>
                 <Form label="Account form" controller={account_form}>
                     <TextField
@@ -88,9 +88,9 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                     />
                 </Form>
             </view>
-            <view class="flex-row gap-3 items-center">
+            <view class="flex flex-row gap-3 items-center">
                 <FilePicker label="Choose attachments" controller={attachment_picker} />
-                <view class="flex-col gap-1" style:width={once(px(320.0))}>
+                <view class="flex flex-col gap-1" style:width={once(px(320.0))}>
                     <DropZone
                         label="Drop files here"
                         description="Text and Markdown files."
@@ -99,10 +99,10 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                 </view>
             </view>
             <form
-                class="flex-col gap-3"
+                class="flex flex-col gap-3"
                 on:submit={move |_event: &mut SubmitEvent| submitted.set(submitted.get() + 1)}
             >
-                <view class="flex-col gap-1">
+                <view class="flex flex-col gap-1">
                     <text ref={email_label} class="text-sm font-medium">"Email address"</text>
                     <text-input
                         label="Email"
@@ -113,7 +113,7 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                         on:input={move |next: String| email.set(next)}
                     />
                 </view>
-                <view class="flex-col gap-1">
+                <view class="flex flex-col gap-1">
                     <TextField
                         label="Recovery email"
                         value={TextFieldValue::Uncontrolled(String::from("not-an-address"))}
@@ -124,8 +124,8 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                             .error("Enter a valid email address.")}
                     />
                 </view>
-                <view class="flex-row gap-4">
-                    <view class="flex-col gap-1" style:width={once(px(280.0))}>
+                <view class="flex flex-row gap-4">
+                    <view class="flex flex-col gap-1" style:width={once(px(280.0))}>
                         <Textarea
                             label="Notes"
                             value={notes}
@@ -137,7 +137,7 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                                 .description("Visible to reviewers.")}
                         />
                     </view>
-                    <view class="flex-col gap-2">
+                    <view class="flex flex-col gap-2">
                         <Checkbox
                             checked={subscribe}
                             label="Subscribe"
@@ -169,7 +169,7 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                             on_change={|_next: bool, _: ChangeDetails| {}}
                         />
                     </view>
-                    <view class="flex-col gap-2">
+                    <view class="flex flex-col gap-2">
                         <RadioGroup
                             items={vec![
                                 RadioItem::new("Small"),
@@ -184,8 +184,8 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                         <text class="text-xs text-muted">"Read-only keeps focus and UIA selection."</text>
                     </view>
                 </view>
-                <view class="flex-row gap-3">
-                    <view class="flex-col gap-1">
+                <view class="flex flex-row gap-3">
+                    <view class="flex flex-col gap-1">
                         <PasswordInput
                             label="Password"
                             value={TextFieldValue::Uncontrolled(String::from("secret"))}
@@ -193,7 +193,7 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                             options={TextFieldOptions::new().description("At least 8 characters.")}
                         />
                     </view>
-                    <view class="flex-col gap-1" style:width={once(px(160.0))}>
+                    <view class="flex flex-col gap-1" style:width={once(px(160.0))}>
                         <NumberInput
                             label="Quantity"
                             value={Some(3.0_f64)}
@@ -205,8 +205,8 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                         />
                     </view>
                 </view>
-                <view class="flex-row gap-4 items-center">
-                    <view class="flex-col gap-1" style:width={once(px(280.0))}>
+                <view class="flex flex-row gap-4 items-center">
+                    <view class="flex flex-col gap-1" style:width={once(px(280.0))}>
                         <Field
                             label="Search"
                             options={FieldOptions::new()

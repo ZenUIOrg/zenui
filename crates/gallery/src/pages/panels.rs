@@ -41,12 +41,12 @@ pub(crate) fn PanelsPage() -> MountResult<MountPlan> {
     let last_drawer = last;
     let last_inbox = last;
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Panels"</text>
             <text class="text-sm text-muted">
                 "The modal sheet slides in from the inline end; the non-modal drawer stays on the inline start and leaves the page interactive."
             </text>
-            <view class="flex-row gap-3 items-center">
+            <view class="flex flex-row gap-3 items-center">
                 <button
                     class="bg-control rounded-md px-3 py-1"
                     label="Open sheet"
@@ -54,7 +54,7 @@ pub(crate) fn PanelsPage() -> MountResult<MountPlan> {
                 >"Open sheet"</button>
                 <text class="text-sm">"The drawer closes only itself; the sheet is a modal scope."</text>
             </view>
-            <view class="flex-col gap-2 p-4 bg-control rounded-md" style:height={once(px(240.0))}>
+            <view class="flex flex-col gap-2 p-4 bg-control rounded-md" style:height={once(px(240.0))}>
                 <text class="text-sm text-muted">"Page content stays behind the overlay layer."</text>
                 <text class="text-xs text-muted">{move || format!("Last panel action: {}", last.get())}</text>
             </view>
@@ -63,7 +63,7 @@ pub(crate) fn PanelsPage() -> MountResult<MountPlan> {
                 description="The page stays interactive beside the drawer."
                 controller={drawer}
             >
-                <view class="flex-col gap-2">
+                <view class="flex flex-col gap-2">
                     <button
                         class="bg-control rounded-md px-3 py-1"
                         label="Inbox"
@@ -99,7 +99,7 @@ pub(crate) fn PanelsPage() -> MountResult<MountPlan> {
                     trigger={move || view! { <text class="text-sm">"Discard filters"</text> }}
                     options={PopconfirmOptions::default().danger(true)}
                 />
-                <view class="flex-row justify-between items-center gap-2">
+                <view class="flex flex-row justify-between items-center gap-2">
                     <button
                         class="bg-control rounded-md px-3 py-1"
                         label="Cancel filters"

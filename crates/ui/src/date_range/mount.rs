@@ -41,16 +41,16 @@ use crate::popover::{
     PopoverChangeHandler, PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
 };
 
-const ROOT_CLASSES: &str = "flex-col gap-1";
-const ROW_CLASSES: &str = "flex-row items-center gap-1";
+const ROOT_CLASSES: &str = "flex flex-col gap-1";
+const ROW_CLASSES: &str = "flex flex-row items-center gap-1";
 const LABEL_CLASSES: &str = "text-sm text-default font-medium";
 const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
 const INPUT_CLASSES: &str = "flex-1 min-w-0 px-3 py-2 rounded-sm text-sm bg-surface text-default border border-default focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
-const TRIGGER_CLASSES: &str = "w-8 h-8 flex-row items-center justify-center rounded-sm bg-control text-default hover:bg-control-hover focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
+const TRIGGER_CLASSES: &str = "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-control text-default hover:bg-control-hover focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
 const ICON_CLASSES: &str = "w-4 h-4";
 const ERROR_CLASSES: &str = "text-sm";
 const PANEL_CLASSES: &str =
-    "flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-2";
+    "flex flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-2";
 const OVERLAY_CLASSES: &str = "z-overlay";
 
 static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));

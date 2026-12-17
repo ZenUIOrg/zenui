@@ -35,11 +35,10 @@ use crate::overlay_arrow::uses_absolute_placement;
 use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
 const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring";
-const PANEL_CLASSES: &str =
-    "flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2";
+const PANEL_CLASSES: &str = "flex flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2";
 // 左右放置的箭头绝对定位在物理边，面板因此建立包含块并为箭头预留顶部
 // 内边距；上下放置的箭头是内容前的居中子节点，不需要额外内边距。
-const PANEL_ARROW_CLASSES: &str = "relative flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2 pt-8";
+const PANEL_ARROW_CLASSES: &str = "relative flex flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2 pt-8";
 const OVERLAY_CLASSES: &str = "z-overlay transition-fast";
 // 两个方向都不声明动画时根不携带过渡，场景直接呈现最终状态。
 const OVERLAY_STILL_CLASSES: &str = "z-overlay transition-none";

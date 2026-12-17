@@ -42,7 +42,7 @@ pub(crate) fn prepare_demo_store() {
 pub(crate) fn DataPage(store: TableStore) -> MountResult<MountPlan> {
     let selected = TableSelection::from(vec![TableRowKey::new(1), TableRowKey::new(3)]);
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Data"</text>
             <text class="text-sm text-muted">
                 "Table roles, aligned numerics, row lists, truncation and status badges."
@@ -67,30 +67,30 @@ pub(crate) fn DataPage(store: TableStore) -> MountResult<MountPlan> {
                 on_select={move |_keys: Vec<TableRowKey>, _| {}}
                 on_row_activate={move |_key: TableRowKey| {}}
             />
-            <view class="flex-row gap-6">
-                <view role="list" label="Recent activity" class="flex-col gap-1" style:width={once(px(420.0))}>
+            <view class="flex flex-row gap-6">
+                <view role="list" label="Recent activity" class="flex flex-col gap-1" style:width={once(px(420.0))}>
                     <text class="text-xs text-muted">"Activity list"</text>
-                    <view class="flex-row justify-between items-center p-2 bg-control rounded-sm">
+                    <view class="flex flex-row justify-between items-center p-2 bg-control rounded-sm">
                         <text class="text-sm">"Deploy succeeded"</text>
                         <text class="text-xs text-muted">"2 minutes ago"</text>
                     </view>
-                    <view class="flex-row justify-between items-center p-2 bg-control rounded-sm">
+                    <view class="flex flex-row justify-between items-center p-2 bg-control rounded-sm">
                         <text class="text-sm">"Schema migrated"</text>
                         <text class="text-xs text-muted">"1 hour ago"</text>
                     </view>
-                    <view class="flex-row justify-between items-center p-2 bg-control rounded-sm">
+                    <view class="flex flex-row justify-between items-center p-2 bg-control rounded-sm">
                         <text class="text-sm">"Invite accepted"</text>
                         <text class="text-xs text-muted">"Yesterday"</text>
                     </view>
                 </view>
-                <view class="flex-col gap-2" style:width={once(px(280.0))}>
+                <view class="flex flex-col gap-2" style:width={once(px(280.0))}>
                     <text class="text-xs text-muted">"Truncation"</text>
                     <text class="truncate text-sm">"A single line that is far too long for the column and ends with an ellipsis"</text>
                     <text class="line-clamp-2 text-sm">"Two lines are allowed here, and the remainder is clipped with an ellipsis once the second line is full."</text>
                     <text class="break-all text-sm">"averylongunbrokenidentifierthatexceedstheavailablewidth"</text>
                 </view>
             </view>
-            <view class="flex-col gap-2" style:width={once(px(420.0))}>
+            <view class="flex flex-col gap-2" style:width={once(px(420.0))}>
                 <text class="text-xs text-muted">"Scroll viewport"</text>
                 <ScrollView
                     label="Scrollable activity"
@@ -98,43 +98,43 @@ pub(crate) fn DataPage(store: TableStore) -> MountResult<MountPlan> {
                         .height(px(120.0))
                         .scrollbar(ScrollViewScrollbar::Thin)}
                 >
-                    <view class="flex-col gap-0">
-                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                    <view class="flex flex-col gap-0">
+                        <view class="flex flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
                             <text class="text-sm">"Worker restarted"</text>
                             <text class="text-xs text-muted">"09:12"</text>
                         </view>
-                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                        <view class="flex flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
                             <text class="text-sm">"Cache warmed"</text>
                             <text class="text-xs text-muted">"09:10"</text>
                         </view>
-                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                        <view class="flex flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
                             <text class="text-sm">"Index rebuilt"</text>
                             <text class="text-xs text-muted">"09:04"</text>
                         </view>
-                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                        <view class="flex flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
                             <text class="text-sm">"Backup verified"</text>
                             <text class="text-xs text-muted">"08:58"</text>
                         </view>
-                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                        <view class="flex flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
                             <text class="text-sm">"Deploy promoted"</text>
                             <text class="text-xs text-muted">"08:47"</text>
                         </view>
-                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                        <view class="flex flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
                             <text class="text-sm">"Schema migrated"</text>
                             <text class="text-xs text-muted">"08:31"</text>
                         </view>
-                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                        <view class="flex flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
                             <text class="text-sm">"Invite accepted"</text>
                             <text class="text-xs text-muted">"08:22"</text>
                         </view>
-                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                        <view class="flex flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
                             <text class="text-sm">"Session expired"</text>
                             <text class="text-xs text-muted">"08:05"</text>
                         </view>
                     </view>
                 </ScrollView>
             </view>
-            <view class="flex-row gap-3 items-center">
+            <view class="flex flex-row gap-3 items-center">
                 <text class="text-xs text-muted">"Badges"</text>
                 <Badge content="Paid" options={BadgeOptions::default()} />
                 <Badge

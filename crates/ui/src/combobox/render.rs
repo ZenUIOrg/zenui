@@ -379,9 +379,10 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
     })
 }
 
-static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex-col w-full"));
+static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed("flex flex-col w-full"));
 static FIELD_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("relative flex-row items-center w-full"));
+    LazyLock::new(|| parsed("relative flex flex-row items-center w-full"));
 static CLEAR_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
         "absolute top-0 bottom-0 right-8 flex items-center justify-center w-4 h-4 rounded-sm text-muted hover:bg-control",

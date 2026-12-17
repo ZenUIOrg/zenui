@@ -885,15 +885,15 @@ macro_rules! class_styles {
     };
 }
 
-class_styles!(column_styles, "flex-col items-center gap-1");
-class_styles!(row_styles, "flex-row items-center gap-1");
+class_styles!(column_styles, "flex flex-col items-center gap-1");
+class_styles!(row_styles, "flex flex-row items-center gap-1");
 class_styles!(
     track_styles,
-    "flex-row items-center cursor-grab rounded-full"
+    "flex flex-row items-center cursor-grab rounded-full"
 );
 class_styles!(
     track_vertical_styles,
-    "flex-col items-center cursor-grab rounded-full"
+    "flex flex-col items-center cursor-grab rounded-full"
 );
 class_styles!(
     thumb_styles,
@@ -906,10 +906,13 @@ class_styles!(muted_fill_vertical_styles, "w-1 rounded-full bg-control");
 class_styles!(rail_styles, "flex-1 h-1 rounded-full bg-control");
 class_styles!(rail_vertical_styles, "flex-1 w-1 rounded-full bg-control");
 class_styles!(tick_styles, "bg-control");
-class_styles!(ticks_styles, "flex-row items-center justify-between");
+class_styles!(ticks_styles, "flex flex-row items-center justify-between");
 class_styles!(
     ticks_vertical_styles,
-    "flex-col items-center justify-between"
+    "flex flex-col items-center justify-between"
 );
 class_styles!(value_text_styles, "text-sm text-muted text-center");
-class_styles!(value_row_styles, "flex-row items-center justify-between");
+class_styles!(
+    value_row_styles,
+    "flex flex-row items-center justify-between"
+);

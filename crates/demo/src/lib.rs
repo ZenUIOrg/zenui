@@ -293,7 +293,7 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
     let delete_label = format!("Delete {title}");
 
     view! {
-        <view role="listitem">
+        <view role="listitem" class="flex flex-row items-center gap-2">
             <checkbox
                 checked={completed}
                 aria:label={once(complete_label)}
@@ -564,10 +564,11 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
     };
 
     view! {
-        <view role="main">
+        <view role="main" class="flex flex-col p-4 gap-2">
             <text class="text-sm dark:text-muted">{remaining_txt}</text>
             <form
                 aria:label="Add task"
+                class="flex flex-row items-center gap-2"
                 on:submit={move |event: &mut SubmitEvent| {
                     event.prevent_default();
                     add();
@@ -584,7 +585,7 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                     type="submit"
                 >"Add"</button>
             </form>
-            <view role="group" aria:label="Filter">
+            <view role="group" aria:label="Filter" class="flex flex-row items-center gap-2">
                 <FilterButton
                     current={filter}
                     value={Filter::All}
@@ -601,7 +602,7 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                     label={filter_label(Filter::Completed)}
                 />
             </view>
-            <view role="toolbar" class="gap-3 flex-wrap">
+            <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
                 <button on:click={move || reverse()}>"Reverse"</button>
                 <button on:click={move || {
                     let _ = Transaction::new().write(todos.clear_completed()).finish();
@@ -620,7 +621,7 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                     on:click={move || report(window.request_show(DETAILS_WINDOW), task_error)}
                 >"Details"</button>
             </view>
-            <view role="toolbar" class="gap-3 flex-wrap">
+            <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
                 <button on:click={move || save_tasks()}>"Save tasks"</button>
                 <button on:click={move || choose_folder()}>"Choose folder"</button>
             </view>
@@ -636,7 +637,7 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
             <Show when={no_matches}>
                 <text>"Nothing matches"</text>
             </Show>
-            <view class="gap-0">
+            <view class="flex flex-col gap-0">
                 <For each={visible} store={todos} key={|row: &TodoRow| row.id} row-height={em(2.5)}>
                     {move |row: RowView<TodoRow>| view! {
                         <view style:height={once(em(2.5))}>
@@ -658,7 +659,7 @@ fn TodoDetailRow(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
     let title = todos.title(todo).read_once()?;
 
     view! {
-        <view role="listitem" class="flex-row items-center gap-3" style:height={once(em(2.5))}>
+        <view role="listitem" class="flex flex-row items-center gap-3" style:height={once(em(2.5))}>
             <text>{once(title)}</text>
         </view>
     }
@@ -687,7 +688,7 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
     let note = signal(String::new());
 
     view! {
-        <view role="main" class="p-4 gap-3">
+        <view role="main" class="flex flex-col p-4 gap-3">
             <text class="text-sm dark:text-muted">{remaining_txt}</text>
             <text class="font-semibold" aria:label="Details filter">{filter_text}</text>
             <text-input
@@ -696,7 +697,7 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
                 aria:label="Details note"
                 on:input={move |event: &mut InputEvent| note.set(event.value().to_owned())}
             />
-            <view role="list" aria:label="Details rows" class="gap-0">
+            <view role="list" aria:label="Details rows" class="flex flex-col gap-0">
                 <For each={visible} store={todos} key={|row: &TodoRow| row.id} row-height={em(2.5)}>
                     {move |row: RowView<TodoRow>| view! {
                         <TodoDetailRow todo={row.key()} todos={todos} />
@@ -715,7 +716,7 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
             <Show when={has_notice}>
                 <text aria:label="Notice">{notice}</text>
             </Show>
-            <view role="toolbar" class="gap-3 flex-wrap">
+            <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
                 <button
                     class="px-3 py-1 rounded-sm bg-control hover:bg-control-hover"
                     aria:label="Hide details"
@@ -750,10 +751,10 @@ fn CloseConfirmation(window: WindowCtx, state: TodoState) -> MountResult<MountPl
     } = state;
 
     view! {
-        <view role="main" class="p-4 gap-3">
+        <view role="main" class="flex flex-col p-4 gap-3">
             <text class="text-lg font-semibold">"Discard the draft?"</text>
             <text class="text-sm dark:text-muted">"The unsaved task draft will be lost."</text>
-            <view role="toolbar" class="gap-3 flex-wrap">
+            <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
                 <button
                     class="px-4 py-2 bg-accent text-inverse rounded-md font-semibold"
                     aria:label="Continue editing"

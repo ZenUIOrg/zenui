@@ -37,12 +37,12 @@ use crate::popover::{
     PopoverChangeHandler, PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
 };
 
-const ROOT_CLASSES: &str = "flex-col";
-const ROW_CLASSES: &str = "flex-row items-center gap-1";
-const TRIGGER_CLASSES: &str = "w-8 h-8 flex-row items-center justify-center rounded-sm bg-control text-default hover:bg-control-hover focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
+const ROOT_CLASSES: &str = "flex flex-col";
+const ROW_CLASSES: &str = "flex flex-row items-center gap-1";
+const TRIGGER_CLASSES: &str = "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-control text-default hover:bg-control-hover focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
 const ICON_CLASSES: &str = "w-4 h-4";
 const PANEL_CLASSES: &str =
-    "flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-2";
+    "flex flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-2";
 const OVERLAY_CLASSES: &str = "z-overlay";
 
 static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));

@@ -24,7 +24,7 @@ use super::PopoverController;
 use super::mount::{PopoverSpec, mount_popover};
 
 const MESSAGE_CLASSES: &str = "text-sm text-default";
-const ACTIONS_CLASSES: &str = "flex-row justify-between gap-2";
+const ACTIONS_CLASSES: &str = "flex flex-row justify-between gap-2";
 const CANCEL_CLASSES: &str = "px-2 py-1 rounded-sm bg-control text-default border-0 hover:bg-control-hover focus-visible:ring";
 const CONFIRM_CLASSES: &str =
     "px-2 py-1 rounded-sm bg-accent text-inverse border-0 hover:bg-accent-hover focus-visible:ring";

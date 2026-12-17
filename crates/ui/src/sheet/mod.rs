@@ -57,7 +57,7 @@ pub type DrawerController = SheetController;
 ///         description="Changes apply to the current view."
 ///         controller={controller.clone()}
 ///     >
-///         <view class="flex-col gap-2">
+///         <view class="flex flex-col gap-2">
 ///             <text>"Panel content"</text>
 ///             <button label="Apply" on:click={move || controller.close_pressed()}>"Apply"</button>
 ///         </view>

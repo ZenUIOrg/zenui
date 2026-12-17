@@ -21,9 +21,9 @@ use zenui_view::{
 use super::controller::FormController;
 use crate::action::{ActivateHandler, ButtonOptions, ButtonVariant, button_node};
 
-const ROOT_CLASSES: &str = "flex-col gap-3";
+const ROOT_CLASSES: &str = "flex flex-col gap-3";
 const SUMMARY_CLASSES: &str = "text-sm";
-const ACTIONS_CLASSES: &str = "flex-row gap-2 items-center";
+const ACTIONS_CLASSES: &str = "flex flex-row gap-2 items-center";
 
 static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));
 static SUMMARY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(SUMMARY_CLASSES));

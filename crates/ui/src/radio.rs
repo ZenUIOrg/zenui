@@ -301,12 +301,12 @@ pub fn RadioGroup(
     if config.axis == RovingAxis::Vertical {
         view! {
             root = ::zenui_runtime;
-            <view class="flex-col gap-1 rounded-sm px-1 py-1">
+            <view class="flex flex-col gap-1 rounded-sm px-1 py-1">
                 <text ref={label_ref} class="font-medium">{label_text}</text>
                 <text ref={description_ref} class="text-sm text-muted">{description}</text>
                 <view
                     role="radiogroup"
-                    class="flex-col gap-1"
+                    class="flex flex-col gap-1"
                     labelled-by={label_ref}
                     orientation={orientation}
                     described-by={description_ref}
@@ -319,12 +319,12 @@ pub fn RadioGroup(
     } else {
         view! {
             root = ::zenui_runtime;
-            <view class="flex-col gap-1 rounded-sm px-1 py-1">
+            <view class="flex flex-col gap-1 rounded-sm px-1 py-1">
                 <text ref={label_ref} class="font-medium">{label_row}</text>
                 <text ref={description_ref} class="text-sm text-muted">{description}</text>
                 <view
                     role="radiogroup"
-                    class="flex-row flex-wrap gap-2"
+                    class="flex flex-row flex-wrap gap-2"
                     labelled-by={label_ref}
                     orientation={orientation_row}
                     described-by={description_ref}
@@ -538,7 +538,7 @@ fn RadioOption(
         <view
             ref={node_ref}
             role="radio"
-            class="flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
+            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
             aria:label={label_attr}
             selected={selected.clone()}
             disabled={disabled.clone()}

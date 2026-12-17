@@ -247,13 +247,13 @@ fn parsed(literal: &'static str) -> Vec<StyleDeclaration> {
 }
 
 static HORIZONTAL_ROOT: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-row w-full h-full min-w-0 min-h-0"));
+    LazyLock::new(|| parsed("flex flex-row w-full h-full min-w-0 min-h-0"));
 static VERTICAL_ROOT: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-col w-full h-full min-w-0 min-h-0"));
+    LazyLock::new(|| parsed("flex flex-col w-full h-full min-w-0 min-h-0"));
 static START_PANE: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-col min-w-0 min-h-0 overflow-hidden"));
+    LazyLock::new(|| parsed("flex flex-col min-w-0 min-h-0 overflow-hidden"));
 static END_PANE: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-1 flex-col min-w-0 min-h-0 overflow-hidden"));
+    LazyLock::new(|| parsed("flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden"));
 static VERTICAL_DIVIDER: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
         "h-full shrink-0 bg-control hover:bg-control-hover focus-visible:ring focus-visible:outline-offset-2 rounded-full",

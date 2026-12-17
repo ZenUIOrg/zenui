@@ -24,14 +24,15 @@ use super::super::render::{accessible_date_label, month_title};
 use super::controller::{RangeCalendarController, RangeCalendarView};
 
 const ROOT_CLASSES: &str =
-    "flex-col gap-2 p-2 bg-surface text-default border border-default rounded-md";
-const HEADER_CLASSES: &str = "flex-row items-center justify-between gap-2";
+    "flex flex-col gap-2 p-2 bg-surface text-default border border-default rounded-md";
+const HEADER_CLASSES: &str = "flex flex-row items-center justify-between gap-2";
 const TITLE_CLASSES: &str = "text-sm font-semibold text-default";
-const NAV_CLASSES: &str = "w-6 h-6 flex-row items-center justify-center rounded-sm bg-surface text-default hover:bg-control focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
-const TABLE_CLASSES: &str = "flex-col gap-1";
-const ROW_CLASSES: &str = "flex-row gap-1";
-const WEEKDAY_CLASSES: &str = "w-8 h-6 flex-row items-center justify-center text-xs text-muted";
-const CELL_CLASSES: &str = "w-8 h-8 flex-col items-center justify-center rounded-sm text-sm bg-surface text-default cursor-pointer hover:bg-control highlighted:bg-control focus-visible:ring outline-offset-2 selected:bg-accent selected:text-inverse disabled:opacity-50";
+const NAV_CLASSES: &str = "w-6 h-6 flex flex-row items-center justify-center rounded-sm bg-surface text-default hover:bg-control focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
+const TABLE_CLASSES: &str = "flex flex-col gap-1";
+const ROW_CLASSES: &str = "flex flex-row gap-1";
+const WEEKDAY_CLASSES: &str =
+    "w-8 h-6 flex flex-row items-center justify-center text-xs text-muted";
+const CELL_CLASSES: &str = "w-8 h-8 flex flex-col items-center justify-center rounded-sm text-sm bg-surface text-default cursor-pointer hover:bg-control highlighted:bg-control focus-visible:ring outline-offset-2 selected:bg-accent selected:text-inverse disabled:opacity-50";
 const DAY_TEXT_CLASSES: &str = "text-sm";
 const DOT_CLASSES: &str = "w-1 h-1 rounded-full";
 const ICON_CLASSES: &str = "w-4 h-4 mirror-rtl";

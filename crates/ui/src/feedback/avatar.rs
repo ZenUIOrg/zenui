@@ -320,8 +320,7 @@ fn image_styles(fit: AvatarFit) -> &'static [StyleDeclaration] {
     IMAGE_STYLES[index].as_slice()
 }
 
-const CONTAINER_COMMON: &str =
-    "rounded-full overflow-hidden bg-control text-default items-center justify-center font-medium";
+const CONTAINER_COMMON: &str = "flex rounded-full overflow-hidden bg-control text-default items-center justify-center font-medium";
 
 /// 行按尺寸；字号与直径一起放大，首字母文本直接继承容器的字号与文本色。
 const CONTAINER_TABLE: [[&str; 4]; 1] = [[
