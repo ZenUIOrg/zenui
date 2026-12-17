@@ -346,3 +346,63 @@ fn s02_layout_vocabulary_logical_sides_visibility_fixed_float_order_alignment() 
     assert_eq!(child_out.props.direction, CascadeDirection::Rtl);
     assert_eq!(child_out.layout.visibility, VisibilityVal::Visible);
 }
+
+#[test]
+fn s02_grid_repeat_only_named_lines_and_group_target_descendants_precision() {
+    let env = Environment::new();
+    let out = resolve_css(
+        r#"
+        .box {
+            display: grid;
+            grid-template-columns: repeat(2, [col] 100px);
+            grid-template-rows: repeat(2, [row] 30px);
+        }
+        "#,
+        &env,
+    )
+    .expect("repeat-only named lines");
+    let grid = out.grid.as_ref().expect("grid block");
+    let col_names = grid
+        .template_column_names_typed
+        .as_ref()
+        .expect("repeat-only column named lines must populate template_column_names_typed");
+    assert_eq!(col_names.len(), 2, "1 repeat entry => 2 outer line slots");
+    let row_names = grid
+        .template_row_names_typed
+        .as_ref()
+        .expect("repeat-only row named lines must populate template_row_names_typed");
+    assert_eq!(row_names.len(), 2, "1 repeat entry => 2 outer line slots");
+
+    // `targets_descendants` must be false when subject carries own label (e.g. Tailwind `group-hover:p-4`),
+    // and true for actual descendant/child utilities (`space-x-4`, `*:p-4`).
+    let mut b = super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+    b.push_lowered_rule(
+        0,
+        r#".group-hover\:p-4:is(:where(.group):hover *)"#,
+        &[],
+        &[("padding".to_owned(), "16px".to_owned(), false)],
+        Some("group-hover:p-4"),
+    )
+    .expect("push group rule");
+    let labeled_group = b.build();
+    assert!(
+        !labeled_group.targets_descendants(),
+        "group-hover utility targeting own label must not propagate to descendants"
+    );
+
+    let mut b_space = super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+    b_space
+        .push_lowered_rule(
+            0,
+            ":where(.space-x-4 > :not(:last-child))",
+            &[],
+            &[("margin-inline-end".to_owned(), "16px".to_owned(), false)],
+            Some("space-x-4"),
+        )
+        .expect("push space-x");
+    let space_sheet = b_space.build();
+    assert!(
+        space_sheet.targets_descendants(),
+        "space-x-4 must propagate to descendants"
+    );
+}

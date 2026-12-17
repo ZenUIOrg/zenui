@@ -578,6 +578,7 @@ pub(crate) fn eval_grid_template_with_names_typed(
                 return (None, None);
             }
             let packed_inner_names: Arc<[Arc<[Arc<str>]>]> = if inner_any_named {
+                any_named_line = true;
                 Arc::from(
                     inner_names
                         .into_iter()

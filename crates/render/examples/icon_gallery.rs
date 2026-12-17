@@ -12,7 +12,7 @@ use zenui_render::{
 
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-2">
+        <view class="flex flex-col gap-2">
             <icon name="check" class="w-6 h-6" />
             <icon name="chevron-down" class="w-6 h-6" />
             <icon name="chevron-up" class="w-6 h-6" />

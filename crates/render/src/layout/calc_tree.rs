@@ -107,6 +107,7 @@ struct NodeSlot<NodeContext> {
     final_layout: Layout,
     detailed_layout_info: DetailedLayoutInfo,
     cache: Cache,
+    last_fixed_icb: Option<Size<f32>>,
     context: Option<NodeContext>,
 }
 
@@ -115,8 +116,6 @@ pub(crate) struct CalcTaffyTree<NodeContext = ()> {
     slots: Vec<NodeSlot<NodeContext>>,
     free: Vec<usize>,
     calcs: CalcArena,
-    /// 上一次以显式视口 ICB 计算根布局时的 `(root, icb)`；视口变化时强制刷新根 OOF 缓存。
-    last_fixed_icb: Option<(NodeId, Size<f32>)>,
 }
 
 impl<NodeContext> Default for CalcTaffyTree<NodeContext> {
@@ -132,7 +131,6 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slots: Vec::new(),
             free: Vec::new(),
             calcs: CalcArena::default(),
-            last_fixed_icb: None,
         }
     }
 
@@ -196,6 +194,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slot.final_layout = Layout::new();
             slot.detailed_layout_info = DetailedLayoutInfo::None;
             slot.cache = Cache::new();
+            slot.last_fixed_icb = None;
             slot.context = context;
             Self::encode_id(index, slot.generation)
         } else {
@@ -214,14 +213,24 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 final_layout: Layout::new(),
                 detailed_layout_info: DetailedLayoutInfo::None,
                 cache: Cache::new(),
+                last_fixed_icb: None,
                 context,
             });
             Self::encode_id(index, generation)
         }
     }
 
-    fn order_of_id(&self, node: NodeId) -> i32 {
-        self.slot_index(node).map_or(0, |idx| self.slots[idx].order)
+    /// 有效排序键：按 CSS Flexbox/Grid 规范，脱离文档流的子项（`absolute`/`fixed`）
+    /// 不受 `order` 重排，按 `order: 0` 参与相对流内子项的稳定绘制序。
+    fn effective_order_of_id(&self, node: NodeId) -> i32 {
+        self.slot_index(node).map_or(0, |idx| {
+            let slot = &self.slots[idx];
+            if slot.style.position.is_out_of_flow() {
+                0
+            } else {
+                slot.order
+            }
+        })
     }
 
     fn refresh_ordered_children(&mut self, parent_idx: usize) {
@@ -236,10 +245,10 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         let needs_sort = self.slots[parent_idx]
             .children
             .iter()
-            .any(|&child| self.order_of_id(child) != 0);
+            .any(|&child| self.effective_order_of_id(child) != 0);
         if needs_sort {
             let mut ordered = self.slots[parent_idx].children.clone();
-            ordered.sort_by_key(|&child| self.order_of_id(child));
+            ordered.sort_by_key(|&child| self.effective_order_of_id(child));
             self.slots[parent_idx].ordered_children = Some(ordered);
         } else {
             self.slots[parent_idx].ordered_children = None;
@@ -296,8 +305,16 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         let idx = self
             .slot_index(node)
             .ok_or(TaffyError::InvalidInputNode(node))?;
+        let was_oof = self.slots[idx].style.position.is_out_of_flow();
+        let is_oof = style.position.is_out_of_flow();
         self.slots[idx].style = style;
         self.refresh_ordered_children(idx);
+        if was_oof != is_oof
+            && let Some(parent) = self.slots[idx].parent
+            && let Some(parent_idx) = self.slot_index(parent)
+        {
+            self.refresh_ordered_children(parent_idx);
+        }
         self.mark_dirty_idx(idx);
         Ok(())
     }
@@ -444,7 +461,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         }
     }
 
-    /// 以带真实 `calc()` 求值的视图运行完整布局与像素取整。
+    /// 以带真实 `calc()` 求值的视图运行完整布局与像素取整（单测辅助）。
+    #[cfg(test)]
     pub(crate) fn compute_layout_with_measure<MeasureFn>(
         &mut self,
         root: NodeId,
@@ -506,10 +524,10 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             .slot_index(root)
             .ok_or(TaffyError::InvalidInputNode(root))?;
         if let Some(icb) = fixed_icb
-            && self.last_fixed_icb != Some((root, icb))
+            && self.slots[root_idx].last_fixed_icb != Some(icb)
         {
             self.mark_dirty_idx(root_idx);
-            self.last_fixed_icb = Some((root, icb));
+            self.slots[root_idx].last_fixed_icb = Some(icb);
         }
         let mut view = CalcTaffyView {
             tree: self,
@@ -566,6 +584,9 @@ where
                 (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
                 (_, false) => {
                     let slot = &mut view.tree.slots[idx];
+                    if inputs.run_mode == RunMode::PerformLayout {
+                        slot.hoisted_children.clear();
+                    }
                     (view.measure_function)(
                         inputs,
                         node_id,

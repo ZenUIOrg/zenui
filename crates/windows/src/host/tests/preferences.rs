@@ -680,6 +680,9 @@ fn a_posted_key_after_a_text_scale_repaint_keeps_the_mounted_row_window() {
 #[test]
 fn a_scroll_and_a_resize_after_a_text_scale_change_resync_the_row_window() {
     let mut host = windowed_todo_host(40);
+    // 先收窄到 440px 视口再放大回 700px（增长 260px >= 2 行），既足够一页 PageDown 越过 225% 头部，
+    // 又避免在 768px 高度 CI 虚拟显示器上被桌面最大高度夹取。
+    host.resize(MAIN, 900, 440).expect("start compact");
     host.render().expect("render at 100%");
     let mounted_at_100 = host.runtime.for_items().len();
     assert!(mounted_at_100 < 40, "the list is windowed");
@@ -692,15 +695,17 @@ fn a_scroll_and_a_resize_after_a_text_scale_change_resync_the_row_window() {
     );
     let scaled_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
 
-    // PageDown 是真实滚动：清除 defer，并按缩放后的行高重算窗口。
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_KEYDOWN,
-            wParam: WPARAM(VK_NEXT.0 as usize),
-            ..Default::default()
-        },
-    );
+    // PageDown 是真实滚动：清除 defer，并按缩放后的行高重算窗口（440px 视口下翻两页越过 225% 头部）。
+    for _ in 0..2 {
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_NEXT.0 as usize),
+                ..Default::default()
+            },
+        );
+    }
     let band = *host
         .scene(MAIN)
         .expect("scrolled scene")
@@ -720,7 +725,7 @@ fn a_scroll_and_a_resize_after_a_text_scale_change_resync_the_row_window() {
     assert!(scrolled < 40, "the resynced window stays bounded");
 
     // 尺寸变化同样重新参与同步：更高的视口挂载更多行。
-    host.resize(MAIN, 900, 1400).expect("resize the window");
+    host.resize(MAIN, 900, 700).expect("resize the window");
     host.render().expect("render the resized frame");
     let band = *host
         .scene(MAIN)

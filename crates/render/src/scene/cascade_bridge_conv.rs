@@ -237,12 +237,35 @@ pub(super) fn align_self_to_taffy(v: AlignVal) -> Option<TaffyAlignSelf> {
     }
 }
 
-pub(super) fn justify_items_to_taffy(v: AlignVal) -> JustifyItems {
-    align_items_to_taffy(v)
+pub(super) fn justify_items_to_taffy(v: AlignVal, dir: CascadeDirection) -> JustifyItems {
+    let rtl = dir == CascadeDirection::Rtl;
+    match v {
+        AlignVal::Left => {
+            if rtl {
+                JustifyItems::END
+            } else {
+                JustifyItems::START
+            }
+        }
+        AlignVal::Right => {
+            if rtl {
+                JustifyItems::START
+            } else {
+                JustifyItems::END
+            }
+        }
+        other => align_items_to_taffy(other),
+    }
 }
 
-pub(super) fn justify_self_to_taffy(v: AlignVal) -> Option<JustifySelf> {
-    align_self_to_taffy(v)
+pub(super) fn justify_self_to_taffy(
+    v: AlignVal,
+    parent_dir: CascadeDirection,
+) -> Option<JustifySelf> {
+    match v {
+        AlignVal::Auto => None,
+        other => Some(justify_items_to_taffy(other, parent_dir)),
+    }
 }
 
 pub(super) fn align_content_to_taffy(v: AlignVal) -> AlignContent {
@@ -263,8 +286,31 @@ pub(super) fn align_content_to_taffy(v: AlignVal) -> AlignContent {
     }
 }
 
-pub(super) fn justify_content_to_taffy(v: AlignVal) -> JustifyContent {
-    align_content_to_taffy(v)
+pub(super) fn justify_content_to_taffy(
+    v: AlignVal,
+    dir: CascadeDirection,
+    vertical_main_axis: bool,
+) -> JustifyContent {
+    let rtl = dir == CascadeDirection::Rtl;
+    match v {
+        AlignVal::Left if vertical_main_axis => JustifyContent::START,
+        AlignVal::Right if vertical_main_axis => JustifyContent::START,
+        AlignVal::Left => {
+            if rtl {
+                JustifyContent::END
+            } else {
+                JustifyContent::START
+            }
+        }
+        AlignVal::Right => {
+            if rtl {
+                JustifyContent::START
+            } else {
+                JustifyContent::END
+            }
+        }
+        other => align_content_to_taffy(other),
+    }
 }
 
 pub(super) fn grid_entry_to_taffy(

@@ -9,13 +9,13 @@ use zenui_render::{Scene, Viewport};
 
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-4">
-            <view aria:label="toolbar" class="flex-col sm:flex-row gap-2">
+        <view class="flex flex-col gap-4">
+            <view aria:label="toolbar" class="flex flex-col sm:flex-row gap-2">
                 <button aria:label="save">"Save"</button>
                 <button aria:label="cancel">"Cancel"</button>
             </view>
             <view aria:label="responsive-outer" class="container w-full">
-                <view aria:label="card" class="flex-col @md:flex-row gap-2">
+                <view aria:label="card" class="flex flex-col @md:flex-row gap-2">
                     <text aria:label="card-title" class="flex-1">"Card title"</text>
                     <text aria:label="card-body" class="flex-1">"Card body"</text>
                 </view>
@@ -25,7 +25,7 @@ fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 class="container"
                 style:width={once(px(500.0))}
             >
-                <view aria:label="fixed-card" class="flex-col @sm:flex-row gap-2">
+                <view aria:label="fixed-card" class="flex flex-col @sm:flex-row gap-2">
                     <text aria:label="fixed-title" class="flex-1">"Fixed card"</text>
                     <text aria:label="fixed-body" class="flex-1">"Stays stacked"</text>
                 </view>

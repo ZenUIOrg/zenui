@@ -141,7 +141,7 @@ const DEFAULT_ICON_STROKE: f32 = 2.0;
 
 impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
-    /// 未声明同级绘制顺序，文本使用 14 点、400 字重、1.35 倍行高与方向
+    /// 未声明同级绘制顺序，文本使用 16 点、400 字重、1.5 倍行高与方向
     /// 相关起始对齐。
     pub(super) const fn initial() -> Self {
         Self {
@@ -495,16 +495,13 @@ impl ResolvedStyle {
         self.overflow_y
     }
 
-    /// 水平轴实际生效的溢出：遵循 CSS Overflow 3，另一轴为滚动容器
-    /// （`hidden` / `scroll` / `auto`）时 `visible` 计算为 `auto`、`clip` 计算为 `hidden`；
+    /// 水平轴实际生效的溢出：与 `zenui-style` 配对规范化单源一致，另一轴为滚动容器
+    /// （`hidden` / `scroll` / `auto`）时 `visible` 计算为 `auto`；`clip` 与任意轴组合保持 `clip`，
     /// 另一轴为 `visible` 或 `clip` 时保持声明值。
     pub const fn effective_overflow_x(self) -> Overflow {
         match (self.overflow_x, self.overflow_y) {
             (Overflow::Visible, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
                 Overflow::Auto
-            }
-            (Overflow::Clip, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
-                Overflow::Hidden
             }
             (x, _) => x,
         }
@@ -515,9 +512,6 @@ impl ResolvedStyle {
         match (self.overflow_y, self.overflow_x) {
             (Overflow::Visible, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
                 Overflow::Auto
-            }
-            (Overflow::Clip, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
-                Overflow::Hidden
             }
             (y, _) => y,
         }
@@ -864,10 +858,9 @@ pub(super) fn resolve_style(
             Err(err) => return Err(err),
         }
     }
-    // 逻辑文本对齐与方向性图形在声明合并完成后一次解析：环境方向是输入，
-    // 显式 left/right 保持物理边；镜像标记只在 RTL 生效。
+    // 逻辑文本对齐先按环境方向解析（级联若覆盖逐元素 `direction` 则在 `cascade_bridge` 中同步）；
+    // `resolved.mirrored` 暂保留声明标记，待级联最终确定 `resolved.direction` 后再按 RTL 收敛。
     resolved.text.align = physical_text_align(resolved.text.align, direction);
-    resolved.mirrored &= direction.is_rtl();
     // 文本缩放放大最终字号；固定 px 长度保持逻辑像素，`em` 宽度与高度
     // 因此要等这里缩放之后再解析。缩放前记录未缩放字号供级联并存投影（避免双重缩放）。
     let unscaled_font_size = resolved.text.size;

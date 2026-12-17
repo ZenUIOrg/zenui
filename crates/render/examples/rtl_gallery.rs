@@ -10,7 +10,7 @@ use zenui_render::{Direction, InteractionPaths, Scene, SceneEnv, Viewport};
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
         <view>
-            <view class="flex-row w-full" style:height={once(px(48.0))}>
+            <view class="flex flex-row w-full" style:height={once(px(48.0))}>
                 <button aria:label="Save">"Save"</button>
                 <text
                     aria:label="Title"

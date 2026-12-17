@@ -161,9 +161,11 @@ pub(super) fn apply_cascade_overlay(
 
     let mut cascade_transform = None;
     let mut order = 0;
+    let parent_dir = parent_computed.map_or(cascade_env.direction, |p| p.props.direction);
     if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
         let (tr, ord) = overlay_computed_style(
             &out,
+            parent_dir,
             has_intrinsic_border,
             intrinsic_aspect_ratio,
             legacy_winners,
@@ -219,6 +221,7 @@ fn should_apply(
 #[allow(clippy::too_many_arguments)]
 fn overlay_computed_style(
     out: &ResolveOutput,
+    parent_dir: CascadeDirection,
     has_intrinsic_border: bool,
     intrinsic_aspect_ratio: Option<f32>,
     legacy_winners: LegacyWinners,
@@ -231,6 +234,7 @@ fn overlay_computed_style(
 
     let order = overlay_layout(
         out,
+        parent_dir,
         intrinsic_aspect_ratio,
         legacy_winners,
         calcs,
@@ -260,6 +264,7 @@ fn overlay_computed_style(
 
 fn overlay_layout(
     out: &ResolveOutput,
+    parent_dir: CascadeDirection,
     intrinsic_aspect_ratio: Option<f32>,
     legacy_winners: LegacyWinners,
     calcs: &mut CalcArena,
@@ -542,13 +547,19 @@ fn overlay_layout(
         legacy_winners,
         &[Property::JustifyContent],
     ) {
-        style.justify_content = justify_content_to_taffy(l.justify_content);
+        let vertical_main_axis = style.display == TaffyDisplay::Flex
+            && matches!(
+                style.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            );
+        style.justify_content =
+            justify_content_to_taffy(l.justify_content, dir, vertical_main_axis);
     }
     if should_apply(out, StandardProperty::JustifyItems, legacy_winners, &[]) {
-        style.justify_items = justify_items_to_taffy(l.justify_items);
+        style.justify_items = justify_items_to_taffy(l.justify_items, dir);
     }
     if should_apply(out, StandardProperty::JustifySelf, legacy_winners, &[]) {
-        style.justify_self = justify_self_to_taffy(l.justify_self);
+        style.justify_self = justify_self_to_taffy(l.justify_self, parent_dir);
     }
     if should_apply(
         out,

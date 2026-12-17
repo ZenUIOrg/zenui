@@ -836,7 +836,7 @@ impl HyphensVal {
 /// `tab-size` 计算值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TabSizeVal {
-    /// 空格倍数（CSS 初始值 8，preflight 覆盖为 4）。
+    /// 空格倍数（CSS 初始值 8；S03 文本整形支持后由 preflight 覆写为 4）。
     Number(FixedFactor),
     /// 定点像素宽度。
     Px(FixedPx),

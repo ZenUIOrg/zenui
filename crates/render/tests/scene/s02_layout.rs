@@ -480,10 +480,12 @@ fn s02_order_reorders_layout_and_paint_while_preserving_dom_a11y_order() {
         }
     })
     .expect("mount");
-    let snap = rt.presentation().expect("snap");
+    let update1 = rt.presentation_update().expect("update1");
+    let snap = update1.snapshot();
     let mut cache = SceneCache::new();
-    let scene = Scene::build_cached(
-        &snap,
+    let scene = Scene::build_cached_with_delta(
+        snap,
+        update1.delta(),
         vp(400.0, 200.0),
         &SceneEnv::default(),
         &InteractionPaths::default(),
@@ -500,7 +502,7 @@ fn s02_order_reorders_layout_and_paint_while_preserving_dom_a11y_order() {
     assert!(scene.node(id3).unwrap().rect().x < scene.node(id1).unwrap().rect().x);
 
     // Accessibility tree preserves DOM order: First -> Second -> Third
-    let a11y = accessibility::build(&snap, &scene, "order", true);
+    let a11y = accessibility::build(snap, &scene, "order", true);
     let names: Vec<&str> = a11y
         .iter()
         .filter(|n| matches!(n.name(), "First" | "Second" | "Third"))
@@ -508,17 +510,36 @@ fn s02_order_reorders_layout_and_paint_while_preserving_dom_a11y_order() {
         .collect();
     assert_eq!(names, vec!["First", "Second", "Third"]);
 
-    // Dynamically changing `order` relayouts cleanly via SceneCache.
+    // Dynamically changing `order` relayouts incrementally via published delta and matches fresh build.
     rt.click_label("FlipOrder").expect("flip");
-    let snap2 = rt.presentation().expect("snap2");
-    let scene2 = Scene::build_cached(
-        &snap2,
+    let update2 = rt.presentation_update().expect("update2");
+    assert!(
+        update2.delta().is_some(),
+        "dynamic order class update must yield an incremental delta"
+    );
+    let scene2 = Scene::build_cached_with_delta(
+        update2.snapshot(),
+        update2.delta(),
         vp(400.0, 200.0),
         &SceneEnv::default(),
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("scene2");
+    assert_eq!(
+        scene2.layout_stats().full_rebuilds(),
+        0,
+        "incremental order change must keep retained tree"
+    );
+    let fresh2 = Scene::build(update2.snapshot(), vp(400.0, 200.0)).expect("fresh2");
+    assert_eq!(
+        scene2.node(id1).unwrap().rect(),
+        fresh2.node(id1).unwrap().rect()
+    );
+    assert_eq!(
+        scene2.node(id2).unwrap().rect(),
+        fresh2.node(id2).unwrap().rect()
+    );
     assert!(scene2.node(id1).unwrap().rect().x < scene2.node(id2).unwrap().rect().x);
 }
 
@@ -907,4 +928,426 @@ fn s02_hidden_scroll_container_suppresses_scrollbar_while_visible_child_stays_hi
         Some(inner_id),
         "visibility: visible child inside hidden scroll container remains hittable"
     );
+    assert_eq!(
+        scene.cursor_for(scroller_id, false),
+        None,
+        "cursor_for must return None for visibility: hidden elements"
+    );
+    assert!(
+        scene.cursor_for(inner_id, false).is_some(),
+        "cursor_for must remain Some for visibility: visible descendants"
+    );
+}
+
+#[test]
+fn s02_fixed_inside_anchored_overlay_pins_to_viewport_icb() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="width: 400px; height: 300px">
+                <button aria:label="Trigger" style="margin-left: 60px; margin-top: 40px; width: 80px; height: 30px">"Open"</button>
+                <overlay open={true} anchor-x={60} anchor-y={40} side="bottom" align="start" style="width: 100px; height: 50px">
+                    <view aria:label="OverlayBody" style="width: 100px; height: 50px">
+                        <view aria:label="OverlayFixed" style="position: fixed; right: 10px; bottom: 15px; width: 30px; height: 20px" />
+                    </view>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let fixed_id = snap.find_label("OverlayFixed").unwrap().id();
+    let scene = Scene::build(&snap, vp(400.0, 300.0)).expect("scene");
+    let rect = scene.node(fixed_id).unwrap().rect();
+    assert_eq!(
+        (rect.x, rect.y, rect.width, rect.height),
+        (360.0, 265.0, 30.0, 20.0),
+        "position: fixed inside anchored overlay must pin to viewport (400x300), not overlay box"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(375.0, 275.0)),
+        Some(fixed_id),
+        "fixed descendant outside overlay bounds must remain unclipped and hit-testable"
+    );
+}
+
+#[test]
+fn s02_grid_named_lines_only_inside_repeat_place_items() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="display: grid; grid-template-columns: repeat(2, [col] 100px); grid-template-rows: repeat(2, [row] 30px); width: 200px">
+                <view aria:label="Placed" style="grid-column: col 2; grid-row: row 2; height: 30px" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let placed_id = snap.find_label("Placed").unwrap().id();
+    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
+    let rect = scene.node(placed_id).unwrap().rect();
+    assert_eq!(
+        (rect.x, rect.y, rect.width, rect.height),
+        (100.0, 30.0, 100.0, 30.0),
+        "named lines declared solely inside repeat() must resolve in Taffy grid layout"
+    );
+}
+
+#[test]
+fn s02_physical_left_right_alignment_respects_rtl_and_vertical_flex() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view>
+                <view style="direction: rtl; display: grid; grid-template-columns: 200px; width: 200px; justify-items: left">
+                    <view aria:label="GridLeft" style="width: 40px; height: 20px" />
+                    <view aria:label="GridRight" style="width: 40px; height: 20px; justify-self: right" />
+                    <view aria:label="GridMixedLtrLeft" style="direction: ltr; width: 40px; height: 20px; justify-self: left" />
+                </view>
+                <view style="direction: rtl; display: flex; flex-direction: row; width: 200px; justify-content: left">
+                    <view aria:label="FlexRtlLeft" style="width: 40px; height: 20px" />
+                </view>
+                <view style="display: flex; flex-direction: column; width: 100px; height: 120px; justify-content: right">
+                    <view aria:label="ColRight" style="width: 40px; height: 20px" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(300.0, 400.0)).expect("scene");
+    let grid_left = scene
+        .node(snap.find_label("GridLeft").unwrap().id())
+        .unwrap()
+        .rect();
+    let grid_right = scene
+        .node(snap.find_label("GridRight").unwrap().id())
+        .unwrap()
+        .rect();
+    let grid_mixed = scene
+        .node(snap.find_label("GridMixedLtrLeft").unwrap().id())
+        .unwrap()
+        .rect();
+    let flex_left = scene
+        .node(snap.find_label("FlexRtlLeft").unwrap().id())
+        .unwrap()
+        .rect();
+    let col_right = scene
+        .node(snap.find_label("ColRight").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        grid_left.x, 0.0,
+        "justify-items: left in RTL must stay physical left"
+    );
+    assert_eq!(
+        grid_right.x, 160.0,
+        "justify-self: right in RTL must stay physical right"
+    );
+    assert_eq!(
+        grid_mixed.x, 0.0,
+        "justify-self: left in RTL parent with LTR child must stay physical left"
+    );
+    assert_eq!(
+        flex_left.x, 0.0,
+        "justify-content: left in RTL row flex must stay physical left"
+    );
+    assert_eq!(
+        col_right.y,
+        grid_left.height * 3.0 + flex_left.height,
+        "justify-content: right on vertical column flex must fall back to start (top of column)"
+    );
+}
+
+#[test]
+fn s02_components_revert_layer_and_revert_clear_intrinsic_defaults() {
+    #[component]
+    fn RevertIntrinsicProbe() -> MountResult<MountPlan> {
+        css! {
+            button.reset-comp {
+                min-height: revert-layer;
+                flex-shrink: revert-layer;
+                display: revert-layer;
+            }
+            button.rev-all {
+                padding: revert;
+                min-height: revert;
+            }
+            checkbox.reset-cb {
+                width: revert-layer;
+                height: revert-layer;
+            }
+            text-input.reset-inp {
+                min-width: revert-layer;
+                flex-grow: revert-layer;
+            }
+        }
+        view! {
+            <view>
+                <button aria:label="DefaultBtn">"A"</button>
+                <button aria:label="ResetCompBtn" class="reset-comp" style="line-height: 10px; font-size: 10px">"A"</button>
+                <button aria:label="RevAllBtn" class="rev-all" style="line-height: 10px; font-size: 10px">"A"</button>
+                <checkbox aria:label="ResetCb" class="reset-cb" />
+                <view class="flex flex-row" style="width: 200px">
+                    <text-input aria:label="ResetInp" class="reset-inp" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <RevertIntrinsicProbe /> })
+        .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let scene = Scene::build(&snap, vp(300.0, 300.0)).expect("scene");
+
+    let reset_comp = scene
+        .node(snap.find_label("ResetCompBtn").unwrap().id())
+        .unwrap()
+        .rect();
+    let rev_all = scene
+        .node(snap.find_label("RevAllBtn").unwrap().id())
+        .unwrap()
+        .rect();
+    let reset_cb = scene
+        .node(snap.find_label("ResetCb").unwrap().id())
+        .unwrap()
+        .rect();
+    let reset_inp = scene
+        .node(snap.find_label("ResetInp").unwrap().id())
+        .unwrap()
+        .rect();
+
+    // `button { display: revert-layer }` reverts to `Origin::Base` `block` (full 300px width) and clears 24px min-height.
+    assert_eq!(
+        reset_comp.width, 300.0,
+        "reverted button display must be block"
+    );
+    assert!(
+        reset_comp.height < 24.0,
+        "min-height: revert-layer must clear intrinsic 24px min-height: {reset_comp:?}"
+    );
+    // `button { padding: revert; min-height: revert }` clears intrinsic 4px 12px padding and 24px min-height.
+    assert!(
+        rev_all.height < 16.0,
+        "padding: revert + min-height: revert must clear intrinsic padding & min-height: {rev_all:?}"
+    );
+    // `checkbox { width: revert-layer; height: revert-layer }` clears intrinsic 16x16 size.
+    assert_ne!(
+        reset_cb.height, 16.0,
+        "checkbox height: revert-layer must clear 16px"
+    );
+    // `text-input { min-width: revert-layer; flex-grow: revert-layer }` clears intrinsic 80px min-width & flex-grow: 1.
+    assert!(
+        reset_inp.width < 80.0,
+        "text-input min-width/flex-grow revert-layer must clear 80px & flex-grow: {reset_inp:?}"
+    );
+}
+
+#[test]
+fn s02_order_ignores_oof_children_and_orders_promoted_overlay_siblings() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view>
+                <view class="relative flex flex-row" style="width: 100px; height: 40px">
+                    <view aria:label="AbsA" style="position: absolute; left: 0; top: 0; width: 40px; height: 40px; order: 2" />
+                    <view aria:label="AbsB" style="position: absolute; left: 0; top: 0; width: 40px; height: 40px; order: 1" />
+                </view>
+                <view class="flex flex-row" style="width: 100px; height: 40px">
+                    <view aria:label="PromoA" style="width: 50px; height: 40px; order: 2" />
+                    <view aria:label="PromoB" style="width: 50px; height: 40px; order: 1; margin-left: -25px" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let abs_a = snap.find_label("AbsA").unwrap().id();
+    let abs_b = snap.find_label("AbsB").unwrap().id();
+    let promo_a = snap.find_label("PromoA").unwrap().id();
+    let promo_b = snap.find_label("PromoB").unwrap().id();
+
+    let env = SceneEnv::default().with_overlay_roots([promo_a, promo_b]);
+    let scene = Scene::build_with(&snap, vp(200.0, 200.0), &env, &InteractionPaths::default())
+        .expect("scene");
+
+    // Out-of-flow absolute children ignore `order`: AbsB (later in DOM) paints on top of AbsA.
+    let pos_abs_a = scene
+        .elements()
+        .iter()
+        .position(|e| e.id() == abs_a)
+        .unwrap();
+    let pos_abs_b = scene
+        .elements()
+        .iter()
+        .position(|e| e.id() == abs_b)
+        .unwrap();
+    assert!(
+        pos_abs_b > pos_abs_a,
+        "OOF absolute siblings must preserve DOM paint order regardless of `order`"
+    );
+
+    // Promoted in-flow flex siblings honor CSS `order`: PromoA (order: 2) paints after PromoB (order: 1).
+    let pos_promo_a = scene
+        .elements()
+        .iter()
+        .position(|e| e.id() == promo_a)
+        .unwrap();
+    let pos_promo_b = scene
+        .elements()
+        .iter()
+        .position(|e| e.id() == promo_b)
+        .unwrap();
+    assert!(
+        pos_promo_a > pos_promo_b,
+        "promoted overlay siblings in flex container must respect CSS `order`"
+    );
+}
+
+#[test]
+fn s02_per_element_direction_drives_mirror_rtl_icons() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view>
+                <view style="direction: rtl">
+                    <icon aria:label="InheritedRtlIcon" name="chevron-right" class="mirror-rtl" />
+                    <view style="direction: ltr">
+                        <icon aria:label="OverrideLtrIcon" name="chevron-right" class="mirror-rtl" />
+                    </view>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let rtl_id = snap.find_label("InheritedRtlIcon").unwrap().id();
+    let ltr_id = snap.find_label("OverrideLtrIcon").unwrap().id();
+
+    let scene_ltr = Scene::build(&snap, vp(200.0, 100.0)).expect("ltr env");
+    assert!(
+        scene_ltr.node(rtl_id).unwrap().resolved_style().mirrored(),
+        "mirror-rtl under CSS direction: rtl must mirror even when SceneEnv is LTR"
+    );
+    assert!(
+        !scene_ltr.node(ltr_id).unwrap().resolved_style().mirrored(),
+        "mirror-rtl overridden back to direction: ltr must not mirror"
+    );
+
+    let scene_rtl = Scene::build_with(
+        &snap,
+        vp(200.0, 100.0),
+        &SceneEnv::default().with_direction(Direction::Rtl),
+        &InteractionPaths::default(),
+    )
+    .expect("rtl env");
+    assert!(scene_rtl.node(rtl_id).unwrap().resolved_style().mirrored());
+    assert!(
+        !scene_rtl.node(ltr_id).unwrap().resolved_style().mirrored(),
+        "CSS direction: ltr must disable mirror-rtl even when SceneEnv is RTL"
+    );
+}
+
+#[test]
+fn s02_container_query_cycle_and_overlay_reject_through_ancestor_utilities() {
+    // 1. Cycle through `@[100px]:*:w-10` on ancestor inside `@container w-fit` must fail with SizeConditionCycle.
+    let mut rt_cycle = Runtime::new();
+    rt_cycle
+        .mount(|| {
+            view! {
+                <view class="@container w-fit @[100px]:*:w-10">
+                    <view aria:label="Child">
+                        <view style="width: 150px; height: 20px" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount cycle");
+    let snap_cycle = rt_cycle.presentation().expect("snap cycle");
+    let err = Scene::build(&snap_cycle, vp(300.0, 200.0))
+        .expect_err("ancestor descendant-utility @container cycle must fail");
+    assert!(
+        matches!(err, SceneError::SizeConditionCycle { .. }),
+        "expected SizeConditionCycle, got {err:?}"
+    );
+
+    // 2. `@md:**:w-10` on ancestor outside `<overlay>` targeting overlay descendants must fail with UnsupportedSizeCondition.
+    let mut rt_ov = Runtime::new();
+    rt_ov
+        .mount(|| {
+            view! {
+                <view class="@container @md:**:w-10">
+                    <overlay open={true} anchor-x={10} anchor-y={10}>
+                        <view style="width: 50px; height: 20px" />
+                    </overlay>
+                </view>
+            }
+        })
+        .expect("mount ov");
+    let snap_ov = rt_ov.presentation().expect("snap ov");
+    let err_ov = Scene::build(&snap_ov, vp(400.0, 300.0))
+        .expect_err("ancestor descendant-utility @container into overlay must be rejected");
+    assert!(
+        matches!(err_ov, SceneError::UnsupportedSizeCondition { .. }),
+        "expected UnsupportedSizeCondition, got {err_ov:?}"
+    );
+}
+
+#[test]
+fn s02_overflow_x_clip_does_not_bind_windowed_for_and_keeps_clip_scroll_parity() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view class="overflow-x-clip" style="width: 200px; height: 40px">
+                <button
+                    aria:label="seed"
+                    on:click={move || {
+                        let mut tx = Transaction::new();
+                        for i in 0..5 {
+                            tx = tx.write(store.insert(format!("Row {i}")));
+                        }
+                        let _ = tx.finish();
+                    }}
+                >"Seed"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(30.0)}>
+                    {move |row: RowView<TodoRow>| {
+                        let title = row.get().title.clone();
+                        view! {
+                            <text>{once(title)}</text>
+                        }
+                    }}
+                </For>
+                <view aria:label="ClipScroll" style="overflow-x: clip; overflow-y: scroll; width: 100px; height: 40px" />
+            </view>
+        }
+    })
+    .expect("mount");
+    rt.click_label("seed").expect("seed rows");
+    let snap = rt.presentation().expect("snap");
+    assert_eq!(snap.row_bands().len(), 1);
+    assert_eq!(
+        snap.row_bands()[0].container(),
+        None,
+        "overflow-x: clip must not vertically clip or capture windowed For row band in runtime"
+    );
+    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
+    assert_eq!(
+        scene.row_bands()[0].container(),
+        None,
+        "Scene::band_viewport must agree with runtime row band container"
+    );
+    assert!(
+        (scene.row_bands()[0].viewport_height() - 200.0).abs() < 0.5,
+        "non-clipping overflow-x-clip ancestor must fall through to window viewport (200px), got {}",
+        scene.row_bands()[0].viewport_height()
+    );
+    let cs = scene
+        .node(snap.find_label("ClipScroll").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(cs.effective_overflow_x(), zenui_style::Overflow::Clip);
+    assert_eq!(cs.effective_overflow_y(), zenui_style::Overflow::Scroll);
 }

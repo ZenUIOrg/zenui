@@ -12,7 +12,7 @@ use zenui_render::{
 
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-2">
+        <view class="flex flex-col gap-2">
             <image name="photo" class="w-20 h-10 object-contain" alt="Contain" />
             <image name="photo" class="w-20 h-10 object-cover" alt="Cover" />
             <image name="photo" class="w-20 h-10 object-fill" alt="Fill" />

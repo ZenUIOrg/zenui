@@ -108,6 +108,28 @@ fn element_id(meta: &NodeMeta) -> Option<NodeId> {
 }
 
 impl RetainedLayout {
+    /// 元素自身或从祖先传播的后代工具类表是否含级联 `@container` 查询。
+    fn element_has_cascade_container_query(&self, element: &SnapshotElement) -> bool {
+        element.style_set().has_container_queries()
+            || self
+                .cascade
+                .ancestor_utilities(element.key())
+                .iter()
+                .any(|s| {
+                    s.sheet()
+                        .try_compiled_ref()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.has_container_queries())
+                })
+    }
+
+    /// 元素自身声明或经祖先工具类传播是否受 container 尺寸条件影响。
+    fn element_has_effective_container_condition(&self, element: &SnapshotElement) -> bool {
+        element_has_container_condition(element)
+            || self.element_has_cascade_container_query(element)
+    }
+
     /// 解析 container 尺寸条件并做有界的第二次布局。
     ///
     /// 返回本次因条件变化而失效的 `(布局节点数, 样式解析次数)`。没有 container 条件时不解码
@@ -139,7 +161,7 @@ impl RetainedLayout {
         let mut cascade_refreshed: HashSet<PresentationKey> = HashSet::new();
         let measures_changed = self.measures != measured;
         for element in snapshot.elements() {
-            let has_cq = element_has_container_condition(element);
+            let has_cq = self.element_has_effective_container_condition(element);
             let ancestor_refreshed = cascade_active
                 && index
                     .parent(element.key())
@@ -161,7 +183,7 @@ impl RetainedLayout {
             let Some(applied) = self.meta.get(&node).map(|meta| meta.size_context) else {
                 continue;
             };
-            let cascade_cq = element.style_set().has_container_queries();
+            let cascade_cq = self.element_has_cascade_container_query(element);
             if !ancestor_refreshed
                 && applied == context
                 && !(cascade_cq && (measures_changed || cascade_measures_changed))
@@ -196,7 +218,9 @@ impl RetainedLayout {
             }
             let mut verified = Vec::new();
             for element in snapshot.elements() {
-                if !element_has_container_condition(element) {
+                if !self.element_has_effective_container_condition(element)
+                    && !cascade_refreshed.contains(&element.key())
+                {
                     continue;
                 }
                 let context = size_context(
@@ -376,24 +400,40 @@ fn nearest_container(
 /// 拒绝 overlay 子树里的 container 条件：overlay 的尺寸由放置阶段独立测量，
 /// 无法参与页面布局的有界两次布局；显式报错而不是把条件当作不成立。
 fn reject_overlay_conditions(snapshot: &PresentationSnapshot) -> Result<(), SceneError> {
-    fn check(node: &SnapshotNode, inside_overlay: bool) -> Result<(), SceneError> {
+    fn check(
+        node: &SnapshotNode,
+        inside_overlay: bool,
+        ancestor_desc_cq: bool,
+    ) -> Result<(), SceneError> {
         let SnapshotNode::Element(element) = node else {
             return Ok(());
         };
         let inside = inside_overlay || is_overlay_element(element);
-        if inside && element_has_container_condition(element) {
+        if inside && (element_has_container_condition(element) || ancestor_desc_cq) {
             return Err(SceneError::UnsupportedSizeCondition {
                 node: element.id(),
                 reason: "container size conditions cannot resolve inside an overlay subtree",
             });
         }
+        let own_desc_cq = element
+            .style_set()
+            .descendant_utility_sheets()
+            .into_iter()
+            .any(|s| {
+                s.sheet()
+                    .try_compiled_ref()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.has_container_queries())
+            });
+        let next_ancestor_desc_cq = ancestor_desc_cq || own_desc_cq;
         for child in element.children() {
-            check(child, inside)?;
+            check(child, inside, next_ancestor_desc_cq)?;
         }
         Ok(())
     }
     for root in snapshot.roots() {
-        check(root, false)?;
+        check(root, false, false)?;
     }
     Ok(())
 }

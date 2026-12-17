@@ -606,11 +606,15 @@ fn resolve_layers_core(
                 || fs_cyclic_key.is_some_and(|k| {
                     k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
                 });
+            let non_default = cands
+                .iter()
+                .find(|c| Some(c.key) == fs_cyclic_key)
+                .is_none_or(|c| !c.from_default_sheet);
             tracker.record(
                 StandardProperty::FontSize,
                 SlotEvalOutcome::new(
                     true,
-                    true,
+                    non_default,
                     util_or_above,
                     fs_cyclic_reverted_legacy,
                     false,
@@ -747,11 +751,15 @@ fn resolve_layers_core(
                 || lh_cyclic_key.is_some_and(|k| {
                     k.origin_importance >= Origin::Utilities.precedence(Importance::Normal)
                 });
+            let non_default = cands
+                .iter()
+                .find(|c| Some(c.key) == lh_cyclic_key)
+                .is_none_or(|c| !c.from_default_sheet);
             tracker.record(
                 StandardProperty::LineHeight,
                 SlotEvalOutcome::new(
                     true,
-                    true,
+                    non_default,
                     util_or_above,
                     lh_cyclic_reverted_legacy,
                     false,

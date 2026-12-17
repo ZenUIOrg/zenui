@@ -79,6 +79,8 @@ struct Emitter<'a> {
     /// 绝对定位节点 → 它的包含块；Taffy 把这些节点的 `location` 记为相对
     /// 包含块，而不是声明父节点。
     bases: HashMap<TaffyNodeId, TaffyNodeId>,
+    /// 以视口为 `position: fixed` 初始包含块的布局根集合（页面合成根与每个独立测量的 intrinsic overlay 根）。
+    viewport_icb_roots: std::collections::HashSet<TaffyNodeId>,
     /// 已发射节点的边框盒原点（场景坐标与内容坐标），按 Taffy 节点索引。
     ///
     /// 包含块总是已发射的祖先，因此绝对定位节点取基址时它已在表里。滚动
@@ -229,6 +231,7 @@ fn emit(
             .map(|element| (element.id(), element))
             .collect(),
         bases,
+        viewport_icb_roots: std::collections::HashSet::from([root]),
         origins: HashMap::new(),
         stacking,
     };
@@ -1004,15 +1007,43 @@ impl Emitter<'_> {
         self.stacking.is_overlay_root(id).then_some(id)
     }
 
-    /// 节点是否为以视口（合成根）为包含块的 `position: fixed` 元素。
+    /// 节点是否为以视口（合成根或独立测量 overlay 根）为包含块的 `position: fixed` 元素。
     fn is_viewport_fixed(&self, node: TaffyNodeId) -> bool {
-        self.bases.get(&node) == Some(&self.layout.root)
+        self.bases
+            .get(&node)
+            .is_some_and(|base| self.viewport_icb_roots.contains(base))
             && self
                 .layout
                 .meta
                 .get(&node)
                 .and_then(|meta| meta.style.as_ref())
                 .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
+    }
+
+    /// 刷新一棵独立放置子树（intrinsic overlay）内全部节点的托管包含块映射。
+    fn refresh_bases_subtree(&mut self, root: TaffyNodeId) -> Result<(), SceneError> {
+        let mut nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            nodes.push(node);
+            for child in self.layout.tree.children(node).map_err(layout_error)? {
+                stack.push(child);
+            }
+        }
+        for &node in &nodes {
+            self.bases.remove(&node);
+        }
+        for node in nodes {
+            for &hoisted in self
+                .layout
+                .tree
+                .hoisted_children(node)
+                .map_err(layout_error)?
+            {
+                self.bases.insert(hoisted, node);
+            }
+        }
+        Ok(())
     }
 
     /// 子节点的基址：正常流子节点用声明父节点，绝对定位子节点用包含块。
@@ -1061,6 +1092,8 @@ impl Emitter<'_> {
             let anchor = self.resolve_anchor(&spec, scene)?;
             let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
             *overlay_nodes += nodes;
+            self.viewport_icb_roots.insert(unit.node);
+            self.refresh_bases_subtree(unit.node)?;
             self.refresh_scroll_plan(unit.node, shaper);
             let location = self
                 .layout
@@ -1220,11 +1253,15 @@ impl Emitter<'_> {
                 if tree.style(root).map_err(layout_error)? != &style {
                     tree.set_style(root, style).map_err(layout_error)?;
                 }
-                tree.compute_layout_with_measure(
+                tree.compute_layout_with_viewport(
                     root,
                     TaffySize {
                         width: AvailableSpace::MaxContent,
                         height: AvailableSpace::MaxContent,
+                    },
+                    TaffySize {
+                        width: viewport.width(),
+                        height: viewport.height(),
                     },
                     |inputs, _node, context, style, calcs| {
                         measure_leaf(shaper, inputs, context, style, calcs)
@@ -1253,11 +1290,15 @@ impl Emitter<'_> {
                         if tree.style(root).map_err(layout_error)? != &style {
                             tree.set_style(root, style).map_err(layout_error)?;
                         }
-                        tree.compute_layout_with_measure(
+                        tree.compute_layout_with_viewport(
                             root,
                             TaffySize {
                                 width: AvailableSpace::MaxContent,
                                 height: AvailableSpace::MaxContent,
+                            },
+                            TaffySize {
+                                width: viewport.width(),
+                                height: viewport.height(),
                             },
                             |inputs, _node, context, style, calcs| {
                                 measure_leaf(shaper, inputs, context, style, calcs)

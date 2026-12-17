@@ -103,11 +103,7 @@ impl Stacking {
                 hidden,
             });
         }
-        let logical_order: HashMap<NodeId, u64> = snapshot
-            .elements()
-            .enumerate()
-            .map(|(index, element)| (element.id(), index as u64))
-            .collect();
+        let logical_order = build_paint_order(snapshot, layout);
         let mut units = Vec::new();
         let mut hidden = HashSet::new();
         for root in snapshot.roots() {
@@ -329,6 +325,82 @@ fn collect_hidden(element: &zenui_presentation::SnapshotElement, hidden: &mut Ha
             collect_hidden(child, hidden);
         }
     }
+}
+
+/// 按绘制树有效子序为每个元素分配单调序号：Flex/Grid 容器内的流内子项按 `(order, DOM 序)` 稳定重排，
+/// 脱离正常流的子项与普通容器保持声明顺序；用于同级提升 overlay 单元的稳定排序。
+fn build_paint_order(
+    snapshot: &PresentationSnapshot,
+    layout: &RetainedLayout,
+) -> HashMap<NodeId, u64> {
+    fn walk(
+        element: &zenui_presentation::SnapshotElement,
+        layout: &RetainedLayout,
+        next: &mut u64,
+        out: &mut HashMap<NodeId, u64>,
+    ) {
+        out.insert(element.id(), *next);
+        *next += 1;
+        let reorderable = layout
+            .element_node(element.id())
+            .and_then(|node| layout.meta.get(&node))
+            .and_then(|meta| meta.style.as_ref())
+            .is_some_and(|s| {
+                matches!(
+                    s.display,
+                    taffy::prelude::Display::Flex | taffy::prelude::Display::Grid
+                )
+            });
+        if !reorderable {
+            for child in element.children() {
+                if let SnapshotNode::Element(child_el) = child {
+                    walk(child_el, layout, next, out);
+                }
+            }
+            return;
+        }
+        let mut children: Vec<(i32, usize, &zenui_presentation::SnapshotElement)> = element
+            .children()
+            .enumerate()
+            .filter_map(|(idx, child)| {
+                let SnapshotNode::Element(child_el) = child else {
+                    return None;
+                };
+                let order = if child_el.tag() == "overlay" {
+                    0
+                } else {
+                    layout
+                        .element_node(child_el.id())
+                        .and_then(|node| layout.meta.get(&node))
+                        .map_or(0, |meta| {
+                            if meta
+                                .style
+                                .as_ref()
+                                .is_some_and(|s| s.position.is_out_of_flow())
+                            {
+                                0
+                            } else {
+                                meta.order
+                            }
+                        })
+                };
+                Some((order, idx, child_el))
+            })
+            .collect();
+        children.sort_by_key(|(order, idx, _)| (*order, *idx));
+        for (_, _, child_el) in children {
+            walk(child_el, layout, next, out);
+        }
+    }
+
+    let mut out = HashMap::new();
+    let mut next = 0_u64;
+    for root in snapshot.roots() {
+        if let SnapshotNode::Element(element) = root {
+            walk(element, layout, &mut next, &mut out);
+        }
+    }
+    out
 }
 
 fn sort_units(

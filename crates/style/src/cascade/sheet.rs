@@ -686,27 +686,28 @@ pub(crate) struct CompiledSheetData {
 pub(crate) fn selector_list_targets_descendants(list: &SelectorList, label: Option<&str>) -> bool {
     let mut stack: Vec<&zenui_css::selector::ComplexSelector> = list.selectors.iter().collect();
     while let Some(complex) = stack.pop() {
+        let subject = complex.subject();
+        let subject_has_own_label = label.is_some_and(|lbl| {
+            subject
+                .simples
+                .iter()
+                .any(|s| matches!(s, SimpleSelector::Class(c) if c == lbl))
+        });
         let has_ancestor_comb = complex
             .tail
             .iter()
             .any(|(comb, _)| matches!(comb, Combinator::Child | Combinator::Descendant));
-        if has_ancestor_comb {
-            let subject = complex.subject();
-            let subject_has_own_label = label.is_some_and(|lbl| {
-                subject
-                    .simples
-                    .iter()
-                    .any(|s| matches!(s, SimpleSelector::Class(c) if c == lbl))
-            });
-            if !subject_has_own_label {
-                return true;
-            }
+        if has_ancestor_comb && !subject_has_own_label {
+            return true;
         }
-        for simple in &complex.subject().simples {
-            if let SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) =
-                simple
-            {
-                stack.extend(inner.iter());
+        if !subject_has_own_label {
+            for simple in &subject.simples {
+                if let SimpleSelector::PseudoClass(
+                    PseudoClass::Is(inner) | PseudoClass::Where(inner),
+                ) = simple
+                {
+                    stack.extend(inner.iter());
+                }
             }
         }
     }

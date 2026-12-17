@@ -357,9 +357,10 @@ pub enum Position {
 ///
 /// `Visible` 是未声明时的默认值：内容不裁剪，也不建立滚动容器。
 /// `Hidden` 与 `Clip` 裁剪到 padding box，且不接受用户滚动；`Clip`
-/// 不建立滚动容器，与另一轴 `Visible` 组合时该轴计算为 `Clip` 而非 `Auto`。
+/// 不建立滚动容器，与另一轴 `Visible` 组合时另一轴保持 `Visible`（单轴裁剪，不转为 `Auto`）。
 /// `Scroll` 与 `Auto` 建立可滚动容器：`Scroll` 在内容未溢出时也保留轨道，
-/// `Auto` 只在内容溢出时出现滚动条。两个轴独立解析；一个轴为 `Visible` 时该轴不裁剪。
+/// `Auto` 只在内容溢出时出现滚动条。任一轴为 `Hidden` / `Scroll` / `Auto` 时，
+/// 另一轴的 `Visible` 计算为 `Auto`；`Clip` 保持 `Clip`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Overflow {
     /// 不裁剪、不滚动。

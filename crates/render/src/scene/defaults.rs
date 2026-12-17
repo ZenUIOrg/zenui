@@ -25,7 +25,7 @@ const PREFLIGHT_BASE_CSS: &str = "\
   font-size: var(--font-size-root, 16px);\
   line-height: 1.5;\
 }\
-view, form, text, overlay, checkbox, icon {\
+view, form, text, overlay, button, text-input, checkbox, icon {\
   display: block;\
 }\
 image {\
@@ -54,7 +54,6 @@ button {\
   flex-shrink: 0;\
 }\
 text-input {\
-  display: block;\
   min-width: 80px;\
   min-height: 24px;\
   padding: 4px 6px;\

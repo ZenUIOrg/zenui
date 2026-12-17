@@ -239,10 +239,12 @@ pub(super) fn eval_physical_slot(
                 },
             );
         }
+        let rolled_back_default =
+            rolled_back_kw.is_some() && cands.iter().any(|c| c.from_default_sheet);
         return Ok(SlotEvalOutcome::new(
-            false,
-            false,
-            false,
+            rolled_back_default,
+            rolled_back_default,
+            reverted_legacy,
             reverted_legacy,
             false,
             false,

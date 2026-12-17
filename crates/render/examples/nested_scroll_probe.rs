@@ -49,7 +49,7 @@ fn snapshot() -> PresentationSnapshot {
     let frame = element(
         1,
         "frame",
-        "flex-col",
+        "flex flex-col",
         Vec::new(),
         vec![element(
             2,

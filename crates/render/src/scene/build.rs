@@ -249,6 +249,8 @@ pub(super) fn element_layout(
         &mut declared_cursor,
         dep_recorder,
     )?;
+    // 方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
+    resolved.mirrored &= resolved.direction().is_rtl();
     let (cascade_computed, cascade_written, cascade_reverted, cascade_transform, order) =
         match cascade_overlay {
             Some(res) => (
