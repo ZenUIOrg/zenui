@@ -428,6 +428,7 @@ impl RetainedLayout {
                 meta.order = fresh.order;
                 meta.resolved = Some(fresh.resolved);
                 meta.cascade_transform = fresh.cascade_transform;
+                meta.paint_visuals = fresh.paint_visuals;
                 meta.icon = fresh.icon;
                 meta.image = fresh.image;
                 meta.cursor = fresh.cursor;
@@ -614,6 +615,7 @@ impl RetainedLayout {
             meta.order = fresh.order;
             meta.resolved = Some(fresh.resolved);
             meta.cascade_transform = fresh.cascade_transform;
+            meta.paint_visuals = fresh.paint_visuals;
             meta.logical_parent = index.parent(key);
             meta.icon = fresh.icon;
             meta.image = fresh.image;

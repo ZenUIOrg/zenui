@@ -47,6 +47,7 @@ use super::cascade_bridge_conv::{
 use super::cascade_tree::RetainedCascadeTree;
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::motion::CascadeTransform;
+use super::paint_visuals::{PaintVisuals, extract_paint_visuals};
 use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
 
 /// 一次级联求值并叠加到 `(Style, ResolvedStyle, Cursor)` 的输出。
@@ -63,6 +64,8 @@ pub(super) struct CascadeOverlayResult {
     pub(super) reverted_utilities_or_above: WrittenProperties,
     /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
+    /// 稀疏 S03 扩展绘制属性块（常态全默认时为 `None`）。
+    pub(super) paint_visuals: Option<Arc<PaintVisuals>>,
     /// 本元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
     pub(super) order: i32,
 }
@@ -159,10 +162,11 @@ pub(super) fn apply_cascade_overlay(
     }
 
     let mut cascade_transform = None;
+    let mut paint_visuals = None;
     let mut order = 0;
     let parent_dir = parent_computed.map_or(cascade_env.direction, |p| p.props.direction);
     if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
-        let (tr, ord) = overlay_computed_style(
+        let (tr, pv, ord) = overlay_computed_style(
             &out,
             parent_dir,
             has_intrinsic_border,
@@ -174,6 +178,7 @@ pub(super) fn apply_cascade_overlay(
             declared_cursor,
         );
         cascade_transform = tr;
+        paint_visuals = pv;
         order = ord;
     }
     let written = out.written;
@@ -187,6 +192,7 @@ pub(super) fn apply_cascade_overlay(
         written,
         reverted_utilities_or_above,
         cascade_transform,
+        paint_visuals,
         order,
     }))
 }
@@ -195,7 +201,7 @@ pub(super) fn apply_cascade_overlay(
 /// - 旧 `StyleList` 未在冲突集合中胜出时，只要级联写入（含继承）即生效；
 /// - 旧 `StyleList` 逻辑上属于 `utilities` 原点：当其胜出时，仅级联 `utilities`、`inline` 或 `!important`
 ///   （`written_utilities_or_above`）可覆盖旧声明，避免 `css!`（`components`）或纯祖先继承反压旧工具类。
-fn should_apply(
+pub(super) fn should_apply(
     out: &ResolveOutput,
     prop: StandardProperty,
     legacy_winners: LegacyWinners,
@@ -228,7 +234,7 @@ fn overlay_computed_style(
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     declared_cursor: &mut Option<Cursor>,
-) -> (Option<CascadeTransform>, i32) {
+) -> (Option<CascadeTransform>, Option<Arc<PaintVisuals>>, i32) {
     let computed = &out.style;
 
     let order = overlay_layout(
@@ -244,6 +250,7 @@ fn overlay_computed_style(
     overlay_typography(out, legacy_winners, resolved);
     let cascade_transform =
         overlay_effects_and_misc(out, legacy_winners, resolved, declared_cursor);
+    let paint_visuals = extract_paint_visuals(out, has_intrinsic_border, legacy_winners, resolved);
 
     // 显式容器声明同步到 `ResolvedStyle.container`，驱动 `@container` 第二次布局测量。
     if should_apply(
@@ -258,7 +265,7 @@ fn overlay_computed_style(
             ContainerTypeVal::Size => Some(ContainerType::Size),
         };
     }
-    (cascade_transform, order)
+    (cascade_transform, paint_visuals, order)
 }
 
 fn overlay_layout(
@@ -1141,6 +1148,28 @@ fn overlay_typography(
         &[Property::FontWeight],
     ) {
         resolved.text.weight = t.font_weight;
+    }
+    if should_apply(out, StandardProperty::FontStyle, legacy_winners, &[]) {
+        resolved.text.font_style = t.font_style;
+    }
+    if should_apply(out, StandardProperty::FontStretch, legacy_winners, &[]) {
+        resolved.text.font_stretch = t.font_stretch;
+    }
+    if should_apply(
+        out,
+        StandardProperty::FontVariantNumeric,
+        legacy_winners,
+        &[],
+    ) {
+        resolved.text.font_variant_numeric = t.font_variant_numeric;
+    }
+    if should_apply(
+        out,
+        StandardProperty::WebkitLineClamp,
+        legacy_winners,
+        &[Property::LineClamp],
+    ) {
+        resolved.text.line_clamp = (t.line_clamp > 0).then_some(t.line_clamp);
     }
     if should_apply(
         out,

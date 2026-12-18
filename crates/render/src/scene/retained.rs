@@ -55,6 +55,8 @@ pub(super) struct NodeMeta {
     pub(super) resolved: Option<ResolvedStyle>,
     /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<crate::scene::motion::CascadeTransform>,
+    /// 稀疏 S03 扩展绘制属性块（常态全默认时为 `None`）。
+    pub(super) paint_visuals: Option<Arc<super::PaintVisuals>>,
     /// 快照逻辑父键（跨脱离 Taffy 流的 `<overlay>` 边界保留真实逻辑祖先链）。
     pub(super) logical_parent: Option<PresentationKey>,
     /// 本节点在快照父节点子节点序列（或 `snapshot.roots()`）中的下标，支持 O(depth) 快照定位。
@@ -97,6 +99,7 @@ impl NodeMeta {
             text: None,
             resolved: None,
             cascade_transform: None,
+            paint_visuals: None,
             logical_parent,
             child_index,
             icon: None,
@@ -124,6 +127,7 @@ impl NodeMeta {
             text: Some(context),
             resolved: None,
             cascade_transform: None,
+            paint_visuals: None,
             logical_parent,
             child_index,
             icon: None,
@@ -924,6 +928,7 @@ impl RetainedLayout {
         meta.order = fresh.order;
         meta.resolved = Some(fresh.resolved);
         meta.cascade_transform = fresh.cascade_transform;
+        meta.paint_visuals = fresh.paint_visuals;
         meta.logical_parent = index.parent(key);
         meta.icon = fresh.icon;
         meta.image = fresh.image;
@@ -1202,6 +1207,7 @@ impl RetainedLayout {
                             text,
                             resolved: Some(layout.resolved),
                             cascade_transform: layout.cascade_transform,
+                            paint_visuals: layout.paint_visuals,
                             logical_parent: index.parent(key),
                             child_index,
                             icon: layout.icon,

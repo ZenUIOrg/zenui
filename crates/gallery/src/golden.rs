@@ -1007,6 +1007,7 @@ fn decoration_name(decoration: Decoration) -> &'static str {
         zenui_render::DecorationKind::PreeditUnderline => "preedit-underline",
         zenui_render::DecorationKind::AccessKey => "access-key",
         zenui_render::DecorationKind::Underline => "underline",
+        zenui_render::DecorationKind::Overline => "overline",
         zenui_render::DecorationKind::Strikethrough => "strikethrough",
     }
 }

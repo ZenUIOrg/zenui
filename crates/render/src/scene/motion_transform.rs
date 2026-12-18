@@ -75,6 +75,23 @@ impl PaintMatrix {
         }
     }
 
+    /// 双轴错切矩阵（CSS `skew(ax, ay)`：`x' = x + tan(ax)·y`，`y' = tan(ay)·x + y`）。
+    fn skew_origin(tan_x: f32, tan_y: f32) -> Self {
+        Self {
+            a: 1.0,
+            b: tan_y,
+            c: tan_x,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// 通用 2D 仿射矩阵（CSS `matrix(a, b, c, d, e, f)`）。
+    const fn affine(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32) -> Self {
+        Self { a, b, c, d, tx, ty }
+    }
+
     /// X 轴错切矩阵（供 2D 仿射分解插值重组合）。
     fn skew_x_origin(skew_x: f32) -> Self {
         Self {
@@ -266,6 +283,18 @@ impl CascadeTransform {
                         Transform2dOp::Scale(sx, sy) => {
                             PaintMatrix::scale_origin(sx.to_f32(), sy.to_f32())
                         }
+                        Transform2dOp::Skew(dx, dy) => PaintMatrix::skew_origin(
+                            dx.to_f64_deg().to_radians().tan() as f32,
+                            dy.to_f64_deg().to_radians().tan() as f32,
+                        ),
+                        Transform2dOp::Matrix { a, b, c, d, e, f } => PaintMatrix::affine(
+                            a.to_f32(),
+                            b.to_f32(),
+                            c.to_f32(),
+                            d.to_f32(),
+                            e.to_f32_px(),
+                            f.to_f32_px(),
+                        ),
                     };
                     local = local.then(step);
                 }
@@ -370,6 +399,7 @@ fn ops_match_variants(a: &[Transform2dOp], b: &[Transform2dOp]) -> bool {
                 (Transform2dOp::Translate(..), Transform2dOp::Translate(..))
                     | (Transform2dOp::Rotate(..), Transform2dOp::Rotate(..))
                     | (Transform2dOp::Scale(..), Transform2dOp::Scale(..))
+                    | (Transform2dOp::Skew(..), Transform2dOp::Skew(..))
             )
         })
 }
@@ -401,6 +431,13 @@ fn eval_interpolated_matching_ops(
                 let sy = fsy.to_f32() + (tsy.to_f32() - fsy.to_f32()) * progress;
                 PaintMatrix::scale_origin(sx, sy)
             }
+            (Transform2dOp::Skew(fx, fy), Transform2dOp::Skew(tx, ty)) => {
+                let dx =
+                    fx.to_f64_deg() + (tx.to_f64_deg() - fx.to_f64_deg()) * f64::from(progress);
+                let dy =
+                    fy.to_f64_deg() + (ty.to_f64_deg() - fy.to_f64_deg()) * f64::from(progress);
+                PaintMatrix::skew_origin(dx.to_radians().tan() as f32, dy.to_radians().tan() as f32)
+            }
             _ => PaintMatrix::IDENTITY,
         };
         local = local.then(step);
@@ -416,6 +453,15 @@ fn identity_op_for(op: Transform2dOp) -> Transform2dOp {
         ),
         Transform2dOp::Rotate(..) => Transform2dOp::Rotate(FixedDeg::ZERO),
         Transform2dOp::Scale(..) => Transform2dOp::Scale(FixedFactor::ONE, FixedFactor::ONE),
+        Transform2dOp::Skew(..) => Transform2dOp::Skew(FixedDeg::ZERO, FixedDeg::ZERO),
+        Transform2dOp::Matrix { .. } => Transform2dOp::Matrix {
+            a: FixedFactor::ONE,
+            b: FixedFactor::ZERO,
+            c: FixedFactor::ZERO,
+            d: FixedFactor::ONE,
+            e: FixedPx::ZERO,
+            f: FixedPx::ZERO,
+        },
     }
 }
 
@@ -580,6 +626,16 @@ pub(super) fn flatten_matching_cascade_blend(
                 out.push(Transform2dOp::Scale(
                     FixedFactor::from_f64(sx),
                     FixedFactor::from_f64(sy),
+                ));
+            }
+            (Transform2dOp::Skew(fx, fy), Transform2dOp::Skew(tx, ty)) => {
+                let dx =
+                    fx.to_f64_deg() + (tx.to_f64_deg() - fx.to_f64_deg()) * f64::from(progress);
+                let dy =
+                    fy.to_f64_deg() + (ty.to_f64_deg() - fy.to_f64_deg()) * f64::from(progress);
+                out.push(Transform2dOp::Skew(
+                    FixedDeg::from_f64_deg(dx),
+                    FixedDeg::from_f64_deg(dy),
                 ));
             }
             _ => return None,

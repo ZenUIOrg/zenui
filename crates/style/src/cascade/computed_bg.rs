@@ -996,6 +996,12 @@ impl super::computed::PaintStyle {
         self.border_radius_y.as_deref()
     }
 
+    /// 完整稀疏多图层背景块（常态未声明多层或渐变时为 `None`）。
+    #[must_use]
+    pub fn background_layers(&self) -> Option<&Arc<BackgroundLayers>> {
+        self.bg_layers.as_ref()
+    }
+
     /// 类型化 `background-image` 图层列表（CSS 层序：索引 0 为最顶层；无渐变时返回 `None`）。
     #[must_use]
     pub fn background_images_typed(&self) -> Option<&[BackgroundImageLayer]> {

@@ -474,6 +474,7 @@ impl Emitter<'_> {
         let cursor_control = meta.cursor_control;
         let slide = meta.slide;
         let cascade_transform = meta.cascade_transform.clone();
+        let paint_visuals = meta.paint_visuals.clone();
         // 中间帧只替换绘制值；`meta.resolved` 保留目标值，下一次构建继续与
         // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
         let (mut resolved, sampled_transform) =
@@ -499,8 +500,29 @@ impl Emitter<'_> {
             .insert(node, (content_scene_origin, content_border_origin));
         let content_clip = content_clip(rect, layout, resolved, clip);
         // 先于文本与 `TextInput` 整形求值本节点的世界绘制变换，使被平移入视口的元素不因原布局盒离屏而漏整形。
-        let transform_origin = transform_origin
-            .unwrap_or_else(|| Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
+        let transform_origin = transform_origin.unwrap_or_else(|| {
+            let elem_content_box = Rect::new(
+                rect.x + layout.border.left + layout.padding.left,
+                rect.y + layout.border.top + layout.padding.top,
+                (rect.width
+                    - layout.border.left
+                    - layout.border.right
+                    - layout.padding.left
+                    - layout.padding.right)
+                    .max(0.0),
+                (rect.height
+                    - layout.border.top
+                    - layout.border.bottom
+                    - layout.padding.top
+                    - layout.padding.bottom)
+                    .max(0.0),
+            );
+            super::paint_visuals::compute_transform_origin(
+                rect,
+                elem_content_box,
+                paint_visuals.as_deref(),
+            )
+        });
         let mut own = sampled_transform.to_matrix(rect, transform_origin);
         // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
         // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
@@ -590,7 +612,12 @@ impl Emitter<'_> {
                 let shaped = shaper.shape(&context.text, child_content.width, context.style);
                 let origin = Point::new(child_content.x, child_content.y);
                 content_runs.extend(crate::text::runs(&shaped, origin));
-                content_decorations.extend(text_decorations(context.style, &shaped, origin));
+                content_decorations.extend(text_decorations(
+                    context.style,
+                    paint_visuals.as_deref(),
+                    &shaped,
+                    origin,
+                ));
                 if !access_key_underlined
                     && let Some(declared) = access_key
                     && let Some(index) = context
@@ -647,6 +674,7 @@ impl Emitter<'_> {
             content_runs.extend(crate::text::runs(&view.shaped, view.origin));
             content_decorations.extend(text_decorations(
                 resolved.text_style(),
+                paint_visuals.as_deref(),
                 &view.shaped,
                 view.origin,
             ));
@@ -765,6 +793,7 @@ impl Emitter<'_> {
             content_icon.as_ref(),
             outline_extent,
             resolved.shadow(),
+            paint_visuals.as_deref(),
         );
         let paint_bounds = world.map_rect(local_bounds);
         let paint = PaintElement {
@@ -773,6 +802,13 @@ impl Emitter<'_> {
             bounds: local_bounds,
             visual,
             resolved,
+            paint_visuals,
+            padding: [
+                layout.padding.top,
+                layout.padding.right,
+                layout.padding.bottom,
+                layout.padding.left,
+            ],
             disabled: element.disabled(),
             hovered,
             pointer_pressed,

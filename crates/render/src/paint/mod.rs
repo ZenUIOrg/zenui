@@ -2,32 +2,40 @@
 //!
 //! 编码始终产出完整帧：记录保存未平移内容坐标，这里按每条记录的平移与
 //! 有效裁剪编码一次（ADR-0010 / ADR-0048）。记录重建与 damage 的产出在
-//! [`records`]；滚动条几何同时供宿主命中测试使用。
+//! [`records`]；滚动条几何同时供宿主命中测试使用；圆角形状、边框与外轮廓、
+//! 多层/内阴影及背景渐变原语分别位于 [`shape`]、[`border`]、[`shadow`] 与 [`gradient`]。
 
+mod border;
+mod gradient;
 mod records;
 mod scrollbar;
+mod shadow;
+mod shape;
 
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 
 use vello_gpu::color::{AlphaColor, Srgb};
+use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
 use vello_gpu::kurbo::{
-    Affine, BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
+    Affine, BezPath, Cap, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
-use vello_gpu::peniko::ImageBrush;
+use vello_gpu::peniko::{ImageBrush, ImageQuality, ImageSampler};
 use vello_gpu::{ImageSource, TextureId, TextureRegion};
 
-use zenui_style::BorderStyle;
+use zenui_style::cascade::{ImageRenderingVal, TextDecorationStyleVal};
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
-use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, Shadow, TextRun, Visual};
+use crate::scene::{DecorationKind, PaintElement, PaintVisuals, ResolvedStyle, TextRun, Visual};
 
+use self::gradient::TextClipPaint;
 pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scrollbar::RADIUS;
+use self::shape::{CornerRadii, build_rounded_rect_path};
 
 pub(crate) fn encode(
     frame: &PaintFrame,
@@ -76,10 +84,16 @@ pub(crate) fn encode(
                 target.push_clip_rect(&clip);
             }
             set_item_transform(target, item, scale);
+            let caret_rgba = item
+                .element
+                .paint_visuals
+                .as_deref()
+                .and_then(|v| v.caret_color)
+                .map_or(palette.caret, resolve_color);
             fill(
                 target,
                 logical_rect(caret),
-                with_opacity(palette.caret, item.element.resolved.opacity()),
+                with_opacity(caret_rgba, item.element.resolved.opacity()),
             );
             target.reset_transform();
             if clipped {
@@ -115,41 +129,285 @@ fn paint_item(
     let element = &item.element;
     let rect = logical_rect(element.rect);
     let style = element.resolved;
-    paint_shadow(target, rect, style);
-    paint_background(target, rect, element, style, palette);
-    paint_border(target, rect, element.visual, style, palette);
-    paint_outline(target, rect, style, palette);
+    let visuals = element.paint_visuals.as_deref();
+    let corners = CornerRadii::resolve(style, visuals, rect);
+    let border_widths = border::effective_border_widths(element.visual, style, visuals);
+
+    // 1. 外阴影（位于背景之下，边框盒内挖空）
+    shadow::paint_outer_shadows(target, rect, corners, style, visuals);
+
+    // 2. 背景底色与多图层渐变（按需收集 `background-clip: text` 文本填充画笔）
+    let bg_color = resolve_background_color(element, style, palette);
+    let text_clip = gradient::paint_background_layers(
+        target,
+        rect,
+        border_widths,
+        element.padding,
+        corners,
+        bg_color,
+        style,
+        visuals,
+    );
+
+    // 3. `inset` 内阴影（位于背景之上、边框之下，裁剪至 padding box）
+    shadow::paint_inset_shadows(target, rect, border_widths, corners, style, visuals);
+
+    // 4. Checkbox 勾选块（遵循显式 `accent-color` 或主题 `palette.accent`）
+    if let Visual::Checkbox { checked: true } = element.visual {
+        let accent = visuals
+            .and_then(|v| v.accent_color)
+            .map_or(palette.accent, resolve_color);
+        let inset = 4.0;
+        fill(
+            target,
+            KurboRect::new(
+                rect.x0 + inset,
+                rect.y0 + inset,
+                rect.x1 - inset,
+                rect.y1 - inset,
+            ),
+            with_opacity(accent, style.opacity()),
+        );
+    }
+
+    // 5. CSS 标准内缩边框与外轮廓
+    border::paint_border(
+        target,
+        rect,
+        element.visual,
+        corners,
+        style,
+        visuals,
+        palette,
+    );
+    border::paint_outline(target, rect, corners, style, visuals, palette);
+
+    // 6. 图标与图像叶节点
     if let Some(icon) = &element.icon {
-        paint_icon(target, icon, element, style, palette);
+        paint_icon(target, icon, element, style, visuals, palette);
     }
     if let Some(image) = &element.image {
-        paint_image(target, image, style, palette);
+        paint_image(target, image, style, visuals, palette);
     }
+
+    // 7. 文本背景选区、下划线/上划线/删除线、preedit 与助记符装饰
+    let text_rgba = text_paint(element, style, palette);
+    let dec_color = visuals
+        .and_then(|v| v.text_decoration_color)
+        .map_or(text_rgba, resolve_color);
+    let dec_style = visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style);
     for (kind, decoration) in &element.decorations {
-        let paint = match kind {
-            DecorationKind::Selection => Some(palette.selection),
-            DecorationKind::PreeditUnderline => Some(palette.accent),
+        let dec_rect = logical_rect(*decoration);
+        match kind {
+            DecorationKind::Selection => {
+                fill(
+                    target,
+                    dec_rect,
+                    with_opacity(palette.selection, style.opacity()),
+                );
+            }
+            DecorationKind::PreeditUnderline => {
+                fill(
+                    target,
+                    dec_rect,
+                    with_opacity(palette.accent, style.opacity()),
+                );
+            }
+            DecorationKind::AccessKey => {
+                fill(target, dec_rect, with_opacity(text_rgba, style.opacity()));
+            }
             DecorationKind::Underline
-            | DecorationKind::Strikethrough
-            | DecorationKind::AccessKey => Some(text_paint(element, style, palette)),
-            DecorationKind::Caret => None,
-        };
-        if let Some(paint) = paint {
-            fill(
-                target,
-                logical_rect(*decoration),
-                with_opacity(paint, style.opacity()),
-            );
+            | DecorationKind::Overline
+            | DecorationKind::Strikethrough => {
+                paint_text_decoration(
+                    target,
+                    dec_rect,
+                    with_opacity(dec_color, style.opacity()),
+                    dec_style,
+                );
+            }
+            DecorationKind::Caret => {}
         }
     }
+
+    // 8. 文本阴影与字形 run（支持 `background-clip: text` 渐变填充）
     if !element.text.is_empty() {
-        let paint = text_paint(element, style, palette);
-        target.set_paint(color(with_opacity(paint, style.opacity())));
-        for run in &element.text {
-            glyphs(target, resources, run, glyph_fallbacks, glyph_scale);
+        paint_text_shadows(
+            target,
+            resources,
+            &element.text,
+            style,
+            visuals,
+            glyph_fallbacks,
+            glyph_scale,
+        );
+        match text_clip {
+            Some(TextClipPaint::Gradient {
+                gradient,
+                paint_transform,
+            }) => {
+                if paint_transform != Affine::IDENTITY {
+                    target.set_paint_transform(paint_transform);
+                }
+                target.set_paint(*gradient);
+                for run in &element.text {
+                    glyphs_offset(
+                        target,
+                        resources,
+                        run,
+                        0.0,
+                        0.0,
+                        glyph_fallbacks,
+                        glyph_scale,
+                    );
+                }
+                if paint_transform != Affine::IDENTITY {
+                    target.reset_paint_transform();
+                }
+            }
+            Some(TextClipPaint::Solid(rgba)) => {
+                target.set_paint(color(rgba));
+                for run in &element.text {
+                    glyphs_offset(
+                        target,
+                        resources,
+                        run,
+                        0.0,
+                        0.0,
+                        glyph_fallbacks,
+                        glyph_scale,
+                    );
+                }
+            }
+            None => {
+                target.set_paint(color(with_opacity(text_rgba, style.opacity())));
+                for run in &element.text {
+                    glyphs_offset(
+                        target,
+                        resources,
+                        run,
+                        0.0,
+                        0.0,
+                        glyph_fallbacks,
+                        glyph_scale,
+                    );
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`）。
+fn paint_text_decoration(
+    target: &mut vello_gpu::Scene,
+    rect: KurboRect,
+    paint: [u8; 4],
+    style: TextDecorationStyleVal,
+) {
+    if paint[3] == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let h = rect.height().max(1.0);
+    let mid_y = rect.y0 + h * 0.5;
+    match style {
+        TextDecorationStyleVal::Solid => fill(target, rect, paint),
+        TextDecorationStyleVal::Double => {
+            let stripe = (h * 0.6).max(1.0);
+            let gap = (h * 0.8).max(1.0);
+            fill(
+                target,
+                KurboRect::new(rect.x0, rect.y0, rect.x1, rect.y0 + stripe),
+                paint,
+            );
+            fill(
+                target,
+                KurboRect::new(
+                    rect.x0,
+                    rect.y0 + stripe + gap,
+                    rect.x1,
+                    rect.y0 + stripe * 2.0 + gap,
+                ),
+                paint,
+            );
+        }
+        TextDecorationStyleVal::Dashed => {
+            let mut line = BezPath::new();
+            line.move_to((rect.x0, mid_y));
+            line.line_to((rect.x1, mid_y));
+            target.set_paint(color(paint));
+            target.set_stroke(Stroke::new(h).with_dashes(0.0, [h * 3.0, h * 2.0]));
+            target.stroke_path(&line);
+        }
+        TextDecorationStyleVal::Dotted => {
+            let mut line = BezPath::new();
+            line.move_to((rect.x0, mid_y));
+            line.line_to((rect.x1, mid_y));
+            target.set_paint(color(paint));
+            target.set_stroke(
+                Stroke::new(h)
+                    .with_caps(Cap::Round)
+                    .with_dashes(0.0, [0.01, (h * 2.0).max(2.0)]),
+            );
+            target.stroke_path(&line);
+        }
+        TextDecorationStyleVal::Wavy => {
+            let amp = (h * 1.1).max(1.5);
+            let step = (h * 2.0).max(3.0);
+            let mut wave = BezPath::new();
+            wave.move_to((rect.x0, mid_y));
+            let mut x = rect.x0;
+            let mut up = true;
+            while x < rect.x1 {
+                let next_x = (x + step).min(rect.x1);
+                let ctrl_x = (x + next_x) * 0.5;
+                let ctrl_y = if up { mid_y - amp } else { mid_y + amp };
+                wave.quad_to((ctrl_x, ctrl_y), (next_x, mid_y));
+                x = next_x;
+                up = !up;
+            }
+            target.set_paint(color(paint));
+            target.set_stroke(Stroke::new((h * 0.85).max(1.0)));
+            target.stroke_path(&wave);
+        }
+    }
+}
+
+/// 按 CSS 逆序绘制全部 `text-shadow` 图层（含模糊时使用单原语 `GaussianBlur` 滤镜层）。
+fn paint_text_shadows(
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    runs: &[TextRun],
+    style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+    glyph_fallbacks: &mut u64,
+    glyph_scale: f32,
+) {
+    let Some(shadows) = visuals.and_then(|v| v.text_shadows.as_deref()) else {
+        return;
+    };
+    let opacity = style.opacity();
+    for ts in shadows.iter().rev() {
+        let rgba = with_opacity(ts.color.0, opacity);
+        if rgba[3] == 0 {
+            continue;
+        }
+        let ox = ts.offset_x.to_f32_px();
+        let oy = ts.offset_y.to_f32_px();
+        let blur = ts.blur_radius.to_f32_px().max(0.0);
+        if blur > 0.0 {
+            let filter =
+                Filter::from_primitive(FilterPrimitive::gaussian_blur(blur / 2.0, EdgeMode::None));
+            target.push_filter_layer(filter);
+        }
+        target.set_paint(color(rgba));
+        for run in runs {
+            glyphs_offset(target, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
+        }
+        if blur > 0.0 {
+            target.pop_layer();
+        }
+    }
 }
 
 /// 把条目的内容坐标变换编码成 vello 变换（逻辑坐标乘窗口 scale）。
@@ -167,54 +425,6 @@ fn set_item_transform(target: &mut vello_gpu::Scene, item: &PaintItem, scale: f3
         f64::from(tx) * f64::from(scale),
         f64::from(ty) * f64::from(scale),
     ]));
-}
-
-/// 绘制主题解析后的阴影；模糊半径换算成高斯标准差（σ = blur / 2）。
-fn paint_shadow(target: &mut vello_gpu::Scene, rect: KurboRect, style: ResolvedStyle) {
-    let Some(shadow) = style.shadow() else {
-        return;
-    };
-    paint_shadow_value(target, rect, style, shadow);
-}
-
-fn paint_shadow_value(
-    target: &mut vello_gpu::Scene,
-    rect: KurboRect,
-    style: ResolvedStyle,
-    shadow: Shadow,
-) {
-    let offset_x = f64::from(shadow.offset_x());
-    let offset_y = f64::from(shadow.offset_y());
-    let spread = f64::from(shadow.spread());
-    let blur = shadow.blur().max(0.0);
-    if offset_x == 0.0 && offset_y == 0.0 && spread == 0.0 && blur == 0.0 {
-        return;
-    }
-    let paint = with_opacity(shadow.color(), style.opacity());
-    if paint[3] == 0 {
-        return;
-    }
-    let shadow_rect = KurboRect::new(
-        rect.x0 + offset_x - spread,
-        rect.y0 + offset_y - spread,
-        rect.x1 + offset_x + spread,
-        rect.y1 + offset_y + spread,
-    );
-    if shadow_rect.width() <= 0.0 || shadow_rect.height() <= 0.0 {
-        // 负扩散大于盒的一半时阴影没有面积。
-        return;
-    }
-    let (base_rx, base_ry) = corner_radii(style, rect);
-    let rx = (base_rx + spread).max(0.0).min(shadow_rect.width() / 2.0);
-    let ry = (base_ry + spread).max(0.0).min(shadow_rect.height() / 2.0);
-    target.set_paint(color(paint));
-    if blur > 0.0 {
-        target.fill_blurred_rounded_rect(&shadow_rect, rx.min(ry) as f32, blur / 2.0);
-    } else if rx > 0.0 || ry > 0.0 {
-        target.fill_path(&rounded_rect_path(shadow_rect, rx, ry));
-    } else {
-        target.fill_rect(&shadow_rect);
-    }
 }
 
 /// 滚动条覆盖层画在内容与 caret 之上，轨道与 thumb 消费场景推导出的同一份几何。
@@ -245,15 +455,12 @@ fn text_paint(element: &PaintElement, style: ResolvedStyle, palette: RenderPalet
     style.text_color().map_or(intrinsic, resolve_color)
 }
 
-/// intrinsic 的背景先铺，class 的 `bg-*` 覆盖它；checkbox 的勾选块始终是强调色。
-fn paint_background(
-    target: &mut vello_gpu::Scene,
-    rect: KurboRect,
+/// 解析元素生效的背景底色：显式 `background-color` 优先，否则沿用 intrinsic 视觉角色。
+fn resolve_background_color(
     element: &PaintElement,
     style: ResolvedStyle,
     palette: RenderPalette,
-) {
-    let visual = element.visual;
+) -> Option<[u8; 4]> {
     let control = if element.pointer_pressed {
         palette.control_pressed
     } else if element.hovered {
@@ -261,7 +468,7 @@ fn paint_background(
     } else {
         palette.control
     };
-    let intrinsic = match visual {
+    let intrinsic = match element.visual {
         Visual::Container if element.window_frame_overlay => None,
         Visual::Container => Some(palette.surface),
         Visual::Text | Visual::Icon | Visual::Image => None,
@@ -276,153 +483,16 @@ fn paint_background(
             Some(control)
         }
     };
-    let background = style.background().map(resolve_color).or(intrinsic);
-    if let Some(paint) = background {
-        fill_rounded(target, rect, paint, style);
-    }
-    if let Visual::Checkbox { checked: true } = visual {
-        let inset = 4.0;
-        fill(
-            target,
-            KurboRect::new(
-                rect.x0 + inset,
-                rect.y0 + inset,
-                rect.x1 - inset,
-                rect.y1 - inset,
-            ),
-            with_opacity(palette.accent, style.opacity()),
-        );
-    }
+    style.background().map(resolve_color).or(intrinsic)
 }
 
-/// intrinsic 的控件边框先铺，class 的 `border*` 覆盖宽度或颜色。
-///
-/// 四边等宽时沿用整条圆角描边；逐边宽度不同时按边填充内侧条带。逐边圆角
-/// 目前没有消费者，混合宽度因此不裁剪到圆角。
-fn paint_border(
-    target: &mut vello_gpu::Scene,
-    rect: KurboRect,
-    visual: Visual,
-    style: ResolvedStyle,
-    palette: RenderPalette,
-) {
-    if style.border_style() == BorderStyle::None {
-        return;
-    }
-    let default = match visual {
-        Visual::Button { .. } | Visual::Checkbox { .. } | Visual::TextInput => 1.0,
-        Visual::Container | Visual::Text | Visual::Icon | Visual::Image => 0.0,
-    };
-    let widths = style.border_widths().map(|width| width.unwrap_or(default));
-    let [top, right, bottom, left] = widths;
-    if widths.iter().all(|width| *width <= 0.0) {
-        return;
-    }
-    let paint = style.border_color().map_or(palette.border, resolve_color);
-    if top == right && right == bottom && bottom == left {
-        stroke_rounded(target, rect, paint, style, top);
-        return;
-    }
-    let opacity = style.opacity();
-    let mut band = |rect: KurboRect| {
-        if rect.width() > 0.0 && rect.height() > 0.0 {
-            fill(target, rect, with_opacity(paint, opacity));
-        }
-    };
-    // 先画满宽的上下边，再在两者之间画左右边，角部不会因半透明填充叠加而变深。
-    let inner_top = rect.y0 + f64::from(top);
-    let inner_bottom = rect.y1 - f64::from(bottom);
-    band(KurboRect::new(rect.x0, rect.y0, rect.x1, inner_top));
-    band(KurboRect::new(rect.x0, inner_bottom, rect.x1, rect.y1));
-    band(KurboRect::new(
-        rect.x0,
-        inner_top,
-        rect.x0 + f64::from(left),
-        inner_bottom,
-    ));
-    band(KurboRect::new(
-        rect.x1 - f64::from(right),
-        inner_top,
-        rect.x1,
-        inner_bottom,
-    ));
-}
-
-/// 绘制元素的外轮廓（焦点环）：环带在边框盒外，间隙与宽度都按窗口 scale 放大。
-///
-/// 轮廓只受目标表面边界裁剪；它不进入布局、命中或辅助功能几何。未声明颜色时
-/// 使用主题派生的 `ring`；圆角未声明时跟随元素圆角并向间隙与带宽外扩，避免
-/// 外侧环带在圆角元素上被切角。环带在元素自身的背景与边框之后编码，子元素
-/// 仍随后绘制。
-fn paint_outline(
-    target: &mut vello_gpu::Scene,
-    rect: KurboRect,
-    style: ResolvedStyle,
-    palette: RenderPalette,
-) {
-    let width = style.outline_width();
-    if width <= 0.0 {
-        return;
-    }
-    let paint = style.outline_color().map_or(palette.ring, resolve_color);
-    let expand = f64::from(style.outline_offset() + width / 2.0);
-    let center = KurboRect::new(
-        rect.x0 - expand,
-        rect.y0 - expand,
-        rect.x1 + expand,
-        rect.y1 + expand,
-    );
-    let (rx, ry) = outline_center_radii(style, rect, center);
-    target.set_paint(color(with_opacity(paint, style.opacity())));
-    target.set_stroke(Stroke::new(f64::from(width)));
-    if rx > 0.0 || ry > 0.0 {
-        target.stroke_path(&rounded_rect_path(center, rx, ry));
-    } else {
-        target.stroke_rect(&center);
-    }
-}
-
-/// 轮廓描边的中心线圆角 `(rx, ry)`（逻辑点），夹到环带对应轴的一半。
-///
-/// 显式 `outline-radius-*` 直接给出中心线半径；`full` 取环带短边的一半。
-/// 未声明时沿用元素圆角（含百分比/椭圆圆角）并按间隙与半个带宽外扩。
-fn outline_center_radii(style: ResolvedStyle, border: KurboRect, center: KurboRect) -> (f64, f64) {
-    let limit_x = center.width() / 2.0;
-    let limit_y = center.height() / 2.0;
-    let limit_min = limit_x.min(limit_y);
-    if style.is_outline_radius_full() {
-        (limit_min, limit_min)
-    } else if let Some(radius) = style.outline_radius() {
-        let r = f64::from(radius).clamp(0.0, limit_min);
-        (r, r)
-    } else if style.has_dynamic_radius() {
-        let expand = f64::from(style.outline_offset() + style.outline_width() / 2.0);
-        let (base_rx, base_ry) = corner_radii(style, border);
-        (
-            (base_rx + expand).clamp(0.0, limit_x),
-            (base_ry + expand).clamp(0.0, limit_y),
-        )
-    } else {
-        let expand = f64::from(style.outline_offset() + style.outline_width() / 2.0);
-        let base = if style.is_radius_full() {
-            border.width().min(border.height()) / 2.0
-        } else {
-            f64::from(style.radius())
-        };
-        let r = (base + expand).clamp(0.0, limit_min);
-        (r, r)
-    }
-}
-
-/// 绘制一个图标叶节点：路径按内容盒等比放置，颜色继承文本色与禁用调色板。
-///
-/// 描边宽度是设计单位，与字形一起缩放；填充路径忽略描边宽度。几何保持内容
-/// 坐标，滚动与绘制变换在编码时统一应用。
+/// 绘制一个图标叶节点：路径按内容盒等比放置，支持显式 `fill`/`stroke` 覆盖，默认继承文本色。
 fn paint_icon(
     target: &mut vello_gpu::Scene,
     icon: &IconElement,
     element: &PaintElement,
     style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
     palette: RenderPalette,
 ) {
     let intrinsic = if element.disabled {
@@ -430,8 +500,17 @@ fn paint_icon(
     } else {
         palette.text
     };
-    let paint = with_opacity(
-        style.text_color().map_or(intrinsic, resolve_color),
+    let base_color = style.text_color().map_or(intrinsic, resolve_color);
+    let fill_paint = with_opacity(
+        visuals
+            .and_then(|v| v.fill)
+            .map_or(base_color, resolve_color),
+        style.opacity(),
+    );
+    let stroke_paint = with_opacity(
+        visuals
+            .and_then(|v| v.stroke)
+            .map_or(base_color, resolve_color),
         style.opacity(),
     );
     let stroke_width = icon.stroke_width();
@@ -440,8 +519,6 @@ fn paint_icon(
         let placed = icon.point(point);
         KurboPoint::new(f64::from(placed.x), f64::from(placed.y))
     };
-    // 图标是 24 单位设计坐标中的字形；裁剪到内容盒加半个描边，防止自定义
-    // 路径越界绘制，也让 damage 的保守范围可以只按内容盒计算。
     let rect = icon.rect();
     let half = stroke_width / 2.0;
     target.push_clip_rect(&logical_rect(Rect::new(
@@ -452,7 +529,6 @@ fn paint_icon(
     )));
     for path in icon.shape().paths() {
         let mut bezier = BezPath::new();
-        // 第一个 MoveTo 之前的命令没有子路径起点，绘制时忽略。
         let mut started = false;
         for command in path.commands() {
             match *command {
@@ -476,10 +552,10 @@ fn paint_icon(
             }
         }
         if path.is_filled() {
-            target.set_paint(color(paint));
+            target.set_paint(color(fill_paint));
             target.fill_path(&bezier);
         } else if stroke > 0.0 {
-            target.set_paint(color(paint));
+            target.set_paint(color(stroke_paint));
             target.set_stroke(Stroke::new(stroke));
             target.stroke_path(&bezier);
         }
@@ -487,24 +563,20 @@ fn paint_icon(
     target.pop_clip();
 }
 
-/// 绘制一个图像叶节点：内容裁剪到内容盒与元素圆角，目标矩形按 fit/对齐
-/// 从纹理像素坐标映射到逻辑坐标。
-///
-/// 占位在内容盒内画中性控件底色与一圈边框，不读取资产像素；`invalid` 与
-/// “尚未加载”共享同一视觉，尺寸仍来自元素布局。图像与图标一样裁剪到内容盒，
-/// damage 的保守范围因此只需内容盒。
+/// 绘制一个图像叶节点：裁剪到内容盒与逐角/椭圆圆角，并遵循 `image-rendering` 采样策略。
 fn paint_image(
     target: &mut vello_gpu::Scene,
     image: &ImageElement,
     style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
     palette: RenderPalette,
 ) {
     let content = image.content_rect();
     let clip = logical_rect(content);
-    let (rx, ry) = corner_radii(style, clip);
-    let has_radius = rx > 0.0 || ry > 0.0;
+    let corners = CornerRadii::resolve(style, visuals, clip);
+    let has_radius = !corners.is_zero();
     if has_radius {
-        target.push_clip_path(&rounded_rect_path(clip, rx, ry));
+        target.push_clip_path(&build_rounded_rect_path(clip, corners));
     } else {
         target.push_clip_rect(&clip);
     }
@@ -515,15 +587,18 @@ fn paint_image(
         let dest = image.rect();
         let geometry = intersect_rect(dest, content);
         if geometry.width > 0.0 && geometry.height > 0.0 {
-            // 绘制变换已在场景坐标生效；paint 变换只需把纹理像素映射到逻辑
-            // 目标矩形，再由当前变换缩放到物理像素。
             let transform = Affine::translate((f64::from(dest.x), f64::from(dest.y)))
                 * Affine::scale_non_uniform(
                     f64::from(dest.width) / f64::from(handle.width()),
                     f64::from(dest.height) / f64::from(handle.height()),
                 );
-            let sampler = vello_gpu::peniko::ImageSampler {
+            let quality = match visuals.map_or(ImageRenderingVal::Auto, |v| v.image_rendering) {
+                ImageRenderingVal::Pixelated | ImageRenderingVal::CrispEdges => ImageQuality::Low,
+                ImageRenderingVal::Auto => ImageQuality::Medium,
+            };
+            let sampler = ImageSampler {
                 alpha: style.opacity(),
+                quality,
                 ..Default::default()
             };
             target.set_paint_transform(transform);
@@ -542,14 +617,14 @@ fn paint_image(
         let paint = with_opacity(palette.control, style.opacity());
         if has_radius {
             target.set_paint(color(paint));
-            target.fill_path(&rounded_rect_path(clip, rx, ry));
+            target.fill_path(&build_rounded_rect_path(clip, corners));
         } else {
             fill(target, clip, paint);
         }
         target.set_paint(color(with_opacity(palette.border, style.opacity())));
         target.set_stroke(Stroke::new(1.0));
         if has_radius {
-            target.stroke_path(&rounded_rect_path(clip, rx, ry));
+            target.stroke_path(&build_rounded_rect_path(clip, corners));
         } else {
             target.stroke_rect(&clip);
         }
@@ -565,22 +640,13 @@ fn intersect_rect(left: Rect, right: Rect) -> Rect {
     Rect::new(x, y, (right_edge - x).max(0.0), (bottom - y).max(0.0))
 }
 
-/// 绘制一个字形 run，并把无法绘制的字形替换成确定性标记。
-///
-/// 单色 run 先整条绘制；失败时 glifo 已画出其余字形，这里只给第一个被跳过
-/// 的字形补标记。彩色 run 逐字形绘制：只有这样才能区分“该字形没有可绘制
-/// 表示”与“其余字形正常”，既不整帧失败，也不把可绘制字形重绘一遍。COLR
-/// 与位图分支的保存/恢复由 glifo 负责，当前文本色在每次调用后保持不变。
-///
-/// 彩色 run 开启 glifo 的字形图集：COLR 与 PNG 位图在其中按
-/// 字体身份、字号、variation、上下文颜色与位图格式缓存，图集属于当前
-/// [`vello_gpu::Resources`]，因此设备代际天然隔离。Vello GPU 不支持直接
-/// 绘制 `Pixmap`；PNG 位图必须经过图集，超出图集字号上限或只有不支持的
-/// 原始位图且无轮廓的字形使用替换标记。
-fn glyphs(
+/// 绘制一个字形 run（可附加阴影偏移），并把无法绘制的字形替换成确定性标记。
+fn glyphs_offset(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     run: &TextRun,
+    offset_x: f32,
+    offset_y: f32,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
 ) {
@@ -589,15 +655,15 @@ fn glyphs(
     }
     let positioned = |glyph: &crate::scene::PositionedGlyph| glifo::Glyph {
         id: glyph.id,
-        x: glyph.x,
-        y: glyph.y,
+        x: glyph.x + offset_x,
+        y: glyph.y + offset_y,
     };
     let format = run.color_glyph_format();
     if format == crate::ColorGlyphFormat::Monochrome {
         let glyphs = run.glyphs().iter().map(positioned);
         if let Err(error) = fill_glyphs(target, resources, run, glyphs, false) {
             if let Some(glyph) = run.glyphs().get(error.first_skipped.index) {
-                paint_glyph_fallback(target, run, *glyph);
+                paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
             }
             *glyph_fallbacks += error.skipped_count as u64;
         }
@@ -609,13 +675,13 @@ fn glyphs(
         if let Some(capabilities) = capabilities.as_ref()
             && capabilities.replace_with_marker(glyph.id)
         {
-            paint_glyph_fallback(target, run, *glyph);
+            paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
             *glyph_fallbacks += 1;
             continue;
         }
         let single = std::iter::once(positioned(glyph));
         if fill_glyphs(target, resources, run, single, true).is_err() {
-            paint_glyph_fallback(target, run, *glyph);
+            paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
             *glyph_fallbacks += 1;
         }
     }
@@ -639,23 +705,20 @@ where
         .fill_glyphs(glyphs)
 }
 
-/// 字形没有任何可绘制表示时的替换标记。
-///
-/// 标记占字形前进宽度的大部分、位于基线上方的 em 盒内：一个描边矩形加一条
-/// 对角线。它使用当前文本色与不透明度，因此禁用、深色主题与 selection 上的
-/// 对比度与其他文本一致；几何只用于绘制，不进入 caret、命中或 UIA。
 fn paint_glyph_fallback(
     target: &mut vello_gpu::Scene,
     run: &TextRun,
     glyph: crate::scene::PositionedGlyph,
+    offset_x: f32,
+    offset_y: f32,
 ) {
     let size = run.font_size().max(1.0);
     let advance = glyph.advance.max(size * 0.25);
     let inset = (advance * 0.12).min(size * 0.12);
-    let left = glyph.x + inset;
-    let right = glyph.x + advance - inset;
-    let top = run.baseline() - size * 0.72;
-    let bottom = run.baseline() + size * 0.12;
+    let left = glyph.x + offset_x + inset;
+    let right = glyph.x + offset_x + advance - inset;
+    let top = run.baseline() + offset_y - size * 0.72;
+    let bottom = run.baseline() + offset_y + size * 0.12;
     if right <= left || bottom <= top {
         return;
     }
@@ -678,75 +741,11 @@ fn fill(target: &mut vello_gpu::Scene, rect: KurboRect, paint: [u8; 4]) {
     target.fill_rect(&rect);
 }
 
-fn fill_rounded(
-    target: &mut vello_gpu::Scene,
-    rect: KurboRect,
-    paint: [u8; 4],
-    style: ResolvedStyle,
-) {
-    target.set_paint(color(with_opacity(paint, style.opacity())));
-    let (rx, ry) = corner_radii(style, rect);
-    if rx > 0.0 || ry > 0.0 {
-        target.fill_path(&rounded_rect_path(rect, rx, ry));
-    } else {
-        target.fill_rect(&rect);
-    }
-}
-
-fn stroke_rounded(
-    target: &mut vello_gpu::Scene,
-    rect: KurboRect,
-    paint: [u8; 4],
-    style: ResolvedStyle,
-    width: f32,
-) {
-    target.set_paint(color(with_opacity(paint, style.opacity())));
-    target.set_stroke(Stroke::new(f64::from(width)));
-    let (rx, ry) = corner_radii(style, rect);
-    if rx > 0.0 || ry > 0.0 {
-        target.stroke_path(&rounded_rect_path(rect, rx, ry));
-    } else {
-        target.stroke_rect(&rect);
-    }
-}
-
-/// 绘制使用的逻辑圆角 `(rx, ry)`；胶囊圆角取短边一半，百分比/`calc()` 圆角按盒宽高分别求值。
-fn corner_radii(style: ResolvedStyle, rect: KurboRect) -> (f64, f64) {
-    let (rx, ry) = style.effective_radii(rect.width() as f32, rect.height() as f32);
-    (f64::from(rx), f64::from(ry))
-}
-
-fn rounded_path(rect: KurboRect, radius: f32) -> vello_gpu::kurbo::BezPath {
+fn rounded_path(rect: KurboRect, radius: f32) -> BezPath {
     RoundedRect::from_rect(rect, f64::from(radius)).to_path(0.1)
 }
 
-/// 构造圆角矩形路径：等径角沿用 `kurbo::RoundedRect` 以保持既有像素基线一致，
-/// 非等径椭圆圆角（如非正方形盒上的 `border-radius: 25%`）以四段三次贝塞尔四分之一椭圆精确编码。
-fn rounded_rect_path(rect: KurboRect, rx: f64, ry: f64) -> BezPath {
-    if (rx - ry).abs() <= 1e-3 {
-        return RoundedRect::from_rect(rect, rx).to_path(0.1);
-    }
-    const KAPPA: f64 = 0.552_284_749_830_793_6;
-    let rx = rx.clamp(0.0, rect.width() / 2.0);
-    let ry = ry.clamp(0.0, rect.height() / 2.0);
-    let kx = rx * KAPPA;
-    let ky = ry * KAPPA;
-    let (x0, y0, x1, y1) = (rect.x0, rect.y0, rect.x1, rect.y1);
-    let mut path = BezPath::new();
-    path.move_to((x0 + rx, y0));
-    path.line_to((x1 - rx, y0));
-    path.curve_to((x1 - rx + kx, y0), (x1, y0 + ry - ky), (x1, y0 + ry));
-    path.line_to((x1, y1 - ry));
-    path.curve_to((x1, y1 - ry + ky), (x1 - rx + kx, y1), (x1 - rx, y1));
-    path.line_to((x0 + rx, y1));
-    path.curve_to((x0 + rx - kx, y1), (x0, y1 - ry + ky), (x0, y1 - ry));
-    path.line_to((x0, y0 + ry));
-    path.curve_to((x0, y0 + ry - ky), (x0 + rx - kx, y0), (x0 + rx, y0));
-    path.close_path();
-    path
-}
-
-fn with_opacity(paint: [u8; 4], opacity: f32) -> [u8; 4] {
+pub(super) fn with_opacity(paint: [u8; 4], opacity: f32) -> [u8; 4] {
     let alpha = (f32::from(paint[3]) * opacity).clamp(0.0, 255.0).round() as u8;
     [paint[0], paint[1], paint[2], alpha]
 }

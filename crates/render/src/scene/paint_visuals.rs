@@ -1,0 +1,512 @@
+//! S03 扩展绘制属性载荷：仅在元素声明非均匀圆角、逐边边框、非实线轮廓、多层/内阴影、
+//! 渐变背景、文本阴影/扩展装饰线、控件强调/光标/矢量色或自定义变换原点时按需分配。
+//!
+//! [`ResolvedStyle`] 保持 `Copy` 零堆分配热路径；本模块通过稀疏 `Option<Arc<PaintVisuals>>`
+//! 随节点流转，同时保证 `PaintElement: PartialEq` 与增量 damage 的完整相等性语义。
+
+use std::sync::Arc;
+
+use zenui_style::cascade::{
+    BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
+    BoxShadowLayer, FixedPercent, FixedPx, ForcedColorAdjust, ImageRenderingVal, LengthPercentage,
+    LengthPercentageOrAuto, ResolveOutput, StandardProperty, TextDecorationLineFlags,
+    TextDecorationStyleVal, TextShadowLayer, TransformBoxVal,
+};
+use zenui_style::{BorderStyle, Color, Property};
+
+use crate::layout::geometry::{Point, Rect};
+
+use super::cascade_bridge::should_apply;
+use super::style::{LegacyWinners, ResolvedStyle};
+
+/// 稀疏 S03 扩展绘制属性块（常态全默认时整块为 `None`，零堆分配）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PaintVisuals {
+    /// 逐角或椭圆水平半径（四角不相等或存在 `corner_radii_y` 时有值）。
+    pub(crate) corner_radii_x: Option<BorderRadii>,
+    /// 椭圆垂直半径（仅在显式声明 `/` 纵轴半径时有值）。
+    pub(crate) corner_radii_y: Option<BorderRadii>,
+    /// 逐边边框颜色 `[top, right, bottom, left]`；`None` 项回落到 `ResolvedStyle.border_color` / `palette.border`。
+    pub(crate) border_colors: Option<[Option<Color>; 4]>,
+    /// 逐边边框样式 `[top, right, bottom, left]`（存在非实线或混合样式时有值）。
+    pub(crate) border_styles: Option<[BorderStyleVal; 4]>,
+    /// 外轮廓线型（默认 `Solid`；`Dashed`/`Dotted`/`Double`/`Groove`/`Ridge`/`Inset`/`Outset`/`Auto`）。
+    pub(crate) outline_style: BorderStyleVal,
+    /// 多层或含 `inset` 的 `box-shadow` 列表（单层外阴影沿用 `ResolvedStyle.shadow` 零分配路径）。
+    pub(crate) box_shadows: Option<Arc<[BoxShadowLayer]>>,
+    /// 渐变与多图层背景参数（无渐变且单层全默认时为 `None`）。
+    pub(crate) bg_layers: Option<Arc<BackgroundLayers>>,
+    /// 单层背景水平定位（`bg_layers.positions_x` 为 `None` 时的标量回落）。
+    pub(crate) bg_pos_x: LengthPercentage,
+    /// 单层背景垂直定位（`bg_layers.positions_y` 为 `None` 时的标量回落）。
+    pub(crate) bg_pos_y: LengthPercentage,
+    /// 单层背景平铺模式（`bg_layers.repeats` 为 `None` 时的标量回落）。
+    pub(crate) bg_repeat: BackgroundRepeatVal,
+    /// 单层背景定位盒（`bg_layers.origins` 为 `None` 时的标量回落）。
+    pub(crate) bg_origin: BackgroundBoxVal,
+    /// 单层背景裁剪盒（`bg_layers.clips` 为 `None` 时的标量回落）。
+    pub(crate) bg_clip: BackgroundBoxVal,
+    /// 文本阴影列表（多层按逆序先底后顶绘制）。
+    pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
+    /// 扩展文本装饰线位掩码（支持 `underline | overline | line-through` 任意组合）。
+    pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
+    /// 显式文本装饰线颜色（`None` 时沿用文本前景色）。
+    pub(crate) text_decoration_color: Option<Color>,
+    /// 文本装饰线样式（`Solid`/`Double`/`Dotted`/`Dashed`/`Wavy`）。
+    pub(crate) text_decoration_style: TextDecorationStyleVal,
+    /// 文本装饰线粗细（`Auto` 按字号 8% 计算）。
+    pub(crate) text_decoration_thickness: LengthPercentageOrAuto,
+    /// 下划线垂直偏移量（`Auto` 按字号 10% 计算）。
+    pub(crate) text_underline_offset: LengthPercentageOrAuto,
+    /// 显式 `caret-color`（`None` 时沿用 `palette.caret`）。
+    pub(crate) caret_color: Option<Color>,
+    /// 显式 `accent-color`（`None` 时沿用 `palette.accent`）。
+    pub(crate) accent_color: Option<Color>,
+    /// 显式矢量图标 `fill`（`None` 时沿用文本前景色）。
+    pub(crate) fill: Option<Color>,
+    /// 显式矢量图标 `stroke`（`None` 时沿用文本前景色）。
+    pub(crate) stroke: Option<Color>,
+    /// 位图采样策略（`Pixelated`/`CrispEdges` 切最近邻 `ImageQuality::Low`）。
+    pub(crate) image_rendering: ImageRenderingVal,
+    /// 强制色彩覆盖策略（`Auto` / `None`）。
+    pub(crate) forced_color_adjust: ForcedColorAdjust,
+    /// 显式 `transform-origin`（`None` 表示默认 `50% 50%`）。
+    pub(crate) transform_origin: Option<(LengthPercentage, LengthPercentage)>,
+    /// 变换参考盒（默认 `ViewBox`，对常规盒等同 `BorderBox`）。
+    pub(crate) transform_box: TransformBoxVal,
+}
+
+impl Default for PaintVisuals {
+    fn default() -> Self {
+        Self {
+            corner_radii_x: None,
+            corner_radii_y: None,
+            border_colors: None,
+            border_styles: None,
+            outline_style: BorderStyleVal::Solid,
+            box_shadows: None,
+            bg_layers: None,
+            bg_pos_x: LengthPercentage::Percent(FixedPercent::ZERO),
+            bg_pos_y: LengthPercentage::Percent(FixedPercent::ZERO),
+            bg_repeat: BackgroundRepeatVal::Repeat,
+            bg_origin: BackgroundBoxVal::PaddingBox,
+            bg_clip: BackgroundBoxVal::BorderBox,
+            text_shadows: None,
+            text_decoration_line: None,
+            text_decoration_color: None,
+            text_decoration_style: TextDecorationStyleVal::Solid,
+            text_decoration_thickness: LengthPercentageOrAuto::Auto,
+            text_underline_offset: LengthPercentageOrAuto::Auto,
+            caret_color: None,
+            accent_color: None,
+            fill: None,
+            stroke: None,
+            image_rendering: ImageRenderingVal::Auto,
+            forced_color_adjust: ForcedColorAdjust::Auto,
+            transform_origin: None,
+            transform_box: TransformBoxVal::ViewBox,
+        }
+    }
+}
+
+impl PaintVisuals {
+    /// 当全部 S03 扩展字段均为默认值时返回 `true`，调用方可省去 `Arc` 分配。
+    pub(crate) fn is_default(&self) -> bool {
+        self.corner_radii_x.is_none()
+            && self.corner_radii_y.is_none()
+            && self.border_colors.is_none()
+            && self.border_styles.is_none()
+            && self.outline_style == BorderStyleVal::Solid
+            && self.box_shadows.is_none()
+            && self.bg_layers.is_none()
+            && self.bg_pos_x == LengthPercentage::Percent(FixedPercent::ZERO)
+            && self.bg_pos_y == LengthPercentage::Percent(FixedPercent::ZERO)
+            && self.bg_repeat == BackgroundRepeatVal::Repeat
+            && self.bg_origin == BackgroundBoxVal::PaddingBox
+            && self.bg_clip == BackgroundBoxVal::BorderBox
+            && self.text_shadows.is_none()
+            && self.text_decoration_line.is_none()
+            && self.text_decoration_color.is_none()
+            && self.text_decoration_style == TextDecorationStyleVal::Solid
+            && self.text_decoration_thickness == LengthPercentageOrAuto::Auto
+            && self.text_underline_offset == LengthPercentageOrAuto::Auto
+            && self.caret_color.is_none()
+            && self.accent_color.is_none()
+            && self.fill.is_none()
+            && self.stroke.is_none()
+            && self.image_rendering == ImageRenderingVal::Auto
+            && self.forced_color_adjust == ForcedColorAdjust::Auto
+            && self.transform_origin.is_none()
+            && matches!(
+                self.transform_box,
+                TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
+            )
+    }
+}
+
+fn legacy_radius_lp(resolved: ResolvedStyle) -> LengthPercentage {
+    if let Some(lp) = resolved.radius_lp() {
+        lp
+    } else if resolved.is_radius_full() {
+        LengthPercentage::Px(FixedPx::from_f64_px(9999.0))
+    } else {
+        LengthPercentage::Px(FixedPx::from_f64_px(f64::from(resolved.radius())))
+    }
+}
+
+/// 从级联求值输出提取稀疏 [`PaintVisuals`]，并保持与 `resolved` 的单源一致性。
+///
+/// 须在 `overlay_borders_and_paint`、`overlay_typography` 与 `overlay_effects_and_misc` 之后调用。
+pub(super) fn extract_paint_visuals(
+    out: &ResolveOutput,
+    has_intrinsic_border: bool,
+    legacy_winners: LegacyWinners,
+    resolved: &mut ResolvedStyle,
+) -> Option<Arc<PaintVisuals>> {
+    use StandardProperty as P;
+    let p = &out.style.paint;
+    let t = &out.style.text;
+    let props = &out.style.props;
+    let fx = out.style.effects.as_deref();
+    let mut vis = PaintVisuals::default();
+
+    // 1. 逐角 / 椭圆圆角
+    let r_tl = should_apply(
+        out,
+        P::BorderTopLeftRadius,
+        legacy_winners,
+        &[Property::Radius],
+    );
+    let r_tr = should_apply(
+        out,
+        P::BorderTopRightRadius,
+        legacy_winners,
+        &[Property::Radius],
+    );
+    let r_br = should_apply(
+        out,
+        P::BorderBottomRightRadius,
+        legacy_winners,
+        &[Property::Radius],
+    );
+    let r_bl = should_apply(
+        out,
+        P::BorderBottomLeftRadius,
+        legacy_winners,
+        &[Property::Radius],
+    );
+    if r_tl || r_tr || r_br || r_bl {
+        let legacy_r = legacy_winners
+            .contains(Property::Radius)
+            .then(|| legacy_radius_lp(*resolved));
+        let pick_x = |applied: bool, val: LengthPercentage| {
+            if applied {
+                val
+            } else {
+                legacy_r.unwrap_or(val)
+            }
+        };
+        let x_radii = BorderRadii {
+            top_left: pick_x(r_tl, p.border_radius.top_left),
+            top_right: pick_x(r_tr, p.border_radius.top_right),
+            bottom_right: pick_x(r_br, p.border_radius.bottom_right),
+            bottom_left: pick_x(r_bl, p.border_radius.bottom_left),
+        };
+        let y_radii = p.border_radius_y().copied();
+        let uniform = y_radii.is_none()
+            && x_radii.top_left == x_radii.top_right
+            && x_radii.top_right == x_radii.bottom_right
+            && x_radii.bottom_right == x_radii.bottom_left;
+        if !uniform {
+            vis.corner_radii_x = Some(x_radii);
+            vis.corner_radii_y = y_radii;
+            // 避免旧路径误将非均匀四角当作统一圆角使用。
+            resolved.radius = 0.0;
+            resolved.radius_full = false;
+            resolved.radius_lp = None;
+        }
+    }
+
+    // 2. 逐边边框样式
+    let st_t = should_apply(
+        out,
+        P::BorderTopStyle,
+        legacy_winners,
+        &[Property::BorderStyle],
+    );
+    let st_r = should_apply(
+        out,
+        P::BorderRightStyle,
+        legacy_winners,
+        &[Property::BorderStyle],
+    );
+    let st_b = should_apply(
+        out,
+        P::BorderBottomStyle,
+        legacy_winners,
+        &[Property::BorderStyle],
+    );
+    let st_l = should_apply(
+        out,
+        P::BorderLeftStyle,
+        legacy_winners,
+        &[Property::BorderStyle],
+    );
+    if st_t || st_r || st_b || st_l {
+        let fallback_style = if resolved.border_style == BorderStyle::None {
+            BorderStyleVal::None
+        } else {
+            BorderStyleVal::Solid
+        };
+        let styles = [
+            if st_t {
+                p.border_style.top
+            } else {
+                fallback_style
+            },
+            if st_r {
+                p.border_style.right
+            } else {
+                fallback_style
+            },
+            if st_b {
+                p.border_style.bottom
+            } else {
+                fallback_style
+            },
+            if st_l {
+                p.border_style.left
+            } else {
+                fallback_style
+            },
+        ];
+        let all_solid = styles.iter().all(|s| *s == BorderStyleVal::Solid);
+        let all_hidden = styles
+            .iter()
+            .all(|s| matches!(s, BorderStyleVal::None | BorderStyleVal::Hidden));
+        if !all_solid && !all_hidden {
+            vis.border_styles = Some(styles);
+        }
+    }
+
+    // 3. 逐边边框颜色
+    let c_t = should_apply(
+        out,
+        P::BorderTopColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_r = should_apply(
+        out,
+        P::BorderRightColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_b = should_apply(
+        out,
+        P::BorderBottomColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_l = should_apply(
+        out,
+        P::BorderLeftColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    if c_t || c_r || c_b || c_l {
+        let color_applies = should_apply(out, P::Color, legacy_winners, &[Property::TextColor]);
+        let any_author_border = [
+            P::BorderTopWidth,
+            P::BorderRightWidth,
+            P::BorderBottomWidth,
+            P::BorderLeftWidth,
+            P::BorderTopStyle,
+            P::BorderRightStyle,
+            P::BorderBottomStyle,
+            P::BorderLeftStyle,
+        ]
+        .into_iter()
+        .any(|prop| out.written_non_default.contains(prop));
+        let legacy_color = legacy_winners
+            .contains(Property::BorderColor)
+            .then_some(resolved.border_color)
+            .flatten();
+        let cascade_default_for_unwritten =
+            any_author_border || color_applies || !has_intrinsic_border;
+        let pick_c = |applied: bool, rgba: [u8; 4]| {
+            if applied {
+                Some(Color::Literal(rgba))
+            } else if let Some(lc) = legacy_color {
+                Some(lc)
+            } else if cascade_default_for_unwritten {
+                Some(Color::Literal(rgba))
+            } else {
+                None
+            }
+        };
+        let colors = [
+            pick_c(c_t, p.border_color.top.0),
+            pick_c(c_r, p.border_color.right.0),
+            pick_c(c_b, p.border_color.bottom.0),
+            pick_c(c_l, p.border_color.left.0),
+        ];
+        let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
+        if all_same {
+            resolved.border_color = colors[0];
+        } else {
+            vis.border_colors = Some(colors);
+        }
+    }
+
+    // 4. 外轮廓线型
+    if should_apply(
+        out,
+        P::OutlineStyle,
+        legacy_winners,
+        &[Property::OutlineWidth],
+    ) && !matches!(
+        p.outline_style,
+        BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
+    ) {
+        vis.outline_style = p.outline_style;
+    }
+
+    // 5. 多层与内阴影 `box-shadow`
+    if should_apply(out, P::BoxShadow, legacy_winners, &[Property::Shadow])
+        && let Some(layers) = p.box_shadow.as_ref()
+        && (layers.len() > 1 || layers.iter().any(|l| l.inset))
+    {
+        vis.box_shadows = Some(Arc::clone(layers));
+    }
+
+    // 6. 渐变与多图层背景
+    let bg_img = should_apply(out, P::BackgroundImage, legacy_winners, &[]);
+    let bg_sz = should_apply(out, P::BackgroundSize, legacy_winners, &[]);
+    let bg_px = should_apply(out, P::BackgroundPositionX, legacy_winners, &[]);
+    let bg_py = should_apply(out, P::BackgroundPositionY, legacy_winners, &[]);
+    let bg_rep = should_apply(out, P::BackgroundRepeat, legacy_winners, &[]);
+    let bg_orig = should_apply(out, P::BackgroundOrigin, legacy_winners, &[]);
+    let bg_clip = should_apply(out, P::BackgroundClip, legacy_winners, &[]);
+    if bg_img || bg_sz || bg_px || bg_py || bg_rep || bg_orig || bg_clip {
+        vis.bg_layers = p.background_layers().cloned();
+        if bg_px {
+            vis.bg_pos_x = p.background_position_x;
+        }
+        if bg_py {
+            vis.bg_pos_y = p.background_position_y;
+        }
+        if bg_rep {
+            vis.bg_repeat = p.background_repeat;
+        }
+        if bg_orig {
+            vis.bg_origin = p.background_origin;
+        }
+        if bg_clip {
+            vis.bg_clip = p.background_clip;
+        }
+    }
+
+    // 7. 文本阴影与扩展文本装饰线
+    if should_apply(out, P::TextShadow, legacy_winners, &[])
+        && let Some(shadows) = p.text_shadow.as_ref()
+        && !shadows.is_empty()
+    {
+        vis.text_shadows = Some(Arc::clone(shadows));
+    }
+    if should_apply(
+        out,
+        P::TextDecorationLine,
+        legacy_winners,
+        &[Property::TextDecoration],
+    ) {
+        let flags = t.text_decoration_line;
+        let needs_ext = flags.contains(TextDecorationLineFlags::OVERLINE)
+            || (flags.contains(TextDecorationLineFlags::UNDERLINE)
+                && flags.contains(TextDecorationLineFlags::LINE_THROUGH));
+        if needs_ext {
+            vis.text_decoration_line = Some(flags);
+        }
+    }
+    if should_apply(out, P::TextDecorationColor, legacy_winners, &[])
+        && out.written_non_default.contains(P::TextDecorationColor)
+    {
+        vis.text_decoration_color = Some(Color::Literal(t.text_decoration_color.0));
+    }
+    if should_apply(out, P::TextDecorationStyle, legacy_winners, &[]) {
+        vis.text_decoration_style = t.text_decoration_style;
+    }
+    if should_apply(out, P::TextDecorationThickness, legacy_winners, &[]) {
+        vis.text_decoration_thickness = t.text_decoration_thickness;
+    }
+    if should_apply(out, P::TextUnderlineOffset, legacy_winners, &[]) {
+        vis.text_underline_offset = t.text_underline_offset;
+    }
+
+    // 8. 控件色、矢量图标色、采样策略与强制色彩调整
+    if should_apply(out, P::CaretColor, legacy_winners, &[]) {
+        vis.caret_color = p.caret_color.map(|c| Color::Literal(c.0));
+    }
+    if should_apply(out, P::AccentColor, legacy_winners, &[]) {
+        vis.accent_color = p.accent_color.map(|c| Color::Literal(c.0));
+    }
+    if should_apply(out, P::Fill, legacy_winners, &[]) && out.written_non_default.contains(P::Fill)
+    {
+        vis.fill = p.fill.map(|c| Color::Literal(c.0));
+    }
+    if should_apply(out, P::Stroke, legacy_winners, &[])
+        && out.written_non_default.contains(P::Stroke)
+    {
+        vis.stroke = p.stroke.map(|c| Color::Literal(c.0));
+    }
+    if should_apply(out, P::ImageRendering, legacy_winners, &[]) {
+        vis.image_rendering = props.image_rendering;
+    }
+    if should_apply(out, P::ForcedColorAdjust, legacy_winners, &[]) {
+        vis.forced_color_adjust = props.forced_color_adjust;
+    }
+
+    // 9. `transform-origin` 与 `transform-box`
+    if let Some(fx) = fx {
+        if should_apply(out, P::TransformOrigin, legacy_winners, &[])
+            && let Some((ox, oy)) = fx.transform_origin
+        {
+            let half = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
+            if ox != half || oy != half {
+                vis.transform_origin = Some((ox, oy));
+            }
+        }
+        if should_apply(out, P::TransformBox, legacy_winners, &[])
+            && !matches!(
+                fx.transform_box,
+                TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
+            )
+        {
+            vis.transform_box = fx.transform_box;
+        }
+    }
+
+    (!vis.is_default()).then(|| Arc::new(vis))
+}
+
+/// 按 `transform-box` 与 `transform-origin` 计算变换枢轴点（默认边框盒中心 `50% 50%`）。
+pub(crate) fn compute_transform_origin(
+    border_box: Rect,
+    content_box: Rect,
+    visuals: Option<&PaintVisuals>,
+) -> Point {
+    let ref_box = match visuals.map_or(TransformBoxVal::ViewBox, |v| v.transform_box) {
+        TransformBoxVal::ContentBox | TransformBoxVal::FillBox => content_box,
+        TransformBoxVal::BorderBox | TransformBoxVal::StrokeBox | TransformBoxVal::ViewBox => {
+            border_box
+        }
+    };
+    let (ox, oy) = visuals.and_then(|v| v.transform_origin).unwrap_or((
+        LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+        LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+    ));
+    Point::new(
+        ref_box.x + ox.resolve_px(ref_box.width),
+        ref_box.y + oy.resolve_px(ref_box.height),
+    )
+}

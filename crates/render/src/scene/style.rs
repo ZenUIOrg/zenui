@@ -268,11 +268,6 @@ impl ResolvedStyle {
         self.radius_blend
     }
 
-    /// 是否使用需按边框盒宽高求值的动态圆角（百分比、`calc()`、`Math` 或混合过渡）。
-    pub(crate) const fn has_dynamic_radius(self) -> bool {
-        self.radius_lp.is_some() || self.radius_blend.is_some()
-    }
-
     /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）。
     pub(crate) const fn loop_period_ms(self) -> Option<u32> {
         self.loop_period_ms

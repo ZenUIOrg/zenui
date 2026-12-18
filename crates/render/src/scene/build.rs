@@ -110,6 +110,8 @@ pub(super) struct ElementLayout {
     pub(super) cascade_computed: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, bool)>,
     /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
+    /// 稀疏 S03 扩展绘制属性块（无 S03 扩展绘制时为 `None`）。
+    pub(super) paint_visuals: Option<Arc<super::PaintVisuals>>,
     /// 元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
     pub(super) order: i32,
 }
@@ -253,23 +255,31 @@ pub(super) fn element_layout(
     // 逻辑文本对齐与方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
     resolved.mirrored &= resolved.direction().is_rtl();
-    let (cascade_computed, cascade_written, cascade_reverted, cascade_transform, order) =
-        match cascade_overlay {
-            Some(res) => (
-                Some((res.primary, res.descendant, res.read_parent_non_inherited)),
-                res.written,
-                res.reverted_utilities_or_above,
-                res.cascade_transform,
-                res.order,
-            ),
-            None => (
-                None,
-                WrittenProperties::EMPTY,
-                WrittenProperties::EMPTY,
-                None,
-                0,
-            ),
-        };
+    let (
+        cascade_computed,
+        cascade_written,
+        cascade_reverted,
+        cascade_transform,
+        paint_visuals,
+        order,
+    ) = match cascade_overlay {
+        Some(res) => (
+            Some((res.primary, res.descendant, res.read_parent_non_inherited)),
+            res.written,
+            res.reverted_utilities_or_above,
+            res.cascade_transform,
+            res.paint_visuals,
+            res.order,
+        ),
+        None => (
+            None,
+            WrittenProperties::EMPTY,
+            WrittenProperties::EMPTY,
+            None,
+            None,
+            0,
+        ),
+    };
     // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
     // 显式高度与溢出声明仍由作者赢；仅统计当前激活且未被高优先级 `revert`/`revert-layer` 回退的
     // 旧声明与级联写入，避免未激活的条件变体或已回退旧类误屏蔽默认行数高度。
@@ -360,6 +370,7 @@ pub(super) fn element_layout(
         hit_transparent,
         cascade_computed,
         cascade_transform,
+        paint_visuals,
         order,
     })
 }
@@ -643,6 +654,7 @@ impl<'a> Builder<'a> {
                 text,
                 resolved: Some(layout.resolved),
                 cascade_transform: layout.cascade_transform,
+                paint_visuals: layout.paint_visuals,
                 logical_parent: parent_key,
                 child_index,
                 icon: layout.icon,
@@ -717,6 +729,7 @@ impl<'a> Builder<'a> {
                 text: Some(context),
                 resolved: None,
                 cascade_transform: None,
+                paint_visuals: None,
                 logical_parent: parent_key,
                 child_index,
                 icon: None,

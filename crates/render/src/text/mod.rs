@@ -18,7 +18,10 @@ use parley::{
 };
 use taffy::prelude::{AvailableSpace, Size as TaffySize};
 
-use zenui_style::cascade::{FontFamilyId, FontFamilyItem, GenericFontFamily};
+use zenui_style::cascade::{
+    FixedPercent, FontFamilyId, FontFamilyItem, FontStyleVal, FontVariantNumericFlags,
+    GenericFontFamily,
+};
 use zenui_style::{
     LetterSpacing as StyleLetterSpacing, OverflowWrap, TextAlign, TextDecoration, TextOverflow,
     TextWrapMode, WordBreak,
@@ -63,6 +66,12 @@ pub(crate) struct TextStyle {
     pub(crate) text_overflow: TextOverflow,
     /// 驻留字体族回退链句柄（`FontFamilyId::DEFAULT_SANS` 表示沿用默认/资产主家族）。
     pub(crate) font_family: FontFamilyId,
+    /// `font-style`（正常 / 斜体 / 倾斜）。
+    pub(crate) font_style: FontStyleVal,
+    /// `font-stretch`（默认 `100%`）。
+    pub(crate) font_stretch: FixedPercent,
+    /// `font-variant-numeric` OpenType 数字特性位掩码。
+    pub(crate) font_variant_numeric: FontVariantNumericFlags,
 }
 
 impl TextStyle {
@@ -79,6 +88,9 @@ impl TextStyle {
         line_clamp: None,
         text_overflow: TextOverflow::Clip,
         font_family: FontFamilyId::DEFAULT_SANS,
+        font_style: FontStyleVal::Normal,
+        font_stretch: FixedPercent::HUNDRED,
+        font_variant_numeric: FontVariantNumericFlags::NORMAL,
     };
 
     /// 生效的行数上限：显式 `line-clamp`，或 `truncate` 的“不换行 + 省略号”。
@@ -242,6 +254,9 @@ struct TextKey {
     text_overflow: TextOverflow,
     line_clamp: Option<u16>,
     font_family: FontFamilyId,
+    font_style: FontStyleVal,
+    font_stretch: FixedPercent,
+    font_variant_numeric: FontVariantNumericFlags,
 }
 
 impl TextKey {
@@ -260,6 +275,9 @@ impl TextKey {
             text_overflow: style.text_overflow,
             line_clamp: style.line_clamp,
             font_family: style.font_family,
+            font_style: style.font_style,
+            font_stretch: style.font_stretch,
+            font_variant_numeric: style.font_variant_numeric,
         }
     }
 }
@@ -576,6 +594,51 @@ impl TextShaper {
         builder.push_default(StyleProperty::FontWeight(parley::FontWeight::new(
             f32::from(style.weight),
         )));
+        if style.font_style != FontStyleVal::Normal {
+            builder.push_default(StyleProperty::FontStyle(match style.font_style {
+                FontStyleVal::Normal => parley::FontStyle::Normal,
+                FontStyleVal::Italic => parley::FontStyle::Italic,
+                FontStyleVal::Oblique => parley::FontStyle::Oblique(None),
+            }));
+        }
+        if style.font_stretch != FixedPercent::HUNDRED {
+            builder.push_default(StyleProperty::FontWidth(parley::FontWidth::from_ratio(
+                style.font_stretch.to_f32_ratio(),
+            )));
+        }
+        if style.font_variant_numeric != FontVariantNumericFlags::NORMAL {
+            let mut tags: Vec<&'static str> = Vec::new();
+            let f = style.font_variant_numeric;
+            if f.contains(FontVariantNumericFlags::ORDINAL) {
+                tags.push("\"ordn\"");
+            }
+            if f.contains(FontVariantNumericFlags::SLASHED_ZERO) {
+                tags.push("\"zero\"");
+            }
+            if f.contains(FontVariantNumericFlags::LINING_NUMS) {
+                tags.push("\"lnum\"");
+            }
+            if f.contains(FontVariantNumericFlags::OLDSTYLE_NUMS) {
+                tags.push("\"onum\"");
+            }
+            if f.contains(FontVariantNumericFlags::PROPORTIONAL_NUMS) {
+                tags.push("\"pnum\"");
+            }
+            if f.contains(FontVariantNumericFlags::TABULAR_NUMS) {
+                tags.push("\"tnum\"");
+            }
+            if f.contains(FontVariantNumericFlags::DIAGONAL_FRACTIONS) {
+                tags.push("\"frac\"");
+            }
+            if f.contains(FontVariantNumericFlags::STACKED_FRACTIONS) {
+                tags.push("\"afrc\"");
+            }
+            if !tags.is_empty() {
+                builder.push_default(StyleProperty::FontFeatures(parley::FontFeatures::Source(
+                    Cow::Owned(tags.join(", ")),
+                )));
+            }
+        }
         builder.push_default(parley::LineHeight::FontSizeRelative(style.line_height));
         builder.push_default(StyleProperty::LetterSpacing(
             style.letter_spacing.resolve(style.size),

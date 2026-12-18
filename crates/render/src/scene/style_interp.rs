@@ -9,7 +9,8 @@ use taffy::style::{
 };
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    FixedFactor, LengthPercentage, TransitionEasing, TransitionPropertyMask,
+    FixedFactor, LengthPercentage, LengthPercentageOrAuto, TextDecorationLineFlags,
+    TransitionEasing, TransitionPropertyMask,
 };
 use zenui_style::token::{CubicBezier, LineHeight};
 use zenui_style::{
@@ -469,6 +470,7 @@ pub(super) fn translated_rect(rect: Rect, translation: Point) -> Rect {
 }
 
 /// 一个元素可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_bounds(
     rect: Rect,
     runs: &[TextRun],
@@ -477,6 +479,7 @@ pub(super) fn paint_bounds(
     icon: Option<&IconElement>,
     outline_extent: f32,
     shadow: Option<Shadow>,
+    visuals: Option<&super::PaintVisuals>,
 ) -> Rect {
     let mut left = rect.x;
     let mut top = rect.y;
@@ -488,23 +491,38 @@ pub(super) fn paint_bounds(
         right = right.max(candidate.right());
         bottom = bottom.max(candidate.bottom());
     };
+    let mut text_left = f32::MAX;
+    let mut text_top = f32::MAX;
+    let mut text_right = f32::MIN;
+    let mut text_bottom = f32::MIN;
     for run in runs {
         let size = run.font_size();
-        include(Rect::new(
-            run.glyphs()
-                .iter()
-                .map(|glyph| glyph.x)
-                .fold(f32::MAX, f32::min),
-            run.baseline() - size,
-            0.0,
-            size * 2.0,
-        ));
         for glyph in run.glyphs() {
-            include(Rect::new(
+            let g = Rect::new(
                 glyph.x.min(glyph.x + glyph.advance),
                 run.baseline() - size,
                 glyph.advance.abs(),
                 size * 2.0,
+            );
+            include(g);
+            text_left = text_left.min(g.x);
+            text_top = text_top.min(g.y);
+            text_right = text_right.max(g.right());
+            text_bottom = text_bottom.max(g.bottom());
+        }
+    }
+    if text_left < text_right
+        && let Some(text_shadows) = visuals.and_then(|v| v.text_shadows.as_deref())
+    {
+        for ts in text_shadows {
+            let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
+            let ox = ts.offset_x.to_f32_px();
+            let oy = ts.offset_y.to_f32_px();
+            include(Rect::new(
+                text_left + ox - blur,
+                text_top + oy - blur,
+                (text_right - text_left) + blur * 2.0,
+                (text_bottom - text_top) + blur * 2.0,
             ));
         }
     }
@@ -514,7 +532,21 @@ pub(super) fn paint_bounds(
     if let Some(caret) = caret {
         include(caret);
     }
-    if let Some(shadow) = shadow {
+    if let Some(layers) = visuals.and_then(|v| v.box_shadows.as_deref()) {
+        for layer in layers {
+            if layer.inset {
+                continue;
+            }
+            let reach =
+                layer.blur_radius.to_f32_px().max(0.0) * 2.0 + layer.spread_radius.to_f32_px();
+            include(Rect::new(
+                rect.x + layer.offset_x.to_f32_px() - reach,
+                rect.y + layer.offset_y.to_f32_px() - reach,
+                rect.width + reach * 2.0,
+                rect.height + reach * 2.0,
+            ));
+        }
+    } else if let Some(shadow) = shadow {
         let reach = shadow.blur().max(0.0) * 2.0 + shadow.spread();
         include(Rect::new(
             rect.x + shadow.offset_x() - reach,
@@ -532,29 +564,70 @@ pub(super) fn paint_bounds(
     )
 }
 
-/// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局。
+/// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局（支持下划线/上划线/删除线组合及粗细偏移）。
 pub(super) fn text_decorations(
     style: TextStyle,
+    visuals: Option<&super::PaintVisuals>,
     shaped: &ShapedText,
     origin: Point,
 ) -> Vec<(DecorationKind, Rect)> {
-    let kind = match style.decoration {
-        TextDecoration::None => return Vec::new(),
-        TextDecoration::Underline => DecorationKind::Underline,
-        TextDecoration::LineThrough => DecorationKind::Strikethrough,
+    let flags = visuals
+        .and_then(|v| v.text_decoration_line)
+        .unwrap_or(match style.decoration {
+            TextDecoration::None => TextDecorationLineFlags::NONE,
+            TextDecoration::Underline => TextDecorationLineFlags::UNDERLINE,
+            TextDecoration::LineThrough => TextDecorationLineFlags::LINE_THROUGH,
+        });
+    if flags == TextDecorationLineFlags::NONE {
+        return Vec::new();
+    }
+    let thickness = match visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
+        v.text_decoration_thickness
+    }) {
+        LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(1.0),
     };
-    let thickness = (style.size * 0.08).max(1.0);
-    line_geometry(shaped.layout(), origin)
-        .into_iter()
-        .map(|line| {
-            let y = match kind {
-                DecorationKind::Underline => line.baseline + (style.size * 0.1).max(1.0),
-                _ => line.baseline - style.size * 0.3,
-            };
-            (
-                kind,
-                Rect::new(line.left, y, line.right - line.left, thickness),
-            )
-        })
-        .collect()
+    let underline_offset =
+        match visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset) {
+            LengthPercentageOrAuto::Auto => (style.size * 0.1).max(1.0),
+            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size),
+        };
+    let mut out = Vec::new();
+    for line in line_geometry(shaped.layout(), origin) {
+        let width = line.right - line.left;
+        if flags.contains(TextDecorationLineFlags::UNDERLINE) {
+            out.push((
+                DecorationKind::Underline,
+                Rect::new(
+                    line.left,
+                    line.baseline + underline_offset,
+                    width,
+                    thickness,
+                ),
+            ));
+        }
+        if flags.contains(TextDecorationLineFlags::OVERLINE) {
+            out.push((
+                DecorationKind::Overline,
+                Rect::new(
+                    line.left,
+                    line.baseline - style.size * 0.85,
+                    width,
+                    thickness,
+                ),
+            ));
+        }
+        if flags.contains(TextDecorationLineFlags::LINE_THROUGH) {
+            out.push((
+                DecorationKind::Strikethrough,
+                Rect::new(
+                    line.left,
+                    line.baseline - style.size * 0.3,
+                    width,
+                    thickness,
+                ),
+            ));
+        }
+    }
+    out
 }

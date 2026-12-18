@@ -29,6 +29,7 @@ mod layout;
 mod motion;
 mod motion_transform;
 mod overlay;
+mod paint_visuals;
 mod placement;
 mod retained;
 mod scroll;
@@ -46,9 +47,11 @@ pub use hover_stability::{
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
+pub(crate) use paint_visuals::PaintVisuals;
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
+use std::sync::Arc;
 pub use style::{PaintTransition, ResolvedStyle, Shadow};
 pub use view::{PresentationApply, PresentationView};
 
@@ -522,6 +525,8 @@ pub enum DecorationKind {
     AccessKey,
     /// `underline` 声明的下划线。
     Underline,
+    /// `overline` 声明的上划线。
+    Overline,
     /// `line-through` 声明的删除线。
     Strikethrough,
 }
@@ -569,6 +574,10 @@ pub(crate) struct PaintElement {
     pub(crate) bounds: Rect,
     pub(crate) visual: Visual,
     pub(crate) resolved: ResolvedStyle,
+    /// 稀疏 S03 扩展绘制属性（渐变、逐角圆角、逐边边框、内阴影、文本阴影/装饰等）。
+    pub(crate) paint_visuals: Option<Arc<PaintVisuals>>,
+    /// 布局求值后的内边距 `[top, right, bottom, left]`（供 `background-origin/clip: content-box`）。
+    pub(crate) padding: [f32; 4],
     pub(crate) disabled: bool,
     pub(crate) hovered: bool,
     pub(crate) pointer_pressed: bool,
