@@ -161,19 +161,21 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
     let clipped = clip_center_pieces_with_phase(
         &huge_pieces,
         Some(KurboRect::new(1000.0, -2.0, 1800.0, 600.0)),
+        3.0,
         5.0,
         false,
     );
     assert_eq!(clipped.len(), 1);
-    assert!((clipped[0].1 - 0.0).abs() < 1e-9);
+    assert!((clipped[0].1.unwrap() - 0.0).abs() < 1e-9);
     assert!((clipped[0].2 - 800.0).abs() < 1e-6);
     let clipped_offset = clip_center_pieces_with_phase(
         &huge_pieces,
         Some(KurboRect::new(1002.0, -2.0, 1800.0, 600.0)),
+        3.0,
         5.0,
         false,
     );
-    assert!((clipped_offset[0].1 - 2.0).abs() < 1e-9);
+    assert!((clipped_offset[0].1.unwrap() - 2.0).abs() < 1e-9);
 
     // 2. Huge elliptical TL arc (rx = 16,777,216px, ry = 100px) clipped to [0, 800] x [0, 600]:
     //    must clip to a small visible sub-curve (< 1000px) instead of charging 16.7M px!
@@ -188,6 +190,7 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
     let arc_clipped = clip_center_pieces_with_phase(
         &[CenterPiece::from_cubic(tl_cb)],
         Some(KurboRect::new(-4.0, -4.0, 804.0, 604.0)),
+        0.01,
         4.01,
         false,
     );
@@ -209,6 +212,7 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
     let miss = clip_center_pieces_with_phase(
         &[CenterPiece::from_cubic(circ_cb)],
         Some(KurboRect::new(0.0, 0.0, 800.0, 600.0)),
+        0.01,
         4.01,
         false,
     );
@@ -220,8 +224,13 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
 
     // 4. Scrolled tangent window on the elliptical arc preserves exact arclength phase!
     let win = KurboRect::new(16_776_800.0, -4.0, 16_777_600.0, 604.0);
-    let scrolled =
-        clip_center_pieces_with_phase(&[CenterPiece::from_cubic(tl_cb)], Some(win), 4.01, false);
+    let scrolled = clip_center_pieces_with_phase(
+        &[CenterPiece::from_cubic(tl_cb)],
+        Some(win),
+        0.01,
+        4.01,
+        false,
+    );
     assert_eq!(scrolled.len(), 1);
     assert!(scrolled[0].2 > 100.0 && scrolled[0].2 < 1000.0);
     let (tx0, _) = monotonic_cubic_interval_1d(
@@ -230,47 +239,108 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
     .expect("x range");
     let expected_phase = tl_cb.subsegment(0.0..tx0).arclen(0.05).rem_euclid(4.01);
     assert!(
-        (scrolled[0].1 - expected_phase).abs() < 1e-4,
+        (scrolled[0].1.unwrap() - expected_phase).abs() < 1e-4,
         "scrolled arc phase mismatch: got {} vs expected {expected_phase}",
-        scrolled[0].1
+        scrolled[0].1.unwrap()
     );
 
-    // 5. Uniform sharp 33,554,432 x 40 box clipped to [0, 800] x [0, 600] merges Bottom -> Left -> Top
-    //    into ONE continuous polyline preserving Join::Miter at both visible left corners!
+    // 5. Uniform sharp 33,554,432 x 40 box (P = 67,108,928; P mod 20 = 8 < dash_on = 12):
+    //    must emit 3 disjoint runs: dashed last_body, solid mitered corner_dash (len = 8 + 12 = 20),
+    //    and Top first_body starting at x = 22 with exact phase = 0.0 (zero 8px Top-edge shift!).
     let wide_outer = KurboRect::new(0.0, 0.0, 33_554_432.0, 40.0);
     let wide_mid = inset_rect(wide_outer, 2.0, 2.0, 2.0, 2.0);
     let wide_pieces = build_uniform_centerline_pieces(wide_outer, wide_mid, CornerRadii::ZERO);
-    let merged = clip_center_pieces_with_phase(
+    let split_active = clip_center_pieces_with_phase(
         &wide_pieces,
         Some(KurboRect::new(-8.0, -8.0, 808.0, 608.0)),
+        12.0,
         20.0,
         true,
     );
     assert_eq!(
-        merged.len(),
-        1,
-        "Bottom -> Left -> Top must coalesce into 1 continuous mitered path, got {} runs",
-        merged.len()
+        split_active.len(),
+        3,
+        "P mod 20 == 8 < dash_on(12) must emit 3 runs (last_body, solid corner_dash, first_body), got {}",
+        split_active.len()
     );
-    let line_tos = merged[0]
+    assert!(split_active[0].1.is_some(), "last_body must be dashed");
+    assert!(
+        split_active[1].1.is_none(),
+        "corner_dash across TL must be solid un-dashed for Join::Miter"
+    );
+    assert!(
+        (split_active[1].2 - 20.0).abs() < 1e-6,
+        "corner_dash length must be phi_end(8) + dash_on(12) = 20, got {}",
+        split_active[1].2
+    );
+    let corner_line_tos = split_active[1]
         .0
         .elements()
         .iter()
         .filter(|el| matches!(el, PathEl::LineTo(_)))
         .count();
     assert_eq!(
-        line_tos, 3,
-        "expected 3 connected LineTo segments (Bottom + Left + Top)"
+        corner_line_tos, 2,
+        "corner_dash must connect Left tail + Top head with 2 LineTo segments"
+    );
+    assert_eq!(
+        split_active[2].1,
+        Some(0.0),
+        "Top first_body after first period gap must resume at exact phase 0.0"
+    );
+    assert_eq!(
+        split_active[2].0.elements()[0],
+        PathEl::MoveTo(KurboPoint::new(22.0, 2.0)),
+        "Top first_body must begin at x = 2 + dash_period(20) = 22.0"
     );
 
-    // 6. Round-dot duty formula is accurate at both tiny w=0.05 and medium w=2.0 (no bogus 0.15 clamp).
-    let dot_duty = |w: f64| -> f32 {
-        let gap = (w * 2.0).max(2.0);
-        let period = 0.01 + gap;
-        ((0.01 + std::f64::consts::FRAC_PI_4 * w) / period).clamp(0.0, 1.0) as f32
-    };
-    assert!((dot_duty(0.05) - 0.0245).abs() < 0.002);
-    assert!((dot_duty(2.0) - 0.394).abs() < 0.005);
+    // 5b. When P mod 20 >= dash_on (height = 44 -> P = 67,108,936, P mod 20 = 16 >= 12):
+    //     Left ends in a gap -> must keep Top and Bottom+Left as 2 separate runs with Top phase = 0.0!
+    let gap_outer = KurboRect::new(0.0, 0.0, 33_554_432.0, 44.0);
+    let gap_mid = inset_rect(gap_outer, 2.0, 2.0, 2.0, 2.0);
+    let gap_pieces = build_uniform_centerline_pieces(gap_outer, gap_mid, CornerRadii::ZERO);
+    let gap_runs = clip_center_pieces_with_phase(
+        &gap_pieces,
+        Some(KurboRect::new(-8.0, -8.0, 808.0, 608.0)),
+        12.0,
+        20.0,
+        true,
+    );
+    assert_eq!(
+        gap_runs.len(),
+        2,
+        "P mod 20 == 16 >= dash_on(12) must stay 2 separate runs, got {}",
+        gap_runs.len()
+    );
+    assert_eq!(
+        gap_runs[0].1,
+        Some(0.0),
+        "Top run must preserve exact phase 0.0"
+    );
+
+    // 5c. Scroll continuity across TL corner leaving vis (vis.x0 = 13.0):
+    //     Top starts at x = 13.0 (distance 11.0 from x = 2.0) with phase = 11.0, matching unclipped phase 0.0 at x = 2.0!
+    let scrolled_top = clip_center_pieces_with_phase(
+        &wide_pieces,
+        Some(KurboRect::new(13.0, -8.0, 813.0, 608.0)),
+        12.0,
+        20.0,
+        true,
+    );
+    assert_eq!(scrolled_top.len(), 2);
+    assert!(
+        (scrolled_top[0].1.unwrap() - 11.0).abs() < 1e-6,
+        "scrolled Top run at x=13 must have phase 11.0 (zero jump from unclipped Top), got {:?}",
+        scrolled_top[0].1
+    );
+
+    // 6. Production `dotted_stroke_params` helper gives accurate round-dot duty at tiny and medium widths.
+    let (_, p_tiny, d_tiny) = dotted_stroke_params(0.05);
+    assert!((p_tiny - 2.01).abs() < 1e-9);
+    assert!((d_tiny - 0.0245).abs() < 0.002);
+    let (_, p_med, d_med) = dotted_stroke_params(2.0);
+    assert!((p_med - 4.01).abs() < 1e-9);
+    assert!((d_med - 0.394).abs() < 0.005);
 
     // 7. Non-finite coordinates return infinite vis_len instead of panicking.
     let nan_clip = clip_center_pieces_with_phase(
@@ -280,6 +350,7 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
             x1: f64::NAN,
         }],
         Some(KurboRect::new(0.0, 0.0, 100.0, 100.0)),
+        3.0,
         5.0,
         false,
     );

@@ -5668,21 +5668,20 @@ fn s03_r9_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_w
     );
 
     // 4. 800-period `in hsl increasing hue` subpixel radial must traverse green/cyan/blue forward
-    //    (NOT starve the right half into backwards yellow-red!).
+    //    (NOT starve the right half into backwards yellow-red, and must NOT match white background!).
     let pol = sc
         .node(snap.find_label("PolarIncreasing800").unwrap().id())
         .unwrap()
         .rect();
-    let mut saw_cyan_or_blue = false;
-    for dx in 1..40 {
-        let p = px.at((pol.x + dx as f32) as u32, (pol.y + 10.0) as u32);
-        if p[0] > 140 && p[1] > 80 {
-            saw_cyan_or_blue = true;
-        }
-    }
+    let has_saturated_cyan_blue = |range: std::ops::Range<u32>| {
+        range.into_iter().any(|dx| {
+            let p = px.at((pol.x + dx as f32) as u32, (pol.y + 10.0) as u32);
+            p[0] > 120 && p[1] > 80 && p[2] < 100
+        })
+    };
     assert!(
-        saw_cyan_or_blue,
-        "800-period hsl increasing subpixel radial must preserve forward cyan/blue arc without DFS budget starvation"
+        has_saturated_cyan_blue(1..40) && has_saturated_cyan_blue(180..238),
+        "800-period hsl increasing subpixel radial must preserve saturated non-white cyan/blue on both left and right halves"
     );
 
     // 5. Oversized elliptical dotted arc (33M px width, border-top-left-radius: 16777216px 100px,
@@ -5766,5 +5765,254 @@ fn s03_r9_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_w
     assert!(
         max_r.saturating_sub(min_r) >= 40,
         "1.5x 0.4px logical tile (0.6 physical px) must NOT collapse to uniform solid (min_r={min_r}, max_r={max_r})"
+    );
+}
+
+#[test]
+fn s03_r10_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash_phase() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn R10GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 560px; height: 320px; background-color: #ffffff; display: flex; flex-direction: column; gap: 8px; padding: 8px">
+                <view style="display: flex; flex-direction: row; gap: 10px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="Scale4MLinearClip"
+                        style="width: 100px; height: 24px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view
+                            style="width: 1px; height: 1px; transform: scale(2000) scale(2000); transform-origin: 0 0; background-image: repeating-linear-gradient(90deg, #ff0000 0%, #0000ff 0.0001%, #ff0000 0.0002%)"
+                        />
+                    </view>
+                    <view
+                        aria:label="AnisoConicClip"
+                        style="width: 100px; height: 24px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view
+                            style="width: 1px; height: 100px; transform: scale(100, 1); transform-origin: 0 0; background-image: repeating-conic-gradient(from 0deg at 50% 50%, #ff0000 0deg, #0000ff 0.2deg)"
+                        />
+                    </view>
+                    <view
+                        aria:label="FarTinyConicOpaque"
+                        style="width: 40px; height: 24px; background-image: conic-gradient(at 33554432px 50%, #ff0000, #0000ff); background-size: 0.0001% 0.0001%; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="ThinEllipseMinorAvg"
+                        style="width: 100px; height: 24px; background-image: radial-gradient(ellipse 100px 0.1px at center, #ff0000 0%, #0000ff 100%); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="ConicOuterStripes"
+                        style="width: 100px; height: 24px; background-image: repeating-conic-gradient(from 0deg at 50% 0%, #ff0000 0deg, #0000ff 0.72deg); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 10px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="RadialTrailPad100"
+                        style="width: 80px; height: 80px; background-image: radial-gradient(circle closest-side, #ff0000 0%, #ff0000 100%, #0000ff 100%)"
+                    />
+                    <view style="display: flex; flex-direction: column; gap: 6px; background-color: #ffffff">
+                        <view
+                            aria:label="Neon1ConicNoWrap"
+                            style="width: 120px; height: 20px; background-image: repeating-conic-gradient(from 0deg at 0% 50.1%, #ff0000 0deg, #0000ff 90deg); background-size: 1000px 0.1px; background-repeat: repeat; background-position: -300px 0px"
+                        />
+                        <view
+                            aria:label="HugePosRadialHard"
+                            style="width: 120px; height: 20px; background-image: radial-gradient(circle 3px at -28193828px 50%, #ff0000 0px, #00ff00 28203328px, #0000ff 28203328px); background-size: 19000px 0.4px; background-repeat: repeat-y; background-position: -9440px 0px"
+                        />
+                        <view
+                            aria:label="PolarTail560"
+                            style="width: 120px; height: 20px; background-image: repeating-radial-gradient(in hsl increasing hue circle 1px at 0px -3px, #ff0900 0%, #ff0000 100%); background-size: 800px 0.1px; background-repeat: repeat; background-position: -560px 0px"
+                        />
+                    </view>
+                </view>
+                <view
+                    aria:label="ClosedDashPhase33M"
+                    style="width: 33554432px; height: 40px; box-sizing: border-box; background-color: #ffffff; border: 4px dashed #ff0000"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R10GpuShowcase /> })
+        .expect("mount r10");
+    let snap = app.presentation().expect("r10 snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(560.0, 320.0, 1.0).expect("vp r10"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc r10");
+    let px = render(&context, &sc, format, 560, 320);
+
+    // 1. Scale4MLinearClip: composed scale(4e6) on tiny logical repeating linear renders alternating 8px red/blue stripes.
+    let s4m = sc
+        .node(snap.find_label("Scale4MLinearClip").unwrap().id())
+        .unwrap()
+        .rect();
+    let (mut saw_r, mut saw_b) = (false, false);
+    for dx in 2..90 {
+        let p = px.at((s4m.x + dx as f32) as u32, (s4m.y + 12.0) as u32);
+        if p[2] > 200 && p[0] < 60 {
+            saw_r = true;
+        }
+        if p[0] > 200 && p[2] < 60 {
+            saw_b = true;
+        }
+    }
+    assert!(
+        saw_r && saw_b,
+        "composed scale(2000) scale(2000) repeating linear must render crisp red/blue stripes (r={saw_r}, b={saw_b})"
+    );
+
+    // 2. AnisoConicClip: scale(100, 1) repeating conic (0.2deg) shows visible top-edge modulation.
+    let ac = sc
+        .node(snap.find_label("AnisoConicClip").unwrap().id())
+        .unwrap()
+        .rect();
+    let (mut ac_min_r, mut ac_max_r) = (255u8, 0u8);
+    for dx in 5..95 {
+        let p = px.at((ac.x + dx as f32) as u32, (ac.y + 1.0) as u32);
+        ac_min_r = ac_min_r.min(p[2]);
+        ac_max_r = ac_max_r.max(p[2]);
+    }
+    assert!(
+        ac_max_r.saturating_sub(ac_min_r) >= 40,
+        "anisotropic scale(100,1) repeating conic must render alternating stripes (min_r={ac_min_r}, max_r={ac_max_r})"
+    );
+
+    // 3. FarTinyConicOpaque: far-center tiny conic tile renders opaque ~25% red / 75% blue (NOT white transparent).
+    let ftc = sc
+        .node(snap.find_label("FarTinyConicOpaque").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_ftc = px.at((ftc.x + 20.0) as u32, (ftc.y + 12.0) as u32);
+    assert!(
+        p_ftc[0] > 165 && p_ftc[1] < 20 && (35..=95).contains(&p_ftc[2]),
+        "far-center tiny conic tile must be opaque ~25% red / 75% blue, got {p_ftc:?}"
+    );
+
+    // 4. ThinEllipseMinorAvg: center x=50 shows minor-axis averaged purple tint (B >= 45), NOT pure red.
+    let te = sc
+        .node(snap.find_label("ThinEllipseMinorAvg").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_te = px.at((te.x + 50.0) as u32, (te.y + 12.0) as u32);
+    assert!(
+        p_te[0] >= 45 && p_te[2] >= 150 && p_te[1] < 20,
+        "thin ellipse center must show minor-axis averaged ~75/25 purple (B >= 45), got {p_te:?}"
+    );
+
+    // 5. ConicOuterStripes: repeating conic at 50% 0% preserves outer modulation (not flat solid average).
+    let cos = sc
+        .node(snap.find_label("ConicOuterStripes").unwrap().id())
+        .unwrap()
+        .rect();
+    let (mut cos_min_r, mut cos_max_r) = (255u8, 0u8);
+    for dx in 55..98 {
+        let p = px.at((cos.x + dx as f32) as u32, (cos.y + 12.0) as u32);
+        cos_min_r = cos_min_r.min(p[2]);
+        cos_max_r = cos_max_r.max(p[2]);
+    }
+    assert!(
+        cos_max_r.saturating_sub(cos_min_r) >= 25,
+        "repeating conic at 50% 0% must preserve visible outer modulation (min_r={cos_min_r}, max_r={cos_max_r})"
+    );
+
+    // 6. RadialTrailPad100: interior is pure red AND all 4 exterior corners are pure blue (no LUT tail drop!).
+    let rtp = sc
+        .node(snap.find_label("RadialTrailPad100").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_center = px.at((rtp.x + 40.0) as u32, (rtp.y + 40.0) as u32);
+    assert!(
+        p_center[2] > 240 && p_center[0] < 15,
+        "RadialTrailPad100 center must be red, got {p_center:?}"
+    );
+    for (cx, cy) in [(3.0, 3.0), (76.0, 3.0), (3.0, 76.0), (76.0, 76.0)] {
+        let pc = px.at((rtp.x + cx) as u32, (rtp.y + cy) as u32);
+        assert!(
+            pc[0] > 240 && pc[2] < 15 && pc[1] < 15,
+            "RadialTrailPad100 exterior corner ({cx},{cy}) must be pure blue, got {pc:?}"
+        );
+    }
+
+    // 7. Neon1ConicNoWrap: u in [0.3, 0.42] renders pure blue across all pixels (zero false red sawtooth!).
+    let n1 = sc
+        .node(snap.find_label("Neon1ConicNoWrap").unwrap().id())
+        .unwrap()
+        .rect();
+    for dx in (5..115).step_by(5) {
+        let p = px.at((n1.x + dx as f32) as u32, (n1.y + 10.0) as u32);
+        assert!(
+            p[0] > 240 && p[2] < 15,
+            "Neon1ConicNoWrap at dx={dx} must stay pure blue (zero false period wrap), got {p:?}"
+        );
+    }
+
+    // 8. HugePosRadialHard: hard stop at u=0.5 (x=60px) splits pure lime (x=40) and pure blue (x=68, x=100).
+    let hpr = sc
+        .node(snap.find_label("HugePosRadialHard").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_lime = px.at((hpr.x + 40.0) as u32, (hpr.y + 10.0) as u32);
+    let p_blue_near = px.at((hpr.x + 68.0) as u32, (hpr.y + 10.0) as u32);
+    let p_blue_far = px.at((hpr.x + 100.0) as u32, (hpr.y + 10.0) as u32);
+    assert!(
+        p_lime[1] > 240 && p_lime[0] < 15,
+        "HugePosRadialHard left of hard stop must be lime, got {p_lime:?}"
+    );
+    assert!(
+        p_blue_near[0] > 240 && p_blue_near[1] < 15 && p_blue_far[0] > 240 && p_blue_far[1] < 15,
+        "HugePosRadialHard right of hard stop must be pure blue, got near={p_blue_near:?} far={p_blue_far:?}"
+    );
+
+    // 9. PolarTail560: right tail [560..680] of 800-period hsl increasing radial shows saturated cyan/blue.
+    let pt = sc
+        .node(snap.find_label("PolarTail560").unwrap().id())
+        .unwrap()
+        .rect();
+    let saw_tail_cyan = (2..118).any(|dx| {
+        let p = px.at((pt.x + dx as f32) as u32, (pt.y + 10.0) as u32);
+        p[0] > 120 && p[1] > 80 && p[2] < 100
+    });
+    assert!(
+        saw_tail_cyan,
+        "PolarTail560 right tail [560..680] must show saturated non-white cyan/blue"
+    );
+
+    // 10. ClosedDashPhase33M: Top edge starts with full 12px red dash (x=2..13), white gap (x=15..20),
+    //     next red dash (x=23..33), and mitered TL corner (1, 1) red!
+    let cdp = sc
+        .node(snap.find_label("ClosedDashPhase33M").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_tl = px.at((cdp.x + 1.0) as u32, (cdp.y + 1.0) as u32);
+    let p_d1 = px.at((cdp.x + 8.0) as u32, (cdp.y + 2.0) as u32);
+    let p_gap = px.at((cdp.x + 18.0) as u32, (cdp.y + 2.0) as u32);
+    let p_d2 = px.at((cdp.x + 28.0) as u32, (cdp.y + 2.0) as u32);
+    assert!(
+        p_tl[2] > 230 && p_tl[0] < 20,
+        "ClosedDashPhase33M TL miter corner must be solid red, got {p_tl:?}"
+    );
+    assert!(
+        p_d1[2] > 230 && p_d1[0] < 20,
+        "ClosedDashPhase33M first Top dash at x=8 (phase=0) must be red, got {p_d1:?}"
+    );
+    assert_eq!(
+        p_gap,
+        bgra([255, 255, 255, 255]),
+        "ClosedDashPhase33M Top gap at x=18 (phase=0) must be white (no 8px phase shift!), got {p_gap:?}"
+    );
+    assert!(
+        p_d2[2] > 230 && p_d2[0] < 20,
+        "ClosedDashPhase33M second Top dash at x=28 (phase=0) must be red, got {p_d2:?}"
     );
 }

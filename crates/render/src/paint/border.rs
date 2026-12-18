@@ -5,8 +5,8 @@
 //! 0.5px 越界外溢；逐边通过四角斜切扇区裁剪无接缝拼接，无半透明重叠加深。
 
 use vello_gpu::kurbo::{
-    BezPath, Cap, CubicBez, ParamCurve, ParamCurveArclen, Point as KurboPoint, Rect as KurboRect,
-    Stroke,
+    BezPath, Cap, CubicBez, Join, ParamCurve, ParamCurveArclen, PathSeg, Point as KurboPoint,
+    Rect as KurboRect, Stroke,
 };
 use vello_gpu::peniko::Fill;
 use zenui_style::BorderStyle;
@@ -21,6 +21,14 @@ use super::{PaintScale, color, with_opacity};
 
 /// 单条边框/外轮廓允许提交给 `kurbo` 展开的最大虚线/点线周期数，防止超大盒或极细线宽引发 CPU/内存 DoS。
 const MAX_BORDER_DASHES: usize = 4096;
+
+/// 计算 `dotted` 边框与文本点线共享的虚线模式 `[on, off]`、周期与等效圆形占空比。
+pub(super) fn dotted_stroke_params(w: f64) -> ([f64; 2], f64, f32) {
+    let gap = (w * 2.0).max(2.0);
+    let period = 0.01 + gap;
+    let duty = ((0.01 + std::f64::consts::FRAC_PI_4 * w) / period).clamp(0.0, 1.0) as f32;
+    ([0.01, gap], period, duty)
+}
 
 /// 解析四边有效边框宽度 `[top, right, bottom, left]`（含内建控件默认 1px）。
 pub(super) fn effective_border_widths(
@@ -433,11 +441,8 @@ fn paint_styled_ring(
             let (dash_pattern, dash_period, duty, cap) = if bs == BorderStyleVal::Dashed {
                 ([w * 3.0, w * 2.0], w * 5.0, 0.6_f32, Cap::Butt)
             } else {
-                let gap = (w * 2.0).max(2.0);
-                let period = 0.01 + gap;
-                let duty =
-                    ((0.01 + std::f64::consts::FRAC_PI_4 * w) / period).clamp(0.0, 1.0) as f32;
-                ([0.01, gap], period, duty, Cap::Round)
+                let (pattern, period, duty) = dotted_stroke_params(w);
+                (pattern, period, duty, Cap::Round)
             };
 
             let fill_ring_duty = |target: &mut vello_gpu::Scene, factor: f32| {
@@ -476,6 +481,8 @@ fn paint_styled_ring(
                         widths,
                         side,
                     );
+                    // `Dotted` 使用 `Cap::Round` 以 `stroke_w` 作为圆点直径：若按不对称圆角加粗描边，
+                    // 会把直边圆点压成胶囊并与相邻点融成实线，因此刻意保持 `stroke_w = w`。
                     let stroke_w = if bs == BorderStyleVal::Dashed {
                         compute_side_dash_stroke_width(
                             outer_rect,
@@ -535,6 +542,7 @@ fn paint_styled_ring(
             let clipped = clip_center_pieces_with_phase(
                 &pieces,
                 visible_local_clip.map(|r| r.inflate(stroke_w * 2.0, stroke_w * 2.0)),
+                dash_pattern[0],
                 dash_period,
                 is_closed,
             );
@@ -550,12 +558,15 @@ fn paint_styled_ring(
             target.push_clip_path(&ring_clip);
             target.set_fill_rule(Fill::NonZero);
             target.set_paint(color(paint));
-            for (sub_path, phase, _) in clipped {
-                target.set_stroke(
-                    Stroke::new(stroke_w)
+            for (sub_path, phase_opt, _) in clipped {
+                let stroke = match phase_opt {
+                    Some(phase) => Stroke::new(stroke_w)
                         .with_caps(cap)
+                        .with_join(Join::Miter)
                         .with_dashes(phase, dash_pattern),
-                );
+                    None => Stroke::new(stroke_w).with_caps(cap).with_join(Join::Miter),
+                };
+                target.set_stroke(stroke);
                 target.stroke_path(&sub_path);
             }
             target.pop_clip();
@@ -848,12 +859,62 @@ fn append_run_tail(dst: &mut BezPath, src: &BezPath) {
     }
 }
 
+fn push_path_seg(dst: &mut BezPath, seg: PathSeg, need_move: &mut bool) {
+    if *need_move {
+        dst.move_to(seg.start());
+        *need_move = false;
+    }
+    match seg {
+        PathSeg::Line(l) => dst.line_to(l.p1),
+        PathSeg::Quad(q) => dst.quad_to(q.p1, q.p2),
+        PathSeg::Cubic(c) => dst.curve_to(c.p1, c.p2, c.p3),
+    }
+}
+
+/// 按弧长 `dist` 将单条开路径切分为前后两段 `(left, right)`（用于闭合环首尾斜切拐角实线融合）。
+fn split_bezpath_at_arclen(path: &BezPath, dist: f64) -> (BezPath, BezPath) {
+    let mut left = BezPath::new();
+    let mut right = BezPath::new();
+    let mut left_move = true;
+    let mut right_move = true;
+    let mut rem = dist.max(0.0);
+    let mut in_right = rem <= 1e-9;
+
+    for seg in path.segments() {
+        if in_right {
+            push_path_seg(&mut right, seg, &mut right_move);
+            continue;
+        }
+        let seg_len = seg.arclen(1e-4);
+        if seg_len <= rem + 1e-9 {
+            push_path_seg(&mut left, seg, &mut left_move);
+            rem = (rem - seg_len).max(0.0);
+            if rem <= 1e-9 {
+                in_right = true;
+            }
+        } else {
+            let t = seg.inv_arclen(rem, 1e-4).clamp(0.0, 1.0);
+            if t > 1e-9 {
+                push_path_seg(&mut left, seg.subsegment(0.0..t), &mut left_move);
+            }
+            if t < 1.0 - 1e-9 {
+                push_path_seg(&mut right, seg.subsegment(t..1.0), &mut right_move);
+            }
+            in_right = true;
+        }
+    }
+    (left, right)
+}
+
+/// 裁剪中心线段并输出 `(path, dash_phase_opt, len)`：`Some(phase)` 按虚线模式描边，`None` 表示
+/// 闭合环首尾活动段融合形成的连续斜切拐角实线，确保零重叠绘制且不偏移顶边 `phase = 0.0`。
 fn clip_center_pieces_with_phase(
     pieces: &[CenterPiece],
     vis: Option<KurboRect>,
+    dash_on: f64,
     dash_period: f64,
     is_closed: bool,
-) -> Vec<(BezPath, f64, f64)> {
+) -> Vec<(BezPath, Option<f64>, f64)> {
     struct ClippedRun {
         path: BezPath,
         start_pt: (f64, f64),
@@ -884,7 +945,7 @@ fn clip_center_pieces_with_phase(
     for &piece in pieces {
         let len = piece.length();
         if !len.is_finite() {
-            return vec![(BezPath::new(), 0.0, f64::INFINITY)];
+            return vec![(BezPath::new(), Some(0.0), f64::INFINITY)];
         }
         match piece {
             CenterPiece::HLine { y, x0, x1 } => {
@@ -1067,22 +1128,49 @@ fn clip_center_pieces_with_phase(
                 let last = &runs[runs.len() - 1];
                 !last.clipped_end
                     && !first.clipped_start
+                    && first.phase <= 1e-6
                     && (last.end_pt.0 - first.start_pt.0).hypot(last.end_pt.1 - first.start_pt.1)
                         <= 1e-6
             };
             if can_wrap {
-                let first = runs.remove(0);
-                if let Some(last) = runs.last_mut() {
-                    append_run_tail(&mut last.path, &first.path);
-                    last.end_pt = first.end_pt;
-                    last.clipped_end = first.clipped_end;
-                    last.len += first.len;
+                // 对齐 `kurbo::dash` 的 `ClosePath` 语义：仅当周长末相位 `phi_end ∈ (0, dash_on)` 时，
+                // 尾段处于活动虚线内，需将尾段末 `phi_end` 与首段前 `dash_on` 拆出融合为一条实线拐角，
+                // 顶边余段自整周期起点 `dash_period` 起继续保持 `phase = 0.0`（零偏移、零重叠、零圆帽幽灵点）。
+                let phi_end = phase.rem_euclid(dash_period);
+                if dash_on > 2e-6 && phi_end > 1e-6 && phi_end < dash_on - 1e-6 {
+                    let first = runs.remove(0);
+                    let last = runs.pop().expect("runs had >= 2 items");
+                    let mut out: Vec<(BezPath, Option<f64>, f64)> = runs
+                        .into_iter()
+                        .map(|r| (r.path, Some(r.phase), r.len))
+                        .collect();
+                    let dash_off = (dash_period - dash_on).max(0.0);
+                    let d_tail = phi_end.min(last.len);
+                    let (_, tail_seg) =
+                        split_bezpath_at_arclen(&last.path, (last.len - d_tail).max(0.0));
+                    let body_end = last.len - phi_end - 0.5 * dash_off;
+                    if body_end > 1e-9 {
+                        let (last_body, _) = split_bezpath_at_arclen(&last.path, body_end);
+                        out.push((last_body, Some(last.phase), body_end));
+                    }
+                    let d_head = dash_on.min(first.len);
+                    let (head_seg, _) = split_bezpath_at_arclen(&first.path, d_head);
+                    let mut corner_dash = tail_seg;
+                    append_run_tail(&mut corner_dash, &head_seg);
+                    out.push((corner_dash, None, d_tail + d_head));
+                    if first.len > dash_period + 1e-9 {
+                        let (_, first_body) = split_bezpath_at_arclen(&first.path, dash_period);
+                        out.push((first_body, Some(0.0), first.len - dash_period));
+                    }
+                    return out;
                 }
             }
         }
     }
 
-    runs.into_iter().map(|r| (r.path, r.phase, r.len)).collect()
+    runs.into_iter()
+        .map(|r| (r.path, Some(r.phase), r.len))
+        .collect()
 }
 
 /// 构造统一四边（或塌缩单轴）虚线/点线中心线段序列（用于超大盒可见裁剪与塌缩 `outline` 降级）。

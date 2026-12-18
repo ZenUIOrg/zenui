@@ -436,8 +436,8 @@ fn paint_tiled_image_layer(
     }
     let tile_w = primary_tile.width();
     let tile_h = primary_tile.height();
-    let phys_tile_w = tile_w * paint_scale.axis_x();
-    let phys_tile_h = tile_h * paint_scale.axis_y();
+    let phys_tile_w = tile_w * paint_scale.perp_scale_x();
+    let phys_tile_h = tile_h * paint_scale.perp_scale_y();
     let seamless_x = matches!(
         repeat.x,
         BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
@@ -544,11 +544,20 @@ fn paint_tiled_image_layer(
                             }
                             return;
                         }
-                        if seamless_x && let Some(rep_grad) = fast.tile_repeat_gradient.as_deref() {
+                        if seamless_x
+                            && let Some((rep_grad, rep_xf)) = fast.tile_repeat_gradient.as_deref()
+                        {
+                            let rep_xf = *rep_xf;
                             if seamless_y {
                                 *tile_budget = tile_budget.saturating_sub(1);
+                                if rep_xf != Affine::IDENTITY {
+                                    target.set_paint_transform(rep_xf);
+                                }
                                 target.set_paint(rep_grad.clone());
                                 target.fill_rect(&cull_rect);
+                                if rep_xf != Affine::IDENTITY {
+                                    target.reset_paint_transform();
+                                }
                                 return;
                             }
                             let ys = tile_positions(
@@ -569,13 +578,22 @@ fn paint_tiled_image_layer(
                                 if dim {
                                     target.push_opacity_layer(ys.coverage);
                                 }
+                                if rep_xf != Affine::IDENTITY {
+                                    target.set_paint_transform(rep_xf);
+                                }
                                 target.set_paint(rep_grad.clone());
                                 target.fill_rect(&cull_rect);
+                                if rep_xf != Affine::IDENTITY {
+                                    target.reset_paint_transform();
+                                }
                                 if dim {
                                     target.pop_layer();
                                 }
                                 *tile_budget = tile_budget.saturating_sub(1);
                                 return;
+                            }
+                            if rep_xf != Affine::IDENTITY {
+                                target.set_paint_transform(rep_xf);
                             }
                             target.set_paint(rep_grad.clone());
                             for &(ty, th) in &ys.spans {
@@ -585,6 +603,9 @@ fn paint_tiled_image_layer(
                                     cull_rect.x1,
                                     ty + th,
                                 ));
+                            }
+                            if rep_xf != Affine::IDENTITY {
+                                target.reset_paint_transform();
                             }
                             *tile_budget = tile_budget.saturating_sub(ys.spans.len());
                             return;
@@ -624,11 +645,20 @@ fn paint_tiled_image_layer(
                             }
                             return;
                         }
-                        if seamless_y && let Some(rep_grad) = fast.tile_repeat_gradient.as_deref() {
+                        if seamless_y
+                            && let Some((rep_grad, rep_xf)) = fast.tile_repeat_gradient.as_deref()
+                        {
+                            let rep_xf = *rep_xf;
                             if seamless_x {
                                 *tile_budget = tile_budget.saturating_sub(1);
+                                if rep_xf != Affine::IDENTITY {
+                                    target.set_paint_transform(rep_xf);
+                                }
                                 target.set_paint(rep_grad.clone());
                                 target.fill_rect(&cull_rect);
+                                if rep_xf != Affine::IDENTITY {
+                                    target.reset_paint_transform();
+                                }
                                 return;
                             }
                             let xs = tile_positions(
@@ -649,13 +679,22 @@ fn paint_tiled_image_layer(
                                 if dim {
                                     target.push_opacity_layer(xs.coverage);
                                 }
+                                if rep_xf != Affine::IDENTITY {
+                                    target.set_paint_transform(rep_xf);
+                                }
                                 target.set_paint(rep_grad.clone());
                                 target.fill_rect(&cull_rect);
+                                if rep_xf != Affine::IDENTITY {
+                                    target.reset_paint_transform();
+                                }
                                 if dim {
                                     target.pop_layer();
                                 }
                                 *tile_budget = tile_budget.saturating_sub(1);
                                 return;
+                            }
+                            if rep_xf != Affine::IDENTITY {
+                                target.set_paint_transform(rep_xf);
                             }
                             target.set_paint(rep_grad.clone());
                             for &(tx, tw) in &xs.spans {
@@ -665,6 +704,9 @@ fn paint_tiled_image_layer(
                                     tx + tw,
                                     cull_rect.y1,
                                 ));
+                            }
+                            if rep_xf != Affine::IDENTITY {
+                                target.reset_paint_transform();
                             }
                             *tile_budget = tile_budget.saturating_sub(xs.spans.len());
                             return;
@@ -767,7 +809,7 @@ fn emit_gradient_tiles(
             let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
             let dx = tx - primary_tile.x0;
             let dy = ty - primary_tile.y0;
-            let tile_xf = if dx.abs() <= 1e-6 && dy.abs() <= 1e-6 {
+            let tile_xf = if dx == 0.0 && dy == 0.0 {
                 paint_transform
             } else {
                 Affine::translate((dx, dy)) * paint_transform
@@ -884,7 +926,11 @@ fn tile_positions(
         seamless: false,
         coverage: 1.0,
     };
-    if !tile_size.is_finite() || tile_size <= 1e-9 || cull_max <= cull_min {
+    if !tile_size.is_finite()
+        || tile_size <= 0.0
+        || cull_max <= cull_min
+        || !((cull_max - cull_min) / tile_size).is_finite()
+    {
         return empty;
     }
     match axis {
@@ -945,7 +991,7 @@ fn tile_positions(
             } else {
                 let gap = (origin_span - (n as f64) * tile_size) / ((n - 1) as f64);
                 let step = tile_size + gap;
-                let seamless = gap <= 1e-9;
+                let seamless = gap <= tile_size * 1e-9;
                 let k_first = ((cull_min - origin_min - tile_size) / step).floor() as i64 + 1;
                 let k_last = ((cull_max - origin_min) / step).ceil() as i64 - 1;
                 if k_last < k_first {
@@ -1043,5 +1089,20 @@ mod tests {
             budget2, 999,
             "truncated X + seamless Y must collapse to 1 rect"
         );
+
+        // Scale-invariant `tile_positions`: tiny logical tile `2^-20` under huge composed scale
+        // must still emit valid tiles instead of being discarded by `<= 1e-9` or `<= 1e-6`!
+        let tiny_sz = 2.0_f64.powi(-20);
+        let tiny_tiles = tile_positions(
+            0.0,
+            tiny_sz,
+            0.0,
+            5.0 * tiny_sz,
+            0.0,
+            5.0 * tiny_sz,
+            BackgroundRepeatAxis::Repeat,
+        );
+        assert_eq!(tiny_tiles.spans.len(), 5);
+        assert!(!tiny_tiles.truncated && tiny_tiles.seamless);
     }
 }

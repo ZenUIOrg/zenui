@@ -1,8 +1,10 @@
+use super::super::gradient_stops::project_nonlinear_stops_1d;
 use super::*;
-use vello_gpu::color::{Flags, Missing};
+use vello_gpu::color::{DynamicColor, Flags, Missing};
+use vello_gpu::peniko::ColorStop;
 use zenui_style::cascade::{
-    ColorRgba, FixedDeg, FixedPercent, FixedPx, GradientColorSpace, GradientHueDirection,
-    GradientStopColor, GradientStopPos, LengthPercentage, ObjectPositionVal,
+    BackgroundRepeatAxis, ColorRgba, FixedDeg, FixedPercent, FixedPx, GradientColorSpace,
+    GradientHueDirection, GradientStopColor, GradientStopPos, LengthPercentage, ObjectPositionVal,
 };
 
 fn solid_stop(rgba: [u8; 4], pct: f64) -> GradientStopItem {
@@ -103,26 +105,20 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
             hint_before: None,
         },
     ];
-    let tile = KurboRect::new(0.0, 0.0, 200.0, 0.1);
-    let BuiltGradient::Gradient { gradient, .. } = project_nonlinear_to_1d(
-        tile,
-        true,
-        true,
+    let (stops, _) = project_nonlinear_stops_1d(
         &entries,
         false,
         ColorSpaceTag::Oklab,
         HueDirection::Shorter,
-        PaintScale::IDENTITY,
-        || AlphaColor::<Srgb>::BLACK,
         &[0.5],
         false,
         false,
         1.0,
+        &[],
         |u| u,
-    ) else {
-        panic!("expected projected gradient");
-    };
-    let has_flag_discontinuity = gradient.stops.windows(2).any(|w| {
+    )
+    .expect("projected stops");
+    let has_flag_discontinuity = stops.windows(2).any(|w| {
         (w[0].offset - 0.5).abs() < 1e-4
             && (w[1].offset - w[0].offset).abs() <= 1e-6
             && w[0].color != w[1].color
@@ -130,8 +126,7 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
     });
     assert!(
         has_flag_discontinuity,
-        "expected preserved none-flag hard stop at 0.5, got {:?}",
-        gradient.stops
+        "expected preserved none-flag hard stop at 0.5, got {stops:?}"
     );
 
     // Pathological 2,000-stop repeating radial gradient cleanly collapses to solid average.
@@ -315,6 +310,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("col_v_nonrep");
     let top_rgb = match col_v_nonrep {
@@ -343,6 +339,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("col_v_rep");
     let rep_top_rgb = match col_v_rep {
@@ -447,6 +444,7 @@ fn r7_tiny_repeating_period_5k_radial_stripes_and_near_center_conic_precision() 
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("near_conic");
     let BuiltGradient::Gradient {
@@ -553,6 +551,7 @@ fn off_tile_radial_and_conic_centers_do_not_trigger_false_nyquist_collapse() {
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("conic");
     assert!(
@@ -579,6 +578,7 @@ fn off_tile_radial_and_conic_centers_do_not_trigger_false_nyquist_collapse() {
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("collinear");
     if let BuiltGradient::Gradient { gradient, .. } = collinear {
@@ -723,6 +723,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("huge_conic");
     assert!(
@@ -756,20 +757,27 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         "rotated 90deg x 1.5x physical period must equal 0.6px"
     );
 
-    // 3. Polar non-shorter non-starvation: Neon #2's exact 800-period hsl increasing repro &
-    //    Neon #1's 798-period oklch longer repro & extreme 1% hint must NEVER emit any adjacent step >= 180deg!
-    let assert_hue_forward = |stops: &[ColorStop], label: &str| {
+    // 3. Polar non-shorter non-starvation: convert stops to gradient's polar `cs` and assert signed modular hue direction!
+    let assert_hue_signed = |stops: &[ColorStop],
+                             cs: ColorSpaceTag,
+                             hue_idx: usize,
+                             expect_positive: &dyn Fn(f32) -> bool,
+                             label: &str| {
         for win in stops.windows(2) {
             if (win[1].offset - win[0].offset).abs() <= 1e-6 {
                 continue; // Period wrap hard stop
             }
-            let h0 = win[0].color.components[2];
-            let h1 = win[1].color.components[2];
-            let dh = (h1 - h0).rem_euclid(360.0);
-            let step = dh.min(360.0 - dh);
+            let h0 = win[0].color.convert(cs).components[hue_idx];
+            let h1 = win[1].color.convert(cs).components[hue_idx];
+            let mid_u = 0.5 * (win[0].offset + win[1].offset);
+            let fwd = if expect_positive(mid_u) {
+                (h1 - h0).rem_euclid(360.0)
+            } else {
+                (h0 - h1).rem_euclid(360.0)
+            };
             assert!(
-                step < 179.0,
-                "{label}: adjacent stop pair reversed/ambiguous hue step {step}deg ({h0} -> {h1}) at u={}..{}",
+                fwd < 179.0 || fwd > 359.5,
+                "{label}: reversed/ambiguous signed hue step {fwd}deg ({h0} -> {h1}) at u={}..{}",
                 win[0].offset,
                 win[1].offset
             );
@@ -800,7 +808,13 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
     .expect("neon2_hsl");
     if let BuiltGradient::Gradient { gradient, .. } = neon2_hsl {
         assert!(gradient.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
-        assert_hue_forward(&gradient.stops, "neon2_hsl_increasing");
+        assert_hue_signed(
+            &gradient.stops,
+            ColorSpaceTag::Hsl,
+            0,
+            &|_| true,
+            "neon2_hsl_increasing",
+        );
     }
 
     let hint_1pct = build_radial(
@@ -832,7 +846,14 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
     else {
         panic!("expected projected gradient for 1% hint oklch longer");
     };
-    assert_hue_forward(&hint_grad.stops, "hint_1pct_oklch_longer");
+    // Center at u = 0.5: left half decreases t (decreasing hue), right half increases t (increasing hue).
+    assert_hue_signed(
+        &hint_grad.stops,
+        ColorSpaceTag::Oklch,
+        2,
+        &|u| u >= 0.5,
+        "hint_1pct_oklch_longer",
+    );
 
     // 4. Adversarial conic dead-iteration DoS (Neon #2's exact 33M px, at 100% 49.99%, 1000 stops, 0.0002%):
     //    must complete almost instantaneously (< 50ms) and return valid bounded BuiltGradient.
@@ -864,6 +885,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("adv_conic");
     let elapsed = t0.elapsed();
@@ -874,4 +896,392 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
     if let BuiltGradient::Gradient { gradient, .. } = adv_conic {
         assert!(gradient.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
     }
+}
+
+#[test]
+fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_unwrapping() {
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+    let repeat_y_only = BackgroundRepeatLayer {
+        x: BackgroundRepeatAxis::NoRepeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+
+    // 1. Cluster A: Composed scale(4e6) on tiny logical repeating linear (period_log = 2e-6, phys = 8px)
+    //    must stay Gradient with O(1) rescaled endpoints + compensating paint_transform!
+    let scale_4m = PaintScale::uniform(4_000_000.0);
+    let tiny_rep_lin = build_linear(
+        true,
+        LinearGradientDirection::ToRight,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 0.0001),
+            solid_stop([255, 0, 0, 255], 0.0002),
+        ],
+        KurboRect::new(0.0, 0.0, 1.0, 1.0),
+        repeat_both,
+        1.0,
+        scale_4m,
+        None,
+    )
+    .expect("tiny_rep_lin");
+    let BuiltGradient::Gradient {
+        gradient: trl_g,
+        paint_transform: trl_xf,
+        ..
+    } = tiny_rep_lin
+    else {
+        panic!("8px physical repeating linear under scale(4e6) must NOT collapse to Solid");
+    };
+    let GradientKind::Linear(trl_pos) = trl_g.kind else {
+        panic!("expected linear");
+    };
+    let seg_len = (trl_pos.end.x - trl_pos.start.x).hypot(trl_pos.end.y - trl_pos.start.y);
+    assert!(
+        (seg_len - 1.0).abs() < 1e-4 && trl_xf != Affine::IDENTITY,
+        "tiny logical linear must rescale to unit length + paint_transform, got len={seg_len} xf={trl_xf:?}"
+    );
+
+    // 1b. Cluster A: Tiny logical ellipse (rx=1e-4, ry=2e-4 under scale(4e6) -> 400x800px) stays elliptical + rescaled!
+    let tiny_ell = build_radial(
+        false,
+        RadialShape::Ellipse,
+        RadialSize::EllipseRadii(
+            LengthPercentage::Percent(FixedPercent::from_f64_percent(0.0001)),
+            LengthPercentage::Percent(FixedPercent::from_f64_percent(0.0002)),
+        ),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        repeat_both,
+        1.0,
+        scale_4m,
+    )
+    .expect("tiny_ell");
+    let BuiltGradient::Gradient {
+        gradient: te_g,
+        paint_transform: te_xf,
+        ..
+    } = tiny_ell
+    else {
+        panic!("400x800px physical ellipse under scale(4e6) must stay Gradient");
+    };
+    let GradientKind::Radial(te_pos) = te_g.kind else {
+        panic!("expected radial");
+    };
+    let [a, _, _, d, _, _] = te_xf.as_coeffs();
+    assert!(
+        (te_pos.end_radius - 1.0).abs() < 1e-4 && (d / a - 2.0).abs() < 1e-3,
+        "tiny logical ellipse must preserve 1:2 aspect ratio & O(1) radius, got pos={te_pos:?} xf={te_xf:?}"
+    );
+
+    // 1c. Cluster A: Anisotropic scale(100, 1) on 0.2x20 repeating conic (0.2deg) stays Gradient!
+    let aniso_conic = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([0, 0, 255, 255], 0.2),
+        ],
+        KurboRect::new(0.0, 0.0, 0.2, 20.0),
+        repeat_both,
+        1.0,
+        PaintScale::from_affine(Affine::scale_non_uniform(100.0, 1.0)),
+        None,
+    )
+    .expect("aniso_conic");
+    assert!(
+        matches!(aniso_conic, BuiltGradient::Gradient { .. }),
+        "scale(100, 1) repeating conic with 3.5px physical stripes must NOT collapse to Solid"
+    );
+
+    // 1d. Cluster A: Far-center tiny angle_span repeating conic (`0.005deg`..`0.0014%` -> span = 1.11e-7 turn,
+    //     angle_span = 6.98e-7 rad <= 1.1e-6, physical arc period = 6.98px) lowers to linear Gradient!
+    let far_tiny_sweep = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(0.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(10_000_000.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.005),
+            solid_stop([0, 0, 255, 255], 0.0014),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("far_tiny_sweep");
+    assert!(
+        matches!(
+            far_tiny_sweep,
+            BuiltGradient::Gradient { ref gradient, .. } if matches!(gradient.kind, GradientKind::Linear(_))
+        ),
+        "far-center repeating conic with angle_span <= 1.1e-6 must lower to linear Gradient"
+    );
+
+    // 2. Cluster C: Non-repeating radial trailing hard stop at last_t = 1.0 (and > 1.0) extends hi = last_t * 256/255!
+    for last_pct in [100.0_f64, 150.0] {
+        let built_pad = build_radial(
+            false,
+            RadialShape::Circle,
+            RadialSize::Extent(RadialExtent::ClosestSide),
+            ObjectPositionVal::CENTER,
+            GradientColorInterpolation::default(),
+            &[
+                solid_stop([255, 0, 0, 255], 0.0),
+                solid_stop([255, 0, 0, 255], last_pct),
+                solid_stop([0, 0, 255, 255], last_pct),
+            ],
+            KurboRect::new(0.0, 0.0, 200.0, 200.0),
+            repeat_both,
+            1.0,
+            PaintScale::IDENTITY,
+        )
+        .expect("radial trailing pad");
+        let BuiltGradient::Gradient { gradient, .. } = built_pad else {
+            panic!("expected radial gradient");
+        };
+        let GradientKind::Radial(pos) = gradient.kind else {
+            panic!("expected radial");
+        };
+        let expected_r = (last_pct * (256.0 / 255.0)) as f32;
+        assert!(
+            (pos.end_radius - expected_r).abs() < 1e-2,
+            "trailing hard stop at {last_pct}% must pad end_radius to {expected_r}, got {}",
+            pos.end_radius
+        );
+        let n = gradient.stops.len();
+        assert!(n >= 3);
+        let penult = gradient.stops[n - 2];
+        let last_s = gradient.stops[n - 1];
+        assert!(
+            (penult.offset - 255.0 / 256.0).abs() < 1e-5
+                && last_s.offset == 1.0
+                && last_s.color.to_alpha_color::<Srgb>().components[2] > 0.99,
+            "trailing LUT pad must reserve [255/256, 1.0] in pure blue, got penult={penult:?} last={last_s:?}"
+        );
+    }
+
+    // 2b. Cluster C: Diagonal 45deg repeating linear on 33M x 40 anchored at viewport keeps BOTH x & y near anchor!
+    let diag_33m = build_linear(
+        true,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(45.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 20.0),
+        ],
+        KurboRect::new(0.0, 0.0, 33_554_432.0, 40.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 800.0, 40.0)),
+    )
+    .expect("diag_33m");
+    let BuiltGradient::Gradient {
+        gradient: d33_g, ..
+    } = diag_33m
+    else {
+        panic!("expected diagonal repeating linear");
+    };
+    let GradientKind::Linear(d33_pos) = d33_g.kind else {
+        panic!("expected linear");
+    };
+    assert!(
+        (d33_pos.start.x - 400.0).abs() <= 21.0 && (d33_pos.start.y - 20.0).abs() <= 21.0,
+        "diagonal repeating linear anchor must project orthogonally near (400, 20), got {:?}",
+        d33_pos.start
+    );
+
+    // 3. Cluster D.1: Thin ellipse `ellipse 100px 0.1px at center, red, blue` on 100x0.1 averages minor axis
+    //    to ~75% red / 25% blue at center u=0.5 (NOT midline 100% red!).
+    let thin_ell = build_radial(
+        false,
+        RadialShape::Ellipse,
+        RadialSize::EllipseRadii(
+            LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+            LengthPercentage::Px(FixedPx::from_f64_px(0.1)),
+        ),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 0.1),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+    )
+    .expect("thin_ell");
+    let BuiltGradient::Gradient {
+        gradient: te1_g, ..
+    } = thin_ell
+    else {
+        panic!("expected minor-averaged 1D gradient for thin ellipse");
+    };
+    let mid_stop = te1_g
+        .stops
+        .iter()
+        .min_by(|a, b| (a.offset - 0.5).abs().total_cmp(&(b.offset - 0.5).abs()))
+        .unwrap();
+    let mid_c = mid_stop.color.to_alpha_color::<Srgb>().components;
+    assert!(
+        (mid_c[0] - 0.75).abs() < 0.05 && (mid_c[2] - 0.25).abs() < 0.05,
+        "thin ellipse minor-axis average at u=0.5 expected ~75% red / 25% blue, got {mid_c:?}"
+    );
+
+    // 4. Cluster D.2: 4.1 Ultra Fast #2 #3 `repeating-conic-gradient(from 0deg at 50% 0%, red 0deg, blue 0.72deg)`
+    //    on 100x0.1 must stay Gradient (NOT collapse by harmonic-mean period!).
+    let uf2_conic = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+            y: LengthPercentage::Percent(FixedPercent::ZERO),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([0, 0, 255, 255], 0.72),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 0.1),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("uf2_conic");
+    assert!(
+        matches!(uf2_conic, BuiltGradient::Gradient { .. }),
+        "repeating conic with visible outer stripes must NOT collapse by harmonic mean"
+    );
+
+    // 5. Cluster D.3: Non-repeating 420-stop `oklch longer hue` radial falls back to rectangular `Oklab`
+    //    with zero reversed hue!
+    let mut stops_420 = Vec::with_capacity(420);
+    let palette = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+    for i in 0..420 {
+        stops_420.push(solid_stop(palette[i % 3], (i as f64 / 419.0) * 100.0));
+    }
+    let rad_420 = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(50.0)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation {
+            color_space: GradientColorSpace::Oklch,
+            hue_direction: GradientHueDirection::Longer,
+        },
+        &stops_420,
+        KurboRect::new(0.0, 0.0, 100.0, 0.1),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+    )
+    .expect("rad_420");
+    let BuiltGradient::Gradient {
+        gradient: r420_g, ..
+    } = rad_420
+    else {
+        panic!("expected Oklab fallback gradient");
+    };
+    assert_eq!(
+        r420_g.interpolation_cs,
+        ColorSpaceTag::Oklab,
+        "overflowing non-repeating polar non-shorter gradient must emit rectangular Oklab"
+    );
+    assert_eq!(r420_g.stops.first().unwrap().offset, 0.0);
+    assert_eq!(r420_g.stops.last().unwrap().offset, 1.0);
+
+    // 6. Cluster D.4 (Neon #1 #2): `repeating-conic-gradient(from 0deg at 0% 50.1%, red 0deg, blue 90deg)`
+    //    on 1000x0.1 stays pure blue across u in [0.19, 1.0] (NO 1e-7 sawtooth wrap to red!).
+    let neon1_conic = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::ZERO),
+            y: LengthPercentage::Percent(FixedPercent::from_f64_percent(50.1)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([0, 0, 255, 255], 90.0),
+        ],
+        KurboRect::new(0.0, 0.0, 1000.0, 0.1),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("neon1_conic");
+    let BuiltGradient::Gradient { gradient: n1_g, .. } = neon1_conic else {
+        panic!("expected projected conic");
+    };
+    for st in n1_g.stops.iter().filter(|s| s.offset >= 0.19) {
+        let c = st.color.to_alpha_color::<Srgb>().components;
+        assert!(
+            c[2] > 0.99 && c[0] < 0.01,
+            "u >= 0.19 must stay pure blue (no 1e-7 false period wrap to red), got {c:?} at u={}",
+            st.offset
+        );
+    }
+
+    // 7. Cluster D.4 (4.1 Ultra Fast #1 #1): `circle 3px at -28193828px 50%` with lime|blue hard stop at 28203328px
+    //    on 19000x0.4 repeat-y preserves sharp lime->blue hard stop at u = 0.5!
+    let uf1_rad = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(3.0)),
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-28_193_828.0)),
+            y: LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 255, 0, 255], 28_203_328.0),
+            px_stop([0, 0, 255, 255], 28_203_328.0),
+        ],
+        KurboRect::new(-9200.0, 0.0, 9800.0, 0.4),
+        repeat_y_only,
+        1.0,
+        PaintScale::IDENTITY,
+    )
+    .expect("uf1_rad");
+    let BuiltGradient::Gradient {
+        gradient: uf1_g, ..
+    } = uf1_rad
+    else {
+        panic!("expected projected radial");
+    };
+    let has_hard_lime_blue = uf1_g.stops.windows(2).any(|w| {
+        let c0 = w[0].color.to_alpha_color::<Srgb>().components;
+        let c1 = w[1].color.to_alpha_color::<Srgb>().components;
+        (w[0].offset - 0.5).abs() < 1e-4
+            && (w[1].offset - 0.5).abs() < 1e-4
+            && c0[1] > 0.95
+            && c1[2] > 0.95
+    });
+    assert!(
+        has_hard_lime_blue,
+        "huge normalized radial stop P=9.4e6 must emit crisp lime|blue hard stop at u=0.5"
+    );
 }

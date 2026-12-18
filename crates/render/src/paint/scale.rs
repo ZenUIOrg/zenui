@@ -1,0 +1,263 @@
+//! 逻辑坐标到物理像素的精确 2×2 微分几何缩放度量。
+//!
+//! 供渐变、边框与文本装饰线统一按物理像素执行 Nyquist 分辨极限与条纹垂直间距判断：
+//! 对任意可逆 2×2 线性矩阵 $M$ 与标量场 $t(p)$，相邻周期的精确物理垂直间距为
+//! $\lambda_{\text{phys}}(p) = \text{span} \cdot |\det M| / \|M(J \nabla t(p))\|$，
+//! 对旋转、各向异性缩放与极端斜切变换均严格成立。
+
+use vello_gpu::kurbo::{Affine, Rect as KurboRect};
+
+/// 逻辑坐标到物理像素的 2×2 线性缩放度量（来自 `item_transform = window_scale * item.transform`）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PaintScale {
+    lin: [f64; 4],
+}
+
+impl PaintScale {
+    #[cfg(test)]
+    pub(super) const IDENTITY: Self = Self {
+        lin: [1.0, 0.0, 0.0, 1.0],
+    };
+
+    #[cfg(test)]
+    pub(super) const fn uniform(s: f64) -> Self {
+        Self {
+            lin: [s, 0.0, 0.0, s],
+        }
+    }
+
+    pub(super) fn from_affine(xf: Affine) -> Self {
+        let [a, b, c, d, _, _] = xf.as_coeffs();
+        Self { lin: [a, b, c, d] }
+    }
+
+    pub(super) fn vec_len(self, vx: f64, vy: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        (a * vx + c * vy).hypot(b * vx + d * vy)
+    }
+
+    /// 逻辑 `+X` 切向单位向量映射后的物理像素长度 `||M(1, 0)||`（用于 1D 沿边虚线/装饰线）。
+    pub(super) fn axis_x(self) -> f64 {
+        self.lin[0].hypot(self.lin[1])
+    }
+
+    /// 逻辑 `+Y` 切向单位向量映射后的物理像素长度 `||M(0, 1)||`（用于 1D 沿边虚线）。
+    pub(super) fn axis_y(self) -> f64 {
+        self.lin[2].hypot(self.lin[3])
+    }
+
+    /// 逻辑 `X` 方向等值线（切向 `(0, 1)`）在物理像素下的精确垂直间距缩放 `|det M| / ||M(0, 1)||`。
+    ///
+    /// 正交缩放/旋转下等价于 `axis_x()`；斜切下给出真实瓦片列/垂直条纹的 Nyquist 垂直间距。
+    pub(super) fn perp_scale_x(self) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let det = (a * d - b * c).abs();
+        let ay = self.axis_y();
+        if det > 0.0 && ay > 0.0 && det.is_finite() && ay.is_finite() {
+            det / ay
+        } else {
+            0.0
+        }
+    }
+
+    /// 逻辑 `Y` 方向等值线（切向 `(1, 0)`）在物理像素下的精确垂直间距缩放 `|det M| / ||M(1, 0)||`。
+    ///
+    /// 正交缩放/旋转下等价于 `axis_y()`；斜切下给出真实瓦片行/水平条纹的 Nyquist 垂直间距。
+    pub(super) fn perp_scale_y(self) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let det = (a * d - b * c).abs();
+        let ax = self.axis_x();
+        if det > 0.0 && ax > 0.0 && det.is_finite() && ax.is_finite() {
+            det / ax
+        } else {
+            0.0
+        }
+    }
+
+    /// 2×2 线性矩阵精确最大奇异值 `σ_max`（对旋转、缩放与斜切均精确）。
+    pub(super) fn max_scale(self) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let p = a * a + b * b + c * c + d * d;
+        let q = (a * d - b * c).abs();
+        0.5 * ((p + 2.0 * q).max(0.0).sqrt() + (p - 2.0 * q).max(0.0).sqrt())
+    }
+
+    /// 逻辑单位法向 `(dx, dy)`、逻辑周期 `period_log` 的条纹在物理像素下的精确垂直间距。
+    pub(super) fn linear_period_phys(self, dx: f64, dy: f64, period_log: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let det = (a * d - b * c).abs();
+        let tangent_len = self.vec_len(-dy, dx);
+        let max_s = self.max_scale();
+        if tangent_len > 1e-12 * max_s && det.is_finite() {
+            period_log * (det / tangent_len)
+        } else if det == 0.0 {
+            0.0
+        } else {
+            period_log * self.vec_len(dx, dy)
+        }
+    }
+
+    /// 椭圆半轴 `(rx, ry)` 在物理像素下的最大半轴长 `σ_max(M · diag(rx, ry))`。
+    pub(super) fn ellipse_max_radius_phys(self, rx: f64, ry: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        Self {
+            lin: [a * rx, b * rx, c * ry, d * ry],
+        }
+        .max_scale()
+    }
+
+    /// 圆锥中心 `(cx, cy)` 在 `tile` 上的精确最大物理等效半径
+    /// `max_{p in tile} |det M| · ||p - c||^2 / ||M(p - c)||`。
+    ///
+    /// 乘以 `2π · span` 即为任意各向异性缩放/斜切下 `tile` 内圆锥条纹的最大精确物理垂直间距；
+    /// 因函数沿径向严格递增，最大值必在矩形四条边上取得，且每条边上至多存在一个内部极大值点（唯一三次方程下穿根）。
+    pub(super) fn conic_max_radius_phys(self, tile: KurboRect, cx: f64, cy: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let det = (a * d - b * c).abs();
+        if !det.is_finite() || det <= 0.0 {
+            return 0.0;
+        }
+        let eval_f = |vx: f64, vy: f64| -> f64 {
+            let r = vx.hypot(vy);
+            let mv = self.vec_len(vx, vy);
+            if r > 0.0 && mv > 0.0 && r.is_finite() && mv.is_finite() {
+                det * r * (r / mv)
+            } else {
+                0.0
+            }
+        };
+        let edges = [
+            ((tile.x0, tile.y0), (tile.x1, tile.y0)),
+            ((tile.x1, tile.y0), (tile.x1, tile.y1)),
+            ((tile.x1, tile.y1), (tile.x0, tile.y1)),
+            ((tile.x0, tile.y1), (tile.x0, tile.y0)),
+        ];
+        let mut best = 0.0_f64;
+        for (p0, p1) in edges {
+            let v0x = p0.0 - cx;
+            let v0y = p0.1 - cy;
+            let dvx = p1.0 - p0.0;
+            let dvy = p1.1 - p0.1;
+            best = best.max(eval_f(v0x, v0y));
+            best = best.max(eval_f(p1.0 - cx, p1.1 - cy));
+
+            // 归一化向量消除极大/极小尺度下的四次方溢出或下溢。
+            let sv = v0x.abs().max(v0y.abs()).max(dvx.abs()).max(dvy.abs());
+            if !sv.is_finite() || sv <= 0.0 {
+                continue;
+            }
+            let (nv0x, nv0y, ndvx, ndvy) = (v0x / sv, v0y / sv, dvx / sv, dvy / sv);
+            let u0x = a * nv0x + c * nv0y;
+            let u0y = b * nv0x + d * nv0y;
+            let dux = a * ndvx + c * ndvy;
+            let duy = b * ndvx + d * ndvy;
+            let su = u0x.abs().max(u0y.abs()).max(dux.abs()).max(duy.abs());
+            if !su.is_finite() || su <= 0.0 {
+                continue;
+            }
+            let (nu0x, nu0y, ndux, nduy) = (u0x / su, u0y / su, dux / su, duy / su);
+
+            let a1 = ndvx * ndvx + ndvy * ndvy;
+            let b1 = 2.0 * (nv0x * ndvx + nv0y * ndvy);
+            let c1 = nv0x * nv0x + nv0y * nv0y;
+            let a2 = ndux * ndux + nduy * nduy;
+            let b2 = 2.0 * (nu0x * ndux + nu0y * nduy);
+            let c2 = nu0x * nu0x + nu0y * nu0y;
+            if a1 <= 0.0 || a2 <= 0.0 {
+                continue;
+            }
+            let k3 = 2.0 * a1 * a2;
+            let k2 = 3.0 * a1 * b2;
+            let k1 = 4.0 * a1 * c2 + b1 * b2 - 2.0 * c1 * a2;
+            let k0 = 2.0 * b1 * c2 - c1 * b2;
+
+            // `P'(s) = 3 k3 s^2 + 2 k2 s + k1`；仅在两实根 `[r1, r2]` 之间 `P` 严格单调递减，
+            // 故 `f(s)` 最多存在一个内部极大值点，且必为 `P` 在 `[lo, hi]` 内的唯一零点。
+            let qa = 3.0 * k3;
+            let qb = 2.0 * k2;
+            let disc = qb * qb - 4.0 * qa * k1;
+            if !disc.is_finite() || disc <= 0.0 {
+                continue;
+            }
+            let sqrt_d = disc.sqrt();
+            let r1 = (-qb - sqrt_d) / (2.0 * qa);
+            let r2 = (-qb + sqrt_d) / (2.0 * qa);
+            let lo = r1.min(r2).max(0.0);
+            let hi = r1.max(r2).min(1.0);
+            if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                continue;
+            }
+            let eval_p = |s: f64| ((k3 * s + k2) * s + k1) * s + k0;
+            if eval_p(lo) > 0.0 && eval_p(hi) < 0.0 {
+                let mut l = lo;
+                let mut r = hi;
+                for _ in 0..40 {
+                    let m = 0.5 * (l + r);
+                    if eval_p(m) > 0.0 {
+                        l = m;
+                    } else {
+                        r = m;
+                    }
+                }
+                let s_opt = 0.5 * (l + r);
+                best = best.max(eval_f(v0x + s_opt * dvx, v0y + s_opt * dvy));
+            }
+        }
+        best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conic_max_radius_phys_handles_anisotropy_and_skew_exactly() {
+        // R9 4.1 Ultra Fast #2 #2：`scale(100, 1)` 上 `0.2×20` 居中圆锥的精确最大等效半径为 1000.0。
+        let tile = KurboRect::new(0.0, 0.0, 0.2, 20.0);
+        let scale = PaintScale::from_affine(Affine::scale_non_uniform(100.0, 1.0));
+        let r_max = scale.conic_max_radius_phys(tile, 0.1, 10.0);
+        assert!(
+            (r_max - 1000.0).abs() < 1e-6,
+            "anisotropic scale(100, 1) conic max radius should be 1000.0, got {r_max}"
+        );
+
+        // 居中极端斜切 `skewX(1000)`：左右边中点取极值 `500.0`。
+        let unit = KurboRect::new(0.0, 0.0, 1.0, 1.0);
+        let skew = PaintScale::from_affine(Affine::new([1.0, 0.0, 1000.0, 1.0, 0.0, 0.0]));
+        let r_skew_center = skew.conic_max_radius_phys(unit, 0.5, 0.5);
+        assert!(
+            (r_skew_center - 500.0).abs() < 1e-3,
+            "centered skewX(1000) conic max radius should be ~500.0, got {r_skew_center}"
+        );
+
+        // 远偏心 `skewX(1000)` 在 `[10, 11] × [0, 1]`、圆心 `(0, 0)`：无虚假 1000× 虚高，精确为 `11.0`。
+        let off = KurboRect::new(10.0, 0.0, 11.0, 1.0);
+        let r_skew_off = skew.conic_max_radius_phys(off, 0.0, 0.0);
+        assert!(
+            (r_skew_off - 11.0).abs() < 1e-6,
+            "off-center skewX(1000) conic max radius should be 11.0, got {r_skew_off}"
+        );
+
+        // 退化奇异矩阵返回 0.0。
+        let singular = PaintScale::from_affine(Affine::scale_non_uniform(10.0, 0.0));
+        assert_eq!(singular.conic_max_radius_phys(tile, 0.1, 10.0), 0.0);
+    }
+
+    #[test]
+    fn perp_scale_matches_orthogonal_and_tracks_skew_normal_spacing() {
+        let ortho = PaintScale::from_affine(Affine::scale_non_uniform(3.0, 5.0));
+        assert!((ortho.perp_scale_x() - 3.0).abs() < 1e-12);
+        assert!((ortho.perp_scale_y() - 5.0).abs() < 1e-12);
+
+        // `skewX(89deg)`：`axis_y ≈ 57.3`，但垂直于 `X` 轴网格线的真实间距仅为 `1 / 57.3 ≈ 0.01745`。
+        let k = 89.0_f64.to_radians().tan();
+        let skewed = PaintScale::from_affine(Affine::new([1.0, 0.0, k, 1.0, 0.0, 0.0]));
+        assert!(
+            (skewed.perp_scale_x() - 1.0 / (1.0 + k * k).sqrt()).abs() < 1e-12,
+            "skewed perp_scale_x = {}",
+            skewed.perp_scale_x()
+        );
+        assert!((skewed.perp_scale_y() - 1.0).abs() < 1e-12);
+    }
+}

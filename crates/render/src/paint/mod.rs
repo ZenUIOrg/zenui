@@ -9,8 +9,10 @@ mod border;
 mod gradient;
 mod gradient_avg;
 mod gradient_build;
+mod gradient_project;
 mod gradient_stops;
 mod records;
+mod scale;
 mod scrollbar;
 mod shadow;
 mod shape;
@@ -41,89 +43,9 @@ use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
 pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
+use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 use self::shape::{CornerRadii, append_path, build_rounded_rect_path};
-
-/// 逻辑坐标到物理像素的 2×2 线性缩放度量（来自 `item_transform = window_scale * item.transform`），
-/// 供渐变、边框与文本装饰线统一按物理像素执行 Nyquist 分辨极限判断。
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PaintScale {
-    lin: [f64; 4],
-}
-
-impl PaintScale {
-    #[cfg(test)]
-    pub(super) const IDENTITY: Self = Self {
-        lin: [1.0, 0.0, 0.0, 1.0],
-    };
-
-    #[cfg(test)]
-    pub(super) const fn uniform(s: f64) -> Self {
-        Self {
-            lin: [s, 0.0, 0.0, s],
-        }
-    }
-
-    pub(super) fn from_affine(xf: Affine) -> Self {
-        let [a, b, c, d, _, _] = xf.as_coeffs();
-        Self { lin: [a, b, c, d] }
-    }
-
-    pub(super) fn vec_len(self, vx: f64, vy: f64) -> f64 {
-        let [a, b, c, d] = self.lin;
-        (a * vx + c * vy).hypot(b * vx + d * vy)
-    }
-
-    pub(super) fn axis_x(self) -> f64 {
-        self.lin[0].hypot(self.lin[1])
-    }
-
-    pub(super) fn axis_y(self) -> f64 {
-        self.lin[2].hypot(self.lin[3])
-    }
-
-    /// 2×2 线性矩阵精确最大奇异值 `σ_max`（对旋转、缩放与斜切均精确）。
-    pub(super) fn max_scale(self) -> f64 {
-        let [a, b, c, d] = self.lin;
-        let p = a * a + b * b + c * c + d * d;
-        let q = (a * d - b * c).abs();
-        0.5 * ((p + 2.0 * q).max(0.0).sqrt() + (p - 2.0 * q).max(0.0).sqrt())
-    }
-
-    /// 逻辑单位法向 `(dx, dy)`、逻辑周期 `period_log` 的条纹在物理像素下的精确垂直间距。
-    pub(super) fn linear_period_phys(self, dx: f64, dy: f64, period_log: f64) -> f64 {
-        let [a, b, c, d] = self.lin;
-        let det = (a * d - b * c).abs();
-        let tangent_len = self.vec_len(-dy, dx);
-        if tangent_len > 1e-12 {
-            period_log * (det / tangent_len)
-        } else {
-            period_log * self.vec_len(dx, dy)
-        }
-    }
-
-    /// 椭圆半轴 `(rx, ry)` 在物理像素下的最大半轴长 `σ_max(M · diag(rx, ry))`。
-    pub(super) fn ellipse_max_radius_phys(self, rx: f64, ry: f64) -> f64 {
-        let [a, b, c, d] = self.lin;
-        Self {
-            lin: [a * rx, b * rx, c * ry, d * ry],
-        }
-        .max_scale()
-    }
-
-    /// 圆锥中心 `(cx, cy)` 到 `tile` 四角的最大物理像素距离。
-    pub(super) fn conic_max_radius_phys(self, tile: KurboRect, cx: f64, cy: f64) -> f64 {
-        [
-            (tile.x0 - cx, tile.y0 - cy),
-            (tile.x1 - cx, tile.y0 - cy),
-            (tile.x0 - cx, tile.y1 - cy),
-            (tile.x1 - cx, tile.y1 - cy),
-        ]
-        .into_iter()
-        .map(|(dx, dy)| self.vec_len(dx, dy))
-        .fold(0.0_f64, f64::max)
-    }
-}
 
 /// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
 ///
@@ -844,11 +766,8 @@ fn paint_text_decoration(
             let (pattern, period, duty, cap) = if style == TextDecorationStyleVal::Dashed {
                 ([h * 3.0, h * 2.0], h * 5.0, 0.6_f32, Cap::Butt)
             } else {
-                let gap = (h * 2.0).max(2.0);
-                let period = 0.01 + gap;
-                let duty =
-                    ((0.01 + std::f64::consts::FRAC_PI_4 * h) / period).clamp(0.0, 1.0) as f32;
-                ([0.01, gap], period, duty, Cap::Round)
+                let (pattern, period, duty) = border::dotted_stroke_params(h);
+                (pattern, period, duty, Cap::Round)
             };
             if !period.is_finite()
                 || !scale_x.is_finite()

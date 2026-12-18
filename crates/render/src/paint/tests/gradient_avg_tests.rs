@@ -418,13 +418,8 @@ fn line_1d_du_weighted_fallbacks_match_dense_u_integration() {
             hint_before: None,
         },
     ];
-    // Center at (50, 0) -> y_mid = 0.05 -> left side (x<50) has angle ~270deg (t~0.75 -> blue),
-    // right side (x>50) has angle ~90deg (t~0.25 -> red); off-center cx=10 gives 10% blue / 90% red!
-    let dx0: f64 = 0.0 - 10.0;
-    let dy0: f64 = 0.05 - 0.0;
-    let dx1: f64 = 100.0 - 10.0;
-    let dy1: f64 = 0.05 - 0.0;
-    let dt_turn = (dx0 * dy1 - dy0 * dx1).atan2(dx0 * dx1 + dy0 * dy1) / (2.0 * PI);
+    // Center at (10, 0) -> y_mid = 0.05 -> left side (x<10) has angle ~270deg (t~0.75 -> blue),
+    // right side (x>10) has angle ~90deg (t~0.25 -> red); off-center cx=10 gives 10% blue / 90% red!
     let conic_1d = average_conic_line_1d(
         &conic_entries,
         false,
@@ -433,7 +428,6 @@ fn line_1d_du_weighted_fallbacks_match_dense_u_integration() {
         10.0,
         0.0,
         0.0,
-        dt_turn,
         ColorSpaceTag::Srgb,
         HueDirection::Shorter,
     );
@@ -446,4 +440,149 @@ fn line_1d_du_weighted_fallbacks_match_dense_u_integration() {
 
     // Ensure no unused warning on Missing/Flags when validating wide-gamut entries.
     let _ = (Flags::from_missing(Missing::EMPTY), Missing::EMPTY);
+}
+
+#[test]
+fn far_center_tiny_tiles_polar_longer_and_missing_hints_average_accurately() {
+    // 1. Step 5 #1 #1 & Neon #2 #3: Far-center tiny conic tile (`at 33554432px 50%`, `1e-6 x 1e-6`)
+    //    subtends ~3e-14 turns -> must return opaque ~25% red / 75% blue (NOT transparent!).
+    let red_blue = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        },
+    ];
+    let tiny_conic_tile = KurboRect::new(0.0, 0.0, 1e-6, 1e-6);
+    let far_tiny_conic = average_conic_tile_2d(
+        &red_blue,
+        false,
+        tiny_conic_tile,
+        33_554_432.0,
+        0.5e-6,
+        0.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        far_tiny_conic.components[3] > 0.99
+            && (far_tiny_conic.components[0] - 0.25).abs() < 0.02
+            && (far_tiny_conic.components[2] - 0.75).abs() < 0.02,
+        "far-center tiny conic tile must return opaque ~25% red / 75% blue, got {:?}",
+        far_tiny_conic.components
+    );
+
+    // 2. Far-center tiny radial tile where `t_max == t_min` due to f64 ULP -> opaque exact color!
+    let far_tiny_rad = average_radial_tile_2d(
+        &red_blue,
+        false,
+        KurboRect::new(0.0, 0.0, 1e-9, 1e-9),
+        -1e8,
+        -1e8,
+        1.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        far_tiny_rad.components[3] > 0.99 && far_tiny_rad.components[2] > 0.99,
+        "far-center tiny radial tile must stay opaque blue (NOT transparent), got {:?}",
+        far_tiny_rad.components
+    );
+
+    // 3. Neon #1 #1 & Neon #2 #1: Equal-endpoint polar `HueDirection::Longer` traverses full 360deg
+    //    rainbow (HSL red->red averages neutral gray 0.5, NOT pure red!), while Shorter/Increasing/Decreasing stay red.
+    let red_red = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+    ];
+    let lin_longer = average_1d_interval(
+        &red_red,
+        true,
+        0.0,
+        1.0,
+        ColorSpaceTag::Hsl,
+        HueDirection::Longer,
+    );
+    assert!(
+        (lin_longer.components[0] - 0.5).abs() < 0.08
+            && (lin_longer.components[1] - 0.5).abs() < 0.08
+            && (lin_longer.components[2] - 0.5).abs() < 0.08,
+        "HSL longer red->red linear average must integrate 360deg rainbow (~0.5 gray), got {:?}",
+        lin_longer.components
+    );
+    let rad_longer = average_radial_tile_2d(
+        &red_red,
+        false,
+        KurboRect::new(0.0, 0.0, 0.4, 0.4),
+        0.2,
+        0.2,
+        0.2,
+        0.2,
+        ColorSpaceTag::Hsl,
+        HueDirection::Longer,
+    );
+    assert!(
+        rad_longer.components[1] > 0.25 && rad_longer.components[2] > 0.25,
+        "HSL longer red->red radial average must integrate 360deg rainbow (not pure red), got {:?}",
+        rad_longer.components
+    );
+    for const_hue in [
+        HueDirection::Shorter,
+        HueDirection::Increasing,
+        HueDirection::Decreasing,
+    ] {
+        let stayed_red =
+            average_1d_interval(&red_red, false, 0.0, 1.0, ColorSpaceTag::Hsl, const_hue);
+        assert!(
+            stayed_red.components[0] > 0.99 && stayed_red.components[1] < 0.01,
+            "HSL {const_hue:?} red->red must remain pure red, got {:?}",
+            stayed_red.components
+        );
+    }
+
+    // 4. Degenerate 0% hint with `Missing` red channel carries forward neighbor red=0.8 in `gradient_avg`.
+    let missing_end = DynamicColor {
+        cs: ColorSpaceTag::Srgb,
+        flags: Flags::from_missing(Missing::single(0)),
+        components: [0.0, 0.2, 0.4, 1.0],
+    };
+    let deg_entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: srgb(0.8, 0.2, 0.4),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: missing_end,
+            hint_before: Some(0.0),
+        },
+    ];
+    let deg_avg = average_1d_interval(
+        &deg_entries,
+        false,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (deg_avg.components[0] - 0.8).abs() < 0.01,
+        "0% hint with Missing component must carry forward red=0.8 in gradient_avg, got {:?}",
+        deg_avg.components
+    );
 }

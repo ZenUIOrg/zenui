@@ -385,4 +385,80 @@ fn materialize_stops_for_range_is_scale_invariant_for_sub_nanoscale_spans() {
         right_c.components,
         left_c.components
     );
+
+    // 3. Large normalized stop position (P = 28203328 / 3 = 9.4e6, ULP = 1.86e-9 > 1e-9):
+    //    `eval_entries_at` must scale `tie_eps` upward with `pos_scale` so ±1 ULP still hits the hard-stop cluster!
+    let p_huge = 28_203_328.0_f64 / 3.0;
+    let huge_entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: p_huge,
+            color: srgb(0.0, 1.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: p_huge,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        },
+    ];
+    let t_ulp_below = p_huge - 1.862645149230957e-9;
+    let huge_right = eval_entries_at(
+        &huge_entries,
+        t_ulp_below,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        true,
+    );
+    let huge_left = eval_entries_at(
+        &huge_entries,
+        t_ulp_below,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+    );
+    assert!(
+        huge_right.components[2] > 0.99 && huge_left.components[1] > 0.99,
+        "huge normalized hard stop (P={p_huge}) must honor tie direction across f64 ULP: right={:?} left={:?}",
+        huge_right.components,
+        huge_left.components
+    );
+
+    // 4. Degenerate 0%/100% hint with CSS Color 4 `none` missing component carries forward from neighbor!
+    let missing_c = DynamicColor {
+        cs: ColorSpaceTag::Srgb,
+        flags: Flags::from_missing(Missing::single(0)),
+        components: [0.0, 0.2, 0.4, 1.0],
+    };
+    let solid_c = srgb(0.8, 0.2, 0.4);
+    let carry_0 = degenerate_hint_color(
+        solid_c,
+        missing_c,
+        Some(0.0),
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    )
+    .expect("0% degenerate hint");
+    assert!(
+        (carry_0.components[0] - 0.8).abs() < 1e-4,
+        "0% hint on Missing stop must carry forward red=0.8 from neighbor, got {:?}",
+        carry_0.components
+    );
+    let carry_100 = degenerate_hint_color(
+        missing_c,
+        solid_c,
+        Some(1.0),
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    )
+    .expect("100% degenerate hint");
+    assert!(
+        (carry_100.components[0] - 0.8).abs() < 1e-4,
+        "100% hint on Missing stop must carry forward red=0.8 from neighbor, got {:?}",
+        carry_100.components
+    );
 }

@@ -224,6 +224,32 @@ pub(super) fn eval_hint_progress(x: f64, h_norm: Option<f64>) -> f64 {
     x
 }
 
+/// 退化 `0%`/`100%` 颜色过渡提示的统一求值（遵循 CSS Color 4 对 `none` 缺失分量沿段内邻居结转规则）。
+pub(super) fn degenerate_hint_color(
+    c0: DynamicColor,
+    c1: DynamicColor,
+    h_norm: Option<f64>,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+) -> Option<DynamicColor> {
+    let h = h_norm?;
+    if h <= 1e-4 {
+        Some(if c1.flags.missing() != Missing::EMPTY {
+            c0.interpolate(c1, cs, hue).eval(1.0)
+        } else {
+            c1
+        })
+    } else if h >= 1.0 - 1e-4 {
+        Some(if c0.flags.missing() != Missing::EMPTY {
+            c0.interpolate(c1, cs, hue).eval(0.0)
+        } else {
+            c0
+        })
+    } else {
+        None
+    }
+}
+
 /// 按 CSS Images 4 过渡提示曲线在单个作者色标段 `[p0, p1]` 内求值 `t` 处的无损色。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_segment_at(
@@ -242,13 +268,8 @@ pub(super) fn eval_segment_at(
     }
     let x = ((t - p0) / span).clamp(0.0, 1.0);
     let h_norm = hint_abs.map(|ha| ((ha - p0) / span).clamp(0.0, 1.0));
-    if let Some(h) = h_norm {
-        if h <= 1e-4 {
-            return c1;
-        }
-        if h >= 1.0 - 1e-4 {
-            return c0;
-        }
+    if let Some(c) = degenerate_hint_color(c0, c1, h_norm, cs, hue) {
+        return c;
     }
     let u = eval_hint_progress(x, h_norm);
     c0.interpolate(c1, cs, hue).eval(u as f32)
@@ -266,11 +287,11 @@ pub(super) fn eval_entries_at(
     let last = entries.len() - 1;
     let total_span = (entries[last].pos - entries[0].pos).abs();
     let pos_scale = entries[0].pos.abs().max(entries[last].pos.abs());
+    let ulp_floor = (pos_scale.max(t.abs()) * 1e-13).max(1e-15);
     let tie_eps = if total_span > 0.0 {
-        let min_eps = (pos_scale * 1e-14).min(1e-9);
-        (total_span * 1e-7).clamp(min_eps, 1e-9)
+        (total_span * 1e-7).min(1e-9).max(ulp_floor)
     } else {
-        (pos_scale * 1e-12).clamp(1e-15, 1e-9)
+        ulp_floor
     };
     if entries.len() == 1 || t < entries[0].pos - tie_eps {
         return entries[0].color;
@@ -292,10 +313,13 @@ pub(super) fn eval_entries_at(
                 let next = entries[last_idx + 1];
                 let span = next.pos - entries[last_idx].pos;
                 if span > tie_eps {
-                    if let Some(ha) = next.hint_before
-                        && ((ha - entries[last_idx].pos) / span).clamp(0.0, 1.0) <= 1e-4
+                    let h_norm = next
+                        .hint_before
+                        .map(|ha| ((ha - entries[last_idx].pos) / span).clamp(0.0, 1.0));
+                    if let Some(c) =
+                        degenerate_hint_color(entries[last_idx].color, next.color, h_norm, cs, hue)
                     {
-                        return next.color;
+                        return c;
                     }
                     // 若存在 `none` 缺失分量，右极限须在右段内按 CSS Color 4 沿右邻结转。
                     if entries[last_idx].color.flags.missing() != Missing::EMPTY {
@@ -312,10 +336,13 @@ pub(super) fn eval_entries_at(
             let prev = entries[first_idx - 1];
             let span = entries[first_idx].pos - prev.pos;
             if span > tie_eps {
-                if let Some(ha) = entries[first_idx].hint_before
-                    && ((ha - prev.pos) / span).clamp(0.0, 1.0) >= 1.0 - 1e-4
+                let h_norm = entries[first_idx]
+                    .hint_before
+                    .map(|ha| ((ha - prev.pos) / span).clamp(0.0, 1.0));
+                if let Some(c) =
+                    degenerate_hint_color(prev.color, entries[first_idx].color, h_norm, cs, hue)
                 {
-                    return prev.color;
+                    return c;
                 }
                 if entries[first_idx].color.flags.missing() != Missing::EMPTY {
                     return prev
@@ -367,7 +394,8 @@ pub(super) fn eval_wrapped_entries_at(
     let span = last_t - first_t;
     if repeating && span > 0.0 && span.is_finite() {
         let rem = (t_raw - first_t).rem_euclid(span);
-        let eps = (span * 1e-6).min(1e-7);
+        let pos_scale = t_raw.abs().max(first_t.abs()).max(last_t.abs());
+        let eps = (pos_scale * 1e-13).max(span * 1e-12);
         if rem <= eps || (span - rem).abs() <= eps {
             if approaching_from_above {
                 eval_entries_at(entries, first_t, cs, hue, true)
@@ -485,17 +513,10 @@ pub(super) fn materialize_stops_for_range(
         let h_norm = e1
             .hint_before
             .map(|ha| ((ha - e0.pos) / seg_span).clamp(0.0, 1.0));
-        if let Some(h) = h_norm {
-            if h <= 1e-4 {
-                push_stop(&mut out, a, e1.color);
-                push_stop(&mut out, b, e1.color);
-                continue;
-            }
-            if h >= 1.0 - 1e-4 {
-                push_stop(&mut out, a, e0.color);
-                push_stop(&mut out, b, e0.color);
-                continue;
-            }
+        if let Some(c) = degenerate_hint_color(e0.color, e1.color, h_norm, cs, hue) {
+            push_stop(&mut out, a, c);
+            push_stop(&mut out, b, c);
+            continue;
         }
 
         let x_a = ((a - e0.pos) / seg_span).clamp(0.0, 1.0);
@@ -620,25 +641,24 @@ pub(super) const MAX_NONLINEAR_PROJ_STOPS: usize = 4096;
 
 /// 解析区间端点的真实参数极限：若 `t_raw` 相对区间内侧 `t_in` 跨圆锥 `0°/360°` 接缝跳变，则返回 `t_in` 同侧极限。
 pub(super) fn resolve_interval_limit(t_raw: f64, t_in: f64, wraps_unit_circle: bool) -> f64 {
-    if (t_raw - t_in).abs() <= 1e-3 {
+    if !wraps_unit_circle || (t_raw - t_in).abs() <= 0.25 {
         return t_raw;
     }
-    if wraps_unit_circle {
-        if t_in > 0.5 && t_raw < 0.5 && (1.0 - t_in) < 0.1 {
-            return 1.0;
-        }
-        if t_in < 0.5 && t_raw > 0.5 && t_in < 0.1 {
-            return 0.0;
-        }
+    if t_in > 0.5 && t_raw < 0.5 {
+        1.0
+    } else if t_in < 0.5 && t_raw > 0.5 {
+        0.0
+    } else {
+        t_raw
     }
-    t_in
 }
 
 /// 在已按所有不连续点切分完毕的平滑区间 `(u_a, u_b)` 上发出无损 `ColorStop` 序列：
 /// - 始终使用 `cs + HueDirection::Shorter`（兼容 `t(u)` 递减、极坐标 `longer/increasing/decreasing`
 ///   与宽色域 `DynamicColor`，无 sRGB 烘焙裁切）；
-/// - 使用优先级最大误差优先 + `s`-二分细分（绝不左子树深度优先饥饿右半区间），保证非 `Shorter`
-///   极坐标每一子段严格 `< 180°`；若因数值退化仍无法保弧，返回 `false` 供调用方安全回退。
+/// - 重复渐变按区间中点 `t_mid` 固定单一整数周期号 `k` 直接平移展开，避免 `rem_euclid` 临近周期边界误回绕；
+/// - 使用优先级最大误差优先 + 40 轮 `s`-二分细分（绝不左子树深度优先饥饿右半区间），保证非 `Shorter`
+///   极坐标每一子段严格 `< 180°`；若因跨段或数值退化无法保弧，返回 `false` 供调用方安全回退。
 #[allow(clippy::too_many_arguments)]
 fn emit_smooth_interval(
     stops: &mut Vec<ColorStop>,
@@ -650,6 +670,8 @@ fn emit_smooth_interval(
     u_b: f64,
     t_a: f64,
     t_b: f64,
+    t_a_in: f64,
+    t_b_in: f64,
     t_mid: f64,
     prefer_right_a: bool,
     prefer_right_b: bool,
@@ -667,46 +689,104 @@ fn emit_smooth_interval(
         stops.push(ColorStop { offset, color: c });
     };
 
-    let c_a = eval_wrapped_entries_at(entries, repeating, t_a, cs, hue, prefer_right_a);
-    let c_b = eval_wrapped_entries_at(entries, repeating, t_b, cs, hue, prefer_right_b);
-
     let first_t = entries[0].pos;
     let last_t = entries[entries.len() - 1].pos;
     let span_all = last_t - first_t;
+    let is_rep = repeating && span_all > 0.0 && span_all.is_finite();
     let polar_non_shorter = is_polar_color_space(cs) && !matches!(hue, HueDirection::Shorter);
     let polar_shorter = is_polar_color_space(cs) && matches!(hue, HueDirection::Shorter);
-    let map_t = |t_val: f64, prefer_right: bool| -> f64 {
-        if repeating && span_all > 0.0 && span_all.is_finite() {
-            let rem = (t_val - first_t).rem_euclid(span_all);
-            let eps = (span_all * 1e-6).min(1e-7);
-            if rem <= eps || (span_all - rem).abs() <= eps {
-                if prefer_right { first_t } else { last_t }
-            } else {
-                first_t + rem
-            }
+
+    // 区间已按周期断点切分：由严格内点 `t_mid` 确定唯一周期索引 `period_k`，消除独立 `rem_euclid` 误跨缝。
+    let (shift, period_tol) = if is_rep {
+        let period_k = ((t_mid - first_t) / span_all).floor();
+        let sh = if period_k.is_finite() && period_k.abs() < 1e15 {
+            period_k * span_all
+        } else {
+            0.0
+        };
+        let tol = (span_all * 1e-9).max(t_mid.abs() * 1e-12).max(1e-14);
+        (sh, tol)
+    } else {
+        (0.0, f64::INFINITY)
+    };
+    let in_period = |t_val: f64| -> bool {
+        if !is_rep {
+            return true;
+        }
+        let loc = t_val - shift;
+        loc >= first_t - period_tol && loc <= last_t + period_tol
+    };
+    let map_t = |t_val: f64| -> f64 {
+        if is_rep {
+            (t_val - shift).clamp(first_t, last_t)
         } else {
             t_val
         }
     };
-    let t_mid_w = map_t(t_mid, true);
+
+    let both_in_period = in_period(t_a) && in_period(t_b);
+    let (mut c_a, mut c_b) = if both_in_period {
+        (
+            eval_entries_at(entries, map_t(t_a), cs, hue, prefer_right_a),
+            eval_entries_at(entries, map_t(t_b), cs, hue, prefer_right_b),
+        )
+    } else {
+        (
+            eval_wrapped_entries_at(entries, repeating, t_a, cs, hue, prefer_right_a),
+            eval_wrapped_entries_at(entries, repeating, t_b, cs, hue, prefer_right_b),
+        )
+    };
+
+    let t_mid_w = map_t(t_mid);
+    let pos_scale = first_t.abs().max(last_t.abs()).max(t_mid_w.abs());
+    let ulp_eps = (pos_scale * 1e-13).max(1e-15);
     let active_seg = entries.windows(2).find(|w| {
         let s = w[1].pos - w[0].pos;
-        let mid_eps = (s * 1e-6).min(1e-9);
+        let mid_eps = (s * 1e-6).min(1e-9).max(ulp_eps);
         s > 0.0 && t_mid_w >= w[0].pos - mid_eps && t_mid_w <= w[1].pos + mid_eps
     });
 
     let Some(seg) = active_seg else {
         push_stop(stops, u_a, c_a);
         push_stop(stops, u_b, c_b);
-        return !(polar_non_shorter && repeating && (t_b - t_a).abs() >= 0.49 * span_all);
+        if !polar_non_shorter {
+            return true;
+        }
+        // 非重复纯外延区（整段均在首色标左侧或末色标右侧）颜色恒定，安全保弧；跨入作者段则触发回退。
+        let pad_eps = ulp_eps * 10.0;
+        let tw_a = map_t(t_a);
+        let tw_b = map_t(t_b);
+        return both_in_period
+            && ((tw_a <= first_t + pad_eps && tw_b <= first_t + pad_eps)
+                || (tw_a >= last_t - pad_eps && tw_b >= last_t - pad_eps));
     };
     let e0 = seg[0];
     let e1 = seg[1];
     let seg_span = e1.pos - e0.pos;
-    let seg_eps = (seg_span * 1e-5).min(1e-7);
-    let tw_a = map_t(t_a, prefer_right_a);
-    let tw_b = map_t(t_b, prefer_right_b);
-    let same_seg = (t_b - t_a).abs() <= seg_span + seg_eps * 10.0
+    let seg_eps = (seg_span * 1e-5).min(1e-7).max(ulp_eps * 10.0);
+    let mut tw_a = map_t(t_a);
+    let mut tw_b = map_t(t_b);
+    let tw_a_in = map_t(t_a_in);
+    let tw_b_in = map_t(t_b_in);
+    // 若端点因 `< 1e-7` 节点去重微幅落在相邻段、但区间内点已落入本段，则贴合到本段边界并刷新端点极限色。
+    if both_in_period
+        && (tw_a < e0.pos - seg_eps || tw_a > e1.pos + seg_eps)
+        && tw_a_in >= e0.pos - seg_eps
+        && tw_a_in <= e1.pos + seg_eps
+    {
+        tw_a = tw_a.clamp(e0.pos, e1.pos);
+        c_a = eval_entries_at(entries, tw_a, cs, hue, prefer_right_a);
+    }
+    if both_in_period
+        && (tw_b < e0.pos - seg_eps || tw_b > e1.pos + seg_eps)
+        && tw_b_in >= e0.pos - seg_eps
+        && tw_b_in <= e1.pos + seg_eps
+    {
+        tw_b = tw_b.clamp(e0.pos, e1.pos);
+        c_b = eval_entries_at(entries, tw_b, cs, hue, prefer_right_b);
+    }
+    let same_seg = both_in_period
+        && (tw_b - tw_a).abs() <= seg_span + seg_eps * 10.0
         && tw_a >= e0.pos - seg_eps
         && tw_a <= e1.pos + seg_eps
         && tw_b >= e0.pos - seg_eps
@@ -714,7 +794,7 @@ fn emit_smooth_interval(
     if !same_seg {
         push_stop(stops, u_a, c_a);
         push_stop(stops, u_b, c_b);
-        return !(polar_non_shorter && repeating && (t_b - t_a).abs() >= 0.49 * span_all);
+        return !polar_non_shorter;
     }
 
     let h_norm = e1
@@ -727,14 +807,13 @@ fn emit_smooth_interval(
         return true;
     }
 
-    let seg_u = |t_val: f64, prefer_right: bool| -> f64 {
-        let tw = map_t(t_val, prefer_right);
+    let seg_u_tw = |tw: f64| -> f64 {
         let x = ((tw - e0.pos) / seg_span).clamp(0.0, 1.0);
         eval_hint_progress(x, h_norm)
     };
-    let s_a = seg_u(t_a, prefer_right_a);
-    let s_b = seg_u(t_b, prefer_right_b);
-    let s_mid = seg_u(t_mid, true);
+    let s_a = seg_u_tw(tw_a);
+    let s_b = seg_u_tw(tw_b);
+    let s_mid = seg_u_tw(t_mid_w);
     let polar_step_limit = if polar_non_shorter {
         1.0 / 8.0
     } else if polar_shorter {
@@ -765,9 +844,9 @@ fn emit_smooth_interval(
         let mut lo = u0;
         let mut hi = u1;
         let inc = s1 >= s0;
-        for _ in 0..14 {
+        for _ in 0..40 {
             let mid = 0.5 * (lo + hi);
-            let sm = seg_u(eval_t_at_u(mid), true);
+            let sm = seg_u_tw(map_t(eval_t_at_u(mid)));
             if (inc && sm < s_target) || (!inc && sm > s_target) {
                 lo = mid;
             } else {
@@ -784,7 +863,7 @@ fn emit_smooth_interval(
 
     let make_seg = |u0: f64, u1: f64, s0: f64, s1: f64, depth: u8| -> SubSeg {
         let um = 0.5 * (u0 + u1);
-        let sm = seg_u(eval_t_at_u(um), true);
+        let sm = seg_u_tw(map_t(eval_t_at_u(um)));
         SubSeg {
             u0,
             u1,
@@ -848,7 +927,7 @@ fn emit_smooth_interval(
         let seg = segs[idx];
         let (u_split, s_split) = if use_s_bisect {
             let us = find_u_for_s(seg.u0, seg.u1, seg.s0, seg.s1, 0.5 * (seg.s0 + seg.s1));
-            (us, seg_u(eval_t_at_u(us), true))
+            (us, seg_u_tw(map_t(eval_t_at_u(us))))
         } else {
             (seg.um, seg.sm)
         };
@@ -884,7 +963,220 @@ fn emit_smooth_interval(
     hue_safe
 }
 
-/// 径向/圆锥单轴亚像素 1D 投影的无损色标构建：返回 `Some(stops)`（保证严格覆盖 `[0.0, 1.0]` 且
+/// 极端作者色标表超预算或非重复极坐标无法保弧时的有界重采样回退：
+/// 对非 `Shorter` 极坐标在直角宽色域 `Oklab` 中采样，彻底消除 `HueDirection::Shorter` 下 `>= 180°` 反向色相弧，
+/// 同时完整保留宽色域与局部 sub-Nyquist 折叠区均色。
+#[allow(clippy::too_many_arguments)]
+fn resample_nonlinear_1d_bounded(
+    entries: &[ResolvedEntry],
+    repeating: bool,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+    wraps_unit_circle: bool,
+    collapsed_zones: &[(f64, f64, DynamicColor)],
+    eval_t_at_u: &impl Fn(f64) -> f64,
+) -> (Vec<ColorStop>, ColorSpaceTag) {
+    const RESAMPLE_STEPS: usize = 512;
+    let polar_non_shorter = is_polar_color_space(cs) && !matches!(hue, HueDirection::Shorter);
+    let out_cs = if polar_non_shorter {
+        ColorSpaceTag::Oklab
+    } else {
+        cs
+    };
+    let to_out = |c: DynamicColor| {
+        if polar_non_shorter {
+            c.convert(ColorSpaceTag::Oklab)
+        } else {
+            c
+        }
+    };
+
+    let mut grid = Vec::with_capacity(RESAMPLE_STEPS + 1 + collapsed_zones.len() * 2);
+    grid.push(0.0_f64);
+    for &(z0, z1, _) in collapsed_zones {
+        if z0 > 1e-7 && z0 < 1.0 - 1e-7 {
+            grid.push(z0);
+        }
+        if z1 > 1e-7 && z1 < 1.0 - 1e-7 {
+            grid.push(z1);
+        }
+    }
+    for k in 1..RESAMPLE_STEPS {
+        let u = (k as f64) / (RESAMPLE_STEPS as f64);
+        let inside_zone = collapsed_zones
+            .iter()
+            .any(|&(z0, z1, _)| u > z0 + 1e-7 && u < z1 - 1e-7);
+        if !inside_zone {
+            grid.push(u);
+        }
+    }
+    grid.push(1.0_f64);
+    grid.sort_by(|a, b| a.total_cmp(b));
+    let mut knots: Vec<f64> = Vec::with_capacity(grid.len());
+    for u in grid {
+        if knots.last().is_none_or(|&prev| (u - prev).abs() > 1e-7) {
+            knots.push(u);
+        }
+    }
+    if knots.last().copied().unwrap_or(0.0) < 1.0 {
+        knots.push(1.0);
+    }
+
+    let first_t = entries[0].pos;
+    let last_t = entries[entries.len() - 1].pos;
+    let span_all = last_t - first_t;
+    let is_rep = repeating && span_all > 0.0 && span_all.is_finite();
+    let mut stops = Vec::with_capacity((knots.len() * 4).min(MAX_NONLINEAR_PROJ_STOPS));
+    let push_stop = |stops: &mut Vec<ColorStop>, u: f64, c: DynamicColor| {
+        let offset = u.clamp(0.0, 1.0) as f32;
+        if stops
+            .last()
+            .is_some_and(|prev| prev.offset == offset && prev.color == c)
+        {
+            return;
+        }
+        stops.push(ColorStop { offset, color: c });
+    };
+
+    let total_bins = knots.len().saturating_sub(1);
+    for (idx, win) in knots.windows(2).enumerate() {
+        let u_a = win[0];
+        let u_b = win[1];
+        let du = u_b - u_a;
+        if du <= 1e-12 {
+            continue;
+        }
+        let u_mid = 0.5 * (u_a + u_b);
+        if let Some(&(_, _, zc)) = collapsed_zones
+            .iter()
+            .find(|&&(z0, z1, _)| u_mid >= z0 && u_mid <= z1)
+        {
+            let c = to_out(zc);
+            push_stop(&mut stops, u_a, c);
+            push_stop(&mut stops, u_b, c);
+            continue;
+        }
+
+        let eps_in = (du * 1e-3).min(1e-7);
+        let t_a_in = eval_t_at_u(u_a + eps_in);
+        let t_b_in = eval_t_at_u(u_b - eps_in);
+        let t_a = resolve_interval_limit(eval_t_at_u(u_a), t_a_in, wraps_unit_circle);
+        let t_b = resolve_interval_limit(eval_t_at_u(u_b), t_b_in, wraps_unit_circle);
+        let t_mid = eval_t_at_u(u_mid);
+        let inc = t_b_in >= t_a_in;
+        let c_a = to_out(eval_wrapped_entries_at(
+            entries, repeating, t_a, cs, hue, inc,
+        ));
+        let c_b = to_out(eval_wrapped_entries_at(
+            entries, repeating, t_b, cs, hue, !inc,
+        ));
+
+        if !polar_non_shorter {
+            push_stop(&mut stops, u_a, c_a);
+            push_stop(&mut stops, u_b, c_b);
+            continue;
+        }
+
+        // 为尾部保留每区间至少 2 色标，其余配额用于在 `Oklab` 中细分同段大色相弧或跨段均值过渡。
+        let remaining_bins = total_bins - idx;
+        let reserve = (remaining_bins - 1) * 2 + 2;
+        let budget = MAX_NONLINEAR_PROJ_STOPS.saturating_sub(stops.len() + reserve);
+
+        let shift = if is_rep {
+            let k = ((t_mid - first_t) / span_all).floor();
+            if k.is_finite() && k.abs() < 1e15 {
+                k * span_all
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let period_tol = if is_rep {
+            (span_all * 1e-9).max(t_mid.abs() * 1e-12).max(1e-14)
+        } else {
+            f64::INFINITY
+        };
+        let in_period = |tv: f64| {
+            !is_rep || (tv - shift >= first_t - period_tol && tv - shift <= last_t + period_tol)
+        };
+        let tw_a = if is_rep {
+            (t_a - shift).clamp(first_t, last_t)
+        } else {
+            t_a
+        };
+        let tw_b = if is_rep {
+            (t_b - shift).clamp(first_t, last_t)
+        } else {
+            t_b
+        };
+        let tw_m = if is_rep {
+            (t_mid - shift).clamp(first_t, last_t)
+        } else {
+            t_mid
+        };
+        let ulp_eps = (first_t.abs().max(last_t.abs()).max(tw_m.abs()) * 1e-13).max(1e-15);
+        let same_seg = in_period(t_a)
+            && in_period(t_b)
+            && entries
+                .windows(2)
+                .find(|w| {
+                    let s = w[1].pos - w[0].pos;
+                    let eps = (s * 1e-5).min(1e-7).max(ulp_eps * 10.0);
+                    s > 0.0
+                        && tw_a >= w[0].pos - eps
+                        && tw_a <= w[1].pos + eps
+                        && tw_b >= w[0].pos - eps
+                        && tw_b <= w[1].pos + eps
+                        && tw_m >= w[0].pos - eps
+                        && tw_m <= w[1].pos + eps
+                })
+                .is_some();
+
+        push_stop(&mut stops, u_a, c_a);
+        if same_seg && budget >= 1 {
+            let sub_steps = (budget.min(6) + 1).max(2);
+            for s_idx in 1..sub_steps {
+                let u_s = u_a + du * (s_idx as f64 / sub_steps as f64);
+                let t_s = eval_t_at_u(u_s);
+                let c_s = to_out(eval_wrapped_entries_at(
+                    entries, repeating, t_s, cs, hue, true,
+                ));
+                push_stop(&mut stops, u_s, c_s);
+            }
+        } else if !same_seg && budget >= 1 {
+            let lo_t = t_a.min(t_b);
+            let hi_t = t_a.max(t_b);
+            let avg_srgb =
+                super::gradient_avg::average_1d_interval(entries, repeating, lo_t, hi_t, cs, hue);
+            let c_mid = to_out(DynamicColor::from_alpha_color(avg_srgb));
+            push_stop(&mut stops, u_mid, c_mid);
+        }
+        push_stop(&mut stops, u_b, c_b);
+    }
+
+    if stops.is_empty() {
+        let c = to_out(eval_wrapped_entries_at(
+            entries,
+            repeating,
+            eval_t_at_u(0.5),
+            cs,
+            hue,
+            true,
+        ));
+        stops.push(ColorStop {
+            offset: 0.0,
+            color: c,
+        });
+        stops.push(ColorStop {
+            offset: 1.0,
+            color: c,
+        });
+    }
+    (stops, out_cs)
+}
+
+/// 径向/圆锥单轴亚像素 1D 投影的无损色标构建：返回 `Some((stops, out_cs))`（保证严格覆盖 `[0.0, 1.0]` 且
 /// `stops.len() <= MAX_NONLINEAR_PROJ_STOPS`），或在高频重复塌缩 / 保弧预算不足时返回 `None` 交由调用方回退均色。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_nonlinear_stops_1d(
@@ -896,8 +1188,9 @@ pub(super) fn project_nonlinear_stops_1d(
     exact_overflow: bool,
     wraps_unit_circle: bool,
     periods_on_major: f64,
+    collapsed_zones: &[(f64, f64, DynamicColor)],
     eval_t_at_u: impl Fn(f64) -> f64,
-) -> Option<Vec<ColorStop>> {
+) -> Option<(Vec<ColorStop>, ColorSpaceTag)> {
     let polar_non_shorter = is_polar_color_space(cs) && !matches!(hue, HueDirection::Shorter);
     // 非 `Shorter` 极坐标每区间硬预留 5 色标（2 端点 + 3 次 `s`-二分细分），归纳保证步长 `<= 90° < 180°`。
     let max_knots = if polar_non_shorter {
@@ -905,11 +1198,24 @@ pub(super) fn project_nonlinear_stops_1d(
     } else {
         MAX_NONLINEAR_PROJ_STOPS / 2
     };
+    let in_collapsed_interior = |u: f64| {
+        collapsed_zones
+            .iter()
+            .any(|&(z0, z1, _)| u > z0 + 1e-7 && u < z1 - 1e-7)
+    };
     let mut exact: Vec<f64> = extra_knots
         .iter()
         .copied()
-        .filter(|&u| u.is_finite() && u > 1e-7 && u < 1.0 - 1e-7)
+        .filter(|&u| u.is_finite() && u > 1e-7 && u < 1.0 - 1e-7 && !in_collapsed_interior(u))
         .collect();
+    for &(z0, z1, _) in collapsed_zones {
+        if z0.is_finite() && z0 > 1e-7 && z0 < 1.0 - 1e-7 {
+            exact.push(z0);
+        }
+        if z1.is_finite() && z1 > 1e-7 && z1 < 1.0 - 1e-7 {
+            exact.push(z1);
+        }
+    }
     exact.sort_by(|a, b| a.total_cmp(b));
     let mut exact_dedup: Vec<f64> = Vec::with_capacity(exact.len().min(max_knots));
     for u in exact {
@@ -921,63 +1227,20 @@ pub(super) fn project_nonlinear_stops_1d(
         }
     }
 
-    // 极端作者色标表超硬上限时绝不中途截断 `[0, 1]`：多周期重复退回均色，其余按全区间均匀有界重采样。
+    // 极端作者色标表超硬上限时绝不中途截断 `[0, 1]`：多周期重复退回均色，其余走直角 `Oklab`/原空间有界重采样。
     if exact_overflow || exact_dedup.len() + 2 > max_knots {
         if repeating && periods_on_major > 1.0 {
             return None;
         }
-        const RESAMPLE_STEPS: usize = 512;
-        let mut stops = Vec::with_capacity(if polar_non_shorter {
-            RESAMPLE_STEPS * 4 + 1
-        } else {
-            RESAMPLE_STEPS + 1
-        });
-        let mut prev_u = 0.0_f64;
-        let mut prev_t =
-            resolve_interval_limit(eval_t_at_u(0.0), eval_t_at_u(1e-7), wraps_unit_circle);
-        let first_c = eval_wrapped_entries_at(entries, repeating, prev_t, cs, hue, true);
-        stops.push(ColorStop {
-            offset: 0.0,
-            color: first_c,
-        });
-        for k in 1..=RESAMPLE_STEPS {
-            let u = (k as f64) / (RESAMPLE_STEPS as f64);
-            let t = if k == RESAMPLE_STEPS {
-                resolve_interval_limit(eval_t_at_u(1.0), eval_t_at_u(1.0 - 1e-7), wraps_unit_circle)
-            } else {
-                eval_t_at_u(u)
-            };
-            if polar_non_shorter && stops.len() + 4 < MAX_NONLINEAR_PROJ_STOPS {
-                let mut budget = 3usize;
-                let t_mid = eval_t_at_u(0.5 * (prev_u + u));
-                let inc = t >= prev_t;
-                emit_smooth_interval(
-                    &mut stops,
-                    entries,
-                    repeating,
-                    cs,
-                    hue,
-                    prev_u,
-                    u,
-                    prev_t,
-                    t,
-                    t_mid,
-                    inc,
-                    !inc,
-                    &mut budget,
-                    &eval_t_at_u,
-                );
-            } else {
-                let c = eval_wrapped_entries_at(entries, repeating, t, cs, hue, k < RESAMPLE_STEPS);
-                stops.push(ColorStop {
-                    offset: u as f32,
-                    color: c,
-                });
-            }
-            prev_u = u;
-            prev_t = t;
-        }
-        return Some(stops);
+        return Some(resample_nonlinear_1d_bounded(
+            entries,
+            repeating,
+            cs,
+            hue,
+            wraps_unit_circle,
+            collapsed_zones,
+            &eval_t_at_u,
+        ));
     }
 
     let mut exact_all = Vec::with_capacity(exact_dedup.len() + 2);
@@ -997,6 +1260,9 @@ pub(super) fn project_nonlinear_stops_1d(
                 break;
             }
             let u = (k as f64) / (base_steps as f64);
+            if in_collapsed_interior(u) {
+                continue;
+            }
             let pos = exact_all.partition_point(|&e| e < u);
             let near_prev = pos > 0 && (u - exact_all[pos - 1]).abs() <= 1e-5;
             let near_next = pos < exact_all.len() && (exact_all[pos] - u).abs() <= 1e-5;
@@ -1019,15 +1285,32 @@ pub(super) fn project_nonlinear_stops_1d(
         if du <= 1e-9 {
             continue;
         }
+        let u_mid = 0.5 * (u_a + u_b);
+        if let Some(&(_, _, zc)) = collapsed_zones
+            .iter()
+            .find(|&&(z0, z1, _)| u_mid >= z0 && u_mid <= z1)
+        {
+            for u in [u_a, u_b] {
+                let offset = u.clamp(0.0, 1.0) as f32;
+                if !stops
+                    .last()
+                    .is_some_and(|prev| prev.offset == offset && prev.color == zc)
+                {
+                    stops.push(ColorStop { offset, color: zc });
+                }
+            }
+            continue;
+        }
+
         let eps_in = (du * 1e-3).min(1e-7);
         let t_a_in = eval_t_at_u(u_a + eps_in);
-        let t_mid = eval_t_at_u(0.5 * (u_a + u_b));
+        let t_mid = eval_t_at_u(u_mid);
         let t_b_in = eval_t_at_u(u_b - eps_in);
         let t_a = resolve_interval_limit(eval_t_at_u(u_a), t_a_in, wraps_unit_circle);
         let t_b = resolve_interval_limit(eval_t_at_u(u_b), t_b_in, wraps_unit_circle);
 
         let dt = t_b_in - t_a_in;
-        if dt.abs() <= 1e-12 {
+        if dt.abs() <= 1e-15 * t_mid.abs().max(1.0) {
             let c = eval_wrapped_entries_at(entries, repeating, t_mid, cs, hue, true);
             for u in [u_a, u_b] {
                 let offset = u.clamp(0.0, 1.0) as f32;
@@ -1064,14 +1347,27 @@ pub(super) fn project_nonlinear_stops_1d(
             u_b,
             t_a,
             t_b,
+            t_a_in,
+            t_b_in,
             t_mid,
             increasing,
             !increasing,
             &mut extra_budget,
             &eval_t_at_u,
         );
-        if !hue_safe && repeating {
-            return None;
+        if !hue_safe {
+            if repeating {
+                return None;
+            }
+            return Some(resample_nonlinear_1d_bounded(
+                entries,
+                repeating,
+                cs,
+                hue,
+                wraps_unit_circle,
+                collapsed_zones,
+                &eval_t_at_u,
+            ));
         }
     }
 
@@ -1084,7 +1380,7 @@ pub(super) fn project_nonlinear_stops_1d(
                 || (stops[0].offset == 0.0 && stops.last().is_some_and(|s| s.offset == 1.0))),
         "1D projected stops must span [0.0, 1.0] within budget"
     );
-    Some(stops)
+    Some((stops, cs))
 }
 
 #[cfg(test)]
