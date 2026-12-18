@@ -12,8 +12,8 @@ use zenui_presentation::{
 use zenui_render::{
     BuiltinIcon, ColorGlyphFormat, Damage, DecorationKind, FontAsset, GpuContext, GpuRenderer,
     HighContrastColors, IconCommand, IconPath, IconRegistry, IconShape, InteractionPaths,
-    PaintCache, PaintStats, RenderError, RenderPalette, RenderTargetConfig, Scene, SceneCache,
-    SceneElement, SceneEnv, TextAssets, Viewport, Visual, wgpu,
+    PaintCache, PaintStats, PseudoSlot, RenderError, RenderPalette, RenderTargetConfig, Scene,
+    SceneCache, SceneElement, SceneEnv, TextAssets, Viewport, Visual, wgpu,
 };
 use zenui_test_support::{COLOR_EMOJI_CBDT, COLOR_EMOJI_COLR, COLOR_EMOJI_UNSUPPORTED, TUFFY};
 
@@ -2768,5 +2768,711 @@ fn incremental_ancestor_hover_text_color_matches_fresh_scene_pixel_exact() {
         inc_pixels.differing(&fresh_pixels),
         Vec::new(),
         "incremental ancestor hover:text-* scene must render pixel-for-pixel identical to fresh build"
+    );
+}
+
+#[test]
+fn s03_multi_layer_and_inset_box_shadows_render_exact_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="width: 240px; height: 140px; background-color: #ffffff; padding: 20px" class="flex flex-row gap-[40px]">
+                <view
+                    aria:label="OuterMulti"
+                    style="width: 40px; height: 40px; background-color: transparent; box-shadow: 10px 0px 0px 0px #ff0000, 22px 0px 0px 0px #0000ff"
+                />
+                <view
+                    aria:label="InsetBox"
+                    style="width: 60px; height: 60px; background-color: #ffffff; border: 4px solid #000000; box-shadow: inset 14px 0px 0px 0px #00ff00"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let sc = scene(&snap, 240.0, 140.0, 1.0);
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 240, 140);
+
+    let white = bgra([255, 255, 255, 255]);
+    let red = bgra([255, 0, 0, 255]);
+    let blue = bgra([0, 0, 255, 255]);
+    let green = bgra([0, 255, 0, 255]);
+
+    // 1. Transparent background box with 2 outer shadow layers: interior stays white (EvenOdd cutout!),
+    //    first shadow (red) paints on top of second shadow (blue) where they overlap.
+    let outer = sc
+        .node(snap.find_label("OuterMulti").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((outer.x + 20.0) as u32, (outer.y + 20.0) as u32),
+        white,
+        "outer shadow must be cut out from transparent border-box"
+    );
+    assert_eq!(
+        px.at((outer.right() + 5.0) as u32, (outer.y + 20.0) as u32),
+        red,
+        "first shadow layer (red) paints above second layer"
+    );
+    assert_eq!(
+        px.at((outer.right() + 16.0) as u32, (outer.y + 20.0) as u32),
+        blue,
+        "second shadow layer (blue) extends beyond first layer"
+    );
+
+    // 2. Inset shadow paints inside padding-box and never leaks outside border-box.
+    let inset = sc
+        .node(snap.find_label("InsetBox").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((inset.x + 10.0) as u32, (inset.y + 30.0) as u32),
+        green,
+        "inset shadow must fill left padding-box band"
+    );
+    assert_eq!(
+        px.at((inset.x + 36.0) as u32, (inset.y + 30.0) as u32),
+        white,
+        "inset shadow must stop before center"
+    );
+    assert_eq!(
+        px.at((inset.x - 3.0) as u32, (inset.y + 30.0) as u32),
+        white,
+        "inset shadow must not leak outside border-box"
+    );
+}
+
+#[test]
+fn s03_gradients_linear_radial_conic_repeating_and_bg_clip_text() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="width: 320px; height: 200px; background-color: #ffffff; padding: 10px" class="flex flex-col gap-[10px]">
+                <view class="flex flex-row gap-[10px]">
+                    <view
+                        aria:label="Linear"
+                        style="width: 60px; height: 40px; background-image: linear-gradient(90deg, #ff0000, #0000ff)"
+                    />
+                    <view
+                        aria:label="Radial"
+                        style="width: 60px; height: 60px; background-image: radial-gradient(circle at center, #00ff00, #0000ff)"
+                    />
+                    <view
+                        aria:label="Conic"
+                        style="width: 60px; height: 60px; background-image: conic-gradient(from 0deg, #ff0000 0deg 90deg, #00ff00 90deg 180deg, #0000ff 180deg 270deg, #ffff00 270deg 360deg)"
+                    />
+                    <view
+                        aria:label="Repeat"
+                        style="width: 60px; height: 40px; background-image: repeating-linear-gradient(90deg, #ff0000 0px 10px, #0000ff 10px 20px)"
+                    />
+                </view>
+                <text
+                    aria:label="ClipText"
+                    style="font-size: 32px; font-weight: 700; width: 220px; height: 48px; color: transparent; background-image: linear-gradient(90deg, #ff0000, #0000ff); background-clip: text"
+                >"WWWWWW"</text>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let viewport = Viewport::new(320.0, 200.0, 1.0).expect("viewport");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        viewport,
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 320, 200);
+
+    // 1. Linear gradient: left=red, mid=purple, right=blue (BGRA).
+    let lin = sc
+        .node(snap.find_label("Linear").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_l = px.at((lin.x + 2.0) as u32, (lin.y + 20.0) as u32);
+    let p_m = px.at((lin.x + 30.0) as u32, (lin.y + 20.0) as u32);
+    let p_r = px.at((lin.right() - 2.0) as u32, (lin.y + 20.0) as u32);
+    assert!(
+        p_l[2] > 220 && p_l[0] < 35,
+        "linear left must be red: {p_l:?}"
+    );
+    assert!(
+        p_m[2] > 90 && p_m[0] > 90,
+        "linear mid must blend red+blue: {p_m:?}"
+    );
+    assert!(
+        p_r[0] > 220 && p_r[2] < 35,
+        "linear right must be blue: {p_r:?}"
+    );
+
+    // 2. Radial gradient: center=green, corner=blue.
+    let rad = sc
+        .node(snap.find_label("Radial").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_c = px.at((rad.x + 30.0) as u32, (rad.y + 30.0) as u32);
+    let p_edge = px.at((rad.x + 2.0) as u32, (rad.y + 2.0) as u32);
+    assert!(
+        p_c[1] > 220 && p_c[0] < 35,
+        "radial center must be green: {p_c:?}"
+    );
+    assert!(
+        p_edge[0] > 220 && p_edge[1] < 35,
+        "radial corner must be blue: {p_edge:?}"
+    );
+
+    // 3. Conic gradient: 4 quadrants (top-right=red, bottom-right=green, bottom-left=blue, top-left=yellow).
+    let con = sc
+        .node(snap.find_label("Conic").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((con.x + 45.0) as u32, (con.y + 15.0) as u32),
+        bgra([255, 0, 0, 255])
+    );
+    assert_eq!(
+        px.at((con.x + 45.0) as u32, (con.y + 45.0) as u32),
+        bgra([0, 255, 0, 255])
+    );
+    assert_eq!(
+        px.at((con.x + 15.0) as u32, (con.y + 45.0) as u32),
+        bgra([0, 0, 255, 255])
+    );
+    assert_eq!(
+        px.at((con.x + 15.0) as u32, (con.y + 15.0) as u32),
+        bgra([255, 255, 0, 255])
+    );
+
+    // 4. Repeating linear gradient stripes: red [0,10), blue [10,20), red [20,30), blue [30,40).
+    let rep = sc
+        .node(snap.find_label("Repeat").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((rep.x + 5.0) as u32, (rep.y + 20.0) as u32),
+        bgra([255, 0, 0, 255])
+    );
+    assert_eq!(
+        px.at((rep.x + 15.0) as u32, (rep.y + 20.0) as u32),
+        bgra([0, 0, 255, 255])
+    );
+    assert_eq!(
+        px.at((rep.x + 25.0) as u32, (rep.y + 20.0) as u32),
+        bgra([255, 0, 0, 255])
+    );
+    assert_eq!(
+        px.at((rep.x + 35.0) as u32, (rep.y + 20.0) as u32),
+        bgra([0, 0, 255, 255])
+    );
+
+    // 5. `background-clip: text` fills only glyph pixels (background stays white) with red->blue gradient.
+    let ct = sc
+        .node(snap.find_label("ClipText").unwrap().id())
+        .unwrap()
+        .rect();
+    let white = bgra([255, 255, 255, 255]);
+    assert_eq!(
+        px.at((ct.right() - 2.0) as u32, (ct.bottom() - 2.0) as u32),
+        white,
+        "background-clip: text must not fill box background behind glyphs"
+    );
+    let mut left_red_glyph = false;
+    let mut right_blue_glyph = false;
+    for y in (ct.y as u32)..(ct.bottom() as u32) {
+        for x in (ct.x as u32)..((ct.x + 60.0) as u32) {
+            let p = px.at(x, y);
+            if p != white && p[2] > 180 && p[0] < 100 {
+                left_red_glyph = true;
+            }
+        }
+        for x in ((ct.x + 120.0) as u32)..((ct.right()) as u32) {
+            let p = px.at(x, y);
+            if p != white && p[0] > 140 && p[2] < 140 {
+                right_blue_glyph = true;
+            }
+        }
+    }
+    assert!(
+        left_red_glyph,
+        "left glyphs must be painted red by text-clipped gradient"
+    );
+    assert!(
+        right_blue_glyph,
+        "right glyphs must be painted blue by text-clipped gradient"
+    );
+}
+
+#[test]
+fn s03_per_corner_elliptical_radius_per_side_inset_borders_and_outline_styles() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="width: 320px; height: 140px; background-color: #ffffff; padding: 16px" class="flex flex-row gap-[20px]">
+                <view
+                    aria:label="Elliptical"
+                    style="width: 60px; height: 60px; background-color: #ff0000; border-radius: 32px 0px 0px 0px / 14px 0px 0px 0px"
+                />
+                <view
+                    aria:label="PerSide"
+                    style="width: 60px; height: 60px; background-color: #ffffff; border-top: 8px solid #ff0000; border-right: 8px solid #00ff00; border-bottom: 8px solid #0000ff; border-left: 8px solid #ffff00"
+                />
+                <view
+                    aria:label="DashedDouble"
+                    style="width: 64px; height: 60px; background-color: #ffffff; border-top: 4px dashed #ff0000; border-bottom: 9px double #0000ff; outline-width: 4px; outline-style: dashed; outline-color: #00ff00; outline-offset: 4px"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let sc = scene(&snap, 320.0, 140.0, 1.0);
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 320, 140);
+
+    let white = bgra([255, 255, 255, 255]);
+    let red = bgra([255, 0, 0, 255]);
+    let green = bgra([0, 255, 0, 255]);
+    let blue = bgra([0, 0, 255, 255]);
+    let yellow = bgra([255, 255, 0, 255]);
+
+    // 1. Elliptical asymmetric corner radius: rx=32, ry=14 on top-left; sharp 0 on top-right.
+    //    At (x+15, y+1): dx=16.5, dy=12.5 => (16.5/32)^2 + (12.5/14)^2 = 1.063 > 1 (outside 32/14 ellipse,
+    //    yet strictly past x=14 so a circular 14px radius would be red!).
+    let el = sc
+        .node(snap.find_label("Elliptical").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(px.at((el.x + 2.0) as u32, (el.y + 2.0) as u32), white);
+    assert_eq!(
+        px.at((el.x + 15.0) as u32, (el.y + 1.0) as u32),
+        white,
+        "horizontal ellipse radius 32 cuts at x+15"
+    );
+    assert_eq!(
+        px.at((el.x + 2.0) as u32, (el.y + 18.0) as u32),
+        red,
+        "vertical ellipse radius 14 is solid by y+18"
+    );
+    assert_eq!(
+        px.at((el.right() - 2.0) as u32, (el.y + 2.0) as u32),
+        red,
+        "top-right 0px corner stays sharp"
+    );
+
+    // 2. Per-side CSS standard inset borders: 4 distinct colors + ZERO outside bleed.
+    let ps = sc
+        .node(snap.find_label("PerSide").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(px.at((ps.x + 30.0) as u32, (ps.y + 4.0) as u32), red);
+    assert_eq!(
+        px.at((ps.right() - 4.0) as u32, (ps.y + 30.0) as u32),
+        green
+    );
+    assert_eq!(
+        px.at((ps.x + 30.0) as u32, (ps.bottom() - 4.0) as u32),
+        blue
+    );
+    assert_eq!(px.at((ps.x + 4.0) as u32, (ps.y + 30.0) as u32), yellow);
+    assert_eq!(px.at((ps.x + 30.0) as u32, (ps.y + 30.0) as u32), white);
+    // Strict inset check: 1px outside border-box must be clean white.
+    assert_eq!(px.at((ps.x + 30.0) as u32, (ps.y - 1.0) as u32), white);
+    assert_eq!(px.at((ps.x - 1.0) as u32, (ps.y + 30.0) as u32), white);
+
+    // 3. Dashed border, double border, and dashed outline with offset.
+    let dd = sc
+        .node(snap.find_label("DashedDouble").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut top_red = 0usize;
+    let mut top_white = 0usize;
+    for x in (dd.x as u32 + 2)..(dd.right() as u32 - 2) {
+        let p = px.at(x, (dd.y + 2.0) as u32);
+        if p == red {
+            top_red += 1;
+        } else if p == white {
+            top_white += 1;
+        }
+    }
+    assert!(
+        top_red > 5 && top_white > 5,
+        "dashed top border must alternate red ({top_red}) and white ({top_white})"
+    );
+    // Double bottom border (9px): outer blue band, white middle gap, inner blue band.
+    assert_eq!(
+        px.at((dd.x + 32.0) as u32, (dd.bottom() - 2.0) as u32),
+        blue
+    );
+    assert_eq!(
+        px.at((dd.x + 32.0) as u32, (dd.bottom() - 5.0) as u32),
+        white
+    );
+    assert_eq!(
+        px.at((dd.x + 32.0) as u32, (dd.bottom() - 8.0) as u32),
+        blue
+    );
+    // Dashed outline outside 4px offset gap: gap stays white, outline band alternates green & white.
+    assert_eq!(px.at((dd.x + 32.0) as u32, (dd.y - 2.0) as u32), white);
+    let mut out_green = 0usize;
+    let mut out_white = 0usize;
+    for x in (dd.x as u32)..(dd.right() as u32) {
+        let p = px.at(x, (dd.y - 6.0) as u32);
+        if p == green {
+            out_green += 1;
+        } else if p == white {
+            out_white += 1;
+        }
+    }
+    assert!(
+        out_green > 5 && out_white > 5,
+        "dashed outline must alternate green ({out_green}) and white ({out_white})"
+    );
+}
+
+#[test]
+fn s03_2d_transform_skew_matrix_origin_and_transform_box_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="width: 300px; height: 160px; background-color: #ffffff; position: relative">
+                <view
+                    aria:label="Skewed"
+                    style="position: absolute; left: 20px; top: 20px; width: 40px; height: 40px; background-color: #ff0000; transform: skewX(45deg); transform-origin: 0px 0px"
+                />
+                <view
+                    aria:label="MatrixBox"
+                    style="position: absolute; left: 100px; top: 20px; width: 20px; height: 20px; background-color: #00ff00; transform: matrix(1, 0, 0, 1, 30, 10)"
+                />
+                <view
+                    aria:label="ContentBoxScale"
+                    style="position: absolute; left: 180px; top: 40px; width: 40px; height: 40px; padding: 10px; background-color: #0000ff; transform: scale(2); transform-origin: 0% 0%; transform-box: content-box"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let sc = scene(&snap, 300.0, 160.0, 1.0);
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 300, 160);
+
+    let white = bgra([255, 255, 255, 255]);
+    let red = bgra([255, 0, 0, 255]);
+    let green = bgra([0, 255, 0, 255]);
+    let blue = bgra([0, 0, 255, 255]);
+
+    // 1. `skewX(45deg)` from top-left (20,20): bottom row y=55 shifts right by 35px -> [55, 95].
+    assert_eq!(
+        px.at(25, 55),
+        white,
+        "bottom-left original area is sheared away"
+    );
+    assert_eq!(
+        px.at(75, 55),
+        red,
+        "sheared parallelogram covers x=75 at y=55"
+    );
+
+    // 2. `matrix(1, 0, 0, 1, 30, 10)` translates (100,20,20,20) to (130,30,20,20).
+    assert_eq!(px.at(105, 25), white);
+    assert_eq!(px.at(140, 40), green);
+
+    // 3. `transform-box: content-box; transform-origin: 0% 0%; scale(2)` on rect (180,40,40,40) with padding 10:
+    //    origin = (190, 50) -> scaled border-box spans [170, 250] x [30, 110]!
+    //    (Under border-box origin (180,40) it would span [180,260] x [40,120] leaving (175,35) white!)
+    assert_eq!(
+        px.at(175, 35),
+        blue,
+        "content-box origin shifts scaled box top-left to (170, 30)"
+    );
+    assert_eq!(
+        px.at(255, 115),
+        white,
+        "scaled box ends at (250, 110), not (260, 120)"
+    );
+}
+
+#[test]
+fn s03_text_shadow_overline_caret_accent_and_icon_fill_stroke_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="width: 280px; height: 140px; background-color: #ffffff; padding: 12px" class="flex flex-col gap-[12px]">
+                <text
+                    aria:label="FxText"
+                    style="font-size: 20px; color: #000000; text-decoration-line: overline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-shadow: 0px 18px 0px #0000ff"
+                >"MMMM"</text>
+                <view class="flex flex-row gap-[16px] items-center">
+                    <checkbox aria:label="AccentCb" checked={true} style="accent-color: #00ff00" />
+                    <text-input
+                        aria:label="CaretInput"
+                        value=""
+                        style="width: 80px; height: 28px; background-color: #ffffff; caret-color: #ff0000"
+                    />
+                    <icon aria:label="ColoredIcon" name="check" style="width: 24px; height: 24px; stroke: #0000ff" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+    app.focus("CaretInput").expect("focus");
+    let snap = app.presentation().expect("snap");
+    let viewport = Viewport::new(280.0, 140.0, 1.0).expect("viewport");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        viewport,
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 280, 140);
+
+    // 1. Overline decoration is red, text-shadow below is blue.
+    let txt = sc
+        .node(snap.find_label("FxText").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_red_overline = false;
+    let mut found_blue_shadow = false;
+    for y in (txt.y as u32)..((txt.bottom() + 24.0) as u32) {
+        for x in (txt.x as u32)..((txt.x + 80.0) as u32) {
+            let p = px.at(x, y);
+            if p == bgra([255, 0, 0, 255]) && y < (txt.y as u32 + 12) {
+                found_red_overline = true;
+            }
+            if p == bgra([0, 0, 255, 255]) && y > (txt.y as u32 + 18) {
+                found_blue_shadow = true;
+            }
+        }
+    }
+    assert!(found_red_overline, "red overline must render above text");
+    assert!(
+        found_blue_shadow,
+        "blue text-shadow must render offset below text"
+    );
+
+    // 2. Checked checkbox inner square renders green `accent-color`.
+    let cb = sc
+        .node(snap.find_label("AccentCb").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((cb.x + 8.0) as u32, (cb.y + 8.0) as u32),
+        bgra([0, 255, 0, 255])
+    );
+
+    // 3. Focused text-input caret renders red `caret-color`.
+    let caret = sc
+        .caret(snap.find_label("CaretInput").unwrap().id())
+        .expect("caret");
+    assert_eq!(
+        px.at(
+            caret.x.round() as u32,
+            (caret.y + caret.height * 0.5) as u32
+        ),
+        bgra([255, 0, 0, 255])
+    );
+
+    // 4. Icon `stroke` paints blue pixels.
+    let ic = sc
+        .node(snap.find_label("ColoredIcon").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_icon_blue = false;
+    for y in (ic.y as u32)..(ic.bottom() as u32) {
+        for x in (ic.x as u32)..(ic.right() as u32) {
+            if px.at(x, y)[0] > 200 && px.at(x, y)[2] < 40 {
+                found_icon_blue = true;
+            }
+        }
+    }
+    assert!(found_icon_blue, "icon stroke must use explicit blue color");
+}
+
+#[test]
+fn s03_pseudo_before_after_placeholder_and_selection_render_exact_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                style="width: 280px; height: 180px; background-color: #ffffff; padding: 10px"
+                class="flex flex-col gap-[12px] selection:bg-[#00ff00] selection:text-[#ff0000]"
+            >
+                <view
+                    aria:label="PseudoHost"
+                    class="flex flex-row gap-[8px] before:content-[''] before:w-[24px] before:h-[24px] before:bg-[#ff0000] hover:before:bg-[#00ff00] after:content-['X'] after:px-[6px] after:h-[24px] after:bg-[#0000ff] after:text-[#ffffff]"
+                    style="width: 200px; height: 28px; background-color: #ffffff"
+                >
+                    <view style="width: 20px; height: 24px; background-color: #cccccc" />
+                </view>
+                <text-input
+                    aria:label="PhInput"
+                    placeholder="HHHH"
+                    class="placeholder:text-[#ff0000]"
+                    style="width: 140px; height: 32px; background-color: #ffffff; color: #000000; border: 1px solid #888888"
+                />
+                <text-input
+                    aria:label="SelInput"
+                    value="HHHH"
+                    style="width: 140px; height: 32px; background-color: #ffffff; color: #000000; border: 1px solid #888888"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    // Select all 4 chars in `SelInput` so ancestor `selection:bg-[#00ff00] selection:text-[#ff0000]` paints!
+    app.focus("SelInput").expect("focus SelInput");
+    let sel_id = app
+        .presentation()
+        .expect("pre-snap")
+        .find_label("SelInput")
+        .unwrap()
+        .id();
+    app.select_all_node(sel_id).expect("select all");
+
+    let snap = app.presentation().expect("snap");
+    let host_id = snap.find_label("PseudoHost").unwrap().id();
+    let ph_id = snap.find_label("PhInput").unwrap().id();
+
+    let viewport = Viewport::new(280.0, 180.0, 1.0).expect("viewport");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets.clone()).expect("cache");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let config = RenderTargetConfig::new(format, 280, 180).expect("config");
+    let mut renderer = GpuRenderer::new(&context, config);
+    let mut paint_cache = PaintCache::new();
+
+    let s0 = Scene::build_cached(
+        &snap,
+        viewport,
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    let (px0, _) = render_records(
+        &context,
+        &mut renderer,
+        &s0,
+        &mut paint_cache,
+        format,
+        280,
+        180,
+    );
+    paint_cache.commit();
+
+    // 1. `::before` paints red box and `::after` paints blue box with white glyph.
+    let before = s0
+        .pseudo_element(host_id, PseudoSlot::Before)
+        .expect("::before");
+    let after = s0
+        .pseudo_element(host_id, PseudoSlot::After)
+        .expect("::after");
+    assert_eq!(
+        px0.at(
+            (before.rect().x + 12.0) as u32,
+            (before.rect().y + 12.0) as u32
+        ),
+        bgra([255, 0, 0, 255])
+    );
+    assert_eq!(
+        px0.at((after.rect().x + 2.0) as u32, (after.rect().y + 2.0) as u32),
+        bgra([0, 0, 255, 255])
+    );
+
+    // 2. `::placeholder` renders red glyph pixels (not black) inside `PhInput`.
+    let ph_rect = s0.node(ph_id).unwrap().rect();
+    let mut found_ph_red = false;
+    for y in ((ph_rect.y + 2.0) as u32)..((ph_rect.bottom() - 2.0) as u32) {
+        for x in ((ph_rect.x + 2.0) as u32)..((ph_rect.right() - 2.0) as u32) {
+            let p = px0.at(x, y);
+            if p[2] > 180 && p[1] < 80 && p[0] < 80 {
+                found_ph_red = true;
+            }
+        }
+    }
+    assert!(found_ph_red, "::placeholder must paint red glyphs");
+
+    // 3. Ancestor `selection:bg-[#00ff00] selection:text-[#ff0000]` paints green selection bg + red fg glyphs!
+    let sel_rect = s0.node(sel_id).unwrap().rect();
+    let mut found_sel_green = false;
+    let mut found_sel_red = false;
+    for y in ((sel_rect.y + 2.0) as u32)..((sel_rect.bottom() - 2.0) as u32) {
+        for x in ((sel_rect.x + 2.0) as u32)..((sel_rect.right() - 2.0) as u32) {
+            let p = px0.at(x, y);
+            if p == bgra([0, 255, 0, 255]) {
+                found_sel_green = true;
+            }
+            if p[2] > 180 && p[1] < 100 && p[0] < 80 {
+                found_sel_red = true;
+            }
+        }
+    }
+    assert!(
+        found_sel_green,
+        "ancestor selection:bg must paint green selection background"
+    );
+    assert!(
+        found_sel_red,
+        "ancestor selection:text must paint red selected foreground glyphs"
+    );
+
+    // 4. Hover on PseudoHost flips `::before` from red to green incrementally & matches fresh build pixel-exact!
+    let hover_env = test_env().with_hovered(Some(host_id));
+    let hover_paths = InteractionPaths::new(vec![host_id], Vec::new(), Vec::new(), 1);
+    let s1 =
+        Scene::build_cached(&snap, viewport, &hover_env, &hover_paths, &mut cache).expect("s1");
+    let (px1, stats1) = render_records(
+        &context,
+        &mut renderer,
+        &s1,
+        &mut paint_cache,
+        format,
+        280,
+        180,
+    );
+    assert!(
+        !stats1.full_rebuild(),
+        "hovering ::before must diff incrementally via PaintKey"
+    );
+    assert_eq!(
+        px1.at(
+            (before.rect().x + 12.0) as u32,
+            (before.rect().y + 12.0) as u32
+        ),
+        bgra([0, 255, 0, 255])
+    );
+
+    let mut fresh_cache = SceneCache::with_text_assets(assets).expect("fresh cache");
+    let s1_fresh = Scene::build_cached(&snap, viewport, &hover_env, &hover_paths, &mut fresh_cache)
+        .expect("fresh");
+    let px1_fresh = render(&context, &s1_fresh, format, 280, 180);
+    assert_eq!(
+        px1.differing(&px1_fresh),
+        Vec::new(),
+        "incremental ::before hover render must match fresh render pixel-for-pixel"
     );
 }
