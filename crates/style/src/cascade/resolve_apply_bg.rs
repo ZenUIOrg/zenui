@@ -939,7 +939,7 @@ pub(crate) fn eval_blend_mode_list(
 pub(crate) fn eval_font_style(
     value: &CssValue,
     calc_ctx: &CalcContext,
-) -> Option<(FontStyleVal, String)> {
+) -> Option<(FontStyleVal, i16, String)> {
     match value {
         CssValue::Ident(s) => {
             let lower = s.to_ascii_lowercase();
@@ -949,7 +949,7 @@ pub(crate) fn eval_font_style(
                 "oblique" => FontStyleVal::Oblique,
                 _ => return None,
             };
-            Some((val, lower))
+            Some((val, 0, lower))
         }
         CssValue::List {
             separator: ListSeparator::Space,
@@ -970,10 +970,17 @@ pub(crate) fn eval_font_style(
             }
             let deg = css_clamp_f64(raw_deg, -90.0, 90.0);
             if deg.abs() < 1e-9 {
-                return Some((FontStyleVal::Normal, "normal".to_owned()));
+                return Some((FontStyleVal::Normal, 0, "normal".to_owned()));
             }
+            let rounded = (deg * 100.0).round() as i16;
+            let cdeg = if rounded == 0 {
+                if deg > 0.0 { 1 } else { -1 }
+            } else {
+                rounded
+            };
             Some((
                 FontStyleVal::Oblique,
+                cdeg,
                 format!("oblique {}deg", format_css_number(deg)),
             ))
         }

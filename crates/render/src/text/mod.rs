@@ -68,6 +68,8 @@ pub(crate) struct TextStyle {
     pub(crate) font_family: FontFamilyId,
     /// `font-style`（正常 / 斜体 / 倾斜）。
     pub(crate) font_style: FontStyleVal,
+    /// `font-style: oblique <angle>` 显式倾角（百分之一度，0 表示未指定角度）。
+    pub(crate) font_oblique_angle_cdeg: i16,
     /// `font-stretch`（默认 `100%`）。
     pub(crate) font_stretch: FixedPercent,
     /// `font-variant-numeric` OpenType 数字特性位掩码。
@@ -89,6 +91,7 @@ impl TextStyle {
         text_overflow: TextOverflow::Clip,
         font_family: FontFamilyId::DEFAULT_SANS,
         font_style: FontStyleVal::Normal,
+        font_oblique_angle_cdeg: 0,
         font_stretch: FixedPercent::HUNDRED,
         font_variant_numeric: FontVariantNumericFlags::NORMAL,
     };
@@ -255,6 +258,7 @@ struct TextKey {
     line_clamp: Option<u16>,
     font_family: FontFamilyId,
     font_style: FontStyleVal,
+    font_oblique_angle_cdeg: i16,
     font_stretch: FixedPercent,
     font_variant_numeric: FontVariantNumericFlags,
 }
@@ -276,6 +280,7 @@ impl TextKey {
             line_clamp: style.line_clamp,
             font_family: style.font_family,
             font_style: style.font_style,
+            font_oblique_angle_cdeg: style.font_oblique_angle_cdeg,
             font_stretch: style.font_stretch,
             font_variant_numeric: style.font_variant_numeric,
         }
@@ -598,7 +603,10 @@ impl TextShaper {
             builder.push_default(StyleProperty::FontStyle(match style.font_style {
                 FontStyleVal::Normal => parley::FontStyle::Normal,
                 FontStyleVal::Italic => parley::FontStyle::Italic,
-                FontStyleVal::Oblique => parley::FontStyle::Oblique(None),
+                FontStyleVal::Oblique => parley::FontStyle::Oblique(
+                    (style.font_oblique_angle_cdeg != 0)
+                        .then(|| f32::from(style.font_oblique_angle_cdeg) / 100.0),
+                ),
             }));
         }
         if style.font_stretch != FixedPercent::HUNDRED {

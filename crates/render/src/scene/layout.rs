@@ -43,10 +43,10 @@ use super::scroll::{
     ContainerPlan, DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan,
 };
 use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
-use super::style::{Intrinsic, ResolvedStyle, visual};
-use super::style_interp::taffy_direction;
+use super::style::{Intrinsic, visual};
 use super::style_interp::{
-    paint_bounds, placeholder_text_decorations, text_decorations, translated_rect, translated_runs,
+    content_clip, content_clip_for_box, paint_bounds, placeholder_text_decorations,
+    taffy_direction, text_decorations, translated_rect, translated_runs,
 };
 use super::{
     CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, PaintKey, Scene,
@@ -587,7 +587,7 @@ impl Emitter<'_> {
         } else if paint_clip == clip {
             content_clip
         } else {
-            self::content_clip(rect, layout, resolved, paint_clip)
+            super::style_interp::content_clip(rect, layout, resolved, paint_clip)
         };
         let css_visible = resolved.is_css_visible();
         let children = self.layout.tree.children(node).map_err(layout_error)?;
@@ -820,7 +820,7 @@ impl Emitter<'_> {
         // 外轮廓画在边框盒外；绘制记录的保守范围必须覆盖它，否则
         // 焦点环出现/消失时 damage 会漏掉环带所在的旧像素。
         let outline_extent = if resolved.outline_width() > 0.0 {
-            resolved.outline_offset() + resolved.outline_width()
+            (resolved.outline_offset() + resolved.outline_width()).max(0.0)
         } else {
             0.0
         };
@@ -1397,35 +1397,6 @@ impl Emitter<'_> {
         let nodes = count_nodes(&self.layout.tree, root);
         Ok((rect, placement, nodes))
     }
-}
-
-/// 后代实际生效的裁剪：祖先裁剪与自身 padding box 在裁剪轴上的交集。
-///
-/// 只裁剪声明了非 `visible` 的轴；另一个轴保持祖先裁剪。裁剪不改变布局，
-/// 也不改变元素自身的可命中区域。
-fn content_clip(rect: Rect, layout: &TaffyLayout, resolved: ResolvedStyle, clip: Rect) -> Rect {
-    let padding_box = Rect::new(
-        rect.x + layout.border.left,
-        rect.y + layout.border.top,
-        (rect.width - layout.border.left - layout.border.right).max(0.0),
-        (rect.height - layout.border.top - layout.border.bottom).max(0.0),
-    );
-    content_clip_for_box(padding_box, resolved, clip)
-}
-
-fn content_clip_for_box(padding_box: Rect, resolved: ResolvedStyle, clip: Rect) -> Rect {
-    let mut clip = clip;
-    if resolved.effective_overflow_x().clips() {
-        let x = clip.x.max(padding_box.x);
-        let right = clip.right().min(padding_box.right());
-        clip = Rect::new(x, clip.y, (right - x).max(0.0), clip.height);
-    }
-    if resolved.effective_overflow_y().clips() {
-        let y = clip.y.max(padding_box.y);
-        let bottom = clip.bottom().min(padding_box.bottom());
-        clip = Rect::new(clip.x, y, clip.width, (bottom - y).max(0.0));
-    }
-    clip
 }
 
 /// 元素是否可能落在裁剪内；零面积元素仍保留，和视口剔除的谓词一致。

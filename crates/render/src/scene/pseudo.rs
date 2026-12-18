@@ -41,7 +41,8 @@ use super::retained::{NodeMeta, RetainedLayout, invalidate};
 use super::stacking::SceneLayer;
 use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
 use super::style_interp::{
-    paint_bounds, physical_text_align, taffy_direction, text_decorations, translated_runs,
+    content_clip, content_clip_for_box, paint_bounds, physical_text_align, taffy_direction,
+    text_decorations, translated_runs,
 };
 use super::{DecorationKind, PaintElement, PaintEntry, Scene, TextRun, Visual};
 
@@ -999,6 +1000,20 @@ pub(super) fn emit_pseudo_node(
     let world = ancestor
         .then(own)
         .then(PaintMatrix::translate(translation.x, translation.y));
+    let own_content_clip = content_clip(rect, layout, resolved, clip);
+    let own_content_paint_clip = if has_transform {
+        let content_padding_box = Rect::new(
+            content_rect.x + layout.border.left,
+            content_rect.y + layout.border.top,
+            (content_rect.width - layout.border.left - layout.border.right).max(0.0),
+            (content_rect.height - layout.border.top - layout.border.bottom).max(0.0),
+        );
+        content_clip_for_box(world.map_rect(content_padding_box), resolved, paint_clip)
+    } else if paint_clip == clip {
+        own_content_clip
+    } else {
+        content_clip(rect, layout, resolved, paint_clip)
+    };
 
     let css_visible = resolved.is_css_visible();
     let mut content_runs: Vec<TextRun> = Vec::new();
@@ -1029,10 +1044,11 @@ pub(super) fn emit_pseudo_node(
             child_layout.size.width,
             child_layout.size.height,
         );
-        let child_visible = if has_transform || paint_clip != clip {
-            intersects(child_rect, clip) || intersects(world.map_rect(child_content), paint_clip)
+        let child_visible = if has_transform || own_content_paint_clip != own_content_clip {
+            intersects(child_rect, own_content_clip)
+                || intersects(world.map_rect(child_content), own_content_paint_clip)
         } else {
-            intersects(child_rect, clip)
+            intersects(child_rect, own_content_clip)
         };
         if !child_visible {
             continue;
@@ -1049,7 +1065,7 @@ pub(super) fn emit_pseudo_node(
     }
 
     let outline_extent = if resolved.outline_width() > 0.0 {
-        resolved.outline_offset() + resolved.outline_width()
+        (resolved.outline_offset() + resolved.outline_width()).max(0.0)
     } else {
         0.0
     };

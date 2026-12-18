@@ -717,7 +717,7 @@ fn at_rule_injection_compound_and_grammar_regressions() {
         );
     }
 
-    // 4. `container` 无 `/` 简写在 S02 放行，`line-clamp-2` 按 S03 延后，非法过渡/阴影/无单位 0 均被拒绝。
+    // 4. `container` 无 `/` 简写与 `line-clamp-2` 均已放行，非法过渡/阴影/无单位 0 均被拒绝。
     assert!(
         ds.compile_checked("[container:inline-size]", CapabilityMatrix::CURRENT)
             .unwrap()
@@ -860,7 +860,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         );
     }
     // S02 解锁 `space-x-*`/`space-y-*` 与 `space-*-reverse` 及对应 `--tw-space-*-reverse` 槽位；
-    // `divide-*-reverse` 仍因 S03 逐边分隔线延后。
+    // `divide-*-reverse` 亦在 S03 解锁。
     for ok_space in [
         "space-x-4",
         "space-y-2",

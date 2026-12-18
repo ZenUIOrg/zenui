@@ -29,9 +29,11 @@ use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
-use crate::scene::{DecorationKind, PaintElement, PaintVisuals, ResolvedStyle, TextRun, Visual};
+use crate::scene::{
+    DecorationKind, IconPaint, PaintElement, PaintVisuals, ResolvedStyle, TextRun, Visual,
+};
 
-use self::gradient::TextClipPaint;
+use self::gradient::TextClipLayer;
 pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scrollbar::RADIUS;
@@ -136,9 +138,11 @@ fn paint_item(
     // 1. 外阴影（位于背景之下，边框盒内挖空）
     shadow::paint_outer_shadows(target, rect, corners, style, visuals);
 
-    // 2. 背景底色与多图层渐变（按需收集 `background-clip: text` 文本填充画笔）
+    // 2. 背景底色与多图层渐变（按需收集全部 `background-clip: text` 图层栈；轴对齐平移下将可见视口
+    //    裁剪反向映射至局部坐标用于平铺剔除，避免大盒小 tile 无界膨胀）。
     let bg_color = resolve_background_color(element, style, palette);
-    let text_clip = gradient::paint_background_layers(
+    let visible_local_clip = local_visible_clip(item);
+    let text_clip_layers = gradient::paint_background_layers(
         target,
         rect,
         border_widths,
@@ -147,6 +151,7 @@ fn paint_item(
         bg_color,
         style,
         visuals,
+        visible_local_clip,
     );
 
     // 3. `inset` 内阴影（位于背景之上、边框之下，裁剪至 padding box）
@@ -190,7 +195,41 @@ fn paint_item(
         paint_image(target, image, style, visuals, palette);
     }
 
-    // 7. 文本背景选区、下划线/上划线/删除线、preedit 与助记符装饰
+    // 7. 文本背景选区、下划线/上划线/删除线、preedit 与助记符装饰；若元素自身声明 `overflow` 裁剪
+    //    （如 `::before`/`::after` 或 `<text>` 的 `overflow: hidden`），在此将内容裁剪至内边距盒，
+    //    而不裁切元素自身的外阴影、边框与外轮廓。
+    let clip_x = style.effective_overflow_x().clips();
+    let clip_y = style.effective_overflow_y().clips();
+    let push_self_overflow_clip =
+        (clip_x || clip_y) && (!element.decorations.is_empty() || !element.text.is_empty());
+    if push_self_overflow_clip {
+        let pad_box = shape::inset_rect(
+            rect,
+            f64::from(border_widths[0]),
+            f64::from(border_widths[1]),
+            f64::from(border_widths[2]),
+            f64::from(border_widths[3]),
+        );
+        if clip_x && clip_y {
+            let pad_corners = corners
+                .inset(
+                    f64::from(border_widths[0]),
+                    f64::from(border_widths[1]),
+                    f64::from(border_widths[2]),
+                    f64::from(border_widths[3]),
+                )
+                .clamp_overlap(pad_box.width(), pad_box.height());
+            if pad_corners.is_zero() {
+                target.push_clip_rect(&pad_box);
+            } else {
+                target.push_clip_path(&shape::build_rounded_rect_path(pad_box, pad_corners));
+            }
+        } else if clip_x {
+            target.push_clip_rect(&KurboRect::new(pad_box.x0, -1e6, pad_box.x1, 1e6));
+        } else {
+            target.push_clip_rect(&KurboRect::new(-1e6, pad_box.y0, 1e6, pad_box.y1));
+        }
+    }
     let placeholder_override = element
         .is_placeholder_text
         .then(|| visuals.and_then(|v| v.placeholder_visual.as_ref()))
@@ -286,57 +325,131 @@ fn paint_item(
             target.push_clip_path(&inverse);
             target.set_fill_rule(Fill::NonZero);
         }
-        match text_clip {
-            Some(TextClipPaint::Gradient {
-                gradient,
-                paint_transform,
-            }) => {
-                if paint_transform != Affine::IDENTITY {
-                    target.set_paint_transform(paint_transform);
-                }
-                target.set_paint(*gradient);
-                for run in &element.text {
-                    glyphs_offset(
-                        target,
-                        resources,
-                        run,
-                        0.0,
-                        0.0,
-                        glyph_fallbacks,
-                        glyph_scale,
-                    );
-                }
-                if paint_transform != Affine::IDENTITY {
-                    target.reset_paint_transform();
+        // CSS Backgrounds 4：`background-clip: text` 图层按从底到顶顺序合成于字形蒙版内，随后再
+        // 将正常文本前景色绘制于其上（`color: transparent` 透出背景，不透明前景色覆盖背景）。
+        for layer in &text_clip_layers {
+            match layer {
+                TextClipLayer::Solid { rgba, tiles } => match tiles {
+                    None => {
+                        target.set_paint(color(*rgba));
+                        for run in &element.text {
+                            glyphs_offset(
+                                target,
+                                resources,
+                                run,
+                                0.0,
+                                0.0,
+                                glyph_fallbacks,
+                                glyph_scale,
+                            );
+                        }
+                    }
+                    Some((xs, ys)) => {
+                        let mut emitted = 0usize;
+                        'solid_tiles: for &(tx, tw) in xs {
+                            for &(ty, th) in ys {
+                                if emitted >= gradient::MAX_REPEAT_TILES_TOTAL {
+                                    break 'solid_tiles;
+                                }
+                                emitted += 1;
+                                target.push_clip_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
+                                target.set_paint(color(*rgba));
+                                for run in &element.text {
+                                    glyphs_offset(
+                                        target,
+                                        resources,
+                                        run,
+                                        0.0,
+                                        0.0,
+                                        glyph_fallbacks,
+                                        glyph_scale,
+                                    );
+                                }
+                                target.pop_clip();
+                            }
+                        }
+                    }
+                },
+                TextClipLayer::TiledGradient {
+                    gradient,
+                    paint_transform,
+                    primary_tile,
+                    tile_w,
+                    tile_h,
+                    xs,
+                    ys,
+                } => {
+                    let mut emitted = 0usize;
+                    'grad_tiles: for &(tx, tw) in xs {
+                        for &(ty, th) in ys {
+                            if emitted >= gradient::MAX_REPEAT_TILES_TOTAL {
+                                break 'grad_tiles;
+                            }
+                            emitted += 1;
+                            let step_x = tx - primary_tile.x0;
+                            let step_y = ty - primary_tile.y0;
+                            let scale_x = tw / *tile_w;
+                            let scale_y = th / *tile_h;
+                            let tile_covers_box = xs.len() == 1
+                                && ys.len() == 1
+                                && tx <= rect.x0 + 1e-6
+                                && ty <= rect.y0 + 1e-6
+                                && tx + tw >= rect.x1 - 1e-6
+                                && ty + th >= rect.y1 - 1e-6;
+                            let identity_tile = step_x.abs() <= 1e-6
+                                && step_y.abs() <= 1e-6
+                                && (scale_x - 1.0).abs() <= 1e-6
+                                && (scale_y - 1.0).abs() <= 1e-6;
+                            let tile_xf = if identity_tile {
+                                *paint_transform
+                            } else {
+                                Affine::translate((tx, ty))
+                                    * Affine::scale_non_uniform(scale_x, scale_y)
+                                    * Affine::translate((-primary_tile.x0, -primary_tile.y0))
+                                    * *paint_transform
+                            };
+                            if !tile_covers_box {
+                                target.push_clip_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
+                            }
+                            if tile_xf != Affine::IDENTITY {
+                                target.set_paint_transform(tile_xf);
+                            }
+                            target.set_paint((**gradient).clone());
+                            for run in &element.text {
+                                glyphs_offset(
+                                    target,
+                                    resources,
+                                    run,
+                                    0.0,
+                                    0.0,
+                                    glyph_fallbacks,
+                                    glyph_scale,
+                                );
+                            }
+                            if tile_xf != Affine::IDENTITY {
+                                target.reset_paint_transform();
+                            }
+                            if !tile_covers_box {
+                                target.pop_clip();
+                            }
+                        }
+                    }
                 }
             }
-            Some(TextClipPaint::Solid(rgba)) => {
-                target.set_paint(color(rgba));
-                for run in &element.text {
-                    glyphs_offset(
-                        target,
-                        resources,
-                        run,
-                        0.0,
-                        0.0,
-                        glyph_fallbacks,
-                        glyph_scale,
-                    );
-                }
-            }
-            None => {
-                target.set_paint(color(with_opacity(text_rgba, text_opacity)));
-                for run in &element.text {
-                    glyphs_offset(
-                        target,
-                        resources,
-                        run,
-                        0.0,
-                        0.0,
-                        glyph_fallbacks,
-                        glyph_scale,
-                    );
-                }
+        }
+        let fg_rgba = with_opacity(text_rgba, text_opacity);
+        if fg_rgba[3] > 0 {
+            target.set_paint(color(fg_rgba));
+            for run in &element.text {
+                glyphs_offset(
+                    target,
+                    resources,
+                    run,
+                    0.0,
+                    0.0,
+                    glyph_fallbacks,
+                    glyph_scale,
+                );
             }
         }
         if let Some(sel_fg) = selection_fg {
@@ -360,7 +473,44 @@ fn paint_item(
             }
         }
     }
+    if push_self_overflow_clip {
+        target.pop_clip();
+    }
     Ok(())
+}
+
+/// 将场景坐标下的 `item.clip` 在可逆仿射变换下反映射为局部包围盒，供平铺背景裁剪使用。
+fn local_visible_clip(item: &PaintItem) -> Option<KurboRect> {
+    let [a, b, c, d, tx, ty] = item.transform.components();
+    let det = f64::from(a) * f64::from(d) - f64::from(b) * f64::from(c);
+    if !det.is_finite() || det.abs() <= 1e-6 {
+        return None;
+    }
+    let inv = Affine::new([
+        f64::from(a),
+        f64::from(b),
+        f64::from(c),
+        f64::from(d),
+        f64::from(tx),
+        f64::from(ty),
+    ])
+    .inverse();
+    let c_rect = logical_rect(item.clip);
+    let pts = [
+        inv * KurboPoint::new(c_rect.x0, c_rect.y0),
+        inv * KurboPoint::new(c_rect.x1, c_rect.y0),
+        inv * KurboPoint::new(c_rect.x0, c_rect.y1),
+        inv * KurboPoint::new(c_rect.x1, c_rect.y1),
+    ];
+    let min_x = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let min_y = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_x = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        Some(KurboRect::new(min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
 }
 
 /// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`）。
@@ -565,18 +715,16 @@ fn paint_icon(
         palette.text
     };
     let base_color = style.text_color().map_or(intrinsic, resolve_color);
-    let fill_paint = with_opacity(
-        visuals
-            .and_then(|v| v.fill)
-            .map_or(base_color, resolve_color),
-        style.opacity(),
-    );
-    let stroke_paint = with_opacity(
-        visuals
-            .and_then(|v| v.stroke)
-            .map_or(base_color, resolve_color),
-        style.opacity(),
-    );
+    let fill_paint = match visuals.map_or(IconPaint::InheritText, |v| v.fill) {
+        IconPaint::InheritText => Some(with_opacity(base_color, style.opacity())),
+        IconPaint::None => None,
+        IconPaint::Color(c) => Some(with_opacity(resolve_color(c), style.opacity())),
+    };
+    let stroke_paint = match visuals.map_or(IconPaint::InheritText, |v| v.stroke) {
+        IconPaint::InheritText => Some(with_opacity(base_color, style.opacity())),
+        IconPaint::None => None,
+        IconPaint::Color(c) => Some(with_opacity(resolve_color(c), style.opacity())),
+    };
     let stroke_width = icon.stroke_width();
     let stroke = f64::from(stroke_width);
     let device = |point: crate::icon::IconPoint| {
@@ -616,10 +764,17 @@ fn paint_icon(
             }
         }
         if path.is_filled() {
-            target.set_paint(color(fill_paint));
-            target.fill_path(&bezier);
-        } else if stroke > 0.0 {
-            target.set_paint(color(stroke_paint));
+            if let Some(fp) = fill_paint
+                && fp[3] > 0
+            {
+                target.set_paint(color(fp));
+                target.fill_path(&bezier);
+            }
+        } else if stroke > 0.0
+            && let Some(sp) = stroke_paint
+            && sp[3] > 0
+        {
+            target.set_paint(color(sp));
             target.set_stroke(Stroke::new(stroke));
             target.stroke_path(&bezier);
         }

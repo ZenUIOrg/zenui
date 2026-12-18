@@ -339,7 +339,10 @@ pub(crate) fn reset_property_to_initial(
             style.text.font_weight = init.text.font_weight;
             style.set_font_weight_exact(None);
         }
-        P::FontStyle => style.text.font_style = init.text.font_style,
+        P::FontStyle => {
+            style.text.font_style = init.text.font_style;
+            style.set_font_oblique_angle_cdeg(0);
+        }
         P::FontStretch => style.text.font_stretch = init.text.font_stretch,
         P::FontVariantCaps => style.text.font_variant_caps = init.text.font_variant_caps,
         P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
@@ -1368,6 +1371,7 @@ fn apply_inherited_fields(
     style.text.font_weight = inherited.font_weight;
     style.set_font_weight_exact(inherited.font_weight_exact);
     style.text.font_style = inherited.font_style;
+    style.set_font_oblique_angle_cdeg(inherited.font_oblique_angle_cdeg);
     style.text.font_stretch = inherited.font_stretch;
     style.text.font_variant_caps = inherited.font_variant_caps;
     style.text.font_variant_numeric = inherited.font_variant_numeric;

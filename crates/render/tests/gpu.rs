@@ -3476,3 +3476,315 @@ fn s03_pseudo_before_after_placeholder_and_selection_render_exact_pixels() {
         "incremental ::before hover render must match fresh render pixel-for-pixel"
     );
 }
+
+#[test]
+fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_overflow() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let assets = TextAssets::new("Tuffy")
+        .with_font(FontAsset::new(TUFFY))
+        .with_system_fallback(false);
+
+    #[component]
+    fn EdgeFixShowcase() -> MountResult<MountPlan> {
+        let legacy_border_box = zenui::view::ClassList::from_vec(
+            parse_class_literal("border border-accent rounded-lg").expect("legacy border class"),
+        );
+        css! {
+            .ov-host {
+                display: flex;
+                flex-direction: row;
+                width: 80px;
+                height: 24px;
+                background-color: #ffffff;
+            }
+            .ov-host::before {
+                content: "WWWWWWWWWWWW";
+                display: block;
+                width: 20px;
+                height: 20px;
+                overflow: hidden;
+                white-space: nowrap;
+                color: #ff0000;
+                font-size: 16px;
+            }
+        }
+        view! {
+            <view style="display: flex; flex-direction: column; gap: 4px; width: 340px; height: 500px; background-color: #ffffff; padding: 6px">
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <text
+                        aria:label="OpaqueBgClipText"
+                        style="font-size: 28px; color: #00ff00; background-image: linear-gradient(90deg, #ff0000, #0000ff); background-clip: text"
+                    >"MMM"</text>
+                    <text
+                        aria:label="StackedBgClipText"
+                        style="font-size: 28px; color: transparent; background-color: #ff0000; background-image: linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)); background-clip: text"
+                    >"MMM"</text>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <view
+                        aria:label="CyclicBottomClip"
+                        style="width: 60px; height: 40px; padding: 10px; background-color: #ff0000; background-image: linear-gradient(transparent, transparent), none, none; background-clip: content-box, border-box"
+                    />
+                    <view
+                        aria:label="RadialNegStop"
+                        style="width: 60px; height: 40px; background-image: radial-gradient(circle, #ff0000 -50%, #0000ff 150%)"
+                    />
+                    <view style="stroke: #0000ff; background-color: #ffffff; padding: 2px">
+                        <icon aria:label="InheritedIcon" name="check" style="width: 24px; height: 24px" />
+                    </view>
+                    <icon
+                        aria:label="NoStrokeIcon"
+                        name="check"
+                        style="width: 24px; height: 24px; color: #ff0000; stroke: none; background-color: #ffffff"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <button aria:label="TopRedBtn" style="width: 60px; height: 30px; background-color: #ffffff; border-top-color: #ff0000">"B"</button>
+                    <view
+                        aria:label="MixedDashedNotch"
+                        style="width: 100px; height: 40px; background-color: #ffffff; border-top: 8px dashed #ff0000; border-left: 40px solid #0000ff; border-right: 40px solid #0000ff; border-bottom: 8px solid #00ff00"
+                    />
+                    <view aria:label="PseudoOverflow" class="ov-host" />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <view
+                        aria:label="LegacyCoexistBorder"
+                        class={legacy_border_box}
+                        style="width: 60px; height: 30px; background-color: #ffffff; border-top-color: #ff0000; border-left-style: none; border-top-right-radius: 0px"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; background-color: #ffffff">
+                    <view
+                        aria:label="Repeat300"
+                        style="width: 300px; height: 24px; background-image: linear-gradient(90deg, #ff0000, #fe0000); background-size: 1px 24px; background-repeat: repeat"
+                    />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <EdgeFixShowcase /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(340.0, 500.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 340, 500);
+
+    // 1. Opaque green foreground covers `background-clip: text` gradient.
+    let op_rect = sc
+        .node(snap.find_label("OpaqueBgClipText").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_green = false;
+    let mut found_red_or_blue = false;
+    for y in (op_rect.y as u32)..(op_rect.bottom() as u32) {
+        for x in (op_rect.x as u32)..(op_rect.right() as u32) {
+            let p = px.at(x, y);
+            if p[1] > 200 && p[2] < 40 && p[0] < 40 {
+                found_green = true;
+            }
+            if (p[2] > 180 && p[1] < 80) || (p[0] > 180 && p[1] < 80) {
+                found_red_or_blue = true;
+            }
+        }
+    }
+    assert!(
+        found_green,
+        "opaque foreground must paint green glyphs over background-clip: text"
+    );
+    assert!(
+        !found_red_or_blue,
+        "background-clip: text gradient must not replace opaque foreground"
+    );
+
+    // 2. Stacked `background-color` + translucent gradient under `background-clip: text` blends to purple.
+    let st_rect = sc
+        .node(snap.find_label("StackedBgClipText").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_purple = false;
+    for y in (st_rect.y as u32)..(st_rect.bottom() as u32) {
+        for x in (st_rect.x as u32)..(st_rect.right() as u32) {
+            let p = px.at(x, y);
+            // Red + 50% blue => R ~128, G ~0, B ~128.
+            if p[2] > 80 && p[0] > 80 && p[1] < 60 {
+                found_purple = true;
+            }
+        }
+    }
+    assert!(
+        found_purple,
+        "stacked background-color + translucent gradient under background-clip: text must composite to purple"
+    );
+
+    // 3. Cyclic `bottom_clip` (3 images, 2 clips: content-box, border-box -> bottom idx 2 % 2 = content-box).
+    let cy = sc
+        .node(snap.find_label("CyclicBottomClip").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((cy.x + 4.0) as u32, (cy.y + 4.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "padding area must stay unpainted when cyclic bottom_clip resolves to content-box"
+    );
+    assert_eq!(
+        px.at((cy.x + 25.0) as u32, (cy.y + 20.0) as u32),
+        bgra([255, 0, 0, 255]),
+        "content area must paint red background-color"
+    );
+
+    // 4. Radial gradient negative stop interpolates at center (25% red -> blue => B > 40).
+    let rad = sc
+        .node(snap.find_label("RadialNegStop").unwrap().id())
+        .unwrap()
+        .rect();
+    let center_px = px.at(
+        (rad.x + rad.width * 0.5) as u32,
+        (rad.y + rad.height * 0.5) as u32,
+    );
+    assert!(
+        center_px[0] > 40 && center_px[2] > 140,
+        "radial-gradient(-50% red, 150% blue) must interpolate at center, got {center_px:?}"
+    );
+
+    // 5. Inherited icon `stroke` paints blue; explicit `stroke: none` paints zero red pixels.
+    let inherited_icon = sc
+        .node(snap.find_label("InheritedIcon").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_inherited_blue = false;
+    for y in (inherited_icon.y as u32)..(inherited_icon.bottom() as u32) {
+        for x in (inherited_icon.x as u32)..(inherited_icon.right() as u32) {
+            if px.at(x, y)[0] > 180 && px.at(x, y)[2] < 60 {
+                found_inherited_blue = true;
+            }
+        }
+    }
+    assert!(
+        found_inherited_blue,
+        "inherited stroke color must paint check icon blue"
+    );
+
+    let none_ic = sc
+        .node(snap.find_label("NoStrokeIcon").unwrap().id())
+        .unwrap()
+        .rect();
+    for y in (none_ic.y as u32)..(none_ic.bottom() as u32) {
+        for x in (none_ic.x as u32)..(none_ic.right() as u32) {
+            let p = px.at(x, y);
+            assert!(
+                p[2] > 240 && p[1] > 240 && p[0] > 240,
+                "explicit stroke: none must suppress icon stroke, found {p:?} at ({x},{y})"
+            );
+        }
+    }
+
+    // 6. Intrinsic-border `<button style="border-top-color: red">` must NOT leak red to bottom edge.
+    let btn = sc
+        .node(snap.find_label("TopRedBtn").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((btn.x + 30.0) as u32, btn.y as u32),
+        bgra([255, 0, 0, 255]),
+        "button top border must be red"
+    );
+    let btn_bottom = px.at((btn.x + 30.0) as u32, (btn.bottom() - 1.0) as u32);
+    assert!(
+        !(btn_bottom[2] > 200 && btn_bottom[1] < 40 && btn_bottom[0] < 40),
+        "unwritten button bottom border must stay palette.border, not red: {btn_bottom:?}"
+    );
+
+    // 7. Mixed-width dashed border corner miter must not leave a white notch at (10, 1).
+    let md = sc
+        .node(snap.find_label("MixedDashedNotch").unwrap().id())
+        .unwrap()
+        .rect();
+    let corner_px = px.at((md.x + 10.0) as u32, (md.y + 1.0) as u32);
+    assert!(
+        corner_px != bgra([255, 255, 255, 255]),
+        "mixed-width top dashed border miter corner must not leave white notch"
+    );
+
+    // 8. Pseudo-element `overflow: hidden` clips overflowing text strictly to 20px box.
+    let ov = sc
+        .node(snap.find_label("PseudoOverflow").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_inside = false;
+    let mut found_outside = false;
+    for y in (ov.y as u32)..(ov.bottom() as u32) {
+        for x in (ov.x as u32)..((ov.x + 20.0) as u32) {
+            if px.at(x, y)[2] > 180 && px.at(x, y)[1] < 80 {
+                found_inside = true;
+            }
+        }
+        for x in ((ov.x + 24.0) as u32)..(ov.right() as u32) {
+            if px.at(x, y)[2] > 180 && px.at(x, y)[1] < 80 {
+                found_outside = true;
+            }
+        }
+    }
+    assert!(found_inside, "::before text must paint inside its 20px box");
+    assert!(
+        !found_outside,
+        "::before overflow: hidden must clip overflowing text past 20px"
+    );
+
+    // 9. Legacy coexistence: `border border-accent` + `border-top-color: red; border-left-style: none`.
+    let lc = sc
+        .node(snap.find_label("LegacyCoexistBorder").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((lc.x + 30.0) as u32, lc.y as u32),
+        bgra([255, 0, 0, 255]),
+        "coexistence top border must be red"
+    );
+    let lc_bottom = px.at((lc.x + 30.0) as u32, (lc.bottom() - 1.0) as u32);
+    assert_eq!(
+        lc_bottom,
+        bgra(TEST_PALETTE.accent),
+        "coexistence unwritten bottom border must keep legacy border-accent"
+    );
+    assert_eq!(
+        px.at(lc.x as u32, lc.y as u32),
+        bgra([255, 255, 255, 255]),
+        "coexistence unwritten top-left corner must keep legacy rounded-lg (not clobbered to 0px)"
+    );
+    let tr_px = px.at((lc.right() - 1.0) as u32, lc.y as u32);
+    assert!(
+        tr_px[2] > 240 && tr_px[0] < 100,
+        "coexistence border-top-right-radius: 0px must square the top-right corner miter (not white), got {tr_px:?}"
+    );
+    assert_eq!(
+        px.at(lc.x as u32, (lc.y + 15.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "coexistence border-left-style: none must suppress left border only"
+    );
+
+    // 10. Repeating 1px non-solid gradient tiles across 300px box (> 256!) paint past x=256.
+    let rep = sc
+        .node(snap.find_label("Repeat300").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        rep.width >= 299.5,
+        "Repeat300 must not be shrunk below 300px: {rep:?}"
+    );
+    let rep_px = px.at((rep.x + 280.0) as u32, (rep.y + 12.0) as u32);
+    assert!(
+        rep_px[2] >= 250 && rep_px[1] == 0 && rep_px[0] == 0,
+        "repeating 1px gradient tiles must paint beyond 256px, got {rep_px:?}"
+    );
+}

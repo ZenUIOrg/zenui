@@ -250,11 +250,18 @@ pub(super) fn overlay_computed_style(
         style,
         resolved,
     );
+    let legacy_snapshot = super::paint_visuals::LegacyBorderRadiusSnapshot::from_resolved(resolved);
     overlay_borders_and_paint(out, has_intrinsic_border, legacy_winners, style, resolved);
     overlay_typography(out, legacy_winners, resolved);
     let cascade_transform =
         overlay_effects_and_misc(out, legacy_winners, resolved, declared_cursor);
-    let paint_visuals = extract_paint_visuals(out, has_intrinsic_border, legacy_winners, resolved);
+    let paint_visuals = extract_paint_visuals(
+        out,
+        has_intrinsic_border,
+        legacy_winners,
+        legacy_snapshot,
+        resolved,
+    );
 
     // 显式容器声明同步到 `ResolvedStyle.container`，驱动 `@container` 第二次布局测量。
     if should_apply(
@@ -852,11 +859,32 @@ fn overlay_borders_and_paint(
         resolved.border_widths[3] = Some(v);
     }
     if any_border_style {
+        let fallback_style = if resolved.border_style == BorderStyle::None {
+            BorderStyleVal::None
+        } else {
+            BorderStyleVal::Solid
+        };
         let visible = [
-            p.border_style.top,
-            p.border_style.right,
-            p.border_style.bottom,
-            p.border_style.left,
+            if bt_s {
+                p.border_style.top
+            } else {
+                fallback_style
+            },
+            if br_s {
+                p.border_style.right
+            } else {
+                fallback_style
+            },
+            if bb_s {
+                p.border_style.bottom
+            } else {
+                fallback_style
+            },
+            if bl_s {
+                p.border_style.left
+            } else {
+                fallback_style
+            },
         ]
         .into_iter()
         .any(|bs| !matches!(bs, BorderStyleVal::None | BorderStyleVal::Hidden));
@@ -950,7 +978,8 @@ fn overlay_borders_and_paint(
         legacy_winners,
         &[Property::Radius],
     ) {
-        // `CapabilityMatrix::CURRENT` 仅接受统一圆角，直接按 `top_left` 保留定长、胶囊或百分比/`calc()`。
+        // 标量 `resolved.radius` 承载均匀圆角快路径；逐角/椭圆圆角随后由 `extract_paint_visuals`
+        // 结合覆写前的 `legacy_snapshot` 精确提取。
         match p.border_radius.top_left {
             LengthPercentage::Px(px) => {
                 let v = px.to_f32_px().max(0.0);
@@ -1158,6 +1187,7 @@ pub(super) fn overlay_typography(
     }
     if should_apply(out, StandardProperty::FontStyle, legacy_winners, &[]) {
         resolved.text.font_style = t.font_style;
+        resolved.text.font_oblique_angle_cdeg = out.style.font_oblique_angle_cdeg();
     }
     if should_apply(out, StandardProperty::FontStretch, legacy_winners, &[]) {
         resolved.text.font_stretch = t.font_stretch;

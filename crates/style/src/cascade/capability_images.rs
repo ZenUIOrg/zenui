@@ -1,7 +1,8 @@
 //! S01 能力矩阵的 CSS Images 4 图像函数校验（`url()`、渐变、`image-set()` 与 `cross-fade()`）。
 //!
 //! 静态图像入口 [`is_image_value`] 服务 `@property <image>` 等编译期完整图像文法；
-//! 延后入口 [`is_deferred_bg_image_value`] 服务 `background` 简写的 S03 延后分流，
+//! 校验 CSS 背景渐变图像函数（`linear-gradient`/`radial-gradient`/`conic-gradient` 及其
+//! `repeating-*` 变体），拒绝 `url()`、`image-set()`、`cross-fade()` 等非桌面图像源。
 //! 在复用静态文法的基础上对含顶层 `var()` 的动态渐变使用精确位掩码 NFA 追踪跨 `var()`
 //! 前奏相位与色标状态，并在任意嵌套深度禁止 `image-set()` 嵌套自身。
 
@@ -1145,9 +1146,4 @@ pub(super) fn is_supported_gradient_image_value(v: &CssValue) -> bool {
         return false;
     }
     is_gradient_image_value_with(v, false) || is_deferred_bg_image_value_inner(v, false)
-}
-
-#[allow(dead_code)]
-pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
-    is_deferred_bg_image_value_inner(v, false)
 }

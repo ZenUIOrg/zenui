@@ -216,6 +216,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::FontStyle => {
             style.text.font_style = inherited.font_style;
+            style.set_font_oblique_angle_cdeg(inherited.font_oblique_angle_cdeg);
             return;
         }
         P::FontStretch => {

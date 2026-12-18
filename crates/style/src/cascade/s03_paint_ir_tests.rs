@@ -347,3 +347,38 @@ fn inline_declarations_do_not_apply_directly_to_pseudo_elements() {
         ColorRgba([200, 100, 50, 255])
     );
 }
+
+#[test]
+fn oblique_angle_and_multi_layer_none_background_preserve_typed_fields() {
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("ob"));
+    let ob = resolve_current(
+        r#"
+            .ob {
+                font-style: oblique 25deg;
+                background-image: none, none;
+                background-clip: border-box, text;
+            }
+        "#,
+        &facts,
+        None,
+    );
+    assert_eq!(ob.text.font_style, FontStyleVal::Oblique);
+    assert_eq!(ob.font_oblique_angle_cdeg(), 2500);
+    let imgs = ob
+        .paint
+        .background_images_typed()
+        .expect("multi-layer none preserves layer count");
+    assert_eq!(imgs.len(), 2);
+    assert_eq!(
+        ob.paint.background_clips_typed(),
+        &[BackgroundBoxVal::BorderBox, BackgroundBoxVal::Text]
+    );
+
+    let child = resolve_current(
+        ".c { color: red; }",
+        &Facts::standalone(NodeFacts::new("text").with_class("c")),
+        Some(&ob),
+    );
+    assert_eq!(child.text.font_style, FontStyleVal::Oblique);
+    assert_eq!(child.font_oblique_angle_cdeg(), 2500);
+}

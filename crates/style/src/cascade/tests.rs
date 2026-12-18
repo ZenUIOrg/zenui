@@ -1362,7 +1362,7 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         );
     }
 
-    // `background` 简写复用渐变/image-set/cross-fade 文法校验：非法渐变报 Unsupported，合法或含 `var()` 渐变报 Deferred(S03)。
+    // `background` 简写复用渐变/image-set/cross-fade 文法校验：非法渐变与非桌面图像源报 Unsupported，合法渐变在 S03 放行。
     for bad_bg in [
         "linear-gradient(bogus)",
         "linear-gradient(bogus, var(--x))",

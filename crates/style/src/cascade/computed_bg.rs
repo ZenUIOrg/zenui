@@ -827,7 +827,7 @@ pub(crate) fn eval_background_images_typed(
         }
         out.push(typed);
     }
-    any_gradient.then(|| Arc::from(out))
+    (any_gradient || out.len() > 1).then(|| Arc::from(out))
 }
 
 /// 从 `background-size` AST 直接求值类型化图层尺寸列表（单层 `auto auto` 折叠为 `None`）。

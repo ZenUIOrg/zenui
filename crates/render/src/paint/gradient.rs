@@ -22,18 +22,30 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
 use super::{color, with_opacity};
 
-/// 供 `background-clip: text` 使用的文本填充绘制载荷。
-pub(super) enum TextClipPaint {
-    Solid([u8; 4]),
-    Gradient {
+/// 单轴与双轴平铺区间列表 `(xs, ys)`，每项为 `(origin, size)`。
+pub(super) type TileRuns = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+/// 供 `background-clip: text` 使用的单层文本裁剪背景载荷（保留 CSS 从底到顶叠加顺序与平铺几何）。
+pub(super) enum TextClipLayer {
+    Solid {
+        rgba: [u8; 4],
+        tiles: Option<TileRuns>,
+    },
+    TiledGradient {
         gradient: Box<Gradient>,
         paint_transform: Affine,
+        primary_tile: KurboRect,
+        tile_w: f64,
+        tile_h: f64,
+        xs: Vec<(f64, f64)>,
+        ys: Vec<(f64, f64)>,
     },
 }
 
-const MAX_REPEAT_TILES_PER_AXIS: i32 = 256;
+const MAX_REPEAT_TILES_PER_AXIS: i64 = 4096;
+pub(super) const MAX_REPEAT_TILES_TOTAL: usize = 65_536;
 
-/// 按 CSS Backgrounds 3 绘制背景底色与全部背景图像图层，并按需返回 `background-clip: text` 画笔。
+/// 按 CSS Backgrounds 3 绘制背景底色与全部背景图像图层，并按从底到顶顺序返回全部 `background-clip: text` 图层。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_background_layers(
     target: &mut vello_gpu::Scene,
@@ -44,25 +56,33 @@ pub(super) fn paint_background_layers(
     bg_color: Option<[u8; 4]>,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
-) -> Option<TextClipPaint> {
+    visible_local_clip: Option<KurboRect>,
+) -> Vec<TextClipLayer> {
     let opacity = style.opacity();
     let layers = visuals.and_then(|v| v.bg_layers.as_deref());
     let images = layers.and_then(|l| l.images.as_deref());
 
-    let clip_slice = layers.and_then(|l| l.clips.as_deref());
+    let clip_slice = layers
+        .and_then(|l| l.clips.as_deref())
+        .filter(|s| !s.is_empty());
     let fallback_clip = visuals.map_or(BackgroundBoxVal::BorderBox, |v| v.bg_clip);
+    // CSS Backgrounds 3：背景底色沿用最底层图像（索引 `N - 1`）经循环取模后的 `background-clip`。
+    let bottom_idx = images.map_or(0, |imgs| imgs.len().saturating_sub(1));
     let bottom_clip = clip_slice
-        .and_then(|s| s.last().copied())
+        .map(|s| s[bottom_idx % s.len()])
         .unwrap_or(fallback_clip);
 
-    let mut text_clip_paint: Option<TextClipPaint> = None;
+    let mut text_clip_layers: Vec<TextClipLayer> = Vec::new();
 
-    // 1. 背景底色按最底层 `background-clip` 裁剪（`text` 时移交文本字形填充）。
+    // 1. 背景底色按最底层 `background-clip` 裁剪（`text` 时压入字形背景栈最底层）。
     if let Some(rgba) = bg_color {
         let tinted = with_opacity(rgba, opacity);
         if tinted[3] > 0 {
             if bottom_clip == BackgroundBoxVal::Text {
-                text_clip_paint = Some(TextClipPaint::Solid(tinted));
+                text_clip_layers.push(TextClipLayer::Solid {
+                    rgba: tinted,
+                    tiles: None,
+                });
             } else {
                 let (clip_rect, clip_corners) = resolve_bg_box(
                     border_rect,
@@ -77,10 +97,10 @@ pub(super) fn paint_background_layers(
     }
 
     let Some(images) = images else {
-        return text_clip_paint;
+        return text_clip_layers;
     };
     if images.is_empty() {
-        return text_clip_paint;
+        return text_clip_layers;
     }
 
     let origin_slice = layers.and_then(|l| l.origins.as_deref());
@@ -146,17 +166,54 @@ pub(super) fn paint_background_layers(
         };
 
         if clip_box_kind == BackgroundBoxVal::Text {
-            // 逆序迭代最后覆盖的即最顶层可见渐变。
-            text_clip_paint = Some(match built {
-                BuiltGradient::Solid(rgba) => TextClipPaint::Solid(rgba),
-                BuiltGradient::Gradient {
-                    gradient,
-                    paint_transform,
-                } => TextClipPaint::Gradient {
-                    gradient,
-                    paint_transform,
-                },
-            });
+            let text_area = visible_local_clip
+                .map(|vc| border_rect.intersect(vc))
+                .unwrap_or(border_rect);
+            let xs = tile_positions(
+                primary_tile.x0,
+                tile_w,
+                border_rect.x0,
+                border_rect.x1,
+                text_area.x0,
+                text_area.x1,
+                repeat.x,
+            );
+            let ys = tile_positions(
+                primary_tile.y0,
+                tile_h,
+                border_rect.y0,
+                border_rect.y1,
+                text_area.y0,
+                text_area.y1,
+                repeat.y,
+            );
+            if !xs.is_empty() && !ys.is_empty() {
+                let seamless_repeat = matches!(
+                    repeat.x,
+                    BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
+                ) && matches!(
+                    repeat.y,
+                    BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
+                );
+                text_clip_layers.push(match built {
+                    BuiltGradient::Solid(rgba) => TextClipLayer::Solid {
+                        rgba,
+                        tiles: (!seamless_repeat).then_some((xs, ys)),
+                    },
+                    BuiltGradient::Gradient {
+                        gradient,
+                        paint_transform,
+                    } => TextClipLayer::TiledGradient {
+                        gradient,
+                        paint_transform,
+                        primary_tile,
+                        tile_w,
+                        tile_h,
+                        xs,
+                        ys,
+                    },
+                });
+            }
             continue;
         }
 
@@ -170,6 +227,12 @@ pub(super) fn paint_background_layers(
         if clip_rect.width() <= 0.0 || clip_rect.height() <= 0.0 {
             continue;
         }
+        let cull_rect = visible_local_clip
+            .map(|vc| clip_rect.intersect(vc))
+            .unwrap_or(clip_rect);
+        if cull_rect.width() <= 0.0 || cull_rect.height() <= 0.0 {
+            continue;
+        }
         let has_clip_radius = !clip_corners.is_zero();
         if has_clip_radius {
             target.push_clip_path(&build_rounded_rect_path(clip_rect, clip_corners));
@@ -177,11 +240,29 @@ pub(super) fn paint_background_layers(
             target.push_clip_rect(&clip_rect);
         }
 
+        let seamless_repeat = matches!(
+            repeat.x,
+            BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
+        ) && matches!(
+            repeat.y,
+            BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
+        );
+        if let BuiltGradient::Solid(rgba) = &built
+            && seamless_repeat
+        {
+            target.set_paint(color(*rgba));
+            target.fill_rect(&cull_rect);
+            target.pop_clip();
+            continue;
+        }
+
         let xs = tile_positions(
             primary_tile.x0,
             tile_w,
             clip_rect.x0,
             clip_rect.x1,
+            cull_rect.x0,
+            cull_rect.x1,
             repeat.x,
         );
         let ys = tile_positions(
@@ -189,11 +270,18 @@ pub(super) fn paint_background_layers(
             tile_h,
             clip_rect.y0,
             clip_rect.y1,
+            cull_rect.y0,
+            cull_rect.y1,
             repeat.y,
         );
 
-        for &(tx, tw) in &xs {
+        let mut emitted = 0usize;
+        'tiles: for &(tx, tw) in &xs {
             for &(ty, th) in &ys {
+                if emitted >= MAX_REPEAT_TILES_TOTAL {
+                    break 'tiles;
+                }
+                emitted += 1;
                 let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
                 let step_x = tx - primary_tile.x0;
                 let step_y = ty - primary_tile.y0;
@@ -235,7 +323,7 @@ pub(super) fn paint_background_layers(
         target.pop_clip();
     }
 
-    text_clip_paint
+    text_clip_layers
 }
 
 fn fill_box(target: &mut vello_gpu::Scene, rect: KurboRect, corners: CornerRadii, rgba: [u8; 4]) {
@@ -323,38 +411,61 @@ fn tile_positions(
     tile_size: f64,
     clip_min: f64,
     clip_max: f64,
+    cull_min: f64,
+    cull_max: f64,
     axis: BackgroundRepeatAxis,
 ) -> Vec<(f64, f64)> {
-    if tile_size <= 0.0 || clip_max <= clip_min {
+    if tile_size <= 0.0 || clip_max <= clip_min || cull_max <= cull_min {
         return Vec::new();
     }
     match axis {
-        BackgroundRepeatAxis::NoRepeat => vec![(origin, tile_size)],
+        BackgroundRepeatAxis::NoRepeat => {
+            if origin + tile_size <= cull_min || origin >= cull_max {
+                Vec::new()
+            } else {
+                vec![(origin, tile_size)]
+            }
+        }
         BackgroundRepeatAxis::Repeat => {
-            let first = ((clip_min - origin) / tile_size).floor() as i32;
-            let last = ((clip_max - origin) / tile_size).ceil() as i32;
-            let count = (last - first + 1).clamp(1, MAX_REPEAT_TILES_PER_AXIS);
+            let first = ((cull_min - origin) / tile_size).floor() as i64;
+            let last = ((cull_max - origin) / tile_size).ceil() as i64;
+            let count = last
+                .saturating_sub(first)
+                .saturating_add(1)
+                .clamp(1, MAX_REPEAT_TILES_PER_AXIS);
             (0..count)
-                .map(|i| (origin + f64::from(first + i) * tile_size, tile_size))
+                .map(|i| {
+                    let idx = first.saturating_add(i);
+                    (origin + (idx as f64) * tile_size, tile_size)
+                })
                 .collect()
         }
         BackgroundRepeatAxis::Round => {
             let span = clip_max - clip_min;
-            let n = ((span / tile_size).round() as i32).clamp(1, MAX_REPEAT_TILES_PER_AXIS);
-            let adj = span / f64::from(n);
-            (0..n)
-                .map(|i| (clip_min + f64::from(i) * adj, adj))
+            let n = ((span / tile_size).round() as i64).clamp(1, MAX_REPEAT_TILES_PER_AXIS);
+            let adj = span / (n as f64);
+            let i_start = (((cull_min - clip_min) / adj).floor() as i64).clamp(0, n);
+            let i_end = (((cull_max - clip_min) / adj).ceil() as i64).clamp(i_start, n);
+            (i_start..i_end)
+                .map(|i| (clip_min + (i as f64) * adj, adj))
                 .collect()
         }
         BackgroundRepeatAxis::Space => {
             let span = clip_max - clip_min;
-            let n = ((span / tile_size).floor() as i32).clamp(0, MAX_REPEAT_TILES_PER_AXIS);
+            let n = ((span / tile_size).floor() as i64).clamp(0, MAX_REPEAT_TILES_PER_AXIS);
             if n <= 1 {
-                vec![(origin, tile_size)]
+                if origin + tile_size <= cull_min || origin >= cull_max {
+                    Vec::new()
+                } else {
+                    vec![(origin, tile_size)]
+                }
             } else {
-                let gap = (span - f64::from(n) * tile_size) / f64::from(n - 1);
+                let gap = (span - (n as f64) * tile_size) / ((n - 1) as f64);
+                let step = tile_size + gap;
                 (0..n)
-                    .map(|i| (clip_min + f64::from(i) * (tile_size + gap), tile_size))
+                    .map(|i| clip_min + (i as f64) * step)
+                    .filter(|&pos| pos + tile_size > cull_min && pos < cull_max)
+                    .map(|pos| (pos, tile_size))
                     .collect()
             }
         }
@@ -598,10 +709,12 @@ fn build_radial(
             Extend::Repeat,
         )
     } else {
-        let clamped: Vec<(f64, [u8; 4])> =
-            resolved.into_iter().map(|(t, c)| (t.max(0.0), c)).collect();
-        let hi = clamped.last().map_or(1.0, |s| s.0).max(1.0);
-        (renormalize_stops(&clamped, 0.0, hi), 0.0, hi, Extend::Pad)
+        // CSS Images 3：径向渐变负半径色标本身不绘制，但参与 `r = 0` 处跨越段的颜色插值。
+        let Some(clipped) = clip_radial_stops_non_negative(&resolved, cs, hue) else {
+            return Some(BuiltGradient::Solid(resolved.last()?.1));
+        };
+        let hi = clipped.last().map_or(1.0, |s| s.0).max(1.0);
+        (renormalize_stops(&clipped, 0.0, hi), 0.0, hi, Extend::Pad)
     };
 
     // 用单位圆径向渐变 + 仿射缩放实现精确椭圆径向渐变（正圆时缩放等比）。
@@ -688,7 +801,7 @@ fn build_conic(
     };
     let start_angle = (t0 * 2.0 * PI) as f32;
     let end_angle = (t1 * 2.0 * PI) as f32;
-    let mut gradient = Gradient {
+    let gradient = Gradient {
         kind: GradientKind::Sweep(SweepGradientPosition::new(
             KurboPoint::new(cx, cy),
             start_angle,
@@ -700,7 +813,6 @@ fn build_conic(
         stops: norm_stops,
         ..Default::default()
     };
-    gradient.extend = extend;
     Some(BuiltGradient::Gradient {
         gradient: Box::new(gradient),
         paint_transform,
@@ -852,6 +964,48 @@ fn resolve_stops(
             }
         }
         out.push((p1, e.color));
+    }
+    Some(out)
+}
+
+fn clip_radial_stops_non_negative(
+    resolved: &[(f64, [u8; 4])],
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+) -> Option<Vec<(f64, [u8; 4])>> {
+    if resolved.is_empty() {
+        return None;
+    }
+    if resolved.last()?.0 <= 0.0 {
+        return None;
+    }
+    if resolved[0].0 >= 0.0 {
+        return Some(resolved.to_vec());
+    }
+    let last_non_pos = resolved.iter().rposition(|&(t, _)| t <= 0.0)?;
+    let (t0, c0) = resolved[last_non_pos];
+    let mut out = Vec::with_capacity(resolved.len() - last_non_pos);
+    if t0.abs() <= 1e-9 {
+        out.extend_from_slice(&resolved[last_non_pos..]);
+    } else if let Some(&(t1, c1)) = resolved.get(last_non_pos + 1) {
+        let span = (t1 - t0).max(1e-9);
+        let frac = ((-t0) / span).clamp(0.0, 1.0) as f32;
+        let d0 = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::from_rgba8(
+            c0[0], c0[1], c0[2], c0[3],
+        ));
+        let d1 = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::from_rgba8(
+            c1[0], c1[1], c1[2], c1[3],
+        ));
+        let interp = d0
+            .interpolate(d1, cs, hue)
+            .eval(frac)
+            .to_alpha_color::<Srgb>()
+            .to_rgba8()
+            .to_u8_array();
+        out.push((0.0, interp));
+        out.extend_from_slice(&resolved[(last_non_pos + 1)..]);
+    } else {
+        return None;
     }
     Some(out)
 }

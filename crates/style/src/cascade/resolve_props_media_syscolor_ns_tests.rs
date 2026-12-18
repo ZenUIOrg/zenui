@@ -251,7 +251,7 @@ fn transform_3d_properties_and_webkit_box_decoration_break() {
         "clone"
     );
 
-    // Per ADR-0086, 3D transform properties are permanently Unsupported in CURRENT while 2D `transform-box` is Deferred(S03).
+    // Per ADR-0086, 3D transform properties are permanently Unsupported in CURRENT while 2D `transform-box` is Supported in S03.
     for (prop, val) in [
         ("perspective", "500px"),
         ("perspective-origin", "top"),
@@ -551,7 +551,7 @@ fn namespace_selectors_element_and_attribute_matching_and_specificity() {
     }
 
     // Restricted profile rejects all namespace prefixes and FullCascade-only selectors even with `allow_nesting_selector: true`,
-    // while still routing deferred S03 pseudo-elements like `&::before` to `Deferred(S03)`.
+    // while accepting supported S03 pseudo-elements like `&::before`.
     for restricted_bad in [
         "*|view",
         "*|*",

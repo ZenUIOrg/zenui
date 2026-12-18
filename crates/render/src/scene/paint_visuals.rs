@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
-    BoxShadowLayer, FixedPercent, FixedPx, ForcedColorAdjust, ImageRenderingVal, LengthPercentage,
+    BoxShadowLayer, FixedPercent, FixedPx, ImageRenderingVal, LengthPercentage,
     LengthPercentageOrAuto, ResolveOutput, StandardProperty, TextDecorationLineFlags,
     TextDecorationStyleVal, TextShadowLayer, TransformBoxVal,
 };
@@ -19,6 +19,50 @@ use crate::layout::geometry::{Point, Rect};
 use super::cascade_bridge::should_apply;
 use super::style::{LegacyWinners, ResolvedStyle};
 
+/// 矢量图标 `fill` / `stroke` 的三态绘制覆写（区分未声明、显式 `none` 与显式颜色）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum IconPaint {
+    /// 未声明：沿用文本前景色 / 调色板默认。
+    #[default]
+    InheritText,
+    /// 显式声明 `fill: none` 或 `stroke: none`：抑制对应路径填充或描边。
+    None,
+    /// 显式颜色（含祖先继承色）。
+    Color(Color),
+}
+
+/// 级联覆写前的旧 `ResolvedStyle` 边框/圆角快照，供逐角/逐边提取回落而不受标量覆写污染。
+#[derive(Clone, Copy)]
+pub(super) struct LegacyBorderRadiusSnapshot {
+    pub(super) radius: f32,
+    pub(super) radius_full: bool,
+    pub(super) radius_lp: Option<LengthPercentage>,
+    pub(super) border_color: Option<Color>,
+    pub(super) border_style: BorderStyle,
+}
+
+impl LegacyBorderRadiusSnapshot {
+    pub(super) fn from_resolved(resolved: &ResolvedStyle) -> Self {
+        Self {
+            radius: resolved.radius,
+            radius_full: resolved.radius_full,
+            radius_lp: resolved.radius_lp,
+            border_color: resolved.border_color,
+            border_style: resolved.border_style,
+        }
+    }
+
+    fn radius_lp(self) -> LengthPercentage {
+        if let Some(lp) = self.radius_lp {
+            lp
+        } else if self.radius_full {
+            LengthPercentage::Px(FixedPx::from_f64_px(9999.0))
+        } else {
+            LengthPercentage::Px(FixedPx::from_f64_px(f64::from(self.radius)))
+        }
+    }
+}
+
 /// 稀疏 S03 扩展绘制属性块（常态全默认时整块为 `None`，零堆分配）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintVisuals {
@@ -26,7 +70,7 @@ pub(crate) struct PaintVisuals {
     pub(crate) corner_radii_x: Option<BorderRadii>,
     /// 椭圆垂直半径（仅在显式声明 `/` 纵轴半径时有值）。
     pub(crate) corner_radii_y: Option<BorderRadii>,
-    /// 逐边边框颜色 `[top, right, bottom, left]`；`None` 项回落到 `ResolvedStyle.border_color` / `palette.border`。
+    /// 逐边边框颜色 `[top, right, bottom, left]`；`None` 项表示保留内建控件边框色 `palette.border`（不经由标量 `ResolvedStyle.border_color`）。
     pub(crate) border_colors: Option<[Option<Color>; 4]>,
     /// 逐边边框样式 `[top, right, bottom, left]`（存在非实线或混合样式时有值）。
     pub(crate) border_styles: Option<[BorderStyleVal; 4]>,
@@ -62,14 +106,12 @@ pub(crate) struct PaintVisuals {
     pub(crate) caret_color: Option<Color>,
     /// 显式 `accent-color`（`None` 时沿用 `palette.accent`）。
     pub(crate) accent_color: Option<Color>,
-    /// 显式矢量图标 `fill`（`None` 时沿用文本前景色）。
-    pub(crate) fill: Option<Color>,
-    /// 显式矢量图标 `stroke`（`None` 时沿用文本前景色）。
-    pub(crate) stroke: Option<Color>,
+    /// 矢量图标 `fill` 三态覆写（`InheritText` / `None` / `Color`）。
+    pub(crate) fill: IconPaint,
+    /// 矢量图标 `stroke` 三态覆写（`InheritText` / `None` / `Color`）。
+    pub(crate) stroke: IconPaint,
     /// 位图采样策略（`Pixelated`/`CrispEdges` 切最近邻 `ImageQuality::Low`）。
     pub(crate) image_rendering: ImageRenderingVal,
-    /// 强制色彩覆盖策略（`Auto` / `None`）。
-    pub(crate) forced_color_adjust: ForcedColorAdjust,
     /// 显式 `transform-origin`（`None` 表示默认 `50% 50%`）。
     pub(crate) transform_origin: Option<(LengthPercentage, LengthPercentage)>,
     /// 变换参考盒（默认 `ViewBox`，对常规盒等同 `BorderBox`）。
@@ -105,10 +147,9 @@ impl Default for PaintVisuals {
             text_underline_offset: LengthPercentageOrAuto::Auto,
             caret_color: None,
             accent_color: None,
-            fill: None,
-            stroke: None,
+            fill: IconPaint::InheritText,
+            stroke: IconPaint::InheritText,
             image_rendering: ImageRenderingVal::Auto,
-            forced_color_adjust: ForcedColorAdjust::Auto,
             transform_origin: None,
             transform_box: TransformBoxVal::ViewBox,
             placeholder_visual: None,
@@ -141,10 +182,9 @@ impl PaintVisuals {
             && self.text_underline_offset == LengthPercentageOrAuto::Auto
             && self.caret_color.is_none()
             && self.accent_color.is_none()
-            && self.fill.is_none()
-            && self.stroke.is_none()
+            && self.fill == IconPaint::InheritText
+            && self.stroke == IconPaint::InheritText
             && self.image_rendering == ImageRenderingVal::Auto
-            && self.forced_color_adjust == ForcedColorAdjust::Auto
             && self.transform_origin.is_none()
             && matches!(
                 self.transform_box,
@@ -156,23 +196,15 @@ impl PaintVisuals {
     }
 }
 
-fn legacy_radius_lp(resolved: ResolvedStyle) -> LengthPercentage {
-    if let Some(lp) = resolved.radius_lp() {
-        lp
-    } else if resolved.is_radius_full() {
-        LengthPercentage::Px(FixedPx::from_f64_px(9999.0))
-    } else {
-        LengthPercentage::Px(FixedPx::from_f64_px(f64::from(resolved.radius())))
-    }
-}
-
 /// 从级联求值输出提取稀疏 [`PaintVisuals`]，并保持与 `resolved` 的单源一致性。
 ///
-/// 须在 `overlay_borders_and_paint`、`overlay_typography` 与 `overlay_effects_and_misc` 之后调用。
+/// 须在 `overlay_borders_and_paint`、`overlay_typography` 与 `overlay_effects_and_misc` 之后调用，
+/// 且传入覆写前采集的 [`LegacyBorderRadiusSnapshot`] 以避免逐边/逐角回落读取到已被覆写的标量字段。
 pub(super) fn extract_paint_visuals(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
+    legacy_snapshot: LegacyBorderRadiusSnapshot,
     resolved: &mut ResolvedStyle,
 ) -> Option<Arc<PaintVisuals>> {
     use StandardProperty as P;
@@ -210,7 +242,7 @@ pub(super) fn extract_paint_visuals(
     if r_tl || r_tr || r_br || r_bl {
         let legacy_r = legacy_winners
             .contains(Property::Radius)
-            .then(|| legacy_radius_lp(*resolved));
+            .then(|| legacy_snapshot.radius_lp());
         let pick_x = |applied: bool, val: LengthPercentage| {
             if applied {
                 val
@@ -265,7 +297,7 @@ pub(super) fn extract_paint_visuals(
         &[Property::BorderStyle],
     );
     if st_t || st_r || st_b || st_l {
-        let fallback_style = if resolved.border_style == BorderStyle::None {
+        let fallback_style = if legacy_snapshot.border_style == BorderStyle::None {
             BorderStyleVal::None
         } else {
             BorderStyleVal::Solid
@@ -296,6 +328,11 @@ pub(super) fn extract_paint_visuals(
         let all_hidden = styles
             .iter()
             .all(|s| matches!(s, BorderStyleVal::None | BorderStyleVal::Hidden));
+        resolved.border_style = if all_hidden {
+            BorderStyle::None
+        } else {
+            BorderStyle::Solid
+        };
         if !all_solid && !all_hidden {
             vis.border_styles = Some(styles);
         }
@@ -342,7 +379,7 @@ pub(super) fn extract_paint_visuals(
         .any(|prop| out.written_non_default.contains(prop));
         let legacy_color = legacy_winners
             .contains(Property::BorderColor)
-            .then_some(resolved.border_color)
+            .then_some(legacy_snapshot.border_color)
             .flatten();
         let cascade_default_for_unwritten =
             any_author_border || color_applies || !has_intrinsic_border;
@@ -459,27 +496,28 @@ pub(super) fn extract_paint_visuals(
         vis.text_underline_offset = t.text_underline_offset;
     }
 
-    // 8. 控件色、矢量图标色、采样策略与强制色彩调整
+    // 8. 控件色、矢量图标色与采样策略（`fill`/`stroke` 为可继承属性，直接用 `should_apply`
+    //    保留祖先继承色，并以三态 [`IconPaint`] 区分未声明与显式 `none`）。
     if should_apply(out, P::CaretColor, legacy_winners, &[]) {
         vis.caret_color = p.caret_color.map(|c| Color::Literal(c.0));
     }
     if should_apply(out, P::AccentColor, legacy_winners, &[]) {
         vis.accent_color = p.accent_color.map(|c| Color::Literal(c.0));
     }
-    if should_apply(out, P::Fill, legacy_winners, &[]) && out.written_non_default.contains(P::Fill)
-    {
-        vis.fill = p.fill.map(|c| Color::Literal(c.0));
+    if should_apply(out, P::Fill, legacy_winners, &[]) {
+        vis.fill = match p.fill {
+            Some(c) => IconPaint::Color(Color::Literal(c.0)),
+            None => IconPaint::None,
+        };
     }
-    if should_apply(out, P::Stroke, legacy_winners, &[])
-        && out.written_non_default.contains(P::Stroke)
-    {
-        vis.stroke = p.stroke.map(|c| Color::Literal(c.0));
+    if should_apply(out, P::Stroke, legacy_winners, &[]) {
+        vis.stroke = match p.stroke {
+            Some(c) => IconPaint::Color(Color::Literal(c.0)),
+            None => IconPaint::None,
+        };
     }
     if should_apply(out, P::ImageRendering, legacy_winners, &[]) {
         vis.image_rendering = props.image_rendering;
-    }
-    if should_apply(out, P::ForcedColorAdjust, legacy_winners, &[]) {
-        vis.forced_color_adjust = props.forced_color_adjust;
     }
 
     // 9. `transform-origin` 与 `transform-box`

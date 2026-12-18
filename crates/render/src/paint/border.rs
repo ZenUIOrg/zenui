@@ -54,15 +54,17 @@ pub(super) fn paint_border(
     if widths.iter().all(|w| *w <= 0.0) {
         return;
     }
-    let fallback_color = style.border_color().map_or(palette.border, resolve_color);
     let colors: [[u8; 4]; 4] = match visuals.and_then(|v| v.border_colors) {
         Some(per_side) => [
-            per_side[0].map_or(fallback_color, resolve_color),
-            per_side[1].map_or(fallback_color, resolve_color),
-            per_side[2].map_or(fallback_color, resolve_color),
-            per_side[3].map_or(fallback_color, resolve_color),
+            per_side[0].map_or(palette.border, resolve_color),
+            per_side[1].map_or(palette.border, resolve_color),
+            per_side[2].map_or(palette.border, resolve_color),
+            per_side[3].map_or(palette.border, resolve_color),
         ],
-        None => [fallback_color; 4],
+        None => {
+            let fallback_color = style.border_color().map_or(palette.border, resolve_color);
+            [fallback_color; 4]
+        }
     };
     let styles: [BorderStyleVal; 4] = visuals
         .and_then(|v| v.border_styles)
@@ -331,39 +333,47 @@ fn paint_styled_ring(
                 fill_border_ring(target, outer_rect, widths, outer_corners, paint);
                 return;
             }
-            let third = widths.map(|v| (v / 3.0).max(if v > 0.0 { 1.0 } else { 0.0 }));
+            let third = widths.map(|v| {
+                if v > 0.0 {
+                    (v / 3.0).max(1.0).min(v)
+                } else {
+                    0.0
+                }
+            });
             fill_border_ring(target, outer_rect, third, outer_corners, paint);
             let inner_outer = inset_rect(
                 outer_rect,
-                f64::from(widths[0] - third[0]),
-                f64::from(widths[1] - third[1]),
-                f64::from(widths[2] - third[2]),
-                f64::from(widths[3] - third[3]),
+                f64::from((widths[0] - third[0]).max(0.0)),
+                f64::from((widths[1] - third[1]).max(0.0)),
+                f64::from((widths[2] - third[2]).max(0.0)),
+                f64::from((widths[3] - third[3]).max(0.0)),
             );
             let inner_outer_c = outer_corners
                 .inset(
-                    f64::from(widths[0] - third[0]),
-                    f64::from(widths[1] - third[1]),
-                    f64::from(widths[2] - third[2]),
-                    f64::from(widths[3] - third[3]),
+                    f64::from((widths[0] - third[0]).max(0.0)),
+                    f64::from((widths[1] - third[1]).max(0.0)),
+                    f64::from((widths[2] - third[2]).max(0.0)),
+                    f64::from((widths[3] - third[3]).max(0.0)),
                 )
                 .clamp_overlap(inner_outer.width(), inner_outer.height());
             fill_border_ring(target, inner_outer, third, inner_outer_c, paint);
         }
         BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
+            // 异宽逐边虚/点线：垂直邻边按 `min(widths[i], side_width) * 0.5` 内缩，确保描边直达外角斜切区而不留缺口。
+            let half_insets = widths.map(|v| f64::from(v.min(side_width)) * 0.5);
             let mid_rect = inset_rect(
                 outer_rect,
-                f64::from(widths[0]) * 0.5,
-                f64::from(widths[1]) * 0.5,
-                f64::from(widths[2]) * 0.5,
-                f64::from(widths[3]) * 0.5,
+                half_insets[0],
+                half_insets[1],
+                half_insets[2],
+                half_insets[3],
             );
             let mid_corners = outer_corners
                 .inset(
-                    f64::from(widths[0]) * 0.5,
-                    f64::from(widths[1]) * 0.5,
-                    f64::from(widths[2]) * 0.5,
-                    f64::from(widths[3]) * 0.5,
+                    half_insets[0],
+                    half_insets[1],
+                    half_insets[2],
+                    half_insets[3],
                 )
                 .clamp_overlap(mid_rect.width(), mid_rect.height());
             let mid_path = build_rounded_rect_path(mid_rect, mid_corners);

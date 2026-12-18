@@ -376,3 +376,148 @@ fn s03_paint_bounds_cover_multi_layer_shadows_text_shadow_overline_and_2d_skew_m
     assert!(kinds.contains(&DecorationKind::Underline));
     assert!(kinds.contains(&DecorationKind::Overline));
 }
+
+#[test]
+fn s03_transform_transitions_decoration_bounds_and_negative_outline_bounds() {
+    use std::time::Duration;
+
+    #[component]
+    fn MotionAndBoundsApp() -> MountResult<MountPlan> {
+        css! {
+            .mat-anim {
+                width: 40px;
+                height: 40px;
+                transition-property: transform;
+                transition-duration: 200ms;
+                transition-timing-function: linear;
+                transform: none;
+            }
+            .mat-anim:hover {
+                transform: matrix(2, 0, 0, 2, 40, 20);
+            }
+            .skew-anim {
+                width: 40px;
+                height: 40px;
+                transition-property: transform;
+                transition-duration: 200ms;
+                transition-timing-function: linear;
+                transform: skewX(0deg);
+            }
+            .skew-anim:hover {
+                transform: skewX(180deg);
+            }
+        }
+        view! {
+            <view class="flex flex-col gap-2" style="width: 320px; height: 260px; padding: 20px">
+                <view aria:label="MatAnim" class="mat-anim" />
+                <view aria:label="SkewAnim" class="skew-anim" />
+                <text
+                    aria:label="DoubleDec"
+                    style="font-size: 20px; text-decoration-line: underline; text-decoration-style: double; text-decoration-thickness: 8px; text-underline-offset: 20px"
+                >"Double"</text>
+                <text
+                    aria:label="WavyDec"
+                    style="font-size: 20px; text-decoration-line: underline; text-decoration-style: wavy; text-decoration-thickness: 8px; text-underline-offset: 20px"
+                >"Wavy"</text>
+                <view
+                    aria:label="NegOutline"
+                    style="width: 80px; height: 40px; outline-width: 2px; outline-style: solid; outline-offset: -10px"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <MotionAndBoundsApp /> })
+        .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let vp = vp(320.0, 260.0);
+    let mut cache = tuffy_cache();
+    let env0 = SceneEnv::default();
+    let paths0 = InteractionPaths::default();
+    let s0 = Scene::build_cached(&snap, vp, &env0, &paths0, &mut cache).expect("s0");
+
+    // 1. `double` and `wavy` text decorations must be strictly inside `paint_bounds`.
+    let double_id = snap.find_label("DoubleDec").unwrap().id();
+    let double_el = s0.node(double_id).unwrap();
+    let double_dec = s0
+        .decorations()
+        .iter()
+        .find(|d| d.node() == double_id && d.kind() == DecorationKind::Underline)
+        .unwrap()
+        .rect();
+    let h = double_dec.height.max(1.0);
+    let painted_double_bottom = double_dec.y + (h * 0.6).max(1.0) * 2.0 + (h * 0.8).max(1.0);
+    assert!(
+        double_el.paint_bounds().bottom() >= painted_double_bottom,
+        "double decoration bottom {painted_double_bottom} exceeds paint_bounds {:?}",
+        double_el.paint_bounds()
+    );
+
+    let wavy_id = snap.find_label("WavyDec").unwrap().id();
+    let wavy_el = s0.node(wavy_id).unwrap();
+    let wavy_dec = s0
+        .decorations()
+        .iter()
+        .find(|d| d.node() == wavy_id && d.kind() == DecorationKind::Underline)
+        .unwrap()
+        .rect();
+    let wh = wavy_dec.height.max(1.0);
+    let wavy_half = (wh * 1.1).max(1.5) * 0.5 + (wh * 0.85).max(1.0) * 0.5;
+    let painted_wavy_bottom = wavy_dec.y + wh * 0.5 + wavy_half;
+    assert!(
+        wavy_el.paint_bounds().bottom() >= painted_wavy_bottom,
+        "wavy decoration bottom {painted_wavy_bottom} exceeds paint_bounds {:?}",
+        wavy_el.paint_bounds()
+    );
+
+    // 2. Negative `outline-offset` must never shrink `paint_bounds` inside the border box.
+    let neg_out = s0
+        .node(snap.find_label("NegOutline").unwrap().id())
+        .unwrap();
+    assert!(
+        neg_out.paint_bounds().x <= neg_out.rect().x
+            && neg_out.paint_bounds().y <= neg_out.rect().y
+            && neg_out.paint_bounds().right() >= neg_out.rect().right()
+            && neg_out.paint_bounds().bottom() >= neg_out.rect().bottom(),
+        "negative outline-offset must not shrink paint_bounds inside rect: rect={:?} bounds={:?}",
+        neg_out.rect(),
+        neg_out.paint_bounds()
+    );
+
+    // 3. `none -> matrix(2,0,0,2,40,20)` interpolates smoothly at midpoint (not collapsed to identity).
+    let mat_id = snap.find_label("MatAnim").unwrap().id();
+    let mat_start = s0.node(mat_id).unwrap().paint_bounds();
+    let env_hover_mat = SceneEnv::default().with_hovered(Some(mat_id));
+    let paths_hover_mat = InteractionPaths::new(vec![mat_id], Vec::new(), Vec::new(), 1);
+    let _ = Scene::build_cached(&snap, vp, &env_hover_mat, &paths_hover_mat, &mut cache)
+        .expect("start mat transition");
+    cache.advance(Duration::from_millis(100));
+    let s_mid_mat = Scene::build_cached(&snap, vp, &env_hover_mat, &paths_hover_mat, &mut cache)
+        .expect("mid mat transition");
+    let mat_mid = s_mid_mat.node(mat_id).unwrap().paint_bounds();
+    assert!(
+        mat_mid.width > mat_start.width + 10.0 && mat_mid.x > mat_start.x + 5.0,
+        "none -> matrix() transition must interpolate at midpoint: start={mat_start:?} mid={mat_mid:?}"
+    );
+
+    // 4. `skewX(0deg) -> skewX(180deg)` crossing singular `90deg` at midpoint stays finite & bounded.
+    let skew_id = snap.find_label("SkewAnim").unwrap().id();
+    let env_hover_skew = SceneEnv::default().with_hovered(Some(skew_id));
+    let paths_hover_skew = InteractionPaths::new(vec![skew_id], Vec::new(), Vec::new(), 2);
+    let _ = Scene::build_cached(&snap, vp, &env_hover_skew, &paths_hover_skew, &mut cache)
+        .expect("start skew transition");
+    cache.advance(Duration::from_millis(100));
+    let s_mid_skew = Scene::build_cached(&snap, vp, &env_hover_skew, &paths_hover_skew, &mut cache)
+        .expect("mid skew transition");
+    let sk_mid = s_mid_skew.node(skew_id).unwrap().paint_bounds();
+    assert!(
+        sk_mid.x.is_finite()
+            && sk_mid.y.is_finite()
+            && sk_mid.width.is_finite()
+            && sk_mid.height.is_finite()
+            && sk_mid.width.abs() < 10_000.0
+            && sk_mid.height.abs() < 10_000.0,
+        "singular skew midpoint must remain finite and bounded: {sk_mid:?}"
+    );
+}

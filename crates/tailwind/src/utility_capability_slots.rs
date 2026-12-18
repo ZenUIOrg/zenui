@@ -74,19 +74,11 @@ pub(crate) fn check_tailwind_internal_prop(
             Ok(true)
         }
         "--tw-gradient-position" => {
-            check_tw_gradient_position(property, val, matrix)?;
+            check_tw_gradient_slot(property, val, true, matrix)?;
             Ok(true)
         }
         "--tw-gradient-stops" | "--tw-gradient-via-stops" => {
-            if value_has_top_level_semicolon(val) {
-                return Err(CapabilityError::new(
-                    format!("{property}: {val}"),
-                    CapabilityStatus::Unsupported {
-                        reason: "Tailwind internal slot value cannot contain a top-level `;`",
-                        suggestion: "provide a valid gradient stop composition value without `;`",
-                    },
-                ));
-            }
+            check_tw_gradient_slot(property, val, false, matrix)?;
             Ok(true)
         }
         "--tw-shadow"
@@ -338,9 +330,10 @@ fn check_tw_ring_inset(tw_prop: &str, val: &str) -> Result<(), CapabilityError> 
     }
 }
 
-fn check_tw_gradient_position(
+fn check_tw_gradient_slot(
     tw_prop: &str,
     val: &str,
+    allow_prelude: bool,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
     if value_has_top_level_semicolon(val) {
@@ -348,35 +341,91 @@ fn check_tw_gradient_position(
             format!("{tw_prop}: {val}"),
             CapabilityStatus::Unsupported {
                 reason: "Tailwind internal slot value cannot contain a top-level `;`",
-                suggestion: "provide a valid CSS gradient direction/prelude without `;`",
+                suggestion: "provide a valid CSS gradient value without `;`",
             },
         ));
     }
     let trimmed = trim_js(val);
-    if trimmed.contains("var(") || trimmed.eq_ignore_ascii_case("initial") {
+    if trimmed.eq_ignore_ascii_case("initial") {
         return Ok(());
     }
-    let probes = [
-        format!("linear-gradient({trimmed}, red, blue)"),
-        format!("linear-gradient({trimmed})"),
-        format!("radial-gradient({trimmed}, red, blue)"),
-        format!("radial-gradient({trimmed})"),
-        format!("conic-gradient({trimmed}, red, blue)"),
-        format!("conic-gradient({trimmed})"),
-    ];
-    if probes
-        .iter()
-        .any(|p| matrix.check_declaration_css("background-image", p).is_ok())
-    {
-        Ok(())
-    } else {
-        Err(CapabilityError::new(
+    let reject = || {
+        CapabilityError::new(
             format!("{tw_prop}: {val}"),
             CapabilityStatus::Unsupported {
-                reason: "invalid gradient direction or prelude in `--tw-gradient-position`",
-                suggestion: "use a valid CSS gradient direction, angle, shape/position, or color space",
+                reason: "invalid or unsupported gradient expression in Tailwind gradient slot",
+                suggestion: "use a valid CSS gradient direction, angle, shape/position, color space, or stop list",
             },
-        ))
+        )
+    };
+    let probe_gradient_expr = |expr: &str, prelude_ok: bool| -> bool {
+        let e = trim_js(expr);
+        if e.is_empty() {
+            return false;
+        }
+        let mut probes = Vec::with_capacity(if prelude_ok { 6 } else { 3 });
+        if prelude_ok {
+            probes.push(format!("linear-gradient({e}, red, blue)"));
+            probes.push(format!("radial-gradient({e}, red, blue)"));
+            probes.push(format!("conic-gradient({e}, red, blue)"));
+        }
+        probes.push(format!("linear-gradient({e})"));
+        probes.push(format!("radial-gradient({e})"));
+        probes.push(format!("conic-gradient({e})"));
+        probes
+            .iter()
+            .any(|p| matrix.check_declaration_css("background-image", p).is_ok())
+    };
+    // 闭默认递归扫描 `var()` 回退与嵌套函数：禁止任意位置出现 `url()` / `image-set()` / `cross-fade()`。
+    let parsed = parse_value(trimmed).map_err(|_| reject())?;
+    let mut stack = vec![&parsed];
+    while let Some(node) = stack.pop() {
+        match node {
+            zenui_css::value::CssValue::RawTokens(_) => return Err(reject()),
+            zenui_css::value::CssValue::ParenBlock(inner)
+            | zenui_css::value::CssValue::BracketBlock(inner) => stack.push(inner),
+            zenui_css::value::CssValue::Function { name, args } => {
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "url" | "image-set" | "-webkit-image-set" | "cross-fade" | "element" | "paint"
+                ) {
+                    return Err(reject());
+                }
+                stack.extend(args);
+            }
+            zenui_css::value::CssValue::List { items, .. } => stack.extend(items),
+            zenui_css::value::CssValue::Var {
+                name,
+                fallback,
+                fallback_raw,
+            } => {
+                if matches!(
+                    name.as_str(),
+                    "--tw-gradient-position" | "--tw-gradient-stops" | "--tw-gradient-via-stops"
+                ) && let Some(fb) = fallback_raw.as_deref()
+                {
+                    let fb_trimmed = trim_js(fb);
+                    if !fb_trimmed.is_empty()
+                        && !fb_trimmed.eq_ignore_ascii_case("initial")
+                        && !probe_gradient_expr(
+                            fb_trimmed,
+                            name.as_str() == "--tw-gradient-position",
+                        )
+                    {
+                        return Err(reject());
+                    }
+                }
+                if let Some(fb) = fallback.as_deref() {
+                    stack.push(fb);
+                }
+            }
+            _ => {}
+        }
+    }
+    if probe_gradient_expr(trimmed, allow_prelude) {
+        Ok(())
+    } else {
+        Err(reject())
     }
 }
 

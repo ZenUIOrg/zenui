@@ -21,7 +21,7 @@ use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect};
 use crate::text::{ShapedText, TextStyle, line_geometry};
 
-use super::style::Intrinsic;
+use super::style::{Intrinsic, ResolvedStyle};
 use super::{DecorationKind, PositionedGlyph, TextRun, Visual};
 
 /// 非线性圆角过渡（`full` 或 `Math`）的端点快照，绘制时按边框盒宽高求值后插值。
@@ -537,42 +537,107 @@ pub(super) fn paint_bounds(
             ));
         }
     }
-    for (_, decoration) in decorations {
-        include(*decoration);
+    let active_dec_style = if is_placeholder_text
+        && let Some(ph_style) = visuals
+            .and_then(|v| v.placeholder_visual.as_ref())
+            .and_then(|ph| ph.text_decoration_style)
+    {
+        ph_style
+    } else {
+        visuals.map_or(zenui_style::cascade::TextDecorationStyleVal::Solid, |v| {
+            v.text_decoration_style
+        })
+    };
+    for (kind, decoration) in decorations {
+        let expanded = match kind {
+            DecorationKind::Underline
+            | DecorationKind::Overline
+            | DecorationKind::Strikethrough => {
+                decoration_paint_extent(*decoration, active_dec_style)
+            }
+            DecorationKind::Selection
+            | DecorationKind::PreeditUnderline
+            | DecorationKind::AccessKey
+            | DecorationKind::Caret => *decoration,
+        };
+        include(expanded);
     }
     if let Some(caret) = caret {
         include(caret);
     }
+    let mut include_outer_shadow = |ox: f32, oy: f32, blur: f32, spread: f32| {
+        let sw = rect.width + spread * 2.0;
+        let sh = rect.height + spread * 2.0;
+        if sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        let blur_pad = blur.max(0.0) * 2.0;
+        include(Rect::new(
+            rect.x + ox - spread - blur_pad,
+            rect.y + oy - spread - blur_pad,
+            sw + blur_pad * 2.0,
+            sh + blur_pad * 2.0,
+        ));
+    };
     if let Some(layers) = visuals.and_then(|v| v.box_shadows.as_deref()) {
         for layer in layers {
             if layer.inset || layer.color.0[3] == 0 {
                 continue;
             }
-            let reach =
-                layer.blur_radius.to_f32_px().max(0.0) * 2.0 + layer.spread_radius.to_f32_px();
-            include(Rect::new(
-                rect.x + layer.offset_x.to_f32_px() - reach,
-                rect.y + layer.offset_y.to_f32_px() - reach,
-                rect.width + reach * 2.0,
-                rect.height + reach * 2.0,
-            ));
+            include_outer_shadow(
+                layer.offset_x.to_f32_px(),
+                layer.offset_y.to_f32_px(),
+                layer.blur_radius.to_f32_px(),
+                layer.spread_radius.to_f32_px(),
+            );
         }
     } else if let Some(shadow) = shadow {
-        let reach = shadow.blur().max(0.0) * 2.0 + shadow.spread();
-        include(Rect::new(
-            rect.x + shadow.offset_x() - reach,
-            rect.y + shadow.offset_y() - reach,
-            rect.width + reach * 2.0,
-            rect.height + reach * 2.0,
-        ));
+        include_outer_shadow(
+            shadow.offset_x(),
+            shadow.offset_y(),
+            shadow.blur(),
+            shadow.spread(),
+        );
     }
-    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0 + outline_extent;
+    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0 + outline_extent.max(0.0);
     Rect::new(
         left - margin,
         top - margin,
         right - left + margin * 2.0,
         bottom - top + margin * 2.0,
     )
+}
+
+/// 返回文本装饰线按 `TextDecorationStyleVal` 实际绘制时的保守包围盒（与 `paint_text_decoration` 共享公式）。
+pub(crate) fn decoration_paint_extent(
+    rect: Rect,
+    style: zenui_style::cascade::TextDecorationStyleVal,
+) -> Rect {
+    use zenui_style::cascade::TextDecorationStyleVal;
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return rect;
+    }
+    let h = rect.height.max(1.0);
+    match style {
+        TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => rect,
+        TextDecorationStyleVal::Dotted => {
+            let cap = h * 0.5;
+            Rect::new(rect.x - cap, rect.y, rect.width + cap * 2.0, h)
+        }
+        TextDecorationStyleVal::Double => {
+            let stripe = (h * 0.6).max(1.0);
+            let gap = (h * 0.8).max(1.0);
+            Rect::new(rect.x, rect.y, rect.width, stripe * 2.0 + gap)
+        }
+        TextDecorationStyleVal::Wavy => {
+            let amp = (h * 1.1).max(1.5);
+            let stroke = (h * 0.85).max(1.0);
+            let mid_y = rect.y + h * 0.5;
+            // 二次贝塞尔极值在 `±0.5 * amp`，再外扩半描边与折角余量，确保保守覆盖全部波峰像素。
+            let half_extent = amp * 0.5 + stroke * 0.5 + 0.5;
+            Rect::new(rect.x, mid_y - half_extent, rect.width, half_extent * 2.0)
+        }
+    }
 }
 
 /// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局（支持下划线/上划线/删除线组合及粗细偏移）。
@@ -670,4 +735,36 @@ fn text_decorations_with_overrides(
         }
     }
     out
+}
+
+/// 后代生效裁剪：祖先裁剪与自身 padding box 在非 `visible` 轴上的交集。
+pub(super) fn content_clip(
+    rect: Rect,
+    layout: &taffy::Layout,
+    resolved: ResolvedStyle,
+    clip: Rect,
+) -> Rect {
+    let pb = Rect::new(
+        rect.x + layout.border.left,
+        rect.y + layout.border.top,
+        (rect.width - layout.border.left - layout.border.right).max(0.0),
+        (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+    );
+    content_clip_for_box(pb, resolved, clip)
+}
+
+pub(super) fn content_clip_for_box(pb: Rect, resolved: ResolvedStyle, clip: Rect) -> Rect {
+    let (x, w) = if resolved.effective_overflow_x().clips() {
+        let x = clip.x.max(pb.x);
+        (x, (clip.right().min(pb.right()) - x).max(0.0))
+    } else {
+        (clip.x, clip.width)
+    };
+    let (y, h) = if resolved.effective_overflow_y().clips() {
+        let y = clip.y.max(pb.y);
+        (y, (clip.bottom().min(pb.bottom()) - y).max(0.0))
+    } else {
+        (clip.y, clip.height)
+    };
+    Rect::new(x, y, w, h)
 }

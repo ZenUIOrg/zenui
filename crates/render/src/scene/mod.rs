@@ -48,7 +48,7 @@ pub use hover_stability::{
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
-pub(crate) use paint_visuals::PaintVisuals;
+pub(crate) use paint_visuals::{IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub(crate) use pseudo::PaintKey;
 pub use pseudo::{PseudoSceneElement, PseudoSlot};

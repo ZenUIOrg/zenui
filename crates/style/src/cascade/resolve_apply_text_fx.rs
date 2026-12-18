@@ -128,10 +128,11 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::FontStyle => {
-            let Some((fs, txt)) = eval_font_style(value, calc_ctx) else {
+            let Some((fs, cdeg, txt)) = eval_font_style(value, calc_ctx) else {
                 return Ok(None);
             };
             style.text.font_style = fs;
+            style.set_font_oblique_angle_cdeg(cdeg);
             AppliedOutcome {
                 color: None,
                 css_text: txt,

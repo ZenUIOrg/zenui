@@ -13,8 +13,9 @@ use super::calc_eval::{
 };
 use super::color_eval::EvaluatedColor;
 use super::computed::{
-    AspectRatioVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle, FontVariantNumericFlags,
-    LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
+    AspectRatioVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle, FontStyleVal,
+    FontVariantNumericFlags, LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags,
+    TextShadowLayer, ZIndexVal,
 };
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{eval_integer, format_lp_text, format_value_with_lengths};
@@ -197,7 +198,14 @@ pub(crate) fn format_computed_property_typed(
             || style.text.font_weight.to_string(),
             |w| format_css_number(w.to_f64()),
         ),
-        P::FontStyle => style.text.font_style.as_css_str().to_owned(),
+        P::FontStyle => {
+            let cdeg = style.font_oblique_angle_cdeg();
+            if style.text.font_style == FontStyleVal::Oblique && cdeg != 0 {
+                format!("oblique {}deg", format_css_number(f64::from(cdeg) / 100.0))
+            } else {
+                style.text.font_style.as_css_str().to_owned()
+            }
+        }
         P::FontStretch => format!(
             "{}%",
             format_css_number(style.text.font_stretch.to_f64_percent())

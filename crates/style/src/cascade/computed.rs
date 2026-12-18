@@ -889,6 +889,8 @@ pub struct Inherited {
     pub font_weight: u16,
     /// `font-style`
     pub font_style: FontStyleVal,
+    /// `font-style: oblique <angle>` 显式倾角（百分之一度，0 表示未指定角度）
+    pub font_oblique_angle_cdeg: i16,
     /// `font-stretch`
     pub font_stretch: FixedPercent,
     /// `font-variant-caps`
@@ -1061,6 +1063,7 @@ impl Inherited {
             font_size: env.scaled_root_font_size(),
             font_weight: text.font_weight,
             font_style: text.font_style,
+            font_oblique_angle_cdeg: 0,
             font_stretch: text.font_stretch,
             font_variant_caps: text.font_variant_caps,
             font_variant_numeric: text.font_variant_numeric,
@@ -1355,6 +1358,7 @@ impl Inherited {
             font_size: parent.text.font_size,
             font_weight: parent.text.font_weight,
             font_style: parent.text.font_style,
+            font_oblique_angle_cdeg: parent.font_oblique_angle_cdeg(),
             font_stretch: parent.text.font_stretch,
             font_variant_caps: parent.text.font_variant_caps,
             font_variant_numeric: parent.text.font_variant_numeric,

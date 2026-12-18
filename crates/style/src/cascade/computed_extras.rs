@@ -107,6 +107,8 @@ pub(crate) struct CssomExtras {
     pub(crate) unforced_color: Option<UnforcedColorSnapshot>,
     /// 非整数 `font-weight`（如 `402.5`、`1.25`）的无损精确值。
     pub(crate) font_weight_exact: Option<MathF64>,
+    /// `font-style: oblique <angle>` 显式倾角（百分之一度，0 表示未指定角度）。
+    pub(crate) font_oblique_angle_cdeg: i16,
     /// 超出定点范围的无单位/百分比 `line-height` 精确保真值。
     pub(crate) line_height_exact: Option<LineHeightExact>,
     /// 强类型字段无法无损重建规范 CSS 串时的稀疏文本覆盖表。
@@ -140,6 +142,7 @@ impl CssomExtras {
             && self.font_size_custom_unscaled.is_none()
             && self.unforced_color.is_none()
             && self.font_weight_exact.is_none()
+            && self.font_oblique_angle_cdeg == 0
             && self.line_height_exact.is_none()
             && self.computed_text_overrides.is_none()
             && self.system_color_props.is_none()
@@ -240,6 +243,11 @@ impl ComputedStyle {
         self.cssom().and_then(|c| c.font_weight_exact)
     }
 
+    /// 返回 `font-style: oblique <angle>` 的显式倾角（百分之一度，0 表示未指定角度或非 oblique）。
+    pub fn font_oblique_angle_cdeg(&self) -> i16 {
+        self.cssom().map_or(0, |c| c.font_oblique_angle_cdeg)
+    }
+
     pub(crate) fn line_height_exact(&self) -> Option<LineHeightExact> {
         self.cssom().and_then(|c| c.line_height_exact)
     }
@@ -272,6 +280,12 @@ impl ComputedStyle {
     pub(crate) fn set_font_weight_exact(&mut self, val: Option<MathF64>) {
         if val.is_some() || self.cssom.is_some() {
             self.cssom_mut().font_weight_exact = val;
+        }
+    }
+
+    pub(crate) fn set_font_oblique_angle_cdeg(&mut self, val: i16) {
+        if val != 0 || self.cssom.is_some() {
+            self.cssom_mut().font_oblique_angle_cdeg = val;
         }
     }
 
