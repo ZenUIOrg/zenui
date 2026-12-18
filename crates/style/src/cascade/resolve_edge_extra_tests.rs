@@ -1428,3 +1428,39 @@ fn calc_percent_resolution_frequency_infinity_grid_line_deferred_and_strict_them
     assert_eq!(tr_cyc.computed_value("--tab"), "a\t\tb");
     assert_eq!(tr_cyc.computed_value("--comment-mid"), "1 /*c*/ 2");
 }
+
+#[test]
+fn deferred_math_resolve_px_f64_preserves_full_precision_and_clamps_non_finite() {
+    let env = Environment::full_cascade();
+    let tr = resolve_css_default(
+        ".box {
+           width: min(100%, 33554431px);
+           min-width: calc(min(100%, 0px) / 0);
+           max-width: calc(min(100%, 100px) / 0);
+           background-position-x: calc(min(100%, -100px) / 0);
+         }",
+        &env,
+    );
+    let SizeValue::Length(w_lp) = tr.style.layout.width else {
+        panic!("expected deferred math width");
+    };
+    assert!(matches!(w_lp, LengthPercentage::Math(_)));
+    assert_eq!(
+        w_lp.resolve_px_f64(33_554_432.0),
+        33_554_431.0,
+        "MathLengthId::resolve_px_f64 must preserve exact 1px difference at 2^25"
+    );
+    let SizeValue::Length(nan_lp) = tr.style.layout.min_width else {
+        panic!("expected deferred math min-width");
+    };
+    assert!(matches!(nan_lp, LengthPercentage::Math(_)));
+    assert_eq!(nan_lp.resolve_px_f64(100.0), 0.0);
+    let SizeValue::Length(pos_inf) = tr.style.layout.max_width else {
+        panic!("expected deferred math max-width");
+    };
+    assert!(matches!(pos_inf, LengthPercentage::Math(_)));
+    assert_eq!(pos_inf.resolve_px_f64(100.0), f64::from(MAX_CSS_PX_VALUE));
+    let neg_inf = tr.style.paint.background_position_x;
+    assert!(matches!(neg_inf, LengthPercentage::Math(_)));
+    assert_eq!(neg_inf.resolve_px_f64(100.0), -f64::from(MAX_CSS_PX_VALUE));
+}

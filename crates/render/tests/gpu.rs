@@ -6499,3 +6499,327 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         }
     }
 }
+
+#[test]
+fn s03_r13_root_cause_regressions() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    // Scene A: Cluster 1 (Math f64), Cluster 2A (per-layer cull with padding-top), Cluster 2B (tile_repeat LUT),
+    //          Cluster 3.3 (far-radial adaptive), Cluster 4.2 (radial & conic lut[0] leading overlays).
+    #[component]
+    fn R13MainScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 820px; height: 420px; background-color: #ffffff; display: flex; flex-direction: column">
+                <view style="display: flex; flex-direction: row">
+                    <view
+                        aria:label="MathF64Stop"
+                        style="width: 100px; height: 40px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view style="width: 10px; height: 40px; transform: scale(10, 1); transform-origin: 0 0; background-image: linear-gradient(90deg, #ff0000 0px, #ff0000 min(100%, 33554431px), #0000ff min(100%, 33554431px)); background-size: 33554432px 40px; background-position: -33554422px 0px; background-repeat: no-repeat" />
+                    </view>
+                    <view
+                        aria:label="LayerCullWrap"
+                        style="width: 80px; height: 48px; padding-top: 8px; overflow: hidden; background-color: #00ff00"
+                    >
+                        <view style="width: 80px; height: 100000px; background-image: linear-gradient(to bottom, #ff0000 0px 20px, #ffffff 20px 100%)" />
+                    </view>
+                    <view
+                        aria:label="FarRadialNonRep"
+                        style="width: 100px; height: 100px; background-color: #00ff00; background-image: radial-gradient(ellipse 100px 1px at -33554428px 50px, #ff0000 33554428px, #0000ff 33554432px); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="FarRadialRep"
+                        style="width: 100px; height: 100px; background-color: #00ff00; background-image: repeating-radial-gradient(ellipse 100px 2px at -20000000px 50px, #ff0000 0px, #0000ff 2px); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="RadialCore1px"
+                        style="width: 40px; height: 40px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view style="width: 8192px; height: 8192px; margin-left: -4076px; margin-top: -4076px; background-image: radial-gradient(circle 5000px at center, #ff0000 1px, #0000ff 1px, #00ff00 5000px); background-repeat: no-repeat" />
+                    </view>
+                    <view
+                        aria:label="ConicWedge024"
+                        style="width: 60px; height: 40px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view style="width: 8192px; height: 8192px; margin-left: -4076px; background-image: conic-gradient(from 0deg, #ff0000 0%, #0000ff 0.024%, #00ff00 100%); background-repeat: no-repeat" />
+                    </view>
+                </view>
+                <view
+                    aria:label="TileRepeatLut"
+                    style="width: 800px; height: 100px; background-image: linear-gradient(90deg, #ff0000 100px, #0000ff 100px); background-size: 2000000px 100px; background-position: 100px 0px; background-repeat: repeat"
+                />
+                <view style="display: flex; flex-direction: row">
+                    <view
+                        aria:label="Conic45Ramp"
+                        style="width: 200px; height: 200px; background-image: conic-gradient(at -200000px 200200px, #ff0000 44.995deg, #0000ff 45.005deg); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="ConicSeamAxis"
+                        style="width: 400px; height: 200px; background-image: repeating-conic-gradient(from 0deg at 200px 200000px, #ff0000 0deg, #0000ff 1.08deg); background-repeat: no-repeat"
+                    />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R13MainScene /> })
+        .expect("mount r13 main");
+    let snap = app.presentation().expect("r13 main snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(820.0, 420.0, 1.0).expect("vp r13 main"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc r13 main");
+    let px = render(&context, &sc, format, 820, 420);
+
+    // 1. MathF64Stop: left red (33554424px < 33554431px), right blue (33554431.5px > 33554431px).
+    let mr = sc
+        .node(snap.find_label("MathF64Stop").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_ml = px.at((mr.x + 20.0) as u32, (mr.y + 20.0) as u32);
+    let p_mr = px.at((mr.x + 95.0) as u32, (mr.y + 20.0) as u32);
+    assert!(
+        p_ml[2] > 245 && p_ml[0] < 10 && p_mr[0] > 245 && p_mr[2] < 10,
+        "MathF64Stop must preserve 1px transition at 2^25-1..2^25, got left={p_ml:?} right={p_mr:?}"
+    );
+
+    // 2. LayerCullWrap: padding-top 8px keeps top 20px red band intact.
+    let lr = sc
+        .node(snap.find_label("LayerCullWrap").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_lt = px.at((lr.x + 40.0) as u32, (lr.y + 14.0) as u32);
+    let p_lb = px.at((lr.x + 40.0) as u32, (lr.y + 36.0) as u32);
+    assert!(
+        p_lt[2] > 245
+            && p_lt[1] < 10
+            && p_lt[0] < 10
+            && p_lb[0] > 245
+            && p_lb[1] > 245
+            && p_lb[2] > 245,
+        "LayerCullWrap must keep 20px red band under padding-top:8px, got top={p_lt:?} bot={p_lb:?}"
+    );
+
+    // 3. FarRadialNonRep & FarRadialRep: smooth ramp/stripes with zero green backdrop leaks.
+    let frn = sc
+        .node(snap.find_label("FarRadialNonRep").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_frn_l = px.at((frn.x + 1.0) as u32, (frn.y + 50.0) as u32);
+    let p_frn_r = px.at((frn.x + 10.0) as u32, (frn.y + 50.0) as u32);
+    assert!(
+        p_frn_l[2] > 150 && p_frn_l[1] < 5 && p_frn_r[0] > 245 && p_frn_r[1] < 5,
+        "FarRadialNonRep must transition red->blue across x=0..4, got left={p_frn_l:?} right={p_frn_r:?}"
+    );
+    let frr = sc
+        .node(snap.find_label("FarRadialRep").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut frr_max_r = 0u8;
+    let mut frr_max_b = 0u8;
+    let mut frr_min_r = 255u8;
+    let mut frr_min_b = 255u8;
+    for y in 10u32..90 {
+        for x in 10u32..90 {
+            let p = px.at((frr.x as u32) + x, (frr.y as u32) + y);
+            assert!(
+                p[1] < 5,
+                "FarRadialRep leaked green backdrop at ({x},{y}): {p:?}"
+            );
+            frr_max_r = frr_max_r.max(p[2]);
+            frr_max_b = frr_max_b.max(p[0]);
+            frr_min_r = frr_min_r.min(p[2]);
+            frr_min_b = frr_min_b.min(p[0]);
+        }
+    }
+    // 2px linear period sampled at pixel centers oscillates between ~191/64 and ~64/191 (not solid 128/128).
+    assert!(
+        frr_max_r >= 185 && frr_max_b >= 185 && frr_min_r <= 70 && frr_min_b <= 70,
+        "FarRadialRep must render distinct repeating red/blue stripes, got r=[{frr_min_r}..{frr_max_r}] b=[{frr_min_b}..{frr_max_b}]"
+    );
+
+    // 4. RadialCore1px (Step 5 #2 #1): center pixel red, 3px out blue.
+    let rcr = sc
+        .node(snap.find_label("RadialCore1px").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_rc_c = px.at((rcr.x + 20.0) as u32, (rcr.y + 20.0) as u32);
+    let p_rc_o = px.at((rcr.x + 23.0) as u32, (rcr.y + 20.0) as u32);
+    assert!(
+        p_rc_c[2] > 200 && p_rc_c[0] < 60 && p_rc_o[0] > 240 && p_rc_o[2] < 10,
+        "RadialCore1px center must be red and r=3px blue, got center={p_rc_c:?} out={p_rc_o:?}"
+    );
+
+    // 5. ConicWedge024 (Step 5 #1 #2): left of 0deg seam green, 0+ red, mid purple, past 0.024% blue.
+    let cwr = sc
+        .node(snap.find_label("ConicWedge024").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_cw_l = px.at((cwr.x + 14.0) as u32, (cwr.y + 10.0) as u32);
+    let p_cw_0 = px.at((cwr.x + 20.0) as u32, (cwr.y + 10.0) as u32);
+    let p_cw_m = px.at((cwr.x + 23.0) as u32, (cwr.y + 10.0) as u32);
+    let p_cw_b = px.at((cwr.x + 30.0) as u32, (cwr.y + 10.0) as u32);
+    assert!(
+        p_cw_l[1] > 240
+            && p_cw_l[2] < 10
+            && p_cw_0[2] > 200
+            && p_cw_0[1] < 10
+            && p_cw_m[2] > 80
+            && p_cw_m[0] > 80
+            && p_cw_b[0] > 240
+            && p_cw_b[2] < 10,
+        "ConicWedge024 must preserve 0%..0.024% red->blue wedge: l={p_cw_l:?} c0={p_cw_0:?} mid={p_cw_m:?} blue={p_cw_b:?}"
+    );
+
+    // 6. TileRepeatLut (Neon #2 #2): x=50 blue, x=150 red, x=250 blue.
+    let trl = sc
+        .node(snap.find_label("TileRepeatLut").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_tr_0 = px.at((trl.x + 50.0) as u32, (trl.y + 50.0) as u32);
+    let p_tr_1 = px.at((trl.x + 150.0) as u32, (trl.y + 50.0) as u32);
+    let p_tr_2 = px.at((trl.x + 250.0) as u32, (trl.y + 50.0) as u32);
+    assert!(
+        p_tr_0[0] > 245
+            && p_tr_0[2] < 10
+            && p_tr_1[2] > 245
+            && p_tr_1[0] < 10
+            && p_tr_2[0] > 245
+            && p_tr_2[2] < 10,
+        "TileRepeatLut must show blue/red/blue across tile seam, got {p_tr_0:?} {p_tr_1:?} {p_tr_2:?}"
+    );
+
+    // 7. Conic45Ramp: smooth monotonic ramp across 45deg (no octant jump).
+    let c45 = sc
+        .node(snap.find_label("Conic45Ramp").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_45_a = px.at((c45.x + 40.0) as u32, (c45.y + 40.0) as u32);
+    let p_45_m = px.at((c45.x + 100.0) as u32, (c45.y + 100.0) as u32);
+    let p_45_b = px.at((c45.x + 160.0) as u32, (c45.y + 160.0) as u32);
+    assert!(
+        p_45_a[2] > 240
+            && p_45_a[0] < 10
+            && p_45_m[2].abs_diff(128) <= 25
+            && p_45_m[0].abs_diff(128) <= 25
+            && p_45_b[0] > 240
+            && p_45_b[2] < 10,
+        "Conic45Ramp must interpolate smoothly through 45deg, got a={p_45_a:?} m={p_45_m:?} b={p_45_b:?}"
+    );
+
+    // 8. ConicSeamAxis: crisp discontinuity across x=200 (left t->1- phase=1/3 purple-red, right t->0+ red).
+    let csa = sc
+        .node(snap.find_label("ConicSeamAxis").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_sa_l = px.at((csa.x + 198.0) as u32, (csa.y + 100.0) as u32);
+    let p_sa_r = px.at((csa.x + 202.0) as u32, (csa.y + 100.0) as u32);
+    assert!(
+        p_sa_r[2] > 235 && p_sa_r[0] < 20 && p_sa_l[0] > 65 && p_sa_l[2] > 140,
+        "ConicSeamAxis must preserve 0deg/360deg discontinuity, got left={p_sa_l:?} right={p_sa_r:?}"
+    );
+
+    // Scene B: Cluster 3.1 Zero-seam compositing under translateY(0.5px), rotate(37deg), and semi-transparent stops.
+    #[component]
+    fn R13ZeroSeamScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 800px; height: 800px; overflow: hidden; background-color: #00ff00">
+                <view
+                    style="width: 1600px; height: 1600px; transform: translateY(0.5px); background-image: repeating-conic-gradient(at -715797.5px 400px, #ff0000 0.0011%, #0000ff 0.004deg); background-repeat: no-repeat"
+                />
+            </view>
+        }
+    }
+    let mut app_zs = Runtime::new();
+    app_zs
+        .mount(|| view! { <R13ZeroSeamScene /> })
+        .expect("mount r13 zs");
+    let snap_zs = app_zs.presentation().expect("r13 zs snap");
+    let mut cache_zs = SceneCache::new();
+    let sc_zs = Scene::build_cached(
+        &snap_zs,
+        Viewport::new(800.0, 800.0, 1.0).expect("vp r13 zs"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache_zs,
+    )
+    .expect("sc r13 zs");
+    let px_zs = render(&context, &sc_zs, format, 800, 800);
+    for b in [100u32, 200, 300, 400, 500, 600, 700] {
+        for off in [b - 1, b, b + 1] {
+            for sample in (25u32..775).step_by(50) {
+                let ph = px_zs.at(sample, off);
+                let pv = px_zs.at(off, sample);
+                assert!(
+                    ph[1] < 5 && pv[1] < 5,
+                    "translateY(0.5px) TinyConic leaked green backdrop at b={b} off={off} s={sample}: ph={ph:?} pv={pv:?}"
+                );
+            }
+        }
+    }
+    let p_corner = px_zs.at(400, 400);
+    assert!(
+        p_corner[1] < 5,
+        "4-way corner (400,400) under translateY(0.5px) leaked green: {p_corner:?}"
+    );
+
+    #[component]
+    fn R13ZeroSeamSemiRotScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 800px; height: 800px; display: flex; flex-direction: row; background-color: #00ff00">
+                <view style="width: 400px; height: 800px; overflow: hidden; background-color: #00ff00">
+                    <view
+                        style="width: 1600px; height: 1600px; transform: translateY(0.5px); background-image: repeating-conic-gradient(at -715797.5px 400px, rgba(255, 0, 0, 0.5) 0.0011%, rgba(0, 0, 255, 0.5) 0.004deg); background-repeat: no-repeat"
+                    />
+                </view>
+                <view style="width: 400px; height: 800px; overflow: hidden; background-color: #00ff00">
+                    <view
+                        style="width: 1600px; height: 1600px; margin-left: -400px; margin-top: -200px; transform: rotate(37deg); background-image: repeating-conic-gradient(at -715797.5px 400px, #ff0000 0.0011%, #0000ff 0.004deg); background-repeat: no-repeat"
+                    />
+                </view>
+            </view>
+        }
+    }
+    let mut app_sr = Runtime::new();
+    app_sr
+        .mount(|| view! { <R13ZeroSeamSemiRotScene /> })
+        .expect("mount r13 sr");
+    let snap_sr = app_sr.presentation().expect("r13 sr snap");
+    let mut cache_sr = SceneCache::new();
+    let sc_sr = Scene::build_cached(
+        &snap_sr,
+        Viewport::new(800.0, 800.0, 1.0).expect("vp r13 sr"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache_sr,
+    )
+    .expect("sc r13 sr");
+    let px_sr = render(&context, &sc_sr, format, 800, 800);
+    // Semi-transparent 50% paint over green backdrop: G must stay ~128 across y=398..=402 (zero double-blend/leak).
+    for y in 398u32..=402 {
+        let p = px_sr.at(250, y);
+        assert!(
+            p[1].abs_diff(128) <= 6,
+            "semi-transparent translateY(0.5px) seam spike at (250,{y}): {p:?}"
+        );
+    }
+    // Rotated 37deg opaque TinyConic: interior region must have zero green cracks.
+    for y in (200u32..600).step_by(20) {
+        for x in (480u32..720).step_by(20) {
+            let p = px_sr.at(x, y);
+            assert!(
+                p[1] < 5,
+                "rotate(37deg) TinyConic leaked green backdrop at ({x},{y}): {p:?}"
+            );
+        }
+    }
+}

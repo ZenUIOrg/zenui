@@ -562,6 +562,18 @@ impl LengthPercentage {
             Self::Math(id) => id.resolve_px(percent_basis_px),
         }
     }
+
+    /// 按给定百分比基数（像素）以全 `f64` 精度求值为像素值，避免 `2^25 px` 量级色标/圆心/背景定位经 `f32` 截断。
+    pub fn resolve_px_f64(self, percent_basis_px: f64) -> f64 {
+        match self {
+            Self::Px(px) => px.to_f64_px(),
+            Self::Percent(pct) => percent_basis_px * (pct.to_f64_percent() / 100.0),
+            Self::Calc { percent, px } => {
+                percent_basis_px * (percent.to_f64_percent() / 100.0) + px.to_f64_px()
+            }
+            Self::Math(id) => id.resolve_px_f64(percent_basis_px),
+        }
+    }
 }
 
 impl Default for LengthPercentage {

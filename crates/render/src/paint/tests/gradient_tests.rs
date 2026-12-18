@@ -130,7 +130,8 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
 }
 
 #[test]
-fn r12_emit_tiny_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
+fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
+    use super::super::gradient_subdiv::AdaptivePlan;
     use zenui_style::cascade::{
         ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
         GradientStopItem, GradientStopPos, ObjectPositionVal,
@@ -159,8 +160,9 @@ fn r12_emit_tiny_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
     };
     let mut scene = vello_gpu::Scene::new(800, 800);
     let mut budget = 10_000usize;
-    emit_tiny_conic_tiles(
+    emit_adaptive_tiles(
         &mut scene,
+        AdaptivePlan::RepeatingConic,
         &image,
         1.0,
         PaintScale::IDENTITY,
@@ -179,8 +181,9 @@ fn r12_emit_tiny_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
 
     // Tight budget cap must never exceed tile_cap and must emit strictly <= 10 draws with zero drops.
     let mut tight_budget = 10usize;
-    emit_tiny_conic_tiles(
+    emit_adaptive_tiles(
         &mut scene,
+        AdaptivePlan::RepeatingConic,
         &image,
         1.0,
         PaintScale::IDENTITY,
@@ -194,4 +197,193 @@ fn r12_emit_tiny_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
         "tight budget BFS subdivision must respect tile_cap=10, emitted {}",
         10 - tight_budget
     );
+
+    // Fair-share tile budget: 4 identical high-curvature tiles with total budget 40 gives 10 draws each (no starvation).
+    let mut fair_budget = 40usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::RepeatingConic,
+        &image,
+        1.0,
+        PaintScale::IDENTITY,
+        KurboRect::new(0.0, 0.0, 1600.0, 1600.0),
+        &[(0.0, 800.0), (800.0, 800.0)],
+        &[(0.0, 800.0), (800.0, 800.0)],
+        &mut fair_budget,
+    );
+    assert!(
+        40 - fair_budget >= 28 && 40 - fair_budget <= 40,
+        "fair-share budget across 4 tiles must distribute evenly without starving tiles 1..3, used {}",
+        40 - fair_budget
+    );
+}
+
+#[test]
+fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
+    use super::super::gradient_subdiv::AdaptivePlan;
+    use zenui_style::cascade::{
+        ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
+        GradientStopItem, GradientStopPos, ObjectPositionVal, RadialShape, RadialSize,
+    };
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+    let mut scene = vello_gpu::Scene::new(800, 800);
+
+    // 1. All 4 far-radial repros converge in 2..=4 leaves via tangential Y-splits.
+    let cases = [
+        (
+            BackgroundImageLayer::RadialGradient {
+                repeating: true,
+                shape: RadialShape::Ellipse,
+                size: RadialSize::EllipseRadii(
+                    LengthPercentage::Px(FixedPx::from_f64_px(2.0)),
+                    LengthPercentage::Px(FixedPx::from_f64_px(0.1)),
+                ),
+                center: ObjectPositionVal {
+                    x: LengthPercentage::Px(FixedPx::from_f64_px(-30_000_000.0)),
+                    y: LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+                },
+                interpolation: GradientColorInterpolation::default(),
+                stops: vec![
+                    px_stop([255, 0, 0, 255], 0.0),
+                    px_stop([0, 0, 255, 255], 2.0),
+                ]
+                .into(),
+            },
+            200.0,
+            200.0,
+            2usize,
+        ),
+        (
+            BackgroundImageLayer::RadialGradient {
+                repeating: true,
+                shape: RadialShape::Circle,
+                size: RadialSize::CircleRadius(FixedPx::from_f64_px(0.6)),
+                center: ObjectPositionVal {
+                    x: LengthPercentage::Px(FixedPx::from_f64_px(-12_000_000.0)),
+                    y: LengthPercentage::Px(FixedPx::from_f64_px(400.0)),
+                },
+                interpolation: GradientColorInterpolation::default(),
+                stops: vec![
+                    px_stop([255, 0, 0, 255], 0.0),
+                    px_stop([0, 0, 255, 255], 0.6),
+                ]
+                .into(),
+            },
+            800.0,
+            800.0,
+            2usize,
+        ),
+        (
+            BackgroundImageLayer::RadialGradient {
+                repeating: true,
+                shape: RadialShape::Ellipse,
+                size: RadialSize::EllipseRadii(
+                    LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+                    LengthPercentage::Px(FixedPx::from_f64_px(2.0)),
+                ),
+                center: ObjectPositionVal {
+                    x: LengthPercentage::Px(FixedPx::from_f64_px(-20_000_000.0)),
+                    y: LengthPercentage::Px(FixedPx::from_f64_px(50.0)),
+                },
+                interpolation: GradientColorInterpolation::default(),
+                stops: vec![
+                    px_stop([255, 0, 0, 255], 0.0),
+                    px_stop([0, 0, 255, 255], 2.0),
+                ]
+                .into(),
+            },
+            100.0,
+            100.0,
+            4usize,
+        ),
+        (
+            BackgroundImageLayer::RadialGradient {
+                repeating: false,
+                shape: RadialShape::Ellipse,
+                size: RadialSize::EllipseRadii(
+                    LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+                    LengthPercentage::Px(FixedPx::from_f64_px(1.0)),
+                ),
+                center: ObjectPositionVal {
+                    x: LengthPercentage::Px(FixedPx::from_f64_px(-33_554_428.0)),
+                    y: LengthPercentage::Px(FixedPx::from_f64_px(50.0)),
+                },
+                interpolation: GradientColorInterpolation::default(),
+                stops: vec![
+                    px_stop([255, 0, 0, 255], 33_554_428.0),
+                    px_stop([0, 0, 255, 255], 33_554_432.0),
+                ]
+                .into(),
+            },
+            100.0,
+            100.0,
+            4usize,
+        ),
+    ];
+    for (idx, (img, w, h, expected_leaves)) in cases.iter().enumerate() {
+        let mut b = 1000usize;
+        emit_adaptive_tiles(
+            &mut scene,
+            AdaptivePlan::FarRadial,
+            img,
+            1.0,
+            PaintScale::IDENTITY,
+            KurboRect::new(0.0, 0.0, *w, *h),
+            &[(0.0, *w)],
+            &[(0.0, *h)],
+            &mut b,
+        );
+        assert_eq!(
+            1000 - b,
+            *expected_leaves,
+            "far-radial repro #{idx} must converge in exactly {expected_leaves} tangential leaves"
+        );
+    }
+
+    // 2. Axis-aligned (from 0deg) and diagonal (from 45deg) repeating conic seams split into exactly 2 leaves.
+    for (deg, cx, cy, w, h) in [
+        (0.0, 400.0, 200_000.0, 800.0, 400.0),
+        (45.0, -100_000.0, 100_400.0, 400.0, 400.0),
+    ] {
+        let img = BackgroundImageLayer::ConicGradient {
+            repeating: true,
+            from_angle: FixedDeg::from_f64_deg(deg),
+            center: ObjectPositionVal {
+                x: LengthPercentage::Px(FixedPx::from_f64_px(cx)),
+                y: LengthPercentage::Px(FixedPx::from_f64_px(cy)),
+            },
+            interpolation: GradientColorInterpolation::default(),
+            stops: vec![
+                deg_stop([255, 0, 0, 255], 0.0),
+                deg_stop([0, 0, 255, 255], 1.08),
+            ]
+            .into(),
+        };
+        let mut b = 1000usize;
+        emit_adaptive_tiles(
+            &mut scene,
+            AdaptivePlan::RepeatingConic,
+            &img,
+            1.0,
+            PaintScale::IDENTITY,
+            KurboRect::new(0.0, 0.0, w, h),
+            &[(0.0, w)],
+            &[(0.0, h)],
+            &mut b,
+        );
+        assert_eq!(
+            1000 - b,
+            2,
+            "repeating conic seam at from={deg}deg must emit exactly 2 clean leaves"
+        );
+    }
 }

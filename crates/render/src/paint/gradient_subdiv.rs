@@ -1,0 +1,1129 @@
+//! 统一自适应平面细分与零接缝合成引擎。
+//!
+//! 职责：
+//! - 为三类超出 GPU 单原语精度的渐变（重复圆锥、非重复偏心圆锥、远心径向）提供统一有界 BFS 自适应细分
+//!   与公平预算分配，支持轴对齐及斜向 `0°/360°` 圆锥接缝精确切分；
+//! - 通过隔离图层 + 局部垂直像素度量（`1.5 / perp_scale`）贪心着色的分批 `Compose::Plus` 合成，
+//!   在 `translateY(0.5px)`、`rotate`、`skew` 及半透明/变透明色标下彻底消除子矩形接缝与四向角针孔。
+
+use std::collections::VecDeque;
+use std::f64::consts::PI;
+
+use vello_gpu::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
+use vello_gpu::kurbo::{Affine, BezPath, Point as KurboPoint, Rect as KurboRect};
+use vello_gpu::peniko::{BlendMode, ColorStops, Compose, Extend, Gradient, Mix};
+use zenui_style::cascade::BackgroundImageLayer;
+
+use super::PaintScale;
+use super::gradient::MAX_LAYER_BG_TILES;
+use super::gradient_avg::{average_conic_tile_2d, average_radial_tile_2d};
+use super::gradient_build::{
+    ClampedStops, SUBPIXEL_REPEAT_THRESHOLD, clamp_and_materialize_non_repeating,
+    make_rescaled_linear, resolve_radial_geom,
+};
+use super::gradient_stops::{
+    ResolvedEntry, eval_entries_at, map_color_space, map_hue_direction,
+    materialize_stops_for_range, resolve_author_entries,
+};
+
+pub(super) const MAX_SUBDIV_DEPTH: u8 = 12;
+pub(super) const TINY_CONIC_MAX_PHASE_ERR: f64 = 0.01;
+pub(super) const FAR_RADIAL_MAX_SAGITTA: f64 = 0.01;
+/// `vello_gpu` 着色器 `xy_to_unit_angle` 在 45° 八分圆边界的最大跳变（圈数与弧度）。
+pub(super) const SWEEP_OCTANT_JUMP_TURNS: f64 = 5.303_603e-5;
+pub(super) const SWEEP_OCTANT_JUMP_RAD: f64 = SWEEP_OCTANT_JUMP_TURNS * 2.0 * PI;
+/// `vello_gpu` 着色器 `unit_angle * TWO_PI` 在 `[4, 2π)` 上的 `f32` ULP（圈数）。
+pub(super) const SWEEP_ANGLE_ULP_TURNS: f64 = 7.589_1e-8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdaptivePlan {
+    RepeatingConic,
+    NonRepeatingConic,
+    FarRadial,
+}
+
+enum LeafShape {
+    Rect(KurboRect),
+    Poly(BezPath),
+}
+
+enum LeafPaint {
+    Solid(AlphaColor<Srgb>),
+    Gradient(Gradient, Affine),
+}
+
+struct SubdivLeaf {
+    shape: LeafShape,
+    bbox: KurboRect,
+    paint: LeafPaint,
+}
+
+/// 计算矩形 `rect` 上圆锥切向线性化的最大角度误差上界（弧度）；圆心落入径向包络内时返回 `None`。
+pub(super) fn conic_angle_err_rad(rect: KurboRect, cx: f64, cy: f64) -> Option<f64> {
+    if rect.width() < 0.0 || rect.height() < 0.0 {
+        return None;
+    }
+    let c = rect.center();
+    let dx = c.x - cx;
+    let dy = c.y - cy;
+    let r_c = dx.hypot(dy);
+    if !r_c.is_finite() || r_c <= 0.0 {
+        return None;
+    }
+    let ux = dx / r_c;
+    let uy = dy / r_c;
+    let hx = 0.5 * rect.width();
+    let hy = 0.5 * rect.height();
+    let h_r = hx * ux.abs() + hy * uy.abs();
+    let h_t = hx * uy.abs() + hy * ux.abs();
+    let r_min = r_c - h_r;
+    if !r_min.is_finite() || r_min <= 0.0 {
+        return None;
+    }
+    let err = (h_r / r_c) * (h_t / r_min) + (h_t / r_min).powi(3) / 3.0;
+    err.is_finite().then_some(err)
+}
+
+pub(super) fn tiny_conic_phase_err(rect: KurboRect, cx: f64, cy: f64, span: f64) -> Option<f64> {
+    if !span.is_finite() || span <= 0.0 {
+        return None;
+    }
+    let phase_err = conic_angle_err_rad(rect, cx, cy)? / (2.0 * PI * span);
+    phase_err.is_finite().then_some(phase_err)
+}
+
+/// 当圆心严格位于 `rect` 外部时，返回 `(tau_center, u_min, u_max, r_c)`（圈数与中心距）。
+pub(super) fn conic_rect_angle_range(
+    rect: KurboRect,
+    cx: f64,
+    cy: f64,
+    from_deg: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let eps = rect.width().hypot(rect.height()) * 1e-12;
+    let outside =
+        cx < rect.x0 - eps || cx > rect.x1 + eps || cy < rect.y0 - eps || cy > rect.y1 + eps;
+    if !outside {
+        return None;
+    }
+    let ec = rect.center();
+    let mid_x = ec.x - cx;
+    let mid_y = ec.y - cy;
+    let r_c = mid_x.hypot(mid_y);
+    if !r_c.is_finite() || r_c <= 0.0 {
+        return None;
+    }
+    let tau_center = (mid_x.atan2(-mid_y).to_degrees() - from_deg).rem_euclid(360.0) / 360.0;
+    let mut d_min = f64::INFINITY;
+    let mut d_max = f64::NEG_INFINITY;
+    for (px, py) in rect_corners(rect) {
+        let vx = px - cx;
+        let vy = py - cy;
+        let delta = (mid_x * vy - mid_y * vx).atan2(mid_x * vx + mid_y * vy) / (2.0 * PI);
+        d_min = d_min.min(delta);
+        d_max = d_max.max(delta);
+    }
+    let u_min = tau_center + d_min;
+    let u_max = tau_center + d_max;
+    (u_min.is_finite() && u_max.is_finite() && u_max > u_min)
+        .then_some((tau_center, u_min, u_max, r_c))
+}
+
+/// 计算区间 `[dom_lo, dom_hi]` 内非重复作者色标的最小可分辨特征跨度（纯色返回 `None`，硬切返回 `Some(0.0)`）。
+pub(super) fn min_feature_span_in_range(
+    entries: &[ResolvedEntry],
+    dom_lo: f64,
+    dom_hi: f64,
+) -> Option<f64> {
+    let first_t = entries[0].pos;
+    let last_t = entries[entries.len() - 1].pos;
+    if last_t <= dom_lo || first_t >= dom_hi {
+        return None;
+    }
+    let eps = ((dom_hi - dom_lo) * 1e-12).max(1e-15);
+    let mut min_span = f64::INFINITY;
+    for win in entries.windows(2) {
+        let (p0, p1) = (win[0].pos, win[1].pos);
+        if p1 < dom_lo - eps || p0 > dom_hi + eps {
+            continue;
+        }
+        let seg = p1 - p0;
+        if seg <= eps {
+            if p0 > dom_lo + eps && p0 < dom_hi - eps {
+                return Some(0.0);
+            }
+        } else {
+            min_span = min_span.min(seg);
+        }
+    }
+    if (first_t > dom_lo + eps && first_t < dom_hi - eps)
+        || (last_t > dom_lo + eps && last_t < dom_hi - eps)
+    {
+        min_span = min_span.min((last_t - first_t).max(0.0));
+    }
+    Some(if min_span.is_finite() { min_span } else { 0.0 })
+}
+
+/// 判断圆锥 `0°/360°`（`from_deg`）接缝射线是否严格穿过 `rect` 内部。
+pub(super) fn rect_crosses_conic_seam(rect: KurboRect, cx: f64, cy: f64, from_deg: f64) -> bool {
+    let theta = from_deg.to_radians();
+    let dx = theta.sin();
+    let dy = -theta.cos();
+    let eps_x = rect.width() * 1e-12;
+    let eps_y = rect.height() * 1e-12;
+    let slab = |c: f64, d: f64, lo: f64, hi: f64, eps: f64| -> Option<(f64, f64)> {
+        if d.abs() <= 1e-15 {
+            (c > lo + eps && c < hi - eps).then_some((f64::NEG_INFINITY, f64::INFINITY))
+        } else {
+            let t0 = (lo - c) / d;
+            let t1 = (hi - c) / d;
+            Some((t0.min(t1), t0.max(t1)))
+        }
+    };
+    let Some((tx0, tx1)) = slab(cx, dx, rect.x0, rect.x1, eps_x) else {
+        return false;
+    };
+    let Some((ty0, ty1)) = slab(cy, dy, rect.y0, rect.y1, eps_y) else {
+        return false;
+    };
+    let t_enter = tx0.max(ty0).max(0.0);
+    let t_exit = tx1.min(ty1);
+    t_exit > t_enter + 1e-12
+}
+
+/// 重复圆锥切向线性化（`seam_side`: `+1` 锁定 `0⁺` 侧，`-1` 锁定 `1⁻` 侧，`0` 常规）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linearize_repeating_conic_stops(
+    stops: ColorStops,
+    g_cs: ColorSpaceTag,
+    g_hue: HueDirection,
+    first_t: f64,
+    span: f64,
+    cx: f64,
+    cy: f64,
+    from_deg: f64,
+    eval_center: KurboPoint,
+    anchor: KurboPoint,
+    seam_side: i8,
+) -> (Gradient, Affine) {
+    let dx_c = eval_center.x - cx;
+    let dy_c = eval_center.y - cy;
+    let r_center = dx_c.hypot(dy_c);
+    let nx = -dy_c / r_center;
+    let ny = dx_c / r_center;
+    let period_log = r_center * 2.0 * PI * span;
+    let mut t_center = (dx_c.atan2(-dy_c).to_degrees() - from_deg).rem_euclid(360.0) / 360.0;
+    if seam_side > 0 && t_center > 0.5 {
+        t_center = 0.0;
+    } else if seam_side < 0 && t_center < 0.5 {
+        t_center = 1.0;
+    }
+    let phase_dist = ((t_center - first_t).rem_euclid(span) / span) * period_log;
+    let delta_proj = (anchor.x - eval_center.x) * nx + (anchor.y - eval_center.y) * ny;
+    let shift = (phase_dist + delta_proj).rem_euclid(period_log);
+    let p0 = KurboPoint::new(anchor.x - nx * shift, anchor.y - ny * shift);
+    let p1 = KurboPoint::new(p0.x + nx * period_log, p0.y + ny * period_log);
+    make_rescaled_linear(p0, p1, stops, Extend::Repeat, g_cs, g_hue)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linearize_non_repeating_conic(
+    entries: &[ResolvedEntry],
+    rect: KurboRect,
+    cx: f64,
+    cy: f64,
+    u_min: f64,
+    u_max: f64,
+    tau_center: f64,
+    r_c: f64,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+) -> Result<(Gradient, Affine), AlphaColor<Srgb>> {
+    let (stops, lo, hi, g_cs, g_hue) =
+        match clamp_and_materialize_non_repeating(entries, u_min, u_max, cs, hue, true, 0.0) {
+            ClampedStops::Solid(c) => return Err(c),
+            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => (stops, lo, hi, g_cs, g_hue),
+        };
+    let ec = rect.center();
+    let ux = (ec.x - cx) / r_c;
+    let uy = (ec.y - cy) / r_c;
+    let nx = -uy;
+    let ny = ux;
+    let s0 = r_c * 2.0 * PI * (lo - tau_center);
+    let s1 = r_c * 2.0 * PI * (hi - tau_center);
+    let p0 = KurboPoint::new(ec.x + nx * s0, ec.y + ny * s0);
+    let p1 = KurboPoint::new(ec.x + nx * s1, ec.y + ny * s1);
+    Ok(make_rescaled_linear(
+        p0,
+        p1,
+        stops,
+        Extend::Pad,
+        g_cs,
+        g_hue,
+    ))
+}
+
+/// 计算远心径向在 `rect` 上的精确椭圆矢高相位误差与切向分量：
+/// 返回 `Some((sagitta_phase, tx, ty, rc, nu, nv))`，圆心落入径向包络内时返回 `None`。
+pub(super) fn far_radial_sagitta(
+    rect: KurboRect,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    dr: f64,
+) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    if !dr.is_finite() || dr <= 0.0 || !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0
+    {
+        return None;
+    }
+    let ec = rect.center();
+    let uc = (ec.x - cx) / rx;
+    let vc = (ec.y - cy) / ry;
+    let rc = uc.hypot(vc);
+    if !rc.is_finite() || rc <= 0.0 {
+        return None;
+    }
+    let nu = uc / rc;
+    let nv = vc / rc;
+    let hx_u = 0.5 * rect.width() / rx;
+    let hy_v = 0.5 * rect.height() / ry;
+    let h_r = hx_u * nu.abs() + hy_v * nv.abs();
+    let tx = hx_u * nv.abs();
+    let ty = hy_v * nu.abs();
+    let h_t = tx + ty;
+    let r_min = rc - h_r;
+    if !r_min.is_finite() || r_min <= 0.0 {
+        return None;
+    }
+    let sagitta = (h_t / r_min) * (h_t / (2.0 * dr));
+    sagitta.is_finite().then_some((sagitta, tx, ty, rc, nu, nv))
+}
+
+/// 判断远心径向单平面切向线性化是否同时满足相位误差（`<= 0.01`）与硬切/窄特征物理矢高（`<= 0.5 px`）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn far_radial_sagitta_ok(
+    sagitta_phase: f64,
+    dr: f64,
+    rx: f64,
+    ry: f64,
+    nu: f64,
+    nv: f64,
+    repeating: bool,
+    entries: &[ResolvedEntry],
+    dom_lo: f64,
+    dom_hi: f64,
+    paint_scale: PaintScale,
+) -> bool {
+    if !sagitta_phase.is_finite() || sagitta_phase > FAR_RADIAL_MAX_SAGITTA {
+        return false;
+    }
+    let delta_r = sagitta_phase * dr;
+    let gx = nu / rx;
+    let gy = nv / ry;
+    let g_len = gx.hypot(gy);
+    let sag_phys = if g_len.is_finite() && g_len > 0.0 {
+        paint_scale.linear_period_phys(gx / g_len, gy / g_len, delta_r / g_len)
+    } else {
+        0.0
+    };
+    let ms = if repeating {
+        let eps = (dr * 1e-12).max(1e-15);
+        if entries[0].color != entries[entries.len() - 1].color {
+            0.0
+        } else {
+            entries
+                .windows(2)
+                .map(|w| {
+                    let seg = w[1].pos - w[0].pos;
+                    if seg <= eps { 0.0 } else { seg }
+                })
+                .fold(dr, f64::min)
+        }
+    } else {
+        min_feature_span_in_range(entries, dom_lo, dom_hi).unwrap_or(dr)
+    };
+    if ms <= 0.0 {
+        sag_phys.is_finite() && sag_phys <= 0.5
+    } else {
+        delta_r / ms <= FAR_RADIAL_MAX_SAGITTA || (sag_phys.is_finite() && sag_phys <= 0.5)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linearize_far_radial(
+    rect: KurboRect,
+    rx: f64,
+    ry: f64,
+    rc: f64,
+    nu: f64,
+    nv: f64,
+    start_r: f64,
+    end_r: f64,
+    repeating: bool,
+    stops: ColorStops,
+    extend: Extend,
+    g_cs: ColorSpaceTag,
+    g_hue: HueDirection,
+) -> Option<(Gradient, Affine)> {
+    let dr = end_r - start_r;
+    let gx = nu / rx;
+    let gy = nv / ry;
+    let g_sq = gx * gx + gy * gy;
+    if !g_sq.is_finite() || g_sq <= 0.0 || !dr.is_finite() || dr <= 0.0 {
+        return None;
+    }
+    let ec = rect.center();
+    let (dt0, dt1) = if repeating {
+        let phase = (rc - start_r).rem_euclid(dr);
+        (-phase, dr - phase)
+    } else {
+        (start_r - rc, end_r - rc)
+    };
+    let p0 = KurboPoint::new(ec.x + (dt0 / g_sq) * gx, ec.y + (dt0 / g_sq) * gy);
+    let p1 = KurboPoint::new(ec.x + (dt1 / g_sq) * gx, ec.y + (dt1 / g_sq) * gy);
+    if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() {
+        return None;
+    }
+    Some(make_rescaled_linear(p0, p1, stops, extend, g_cs, g_hue))
+}
+
+pub(super) fn clip_poly_by_halfplane(
+    poly: &[(f64, f64)],
+    cx: f64,
+    cy: f64,
+    nx: f64,
+    ny: f64,
+    keep_pos: bool,
+) -> Vec<(f64, f64)> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let sign = if keep_pos { 1.0 } else { -1.0 };
+    let eval = |p: (f64, f64)| sign * ((p.0 - cx) * nx + (p.1 - cy) * ny);
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let da = eval(a);
+        let db = eval(b);
+        let in_a = da >= 0.0;
+        let in_b = db >= 0.0;
+        if in_a {
+            out.push(a);
+        }
+        if in_a != in_b && da != 0.0 && db != 0.0 {
+            let denom = da - db;
+            if denom.abs() > 0.0 {
+                let t = (da / denom).clamp(0.0, 1.0);
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn poly_area_and_centroid(poly: &[(f64, f64)]) -> (f64, KurboPoint) {
+    if poly.len() < 3 {
+        return (0.0, KurboPoint::ZERO);
+    }
+    let mut area2 = 0.0_f64;
+    let (mut sx, mut sy) = (0.0_f64, 0.0_f64);
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        area2 += a.0 * b.1 - b.0 * a.1;
+        sx += a.0;
+        sy += a.1;
+    }
+    let n = poly.len() as f64;
+    (0.5 * area2.abs(), KurboPoint::new(sx / n, sy / n))
+}
+
+pub(super) fn poly_to_bezpath(poly: &[(f64, f64)]) -> BezPath {
+    let mut path = BezPath::new();
+    if let Some(&first) = poly.first() {
+        path.move_to(first);
+        for &pt in &poly[1..] {
+            path.line_to(pt);
+        }
+        path.close_path();
+    }
+    path
+}
+
+pub(super) fn rect_corners(r: KurboRect) -> [(f64, f64); 4] {
+    [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
+}
+
+pub(super) fn radial_domain_on_rect(
+    rect: KurboRect,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+) -> (f64, f64) {
+    let u0 = (rect.x0 - cx) / rx;
+    let u1 = (rect.x1 - cx) / rx;
+    let v0 = (rect.y0 - cy) / ry;
+    let v1 = (rect.y1 - cy) / ry;
+    let min_abs = |a: f64, b: f64| {
+        if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+            0.0
+        } else {
+            a.abs().min(b.abs())
+        }
+    };
+    (
+        min_abs(u0, u1).hypot(min_abs(v0, v1)),
+        u0.abs().max(u1.abs()).hypot(v0.abs().max(v1.abs())),
+    )
+}
+
+fn draw_leaf(target: &mut vello_gpu::Scene, leaf: &SubdivLeaf) {
+    let mut has_xf = false;
+    match &leaf.paint {
+        LeafPaint::Solid(c) => target.set_paint(*c),
+        LeafPaint::Gradient(grad, xf) => {
+            if *xf != Affine::IDENTITY {
+                target.set_paint_transform(*xf);
+                has_xf = true;
+            }
+            target.set_paint(grad.clone());
+        }
+    }
+    match &leaf.shape {
+        LeafShape::Rect(r) => target.fill_rect(r),
+        LeafShape::Poly(p) => target.fill_path(p),
+    }
+    if has_xf {
+        target.reset_paint_transform();
+    }
+}
+
+/// 通过隔离图层 + 局部垂直像素分离（`1.5 / perp_scale`）的分批 `Compose::Plus` 无缝输出全部叶子。
+fn emit_seamless_leaves(
+    target: &mut vello_gpu::Scene,
+    leaves: &[SubdivLeaf],
+    paint_scale: PaintScale,
+) {
+    if leaves.is_empty() {
+        return;
+    }
+    if leaves.len() == 1 {
+        draw_leaf(target, &leaves[0]);
+        return;
+    }
+    let perp_x = paint_scale.perp_scale_x();
+    let perp_y = paint_scale.perp_scale_y();
+    if !perp_x.is_finite() || perp_x <= 0.0 || !perp_y.is_finite() || perp_y <= 0.0 {
+        return;
+    }
+    // 任意 1×1 设备像素直径为 √2 ≈ 1.414 < 1.5；两局部矩形间距 >= 1.5 / perp_scale 必不共享设备像素。
+    let pad_x = 1.5 / perp_x;
+    let pad_y = 1.5 / perp_y;
+
+    let mut order: Vec<usize> = (0..leaves.len()).collect();
+    order.sort_by(|&a, &b| {
+        leaves[a]
+            .bbox
+            .y0
+            .total_cmp(&leaves[b].bbox.y0)
+            .then_with(|| leaves[a].bbox.x0.total_cmp(&leaves[b].bbox.x0))
+    });
+
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut active: Vec<Vec<(f64, f64, f64)>> = Vec::new();
+    for idx in order {
+        let r = leaves[idx].bbox;
+        let mut placed = false;
+        for (b_idx, act) in active.iter_mut().enumerate() {
+            act.retain(|&(_, _, y1)| y1 + pad_y > r.y0);
+            let conflicts = act
+                .iter()
+                .any(|&(x0, x1, _)| x1 + pad_x > r.x0 && r.x1 + pad_x > x0);
+            if !conflicts {
+                batches[b_idx].push(idx);
+                act.push((r.x0, r.x1, r.y1));
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            batches.push(vec![idx]);
+            active.push(vec![(r.x0, r.x1, r.y1)]);
+        }
+    }
+
+    target.push_layer(None, None, None, None, None);
+    for &idx in &batches[0] {
+        draw_leaf(target, &leaves[idx]);
+    }
+    for batch in &batches[1..] {
+        target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::Plus));
+        for &idx in batch {
+            draw_leaf(target, &leaves[idx]);
+        }
+        target.pop_layer();
+    }
+    target.pop_layer();
+}
+
+fn push_split_x(queue: &mut VecDeque<(KurboRect, u8)>, sub: KurboRect, mx: f64, depth: u8) {
+    queue.push_back((KurboRect::new(sub.x0, sub.y0, mx, sub.y1), depth + 1));
+    queue.push_back((KurboRect::new(mx, sub.y0, sub.x1, sub.y1), depth + 1));
+}
+
+fn push_split_y(queue: &mut VecDeque<(KurboRect, u8)>, sub: KurboRect, my: f64, depth: u8) {
+    queue.push_back((KurboRect::new(sub.x0, sub.y0, sub.x1, my), depth + 1));
+    queue.push_back((KurboRect::new(sub.x0, my, sub.x1, sub.y1), depth + 1));
+}
+
+fn push_split_quad(queue: &mut VecDeque<(KurboRect, u8)>, sub: KurboRect, depth: u8) {
+    let mx = 0.5 * (sub.x0 + sub.x1);
+    let my = 0.5 * (sub.y0 + sub.y1);
+    queue.push_back((KurboRect::new(sub.x0, sub.y0, mx, my), depth + 1));
+    queue.push_back((KurboRect::new(mx, sub.y0, sub.x1, my), depth + 1));
+    queue.push_back((KurboRect::new(sub.x0, my, mx, sub.y1), depth + 1));
+    queue.push_back((KurboRect::new(mx, my, sub.x1, sub.y1), depth + 1));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_repeating_conic_leaves(
+    vis: KurboRect,
+    cx: f64,
+    cy: f64,
+    from_deg: f64,
+    entries: &[ResolvedEntry],
+    first_t: f64,
+    span: f64,
+    has_seam_disc: bool,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+    norm_stops: &ColorStops,
+    g_cs: ColorSpaceTag,
+    g_hue: HueDirection,
+    paint_scale: PaintScale,
+    tile_cap: usize,
+) -> Vec<SubdivLeaf> {
+    let sx = paint_scale.perp_scale_x();
+    let sy = paint_scale.perp_scale_y();
+    let theta = from_deg.to_radians();
+    let seam_dx = theta.sin();
+    let seam_dy = -theta.cos();
+    let seam_nx = theta.cos();
+    let seam_ny = theta.sin();
+
+    let mut queue: VecDeque<(KurboRect, u8)> = VecDeque::new();
+    queue.push_back((vis, 0));
+    let mut leaves: Vec<SubdivLeaf> = Vec::new();
+    while let Some((sub, depth)) = queue.pop_front() {
+        let arc_phys = paint_scale.conic_max_radius_phys(sub, cx, cy) * 2.0 * PI * span;
+        if !arc_phys.is_finite() || arc_phys < SUBPIXEL_REPEAT_THRESHOLD {
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint: LeafPaint::Solid(average_conic_tile_2d(
+                    entries, true, sub, cx, cy, from_deg, cs, hue,
+                )),
+            });
+            continue;
+        }
+        let phase_err = tiny_conic_phase_err(sub, cx, cy, span);
+        let crosses_seam = has_seam_disc && rect_crosses_conic_seam(sub, cx, cy, from_deg);
+        let pw = sub.width() * sx;
+        let ph = sub.height() * sy;
+        let can_depth = depth < MAX_SUBDIV_DEPTH && pw.max(ph) >= 1.5;
+        let can_2 = can_depth && leaves.len() + queue.len() + 2 <= tile_cap;
+        let can_4 = can_depth && leaves.len() + queue.len() + 4 <= tile_cap;
+
+        if crosses_seam {
+            if seam_dx.abs() <= 1e-12 && cx > sub.x0 && cx < sub.x1 && can_2 {
+                push_split_x(&mut queue, sub, cx, depth);
+                continue;
+            }
+            if seam_dy.abs() <= 1e-12 && cy > sub.y0 && cy < sub.y1 && can_2 {
+                push_split_y(&mut queue, sub, cy, depth);
+                continue;
+            }
+            if phase_err.is_some_and(|e| e <= TINY_CONIC_MAX_PHASE_ERR) {
+                if leaves.len() + queue.len() + 2 <= tile_cap {
+                    let corners = rect_corners(sub);
+                    let mut pushed = false;
+                    for (keep_pos, side) in [(true, 1_i8), (false, -1_i8)] {
+                        let poly =
+                            clip_poly_by_halfplane(&corners, cx, cy, seam_nx, seam_ny, keep_pos);
+                        let (area, centroid) = poly_area_and_centroid(&poly);
+                        if area > 1e-12 {
+                            let (grad, xf) = linearize_repeating_conic_stops(
+                                norm_stops.clone(),
+                                g_cs,
+                                g_hue,
+                                first_t,
+                                span,
+                                cx,
+                                cy,
+                                from_deg,
+                                centroid,
+                                centroid,
+                                side,
+                            );
+                            leaves.push(SubdivLeaf {
+                                shape: LeafShape::Poly(poly_to_bezpath(&poly)),
+                                bbox: sub,
+                                paint: LeafPaint::Gradient(grad, xf),
+                            });
+                            pushed = true;
+                        }
+                    }
+                    if pushed {
+                        continue;
+                    }
+                }
+                leaves.push(SubdivLeaf {
+                    shape: LeafShape::Rect(sub),
+                    bbox: sub,
+                    paint: LeafPaint::Solid(average_conic_tile_2d(
+                        entries, true, sub, cx, cy, from_deg, cs, hue,
+                    )),
+                });
+                continue;
+            }
+        } else if phase_err.is_some_and(|e| e <= TINY_CONIC_MAX_PHASE_ERR) {
+            let sc = sub.center();
+            let (grad, xf) = linearize_repeating_conic_stops(
+                norm_stops.clone(),
+                g_cs,
+                g_hue,
+                first_t,
+                span,
+                cx,
+                cy,
+                from_deg,
+                sc,
+                sc,
+                0,
+            );
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint: LeafPaint::Gradient(grad, xf),
+            });
+            continue;
+        }
+
+        if can_4 && pw >= 1.5 && ph >= 1.5 && pw <= 2.0 * ph && ph <= 2.0 * pw {
+            push_split_quad(&mut queue, sub, depth);
+            continue;
+        }
+        if can_2 {
+            if pw >= ph {
+                push_split_x(&mut queue, sub, 0.5 * (sub.x0 + sub.x1), depth);
+            } else {
+                push_split_y(&mut queue, sub, 0.5 * (sub.y0 + sub.y1), depth);
+            }
+            continue;
+        }
+        if !crosses_seam && phase_err.is_some_and(|e| e <= 0.15 || pw.max(ph) <= 1.5) {
+            let sc = sub.center();
+            let (grad, xf) = linearize_repeating_conic_stops(
+                norm_stops.clone(),
+                g_cs,
+                g_hue,
+                first_t,
+                span,
+                cx,
+                cy,
+                from_deg,
+                sc,
+                sc,
+                0,
+            );
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint: LeafPaint::Gradient(grad, xf),
+            });
+        } else {
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint: LeafPaint::Solid(average_conic_tile_2d(
+                    entries, true, sub, cx, cy, from_deg, cs, hue,
+                )),
+            });
+        }
+    }
+    leaves
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_non_repeating_conic_leaves(
+    vis: KurboRect,
+    cx: f64,
+    cy: f64,
+    from_deg: f64,
+    entries: &[ResolvedEntry],
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+    paint_scale: PaintScale,
+    tile_cap: usize,
+) -> Vec<SubdivLeaf> {
+    let sx = paint_scale.perp_scale_x();
+    let sy = paint_scale.perp_scale_y();
+    let mut queue: VecDeque<(KurboRect, u8)> = VecDeque::new();
+    queue.push_back((vis, 0));
+    let mut leaves: Vec<SubdivLeaf> = Vec::new();
+    while let Some((sub, depth)) = queue.pop_front() {
+        let Some((tau_c, u_min, u_max, r_c)) = conic_rect_angle_range(sub, cx, cy, from_deg) else {
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint: LeafPaint::Solid(average_conic_tile_2d(
+                    entries, false, sub, cx, cy, from_deg, cs, hue,
+                )),
+            });
+            continue;
+        };
+        let Some(ms) = min_feature_span_in_range(entries, u_min, u_max) else {
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint: LeafPaint::Solid(
+                    eval_entries_at(entries, tau_c, cs, hue, true).to_alpha_color::<Srgb>(),
+                ),
+            });
+            continue;
+        };
+        let sub_r_phys = paint_scale.conic_max_radius_phys(sub, cx, cy);
+        let err_rad = conic_angle_err_rad(sub, cx, cy);
+        let linear_ok = err_rad.is_some_and(|er| {
+            er * sub_r_phys <= 0.5 && (ms <= 0.0 || er / (2.0 * PI) <= 0.01 * ms)
+        });
+        let pw = sub.width() * sx;
+        let ph = sub.height() * sy;
+        let can_depth = depth < MAX_SUBDIV_DEPTH && pw.max(ph) >= 1.5;
+        let can_2 = can_depth && leaves.len() + queue.len() + 2 <= tile_cap;
+        let can_4 = can_depth && leaves.len() + queue.len() + 4 <= tile_cap;
+
+        if linear_ok || !can_2 {
+            let paint = match linearize_non_repeating_conic(
+                entries, sub, cx, cy, u_min, u_max, tau_c, r_c, cs, hue,
+            ) {
+                Ok((g, xf)) => LeafPaint::Gradient(g, xf),
+                Err(c) => LeafPaint::Solid(c),
+            };
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint,
+            });
+            continue;
+        }
+        if can_4 && pw >= 1.5 && ph >= 1.5 && pw <= 2.0 * ph && ph <= 2.0 * pw {
+            push_split_quad(&mut queue, sub, depth);
+        } else if pw >= ph {
+            push_split_x(&mut queue, sub, 0.5 * (sub.x0 + sub.x1), depth);
+        } else {
+            push_split_y(&mut queue, sub, 0.5 * (sub.y0 + sub.y1), depth);
+        }
+    }
+    leaves
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_far_radial_leaves(
+    vis: KurboRect,
+    repeating: bool,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    entries: &[ResolvedEntry],
+    rep_stops: Option<&(ColorStops, f64, f64, ColorSpaceTag, HueDirection)>,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+    paint_scale: PaintScale,
+    tile_cap: usize,
+) -> Vec<SubdivLeaf> {
+    let sx = paint_scale.perp_scale_x();
+    let sy = paint_scale.perp_scale_y();
+    let mut queue: VecDeque<(KurboRect, u8)> = VecDeque::new();
+    queue.push_back((vis, 0));
+    let mut leaves: Vec<SubdivLeaf> = Vec::new();
+    while let Some((sub, depth)) = queue.pop_front() {
+        let (stops, lo, hi, extend, g_cs, g_hue, dom_lo, dom_hi) = if repeating {
+            let Some((st, s_lo, s_hi, s_cs, s_hue)) = rep_stops else {
+                break;
+            };
+            (
+                st.clone(),
+                *s_lo,
+                *s_hi,
+                Extend::Repeat,
+                *s_cs,
+                *s_hue,
+                *s_lo,
+                *s_hi,
+            )
+        } else {
+            let (dom_lo, dom_hi) = radial_domain_on_rect(sub, cx, cy, rx, ry);
+            match clamp_and_materialize_non_repeating(entries, dom_lo, dom_hi, cs, hue, false, 0.0)
+            {
+                ClampedStops::Solid(c) => {
+                    leaves.push(SubdivLeaf {
+                        shape: LeafShape::Rect(sub),
+                        bbox: sub,
+                        paint: LeafPaint::Solid(c),
+                    });
+                    continue;
+                }
+                ClampedStops::Range(st, s_lo, s_hi, s_cs, s_hue) => {
+                    (st, s_lo, s_hi, Extend::Pad, s_cs, s_hue, dom_lo, dom_hi)
+                }
+            }
+        };
+        let dr = hi - lo;
+        let sag_info = far_radial_sagitta(sub, cx, cy, rx, ry, dr);
+        let pw = sub.width() * sx;
+        let ph = sub.height() * sy;
+        let can_depth = depth < MAX_SUBDIV_DEPTH && pw.max(ph) >= 1.5;
+        let can_2 = can_depth && leaves.len() + queue.len() + 2 <= tile_cap;
+        let can_4 = can_depth && leaves.len() + queue.len() + 4 <= tile_cap;
+
+        let Some((sag, tx, ty, rc, nu, nv)) = sag_info else {
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint: LeafPaint::Solid(average_radial_tile_2d(
+                    entries, repeating, sub, cx, cy, rx, ry, cs, hue,
+                )),
+            });
+            continue;
+        };
+
+        let sag_ok = far_radial_sagitta_ok(
+            sag,
+            dr,
+            rx,
+            ry,
+            nu,
+            nv,
+            repeating,
+            entries,
+            dom_lo,
+            dom_hi,
+            paint_scale,
+        );
+        if sag_ok || !can_2 {
+            let paint = if let Some((g, xf)) = linearize_far_radial(
+                sub, rx, ry, rc, nu, nv, lo, hi, repeating, stops, extend, g_cs, g_hue,
+            ) {
+                LeafPaint::Gradient(g, xf)
+            } else {
+                LeafPaint::Solid(average_radial_tile_2d(
+                    entries, repeating, sub, cx, cy, rx, ry, cs, hue,
+                ))
+            };
+            leaves.push(SubdivLeaf {
+                shape: LeafShape::Rect(sub),
+                bbox: sub,
+                paint,
+            });
+            continue;
+        }
+        // 优先沿对 `h_t` 贡献更大的切向轴切分：半切切向宽度可将椭圆矢高误差压至 1/4。
+        if tx > 2.0 * ty && pw >= 1.5 {
+            push_split_x(&mut queue, sub, 0.5 * (sub.x0 + sub.x1), depth);
+        } else if ty > 2.0 * tx && ph >= 1.5 {
+            push_split_y(&mut queue, sub, 0.5 * (sub.y0 + sub.y1), depth);
+        } else if can_4 && pw >= 1.5 && ph >= 1.5 {
+            push_split_quad(&mut queue, sub, depth);
+        } else if (tx >= ty && pw >= 1.5) || ph < 1.5 {
+            push_split_x(&mut queue, sub, 0.5 * (sub.x0 + sub.x1), depth);
+        } else {
+            push_split_y(&mut queue, sub, 0.5 * (sub.y0 + sub.y1), depth);
+        }
+    }
+    leaves
+}
+
+/// 统一执行自适应细分瓦片绘制，按剩余瓦片数公平分配预算并以 `Compose::Plus` 消除任意变换下的接缝。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_adaptive_tiles(
+    target: &mut vello_gpu::Scene,
+    plan: AdaptivePlan,
+    image: &BackgroundImageLayer,
+    opacity: f32,
+    paint_scale: PaintScale,
+    cull_rect: KurboRect,
+    xs: &[(f64, f64)],
+    ys: &[(f64, f64)],
+    tile_budget: &mut usize,
+) {
+    let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+    let mut vis_tiles: Vec<(KurboRect, KurboRect)> = Vec::new();
+    'collect: for &(tx, tw) in xs {
+        for &(ty, th) in ys {
+            let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
+            let vis = tile.intersect(cull_rect);
+            if vis.width() > 0.0 && vis.height() > 0.0 {
+                vis_tiles.push((tile, vis));
+                if vis_tiles.len() >= limit {
+                    break 'collect;
+                }
+            }
+        }
+    }
+    let total = vis_tiles.len();
+    if total == 0 {
+        return;
+    }
+
+    let mut emitted = 0usize;
+    let mut run_tiles =
+        |mut build_leaves: Box<dyn FnMut(KurboRect, KurboRect, usize) -> Vec<SubdivLeaf>>| {
+            for (idx, &(tile, vis)) in vis_tiles.iter().enumerate() {
+                let layer_rem = limit.saturating_sub(emitted);
+                if layer_rem == 0 {
+                    break;
+                }
+                let fair_cap = (layer_rem / (total - idx)).max(1);
+                let leaves = build_leaves(tile, vis, fair_cap);
+                emitted += leaves.len();
+                emit_seamless_leaves(target, &leaves, paint_scale);
+            }
+        };
+    match (plan, image) {
+        (
+            AdaptivePlan::RepeatingConic | AdaptivePlan::NonRepeatingConic,
+            BackgroundImageLayer::ConicGradient {
+                from_angle,
+                center,
+                interpolation,
+                stops: raw_stops,
+                ..
+            },
+        ) => {
+            let cs = map_color_space(interpolation.color_space);
+            let hue = map_hue_direction(interpolation.hue_direction);
+            let Some(entries) = resolve_author_entries(raw_stops, 1.0, true, opacity) else {
+                return;
+            };
+            if entries.len() < 2 {
+                return;
+            }
+            let from_deg = from_angle.to_f64_deg().rem_euclid(360.0);
+            if plan == AdaptivePlan::RepeatingConic {
+                let (first_t, last_t) = (entries[0].pos, entries[entries.len() - 1].pos);
+                let span = last_t - first_t;
+                if !span.is_finite() || span <= 0.0 {
+                    return;
+                }
+                let cycles = 1.0 / span;
+                let has_seam_disc = !cycles.is_finite() || (cycles - cycles.round()).abs() > 1e-4;
+                let (norm_stops, g_cs, g_hue) =
+                    materialize_stops_for_range(&entries, first_t, last_t, cs, hue, false, false);
+                run_tiles(Box::new(move |tile, vis, fair_cap| {
+                    let cx = tile.x0 + center.x.resolve_px_f64(tile.width());
+                    let cy = tile.y0 + center.y.resolve_px_f64(tile.height());
+                    collect_repeating_conic_leaves(
+                        vis,
+                        cx,
+                        cy,
+                        from_deg,
+                        &entries,
+                        first_t,
+                        span,
+                        has_seam_disc,
+                        cs,
+                        hue,
+                        &norm_stops,
+                        g_cs,
+                        g_hue,
+                        paint_scale,
+                        fair_cap,
+                    )
+                }));
+            } else {
+                run_tiles(Box::new(move |tile, vis, fair_cap| {
+                    let cx = tile.x0 + center.x.resolve_px_f64(tile.width());
+                    let cy = tile.y0 + center.y.resolve_px_f64(tile.height());
+                    collect_non_repeating_conic_leaves(
+                        vis,
+                        cx,
+                        cy,
+                        from_deg,
+                        &entries,
+                        cs,
+                        hue,
+                        paint_scale,
+                        fair_cap,
+                    )
+                }));
+            }
+        }
+        (
+            AdaptivePlan::FarRadial,
+            BackgroundImageLayer::RadialGradient {
+                repeating,
+                shape,
+                size,
+                center,
+                interpolation,
+                stops: raw_stops,
+            },
+        ) => {
+            let cs = map_color_space(interpolation.color_space);
+            let hue = map_hue_direction(interpolation.hue_direction);
+            let (base_tile, _) = vis_tiles[0];
+            let (_, _, rx, ry) = resolve_radial_geom(*shape, *size, *center, base_tile);
+            if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+                return;
+            }
+            let Some(entries) = resolve_author_entries(raw_stops, rx, false, opacity) else {
+                return;
+            };
+            if entries.len() < 2 {
+                return;
+            }
+            let rep_stops = if *repeating {
+                let (first_t, last_t) = (entries[0].pos, entries[entries.len() - 1].pos);
+                let span = last_t - first_t;
+                if !span.is_finite() || span <= 0.0 {
+                    return;
+                }
+                let lo = first_t.rem_euclid(span);
+                let (st, g_cs, g_hue) =
+                    materialize_stops_for_range(&entries, first_t, last_t, cs, hue, false, false);
+                Some((st, lo, lo + span, g_cs, g_hue))
+            } else {
+                None
+            };
+            let repeating = *repeating;
+            let (shape, size, center) = (*shape, *size, *center);
+            run_tiles(Box::new(move |tile, vis, fair_cap| {
+                let (cx, cy, trx, try_) = resolve_radial_geom(shape, size, center, tile);
+                if !trx.is_finite() || !try_.is_finite() || trx <= 0.0 || try_ <= 0.0 {
+                    return Vec::new();
+                }
+                collect_far_radial_leaves(
+                    vis,
+                    repeating,
+                    cx,
+                    cy,
+                    trx,
+                    try_,
+                    &entries,
+                    rep_stops.as_ref(),
+                    cs,
+                    hue,
+                    paint_scale,
+                    fair_cap,
+                )
+            }));
+        }
+        _ => {}
+    }
+    *tile_budget = tile_budget.saturating_sub(emitted);
+}

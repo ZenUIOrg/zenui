@@ -324,7 +324,9 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         BuiltGradient::Gradient { gradient, .. } => {
             gradient.stops[0].color.to_alpha_color::<Srgb>().components
         }
-        BuiltGradient::TinyConic => panic!("unexpected TinyConic"),
+        BuiltGradient::AdaptiveSubdiv(_) | BuiltGradient::Layered { .. } => {
+            panic!("unexpected AdaptiveSubdiv/Layered")
+        }
     };
     assert!(
         (top_rgb[0] - 0.5).abs() < 0.05 && (top_rgb[2] - 0.5).abs() < 0.05,
@@ -354,7 +356,9 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         BuiltGradient::Gradient { gradient, .. } => {
             gradient.stops[0].color.to_alpha_color::<Srgb>().components
         }
-        BuiltGradient::TinyConic => panic!("unexpected TinyConic"),
+        BuiltGradient::AdaptiveSubdiv(_) | BuiltGradient::Layered { .. } => {
+            panic!("unexpected AdaptiveSubdiv/Layered")
+        }
     };
     assert!(
         (rep_top_rgb[0] - 0.5).abs() < 0.05 && (rep_top_rgb[2] - 0.5).abs() < 0.05,
@@ -748,8 +752,11 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
     )
     .expect("huge_conic");
     assert!(
-        matches!(huge_conic, BuiltGradient::Gradient { .. }),
-        "repeating conic with >6px physical arc period must stay Gradient"
+        matches!(
+            huge_conic,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic)
+        ),
+        "repeating conic 0.0001% on 1M x 1M tile must NOT collapse to Solid and must route to AdaptivePlan::RepeatingConic"
     );
 
     // 2. Physical PaintScale plumbing: 0.4px x 100px at scale=1.5 is 0.6 physical px (>= 0.5) -> NOT subpixel!
@@ -1628,7 +1635,9 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
                 "u=1.0 stop must use inward blue limit (not outward red), got {last_c:?}"
             );
         }
-        BuiltGradient::TinyConic => panic!("unexpected TinyConic"),
+        BuiltGradient::AdaptiveSubdiv(_) | BuiltGradient::Layered { .. } => {
+            panic!("unexpected AdaptiveSubdiv/Layered")
+        }
     }
 
     // 4. Cluster E3: `33,554,432 x 1/60`, `scale(29)`, `conic-gradient(from 0deg at 3px 50%, red, blue)`
@@ -1989,7 +1998,8 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         pos_tr.end_radius
     );
 
-    // Case C: Off-center non-repeating conic clamps Sweep angle domain to visible wedge (~89.88..90.12deg).
+    // Case C: Off-center non-repeating conic with hard stops at r=50_000px lowers directly to tangent Linear
+    // (avoiding GPU xy_to_unit_angle 45deg octant jump), while smooth wide-span off-center stays clamped Sweep.
     let off_conic = build_conic(
         false,
         FixedDeg::ZERO,
@@ -2013,16 +2023,62 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         None,
     )
     .expect("off_conic");
-    let BuiltGradient::Gradient { gradient: g_oc, .. } = off_conic else {
+    let BuiltGradient::Gradient {
+        gradient: g_oc,
+        paint_transform: xf_oc,
+        ..
+    } = off_conic
+    else {
         panic!("expected off-center conic");
     };
-    let GradientKind::Sweep(sw_oc) = g_oc.kind else {
-        panic!("expected Sweep for moderate off-center conic");
+    let GradientKind::Linear(pos_oc) = g_oc.kind else {
+        panic!("expected tangent Linear for r=50000 hard-stop off-center conic");
+    };
+    assert_eq!(g_oc.extend, Extend::Pad);
+    let p0_oc = xf_oc * pos_oc.start;
+    let p1_oc = xf_oc * pos_oc.end;
+    let blue_stop_oc = g_oc
+        .stops
+        .iter()
+        .find(|s| s.color.to_alpha_color::<Srgb>().components[2] > 0.99)
+        .expect("blue stop");
+    let blue_y_oc = p0_oc.y + f64::from(blue_stop_oc.offset) * (p1_oc.y - p0_oc.y);
+    assert!(
+        (blue_y_oc - 56.28).abs() < 0.5,
+        "off-center conic 89.95deg step must land near y=56.28, got {blue_y_oc}"
+    );
+    let smooth_off_conic = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-50_000.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 360.0),
+        ],
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("smooth_off_conic");
+    let BuiltGradient::Gradient {
+        gradient: g_soc, ..
+    } = smooth_off_conic
+    else {
+        panic!("expected smooth off-center conic");
+    };
+    let GradientKind::Sweep(sw_oc) = g_soc.kind else {
+        panic!("expected clamped Sweep for smooth 0..360deg off-center conic");
     };
     let wedge_deg = (sw_oc.end_angle - sw_oc.start_angle).to_degrees();
     assert!(
         wedge_deg < 0.3 && wedge_deg > 0.2,
-        "off-center conic Sweep must clamp to ~0.23deg visible wedge, got {wedge_deg}deg"
+        "smooth off-center conic Sweep must clamp to ~0.23deg visible wedge, got {wedge_deg}deg"
     );
 
     // Case C1: Far off-center non-repeating conic lowers directly to tangent Extend::Pad Linear.
@@ -2114,8 +2170,11 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
     )
     .expect("step5_conic");
     assert!(
-        matches!(step5_conic, BuiltGradient::TinyConic),
-        "high-curvature tiny conic must route to adaptive BuiltGradient::TinyConic"
+        matches!(
+            step5_conic,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic)
+        ),
+        "high-curvature tiny conic must route to adaptive AdaptivePlan::RepeatingConic"
     );
 
     assert_eq!(
@@ -2147,7 +2206,10 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
     )
     .expect("space_tiny");
     assert!(
-        matches!(space_tiny, BuiltGradient::TinyConic),
+        matches!(
+            space_tiny,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic)
+        ),
         "Space repeat tiny conic must NOT pin to primary_tile"
     );
 
@@ -2171,8 +2233,11 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
     )
     .expect("aniso_tiny");
     assert!(
-        matches!(aniso_tiny, BuiltGradient::TinyConic),
-        "anisotropic scale(100000, 1) center-corner tiny conic must route to TinyConic (not Solid)"
+        matches!(
+            aniso_tiny,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic)
+        ),
+        "anisotropic scale(100000, 1) center-corner tiny conic must route to AdaptivePlan::RepeatingConic"
     );
 
     // 4. Item 6A: Far-center radial tangent linear lowering (Ultra Fast #1 8px + Step 5 #1 sibling 0.6px/3px + repeating 2px).
@@ -2286,5 +2351,425 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
     assert!(
         (period_frr - 2.0).abs() < 1e-4,
         "far repeating radial linear period must be 2.0px, got {period_frr}"
+    );
+}
+
+#[test]
+fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
+    use super::super::gradient_overlay::OverlayPaint;
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+    let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let pct_stop = |rgba: [u8; 4], pct: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Percent(FixedPercent::from_f64_percent(
+            pct,
+        ))),
+    };
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+
+    // 1. Cluster 2B: Huge tile with narrow 100px band disables unsafe full-tile Extend::Repeat fast path,
+    //    while 2px tile keeps tile_repeat_gradient enabled.
+    let huge_tile_lin = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 100.0),
+            px_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(100.0, 0.0, 2_000_100.0, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 800.0, 100.0)),
+    )
+    .expect("huge_tile_lin");
+    let BuiltGradient::Gradient {
+        linear_fast: Some(lf_huge),
+        ..
+    } = huge_tile_lin
+    else {
+        panic!("expected linear gradient with linear_fast");
+    };
+    assert!(
+        lf_huge.tile_repeat_gradient.is_none(),
+        "2_000_000px tile with 100px band must NOT build crushed full-tile tile_repeat_gradient"
+    );
+
+    let small_tile_lin = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            pct_stop([255, 0, 0, 255], 0.0),
+            pct_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 2.0, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 800.0, 100.0)),
+    )
+    .expect("small_tile_lin");
+    let BuiltGradient::Gradient {
+        linear_fast: Some(lf_small),
+        ..
+    } = small_tile_lin
+    else {
+        panic!("expected small linear gradient");
+    };
+    assert!(
+        lf_small.tile_repeat_gradient.is_some(),
+        "2px tile must keep single-draw tile_repeat_gradient fast path"
+    );
+
+    // 2. Cluster 3.2: Conic 45deg smooth ramp lowers to single-plane Linear; non-integer repeating seam
+    //    routes to AdaptiveSubdiv(RepeatingConic); centered 0..10deg stays native Sweep.
+    let conic_45 = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-200_000.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(200_200.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 44.995),
+            deg_stop([0, 0, 255, 255], 45.005),
+        ],
+        KurboRect::new(0.0, 0.0, 400.0, 400.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("conic_45");
+    assert!(
+        matches!(
+            conic_45,
+            BuiltGradient::Gradient { gradient, .. }
+                if matches!(gradient.kind, GradientKind::Linear(_)) && gradient.extend == Extend::Pad
+        ),
+        "44.995deg..45.005deg off-center conic must lower to single-plane Linear Extend::Pad"
+    );
+
+    let rep_seam = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(400.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(200_000.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 1.08),
+        ],
+        KurboRect::new(0.0, 0.0, 800.0, 400.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rep_seam");
+    assert!(
+        matches!(
+            rep_seam,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic)
+        ),
+        "non-integer repeating conic crossing 0deg seam at r=200000 must route to RepeatingConic subdiv"
+    );
+
+    let centered_10deg = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 10.0),
+        ],
+        KurboRect::new(0.0, 0.0, 400.0, 400.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("centered_10deg");
+    assert!(
+        matches!(
+            centered_10deg,
+            BuiltGradient::Gradient { gradient, .. } if matches!(gradient.kind, GradientKind::Sweep(_))
+        ),
+        "ordinary centered 0..10deg repeating conic must stay native GPU Sweep"
+    );
+
+    // 3. Cluster 3.3: All 4 far-center radial repros with sagitta > 0.01 route to AdaptivePlan::FarRadial.
+    let far_cases = [
+        (
+            true,
+            RadialShape::Ellipse,
+            RadialSize::EllipseRadii(
+                LengthPercentage::Px(FixedPx::from_f64_px(2.0)),
+                LengthPercentage::Px(FixedPx::from_f64_px(0.1)),
+            ),
+            -30_000_000.0,
+            100.0,
+            vec![
+                px_stop([255, 0, 0, 255], 0.0),
+                px_stop([0, 0, 255, 255], 2.0),
+            ],
+            KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        ),
+        (
+            true,
+            RadialShape::Circle,
+            RadialSize::CircleRadius(FixedPx::from_f64_px(0.6)),
+            -12_000_000.0,
+            400.0,
+            vec![
+                px_stop([255, 0, 0, 255], 0.0),
+                px_stop([0, 0, 255, 255], 0.6),
+            ],
+            KurboRect::new(0.0, 0.0, 800.0, 800.0),
+        ),
+        (
+            true,
+            RadialShape::Ellipse,
+            RadialSize::EllipseRadii(
+                LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+                LengthPercentage::Px(FixedPx::from_f64_px(2.0)),
+            ),
+            -20_000_000.0,
+            50.0,
+            vec![
+                px_stop([255, 0, 0, 255], 0.0),
+                px_stop([0, 0, 255, 255], 2.0),
+            ],
+            KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        ),
+        (
+            false,
+            RadialShape::Ellipse,
+            RadialSize::EllipseRadii(
+                LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+                LengthPercentage::Px(FixedPx::from_f64_px(1.0)),
+            ),
+            -33_554_428.0,
+            50.0,
+            vec![
+                px_stop([255, 0, 0, 255], 33_554_428.0),
+                px_stop([0, 0, 255, 255], 33_554_432.0),
+            ],
+            KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        ),
+    ];
+    for (idx, (rep, shape, size, cx, cy, stops, rect)) in far_cases.into_iter().enumerate() {
+        let built = build_radial(
+            rep,
+            shape,
+            size,
+            ObjectPositionVal {
+                x: LengthPercentage::Px(FixedPx::from_f64_px(cx)),
+                y: LengthPercentage::Px(FixedPx::from_f64_px(cy)),
+            },
+            GradientColorInterpolation::default(),
+            &stops,
+            rect,
+            no_repeat,
+            1.0,
+            PaintScale::IDENTITY,
+            None,
+        )
+        .expect("far radial case");
+        assert!(
+            matches!(
+                built,
+                BuiltGradient::AdaptiveSubdiv(AdaptivePlan::FarRadial)
+            ),
+            "far-center radial repro #{idx} with sagitta > 0.01 must route to AdaptivePlan::FarRadial"
+        );
+    }
+
+    // 4. Cluster 4.1 (Neon #1 NB): conic-gradient(red 0deg, blue 0deg, green 0.01deg) drops out-of-domain red.
+    let conic_0deg = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 0.0),
+            deg_stop([0, 255, 0, 255], 0.01),
+        ],
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("conic_0deg");
+    let BuiltGradient::Gradient {
+        gradient: g_0deg, ..
+    } = conic_0deg
+    else {
+        panic!("expected Gradient for tiny-span 0deg conic");
+    };
+    let first_c = g_0deg.stops[0].color.to_alpha_color::<Srgb>().components;
+    assert!(
+        first_c[2] > 0.99 && first_c[0] < 0.01,
+        "conic-gradient(red 0deg, blue 0deg, green 0.01deg) must start at blue (no out-of-domain red), got {first_c:?}"
+    );
+
+    // 5. Cluster 4.2 (Step 5 #2 #1 radial & Step 5 #1 #2 conic): lut[0] leading overlays.
+    let rad_1px = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(5000.0)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 1.0),
+            px_stop([0, 0, 255, 255], 1.0),
+            px_stop([0, 255, 0, 255], 5000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 8192.0, 8192.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rad_1px");
+    let BuiltGradient::Layered {
+        base_grad, overlay, ..
+    } = rad_1px
+    else {
+        panic!("expected BuiltGradient::Layered for 1px/5000px radial");
+    };
+    assert!(
+        matches!(
+            overlay.as_ref(),
+            LeadingOverlay::RadialCore {
+                paint: OverlayPaint::Solid(c),
+                ..
+            } if c.components[0] > 0.99 && c.components[2] < 0.01
+        ),
+        "radial 1px core overlay must be solid red"
+    );
+    let base_first = base_grad.stops[0].color.to_alpha_color::<Srgb>().components;
+    assert!(
+        base_first[2] > 0.99 && base_first[0] < 0.01,
+        "radial outer base must start at blue, got {base_first:?}"
+    );
+
+    let conic_024 = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            pct_stop([255, 0, 0, 255], 0.0),
+            pct_stop([0, 0, 255, 255], 0.024),
+            pct_stop([0, 255, 0, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 8192.0, 8192.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("conic_024");
+    assert!(
+        matches!(
+            conic_024,
+            BuiltGradient::Layered { overlay, .. }
+                if matches!(
+                    overlay.as_ref(),
+                    LeadingOverlay::ConicWedge {
+                        paint: OverlayPaint::Gradient(_, _),
+                        ..
+                    }
+                )
+        ),
+        "conic 0%..0.024%..100% on 8192x8192 must build LeadingOverlay::ConicWedge gradient"
+    );
+
+    // Multi-scale radial (0.3px / 1500px / 500_000px) must cap r_split at 0.3px so inner core never crushes lut[0].
+    let rad_multi = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(500_000.0)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.3),
+            px_stop([0, 0, 255, 255], 0.3),
+            px_stop([0, 255, 0, 255], 1500.0),
+            px_stop([255, 255, 0, 255], 500_000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rad_multi");
+    assert!(
+        matches!(
+            rad_multi,
+            BuiltGradient::Layered { overlay, .. }
+                if matches!(
+                    overlay.as_ref(),
+                    LeadingOverlay::RadialCore {
+                        rx,
+                        r_split,
+                        paint: OverlayPaint::Solid(_),
+                        ..
+                    } if (*rx * *r_split - 0.3).abs() < 0.05
+                )
+        ),
+        "multi-scale radial overlay must cap r_split to 0.3px (not 1500px)"
+    );
+
+    // 6. Far-center radial curved hard-stop on wide 4000x100 box (ratio_far = 15000 > 1e4,
+    //    sagitta_phase = 0.0052 <= 0.01, but sag_phys = 10.4px > 0.5px) must route to AdaptivePlan::FarRadial.
+    let rad_curved_hard = build_radial(
+        false,
+        RadialShape::Ellipse,
+        RadialSize::EllipseRadii(
+            LengthPercentage::Px(FixedPx::from_f64_px(10.0)),
+            LengthPercentage::Px(FixedPx::from_f64_px(0.02)),
+        ),
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-30_000_000.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(50.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 30_001_000.0),
+            px_stop([0, 0, 255, 255], 30_001_000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 4000.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rad_curved_hard");
+    assert!(
+        matches!(
+            rad_curved_hard,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::FarRadial)
+        ),
+        "10.4px-curved hard-stop far radial must route to AdaptivePlan::FarRadial"
     );
 }
