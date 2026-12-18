@@ -231,7 +231,9 @@ impl RetainedLayout {
         let mut cascade_refreshed: HashSet<PresentationKey> = HashSet::new();
         let measures_changed = self.measures != measured;
         for element in snapshot.elements() {
-            let has_cq = self.element_has_effective_container_condition(element, &cascade_env);
+            let legacy_cq = element_has_legacy_container_condition(element);
+            let cascade_cq = self.element_has_cascade_container_query(element, &cascade_env);
+            let has_cq = legacy_cq || cascade_cq;
             let ancestor_refreshed = cascade_active
                 && index
                     .parent(element.key())
@@ -253,7 +255,6 @@ impl RetainedLayout {
             let Some(applied) = self.meta.get(&node).map(|meta| meta.size_context) else {
                 continue;
             };
-            let cascade_cq = self.element_has_cascade_container_query(element, &cascade_env);
             if !ancestor_refreshed
                 && applied == context
                 && !(cascade_cq && (measures_changed || cascade_measures_changed))

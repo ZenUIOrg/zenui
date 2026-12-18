@@ -15,8 +15,12 @@ use zenui_css::selector::{
 use super::deps::RelationDeps;
 use super::sheet::{CascadeSpecificity, CompiledRule};
 
-/// 单条规则剪枝展开产生的最大分支上限（防止恶意叠加多个混合 `:is(...)` 导致组合爆炸）。
-const MAX_DESCENDANT_FILTER_BRANCHES: usize = 64;
+/// 单条规则剪枝展开允许新增的额外扇出分支上限（防止恶意叠加多个混合 `:is(...)` 导致组合爆炸）。
+///
+/// 1:1 原位剪枝（输出不增加分支数）不消耗预算；仅当同一复合选择器含多个混合伪类或同一复杂选择器含多个
+/// 独立后代触发点产生额外扇出分支时按整条规则共享扣减。预算耗尽时严格 fail-closed：仅保留已证必然命中
+/// 严格后代的分支，绝不回退到未剪枝混合选择器。
+const MAX_DESCENDANT_FILTER_EXTRA_BRANCHES: usize = 64;
 
 /// 祖先工具类传播时使用的后代剪枝视图：仅保留作用于锚点严格后代的分支，
 /// 并携带每条剪枝分支对应的原始顶层分支特异性（维持 `:is(...)` 最大参数特异性语义）。
@@ -180,51 +184,58 @@ fn satisfies(pair: (bool, bool), need_desc: bool, need_anchor: bool) -> bool {
     (!need_desc || pair.0) && (!need_anchor || pair.1)
 }
 
-fn take_budget(budget: &mut usize) -> bool {
-    if *budget == 0 {
-        return false;
+fn push_with_fanout_budget<T>(out: &mut Vec<T>, item: T, extra_budget: &mut usize) -> bool {
+    if !out.is_empty() {
+        if *extra_budget == 0 {
+            return false;
+        }
+        *extra_budget -= 1;
     }
-    *budget -= 1;
+    out.push(item);
     true
 }
 
-/// 将复合选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的等价析取复合选择器；
-/// 超出展开预算时返回 `None`，由调用方回退到未剪枝分支避免组合爆炸。
+/// 将复合选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复合选择器。
+///
+/// 每个输出项均严格保证 `satisfies(compound_always_reach(c, label), need_desc, need_anchor)`；
+/// 额外扇出预算耗尽时提前停止继续扇出，绝不回退到未剪枝混合选择器。
 fn prune_compound_for_need(
     comp: &CompoundSelector,
     label: Option<&str>,
     need_desc: bool,
     need_anchor: bool,
-    budget: &mut usize,
-) -> Option<Vec<CompoundSelector>> {
+    extra_budget: &mut usize,
+) -> Vec<CompoundSelector> {
     if satisfies(compound_always_reach(comp, label), need_desc, need_anchor) {
-        return Some(vec![comp.clone()]);
+        return vec![comp.clone()];
     }
     if !satisfies(compound_reach(comp, label), need_desc, need_anchor) {
-        return Some(Vec::new());
+        return Vec::new();
     }
     let mut out = Vec::new();
     for (idx, simple) in comp.simples.iter().enumerate() {
+        if !out.is_empty() && *extra_budget == 0 {
+            break;
+        }
         match simple {
             SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) => {
                 let is_where = matches!(simple, SimpleSelector::PseudoClass(PseudoClass::Where(_)));
                 let mut pruned_branches = Vec::new();
                 for branch in inner {
                     let sub =
-                        prune_complex_for_need(branch, label, need_desc, need_anchor, budget)?;
+                        prune_complex_for_need(branch, label, need_desc, need_anchor, extra_budget);
                     pruned_branches.extend(sub);
                 }
                 if !pruned_branches.is_empty() {
-                    if !take_budget(budget) {
-                        return None;
-                    }
                     let mut cloned = comp.clone();
                     cloned.simples[idx] = SimpleSelector::PseudoClass(if is_where {
                         PseudoClass::Where(pruned_branches)
                     } else {
                         PseudoClass::Is(pruned_branches)
                     });
-                    out.push(cloned);
+                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
+                        break;
+                    }
                 }
             }
             SimpleSelector::PseudoClass(
@@ -235,50 +246,48 @@ fn prune_compound_for_need(
                 let mut pruned_branches = Vec::new();
                 for branch in inner {
                     let sub =
-                        prune_complex_for_need(branch, label, need_desc, need_anchor, budget)?;
+                        prune_complex_for_need(branch, label, need_desc, need_anchor, extra_budget);
                     pruned_branches.extend(sub);
                 }
                 if !pruned_branches.is_empty() {
-                    if !take_budget(budget) {
-                        return None;
-                    }
                     let mut cloned = comp.clone();
                     cloned
                         .simples
                         .push(SimpleSelector::PseudoClass(PseudoClass::Where(
                             pruned_branches,
                         )));
-                    out.push(cloned);
+                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
+                        break;
+                    }
                 }
             }
             SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                let sub = prune_compound_for_need(inner, label, need_desc, need_anchor, budget)?;
+                let sub =
+                    prune_compound_for_need(inner, label, need_desc, need_anchor, extra_budget);
                 for h in sub {
-                    if !take_budget(budget) {
-                        return None;
-                    }
                     let mut cloned = comp.clone();
                     cloned.simples[idx] =
                         SimpleSelector::PseudoClass(PseudoClass::HostSelector(Box::new(h)));
-                    out.push(cloned);
+                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
+                        return out;
+                    }
                 }
             }
             SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) if label.is_some() => {
-                let sub = prune_compound_for_need(inner, label, false, true, budget)?;
+                let sub = prune_compound_for_need(inner, label, false, true, extra_budget);
                 for h in sub {
-                    if !take_budget(budget) {
-                        return None;
-                    }
                     let mut cloned = comp.clone();
                     cloned.simples[idx] =
                         SimpleSelector::PseudoClass(PseudoClass::HostContext(Box::new(h)));
-                    out.push(cloned);
+                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
+                        return out;
+                    }
                 }
             }
             _ => {}
         }
     }
-    Some(out)
+    out
 }
 
 fn replace_compound_at(
@@ -295,19 +304,21 @@ fn replace_compound_at(
     cloned
 }
 
-/// 将复杂选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的等价析取复杂选择器。
+/// 将复杂选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复杂选择器。
+///
+/// 每个输出项均严格保证 `satisfies(complex_always_reach(c, label), need_desc, need_anchor)`。
 fn prune_complex_for_need(
     complex: &ComplexSelector,
     label: Option<&str>,
     need_desc: bool,
     need_anchor: bool,
-    budget: &mut usize,
-) -> Option<Vec<ComplexSelector>> {
+    extra_budget: &mut usize,
+) -> Vec<ComplexSelector> {
     if satisfies(complex_always_reach(complex, label), need_desc, need_anchor) {
-        return Some(vec![complex.clone()]);
+        return vec![complex.clone()];
     }
     if !satisfies(complex_reach(complex, label), need_desc, need_anchor) {
-        return Some(Vec::new());
+        return Vec::new();
     }
     let mut out = Vec::new();
     let len = complex.tail.len() + 1;
@@ -319,6 +330,9 @@ fn prune_complex_for_need(
         }
     };
     for pos in 0..len {
+        if !out.is_empty() && *extra_budget == 0 {
+            break;
+        }
         let (pos_need_desc, pos_need_anchor) = if pos + 1 < len {
             match complex.tail[pos].0 {
                 Combinator::Child | Combinator::Descendant => (false, true),
@@ -332,16 +346,19 @@ fn prune_complex_for_need(
             label,
             pos_need_desc,
             pos_need_anchor,
-            budget,
-        )?;
+            extra_budget,
+        );
         for replacement in sub {
-            if !take_budget(budget) {
-                return None;
+            if !push_with_fanout_budget(
+                &mut out,
+                replace_compound_at(complex, pos, replacement),
+                extra_budget,
+            ) {
+                return out;
             }
-            out.push(replace_compound_at(complex, pos, replacement));
         }
     }
-    Some(out)
+    out
 }
 
 /// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、按分支剪枝视图与后代 `@container` 合取标记。
@@ -366,10 +383,10 @@ pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDe
             any_desc |= may_desc;
             all_pure_desc &= always_desc;
         }
-        rule.targets_descendants = any_desc;
-        rule.descendant_filter = if any_desc && !all_pure_desc {
+        let (rule_targets_desc, filter) = if any_desc && !all_pure_desc {
             let mut pruned_selectors = Vec::new();
             let mut original_specs = Vec::new();
+            let mut extra_budget = MAX_DESCENDANT_FILTER_EXTRA_BRANCHES;
             for complex in &rule.selector.selectors {
                 if !complex_targets_descendants(complex, label) {
                     continue;
@@ -379,31 +396,32 @@ pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDe
                     pruned_selectors.push(complex.clone());
                     original_specs.push(orig_spec);
                 } else {
-                    let mut budget = MAX_DESCENDANT_FILTER_BRANCHES;
-                    match prune_complex_for_need(complex, label, true, false, &mut budget) {
-                        Some(branches) => {
-                            for b in branches {
-                                pruned_selectors.push(b);
-                                original_specs.push(orig_spec);
-                            }
-                        }
-                        None => {
-                            pruned_selectors.push(complex.clone());
-                            original_specs.push(orig_spec);
-                        }
+                    for b in prune_complex_for_need(complex, label, true, false, &mut extra_budget)
+                    {
+                        pruned_selectors.push(b);
+                        original_specs.push(orig_spec);
                     }
                 }
             }
-            Some(Arc::new(DescendantSelectorFilter {
-                selector: SelectorList {
-                    selectors: pruned_selectors,
-                },
-                original_specificities: Arc::from(original_specs),
-            }))
+            if pruned_selectors.is_empty() {
+                (false, None)
+            } else {
+                (
+                    true,
+                    Some(Arc::new(DescendantSelectorFilter {
+                        selector: SelectorList {
+                            selectors: pruned_selectors,
+                        },
+                        original_specificities: Arc::from(original_specs),
+                    })),
+                )
+            }
         } else {
-            None
+            (any_desc, None)
         };
-        if any_desc {
+        rule.targets_descendants = rule_targets_desc;
+        rule.descendant_filter = filter;
+        if rule_targets_desc {
             targets_descendants = true;
             if rule.plan.deps.has_container_queries {
                 descendant_has_container_queries = true;

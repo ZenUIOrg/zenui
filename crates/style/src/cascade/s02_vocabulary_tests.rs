@@ -1112,7 +1112,8 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
     )
     .expect("resolve under a");
     assert_eq!(out_a.style.layout.width, SizeValue::Auto);
-    let out_cls = Resolve::run_with_written(
+    let mut rec = super::MatchDepRecorder::new();
+    let out_cls = Resolve::run_with_coexistence_and_deps(
         ResolveInput::new(
             super::StyleSet::EMPTY,
             &Facts::in_tree(Arc::clone(&tree_lbl), child_under_cls),
@@ -1121,24 +1122,27 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
             ThemeGeneration::INITIAL,
         )
         .with_ancestor_utilities(&lbl_ancestors),
+        super::LegacyCoexistence::EMPTY,
+        &[],
+        Some(&mut rec),
     )
     .expect("resolve under cls");
     assert_eq!(
         out_cls.style.layout.width,
         SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(30)))
     );
+    assert!(
+        rec.raw_consulted().contains(&parent_cls),
+        "pruned labeled selector fallback must record parent_cls in MatchDepRecorder for incremental invalidation"
+    );
 
-    // 4. Own-sheet `CompiledSheet::matches_container_query` & `StyleSet::matches_container_query`
-    //    gate on outer `@media` and real selector match (and fail-closed on broken scope_css).
+    // 4. Own-sheet `CompiledSheet::matches_container_query` & `StyleSet::{try_,}matches_container_query`
+    //    gate on outer `@media` and real selector match, and fail-closed on broken lazy `scope_css`.
     let own_cq_compiled = CompiledSheet::parse_css(
         "@media (width >= 640px) { @container (width >= 200px) { .card { width: 50px; } } }",
         CapabilityMatrix::CURRENT,
     )
     .expect("own cq");
-    let own_cq_sheet = Sheet::try_intern_compiled(own_cq_compiled).expect("intern own cq");
-    let own_cq_set =
-        Compose::run(ComposeInput::new().with_caller(own_cq_sheet)).expect("compose own cq");
-
     let mut tree_own = ElementTree::new();
     let plain_node = tree_own
         .add_node(None, NodeFacts::new("view"))
@@ -1155,7 +1159,217 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
     let mut wide_env = Environment::new();
     wide_env.viewport_width = FixedPx::from_px_i32(800);
 
+    // Direct `CompiledSheet::matches_container_query` assertions before interning.
+    assert!(!own_cq_compiled.matches_container_query(&card_facts, &narrow_env));
+    assert!(!own_cq_compiled.matches_container_query(&plain_facts, &wide_env));
+    assert!(own_cq_compiled.matches_container_query(&card_facts, &wide_env));
+
+    let own_cq_sheet = Sheet::try_intern_compiled(own_cq_compiled).expect("intern own cq");
+    let own_cq_set =
+        Compose::run(ComposeInput::new().with_caller(own_cq_sheet)).expect("compose own cq");
+
+    assert!(
+        !own_cq_set
+            .try_matches_container_query(&card_facts, &narrow_env)
+            .unwrap()
+    );
+    assert!(
+        !own_cq_set
+            .try_matches_container_query(&plain_facts, &wide_env)
+            .unwrap()
+    );
+    assert!(
+        own_cq_set
+            .try_matches_container_query(&card_facts, &wide_env)
+            .unwrap()
+    );
     assert!(!own_cq_set.matches_container_query(&card_facts, &narrow_env));
     assert!(!own_cq_set.matches_container_query(&plain_facts, &wide_env));
     assert!(own_cq_set.matches_container_query(&card_facts, &wide_env));
+
+    // Broken lazy `scope_css`: `try_matches_container_query` returns Err, `matches_container_query` fails closed (`true`).
+    static BROKEN_CQ_CACHE: std::sync::OnceLock<CompiledSheet> = std::sync::OnceLock::new();
+    static BROKEN_CQ_SCOPE: Sheet = Sheet::scope_css(
+        &["broken"],
+        ".broken { backdrop-filter: blur(4px); }",
+        &BROKEN_CQ_CACHE,
+    );
+    let mut broken_input = ComposeInput::new();
+    broken_input.push_scope(super::SheetRef::new(&BROKEN_CQ_SCOPE));
+    let broken_set = Compose::run(broken_input).expect("compose broken scope");
+    assert!(
+        broken_set
+            .try_matches_container_query(&plain_facts, &wide_env)
+            .is_err(),
+        "broken lazy scope_css must surface SheetParseError from try_matches_container_query"
+    );
+    assert!(
+        broken_set.matches_container_query(&plain_facts, &wide_env),
+        "broken lazy scope_css must fail closed (true) in matches_container_query"
+    );
+
+    // 5. Direct mixed `:where(view, .host > text)` pruning (preserves zero specificity & blocks `view` leak).
+    let where_mixed = CompiledSheet::parse_css(
+        ":where(view, .host > text) { width: 42px; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("where mixed");
+    assert!(where_mixed.targets_descendants());
+    let where_sheet = Sheet::try_intern_compiled(where_mixed).expect("intern where");
+    let where_set = Compose::run(ComposeInput::new().with_caller(where_sheet)).expect("compose");
+    let where_ancestors = where_set.descendant_utility_sheets();
+    let where_view_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &hero_view_facts,
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&where_ancestors),
+    )
+    .expect("resolve where view");
+    assert_eq!(where_view_out.style.layout.width, SizeValue::Auto);
+    let where_text_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &text_facts,
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&where_ancestors),
+    )
+    .expect("resolve where text");
+    assert_eq!(
+        where_text_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(42)))
+    );
+
+    // 6. High-branch-count mixed selectors & fan-out budget exhaustion must NEVER fail open to `.self`:
+    //    (a) 32 copies of `:is(.a > .b, .c) + .d` alongside `.self` (1:1 pruning -> zero fan-out budget spent).
+    let repeated_32 = std::iter::repeat_n(":is(.a > .b, .c) + .d", 32)
+        .chain(std::iter::once(".self"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sheet_32_css = format!(":is({repeated_32}) {{ width: 40px; }}");
+    let compiled_32 =
+        CompiledSheet::parse_css(&sheet_32_css, CapabilityMatrix::FULL_CASCADE).expect("32x");
+    assert!(compiled_32.targets_descendants());
+    let sheet_32 = Sheet::try_intern_compiled(compiled_32).expect("intern 32x");
+    let set_32 = Compose::run(ComposeInput::new().with_caller(sheet_32)).expect("compose 32x");
+    let ancestors_32 = set_32.descendant_utility_sheets();
+
+    let mut tree_32 = ElementTree::new();
+    let root_a = tree_32
+        .add_node(None, NodeFacts::new("view").with_class("a"))
+        .expect("root_a");
+    let _child_b = tree_32
+        .add_node(Some(root_a), NodeFacts::new("view").with_class("b"))
+        .expect("child_b");
+    let child_d = tree_32
+        .add_node(Some(root_a), NodeFacts::new("view").with_class("d"))
+        .expect("child_d");
+    let child_self = tree_32
+        .add_node(Some(root_a), NodeFacts::new("view").with_class("self"))
+        .expect("child_self");
+    let tree_32 = Arc::new(tree_32);
+
+    let self_32_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree_32), child_self),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&ancestors_32),
+    )
+    .expect("resolve 32x self");
+    assert_eq!(
+        self_32_out.style.layout.width,
+        SizeValue::Auto,
+        "32x nested mixed selector must NEVER fail open and leak `.self`"
+    );
+    let d_32_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree_32), child_d),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&ancestors_32),
+    )
+    .expect("resolve 32x d");
+    assert_eq!(
+        d_32_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(40))),
+        "32x nested mixed selector must still match `.a > .b + .d` via ancestor_utilities"
+    );
+
+    //    (b) 65 descendant branches + `.self` under `@container` (labeled `Some("cls")`): `.self` never leaks.
+    let branches_65 = (0..65)
+        .map(|i| format!(".cls > .d{i}"))
+        .chain(std::iter::once(".self".to_owned()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut b_65 =
+        super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::FULL_CASCADE);
+    b_65.push_lowered_rule(
+        0,
+        &format!(":is({branches_65})"),
+        &[("@container".to_owned(), "(width >= 200px)".to_owned())],
+        &[("width".to_owned(), "44px".to_owned(), false)],
+        Some("cls"),
+    )
+    .expect("push 65 branches");
+    let compiled_65 = b_65.build();
+    assert!(compiled_65.has_descendant_container_queries());
+    let mut tree_65 = ElementTree::new();
+    let cls_root = tree_65
+        .add_node(None, NodeFacts::new("view").with_class("cls"))
+        .expect("cls_root");
+    let child_self_65 = tree_65
+        .add_node(Some(cls_root), NodeFacts::new("view").with_class("self"))
+        .expect("child_self_65");
+    let child_d64 = tree_65
+        .add_node(Some(cls_root), NodeFacts::new("view").with_class("d64"))
+        .expect("child_d64");
+    let tree_65 = Arc::new(tree_65);
+    assert!(
+        !compiled_65.matches_descendant_container_query(
+            &Facts::in_tree(Arc::clone(&tree_65), child_self_65),
+            &full_env,
+        ),
+        "65-branch `:is(.cls > .d0..d64, .self)` must never leak `.self` in matches_descendant_container_query"
+    );
+    assert!(
+        compiled_65.matches_descendant_container_query(
+            &Facts::in_tree(Arc::clone(&tree_65), child_d64),
+            &full_env,
+        ),
+        "65-branch `:is(.cls > .d0..d64, .self)` must still match `.cls > .d64`"
+    );
+
+    //    (c) True fan-out budget exhaustion (> 64 fan-out splits across a single rule) + `.self`:
+    //        bounded instantaneously and NEVER fails open to `.self`.
+    let fanout_sel = (0..80)
+        .map(|i| format!(":is(.s{i}, .a > .b{i}):is(.t{i}, .a > .c{i})"))
+        .chain(std::iter::once(".self".to_owned()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fanout_compiled = CompiledSheet::parse_css(
+        &format!("@container (width >= 200px) {{ :is({fanout_sel}) {{ width: 48px; }} }}"),
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("fanout compiled");
+    assert!(fanout_compiled.targets_descendants());
+    assert!(
+        !fanout_compiled.matches_descendant_container_query(
+            &Facts::in_tree(Arc::clone(&tree_32), child_self),
+            &full_env,
+        ),
+        "fan-out budget exhaustion must fail closed and never leak `.self`"
+    );
 }
