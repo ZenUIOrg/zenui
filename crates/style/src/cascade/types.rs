@@ -694,6 +694,54 @@ pub enum CascadePseudoElement {
     Selection,
 }
 
+/// 样式表或样式集涉及的伪元素 4 位掩码（用于 O(1) 跳过无伪元素规则的节点）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PseudoElementMask(u8);
+
+impl PseudoElementMask {
+    /// 不含任何伪元素规则。
+    pub const NONE: Self = Self(0);
+    /// 包含 `::before` 规则。
+    pub const BEFORE: Self = Self(1 << 0);
+    /// 包含 `::after` 规则。
+    pub const AFTER: Self = Self(1 << 1);
+    /// 包含 `::placeholder` 规则。
+    pub const PLACEHOLDER: Self = Self(1 << 2);
+    /// 包含 `::selection` 规则。
+    pub const SELECTION: Self = Self(1 << 3);
+    /// 包含全部 4 个 ZenUI 伪元素位。
+    pub const ALL: Self = Self(0b1111);
+
+    /// 将单个 [`CascadePseudoElement`] 转换为对应位。
+    #[must_use]
+    pub const fn from_pseudo(pe: CascadePseudoElement) -> Self {
+        match pe {
+            CascadePseudoElement::Before => Self::BEFORE,
+            CascadePseudoElement::After => Self::AFTER,
+            CascadePseudoElement::Placeholder => Self::PLACEHOLDER,
+            CascadePseudoElement::Selection => Self::SELECTION,
+        }
+    }
+
+    /// 按位合并两个掩码。
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// 是否包含指定位。
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0 && other.0 != 0
+    }
+
+    /// 是否为空掩码。
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// 系统配色方案偏好（`prefers-color-scheme`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ColorSchemePref {

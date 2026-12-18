@@ -1126,9 +1126,28 @@ fn is_deferred_bg_image_value_inner(v: &CssValue, in_image_set: bool) -> bool {
     }
 }
 
-/// 校验延后至 S03 的 `background` 图像函数：静态形式完全复用 [`is_image_value`]，
-/// 动态渐变、`image-set()`（含内嵌动态渐变或 `cross-fade()` 源且禁止任意深度嵌套自身）
-/// 与 `cross-fade()` 均经结构化校验后放行。
+/// 校验 S03 生产档位允许的 CSS 渐变图像函数（`linear`/`radial`/`conic` 及其 `repeating-*` 变体，
+/// 含顶层 `var()` 展开场景），拒绝 `url()`、`image-set()` 与 `cross-fade()`。
+pub(super) fn is_supported_gradient_image_value(v: &CssValue) -> bool {
+    let CssValue::Function { name, .. } = v else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "linear-gradient"
+            | "repeating-linear-gradient"
+            | "radial-gradient"
+            | "repeating-radial-gradient"
+            | "conic-gradient"
+            | "repeating-conic-gradient"
+    ) {
+        return false;
+    }
+    is_gradient_image_value_with(v, false) || is_deferred_bg_image_value_inner(v, false)
+}
+
+#[allow(dead_code)]
 pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
     is_deferred_bg_image_value_inner(v, false)
 }

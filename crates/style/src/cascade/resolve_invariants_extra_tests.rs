@@ -1102,39 +1102,19 @@ fn post_var_capability_matrix_current_enforces_iacvt_without_blocking_valid_s01(
     let root = Inherited::root(&env);
     let box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
 
-    // 1. 简写经 `var()` 偷渡非 S01 能力 -> 全部分量原子 IACVT。
+    // 1. 简写经 `var()` 偷渡非 CURRENT 能力 -> 全部分量原子 IACVT。
     for (css, check_prop) in [
         (
-            ".box { --b: 1px dashed red; border: 2px solid green; border: var(--b); }",
-            "border-top-style",
-        ),
-        (
-            ".box { --s: dashed; border-style: solid; border-style: var(--s); }",
-            "border-top-style",
-        ),
-        (
-            ".box { --s: solid none; border-style: solid; border-style: var(--s); }",
-            "border-bottom-style",
-        ),
-        (
-            ".box { --c: red blue; border-color: green; border-color: var(--c); }",
-            "border-top-color",
-        ),
-        (
-            ".box { --r: 8px / 4px; border-radius: 2px; border-radius: var(--r); }",
-            "border-top-left-radius",
-        ),
-        (
-            ".box { --o: 2px dotted blue; outline: 1px solid red; outline: var(--o); }",
-            "outline-style",
-        ),
-        (
-            ".box { --o: auto; outline: 1px solid red; outline: var(--o); }",
-            "outline-style",
-        ),
-        (
-            ".box { --bg: linear-gradient(red, blue); background: green; background: var(--bg); }",
+            ".box { --bg: url(a.png); background: green; background: var(--bg); }",
             "background-image",
+        ),
+        (
+            ".box { --bg: red fixed; background: green; background: var(--bg); }",
+            "background-attachment",
+        ),
+        (
+            ".box { --o: 2px hidden blue; outline: 1px solid red; outline: var(--o); }",
+            "outline-style",
         ),
         (
             ".box { --animate-spin: bounce 1s infinite; animation: var(--animate-spin); }",
@@ -1192,7 +1172,7 @@ fn post_var_capability_matrix_current_enforces_iacvt_without_blocking_valid_s01(
             "position",
         ),
         (
-            ".box { --s: dotted; outline-style: solid; outline-style: var(--s); }",
+            ".box { --s: hidden; outline-style: solid; outline-style: var(--s); }",
             "outline-style",
         ),
         (
@@ -1200,12 +1180,12 @@ fn post_var_capability_matrix_current_enforces_iacvt_without_blocking_valid_s01(
             "width",
         ),
         (
-            ".box { --sh: 1px 1px red, 2px 2px blue; box-shadow: var(--sh); }",
-            "box-shadow",
+            ".box { --t: rotateX(45deg); transform: var(--t); }",
+            "transform",
         ),
         (
-            ".box { --t: skewX(10deg); transform: var(--t); }",
-            "transform",
+            ".box { --td: spelling-error; text-decoration-line: var(--td); }",
+            "text-decoration-line",
         ),
     ] {
         let tr = resolve_doc(css, &box_facts, &root, None, &env);

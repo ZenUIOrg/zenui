@@ -1,0 +1,294 @@
+//! S03 绘制原语类型化 IR、`PseudoElementMask` 与 `CapabilityMatrix::CURRENT` 门禁测试。
+
+use super::*;
+
+fn resolve_current(css: &str, facts: &Facts, parent: Option<&ComputedStyle>) -> ComputedStyle {
+    let env = Environment::new();
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)
+        .unwrap_or_else(|e| panic!("CURRENT parse failed for `{css}`: {e}"));
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let inherited = parent.map_or_else(|| Inherited::root(&env), Inherited::from_parent);
+    Resolve::resolve_layers(&layers, facts, &inherited, parent, &env)
+        .unwrap_or_else(|e| panic!("CURRENT resolve failed for `{css}`: {e}"))
+}
+
+#[test]
+fn typed_gradients_and_multilayer_bg_resolve_normalize_and_inherit() {
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("g"));
+    let style = resolve_current(
+        r#"
+            .g {
+                background-image:
+                    linear-gradient(in oklch longer hue to top right, red 0%, 25%, blue 50% 80%),
+                    repeating-radial-gradient(circle 20px at 30% 40%, #ff0000, #0000ff 10px),
+                    repeating-conic-gradient(from 45deg at center, red 0deg, blue 90deg);
+                background-size: cover, 40px 20px, contain, 99px 99px;
+                background-position: 10px 20px, center, right bottom, 1px 1px;
+                background-repeat: no-repeat, repeat space, round, repeat;
+                background-origin: content-box, border-box, padding-box, content-box;
+                background-clip: padding-box, content-box, text, border-box;
+            }
+        "#,
+        &facts,
+        None,
+    );
+
+    let imgs = style
+        .paint
+        .background_images_typed()
+        .expect("3 typed gradient layers");
+    assert_eq!(imgs.len(), 3);
+    match &imgs[0] {
+        BackgroundImageLayer::LinearGradient {
+            repeating,
+            direction,
+            interpolation,
+            stops,
+        } => {
+            assert!(!repeating);
+            assert_eq!(*direction, LinearGradientDirection::ToTopRight);
+            assert_eq!(interpolation.color_space, GradientColorSpace::Oklch);
+            assert_eq!(interpolation.hue_direction, GradientHueDirection::Longer);
+            // red 0%, hint 25%, blue 50%, blue 80% => 4 stop items
+            assert_eq!(stops.len(), 4);
+            assert!(matches!(stops[1], GradientStopItem::Hint(_)));
+        }
+        other => panic!("expected LinearGradient, got {other:?}"),
+    }
+    match &imgs[1] {
+        BackgroundImageLayer::RadialGradient {
+            repeating,
+            shape,
+            size,
+            center,
+            stops,
+            ..
+        } => {
+            assert!(*repeating);
+            assert_eq!(*shape, RadialShape::Circle);
+            assert_eq!(*size, RadialSize::CircleRadius(FixedPx::from_f64_px(20.0)));
+            assert_eq!(
+                center.x,
+                LengthPercentage::Percent(FixedPercent::from_f64_percent(30.0))
+            );
+            assert_eq!(
+                center.y,
+                LengthPercentage::Percent(FixedPercent::from_f64_percent(40.0))
+            );
+            assert_eq!(stops.len(), 2);
+        }
+        other => panic!("expected RadialGradient, got {other:?}"),
+    }
+    match &imgs[2] {
+        BackgroundImageLayer::ConicGradient {
+            repeating,
+            from_angle,
+            stops,
+            ..
+        } => {
+            assert!(*repeating);
+            assert_eq!(*from_angle, FixedDeg::from_f64_deg(45.0));
+            assert_eq!(stops.len(), 2);
+        }
+        other => panic!("expected ConicGradient, got {other:?}"),
+    }
+
+    // Stage 7 按 3 层 background-image 截断多余第 4 项。
+    assert_eq!(style.paint.background_sizes_typed().unwrap().len(), 3);
+    assert_eq!(style.paint.background_positions_x_typed().len(), 3);
+    assert_eq!(style.paint.background_positions_y_typed().len(), 3);
+    let reps = style.paint.background_repeats_typed().unwrap();
+    assert_eq!(reps.len(), 3);
+    assert_eq!(
+        reps[1],
+        BackgroundRepeatLayer {
+            x: BackgroundRepeatAxis::Repeat,
+            y: BackgroundRepeatAxis::Space,
+        }
+    );
+    assert_eq!(style.paint.background_origins_typed().len(), 3);
+    assert_eq!(
+        style.paint.background_clips_typed(),
+        &[
+            BackgroundBoxVal::PaddingBox,
+            BackgroundBoxVal::ContentBox,
+            BackgroundBoxVal::Text,
+        ]
+    );
+
+    // `currentColor` 渐变继承至子元素不同 `color` 时，类型化色标同步重算。
+    let parent_cc = resolve_current(
+        ".p { color: rgb(255, 0, 0); background-image: linear-gradient(currentColor, rgb(0, 0, 255)); }",
+        &Facts::standalone(NodeFacts::new("view").with_class("p")),
+        None,
+    );
+    let child_cc = resolve_current(
+        ".c { color: rgb(0, 255, 0); background-image: inherit; }",
+        &Facts::standalone(NodeFacts::new("view").with_class("c")),
+        Some(&parent_cc),
+    );
+    match &child_cc.paint.background_images_typed().unwrap()[0] {
+        BackgroundImageLayer::LinearGradient { stops, .. } => {
+            assert!(matches!(
+                stops[0],
+                GradientStopItem::ColorStop { color, .. }
+                    if color == ColorRgba([0, 255, 0, 255])
+            ));
+        }
+        other => panic!("expected LinearGradient, got {other:?}"),
+    }
+
+    // `forced-colors: active` 清空 `background-image` 时同步清空类型化 `bg_layers.images`。
+    let forced_env = Environment {
+        forced_colors: ForcedColorsPref::Active,
+        ..Environment::new()
+    };
+    let sheet = CompiledSheet::parse_css(
+        ".f { background-image: linear-gradient(red, blue); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let forced = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class("f")),
+        &Inherited::root(&forced_env),
+        None,
+        &forced_env,
+    )
+    .unwrap();
+    assert!(forced.paint.background_image.is_none());
+    assert!(forced.paint.background_images_typed().is_none());
+}
+
+#[test]
+fn typed_transform_skew_matrix_transform_box_and_content_val() {
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("t"));
+    let style = resolve_current(
+        r#"
+            .t {
+                transform: skew(15deg, -5deg) matrix(1, 0, 0, 1, 5000, -3000);
+                transform-box: content-box;
+                transform-origin: 25% 75%;
+            }
+            .t::before { content: "hi"; }
+            .t::after { content: ""; }
+        "#,
+        &facts,
+        None,
+    );
+
+    let fx = style.effects.as_deref().expect("effects");
+    assert_eq!(fx.transform_box, TransformBoxVal::ContentBox);
+    let ops = fx.transform_ops.as_deref().expect("transform_ops");
+    assert_eq!(
+        ops,
+        &[
+            Transform2dOp::Skew(FixedDeg::from_f64_deg(15.0), FixedDeg::from_f64_deg(-5.0),),
+            Transform2dOp::Matrix {
+                a: FixedFactor::from_f64(1.0),
+                b: FixedFactor::from_f64(0.0),
+                c: FixedFactor::from_f64(0.0),
+                d: FixedFactor::from_f64(1.0),
+                e: FixedPx::from_f64_px(5000.0),
+                f: FixedPx::from_f64_px(-3000.0),
+            },
+        ]
+    );
+    assert_eq!(style.props.content_val, ContentVal::Normal);
+
+    let before_facts = facts
+        .clone()
+        .with_pseudo_element(Some(CascadePseudoElement::Before));
+    let before = resolve_current(
+        r#".t::before { content: "hi"; }"#,
+        &before_facts,
+        Some(&style),
+    );
+    assert_eq!(before.props.content_val, ContentVal::Text("hi".into()));
+
+    let after_facts = facts.with_pseudo_element(Some(CascadePseudoElement::After));
+    let after = resolve_current(r#".t::after { content: ""; }"#, &after_facts, Some(&style));
+    assert_eq!(after.props.content_val, ContentVal::Text("".into()));
+
+    let none_before = resolve_current(
+        r#".t::before { content: none; }"#,
+        &before_facts,
+        Some(&style),
+    );
+    assert_eq!(none_before.props.content_val, ContentVal::None);
+}
+
+#[test]
+fn pseudo_element_mask_tracks_self_and_descendant_rules_and_current_gates_fail_closed() {
+    let sheet = CompiledSheet::parse_css(
+        r#"
+            .a::before { content: ""; }
+            .b::placeholder { color: gray; }
+            .p ::selection { background-color: blue; }
+            .m::after, .m > .c::before { content: ""; }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("valid S03 pseudo rules");
+    let self_mask = sheet.pseudo_element_mask();
+    assert!(self_mask.contains(PseudoElementMask::BEFORE));
+    assert!(self_mask.contains(PseudoElementMask::AFTER));
+    assert!(self_mask.contains(PseudoElementMask::PLACEHOLDER));
+    assert!(self_mask.contains(PseudoElementMask::SELECTION));
+
+    let desc_mask = sheet.descendant_pseudo_element_mask();
+    assert!(desc_mask.contains(PseudoElementMask::SELECTION));
+    assert!(desc_mask.contains(PseudoElementMask::BEFORE));
+    assert!(!desc_mask.contains(PseudoElementMask::AFTER));
+    assert!(!desc_mask.contains(PseudoElementMask::PLACEHOLDER));
+
+    static CACHE: std::sync::OnceLock<CompiledSheet> = std::sync::OnceLock::new();
+    static SCOPE: Sheet = Sheet::scope_css(
+        &["a", "b", "p", "m"],
+        ".a::before { content: \"\"; } .b::placeholder { color: gray; } .p ::selection { background-color: blue; }",
+        &CACHE,
+    );
+    let style_set = Compose::run(ComposeInput::new().with_scope(&SCOPE)).expect("compose scope");
+    let set_mask = style_set.pseudo_element_mask();
+    assert!(set_mask.contains(PseudoElementMask::BEFORE));
+    assert!(set_mask.contains(PseudoElementMask::PLACEHOLDER));
+    assert!(set_mask.contains(PseudoElementMask::SELECTION));
+    assert!(!set_mask.contains(PseudoElementMask::AFTER));
+
+    // 闭默认拒绝清单：url()/image-set()/cross-fade()、counter()、3D transform-origin、
+    // 伪元素进入函数式伪类或非主体段、text-shadow 负模糊、-webkit-line-clamp 非正数。
+    for bad_css in [
+        ".x { background-image: url(a.png); }",
+        ".x { background-image: image-set(linear-gradient(red, blue) 1x); }",
+        ".x { background-image: cross-fade(linear-gradient(red, blue) 50%, linear-gradient(green, yellow)); }",
+        ".x::before { content: counter(item); }",
+        ".x { transform-origin: 50% 50% 10px; }",
+        ".x { text-shadow: 1px 1px -2px red; }",
+        ".x { -webkit-line-clamp: 0; }",
+        ".x { -webkit-line-clamp: -2; }",
+        ":is(.x::before) { color: red; }",
+        ":not(.x::after) { color: red; }",
+        ".x:has(::before) { color: red; }",
+        ".x::before > .y { color: red; }",
+        ".x::first-line { color: red; }",
+    ] {
+        let err = CompiledSheet::parse_css(bad_css, CapabilityMatrix::CURRENT)
+            .expect_err(&format!("`{bad_css}` must fail CURRENT"));
+        assert!(
+            matches!(
+                err,
+                SheetParseError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                }) | SheetParseError::Parse(_)
+            ),
+            "`{bad_css}` expected Unsupported/Parse error, got {err:?}"
+        );
+    }
+}

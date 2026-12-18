@@ -4,12 +4,12 @@ use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{CalcExpected, check_calc_type, is_valid_calc_integer};
-use super::capability_images::is_deferred_bg_image_value;
+use super::capability_images::is_supported_gradient_image_value;
 use super::capability_values::{
-    as_ident_lower, deferred, function_first_arg_numbers_are_integers, is_angle_value,
-    is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
-    is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
-    is_number_or_percentage, space_items, top_level_numbers_are_integers, unsupported,
+    as_ident_lower, function_first_arg_numbers_are_integers, is_angle_value, is_border_width_token,
+    is_color_value, is_finite_number, is_length_percentage, is_length_unit, is_length_value,
+    is_non_negative_length_percentage, is_non_negative_length_value, is_number_or_percentage,
+    space_items, top_level_numbers_are_integers, unsupported,
 };
 
 pub(super) fn check_s01_border_color(
@@ -24,19 +24,13 @@ pub(super) fn check_s01_border_color(
         && items.len() <= 4
         && items.iter().all(is_color_value)
     {
-        return Err(deferred(
-            "border-color",
-            raw_value,
-            "S03",
-            "per-side `border-color` values land in step S03 (S01 supports one uniform border color)",
-            Some("use a single uniform `border-color` in S01"),
-        ));
+        return Ok(());
     }
     Err(unsupported(
         "border-color",
         raw_value,
-        "expected a single CSS color value for `border-color`",
-        "use a single CSS color such as `#e5e7eb` or `var(--color-border)`",
+        "expected 1 to 4 CSS color values for `border-color`",
+        "use CSS color(s) such as `#e5e7eb` or `red blue`",
     ))
 }
 
@@ -55,13 +49,7 @@ pub(super) fn check_s01_border_radius(
             denominator
         } if *numerator == 0.0 && *denominator == 0.0
     ) {
-        return Err(deferred(
-            "border-radius",
-            raw_value,
-            "S03",
-            "per-corner and elliptical `border-radius` values land in step S03 (S01 supports one uniform corner radius)",
-            Some("use a single uniform `border-radius` such as `8px` or `rounded-lg` in S01"),
-        ));
+        return Ok(());
     }
     if let Some(items) = space_items(value)
         && items.len() > 1
@@ -80,20 +68,14 @@ pub(super) fn check_s01_border_radius(
             _ => false,
         };
         if valid_multi {
-            return Err(deferred(
-                "border-radius",
-                raw_value,
-                "S03",
-                "per-corner and elliptical `border-radius` values land in step S03 (S01 supports one uniform corner radius)",
-                Some("use a single uniform `border-radius` such as `8px` or `rounded-lg` in S01"),
-            ));
+            return Ok(());
         }
     }
     Err(unsupported(
         "border-radius",
         raw_value,
-        "`border-radius` expects a non-negative CSS length or percentage",
-        "use a uniform non-negative length such as `8px`, `0.5rem`, or `calc(infinity * 1px)`",
+        "`border-radius` expects 1 to 4 non-negative lengths/percentages (with optional `/ 1..4` vertical radii)",
+        "use non-negative lengths/percentages such as `8px`, `8px 4px`, or `12px / 6px`",
     ))
 }
 
@@ -101,63 +83,54 @@ pub(super) fn check_s01_stroke_style_only(
     prop_name: &str,
     value: &CssValue,
     raw_value: &str,
+    max_items: usize,
 ) -> Result<(), CapabilityError> {
-    if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "solid" | "none")
-            || (kw == "hidden" && prop_name != "outline-style")
-        {
-            return Ok(());
-        }
-        if matches!(
-            kw.as_str(),
-            "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-        ) || (kw == "auto" && prop_name == "outline-style")
-        {
-            return Err(deferred(
-                prop_name,
-                raw_value,
-                "S03",
-                "non-solid border and outline strokes land in step S03",
-                Some("use `solid`, `none`, or `hidden` (for borders)"),
-            ));
-        }
-    }
-    if prop_name != "outline-style"
-        && let Some(items) = space_items(value)
-        && items.len() > 1
-        && items.len() <= 4
-        && items.iter().all(|it| {
-            matches!(it, CssValue::Var { .. })
-                || matches!(
-                    as_ident_lower(it).as_deref(),
-                    Some(
-                        "solid"
-                            | "none"
-                            | "dashed"
-                            | "dotted"
-                            | "double"
-                            | "groove"
-                            | "ridge"
-                            | "inset"
-                            | "outset"
-                            | "hidden"
-                    )
-                )
-        })
-    {
-        return Err(deferred(
+    let is_outline = prop_name == "outline-style";
+    let is_valid_kw = |kw: &str| {
+        matches!(
+            kw,
+            "solid"
+                | "none"
+                | "dashed"
+                | "dotted"
+                | "double"
+                | "groove"
+                | "ridge"
+                | "inset"
+                | "outset"
+        ) || (!is_outline && kw == "hidden")
+            || (is_outline && kw == "auto")
+    };
+    let Some(items) = space_items(value) else {
+        return Err(unsupported(
             prop_name,
             raw_value,
-            "S03",
-            "per-side border styles land in step S03 (S01 supports a single uniform style)",
-            Some("use a single `solid` or `none` value in S01"),
+            "unsupported border/outline style value",
+            if is_outline {
+                "use `none`, `auto`, `solid`, `dashed`, `dotted`, `double`, `groove`, `ridge`, `inset`, or `outset`"
+            } else {
+                "use `none`, `hidden`, `solid`, `dashed`, `dotted`, `double`, `groove`, `ridge`, `inset`, or `outset`"
+            },
         ));
+    };
+    if !items.is_empty()
+        && items.len() <= max_items
+        && items.iter().all(|it| {
+            matches!(it, CssValue::Var { .. })
+                || as_ident_lower(it).as_deref().is_some_and(is_valid_kw)
+        })
+    {
+        return Ok(());
     }
     Err(unsupported(
         prop_name,
         raw_value,
         "unsupported border/outline style value",
-        "use `solid` or `none`",
+        if is_outline {
+            "use `none`, `auto`, `solid`, `dashed`, `dotted`, `double`, `groove`, `ridge`, `inset`, or `outset`"
+        } else {
+            "use `none`, `hidden`, `solid`, `dashed`, `dotted`, `double`, `groove`, `ridge`, `inset`, or `outset`"
+        },
     ))
 }
 
@@ -171,7 +144,7 @@ pub(super) fn check_s01_stroke_shorthand(
             prop_name,
             raw_value,
             "invalid border/outline shorthand",
-            "use `<width> solid <color>` or `none`",
+            "use `<width> <style> <color>` or `none`",
         ));
     };
     if items.is_empty() || items.len() > 3 {
@@ -179,12 +152,11 @@ pub(super) fn check_s01_stroke_shorthand(
             prop_name,
             raw_value,
             "border/outline shorthand accepts 1 to 3 components (`<width> <style> <color>`)",
-            "use `<width> solid <color>` or `none`",
+            "use `<width> <style> <color>` or `none`",
         ));
     }
     let mut saw_width = false;
     let mut saw_style = false;
-    let mut saw_deferred_style = false;
     let mut saw_color = false;
     let is_outline = prop_name == "outline";
     for item in items {
@@ -192,15 +164,20 @@ pub(super) fn check_s01_stroke_shorthand(
             continue;
         }
         if let Some(kw) = as_ident_lower(item) {
-            let is_supported_style =
-                matches!(kw.as_str(), "solid" | "none") || (!is_outline && kw == "hidden");
-            // 按 CSS UI Level 4 与 Chrome：`outline` 简写中的 `auto` 属于 `<outline-style>`（如 `outline: auto` / `outline: 2px auto red`），
-            // 而 `hidden` 仅对 `border` 有效（S02 起 `border-style: hidden` 将边框宽度归零）。
-            let is_deferred_style = matches!(
+            let is_valid_style = matches!(
                 kw.as_str(),
-                "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-            ) || (is_outline && kw == "auto");
-            if is_supported_style || is_deferred_style {
+                "solid"
+                    | "none"
+                    | "dashed"
+                    | "dotted"
+                    | "double"
+                    | "groove"
+                    | "ridge"
+                    | "inset"
+                    | "outset"
+            ) || (!is_outline && kw == "hidden")
+                || (is_outline && kw == "auto");
+            if is_valid_style {
                 if saw_style {
                     return Err(unsupported(
                         prop_name,
@@ -210,7 +187,6 @@ pub(super) fn check_s01_stroke_shorthand(
                     ));
                 }
                 saw_style = true;
-                saw_deferred_style |= is_deferred_style;
                 continue;
             }
         }
@@ -226,16 +202,7 @@ pub(super) fn check_s01_stroke_shorthand(
             prop_name,
             raw_value,
             "unsupported component in border/outline shorthand",
-            "use `<width> solid <color>` or `none`",
-        ));
-    }
-    if saw_deferred_style {
-        return Err(deferred(
-            prop_name,
-            raw_value,
-            "S03",
-            "non-solid border and outline strokes land in step S03",
-            Some("use `solid` or `none` in S01"),
+            "use `<width> <style> <color>` or `none`",
         ));
     }
     Ok(())
@@ -289,29 +256,22 @@ pub(super) fn check_s01_background(
             "background",
             raw_value,
             "fixed/local/scroll `background-attachment` is not supported in ZenUI",
-            "use a solid `background-color` or position a dedicated background layer explicitly",
+            "use a solid `background-color`, CSS gradient, or position a dedicated layer explicitly",
         ));
     }
-    // 仅对合法的 CSS 背景图层/渐变/平铺/定位/尺寸/裁剪/多层简写返回 Deferred(S03)；非法标识符直接报 Unsupported。
-    if is_deferred_s03_background(value) {
-        return Err(deferred(
-            "background",
-            raw_value,
-            "S03",
-            "background image layers, gradients, repeat/position/size/clip/origin, and multi-layer shorthands land in step S03",
-            Some("use a single solid or `color-mix()` `background-color` in S01"),
-        ));
+    if is_supported_s03_background(value) {
+        return Ok(());
     }
     Err(unsupported(
         "background",
         raw_value,
-        "unsupported `background` shorthand value",
-        "use a single solid or `color-mix()` `background-color`",
+        "unsupported `background` shorthand value (note: `url()`, `image-set()`, and `background-attachment` are unsupported)",
+        "use a CSS color, gradient(s), and background position/size/repeat/origin/clip",
     ))
 }
 
 fn is_bg_image_fn(v: &CssValue) -> bool {
-    is_deferred_bg_image_value(v)
+    is_supported_gradient_image_value(v)
 }
 
 /// 按 CSS Backgrounds & Borders Level 3 / CSS Values Level 4 校验 `<bg-position>` / `<position>`。
@@ -575,7 +535,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
     !(saw_slash && size_count == 0 && !saw_var_in_size)
 }
 
-fn is_deferred_s03_background(v: &CssValue) -> bool {
+fn is_supported_s03_background(v: &CssValue) -> bool {
     match v {
         CssValue::List {
             separator: ListSeparator::Comma,
@@ -664,22 +624,11 @@ fn validate_single_box_shadow_layer(
     };
 
     let mut states = state_bit(0, 0, 0, 0);
-    let mut explicit_color_count = 0usize;
-    let mut explicit_inset_count = 0usize;
-    let mut explicit_run = 0u8; // 0=NotStarted, 1=Active, 2=Ended
-    let mut var_after_ended_run = false;
 
     for item in items {
         if as_ident_lower(item).as_deref() == Some("inset") {
-            if explicit_run == 1 {
-                explicit_run = 2;
-            }
-            explicit_inset_count += 1;
             states = step_inset(states);
         } else if matches!(item, CssValue::Var { .. }) {
-            if explicit_run == 2 {
-                var_after_ended_run = true;
-            }
             // `var(...)` 可展开为任意 0 或多个合法阴影分量序列（至多 6 步即达传递闭包不动点）。
             for _ in 0..6 {
                 let expanded =
@@ -691,40 +640,25 @@ fn validate_single_box_shadow_layer(
             }
         } else if is_length_value(item) {
             let is_neg_literal = !is_non_negative_length_value(item);
-            explicit_run = 1;
             states = step_length(states, is_neg_literal);
         } else if is_color_value(item) {
-            if explicit_run == 1 {
-                explicit_run = 2;
-            }
-            explicit_color_count += 1;
             states = step_color(states);
         } else {
             return Err(unsupported(
                 "box-shadow",
                 raw_value,
                 "unsupported token in `box-shadow`",
-                "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
+                "use `[inset] <offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
             ));
         }
         if states == 0 {
             return Err(unsupported(
                 "box-shadow",
                 raw_value,
-                "`box-shadow` requires 2 to 4 contiguous lengths (non-negative blur) and at most one color",
-                "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
+                "`box-shadow` requires 2 to 4 contiguous lengths (non-negative blur), at most one `inset`, and at most one color",
+                "use `[inset] <offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
             ));
         }
-    }
-    // 保守 S01 门禁：长度序列已由颜色收尾后不再放行尾部 `var(...)`（如 `2px 4px red var(--extra)`），
-    // 防止 S01 无法承载的尾部 `inset` 或多余令牌绕过静态校验。
-    if var_after_ended_run && explicit_color_count >= 1 {
-        return Err(unsupported(
-            "box-shadow",
-            raw_value,
-            "`box-shadow` cannot have extra tokens after a trailing color",
-            "place the color before or after all 2–4 length offsets",
-        ));
     }
     let mut satisfiable = false;
     for_each_state(states, |l, _, _, _| {
@@ -733,13 +667,13 @@ fn validate_single_box_shadow_layer(
         }
     });
     if satisfiable {
-        Ok(explicit_inset_count > 0)
+        Ok(false)
     } else {
         Err(unsupported(
             "box-shadow",
             raw_value,
             "`box-shadow` requires 2 to 4 contiguous lengths and at most one color",
-            "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
+            "use `[inset] <offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ))
     }
 }
@@ -765,26 +699,11 @@ pub(super) fn check_s01_box_shadow(
             ));
         }
         for layer in items {
-            validate_single_box_shadow_layer(layer, raw_value)?;
+            let _ = validate_single_box_shadow_layer(layer, raw_value)?;
         }
-        return Err(deferred(
-            "box-shadow",
-            raw_value,
-            "S03",
-            "multi-layer shadow lists land in step S03 (S01 supports a single non-inset shadow)",
-            Some("use a single `box-shadow` value in S01"),
-        ));
+        return Ok(());
     }
-    let has_inset = validate_single_box_shadow_layer(value, raw_value)?;
-    if has_inset {
-        return Err(deferred(
-            "box-shadow",
-            raw_value,
-            "S03",
-            "`inset` box shadows land in step S03 (S01 `Shadow` paints outer shadows only)",
-            Some("use an outer `box-shadow` without `inset` in S01"),
-        ));
-    }
+    let _ = validate_single_box_shadow_layer(value, raw_value)?;
     Ok(())
 }
 
@@ -810,10 +729,9 @@ pub(super) fn check_s01_transform(
             "transform",
             raw_value,
             "invalid `transform` syntax",
-            "use `none` or 2D `translate`, `scale`, and `rotate` functions",
+            "use `none` or 2D `translate`, `scale`, `rotate`, `skew`, and `matrix` functions",
         ));
     };
-    let mut deferred_err: Option<CapabilityError> = None;
     for item in items {
         match item {
             CssValue::Var { .. } => {}
@@ -891,62 +809,32 @@ pub(super) fn check_s01_transform(
                     "matrix3d" | "perspective" | "rotate3d" | "rotatex" | "rotatey" | "scale3d"
                     | "scalez" | "translate3d" | "translatez" => return err_3d(),
                     "skew" => {
-                        if (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle) {
-                            deferred_err.get_or_insert_with(|| {
-                                deferred(
-                                    "transform",
-                                    raw_value,
-                                    "S03",
-                                    "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                                    Some("use 2D `translate`, `scale`, or `rotate` in S01"),
-                                )
-                            });
-                        } else {
+                        if !(1..=2).contains(&args.len()) || !args.iter().all(is_transform_angle) {
                             return Err(unsupported(
                                 "transform",
                                 raw_value,
                                 "`skew()` expects 1 or 2 CSS angles",
-                                "use 2D `translate`, `scale`, or `rotate` in S01",
+                                "use `skew(10deg)` or `skew(10deg, 5deg)`",
                             ));
                         }
                     }
                     "skewx" | "skewy" => {
-                        if args.len() == 1 && is_transform_angle(&args[0]) {
-                            deferred_err.get_or_insert_with(|| {
-                                deferred(
-                                    "transform",
-                                    raw_value,
-                                    "S03",
-                                    "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                                    Some("use 2D `translate`, `scale`, or `rotate` in S01"),
-                                )
-                            });
-                        } else {
+                        if args.len() != 1 || !is_transform_angle(&args[0]) {
                             return Err(unsupported(
                                 "transform",
                                 raw_value,
                                 "`skewX()`/`skewY()` expects a single CSS angle",
-                                "use 2D `translate`, `scale`, or `rotate` in S01",
+                                "use `skewX(10deg)` or `skewY(5deg)`",
                             ));
                         }
                     }
                     "matrix" => {
-                        if args.len() == 6 && args.iter().all(is_finite_number) {
-                            deferred_err.get_or_insert_with(|| {
-                                deferred(
-                                    "transform",
-                                    raw_value,
-                                    "S03",
-                                    "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                                    Some("use 2D `translate`, `scale`, or `rotate` in S01"),
-                                )
-                            });
-                        } else {
+                        if args.len() != 6 || !args.iter().all(is_finite_number) {
                             return Err(unsupported(
                                 "transform",
                                 raw_value,
                                 "`matrix()` expects 6 finite numbers",
-                                "use 2D `translate`, `scale`, or `rotate` in S01",
+                                "use `matrix(a, b, c, d, tx, ty)` with 6 finite numbers",
                             ));
                         }
                     }
@@ -955,7 +843,7 @@ pub(super) fn check_s01_transform(
                             "transform",
                             raw_value,
                             "unknown or unsupported `transform` function",
-                            "use 2D `translate`, `scale`, or `rotate`",
+                            "use 2D `translate`, `scale`, `rotate`, `skew`, or `matrix`",
                         ));
                     }
                 }
@@ -965,13 +853,10 @@ pub(super) fn check_s01_transform(
                     "transform",
                     raw_value,
                     "invalid `transform` token",
-                    "use `none` or 2D `translate`, `scale`, and `rotate` functions",
+                    "use `none` or 2D `translate`, `scale`, `rotate`, `skew`, and `matrix` functions",
                 ));
             }
         }
-    }
-    if let Some(err) = deferred_err {
-        return Err(err);
     }
     Ok(())
 }

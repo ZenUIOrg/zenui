@@ -705,6 +705,10 @@ pub(crate) struct CompiledSheetData {
     /// 按单规则合取，避免同一样式表中互不相关的后代规则（如 `space-y-4`）与自身条件规则
     /// （如 `@md:flex-row`）在表级布尔合并时产生误报。
     pub(crate) descendant_has_container_queries: bool,
+    /// 本表全部规则涉及的伪元素 4 位掩码（O(1) 跳过无伪元素规则的节点）。
+    pub(crate) pseudo_element_mask: super::types::PseudoElementMask,
+    /// 本表后代目标规则涉及的伪元素 4 位掩码（供父级向子元素传播如 `selection:*` / `*:before:*`）。
+    pub(crate) descendant_pseudo_element_mask: super::types::PseudoElementMask,
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -729,8 +733,22 @@ impl CompiledSheet {
                 deps: RelationDeps::default(),
                 targets_descendants: false,
                 descendant_has_container_queries: false,
+                pseudo_element_mask: super::types::PseudoElementMask::NONE,
+                descendant_pseudo_element_mask: super::types::PseudoElementMask::NONE,
             }),
         }
+    }
+
+    /// 本表全部规则涉及的伪元素 4 位掩码。
+    #[must_use]
+    pub fn pseudo_element_mask(&self) -> super::types::PseudoElementMask {
+        self.data.pseudo_element_mask
+    }
+
+    /// 本表作用于后代元素的规则涉及的伪元素 4 位掩码。
+    #[must_use]
+    pub fn descendant_pseudo_element_mask(&self) -> super::types::PseudoElementMask {
+        self.data.descendant_pseudo_element_mask
     }
 
     /// 是否包含作用于后代/子元素的组合符规则（如 `space-x-*`、`space-y-*`、`*:*`、`**:*`）。
@@ -908,6 +926,8 @@ impl CompiledSheet {
                 deps: shared.deps.clone(),
                 targets_descendants: shared.targets_descendants,
                 descendant_has_container_queries: shared.descendant_has_container_queries,
+                pseudo_element_mask: shared.pseudo_element_mask,
+                descendant_pseudo_element_mask: shared.descendant_pseudo_element_mask,
             },
         };
         data.theme_defaults = defaults;
@@ -1061,6 +1081,8 @@ pub(crate) fn parse_inline_as_scope_sheet(
             deps: RelationDeps::default(),
             targets_descendants: false,
             descendant_has_container_queries: false,
+            pseudo_element_mask: super::types::PseudoElementMask::NONE,
+            descendant_pseudo_element_mask: super::types::PseudoElementMask::NONE,
         }),
     })
 }
@@ -1197,8 +1219,7 @@ impl SheetBuilder {
             .into_iter()
             .map(|(_, _, rule)| rule)
             .collect();
-        let (deps, targets_descendants, descendant_has_container_queries) =
-            finalize_compiled_rules(&mut rules);
+        let meta = finalize_compiled_rules(&mut rules);
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
@@ -1209,9 +1230,11 @@ impl SheetBuilder {
                 layer_order: self.layer_order,
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
                 theme_defaults: Arc::from([]),
-                deps,
-                targets_descendants,
-                descendant_has_container_queries,
+                deps: meta.deps,
+                targets_descendants: meta.targets_descendants,
+                descendant_has_container_queries: meta.descendant_has_container_queries,
+                pseudo_element_mask: meta.pseudo_element_mask,
+                descendant_pseudo_element_mask: meta.descendant_pseudo_element_mask,
             }),
         }
     }

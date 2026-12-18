@@ -23,7 +23,7 @@ use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_custom::{CustomResolver, resolve_direction};
 use super::resolve_format::format_computed_property_default;
 use super::resolve_inherit::reapply_current_color_expr;
-use super::resolve_layers::apply_layer_list_normalization;
+use super::resolve_layers::{apply_layer_list_normalization, normalize_typed_bg_layers};
 use super::resolve_reset::{
     apply_animation_duration_resolution, apply_border_style_width_zeroing,
     apply_default_current_color_slots, apply_forced_colors, apply_overflow_normalization,
@@ -1038,8 +1038,18 @@ fn resolve_layers_core(
         record_trace,
         is_pass2,
     );
-    if !is_pass2 && !is_current {
-        apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
+    if !is_pass2 {
+        if !is_current {
+            apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
+        } else if style.paint.bg_layers.is_some() {
+            let bg_count = style
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.images.as_deref())
+                .map_or(1, |imgs| imgs.len().max(1));
+            normalize_typed_bg_layers(&mut style, bg_count);
+        }
     }
     canonicalize_sparse_blocks(&mut style);
 

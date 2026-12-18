@@ -435,7 +435,7 @@ fn animation_range_scroll_text_overflow_string_text_indent_flags_and_stretch_mat
     assert!(matches!(
         CapabilityMatrix::CURRENT.check_inline_style_css("text-overflow: \"...\""),
         Err(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S03", .. },
+            status: CapabilityStatus::Deferred { step: "S08", .. },
             ..
         })
     ));

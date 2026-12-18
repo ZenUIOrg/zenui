@@ -17,9 +17,8 @@ use super::computed::{
 };
 use super::property::StandardProperty;
 pub(crate) use super::resolve_apply_bg::{
-    eval_background_attachment_list, eval_background_box_list, eval_background_image,
-    eval_background_repeat_list, eval_bg_position_axis, eval_blend_mode_list, eval_font_style,
-    eval_object_position_value, eval_single_image_fn,
+    eval_background_attachment_list, eval_background_image, eval_background_repeat_list,
+    eval_blend_mode_list, eval_font_style, eval_object_position_value, eval_single_image_fn,
 };
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
@@ -979,14 +978,20 @@ pub(crate) fn eval_content_value(
     value: &CssValue,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, super::computed::ContentVal, Option<String>)> {
+    use super::computed::ContentVal;
     if let CssValue::Ident(s) = value {
         let lower = s.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "none" | "normal" | "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
         ) {
-            return Some((lower, None));
+            let typed = if lower == "none" {
+                ContentVal::None
+            } else {
+                ContentVal::Normal
+            };
+            return Some((lower, typed, None));
         }
         return None;
     }
@@ -1017,15 +1022,20 @@ pub(crate) fn eval_content_value(
     } else {
         (items, None)
     };
-    let format_content_seq = |seq: &[CssValue], is_alt: bool| -> Option<(String, Option<String>)> {
-        if !is_alt && seq.iter().all(|item| matches!(item, CssValue::String(_))) {
-            let mut combined = String::new();
-            for item in seq {
-                let CssValue::String(s) = item else {
-                    return None;
-                };
+    let extract_plain_text = |seq: &[CssValue]| -> Option<Arc<str>> {
+        if !seq.iter().all(|item| matches!(item, CssValue::String(_))) {
+            return None;
+        }
+        let mut combined = String::new();
+        for item in seq {
+            if let CssValue::String(s) = item {
                 combined.push_str(s);
             }
+        }
+        Some(Arc::from(combined))
+    };
+    let format_content_seq = |seq: &[CssValue], is_alt: bool| -> Option<(String, Option<String>)> {
+        if !is_alt && let Some(combined) = extract_plain_text(seq) {
             return Some((escape_css_string_literal(&combined), None));
         }
         let mut parts = Vec::with_capacity(seq.len());
@@ -1078,12 +1088,13 @@ pub(crate) fn eval_content_value(
         Some((parts.join(" "), has_cc.then(|| tmpl_parts.join(" "))))
     };
     let (main_txt, main_tmpl) = format_content_seq(main_items, false)?;
+    let typed = extract_plain_text(main_items).map_or(ContentVal::Normal, ContentVal::Text);
     if let Some(alt_seq) = alt_items {
         let (alt_txt, _) = format_content_seq(alt_seq, true)?;
         let tmpl = main_tmpl.map(|m| format!("{m} / {alt_txt}"));
-        Some((format!("{main_txt} / {alt_txt}"), tmpl))
+        Some((format!("{main_txt} / {alt_txt}"), typed, tmpl))
     } else {
-        Some((main_txt, main_tmpl))
+        Some((main_txt, typed, main_tmpl))
     }
 }
 

@@ -622,7 +622,14 @@ pub(crate) fn format_computed_property_typed(
         P::Perspective => "none".to_owned(),
         P::PerspectiveOrigin => "50% 50%".to_owned(),
         P::TransformStyle => "flat".to_owned(),
-        P::TransformBox => "view-box".to_owned(),
+        P::TransformBox => style
+            .effects
+            .as_deref()
+            .map_or(super::computed::TransformBoxVal::ViewBox, |e| {
+                e.transform_box
+            })
+            .as_css_str()
+            .to_owned(),
         P::BackfaceVisibility => "visible".to_owned(),
         P::MaskImage => "none".to_owned(),
         P::MaskComposite => "add".to_owned(),

@@ -387,17 +387,13 @@ pub(crate) fn reset_property_to_initial(
 
         // --- 绘制 ---
         P::BackgroundColor => style.paint.background_color = init.paint.background_color,
-        P::BackgroundImage => style.paint.background_image = None,
-        P::BackgroundSize => style.paint.background_size = None,
-        P::BackgroundPositionX => {
-            style.paint.background_position_x = init.paint.background_position_x
-        }
-        P::BackgroundPositionY => {
-            style.paint.background_position_y = init.paint.background_position_y
-        }
-        P::BackgroundRepeat => style.paint.background_repeat = init.paint.background_repeat,
-        P::BackgroundOrigin => style.paint.background_origin = init.paint.background_origin,
-        P::BackgroundClip => style.paint.background_clip = init.paint.background_clip,
+        P::BackgroundImage
+        | P::BackgroundSize
+        | P::BackgroundPositionX
+        | P::BackgroundPositionY
+        | P::BackgroundRepeat
+        | P::BackgroundOrigin
+        | P::BackgroundClip => super::computed_bg::reset_background_layer_prop(prop, style, &init),
         P::BackgroundAttachment => {
             style.paint.background_attachment = init.paint.background_attachment
         }
@@ -527,6 +523,11 @@ pub(crate) fn reset_property_to_initial(
         P::TransformOrigin => {
             if let Some(ref mut e) = style.effects {
                 Arc::make_mut(e).transform_origin = None;
+            }
+        }
+        P::TransformBox => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transform_box = Default::default();
             }
         }
         P::Translate => {
@@ -662,7 +663,10 @@ pub(crate) fn reset_property_to_initial(
         P::ScrollSnapAlign => style.props.scroll_snap_align = None,
         P::ListStyleType => style.props.list_style_type = None,
         P::ListStylePosition => style.props.list_style_position = init.props.list_style_position,
-        P::Content => style.props.content = None,
+        P::Content => {
+            style.props.content = None;
+            style.props.content_val = super::computed::ContentVal::Normal;
+        }
         P::ForcedColorAdjust => style.props.forced_color_adjust = init.props.forced_color_adjust,
         P::ColorScheme => style.props.color_scheme = None,
         P::ImageRendering => style.props.image_rendering = init.props.image_rendering,
@@ -797,7 +801,6 @@ pub(crate) fn reset_property_to_initial(
         | P::Perspective
         | P::PerspectiveOrigin
         | P::TransformStyle
-        | P::TransformBox
         | P::BackfaceVisibility
         | P::BackgroundPosition
         | P::MaskImage
@@ -1115,6 +1118,7 @@ pub(crate) fn apply_forced_colors(
         });
         if !has_url {
             style.paint.background_image = None;
+            style.paint.set_bg_layer(None, |b, v| b.images = v);
             style.clear_text_override(StandardProperty::BackgroundImage);
             style.clear_current_color_expr(StandardProperty::BackgroundImage);
             if record_trace && let Some(tr) = traces.get_mut("background-image") {
@@ -1267,6 +1271,7 @@ pub(crate) fn apply_content_normalization(
     if is_generated_pseudo {
         if style.props.content.is_none() {
             style.props.content = Some(Arc::from("none"));
+            style.props.content_val = super::computed::ContentVal::None;
             style.clear_text_override(StandardProperty::Content);
             if record_trace && let Some(tr) = traces.get_mut("content") {
                 tr.value = "none".to_owned();
@@ -1274,6 +1279,7 @@ pub(crate) fn apply_content_normalization(
         }
     } else if style.props.content.as_deref() == Some("none") {
         style.props.content = None;
+        style.props.content_val = super::computed::ContentVal::Normal;
         style.clear_text_override(StandardProperty::Content);
         if record_trace && let Some(tr) = traces.get_mut("content") {
             tr.value = "normal".to_owned();

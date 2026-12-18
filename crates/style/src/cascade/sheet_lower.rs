@@ -1180,8 +1180,7 @@ impl LoweredStaged {
                 }
             })
             .collect();
-        let (deps, targets_descendants, descendant_has_container_queries) =
-            super::finalize_compiled_rules(&mut rules);
+        let meta = super::finalize_compiled_rules(&mut rules);
         let properties: Vec<CompiledPropertyRule> = self
             .staged_props
             .into_iter()
@@ -1207,9 +1206,11 @@ impl LoweredStaged {
                 layer_order: self.layers.layer_order,
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
                 theme_defaults: Arc::from([]),
-                deps,
-                targets_descendants,
-                descendant_has_container_queries,
+                deps: meta.deps,
+                targets_descendants: meta.targets_descendants,
+                descendant_has_container_queries: meta.descendant_has_container_queries,
+                pseudo_element_mask: meta.pseudo_element_mask,
+                descendant_pseudo_element_mask: meta.descendant_pseudo_element_mask,
             }),
         })
     }

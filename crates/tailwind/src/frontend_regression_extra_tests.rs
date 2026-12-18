@@ -79,6 +79,22 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
             "`{ok_s02}` should pass CURRENT in S02"
         );
     }
+    for ok_s03 in [
+        "skew-x-[10deg]",
+        "skew-y-[10deg]",
+        "skew-[10deg]",
+        "border-t",
+        "border-x",
+        "bg-none",
+        "divide-x",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s03, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_s03}` should pass CURRENT in S03: {e}"))
+                .is_some(),
+            "`{ok_s03}` should pass CURRENT in S03"
+        );
+    }
     for (cls, expected_step) in [
         ("pointer-events-none", "S04"),
         ("blur-[4px]", "S05"),
@@ -86,12 +102,6 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
         ("contrast-[125%]", "S05"),
         ("saturate-[150%]", "S05"),
         ("hue-rotate-[30deg]", "S05"),
-        ("skew-x-[10deg]", "S03"),
-        ("skew-y-[10deg]", "S03"),
-        ("skew-[10deg]", "S03"),
-        ("border-t", "S03"),
-        ("border-x", "S03"),
-        ("bg-none", "S03"),
     ] {
         let err = ds
             .compile_checked(cls, CapabilityMatrix::CURRENT)
@@ -107,14 +117,6 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
                 .is_some()
         );
     }
-    // `divide-x` 仍因 `--tw-divide-x-reverse` 延后至 S03；`divide-red-500` 经 `:where(& > :not(:last-child))`
-    // 施加均匀 `border-color`，随 S02 子项间距包装规则一并合法。
-    assert!(matches!(
-        ds.compile_checked("divide-x", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
     assert!(
         ds.compile_checked("divide-red-500", CapabilityMatrix::CURRENT)
             .unwrap()
@@ -626,7 +628,7 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
         ds.compile_checked("whitespace-pre", CapabilityMatrix::CURRENT)
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
+        CapabilityStatus::Deferred { step: "S08", .. }
     ));
 }
 
@@ -726,12 +728,11 @@ fn at_rule_injection_compound_and_grammar_regressions() {
             .unwrap()
             .is_some()
     );
-    assert!(matches!(
+    assert!(
         ds.compile_checked("line-clamp-2", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+            .expect("line-clamp-2 should pass CURRENT in S03")
+            .is_some()
+    );
     for bad_decl in [
         "transition-[color,initial]",
         "transition-[none,color]",
@@ -875,28 +876,29 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
             "`{ok_space}` should pass CURRENT in S02"
         );
     }
-    assert!(matches!(
-        ds.compile_checked("divide-x-reverse", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
-    for (deferred_tw, expected_step) in [
-        ("from-red-500", "S03"),
-        ("via-blue-500", "S03"),
-        ("to-green-500", "S03"),
-        ("shadow-red-500", "S03"),
-        ("inset-shadow-red-500", "S03"),
-        ("text-shadow-red-500", "S03"),
-        ("ring-red-500", "S03"),
-        ("ring-inset", "S03"),
-        ("ring-offset-2", "S03"),
-        ("ring-offset-[2px]", "S03"),
-        ("ring-offset-white", "S03"),
-        ("[--tw-divide-x-reverse:1]", "S03"),
-        ("snap-mandatory", "S06"),
-        ("snap-proximity", "S06"),
+    for ok_s03_tw in [
+        "divide-x-reverse",
+        "from-red-500",
+        "via-blue-500",
+        "to-green-500",
+        "shadow-red-500",
+        "inset-shadow-red-500",
+        "text-shadow-red-500",
+        "ring-red-500",
+        "ring-inset",
+        "ring-offset-2",
+        "ring-offset-[2px]",
+        "ring-offset-white",
+        "[--tw-divide-x-reverse:1]",
     ] {
+        assert!(
+            ds.compile_checked(ok_s03_tw, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_s03_tw}` should pass CURRENT in S03: {e}"))
+                .is_some(),
+            "`{ok_s03_tw}` should pass CURRENT in S03"
+        );
+    }
+    for (deferred_tw, expected_step) in [("snap-mandatory", "S06"), ("snap-proximity", "S06")] {
         let err = ds
             .compile_checked(deferred_tw, CapabilityMatrix::CURRENT)
             .expect_err(&format!("`{deferred_tw}` must be deferred in S01"));

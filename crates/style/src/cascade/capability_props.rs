@@ -420,22 +420,17 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::Transition
         | P::TransitionProperty
         | P::TransitionDuration
-        | P::TransitionTimingFunction => CapabilityStatus::Supported,
-
-        // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
-        P::BorderStartStartRadius
+        | P::TransitionTimingFunction
+        // S03：逐角/椭圆圆角、逐边边框颜色/样式/简写、渐变与多层背景、2D 变换原点/参考盒、伪元素内容与绘制排版扩展
+        | P::BorderStartStartRadius
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
         | P::BorderEndStartRadius
         | P::BorderTopLeftRadius
         | P::BorderTopRightRadius
         | P::BorderBottomRightRadius
-        | P::BorderBottomLeftRadius => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "per-corner border radii land in step S03",
-            suggestion: Some("use uniform `border-radius` in S01"),
-        },
-        P::BorderInline
+        | P::BorderBottomLeftRadius
+        | P::BorderInline
         | P::BorderBlock
         | P::BorderInlineStart
         | P::BorderInlineEnd
@@ -464,19 +459,9 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::BorderTopStyle
         | P::BorderRightStyle
         | P::BorderBottomStyle
-        | P::BorderLeftStyle => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "per-side border colors and styles land in step S03",
-            suggestion: Some(
-                "use uniform `border-color`/`border-style` with per-side `border-*-width` in S01",
-            ),
-        },
-        P::Content => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "generated content (`content` / `::before` / `::after`) lands in step S03",
-            suggestion: Some("render an explicit child element in S01"),
-        },
-        P::BackgroundImage
+        | P::BorderLeftStyle
+        | P::Content
+        | P::BackgroundImage
         | P::BackgroundSize
         | P::BackgroundClip
         | P::BackgroundPosition
@@ -488,51 +473,29 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::TransformBox
         | P::Fill
         | P::Stroke
-        | P::ImageRendering => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "gradients, background image layers, and paint primitives land in step S03",
-            suggestion: None,
-        },
-        P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
-            CapabilityStatus::Unsupported {
-                reason: "3D transforms and perspective are outside ZenUI's 2D desktop rendering model",
-                suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`) instead",
-            }
-        }
-        P::TextIndent
-        | P::WordSpacing
-        | P::Font
-        | P::FontFeatureSettings
-        | P::FontVariationSettings
+        | P::ImageRendering
         | P::FontStyle
         | P::FontStretch
-        | P::FontVariantCaps
         | P::FontVariantNumeric
-        | P::TextTransform
         | P::TextShadow
         | P::TextDecorationColor
         | P::TextDecorationStyle
         | P::TextDecorationThickness
         | P::TextUnderlineOffset
-        | P::Hyphens
-        | P::WebkitHyphens
-        | P::WhiteSpaceCollapse
-        | P::TabSize
-        | P::WebkitFontSmoothing
-        | P::MozOsxFontSmoothing
         | P::WebkitLineClamp
         | P::WebkitBoxOrient
-        | P::UserSelect
-        | P::WebkitUserSelect
         | P::CaretColor
         | P::AccentColor
-        | P::ForcedColorAdjust => CapabilityStatus::Deferred {
-            step: "S03",
-            reason: "extended typography, forced-colors painting, and text-input styling land in step S03",
-            suggestion: None,
-        },
+        | P::ForcedColorAdjust => CapabilityStatus::Supported,
 
-        // S04：绘制组、层叠上下文、clip-path 与逐节点命中测试
+        P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
+            CapabilityStatus::Unsupported {
+                reason: "3D transforms and perspective are outside ZenUI's 2D desktop rendering model",
+                suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead",
+            }
+        }
+
+        // S04：绘制组、层叠上下文、clip-path 与逐节点命中/选中交互
         P::Isolation | P::ClipPath => CapabilityStatus::Deferred {
             step: "S04",
             reason: "paint groups, stacking isolation, and `clip-path` land in step S04",
@@ -541,6 +504,11 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         P::PointerEvents => CapabilityStatus::Deferred {
             step: "S04",
             reason: "per-element inherited `pointer-events` hit-testing lands in step S04",
+            suggestion: None,
+        },
+        P::UserSelect | P::WebkitUserSelect => CapabilityStatus::Deferred {
+            step: "S04",
+            reason: "selection interaction policy (`user-select`) lands with hit-testing in step S04",
             suggestion: None,
         },
 
@@ -607,11 +575,28 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
             suggestion: None,
         },
 
-        // S08：文本引擎宽度搜索扩展
+        // S08：文本引擎宽度搜索与整形排版扩展
         P::TextWrapStyle => CapabilityStatus::Deferred {
             step: "S08",
             reason: "typographic line balancing (`text-wrap-style`) is scheduled for step S08",
             suggestion: Some("use `text-wrap: wrap` or `text-wrap: nowrap` until S08"),
+        },
+        P::TextIndent
+        | P::WordSpacing
+        | P::Font
+        | P::FontFeatureSettings
+        | P::FontVariationSettings
+        | P::FontVariantCaps
+        | P::TextTransform
+        | P::Hyphens
+        | P::WebkitHyphens
+        | P::WhiteSpaceCollapse
+        | P::TabSize
+        | P::WebkitFontSmoothing
+        | P::MozOsxFontSmoothing => CapabilityStatus::Deferred {
+            step: "S08",
+            reason: "text shaping, font feature/variation tables, and whitespace-collapse typography land in step S08",
+            suggestion: None,
         },
 
         // S09：vello mask 与 backdrop-filter 扩展

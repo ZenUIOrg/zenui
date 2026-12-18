@@ -12,12 +12,19 @@ pub(crate) use super::computed_ancestors::{
     AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, PropagationCarrier,
     ResolvedContainerEntry,
 };
+pub use super::computed_bg::{
+    BackgroundImageLayer, BackgroundLayers, BackgroundRepeatAxis, BackgroundRepeatLayer,
+    BackgroundSizeLayer, GradientColorInterpolation, GradientColorSpace, GradientHueDirection,
+    GradientStopItem, GradientStopPos, LinearGradientDirection, RadialExtent, RadialShape,
+    RadialSize,
+};
 pub use super::computed_enums::*;
 pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};
 pub use super::computed_typed::{
-    BuiltinAnimationVal, GridLineNameList, GridLineNames, GridLinePlacement, GridRepeatCount,
-    GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize,
-    ObjectPositionVal, Transform2dOp, TransitionEasing, TransitionPropertyMask,
+    BuiltinAnimationVal, ContentVal, GridLineNameList, GridLineNames, GridLinePlacement,
+    GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry,
+    GridTrackSize, ObjectPositionVal, Transform2dOp, TransformBoxVal, TransitionEasing,
+    TransitionPropertyMask,
 };
 use super::facts::Environment;
 use super::property::{CustomPropId, StandardProperty};
@@ -317,6 +324,8 @@ pub struct PaintStyle {
     pub object_position: Option<Arc<str>>,
     /// `object-position` 的类型化二维偏移（默认 `50% 50%`，供渲染器直接读取，零字符串解析）。
     pub object_position_val: ObjectPositionVal,
+    /// 稀疏多图层背景渲染规格（渐变图层、非默认 `background-size` 或多图层背景属性）。
+    pub(crate) bg_layers: Option<Arc<BackgroundLayers>>,
 }
 
 impl Default for PaintStyle {
@@ -351,6 +360,7 @@ impl Default for PaintStyle {
             object_fit: ObjectFitVal::Fill,
             object_position: None,
             object_position_val: ObjectPositionVal::CENTER,
+            bg_layers: None,
         }
     }
 }
@@ -409,6 +419,8 @@ pub struct Effects {
     pub transform_ops: Option<Arc<[Transform2dOp]>>,
     /// `transform-origin`
     pub transform_origin: Option<(LengthPercentage, LengthPercentage)>,
+    /// `transform-box`（CSS 初始值 `view-box`）
+    pub transform_box: TransformBoxVal,
     /// `translate`（独立个体变换）
     pub translate: Option<(LengthPercentage, LengthPercentage)>,
     /// `scale`（独立个体缩放）
@@ -502,6 +514,8 @@ pub struct NodeProps {
     pub list_style_position: ListStylePositionVal,
     /// `content`（供伪元素使用）
     pub content: Option<Arc<str>>,
+    /// `content` 的类型化值（已解引号与转义，零渲染期字符串解析）
+    pub content_val: ContentVal,
     /// `forced-color-adjust`（继承）
     pub forced_color_adjust: ForcedColorAdjust,
     /// `color-scheme`（继承）
@@ -538,6 +552,7 @@ impl Default for NodeProps {
             list_style_type: None,
             list_style_position: ListStylePositionVal::Outside,
             content: None,
+            content_val: ContentVal::Normal,
             forced_color_adjust: ForcedColorAdjust::Auto,
             color_scheme: None,
             image_rendering: ImageRenderingVal::Auto,

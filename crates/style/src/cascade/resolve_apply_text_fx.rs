@@ -25,15 +25,15 @@ use super::resolve_apply_bg::{
     eval_non_neg_len_or_auto, eval_zoom,
 };
 use super::resolve_apply_eval::{
-    eval_animation_iteration_count, eval_background_attachment_list, eval_background_box_list,
-    eval_background_image, eval_background_repeat_list, eval_bg_position_axis,
-    eval_blend_mode_list, eval_border_style, eval_border_width, eval_content_value, eval_font_size,
-    eval_font_style, eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height,
-    eval_lp, eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale,
-    eval_scroll_snap_type, eval_single_image_fn, eval_text_decoration_line, eval_time_seconds,
-    eval_transform_origin, eval_transform_text, eval_translate, format_animation_name,
-    format_font_family, format_transition_property, format_value_with_lengths, format_will_change,
-    set_eff_opt, set_eff_str, set_eff_val,
+    eval_animation_iteration_count, eval_background_attachment_list, eval_background_image,
+    eval_background_repeat_list, eval_blend_mode_list, eval_border_style, eval_border_width,
+    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
+    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
+    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
+    eval_single_image_fn, eval_text_decoration_line, eval_time_seconds, eval_transform_origin,
+    eval_transform_text, eval_translate, format_animation_name, format_font_family,
+    format_transition_property, format_value_with_lengths, format_will_change, set_eff_opt,
+    set_eff_str, set_eff_val,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
@@ -632,52 +632,23 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
-        P::BackgroundImage => {
-            let Some((img, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
+        P::BackgroundImage
+        | P::BackgroundPositionX
+        | P::BackgroundPositionY
+        | P::BackgroundRepeat
+        | P::BackgroundOrigin
+        | P::BackgroundClip
+        | P::BackgroundSize => {
+            let Some(txt) = super::computed_bg::apply_background_layer_prop(
+                prop,
+                value,
+                style,
+                calc_ctx,
+                color_ctx,
+                current_color_template,
+            ) else {
                 return Ok(None);
             };
-            *current_color_template = tmpl;
-            style.paint.background_image = img;
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundPositionX | P::BackgroundPositionY => {
-            let Some((lp, txt)) =
-                eval_bg_position_axis(value, calc_ctx, prop == P::BackgroundPositionX)
-            else {
-                return Ok(None);
-            };
-            if prop == P::BackgroundPositionX {
-                style.paint.background_position_x = lp;
-            } else {
-                style.paint.background_position_y = lp;
-            }
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundRepeat => {
-            let Some((rep, txt)) = eval_background_repeat_list(value) else {
-                return Ok(None);
-            };
-            style.paint.background_repeat = rep;
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundOrigin | P::BackgroundClip => {
-            let Some((v, txt)) = eval_background_box_list(value, prop == P::BackgroundClip) else {
-                return Ok(None);
-            };
-            if prop == P::BackgroundOrigin {
-                style.paint.background_origin = v;
-            } else {
-                style.paint.background_clip = v;
-            }
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -703,16 +674,6 @@ pub(crate) fn apply_typography_and_effects(
             } else {
                 set_eff_val(style, v, |e, x| e.mix_blend_mode = x);
             }
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundSize => {
-            let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
-                return Ok(None);
-            };
-            style.paint.background_size = (txt != "auto").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -771,6 +732,19 @@ pub(crate) fn apply_typography_and_effects(
             AppliedOutcome {
                 color: None,
                 css_text: txt,
+            }
+        }
+        P::TransformBox => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let Some(tb) = super::computed::TransformBoxVal::from_css(s) else {
+                return Ok(None);
+            };
+            set_eff_val(style, tb, |e, x| e.transform_box = x);
+            AppliedOutcome {
+                color: None,
+                css_text: tb.as_css_str().to_owned(),
             }
         }
         P::Filter | P::BackdropFilter => {
@@ -1113,11 +1087,12 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Content => {
-            let Some((txt, tmpl)) = eval_content_value(value, calc_ctx, color_ctx) else {
+            let Some((txt, typed, tmpl)) = eval_content_value(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
             *current_color_template = tmpl;
             style.props.content = (txt != "normal").then(|| Arc::from(txt.as_str()));
+            style.props.content_val = typed;
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1473,7 +1448,6 @@ pub(crate) fn apply_typography_and_effects(
         | P::ScrollBehavior
         | P::ScrollSnapStop
         | P::TableLayout
-        | P::TransformBox
         | P::TransformStyle
         | P::TransitionBehavior
         | P::WebkitBoxOrient => {

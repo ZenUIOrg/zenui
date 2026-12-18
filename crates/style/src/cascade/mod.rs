@@ -29,12 +29,14 @@ mod capability_motion;
 mod capability_paint;
 mod capability_props;
 mod capability_resolve;
+mod capability_s03;
 mod capability_values;
 mod capability_values_sizing;
 mod color_eval;
 mod color_spaces;
 pub mod computed;
 mod computed_ancestors;
+mod computed_bg;
 mod computed_enums;
 mod computed_extras;
 mod computed_typed;
@@ -89,20 +91,23 @@ mod written;
 
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use computed::{
-    AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal,
-    BlendModeVal, BorderStyleVal, BoxShadowLayer, BoxSizingVal, BuiltinAnimationVal, ClearVal,
-    ComputedLineHeight, ComputedStyle, ContainerTypeVal, CursorVal, CustomPropValue, CustomProps,
-    DisplayVal, Effects, FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal,
-    FontVariantCapsVal, FontVariantNumericFlags, GridAutoFlowVal, GridLineNameList, GridLineNames,
-    GridLinePlacement, GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal,
-    GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal, ImageRenderingVal,
-    Inherited, IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps, ObjectFitVal,
-    ObjectPositionVal, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal,
-    PositionVal, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal,
-    TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal,
-    TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, Transform2dOp,
-    TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
-    WordBreakVal, ZIndexVal,
+    AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundImageLayer,
+    BackgroundLayers, BackgroundRepeatAxis, BackgroundRepeatLayer, BackgroundRepeatVal,
+    BackgroundSizeLayer, BlendModeVal, BorderStyleVal, BoxShadowLayer, BoxSizingVal,
+    BuiltinAnimationVal, ClearVal, ComputedLineHeight, ComputedStyle, ContainerTypeVal, ContentVal,
+    CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects, FlexDirectionVal, FlexWrapVal,
+    FloatVal, FontSmoothingVal, FontStyleVal, FontVariantCapsVal, FontVariantNumericFlags,
+    GradientColorInterpolation, GradientColorSpace, GradientHueDirection, GradientStopItem,
+    GradientStopPos, GridAutoFlowVal, GridLineNameList, GridLineNames, GridLinePlacement,
+    GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry,
+    GridTrackSize, GridTracks, HyphensVal, ImageRenderingVal, Inherited, IsolationVal, LayoutStyle,
+    LinearGradientDirection, ListStylePositionVal, NodeProps, ObjectFitVal, ObjectPositionVal,
+    OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal, PositionVal,
+    RadialExtent, RadialShape, RadialSize, RegisteredProps, ResizeVal, ScrollbarWidthVal,
+    SpacingVal, TabSizeVal, TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal,
+    TextOverflowVal, TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal,
+    TextWrapStyleVal, Transform2dOp, TransformBoxVal, TransitionEasing, TransitionPropertyMask,
+    UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal,
 };
 pub use deps::{MatchDepRecorder, RelationDeps};
 pub use facts::{
@@ -135,7 +140,7 @@ pub use types::{
     ForcedColorsPref, GapVal, GenericFontFamily, HoverPref, LengthPercentage,
     LengthPercentageOrAuto, MAX_CSS_PX_VALUE, MAX_INTERNED_FONT_FAMILIES,
     MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
-    ReducedMotionPref, SizeValue,
+    PseudoElementMask, ReducedMotionPref, SizeValue,
 };
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
@@ -1468,6 +1473,8 @@ mod resolve_var_attr_syntax_tests;
 mod resolve_vendor_scheme_canon_tests;
 #[cfg(test)]
 mod s02_vocabulary_tests;
+#[cfg(test)]
+mod s03_paint_ir_tests;
 #[cfg(test)]
 mod sheet_descendant_tests;
 #[cfg(test)]

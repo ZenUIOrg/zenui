@@ -847,10 +847,9 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
     // 1. Deferred/Unsupported `var()` and `attr()` declarations never short-circuit under CURRENT.
     for (decl_css, expected_step) in [
         ("all: var(--a, unset)", Some("S07")),
-        ("border-top-color: var(--missing)", Some("S03")),
-        ("border-top-left-radius: var(--missing)", Some("S03")),
-        ("border-top: var(--b, 1px solid blue)", Some("S03")),
-        ("font: var(--f, 12px sans-serif)", Some("S03")),
+        ("user-select: var(--u, none)", Some("S04")),
+        ("font: var(--f, 12px sans-serif)", Some("S08")),
+        ("text-indent: var(--i, 10px)", Some("S08")),
         ("isolation: var(--i, isolate)", Some("S04")),
         ("filter: var(--fl, blur(4px))", Some("S05")),
         (
@@ -958,7 +957,8 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
             "@supports font-tech(color-colrv1) { view { color: red; } }",
             None,
         ),
-        ("view::before { color: red; }", Some("S03")),
+        ("view::first-line { color: red; }", None),
+        ("view::marker { color: red; }", None),
         ("view:visited { color: red; }", None),
         ("div { color: red; }", None),
         ("*|view:lang(en) { color: red; }", None),
@@ -1033,13 +1033,13 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
     .expect("valid dead @supports branch must be skipped cleanly");
     assert_eq!(dead_tr.computed_value("color"), "rgb(1, 2, 3)");
 
-    // 4. Legacy typed `Property::LineClamp` never silently drops under CURRENT (returns explicit Deferred S03),
-    //    while `Property::Animation(Spin)` continues to pass under CURRENT and `LineClamp` works in FULL_CASCADE.
+    // 4. Legacy typed `Property::LineClamp` resolves under both CURRENT (S03) and FULL_CASCADE,
+    //    and `Property::Animation(Spin)` continues to pass under CURRENT.
     let clamp_inline = [super::InlineDecl::new(
         crate::Property::LineClamp,
         crate::StyleValue::LineClamp(3),
     )];
-    let clamp_err = Resolve::resolve_layers_with_trace(
+    let clamp_cur = Resolve::resolve_layers_with_trace(
         &StyleLayers {
             inline: &clamp_inline,
             ..StyleLayers::EMPTY
@@ -1049,14 +1049,8 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         None,
         &env,
     )
-    .expect_err("legacy Property::LineClamp must not silently drop under CURRENT");
-    assert!(matches!(
-        clamp_err,
-        ResolveError::Capability(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S03", .. },
-            ..
-        })
-    ));
+    .expect("legacy Property::LineClamp resolves under CURRENT in S03");
+    assert_eq!(clamp_cur.style.text.line_clamp, 3);
     let full_env = Environment::full_cascade();
     let clamp_full = Resolve::resolve_layers_with_trace(
         &StyleLayers {

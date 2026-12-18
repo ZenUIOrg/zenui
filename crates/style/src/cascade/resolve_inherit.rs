@@ -722,22 +722,72 @@ pub(crate) fn copy_property_from_parent(
                 ),
             );
         }
-        P::BackgroundImage => style.paint.background_image = parent.paint.background_image.clone(),
+        P::BackgroundImage => {
+            style.paint.background_image = parent.paint.background_image.clone();
+            let imgs = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.images.clone());
+            style.paint.set_bg_layer(imgs, |b, v| b.images = v);
+        }
         P::BackgroundSize => {
             style.paint.background_size = parent
                 .layer_inherit_seed(P::BackgroundSize)
                 .map(|seed| (seed.as_ref() != "auto").then(|| Arc::clone(seed)))
                 .unwrap_or_else(|| parent.paint.background_size.clone());
+            let sizes = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.sizes.clone());
+            style.paint.set_bg_layer(sizes, |b, v| b.sizes = v);
         }
         P::BackgroundPositionX => {
-            style.paint.background_position_x = parent.paint.background_position_x
+            style.paint.background_position_x = parent.paint.background_position_x;
+            let xs = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.positions_x.clone());
+            style.paint.set_bg_layer(xs, |b, v| b.positions_x = v);
         }
         P::BackgroundPositionY => {
-            style.paint.background_position_y = parent.paint.background_position_y
+            style.paint.background_position_y = parent.paint.background_position_y;
+            let ys = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.positions_y.clone());
+            style.paint.set_bg_layer(ys, |b, v| b.positions_y = v);
         }
-        P::BackgroundRepeat => style.paint.background_repeat = parent.paint.background_repeat,
-        P::BackgroundOrigin => style.paint.background_origin = parent.paint.background_origin,
-        P::BackgroundClip => style.paint.background_clip = parent.paint.background_clip,
+        P::BackgroundRepeat => {
+            style.paint.background_repeat = parent.paint.background_repeat;
+            let reps = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.repeats.clone());
+            style.paint.set_bg_layer(reps, |b, v| b.repeats = v);
+        }
+        P::BackgroundOrigin => {
+            style.paint.background_origin = parent.paint.background_origin;
+            let orig = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.origins.clone());
+            style.paint.set_bg_layer(orig, |b, v| b.origins = v);
+        }
+        P::BackgroundClip => {
+            style.paint.background_clip = parent.paint.background_clip;
+            let clips = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.clips.clone());
+            style.paint.set_bg_layer(clips, |b, v| b.clips = v);
+        }
         P::BackgroundAttachment => {
             style.paint.background_attachment = parent.paint.background_attachment
         }
@@ -935,6 +985,12 @@ pub(crate) fn copy_property_from_parent(
             |e| e.transform_origin,
             |e, v| e.transform_origin = v,
         ),
+        P::TransformBox => copy_eff_val(
+            style,
+            parent,
+            |e| e.transform_box,
+            |e, v| e.transform_box = v,
+        ),
         P::Translate => copy_eff_opt(style, parent, |e| e.translate, |e, v| e.translate = v),
         P::Scale => copy_eff_opt(style, parent, |e| e.scale, |e, v| e.scale = v),
         P::Rotate => copy_eff_opt(style, parent, |e| e.rotate, |e, v| e.rotate = v),
@@ -1116,7 +1172,10 @@ pub(crate) fn copy_property_from_parent(
         P::ScrollSnapAlign => {
             style.props.scroll_snap_align = parent.props.scroll_snap_align.clone()
         }
-        P::Content => style.props.content = parent.props.content.clone(),
+        P::Content => {
+            style.props.content = parent.props.content.clone();
+            style.props.content_val = parent.props.content_val.clone();
+        }
         P::ScrollbarWidth => style.props.scrollbar_width = parent.props.scrollbar_width,
         P::ContainerType => style.props.container_type = parent.props.container_type,
         P::ContainerName => style.props.container_name = parent.props.container_name.clone(),
@@ -1291,7 +1350,6 @@ pub(crate) fn copy_property_from_parent(
         | P::Perspective
         | P::PerspectiveOrigin
         | P::TransformStyle
-        | P::TransformBox
         | P::BackfaceVisibility
         | P::BackgroundPosition
         | P::MaskImage

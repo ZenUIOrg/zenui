@@ -202,11 +202,7 @@ impl CapabilityMatrix {
             PseudoElement::Before
             | PseudoElement::After
             | PseudoElement::Placeholder
-            | PseudoElement::Selection => CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "pseudo-element boxes and painting are scheduled for step S03",
-                suggestion: Some("render an explicit child element until S03 lands"),
-            },
+            | PseudoElement::Selection => CapabilityStatus::Supported,
             PseudoElement::Other(_) | PseudoElement::Slotted(_) | PseudoElement::Chained(_, _) => {
                 CapabilityStatus::Unsupported {
                     reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
@@ -724,7 +720,7 @@ impl CapabilityMatrix {
             ));
         }
         for sel in &list.selectors {
-            self.check_complex_selector(sel, mode, false, false)?;
+            self.check_complex_selector(sel, mode, false, false, true)?;
         }
         Ok(())
     }
@@ -735,10 +731,25 @@ impl CapabilityMatrix {
         mode: SelectorCheckMode,
         in_has: bool,
         in_not: bool,
+        allow_subject_pe: bool,
     ) -> Result<(), CapabilityError> {
-        self.check_compound_selector(&sel.head, mode, in_has, in_not)?;
-        for (_, compound) in &sel.tail {
-            self.check_compound_selector(compound, mode, in_has, in_not)?;
+        let head_is_subject = sel.tail.is_empty();
+        self.check_compound_selector(
+            &sel.head,
+            mode,
+            in_has,
+            in_not,
+            allow_subject_pe && head_is_subject,
+        )?;
+        let last_idx = sel.tail.len().saturating_sub(1);
+        for (idx, (_, compound)) in sel.tail.iter().enumerate() {
+            self.check_compound_selector(
+                compound,
+                mode,
+                in_has,
+                in_not,
+                allow_subject_pe && idx == last_idx,
+            )?;
         }
         Ok(())
     }
@@ -749,6 +760,7 @@ impl CapabilityMatrix {
         mode: SelectorCheckMode,
         in_has: bool,
         in_not: bool,
+        allow_pseudo_element: bool,
     ) -> Result<(), CapabilityError> {
         if let Some(el) = &compound.element {
             match el {
@@ -779,18 +791,27 @@ impl CapabilityMatrix {
             }
         }
         if let Some(pe) = &compound.pseudo_element {
+            let name = match pe {
+                PseudoElement::Before => "::before".to_owned(),
+                PseudoElement::After => "::after".to_owned(),
+                PseudoElement::Placeholder => "::placeholder".to_owned(),
+                PseudoElement::Selection => "::selection".to_owned(),
+                PseudoElement::Other(other) => format!("::{other}"),
+                PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
+                PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
+            };
             let status = self.pseudo_element_status(pe);
             if !status.is_supported() {
-                let name = match pe {
-                    PseudoElement::Before => "::before".to_owned(),
-                    PseudoElement::After => "::after".to_owned(),
-                    PseudoElement::Placeholder => "::placeholder".to_owned(),
-                    PseudoElement::Selection => "::selection".to_owned(),
-                    PseudoElement::Other(other) => format!("::{other}"),
-                    PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
-                    PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
-                };
                 return Err(CapabilityError::new(name, status));
+            }
+            if !allow_pseudo_element {
+                return Err(CapabilityError::new(
+                    name,
+                    CapabilityStatus::Unsupported {
+                        reason: "pseudo-elements are only allowed on the rightmost top-level subject compound (not inside `:is()`/`:where()`/`:not()`/`:has()` or non-subject compounds)",
+                        suggestion: "place `::before`, `::after`, `::placeholder`, or `::selection` on the final selector subject",
+                    },
+                ));
             }
         }
         for simple in &compound.simples {
@@ -847,7 +868,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(inner, mode, in_has, true)?;
+                            self.check_complex_selector(inner, mode, in_has, true, false)?;
                         }
                     }
                     PseudoClass::Is(list) | PseudoClass::Where(list) => {
@@ -881,7 +902,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(inner, mode, in_has, in_not)?;
+                            self.check_complex_selector(inner, mode, in_has, in_not, false)?;
                         }
                     }
                     PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
@@ -933,7 +954,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(&rel.selector, mode, true, in_not)?;
+                            self.check_complex_selector(&rel.selector, mode, true, in_not, false)?;
                         }
                     }
                     PseudoClass::Visited
