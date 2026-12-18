@@ -2,7 +2,7 @@
 //! 与 `matches_descendant_container_query` 之间共享单源边界）。
 //!
 //! 常规单分支与全同规则不产生任何额外堆分配（`CompiledRule::descendant_filter == None`）；
-//! 仅当规则同时混合后代分支与非后代分支（包括顶层逗号列表及 `FULL_CASCADE` 内嵌
+//! 仅当规则同时混合后代分支与非后代分支（包括顶层逗号列表及 lowered / `FULL_CASCADE` 内嵌
 //! `:is(...)`/`:where(...)`/`:nth-child(... of ...)`）时，才在编译期一次性构造有界剪枝视图，
 //! 并保留原始顶层分支的 W3C CSS Selectors 4 特异性。
 
@@ -79,11 +79,13 @@ fn compound_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) 
                 is_desc |= h_desc;
                 is_anchor |= h_anchor;
             }
-            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
-                if label.is_some() && compound_reach(inner, label).1 =>
-            {
-                is_desc = true;
-                is_anchor = true;
+            // `:host-context(inner)` 先在宿主自身（`cur = node_id`）再沿祖先链匹配 `inner`：
+            // 仅当 `inner` 自身已约束为严格后代（如 `:is(.cls > .x)`）时才构成严格后代，否则仅能保证锚点可达
+            // （从而 `:host-context(.cls) > view` 为严格后代，而 `:host-context(.cls)` / `:host-context(.cls) + view` 不是）。
+            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) if label.is_some() => {
+                let (i_desc, i_anchor) = compound_reach(inner, label);
+                is_desc |= i_desc;
+                is_anchor |= i_anchor;
             }
             _ => {}
         }
@@ -139,11 +141,10 @@ fn compound_always_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool,
                 must_desc |= h_desc;
                 must_anchor |= h_anchor;
             }
-            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
-                if label.is_some() && compound_always_reach(inner, label).1 =>
-            {
-                must_desc = true;
-                must_anchor = true;
+            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) if label.is_some() => {
+                let (i_desc, i_anchor) = compound_always_reach(inner, label);
+                must_desc |= i_desc;
+                must_anchor |= i_anchor;
             }
             _ => {}
         }
@@ -184,15 +185,19 @@ fn satisfies(pair: (bool, bool), need_desc: bool, need_anchor: bool) -> bool {
     (!need_desc || pair.0) && (!need_anchor || pair.1)
 }
 
-fn push_with_fanout_budget<T>(out: &mut Vec<T>, item: T, extra_budget: &mut usize) -> bool {
-    if !out.is_empty() {
-        if *extra_budget == 0 {
-            return false;
-        }
-        *extra_budget -= 1;
+/// 若 `out` 已有输出项，预留 1 份额外扇出配额；预算耗尽返回 `None`。
+///
+/// 先预留再递归可避免父子两层对同一扇出分支重复扣费，也避免 `extra_budget == 1` 时子层构造后被父层丢弃。
+/// 若递归未产出任何分支，调用方负责归还预留的 1 份配额。
+fn reserve_fanout_slot<T>(out: &[T], extra_budget: &mut usize) -> Option<bool> {
+    if out.is_empty() {
+        return Some(false);
     }
-    out.push(item);
-    true
+    if *extra_budget == 0 {
+        return None;
+    }
+    *extra_budget -= 1;
+    Some(true)
 }
 
 /// 将复合选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复合选择器。
@@ -214,11 +219,11 @@ fn prune_compound_for_need(
     }
     let mut out = Vec::new();
     for (idx, simple) in comp.simples.iter().enumerate() {
-        if !out.is_empty() && *extra_budget == 0 {
-            break;
-        }
         match simple {
             SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) => {
+                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
+                    break;
+                };
                 let is_where = matches!(simple, SimpleSelector::PseudoClass(PseudoClass::Where(_)));
                 let mut pruned_branches = Vec::new();
                 for branch in inner {
@@ -226,21 +231,26 @@ fn prune_compound_for_need(
                         prune_complex_for_need(branch, label, need_desc, need_anchor, extra_budget);
                     pruned_branches.extend(sub);
                 }
-                if !pruned_branches.is_empty() {
+                if pruned_branches.is_empty() {
+                    if reserved {
+                        *extra_budget += 1;
+                    }
+                } else {
                     let mut cloned = comp.clone();
                     cloned.simples[idx] = SimpleSelector::PseudoClass(if is_where {
                         PseudoClass::Where(pruned_branches)
                     } else {
                         PseudoClass::Is(pruned_branches)
                     });
-                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
-                        break;
-                    }
+                    out.push(cloned);
                 }
             }
             SimpleSelector::PseudoClass(
                 PseudoClass::NthChildOf(_, inner) | PseudoClass::NthLastChildOf(_, inner),
             ) => {
+                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
+                    break;
+                };
                 // 不改写 `of S` 原参数（否则会改变 `An+B` 兄弟计数下标），改为在同复合选择器追加
                 // 零特异性 `:where(pruned_S)` 约束主体只命中后代分支。
                 let mut pruned_branches = Vec::new();
@@ -249,38 +259,55 @@ fn prune_compound_for_need(
                         prune_complex_for_need(branch, label, need_desc, need_anchor, extra_budget);
                     pruned_branches.extend(sub);
                 }
-                if !pruned_branches.is_empty() {
+                if pruned_branches.is_empty() {
+                    if reserved {
+                        *extra_budget += 1;
+                    }
+                } else {
                     let mut cloned = comp.clone();
                     cloned
                         .simples
                         .push(SimpleSelector::PseudoClass(PseudoClass::Where(
                             pruned_branches,
                         )));
-                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
-                        break;
-                    }
+                    out.push(cloned);
                 }
             }
             SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
+                    break;
+                };
                 let sub =
                     prune_compound_for_need(inner, label, need_desc, need_anchor, extra_budget);
-                for h in sub {
-                    let mut cloned = comp.clone();
-                    cloned.simples[idx] =
-                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(Box::new(h)));
-                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
-                        return out;
+                if sub.is_empty() {
+                    if reserved {
+                        *extra_budget += 1;
+                    }
+                } else {
+                    for h in sub {
+                        let mut cloned = comp.clone();
+                        cloned.simples[idx] =
+                            SimpleSelector::PseudoClass(PseudoClass::HostSelector(Box::new(h)));
+                        out.push(cloned);
                     }
                 }
             }
             SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) if label.is_some() => {
-                let sub = prune_compound_for_need(inner, label, false, true, extra_budget);
-                for h in sub {
-                    let mut cloned = comp.clone();
-                    cloned.simples[idx] =
-                        SimpleSelector::PseudoClass(PseudoClass::HostContext(Box::new(h)));
-                    if !push_with_fanout_budget(&mut out, cloned, extra_budget) {
-                        return out;
+                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
+                    break;
+                };
+                let sub =
+                    prune_compound_for_need(inner, label, need_desc, need_anchor, extra_budget);
+                if sub.is_empty() {
+                    if reserved {
+                        *extra_budget += 1;
+                    }
+                } else {
+                    for h in sub {
+                        let mut cloned = comp.clone();
+                        cloned.simples[idx] =
+                            SimpleSelector::PseudoClass(PseudoClass::HostContext(Box::new(h)));
+                        out.push(cloned);
                     }
                 }
             }
@@ -330,9 +357,9 @@ fn prune_complex_for_need(
         }
     };
     for pos in 0..len {
-        if !out.is_empty() && *extra_budget == 0 {
+        let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
             break;
-        }
+        };
         let (pos_need_desc, pos_need_anchor) = if pos + 1 < len {
             match complex.tail[pos].0 {
                 Combinator::Child | Combinator::Descendant => (false, true),
@@ -348,13 +375,13 @@ fn prune_complex_for_need(
             pos_need_anchor,
             extra_budget,
         );
-        for replacement in sub {
-            if !push_with_fanout_budget(
-                &mut out,
-                replace_compound_at(complex, pos, replacement),
-                extra_budget,
-            ) {
-                return out;
+        if sub.is_empty() {
+            if reserved {
+                *extra_budget += 1;
+            }
+        } else {
+            for replacement in sub {
+                out.push(replace_compound_at(complex, pos, replacement));
             }
         }
     }

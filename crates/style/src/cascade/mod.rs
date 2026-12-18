@@ -793,7 +793,8 @@ impl StyleSet {
     ///
     /// # Errors
     ///
-    /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
+    /// 按层顺序扫描并在首个命中 `@container` 规则的样式表处短路返回 `Ok(true)`；
+    /// 若在短路前遇到 `scope_css` 懒编译失败则返回 [`SheetParseError`]。
     pub fn try_matches_container_query(
         self,
         facts: &Facts,
@@ -1467,5 +1468,7 @@ mod resolve_var_attr_syntax_tests;
 mod resolve_vendor_scheme_canon_tests;
 #[cfg(test)]
 mod s02_vocabulary_tests;
+#[cfg(test)]
+mod sheet_descendant_tests;
 #[cfg(test)]
 mod tests;
