@@ -2650,7 +2650,9 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
     )
     .expect("rad_1px");
     let BuiltGradient::Layered {
-        base_grad, overlay, ..
+        base_paint,
+        overlay,
+        ..
     } = rad_1px
     else {
         panic!("expected BuiltGradient::Layered for 1px/5000px radial");
@@ -2665,6 +2667,9 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
         ),
         "radial 1px core overlay must be solid red"
     );
+    let OverlayPaint::Gradient(base_grad, _) = base_paint else {
+        panic!("expected radial outer base to be Gradient");
+    };
     let base_first = base_grad.stops[0].color.to_alpha_color::<Srgb>().components;
     assert!(
         base_first[2] > 0.99 && base_first[0] < 0.01,
@@ -2695,12 +2700,13 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
                 if matches!(
                     overlay.as_ref(),
                     LeadingOverlay::ConicWedge {
-                        paint: OverlayPaint::Gradient(_, _),
+                        wedge_paint: OverlayPaint::Gradient(_, _),
+                        left_paint: OverlayPaint::Gradient(_, _),
                         ..
                     }
                 )
         ),
-        "conic 0%..0.024%..100% on 8192x8192 must build LeadingOverlay::ConicWedge gradient"
+        "conic 0%..0.024%..100% on 8192x8192 must build 3-piece rotated LeadingOverlay::ConicWedge"
     );
 
     // Multi-scale radial (0.3px / 1500px / 500_000px) must cap r_split at 0.3px so inner core never crushes lut[0].
@@ -2771,5 +2777,330 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
             BuiltGradient::AdaptiveSubdiv(AdaptivePlan::FarRadial)
         ),
         "10.4px-curved hard-stop far radial must route to AdaptivePlan::FarRadial"
+    );
+}
+
+#[test]
+fn c18_tile_repeat_overlay_fan_narrow_radial_and_nyquist() {
+    use super::super::gradient_overlay::{LeadingOverlay, OverlayPaint};
+    use super::super::gradient_subdiv::AdaptivePlan;
+    use zenui_style::cascade::{
+        ColorRgba, FixedDeg, FixedPercent, FixedPx, GradientStopColor, GradientStopPos,
+        LengthPercentage, ObjectPositionVal,
+    };
+
+    let repeat_both = BackgroundRepeatLayer {
+        x: BackgroundRepeatAxis::Repeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+    let no_repeat = BackgroundRepeatLayer {
+        x: BackgroundRepeatAxis::NoRepeat,
+        y: BackgroundRepeatAxis::NoRepeat,
+    };
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let pct_stop = |rgba: [u8; 4], pct: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Percent(FixedPercent::from_f64_percent(
+            pct,
+        ))),
+    };
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+
+    // 1. Exact LUT-safe predicate: 300.5px 20%..80% keeps Extend::Repeat, while 2M px 100px band disables it.
+    let safe_300 = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            pct_stop([255, 0, 0, 255], 20.0),
+            pct_stop([0, 0, 255, 255], 80.0),
+        ],
+        KurboRect::new(0.0, 0.0, 300.5, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 800.0, 100.0)),
+    )
+    .expect("safe_300");
+    let BuiltGradient::Gradient {
+        linear_fast: Some(lf_300),
+        ..
+    } = safe_300
+    else {
+        panic!("expected LinearFastPath for 300.5px horizontal linear");
+    };
+    assert!(
+        lf_300
+            .tile_repeat_gradient
+            .as_deref()
+            .is_some_and(|(g, _)| g.extend == Extend::Repeat),
+        "300.5px 20%..80% tile must retain Extend::Repeat fast path"
+    );
+
+    let crushed_2m = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 100.0),
+            px_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(100.0, 0.0, 2_000_100.0, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 800.0, 100.0)),
+    )
+    .expect("crushed_2m");
+    let BuiltGradient::Gradient {
+        linear_fast: Some(lf_2m),
+        ..
+    } = crushed_2m
+    else {
+        panic!("expected LinearFastPath for 2M px horizontal linear");
+    };
+    assert!(
+        lf_2m.tile_repeat_gradient.is_none(),
+        "2M px tile with 100px band must disable Extend::Repeat LUT crush"
+    );
+
+    // 2. 3-piece rotated-Sweep ConicWedge: from 45deg, full [0..1] vs hi <= 0.5 Solid left_paint.
+    let cw_full = build_conic(
+        false,
+        FixedDeg::from_f64_deg(45.0),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            pct_stop([255, 0, 0, 255], 0.0),
+            pct_stop([0, 0, 255, 255], 0.024),
+            pct_stop([0, 255, 0, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 8192.0, 8192.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("cw_full");
+    let BuiltGradient::Layered {
+        base_paint: OverlayPaint::Gradient(br_grad, _),
+        overlay,
+        ..
+    } = cw_full
+    else {
+        panic!("expected Layered ConicWedge");
+    };
+    let LeadingOverlay::ConicWedge {
+        t_split,
+        left_paint: OverlayPaint::Gradient(bl_grad, _),
+        ..
+    } = overlay.as_ref()
+    else {
+        panic!("expected ConicWedge with Gradient left_paint for hi=1.0");
+    };
+    let GradientKind::Sweep(br_pos) = br_grad.kind else {
+        panic!("expected Sweep for B_R");
+    };
+    let GradientKind::Sweep(bl_pos) = bl_grad.kind else {
+        panic!("expected Sweep for B_L");
+    };
+    let expect_br = ((0.25 + *t_split) * 2.0 * PI) as f32;
+    let expect_bl = ((*t_split - 0.25) * 2.0 * PI) as f32;
+    assert!(
+        (br_pos.start_angle - expect_br).abs() < 1e-4
+            && (bl_pos.start_angle - expect_bl).abs() < 1e-4,
+        "rotated ConicWedge angles must match +-90deg shifts: br={} (exp {expect_br}), bl={} (exp {expect_bl})",
+        br_pos.start_angle,
+        bl_pos.start_angle
+    );
+
+    let cw_half = build_conic(
+        false,
+        FixedDeg::from_f64_deg(45.0),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            pct_stop([255, 0, 0, 255], 0.0),
+            pct_stop([0, 0, 255, 255], 0.01),
+            pct_stop([0, 255, 0, 255], 30.0),
+        ],
+        KurboRect::new(0.0, 0.0, 8192.0, 8192.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("cw_half");
+    assert!(
+        matches!(
+            cw_half,
+            BuiltGradient::Layered { overlay, .. }
+                if matches!(
+                    overlay.as_ref(),
+                    LeadingOverlay::ConicWedge {
+                        left_paint: OverlayPaint::Solid(c),
+                        ..
+                    } if c.components[1] > 0.99 && c.components[0] < 0.01
+                )
+        ),
+        "ConicWedge with hi <= 0.5 must emit Solid green left_paint"
+    );
+
+    // 3. Centered 4000x4000 repeating conic routes to RepeatingConicSweepFan (not native Sweep or planar BFS).
+    for (deg, expect_sectors) in [(0.36, 20u16), (0.1, 30u16)] {
+        let fan = build_conic(
+            true,
+            FixedDeg::ZERO,
+            ObjectPositionVal::CENTER,
+            GradientColorInterpolation::default(),
+            &[
+                deg_stop([255, 0, 0, 255], 0.0),
+                deg_stop([0, 0, 255, 255], deg),
+            ],
+            KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
+            no_repeat,
+            1.0,
+            PaintScale::IDENTITY,
+            None,
+        )
+        .expect("fan");
+        assert!(
+            matches!(
+                fan,
+                BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConicSweepFan { sectors })
+                    if sectors == expect_sectors
+            ),
+            "centered 4000x4000 {deg}deg repeating conic must route to RepeatingConicSweepFan(sectors={expect_sectors})"
+        );
+    }
+
+    // 4. Wide off-center (u_max - u_min >= 0.05) and seam-crossing non-repeating conics route to NonRepeatingConic.
+    let wide_nr = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-500.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(1000.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 134.98),
+            deg_stop([0, 0, 255, 255], 135.02),
+        ],
+        KurboRect::new(0.0, 0.0, 2400.0, 2400.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("wide_nr");
+    assert!(
+        matches!(
+            wide_nr,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
+        ),
+        "wide off-center 134.98..135.02deg conic must route to NonRepeatingConic"
+    );
+
+    let seam_nr = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(50.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(100_000.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 359.999),
+            deg_stop([0, 0, 255, 255], 360.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("seam_nr");
+    assert!(
+        matches!(
+            seam_nr,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
+        ),
+        "seam-crossing 359.999..360deg conic must route to NonRepeatingConic"
+    );
+
+    // 5. Centered narrow non-repeating radial (50px..5000.0001% on circle 1px) builds Layered RadialCore (NOT Solid!).
+    let narrow_rad = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(1.0)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 50.0),
+            pct_stop([0, 0, 255, 255], 5000.0001),
+        ],
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("narrow_rad");
+    assert!(
+        matches!(
+            narrow_rad,
+            BuiltGradient::Layered {
+                base_paint: OverlayPaint::Solid(outer),
+                overlay,
+                ..
+            } if outer.components[2] > 0.99
+                && matches!(
+                    overlay.as_ref(),
+                    LeadingOverlay::RadialCore {
+                        r_split,
+                        paint: OverlayPaint::Solid(inner),
+                        ..
+                    } if (*r_split - 50.0).abs() < 0.01 && inner.components[0] > 0.99
+                )
+        ),
+        "centered narrow non-repeating radial must build Layered Solid/RadialCore instead of Solid"
+    );
+
+    // 6. Far-center elliptical repeating radial minor-axis Nyquist folds to Solid.
+    let far_minor_nyq = build_radial(
+        true,
+        RadialShape::Ellipse,
+        RadialSize::EllipseRadii(
+            LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+            LengthPercentage::Px(FixedPx::from_f64_px(0.1)),
+        ),
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(50.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(-30_000_000.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 200.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("far_minor_nyq");
+    assert!(
+        matches!(far_minor_nyq, BuiltGradient::Solid(_)),
+        "far elliptical repeating radial with 0.2px minor-axis physical period must fold to Solid"
     );
 }

@@ -702,3 +702,131 @@ fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback(
         );
     }
 }
+
+#[test]
+fn c18_exact_hint_curve_1e6_and_hint_feature_span() {
+    use super::super::PaintScale;
+    use super::super::gradient_subdiv::{far_radial_sagitta_ok, min_feature_span_in_range};
+
+    // 1. Near-zero hint 1e-6 (0.0001%) follows exact CSS curve x^(ln(0.5)/ln(1e-6)), NOT degenerate 1.0!
+    let u_10 = eval_hint_progress(0.1, Some(1e-6));
+    let expect_10 = 0.1_f64.powf((0.5_f64).ln() / (1e-6_f64).ln());
+    assert!(
+        (u_10 - expect_10).abs() < 1e-12 && (u_10 - 0.8908987).abs() < 1e-4,
+        "h=1e-6 at x=0.1 must evaluate to ~0.8909 (not 1.0), got {u_10}"
+    );
+    assert_eq!(eval_hint_progress(0.1, Some(0.0)), 1.0);
+    assert_eq!(eval_hint_progress(0.9, Some(1.0)), 0.0);
+
+    // 2. Materialized steep hints (h = 1e-6 and h = 1 - 1e-6) stay within 2.5/255 across [0.001..0.999].
+    let red = srgb(1.0, 0.0, 0.0);
+    let blue = srgb(0.0, 0.0, 1.0);
+    for h in [1e-6_f64, 1.0 - 1e-6_f64] {
+        let entries = [
+            ResolvedEntry {
+                pos: 0.0,
+                color: red,
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: 1.0,
+                color: blue,
+                hint_before: Some(h),
+            },
+        ];
+        let (stops, _, _) = materialize_stops_for_range(
+            &entries,
+            0.0,
+            1.0,
+            ColorSpaceTag::Srgb,
+            HueDirection::Shorter,
+            false,
+            false,
+        );
+        let mut max_err = 0.0_f64;
+        for step in 1..1000 {
+            let x = f64::from(step) / 1000.0;
+            let expected_u = eval_hint_progress(x, Some(h));
+            let xf = x as f32;
+            let idx = stops
+                .partition_point(|s| s.offset < xf)
+                .clamp(1, stops.len() - 1);
+            let s0 = stops[idx - 1];
+            let s1 = stops[idx];
+            let frac = if s1.offset > s0.offset {
+                f64::from((xf - s0.offset) / (s1.offset - s0.offset)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let b0 = f64::from(s0.color.to_alpha_color::<Srgb>().components[2]);
+            let b1 = f64::from(s1.color.to_alpha_color::<Srgb>().components[2]);
+            let interp_b = b0 + (b1 - b0) * frac;
+            max_err = max_err.max((interp_b - expected_u).abs());
+        }
+        assert!(
+            max_err <= 2.5 / 255.0,
+            "materialized steep hint h={h} max error {:.3}/255 exceeded 2.5/255",
+            max_err * 255.0
+        );
+    }
+
+    // 3. min_feature_span_in_range folds steep hint knee locally without over-shrinking gentle tail.
+    let hint_entries = [
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 10.0 / 360.0,
+            color: blue,
+            hint_before: Some(0.001 / 360.0),
+        },
+    ];
+    let knee_span = min_feature_span_in_range(&hint_entries, 0.0, 0.01 / 360.0).expect("knee");
+    assert!(
+        knee_span <= 6e-6,
+        "knee range [0deg, 0.01deg] with 0.001deg hint must report tight feature span <= 6e-6, got {knee_span}"
+    );
+    let tail_span =
+        min_feature_span_in_range(&hint_entries, 2.0 / 360.0, 10.0 / 360.0).expect("tail");
+    assert!(
+        (tail_span - 10.0 / 360.0).abs() < 1e-6,
+        "gentle tail [2deg, 10deg] must keep full segment span ~10/360, got {tail_span}"
+    );
+
+    // 4. far_radial_sagitta_ok rejects repeating radial with steep 0.001% hint when sagitta exceeds knee.
+    let rep_hint_entries = [
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 0.5,
+            color: blue,
+            hint_before: Some(0.00001),
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: red,
+            hint_before: None,
+        },
+    ];
+    assert!(
+        !far_radial_sagitta_ok(
+            0.005,
+            1.0,
+            400.0,
+            400.0,
+            1.0,
+            0.0,
+            true,
+            &rep_hint_entries,
+            0.0,
+            1.0,
+            PaintScale::IDENTITY,
+        ),
+        "far_radial_sagitta_ok must reject repeating radial whose sagitta (2px) blows past a 0.001% hint knee"
+    );
+}

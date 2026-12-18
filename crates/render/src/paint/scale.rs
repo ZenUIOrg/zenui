@@ -82,6 +82,14 @@ impl PaintScale {
         0.5 * ((p + 2.0 * q).max(0.0).sqrt() + (p - 2.0 * q).max(0.0).sqrt())
     }
 
+    /// 2×2 线性矩阵精确最小奇异值 `σ_min`（对旋转、缩放与斜切均精确）。
+    pub(super) fn min_scale(self) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let p = a * a + b * b + c * c + d * d;
+        let q = (a * d - b * c).abs();
+        0.5 * ((p + 2.0 * q).max(0.0).sqrt() - (p - 2.0 * q).max(0.0).sqrt()).max(0.0)
+    }
+
     /// 逻辑单位法向 `(dx, dy)`、逻辑周期 `period_log` 的条纹在物理像素下的精确垂直间距。
     pub(super) fn linear_period_phys(self, dx: f64, dy: f64, period_log: f64) -> f64 {
         let [a, b, c, d] = self.lin;

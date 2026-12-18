@@ -166,6 +166,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &image,
         1.0,
         PaintScale::IDENTITY,
+        Affine::IDENTITY,
         KurboRect::new(0.0, 0.0, 800.0, 800.0),
         &[(0.0, 1600.0)],
         &[(0.0, 1600.0)],
@@ -187,6 +188,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &image,
         1.0,
         PaintScale::IDENTITY,
+        Affine::IDENTITY,
         KurboRect::new(0.0, 0.0, 800.0, 800.0),
         &[(0.0, 1600.0)],
         &[(0.0, 1600.0)],
@@ -206,6 +208,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &image,
         1.0,
         PaintScale::IDENTITY,
+        Affine::IDENTITY,
         KurboRect::new(0.0, 0.0, 1600.0, 1600.0),
         &[(0.0, 800.0), (800.0, 800.0)],
         &[(0.0, 800.0), (800.0, 800.0)],
@@ -337,6 +340,7 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
             img,
             1.0,
             PaintScale::IDENTITY,
+            Affine::IDENTITY,
             KurboRect::new(0.0, 0.0, *w, *h),
             &[(0.0, *w)],
             &[(0.0, *h)],
@@ -375,6 +379,7 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
             &img,
             1.0,
             PaintScale::IDENTITY,
+            Affine::IDENTITY,
             KurboRect::new(0.0, 0.0, w, h),
             &[(0.0, w)],
             &[(0.0, h)],
@@ -386,4 +391,188 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
             "repeating conic seam at from={deg}deg must emit exactly 2 clean leaves"
         );
     }
+}
+
+#[test]
+fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
+    use super::super::gradient_subdiv::AdaptivePlan;
+    use zenui_style::cascade::{
+        ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
+        GradientStopItem, GradientStopPos, LengthPercentage, ObjectPositionVal,
+    };
+
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+
+    let mut scene = vello_gpu::Scene::new(4000, 4000);
+    let repeat_both = BackgroundRepeatLayer {
+        x: BackgroundRepeatAxis::Repeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+
+    // 1. Cost-per-tile pre-check prevents mid-grid truncation for RadialCore (cost=2) and ConicWedge (cost=3).
+    for cost in [2usize, 3usize] {
+        let mut budget = 150usize;
+        let admitted = prepare_2d_tiles(
+            &mut scene,
+            || AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]),
+            KurboRect::new(0.0, 0.0, 100.0, 100.0),
+            KurboRect::new(0.0, 0.0, 10.0, 10.0),
+            repeat_both,
+            KurboRect::new(0.0, 0.0, 100.0, 100.0),
+            10.0,
+            10.0,
+            true,
+            true,
+            PaintScale::IDENTITY,
+            Affine::IDENTITY,
+            cost,
+            &mut budget,
+        );
+        assert!(
+            admitted.is_none(),
+            "10x10 grid with cost_per_tile={cost} and budget=150 must fall back up front"
+        );
+        assert_eq!(
+            budget, 149,
+            "fallback solid band must spend exactly 1 budget unit (no mid-grid truncation)"
+        );
+    }
+
+    // 2. RepeatingConicSweepFan on centered 4000x4000 0.1deg emits <= 31 draws (not 16,384!).
+    let fan_img = BackgroundImageLayer::ConicGradient {
+        repeating: true,
+        from_angle: FixedDeg::ZERO,
+        center: ObjectPositionVal::CENTER,
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 0.1),
+        ]
+        .into(),
+    };
+    let mut b_fan = 10_000usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::RepeatingConicSweepFan { sectors: 30 },
+        &fan_img,
+        1.0,
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
+        &[(0.0, 4000.0)],
+        &[(0.0, 4000.0)],
+        &mut b_fan,
+    );
+    let used_fan = 10_000 - b_fan;
+    assert!(
+        (20..=31).contains(&used_fan),
+        "centered 4000x4000 0.1deg fan must emit 30 wedges + 1 central K-gon (<= 31 draws), got {used_fan}"
+    );
+
+    // 3. Wide off-center non-repeating conic converges cleanly in < 1000 leaves; seam-crossing in exact 2 leaves.
+    let wide_img = BackgroundImageLayer::ConicGradient {
+        repeating: false,
+        from_angle: FixedDeg::ZERO,
+        center: ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-500.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(1000.0)),
+        },
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            deg_stop([255, 0, 0, 255], 134.98),
+            deg_stop([0, 0, 255, 255], 135.02),
+        ]
+        .into(),
+    };
+    let mut b_wide = 10_000usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::NonRepeatingConic,
+        &wide_img,
+        1.0,
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+        KurboRect::new(0.0, 0.0, 2400.0, 2400.0),
+        &[(0.0, 2400.0)],
+        &[(0.0, 2400.0)],
+        &mut b_wide,
+    );
+    let used_wide = 10_000 - b_wide;
+    assert!(
+        used_wide > 1 && used_wide < 1000,
+        "wide off-center 134.98..135.02deg conic must converge in < 1000 leaves, got {used_wide}"
+    );
+
+    let seam_img = BackgroundImageLayer::ConicGradient {
+        repeating: false,
+        from_angle: FixedDeg::ZERO,
+        center: ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(50.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(100_000.0)),
+        },
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            deg_stop([255, 0, 0, 255], 359.999),
+            deg_stop([0, 0, 255, 255], 360.0),
+        ]
+        .into(),
+    };
+    let mut b_seam = 1000usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::NonRepeatingConic,
+        &seam_img,
+        1.0,
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        &[(0.0, 100.0)],
+        &[(0.0, 100.0)],
+        &mut b_seam,
+    );
+    assert_eq!(
+        1000 - b_seam,
+        2,
+        "seam-crossing 359.999..360deg conic must converge in exact 2 leaves"
+    );
+
+    // 4. Skewed stopping uses axis_x/y (not crushed perp_scale_x/y): 10px strip under skewX(85deg) still subdivides.
+    let skew_xf = Affine::new([1.0, 0.0, 11.43, 1.0, 0.0, 0.0]);
+    let skew_scale = PaintScale::from_affine(skew_xf);
+    let skew_img = BackgroundImageLayer::ConicGradient {
+        repeating: false,
+        from_angle: FixedDeg::ZERO,
+        center: ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-10.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(5.0)),
+        },
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            deg_stop([255, 0, 0, 255], 89.99),
+            deg_stop([0, 0, 255, 255], 90.01),
+        ]
+        .into(),
+    };
+    let mut b_skew = 1000usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::NonRepeatingConic,
+        &skew_img,
+        1.0,
+        skew_scale,
+        skew_xf,
+        KurboRect::new(0.0, 0.0, 10.0, 10.0),
+        &[(0.0, 10.0)],
+        &[(0.0, 10.0)],
+        &mut b_skew,
+    );
+    assert!(
+        1000 - b_skew > 4,
+        "skewX(85deg) 10x10 conic must still subdivide using axis_x/y (perp_scale_x={}), got {} leaves",
+        skew_scale.perp_scale_x(),
+        1000 - b_skew
+    );
 }

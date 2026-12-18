@@ -274,6 +274,14 @@ pub(crate) fn encode(
     let mut glyph_fallbacks = 0;
     let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
     for item in &frame.items {
+        let item_opacity = item.element.resolved.opacity().clamp(0.0, 1.0);
+        if item_opacity <= 0.0 {
+            continue;
+        }
+        let has_opacity_layer = item_opacity < 1.0;
+        if has_opacity_layer {
+            target.push_opacity_layer(item_opacity);
+        }
         // 裁剪在场景坐标中保持稳定；绘制变换只作用于内容本身。
         let clip = physical_rect(item.clip, scale);
         let clipped = clip != viewport_clip;
@@ -303,12 +311,19 @@ pub(crate) fn encode(
         if clipped {
             target.pop_clip();
         }
+        if has_opacity_layer {
+            target.pop_layer();
+        }
     }
     if frame.caret_visible {
         for item in &frame.items {
             let Some(caret) = item.element.caret else {
                 continue;
             };
+            let el_opacity = item.element.resolved.opacity().clamp(0.0, 1.0);
+            if el_opacity <= 0.0 {
+                continue;
+            }
             let clip = physical_rect(item.clip, scale);
             let clipped = clip != viewport_clip;
             if clipped {
@@ -329,7 +344,7 @@ pub(crate) fn encode(
             fill(
                 target,
                 logical_rect(caret),
-                with_opacity(caret_rgba, el_style.opacity()),
+                with_opacity(caret_rgba, el_opacity),
             );
             if self_clipped.is_some() {
                 target.pop_clip();
@@ -450,6 +465,7 @@ fn paint_item(
         visuals,
         visible_local_clip,
         paint_scale,
+        clips.item_transform,
         !element.text.is_empty(),
         text_mask_bounds,
         tile_budget,
@@ -495,7 +511,7 @@ fn paint_item(
                 rect.x1 - inset,
                 rect.y1 - inset,
             ),
-            with_opacity(accent, style.opacity()),
+            accent,
         );
     }
 
@@ -533,20 +549,26 @@ fn paint_item(
     // 7. 文本背景选区、下划线/上划线/删除线、preedit 与助记符装饰；若元素自身声明 `overflow` 裁剪
     //    （如 `::before`/`::after` 或 `<text>` 的 `overflow: hidden`），在此将内容裁剪至内边距盒，
     //    而不裁切元素自身的外阴影、边框与外轮廓。
-    clips.self_clip = if !element.decorations.is_empty() || !element.text.is_empty() {
-        push_self_overflow_clip(target, rect, border_widths, corners, style)
-    } else {
-        None
-    };
     let placeholder_override = element
         .is_placeholder_text
         .then(|| visuals.and_then(|v| v.placeholder_visual.as_ref()))
         .flatten();
+    let placeholder_bg = placeholder_override
+        .and_then(|ph| ph.background_color)
+        .map(resolve_color);
+    let placeholder_opacity = placeholder_override.map_or(1.0, |ph| ph.opacity.clamp(0.0, 1.0));
+    clips.self_clip = if !element.decorations.is_empty()
+        || !element.text.is_empty()
+        || placeholder_bg.is_some()
+    {
+        push_self_overflow_clip(target, rect, border_widths, corners, style)
+    } else {
+        None
+    };
     let base_text_rgba = text_paint(element, style, palette);
     let text_rgba = placeholder_override
         .and_then(|ph| ph.color)
         .map_or(base_text_rgba, resolve_color);
-    let text_opacity = style.opacity() * placeholder_override.map_or(1.0, |ph| ph.opacity);
     let dec_color = placeholder_override
         .and_then(|ph| ph.text_decoration_color)
         .or_else(|| {
@@ -571,93 +593,96 @@ fn paint_item(
         match kind {
             DecorationKind::Selection => {
                 selection_rects.push(dec_rect);
-                fill(
-                    target,
-                    dec_rect,
-                    with_opacity(selection_bg, style.opacity()),
-                );
+                fill(target, dec_rect, selection_bg);
             }
-            DecorationKind::PreeditUnderline => {
-                fill(
-                    target,
-                    dec_rect,
-                    with_opacity(palette.accent, style.opacity()),
-                );
-            }
-            DecorationKind::AccessKey => {
-                fill(target, dec_rect, with_opacity(text_rgba, text_opacity));
-            }
-            DecorationKind::Underline
-            | DecorationKind::Overline
-            | DecorationKind::Strikethrough => {
-                paint_text_decoration(
-                    target,
-                    dec_rect,
-                    with_opacity(dec_color, text_opacity),
-                    dec_style,
-                    visible_local_clip,
-                    paint_scale,
-                );
-            }
-            DecorationKind::Caret => {}
+            DecorationKind::PreeditUnderline => fill(target, dec_rect, palette.accent),
+            _ => {}
         }
     }
 
-    // 8. 文本阴影与字形 run（支持 `background-clip: text`、`::placeholder` 与 `::selection` 前景色）
-    if !element.text.is_empty() {
-        let active_shadows = if let Some(ph) = placeholder_override
-            && ph.text_shadows_explicit
+    let ph_layer =
+        placeholder_override.is_some() && placeholder_opacity > 0.0 && placeholder_opacity < 1.0;
+    if placeholder_override.is_none() || placeholder_opacity > 0.0 {
+        if ph_layer {
+            target.push_opacity_layer(placeholder_opacity);
+        }
+        if let Some(bg) = placeholder_bg
+            && bg[3] > 0
         {
-            ph.text_shadows.as_deref()
-        } else {
-            visuals.and_then(|v| v.text_shadows.as_deref())
-        };
-        paint_text_shadows(
-            target,
-            resources,
-            &element.text,
-            text_opacity,
-            active_shadows,
-            blur_ctx,
-            &clips,
-            glyph_fallbacks,
-            glyph_scale,
-        );
-        let selection_fg = (!element.is_placeholder_text && !selection_rects.is_empty())
-            .then(|| visuals.and_then(|v| v.selection_fg))
-            .flatten();
-        if selection_fg.is_some() {
-            // `Fill::EvenOdd` 镂空选区矩形，使正常字形不在选区内留下抗锯齿暗边。
-            let mut inverse = BezPath::new();
-            append_path(&mut inverse, &logical_rect(element.bounds).to_path(0.1));
-            for &sel_rect in &selection_rects {
-                append_path(&mut inverse, &sel_rect.to_path(0.1));
-            }
-            target.set_fill_rule(Fill::EvenOdd);
-            target.push_clip_path(&inverse);
-            target.set_fill_rule(Fill::NonZero);
-        }
-        let fg_rgba = with_opacity(text_rgba, text_opacity);
-        if fg_rgba[3] > 0 {
-            target.set_paint(color(fg_rgba));
-            for run in &element.text {
-                glyphs_offset(
-                    target,
-                    resources,
-                    run,
-                    0.0,
-                    0.0,
-                    glyph_fallbacks,
-                    glyph_scale,
-                );
+            let top = f64::from(border_widths[0]) + f64::from(element.padding[0]);
+            let right = f64::from(border_widths[1]) + f64::from(element.padding[1]);
+            let bottom = f64::from(border_widths[2]) + f64::from(element.padding[2]);
+            let left = f64::from(border_widths[3]) + f64::from(element.padding[3]);
+            let content = shape::inset_rect(rect, top, right, bottom, left);
+            if content.width() > 0.0 && content.height() > 0.0 {
+                let c_corners = corners
+                    .inset(top, right, bottom, left)
+                    .clamp_overlap(content.width(), content.height());
+                target.set_paint(color(bg));
+                if c_corners.is_zero() {
+                    target.fill_rect(&content);
+                } else {
+                    target.fill_path(&build_rounded_rect_path(content, c_corners));
+                }
             }
         }
-        if let Some(sel_fg) = selection_fg {
-            target.pop_clip();
-            let sel_rgba = with_opacity(resolve_color(sel_fg), style.opacity());
-            for &sel_rect in &selection_rects {
-                target.push_clip_rect(&sel_rect);
-                target.set_paint(color(sel_rgba));
+        for (kind, decoration) in &element.decorations {
+            let dec_rect = logical_rect(*decoration);
+            match kind {
+                DecorationKind::AccessKey => fill(target, dec_rect, text_rgba),
+                DecorationKind::Underline
+                | DecorationKind::Overline
+                | DecorationKind::Strikethrough => {
+                    paint_text_decoration(
+                        target,
+                        dec_rect,
+                        dec_color,
+                        dec_style,
+                        visible_local_clip,
+                        paint_scale,
+                    );
+                }
+                DecorationKind::Selection
+                | DecorationKind::PreeditUnderline
+                | DecorationKind::Caret => {}
+            }
+        }
+
+        // 8. 文本阴影与字形 run（支持 `background-clip: text`、`::placeholder` 与 `::selection` 前景色）
+        if !element.text.is_empty() {
+            let active_shadows = if let Some(ph) = placeholder_override
+                && ph.text_shadows_explicit
+            {
+                ph.text_shadows.as_deref()
+            } else {
+                visuals.and_then(|v| v.text_shadows.as_deref())
+            };
+            paint_text_shadows(
+                target,
+                resources,
+                &element.text,
+                active_shadows,
+                blur_ctx,
+                &clips,
+                glyph_fallbacks,
+                glyph_scale,
+            );
+            let selection_fg = (!element.is_placeholder_text && !selection_rects.is_empty())
+                .then(|| visuals.and_then(|v| v.selection_fg))
+                .flatten();
+            if selection_fg.is_some() {
+                // `Fill::EvenOdd` 镂空选区矩形，使正常字形不在选区内留下抗锯齿暗边。
+                let mut inverse = BezPath::new();
+                append_path(&mut inverse, &logical_rect(element.bounds).to_path(0.1));
+                for &sel_rect in &selection_rects {
+                    append_path(&mut inverse, &sel_rect.to_path(0.1));
+                }
+                target.set_fill_rule(Fill::EvenOdd);
+                target.push_clip_path(&inverse);
+                target.set_fill_rule(Fill::NonZero);
+            }
+            if text_rgba[3] > 0 {
+                target.set_paint(color(text_rgba));
                 for run in &element.text {
                     glyphs_offset(
                         target,
@@ -669,8 +694,30 @@ fn paint_item(
                         glyph_scale,
                     );
                 }
-                target.pop_clip();
             }
+            if let Some(sel_fg) = selection_fg {
+                target.pop_clip();
+                let sel_rgba = resolve_color(sel_fg);
+                for &sel_rect in &selection_rects {
+                    target.push_clip_rect(&sel_rect);
+                    target.set_paint(color(sel_rgba));
+                    for run in &element.text {
+                        glyphs_offset(
+                            target,
+                            resources,
+                            run,
+                            0.0,
+                            0.0,
+                            glyph_fallbacks,
+                            glyph_scale,
+                        );
+                    }
+                    target.pop_clip();
+                }
+            }
+        }
+        if ph_layer {
+            target.pop_layer();
         }
     }
     if clips.self_clip.is_some() {
@@ -856,7 +903,6 @@ fn paint_text_shadows(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     runs: &[TextRun],
-    opacity: f32,
     shadows: Option<&[zenui_style::cascade::TextShadowLayer]>,
     blur_ctx: FilterBlurCtx,
     clips: &ActiveClips,
@@ -903,7 +949,7 @@ fn paint_text_shadows(
         KurboRect::ZERO
     };
     for ts in shadows.iter().rev() {
-        let rgba = with_opacity(ts.color.0, opacity);
+        let rgba = ts.color.0;
         if rgba[3] == 0 {
             continue;
         }
@@ -1035,14 +1081,14 @@ fn paint_icon(
     };
     let base_color = style.text_color().map_or(intrinsic, resolve_color);
     let fill_paint = match visuals.map_or(IconPaint::InheritText, |v| v.fill) {
-        IconPaint::InheritText => Some(with_opacity(base_color, style.opacity())),
+        IconPaint::InheritText => Some(base_color),
         IconPaint::None => None,
-        IconPaint::Color(c) => Some(with_opacity(resolve_color(c), style.opacity())),
+        IconPaint::Color(c) => Some(resolve_color(c)),
     };
     let stroke_paint = match visuals.map_or(IconPaint::InheritText, |v| v.stroke) {
-        IconPaint::InheritText => Some(with_opacity(base_color, style.opacity())),
+        IconPaint::InheritText => Some(base_color),
         IconPaint::None => None,
-        IconPaint::Color(c) => Some(with_opacity(resolve_color(c), style.opacity())),
+        IconPaint::Color(c) => Some(resolve_color(c)),
     };
     let stroke_width = icon.stroke_width();
     let stroke = f64::from(stroke_width);
@@ -1135,7 +1181,7 @@ fn paint_image(
                 ImageRenderingVal::Auto => ImageQuality::Medium,
             };
             let sampler = ImageSampler {
-                alpha: style.opacity(),
+                alpha: 1.0,
                 quality,
                 ..Default::default()
             };
@@ -1152,14 +1198,14 @@ fn paint_image(
             target.reset_paint_transform();
         }
     } else {
-        let paint = with_opacity(palette.control, style.opacity());
+        let paint = palette.control;
         if has_radius {
             target.set_paint(color(paint));
             target.fill_path(&build_rounded_rect_path(clip, corners));
         } else {
             fill(target, clip, paint);
         }
-        target.set_paint(color(with_opacity(palette.border, style.opacity())));
+        target.set_paint(color(palette.border));
         target.set_stroke(Stroke::new(1.0));
         if has_radius {
             target.stroke_path(&build_rounded_rect_path(clip, corners));

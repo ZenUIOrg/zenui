@@ -733,3 +733,65 @@ fn s03_r2_transform_box_finite_chain_offscreen_ink_wavy_bounds_and_pseudo_text_i
         .resolved_style();
     assert_eq!(comp_border.border_style(), BorderStyle::Solid);
 }
+
+#[test]
+fn c18_border_radius_10000px_and_rounded_full() {
+    #[component]
+    fn C18RadiusScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 400px; height: 200px; display: flex; flex-direction: row">
+                <view aria:label="Rad10k" style="width: 100px; height: 100px; border-radius: 10000px" />
+                <view aria:label="RadFull" class="rounded-full" style="width: 100px; height: 100px" />
+                <view aria:label="RadLegacy9999" style="width: 200px; height: 100px; border-radius: 9999px" />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <C18RadiusScene /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::new();
+    let scene = Scene::build_cached(
+        &snap,
+        Viewport::new(400.0, 200.0, 1.0).expect("vp"),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    let r10k = scene
+        .node(snap.find_label("Rad10k").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert!(
+        !r10k.is_radius_full() && (r10k.radius() - 10_000.0).abs() < 0.1,
+        "border-radius: 10000px must not be coerced to radius_full, got full={} radius={}",
+        r10k.is_radius_full(),
+        r10k.radius()
+    );
+    let eff_30k = r10k.effective_radii(30_000.0, 30_000.0);
+    assert!(
+        (eff_30k.0 - 10_000.0).abs() < 0.1 && (eff_30k.1 - 10_000.0).abs() < 0.1,
+        "10000px radius on 30000x30000 box must resolve to (10000, 10000), got {eff_30k:?}"
+    );
+
+    let rfull = scene
+        .node(snap.find_label("RadFull").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert!(
+        rfull.is_radius_full(),
+        "Tailwind rounded-full (calc(infinity * 1px)) must remain radius_full"
+    );
+
+    let r9999 = scene
+        .node(snap.find_label("RadLegacy9999").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    let eff_pill = r9999.effective_radii(200.0, 100.0);
+    assert!(
+        (eff_pill.0 - 50.0).abs() < 0.1 && (eff_pill.1 - 50.0).abs() < 0.1,
+        "legacy border-radius: 9999px on 200x100 must still clamp to pill (50, 50), got {eff_pill:?}"
+    );
+}

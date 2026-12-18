@@ -17,15 +17,14 @@ use zenui_style::cascade::{BackgroundRepeatAxis, BackgroundRepeatLayer};
 use super::PaintScale;
 use super::gradient_avg::{
     average_1d_interval, average_conic_line_1d, average_conic_segment_1d, average_conic_tile_2d,
-    average_linear_tile_2d, average_radial_line_1d, average_radial_tile_2d,
+    average_linear_tile_2d, average_radial_line_1d, average_radial_tile_2d, blend_premul_srgb,
 };
 use super::gradient_build::{
     BuiltGradient, LinearAxis, LinearFastPath, SUBPIXEL_REPEAT_THRESHOLD,
     anchor_repeating_linear_segment, make_rescaled_linear, unique_period_positions,
 };
 use super::gradient_stops::{
-    MAX_NONLINEAR_PROJ_KNOTS, ResolvedEntry, blend_premul_srgb, eval_wrapped_entries_at,
-    project_nonlinear_stops_1d,
+    MAX_NONLINEAR_PROJ_KNOTS, ResolvedEntry, eval_wrapped_entries_at, project_nonlinear_stops_1d,
 };
 
 /// 径向/圆锥 1D 投影节点枚举的最大候选求值次数，防止贴边圆心触发百万次空转三角函数 DoS。

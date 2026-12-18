@@ -46,14 +46,13 @@ fn resolved_radius_lp(resolved: &ResolvedStyle) -> LengthPercentage {
 fn write_uniform_radius(resolved: &mut ResolvedStyle, corner: LengthPercentage) {
     match corner {
         LengthPercentage::Px(px) => {
-            let v = px.to_f32_px().max(0.0);
-            if v >= 9999.0 {
+            if px >= FixedPx::MAX_CSS {
                 resolved.radius_full = true;
                 resolved.radius = 0.0;
                 resolved.radius_lp = None;
             } else {
                 resolved.radius_full = false;
-                resolved.radius = v;
+                resolved.radius = px.to_f32_px().max(0.0);
                 resolved.radius_lp = None;
             }
         }

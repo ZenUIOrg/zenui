@@ -16,7 +16,6 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
 use super::{
     ActiveClips, FilterBlurCtx, clamp_filter_blur_sigma, color, with_clipped_filter_layer,
-    with_opacity,
 };
 
 struct ShadowSpec {
@@ -69,7 +68,6 @@ pub(super) fn paint_outer_shadows(
     if !shadows.iter().any(|s| !s.inset) {
         return;
     }
-    let opacity = style.opacity();
     let border_path = build_rounded_rect_path(rect, corners);
 
     for shadow in shadows.iter().rev().filter(|s| !s.inset) {
@@ -80,7 +78,7 @@ pub(super) fn paint_outer_shadows(
         {
             continue;
         }
-        let paint = with_opacity(shadow.rgba, opacity);
+        let paint = shadow.rgba;
         if paint[3] == 0 {
             continue;
         }
@@ -201,7 +199,6 @@ pub(super) fn paint_inset_shadows(
         )
         .clamp_overlap(pad_rect.width(), pad_rect.height());
     let pad_path = build_rounded_rect_path(pad_rect, pad_corners);
-    let opacity = style.opacity();
 
     for shadow in shadows.iter().rev().filter(|s| s.inset) {
         if shadow.offset_x == 0.0
@@ -211,7 +208,7 @@ pub(super) fn paint_inset_shadows(
         {
             continue;
         }
-        let paint = with_opacity(shadow.rgba, opacity);
+        let paint = shadow.rgba;
         if paint[3] == 0 {
             continue;
         }

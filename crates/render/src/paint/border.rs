@@ -17,7 +17,7 @@ use crate::scene::{PaintVisuals, ResolvedStyle, Visual};
 
 use super::gradient_build::SUBPIXEL_REPEAT_THRESHOLD;
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
-use super::{PaintScale, color, with_opacity};
+use super::{PaintScale, color};
 
 /// 单条边框/外轮廓允许提交给 `kurbo` 展开的最大虚线/点线周期数，防止超大盒或极细线宽引发 CPU/内存 DoS。
 const MAX_BORDER_DASHES: usize = 4096;
@@ -88,14 +88,13 @@ pub(super) fn paint_border(
         .and_then(|v| v.border_styles)
         .unwrap_or([BorderStyleVal::Solid; 4]);
 
-    let opacity = style.opacity();
     let uniform_width = widths[0] == widths[1] && widths[1] == widths[2] && widths[2] == widths[3];
     let uniform_color = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
     let all_solid = styles.iter().all(|s| *s == BorderStyleVal::Solid);
 
     // 快路径：四边等宽同色实线 -> 单次 EvenOdd 精确内缩边框环。
     if uniform_width && uniform_color && all_solid {
-        let paint = with_opacity(colors[0], opacity);
+        let paint = colors[0];
         if paint[3] == 0 {
             return;
         }
@@ -113,7 +112,7 @@ pub(super) fn paint_border(
             BorderStyleVal::Dashed | BorderStyleVal::Dotted | BorderStyleVal::Double
         )
     {
-        let paint = with_opacity(colors[0], opacity);
+        let paint = colors[0];
         if paint[3] == 0 {
             return;
         }
@@ -139,7 +138,7 @@ pub(super) fn paint_border(
         if w <= 0.0 || bs.suppresses_border_width() {
             continue;
         }
-        let paint = with_opacity(colors[side], opacity);
+        let paint = colors[side];
         if paint[3] == 0 {
             continue;
         }
@@ -216,10 +215,7 @@ pub(super) fn paint_outline(
     if width <= 0.0 || outline_style.suppresses_border_width() {
         return;
     }
-    let paint = with_opacity(
-        style.outline_color().map_or(palette.ring, resolve_color),
-        style.opacity(),
-    );
+    let paint = style.outline_color().map_or(palette.ring, resolve_color);
     if paint[3] == 0 {
         return;
     }

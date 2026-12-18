@@ -9,9 +9,9 @@
 //! - 为径向/圆锥单轴亚像素投影提供保序无饥饿的优先级 + `s`-二分细分 [`project_nonlinear_stops_1d`]；
 //!   几何感知均色积分统一位于 [`super::gradient_avg`]。
 
-use vello_gpu::color::{
-    AlphaColor, ColorSpaceTag, DynamicColor, Flags, HueDirection, Missing, Srgb,
-};
+#[cfg(test)]
+use vello_gpu::color::{AlphaColor, Srgb};
+use vello_gpu::color::{ColorSpaceTag, DynamicColor, Flags, HueDirection, Missing};
 use vello_gpu::peniko::{ColorStop, ColorStops};
 use zenui_style::cascade::{
     GradientColorSpace, GradientHueDirection, GradientStopColor, GradientStopItem, GradientStopPos,
@@ -210,10 +210,10 @@ pub(super) fn eval_hint_progress(x: f64, h_norm: Option<f64>) -> f64 {
     let x = x.clamp(0.0, 1.0);
     if let Some(h) = h_norm {
         let h = h.clamp(0.0, 1.0);
-        if h <= 1e-4 {
+        if h <= 0.0 {
             return 1.0;
         }
-        if h >= 1.0 - 1e-4 {
+        if h >= 1.0 {
             return 0.0;
         }
         if (h - 0.5).abs() > 1e-3 {
@@ -233,13 +233,13 @@ pub(super) fn degenerate_hint_color(
     hue: HueDirection,
 ) -> Option<DynamicColor> {
     let h = h_norm?;
-    if h <= 1e-4 {
+    if h <= 0.0 {
         Some(if c1.flags.missing() != Missing::EMPTY {
             c0.interpolate(c1, cs, hue).eval(1.0)
         } else {
             c1
         })
-    } else if h >= 1.0 - 1e-4 {
+    } else if h >= 1.0 {
         Some(if c0.flags.missing() != Missing::EMPTY {
             c0.interpolate(c1, cs, hue).eval(0.0)
         } else {
@@ -522,7 +522,7 @@ pub(super) fn materialize_stops_for_range(
         && entries.len() >= 2
         && (entries[1].pos - first.pos) > eps
         && entries[1].hint_before.is_some_and(|ha| {
-            ((ha - first.pos) / (entries[1].pos - first.pos)).clamp(0.0, 1.0) <= 1e-4
+            ((ha - first.pos) / (entries[1].pos - first.pos)).clamp(0.0, 1.0) <= 0.0
         });
     if first.pos > lo + eps {
         push_stop(&mut out, lo, leading_pad);
@@ -587,22 +587,45 @@ pub(super) fn materialize_stops_for_range(
         }
 
         let interp = e0.color.interpolate(e1.color, cs, hue);
-        let mut xs: Vec<f64> = Vec::with_capacity(20);
+        let mut xs: Vec<f64> = Vec::with_capacity(48);
         xs.push(x_a);
         if let Some(h) = h_norm.filter(|&h| (h - 0.5).abs() > 1e-3) {
-            // 沿输出插值进度 `u = k / 16` 反求 `x = u^(ln(h) / ln(0.5))`（`k = 8` 精确命中 `x = h`），
-            // 并叠加粗网格 `0.25/0.5/0.75` 钉住平坦尾部，同时自动满足极坐标 `|Δh| <= 22.5°`。
+            // 沿输出插值进度 `u = k / steps` 反求 `x = u^(ln(h) / ln(0.5))`（中点精确命中 `x = h`）；
+            // 极端陡峭提示加密至 32 步并补充尾部分位与粗网格点，使全区间 `[1e-6, 1 - 1e-6]` 误差 <= 2.2/255。
+            let extreme = !(0.15..=0.85).contains(&h);
+            let steps: u32 = if extreme { 32 } else { 16 };
             let inv_exp = h.ln() / (0.5_f64).ln();
-            for k in 1..16 {
-                let u = f64::from(k) / 16.0;
+            for k in 1..steps {
+                let u = f64::from(k) / f64::from(steps);
                 let x = u.powf(inv_exp);
-                if x > x_a + 1e-9 && x < x_b - 1e-9 {
+                if x > x_a + 1e-12 && x < x_b - 1e-12 {
                     xs.push(x);
                 }
             }
-            for x_coarse in [0.25, 0.5, 0.75] {
-                if x_coarse > x_a + 1e-9 && x_coarse < x_b - 1e-9 {
-                    xs.push(x_coarse);
+            if extreme {
+                for u in [
+                    1.0_f64 / 256.0,
+                    1.0 / 128.0,
+                    1.0 / 64.0,
+                    63.0 / 64.0,
+                    127.0 / 128.0,
+                    255.0 / 256.0,
+                ] {
+                    let x = u.powf(inv_exp);
+                    if x > x_a + 1e-12 && x < x_b - 1e-12 {
+                        xs.push(x);
+                    }
+                }
+                for x_coarse in [0.005, 0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98, 0.995] {
+                    if x_coarse > x_a + 1e-12 && x_coarse < x_b - 1e-12 {
+                        xs.push(x_coarse);
+                    }
+                }
+            } else {
+                for x_coarse in [0.25, 0.5, 0.75] {
+                    if x_coarse > x_a + 1e-12 && x_coarse < x_b - 1e-12 {
+                        xs.push(x_coarse);
+                    }
                 }
             }
         } else if lower_polar {
@@ -610,7 +633,7 @@ pub(super) fn materialize_stops_for_range(
             let steps = (((x_b - x_a) * 8.0).ceil() as usize).max(1);
             for k in 1..steps {
                 let x = x_a + (x_b - x_a) * (k as f64 / steps as f64);
-                if x > x_a + 1e-9 && x < x_b - 1e-9 {
+                if x > x_a + 1e-12 && x < x_b - 1e-12 {
                     xs.push(x);
                 }
             }
@@ -620,7 +643,7 @@ pub(super) fn materialize_stops_for_range(
 
         let mut prev_x = -1.0_f64;
         for x in xs {
-            if (x - prev_x).abs() <= 1e-9 {
+            if (x - prev_x).abs() <= 1e-12 {
                 continue;
             }
             prev_x = x;
@@ -637,7 +660,7 @@ pub(super) fn materialize_stops_for_range(
         && (last.pos - entries[entries.len() - 2].pos) > eps
         && last.hint_before.is_some_and(|ha| {
             let prev_pos = entries[entries.len() - 2].pos;
-            ((ha - prev_pos) / (last.pos - prev_pos)).clamp(0.0, 1.0) >= 1.0 - 1e-4
+            ((ha - prev_pos) / (last.pos - prev_pos)).clamp(0.0, 1.0) >= 1.0
         });
     if last.pos < hi - eps {
         push_stop(&mut out, last.pos.max(lo), trailing_pad);
@@ -656,38 +679,6 @@ pub(super) fn materialize_stops_for_range(
         });
     }
     (ColorStops::from(out.as_slice()), cs, out_hue)
-}
-
-/// 按权重混合两个预乘 sRGB 颜色（`w0 + w1 == 1.0`）。
-pub(super) fn blend_premul_srgb(
-    c0: DynamicColor,
-    w0: f64,
-    c1: DynamicColor,
-    w1: f64,
-) -> DynamicColor {
-    let p0 = c0.to_alpha_color::<Srgb>().premultiply();
-    let p1 = c1.to_alpha_color::<Srgb>().premultiply();
-    let blended = unpremultiply_srgb(
-        f64::from(p0.components[0]) * w0 + f64::from(p1.components[0]) * w1,
-        f64::from(p0.components[1]) * w0 + f64::from(p1.components[1]) * w1,
-        f64::from(p0.components[2]) * w0 + f64::from(p1.components[2]) * w1,
-        f64::from(p0.components[3]) * w0 + f64::from(p1.components[3]) * w1,
-    );
-    DynamicColor::from_alpha_color(blended)
-}
-
-pub(super) fn unpremultiply_srgb(pr: f64, pg: f64, pb: f64, pa: f64) -> AlphaColor<Srgb> {
-    let a = (pa as f32).clamp(0.0, 1.0);
-    if a <= 1e-6 {
-        AlphaColor::<Srgb>::TRANSPARENT
-    } else {
-        AlphaColor::<Srgb>::new([
-            ((pr as f32) / a).clamp(0.0, 1.0),
-            ((pg as f32) / a).clamp(0.0, 1.0),
-            ((pb as f32) / a).clamp(0.0, 1.0),
-            a,
-        ])
-    }
 }
 
 /// 亚像素 1D 投影的精确节点数与输出色标数硬上限。
@@ -875,7 +866,7 @@ fn emit_smooth_interval(
     let h_norm = e1
         .hint_before
         .map(|ha| ((ha - e0.pos) / seg_span).clamp(0.0, 1.0));
-    let is_degenerate_hint = h_norm.is_some_and(|h| h <= 1e-4 || h >= 1.0 - 1e-4);
+    let is_degenerate_hint = h_norm.is_some_and(|h| h <= 0.0 || h >= 1.0);
     if is_degenerate_hint {
         push_dedup_stop(stops, u_a, c_a);
         push_dedup_stop(stops, u_b, c_b);

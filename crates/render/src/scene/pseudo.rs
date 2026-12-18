@@ -158,7 +158,9 @@ impl PseudoSceneElement {
 pub(crate) struct PlaceholderVisual {
     /// 显式 `::placeholder { color }`（`None` 时沿用控件文本色）。
     pub(crate) color: Option<Color>,
-    /// `::placeholder { opacity }`（默认 `1.0`，绘制时乘以控件自身不透明度）。
+    /// 显式 `::placeholder { background-color }`（仅在显示占位符时绘制于内容盒）。
+    pub(crate) background_color: Option<Color>,
+    /// `::placeholder { opacity }`（默认 `1.0`，绘制时在外层元素不透明度隔离组内单独成组）。
     pub(crate) opacity: f32,
     /// 叠加 `::placeholder` 排版属性后的占位符整形样式。
     pub(crate) text_style: TextStyle,
@@ -481,6 +483,9 @@ fn resolve_placeholder_visual(
     let color = exp
         .contains(StandardProperty::Color)
         .then_some(Color::Literal(out.style.text.color.0));
+    let background_color = exp
+        .contains(StandardProperty::BackgroundColor)
+        .then_some(Color::Literal(out.style.paint.background_color.0));
     let opacity = if exp.contains(StandardProperty::Opacity) {
         out.style.paint.opacity.to_f32().clamp(0.0, 1.0)
     } else {
@@ -514,6 +519,7 @@ fn resolve_placeholder_visual(
         .then_some(out.style.text.text_underline_offset);
 
     if color.is_none()
+        && background_color.is_none()
         && (opacity - 1.0).abs() < f32::EPSILON
         && ph_resolved.text_style() == owner_resolved.text_style()
         && !text_shadows_explicit
@@ -528,6 +534,7 @@ fn resolve_placeholder_visual(
 
     Ok(Some(PlaceholderVisual {
         color,
+        background_color,
         opacity,
         text_style: ph_resolved.text_style(),
         text_shadows_explicit,

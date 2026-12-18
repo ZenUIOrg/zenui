@@ -12,10 +12,41 @@ use vello_gpu::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Mi
 use vello_gpu::kurbo::Rect as KurboRect;
 
 use super::gradient_stops::{
-    ResolvedEntry, blend_premul_srgb, degenerate_hint_color, eval_hint_progress,
-    eval_wrapped_entries_at, is_polar_color_space, resolve_edge_pad_color, resolve_interval_limit,
-    unpremultiply_srgb,
+    ResolvedEntry, degenerate_hint_color, eval_hint_progress, eval_wrapped_entries_at,
+    is_polar_color_space, resolve_edge_pad_color, resolve_interval_limit,
 };
+
+/// 按权重混合两个预乘 sRGB 颜色（`w0 + w1 == 1.0`）。
+pub(super) fn blend_premul_srgb(
+    c0: DynamicColor,
+    w0: f64,
+    c1: DynamicColor,
+    w1: f64,
+) -> DynamicColor {
+    let p0 = c0.to_alpha_color::<Srgb>().premultiply();
+    let p1 = c1.to_alpha_color::<Srgb>().premultiply();
+    let blended = unpremultiply_srgb(
+        f64::from(p0.components[0]) * w0 + f64::from(p1.components[0]) * w1,
+        f64::from(p0.components[1]) * w0 + f64::from(p1.components[1]) * w1,
+        f64::from(p0.components[2]) * w0 + f64::from(p1.components[2]) * w1,
+        f64::from(p0.components[3]) * w0 + f64::from(p1.components[3]) * w1,
+    );
+    DynamicColor::from_alpha_color(blended)
+}
+
+pub(super) fn unpremultiply_srgb(pr: f64, pg: f64, pb: f64, pa: f64) -> AlphaColor<Srgb> {
+    let a = (pa as f32).clamp(0.0, 1.0);
+    if a <= 1e-6 {
+        AlphaColor::<Srgb>::TRANSPARENT
+    } else {
+        AlphaColor::<Srgb>::new([
+            ((pr as f32) / a).clamp(0.0, 1.0),
+            ((pg as f32) / a).clamp(0.0, 1.0),
+            ((pb as f32) / a).clamp(0.0, 1.0),
+            a,
+        ])
+    }
+}
 
 /// 重复渐变走逐周期精确权重积分的最大周期数，超出后按 16 区间精确质量守恒仿射拟合走 $O(1)$ 闭式累加。
 const MAX_EXACT_WEIGHTED_PERIODS: f64 = 64.0;

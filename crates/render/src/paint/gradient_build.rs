@@ -12,9 +12,7 @@ use std::f64::consts::PI;
 
 use vello_gpu::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
 use vello_gpu::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
-use vello_gpu::peniko::{
-    ColorStops, Extend, Gradient, GradientKind, RadialGradientPosition, SweepGradientPosition,
-};
+use vello_gpu::peniko::{ColorStops, Extend, Gradient, GradientKind, SweepGradientPosition};
 use zenui_style::cascade::{
     BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer, GradientColorInterpolation,
     GradientStopItem, LinearGradientDirection, RadialExtent, RadialShape, RadialSize,
@@ -25,7 +23,9 @@ use super::gradient_avg::{
     average_1d_interval, average_conic_tile_2d, average_linear_tile_2d, average_radial_tile_2d,
 };
 use super::gradient_overlay::{
-    LeadingOverlay, try_build_conic_leading_overlay, try_build_radial_leading_overlay,
+    LeadingOverlay, OverlayPaint, fan_sector_count, is_tile_repeat_lut_safe, make_rescaled_radial,
+    radial_f32_params, try_build_conic_leading_overlay, try_build_radial_leading_overlay,
+    try_build_radial_narrow_core,
 };
 use super::gradient_project::{
     project_conic_1d, project_diagonal_linear_averaged, project_radial_1d,
@@ -74,10 +74,9 @@ pub(super) enum BuiltGradient {
     /// 超出 GPU 单原语精度（微小角跨度/45° 跳变圆锥、远心径向）时交由 `gradient_subdiv`
     /// 执行有界 BFS 自适应细分与分批 `Compose::Plus` 零接缝合成。
     AdaptiveSubdiv(AdaptivePlan),
-    /// `lo == 0` 首段窄于 `1/2048` 的非重复径向/圆锥渐变：主渐变绘制外段，精确首段叠加层保护 `lut[0]`。
+    /// `lo == 0` 首段窄于 `1/2048` 或居中超窄非重复径向/圆锥渐变：主画笔绘制外段，精确叠加层绘制内段。
     Layered {
-        base_grad: Box<Gradient>,
-        base_xf: Affine,
+        base_paint: OverlayPaint,
         overlay: Box<LeadingOverlay>,
         avg_color: Option<AlphaColor<Srgb>>,
     },
@@ -112,102 +111,6 @@ pub(super) fn make_rescaled_linear(
     grad.interpolation_cs = cs;
     grad.hue_direction = hue;
     (grad, paint_transform)
-}
-
-fn radial_f32_params(rx: f64, ry: f64, start_r: f64, end_r: f64) -> Option<(f64, bool, f32, f32)> {
-    let dr = end_r - start_r;
-    if !dr.is_finite() || dr <= 0.0 || !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0
-    {
-        return None;
-    }
-    let r_ref = rx.max(ry);
-    let need_rescale = r_ref * dr < 1e-2 || r_ref * end_r > 1e30;
-    let r_paint = if need_rescale { 1.0 / dr } else { r_ref };
-    let sr_f32 = (start_r * r_paint) as f32;
-    let er_f32 = (end_r * r_paint) as f32;
-    (sr_f32.is_finite() && er_f32.is_finite() && er_f32 - sr_f32 > 1e-5).then_some((
-        r_paint,
-        need_rescale,
-        sr_f32,
-        er_f32,
-    ))
-}
-
-/// 构造径向渐变并在半径过小（`< 1e-2`）、过大（`> 1e30`）、非圆或圆心远离原点时
-/// 重映射至局部规范空间 + `paint_transform`；若 `f32` 起止半径退化则返回 `None`。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn make_rescaled_radial(
-    cx: f64,
-    cy: f64,
-    rx: f64,
-    ry: f64,
-    start_r: f64,
-    end_r: f64,
-    stops: ColorStops,
-    extend: Extend,
-    cs: ColorSpaceTag,
-    hue: HueDirection,
-) -> Option<(Gradient, Affine)> {
-    let (r_paint, need_rescale, sr_f32, er_f32) = radial_f32_params(rx, ry, start_r, end_r)?;
-    let r_ref = rx.max(ry);
-    let is_circle = !need_rescale
-        && (rx - ry).abs() <= 1e-4 * r_ref
-        && cx.abs().max(cy.abs()) <= 1e4 * (r_ref * (end_r - start_r));
-    let (center_pt, paint_transform) = if is_circle {
-        (KurboPoint::new(cx, cy), Affine::IDENTITY)
-    } else {
-        (
-            KurboPoint::ZERO,
-            Affine::translate((cx, cy)) * Affine::scale_non_uniform(rx / r_paint, ry / r_paint),
-        )
-    };
-    let gradient = Gradient {
-        kind: GradientKind::Radial(RadialGradientPosition::new_two_point(
-            center_pt, sr_f32, center_pt, er_f32,
-        )),
-        extend,
-        interpolation_cs: cs,
-        hue_direction: hue,
-        stops,
-        ..Default::default()
-    };
-    Some((gradient, paint_transform))
-}
-
-fn is_tile_repeat_range_eligible(
-    t_lo: f64,
-    t_hi: f64,
-    clamped_lo: f64,
-    clamped_hi: f64,
-    tile_phys: f64,
-) -> bool {
-    if !tile_phys.is_finite() || tile_phys <= 0.0 {
-        return false;
-    }
-    if tile_phys <= 256.0 {
-        return true;
-    }
-    let eps = ((t_hi - t_lo).abs() * 1e-9).max(1e-12);
-    (clamped_lo - t_lo).abs() <= eps && (clamped_hi - t_hi).abs() <= eps
-}
-
-fn is_tile_repeat_stops_lut_safe(
-    rep_stops: &ColorStops,
-    r_cs: ColorSpaceTag,
-    tile_phys: f64,
-) -> bool {
-    if tile_phys <= 256.0 {
-        return true;
-    }
-    let min_safe_dx = if r_cs == ColorSpaceTag::Srgb {
-        1.0 / 256.0
-    } else {
-        1.0 / 64.0
-    };
-    !rep_stops.windows(2).any(|w| {
-        let dx = f64::from(w[1].offset - w[0].offset);
-        dx > 0.0 && dx < min_safe_dx && dx * tile_phys >= 0.25
-    })
 }
 
 pub(super) enum ClampedStops {
@@ -749,18 +652,16 @@ fn project_diagonal_linear(
     let tile_repeat_gradient = if seamless_major {
         if major_covered {
             Some(Box::new((gradient.clone(), paint_transform)))
-        } else if is_tile_repeat_range_eligible(t_lo, t_hi, lo, hi, major_tile_phys) {
+        } else {
             let (rep_stops, r_cs, r_hue) =
                 materialize_stops_for_range(entries, t_lo, t_hi, cs, hue, false, false);
-            if is_tile_repeat_stops_lut_safe(&rep_stops, r_cs, major_tile_phys) {
+            if is_tile_repeat_lut_safe(&rep_stops, r_cs, t_lo, t_hi, lo, hi, major_tile_phys) {
                 let (rep, rep_xf) =
                     make_rescaled_linear(rep_p0, rep_p1, rep_stops, Extend::Repeat, r_cs, r_hue);
                 Some(Box::new((rep, rep_xf)))
             } else {
                 None
             }
-        } else {
-            None
         }
     } else {
         None
@@ -927,10 +828,10 @@ fn build_linear(
         let tile_repeat_gradient = if !repeating && seamless_varying {
             if varying_covered {
                 Some(Box::new((gradient.clone(), paint_transform)))
-            } else if is_tile_repeat_range_eligible(0.0, 1.0, t0, t1, varying_tile_phys) {
+            } else {
                 let (rep_stops, r_cs, r_hue) =
                     materialize_stops_for_range(&entries, 0.0, 1.0, cs, hue, false, false);
-                if is_tile_repeat_stops_lut_safe(&rep_stops, r_cs, varying_tile_phys) {
+                if is_tile_repeat_lut_safe(&rep_stops, r_cs, 0.0, 1.0, t0, t1, varying_tile_phys) {
                     let (unit_start, unit_end) = match axis {
                         LinearAxis::Horizontal if dx >= 0.0 => {
                             (KurboPoint::new(tile.x0, 0.0), KurboPoint::new(tile.x1, 0.0))
@@ -957,8 +858,6 @@ fn build_linear(
                 } else {
                     None
                 }
-            } else {
-                None
             }
         } else {
             None
@@ -1085,6 +984,22 @@ fn build_radial(
     let needs_far = (ratio_far.is_finite() && ratio_far > 1e4) || f32_collapsed;
     if needs_far {
         if let Some((sagitta, _, _, sag_rc, nu, nv)) = sag {
+            // 远心扁椭圆重复径向沿短轴方向的局部周期低于 Nyquist 阈值时直接折叠为精确面积均值纯色。
+            if repeating {
+                let gx = nu / rx;
+                let gy = nv / ry;
+                let g_len = gx.hypot(gy);
+                let local_period_phys = if g_len.is_finite() && g_len > 0.0 {
+                    paint_scale.linear_period_phys(gx / g_len, gy / g_len, dr / g_len)
+                } else {
+                    0.0
+                };
+                if !local_period_phys.is_finite() || local_period_phys < SUBPIXEL_REPEAT_THRESHOLD {
+                    return Some(BuiltGradient::Solid(average_radial_tile_2d(
+                        &entries, true, eval_rect, cx, cy, rx, ry, cs, hue,
+                    )));
+                }
+            }
             if far_radial_sagitta_ok(
                 sagitta,
                 dr,
@@ -1121,6 +1036,26 @@ fn build_radial(
             }
             return Some(BuiltGradient::AdaptiveSubdiv(AdaptivePlan::FarRadial));
         }
+        if !repeating
+            && (f32_collapsed || (start_r > 0.0 && start_r / dr > 1e5))
+            && let Some(built) = try_build_radial_narrow_core(
+                &entries,
+                cx,
+                cy,
+                rx,
+                ry,
+                start_r,
+                end_r,
+                dom_hi_non_rep,
+                f32_collapsed,
+                cs,
+                hue,
+                paint_scale,
+                avg_color,
+            )
+        {
+            return Some(built);
+        }
         if f32_collapsed {
             let t_mid = if repeating {
                 first_t + (rc - first_t).rem_euclid(span)
@@ -1137,7 +1072,7 @@ fn build_radial(
     // 拆分为外段主径向 + 精确椭圆内核叠加层，避免 `vello_common` 4096-LUT 覆盖 `lut[0]`。
     if !repeating
         && start_r <= 1e-12
-        && let Some((base_grad, base_xf, overlay)) = try_build_radial_leading_overlay(
+        && let Some((base_paint, overlay)) = try_build_radial_leading_overlay(
             &entries,
             cx,
             cy,
@@ -1151,8 +1086,7 @@ fn build_radial(
         )
     {
         return Some(BuiltGradient::Layered {
-            base_grad: Box::new(base_grad),
-            base_xf,
+            base_paint,
             overlay: Box::new(overlay),
             avg_color,
         });
@@ -1307,6 +1241,11 @@ fn build_conic(
             {
                 return Some(BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic));
             }
+            return Some(BuiltGradient::AdaptiveSubdiv(
+                AdaptivePlan::RepeatingConicSweepFan {
+                    sectors: fan_sector_count(span),
+                },
+            ));
         }
     }
 
@@ -1324,46 +1263,85 @@ fn build_conic(
         let mut clamped_domain = (0.0_f64, 1.0_f64, 1e-4_f64);
         if let Some((tau_c, u_min, u_max, r_c)) =
             conic_rect_angle_range(eval_rect, cx, cy, from_deg)
-            && u_min > 1e-9
-            && u_max < 1.0 - 1e-9
         {
-            let Some(ms) = min_feature_span_in_range(&entries, u_min, u_max) else {
-                return Some(BuiltGradient::Solid(
-                    eval_entries_at(&entries, tau_c, cs, hue, true).to_alpha_color::<Srgb>(),
-                ));
+            let crosses_seam = rect_crosses_conic_seam(eval_rect, cx, cy, from_deg);
+            let half_inaccurate = |lo: f64, hi: f64| -> bool {
+                let Some(ms) = min_feature_span_in_range(&entries, lo, hi) else {
+                    return false;
+                };
+                (hi - lo <= 1e-4)
+                    || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5
+                        && SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms)
+                    || SWEEP_ANGLE_ULP_TURNS > 0.01 * ms.max(hi - lo)
+                    || (ms < 1.0 / 2048.0 && eval_r_phys * 2.0 * PI * ms >= 0.25)
             };
-            let sweep_inaccurate = (u_max - u_min <= 1e-4)
-                || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5
-                    && SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms)
-                || SWEEP_ANGLE_ULP_TURNS > 0.01 * ms.max(u_max - u_min);
-            if sweep_inaccurate {
-                let err_rad = conic_angle_err_rad(eval_rect, cx, cy);
-                let single_plane_ok = err_rad.is_some_and(|er| {
-                    er * eval_r_phys <= 0.5 && (ms <= 0.0 || er / (2.0 * PI) <= 0.01 * ms)
-                });
-                if single_plane_ok {
-                    return Some(
-                        match linearize_non_repeating_conic(
-                            &entries, eval_rect, cx, cy, u_min, u_max, tau_c, r_c, cs, hue,
-                        ) {
-                            Ok((gradient, paint_transform)) => BuiltGradient::Gradient {
-                                gradient: Box::new(gradient),
-                                paint_transform,
-                                linear_fast: None,
-                                avg_color,
-                            },
-                            Err(c) => BuiltGradient::Solid(c),
-                        },
-                    );
-                }
-                if u_max - u_min < 0.05 {
+            if crosses_seam {
+                let (pos_hi, neg_lo) = if u_min < 0.0 {
+                    (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
+                } else if u_max > 1.0 {
+                    ((u_max - 1.0).clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
+                } else {
+                    (u_max.clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
+                };
+                if (pos_hi > 1e-12 && half_inaccurate(0.0, pos_hi))
+                    || (neg_lo < 1.0 - 1e-12 && half_inaccurate(neg_lo, 1.0))
+                {
                     return Some(BuiltGradient::AdaptiveSubdiv(
                         AdaptivePlan::NonRepeatingConic,
                     ));
                 }
-            }
-            if u_min > 1e-4 && u_max < 1.0 - 1e-4 {
-                clamped_domain = (u_min, u_max, 1e-6);
+            } else {
+                let lo = u_min.clamp(0.0, 1.0);
+                let hi = u_max.clamp(0.0, 1.0);
+                let Some(ms) = min_feature_span_in_range(&entries, lo, hi) else {
+                    return Some(BuiltGradient::Solid(
+                        eval_entries_at(&entries, tau_c, cs, hue, true).to_alpha_color::<Srgb>(),
+                    ));
+                };
+                let sweep_inaccurate = (hi - lo <= 1e-4)
+                    || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5
+                        && SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms)
+                    || SWEEP_ANGLE_ULP_TURNS > 0.01 * ms.max(hi - lo);
+                if sweep_inaccurate {
+                    let err_rad = conic_angle_err_rad(eval_rect, cx, cy);
+                    let single_plane_ok = err_rad.is_some_and(|er| {
+                        if ms <= 0.0 {
+                            er * eval_r_phys <= 0.5
+                        } else {
+                            er / (2.0 * PI) <= 0.01 * ms || er * eval_r_phys <= 0.5
+                        }
+                    });
+                    if single_plane_ok {
+                        return Some(
+                            match linearize_non_repeating_conic(
+                                &entries,
+                                eval_rect.center(),
+                                cx,
+                                cy,
+                                lo,
+                                hi,
+                                tau_c,
+                                r_c,
+                                cs,
+                                hue,
+                            ) {
+                                Ok((gradient, paint_transform)) => BuiltGradient::Gradient {
+                                    gradient: Box::new(gradient),
+                                    paint_transform,
+                                    linear_fast: None,
+                                    avg_color,
+                                },
+                                Err(c) => BuiltGradient::Solid(c),
+                            },
+                        );
+                    }
+                    return Some(BuiltGradient::AdaptiveSubdiv(
+                        AdaptivePlan::NonRepeatingConic,
+                    ));
+                }
+                if lo > 1e-4 && hi < 1.0 - 1e-4 {
+                    clamped_domain = (lo, hi, 1e-6);
+                }
             }
         }
         let (dom_lo, dom_hi, min_span) = clamped_domain;
@@ -1410,7 +1388,7 @@ fn build_conic(
 
     if !repeating
         && t0 <= 1e-12
-        && let Some((base_grad, overlay)) = try_build_conic_leading_overlay(
+        && let Some((base_paint, overlay)) = try_build_conic_leading_overlay(
             &entries,
             cx,
             cy,
@@ -1424,8 +1402,7 @@ fn build_conic(
         )
     {
         return Some(BuiltGradient::Layered {
-            base_grad: Box::new(base_grad),
-            base_xf: paint_transform,
+            base_paint,
             overlay: Box::new(overlay),
             avg_color,
         });

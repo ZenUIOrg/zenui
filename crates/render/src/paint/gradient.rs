@@ -23,9 +23,9 @@ use super::gradient_build::{
     BuiltGradient, LinearAxis, SUBPIXEL_REPEAT_THRESHOLD, build_gradient_paint, last_stop_rgba,
     resolve_linear_dir, resolve_radial_geom,
 };
-use super::gradient_overlay::emit_overlay_tiles;
+use super::gradient_overlay::{compute_tile_grid_strides, emit_overlay_tiles};
 use super::gradient_stops::{map_color_space, map_hue_direction, resolve_author_entries};
-use super::gradient_subdiv::emit_adaptive_tiles;
+use super::gradient_subdiv::{AdaptivePlan, emit_adaptive_tiles};
 use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
 use super::{color, push_self_overflow_clip, with_opacity};
 
@@ -90,12 +90,13 @@ pub(super) fn paint_background_layers(
     visuals: Option<&PaintVisuals>,
     visible_local_clip: Option<KurboRect>,
     paint_scale: PaintScale,
+    item_transform: Affine,
     has_text: bool,
     text_mask_bounds: KurboRect,
     tile_budget: &mut usize,
     mut draw_glyph_mask: impl FnMut(&mut vello_gpu::Scene),
 ) {
-    let opacity = style.opacity();
+    let opacity = 1.0_f32;
     let layers = visuals.and_then(|v| v.bg_layers.as_deref());
     let images = layers
         .and_then(|l| l.images.as_deref())
@@ -300,6 +301,7 @@ pub(super) fn paint_background_layers(
                             *repeat,
                             text_cull,
                             paint_scale,
+                            item_transform,
                             tile_budget,
                         );
                     }
@@ -358,6 +360,7 @@ pub(super) fn paint_background_layers(
                     *repeat,
                     cull_rect,
                     paint_scale,
+                    item_transform,
                     tile_budget,
                 );
                 target.pop_clip();
@@ -487,8 +490,11 @@ fn prepare_2d_tiles(
     phys_tile_h: f64,
     seamless_x: bool,
     seamless_y: bool,
+    paint_scale: PaintScale,
+    item_transform: Affine,
+    cost_per_tile: usize,
     tile_budget: &mut usize,
-) -> Option<(AxisTiles, AxisTiles)> {
+) -> Option<(AxisTiles, AxisTiles, (usize, usize))> {
     let tile_w = primary_tile.width();
     let tile_h = primary_tile.height();
     let full_x = AxisTiles::full(cull_rect.x0, cull_rect.width());
@@ -550,11 +556,20 @@ fn prepare_2d_tiles(
     }
     let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
     let total = xs.spans.len().saturating_mul(ys.spans.len());
-    if xs.truncated || ys.truncated || (total > 1 && total > limit) {
+    if xs.truncated
+        || ys.truncated
+        || (total > 1 && total.saturating_mul(cost_per_tile.max(1)) > limit)
+    {
         fill_solid_bands(target, resolve_avg(), &xs, &ys, cull_rect, tile_budget);
         return None;
     }
-    Some((xs, ys))
+    let Some(strides) =
+        compute_tile_grid_strides(&xs.spans, &ys.spans, paint_scale, item_transform)
+    else {
+        fill_solid_bands(target, resolve_avg(), &xs, &ys, cull_rect, tile_budget);
+        return None;
+    };
+    Some((xs, ys, strides))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -568,6 +583,7 @@ fn paint_tiled_image_layer(
     repeat: BackgroundRepeatLayer,
     cull_rect: KurboRect,
     paint_scale: PaintScale,
+    item_transform: Affine,
     tile_budget: &mut usize,
 ) {
     if cull_rect.width() <= 0.0 || cull_rect.height() <= 0.0 {
@@ -625,7 +641,11 @@ fn paint_tiled_image_layer(
             fill_solid_bands(target, *paint, &xs, &ys, cull_rect, tile_budget);
         }
         BuiltGradient::AdaptiveSubdiv(plan) => {
-            if let Some((xs, ys)) = prepare_2d_tiles(
+            let cost_per_tile = match *plan {
+                AdaptivePlan::RepeatingConicSweepFan { sectors } => usize::from(sectors) + 1,
+                _ => 1,
+            };
+            if let Some((xs, ys, _)) = prepare_2d_tiles(
                 target,
                 || compute_tile_average(image, primary_tile, opacity),
                 origin_rect,
@@ -636,6 +656,9 @@ fn paint_tiled_image_layer(
                 phys_tile_h,
                 seamless_x,
                 seamless_y,
+                paint_scale,
+                item_transform,
+                cost_per_tile,
                 tile_budget,
             ) {
                 emit_adaptive_tiles(
@@ -644,6 +667,7 @@ fn paint_tiled_image_layer(
                     image,
                     opacity,
                     paint_scale,
+                    item_transform,
                     cull_rect,
                     &xs.spans,
                     &ys.spans,
@@ -652,14 +676,13 @@ fn paint_tiled_image_layer(
             }
         }
         BuiltGradient::Layered {
-            base_grad,
-            base_xf,
+            base_paint,
             overlay,
             avg_color,
         } => {
             let resolve_avg =
                 || avg_color.unwrap_or_else(|| compute_tile_average(image, primary_tile, opacity));
-            if let Some((xs, ys)) = prepare_2d_tiles(
+            if let Some((xs, ys, strides)) = prepare_2d_tiles(
                 target,
                 resolve_avg,
                 origin_rect,
@@ -670,16 +693,19 @@ fn paint_tiled_image_layer(
                 phys_tile_h,
                 seamless_x,
                 seamless_y,
+                paint_scale,
+                item_transform,
+                overlay.cost_per_tile(),
                 tile_budget,
             ) {
                 emit_overlay_tiles(
                     target,
-                    base_grad,
-                    *base_xf,
+                    base_paint,
                     overlay,
                     primary_tile,
                     cull_rect,
                     paint_scale,
+                    strides,
                     &xs.spans,
                     &ys.spans,
                     tile_budget,
@@ -707,12 +733,19 @@ fn paint_tiled_image_layer(
                     fill_solid_bands(target, resolve_avg(), xs, ys, cull_rect, tile_budget);
                     return;
                 }
+                let Some(strides) =
+                    compute_tile_grid_strides(&xs.spans, &ys.spans, paint_scale, item_transform)
+                else {
+                    fill_solid_bands(target, resolve_avg(), xs, ys, cull_rect, tile_budget);
+                    return;
+                };
                 emit_gradient_tiles(
                     target,
                     cull_rect,
                     gradient,
                     *paint_transform,
                     primary_tile,
+                    strides,
                     &xs.spans,
                     &ys.spans,
                     tile_budget,
@@ -781,45 +814,17 @@ fn paint_tiled_image_layer(
                                 cull_rect.y1,
                                 repeat.y,
                             );
-                            if ys.spans.is_empty() {
-                                return;
-                            }
-                            let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
-                            if ys.truncated || (ys.spans.len() > 1 && ys.spans.len() > limit) {
-                                let dim = !ys.seamless && ys.coverage < 1.0 - 1e-4;
-                                if dim {
-                                    target.push_opacity_layer(ys.coverage);
-                                }
-                                if rep_xf != Affine::IDENTITY {
-                                    target.set_paint_transform(rep_xf);
-                                }
-                                target.set_paint(rep_grad.clone());
-                                target.fill_rect(&cull_rect);
-                                if rep_xf != Affine::IDENTITY {
-                                    target.reset_paint_transform();
-                                }
-                                if dim {
-                                    target.pop_layer();
-                                }
-                                *tile_budget = tile_budget.saturating_sub(1);
-                                return;
-                            }
-                            if rep_xf != Affine::IDENTITY {
-                                target.set_paint_transform(rep_xf);
-                            }
-                            target.set_paint(rep_grad.clone());
-                            for &(ty, th) in &ys.spans {
-                                target.fill_rect(&KurboRect::new(
-                                    cull_rect.x0,
-                                    ty,
-                                    cull_rect.x1,
-                                    ty + th,
-                                ));
-                            }
-                            if rep_xf != Affine::IDENTITY {
-                                target.reset_paint_transform();
-                            }
-                            *tile_budget = tile_budget.saturating_sub(ys.spans.len());
+                            emit_1d_repeat_strips(
+                                target,
+                                rep_grad,
+                                rep_xf,
+                                cull_rect,
+                                &ys,
+                                true,
+                                paint_scale,
+                                item_transform,
+                                tile_budget,
+                            );
                             return;
                         }
                         if seamless_y {
@@ -892,45 +897,17 @@ fn paint_tiled_image_layer(
                                 cull_rect.x1,
                                 repeat.x,
                             );
-                            if xs.spans.is_empty() {
-                                return;
-                            }
-                            let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
-                            if xs.truncated || (xs.spans.len() > 1 && xs.spans.len() > limit) {
-                                let dim = !xs.seamless && xs.coverage < 1.0 - 1e-4;
-                                if dim {
-                                    target.push_opacity_layer(xs.coverage);
-                                }
-                                if rep_xf != Affine::IDENTITY {
-                                    target.set_paint_transform(rep_xf);
-                                }
-                                target.set_paint(rep_grad.clone());
-                                target.fill_rect(&cull_rect);
-                                if rep_xf != Affine::IDENTITY {
-                                    target.reset_paint_transform();
-                                }
-                                if dim {
-                                    target.pop_layer();
-                                }
-                                *tile_budget = tile_budget.saturating_sub(1);
-                                return;
-                            }
-                            if rep_xf != Affine::IDENTITY {
-                                target.set_paint_transform(rep_xf);
-                            }
-                            target.set_paint(rep_grad.clone());
-                            for &(tx, tw) in &xs.spans {
-                                target.fill_rect(&KurboRect::new(
-                                    tx,
-                                    cull_rect.y0,
-                                    tx + tw,
-                                    cull_rect.y1,
-                                ));
-                            }
-                            if rep_xf != Affine::IDENTITY {
-                                target.reset_paint_transform();
-                            }
-                            *tile_budget = tile_budget.saturating_sub(xs.spans.len());
+                            emit_1d_repeat_strips(
+                                target,
+                                rep_grad,
+                                rep_xf,
+                                cull_rect,
+                                &xs,
+                                false,
+                                paint_scale,
+                                item_transform,
+                                tile_budget,
+                            );
                             return;
                         }
                         if seamless_x {
@@ -952,7 +929,7 @@ fn paint_tiled_image_layer(
 
             // 双轴均低于物理像素分辨极限的无缝平铺（单轴亚像素已在 `gradient_build` 投影为 1D `linear_fast`）：
             // 按有效周期的预乘均色填充对应区域，避免无界平铺与半盒截断。
-            if let Some((xs, ys)) = prepare_2d_tiles(
+            if let Some((xs, ys, strides)) = prepare_2d_tiles(
                 target,
                 resolve_avg,
                 origin_rect,
@@ -963,6 +940,9 @@ fn paint_tiled_image_layer(
                 phys_tile_h,
                 seamless_x,
                 seamless_y,
+                paint_scale,
+                item_transform,
+                1,
                 tile_budget,
             ) {
                 emit_gradient_tiles(
@@ -971,6 +951,7 @@ fn paint_tiled_image_layer(
                     gradient,
                     *paint_transform,
                     primary_tile,
+                    strides,
                     &xs.spans,
                     &ys.spans,
                     tile_budget,
@@ -981,76 +962,192 @@ fn paint_tiled_image_layer(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_1d_repeat_strips(
+    target: &mut vello_gpu::Scene,
+    rep_grad: &Gradient,
+    rep_xf: Affine,
+    cull_rect: KurboRect,
+    axis: &AxisTiles,
+    horizontal_strips: bool,
+    paint_scale: PaintScale,
+    item_transform: Affine,
+    tile_budget: &mut usize,
+) {
+    if axis.spans.is_empty() {
+        return;
+    }
+    let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+    let full_x = [(cull_rect.x0, cull_rect.width())];
+    let full_y = [(cull_rect.y0, cull_rect.height())];
+    let strides = if horizontal_strips {
+        compute_tile_grid_strides(&full_x, &axis.spans, paint_scale, item_transform)
+    } else {
+        compute_tile_grid_strides(&axis.spans, &full_y, paint_scale, item_transform)
+    };
+    let Some((s_x, s_y)) =
+        strides.filter(|_| !axis.truncated && !(axis.spans.len() > 1 && axis.spans.len() > limit))
+    else {
+        let dim = !axis.seamless && axis.coverage < 1.0 - 1e-4;
+        if dim {
+            target.push_opacity_layer(axis.coverage);
+        }
+        if rep_xf != Affine::IDENTITY {
+            target.set_paint_transform(rep_xf);
+        }
+        target.set_paint(rep_grad.clone());
+        target.fill_rect(&cull_rect);
+        if rep_xf != Affine::IDENTITY {
+            target.reset_paint_transform();
+        }
+        if dim {
+            target.pop_layer();
+        }
+        *tile_budget = tile_budget.saturating_sub(1);
+        return;
+    };
+    let stride = if horizontal_strips { s_y } else { s_x };
+    let draw_strip = |target: &mut vello_gpu::Scene, pos: f64, len: f64| {
+        if rep_xf != Affine::IDENTITY {
+            target.set_paint_transform(rep_xf);
+        }
+        target.set_paint(rep_grad.clone());
+        if horizontal_strips {
+            target.fill_rect(&KurboRect::new(cull_rect.x0, pos, cull_rect.x1, pos + len));
+        } else {
+            target.fill_rect(&KurboRect::new(pos, cull_rect.y0, pos + len, cull_rect.y1));
+        }
+        if rep_xf != Affine::IDENTITY {
+            target.reset_paint_transform();
+        }
+    };
+    if stride <= 1 {
+        for &(pos, len) in &axis.spans {
+            draw_strip(target, pos, len);
+        }
+    } else {
+        target.push_layer(None, None, None, None, None);
+        for batch in 0..stride {
+            if batch > 0 {
+                target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::Plus));
+            }
+            for &(pos, len) in axis.spans.iter().skip(batch).step_by(stride) {
+                draw_strip(target, pos, len);
+            }
+            if batch > 0 {
+                target.pop_layer();
+            }
+        }
+        target.pop_layer();
+    }
+    *tile_budget = tile_budget.saturating_sub(axis.spans.len());
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_gradient_tiles(
     target: &mut vello_gpu::Scene,
     cull_rect: KurboRect,
     gradient: &Gradient,
     paint_transform: Affine,
     primary_tile: KurboRect,
+    strides: (usize, usize),
     xs: &[(f64, f64)],
     ys: &[(f64, f64)],
     tile_budget: &mut usize,
 ) {
     let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
     let mut emitted = 0usize;
-    'tiles: for &(tx, tw) in xs {
-        for &(ty, th) in ys {
-            if emitted >= limit {
-                break 'tiles;
-            }
-            emitted += 1;
-            let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
-            let dx = tx - primary_tile.x0;
-            let dy = ty - primary_tile.y0;
-            let mut tile_xf = if dx == 0.0 && dy == 0.0 {
-                paint_transform
-            } else {
-                Affine::translate((dx, dy)) * paint_transform
-            };
-            // 对所有 `Extend::Repeat` 线性渐变（重复线性、对角 1D 投影、远心线性化圆锥/径向）按周期取模并沿等值线
-            // 正交重锚定到当前瓦片可见中心，防止超大平铺位移（如 `-20_000_000px`）在 GPU `f32` 中丢失相位。
-            if gradient.extend == Extend::Repeat
-                && let GradientKind::Linear(pos) = gradient.kind
-            {
-                let [a, b, c, d, _, _] = paint_transform.as_coeffs();
-                let v = pos.end - pos.start;
-                let px = a * v.x + c * v.y;
-                let py = b * v.x + d * v.y;
-                let p_sq = px * px + py * py;
-                if p_sq.is_finite() && p_sq > 0.0 {
-                    let vis = tile.intersect(cull_rect);
-                    let anchor = if vis.width() > 0.0 && vis.height() > 0.0 {
-                        vis.center()
-                    } else {
-                        tile.center()
-                    };
-                    let base_o = paint_transform * pos.start;
-                    let rel_x = (anchor.x - base_o.x) - dx;
-                    let rel_y = (anchor.y - base_o.y) - dy;
-                    if dx != 0.0 || dy != 0.0 || rel_x.abs().max(rel_y.abs()) > 1024.0 * p_sq.sqrt()
-                    {
-                        let alpha = (rel_x * px + rel_y * py) / p_sq;
-                        let beta = (rel_x * (-py) + rel_y * px) / p_sq;
-                        let k = alpha.floor();
-                        if k.is_finite() && beta.is_finite() && k.abs() <= 9e15 {
-                            let sx = k * px - beta * py;
-                            let sy = k * py + beta * px;
-                            if sx.is_finite() && sy.is_finite() {
-                                tile_xf = Affine::translate((dx + sx, dy + sy)) * paint_transform;
-                            }
+    let draw_tile = |target: &mut vello_gpu::Scene, tx: f64, tw: f64, ty: f64, th: f64| {
+        let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
+        let dx = tx - primary_tile.x0;
+        let dy = ty - primary_tile.y0;
+        let mut tile_xf = if dx == 0.0 && dy == 0.0 {
+            paint_transform
+        } else {
+            Affine::translate((dx, dy)) * paint_transform
+        };
+        // 对所有 `Extend::Repeat` 线性渐变（重复线性、对角 1D 投影、远心线性化圆锥/径向）按周期取模并沿等值线
+        // 正交重锚定到当前瓦片可见中心，防止超大平铺位移（如 `-20_000_000px`）在 GPU `f32` 中丢失相位。
+        if gradient.extend == Extend::Repeat
+            && let GradientKind::Linear(pos) = gradient.kind
+        {
+            let [a, b, c, d, _, _] = paint_transform.as_coeffs();
+            let v = pos.end - pos.start;
+            let px = a * v.x + c * v.y;
+            let py = b * v.x + d * v.y;
+            let p_sq = px * px + py * py;
+            if p_sq.is_finite() && p_sq > 0.0 {
+                let vis = tile.intersect(cull_rect);
+                let anchor = if vis.width() > 0.0 && vis.height() > 0.0 {
+                    vis.center()
+                } else {
+                    tile.center()
+                };
+                let base_o = paint_transform * pos.start;
+                let rel_x = (anchor.x - base_o.x) - dx;
+                let rel_y = (anchor.y - base_o.y) - dy;
+                if dx != 0.0 || dy != 0.0 || rel_x.abs().max(rel_y.abs()) > 1024.0 * p_sq.sqrt() {
+                    let alpha = (rel_x * px + rel_y * py) / p_sq;
+                    let beta = (rel_x * (-py) + rel_y * px) / p_sq;
+                    let k = alpha.floor();
+                    if k.is_finite() && beta.is_finite() && k.abs() <= 9e15 {
+                        let sx = k * px - beta * py;
+                        let sy = k * py + beta * px;
+                        if sx.is_finite() && sy.is_finite() {
+                            tile_xf = Affine::translate((dx + sx, dy + sy)) * paint_transform;
                         }
                     }
                 }
             }
-            if tile_xf != Affine::IDENTITY {
-                target.set_paint_transform(tile_xf);
-            }
-            target.set_paint(gradient.clone());
-            target.fill_rect(&tile);
-            if tile_xf != Affine::IDENTITY {
-                target.reset_paint_transform();
+        }
+        if tile_xf != Affine::IDENTITY {
+            target.set_paint_transform(tile_xf);
+        }
+        target.set_paint(gradient.clone());
+        target.fill_rect(&tile);
+        if tile_xf != Affine::IDENTITY {
+            target.reset_paint_transform();
+        }
+    };
+
+    let (s_x, s_y) = strides;
+    if s_x <= 1 && s_y <= 1 {
+        'tiles: for &(tx, tw) in xs {
+            for &(ty, th) in ys {
+                if emitted >= limit {
+                    break 'tiles;
+                }
+                emitted += 1;
+                draw_tile(target, tx, tw, ty, th);
             }
         }
+    } else {
+        target.push_layer(None, None, None, None, None);
+        let mut first_batch = true;
+        'batches: for bx in 0..s_x {
+            for by in 0..s_y {
+                if emitted >= limit {
+                    break 'batches;
+                }
+                let pushed_blend = !first_batch;
+                first_batch = false;
+                if pushed_blend {
+                    target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::Plus));
+                }
+                'batch_tiles: for &(tx, tw) in xs.iter().skip(bx).step_by(s_x) {
+                    for &(ty, th) in ys.iter().skip(by).step_by(s_y) {
+                        if emitted >= limit {
+                            break 'batch_tiles;
+                        }
+                        emitted += 1;
+                        draw_tile(target, tx, tw, ty, th);
+                    }
+                }
+                if pushed_blend {
+                    target.pop_layer();
+                }
+            }
+        }
+        target.pop_layer();
     }
     *tile_budget = tile_budget.saturating_sub(emitted);
 }

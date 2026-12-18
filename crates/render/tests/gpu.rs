@@ -6823,3 +6823,357 @@ fn s03_r13_root_cause_regressions() {
         }
     }
 }
+
+#[test]
+fn s03_r14_commit18_regressions() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    // Scene 1: Group opacity, ::placeholder background-color, pill 9999px, provable RadialCore,
+    // tiled translateX(0.5px) linear/radial/conic, seam-crossing conic, centered narrow radial, and 0.0001% hints.
+    #[component]
+    fn C18MainScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 820px; height: 520px; background-color: #000000; display: flex; flex-direction: column">
+                <view style="display: flex; flex-direction: row; background-color: #000000">
+                    <view
+                        aria:label="GroupOpacityBg"
+                        style="width: 60px; height: 60px; opacity: 0.5; background-color: #ff0000; background-image: linear-gradient(#0000ff, #0000ff)"
+                    />
+                    <view
+                        aria:label="GroupOpacityBorder"
+                        style="width: 60px; height: 60px; opacity: 0.5; background-color: #ff0000; border: 10px solid #00ff00"
+                    />
+                    <text-input
+                        aria:label="PlaceholderBg"
+                        placeholder="H"
+                        class="placeholder:bg-[#ffff00] placeholder:text-[#ff0000] placeholder:opacity-50"
+                        style="width: 100px; height: 40px; padding: 8px; background-color: #0000ff; border-width: 0px"
+                    />
+                    <view style="width: 40px; height: 20px; background-color: #00ff00">
+                        <view
+                            aria:label="Pill9999"
+                            style="width: 40px; height: 20px; background-color: #ff0000; border-radius: 9999px"
+                        />
+                    </view>
+                    <view style="width: 60px; height: 60px; background-color: #00ff00">
+                        <view
+                            aria:label="RadialCoreOpaque"
+                            style="width: 60px; height: 60px; background-size: 5000px 5000px; background-position: -4998px -4998px; background-repeat: repeat; background-image: radial-gradient(circle 5000px at 30px 30px, #ff0000 2px, #0000ff 2px, #00ff00 5000px)"
+                        />
+                    </view>
+                    <view style="width: 60px; height: 60px; overflow: hidden; background-color: #00ff00">
+                        <view
+                            aria:label="RadialCoreSemiFrac"
+                            style="width: 60px; height: 60px; transform: translateY(0.5px); background-size: 5000px 5000px; background-position: -4998px -4998px; background-repeat: repeat; background-image: radial-gradient(circle 5000px at 30px 30px, rgba(255, 0, 0, 0.5) 2px, rgba(0, 0, 255, 0.5) 2px, rgba(0, 0, 255, 0.5) 5000px)"
+                        />
+                    </view>
+                    <view
+                        aria:label="SeamCrossingConic"
+                        style="width: 100px; height: 100px; background-image: conic-gradient(at 50px 100000px, #ff0000 359.999deg, #0000ff 360deg); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="CenteredNarrowRadial"
+                        style="width: 160px; height: 160px; background-image: radial-gradient(circle 1px, #ff0000 50px, #0000ff 5000.0001%)"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row">
+                    <view style="width: 400px; height: 180px; background-color: #00ff00; display: flex; flex-direction: column">
+                        <view
+                            aria:label="TileLinear3005"
+                            style="width: 400px; height: 60px; background-image: linear-gradient(90deg, #ff0000 20%, #0000ff 80%); background-size: 300.5px 60px; background-repeat: repeat"
+                        />
+                        <view style="width: 400px; height: 60px; overflow: hidden; background-color: #00ff00">
+                            <view
+                                aria:label="TileRadialFrac"
+                                style="width: 400px; height: 60px; transform: translateX(0.5px); background-image: radial-gradient(#ff0000, #0000ff); background-size: 100px 60px; background-repeat: repeat"
+                            />
+                        </view>
+                        <view style="width: 400px; height: 60px; overflow: hidden; background-color: #00ff00">
+                            <view
+                                aria:label="TileConicFrac"
+                                style="width: 400px; height: 60px; transform: translateX(0.5px); background-image: conic-gradient(#ff0000, #0000ff); background-size: 100px 60px; background-repeat: repeat"
+                            />
+                        </view>
+                    </view>
+                    <view style="display: flex; flex-direction: column">
+                        <view
+                            aria:label="HintTinyLow"
+                            style="width: 200px; height: 40px; background-image: linear-gradient(90deg, #ff0000 0%, 0.0001%, #0000ff 100%)"
+                        />
+                        <view
+                            aria:label="HintTinyHigh"
+                            style="width: 200px; height: 40px; background-image: linear-gradient(90deg, #ff0000 0%, 99.9999%, #0000ff 100%)"
+                        />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <C18MainScene /> })
+        .expect("mount c18 main");
+    let snap = app.presentation().expect("c18 main snap");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("c18 cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(820.0, 520.0, 1.0).expect("vp c18 main"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc c18 main");
+    let px = render(&context, &sc, format, 820, 520);
+
+    // 1. Intra-element group opacity: zero bleed of lower layer through opaque top layer/border.
+    let gob = sc
+        .node(snap.find_label("GroupOpacityBg").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_gob = px.at((gob.x + 30.0) as u32, (gob.y + 30.0) as u32);
+    assert!(
+        p_gob[2] <= 2 && p_gob[1] <= 2 && p_gob[0].abs_diff(128) <= 4,
+        "GroupOpacityBg must composite opaque top blue at 50% over black with zero red bleed, got {p_gob:?}"
+    );
+    let gbd = sc
+        .node(snap.find_label("GroupOpacityBorder").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_gbd = px.at((gbd.x + 5.0) as u32, (gbd.y + 30.0) as u32);
+    let p_gbd_mid = px.at((gbd.x + 30.0) as u32, (gbd.y + 30.0) as u32);
+    assert!(
+        p_gbd[2] <= 2
+            && p_gbd[0] <= 2
+            && p_gbd[1].abs_diff(128) <= 4
+            && p_gbd_mid[2].abs_diff(128) <= 4
+            && p_gbd_mid[1] <= 2,
+        "GroupOpacityBorder must composite opaque border+bg as atomic 50% group over black, got border={p_gbd:?} mid={p_gbd_mid:?}"
+    );
+
+    // 2. ::placeholder { background-color } blends over content box only; 9999px stays pill on 40x20.
+    let ph = sc
+        .node(snap.find_label("PlaceholderBg").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_ph_pad = px.at((ph.x + 4.0) as u32, (ph.y + 20.0) as u32);
+    let p_ph_cnt = px.at((ph.x + 80.0) as u32, (ph.y + 20.0) as u32);
+    assert!(
+        p_ph_pad[0] > 245
+            && p_ph_pad[2] < 5
+            && p_ph_cnt[2].abs_diff(128) <= 8
+            && p_ph_cnt[1].abs_diff(128) <= 8
+            && p_ph_cnt[0].abs_diff(128) <= 8,
+        "::placeholder background-color must fill content box at 50% yellow over blue, pad={p_ph_pad:?} cnt={p_ph_cnt:?}"
+    );
+    let pill = sc
+        .node(snap.find_label("Pill9999").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_pill_c = px.at((pill.x + 1.0) as u32, (pill.y + 1.0) as u32);
+    let p_pill_m = px.at((pill.x + 20.0) as u32, (pill.y + 10.0) as u32);
+    assert!(
+        p_pill_c[1] > 240 && p_pill_c[2] < 10 && p_pill_m[2] > 245 && p_pill_m[1] < 10,
+        "9999px radius on 40x20 must remain a pill, corner={p_pill_c:?} mid={p_pill_m:?}"
+    );
+
+    // 3. Provable RadialCore (opaque + semi-transparent under translateY(0.5px)): zero c^2 / EvenOdd(2c) bleed.
+    let rco = sc
+        .node(snap.find_label("RadialCoreOpaque").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_rco_c = px.at((rco.x + 32.0) as u32, (rco.y + 32.0) as u32);
+    let p_rco_o = px.at((rco.x + 40.0) as u32, (rco.y + 32.0) as u32);
+    let p_rco_s = px.at((rco.x + 2.0) as u32, (rco.y + 32.0) as u32);
+    assert!(
+        p_rco_c[2] > 230
+            && p_rco_c[0] < 25
+            && p_rco_o[0] > 240
+            && p_rco_o[2] < 10
+            && p_rco_s[1] < 10,
+        "provable RadialCoreOpaque must render red core + blue base + seamless tile edge: c={p_rco_c:?} o={p_rco_o:?} s={p_rco_s:?}"
+    );
+    let rcs = sc
+        .node(snap.find_label("RadialCoreSemiFrac").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_rcs_c = px.at((rcs.x + 32.0) as u32, (rcs.y + 32.0) as u32);
+    let p_rcs_o = px.at((rcs.x + 40.0) as u32, (rcs.y + 32.0) as u32);
+    let p_rcs_seam = px.at((rcs.x + 40.0) as u32, (rcs.y + 2.0) as u32);
+    assert!(
+        p_rcs_c[2].abs_diff(128) <= 12
+            && p_rcs_c[1].abs_diff(128) <= 12
+            && p_rcs_o[0].abs_diff(128) <= 10
+            && p_rcs_o[1].abs_diff(128) <= 10
+            && p_rcs_seam[1].abs_diff(128) <= 10,
+        "RadialCoreSemiFrac must avoid c^2 / EvenOdd(2c) / tile-seam bleed: c={p_rcs_c:?} o={p_rcs_o:?} seam={p_rcs_seam:?}"
+    );
+
+    // 4. Seam-crossing non-repeating conic (359.999..360deg).
+    let scc = sc
+        .node(snap.find_label("SeamCrossingConic").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_sc_45 = px.at((scc.x + 45.0) as u32, (scc.y + 50.0) as u32);
+    let p_sc_49 = px.at((scc.x + 49.0) as u32, (scc.y + 50.0) as u32);
+    let p_sc_51 = px.at((scc.x + 51.0) as u32, (scc.y + 50.0) as u32);
+    assert!(
+        p_sc_45[2] > 245
+            && p_sc_45[0] < 5
+            && p_sc_49[0].abs_diff(182) <= 6
+            && p_sc_49[2].abs_diff(73) <= 6
+            && p_sc_51[2] > 245
+            && p_sc_51[0] < 5,
+        "SeamCrossingConic must show crisp [359.999..360deg] band only on x=49 (center 49.5 -> B~182 R~73): 45={p_sc_45:?} 49={p_sc_49:?} 51={p_sc_51:?}"
+    );
+
+    // 5. Centered narrow non-repeating radial (50px..5000.0001% on circle 1px).
+    let cnr = sc
+        .node(snap.find_label("CenteredNarrowRadial").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_cnr_in = px.at((cnr.x + 80.0) as u32, (cnr.y + 80.0) as u32);
+    let p_cnr_out = px.at((cnr.x + 140.0) as u32, (cnr.y + 80.0) as u32);
+    assert!(
+        p_cnr_in[2] > 245 && p_cnr_in[0] < 5 && p_cnr_out[0] > 245 && p_cnr_out[2] < 5,
+        "CenteredNarrowRadial must keep red 50px core and blue outer field, in={p_cnr_in:?} out={p_cnr_out:?}"
+    );
+
+    // 6. Tiled translateX(0.5px) linear (300.5px), radial, conic: zero green backdrop seam leaks.
+    for label in ["TileLinear3005", "TileRadialFrac", "TileConicFrac"] {
+        let r = sc
+            .node(snap.find_label(label).unwrap().id())
+            .unwrap()
+            .rect();
+        for x in 2u32..398 {
+            let p = px.at((r.x as u32) + x, (r.y as u32) + 30);
+            assert!(
+                p[1] < 5,
+                "{label} leaked green backdrop at tile seam x={x}: {p:?}"
+            );
+        }
+    }
+
+    // 7. Near-zero / near-one CSS hint curves (0.0001% & 99.9999%).
+    let hlo = sc
+        .node(snap.find_label("HintTinyLow").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_hlo = px.at((hlo.x + 20.0) as u32, (hlo.y + 20.0) as u32);
+    assert!(
+        (20..=36).contains(&p_hlo[2]) && (219..=235).contains(&p_hlo[0]),
+        "0.0001% hint at 10% must evaluate to ~rgb(28,0,227), got {p_hlo:?}"
+    );
+    let hhi = sc
+        .node(snap.find_label("HintTinyHigh").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_hhi = px.at((hhi.x + 180.0) as u32, (hhi.y + 20.0) as u32);
+    assert!(
+        p_hhi[2] > 245 && p_hhi[0] < 5,
+        "99.9999% hint at 90% must stay pure red, got {p_hhi:?}"
+    );
+
+    // Scene 2: 3-piece rotated ConicWedge (from 45deg + translateY(0.5px)), centered RepeatingConicSweepFan,
+    // and wide off-center NonRepeatingConic (134.98..135.02deg).
+    #[component]
+    fn C18ConicScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 820px; height: 420px; background-color: #00ff00; display: flex; flex-direction: row">
+                <view style="width: 400px; height: 400px; overflow: hidden; background-color: #00ff00">
+                    <view
+                        aria:label="ConicWedge45"
+                        style="width: 400px; height: 400px; transform: translateY(0.5px); background-image: conic-gradient(from 45deg at 10% 90%, #ff0000 0%, #0000ff 0.024%, #00ff00 100%); background-repeat: no-repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: column">
+                    <view
+                        aria:label="SweepFan036"
+                        style="width: 400px; height: 200px; background-size: 4000px 4000px; background-position: -3700px -300px; background-repeat: repeat; background-image: repeating-conic-gradient(from 0deg at 50% 50%, #ff0000 0deg, #0000ff 0.36deg)"
+                    />
+                    <view
+                        aria:label="WideNonRep135"
+                        style="width: 250px; height: 200px; background-size: 2400px 2400px; background-position: -2250px -2250px; background-repeat: repeat; background-image: conic-gradient(at -500px -500px, #ff0000 134.98deg, #0000ff 135.02deg)"
+                    />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app2 = Runtime::new();
+    app2.mount(|| view! { <C18ConicScene /> })
+        .expect("mount c18 conic");
+    let snap2 = app2.presentation().expect("c18 conic snap");
+    let mut cache2 = SceneCache::new();
+    let sc2 = Scene::build_cached(
+        &snap2,
+        Viewport::new(820.0, 420.0, 1.0).expect("vp c18 conic"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sc c18 conic");
+    let px2 = render(&context, &sc2, format, 820, 420);
+
+    // 8a. ConicWedge45: strictly zero blue bleed on the counter-clockwise green side of the 45deg seam.
+    let cw45 = sc2
+        .node(snap2.find_label("ConicWedge45").unwrap().id())
+        .unwrap()
+        .rect();
+    for d in (40u32..280).step_by(12) {
+        let p_green_side = px2.at((cw45.x as u32) + 40 + d - 2, (cw45.y as u32) + 360 - d - 2);
+        assert!(
+            p_green_side[0] < 10 && p_green_side[1] > 230,
+            "ConicWedge45 leaked blue onto 1- green side at d={d}: {p_green_side:?}"
+        );
+    }
+    let p_cw_blue = px2.at((cw45.x as u32) + 330, (cw45.y as u32) + 84);
+    assert!(
+        p_cw_blue[0] > 235 && p_cw_blue[2] < 10,
+        "ConicWedge45 past 0.024% must be blue, got {p_cw_blue:?}"
+    );
+
+    // 8b. SweepFan036: crisp alternating red/blue stripes across 45deg octant ray with zero green cracks.
+    let fan = sc2
+        .node(snap2.find_label("SweepFan036").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut fan_max_r = 0u8;
+    let mut fan_max_b = 0u8;
+    for y in 20u32..180 {
+        for x in 20u32..280 {
+            let p = px2.at((fan.x as u32) + x, (fan.y as u32) + y);
+            assert!(
+                p[1] < 5,
+                "SweepFan036 leaked green backdrop along sector boundary at ({x},{y}): {p:?}"
+            );
+            fan_max_r = fan_max_r.max(p[2]);
+            fan_max_b = fan_max_b.max(p[0]);
+        }
+    }
+    assert!(
+        fan_max_r > 220 && fan_max_b > 220,
+        "SweepFan036 must render crisp alternating red/blue stripes across 45deg ray, got max_r={fan_max_r} max_b={fan_max_b}"
+    );
+
+    // 8c. WideNonRep135: monotonic red -> purple -> blue transition across 135deg with zero octant jump.
+    let wnr = sc2
+        .node(snap2.find_label("WideNonRep135").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_wnr_a = px2.at((wnr.x as u32) + 95, (wnr.y as u32) + 55);
+    let p_wnr_m = px2.at((wnr.x as u32) + 75, (wnr.y as u32) + 75);
+    let p_wnr_b = px2.at((wnr.x as u32) + 55, (wnr.y as u32) + 95);
+    assert!(
+        p_wnr_a[2] > 240
+            && p_wnr_a[0] < 10
+            && (90..=165).contains(&p_wnr_m[2])
+            && (90..=165).contains(&p_wnr_m[0])
+            && p_wnr_b[0] > 240
+            && p_wnr_b[2] < 10,
+        "WideNonRep135 must smoothly cross 135deg without octant jump: a={p_wnr_a:?} m={p_wnr_m:?} b={p_wnr_b:?}"
+    );
+}

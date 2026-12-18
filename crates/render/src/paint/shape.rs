@@ -58,12 +58,8 @@ impl CornerRadii {
         if let Some(vis) = visuals
             && let Some(rx_spec) = vis.corner_radii_x
         {
-            let eval_r = |lp: LengthPercentage, basis: f64| -> f64 {
-                match lp {
-                    LengthPercentage::Px(px) => f64::from(px.to_f32_px()).max(0.0),
-                    other => f64::from(other.resolve_px(basis as f32)).max(0.0),
-                }
-            };
+            let eval_r =
+                |lp: LengthPercentage, basis: f64| -> f64 { lp.resolve_px_f64(basis).max(0.0) };
             let ry_spec = vis.corner_radii_y;
             let corner = |lx: LengthPercentage, ly: Option<LengthPercentage>| -> (f64, f64) {
                 let rx = eval_r(lx, w);
