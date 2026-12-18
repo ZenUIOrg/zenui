@@ -6,6 +6,16 @@ use zenui_style::cascade::LengthPercentage;
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
+/// CSS Backgrounds & Borders 3：单角任一轴半径为 0 时该角为直角，
+/// 统一归零避免后续叠角缩减误压缩相邻圆角或生成退化三次贝塞尔曲线。
+const fn normalize_corner(rx: f64, ry: f64) -> (f64, f64) {
+    if rx <= 0.0 || ry <= 0.0 {
+        (0.0, 0.0)
+    } else {
+        (rx, ry)
+    }
+}
+
 /// 四个角的独立椭圆半径 `[(rx, ry)]`（顺时针：左上、右上、右下、左下）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct CornerRadii {
@@ -63,13 +73,7 @@ impl CornerRadii {
                         other => eval_r(other, h),
                     },
                 };
-                // CSS Backgrounds & Borders 3：单角任一轴半径为 0 时该角为直角，
-                // 在叠角缩减前归零避免误压缩相邻圆角。
-                if rx <= 0.0 || ry <= 0.0 {
-                    (0.0, 0.0)
-                } else {
-                    (rx, ry)
-                }
+                normalize_corner(rx, ry)
             };
             let raw = Self {
                 tl: corner(rx_spec.top_left, ry_spec.map(|y| y.top_left)),
@@ -111,31 +115,32 @@ impl CornerRadii {
         }
     }
 
-    /// 按四边厚度 `[top, right, bottom, left]` 扣减内盒圆角半径（`max(0, r - edge)`）。
+    /// 按四边厚度 `[top, right, bottom, left]` 扣减内盒圆角半径（`max(0, r - edge)`，任一轴归零则整角直角）。
     pub(crate) fn inset(self, top: f64, right: f64, bottom: f64, left: f64) -> Self {
         Self {
-            tl: ((self.tl.0 - left).max(0.0), (self.tl.1 - top).max(0.0)),
-            tr: ((self.tr.0 - right).max(0.0), (self.tr.1 - top).max(0.0)),
-            br: ((self.br.0 - right).max(0.0), (self.br.1 - bottom).max(0.0)),
-            bl: ((self.bl.0 - left).max(0.0), (self.bl.1 - bottom).max(0.0)),
+            tl: normalize_corner((self.tl.0 - left).max(0.0), (self.tl.1 - top).max(0.0)),
+            tr: normalize_corner((self.tr.0 - right).max(0.0), (self.tr.1 - top).max(0.0)),
+            br: normalize_corner((self.br.0 - right).max(0.0), (self.br.1 - bottom).max(0.0)),
+            bl: normalize_corner((self.bl.0 - left).max(0.0), (self.bl.1 - bottom).max(0.0)),
         }
     }
 
-    /// 外轮廓外扩半径（遵循 CSS：直角仅在正偏移/外扩下按等距外扩，避免切角）。
+    /// 外轮廓外扩半径（遵循 CSS：直角仅在正偏移/外扩下保持直角，负偏移收缩后任一轴归零则整角直角）。
     pub(crate) fn expand(self, delta: f64) -> Self {
         let adj = |r: f64| {
             if r <= 0.0 { 0.0 } else { (r + delta).max(0.0) }
         };
         Self {
-            tl: (adj(self.tl.0), adj(self.tl.1)),
-            tr: (adj(self.tr.0), adj(self.tr.1)),
-            br: (adj(self.br.0), adj(self.br.1)),
-            bl: (adj(self.bl.0), adj(self.bl.1)),
+            tl: normalize_corner(adj(self.tl.0), adj(self.tl.1)),
+            tr: normalize_corner(adj(self.tr.0), adj(self.tr.1)),
+            br: normalize_corner(adj(self.br.0), adj(self.br.1)),
+            bl: normalize_corner(adj(self.bl.0), adj(self.bl.1)),
         }
     }
 
     /// 阴影扩散半径调整（CSS Backgrounds & Borders 3）：直角保持直角；外扩（`spread > 0`）
-    /// 且 `0 < r < spread` 时按 `r + spread * (1 + (r/spread - 1)^3)` 连续平滑增径，其余直接 `max(0, r + spread)`。
+    /// 且 `0 < r < spread` 时按 `r + spread * (1 + (r/spread - 1)^3)` 连续平滑增径，其余直接 `max(0, r + spread)`，
+    /// 收缩后任一轴归零则整角归一为直角。
     pub(crate) fn adjust_for_shadow(self, spread: f64) -> Self {
         let adj = |r: f64| {
             if r <= 0.0 {
@@ -148,10 +153,10 @@ impl CornerRadii {
             }
         };
         Self {
-            tl: (adj(self.tl.0), adj(self.tl.1)),
-            tr: (adj(self.tr.0), adj(self.tr.1)),
-            br: (adj(self.br.0), adj(self.br.1)),
-            bl: (adj(self.bl.0), adj(self.bl.1)),
+            tl: normalize_corner(adj(self.tl.0), adj(self.tl.1)),
+            tr: normalize_corner(adj(self.tr.0), adj(self.tr.1)),
+            br: normalize_corner(adj(self.br.0), adj(self.br.1)),
+            bl: normalize_corner(adj(self.bl.0), adj(self.bl.1)),
         }
     }
 
@@ -201,7 +206,7 @@ pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> 
 
     path.move_to((x0 + c.tl.0, y0));
     path.line_to((x1 - c.tr.0, y0));
-    if c.tr.0 > 0.0 || c.tr.1 > 0.0 {
+    if c.tr.0 > 0.0 && c.tr.1 > 0.0 {
         path.curve_to(
             (x1 - c.tr.0 + c.tr.0 * KAPPA, y0),
             (x1, y0 + c.tr.1 - c.tr.1 * KAPPA),
@@ -209,7 +214,7 @@ pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> 
         );
     }
     path.line_to((x1, y1 - c.br.1));
-    if c.br.0 > 0.0 || c.br.1 > 0.0 {
+    if c.br.0 > 0.0 && c.br.1 > 0.0 {
         path.curve_to(
             (x1, y1 - c.br.1 + c.br.1 * KAPPA),
             (x1 - c.br.0 + c.br.0 * KAPPA, y1),
@@ -217,7 +222,7 @@ pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> 
         );
     }
     path.line_to((x0 + c.bl.0, y1));
-    if c.bl.0 > 0.0 || c.bl.1 > 0.0 {
+    if c.bl.0 > 0.0 && c.bl.1 > 0.0 {
         path.curve_to(
             (x0 + c.bl.0 - c.bl.0 * KAPPA, y1),
             (x0, y1 - c.bl.1 + c.bl.1 * KAPPA),
@@ -225,7 +230,7 @@ pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> 
         );
     }
     path.line_to((x0, y0 + c.tl.1));
-    if c.tl.0 > 0.0 || c.tl.1 > 0.0 {
+    if c.tl.0 > 0.0 && c.tl.1 > 0.0 {
         path.curve_to(
             (x0, y0 + c.tl.1 - c.tl.1 * KAPPA),
             (x0 + c.tl.0 - c.tl.0 * KAPPA, y0),
@@ -285,10 +290,27 @@ mod tests {
         let large = CornerRadii::uniform(25.0, 25.0).adjust_for_shadow(20.0);
         assert!((large.tl.0 - 45.0).abs() < 1e-9);
 
-        // spread < 0 (contraction): max(0, r + spread)
-        let shrunk = CornerRadii::uniform(10.0, 2.0).adjust_for_shadow(-4.0);
+        // spread < 0 (contraction): positive axes shrink linearly; zeroed axis normalizes entire corner to sharp.
+        let shrunk = CornerRadii::uniform(10.0, 6.0).adjust_for_shadow(-4.0);
         assert!((shrunk.tl.0 - 6.0).abs() < 1e-9);
-        assert_eq!(shrunk.tl.1, 0.0);
+        assert!((shrunk.tl.1 - 2.0).abs() < 1e-9);
+
+        let zeroed_shadow = CornerRadii::uniform(10.0, 2.0).adjust_for_shadow(-4.0);
+        assert!(zeroed_shadow.is_zero());
+
+        let zeroed_inset = CornerRadii {
+            tl: (190.0, 50.0),
+            tr: (20.0, 4.0),
+            br: (0.0, 0.0),
+            bl: (0.0, 0.0),
+        }
+        .inset(4.0, 2.0, 0.0, 0.0)
+        .clamp_overlap(200.0, 100.0);
+        assert_eq!(zeroed_inset.tr, (0.0, 0.0));
+        assert!((zeroed_inset.tl.0 - 190.0).abs() < 1e-6);
+
+        let zeroed_expand = CornerRadii::uniform(10.0, 2.0).expand(-3.0);
+        assert!(zeroed_expand.is_zero());
     }
 
     #[test]

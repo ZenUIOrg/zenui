@@ -242,7 +242,7 @@ pub(super) fn paint_background_layers(
             }
             target.pop_layer();
             target.pop_layer();
-            if self_clipped {
+            if self_clipped.is_some() {
                 target.pop_clip();
             }
             continue;

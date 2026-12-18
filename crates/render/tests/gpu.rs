@@ -4331,6 +4331,8 @@ fn s03_r4_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_r
                         aria:label="HugeBlurInsetBox"
                         style="width: 40px; height: 24px; background-color: #ffffff; border-top-left-radius: 10px; box-shadow: inset 0 0 2000px #0000ff"
                     />
+                </view>
+                <view style="display: flex; flex-direction: row; padding-left: 220px; background-color: #ffffff">
                     <text
                         aria:label="ObliqueNeg90"
                         style="font-size: 18px; font-style: oblique -90deg; color: #000000"
@@ -4524,4 +4526,575 @@ fn s03_r4_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_r
         "offscreen oblique 90deg text with onscreen red text-shadow must clamp skew and paint visible red pixels (paint_bounds={:?})",
         ob90_el.paint_bounds(),
     );
+
+    // 7. Non-vacuous check on HugeBlurInsetBox: inset blur must actually paint solid blue inside
+    //    without bleeding outside its padding box!
+    let huge_in = sc
+        .node(snap.find_label("HugeBlurInsetBox").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_huge_in = px.at((huge_in.x + 20.0) as u32, (huge_in.y + 12.0) as u32);
+    assert!(
+        p_huge_in[0] > 200 && p_huge_in[1] < 40 && p_huge_in[2] < 40,
+        "HugeBlurInsetBox must paint strong blue inset blur inside (not vanish), got {p_huge_in:?}"
+    );
+    let p_huge_out = px.at((huge_in.x - 2.0) as u32, (huge_in.y + 12.0) as u32);
+    assert_eq!(
+        p_huge_out,
+        bgra([255, 255, 255, 255]),
+        "HugeBlurInsetBox must not bleed outside padding box, got {p_huge_out:?}"
+    );
+}
+
+#[test]
+fn s03_r5_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thick_borders() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let assets = TextAssets::new("Tuffy")
+        .with_font(FontAsset::new(TUFFY))
+        .with_system_fallback(false);
+
+    #[component]
+    fn R5GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="position: relative; width: 460px; height: 520px; background-color: #ffffff; display: flex; flex-direction: column; gap: 16px; padding: 18px">
+                <view style="display: flex; flex-direction: row; gap: 44px; background-color: #ffffff; padding: 8px">
+                    <view
+                        aria:label="NonUniformOuterZero"
+                        style="width: 40px; height: 40px; background-color: transparent; border-top-left-radius: 10px; box-shadow: 0 0 12px #00ff00"
+                    />
+                    <view
+                        aria:label="NonUniformOuterOffset"
+                        style="width: 40px; height: 40px; background-color: transparent; border-top-left-radius: 10px; box-shadow: 12px 0 12px #00ff00"
+                    />
+                    <view
+                        aria:label="NonUniformInsetZero"
+                        style="width: 60px; height: 60px; background-color: #ffffff; border-top-left-radius: 12px; box-shadow: inset 0 0 12px #0000ff"
+                    />
+                    <view
+                        aria:label="NonUniformInsetOffset"
+                        style="width: 60px; height: 60px; background-color: #ffffff; border-top-left-radius: 12px; box-shadow: inset 10px 10px 12px #0000ff"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 24px; background-color: #ffffff">
+                    <view
+                        aria:label="OverflowClipParent"
+                        style="width: 80px; height: 40px; overflow: hidden; background-color: #ffffff; display: flex; flex-direction: row; justify-content: flex-end; align-items: center; gap: 4px"
+                    >
+                        <view
+                            aria:label="ClippedBoxShadowChild"
+                            style="width: 24px; height: 24px; background-color: #ffffff; border-top-left-radius: 6px; box-shadow: 0 0 16px #00ff00"
+                        />
+                        <text
+                            aria:label="ClippedTextShadowChild"
+                            style="font-size: 20px; color: #000000; text-shadow: 0 0 16px #ff0000"
+                        >"W"</text>
+                    </view>
+                    <text
+                        aria:label="SelfOverflowTextShadow"
+                        style="width: 28px; height: 28px; overflow: hidden; font-size: 22px; color: #000000; text-shadow: 0 0 16px #0000ff"
+                    >"WW"</text>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
+                    <view
+                        aria:label="P3OklchLonger"
+                        style="width: 80px; height: 20px; background-image: linear-gradient(90deg in oklch longer hue, color(display-p3 1 0 0), color(display-p3 0 1 0)); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="SrgbOklchLonger"
+                        style="width: 80px; height: 20px; background-image: linear-gradient(90deg in oklch longer hue, #ff0000, #00ff00); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="SubpixelRadialInc"
+                        style="width: 100px; height: 20px; background-image: radial-gradient(circle in hsl increasing hue, hsl(0 100% 50%), hsl(120 100% 50%)); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="SubpixelRadial25Hard"
+                        style="width: 100px; height: 20px; background-image: radial-gradient(circle, #ff0000 25%, #0000ff 25%); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
+                    <view
+                        aria:label="OffTileRadialRep"
+                        style="width: 100px; height: 20px; background-image: repeating-radial-gradient(circle 10px at -1000px 50%, #ff0000 0%, #ff0000 50%, #0000ff 50%, #0000ff 100%); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="OffTileConicRep"
+                        style="width: 100px; height: 20px; background-image: repeating-conic-gradient(at 50px -5000px, #ff0000 0deg, #ff0000 0.5deg, #0000ff 0.5deg, #0000ff 1deg); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="CollinearConicH"
+                        style="width: 100px; height: 20px; background-image: conic-gradient(#ff0000 0deg, #ff0000 90deg, #0000ff 90deg, #0000ff 360deg); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="CollinearConicV"
+                        style="width: 20px; height: 60px; background-image: conic-gradient(#ff0000, #0000ff); background-size: 0.1px 60px; background-repeat: repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
+                    <view
+                        aria:label="Subpixel2DRadialSmallR"
+                        style="width: 40px; height: 24px; background-image: repeating-radial-gradient(circle 0.01px, #ff0000 0%, #ff0000 100%, #0000ff 100%, #0000ff 200%); background-size: 0.4px 0.4px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="ExtremeHint1Pct"
+                        style="width: 200px; height: 24px; background-image: linear-gradient(90deg, #ff0000 0%, 1%, #0000ff 100%); background-repeat: no-repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 16px; background-color: #ffffff">
+                    <view
+                        aria:label="ThickTopBorder"
+                        style="width: 100px; height: 40px; box-sizing: border-box; background-color: #ffffff; border-top: 30px solid #ff0000; border-right: 0; border-bottom: 0; border-left: 0"
+                    />
+                    <view
+                        aria:label="AsymTopBottomBorder"
+                        style="width: 100px; height: 40px; box-sizing: border-box; background-color: #ffffff; border-top: 30px solid #ff0000; border-right: 0; border-bottom: 10px solid #0000ff; border-left: 0"
+                    />
+                    <view
+                        aria:label="CssTriangleBorder"
+                        style="width: 40px; height: 40px; box-sizing: border-box; background-color: transparent; border-top: 0; border-left: 20px solid transparent; border-right: 20px solid transparent; border-bottom: 40px solid #ff0000"
+                    />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R5GpuShowcase /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::with_text_assets(assets.clone()).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(460.0, 520.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 460, 520);
+
+    // 1. Non-uniform blurred outer shadow (offset=0, transparent bg): visible green outside, ZERO inward bleed!
+    let o0 = sc
+        .node(snap.find_label("NonUniformOuterZero").unwrap().id())
+        .unwrap()
+        .rect();
+    let o0_left = px.at((o0.x - 3.0) as u32, (o0.y + 20.0) as u32);
+    let o0_right = px.at((o0.right() + 3.0) as u32, (o0.y + 20.0) as u32);
+    assert!(
+        o0_left[1] > 200 && o0_left[2] < 220 && o0_left[0] < 220,
+        "non-uniform outer glow (offset=0) must paint visible green outside left, got {o0_left:?}"
+    );
+    assert!(
+        o0_right[1] > 200 && o0_right[2] < 220 && o0_right[0] < 220,
+        "non-uniform outer glow (offset=0) must paint visible green outside right, got {o0_right:?}"
+    );
+    assert_eq!(
+        px.at((o0.x + 20.0) as u32, (o0.y + 20.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "non-uniform outer glow must be hollowed out inside transparent border box (center)"
+    );
+    assert_eq!(
+        px.at((o0.x + 5.0) as u32, (o0.y + 20.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "non-uniform outer glow must be hollowed out inside transparent border box (near edge)"
+    );
+
+    // 2. Non-uniform blurred outer shadow with offset: strong unmutilated glow right, exact white inside!
+    let oo = sc
+        .node(snap.find_label("NonUniformOuterOffset").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((oo.x + 20.0) as u32, (oo.y + 20.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "non-uniform offset outer shadow must not bleed inside transparent box"
+    );
+    let oo_right = px.at((oo.right() + 2.0) as u32, (oo.y + 20.0) as u32);
+    assert!(
+        oo_right[1] > 220 && oo_right[2] < 120 && oo_right[0] < 120,
+        "non-uniform offset outer shadow must blur full unclipped source (strong green at right+2), got {oo_right:?}"
+    );
+
+    // 3. Non-uniform blurred inset shadow (offset=0 & offset=10,10): visible blue inside, ZERO outward bleed!
+    let i0 = sc
+        .node(snap.find_label("NonUniformInsetZero").unwrap().id())
+        .unwrap()
+        .rect();
+    let i0_edge = px.at((i0.x + 2.0) as u32, (i0.y + 30.0) as u32);
+    let i0_mid = px.at((i0.x + 30.0) as u32, (i0.y + 30.0) as u32);
+    assert!(
+        i0_edge[0] > 200 && i0_edge[2] < 220 && i0_edge[1] < 220,
+        "non-uniform inset shadow (offset=0) must paint visible blue near inner edge, got {i0_edge:?}"
+    );
+    assert!(
+        i0_mid[2] > i0_edge[2] + 30,
+        "non-uniform inset shadow must fade toward box center: edge={i0_edge:?}, mid={i0_mid:?}"
+    );
+    assert_eq!(
+        px.at((i0.x - 3.0) as u32, (i0.y + 30.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "non-uniform inset shadow (offset=0) must not bleed outside left"
+    );
+    assert_eq!(
+        px.at((i0.right() + 3.0) as u32, (i0.y + 30.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "non-uniform inset shadow (offset=0) must not bleed outside right"
+    );
+
+    let io = sc
+        .node(snap.find_label("NonUniformInsetOffset").unwrap().id())
+        .unwrap()
+        .rect();
+    let io_in = px.at((io.x + 5.0) as u32, (io.y + 30.0) as u32);
+    assert!(
+        io_in[0] > 200 && io_in[2] < 120,
+        "non-uniform offset inset shadow must paint strong blue along left inner edge, got {io_in:?}"
+    );
+    assert_eq!(
+        px.at((io.x - 3.0) as u32, (io.y + 30.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "non-uniform offset inset shadow must not bleed outside box"
+    );
+
+    // 4. Blurred text-shadow & box-shadow under `overflow: hidden` (`item.clip` + `self_overflow_clip`): ZERO bleed!
+    let clip_parent = sc
+        .node(snap.find_label("OverflowClipParent").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at(
+            (clip_parent.right() + 4.0) as u32,
+            (clip_parent.y + 20.0) as u32
+        ),
+        bgra([255, 255, 255, 255]),
+        "blurred text-shadow and box-shadow inside overflow:hidden parent must not bleed past item.clip"
+    );
+    let mut found_clipped_red = false;
+    let mut found_clipped_green = false;
+    for y in (clip_parent.y as u32)..(clip_parent.bottom() as u32) {
+        for x in (clip_parent.x as u32)..(clip_parent.right() as u32) {
+            let p = px.at(x, y);
+            if p[2] > 220 && p[1] < 210 && p[0] < 210 {
+                found_clipped_red = true;
+            }
+            if p[1] > 220 && p[2] < 210 && p[0] < 210 {
+                found_clipped_green = true;
+            }
+        }
+    }
+    assert!(
+        found_clipped_red && found_clipped_green,
+        "clipped overflow:hidden parent must still paint blurred text-shadow (red={found_clipped_red}) and box-shadow (green={found_clipped_green}) inside clip"
+    );
+
+    let self_ov = sc
+        .node(snap.find_label("SelfOverflowTextShadow").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((self_ov.right() + 4.0) as u32, (self_ov.y + 14.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "blurred text-shadow on overflow:hidden text must not bleed past self_overflow_clip"
+    );
+
+    // 5. Lossless wide-gamut polar `in oklch longer hue` vs sRGB stops.
+    let p3_ol = sc
+        .node(snap.find_label("P3OklchLonger").unwrap().id())
+        .unwrap()
+        .rect();
+    let srgb_ol = sc
+        .node(snap.find_label("SrgbOklchLonger").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_p3_ol = px.at((p3_ol.x + 40.0) as u32, (p3_ol.y + 10.0) as u32);
+    let p_srgb_ol = px.at((srgb_ol.x + 40.0) as u32, (srgb_ol.y + 10.0) as u32);
+    assert!(
+        p_p3_ol[0] > p_p3_ol[1],
+        "oklch longer hue red->green midpoint must pass through blue/purple longer arc, got {p_p3_ol:?}"
+    );
+    assert_ne!(
+        p_p3_ol, p_srgb_ol,
+        "DisplayP3 oklch longer hue must preserve lossless wide-gamut stops vs sRGB stops: p3={p_p3_ol:?} srgb={p_srgb_ol:?}"
+    );
+
+    // 6. Subpixel radial `in hsl increasing hue`: symmetric yellow-green on BOTH halves (zero rainbow strobe!).
+    let rad_inc = sc
+        .node(snap.find_label("SubpixelRadialInc").unwrap().id())
+        .unwrap()
+        .rect();
+    let ri_left = px.at((rad_inc.x + 25.0) as u32, (rad_inc.y + 10.0) as u32);
+    // Pixel center 25.5 mirrors across center 50.0 to pixel center 74.5 (index 74).
+    let ri_right = px.at((rad_inc.x + 74.0) as u32, (rad_inc.y + 10.0) as u32);
+    assert!(
+        ri_left[2] > 120 && ri_left[1] > 120 && ri_left[0] < 30,
+        "subpixel radial increasing-hue left half must stay smooth yellow-green (no rainbow strobe), got {ri_left:?}"
+    );
+    for ch in 0..4 {
+        assert!(
+            ri_left[ch].abs_diff(ri_right[ch]) <= 4,
+            "subpixel radial increasing-hue must be symmetric left={ri_left:?} vs right={ri_right:?}"
+        );
+    }
+
+    // 7. Subpixel radial 25% hard stop colliding with k/32 grid: crisp edge (zero 3px smear!).
+    let rad_hs = sc
+        .node(snap.find_label("SubpixelRadial25Hard").unwrap().id())
+        .unwrap()
+        .rect();
+    let rh_in = px.at((rad_hs.x + 61.0) as u32, (rad_hs.y + 10.0) as u32);
+    let rh_out = px.at((rad_hs.x + 64.0) as u32, (rad_hs.y + 10.0) as u32);
+    assert!(
+        rh_in[2] > 240 && rh_in[0] < 15,
+        "subpixel radial 25% hard stop inside at x=61 must be pure red, got {rh_in:?}"
+    );
+    assert!(
+        rh_out[0] > 240 && rh_out[2] < 15,
+        "subpixel radial 25% hard stop outside at x=64 must be pure blue (no 3px smear), got {rh_out:?}"
+    );
+
+    // 8. Off-tile radial & off-tile conic repeating projections: distinct red AND blue stripes (no false Nyquist collapse!).
+    for label in ["OffTileRadialRep", "OffTileConicRep"] {
+        let r = sc
+            .node(snap.find_label(label).unwrap().id())
+            .unwrap()
+            .rect();
+        let mut saw_red = false;
+        let mut saw_blue = false;
+        for dx in 2..98 {
+            let p = px.at((r.x + dx as f32) as u32, (r.y + 10.0) as u32);
+            if p[2] > 220 && p[0] < 35 {
+                saw_red = true;
+            }
+            if p[0] > 220 && p[2] < 35 {
+                saw_blue = true;
+            }
+        }
+        assert!(
+            saw_red && saw_blue,
+            "{label} must preserve visible repeating stripes instead of false Nyquist solid collapse (red={saw_red}, blue={saw_blue})"
+        );
+    }
+
+    // 9. Collinear horizontal & vertical subpixel conics: uniform rays (zero sawtooth!).
+    let col_h = sc
+        .node(snap.find_label("CollinearConicH").unwrap().id())
+        .unwrap()
+        .rect();
+    let ch_ref = px.at((col_h.x + 60.0) as u32, (col_h.y + 10.0) as u32);
+    for dx in [62, 65, 70, 75, 80, 90] {
+        let p = px.at((col_h.x + dx as f32) as u32, (col_h.y + 10.0) as u32);
+        for ch in 0..4 {
+            assert!(
+                p[ch].abs_diff(ch_ref[ch]) <= 2,
+                "horizontal collinear conic right ray must be uniform (no sawtooth): ref={ch_ref:?}, at+{dx}={p:?}"
+            );
+        }
+    }
+    let col_v = sc
+        .node(snap.find_label("CollinearConicV").unwrap().id())
+        .unwrap()
+        .rect();
+    let cv_ref = px.at((col_v.x + 10.0) as u32, (col_v.y + 6.0) as u32);
+    for dy in [10, 14, 18, 22, 26] {
+        let p = px.at((col_v.x + 10.0) as u32, (col_v.y + dy as f32) as u32);
+        for ch in 0..4 {
+            assert!(
+                p[ch].abs_diff(cv_ref[ch]) <= 2,
+                "vertical collinear conic top ray must be uniform (no sawtooth): ref={cv_ref:?}, at+{dy}={p:?}"
+            );
+        }
+    }
+
+    // 10. 2D subpixel small-radius repeating radial averages true multi-period domain (~purple, NOT pure red!).
+    let small_r = sc
+        .node(snap.find_label("Subpixel2DRadialSmallR").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_sr = px.at((small_r.x + 20.0) as u32, (small_r.y + 12.0) as u32);
+    assert!(
+        p_sr[2] > 90 && p_sr[0] > 90 && p_sr[2].abs_diff(p_sr[0]) < 40,
+        "2D subpixel repeating-radial with r=0.01px spans ~14 periods and must average balanced purple (not red), got {p_sr:?}"
+    );
+
+    // 11. Extreme color hint `1%`: hits ~50/50 purple at x = 2px (1% of 200px).
+    let hint1 = sc
+        .node(snap.find_label("ExtremeHint1Pct").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_h1 = px.at((hint1.x + 2.0) as u32, (hint1.y + 12.0) as u32);
+    assert!(
+        (100..=155).contains(&p_h1[2]) && (100..=155).contains(&p_h1[0]),
+        "extreme 1% color hint at x=2px must be ~50/50 purple, got {p_h1:?}"
+    );
+
+    // 12. Thick single-side, asymmetric opposing, and CSS triangle borders (no midpoint clipping!).
+    let thick_top = sc
+        .node(snap.find_label("ThickTopBorder").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_tt_in = px.at((thick_top.x + 50.0) as u32, (thick_top.y + 25.0) as u32);
+    let p_tt_out = px.at((thick_top.x + 50.0) as u32, (thick_top.y + 35.0) as u32);
+    assert!(
+        p_tt_in[2] > 240 && p_tt_in[0] < 15 && p_tt_in[1] < 15,
+        "30px top border on 40px box must paint red at y=25 (not clipped at y=20), got {p_tt_in:?}"
+    );
+    assert_eq!(p_tt_out, bgra([255, 255, 255, 255]));
+
+    let asym = sc
+        .node(snap.find_label("AsymTopBottomBorder").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_as_top = px.at((asym.x + 50.0) as u32, (asym.y + 25.0) as u32);
+    let p_as_bot = px.at((asym.x + 50.0) as u32, (asym.y + 35.0) as u32);
+    assert!(
+        p_as_top[2] > 240 && p_as_top[0] < 15,
+        "30px top / 10px bottom border must be red at y=25, got {p_as_top:?}"
+    );
+    assert!(
+        p_as_bot[0] > 240 && p_as_bot[2] < 15,
+        "30px top / 10px bottom border must be blue at y=35, got {p_as_bot:?}"
+    );
+
+    let tri = sc
+        .node(snap.find_label("CssTriangleBorder").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_tri_in = px.at((tri.x + 20.0) as u32, (tri.y + 8.0) as u32);
+    let p_tri_out = px.at((tri.x + 4.0) as u32, (tri.y + 8.0) as u32);
+    assert!(
+        p_tri_in[2] > 240 && p_tri_in[0] < 15,
+        "CSS border triangle must reach apex (red at +20,+8), got {p_tri_in:?}"
+    );
+    assert_eq!(
+        p_tri_out,
+        bgra([255, 255, 255, 255]),
+        "outside CSS border triangle at +4,+8 must be transparent/white, got {p_tri_out:?}"
+    );
+
+    // 13. Wide `> 4096px` target after `GpuRenderer::resize` with `background-clip: text`:
+    //     must succeed without `IntermediateTextureError::TooLarge` and paint gradient text across full width!
+    if context.device().limits().max_texture_dimension_2d >= 5120 {
+        #[component]
+        fn WideTextClipShowcase() -> MountResult<MountPlan> {
+            const WIDE_H_TEXT: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH";
+            view! {
+                <view style="width: 5120px; height: 120px; background-color: #ffffff; padding: 16px">
+                    <text
+                        aria:label="WideGradText"
+                        style="width: 4800px; height: 60px; font-size: 32px; color: transparent; background-image: linear-gradient(90deg, #ff0000, #0000ff); background-clip: text; white-space: nowrap"
+                    >{WIDE_H_TEXT}</text>
+                </view>
+            }
+        }
+
+        let mut wide_app = Runtime::new();
+        wide_app
+            .mount(|| view! { <WideTextClipShowcase /> })
+            .expect("mount wide");
+        let wide_snap = wide_app.presentation().expect("wide snap");
+        let mut wide_cache = SceneCache::with_text_assets(assets).expect("wide cache");
+        let wide_scene = Scene::build_cached(
+            &wide_snap,
+            Viewport::new(5120.0, 120.0, 1.0).expect("wide viewport"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut wide_cache,
+        )
+        .expect("wide scene");
+
+        let init_cfg = RenderTargetConfig::new(format, 320, 120).expect("init cfg");
+        let mut renderer = GpuRenderer::new(&context, init_cfg);
+        let wide_cfg = RenderTargetConfig::new(format, 5120, 120).expect("wide cfg");
+        renderer.resize(wide_cfg);
+
+        let texture = context.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("wide-bg-clip-text-target"),
+            size: wgpu::Extent3d {
+                width: 5120,
+                height: 120,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut paint = PaintCache::new();
+        let mut encoder =
+            context
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wide-bg-clip-text-encoder"),
+                });
+        renderer
+            .render_prepared(&wide_scene, &mut paint, &view, &mut encoder)
+            .expect("5120px background-clip: text must render without IntermediateTextureError::TooLarge");
+        let bytes_per_row = (5120 * 4_u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = context.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wide-bg-clip-text-readback"),
+            size: u64::from(bytes_per_row) * 120,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(120),
+                },
+            },
+            wgpu::Extent3d {
+                width: 5120,
+                height: 120,
+                depth_or_array_layers: 1,
+            },
+        );
+        context.queue().submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = context.device().poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("map recv").expect("map ok");
+        let data = slice.get_mapped_range().expect("mapped range");
+        let mut found_left_red = false;
+        let mut found_right_blue = false;
+        for y in 16..76_u32 {
+            let row = (y * bytes_per_row) as usize;
+            for x in 16..300_u32 {
+                let off = row + (x as usize) * 4;
+                let p = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+                if p[2] > 180 && p[0] < 80 {
+                    found_left_red = true;
+                }
+            }
+            for x in 4200..4780_u32 {
+                let off = row + (x as usize) * 4;
+                let p = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+                if p[0] > 180 && p[2] < 80 {
+                    found_right_blue = true;
+                }
+            }
+        }
+        drop(data);
+        readback.unmap();
+        assert!(
+            found_left_red && found_right_blue,
+            "5120px background-clip: text must paint red glyphs near left ({found_left_red}) and blue glyphs near right ({found_right_blue})"
+        );
+    }
 }

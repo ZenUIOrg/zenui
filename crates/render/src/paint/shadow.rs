@@ -14,7 +14,10 @@ use vello_gpu::peniko::Fill;
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
-use super::{FilterBlurCtx, clamp_filter_blur_sigma, color, with_opacity};
+use super::{
+    ActiveClips, FilterBlurCtx, clamp_filter_blur_sigma, color, with_clipped_filter_layer,
+    with_opacity,
+};
 
 struct ShadowSpec {
     offset_x: f64,
@@ -60,6 +63,7 @@ pub(super) fn paint_outer_shadows(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     blur_ctx: FilterBlurCtx,
+    clips: &ActiveClips,
 ) {
     let shadows = collect_shadows(style, visuals);
     if !shadows.iter().any(|s| !s.inset) {
@@ -93,19 +97,21 @@ pub(super) fn paint_outer_shadows(
             .adjust_for_shadow(shadow.spread)
             .clamp_overlap(shadow_rect.width(), shadow_rect.height());
 
-        // 构造挖空元素边框盒的 `EvenOdd` 外围路径（外围矩形包住阴影 + 模糊羽化边界并限制上限）。
-        let pad = (f64::from(shadow.blur) * 2.0).min(16_384.0) + 4.0;
-        let outer_bounds = KurboRect::new(
-            shadow_rect.x0.min(rect.x0) - pad,
-            shadow_rect.y0.min(rect.y0) - pad,
-            shadow_rect.x1.max(rect.x1) + pad,
-            shadow_rect.y1.max(rect.y1) + pad,
-        );
-        let mut cutout = outer_bounds.to_path(0.1);
-        append_path(&mut cutout, &border_path);
+        let build_cutout = |pad: f64| -> BezPath {
+            let outer_bounds = KurboRect::new(
+                shadow_rect.x0.min(rect.x0) - pad,
+                shadow_rect.y0.min(rect.y0) - pad,
+                shadow_rect.x1.max(rect.x1) + pad,
+                shadow_rect.y1.max(rect.y1) + pad,
+            );
+            let mut cutout = outer_bounds.to_path(0.1);
+            append_path(&mut cutout, &border_path);
+            cutout
+        };
 
         target.set_paint(color(paint));
         if shadow.blur <= 0.0 {
+            let cutout = build_cutout(4.0);
             target.set_fill_rule(Fill::EvenOdd);
             target.push_clip_path(&cutout);
             target.set_fill_rule(Fill::NonZero);
@@ -116,6 +122,8 @@ pub(super) fn paint_outer_shadows(
             }
             target.pop_clip();
         } else if let Some(r) = shadow_corners.uniform_circular() {
+            let pad = (f64::from(shadow.blur) * 2.0).min(16_384.0) + 4.0;
+            let cutout = build_cutout(pad);
             target.set_fill_rule(Fill::EvenOdd);
             target.fill_blurred_rounded_rect_in(
                 &cutout,
@@ -126,27 +134,33 @@ pub(super) fn paint_outer_shadows(
             );
             target.set_fill_rule(Fill::NonZero);
         } else {
-            // 非等径或逐角圆角模糊阴影：外层挖空裁剪，内层单原语 GPU 高斯模糊（按中间纹理预算夹紧 σ）。
+            // 非等径或逐角圆角模糊阴影：经隔离滤镜层对完整未裁阴影盒高斯模糊，
+            // 再由后置 `EvenOdd(cutout)` 严格挖空元素边框盒（同时尊重外层 `item.clip`）。
             let safe_sigma =
                 clamp_filter_blur_sigma(blur_ctx, shadow.blur / 2.0, shadow_rect, false);
             if safe_sigma <= 0.0 {
                 continue;
             }
-            target.set_fill_rule(Fill::EvenOdd);
-            target.push_clip_path(&cutout);
-            target.set_fill_rule(Fill::NonZero);
+            let cutout = build_cutout(f64::from(safe_sigma) * 3.0 + 4.0);
+            let shadow_path = build_rounded_rect_path(shadow_rect, shadow_corners);
             let filter =
                 Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
-            target.push_filter_layer(filter);
-            target.set_paint(color(paint));
-            target.fill_path(&build_rounded_rect_path(shadow_rect, shadow_corners));
-            target.pop_layer();
-            target.pop_clip();
+            with_clipped_filter_layer(
+                target,
+                clips,
+                Some((&cutout, Fill::EvenOdd)),
+                filter,
+                |scene| {
+                    scene.set_paint(color(paint));
+                    scene.fill_path(&shadow_path);
+                },
+            );
         }
     }
 }
 
 /// 绘制全部 `inset` 内阴影（背景之后、边框之前）；严格裁剪至内边距盒。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_inset_shadows(
     target: &mut vello_gpu::Scene,
     rect: KurboRect,
@@ -155,6 +169,7 @@ pub(super) fn paint_inset_shadows(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     blur_ctx: FilterBlurCtx,
+    clips: &ActiveClips,
 ) {
     let shadows = collect_shadows(style, visuals);
     if !shadows.iter().any(|s| s.inset) {
@@ -228,12 +243,32 @@ pub(super) fn paint_inset_shadows(
                 true,
             );
         } else {
+            let req_sigma = shadow.blur / 2.0;
+            let reach_req = f64::from(req_sigma) * 3.0 + 2.0;
+            if hole_rect.x1 <= pad_rect.x0 - reach_req
+                || hole_rect.x0 >= pad_rect.x1 + reach_req
+                || hole_rect.y1 <= pad_rect.y0 - reach_req
+                || hole_rect.y0 >= pad_rect.y1 + reach_req
+            {
+                // 透空洞完全落在模糊半径之外：整个内边距盒呈实心内阴影色，无需滤镜层。
+                target.fill_path(&pad_path);
+                continue;
+            }
             let base_shell = pad_rect.union(hole_rect);
-            let safe_sigma = clamp_filter_blur_sigma(blur_ctx, shadow.blur / 2.0, base_shell, true);
+            let safe_sigma = clamp_filter_blur_sigma(blur_ctx, req_sigma, base_shell, true);
             if safe_sigma <= 0.0 {
                 continue;
             }
-            let pad = f64::from(safe_sigma) * 4.0 + 4.0;
+            let reach_safe = f64::from(safe_sigma) * 3.0 + 2.0;
+            if hole_rect.x1 <= pad_rect.x0 - reach_safe
+                || hole_rect.x0 >= pad_rect.x1 + reach_safe
+                || hole_rect.y1 <= pad_rect.y0 - reach_safe
+                || hole_rect.y0 >= pad_rect.y1 + reach_safe
+            {
+                target.fill_path(&pad_path);
+                continue;
+            }
+            let pad = f64::from(safe_sigma) * 3.0 + 4.0;
             let outer_shell = KurboRect::new(
                 base_shell.x0 - pad,
                 base_shell.y0 - pad,
@@ -242,16 +277,20 @@ pub(super) fn paint_inset_shadows(
             );
             let mut ring: BezPath = outer_shell.to_path(0.1);
             append_path(&mut ring, &build_rounded_rect_path(hole_rect, hole_corners));
-            target.push_clip_path(&pad_path);
             let filter =
                 Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
-            target.push_filter_layer(filter);
-            target.set_paint(color(paint));
-            target.set_fill_rule(Fill::EvenOdd);
-            target.fill_path(&ring);
-            target.set_fill_rule(Fill::NonZero);
-            target.pop_layer();
-            target.pop_clip();
+            with_clipped_filter_layer(
+                target,
+                clips,
+                Some((&pad_path, Fill::NonZero)),
+                filter,
+                |scene| {
+                    scene.set_paint(color(paint));
+                    scene.set_fill_rule(Fill::EvenOdd);
+                    scene.fill_path(&ring);
+                    scene.set_fill_rule(Fill::NonZero);
+                },
+            );
         }
     }
 }

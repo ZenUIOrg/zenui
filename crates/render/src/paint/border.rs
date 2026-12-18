@@ -422,65 +422,57 @@ fn paint_styled_ring(
     }
 }
 
-/// 构造第 `side`（0=上, 1=右, 2=下, 3=左）的四角斜切扇区裁剪区。
+/// 构造第 `side`（0=上, 1=右, 2=下, 3=左）的四角按厚度加权斜切扇区裁剪区。
 ///
-/// 四条斜切射线沿相邻两边的真实厚度比 `(dx, dy)` 从外角延伸至盒中心线，既保持精确
-/// CSS 斜切角，又在任意一侧宽度为 0 或圆角半径大于边框厚度时完整覆盖整段圆角弧。
+/// 四条斜切射线从外角沿真实厚度比 `(±w_horiz, ±w_vert)` 以统一标量 `s = min(W/(wl+wr), H/(wt+wb))`
+/// 推进，在非重叠时精确穿过真实内角、在单边超半盒或不对称对边满盒时按厚度比例完整切分整盒，
+/// 同时完整覆盖 CSS 边框三角形与圆角半径大于边框厚度的整段圆角弧。
 fn side_miter_sector(outer: KurboRect, widths: [f32; 4], side: usize) -> BezPath {
-    let cx = (outer.x0 + outer.x1) * 0.5;
-    let cy = (outer.y0 + outer.y1) * 0.5;
     let [wt, wr, wb, wl] = widths.map(f64::from);
-    let ray = |ox: f64, oy: f64, dx: f64, dy: f64| -> (f64, f64) {
-        let (dx, dy) = if dx.abs() <= 1e-9 && dy.abs() <= 1e-9 {
-            ((cx - ox).signum(), (cy - oy).signum())
-        } else {
-            (dx, dy)
-        };
-        let tx = if dx.abs() > 1e-9 {
-            (cx - ox) / dx
-        } else {
-            f64::INFINITY
-        };
-        let ty = if dy.abs() > 1e-9 {
-            (cy - oy) / dy
-        } else {
-            f64::INFINITY
-        };
-        let t = tx.min(ty).max(0.0);
-        (ox + dx * t, oy + dy * t)
+    let w = outer.width();
+    let h = outer.height();
+    let tx = if wl + wr > 1e-9 {
+        w / (wl + wr)
+    } else {
+        f64::INFINITY
     };
-    let mtl = ray(outer.x0, outer.y0, wl, wt);
-    let mtr = ray(outer.x1, outer.y0, -wr, wt);
-    let mbr = ray(outer.x1, outer.y1, -wr, -wb);
-    let mbl = ray(outer.x0, outer.y1, wl, -wb);
+    let ty = if wt + wb > 1e-9 {
+        h / (wt + wb)
+    } else {
+        f64::INFINITY
+    };
+    let s = tx.min(ty);
+    if !s.is_finite() || s <= 0.0 {
+        return BezPath::new();
+    }
+    let mtl = (outer.x0 + s * wl, outer.y0 + s * wt);
+    let mtr = (outer.x1 - s * wr, outer.y0 + s * wt);
+    let mbr = (outer.x1 - s * wr, outer.y1 - s * wb);
+    let mbl = (outer.x0 + s * wl, outer.y1 - s * wb);
     let mut p = BezPath::new();
     match side {
         0 => {
             p.move_to((outer.x0, outer.y0));
             p.line_to((outer.x1, outer.y0));
             p.line_to(mtr);
-            p.line_to((cx, cy));
             p.line_to(mtl);
         }
         1 => {
             p.move_to((outer.x1, outer.y0));
             p.line_to((outer.x1, outer.y1));
             p.line_to(mbr);
-            p.line_to((cx, cy));
             p.line_to(mtr);
         }
         2 => {
             p.move_to((outer.x1, outer.y1));
             p.line_to((outer.x0, outer.y1));
             p.line_to(mbl);
-            p.line_to((cx, cy));
             p.line_to(mbr);
         }
         _ => {
             p.move_to((outer.x0, outer.y1));
             p.line_to((outer.x0, outer.y0));
             p.line_to(mtl);
-            p.line_to((cx, cy));
             p.line_to(mbl);
         }
     }
@@ -498,4 +490,37 @@ fn shade_3d_color(rgba: [u8; 4], lighter: bool) -> [u8; 4] {
         }
     };
     [adjust(rgba[0]), adjust(rgba[1]), adjust(rgba[2]), rgba[3]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vello_gpu::kurbo::Shape;
+
+    #[test]
+    fn side_miter_sector_handles_thick_single_asymmetric_and_css_triangle_borders() {
+        let outer = KurboRect::new(0.0, 0.0, 100.0, 40.0);
+
+        // Single thick top border (30px in 40px box): must cover full box, never clipped at y=20.
+        let top_single = side_miter_sector(outer, [30.0, 0.0, 0.0, 0.0], 0).bounding_box();
+        assert!((top_single.y0 - 0.0).abs() < 1e-6);
+        assert!((top_single.y1 - 40.0).abs() < 1e-6);
+
+        // Asymmetric opposing borders (30px top, 10px bottom): exact split at y=30.
+        let top_asym = side_miter_sector(outer, [30.0, 0.0, 10.0, 0.0], 0).bounding_box();
+        let bot_asym = side_miter_sector(outer, [30.0, 0.0, 10.0, 0.0], 2).bounding_box();
+        assert!((top_asym.y1 - 30.0).abs() < 1e-6);
+        assert!((bot_asym.y0 - 30.0).abs() < 1e-6);
+        assert!((bot_asym.y1 - 40.0).abs() < 1e-6);
+
+        // Overlapping borders (60px top, 20px bottom in 40px box): proportional 3:1 split at y=30.
+        let top_ov = side_miter_sector(outer, [60.0, 0.0, 20.0, 0.0], 0).bounding_box();
+        assert!((top_ov.y1 - 30.0).abs() < 1e-6);
+
+        // CSS triangle (40x40, bottom=40, left=20, right=20): bottom sector reaches apex (20, 0).
+        let tri_box = KurboRect::new(0.0, 0.0, 40.0, 40.0);
+        let tri_bot = side_miter_sector(tri_box, [0.0, 20.0, 40.0, 20.0], 2).bounding_box();
+        assert!((tri_bot.y0 - 0.0).abs() < 1e-6);
+        assert!((tri_bot.y1 - 40.0).abs() < 1e-6);
+    }
 }

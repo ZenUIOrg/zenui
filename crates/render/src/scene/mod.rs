@@ -463,7 +463,10 @@ impl TextRun {
         let skew_degrees = if !skew_degrees.is_finite() || skew_degrees.abs() < 1e-4 {
             0.0
         } else {
-            skew_degrees.clamp(-85.0, 85.0)
+            skew_degrees.clamp(
+                -crate::text::MAX_SYNTHETIC_OBLIQUE_DEG,
+                crate::text::MAX_SYNTHETIC_OBLIQUE_DEG,
+            )
         };
         Self {
             font,
