@@ -1,0 +1,288 @@
+use super::*;
+use vello_gpu::kurbo::{PathEl, Shape};
+
+#[test]
+fn side_miter_sector_handles_thick_single_asymmetric_and_css_triangle_borders() {
+    let outer = KurboRect::new(0.0, 0.0, 100.0, 40.0);
+
+    // Single thick top border (30px in 40px box): must cover full box, never clipped at y=20.
+    let top_single = side_miter_sector(outer, [30.0, 0.0, 0.0, 0.0], 0).bounding_box();
+    assert!((top_single.y0 - 0.0).abs() < 1e-6);
+    assert!((top_single.y1 - 40.0).abs() < 1e-6);
+
+    // Asymmetric opposing borders (30px top, 10px bottom): exact split at y=30.
+    let top_asym = side_miter_sector(outer, [30.0, 0.0, 10.0, 0.0], 0).bounding_box();
+    let bot_asym = side_miter_sector(outer, [30.0, 0.0, 10.0, 0.0], 2).bounding_box();
+    assert!((top_asym.y1 - 30.0).abs() < 1e-6);
+    assert!((bot_asym.y0 - 30.0).abs() < 1e-6);
+    assert!((bot_asym.y1 - 40.0).abs() < 1e-6);
+
+    // Overlapping borders (60px top, 20px bottom in 40px box): proportional 3:1 split at y=30.
+    let top_ov = side_miter_sector(outer, [60.0, 0.0, 20.0, 0.0], 0).bounding_box();
+    assert!((top_ov.y1 - 30.0).abs() < 1e-6);
+
+    // CSS triangle (40x40, bottom=40, left=20, right=20): bottom sector reaches apex (20, 0).
+    let tri_box = KurboRect::new(0.0, 0.0, 40.0, 40.0);
+    let tri_bot = side_miter_sector(tri_box, [0.0, 20.0, 40.0, 20.0], 2).bounding_box();
+    assert!((tri_bot.y0 - 0.0).abs() < 1e-6);
+    assert!((tri_bot.y1 - 40.0).abs() < 1e-6);
+
+    // Single-side top dashed border centerline must only span the top edge (no bottom/side bleed).
+    let thin_box = KurboRect::new(0.0, 0.0, 100.0, 24.0);
+    let widths_top = [20.0, 0.0, 0.0, 0.0];
+    let inner_thin = inset_rect(thin_box, 20.0, 0.0, 0.0, 0.0);
+    let top_pieces = build_side_centerline_pieces(
+        thin_box,
+        CornerRadii::ZERO,
+        inner_thin,
+        CornerRadii::ZERO,
+        widths_top,
+        0,
+    );
+    let bb = pieces_to_path(&top_pieces, false).bounding_box();
+    assert!((bb.x0 - 0.0).abs() < 1e-6 && (bb.x1 - 100.0).abs() < 1e-6);
+    assert!((bb.y0 - 10.0).abs() < 1e-6 && (bb.y1 - 10.0).abs() < 1e-6);
+
+    // Thick rounded border (`w/2 < r <= w`): inner corner is sharp, so centerline stays straight [0, 100] at y=15.
+    let sq_box = KurboRect::new(0.0, 0.0, 100.0, 100.0);
+    let outer_c = CornerRadii::uniform(20.0, 20.0);
+    let inner_sq = inset_rect(sq_box, 30.0, 0.0, 0.0, 0.0);
+    let inner_c = outer_c
+        .inset(30.0, 0.0, 0.0, 0.0)
+        .clamp_overlap(inner_sq.width(), inner_sq.height());
+    let thick_pieces =
+        build_side_centerline_pieces(sq_box, outer_c, inner_sq, inner_c, [30.0, 0.0, 0.0, 0.0], 0);
+    assert_eq!(thick_pieces.len(), 1);
+    let thick_bb = pieces_to_path(&thick_pieces, false).bounding_box();
+    assert!((thick_bb.x0 - 0.0).abs() < 1e-6 && (thick_bb.x1 - 100.0).abs() < 1e-6);
+    assert!((thick_bb.y0 - 15.0).abs() < 1e-6 && (thick_bb.y1 - 15.0).abs() < 1e-6);
+    assert_eq!(
+        compute_side_dash_stroke_width(
+            sq_box,
+            outer_c,
+            inner_sq,
+            inner_c,
+            [30.0, 0.0, 0.0, 0.0],
+            0
+        ),
+        30.0
+    );
+
+    // Collapsed uniform outline (`100x4` with `4px` dashed outline) yields a surviving horizontal centerline.
+    let flat_box = KurboRect::new(0.0, 0.0, 100.0, 4.0);
+    let flat_pieces = build_uniform_centerline_pieces(
+        flat_box,
+        inset_rect(flat_box, 2.0, 2.0, 2.0, 2.0),
+        CornerRadii::ZERO,
+    );
+    assert_eq!(flat_pieces.len(), 1);
+    let flat_bb = pieces_to_path(&flat_pieces, false).bounding_box();
+    assert!((flat_bb.x0 - 0.0).abs() < 1e-6 && (flat_bb.x1 - 100.0).abs() < 1e-6);
+    assert!((flat_bb.y0 - 2.0).abs() < 1e-6 && (flat_bb.y1 - 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn asymmetric_rounded_dashed_corner_uses_true_midline_and_full_radial_stroke_width() {
+    // Repro 1: 100x100, border-top: 2px dashed, border-left: 20px dashed, border-radius: 50px.
+    let outer1 = KurboRect::new(0.0, 0.0, 100.0, 100.0);
+    let widths1 = [2.0_f32, 0.0, 0.0, 20.0];
+    let oc1 = CornerRadii::uniform(50.0, 50.0).clamp_overlap(100.0, 100.0);
+    let inner1 = inset_rect(outer1, 2.0, 0.0, 0.0, 20.0);
+    let ic1 = oc1
+        .inset(2.0, 0.0, 0.0, 20.0)
+        .clamp_overlap(inner1.width(), inner1.height());
+    let sw1 = compute_side_dash_stroke_width(outer1, oc1, inner1, ic1, widths1, 0);
+    assert!(
+        (6.5..12.0).contains(&sw1),
+        "expected widened radial stroke width >= 6.5px for 2px/20px R=50 corner, got {sw1}"
+    );
+    // Side 0 and Side 3 must share the exact same TL midpoint cubic.
+    let top_p = build_side_centerline_pieces(outer1, oc1, inner1, ic1, widths1, 0);
+    let left_p = build_side_centerline_pieces(outer1, oc1, inner1, ic1, widths1, 3);
+    let (
+        CenterPiece::Arc {
+            p0: t0,
+            c1: t1,
+            c2: t2,
+            p1: t3,
+        },
+        CenterPiece::Arc {
+            p0: l0,
+            c1: l1,
+            c2: l2,
+            p1: l3,
+        },
+    ) = (top_p[0], *left_p.last().expect("left TL arc"))
+    else {
+        panic!("expected TL midpoint arc on both top and left sides");
+    };
+    assert_eq!((t0, t1, t2, t3), (l0, l1, l2, l3));
+
+    // Repro 2: 900x900, border-top: 50px dashed, border-left: 250px solid, border-radius: 400px.
+    let outer2 = KurboRect::new(0.0, 0.0, 900.0, 900.0);
+    let widths2 = [50.0_f32, 0.0, 0.0, 250.0];
+    let oc2 = CornerRadii::uniform(400.0, 400.0).clamp_overlap(900.0, 900.0);
+    let inner2 = inset_rect(outer2, 50.0, 0.0, 0.0, 250.0);
+    let ic2 = oc2
+        .inset(50.0, 0.0, 0.0, 250.0)
+        .clamp_overlap(inner2.width(), inner2.height());
+    let sw2 = compute_side_dash_stroke_width(outer2, oc2, inner2, ic2, widths2, 0);
+    let o_tl = corner_cubic(outer2, oc2, 0).expect("outer TL");
+    let i_tl = corner_cubic(inner2, ic2, 0).expect("inner TL");
+    let m_tl = midpoint_cubic(o_tl, i_tl);
+    // Every point on outer_tl and inner_tl inside the top miter sector (y <= 0.2 * x) must lie within sw2 / 2 of mid_arc.
+    for step in 0..=64 {
+        let t = (step as f64) / 64.0;
+        for pt in [o_tl.eval(t), i_tl.eval(t)] {
+            if pt.y <= 0.2 * pt.x + 1e-6 {
+                let mut min_dist = f64::INFINITY;
+                for ms in 0..=128 {
+                    let mt = (ms as f64) / 128.0;
+                    min_dist = min_dist.min(pt.distance(m_tl.eval(mt)));
+                }
+                assert!(
+                    min_dist <= sw2 * 0.5 + 1e-3,
+                    "point {pt:?} in top miter sector left uncovered (dist={min_dist}, half_stroke={})",
+                    sw2 * 0.5
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
+    // 1. Huge 33,554,432px dashed top edge clipped to 800px viewport keeps exact phase.
+    let huge_pieces = [CenterPiece::HLine {
+        y: 0.5,
+        x0: 0.0,
+        x1: 33_554_432.0,
+    }];
+    let clipped = clip_center_pieces_with_phase(
+        &huge_pieces,
+        Some(KurboRect::new(1000.0, -2.0, 1800.0, 600.0)),
+        5.0,
+        false,
+    );
+    assert_eq!(clipped.len(), 1);
+    assert!((clipped[0].1 - 0.0).abs() < 1e-9);
+    assert!((clipped[0].2 - 800.0).abs() < 1e-6);
+    let clipped_offset = clip_center_pieces_with_phase(
+        &huge_pieces,
+        Some(KurboRect::new(1002.0, -2.0, 1800.0, 600.0)),
+        5.0,
+        false,
+    );
+    assert!((clipped_offset[0].1 - 2.0).abs() < 1e-9);
+
+    // 2. Huge elliptical TL arc (rx = 16,777,216px, ry = 100px) clipped to [0, 800] x [0, 600]:
+    //    must clip to a small visible sub-curve (< 1000px) instead of charging 16.7M px!
+    let huge_rect = KurboRect::new(1.0, 1.0, 33_554_431.0, 33_554_431.0);
+    let huge_elliptical = CornerRadii {
+        tl: (16_777_215.0, 99.0),
+        tr: (0.0, 0.0),
+        br: (0.0, 0.0),
+        bl: (0.0, 0.0),
+    };
+    let tl_cb = corner_cubic(huge_rect, huge_elliptical, 0).expect("tl cubic");
+    let arc_clipped = clip_center_pieces_with_phase(
+        &[CenterPiece::from_cubic(tl_cb)],
+        Some(KurboRect::new(-4.0, -4.0, 804.0, 604.0)),
+        4.01,
+        false,
+    );
+    assert_eq!(arc_clipped.len(), 1);
+    assert!(
+        arc_clipped[0].2 > 50.0 && arc_clipped[0].2 < 1000.0,
+        "clipped visible elliptical arc must be bounded (< 1000px), got {}",
+        arc_clipped[0].2
+    );
+
+    // 3. Huge circular TL arc (r = 16,777,215px) misses empty corner [0, 800] x [0, 600] completely -> 0 runs!
+    let huge_circle = CornerRadii {
+        tl: (16_777_215.0, 16_777_215.0),
+        tr: (0.0, 0.0),
+        br: (0.0, 0.0),
+        bl: (0.0, 0.0),
+    };
+    let circ_cb = corner_cubic(huge_rect, huge_circle, 0).expect("circle cubic");
+    let miss = clip_center_pieces_with_phase(
+        &[CenterPiece::from_cubic(circ_cb)],
+        Some(KurboRect::new(0.0, 0.0, 800.0, 600.0)),
+        4.01,
+        false,
+    );
+    assert!(
+        miss.is_empty(),
+        "circle arc outside [0, 800]x[0, 600] corner must emit 0 runs, got {}",
+        miss.len()
+    );
+
+    // 4. Scrolled tangent window on the elliptical arc preserves exact arclength phase!
+    let win = KurboRect::new(16_776_800.0, -4.0, 16_777_600.0, 604.0);
+    let scrolled =
+        clip_center_pieces_with_phase(&[CenterPiece::from_cubic(tl_cb)], Some(win), 4.01, false);
+    assert_eq!(scrolled.len(), 1);
+    assert!(scrolled[0].2 > 100.0 && scrolled[0].2 < 1000.0);
+    let (tx0, _) = monotonic_cubic_interval_1d(
+        tl_cb.p0.x, tl_cb.p1.x, tl_cb.p2.x, tl_cb.p3.x, win.x0, win.x1,
+    )
+    .expect("x range");
+    let expected_phase = tl_cb.subsegment(0.0..tx0).arclen(0.05).rem_euclid(4.01);
+    assert!(
+        (scrolled[0].1 - expected_phase).abs() < 1e-4,
+        "scrolled arc phase mismatch: got {} vs expected {expected_phase}",
+        scrolled[0].1
+    );
+
+    // 5. Uniform sharp 33,554,432 x 40 box clipped to [0, 800] x [0, 600] merges Bottom -> Left -> Top
+    //    into ONE continuous polyline preserving Join::Miter at both visible left corners!
+    let wide_outer = KurboRect::new(0.0, 0.0, 33_554_432.0, 40.0);
+    let wide_mid = inset_rect(wide_outer, 2.0, 2.0, 2.0, 2.0);
+    let wide_pieces = build_uniform_centerline_pieces(wide_outer, wide_mid, CornerRadii::ZERO);
+    let merged = clip_center_pieces_with_phase(
+        &wide_pieces,
+        Some(KurboRect::new(-8.0, -8.0, 808.0, 608.0)),
+        20.0,
+        true,
+    );
+    assert_eq!(
+        merged.len(),
+        1,
+        "Bottom -> Left -> Top must coalesce into 1 continuous mitered path, got {} runs",
+        merged.len()
+    );
+    let line_tos = merged[0]
+        .0
+        .elements()
+        .iter()
+        .filter(|el| matches!(el, PathEl::LineTo(_)))
+        .count();
+    assert_eq!(
+        line_tos, 3,
+        "expected 3 connected LineTo segments (Bottom + Left + Top)"
+    );
+
+    // 6. Round-dot duty formula is accurate at both tiny w=0.05 and medium w=2.0 (no bogus 0.15 clamp).
+    let dot_duty = |w: f64| -> f32 {
+        let gap = (w * 2.0).max(2.0);
+        let period = 0.01 + gap;
+        ((0.01 + std::f64::consts::FRAC_PI_4 * w) / period).clamp(0.0, 1.0) as f32
+    };
+    assert!((dot_duty(0.05) - 0.0245).abs() < 0.002);
+    assert!((dot_duty(2.0) - 0.394).abs() < 0.005);
+
+    // 7. Non-finite coordinates return infinite vis_len instead of panicking.
+    let nan_clip = clip_center_pieces_with_phase(
+        &[CenterPiece::HLine {
+            y: 0.0,
+            x0: 0.0,
+            x1: f64::NAN,
+        }],
+        Some(KurboRect::new(0.0, 0.0, 100.0, 100.0)),
+        5.0,
+        false,
+    );
+    let nan_len: f64 = nan_clip.iter().map(|(_, _, l)| *l).sum();
+    assert!(!nan_len.is_finite());
+}

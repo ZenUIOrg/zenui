@@ -313,3 +313,76 @@ fn average_1d_and_diagonal_2d_handle_visible_domains_tiny_spans_and_narrow_bands
         "45deg triangular PDF must weight center ~0.0199 vs corner ~0.002, got center={center_red} corner={corner_red}"
     );
 }
+
+#[test]
+fn materialize_stops_for_range_is_scale_invariant_for_sub_nanoscale_spans() {
+    let span = 5e-10_f64;
+    let entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 0.5 * span,
+            color: srgb(0.0, 1.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: span,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        },
+    ];
+    let (stops, _, _) = materialize_stops_for_range(
+        &entries,
+        0.0,
+        span,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    assert_eq!(
+        stops.len(),
+        3,
+        "expected exact 3 stops at 0/0.5/1, got {stops:?}"
+    );
+    assert!((stops[0].offset - 0.0).abs() < 1e-6);
+    assert!((stops[1].offset - 0.5).abs() < 1e-6);
+    assert!((stops[2].offset - 1.0).abs() < 1e-6);
+
+    // Pure zero-span hard stop `[(0.25, red), (0.25, blue)]` must absorb f64 rounding ULPs on both sides.
+    let zero_span_hard = vec![
+        ResolvedEntry {
+            pos: 0.25,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 0.25,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        },
+    ];
+    let right_c = eval_entries_at(
+        &zero_span_hard,
+        0.25 - 1e-15,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        true,
+    );
+    let left_c = eval_entries_at(
+        &zero_span_hard,
+        0.25 + 1e-15,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+    );
+    assert!(
+        right_c.components[2] > 0.99 && left_c.components[0] > 0.99,
+        "zero-span hard stop must honor tie direction across f64 ULPs: right={:?} left={:?}",
+        right_c.components,
+        left_c.components
+    );
+}

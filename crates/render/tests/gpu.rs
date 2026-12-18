@@ -5540,3 +5540,231 @@ fn s03_r7_dashed_border_corner_outline_dos_tiny_period_diagonal_bands_and_near_c
         "33,554,432px dashed border must render bounded crisp dashes & gaps in viewport (dash={saw_dash}, gap={saw_gap})"
     );
 }
+
+#[test]
+fn s03_r9_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_wedge() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn R9GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 520px; height: 340px; background-color: #ffffff; display: flex; flex-direction: column; gap: 12px; padding: 12px">
+                <view style="display: flex; flex-direction: row; gap: 16px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="AsymRoundedDashed"
+                        style="width: 100px; height: 100px; box-sizing: border-box; background-color: #ffffff; border-top: 2px dashed #ff0000; border-left: 20px dashed #ff0000; border-right: 0; border-bottom: 0; border-radius: 50px"
+                    />
+                    <view style="display: flex; flex-direction: column; gap: 8px; background-color: #ffffff">
+                        <view
+                            aria:label="HugeLinear90"
+                            style="width: 33554432px; height: 18px; background-image: repeating-linear-gradient(90deg, #ff0000 0px 10px, #0000ff 10px 20px)"
+                        />
+                        <view
+                            aria:label="HugeLinear270"
+                            style="width: 33554432px; height: 18px; background-image: repeating-linear-gradient(270deg, #ff0000 0px 10px, #0000ff 10px 20px)"
+                        />
+                        <view
+                            aria:label="HugeEllipseRadial"
+                            style="width: 160px; height: 24px; background-image: repeating-radial-gradient(ellipse 33554432px 16777216px at 0% 50%, #ff0000 0px 10px, #0000ff 10px 20px)"
+                        />
+                        <view
+                            aria:label="ConicWedge25"
+                            style="width: 40px; height: 20px; background-image: repeating-conic-gradient(from -22.5deg, #ff0000 0deg 45deg, #0000ff 45deg 90deg); background-size: 0.4px 0.4px; background-repeat: repeat"
+                        />
+                    </view>
+                </view>
+                <view
+                    aria:label="PolarIncreasing800"
+                    style="width: 240px; height: 20px; background-image: repeating-radial-gradient(in hsl increasing hue circle 1px at 0px -3px, #ff0900 0%, #ff0000 100%); background-size: 800px 0.1px; background-repeat: repeat"
+                />
+                <view
+                    aria:label="OversizedEllipticalDotted"
+                    style="width: 33554432px; height: 120px; box-sizing: border-box; background-color: #ffffff; border: 4px dotted #ff0000; border-top-left-radius: 16777216px 100px; transform: translateX(-16777000px)"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R9GpuShowcase /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(520.0, 340.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 520, 340);
+
+    // 1. Asymmetric rounded dashed border (2px top, 20px left, R=50): inner corner ring at x=42, y=3
+    //    lies inside top miter sector (y <= 0.1*x = 4.2) and outside inner ellipse (30,48) -> must NOT leave
+    //    an unpainted white sliver when a dash covers that region (test the full inner corner strip x=26..48).
+    let asym = sc
+        .node(snap.find_label("AsymRoundedDashed").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut saw_inner_corner_red = false;
+    for dx in 28..=46 {
+        // Compute exact inner ellipse y for center (50, 50), radii (30, 48): y_inner = 50 - 48*sqrt(1 - ((50-x)/30)^2).
+        let x_rel = f64::from(dx);
+        let u = (50.0 - x_rel) / 30.0;
+        let y_inner = 50.0 - 48.0 * (1.0 - u * u).max(0.0).sqrt();
+        let y_sample = (y_inner - 0.5).floor();
+        if y_sample <= 0.1 * x_rel && y_sample >= 2.0 {
+            let p = px.at(
+                (asym.x + dx as f32) as u32,
+                (asym.y + y_sample as f32) as u32,
+            );
+            if p[2] > 200 && p[0] < 60 && p[1] < 60 {
+                saw_inner_corner_red = true;
+            }
+        }
+    }
+    assert!(
+        saw_inner_corner_red,
+        "asymmetric rounded dashed border (2px top / 20px left / R=50) must paint inner corner ring red (no unpainted sliver)"
+    );
+
+    // 2. Huge 33,554,432px repeating linear (90deg & 270deg) AND repeating ellipse radial (20px period):
+    //    must render crisp alternating red AND blue stripes (no premature solid collapse or vello_common rejection!).
+    for label in ["HugeLinear90", "HugeLinear270", "HugeEllipseRadial"] {
+        let r = sc
+            .node(snap.find_label(label).unwrap().id())
+            .unwrap()
+            .rect();
+        let mut saw_red = false;
+        let mut saw_blue = false;
+        for dx in 2..120 {
+            let p = px.at((r.x + dx as f32) as u32, (r.y + 9.0) as u32);
+            if p[2] > 220 && p[0] < 35 && p[1] < 35 {
+                saw_red = true;
+            }
+            if p[0] > 220 && p[2] < 35 && p[1] < 35 {
+                saw_blue = true;
+            }
+        }
+        assert!(
+            saw_red && saw_blue,
+            "{label} with 20px physical period must render crisp red & blue stripes (red={saw_red}, blue={saw_blue})"
+        );
+    }
+
+    // 3. Repeating conic from -22.5deg span=0.25 on 0.4x0.4px square: exact wedge area weight gives
+    //    ~41.42% red / ~58.58% blue -> blue channel must clearly exceed red channel on GPU!
+    let cw = sc
+        .node(snap.find_label("ConicWedge25").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_cw = px.at((cw.x + 20.0) as u32, (cw.y + 10.0) as u32);
+    assert!(
+        p_cw[0] > p_cw[2] + 30 && p_cw[1] < 15,
+        "repeating conic wedge-weighted average must be ~58.6% blue / ~41.4% red (B > R + 30), got {p_cw:?}"
+    );
+
+    // 4. 800-period `in hsl increasing hue` subpixel radial must traverse green/cyan/blue forward
+    //    (NOT starve the right half into backwards yellow-red!).
+    let pol = sc
+        .node(snap.find_label("PolarIncreasing800").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut saw_cyan_or_blue = false;
+    for dx in 1..40 {
+        let p = px.at((pol.x + dx as f32) as u32, (pol.y + 10.0) as u32);
+        if p[0] > 140 && p[1] > 80 {
+            saw_cyan_or_blue = true;
+        }
+    }
+    assert!(
+        saw_cyan_or_blue,
+        "800-period hsl increasing subpixel radial must preserve forward cyan/blue arc without DFS budget starvation"
+    );
+
+    // 5. Oversized elliptical dotted arc (33M px width, border-top-left-radius: 16777216px 100px,
+    //    translated so the top of the 16.7M px elliptical arc crosses x_screen = 20..216 with full 4px ring thickness):
+    //    clips cubic arc cleanly and renders crisp red dots & pure white gaps (NOT faded pink uniform ring!).
+    let oed = sc
+        .node(snap.find_label("OversizedEllipticalDotted").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut saw_dot_red = false;
+    let mut saw_dot_gap = false;
+    for sx in 20..180 {
+        let p = px.at(sx, (oed.y + 2.0) as u32);
+        if p[2] > 220 && p[0] < 40 && p[1] < 40 {
+            saw_dot_red = true;
+        }
+        if p == bgra([255, 255, 255, 255]) {
+            saw_dot_gap = true;
+        }
+    }
+    assert!(
+        saw_dot_red && saw_dot_gap,
+        "oversized elliptical dotted arc must clip and draw crisp red dots & white gaps (dot={saw_dot_red}, gap={saw_dot_gap})"
+    );
+
+    // 6. High-DPI physical pixel scale (1.5x): 0.4px logical tile is 0.6 physical px (>= 0.5) ->
+    //    must NOT collapse to uniform purple at scale=1.5, contrasting with scale=1.0!
+    #[component]
+    fn HiDpiTileShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view
+                aria:label="HiDpiTile"
+                style="width: 60px; height: 20px; background-image: linear-gradient(90deg, #ff0000 0% 50%, #0000ff 50% 100%); background-size: 0.4px 20px; background-repeat: repeat-x"
+            />
+        }
+    }
+    let mut hi_app = Runtime::new();
+    hi_app
+        .mount(|| view! { <HiDpiTileShowcase /> })
+        .expect("mount hidpi");
+    let hi_snap = hi_app.presentation().expect("hidpi snap");
+
+    let mut hi_cache = SceneCache::new();
+    let sc_1x = Scene::build_cached(
+        &hi_snap,
+        Viewport::new(60.0, 20.0, 1.0).expect("vp 1x"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut hi_cache,
+    )
+    .expect("sc 1x");
+    let px_1x = render(&context, &sc_1x, format, 60, 20);
+    let mut hi_cache_15 = SceneCache::new();
+    let sc_15x = Scene::build_cached(
+        &hi_snap,
+        Viewport::new(60.0, 20.0, 1.5).expect("vp 1.5x"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut hi_cache_15,
+    )
+    .expect("sc 1.5x");
+    let px_15x = render(&context, &sc_15x, format, 90, 30);
+
+    // At 1.0x (0.4 physical px < 0.5): uniform collapsed purple across x.
+    let p1x_ref = px_1x.at(10, 10);
+    assert!(
+        (100..=155).contains(&p1x_ref[2]) && (100..=155).contains(&p1x_ref[0]),
+        "1.0x 0.4px tile should collapse to uniform purple, got {p1x_ref:?}"
+    );
+    for x in 10..50 {
+        assert_eq!(px_1x.at(x, 10), p1x_ref);
+    }
+    // At 1.5x (0.6 physical px >= 0.5): preserves non-collapsed repeating gradient with visible horizontal modulation!
+    let mut min_r = 255u8;
+    let mut max_r = 0u8;
+    for x in 10..70 {
+        let r = px_15x.at(x, 15)[2];
+        min_r = min_r.min(r);
+        max_r = max_r.max(r);
+    }
+    assert!(
+        max_r.saturating_sub(min_r) >= 40,
+        "1.5x 0.4px logical tile (0.6 physical px) must NOT collapse to uniform solid (min_r={min_r}, max_r={max_r})"
+    );
+}

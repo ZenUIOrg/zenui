@@ -7,6 +7,7 @@
 
 mod border;
 mod gradient;
+mod gradient_avg;
 mod gradient_build;
 mod gradient_stops;
 mod records;
@@ -42,6 +43,87 @@ pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scrollbar::RADIUS;
 use self::shape::{CornerRadii, append_path, build_rounded_rect_path};
+
+/// 逻辑坐标到物理像素的 2×2 线性缩放度量（来自 `item_transform = window_scale * item.transform`），
+/// 供渐变、边框与文本装饰线统一按物理像素执行 Nyquist 分辨极限判断。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PaintScale {
+    lin: [f64; 4],
+}
+
+impl PaintScale {
+    #[cfg(test)]
+    pub(super) const IDENTITY: Self = Self {
+        lin: [1.0, 0.0, 0.0, 1.0],
+    };
+
+    #[cfg(test)]
+    pub(super) const fn uniform(s: f64) -> Self {
+        Self {
+            lin: [s, 0.0, 0.0, s],
+        }
+    }
+
+    pub(super) fn from_affine(xf: Affine) -> Self {
+        let [a, b, c, d, _, _] = xf.as_coeffs();
+        Self { lin: [a, b, c, d] }
+    }
+
+    pub(super) fn vec_len(self, vx: f64, vy: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        (a * vx + c * vy).hypot(b * vx + d * vy)
+    }
+
+    pub(super) fn axis_x(self) -> f64 {
+        self.lin[0].hypot(self.lin[1])
+    }
+
+    pub(super) fn axis_y(self) -> f64 {
+        self.lin[2].hypot(self.lin[3])
+    }
+
+    /// 2×2 线性矩阵精确最大奇异值 `σ_max`（对旋转、缩放与斜切均精确）。
+    pub(super) fn max_scale(self) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let p = a * a + b * b + c * c + d * d;
+        let q = (a * d - b * c).abs();
+        0.5 * ((p + 2.0 * q).max(0.0).sqrt() + (p - 2.0 * q).max(0.0).sqrt())
+    }
+
+    /// 逻辑单位法向 `(dx, dy)`、逻辑周期 `period_log` 的条纹在物理像素下的精确垂直间距。
+    pub(super) fn linear_period_phys(self, dx: f64, dy: f64, period_log: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let det = (a * d - b * c).abs();
+        let tangent_len = self.vec_len(-dy, dx);
+        if tangent_len > 1e-12 {
+            period_log * (det / tangent_len)
+        } else {
+            period_log * self.vec_len(dx, dy)
+        }
+    }
+
+    /// 椭圆半轴 `(rx, ry)` 在物理像素下的最大半轴长 `σ_max(M · diag(rx, ry))`。
+    pub(super) fn ellipse_max_radius_phys(self, rx: f64, ry: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        Self {
+            lin: [a * rx, b * rx, c * ry, d * ry],
+        }
+        .max_scale()
+    }
+
+    /// 圆锥中心 `(cx, cy)` 到 `tile` 四角的最大物理像素距离。
+    pub(super) fn conic_max_radius_phys(self, tile: KurboRect, cx: f64, cy: f64) -> f64 {
+        [
+            (tile.x0 - cx, tile.y0 - cy),
+            (tile.x1 - cx, tile.y0 - cy),
+            (tile.x0 - cx, tile.y1 - cy),
+            (tile.x1 - cx, tile.y1 - cy),
+        ]
+        .into_iter()
+        .map(|(dx, dy)| self.vec_len(dx, dy))
+        .fold(0.0_f64, f64::max)
+    }
+}
 
 /// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
 ///
@@ -431,6 +513,7 @@ fn paint_item(
     //    `text` 图层经 `vello_gpu` 隔离 `SrcIn` 字形蒙版合成，保持严格层序与 O(glyphs) 单次字形提交）。
     let bg_color = resolve_background_color(element, style, palette);
     let visible_local_clip = local_visible_clip(item);
+    let paint_scale = PaintScale::from_affine(clips.item_transform);
     let text_mask_bounds = logical_rect(element.bounds);
     gradient::paint_background_layers(
         target,
@@ -442,6 +525,7 @@ fn paint_item(
         style,
         visuals,
         visible_local_clip,
+        paint_scale,
         !element.text.is_empty(),
         text_mask_bounds,
         tile_budget,
@@ -500,6 +584,7 @@ fn paint_item(
         style,
         visuals,
         visible_local_clip,
+        paint_scale,
         palette,
     );
     border::paint_outline(
@@ -509,6 +594,7 @@ fn paint_item(
         style,
         visuals,
         visible_local_clip,
+        paint_scale,
         palette,
     );
 
@@ -586,6 +672,7 @@ fn paint_item(
                     with_opacity(dec_color, text_opacity),
                     dec_style,
                     visible_local_clip,
+                    paint_scale,
                 );
             }
             DecorationKind::Caret => {}
@@ -702,13 +789,14 @@ fn local_visible_clip(item: &PaintItem) -> Option<KurboRect> {
     }
 }
 
-/// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`），按可见裁剪窗与周期上限防护超长装饰线 DoS。
+/// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`），按物理像素分辨极限、可见裁剪窗与周期上限防护超长装饰线 DoS。
 fn paint_text_decoration(
     target: &mut vello_gpu::Scene,
     rect: KurboRect,
     paint: [u8; 4],
     style: TextDecorationStyleVal,
     visible_local_clip: Option<KurboRect>,
+    paint_scale: PaintScale,
 ) {
     const MAX_DECORATION_PERIODS: f64 = 4096.0;
     if paint[3] == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -716,6 +804,7 @@ fn paint_text_decoration(
     }
     let h = rect.height().max(1.0);
     let mid_y = rect.y0 + h * 0.5;
+    let scale_x = paint_scale.axis_x();
     let (vis_x0, vis_x1) = match visible_local_clip {
         Some(v) => {
             let pad = h * 3.0 + 4.0;
@@ -752,17 +841,25 @@ fn paint_text_decoration(
             );
         }
         TextDecorationStyleVal::Dashed | TextDecorationStyleVal::Dotted => {
-            let (pattern, period, cap) = if style == TextDecorationStyleVal::Dashed {
-                ([h * 3.0, h * 2.0], h * 5.0, Cap::Butt)
+            let (pattern, period, duty, cap) = if style == TextDecorationStyleVal::Dashed {
+                ([h * 3.0, h * 2.0], h * 5.0, 0.6_f32, Cap::Butt)
             } else {
                 let gap = (h * 2.0).max(2.0);
-                ([0.01, gap], 0.01 + gap, Cap::Round)
+                let period = 0.01 + gap;
+                let duty =
+                    ((0.01 + std::f64::consts::FRAC_PI_4 * h) / period).clamp(0.0, 1.0) as f32;
+                ([0.01, gap], period, duty, Cap::Round)
             };
-            if vis_len > period * MAX_DECORATION_PERIODS {
+            if !period.is_finite()
+                || !scale_x.is_finite()
+                || period * scale_x < gradient_build::SUBPIXEL_REPEAT_THRESHOLD
+                || !vis_len.is_finite()
+                || vis_len > period * MAX_DECORATION_PERIODS
+            {
                 fill(
                     target,
                     KurboRect::new(vis_x0, rect.y0, vis_x1, rect.y1),
-                    paint,
+                    with_opacity(paint, duty),
                 );
                 return;
             }
@@ -780,17 +877,25 @@ fn paint_text_decoration(
         TextDecorationStyleVal::Wavy => {
             let amp = (h * 1.1).max(1.5);
             let step = (h * 2.0).max(3.0);
-            if vis_len > step * MAX_DECORATION_PERIODS {
+            if !step.is_finite()
+                || !scale_x.is_finite()
+                || step * scale_x < gradient_build::SUBPIXEL_REPEAT_THRESHOLD
+                || !vis_len.is_finite()
+                || vis_len > step * MAX_DECORATION_PERIODS
+            {
                 fill(
                     target,
                     KurboRect::new(vis_x0, rect.y0, vis_x1, rect.y1),
-                    paint,
+                    with_opacity(paint, 0.6),
                 );
                 return;
             }
-            let k0 = (skip_x / step).floor() as i64;
-            let mut x = rect.x0 + (k0 as f64) * step;
-            let mut up = k0.rem_euclid(2) == 0;
+            let (mut x, mut up) = if skip_x.is_finite() && (skip_x / step).abs() <= 1e15 {
+                let k0 = (skip_x / step).floor() as i64;
+                (rect.x0 + (k0 as f64) * step, k0.rem_euclid(2) == 0)
+            } else {
+                (vis_x0, true)
+            };
             let mut wave = BezPath::new();
             wave.move_to((x, mid_y));
             while x < vis_x1 {
@@ -1285,209 +1390,5 @@ pub(crate) fn color(rgba: [u8; 4]) -> AlphaColor<Srgb> {
 }
 
 #[cfg(test)]
-mod blur_budget_tests {
-    use super::*;
-
-    fn worst_case_req(
-        src_dev: f32,
-        scene_dim: u32,
-        scale: f32,
-        sigma: f32,
-        grows_with_blur: bool,
-    ) -> f32 {
-        let pad = ((3.0 * sigma * scale).ceil() as u32).next_multiple_of(4) as f32;
-        let drawn_src = if grows_with_blur {
-            src_dev + (6.0 * sigma + 8.0) * scale
-        } else {
-            src_dev
-        };
-        let layer_bbox_by_src = drawn_src.ceil() + 8.0;
-        let layer_bbox_by_scene = scene_dim.next_multiple_of(4) as f32 + 2.0 * pad;
-        layer_bbox_by_src.min(layer_bbox_by_scene) + 2.0 * pad + 12.0
-    }
-
-    #[test]
-    fn clamp_filter_blur_sigma_never_exceeds_exact_vello_intermediate_texture_budget() {
-        let cases = [
-            // (max_w, max_h, scene_w, scene_h, coeffs, win_scale, rect_w, rect_h, grows, req_sigma)
-            (
-                4096,
-                4096,
-                800,
-                600,
-                [1.0, 0.0, 0.0, 1.0],
-                1.0,
-                100.0,
-                60.0,
-                false,
-                1000.0,
-            ),
-            (
-                4096,
-                4096,
-                800,
-                600,
-                [1.0, 0.0, 0.0, 1.0],
-                1.0,
-                100.0,
-                60.0,
-                true,
-                1000.0,
-            ),
-            (
-                4096,
-                4096,
-                4096,
-                600,
-                [1.0, 0.0, 0.0, 1.0],
-                1.0,
-                4050.0,
-                60.0,
-                false,
-                1.0,
-            ),
-            (
-                4096,
-                4096,
-                800,
-                600,
-                [0.707, 0.707, -0.707, 0.707],
-                1.5,
-                400.0,
-                200.0,
-                true,
-                500.0,
-            ),
-            (
-                5120,
-                4096,
-                5120,
-                600,
-                [1.0, 0.0, 0.0, 1.0],
-                1.0,
-                4800.0,
-                100.0,
-                false,
-                500.0,
-            ),
-            (
-                4096,
-                4096,
-                800,
-                600,
-                [1.0, 0.0, 0.0, 1.0],
-                1.0,
-                9000.0,
-                9000.0,
-                true,
-                500.0,
-            ),
-        ];
-        for (mw, mh, sw, sh, coeffs, ws, rw, rh, grows, req) in cases {
-            let ctx = FilterBlurCtx {
-                max_filter_w: mw,
-                max_filter_h: mh,
-                scene_w: sw,
-                scene_h: sh,
-                transform_coeffs: coeffs,
-                window_scale: ws,
-            };
-            let rect = KurboRect::new(0.0, 0.0, rw, rh);
-            let s = clamp_filter_blur_sigma(ctx, req, rect, grows);
-            assert!(s.is_finite() && s >= 0.0 && s <= req);
-            if s > 0.0 {
-                let [a, b, c, d] = coeffs;
-                let src_w = (rw as f32 * a.abs() + rh as f32 * c.abs()) * ws;
-                let src_h = (rw as f32 * b.abs() + rh as f32 * d.abs()) * ws;
-                let sx = (a.abs() + c.abs()) * ws;
-                let sy = (b.abs() + d.abs()) * ws;
-                assert!(
-                    worst_case_req(src_w, sw, sx, s, grows) <= mw as f32 + 1e-3,
-                    "width overflow for s={s}"
-                );
-                assert!(
-                    worst_case_req(src_h, sh, sy, s, grows) <= mh as f32 + 1e-3,
-                    "height overflow for s={s}"
-                );
-            }
-        }
-        // Small 1px blur on a 4050px box inside a 4096px scene fits without being dropped!
-        let near_edge = clamp_filter_blur_sigma(
-            FilterBlurCtx {
-                max_filter_w: 4096,
-                max_filter_h: 4096,
-                scene_w: 4096,
-                scene_h: 600,
-                transform_coeffs: [1.0, 0.0, 0.0, 1.0],
-                window_scale: 1.0,
-            },
-            1.0,
-            KurboRect::new(0.0, 0.0, 4050.0, 60.0),
-            false,
-        );
-        assert!(
-            (near_edge - 1.0).abs() < 1e-6,
-            "expected 1.0, got {near_edge}"
-        );
-
-        // 4096px full-width box with +512px filter headroom preserves blur sigma cleanly.
-        let full_4k_ctx = FilterBlurCtx {
-            max_filter_w: 4608,
-            max_filter_h: 4096,
-            scene_w: 4096,
-            scene_h: 64,
-            transform_coeffs: [1.0, 0.0, 0.0, 1.0],
-            window_scale: 1.0,
-        };
-        assert!(!full_4k_ctx.is_degenerate());
-        let full_4k_sigma = clamp_filter_blur_sigma(
-            full_4k_ctx,
-            6.0,
-            KurboRect::new(0.0, 0.0, 4096.0, 24.0),
-            false,
-        );
-        assert!(
-            (full_4k_sigma - 6.0).abs() < 1e-6,
-            "expected full 6.0 sigma on 4096px box with 512px headroom, got {full_4k_sigma}"
-        );
-
-        // Budget-exhausted 4096px target on 4096px GPU limit clamps sigma to 0.0 while remaining non-degenerate
-        // (triggering the sharp unblurred shadow fallback instead of silently dropping the shadow).
-        let exhausted_ctx = FilterBlurCtx {
-            max_filter_w: 4096,
-            max_filter_h: 4096,
-            scene_w: 4096,
-            scene_h: 64,
-            transform_coeffs: [1.0, 0.0, 0.0, 1.0],
-            window_scale: 1.0,
-        };
-        assert!(!exhausted_ctx.is_degenerate());
-        assert_eq!(
-            clamp_filter_blur_sigma(
-                exhausted_ctx,
-                6.0,
-                KurboRect::new(0.0, 0.0, 4096.0, 24.0),
-                false
-            ),
-            0.0
-        );
-
-        // Singular zero-scale transform returns 0.0 and is flagged degenerate.
-        let singular_ctx = FilterBlurCtx {
-            max_filter_w: 4096,
-            max_filter_h: 4096,
-            scene_w: 800,
-            scene_h: 600,
-            transform_coeffs: [0.0, 0.0, 0.0, 0.0],
-            window_scale: 1.0,
-        };
-        assert!(singular_ctx.is_degenerate());
-        let singular = clamp_filter_blur_sigma(
-            singular_ctx,
-            10.0,
-            KurboRect::new(0.0, 0.0, 100.0, 60.0),
-            false,
-        );
-        assert_eq!(singular, 0.0);
-    }
-}
+#[path = "tests/blur_budget_tests.rs"]
+mod blur_budget_tests;

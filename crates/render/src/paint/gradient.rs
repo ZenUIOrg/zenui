@@ -17,6 +17,7 @@ use zenui_style::cascade::{
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
+use super::PaintScale;
 use super::gradient_build::{
     BuiltGradient, LinearAxis, SUBPIXEL_REPEAT_THRESHOLD, build_gradient_paint,
     compute_tile_average,
@@ -55,6 +56,8 @@ impl BgLayerOp<'_> {
 struct AxisTiles {
     spans: Vec<(f64, f64)>,
     truncated: bool,
+    /// 该轴是否严格无缝（`Repeat`/`Round` 或 `gap <= 1e-9` 的 `Space`），避免极小真间隙被 `coverage` 近似吞掉。
+    seamless: bool,
     /// `Space` 轴发生预算溢出时用于整带均值回退的覆盖率 `tile_size / step`（其余模式为 `1.0`）。
     coverage: f32,
 }
@@ -64,6 +67,7 @@ impl AxisTiles {
         Self {
             spans: vec![(start, len)],
             truncated: false,
+            seamless: true,
             coverage: 1.0,
         }
     }
@@ -81,6 +85,7 @@ pub(super) fn paint_background_layers(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     visible_local_clip: Option<KurboRect>,
+    paint_scale: PaintScale,
     has_text: bool,
     text_mask_bounds: KurboRect,
     tile_budget: &mut usize,
@@ -198,7 +203,14 @@ pub(super) fn paint_background_layers(
             let tile_y = origin_rect.y0 + resolve_bg_pos(pos_y, origin_rect.height() - tile_h);
             let primary_tile = KurboRect::new(tile_x, tile_y, tile_x + tile_w, tile_y + tile_h);
 
-            let Some(built) = build_gradient_paint(image, primary_tile, repeat, opacity) else {
+            let Some(built) = build_gradient_paint(
+                image,
+                primary_tile,
+                repeat,
+                opacity,
+                paint_scale,
+                visible_local_clip,
+            ) else {
                 continue;
             };
             ops.push(BgLayerOp::Image {
@@ -258,6 +270,7 @@ pub(super) fn paint_background_layers(
                             *primary_tile,
                             *repeat,
                             text_cull,
+                            paint_scale,
                             tile_budget,
                         );
                     }
@@ -315,6 +328,7 @@ pub(super) fn paint_background_layers(
                     *primary_tile,
                     *repeat,
                     cull_rect,
+                    paint_scale,
                     tile_budget,
                 );
                 target.pop_clip();
@@ -348,58 +362,60 @@ fn fill_solid_bands(
         return;
     }
     let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
-    let total = xs.spans.len().saturating_mul(ys.spans.len());
-    if !xs.truncated && !ys.truncated && (total <= limit || total == 1) {
-        target.set_paint(paint);
-        for &(tx, tw) in &xs.spans {
-            for &(ty, th) in &ys.spans {
-                target.fill_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
+    let mut collapse_x = xs.seamless || xs.truncated;
+    let mut collapse_y = ys.seamless || ys.truncated;
+    if !collapse_x && !collapse_y {
+        let total = xs.spans.len().saturating_mul(ys.spans.len());
+        if total > 1 && total > limit {
+            if ys.spans.len() <= limit
+                && (xs.spans.len() > limit || xs.spans.len() >= ys.spans.len())
+            {
+                collapse_x = true;
+            } else if xs.spans.len() <= limit {
+                collapse_y = true;
+            } else {
+                collapse_x = true;
+                collapse_y = true;
             }
         }
-        *tile_budget = tile_budget.saturating_sub(total);
-        return;
     }
-    let can_collapse_x = !ys.truncated
-        && (xs.truncated || xs.spans.len() > 1)
-        && (ys.spans.len() == 1 || ys.spans.len() <= limit);
-    let can_collapse_y = !xs.truncated
-        && (ys.truncated || ys.spans.len() > 1)
-        && (xs.spans.len() == 1 || xs.spans.len() <= limit);
-    // 若双轴均无缝铺满（`coverage == 1.0`）且二维展开超预算，直接单次填充 `cull_rect`；
-    // 否则优先合并无缝轴，保留 `Space` 轴可见间隙。
-    if !xs.truncated
-        && !ys.truncated
-        && xs.spans.len() > 1
-        && ys.spans.len() > 1
-        && xs.coverage >= 0.999
-        && ys.coverage >= 0.999
-    {
-        target.set_paint(paint);
-        target.fill_rect(&cull_rect);
-        *tile_budget = tile_budget.saturating_sub(1);
-        return;
+    if collapse_x && !collapse_y && ys.spans.len() > 1 && ys.spans.len() > limit {
+        collapse_y = true;
     }
-    let prefer_y =
-        can_collapse_y && (!can_collapse_x || (ys.coverage >= 0.999 && xs.coverage < 0.999));
-    if !prefer_y && can_collapse_x {
-        target.set_paint(scale_alpha(paint, xs.coverage));
-        for &(ty, th) in &ys.spans {
-            target.fill_rect(&KurboRect::new(cull_rect.x0, ty, cull_rect.x1, ty + th));
+    if collapse_y && !collapse_x && xs.spans.len() > 1 && xs.spans.len() > limit {
+        collapse_x = true;
+    }
+    match (collapse_x, collapse_y) {
+        (true, true) => {
+            target.set_paint(scale_alpha(paint, xs.coverage * ys.coverage));
+            target.fill_rect(&cull_rect);
+            *tile_budget = tile_budget.saturating_sub(1);
         }
-        *tile_budget = tile_budget.saturating_sub(ys.spans.len());
-        return;
-    }
-    if can_collapse_y {
-        target.set_paint(scale_alpha(paint, ys.coverage));
-        for &(tx, tw) in &xs.spans {
-            target.fill_rect(&KurboRect::new(tx, cull_rect.y0, tx + tw, cull_rect.y1));
+        (true, false) => {
+            target.set_paint(scale_alpha(paint, xs.coverage));
+            for &(ty, th) in &ys.spans {
+                target.fill_rect(&KurboRect::new(cull_rect.x0, ty, cull_rect.x1, ty + th));
+            }
+            *tile_budget = tile_budget.saturating_sub(ys.spans.len());
         }
-        *tile_budget = tile_budget.saturating_sub(xs.spans.len());
-        return;
+        (false, true) => {
+            target.set_paint(scale_alpha(paint, ys.coverage));
+            for &(tx, tw) in &xs.spans {
+                target.fill_rect(&KurboRect::new(tx, cull_rect.y0, tx + tw, cull_rect.y1));
+            }
+            *tile_budget = tile_budget.saturating_sub(xs.spans.len());
+        }
+        (false, false) => {
+            target.set_paint(paint);
+            for &(tx, tw) in &xs.spans {
+                for &(ty, th) in &ys.spans {
+                    target.fill_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
+                }
+            }
+            *tile_budget =
+                tile_budget.saturating_sub(xs.spans.len().saturating_mul(ys.spans.len()));
+        }
     }
-    target.set_paint(scale_alpha(paint, xs.coverage * ys.coverage));
-    target.fill_rect(&cull_rect);
-    *tile_budget = tile_budget.saturating_sub(1);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -412,6 +428,7 @@ fn paint_tiled_image_layer(
     primary_tile: KurboRect,
     repeat: BackgroundRepeatLayer,
     cull_rect: KurboRect,
+    paint_scale: PaintScale,
     tile_budget: &mut usize,
 ) {
     if cull_rect.width() <= 0.0 || cull_rect.height() <= 0.0 {
@@ -419,6 +436,8 @@ fn paint_tiled_image_layer(
     }
     let tile_w = primary_tile.width();
     let tile_h = primary_tile.height();
+    let phys_tile_w = tile_w * paint_scale.axis_x();
+    let phys_tile_h = tile_h * paint_scale.axis_y();
     let seamless_x = matches!(
         repeat.x,
         BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
@@ -505,7 +524,7 @@ fn paint_tiled_image_layer(
             if let Some(fast) = linear_fast {
                 match fast.axis {
                     LinearAxis::Horizontal => {
-                        if seamless_x && tile_w < SUBPIXEL_REPEAT_THRESHOLD {
+                        if seamless_x && phys_tile_w < SUBPIXEL_REPEAT_THRESHOLD {
                             let avg = resolve_avg();
                             if seamless_y {
                                 *tile_budget = tile_budget.saturating_sub(1);
@@ -546,12 +565,13 @@ fn paint_tiled_image_layer(
                             }
                             let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
                             if ys.truncated || (ys.spans.len() > 1 && ys.spans.len() > limit) {
-                                if ys.coverage < 0.999 {
+                                let dim = !ys.seamless && ys.coverage < 1.0 - 1e-4;
+                                if dim {
                                     target.push_opacity_layer(ys.coverage);
                                 }
                                 target.set_paint(rep_grad.clone());
                                 target.fill_rect(&cull_rect);
-                                if ys.coverage < 0.999 {
+                                if dim {
                                     target.pop_layer();
                                 }
                                 *tile_budget = tile_budget.saturating_sub(1);
@@ -584,7 +604,7 @@ fn paint_tiled_image_layer(
                         }
                     }
                     LinearAxis::Vertical => {
-                        if seamless_y && tile_h < SUBPIXEL_REPEAT_THRESHOLD {
+                        if seamless_y && phys_tile_h < SUBPIXEL_REPEAT_THRESHOLD {
                             let avg = resolve_avg();
                             if seamless_x {
                                 *tile_budget = tile_budget.saturating_sub(1);
@@ -625,12 +645,13 @@ fn paint_tiled_image_layer(
                             }
                             let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
                             if xs.truncated || (xs.spans.len() > 1 && xs.spans.len() > limit) {
-                                if xs.coverage < 0.999 {
+                                let dim = !xs.seamless && xs.coverage < 1.0 - 1e-4;
+                                if dim {
                                     target.push_opacity_layer(xs.coverage);
                                 }
                                 target.set_paint(rep_grad.clone());
                                 target.fill_rect(&cull_rect);
-                                if xs.coverage < 0.999 {
+                                if dim {
                                     target.pop_layer();
                                 }
                                 *tile_budget = tile_budget.saturating_sub(1);
@@ -665,9 +686,9 @@ fn paint_tiled_image_layer(
                 }
             }
 
-            // 双轴均低于像素分辨极限的无缝平铺（单轴亚像素已在 `gradient_build` 投影为 1D `linear_fast`）：
+            // 双轴均低于物理像素分辨极限的无缝平铺（单轴亚像素已在 `gradient_build` 投影为 1D `linear_fast`）：
             // 按有效周期的预乘均色填充对应区域，避免无界平铺与半盒截断。
-            if tile_w < SUBPIXEL_REPEAT_THRESHOLD && tile_h < SUBPIXEL_REPEAT_THRESHOLD {
+            if phys_tile_w < SUBPIXEL_REPEAT_THRESHOLD && phys_tile_h < SUBPIXEL_REPEAT_THRESHOLD {
                 if seamless_x && seamless_y {
                     *tile_budget = tile_budget.saturating_sub(1);
                     target.set_paint(resolve_avg());
@@ -860,9 +881,10 @@ fn tile_positions(
     let empty = AxisTiles {
         spans: Vec::new(),
         truncated: false,
+        seamless: false,
         coverage: 1.0,
     };
-    if tile_size <= 1e-4 || cull_max <= cull_min {
+    if !tile_size.is_finite() || tile_size <= 1e-9 || cull_max <= cull_min {
         return empty;
     }
     match axis {
@@ -873,6 +895,7 @@ fn tile_positions(
                 AxisTiles {
                     spans: vec![(tile_origin, tile_size)],
                     truncated: false,
+                    seamless: false,
                     coverage: 1.0,
                 }
             }
@@ -888,6 +911,7 @@ fn tile_positions(
                 return AxisTiles {
                     spans: vec![(cull_min, cull_max - cull_min)],
                     truncated: true,
+                    seamless: true,
                     coverage: 1.0,
                 };
             }
@@ -900,6 +924,7 @@ fn tile_positions(
             AxisTiles {
                 spans,
                 truncated: false,
+                seamless: true,
                 coverage: 1.0,
             }
         }
@@ -913,12 +938,14 @@ fn tile_positions(
                     AxisTiles {
                         spans: vec![(tile_origin, tile_size)],
                         truncated: false,
+                        seamless: false,
                         coverage: 1.0,
                     }
                 }
             } else {
                 let gap = (origin_span - (n as f64) * tile_size) / ((n - 1) as f64);
                 let step = tile_size + gap;
+                let seamless = gap <= 1e-9;
                 let k_first = ((cull_min - origin_min - tile_size) / step).floor() as i64 + 1;
                 let k_last = ((cull_max - origin_min) / step).ceil() as i64 - 1;
                 if k_last < k_first {
@@ -930,6 +957,7 @@ fn tile_positions(
                     return AxisTiles {
                         spans: vec![(cull_min, cull_max - cull_min)],
                         truncated: true,
+                        seamless,
                         coverage,
                     };
                 }
@@ -943,9 +971,77 @@ fn tile_positions(
                 AxisTiles {
                     spans,
                     truncated: false,
+                    seamless,
                     coverage,
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seamless_y() {
+        // `Space` with tile=1000, origin=2001 has a real 1px gap (coverage = 0.999001) and must NOT be marked seamless.
+        let spaced = tile_positions(
+            0.0,
+            1000.0,
+            0.0,
+            2001.0,
+            0.0,
+            2001.0,
+            BackgroundRepeatAxis::Space,
+        );
+        assert!(
+            !spaced.seamless,
+            "Space axis with 1px gap must not be seamless"
+        );
+        assert!(!spaced.truncated);
+        assert_eq!(spaced.spans.len(), 2);
+        assert!((spaced.spans[1].0 - 1001.0).abs() < 1e-6);
+
+        let mut scene = vello_gpu::Scene::new(100, 100);
+        let mut budget = 1000usize;
+        let full_y = AxisTiles::full(0.0, 100.0);
+        fill_solid_bands(
+            &mut scene,
+            AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]),
+            &spaced,
+            &full_y,
+            KurboRect::new(0.0, 0.0, 2001.0, 100.0),
+            &mut budget,
+        );
+        // Must emit 2 distinct vertical strips (preserving the 1px gap), NOT collapse to 1 rect!
+        assert_eq!(budget, 998);
+
+        // Truncated X + seamless Y (200 spans) must collapse to a single rect (budget -= 1, not 200).
+        let trunc_x = AxisTiles {
+            spans: vec![(0.0, 100.0)],
+            truncated: true,
+            seamless: true,
+            coverage: 1.0,
+        };
+        let seamless_y = AxisTiles {
+            spans: (0..200).map(|i| (i as f64, 1.0)).collect(),
+            truncated: false,
+            seamless: true,
+            coverage: 1.0,
+        };
+        let mut budget2 = 1000usize;
+        fill_solid_bands(
+            &mut scene,
+            AlphaColor::<Srgb>::new([0.0, 0.0, 1.0, 1.0]),
+            &trunc_x,
+            &seamless_y,
+            KurboRect::new(0.0, 0.0, 100.0, 200.0),
+            &mut budget2,
+        );
+        assert_eq!(
+            budget2, 999,
+            "truncated X + seamless Y must collapse to 1 rect"
+        );
     }
 }

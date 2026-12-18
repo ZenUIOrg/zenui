@@ -5,7 +5,8 @@
 //! 0.5px 越界外溢；逐边通过四角斜切扇区裁剪无接缝拼接，无半透明重叠加深。
 
 use vello_gpu::kurbo::{
-    BezPath, Cap, CubicBez, ParamCurveArclen, Rect as KurboRect, Shape, Stroke,
+    BezPath, Cap, CubicBez, ParamCurve, ParamCurveArclen, Point as KurboPoint, Rect as KurboRect,
+    Stroke,
 };
 use vello_gpu::peniko::Fill;
 use zenui_style::BorderStyle;
@@ -14,8 +15,9 @@ use zenui_style::cascade::BorderStyleVal;
 use crate::gpu::{RenderPalette, resolve_color};
 use crate::scene::{PaintVisuals, ResolvedStyle, Visual};
 
+use super::gradient_build::SUBPIXEL_REPEAT_THRESHOLD;
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
-use super::{color, with_opacity};
+use super::{PaintScale, color, with_opacity};
 
 /// 单条边框/外轮廓允许提交给 `kurbo` 展开的最大虚线/点线周期数，防止超大盒或极细线宽引发 CPU/内存 DoS。
 const MAX_BORDER_DASHES: usize = 4096;
@@ -55,6 +57,7 @@ pub(super) fn paint_border(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     visible_local_clip: Option<KurboRect>,
+    paint_scale: PaintScale,
     palette: RenderPalette,
 ) {
     let widths = effective_border_widths(visual, style, visuals);
@@ -116,6 +119,7 @@ pub(super) fn paint_border(
             paint,
             None,
             visible_local_clip,
+            paint_scale,
         );
         return;
     }
@@ -148,6 +152,7 @@ pub(super) fn paint_border(
                     paint,
                     Some(side),
                     visible_local_clip,
+                    paint_scale,
                 );
             }
             BorderStyleVal::Inset | BorderStyleVal::Outset => {
@@ -187,6 +192,7 @@ pub(super) fn paint_border(
 }
 
 /// 绘制元素外轮廓（支持 `solid`/`dashed`/`dotted`/`double`/`groove`/`ridge`/`inset`/`outset`/`auto`）。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_outline(
     target: &mut vello_gpu::Scene,
     rect: KurboRect,
@@ -194,6 +200,7 @@ pub(super) fn paint_outline(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     visible_local_clip: Option<KurboRect>,
+    paint_scale: PaintScale,
     palette: RenderPalette,
 ) {
     let width = style.outline_width();
@@ -238,6 +245,7 @@ pub(super) fn paint_outline(
                 paint,
                 None,
                 visible_local_clip,
+                paint_scale,
             );
         }
         BorderStyleVal::Groove
@@ -356,14 +364,16 @@ fn paint_styled_ring(
     paint: [u8; 4],
     only_side: Option<usize>,
     visible_local_clip: Option<KurboRect>,
+    paint_scale: PaintScale,
 ) {
     if side_width <= 0.0 || outer_rect.width() <= 0.0 || outer_rect.height() <= 0.0 {
         return;
     }
+    let outer_clamped = outer_corners.clamp_overlap(outer_rect.width(), outer_rect.height());
     match bs {
         BorderStyleVal::Double => {
             if side_width < 3.0 {
-                fill_border_ring(target, outer_rect, widths, outer_corners, paint);
+                fill_border_ring(target, outer_rect, widths, outer_clamped, paint);
                 return;
             }
             let third = widths.map(|v| {
@@ -373,7 +383,7 @@ fn paint_styled_ring(
                     0.0
                 }
             });
-            fill_border_ring(target, outer_rect, third, outer_corners, paint);
+            fill_border_ring(target, outer_rect, third, outer_clamped, paint);
             let inner_outer = inset_rect(
                 outer_rect,
                 f64::from((widths[0] - third[0]).max(0.0)),
@@ -381,7 +391,7 @@ fn paint_styled_ring(
                 f64::from((widths[2] - third[2]).max(0.0)),
                 f64::from((widths[3] - third[3]).max(0.0)),
             );
-            let inner_outer_c = outer_corners
+            let inner_outer_c = outer_clamped
                 .inset(
                     f64::from((widths[0] - third[0]).max(0.0)),
                     f64::from((widths[1] - third[1]).max(0.0)),
@@ -392,8 +402,6 @@ fn paint_styled_ring(
             fill_border_ring(target, inner_outer, third, inner_outer_c, paint);
         }
         BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
-            let outer_clamped =
-                outer_corners.clamp_overlap(outer_rect.width(), outer_rect.height());
             let inner_rect = inset_rect(
                 outer_rect,
                 f64::from(widths[0]),
@@ -426,8 +434,10 @@ fn paint_styled_ring(
                 ([w * 3.0, w * 2.0], w * 5.0, 0.6_f32, Cap::Butt)
             } else {
                 let gap = (w * 2.0).max(2.0);
-                let duty = ((std::f64::consts::FRAC_PI_4 * w) / gap).clamp(0.15, 1.0) as f32;
-                ([0.01, gap], 0.01 + gap, duty, Cap::Round)
+                let period = 0.01 + gap;
+                let duty =
+                    ((0.01 + std::f64::consts::FRAC_PI_4 * w) / period).clamp(0.0, 1.0) as f32;
+                ([0.01, gap], period, duty, Cap::Round)
             };
 
             let fill_ring_duty = |target: &mut vello_gpu::Scene, factor: f32| {
@@ -442,46 +452,59 @@ fn paint_styled_ring(
                 target.set_fill_rule(Fill::NonZero);
             };
 
-            // 亚像素虚线周期直接按占空比均值单次填充，避免 `kurbo` 展开百万级不可分辨短段。
-            if dash_period < 0.5 {
+            // 物理像素下亚像素虚线周期直接按占空比均值单次填充，避免 `kurbo` 展开百万级不可分辨短段。
+            let dash_scale = match only_side {
+                Some(0 | 2) => paint_scale.axis_x(),
+                Some(1 | 3) => paint_scale.axis_y(),
+                _ => paint_scale.max_scale(),
+            };
+            if !dash_period.is_finite()
+                || !dash_scale.is_finite()
+                || dash_period * dash_scale < SUBPIXEL_REPEAT_THRESHOLD
+            {
                 fill_ring_duty(target, duty);
                 return;
             }
 
-            // 异宽逐边虚/点线：垂直邻边按 `min(widths[i], side_width) * 0.5` 内缩，确保描边直达外角斜切区而不留缺口。
-            let half_insets = widths.map(|v| f64::from(v.min(side_width)) * 0.5);
-            let mid_rect = inset_rect(
-                outer_rect,
-                half_insets[0],
-                half_insets[1],
-                half_insets[2],
-                half_insets[3],
-            );
-            let mid_corners = outer_clamped
-                .inset(
-                    half_insets[0],
-                    half_insets[1],
-                    half_insets[2],
-                    half_insets[3],
-                )
-                .clamp_overlap(mid_rect.width(), mid_rect.height());
-
-            // 统一环（如四边等宽边框与 `outline`）双轴均被线宽完全吞没时，直接实心填满 `ring_clip`。
-            if only_side.is_none() && mid_rect.width() <= 0.0 && mid_rect.height() <= 0.0 {
-                fill_ring_duty(target, 1.0);
-                return;
-            }
-
-            let pieces = match only_side {
-                Some(side) => build_side_centerline_pieces(
-                    outer_rect,
-                    mid_rect,
-                    mid_corners,
-                    inner_corners,
-                    half_insets,
-                    side,
-                ),
-                None => build_uniform_centerline_pieces(outer_rect, mid_rect, mid_corners),
+            let (pieces, stroke_w, is_closed) = match only_side {
+                Some(side) => {
+                    let pieces = build_side_centerline_pieces(
+                        outer_rect,
+                        outer_clamped,
+                        inner_rect,
+                        inner_corners,
+                        widths,
+                        side,
+                    );
+                    let stroke_w = if bs == BorderStyleVal::Dashed {
+                        compute_side_dash_stroke_width(
+                            outer_rect,
+                            outer_clamped,
+                            inner_rect,
+                            inner_corners,
+                            widths,
+                            side,
+                        )
+                    } else {
+                        w
+                    };
+                    (pieces, stroke_w, false)
+                }
+                None => {
+                    let half = w * 0.5;
+                    let mid_rect = inset_rect(outer_rect, half, half, half, half);
+                    // 统一环（如四边等宽边框与 `outline`）双轴均被线宽完全吞没时，直接实心填满 `ring_clip`。
+                    if mid_rect.width() <= 0.0 && mid_rect.height() <= 0.0 {
+                        fill_ring_duty(target, 1.0);
+                        return;
+                    }
+                    let mid_corners = outer_clamped
+                        .inset(half, half, half, half)
+                        .clamp_overlap(mid_rect.width(), mid_rect.height());
+                    let is_closed = mid_rect.width() > 0.0 && mid_rect.height() > 0.0;
+                    let pieces = build_uniform_centerline_pieces(outer_rect, mid_rect, mid_corners);
+                    (pieces, w, is_closed)
+                }
             };
             if pieces.is_empty() {
                 return;
@@ -490,37 +513,37 @@ fn paint_styled_ring(
             let max_total_len = (MAX_BORDER_DASHES as f64) * dash_period;
             let total_len: f64 = pieces.iter().map(CenterPiece::length).sum();
 
-            // 正常尺寸快路径：总虚线周期数在预算内，沿用完整闭合/单边连续路径保证跨角连续。
-            if total_len <= max_total_len {
-                let mid_path = match only_side {
-                    None if mid_rect.width() > 0.0 && mid_rect.height() > 0.0 => {
-                        build_rounded_rect_path(mid_rect, mid_corners)
-                    }
-                    _ => pieces_to_path(&pieces),
-                };
+            // 正常尺寸快路径：总虚线周期数在预算内，沿用统一 `pieces_to_path` 保证与裁剪路径起点完全一致。
+            if total_len.is_finite() && total_len <= max_total_len {
+                let mid_path = pieces_to_path(&pieces, is_closed);
                 target.set_fill_rule(Fill::EvenOdd);
                 target.push_clip_path(&ring_clip);
                 target.set_fill_rule(Fill::NonZero);
                 target.set_paint(color(paint));
-                target.set_stroke(Stroke::new(w).with_caps(cap).with_dashes(0.0, dash_pattern));
+                target.set_stroke(
+                    Stroke::new(stroke_w)
+                        .with_caps(cap)
+                        .with_dashes(0.0, dash_pattern),
+                );
                 target.stroke_path(&mid_path);
                 target.pop_clip();
                 return;
             }
 
-            // 超大几何（如 `33,554,432px` 宽盒）按局部可见裁剪窗先裁再描并保持精确虚线相位；
-            // 若裁剪后仍超预算（如超大视口或超大圆弧），退化为占空比均值单次填充杜绝 CPU/内存 DoS。
+            // 超大几何（如 `33,554,432px` 宽盒或超大圆角弧）按局部可见裁剪窗精确裁段并保持精确弧长相位；
+            // 若裁剪后仍超预算或非有限，退化为占空比均值单次填充杜绝 CPU/内存 DoS。
             let clipped = clip_center_pieces_with_phase(
                 &pieces,
-                visible_local_clip.map(|r| r.inflate(w * 2.0, w * 2.0)),
+                visible_local_clip.map(|r| r.inflate(stroke_w * 2.0, stroke_w * 2.0)),
                 dash_period,
+                is_closed,
             );
             let vis_len: f64 = clipped.iter().map(|(_, _, len)| *len).sum();
-            if vis_len <= 0.0 {
+            if !vis_len.is_finite() || vis_len > max_total_len {
+                fill_ring_duty(target, duty);
                 return;
             }
-            if vis_len > max_total_len {
-                fill_ring_duty(target, duty);
+            if vis_len <= 0.0 {
                 return;
             }
             target.set_fill_rule(Fill::EvenOdd);
@@ -529,7 +552,7 @@ fn paint_styled_ring(
             target.set_paint(color(paint));
             for (sub_path, phase, _) in clipped {
                 target.set_stroke(
-                    Stroke::new(w)
+                    Stroke::new(stroke_w)
                         .with_caps(cap)
                         .with_dashes(phase, dash_pattern),
                 );
@@ -537,8 +560,141 @@ fn paint_styled_ring(
             }
             target.pop_clip();
         }
-        _ => fill_border_ring(target, outer_rect, widths, outer_corners, paint),
+        _ => fill_border_ring(target, outer_rect, widths, outer_clamped, paint),
     }
+}
+
+const KAPPA: f64 = 0.552_284_749_830_793_6;
+
+/// 构造矩形单个圆角（`0=TL, 1=TR, 2=BR, 3=BL`，顺时针）的精确四分之一椭圆三次贝塞尔曲线。
+fn corner_cubic(rect: KurboRect, corners: CornerRadii, corner_idx: usize) -> Option<CubicBez> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let (rx, ry) = match corner_idx {
+        0 => corners.tl,
+        1 => corners.tr,
+        2 => corners.br,
+        _ => corners.bl,
+    };
+    if rx <= 0.0 || ry <= 0.0 {
+        return None;
+    }
+    let cb = match corner_idx {
+        0 => CubicBez::new(
+            (rect.x0, rect.y0 + ry),
+            (rect.x0, rect.y0 + ry - ry * KAPPA),
+            (rect.x0 + rx - rx * KAPPA, rect.y0),
+            (rect.x0 + rx, rect.y0),
+        ),
+        1 => CubicBez::new(
+            (rect.x1 - rx, rect.y0),
+            (rect.x1 - rx + rx * KAPPA, rect.y0),
+            (rect.x1, rect.y0 + ry - ry * KAPPA),
+            (rect.x1, rect.y0 + ry),
+        ),
+        2 => CubicBez::new(
+            (rect.x1, rect.y1 - ry),
+            (rect.x1, rect.y1 - ry + ry * KAPPA),
+            (rect.x1 - rx + rx * KAPPA, rect.y1),
+            (rect.x1 - rx, rect.y1),
+        ),
+        _ => CubicBez::new(
+            (rect.x0 + rx, rect.y1),
+            (rect.x0 + rx - rx * KAPPA, rect.y1),
+            (rect.x0, rect.y1 - ry + ry * KAPPA),
+            (rect.x0, rect.y1 - ry),
+        ),
+    };
+    Some(cb)
+}
+
+#[inline]
+fn midpoint_cubic(o: CubicBez, i: CubicBez) -> CubicBez {
+    let mid = |a: KurboPoint, b: KurboPoint| ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    CubicBez::new(
+        mid(o.p0, i.p0),
+        mid(o.p1, i.p1),
+        mid(o.p2, i.p2),
+        mid(o.p3, i.p3),
+    )
+}
+
+/// 计算单边 `Dashed` 在异宽圆角斜切扇区内的精确最大径向环厚上界（利用贝塞尔凸包性质）：
+/// 仅当邻边更宽且内角圆润时适度放大 `stroke_w`，配合 `ring_clip ∩ side_miter_sector` 彻底消除角环未绘月牙缝。
+fn compute_side_dash_stroke_width(
+    outer: KurboRect,
+    outer_clamped: CornerRadii,
+    inner: KurboRect,
+    inner_corners: CornerRadii,
+    widths: [f32; 4],
+    side: usize,
+) -> f64 {
+    let [wt, wr, wb, wl] = widths.map(f64::from);
+    let mut stroke_w = f64::from(widths[side]);
+    let corners_for_side = match side {
+        0 => [(0usize, true), (1usize, false)],
+        1 => [(1, true), (2, false)],
+        2 => [(2, true), (3, false)],
+        _ => [(3, true), (0, false)],
+    };
+    let solve_miter_root = |cb: CubicBez, f: &dyn Fn(KurboPoint) -> f64| -> f64 {
+        if f(cb.p0) >= 0.0 {
+            return 0.0;
+        }
+        if f(cb.p3) <= 0.0 {
+            return 1.0;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            if f(cb.eval(mid)) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    for (k, is_start) in corners_for_side {
+        let (Some(o), Some(i)) = (
+            corner_cubic(outer, outer_clamped, k),
+            corner_cubic(inner, inner_corners, k),
+        ) else {
+            continue;
+        };
+        let miter_f = |p: KurboPoint| -> f64 {
+            match k {
+                0 => wt * (p.x - outer.x0) - wl * (p.y - outer.y0),
+                1 => wr * (p.y - outer.y0) - wt * (outer.x1 - p.x),
+                2 => wb * (outer.x1 - p.x) - wr * (outer.y1 - p.y),
+                _ => wl * (outer.y1 - p.y) - wb * (p.x - outer.x0),
+            }
+        };
+        let t_out = solve_miter_root(o, &miter_f);
+        let t_in = solve_miter_root(i, &miter_f);
+        let range = if is_start {
+            t_out.min(t_in)..1.0
+        } else {
+            0.0..t_out.max(t_in)
+        };
+        let o_sub = o.subsegment(range.clone());
+        let i_sub = i.subsegment(range);
+        let d_corner = [
+            (o_sub.p0, i_sub.p0),
+            (o_sub.p1, i_sub.p1),
+            (o_sub.p2, i_sub.p2),
+            (o_sub.p3, i_sub.p3),
+        ]
+        .into_iter()
+        .map(|(a, b)| a.distance(b))
+        .fold(0.0_f64, f64::max);
+        if d_corner.is_finite() {
+            stroke_w = stroke_w.max(d_corner * 1.02);
+        }
+    }
+    stroke_w
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -562,6 +718,15 @@ enum CenterPiece {
 }
 
 impl CenterPiece {
+    fn from_cubic(cb: CubicBez) -> Self {
+        Self::Arc {
+            p0: (cb.p0.x, cb.p0.y),
+            c1: (cb.p1.x, cb.p1.y),
+            c2: (cb.p2.x, cb.p2.y),
+            p1: (cb.p3.x, cb.p3.y),
+        }
+    }
+
     fn length(&self) -> f64 {
         match *self {
             Self::HLine { x0, x1, .. } => (x1 - x0).abs(),
@@ -571,12 +736,15 @@ impl CenterPiece {
     }
 }
 
-fn pieces_to_path(pieces: &[CenterPiece]) -> BezPath {
+fn pieces_to_path(pieces: &[CenterPiece], close: bool) -> BezPath {
     let mut path = BezPath::new();
     let mut started = false;
     for piece in pieces {
         match *piece {
             CenterPiece::HLine { y, x0, x1 } => {
+                if (x1 - x0).abs() <= 1e-9 {
+                    continue;
+                }
                 if !started {
                     path.move_to((x0, y));
                     started = true;
@@ -584,6 +752,9 @@ fn pieces_to_path(pieces: &[CenterPiece]) -> BezPath {
                 path.line_to((x1, y));
             }
             CenterPiece::VLine { x, y0, y1 } => {
+                if (y1 - y0).abs() <= 1e-9 {
+                    continue;
+                }
                 if !started {
                     path.move_to((x, y0));
                     started = true;
@@ -599,18 +770,122 @@ fn pieces_to_path(pieces: &[CenterPiece]) -> BezPath {
             }
         }
     }
+    if close && started {
+        path.close_path();
+    }
     path
+}
+
+/// 单调标量三次多项式 `g(t) ∈ [lo, hi]` 的精确参数区间 `[t0, t1] ⊆ [0, 1]`（53 位二分，零数值相消）。
+fn monotonic_cubic_interval_1d(
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+    lo: f64,
+    hi: f64,
+) -> Option<(f64, f64)> {
+    let inc = p3 >= p0;
+    let (g_min, g_max) = if inc { (p0, p3) } else { (p3, p0) };
+    if g_max < lo || g_min > hi {
+        return None;
+    }
+    if g_min >= lo && g_max <= hi {
+        return Some((0.0, 1.0));
+    }
+    let eval = |t: f64| -> f64 {
+        let u = 1.0 - t;
+        u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+    };
+    let solve = |target: f64| -> f64 {
+        if inc {
+            if target <= p0 {
+                return 0.0;
+            }
+            if target >= p3 {
+                return 1.0;
+            }
+            let (mut a, mut b) = (0.0_f64, 1.0_f64);
+            for _ in 0..53 {
+                let m = 0.5 * (a + b);
+                if eval(m) < target {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            0.5 * (a + b)
+        } else {
+            if target >= p0 {
+                return 0.0;
+            }
+            if target <= p3 {
+                return 1.0;
+            }
+            let (mut a, mut b) = (0.0_f64, 1.0_f64);
+            for _ in 0..53 {
+                let m = 0.5 * (a + b);
+                if eval(m) > target {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            0.5 * (a + b)
+        }
+    };
+    let (t0, t1) = if inc {
+        (solve(lo), solve(hi))
+    } else {
+        (solve(hi), solve(lo))
+    };
+    Some((t0.min(t1), t0.max(t1)))
+}
+
+fn append_run_tail(dst: &mut BezPath, src: &BezPath) {
+    for el in src.elements().iter().skip(1) {
+        dst.push(*el);
+    }
 }
 
 fn clip_center_pieces_with_phase(
     pieces: &[CenterPiece],
     vis: Option<KurboRect>,
     dash_period: f64,
+    is_closed: bool,
 ) -> Vec<(BezPath, f64, f64)> {
-    let mut out = Vec::new();
+    struct ClippedRun {
+        path: BezPath,
+        start_pt: (f64, f64),
+        end_pt: (f64, f64),
+        clipped_start: bool,
+        clipped_end: bool,
+        phase: f64,
+        len: f64,
+    }
+
+    let mut runs: Vec<ClippedRun> = Vec::new();
+    let push_run = |runs: &mut Vec<ClippedRun>, curr: ClippedRun| {
+        if let Some(prev) = runs.last_mut()
+            && !prev.clipped_end
+            && !curr.clipped_start
+            && (prev.end_pt.0 - curr.start_pt.0).hypot(prev.end_pt.1 - curr.start_pt.1) <= 1e-6
+        {
+            append_run_tail(&mut prev.path, &curr.path);
+            prev.end_pt = curr.end_pt;
+            prev.clipped_end = curr.clipped_end;
+            prev.len += curr.len;
+            return;
+        }
+        runs.push(curr);
+    };
+
     let mut phase = 0.0_f64;
     for &piece in pieces {
         let len = piece.length();
+        if !len.is_finite() {
+            return vec![(BezPath::new(), 0.0, f64::INFINITY)];
+        }
         match piece {
             CenterPiece::HLine { y, x0, x1 } => {
                 if len <= 1e-9 {
@@ -629,16 +904,39 @@ fn clip_center_pieces_with_phase(
                         } else {
                             (hi, lo, x0 - hi)
                         };
+                        let seg_len = hi - lo;
                         let mut p = BezPath::new();
                         p.move_to((sx, y));
                         p.line_to((ex, y));
-                        out.push((p, (phase + start_dist).rem_euclid(dash_period), hi - lo));
+                        push_run(
+                            &mut runs,
+                            ClippedRun {
+                                path: p,
+                                start_pt: (sx, y),
+                                end_pt: (ex, y),
+                                clipped_start: start_dist > 1e-9,
+                                clipped_end: (len - (start_dist + seg_len)) > 1e-9,
+                                phase: (phase + start_dist).rem_euclid(dash_period),
+                                len: seg_len,
+                            },
+                        );
                     }
                 } else {
                     let mut p = BezPath::new();
                     p.move_to((x0, y));
                     p.line_to((x1, y));
-                    out.push((p, phase.rem_euclid(dash_period), len));
+                    push_run(
+                        &mut runs,
+                        ClippedRun {
+                            path: p,
+                            start_pt: (x0, y),
+                            end_pt: (x1, y),
+                            clipped_start: false,
+                            clipped_end: false,
+                            phase: phase.rem_euclid(dash_period),
+                            len,
+                        },
+                    );
                 }
                 phase += len;
             }
@@ -659,32 +957,132 @@ fn clip_center_pieces_with_phase(
                         } else {
                             (hi, lo, y0 - hi)
                         };
+                        let seg_len = hi - lo;
                         let mut p = BezPath::new();
                         p.move_to((x, sy));
                         p.line_to((x, ey));
-                        out.push((p, (phase + start_dist).rem_euclid(dash_period), hi - lo));
+                        push_run(
+                            &mut runs,
+                            ClippedRun {
+                                path: p,
+                                start_pt: (x, sy),
+                                end_pt: (x, ey),
+                                clipped_start: start_dist > 1e-9,
+                                clipped_end: (len - (start_dist + seg_len)) > 1e-9,
+                                phase: (phase + start_dist).rem_euclid(dash_period),
+                                len: seg_len,
+                            },
+                        );
                     }
                 } else {
                     let mut p = BezPath::new();
                     p.move_to((x, y0));
                     p.line_to((x, y1));
-                    out.push((p, phase.rem_euclid(dash_period), len));
+                    push_run(
+                        &mut runs,
+                        ClippedRun {
+                            path: p,
+                            start_pt: (x, y0),
+                            end_pt: (x, y1),
+                            clipped_start: false,
+                            clipped_end: false,
+                            phase: phase.rem_euclid(dash_period),
+                            len,
+                        },
+                    );
                 }
                 phase += len;
             }
             CenterPiece::Arc { p0, c1, c2, p1 } => {
-                let mut p = BezPath::new();
-                p.move_to(p0);
-                p.curve_to(c1, c2, p1);
-                let visible = vis.is_none_or(|v| !p.bounding_box().intersect(v).is_zero_area());
-                if visible && len > 1e-9 {
-                    out.push((p, phase.rem_euclid(dash_period), len));
+                if len <= 1e-9 {
+                    continue;
+                }
+                let cb = CubicBez::new(p0, c1, c2, p1);
+                let (sub, clipped_start, clipped_end, start_dist, sub_len) = if let Some(v) = vis {
+                    let Some((tx0, tx1)) =
+                        monotonic_cubic_interval_1d(p0.0, c1.0, c2.0, p1.0, v.x0, v.x1)
+                    else {
+                        phase += len;
+                        continue;
+                    };
+                    let Some((ty0, ty1)) =
+                        monotonic_cubic_interval_1d(p0.1, c1.1, c2.1, p1.1, v.y0, v.y1)
+                    else {
+                        phase += len;
+                        continue;
+                    };
+                    let ta = tx0.max(ty0);
+                    let tb = tx1.min(ty1);
+                    if tb <= ta + 1e-12 {
+                        phase += len;
+                        continue;
+                    }
+                    let cs = ta > 1e-12;
+                    let ce = tb < 1.0 - 1e-12;
+                    let sub = if cs || ce { cb.subsegment(ta..tb) } else { cb };
+                    let sd = if cs {
+                        cb.subsegment(0.0..ta).arclen(0.05)
+                    } else {
+                        0.0
+                    };
+                    let sl = if cs || ce { sub.arclen(0.05) } else { len };
+                    (sub, cs, ce, sd, sl)
+                } else {
+                    (cb, false, false, 0.0, len)
+                };
+                if sub_len.is_finite() && start_dist.is_finite() && sub_len > 1e-9 {
+                    let mut p = BezPath::new();
+                    p.move_to(sub.p0);
+                    p.curve_to(sub.p1, sub.p2, sub.p3);
+                    push_run(
+                        &mut runs,
+                        ClippedRun {
+                            path: p,
+                            start_pt: (sub.p0.x, sub.p0.y),
+                            end_pt: (sub.p3.x, sub.p3.y),
+                            clipped_start,
+                            clipped_end,
+                            phase: (phase + start_dist).rem_euclid(dash_period),
+                            len: sub_len,
+                        },
+                    );
                 }
                 phase += len;
             }
         }
     }
-    out
+
+    if is_closed {
+        if runs.len() == 1 {
+            let r = &mut runs[0];
+            if !r.clipped_start
+                && !r.clipped_end
+                && (r.end_pt.0 - r.start_pt.0).hypot(r.end_pt.1 - r.start_pt.1) <= 1e-6
+            {
+                r.path.close_path();
+            }
+        } else if runs.len() >= 2 {
+            let can_wrap = {
+                let first = &runs[0];
+                let last = &runs[runs.len() - 1];
+                !last.clipped_end
+                    && !first.clipped_start
+                    && (last.end_pt.0 - first.start_pt.0).hypot(last.end_pt.1 - first.start_pt.1)
+                        <= 1e-6
+            };
+            if can_wrap {
+                let first = runs.remove(0);
+                if let Some(last) = runs.last_mut() {
+                    append_run_tail(&mut last.path, &first.path);
+                    last.end_pt = first.end_pt;
+                    last.clipped_end = first.clipped_end;
+                    last.len += first.len;
+                }
+            }
+        }
+    }
+
+    runs.into_iter().map(|r| (r.path, r.phase, r.len)).collect()
 }
 
 /// 构造统一四边（或塌缩单轴）虚线/点线中心线段序列（用于超大盒可见裁剪与塌缩 `outline` 降级）。
@@ -712,7 +1110,6 @@ fn build_uniform_centerline_pieces(
     if mid.width() <= 0.0 || mid.height() <= 0.0 {
         return Vec::new();
     }
-    const KAPPA: f64 = 0.552_284_749_830_793_6;
     let c = mid_corners.clamp_overlap(mid.width(), mid.height());
     let (mx0, my0, mx1, my1) = (mid.x0, mid.y0, mid.x1, mid.y1);
     let mut pieces = Vec::with_capacity(8);
@@ -721,198 +1118,136 @@ fn build_uniform_centerline_pieces(
         x0: mx0 + c.tl.0,
         x1: mx1 - c.tr.0,
     });
-    if c.tr.0 > 0.0 && c.tr.1 > 0.0 {
-        pieces.push(CenterPiece::Arc {
-            p0: (mx1 - c.tr.0, my0),
-            c1: (mx1 - c.tr.0 + c.tr.0 * KAPPA, my0),
-            c2: (mx1, my0 + c.tr.1 - c.tr.1 * KAPPA),
-            p1: (mx1, my0 + c.tr.1),
-        });
+    if let Some(tr) = corner_cubic(mid, c, 1) {
+        pieces.push(CenterPiece::from_cubic(tr));
     }
     pieces.push(CenterPiece::VLine {
         x: mx1,
         y0: my0 + c.tr.1,
         y1: my1 - c.br.1,
     });
-    if c.br.0 > 0.0 && c.br.1 > 0.0 {
-        pieces.push(CenterPiece::Arc {
-            p0: (mx1, my1 - c.br.1),
-            c1: (mx1, my1 - c.br.1 + c.br.1 * KAPPA),
-            c2: (mx1 - c.br.0 + c.br.0 * KAPPA, my1),
-            p1: (mx1 - c.br.0, my1),
-        });
+    if let Some(br) = corner_cubic(mid, c, 2) {
+        pieces.push(CenterPiece::from_cubic(br));
     }
     pieces.push(CenterPiece::HLine {
         y: my1,
         x0: mx1 - c.br.0,
         x1: mx0 + c.bl.0,
     });
-    if c.bl.0 > 0.0 && c.bl.1 > 0.0 {
-        pieces.push(CenterPiece::Arc {
-            p0: (mx0 + c.bl.0, my1),
-            c1: (mx0 + c.bl.0 - c.bl.0 * KAPPA, my1),
-            c2: (mx0, my1 - c.bl.1 + c.bl.1 * KAPPA),
-            p1: (mx0, my1 - c.bl.1),
-        });
+    if let Some(bl) = corner_cubic(mid, c, 3) {
+        pieces.push(CenterPiece::from_cubic(bl));
     }
     pieces.push(CenterPiece::VLine {
         x: mx0,
         y0: my1 - c.bl.1,
         y1: my0 + c.tl.1,
     });
-    if c.tl.0 > 0.0 && c.tl.1 > 0.0 {
-        pieces.push(CenterPiece::Arc {
-            p0: (mx0, my0 + c.tl.1),
-            c1: (mx0, my0 + c.tl.1 - c.tl.1 * KAPPA),
-            c2: (mx0 + c.tl.0 - c.tl.0 * KAPPA, my0),
-            p1: (mx0 + c.tl.0, my0),
-        });
+    if let Some(tl) = corner_cubic(mid, c, 0) {
+        pieces.push(CenterPiece::from_cubic(tl));
     }
     pieces
 }
 
-/// 构造单边开放中心线段序列（仅含当前 `side` 直线段及内角真正圆润的相邻圆角四分之一弧，不含其余三边）：
-/// - 仅当对应内角 `inner_corners` 非零（即 `r > w`）时才弯入圆角弧，防止 `w/2 < r <= w` 粗圆角边
-///   被 `Cap::Butt` 在角壁处咬出未绘制三角缺口；
-/// - 杜绝逐边 `dashed`/`dotted` 描边时零宽或异宽邻边落入斜切扇区污染虚线间隙。
+/// 构造单边开放中心线段序列（仅含当前 `side` 直线段及内外圆弧精确逐点中线弧，不含其余三边）：
+/// - 仅当对应内角 `inner_corners` 与外角 `outer_clamped` 均非零时才弯入精确中线弧 `0.5 * (outer + inner)`，
+///   既确保 `w/2 < r <= w` 粗圆角边不咬出未绘缺口，又保证异宽圆角与邻边共享同一条中线弧且 $C^0/G^1$ 连续。
 fn build_side_centerline_pieces(
     outer: KurboRect,
-    mid: KurboRect,
-    mid_corners: CornerRadii,
+    outer_clamped: CornerRadii,
+    inner: KurboRect,
     inner_corners: CornerRadii,
-    half_insets: [f64; 4],
+    widths: [f32; 4],
     side: usize,
 ) -> Vec<CenterPiece> {
     if outer.width() <= 0.0 || outer.height() <= 0.0 {
         return Vec::new();
     }
-    const KAPPA: f64 = 0.552_284_749_830_793_6;
-    let c = if mid.width() > 0.0 && mid.height() > 0.0 {
-        mid_corners.clamp_overlap(mid.width(), mid.height())
-    } else {
-        CornerRadii::ZERO
+    let mid_arc = |k: usize| -> Option<CubicBez> {
+        let o = corner_cubic(outer, outer_clamped, k)?;
+        let i = corner_cubic(inner, inner_corners, k)?;
+        Some(midpoint_cubic(o, i))
     };
-    let use_tl =
-        inner_corners.tl.0 > 0.0 && inner_corners.tl.1 > 0.0 && c.tl.0 > 0.0 && c.tl.1 > 0.0;
-    let use_tr =
-        inner_corners.tr.0 > 0.0 && inner_corners.tr.1 > 0.0 && c.tr.0 > 0.0 && c.tr.1 > 0.0;
-    let use_br =
-        inner_corners.br.0 > 0.0 && inner_corners.br.1 > 0.0 && c.br.0 > 0.0 && c.br.1 > 0.0;
-    let use_bl =
-        inner_corners.bl.0 > 0.0 && inner_corners.bl.1 > 0.0 && c.bl.0 > 0.0 && c.bl.1 > 0.0;
-    let (mx0, my0, mx1, my1) = (mid.x0, mid.y0, mid.x1, mid.y1);
+    let [wt, wr, wb, wl] = widths.map(f64::from);
     let mut pieces = Vec::with_capacity(3);
     match side {
         0 => {
-            let y = outer.y0 + half_insets[0];
-            let x_start = if use_tl {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx0, my0 + c.tl.1),
-                    c1: (mx0, my0 + c.tl.1 - c.tl.1 * KAPPA),
-                    c2: (mx0 + c.tl.0 - c.tl.0 * KAPPA, my0),
-                    p1: (mx0 + c.tl.0, my0),
-                });
-                mx0 + c.tl.0
+            let y = outer.y0 + wt * 0.5;
+            let tl = mid_arc(0);
+            let tr = mid_arc(1);
+            let x_start = if let Some(cb) = tl {
+                pieces.push(CenterPiece::from_cubic(cb));
+                cb.p3.x
             } else {
                 outer.x0
             };
-            let x_end = if use_tr { mx1 - c.tr.0 } else { outer.x1 };
+            let x_end = tr.map_or(outer.x1, |cb| cb.p0.x);
             pieces.push(CenterPiece::HLine {
-                y: if use_tl || use_tr { my0 } else { y },
+                y,
                 x0: x_start,
                 x1: x_end,
             });
-            if use_tr {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx1 - c.tr.0, my0),
-                    c1: (mx1 - c.tr.0 + c.tr.0 * KAPPA, my0),
-                    c2: (mx1, my0 + c.tr.1 - c.tr.1 * KAPPA),
-                    p1: (mx1, my0 + c.tr.1),
-                });
+            if let Some(cb) = tr {
+                pieces.push(CenterPiece::from_cubic(cb));
             }
         }
         1 => {
-            let x = outer.x1 - half_insets[1];
-            let y_start = if use_tr {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx1 - c.tr.0, my0),
-                    c1: (mx1 - c.tr.0 + c.tr.0 * KAPPA, my0),
-                    c2: (mx1, my0 + c.tr.1 - c.tr.1 * KAPPA),
-                    p1: (mx1, my0 + c.tr.1),
-                });
-                my0 + c.tr.1
+            let x = outer.x1 - wr * 0.5;
+            let tr = mid_arc(1);
+            let br = mid_arc(2);
+            let y_start = if let Some(cb) = tr {
+                pieces.push(CenterPiece::from_cubic(cb));
+                cb.p3.y
             } else {
                 outer.y0
             };
-            let y_end = if use_br { my1 - c.br.1 } else { outer.y1 };
+            let y_end = br.map_or(outer.y1, |cb| cb.p0.y);
             pieces.push(CenterPiece::VLine {
-                x: if use_tr || use_br { mx1 } else { x },
+                x,
                 y0: y_start,
                 y1: y_end,
             });
-            if use_br {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx1, my1 - c.br.1),
-                    c1: (mx1, my1 - c.br.1 + c.br.1 * KAPPA),
-                    c2: (mx1 - c.br.0 + c.br.0 * KAPPA, my1),
-                    p1: (mx1 - c.br.0, my1),
-                });
+            if let Some(cb) = br {
+                pieces.push(CenterPiece::from_cubic(cb));
             }
         }
         2 => {
-            let y = outer.y1 - half_insets[2];
-            let x_start = if use_br {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx1, my1 - c.br.1),
-                    c1: (mx1, my1 - c.br.1 + c.br.1 * KAPPA),
-                    c2: (mx1 - c.br.0 + c.br.0 * KAPPA, my1),
-                    p1: (mx1 - c.br.0, my1),
-                });
-                mx1 - c.br.0
+            let y = outer.y1 - wb * 0.5;
+            let br = mid_arc(2);
+            let bl = mid_arc(3);
+            let x_start = if let Some(cb) = br {
+                pieces.push(CenterPiece::from_cubic(cb));
+                cb.p3.x
             } else {
                 outer.x1
             };
-            let x_end = if use_bl { mx0 + c.bl.0 } else { outer.x0 };
+            let x_end = bl.map_or(outer.x0, |cb| cb.p0.x);
             pieces.push(CenterPiece::HLine {
-                y: if use_br || use_bl { my1 } else { y },
+                y,
                 x0: x_start,
                 x1: x_end,
             });
-            if use_bl {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx0 + c.bl.0, my1),
-                    c1: (mx0 + c.bl.0 - c.bl.0 * KAPPA, my1),
-                    c2: (mx0, my1 - c.bl.1 + c.bl.1 * KAPPA),
-                    p1: (mx0, my1 - c.bl.1),
-                });
+            if let Some(cb) = bl {
+                pieces.push(CenterPiece::from_cubic(cb));
             }
         }
         _ => {
-            let x = outer.x0 + half_insets[3];
-            let y_start = if use_bl {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx0 + c.bl.0, my1),
-                    c1: (mx0 + c.bl.0 - c.bl.0 * KAPPA, my1),
-                    c2: (mx0, my1 - c.bl.1 + c.bl.1 * KAPPA),
-                    p1: (mx0, my1 - c.bl.1),
-                });
-                my1 - c.bl.1
+            let x = outer.x0 + wl * 0.5;
+            let bl = mid_arc(3);
+            let tl = mid_arc(0);
+            let y_start = if let Some(cb) = bl {
+                pieces.push(CenterPiece::from_cubic(cb));
+                cb.p3.y
             } else {
                 outer.y1
             };
-            let y_end = if use_tl { my0 + c.tl.1 } else { outer.y0 };
+            let y_end = tl.map_or(outer.y0, |cb| cb.p0.y);
             pieces.push(CenterPiece::VLine {
-                x: if use_bl || use_tl { mx0 } else { x },
+                x,
                 y0: y_start,
                 y1: y_end,
             });
-            if use_tl {
-                pieces.push(CenterPiece::Arc {
-                    p0: (mx0, my0 + c.tl.1),
-                    c1: (mx0, my0 + c.tl.1 - c.tl.1 * KAPPA),
-                    c2: (mx0 + c.tl.0 - c.tl.0 * KAPPA, my0),
-                    p1: (mx0 + c.tl.0, my0),
-                });
+            if let Some(cb) = tl {
+                pieces.push(CenterPiece::from_cubic(cb));
             }
         }
     }
@@ -990,101 +1325,5 @@ fn shade_3d_color(rgba: [u8; 4], lighter: bool) -> [u8; 4] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use vello_gpu::kurbo::Shape;
-
-    #[test]
-    fn side_miter_sector_handles_thick_single_asymmetric_and_css_triangle_borders() {
-        let outer = KurboRect::new(0.0, 0.0, 100.0, 40.0);
-
-        // Single thick top border (30px in 40px box): must cover full box, never clipped at y=20.
-        let top_single = side_miter_sector(outer, [30.0, 0.0, 0.0, 0.0], 0).bounding_box();
-        assert!((top_single.y0 - 0.0).abs() < 1e-6);
-        assert!((top_single.y1 - 40.0).abs() < 1e-6);
-
-        // Asymmetric opposing borders (30px top, 10px bottom): exact split at y=30.
-        let top_asym = side_miter_sector(outer, [30.0, 0.0, 10.0, 0.0], 0).bounding_box();
-        let bot_asym = side_miter_sector(outer, [30.0, 0.0, 10.0, 0.0], 2).bounding_box();
-        assert!((top_asym.y1 - 30.0).abs() < 1e-6);
-        assert!((bot_asym.y0 - 30.0).abs() < 1e-6);
-        assert!((bot_asym.y1 - 40.0).abs() < 1e-6);
-
-        // Overlapping borders (60px top, 20px bottom in 40px box): proportional 3:1 split at y=30.
-        let top_ov = side_miter_sector(outer, [60.0, 0.0, 20.0, 0.0], 0).bounding_box();
-        assert!((top_ov.y1 - 30.0).abs() < 1e-6);
-
-        // CSS triangle (40x40, bottom=40, left=20, right=20): bottom sector reaches apex (20, 0).
-        let tri_box = KurboRect::new(0.0, 0.0, 40.0, 40.0);
-        let tri_bot = side_miter_sector(tri_box, [0.0, 20.0, 40.0, 20.0], 2).bounding_box();
-        assert!((tri_bot.y0 - 0.0).abs() < 1e-6);
-        assert!((tri_bot.y1 - 40.0).abs() < 1e-6);
-
-        // Single-side top dashed border centerline must only span the top edge (no bottom/side bleed).
-        let thin_box = KurboRect::new(0.0, 0.0, 100.0, 24.0);
-        let half_insets = [10.0, 0.0, 0.0, 0.0];
-        let mid = inset_rect(thin_box, 10.0, 0.0, 0.0, 0.0);
-        let top_pieces = build_side_centerline_pieces(
-            thin_box,
-            mid,
-            CornerRadii::ZERO,
-            CornerRadii::ZERO,
-            half_insets,
-            0,
-        );
-        let bb = pieces_to_path(&top_pieces).bounding_box();
-        assert!((bb.x0 - 0.0).abs() < 1e-6 && (bb.x1 - 100.0).abs() < 1e-6);
-        assert!((bb.y0 - 10.0).abs() < 1e-6 && (bb.y1 - 10.0).abs() < 1e-6);
-
-        // Thick rounded border (`w/2 < r <= w`): inner corner is sharp, so centerline stays straight [0, 100] at y=15.
-        let sq_box = KurboRect::new(0.0, 0.0, 100.0, 100.0);
-        let outer_c = CornerRadii::uniform(20.0, 20.0);
-        let mid_c = outer_c.inset(15.0, 0.0, 0.0, 0.0);
-        let inner_c = outer_c.inset(30.0, 0.0, 0.0, 0.0);
-        let thick_pieces = build_side_centerline_pieces(
-            sq_box,
-            inset_rect(sq_box, 15.0, 0.0, 0.0, 0.0),
-            mid_c,
-            inner_c,
-            [15.0, 0.0, 0.0, 0.0],
-            0,
-        );
-        assert_eq!(thick_pieces.len(), 1);
-        let thick_bb = pieces_to_path(&thick_pieces).bounding_box();
-        assert!((thick_bb.x0 - 0.0).abs() < 1e-6 && (thick_bb.x1 - 100.0).abs() < 1e-6);
-        assert!((thick_bb.y0 - 15.0).abs() < 1e-6 && (thick_bb.y1 - 15.0).abs() < 1e-6);
-
-        // Collapsed uniform outline (`100x4` with `4px` dashed outline) yields a surviving horizontal centerline.
-        let flat_box = KurboRect::new(0.0, 0.0, 100.0, 4.0);
-        let flat_pieces = build_uniform_centerline_pieces(
-            flat_box,
-            inset_rect(flat_box, 2.0, 2.0, 2.0, 2.0),
-            CornerRadii::ZERO,
-        );
-        assert_eq!(flat_pieces.len(), 1);
-        let flat_bb = pieces_to_path(&flat_pieces).bounding_box();
-        assert!((flat_bb.x0 - 0.0).abs() < 1e-6 && (flat_bb.x1 - 100.0).abs() < 1e-6);
-        assert!((flat_bb.y0 - 2.0).abs() < 1e-6 && (flat_bb.y1 - 2.0).abs() < 1e-6);
-
-        // Huge 33,554,432px dashed top border clipped to 800px viewport emits <= 1 bounded segment with exact phase.
-        let huge_pieces = [CenterPiece::HLine {
-            y: 0.5,
-            x0: 0.0,
-            x1: 33_554_432.0,
-        }];
-        let clipped = clip_center_pieces_with_phase(
-            &huge_pieces,
-            Some(KurboRect::new(1000.0, -2.0, 1800.0, 600.0)),
-            5.0,
-        );
-        assert_eq!(clipped.len(), 1);
-        assert!((clipped[0].1 - 0.0).abs() < 1e-9);
-        assert!((clipped[0].2 - 800.0).abs() < 1e-6);
-        let clipped_offset = clip_center_pieces_with_phase(
-            &huge_pieces,
-            Some(KurboRect::new(1002.0, -2.0, 1800.0, 600.0)),
-            5.0,
-        );
-        assert!((clipped_offset[0].1 - 2.0).abs() < 1e-9);
-    }
-}
+#[path = "tests/border_tests.rs"]
+mod tests;
