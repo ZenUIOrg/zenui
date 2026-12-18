@@ -384,12 +384,16 @@ pub(super) fn extract_paint_visuals(
         vis.outline_style = p.outline_style;
     }
 
-    // 5. 多层与内阴影 `box-shadow`
+    // 5. 多层与内阴影 `box-shadow`（忽略 Tailwind 未启用槽位产出的全透明占位层，
+    //    让单层可见外阴影留在 `ResolvedStyle.shadow` 零分配且可插值快路径上）。
     if should_apply(out, P::BoxShadow, legacy_winners, &[Property::Shadow])
         && let Some(layers) = p.box_shadow.as_ref()
-        && (layers.len() > 1 || layers.iter().any(|l| l.inset))
     {
-        vis.box_shadows = Some(Arc::clone(layers));
+        let visible_count = layers.iter().filter(|l| l.color.0[3] > 0).count();
+        let has_visible_inset = layers.iter().any(|l| l.inset && l.color.0[3] > 0);
+        if visible_count > 1 || has_visible_inset {
+            vis.box_shadows = Some(Arc::clone(layers));
+        }
     }
 
     // 6. 渐变与多图层背景

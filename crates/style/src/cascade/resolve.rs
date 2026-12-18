@@ -310,16 +310,20 @@ fn resolve_layers_core(
         );
     }
 
-    // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
-    let inline_ll = layer_table.inline_logical_layer();
-    super::legacy_inline::collect_inline_candidates(
-        layers.inline,
-        env.theme_vars.as_ref(),
-        is_current,
-        inline_ll,
-        &mut raw_custom,
-        &mut raw_standard,
-    )?;
+    // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）。
+    // CSS Style Attributes：元素内联 `style="..."` 仅作用于元素本体，绝不直接作用于
+    // `::before`/`::after`/`::placeholder`/`::selection` 等伪元素（可继承属性经 `Inherited` 传递）。
+    if facts.pseudo_element.is_none() {
+        let inline_ll = layer_table.inline_logical_layer();
+        super::legacy_inline::collect_inline_candidates(
+            layers.inline,
+            env.theme_vars.as_ref(),
+            is_current,
+            inline_ll,
+            &mut raw_custom,
+            &mut raw_standard,
+        )?;
+    }
 
     // 阶段 2：求值自定义属性（确定性活跃依赖图 + Tarjan SCC 循环检测 + 记号级 `var()`/`attr()` 代换）。
     let mut sheet_theme_defaults: BTreeMap<CustomPropId, &str> = BTreeMap::new();

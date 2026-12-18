@@ -1082,15 +1082,18 @@ fn overlay_borders_and_paint(
         &[Property::Shadow],
     ) {
         resolved.shadow = p.box_shadow.as_deref().and_then(|layers| {
-            layers.iter().find(|layer| !layer.inset).map(|layer| {
-                Shadow::new(
-                    layer.offset_x.to_f32_px(),
-                    layer.offset_y.to_f32_px(),
-                    layer.blur_radius.to_f32_px().max(0.0),
-                    layer.spread_radius.to_f32_px(),
-                    layer.color.0,
-                )
-            })
+            layers
+                .iter()
+                .find(|layer| !layer.inset && layer.color.0[3] > 0)
+                .map(|layer| {
+                    Shadow::new(
+                        layer.offset_x.to_f32_px(),
+                        layer.offset_y.to_f32_px(),
+                        layer.blur_radius.to_f32_px().max(0.0),
+                        layer.spread_radius.to_f32_px(),
+                        layer.color.0,
+                    )
+                })
         });
     }
     if should_apply(

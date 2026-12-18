@@ -283,10 +283,20 @@ impl CascadeTransform {
                         Transform2dOp::Scale(sx, sy) => {
                             PaintMatrix::scale_origin(sx.to_f32(), sy.to_f32())
                         }
-                        Transform2dOp::Skew(dx, dy) => PaintMatrix::skew_origin(
-                            dx.to_f64_deg().to_radians().tan() as f32,
-                            dy.to_f64_deg().to_radians().tan() as f32,
-                        ),
+                        Transform2dOp::Skew(dx, dy) => {
+                            let safe_tan = |deg: FixedDeg| -> Option<f32> {
+                                let d = deg.to_f64_deg();
+                                if (d.rem_euclid(180.0) - 90.0).abs() < 1e-5 {
+                                    return None;
+                                }
+                                let t = d.to_radians().tan() as f32;
+                                t.is_finite().then_some(t)
+                            };
+                            match (safe_tan(dx), safe_tan(dy)) {
+                                (Some(tx), Some(ty)) => PaintMatrix::skew_origin(tx, ty),
+                                _ => PaintMatrix::scale_origin(0.0, 0.0),
+                            }
+                        }
                         Transform2dOp::Matrix { a, b, c, d, e, f } => PaintMatrix::affine(
                             a.to_f32(),
                             b.to_f32(),
@@ -297,6 +307,9 @@ impl CascadeTransform {
                         ),
                     };
                     local = local.then(step);
+                    if !local.components().iter().all(|v| v.is_finite()) {
+                        return PaintMatrix::scale_origin(0.0, 0.0);
+                    }
                 }
                 local
             }

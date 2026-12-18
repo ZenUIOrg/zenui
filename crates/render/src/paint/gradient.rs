@@ -677,10 +677,17 @@ fn build_conic(
         (to_color_stops(&resolved), 0.0, 1.0, Extend::Pad)
     };
 
-    // CSS 0deg 在 12 点钟方向（-PI/2），顺时针递增，与 peniko SweepGradient 顺时针方向一致。
+    // `vello_gpu` 的 sweep 着色器把 `xy_to_unit_angle` 归一化到 `[0, 2π)`（+X 轴为 0，顺时针）。
+    // 通过 `paint_transform` 绕圆心旋转 `(from_angle - 90°)` 把 CSS 12 点钟起始轴对齐到局部 `+X`，
+    // 使 `start_angle`/`end_angle` 在 `[0, 2π)` 内连续求值，避免 `Extend::Pad` 跨 0 缝截断。
     let base_rad = (from_angle.to_f64_deg() - 90.0).to_radians();
-    let start_angle = (base_rad + t0 * 2.0 * PI) as f32;
-    let end_angle = (base_rad + t1 * 2.0 * PI) as f32;
+    let paint_transform = if base_rad.abs() <= 1e-9 {
+        Affine::IDENTITY
+    } else {
+        Affine::translate((cx, cy)) * Affine::rotate(base_rad) * Affine::translate((-cx, -cy))
+    };
+    let start_angle = (t0 * 2.0 * PI) as f32;
+    let end_angle = (t1 * 2.0 * PI) as f32;
     let mut gradient = Gradient {
         kind: GradientKind::Sweep(SweepGradientPosition::new(
             KurboPoint::new(cx, cy),
@@ -696,7 +703,7 @@ fn build_conic(
     gradient.extend = extend;
     Some(BuiltGradient::Gradient {
         gradient: Box::new(gradient),
-        paint_transform: Affine::IDENTITY,
+        paint_transform,
     })
 }
 
@@ -732,7 +739,7 @@ fn eval_stop_pos(pos: GradientStopPos, axis_len: f64, is_conic: bool) -> f64 {
     }
 }
 
-/// 按 CSS Images 4 §3.4.3 解析色标位置、补齐缺失定位、单调夹紧并采样过渡提示（hint）。
+/// 解析色标位置、补齐缺失定位、单调夹紧并采样过渡提示（hint）。
 fn resolve_stops(
     raw: &[GradientStopItem],
     axis_len: f64,

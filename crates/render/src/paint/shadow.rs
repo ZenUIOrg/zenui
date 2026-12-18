@@ -1,6 +1,6 @@
 //! 多层外阴影与 `inset` 内阴影绘制原语。
 //!
-//! 遵循 CSS Backgrounds & Borders Level 3 §7：
+//! 遵循 CSS Backgrounds & Borders Level 3 阴影绘制规则：
 //! - 多层按声明逆序绘制（最后一层在最底，第一层在最顶）；
 //! - 外阴影通过 `EvenOdd` 边框盒挖空，保证半透明背景不会被自身外阴影染色；
 //! - 内阴影在背景之后、边框之前绘制，严格裁剪至内边距盒（padding box）；

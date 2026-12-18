@@ -292,3 +292,58 @@ fn pseudo_element_mask_tracks_self_and_descendant_rules_and_current_gates_fail_c
         );
     }
 }
+
+#[test]
+fn inline_declarations_do_not_apply_directly_to_pseudo_elements() {
+    let sheet = CompiledSheet::parse_css(
+        r#"
+            .host::before {
+                content: "tag";
+                width: 24px;
+                background-color: var(--badge-bg);
+            }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse pseudo sheet");
+    let inline = InlineDecl::parse_css(
+        "width: 200px; color: rgb(17, 34, 51); --badge-bg: rgb(200, 100, 50);",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse inline decls");
+    let layers = StyleLayers {
+        components: &[&sheet],
+        inline: &inline,
+        ..StyleLayers::EMPTY
+    };
+    let env = Environment::new();
+    let host_facts = Facts::standalone(NodeFacts::new("view").with_class("host"));
+    let primary = Resolve::resolve_layers(&layers, &host_facts, &Inherited::root(&env), None, &env)
+        .expect("resolve primary");
+    assert_eq!(
+        primary.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_f64_px(200.0)))
+    );
+
+    let before_facts = host_facts.with_pseudo_element(Some(CascadePseudoElement::Before));
+    let before = Resolve::resolve_layers(
+        &layers,
+        &before_facts,
+        &Inherited::from_parent(&primary),
+        Some(&primary),
+        &env,
+    )
+    .expect("resolve ::before");
+
+    // Non-inherited inline `width: 200px` must NOT override `::before`'s `width: 24px`.
+    assert_eq!(
+        before.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_f64_px(24.0)))
+    );
+    // Inherited `color` and custom property `--badge-bg` flow via `Inherited::from_parent`.
+    assert_eq!(before.text.color, ColorRgba([17, 34, 51, 255]));
+    assert_eq!(
+        before.paint.background_color,
+        ColorRgba([200, 100, 50, 255])
+    );
+}

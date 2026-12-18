@@ -97,7 +97,7 @@ pub(super) fn paint_border(
         if paint[3] == 0 {
             return;
         }
-        paint_styled_ring(target, rect, widths, corners, styles[0], paint);
+        paint_styled_ring(target, rect, widths, widths[0], corners, styles[0], paint);
         return;
     }
 
@@ -119,7 +119,7 @@ pub(super) fn paint_border(
                 fill_border_ring(target, rect, widths, corners, paint);
             }
             BorderStyleVal::Double | BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
-                paint_styled_ring(target, rect, widths, corners, bs, paint);
+                paint_styled_ring(target, rect, widths, w, corners, bs, paint);
             }
             BorderStyleVal::Inset | BorderStyleVal::Outset => {
                 let top_left = matches!(side, 0 | 3);
@@ -202,6 +202,7 @@ pub(super) fn paint_outline(
                 target,
                 outer_rect,
                 widths,
+                width,
                 outer_corners,
                 outline_style,
                 paint,
@@ -316,17 +317,17 @@ fn paint_styled_ring(
     target: &mut vello_gpu::Scene,
     outer_rect: KurboRect,
     widths: [f32; 4],
+    side_width: f32,
     outer_corners: CornerRadii,
     bs: BorderStyleVal,
     paint: [u8; 4],
 ) {
-    let max_w = widths.into_iter().fold(0.0_f32, f32::max);
-    if max_w <= 0.0 {
+    if side_width <= 0.0 {
         return;
     }
     match bs {
         BorderStyleVal::Double => {
-            if max_w < 3.0 {
+            if side_width < 3.0 {
                 fill_border_ring(target, outer_rect, widths, outer_corners, paint);
                 return;
             }
@@ -366,7 +367,7 @@ fn paint_styled_ring(
                 )
                 .clamp_overlap(mid_rect.width(), mid_rect.height());
             let mid_path = build_rounded_rect_path(mid_rect, mid_corners);
-            let w = f64::from(max_w);
+            let w = f64::from(side_width);
             let stroke = if bs == BorderStyleVal::Dashed {
                 Stroke::new(w).with_dashes(0.0, [w * 3.0, w * 2.0])
             } else {

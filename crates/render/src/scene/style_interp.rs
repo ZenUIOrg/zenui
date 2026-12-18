@@ -545,7 +545,7 @@ pub(super) fn paint_bounds(
     }
     if let Some(layers) = visuals.and_then(|v| v.box_shadows.as_deref()) {
         for layer in layers {
-            if layer.inset {
+            if layer.inset || layer.color.0[3] == 0 {
                 continue;
             }
             let reach =

@@ -1,4 +1,4 @@
-//! 圆角矩形几何原语：支持四角独立与椭圆半径、CSS Backgrounds 3 §5.5 叠角缩减、
+//! 圆角矩形几何原语：支持四角独立与椭圆半径、叠角等比缩减、
 //! 内盒半径扣减、阴影扩散半径调整与 `EvenOdd` 复合路径构造。
 
 use vello_gpu::kurbo::{BezPath, PathEl, Rect as KurboRect, RoundedRect, Shape};
@@ -33,7 +33,7 @@ impl CornerRadii {
         }
     }
 
-    /// 解析最终生效的四角椭圆半径（含 CSS Backgrounds 3 §5.5 叠角等比缩减）。
+    /// 解析最终生效的四角椭圆半径（含叠角超界等比缩减）。
     pub(crate) fn resolve(
         style: ResolvedStyle,
         visuals: Option<&PaintVisuals>,
@@ -80,7 +80,7 @@ impl CornerRadii {
         Self::uniform(f64::from(rx), f64::from(ry))
     }
 
-    /// CSS Backgrounds 3 §5.5：按 `f = min(1, L_side / sum_radii)` 等比缩减四角超界半径。
+    /// 叠角等比缩减：按 `f = min(1, L_side / sum_radii)` 统一缩减四角超界半径，防止相邻弧段相交。
     pub(crate) fn clamp_overlap(self, width: f64, height: f64) -> Self {
         let mut f = 1.0_f64;
         let top_sum = self.tl.0 + self.tr.0;
@@ -131,7 +131,7 @@ impl CornerRadii {
         }
     }
 
-    /// CSS Backgrounds 3 §7.1.1 阴影扩散半径调整（直角保持直角，收缩平滑过渡）。
+    /// 阴影扩散半径调整：直角保持直角，外扩平滑增径，负扩散按 `1 + (r/d - 1)^3` 连续收缩。
     pub(crate) fn adjust_for_shadow(self, spread: f64) -> Self {
         let adj = |r: f64| {
             if r <= 0.0 {
