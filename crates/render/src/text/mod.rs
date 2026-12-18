@@ -828,6 +828,7 @@ pub(crate) fn runs(shaped: &ShapedText, origin: Point) -> Vec<TextRun> {
                 continue;
             };
             let run = glyph_run.run();
+            let skew_degrees = run.synthesis().skew().unwrap_or(0.0);
             runs.push(TextRun::new(
                 run.font().clone(),
                 run.font_size(),
@@ -845,6 +846,7 @@ pub(crate) fn runs(shaped: &ShapedText, origin: Point) -> Vec<TextRun> {
                         advance: glyph.advance,
                     })
                     .collect(),
+                skew_degrees,
             ));
         }
     }

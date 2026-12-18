@@ -477,6 +477,8 @@ fn s03_tailwind_paint_and_pseudo_utilities_lower_resolve_and_fail_closed() {
         "bg-linear-[bogus,var(--x)]",
         "[--tw-gradient-position:bogus_var(--x)]",
         "[--tw-gradient-stops:url(https://example.com/a.png)]",
+        "[--tw-gradient-position:calc(var(--x,url(https://example.com/a.png)))]",
+        "[--tw-gradient-stops:color-mix(in_srgb,var(--x,url(https://example.com/a.png)),red)]",
         "[--tw-gradient-via-stops:bogus_tokens]",
         "[--tw-gradient-stops:var(--tw-gradient-via-stops,bogus_tokens)]",
         "[--tw-skew-x:rotateX(45deg)]",

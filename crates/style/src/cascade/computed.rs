@@ -15,8 +15,8 @@ pub(crate) use super::computed_ancestors::{
 pub use super::computed_bg::{
     BackgroundImageLayer, BackgroundLayers, BackgroundRepeatAxis, BackgroundRepeatLayer,
     BackgroundSizeLayer, GradientColorInterpolation, GradientColorSpace, GradientHueDirection,
-    GradientStopItem, GradientStopPos, LinearGradientDirection, RadialExtent, RadialShape,
-    RadialSize,
+    GradientStopColor, GradientStopItem, GradientStopPos, LinearGradientDirection, RadialExtent,
+    RadialShape, RadialSize,
 };
 pub use super::computed_enums::*;
 pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};

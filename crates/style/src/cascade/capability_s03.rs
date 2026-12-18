@@ -9,7 +9,7 @@ use super::capability_calc::{
     is_non_negative_length_value, space_items, top_level_numbers_are_integers,
 };
 use super::capability_images::is_supported_gradient_image_value;
-use super::capability_paint::is_valid_position;
+use super::capability_paint::is_valid_position_with_vars;
 use super::capability_values::unsupported;
 
 fn comma_layers(value: &CssValue) -> &[CssValue] {
@@ -258,11 +258,8 @@ pub(super) fn check_s03_background_position(
                 "use `center`, `top right`, `50% 50%`, or edge-offset pairs",
             ));
         }
-        if items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
-            continue;
-        }
         let refs: Vec<&CssValue> = items.iter().collect();
-        if !is_valid_position(&refs, true) {
+        if !is_valid_position_with_vars(&refs, true, 4) {
             return Err(unsupported(
                 "background-position",
                 raw_value,
@@ -456,11 +453,8 @@ pub(super) fn check_s03_transform_origin(
             "use `center`, `top left`, or `<x> <y>`",
         ));
     }
-    if items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
-        return Ok(());
-    }
     let refs: Vec<&CssValue> = items.iter().collect();
-    if is_valid_position(&refs, false) {
+    if is_valid_position_with_vars(&refs, false, 2) {
         Ok(())
     } else {
         Err(unsupported(

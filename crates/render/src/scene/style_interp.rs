@@ -455,6 +455,7 @@ pub(super) fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextR
                         advance: glyph.advance,
                     })
                     .collect(),
+                run.skew_degrees(),
             )
         })
         .collect()
@@ -469,7 +470,58 @@ pub(super) fn translated_rect(rect: Rect, translation: Point) -> Rect {
     )
 }
 
-/// 一个元素可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。
+/// 将离屏文本叶子矩形按自身 `text-shadow` 与非默认装饰偏移外扩，使边框盒离屏但特效落入视口的文本仍被整形。
+pub(super) fn expand_for_text_overflow_effects(
+    rect: Rect,
+    visuals: Option<&super::PaintVisuals>,
+    font_size: f32,
+) -> Rect {
+    let Some(vis) = visuals else {
+        return rect;
+    };
+    let mut left = rect.x;
+    let mut top = rect.y;
+    let mut right = rect.right();
+    let mut bottom = rect.bottom();
+    let mut include = |r: Rect| {
+        left = left.min(r.x);
+        top = top.min(r.y);
+        right = right.max(r.right());
+        bottom = bottom.max(r.bottom());
+    };
+    if let Some(shadows) = vis.text_shadows.as_deref() {
+        for ts in shadows {
+            let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
+            let ox = ts.offset_x.to_f32_px();
+            let oy = ts.offset_y.to_f32_px();
+            include(Rect::new(
+                rect.x + ox - blur,
+                rect.y + oy - blur,
+                rect.width + blur * 2.0,
+                rect.height + blur * 2.0,
+            ));
+        }
+    }
+    let dec_pad_y = match vis.text_underline_offset {
+        LengthPercentageOrAuto::Auto => 0.0,
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size).abs(),
+    } + match vis.text_decoration_thickness {
+        LengthPercentageOrAuto::Auto => 0.0,
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size).abs() * 3.0,
+    };
+    if dec_pad_y > 0.0 {
+        include(Rect::new(
+            rect.x - dec_pad_y,
+            rect.y - dec_pad_y,
+            rect.width + dec_pad_y * 2.0,
+            rect.height + dec_pad_y * 2.0,
+        ));
+    }
+    Rect::new(left, top, right - left, bottom - top)
+}
+
+/// 返回 `(local_ink_bounds, local_damage_bounds)`：前者为不含 1px 抗锯齿余量的精确墨迹范围
+/// （供绘制可见性判定），后者额外加 1px 抗锯齿余量供 `PaintElement.bounds` 与增量 damage 使用。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_bounds(
     rect: Rect,
@@ -481,7 +533,7 @@ pub(super) fn paint_bounds(
     shadow: Option<Shadow>,
     visuals: Option<&super::PaintVisuals>,
     is_placeholder_text: bool,
-) -> Rect {
+) -> (Rect, Rect) {
     let mut left = rect.x;
     let mut top = rect.y;
     let mut right = rect.right();
@@ -498,13 +550,15 @@ pub(super) fn paint_bounds(
     let mut text_bottom = f32::MIN;
     for run in runs {
         let size = run.font_size();
+        let skew_pad = if run.skew_degrees() != 0.0 {
+            size * run.skew_degrees().abs().to_radians().tan()
+        } else {
+            0.0
+        };
         for glyph in run.glyphs() {
-            let g = Rect::new(
-                glyph.x.min(glyph.x + glyph.advance),
-                run.baseline() - size,
-                glyph.advance.abs(),
-                size * 2.0,
-            );
+            let g_left = glyph.x.min(glyph.x + glyph.advance) - skew_pad;
+            let g_width = glyph.advance.abs() + skew_pad * 2.0;
+            let g = Rect::new(g_left, run.baseline() - size, g_width, size * 2.0);
             include(g);
             text_left = text_left.min(g.x);
             text_top = text_top.min(g.y);
@@ -599,13 +653,21 @@ pub(super) fn paint_bounds(
             shadow.spread(),
         );
     }
-    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0 + outline_extent.max(0.0);
-    Rect::new(
-        left - margin,
-        top - margin,
-        right - left + margin * 2.0,
-        bottom - top + margin * 2.0,
-    )
+    let ink_margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + outline_extent.max(0.0);
+    let damage_margin = ink_margin + 1.0;
+    let ink = Rect::new(
+        left - ink_margin,
+        top - ink_margin,
+        right - left + ink_margin * 2.0,
+        bottom - top + ink_margin * 2.0,
+    );
+    let damage = Rect::new(
+        left - damage_margin,
+        top - damage_margin,
+        right - left + damage_margin * 2.0,
+        bottom - top + damage_margin * 2.0,
+    );
+    (ink, damage)
 }
 
 /// 返回文本装饰线按 `TextDecorationStyleVal` 实际绘制时的保守包围盒（与 `paint_text_decoration` 共享公式）。
@@ -619,7 +681,8 @@ pub(crate) fn decoration_paint_extent(
     }
     let h = rect.height.max(1.0);
     match style {
-        TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => rect,
+        TextDecorationStyleVal::Solid => rect,
+        TextDecorationStyleVal::Dashed => Rect::new(rect.x, rect.y, rect.width, h),
         TextDecorationStyleVal::Dotted => {
             let cap = h * 0.5;
             Rect::new(rect.x - cap, rect.y, rect.width + cap * 2.0, h)
@@ -633,9 +696,15 @@ pub(crate) fn decoration_paint_extent(
             let amp = (h * 1.1).max(1.5);
             let stroke = (h * 0.85).max(1.0);
             let mid_y = rect.y + h * 0.5;
-            // 二次贝塞尔极值在 `±0.5 * amp`，再外扩半描边与折角余量，确保保守覆盖全部波峰像素。
+            // 二次贝塞尔极值在 `±0.5 * amp`，再外扩半描边覆盖波峰与端点斜切/圆帽水平突出。
             let half_extent = amp * 0.5 + stroke * 0.5 + 0.5;
-            Rect::new(rect.x, mid_y - half_extent, rect.width, half_extent * 2.0)
+            let pad_x = stroke * 0.5;
+            Rect::new(
+                rect.x - pad_x,
+                mid_y - half_extent,
+                rect.width + pad_x * 2.0,
+                half_extent * 2.0,
+            )
         }
     }
 }

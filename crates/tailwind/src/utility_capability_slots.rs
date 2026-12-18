@@ -376,52 +376,40 @@ fn check_tw_gradient_slot(
             .iter()
             .any(|p| matrix.check_declaration_css("background-image", p).is_ok())
     };
-    // 闭默认递归扫描 `var()` 回退与嵌套函数：禁止任意位置出现 `url()` / `image-set()` / `cross-fade()`。
+    // 闭默认穷举递归扫描全部 `CssValue` / `CalcExpr` / `CssColor` 子树：禁止任意位置出现
+    // `RawTokens`、`url()` / `image-set()` / `cross-fade()` / `element()` / `paint()`，并校验所有嵌套回退。
     let parsed = parse_value(trimmed).map_err(|_| reject())?;
-    let mut stack = vec![&parsed];
-    while let Some(node) = stack.pop() {
-        match node {
-            zenui_css::value::CssValue::RawTokens(_) => return Err(reject()),
-            zenui_css::value::CssValue::ParenBlock(inner)
-            | zenui_css::value::CssValue::BracketBlock(inner) => stack.push(inner),
-            zenui_css::value::CssValue::Function { name, args } => {
+    walk_css_value_exhaustive(
+        &parsed,
+        &mut |node| match node {
+            zenui_css::value::CssValue::RawTokens(_) => Err(reject()),
+            zenui_css::value::CssValue::Function { name, .. }
                 if matches!(
                     name.to_ascii_lowercase().as_str(),
                     "url" | "image-set" | "-webkit-image-set" | "cross-fade" | "element" | "paint"
-                ) {
+                ) =>
+            {
+                Err(reject())
+            }
+            _ => Ok(()),
+        },
+        &mut |name, fallback_raw| {
+            if matches!(
+                name,
+                "--tw-gradient-position" | "--tw-gradient-stops" | "--tw-gradient-via-stops"
+            ) && let Some(fb) = fallback_raw
+            {
+                let fb_trimmed = trim_js(fb);
+                if !fb_trimmed.is_empty()
+                    && !fb_trimmed.eq_ignore_ascii_case("initial")
+                    && !probe_gradient_expr(fb_trimmed, name == "--tw-gradient-position")
+                {
                     return Err(reject());
                 }
-                stack.extend(args);
             }
-            zenui_css::value::CssValue::List { items, .. } => stack.extend(items),
-            zenui_css::value::CssValue::Var {
-                name,
-                fallback,
-                fallback_raw,
-            } => {
-                if matches!(
-                    name.as_str(),
-                    "--tw-gradient-position" | "--tw-gradient-stops" | "--tw-gradient-via-stops"
-                ) && let Some(fb) = fallback_raw.as_deref()
-                {
-                    let fb_trimmed = trim_js(fb);
-                    if !fb_trimmed.is_empty()
-                        && !fb_trimmed.eq_ignore_ascii_case("initial")
-                        && !probe_gradient_expr(
-                            fb_trimmed,
-                            name.as_str() == "--tw-gradient-position",
-                        )
-                    {
-                        return Err(reject());
-                    }
-                }
-                if let Some(fb) = fallback.as_deref() {
-                    stack.push(fb);
-                }
-            }
-            _ => {}
-        }
-    }
+            Ok(())
+        },
+    )?;
     if probe_gradient_expr(trimmed, allow_prelude) {
         Ok(())
     } else {
@@ -434,42 +422,193 @@ fn check_tw_shadow_color_fallbacks(
     val: &str,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
-    let Ok(parsed) = parse_value(val) else {
-        return Ok(());
+    let reject = || {
+        CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "malformed or unsupported shadow value in Tailwind slot",
+                suggestion: "use a valid CSS shadow color or `var(...)` expression",
+            },
+        )
     };
-    let mut stack = vec![&parsed];
-    while let Some(node) = stack.pop() {
-        match node {
-            zenui_css::value::CssValue::List { items, .. }
-            | zenui_css::value::CssValue::Function { args: items, .. } => stack.extend(items),
-            zenui_css::value::CssValue::Var {
+    let parsed = parse_value(val).map_err(|_| reject())?;
+    walk_css_value_exhaustive(
+        &parsed,
+        &mut |node| {
+            if matches!(node, zenui_css::value::CssValue::RawTokens(_)) {
+                return Err(reject());
+            }
+            Ok(())
+        },
+        &mut |name, fallback_raw| {
+            if matches!(
                 name,
-                fallback,
-                fallback_raw,
-            } => {
-                if matches!(
-                    name.as_str(),
-                    "--tw-shadow-color"
-                        | "--tw-inset-shadow-color"
-                        | "--tw-text-shadow-color"
-                        | "--tw-ring-color"
-                        | "--tw-inset-ring-color"
-                        | "--tw-ring-offset-color"
-                ) && let Some(fb) = fallback_raw.as_deref()
-                {
-                    let trimmed = trim_js(fb);
-                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("initial") {
-                        check_tw_slot_as_property(tw_prop, "color", trimmed, matrix)?;
-                    }
-                }
-                if let Some(fb) = fallback.as_deref() {
-                    stack.push(fb);
+                "--tw-shadow-color"
+                    | "--tw-inset-shadow-color"
+                    | "--tw-text-shadow-color"
+                    | "--tw-ring-color"
+                    | "--tw-inset-ring-color"
+                    | "--tw-ring-offset-color"
+            ) && let Some(fb) = fallback_raw
+            {
+                let trimmed = trim_js(fb);
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("initial") {
+                    check_tw_slot_as_property(tw_prop, "color", trimmed, matrix)?;
                 }
             }
-            _ => {}
+            Ok(())
+        },
+    )
+}
+
+/// 穷举遍历 `CssValue` / `CssColor` / `CalcExpr` 全部变体（无通配符兜底），防止嵌套在
+/// `calc()` 或 `color-mix()`/`rgb()`/`hsl()`/`oklch()` 内的 `var()` 回退绕过能力门禁。
+fn walk_css_value_exhaustive<E>(
+    node: &zenui_css::value::CssValue,
+    on_value: &mut impl FnMut(&zenui_css::value::CssValue) -> Result<(), E>,
+    on_var: &mut impl FnMut(&str, Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    use zenui_css::value::CssValue;
+    on_value(node)?;
+    match node {
+        CssValue::Empty
+        | CssValue::Wide(_)
+        | CssValue::Ident(_)
+        | CssValue::String(_)
+        | CssValue::Number(_)
+        | CssValue::Percentage(_)
+        | CssValue::Dimension { .. }
+        | CssValue::Ratio { .. }
+        | CssValue::Delim(_)
+        | CssValue::Hash(_)
+        | CssValue::RawTokens(_) => Ok(()),
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            walk_css_value_exhaustive(inner, on_value, on_var)
+        }
+        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+            for child in args {
+                walk_css_value_exhaustive(child, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssValue::Var {
+            name,
+            fallback,
+            fallback_raw,
+        } => {
+            on_var(name.as_str(), fallback_raw.as_deref())?;
+            if let Some(fb) = fallback.as_deref() {
+                walk_css_value_exhaustive(fb, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssValue::Calc(expr) => walk_calc_expr_exhaustive(expr, on_value, on_var),
+        CssValue::Color(color) => walk_css_color_exhaustive(color, on_value, on_var),
+    }
+}
+
+fn walk_css_color_exhaustive<E>(
+    color: &zenui_css::value::CssColor,
+    on_value: &mut impl FnMut(&zenui_css::value::CssValue) -> Result<(), E>,
+    on_var: &mut impl FnMut(&str, Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    use zenui_css::value::CssColor;
+    match color {
+        CssColor::Hex(_)
+        | CssColor::Named { .. }
+        | CssColor::CurrentColor(_)
+        | CssColor::System { .. }
+        | CssColor::WebkitLink { .. } => Ok(()),
+        CssColor::Rgb { r, g, b, alpha } => {
+            walk_css_value_exhaustive(r, on_value, on_var)?;
+            walk_css_value_exhaustive(g, on_value, on_var)?;
+            walk_css_value_exhaustive(b, on_value, on_var)?;
+            if let Some(a) = alpha.as_deref() {
+                walk_css_value_exhaustive(a, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssColor::Hsl { h, s, l, alpha, .. } => {
+            walk_css_value_exhaustive(h, on_value, on_var)?;
+            walk_css_value_exhaustive(s, on_value, on_var)?;
+            walk_css_value_exhaustive(l, on_value, on_var)?;
+            if let Some(a) = alpha.as_deref() {
+                walk_css_value_exhaustive(a, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssColor::Oklch { l, c, h, alpha } => {
+            walk_css_value_exhaustive(l, on_value, on_var)?;
+            walk_css_value_exhaustive(c, on_value, on_var)?;
+            walk_css_value_exhaustive(h, on_value, on_var)?;
+            if let Some(a) = alpha.as_deref() {
+                walk_css_value_exhaustive(a, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssColor::ColorMix { left, right, .. } => {
+            walk_css_value_exhaustive(&left.color, on_value, on_var)?;
+            if let Some(pct) = left.percentage.as_ref() {
+                walk_css_value_exhaustive(pct, on_value, on_var)?;
+            }
+            walk_css_value_exhaustive(&right.color, on_value, on_var)?;
+            if let Some(pct) = right.percentage.as_ref() {
+                walk_css_value_exhaustive(pct, on_value, on_var)?;
+            }
+            Ok(())
         }
     }
-    Ok(())
+}
+
+fn walk_calc_expr_exhaustive<E>(
+    expr: &zenui_css::value::CalcExpr,
+    on_value: &mut impl FnMut(&zenui_css::value::CssValue) -> Result<(), E>,
+    on_var: &mut impl FnMut(&str, Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    use zenui_css::value::{CalcExpr, CalcMathArg};
+    match expr {
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Percentage(_)
+        | CalcExpr::Dimension { .. }
+        | CalcExpr::SizeKeyword => Ok(()),
+        CalcExpr::Var {
+            name,
+            fallback,
+            fallback_raw,
+        } => {
+            on_var(name.as_str(), fallback_raw.as_deref())?;
+            if let Some(fb) = fallback.as_deref() {
+                walk_css_value_exhaustive(fb, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CalcExpr::Neg(inner) => walk_calc_expr_exhaustive(inner, on_value, on_var),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            walk_calc_expr_exhaustive(a, on_value, on_var)?;
+            walk_calc_expr_exhaustive(b, on_value, on_var)
+        }
+        CalcExpr::Min(args) | CalcExpr::Max(args) => {
+            for arg in args {
+                walk_calc_expr_exhaustive(arg, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CalcExpr::Clamp(a, b, c) => {
+            walk_calc_expr_exhaustive(a, on_value, on_var)?;
+            walk_calc_expr_exhaustive(b, on_value, on_var)?;
+            walk_calc_expr_exhaustive(c, on_value, on_var)
+        }
+        CalcExpr::MathFn { args, .. } => {
+            for arg in args {
+                match arg {
+                    CalcMathArg::Keyword(_) => {}
+                    CalcMathArg::Expr(inner) => walk_calc_expr_exhaustive(inner, on_value, on_var)?,
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn check_tw_slot_as_property(

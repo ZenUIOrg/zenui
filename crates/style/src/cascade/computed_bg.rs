@@ -16,7 +16,7 @@ use super::capability_images::{
     is_valid_conic_gradient_prelude, is_valid_linear_gradient_prelude,
     is_valid_radial_gradient_prelude,
 };
-use super::color_eval::{ColorEvalCtx, eval_css_color};
+use super::color_eval::{ColorEvalCtx, EvalColorSpace, EvaluatedColor, eval_css_color};
 use super::computed_enums::{BackgroundBoxVal, BackgroundRepeatVal};
 use super::computed_typed::{ObjectPositionVal, eval_typed_lp};
 use super::resolve_apply_bg::parse_background_box_layer;
@@ -192,13 +192,116 @@ pub enum GradientStopPos {
     Percent(FixedPercent),
 }
 
+/// 渐变色标无损颜色表示（传统 sRGB 走紧凑 4 字节，宽色域或含 `none` 分量保留原始色彩空间与通道）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GradientStopColor {
+    /// 传统 sRGB8 颜色（hex、命名色、无缺失分量的 `rgb()`/`hsl()`/`hwb()` 与系统色）。
+    Srgb(ColorRgba),
+    /// 宽色域（`display-p3`/`rec2020`/`oklch`/`lab` 等）或含 `none` 缺失分量的无损色标。
+    Wide {
+        /// 原始色彩空间（与 CSS Color 4 通道单位一致）。
+        space: GradientColorSpace,
+        /// 三个颜色通道（规范化 `f32::to_bits()`；`None` 表示 CSS `none` 缺失分量）。
+        channels: [Option<u32>; 3],
+        /// Alpha 通道（`[0.0, 1.0]` 规范化 `f32::to_bits()`；`None` 表示 `none`）。
+        alpha: Option<u32>,
+        /// 预计算 sRGB8 裁剪回退（供单色快路径与测试断言零开销访问）。
+        rgba8: ColorRgba,
+    },
+}
+
+impl GradientStopColor {
+    /// 以传统 sRGB8 构造色标颜色。
+    pub const fn srgb(rgba: ColorRgba) -> Self {
+        Self::Srgb(rgba)
+    }
+
+    /// 返回色标的 sRGB8 近似值（与 `EvaluatedColor::to_rgba8` 一致）。
+    pub const fn to_rgba8(self) -> ColorRgba {
+        match self {
+            Self::Srgb(rgba) => rgba,
+            Self::Wide { rgba8, .. } => rgba8,
+        }
+    }
+
+    /// 若为宽色域或含 `none` 缺失分量的色标，返回 `(space, channels, alpha)` 供渲染端无损插值。
+    pub fn wide_components(self) -> Option<(GradientColorSpace, [Option<f32>; 3], Option<f32>)> {
+        match self {
+            Self::Srgb(_) => None,
+            Self::Wide {
+                space,
+                channels,
+                alpha,
+                ..
+            } => Some((
+                space,
+                [
+                    channels[0].map(f32::from_bits),
+                    channels[1].map(f32::from_bits),
+                    channels[2].map(f32::from_bits),
+                ],
+                alpha.map(f32::from_bits),
+            )),
+        }
+    }
+
+    pub(crate) fn from_evaluated(color: EvaluatedColor) -> Self {
+        let rgba8 = color.to_rgba8();
+        if color.is_legacy_srgb_serialization() {
+            return Self::Srgb(rgba8);
+        }
+        let EvaluatedColor::Color {
+            space,
+            channels,
+            alpha,
+        } = color
+        else {
+            return Self::Srgb(rgba8);
+        };
+        let grad_space = match space {
+            EvalColorSpace::LegacySrgb | EvalColorSpace::Srgb => GradientColorSpace::Srgb,
+            EvalColorSpace::SrgbLinear => GradientColorSpace::SrgbLinear,
+            EvalColorSpace::DisplayP3 => GradientColorSpace::DisplayP3,
+            EvalColorSpace::A98Rgb => GradientColorSpace::A98Rgb,
+            EvalColorSpace::ProphotoRgb => GradientColorSpace::ProphotoRgb,
+            EvalColorSpace::Rec2020 => GradientColorSpace::Rec2020,
+            EvalColorSpace::XyzD50 => GradientColorSpace::XyzD50,
+            EvalColorSpace::XyzD65 => GradientColorSpace::XyzD65,
+            EvalColorSpace::Oklab => GradientColorSpace::Oklab,
+            EvalColorSpace::Oklch => GradientColorSpace::Oklch,
+            EvalColorSpace::Lab => GradientColorSpace::Lab,
+            EvalColorSpace::Lch => GradientColorSpace::Lch,
+            EvalColorSpace::Hsl => GradientColorSpace::Hsl,
+            EvalColorSpace::Hwb => GradientColorSpace::Hwb,
+        };
+        let canon = |v: f64| -> u32 {
+            let f = v as f32;
+            if !f.is_finite() || f == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                f.to_bits()
+            }
+        };
+        Self::Wide {
+            space: grad_space,
+            channels: [
+                channels[0].map(canon),
+                channels[1].map(canon),
+                channels[2].map(canon),
+            ],
+            alpha: alpha.map(canon),
+            rgba8,
+        }
+    }
+}
+
 /// 渐变色标列表单项（颜色色标或中间过渡提示）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GradientStopItem {
     /// 颜色色标（双位置色标已在求值期按 CSS Images 4 展开为两个相邻色标）。
     ColorStop {
-        /// 色标 RGBA8 颜色（已代入 `currentColor` 与系统色）。
-        color: ColorRgba,
+        /// 色标颜色（传统 sRGB 或无损宽色域，已代入 `currentColor` 与系统色）。
+        color: GradientStopColor,
         /// 可选显式位置（`None` 表示自动等距分布）。
         position: Option<GradientStopPos>,
     },
@@ -562,16 +665,16 @@ fn eval_gradient_stops_typed(
             if !color.is_legacy_srgb_serialization() {
                 all_legacy = false;
             }
-            let rgba = color.to_rgba8();
+            let stop_color = GradientStopColor::from_evaluated(color);
             match items.len() {
                 1 => out.push(GradientStopItem::ColorStop {
-                    color: rgba,
+                    color: stop_color,
                     position: None,
                 }),
                 2 => {
                     let pos = eval_gradient_stop_pos_typed(&items[1], ctx, is_conic)?;
                     out.push(GradientStopItem::ColorStop {
-                        color: rgba,
+                        color: stop_color,
                         position: Some(pos),
                     });
                 }
@@ -579,11 +682,11 @@ fn eval_gradient_stops_typed(
                     let p1 = eval_gradient_stop_pos_typed(&items[1], ctx, is_conic)?;
                     let p2 = eval_gradient_stop_pos_typed(&items[2], ctx, is_conic)?;
                     out.push(GradientStopItem::ColorStop {
-                        color: rgba,
+                        color: stop_color,
                         position: Some(p1),
                     });
                     out.push(GradientStopItem::ColorStop {
-                        color: rgba,
+                        color: stop_color,
                         position: Some(p2),
                     });
                 }

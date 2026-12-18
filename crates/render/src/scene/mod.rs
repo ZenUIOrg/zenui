@@ -446,6 +446,7 @@ pub struct TextRun {
     normalized_coords: Vec<i16>,
     baseline: f32,
     glyphs: Vec<PositionedGlyph>,
+    skew_degrees: f32,
     color_format: crate::text::ColorGlyphFormat,
 }
 
@@ -456,16 +457,28 @@ impl TextRun {
         normalized_coords: Vec<i16>,
         baseline: f32,
         glyphs: Vec<PositionedGlyph>,
+        skew_degrees: f32,
     ) -> Self {
         let color_format = crate::text::classify_color_glyphs(&font);
+        let skew_degrees = if !skew_degrees.is_finite() || skew_degrees.abs() < 1e-4 {
+            0.0
+        } else {
+            skew_degrees.clamp(-85.0, 85.0)
+        };
         Self {
             font,
             font_size,
             normalized_coords,
             baseline,
             glyphs,
+            skew_degrees,
             color_format,
         }
+    }
+
+    /// 字体合成倾斜角度（度，`0.0` 表示无合成倾斜，由 Parley `synthesis().skew()` 传入）。
+    pub const fn skew_degrees(&self) -> f32 {
+        self.skew_degrees
     }
 
     /// 该 run 使用的字体句柄。

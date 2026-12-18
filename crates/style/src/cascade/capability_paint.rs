@@ -277,33 +277,23 @@ fn is_bg_image_fn(v: &CssValue) -> bool {
 /// 按 CSS Backgrounds & Borders Level 3 / CSS Values Level 4 校验 `<bg-position>` / `<position>`。
 ///
 /// `allow_three_value` 为 `true` 时放行 `<bg-position>` 的 3 值边偏移写法（如 `top left 10px`），
-/// 为 `false` 时按 CSS Values 4 `<position>` 仅允许 1、2 或 4 值（用于渐变 `at <position>`）。
-pub(super) fn is_valid_position(tokens: &[&CssValue], allow_three_value: bool) -> bool {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum PosKind {
-        HorizEdge,
-        VertEdge,
-        Center,
-        LenPct,
-    }
-    let classify = |v: &CssValue| -> Option<PosKind> {
-        match as_ident_lower(v).as_deref() {
-            Some("left" | "right") => Some(PosKind::HorizEdge),
-            Some("top" | "bottom") => Some(PosKind::VertEdge),
-            Some("center") => Some(PosKind::Center),
-            _ if is_length_percentage(v) => Some(PosKind::LenPct),
-            _ => None,
-        }
-    };
-    let mut kinds = Vec::with_capacity(tokens.len());
-    for tok in tokens {
-        let Some(k) = classify(tok) else {
-            return false;
-        };
-        kinds.push(k);
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosKind {
+    HorizEdge,
+    VertEdge,
+    Center,
+    LenPct,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosTok {
+    Fixed(PosKind),
+    Var,
+}
+
+fn is_valid_pos_kinds(kinds: &[PosKind], allow_three_value: bool) -> bool {
     use PosKind as K;
-    match kinds.as_slice() {
+    match kinds {
         [] | [_] => true,
         [a, b] => !matches!(
             (a, b),
@@ -328,9 +318,98 @@ pub(super) fn is_valid_position(tokens: &[&CssValue], allow_three_value: bool) -
     }
 }
 
-/// 按 CSS Backgrounds & Borders Level 3 校验 `<bg-position>`（1–4 项合法轴向与边偏移语法）。
+fn matches_pos_pattern(pat: &[PosTok], seq: &[PosKind]) -> bool {
+    match pat.split_first() {
+        None => seq.is_empty(),
+        Some((PosTok::Fixed(k), rest)) => {
+            seq.first() == Some(k) && matches_pos_pattern(rest, &seq[1..])
+        }
+        Some((PosTok::Var, rest)) => {
+            (0..=seq.len()).any(|skip| matches_pos_pattern(rest, &seq[skip..]))
+        }
+    }
+}
+
+fn exists_valid_pos_completion(
+    pat: &[PosTok],
+    allow_three_value: bool,
+    buf: &mut Vec<PosKind>,
+    target_len: usize,
+) -> bool {
+    if buf.len() == target_len {
+        return is_valid_pos_kinds(buf, allow_three_value) && matches_pos_pattern(pat, buf);
+    }
+    const ALL: [PosKind; 4] = [
+        PosKind::HorizEdge,
+        PosKind::VertEdge,
+        PosKind::Center,
+        PosKind::LenPct,
+    ];
+    for k in ALL {
+        buf.push(k);
+        if exists_valid_pos_completion(pat, allow_three_value, buf, target_len) {
+            return true;
+        }
+        buf.pop();
+    }
+    false
+}
+
+/// 校验 `<position>` 位置词元列表（支持 `var()` 同级词元闭默认校验）。
+/// 为 `false` 时按 CSS Values 4 `<position>` 仅允许 1、2 或 4 值（用于渐变 `at <position>` 与 `transform-origin`）。
+pub(super) fn is_valid_position_with_vars(
+    tokens: &[&CssValue],
+    allow_three_value: bool,
+    max_tokens: usize,
+) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let mut pat = Vec::with_capacity(tokens.len());
+    let mut has_var = false;
+    let mut fixed = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if matches!(tok, CssValue::Var { .. }) {
+            has_var = true;
+            pat.push(PosTok::Var);
+            continue;
+        }
+        let kind = match as_ident_lower(tok).as_deref() {
+            Some("left" | "right") => Some(PosKind::HorizEdge),
+            Some("top" | "bottom") => Some(PosKind::VertEdge),
+            Some("center") => Some(PosKind::Center),
+            _ if is_length_percentage(tok) => Some(PosKind::LenPct),
+            _ => None,
+        };
+        let Some(k) = kind else {
+            return false;
+        };
+        pat.push(PosTok::Fixed(k));
+        fixed.push(k);
+    }
+    if !has_var {
+        return fixed.len() <= max_tokens && is_valid_pos_kinds(&fixed, allow_three_value);
+    }
+    if fixed.len() > max_tokens {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(max_tokens);
+    for len in fixed.len().max(1)..=max_tokens {
+        buf.clear();
+        if exists_valid_pos_completion(&pat, allow_three_value, &mut buf, len) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn is_valid_position(tokens: &[&CssValue], allow_three_value: bool) -> bool {
+    is_valid_position_with_vars(tokens, allow_three_value, 4)
+}
+
+/// 按 CSS Backgrounds & Borders Level 3 校验 `<bg-position>`（1–4 项合法轴向与边偏移语法，含 `var()` 同级词元）。
 fn is_valid_bg_position(tokens: &[&CssValue]) -> bool {
-    is_valid_position(tokens, true)
+    is_valid_position_with_vars(tokens, true, 4)
 }
 
 /// 按 CSS Backgrounds & Borders Level 3 逐层校验延后至 S03 的 `background` 简写：
@@ -359,7 +438,6 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
     let mut boxes = 0usize;
     let mut saw_text_box = false;
     let mut pos_tokens: Vec<&CssValue> = Vec::new();
-    let mut pos_has_var = false;
     let mut pos_ended = false;
     let mut saw_slash = false;
     let mut in_size = false;
@@ -373,8 +451,13 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             if in_size {
                 saw_var_in_size = true;
             } else if !pos_ended {
-                pos_has_var = true;
-                last_was_pos_or_var = true;
+                if pos_tokens.len() < 4 {
+                    pos_tokens.push(item);
+                    last_was_pos_or_var = true;
+                } else {
+                    pos_ended = true;
+                    last_was_pos_or_var = false;
+                }
             }
             continue;
         }
@@ -382,7 +465,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             if saw_slash || !last_was_pos_or_var {
                 return false;
             }
-            if !pos_has_var && !is_valid_bg_position(&pos_tokens) {
+            if !is_valid_bg_position(&pos_tokens) {
                 return false;
             }
             saw_slash = true;
@@ -529,7 +612,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
         }
         return false;
     }
-    if !pos_has_var && !is_valid_bg_position(&pos_tokens) {
+    if !is_valid_bg_position(&pos_tokens) {
         return false;
     }
     !(saw_slash && size_count == 0 && !saw_var_in_size)

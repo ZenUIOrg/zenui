@@ -147,15 +147,20 @@ impl PaintMatrix {
         }
     }
 
-    /// 先应用 `other`，再应用 `self`。
+    /// 先应用 `other`，再应用 `self`（任何非有限分量安全坍缩为零缩放矩阵）。
     pub(crate) fn then(self, other: Self) -> Self {
-        Self {
+        let out = Self {
             a: self.a * other.a + self.c * other.b,
             b: self.b * other.a + self.d * other.b,
             c: self.a * other.c + self.c * other.d,
             d: self.b * other.c + self.d * other.d,
             tx: self.a * other.tx + self.c * other.ty + self.tx,
             ty: self.b * other.tx + self.d * other.ty + self.ty,
+        };
+        if is_finite_matrix(out) {
+            out
+        } else {
+            Self::scale_origin(0.0, 0.0)
         }
     }
 
@@ -164,7 +169,7 @@ impl PaintMatrix {
         if transform.is_identity() {
             return Self::IDENTITY;
         }
-        Self::translate(transform.translate_x(), transform.translate_y())
+        let out = Self::translate(transform.translate_x(), transform.translate_y())
             .then(Self::rotate_at(
                 origin,
                 transform.rotate_degrees().to_radians(),
@@ -173,7 +178,12 @@ impl PaintMatrix {
                 origin,
                 transform.scale_x(),
                 transform.scale_y(),
-            ))
+            ));
+        if is_finite_matrix(out) {
+            out
+        } else {
+            Self::scale_origin(0.0, 0.0)
+        }
     }
 
     /// overlay 进入中间帧：从略小的尺寸落到最终尺寸。
@@ -209,7 +219,13 @@ impl PaintMatrix {
             right = right.max(point.x);
             bottom = bottom.max(point.y);
         }
-        Rect::new(left, top, right - left, bottom - top)
+        let width = right - left;
+        let height = bottom - top;
+        if left.is_finite() && top.is_finite() && width.is_finite() && height.is_finite() {
+            Rect::new(left, top, width, height)
+        } else {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        }
     }
 
     fn map_point(self, point: Point) -> Point {
@@ -310,14 +326,21 @@ impl CascadeTransform {
                 }
                 local
             }
-            Self::Matrix(bits) => PaintMatrix {
-                a: f32::from_bits(bits[0]),
-                b: f32::from_bits(bits[1]),
-                c: f32::from_bits(bits[2]),
-                d: f32::from_bits(bits[3]),
-                tx: f32::from_bits(bits[4]),
-                ty: f32::from_bits(bits[5]),
-            },
+            Self::Matrix(bits) => {
+                let m = PaintMatrix {
+                    a: f32::from_bits(bits[0]),
+                    b: f32::from_bits(bits[1]),
+                    c: f32::from_bits(bits[2]),
+                    d: f32::from_bits(bits[3]),
+                    tx: f32::from_bits(bits[4]),
+                    ty: f32::from_bits(bits[5]),
+                };
+                if is_finite_matrix(m) {
+                    m
+                } else {
+                    PaintMatrix::scale_origin(0.0, 0.0)
+                }
+            }
         }
     }
 }

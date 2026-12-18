@@ -3788,3 +3788,267 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
         "repeating 1px gradient tiles must paint beyond 256px, got {rep_px:?}"
     );
 }
+
+#[test]
+fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let assets = TextAssets::new("Tuffy")
+        .with_font(FontAsset::new(TUFFY))
+        .with_system_fallback(false);
+
+    #[component]
+    fn R2GpuShowcase() -> MountResult<MountPlan> {
+        let legacy_elliptical =
+            zenui::view::ClassList::from_vec(parse_class_literal("rounded-lg").expect("rounded"));
+        view! {
+            <view style="position: relative; display: flex; flex-direction: column; gap: 6px; width: 360px; height: 420px; background-color: #ffffff; padding: 8px">
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff; padding-left: 60px">
+                    <text
+                        aria:label="MixedBgStack"
+                        style="width: 80px; height: 36px; font-size: 24px; color: transparent; background-color: #ff0000; background-image: linear-gradient(#0000ff, #0000ff), none; background-clip: border-box, text"
+                    >"MMM"</text>
+                    <text
+                        aria:label="OverflowNoRepeatText"
+                        style="width: 24px; height: 32px; font-size: 24px; white-space: nowrap; color: transparent; background-image: linear-gradient(90deg, #ff0000, #ff0000); background-size: 20px 32px; background-repeat: no-repeat; background-clip: text"
+                    >"MMMMMM"</text>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
+                    <view
+                        aria:label="RoundOriginBox"
+                        style="width: 100px; height: 40px; border: 10px solid transparent; background-image: linear-gradient(90deg, #ff0000 0% 50%, #0000ff 50% 100%); background-size: 40px 40px; background-repeat: round"
+                    />
+                    <view
+                        aria:label="HintFixupBox"
+                        style="width: 100px; height: 40px; background-image: linear-gradient(90deg, #ff0000 20%, 80%, #0000ff 50%)"
+                    />
+                    <view
+                        aria:label="EllipticalLegacyBox"
+                        class={legacy_elliptical}
+                        style="width: 60px; height: 40px; background-color: #0000ff; border-top-left-radius: 20px 10px"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
+                    <view
+                        aria:label="GradSrgb"
+                        style="width: 100px; height: 30px; background-image: linear-gradient(90deg in srgb, #ff0000, #0000ff)"
+                    />
+                    <view
+                        aria:label="GradDisplayP3"
+                        style="width: 100px; height: 30px; background-image: linear-gradient(90deg in display-p3, color(display-p3 1 0 0), color(display-p3 0 0 1))"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
+                    <text aria:label="UprightGlyphs" style="font-size: 28px; color: #000000; background-color: #ffffff">"HHHH"</text>
+                    <text aria:label="ObliqueGlyphs" style="font-size: 28px; font-style: oblique 25deg; color: #000000; background-color: #ffffff">"HHHH"</text>
+                </view>
+                <view style="display: flex; flex-direction: row; background-color: #ffffff">
+                    <text-input
+                        aria:label="ClippedCaretInput"
+                        value="WWWWWWWWWWWW"
+                        style="flex-grow: 0; width: 36px; min-width: 0; height: 28px; overflow: hidden; caret-color: #ff0000; background-color: #ffffff; color: #000000; border: 1px solid #888888"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; background-color: #ffffff">
+                    <view
+                        aria:label="Large1DRepeat"
+                        style="width: 300px; height: 24px; background-image: linear-gradient(90deg, #ff0000, #fe0000); background-size: 1px 1px; background-repeat: repeat"
+                    />
+                </view>
+                <view
+                    aria:label="OffscreenShadow"
+                    style="position: absolute; left: -50px; top: 8px; width: 40px; height: 24px; box-shadow: 70px 0 0 #ff0000"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R2GpuShowcase /> }).expect("mount");
+    app.focus("ClippedCaretInput").expect("focus caret input");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(360.0, 420.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 360, 420);
+
+    // 1. Offscreen element's outer box-shadow still renders inside the viewport (`left:-50 + offset:70 = x:20..60`).
+    assert_eq!(
+        px.at(30, 18),
+        bgra([255, 0, 0, 255]),
+        "offscreen box with onscreen box-shadow must not be culled"
+    );
+
+    // 2. Mixed `background-clip: border-box, text` preserves CSS layer order: top blue covers bottom text-clipped red.
+    let mb = sc
+        .node(snap.find_label("MixedBgStack").unwrap().id())
+        .unwrap()
+        .rect();
+    for y in (mb.y as u32)..(mb.bottom() as u32) {
+        for x in (mb.x as u32)..(mb.right() as u32) {
+            let p = px.at(x, y);
+            assert!(
+                p[0] > 240 && p[2] < 20 && p[1] < 20,
+                "opaque top border-box blue layer must cover lower text-clipped red at ({x},{y}), got {p:?}"
+            );
+        }
+    }
+
+    // 3. `background-clip: text` with `no-repeat` 20px tile does NOT bleed onto overflowing glyphs past x=24.
+    let ovt = sc
+        .node(snap.find_label("OverflowNoRepeatText").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_inside_red = false;
+    let mut found_outside_red = false;
+    for y in (ovt.y as u32)..(ovt.bottom() as u32) {
+        for x in (ovt.x as u32)..((ovt.x + 20.0) as u32) {
+            if px.at(x, y)[2] > 180 && px.at(x, y)[0] < 60 {
+                found_inside_red = true;
+            }
+        }
+        for x in ((ovt.x + 24.0) as u32)..((ovt.x + 70.0) as u32) {
+            if px.at(x, y)[2] > 180 && px.at(x, y)[0] < 60 {
+                found_outside_red = true;
+            }
+        }
+    }
+    assert!(
+        found_inside_red,
+        "no-repeat background-clip: text must paint glyphs inside the 20px tile"
+    );
+    assert!(
+        !found_outside_red,
+        "no-repeat background-clip: text must not bleed gradient onto overflowing glyphs"
+    );
+
+    // 4. `background-repeat: round` measures against 80px `padding-box` (`origin_rect`), yielding 2 tiles of 40px:
+    //    tile 0 = [10..50) (red 10..30, blue 30..50), tile 1 = [50..90) (red 50..70, blue 70..90).
+    let rb = sc
+        .node(snap.find_label("RoundOriginBox").unwrap().id())
+        .unwrap()
+        .rect();
+    let r_mid_y = (rb.y + 20.0) as u32;
+    assert_eq!(
+        px.at((rb.x + 15.0) as u32, r_mid_y),
+        bgra([255, 0, 0, 255]),
+        "round tile 0 left half must be red"
+    );
+    assert_eq!(
+        px.at((rb.x + 35.0) as u32, r_mid_y),
+        bgra([0, 0, 255, 255]),
+        "round tile 0 right half must be blue"
+    );
+    assert_eq!(
+        px.at((rb.x + 55.0) as u32, r_mid_y),
+        bgra([255, 0, 0, 255]),
+        "round tile 1 left half must be red (proving 80px origin_rect, not 100px clip_rect)"
+    );
+    assert_eq!(
+        px.at((rb.x + 75.0) as u32, r_mid_y),
+        bgra([0, 0, 255, 255]),
+        "round tile 1 right half must be blue"
+    );
+
+    // 5. Transition hint fix-up: `red 20%, 80%, blue 50%` clamps blue from 50% to 80%, so x=60% stays pure red.
+    let hb = sc
+        .node(snap.find_label("HintFixupBox").unwrap().id())
+        .unwrap()
+        .rect();
+    let h60 = px.at((hb.x + 60.0) as u32, (hb.y + 20.0) as u32);
+    assert!(
+        h60[2] > 240 && h60[0] < 20,
+        "transition hint 80% must clamp following 50% stop to 80%, got {h60:?} at 60%"
+    );
+
+    // 6. Legacy `rounded-lg` + single-corner elliptical `border-top-left-radius: 20px 10px` keeps rounded bottom-right corner.
+    let el = sc
+        .node(snap.find_label("EllipticalLegacyBox").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at((el.right() - 1.0) as u32, (el.bottom() - 1.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "untouched bottom-right corner must retain legacy rounded-lg Y-radius (not flattened to 0px)"
+    );
+
+    // 7. Lossless wide-gamut `in display-p3` gradient differs at midpoint from clipped `in srgb` gradient.
+    let gs = sc
+        .node(snap.find_label("GradSrgb").unwrap().id())
+        .unwrap()
+        .rect();
+    let gp = sc
+        .node(snap.find_label("GradDisplayP3").unwrap().id())
+        .unwrap()
+        .rect();
+    let mid_srgb = px.at((gs.x + 50.0) as u32, (gs.y + 15.0) as u32);
+    let mid_p3 = px.at((gp.x + 50.0) as u32, (gp.y + 15.0) as u32);
+    assert_ne!(
+        mid_srgb, mid_p3,
+        "display-p3 wide-gamut gradient midpoint must differ from sRGB midpoint: srgb={mid_srgb:?} p3={mid_p3:?}"
+    );
+
+    // 8. `font-style: oblique 25deg` actually slants glyphs on upright-only Tuffy font.
+    let up = sc
+        .node(snap.find_label("UprightGlyphs").unwrap().id())
+        .unwrap()
+        .rect();
+    let ob = sc
+        .node(snap.find_label("ObliqueGlyphs").unwrap().id())
+        .unwrap()
+        .rect();
+    let cmp_w = (up.width.min(ob.width) as u32).max(1);
+    let cmp_h = (up.height.min(ob.height) as u32).max(1);
+    let mut diff_pixels = 0usize;
+    for dy in 0..cmp_h {
+        for dx in 0..cmp_w {
+            if px.at(up.x as u32 + dx, up.y as u32 + dy)
+                != px.at(ob.x as u32 + dx, ob.y as u32 + dy)
+            {
+                diff_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        diff_pixels > 20,
+        "oblique 25deg must render slanted glyphs distinct from upright text (diff={diff_pixels})"
+    );
+
+    // 9. Focused input with `overflow: hidden` clips the caret strictly inside its padding box.
+    let ci = sc
+        .node(snap.find_label("ClippedCaretInput").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        ci.width <= 37.0,
+        "ClippedCaretInput must stay 36px wide so text & caret overflow: {ci:?}"
+    );
+    for y in (ci.y as u32)..(ci.bottom() as u32) {
+        for x in ((ci.right() + 1.0) as u32)..((ci.right() + 120.0).min(360.0) as u32) {
+            let p = px.at(x, y);
+            assert!(
+                !(p[2] > 200 && p[1] < 40 && p[0] < 40),
+                "caret must be clipped by element's own overflow: hidden, found red caret pixel {p:?} at ({x},{y})"
+            );
+        }
+    }
+
+    // 10. 1px x 1px non-solid horizontal linear gradient across 300px box paints completely via 1D GPU Repeat coalescing.
+    let l1d = sc
+        .node(snap.find_label("Large1DRepeat").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_end = px.at((l1d.x + 290.0) as u32, (l1d.y + 12.0) as u32);
+    assert!(
+        p_end[2] >= 250 && p_end[1] == 0 && p_end[0] == 0,
+        "1D coalesced 1x1 repeating linear gradient must paint completely past x=290, got {p_end:?}"
+    );
+}

@@ -33,7 +33,6 @@ use crate::scene::{
     DecorationKind, IconPaint, PaintElement, PaintVisuals, ResolvedStyle, TextRun, Visual,
 };
 
-use self::gradient::TextClipLayer;
 pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scrollbar::RADIUS;
@@ -54,6 +53,7 @@ pub(crate) fn encode(
         f64::from(target.height()),
     );
     let mut glyph_fallbacks = 0;
+    let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
     for item in &frame.items {
         // 裁剪在场景坐标中保持稳定；绘制变换只作用于内容本身。
         let clip = physical_rect(item.clip, scale);
@@ -69,6 +69,7 @@ pub(crate) fn encode(
             resources,
             &mut glyph_fallbacks,
             glyph_scale(item, scale),
+            &mut tile_budget,
         )?;
         target.reset_transform();
         if clipped {
@@ -86,17 +87,25 @@ pub(crate) fn encode(
                 target.push_clip_rect(&clip);
             }
             set_item_transform(target, item, scale);
-            let caret_rgba = item
-                .element
-                .paint_visuals
-                .as_deref()
+            let el = &item.element;
+            let el_rect = logical_rect(el.rect);
+            let el_style = el.resolved;
+            let el_visuals = el.paint_visuals.as_deref();
+            let el_corners = CornerRadii::resolve(el_style, el_visuals, el_rect);
+            let el_border_widths = border::effective_border_widths(el.visual, el_style, el_visuals);
+            let self_clipped =
+                push_self_overflow_clip(target, el_rect, el_border_widths, el_corners, el_style);
+            let caret_rgba = el_visuals
                 .and_then(|v| v.caret_color)
                 .map_or(palette.caret, resolve_color);
             fill(
                 target,
                 logical_rect(caret),
-                with_opacity(caret_rgba, item.element.resolved.opacity()),
+                with_opacity(caret_rgba, el_style.opacity()),
             );
+            if self_clipped {
+                target.pop_clip();
+            }
             target.reset_transform();
             if clipped {
                 target.pop_clip();
@@ -120,6 +129,59 @@ fn glyph_scale(item: &PaintItem, window_scale: f32) -> f32 {
     if uniform { a * window_scale } else { 1.0 }
 }
 
+/// 若元素自身声明了非 `visible` 的 `overflow-x` / `overflow-y`，将其内容裁剪至内边距盒（供文本、
+/// `background-clip: text`、装饰线与独立 caret 通道共享同一份裁剪几何）。
+pub(super) fn push_self_overflow_clip(
+    target: &mut vello_gpu::Scene,
+    rect: KurboRect,
+    border_widths: [f32; 4],
+    corners: CornerRadii,
+    style: ResolvedStyle,
+) -> bool {
+    let clip_x = style.effective_overflow_x().clips();
+    let clip_y = style.effective_overflow_y().clips();
+    if !clip_x && !clip_y {
+        return false;
+    }
+    let pad_box = shape::inset_rect(
+        rect,
+        f64::from(border_widths[0]),
+        f64::from(border_widths[1]),
+        f64::from(border_widths[2]),
+        f64::from(border_widths[3]),
+    );
+    if clip_x && clip_y {
+        let pad_corners = corners
+            .inset(
+                f64::from(border_widths[0]),
+                f64::from(border_widths[1]),
+                f64::from(border_widths[2]),
+                f64::from(border_widths[3]),
+            )
+            .clamp_overlap(pad_box.width(), pad_box.height());
+        if pad_corners.is_zero() {
+            target.push_clip_rect(&pad_box);
+        } else {
+            target.push_clip_path(&shape::build_rounded_rect_path(pad_box, pad_corners));
+        }
+    } else if clip_x {
+        target.push_clip_rect(&KurboRect::new(
+            pad_box.x0,
+            pad_box.y0 - 1e6,
+            pad_box.x1,
+            pad_box.y1 + 1e6,
+        ));
+    } else {
+        target.push_clip_rect(&KurboRect::new(
+            pad_box.x0 - 1e6,
+            pad_box.y0,
+            pad_box.x1 + 1e6,
+            pad_box.y1,
+        ));
+    }
+    true
+}
+
 fn paint_item(
     target: &mut vello_gpu::Scene,
     item: &PaintItem,
@@ -127,6 +189,7 @@ fn paint_item(
     resources: &mut vello_gpu::Resources,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
+    tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
     let element = &item.element;
     let rect = logical_rect(element.rect);
@@ -138,11 +201,12 @@ fn paint_item(
     // 1. 外阴影（位于背景之下，边框盒内挖空）
     shadow::paint_outer_shadows(target, rect, corners, style, visuals);
 
-    // 2. 背景底色与多图层渐变（按需收集全部 `background-clip: text` 图层栈；轴对齐平移下将可见视口
-    //    裁剪反向映射至局部坐标用于平铺剔除，避免大盒小 tile 无界膨胀）。
+    // 2. 背景底色与多图层渐变（单相按 CSS 声明逆序绘制全部盒裁剪与 `background-clip: text` 图层，
+    //    `text` 图层经 `vello_gpu` 隔离 `SrcIn` 字形蒙版合成，保持严格层序与 O(glyphs) 单次字形提交）。
     let bg_color = resolve_background_color(element, style, palette);
     let visible_local_clip = local_visible_clip(item);
-    let text_clip_layers = gradient::paint_background_layers(
+    let text_mask_bounds = logical_rect(element.bounds);
+    gradient::paint_background_layers(
         target,
         rect,
         border_widths,
@@ -152,6 +216,23 @@ fn paint_item(
         style,
         visuals,
         visible_local_clip,
+        !element.text.is_empty(),
+        text_mask_bounds,
+        tile_budget,
+        |mask_scene| {
+            mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
+            for run in &element.text {
+                glyphs_offset(
+                    mask_scene,
+                    resources,
+                    run,
+                    0.0,
+                    0.0,
+                    glyph_fallbacks,
+                    glyph_scale,
+                );
+            }
+        },
     );
 
     // 3. `inset` 内阴影（位于背景之上、边框之下，裁剪至 padding box）
@@ -198,38 +279,8 @@ fn paint_item(
     // 7. 文本背景选区、下划线/上划线/删除线、preedit 与助记符装饰；若元素自身声明 `overflow` 裁剪
     //    （如 `::before`/`::after` 或 `<text>` 的 `overflow: hidden`），在此将内容裁剪至内边距盒，
     //    而不裁切元素自身的外阴影、边框与外轮廓。
-    let clip_x = style.effective_overflow_x().clips();
-    let clip_y = style.effective_overflow_y().clips();
-    let push_self_overflow_clip =
-        (clip_x || clip_y) && (!element.decorations.is_empty() || !element.text.is_empty());
-    if push_self_overflow_clip {
-        let pad_box = shape::inset_rect(
-            rect,
-            f64::from(border_widths[0]),
-            f64::from(border_widths[1]),
-            f64::from(border_widths[2]),
-            f64::from(border_widths[3]),
-        );
-        if clip_x && clip_y {
-            let pad_corners = corners
-                .inset(
-                    f64::from(border_widths[0]),
-                    f64::from(border_widths[1]),
-                    f64::from(border_widths[2]),
-                    f64::from(border_widths[3]),
-                )
-                .clamp_overlap(pad_box.width(), pad_box.height());
-            if pad_corners.is_zero() {
-                target.push_clip_rect(&pad_box);
-            } else {
-                target.push_clip_path(&shape::build_rounded_rect_path(pad_box, pad_corners));
-            }
-        } else if clip_x {
-            target.push_clip_rect(&KurboRect::new(pad_box.x0, -1e6, pad_box.x1, 1e6));
-        } else {
-            target.push_clip_rect(&KurboRect::new(-1e6, pad_box.y0, 1e6, pad_box.y1));
-        }
-    }
+    let push_self_overflow_clip = (!element.decorations.is_empty() || !element.text.is_empty())
+        && push_self_overflow_clip(target, rect, border_widths, corners, style);
     let placeholder_override = element
         .is_placeholder_text
         .then(|| visuals.and_then(|v| v.placeholder_visual.as_ref()))
@@ -324,118 +375,6 @@ fn paint_item(
             target.set_fill_rule(Fill::EvenOdd);
             target.push_clip_path(&inverse);
             target.set_fill_rule(Fill::NonZero);
-        }
-        // CSS Backgrounds 4：`background-clip: text` 图层按从底到顶顺序合成于字形蒙版内，随后再
-        // 将正常文本前景色绘制于其上（`color: transparent` 透出背景，不透明前景色覆盖背景）。
-        for layer in &text_clip_layers {
-            match layer {
-                TextClipLayer::Solid { rgba, tiles } => match tiles {
-                    None => {
-                        target.set_paint(color(*rgba));
-                        for run in &element.text {
-                            glyphs_offset(
-                                target,
-                                resources,
-                                run,
-                                0.0,
-                                0.0,
-                                glyph_fallbacks,
-                                glyph_scale,
-                            );
-                        }
-                    }
-                    Some((xs, ys)) => {
-                        let mut emitted = 0usize;
-                        'solid_tiles: for &(tx, tw) in xs {
-                            for &(ty, th) in ys {
-                                if emitted >= gradient::MAX_REPEAT_TILES_TOTAL {
-                                    break 'solid_tiles;
-                                }
-                                emitted += 1;
-                                target.push_clip_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
-                                target.set_paint(color(*rgba));
-                                for run in &element.text {
-                                    glyphs_offset(
-                                        target,
-                                        resources,
-                                        run,
-                                        0.0,
-                                        0.0,
-                                        glyph_fallbacks,
-                                        glyph_scale,
-                                    );
-                                }
-                                target.pop_clip();
-                            }
-                        }
-                    }
-                },
-                TextClipLayer::TiledGradient {
-                    gradient,
-                    paint_transform,
-                    primary_tile,
-                    tile_w,
-                    tile_h,
-                    xs,
-                    ys,
-                } => {
-                    let mut emitted = 0usize;
-                    'grad_tiles: for &(tx, tw) in xs {
-                        for &(ty, th) in ys {
-                            if emitted >= gradient::MAX_REPEAT_TILES_TOTAL {
-                                break 'grad_tiles;
-                            }
-                            emitted += 1;
-                            let step_x = tx - primary_tile.x0;
-                            let step_y = ty - primary_tile.y0;
-                            let scale_x = tw / *tile_w;
-                            let scale_y = th / *tile_h;
-                            let tile_covers_box = xs.len() == 1
-                                && ys.len() == 1
-                                && tx <= rect.x0 + 1e-6
-                                && ty <= rect.y0 + 1e-6
-                                && tx + tw >= rect.x1 - 1e-6
-                                && ty + th >= rect.y1 - 1e-6;
-                            let identity_tile = step_x.abs() <= 1e-6
-                                && step_y.abs() <= 1e-6
-                                && (scale_x - 1.0).abs() <= 1e-6
-                                && (scale_y - 1.0).abs() <= 1e-6;
-                            let tile_xf = if identity_tile {
-                                *paint_transform
-                            } else {
-                                Affine::translate((tx, ty))
-                                    * Affine::scale_non_uniform(scale_x, scale_y)
-                                    * Affine::translate((-primary_tile.x0, -primary_tile.y0))
-                                    * *paint_transform
-                            };
-                            if !tile_covers_box {
-                                target.push_clip_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
-                            }
-                            if tile_xf != Affine::IDENTITY {
-                                target.set_paint_transform(tile_xf);
-                            }
-                            target.set_paint((**gradient).clone());
-                            for run in &element.text {
-                                glyphs_offset(
-                                    target,
-                                    resources,
-                                    run,
-                                    0.0,
-                                    0.0,
-                                    glyph_fallbacks,
-                                    glyph_scale,
-                                );
-                            }
-                            if tile_xf != Affine::IDENTITY {
-                                target.reset_paint_transform();
-                            }
-                            if !tile_covers_box {
-                                target.pop_clip();
-                            }
-                        }
-                    }
-                }
-            }
         }
         let fg_rgba = with_opacity(text_rgba, text_opacity);
         if fg_rgba[3] > 0 {
@@ -551,7 +490,11 @@ fn paint_text_decoration(
             line.move_to((rect.x0, mid_y));
             line.line_to((rect.x1, mid_y));
             target.set_paint(color(paint));
-            target.set_stroke(Stroke::new(h).with_dashes(0.0, [h * 3.0, h * 2.0]));
+            target.set_stroke(
+                Stroke::new(h)
+                    .with_caps(Cap::Butt)
+                    .with_dashes(0.0, [h * 3.0, h * 2.0]),
+            );
             target.stroke_path(&line);
         }
         TextDecorationStyleVal::Dotted => {
@@ -916,12 +859,19 @@ fn fill_glyphs<Glyphs>(
 where
     Glyphs: Iterator<Item = glifo::Glyph> + Clone,
 {
-    target
+    let builder = target
         .glyph_run(resources, run.font())
         .font_size(run.font_size())
         .normalized_coords(run.normalized_coords())
-        .atlas_cache(atlas_cache)
-        .fill_glyphs(glyphs)
+        .atlas_cache(atlas_cache);
+    if run.skew_degrees() != 0.0 {
+        let tan = f64::from(run.skew_degrees()).to_radians().tan();
+        builder
+            .glyph_transform(Affine::skew(-tan, 0.0))
+            .fill_glyphs(glyphs)
+    } else {
+        builder.fill_glyphs(glyphs)
+    }
 }
 
 fn paint_glyph_fallback(

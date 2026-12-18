@@ -521,3 +521,215 @@ fn s03_transform_transitions_decoration_bounds_and_negative_outline_bounds() {
         "singular skew midpoint must remain finite and bounded: {sk_mid:?}"
     );
 }
+
+#[test]
+fn s03_r2_transform_box_finite_chain_offscreen_ink_wavy_bounds_and_pseudo_text_isolation() {
+    use zenui::style::{BorderStyle, TextAlign, TextDecoration, TextOverflow, parse_class_literal};
+
+    #[component]
+    fn CompNoBorderChild() -> MountResult<MountPlan> {
+        let legacy_border =
+            zenui::view::ClassList::from_vec(parse_class_literal("border").expect("border"));
+        css! {
+            view {
+                border-style: none;
+            }
+        }
+        view! {
+            <view
+                aria:label="CompNoBorderLegacyBorder"
+                class={legacy_border}
+                style="width: 60px; height: 30px"
+            />
+        }
+    }
+
+    #[component]
+    fn R2SceneApp() -> MountResult<MountPlan> {
+        let legacy_rounded =
+            zenui::view::ClassList::from_vec(parse_class_literal("rounded-lg").expect("rounded"));
+        css! {
+            .pseudo-host {
+                direction: rtl;
+                text-overflow: ellipsis;
+                -webkit-line-clamp: 1;
+                text-decoration-line: underline;
+                width: 160px;
+            }
+            .pseudo-host::before {
+                content: "Line1\nLine2";
+                direction: ltr;
+                width: 120px;
+            }
+        }
+        view! {
+            <view class="relative flex flex-col gap-2" style="width: 320px; height: 260px">
+                <view
+                    aria:label="ContentBoxTranslate"
+                    style="box-sizing: border-box; width: 100px; height: 60px; padding: 10px; border: 5px solid #000000; transform-box: content-box; transform: translateX(50%)"
+                />
+                <view style="transform: scale(1000)">
+                    <view style="transform: scale(1000)">
+                        <view style="transform: scale(1000)">
+                            <view style="transform: scale(1000)">
+                                <view style="transform: scale(1000)">
+                                    <view style="transform: scale(1000)">
+                                        <view style="transform: scale(1000)">
+                                            <view style="transform: scale(1000)">
+                                                <view style="transform: scale(1000)">
+                                                    <view style="transform: scale(1000)">
+                                                        <view style="transform: scale(1000)">
+                                                            <view aria:label="OverflowScaleLeaf" style="width: 10px; height: 10px; transform: scale(1000)" />
+                                                        </view>
+                                                    </view>
+                                                </view>
+                                            </view>
+                                        </view>
+                                    </view>
+                                </view>
+                            </view>
+                        </view>
+                    </view>
+                </view>
+                <view
+                    aria:label="OffscreenShadowBox"
+                    style="position: absolute; left: -80px; top: 10px; width: 40px; height: 20px; box-shadow: 60px 0 0 #ff0000"
+                />
+                <text
+                    aria:label="WavyHoriz"
+                    style="font-size: 20px; text-decoration-line: underline; text-decoration-style: wavy; text-decoration-thickness: 8px"
+                >"Wave"</text>
+                <view aria:label="PseudoHost" class="pseudo-host" />
+                <text aria:label="NormalText" style="font-size: 24px; font-style: normal">"Hello"</text>
+                <text aria:label="ObliqueText" style="font-size: 24px; font-style: oblique 25deg">"Hello"</text>
+                <view
+                    aria:label="SameCornerLegacyRadius"
+                    class={legacy_rounded}
+                    style="width: 60px; height: 30px; border-top-right-radius: 10px"
+                />
+                <CompNoBorderChild />
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <R2SceneApp /> }).expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached(
+        &snap,
+        vp(320.0, 260.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    // 1. `transform-box: content-box` resolves `translateX(50%)` against 70px content box (+35px), not 100px (+50px).
+    let cb = scene
+        .node(snap.find_label("ContentBoxTranslate").unwrap().id())
+        .unwrap();
+    let expected_left = cb.rect().x + 35.0;
+    assert!(
+        (cb.paint_bounds().x - (expected_left - 1.0)).abs() <= 1.5,
+        "content-box translateX(50%) must shift by 35px, not 50px: rect={:?} bounds={:?}",
+        cb.rect(),
+        cb.paint_bounds()
+    );
+
+    // 2. 12 nested `scale(1000)` transforms saturate cleanly without NaN/Inf.
+    let ov_scale = scene
+        .node(snap.find_label("OverflowScaleLeaf").unwrap().id())
+        .unwrap()
+        .paint_bounds();
+    assert!(
+        ov_scale.x.is_finite()
+            && ov_scale.y.is_finite()
+            && ov_scale.width.is_finite()
+            && ov_scale.height.is_finite(),
+        "nested scale overflow must stay finite: {ov_scale:?}"
+    );
+
+    // 3. Offscreen box with onscreen shadow is excluded from `visible_elements()` (hit/rect exact)
+    //    but IS included in `PaintCache` (paint_visible).
+    let off_id = snap.find_label("OffscreenShadowBox").unwrap().id();
+    assert!(
+        !scene.visible_elements().any(|el| el.id() == off_id),
+        "offscreen element rect must stay excluded from visible_elements()"
+    );
+    let mut pc = PaintCache::new();
+    let stats = pc.prepare(&scene);
+    assert!(
+        stats.elements_rebuilt() >= scene.visible_elements().count() as u64 + 2,
+        "paint records must include both ::before and OffscreenShadowBox beyond visible_elements()"
+    );
+
+    // 4. Wavy text decoration `paint_bounds` covers horizontal stroke cap overhang on both ends.
+    let wavy_id = snap.find_label("WavyHoriz").unwrap().id();
+    let wavy_el = scene.node(wavy_id).unwrap();
+    let wavy_dec = scene
+        .decorations()
+        .iter()
+        .find(|d| d.node() == wavy_id && d.kind() == DecorationKind::Underline)
+        .unwrap()
+        .rect();
+    let wavy_pad_x = (wavy_dec.height.max(1.0) * 0.85).max(1.0) * 0.5;
+    assert!(
+        wavy_el.paint_bounds().x <= wavy_dec.x - wavy_pad_x
+            && wavy_el.paint_bounds().right() >= wavy_dec.right() + wavy_pad_x,
+        "wavy decoration horizontal overhang must be covered by paint_bounds: dec={wavy_dec:?} bounds={:?}",
+        wavy_el.paint_bounds()
+    );
+
+    // 5. `::before` does not inherit non-inherited `line_clamp`/`text_overflow`/`decoration`
+    //    and re-resolves logical `text-align: start` under its own `direction: ltr`.
+    let host_id = snap.find_label("PseudoHost").unwrap().id();
+    let before = scene
+        .pseudo_element(host_id, PseudoSlot::Before)
+        .expect("::before");
+    let br = before.resolved_style();
+    assert_eq!(br.line_clamp(), None);
+    assert_eq!(br.text_overflow(), TextOverflow::Clip);
+    assert_eq!(br.text_decoration(), TextDecoration::None);
+    assert_eq!(
+        br.text_align(),
+        TextAlign::Left,
+        "::before with direction: ltr must flip logical start alignment to Left"
+    );
+
+    // 6. `font-style: oblique 25deg` propagates `skew_degrees` onto `TextRun` and widens `paint_bounds`.
+    let norm_el = scene
+        .node(snap.find_label("NormalText").unwrap().id())
+        .unwrap();
+    let obl_el = scene
+        .node(snap.find_label("ObliqueText").unwrap().id())
+        .unwrap();
+    assert!(
+        obl_el.text().iter().any(|r| r.skew_degrees() > 20.0),
+        "oblique 25deg must set TextRun::skew_degrees"
+    );
+    assert!(
+        obl_el.paint_bounds().width > norm_el.paint_bounds().width + 5.0,
+        "oblique skew must widen paint_bounds: norm={:?} obl={:?}",
+        norm_el.paint_bounds(),
+        obl_el.paint_bounds()
+    );
+
+    // 7. Legacy `rounded-lg` (10px) + single-corner `border-top-right-radius: 10px` keeps 10px (not wiped to 0).
+    let same_rad = scene
+        .node(snap.find_label("SameCornerLegacyRadius").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert!(
+        (same_rad.radius() - 10.0).abs() <= 0.1,
+        "equal-value single-corner override must preserve 10px radius, got {}",
+        same_rad.radius()
+    );
+
+    // 8. Legacy `border` stays `Solid` even alongside `Origin::Components` `border-style: none`.
+    let comp_border = scene
+        .node(snap.find_label("CompNoBorderLegacyBorder").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(comp_border.border_style(), BorderStyle::Solid);
+}

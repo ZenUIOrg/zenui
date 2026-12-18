@@ -15,13 +15,13 @@ use std::sync::Arc;
 use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
-use zenui_style::Color;
 use zenui_style::cascade::{
     CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment, Inherited,
     LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask, Resolve,
     ResolveInput, ResolveOutput, StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal,
     TextShadowLayer, ThemeGeneration,
 };
+use zenui_style::{Color, TextAlign, TextDecoration, TextOverflow};
 
 use crate::SceneError;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
@@ -36,13 +36,13 @@ use super::cascade_tree::RetainedCascadeTree;
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::interaction::SceneEnv;
 use super::motion::{CascadeTransform, Motion, PaintMatrix, SampledTransform};
-use super::paint_visuals::{PaintVisuals, compute_transform_origin};
+use super::paint_visuals::{PaintVisuals, compute_transform_origin, transform_reference_box};
 use super::retained::{NodeMeta, RetainedLayout, invalidate};
 use super::stacking::SceneLayer;
 use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
 use super::style_interp::{
-    content_clip, content_clip_for_box, paint_bounds, physical_text_align, taffy_direction,
-    text_decorations, translated_runs,
+    content_clip, content_clip_for_box, expand_for_text_overflow_effects, paint_bounds,
+    physical_text_align, taffy_direction, text_decorations, translated_runs,
 };
 use super::{DecorationKind, PaintElement, PaintEntry, Scene, TextRun, Visual};
 
@@ -229,6 +229,7 @@ pub(super) fn resolve_pseudo_elements(
     intrinsic: Intrinsic,
     primary_computed: &ComputedStyle,
     owner_resolved: ResolvedStyle,
+    owner_logical_align: TextAlign,
     calcs: &mut CalcArena,
     mut dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<ResolvedPseudos>, SceneError> {
@@ -251,6 +252,7 @@ pub(super) fn resolve_pseudo_elements(
             &inherited,
             primary_computed,
             owner_resolved,
+            owner_logical_align,
             ancestor_utils,
             cascade_env,
             calcs,
@@ -267,6 +269,7 @@ pub(super) fn resolve_pseudo_elements(
             &inherited,
             primary_computed,
             owner_resolved,
+            owner_logical_align,
             ancestor_utils,
             cascade_env,
             calcs,
@@ -376,6 +379,7 @@ fn resolve_generated_box(
     inherited: &Inherited,
     primary_computed: &ComputedStyle,
     owner_resolved: ResolvedStyle,
+    owner_logical_align: TextAlign,
     ancestor_utils: &[zenui_style::cascade::SheetRef],
     cascade_env: &Environment,
     calcs: &mut CalcArena,
@@ -404,7 +408,13 @@ fn resolve_generated_box(
     let mut resolved = ResolvedStyle::initial();
     resolved.direction = owner_resolved.direction();
     resolved.visibility = owner_resolved.visibility;
+    // 仅复制 CSS 继承排版字段，显式重置非继承 `decoration`/`line_clamp`/`text_overflow`，
+    // 并保留源元素物理化前的逻辑 `align`，以便伪元素自身覆盖 `direction` 时重新解析。
     resolved.text = owner_resolved.text;
+    resolved.text.align = owner_logical_align;
+    resolved.text.decoration = TextDecoration::None;
+    resolved.text.line_clamp = None;
+    resolved.text.text_overflow = TextOverflow::Clip;
     resolved.text_color = owner_resolved.text_color;
     let mut ignored_cursor = None;
 
@@ -969,26 +979,10 @@ pub(super) fn emit_pseudo_node(
     let cascade_transform = meta.cascade_transform.clone();
     let paint_visuals = meta.paint_visuals.clone();
 
-    let elem_content_box = Rect::new(
-        rect.x + layout.border.left + layout.padding.left,
-        rect.y + layout.border.top + layout.padding.top,
-        (rect.width
-            - layout.border.left
-            - layout.border.right
-            - layout.padding.left
-            - layout.padding.right)
-            .max(0.0),
-        (rect.height
-            - layout.border.top
-            - layout.border.bottom
-            - layout.padding.top
-            - layout.padding.bottom)
-            .max(0.0),
-    );
-    let transform_origin =
-        compute_transform_origin(rect, elem_content_box, paint_visuals.as_deref());
+    let transform_ref_box = transform_reference_box(rect, layout, paint_visuals.as_deref());
+    let transform_origin = compute_transform_origin(transform_ref_box, paint_visuals.as_deref());
     let sampled_transform = SampledTransform::from_pair(resolved.transform(), cascade_transform);
-    let mut own = sampled_transform.to_matrix(rect, transform_origin);
+    let mut own = sampled_transform.to_matrix(transform_ref_box, transform_origin);
     if let Some(frame) = motion.loop_frame(resolved, env) {
         if let Some(rotation) = frame.rotation {
             own = own.then(PaintMatrix::from_transform(rotation, transform_origin));
@@ -1044,11 +1038,21 @@ pub(super) fn emit_pseudo_node(
             child_layout.size.width,
             child_layout.size.height,
         );
+        let child_vis_rect = expand_for_text_overflow_effects(
+            child_rect,
+            paint_visuals.as_deref(),
+            context.style.size,
+        );
+        let child_vis_content = expand_for_text_overflow_effects(
+            child_content,
+            paint_visuals.as_deref(),
+            context.style.size,
+        );
         let child_visible = if has_transform || own_content_paint_clip != own_content_clip {
-            intersects(child_rect, own_content_clip)
-                || intersects(world.map_rect(child_content), own_content_paint_clip)
+            intersects(child_vis_rect, own_content_clip)
+                || intersects(world.map_rect(child_vis_content), own_content_paint_clip)
         } else {
-            intersects(child_rect, own_content_clip)
+            intersects(child_vis_rect, own_content_clip)
         };
         if !child_visible {
             continue;
@@ -1069,7 +1073,7 @@ pub(super) fn emit_pseudo_node(
     } else {
         0.0
     };
-    let local_bounds = paint_bounds(
+    let (local_ink_bounds, local_bounds) = paint_bounds(
         content_rect,
         &content_runs,
         &content_decorations,
@@ -1081,6 +1085,7 @@ pub(super) fn emit_pseudo_node(
         false,
     );
     let paint_bounds = world.map_rect(local_bounds);
+    let ink_world = world.map_rect(local_ink_bounds);
     let scene_runs = translated_runs(&content_runs, translation);
     scene.pseudo_elements.push(PseudoSceneElement {
         owner: owner_id,
@@ -1104,14 +1109,8 @@ pub(super) fn emit_pseudo_node(
             && r.bottom() > c.y
     };
     let visible = css_visible
-        && if has_transform || paint_clip != clip {
-            let transformed_rect = world.map_rect(content_rect);
-            (viewport_intersects(rect, viewport) && overlaps_clip(rect, clip))
-                || (viewport_intersects(transformed_rect, viewport)
-                    && overlaps_clip(transformed_rect, paint_clip))
-        } else {
-            viewport_intersects(rect, viewport) && overlaps_clip(rect, clip)
-        };
+        && ((viewport_intersects(rect, viewport) && overlaps_clip(rect, clip))
+            || (viewport_intersects(ink_world, viewport) && overlaps_clip(ink_world, paint_clip)));
     if visible {
         scene.paint.push(PaintEntry {
             element: PaintElement {

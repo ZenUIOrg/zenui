@@ -45,8 +45,9 @@ use super::scroll::{
 use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
 use super::style::{Intrinsic, visual};
 use super::style_interp::{
-    content_clip, content_clip_for_box, paint_bounds, placeholder_text_decorations,
-    taffy_direction, text_decorations, translated_rect, translated_runs,
+    content_clip, content_clip_for_box, expand_for_text_overflow_effects, paint_bounds,
+    placeholder_text_decorations, taffy_direction, text_decorations, translated_rect,
+    translated_runs,
 };
 use super::{
     CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, PaintKey, Scene,
@@ -501,11 +502,18 @@ impl Emitter<'_> {
         let slide = meta.slide;
         let cascade_transform = meta.cascade_transform.clone();
         let paint_visuals = meta.paint_visuals.clone();
+        let transform_ref_box =
+            super::paint_visuals::transform_reference_box(rect, layout, paint_visuals.as_deref());
         // 中间帧只替换绘制值；`meta.resolved` 保留目标值，下一次构建继续与
         // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
-        let (mut resolved, sampled_transform) =
-            self.motion
-                .style(id, rect, target_style, cascade_transform, self.env);
+        let (mut resolved, sampled_transform) = self.motion.style(
+            id,
+            rect,
+            transform_ref_box,
+            target_style,
+            cascade_transform,
+            self.env,
+        );
         if enter_opacity < 1.0 {
             resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
         }
@@ -527,29 +535,12 @@ impl Emitter<'_> {
         let content_clip = content_clip(rect, layout, resolved, clip);
         // 先于文本与 `TextInput` 整形求值本节点的世界绘制变换，使被平移入视口的元素不因原布局盒离屏而漏整形。
         let transform_origin = transform_origin.unwrap_or_else(|| {
-            let elem_content_box = Rect::new(
-                rect.x + layout.border.left + layout.padding.left,
-                rect.y + layout.border.top + layout.padding.top,
-                (rect.width
-                    - layout.border.left
-                    - layout.border.right
-                    - layout.padding.left
-                    - layout.padding.right)
-                    .max(0.0),
-                (rect.height
-                    - layout.border.top
-                    - layout.border.bottom
-                    - layout.padding.top
-                    - layout.padding.bottom)
-                    .max(0.0),
-            );
             super::paint_visuals::compute_transform_origin(
-                rect,
-                elem_content_box,
+                transform_ref_box,
                 paint_visuals.as_deref(),
             )
         });
-        let mut own = sampled_transform.to_matrix(rect, transform_origin);
+        let mut own = sampled_transform.to_matrix(transform_ref_box, transform_origin);
         // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
         // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
         // 矩形、裁剪、命中与辅助功能边界读取稳定几何。
@@ -621,20 +612,30 @@ impl Emitter<'_> {
                     child_layout.size.width,
                     child_layout.size.height,
                 );
-                let child_visible = if has_transform || content_paint_clip != content_clip {
-                    intersects(child_rect, content_clip)
-                        || intersects(world.map_rect(child_content), content_paint_clip)
-                } else {
-                    intersects(child_rect, content_clip)
-                };
-                if !child_visible {
-                    continue;
-                }
                 let context = self.layout.tree.get_node_context(*child).ok_or_else(|| {
                     SceneError::Layout {
                         message: String::from("a text leaf has no content"),
                     }
                 })?;
+                let child_vis_rect = expand_for_text_overflow_effects(
+                    child_rect,
+                    paint_visuals.as_deref(),
+                    context.style.size,
+                );
+                let child_vis_content = expand_for_text_overflow_effects(
+                    child_content,
+                    paint_visuals.as_deref(),
+                    context.style.size,
+                );
+                let child_visible = if has_transform || content_paint_clip != content_clip {
+                    intersects(child_vis_rect, content_clip)
+                        || intersects(world.map_rect(child_vis_content), content_paint_clip)
+                } else {
+                    intersects(child_vis_rect, content_clip)
+                };
+                if !child_visible {
+                    continue;
+                }
                 let shaped = shaper.shape(&context.text, child_content.width, context.style);
                 let origin = Point::new(child_content.x, child_content.y);
                 content_runs.extend(crate::text::runs(&shaped, origin));
@@ -824,7 +825,7 @@ impl Emitter<'_> {
         } else {
             0.0
         };
-        let local_bounds = paint_bounds(
+        let (local_ink_bounds, local_bounds) = paint_bounds(
             content_rect,
             &content_runs,
             &content_decorations,
@@ -836,6 +837,7 @@ impl Emitter<'_> {
             is_placeholder_text,
         );
         let paint_bounds = world.map_rect(local_bounds);
+        let ink_world = world.map_rect(local_ink_bounds);
         let paint = PaintElement {
             paint_key: PaintKey::Node(id),
             id,
@@ -885,10 +887,10 @@ impl Emitter<'_> {
             image: scene_image,
             paint_bounds,
         });
-        // 无变换元素严格按布局边框盒 `rect` 判定可见性；带变换元素额外纳入精确变换后的边框盒
-        // `world.map_rect(content_rect)`（不含 1px AA damage 边距）；`visibility: hidden | collapse`
-        // 跳过自身绘制与命中索引，同时继续递归子节点以支持后代 `visibility: visible` 恢复呈现。
-        let visible = css_visible
+        // 命中可见集合 `scene.visible` 严格按边框盒判定（保持 `visible_elements()` 与命中测试精确）；
+        // 绘制列表 `scene.paint` 额外纳入精确墨迹范围 `ink_world`（不含 1px 抗锯齿余量），
+        // 确保边框盒离屏但外阴影/外轮廓/文本阴影落入视口的元素不会被错误剔除。
+        let hit_visible = css_visible
             && if has_transform || paint_clip != clip {
                 let transformed_rect = world.map_rect(content_rect);
                 (viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip))
@@ -897,12 +899,18 @@ impl Emitter<'_> {
             } else {
                 viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip)
             };
-        if visible {
+        let paint_visible = hit_visible
+            || (css_visible
+                && viewport_intersects(ink_world, self.viewport)
+                && overlaps_clip(ink_world, paint_clip));
+        if paint_visible {
             scene.paint.push(PaintEntry {
                 element: paint,
                 transform: world,
                 clip: paint_clip,
             });
+        }
+        if hit_visible {
             scene.visible.push((scene.elements.len() - 1) as u32);
         }
         self.emit_scroll_container(

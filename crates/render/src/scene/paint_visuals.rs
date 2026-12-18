@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use taffy::prelude::{Layout as TaffyLayout, LengthPercentage as TaffyLP, Style};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
     BoxShadowLayer, FixedPercent, FixedPx, ImageRenderingVal, LengthPercentage,
@@ -14,6 +15,7 @@ use zenui_style::cascade::{
 };
 use zenui_style::{BorderStyle, Color, Property};
 
+use crate::layout::content_box_rect;
 use crate::layout::geometry::{Point, Rect};
 
 use super::cascade_bridge::should_apply;
@@ -31,34 +33,34 @@ pub(crate) enum IconPaint {
     Color(Color),
 }
 
-/// 级联覆写前的旧 `ResolvedStyle` 边框/圆角快照，供逐角/逐边提取回落而不受标量覆写污染。
-#[derive(Clone, Copy)]
-pub(super) struct LegacyBorderRadiusSnapshot {
-    pub(super) radius: f32,
-    pub(super) radius_full: bool,
-    pub(super) radius_lp: Option<LengthPercentage>,
-    pub(super) border_color: Option<Color>,
-    pub(super) border_style: BorderStyle,
+fn resolved_radius_lp(resolved: &ResolvedStyle) -> LengthPercentage {
+    if let Some(lp) = resolved.radius_lp {
+        lp
+    } else if resolved.radius_full {
+        LengthPercentage::Px(FixedPx::from_f64_px(9999.0))
+    } else {
+        LengthPercentage::Px(FixedPx::from_f64_px(f64::from(resolved.radius)))
+    }
 }
 
-impl LegacyBorderRadiusSnapshot {
-    pub(super) fn from_resolved(resolved: &ResolvedStyle) -> Self {
-        Self {
-            radius: resolved.radius,
-            radius_full: resolved.radius_full,
-            radius_lp: resolved.radius_lp,
-            border_color: resolved.border_color,
-            border_style: resolved.border_style,
+fn write_uniform_radius(resolved: &mut ResolvedStyle, corner: LengthPercentage) {
+    match corner {
+        LengthPercentage::Px(px) => {
+            let v = px.to_f32_px().max(0.0);
+            if v >= 9999.0 {
+                resolved.radius_full = true;
+                resolved.radius = 0.0;
+                resolved.radius_lp = None;
+            } else {
+                resolved.radius_full = false;
+                resolved.radius = v;
+                resolved.radius_lp = None;
+            }
         }
-    }
-
-    fn radius_lp(self) -> LengthPercentage {
-        if let Some(lp) = self.radius_lp {
-            lp
-        } else if self.radius_full {
-            LengthPercentage::Px(FixedPx::from_f64_px(9999.0))
-        } else {
-            LengthPercentage::Px(FixedPx::from_f64_px(f64::from(self.radius)))
+        other => {
+            resolved.radius_full = false;
+            resolved.radius = 0.0;
+            resolved.radius_lp = Some(other);
         }
     }
 }
@@ -197,24 +199,244 @@ impl PaintVisuals {
 }
 
 /// 从级联求值输出提取稀疏 [`PaintVisuals`]，并保持与 `resolved` 的单源一致性。
-///
-/// 须在 `overlay_borders_and_paint`、`overlay_typography` 与 `overlay_effects_and_misc` 之后调用，
-/// 且传入覆写前采集的 [`LegacyBorderRadiusSnapshot`] 以避免逐边/逐角回落读取到已被覆写的标量字段。
-pub(super) fn extract_paint_visuals(
+/// 单源叠加四边边框宽度、样式、颜色与四角/椭圆圆角：同步写入 Taffy 布局边框、
+/// [`ResolvedStyle`] 标量快路径与 [`PaintVisuals`] 逐边/逐角字段，彻底消除双份 `should_apply` 分叉。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay_borders_and_radii(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
-    legacy_snapshot: LegacyBorderRadiusSnapshot,
+    color_applies: bool,
+    style: &mut Style,
     resolved: &mut ResolvedStyle,
-) -> Option<Arc<PaintVisuals>> {
+    vis: &mut PaintVisuals,
+) {
     use StandardProperty as P;
+    let l = &out.style.layout;
     let p = &out.style.paint;
-    let t = &out.style.text;
-    let props = &out.style.props;
-    let fx = out.style.effects.as_deref();
-    let mut vis = PaintVisuals::default();
 
-    // 1. 逐角 / 椭圆圆角
+    // 1. 逐边边框宽度与样式（统一冲突列表：旧 `BorderWidth` / `Border{Side}` 位于 utilities 级）。
+    let bt_w = should_apply(
+        out,
+        P::BorderTopWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderTop],
+    );
+    let bt_s = should_apply(
+        out,
+        P::BorderTopStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderTop,
+        ],
+    );
+    let br_w = should_apply(
+        out,
+        P::BorderRightWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderRight],
+    );
+    let br_s = should_apply(
+        out,
+        P::BorderRightStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderRight,
+        ],
+    );
+    let bb_w = should_apply(
+        out,
+        P::BorderBottomWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderBottom],
+    );
+    let bb_s = should_apply(
+        out,
+        P::BorderBottomStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderBottom,
+        ],
+    );
+    let bl_w = should_apply(
+        out,
+        P::BorderLeftWidth,
+        legacy_winners,
+        &[Property::BorderWidth, Property::BorderLeft],
+    );
+    let bl_s = should_apply(
+        out,
+        P::BorderLeftStyle,
+        legacy_winners,
+        &[
+            Property::BorderStyle,
+            Property::BorderWidth,
+            Property::BorderLeft,
+        ],
+    );
+    let any_legacy_border_w = legacy_winners.contains(Property::BorderWidth)
+        || legacy_winners.contains(Property::BorderTop)
+        || legacy_winners.contains(Property::BorderRight)
+        || legacy_winners.contains(Property::BorderBottom)
+        || legacy_winners.contains(Property::BorderLeft);
+    let apply_side_width =
+        |w_ok: bool, s_ok: bool, side_style: BorderStyleVal, legacy_side: Property| -> bool {
+            let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
+            let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
+                || legacy_winners.contains(legacy_side);
+            w_ok || (s_ok && (suppressed || (!legacy_has_w && !any_legacy_border_w)))
+        };
+    if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
+        let v = l.border_width.top.to_f32_px().max(0.0);
+        style.border.top = TaffyLP::length(v);
+        resolved.border_widths[0] = Some(v);
+    }
+    if apply_side_width(br_w, br_s, p.border_style.right, Property::BorderRight) {
+        let v = l.border_width.right.to_f32_px().max(0.0);
+        style.border.right = TaffyLP::length(v);
+        resolved.border_widths[1] = Some(v);
+    }
+    if apply_side_width(bb_w, bb_s, p.border_style.bottom, Property::BorderBottom) {
+        let v = l.border_width.bottom.to_f32_px().max(0.0);
+        style.border.bottom = TaffyLP::length(v);
+        resolved.border_widths[2] = Some(v);
+    }
+    if apply_side_width(bl_w, bl_s, p.border_style.left, Property::BorderLeft) {
+        let v = l.border_width.left.to_f32_px().max(0.0);
+        style.border.left = TaffyLP::length(v);
+        resolved.border_widths[3] = Some(v);
+    }
+
+    if bt_s || br_s || bb_s || bl_s {
+        let fallback_style = if resolved.border_style == BorderStyle::None {
+            BorderStyleVal::None
+        } else {
+            BorderStyleVal::Solid
+        };
+        let styles = [
+            if bt_s {
+                p.border_style.top
+            } else {
+                fallback_style
+            },
+            if br_s {
+                p.border_style.right
+            } else {
+                fallback_style
+            },
+            if bb_s {
+                p.border_style.bottom
+            } else {
+                fallback_style
+            },
+            if bl_s {
+                p.border_style.left
+            } else {
+                fallback_style
+            },
+        ];
+        let all_solid = styles.iter().all(|s| *s == BorderStyleVal::Solid);
+        let all_hidden = styles
+            .iter()
+            .all(|s| matches!(s, BorderStyleVal::None | BorderStyleVal::Hidden));
+        resolved.border_style = if all_hidden {
+            BorderStyle::None
+        } else {
+            BorderStyle::Solid
+        };
+        if !all_solid && !all_hidden {
+            vis.border_styles = Some(styles);
+        }
+    }
+
+    // 2. 逐边边框颜色与 CSS 初始 `currentColor` 回落（与上方 `bt_w..bl_s` 共享同一批胜出判定）。
+    let c_t = should_apply(
+        out,
+        P::BorderTopColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_r = should_apply(
+        out,
+        P::BorderRightColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_b = should_apply(
+        out,
+        P::BorderBottomColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_l = should_apply(
+        out,
+        P::BorderLeftColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let any_author_border = [
+        (bt_w, P::BorderTopWidth),
+        (br_w, P::BorderRightWidth),
+        (bb_w, P::BorderBottomWidth),
+        (bl_w, P::BorderLeftWidth),
+        (bt_s, P::BorderTopStyle),
+        (br_s, P::BorderRightStyle),
+        (bb_s, P::BorderBottomStyle),
+        (bl_s, P::BorderLeftStyle),
+    ]
+    .into_iter()
+    .any(|(applied, prop)| applied && out.written_non_default.contains(prop));
+    if c_t || c_r || c_b || c_l {
+        let legacy_color = legacy_winners
+            .contains(Property::BorderColor)
+            .then_some(resolved.border_color)
+            .flatten();
+        let cascade_default_for_unwritten =
+            any_author_border || color_applies || !has_intrinsic_border;
+        let pick_c = |applied: bool, rgba: [u8; 4]| {
+            if applied {
+                Some(Color::Literal(rgba))
+            } else if let Some(lc) = legacy_color {
+                Some(lc)
+            } else if cascade_default_for_unwritten {
+                Some(Color::Literal(rgba))
+            } else {
+                None
+            }
+        };
+        let colors = [
+            pick_c(c_t, p.border_color.top.0),
+            pick_c(c_r, p.border_color.right.0),
+            pick_c(c_b, p.border_color.bottom.0),
+            pick_c(c_l, p.border_color.left.0),
+        ];
+        let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
+        if all_same {
+            resolved.border_color = colors[0];
+        } else {
+            vis.border_colors = Some(colors);
+        }
+    } else {
+        let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
+        if !legacy_winners.contains(Property::BorderColor)
+            && resolved.border_style != BorderStyle::None
+            && resolved
+                .border_widths
+                .iter()
+                .any(|w| w.unwrap_or(default_border_w) > 0.0)
+            && (any_author_border || color_applies)
+        {
+            resolved.border_color = Some(Color::Literal(p.border_color.top.0));
+        }
+    }
+
+    // 3. 逐角与椭圆圆角（合并旧 `Property::Radius` 到未覆写角，同时作用于 X 与 Y 轴半径）。
     let r_tl = should_apply(
         out,
         P::BorderTopLeftRadius,
@@ -242,8 +464,8 @@ pub(super) fn extract_paint_visuals(
     if r_tl || r_tr || r_br || r_bl {
         let legacy_r = legacy_winners
             .contains(Property::Radius)
-            .then(|| legacy_snapshot.radius_lp());
-        let pick_x = |applied: bool, val: LengthPercentage| {
+            .then(|| resolved_radius_lp(resolved));
+        let pick_r = |applied: bool, val: LengthPercentage| {
             if applied {
                 val
             } else {
@@ -251,17 +473,27 @@ pub(super) fn extract_paint_visuals(
             }
         };
         let x_radii = BorderRadii {
-            top_left: pick_x(r_tl, p.border_radius.top_left),
-            top_right: pick_x(r_tr, p.border_radius.top_right),
-            bottom_right: pick_x(r_br, p.border_radius.bottom_right),
-            bottom_left: pick_x(r_bl, p.border_radius.bottom_left),
+            top_left: pick_r(r_tl, p.border_radius.top_left),
+            top_right: pick_r(r_tr, p.border_radius.top_right),
+            bottom_right: pick_r(r_br, p.border_radius.bottom_right),
+            bottom_left: pick_r(r_bl, p.border_radius.bottom_left),
         };
-        let y_radii = p.border_radius_y().copied();
+        let y_radii = p
+            .border_radius_y()
+            .map(|py| BorderRadii {
+                top_left: pick_r(r_tl, py.top_left),
+                top_right: pick_r(r_tr, py.top_right),
+                bottom_right: pick_r(r_br, py.bottom_right),
+                bottom_left: pick_r(r_bl, py.bottom_left),
+            })
+            .filter(|yr| *yr != x_radii);
         let uniform = y_radii.is_none()
             && x_radii.top_left == x_radii.top_right
             && x_radii.top_right == x_radii.bottom_right
             && x_radii.bottom_right == x_radii.bottom_left;
-        if !uniform {
+        if uniform {
+            write_uniform_radius(resolved, x_radii.top_left);
+        } else {
             vis.corner_radii_x = Some(x_radii);
             vis.corner_radii_y = y_radii;
             // 避免旧路径误将非均匀四角当作统一圆角使用。
@@ -270,143 +502,19 @@ pub(super) fn extract_paint_visuals(
             resolved.radius_lp = None;
         }
     }
+}
 
-    // 2. 逐边边框样式
-    let st_t = should_apply(
-        out,
-        P::BorderTopStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    );
-    let st_r = should_apply(
-        out,
-        P::BorderRightStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    );
-    let st_b = should_apply(
-        out,
-        P::BorderBottomStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    );
-    let st_l = should_apply(
-        out,
-        P::BorderLeftStyle,
-        legacy_winners,
-        &[Property::BorderStyle],
-    );
-    if st_t || st_r || st_b || st_l {
-        let fallback_style = if legacy_snapshot.border_style == BorderStyle::None {
-            BorderStyleVal::None
-        } else {
-            BorderStyleVal::Solid
-        };
-        let styles = [
-            if st_t {
-                p.border_style.top
-            } else {
-                fallback_style
-            },
-            if st_r {
-                p.border_style.right
-            } else {
-                fallback_style
-            },
-            if st_b {
-                p.border_style.bottom
-            } else {
-                fallback_style
-            },
-            if st_l {
-                p.border_style.left
-            } else {
-                fallback_style
-            },
-        ];
-        let all_solid = styles.iter().all(|s| *s == BorderStyleVal::Solid);
-        let all_hidden = styles
-            .iter()
-            .all(|s| matches!(s, BorderStyleVal::None | BorderStyleVal::Hidden));
-        resolved.border_style = if all_hidden {
-            BorderStyle::None
-        } else {
-            BorderStyle::Solid
-        };
-        if !all_solid && !all_hidden {
-            vis.border_styles = Some(styles);
-        }
-    }
-
-    // 3. 逐边边框颜色
-    let c_t = should_apply(
-        out,
-        P::BorderTopColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_r = should_apply(
-        out,
-        P::BorderRightColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_b = should_apply(
-        out,
-        P::BorderBottomColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_l = should_apply(
-        out,
-        P::BorderLeftColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    if c_t || c_r || c_b || c_l {
-        let color_applies = should_apply(out, P::Color, legacy_winners, &[Property::TextColor]);
-        let any_author_border = [
-            P::BorderTopWidth,
-            P::BorderRightWidth,
-            P::BorderBottomWidth,
-            P::BorderLeftWidth,
-            P::BorderTopStyle,
-            P::BorderRightStyle,
-            P::BorderBottomStyle,
-            P::BorderLeftStyle,
-        ]
-        .into_iter()
-        .any(|prop| out.written_non_default.contains(prop));
-        let legacy_color = legacy_winners
-            .contains(Property::BorderColor)
-            .then_some(legacy_snapshot.border_color)
-            .flatten();
-        let cascade_default_for_unwritten =
-            any_author_border || color_applies || !has_intrinsic_border;
-        let pick_c = |applied: bool, rgba: [u8; 4]| {
-            if applied {
-                Some(Color::Literal(rgba))
-            } else if let Some(lc) = legacy_color {
-                Some(lc)
-            } else if cascade_default_for_unwritten {
-                Some(Color::Literal(rgba))
-            } else {
-                None
-            }
-        };
-        let colors = [
-            pick_c(c_t, p.border_color.top.0),
-            pick_c(c_r, p.border_color.right.0),
-            pick_c(c_b, p.border_color.bottom.0),
-            pick_c(c_l, p.border_color.left.0),
-        ];
-        let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
-        if all_same {
-            resolved.border_color = colors[0];
-        } else {
-            vis.border_colors = Some(colors);
-        }
-    }
+/// 抽取除边框/圆角外的其余 S03 扩展绘制属性（外轮廓线型、多层阴影、渐变背景、文本特效与变换原点）。
+pub(super) fn overlay_remaining_paint_visuals(
+    out: &ResolveOutput,
+    legacy_winners: LegacyWinners,
+    vis: &mut PaintVisuals,
+) {
+    use StandardProperty as P;
+    let p = &out.style.paint;
+    let t = &out.style.text;
+    let props = &out.style.props;
+    let fx = out.style.effects.as_deref();
 
     // 4. 外轮廓线型
     if should_apply(
@@ -539,22 +647,26 @@ pub(super) fn extract_paint_visuals(
             vis.transform_box = fx.transform_box;
         }
     }
-
-    (!vis.is_default()).then(|| Arc::new(vis))
 }
 
-/// 按 `transform-box` 与 `transform-origin` 计算变换枢轴点（默认边框盒中心 `50% 50%`）。
-pub(crate) fn compute_transform_origin(
+/// 按 CSS `transform-box` 解析百分比变换函数与 `transform-origin` 共享的参考盒。
+pub(crate) fn transform_reference_box(
     border_box: Rect,
-    content_box: Rect,
+    layout: &TaffyLayout,
     visuals: Option<&PaintVisuals>,
-) -> Point {
-    let ref_box = match visuals.map_or(TransformBoxVal::ViewBox, |v| v.transform_box) {
-        TransformBoxVal::ContentBox | TransformBoxVal::FillBox => content_box,
+) -> Rect {
+    match visuals.map_or(TransformBoxVal::ViewBox, |v| v.transform_box) {
+        TransformBoxVal::ContentBox | TransformBoxVal::FillBox => {
+            content_box_rect(border_box, layout)
+        }
         TransformBoxVal::BorderBox | TransformBoxVal::StrokeBox | TransformBoxVal::ViewBox => {
             border_box
         }
-    };
+    }
+}
+
+/// 按参考盒与 `transform-origin` 计算变换枢轴点（默认参考盒中心 `50% 50%`）。
+pub(crate) fn compute_transform_origin(ref_box: Rect, visuals: Option<&PaintVisuals>) -> Point {
     let (ox, oy) = visuals.and_then(|v| v.transform_origin).unwrap_or((
         LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
         LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),

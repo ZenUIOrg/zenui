@@ -262,6 +262,7 @@ pub(super) fn element_layout(
         dep_recorder.as_deref_mut(),
     )?;
     // 逻辑文本对齐与方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
+    let owner_logical_align = resolved.text.align;
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
     resolved.mirrored &= resolved.direction().is_rtl();
     let (
@@ -297,6 +298,7 @@ pub(super) fn element_layout(
             intrinsic,
             primary,
             resolved,
+            owner_logical_align,
             calcs,
             dep_recorder,
         )? {

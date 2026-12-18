@@ -135,7 +135,7 @@ fn typed_gradients_and_multilayer_bg_resolve_normalize_and_inherit() {
             assert!(matches!(
                 stops[0],
                 GradientStopItem::ColorStop { color, .. }
-                    if color == ColorRgba([0, 255, 0, 255])
+                    if color.to_rgba8() == ColorRgba([0, 255, 0, 255])
             ));
         }
         other => panic!("expected LinearGradient, got {other:?}"),
@@ -381,4 +381,67 @@ fn oblique_angle_and_multi_layer_none_background_preserve_typed_fields() {
     );
     assert_eq!(child.text.font_style, FontStyleVal::Oblique);
     assert_eq!(child.font_oblique_angle_cdeg(), 2500);
+}
+
+#[test]
+fn wide_gamut_gradient_stops_and_var_sibling_position_gates() {
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("p3"));
+    let p3 = resolve_current(
+        ".p3 { background-image: linear-gradient(in display-p3, color(display-p3 1 0 0), color(display-p3 0 0 1)); }",
+        &facts,
+        None,
+    );
+    match &p3.paint.background_images_typed().unwrap()[0] {
+        BackgroundImageLayer::LinearGradient {
+            interpolation,
+            stops,
+            ..
+        } => {
+            assert_eq!(interpolation.color_space, GradientColorSpace::DisplayP3);
+            let GradientStopItem::ColorStop { color: c0, .. } = stops[0] else {
+                panic!("expected color stop 0");
+            };
+            let (sp0, ch0, a0) = c0
+                .wide_components()
+                .expect("display-p3 stop must preserve wide color space");
+            assert_eq!(sp0, GradientColorSpace::DisplayP3);
+            assert_eq!(ch0, [Some(1.0), Some(0.0), Some(0.0)]);
+            assert_eq!(a0, Some(1.0));
+        }
+        other => panic!("expected LinearGradient, got {other:?}"),
+    }
+
+    // `var()` sibling tokens in position validators must remain fail-closed.
+    let m = CapabilityMatrix::CURRENT;
+    for (prop, bad) in [
+        ("background-position", "bogus var(--x)"),
+        (
+            "background-position",
+            "var(--x) url(https://example.com/a.png)",
+        ),
+        ("background-position", "left right var(--x)"),
+        ("background-position", "10px 20px 30px var(--x)"),
+        ("transform-origin", "bogus var(--x)"),
+        ("transform-origin", "var(--x) 45deg"),
+        ("transform-origin", "left right var(--x)"),
+        ("background", "left right var(--x) / cover"),
+    ] {
+        assert!(
+            m.check_declaration_css(prop, bad).is_err(),
+            "{prop}: {bad} must fail closed under CapabilityMatrix::CURRENT"
+        );
+    }
+    for (prop, ok) in [
+        ("background-position", "top 10px var(--x)"),
+        ("background-position", "var(--x) center"),
+        ("transform-origin", "var(--x) 10px"),
+        ("transform-origin", "left var(--y)"),
+        ("background", "left 10px top 20px var(--c)"),
+        ("background", "var(--pos) / cover"),
+    ] {
+        assert!(
+            m.check_declaration_css(prop, ok).is_ok(),
+            "{prop}: {ok} must remain valid under CapabilityMatrix::CURRENT"
+        );
+    }
 }
