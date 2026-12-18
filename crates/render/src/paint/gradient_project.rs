@@ -16,12 +16,12 @@ use zenui_style::cascade::{BackgroundRepeatAxis, BackgroundRepeatLayer};
 
 use super::PaintScale;
 use super::gradient_avg::{
-    average_conic_line_1d, average_conic_segment_1d, average_conic_tile_2d, average_radial_line_1d,
-    average_radial_tile_2d,
+    average_1d_interval, average_conic_line_1d, average_conic_segment_1d, average_conic_tile_2d,
+    average_linear_tile_2d, average_radial_line_1d, average_radial_tile_2d,
 };
 use super::gradient_build::{
-    BuiltGradient, LinearAxis, LinearFastPath, SUBPIXEL_REPEAT_THRESHOLD, make_rescaled_linear,
-    unique_period_positions,
+    BuiltGradient, LinearAxis, LinearFastPath, SUBPIXEL_REPEAT_THRESHOLD,
+    anchor_repeating_linear_segment, make_rescaled_linear, unique_period_positions,
 };
 use super::gradient_stops::{
     MAX_NONLINEAR_PROJ_KNOTS, ResolvedEntry, blend_premul_srgb, eval_wrapped_entries_at,
@@ -104,7 +104,6 @@ fn make_1d_projected_gradient(
             tile_repeat_gradient,
         }),
         avg_color: None,
-        per_tile_conic_linear: false,
     }
 }
 
@@ -113,7 +112,7 @@ fn make_1d_projected_gradient(
 /// `eval_avg_at_u(u, side)` 在 `side == 0` 时返回 `u` 处常规次轴均值；若存在 `discontinuity_u`
 /// （如圆锥垂足跨 `0°/360°` 接缝），在间断点左右分别以 `side = -1` / `side = 1` 取单侧极限，
 /// 自动保留锐利硬切换。
-pub(super) fn build_minor_averaged_1d_gradient(
+fn build_minor_averaged_1d_gradient(
     tile: KurboRect,
     project_along_x: bool,
     seamless_major: bool,
@@ -266,6 +265,221 @@ pub(super) fn build_minor_averaged_1d_gradient(
         seamless_major,
         stops,
         ColorSpaceTag::Srgb,
+    )
+}
+
+/// 斜向线性渐变在次轴颜色变化显著时的精确次轴盒滤波 1D 投影（短周期单周期卷积 + 通用主轴卷积）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_diagonal_linear_averaged(
+    tile: KurboRect,
+    project_along_x: bool,
+    seamless_major: bool,
+    entries: &[ResolvedEntry],
+    repeating: bool,
+    dx: f64,
+    dy: f64,
+    axis_len: f64,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+    paint_scale: PaintScale,
+    visible_local_clip: Option<KurboRect>,
+) -> BuiltGradient {
+    let w = tile.width();
+    let h = tile.height();
+    let first_t = entries[0].pos;
+    let last_t = entries[entries.len() - 1].pos;
+    let span = last_t - first_t;
+    let cx = (tile.x0 + tile.x1) * 0.5;
+    let cy = (tile.y0 + tile.y1) * 0.5;
+    let (center_major, major0, major_len, minor_len, d_major, d_minor, axis, major_scale) =
+        if project_along_x {
+            (
+                cx,
+                tile.x0,
+                w,
+                h,
+                dx,
+                dy,
+                LinearAxis::Horizontal,
+                paint_scale.perp_scale_x(),
+            )
+        } else {
+            (
+                cy,
+                tile.y0,
+                h,
+                w,
+                dy,
+                dx,
+                LinearAxis::Vertical,
+                paint_scale.perp_scale_y(),
+            )
+        };
+    let s = d_major / axis_len;
+    let dt_minor = (minor_len * d_minor).abs() / axis_len;
+
+    if repeating {
+        let period_log_major = if s.abs() > 0.0 {
+            (span / s).abs()
+        } else {
+            f64::INFINITY
+        };
+        let period_phys_major = period_log_major * major_scale;
+        if !period_phys_major.is_finite() || period_phys_major < SUBPIXEL_REPEAT_THRESHOLD {
+            return BuiltGradient::Solid(average_linear_tile_2d(
+                entries, true, w, h, dx, dy, axis_len, cs, hue,
+            ));
+        }
+        // 主轴内含多个周期时，仅在单个周期 `[first_t, last_t]` 上卷积并构造 `Extend::Repeat` 线性渐变。
+        if period_log_major < major_len && dt_minor < span * 1e6 {
+            let mut t_seeds = Vec::with_capacity(entries.len() * 4 + 66);
+            t_seeds.push(0.0_f64);
+            t_seeds.push(1.0_f64);
+            for &pt in &unique_period_positions(entries, first_t, last_t) {
+                for off in [-0.5 * dt_minor, 0.5 * dt_minor] {
+                    let frac = ((pt + off - first_t) / span).rem_euclid(1.0);
+                    if frac > 1e-12 && frac < 1.0 - 1e-12 {
+                        t_seeds.push(frac);
+                    }
+                }
+            }
+            for k in 1..64 {
+                t_seeds.push(k as f64 / 64.0);
+            }
+            t_seeds.sort_by(|a, b| a.total_cmp(b));
+            let mut fracs: Vec<f64> = Vec::with_capacity(t_seeds.len());
+            for f in t_seeds {
+                if fracs.last().is_none_or(|&p| (f - p).abs() > 1e-12) {
+                    fracs.push(f);
+                }
+            }
+            if fracs.last().copied().unwrap_or(0.0) < 1.0 {
+                fracs.push(1.0);
+            }
+            let mut stops: Vec<ColorStop> = Vec::with_capacity(fracs.len());
+            for f in fracs {
+                let t_c = first_t + f * span;
+                let c = average_1d_interval(
+                    entries,
+                    true,
+                    t_c - 0.5 * dt_minor,
+                    t_c + 0.5 * dt_minor,
+                    cs,
+                    hue,
+                );
+                let offset = f as f32;
+                let dc = DynamicColor::from_alpha_color(c);
+                if !stops
+                    .last()
+                    .is_some_and(|prev| prev.offset == offset && prev.color == dc)
+                {
+                    stops.push(ColorStop { offset, color: dc });
+                }
+            }
+            let first_c = stops[0].color;
+            if stops.iter().all(|st| st.color == first_c) {
+                return BuiltGradient::Solid(first_c.to_alpha_color::<Srgb>());
+            }
+            let (dir_x, dir_y) = if project_along_x {
+                (d_major.signum(), 0.0)
+            } else {
+                (0.0, d_major.signum())
+            };
+            let axis_len_major = axis_len / d_major.abs();
+            let (p0, p1) = anchor_repeating_linear_segment(
+                tile,
+                cx,
+                cy,
+                dir_x,
+                dir_y,
+                axis_len_major,
+                first_t,
+                period_log_major,
+                visible_local_clip,
+            );
+            let (grad, paint_transform) = make_rescaled_linear(
+                p0,
+                p1,
+                ColorStops::from(stops.as_slice()),
+                Extend::Repeat,
+                ColorSpaceTag::Srgb,
+                HueDirection::Shorter,
+            );
+            return BuiltGradient::Gradient {
+                gradient: Box::new(grad),
+                paint_transform,
+                linear_fast: Some(LinearFastPath {
+                    axis,
+                    tile_repeat_gradient: None,
+                }),
+                avg_color: None,
+            };
+        }
+    }
+
+    // 通用非重复或大周期重复：在 `u ∈ [0, 1]` 上按次轴盒滤波 `t(u) ± 0.5 * dt_minor` 卷积。
+    let t_at_u = |u: f64| 0.5 + (major0 + u * major_len - center_major) * s;
+    let mut seed_knots = Vec::new();
+    if s.abs() > 0.0 {
+        let mut push_t = |t_target: f64| {
+            if seed_knots.len() >= 192 {
+                return;
+            }
+            for off in [-0.5 * dt_minor, 0.5 * dt_minor] {
+                let coord = center_major + (t_target + off - 0.5) / s;
+                let u = (coord - major0) / major_len;
+                if u.is_finite() && u > 1e-12 && u < 1.0 - 1e-12 {
+                    seed_knots.push(u);
+                }
+            }
+        };
+        if !repeating {
+            for e in entries {
+                push_t(e.pos);
+            }
+        } else {
+            let t0 = t_at_u(0.0);
+            let t1 = t_at_u(1.0);
+            let t_lo = t0.min(t1) - 0.5 * dt_minor;
+            let t_hi = t0.max(t1) + 0.5 * dt_minor;
+            let k_lo_f = ((t_lo - last_t) / span).ceil();
+            let k_hi_f = ((t_hi - first_t) / span).floor();
+            if k_lo_f.is_finite()
+                && k_hi_f.is_finite()
+                && k_lo_f.abs() < 1e15
+                && k_hi_f.abs() < 1e15
+                && k_hi_f >= k_lo_f
+            {
+                let pts = unique_period_positions(entries, first_t, last_t);
+                let k_lo = k_lo_f as i64;
+                let count = (k_hi_f as i64).saturating_sub(k_lo).min(32);
+                for step in 0..=count {
+                    let sh = ((k_lo + step) as f64) * span;
+                    for &pt in &pts {
+                        push_t(pt + sh);
+                    }
+                }
+            }
+        }
+    }
+    build_minor_averaged_1d_gradient(
+        tile,
+        project_along_x,
+        seamless_major,
+        &seed_knots,
+        64,
+        None,
+        |u, _| {
+            let tc = t_at_u(u);
+            average_1d_interval(
+                entries,
+                repeating,
+                tc - 0.5 * dt_minor,
+                tc + 0.5 * dt_minor,
+                cs,
+                hue,
+            )
+        },
     )
 }
 
@@ -718,7 +932,6 @@ fn build_collinear_conic_1d(
                 tile_repeat_gradient: None,
             }),
             avg_color: None,
-            per_tile_conic_linear: false,
         };
     }
     let u_c = u_center as f32;

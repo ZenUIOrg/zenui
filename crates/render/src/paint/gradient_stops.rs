@@ -17,6 +17,7 @@ use zenui_style::cascade::{
     GradientColorSpace, GradientHueDirection, GradientStopColor, GradientStopItem, GradientStopPos,
 };
 
+use super::gradient::resolve_lp_f64;
 use super::{color, with_opacity};
 
 /// 经 CSS Images 4 默认首末补齐、前向单调夹紧与线性补齐后的作者色标项（未预展开过渡提示）。
@@ -104,9 +105,9 @@ pub(super) fn eval_stop_pos(pos: GradientStopPos, axis_len: f64, is_conic: bool)
     match pos {
         GradientStopPos::Length(lp) => {
             if is_conic {
-                f64::from(lp.resolve_px(1.0))
+                resolve_lp_f64(lp, 1.0)
             } else {
-                f64::from(lp.resolve_px(axis_len as f32)) / axis_len
+                resolve_lp_f64(lp, axis_len) / axis_len
             }
         }
         GradientStopPos::Percent(pct) => pct.to_f64_percent() / 100.0,

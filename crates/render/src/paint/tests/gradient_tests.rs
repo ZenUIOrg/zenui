@@ -1,0 +1,197 @@
+use super::*;
+
+#[test]
+fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seamless_y() {
+    // `Space` with tile=1000, origin=2001 has a real 1px gap (coverage = 0.999001) and must NOT be marked seamless.
+    let spaced = tile_positions(
+        0.0,
+        1000.0,
+        0.0,
+        2001.0,
+        0.0,
+        2001.0,
+        BackgroundRepeatAxis::Space,
+    );
+    assert!(
+        !spaced.seamless,
+        "Space axis with 1px gap must not be seamless"
+    );
+    assert!(!spaced.truncated);
+    assert_eq!(spaced.spans.len(), 2);
+    assert!((spaced.spans[1].0 - 1001.0).abs() < 1e-6);
+
+    let mut scene = vello_gpu::Scene::new(100, 100);
+    let mut budget = 1000usize;
+    let full_y = AxisTiles::full(0.0, 100.0);
+    fill_solid_bands(
+        &mut scene,
+        AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]),
+        &spaced,
+        &full_y,
+        KurboRect::new(0.0, 0.0, 2001.0, 100.0),
+        &mut budget,
+    );
+    // Must emit 2 distinct vertical strips (preserving the 1px gap), NOT collapse to 1 rect!
+    assert_eq!(budget, 998);
+
+    // Truncated X + seamless Y (200 spans) must collapse to a single rect (budget -= 1, not 200).
+    let trunc_x = AxisTiles {
+        spans: vec![(0.0, 100.0)],
+        truncated: true,
+        seamless: true,
+        coverage: 1.0,
+    };
+    let seamless_y = AxisTiles {
+        spans: (0..200).map(|i| (i as f64, 1.0)).collect(),
+        truncated: false,
+        seamless: true,
+        coverage: 1.0,
+    };
+    let mut budget2 = 1000usize;
+    fill_solid_bands(
+        &mut scene,
+        AlphaColor::<Srgb>::new([0.0, 0.0, 1.0, 1.0]),
+        &trunc_x,
+        &seamless_y,
+        KurboRect::new(0.0, 0.0, 100.0, 200.0),
+        &mut budget2,
+    );
+    assert_eq!(
+        budget2, 999,
+        "truncated X + seamless Y must collapse to 1 rect"
+    );
+
+    // Scale-invariant `tile_positions`: tiny logical tile `2^-20` under huge composed scale
+    // must still emit valid tiles instead of being discarded by `<= 1e-9` or `<= 1e-6`!
+    let tiny_sz = 2.0_f64.powi(-20);
+    let tiny_tiles = tile_positions(
+        0.0,
+        tiny_sz,
+        0.0,
+        5.0 * tiny_sz,
+        0.0,
+        5.0 * tiny_sz,
+        BackgroundRepeatAxis::Repeat,
+    );
+    assert_eq!(tiny_tiles.spans.len(), 5);
+    assert!(!tiny_tiles.truncated && tiny_tiles.seamless);
+
+    // Cluster C1: `anchor_tile_repeat_xf` translates huge negative origin into O(1) distance from cull_center.
+    let anchored_id = anchor_tile_repeat_xf(Affine::IDENTITY, -33_554_432.0, 10.0, 400.0, true);
+    let mapped = anchored_id.inverse() * vello_gpu::kurbo::Point::new(400.0, 0.0);
+    assert!(
+        (mapped.x - (-33_554_432.0)).abs() <= 10.0,
+        "identity tile_repeat_gradient must anchor within 1 period of cull center, got {}",
+        mapped.x + 33_554_432.0
+    );
+    let rescaled_xf = Affine::translate((-33_554_432.0, 0.0)) * Affine::scale(1e-4);
+    let anchored_rs = anchor_tile_repeat_xf(rescaled_xf, -33_554_432.0, 1e-4, 400.0, true);
+    let local_u = (anchored_rs.inverse() * vello_gpu::kurbo::Point::new(400.0, 0.0)).x;
+    assert!(
+        (0.0..=1.0).contains(&local_u),
+        "rescaled tile_repeat_gradient must land in [0, 1] at cull center, got {local_u}"
+    );
+
+    // Cluster F4: `tile_positions` avoids i64 saturation on 1e20+ ratios for both Space and Repeat.
+    let space_huge = tile_positions(
+        0.0,
+        1e-30,
+        0.0,
+        100.0,
+        0.0,
+        100.0,
+        BackgroundRepeatAxis::Space,
+    );
+    assert!(
+        space_huge.truncated && space_huge.seamless && (space_huge.coverage - 1.0).abs() < 1e-6,
+        "Space with 1e32 visible tiles must truncate with seamless=true, coverage=1.0, got trunc={} seamless={} cov={}",
+        space_huge.truncated,
+        space_huge.seamless,
+        space_huge.coverage
+    );
+    let space_large_origin =
+        tile_positions(0.0, 1.0, 0.0, 1e20, 0.0, 100.0, BackgroundRepeatAxis::Space);
+    assert!(
+        !space_large_origin.truncated
+            && space_large_origin.seamless
+            && (space_large_origin.coverage - 1.0).abs() < 1e-6
+            && space_large_origin.spans.len() == 100
+    );
+    let rep_huge = tile_positions(
+        -1e20,
+        1.0,
+        -1e20,
+        100.0,
+        0.0,
+        100.0,
+        BackgroundRepeatAxis::Repeat,
+    );
+    assert!(rep_huge.truncated && rep_huge.seamless);
+}
+
+#[test]
+fn r12_emit_tiny_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
+    use zenui_style::cascade::{
+        ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
+        GradientStopItem, GradientStopPos, ObjectPositionVal,
+    };
+    let image = BackgroundImageLayer::ConicGradient {
+        repeating: true,
+        from_angle: FixedDeg::ZERO,
+        center: ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-715_797.5)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(400.0)),
+        },
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            GradientStopItem::ColorStop {
+                color: GradientStopColor::srgb(ColorRgba([255, 0, 0, 255])),
+                position: Some(GradientStopPos::Percent(FixedPercent::from_f64_percent(
+                    0.0011,
+                ))),
+            },
+            GradientStopItem::ColorStop {
+                color: GradientStopColor::srgb(ColorRgba([0, 0, 255, 255])),
+                position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(0.004))),
+            },
+        ]
+        .into(),
+    };
+    let mut scene = vello_gpu::Scene::new(800, 800);
+    let mut budget = 10_000usize;
+    emit_tiny_conic_tiles(
+        &mut scene,
+        &image,
+        1.0,
+        PaintScale::IDENTITY,
+        KurboRect::new(0.0, 0.0, 800.0, 800.0),
+        &[(0.0, 1600.0)],
+        &[(0.0, 1600.0)],
+        &mut budget,
+    );
+    // Left half x < 400 crosses below the 0.5px Nyquist line so [0,200] quadrants fold early to Solid,
+    // while resolvable right-half quads split cleanly to depth 3 (100x100, phase_err <= 0.01): 52 draws total.
+    assert_eq!(
+        10_000 - budget,
+        52,
+        "800x800 Step 5 #1 tiny conic must fold sub-Nyquist left cells and split resolvable cells to 52 draws"
+    );
+
+    // Tight budget cap must never exceed tile_cap and must emit strictly <= 10 draws with zero drops.
+    let mut tight_budget = 10usize;
+    emit_tiny_conic_tiles(
+        &mut scene,
+        &image,
+        1.0,
+        PaintScale::IDENTITY,
+        KurboRect::new(0.0, 0.0, 800.0, 800.0),
+        &[(0.0, 1600.0)],
+        &[(0.0, 1600.0)],
+        &mut tight_budget,
+    );
+    assert!(
+        10 - tight_budget <= 10 && 10 - tight_budget >= 4,
+        "tight budget BFS subdivision must respect tile_cap=10, emitted {}",
+        10 - tight_budget
+    );
+}

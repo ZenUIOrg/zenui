@@ -452,3 +452,37 @@ fn r11_closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
         "3e-10 ring must survive clip_center_pieces_with_phase"
     );
 }
+
+#[test]
+fn r12_border_cubic_arc_acc_and_symmetric_period_trim() {
+    // 1. cubic_arc_acc clamps to kurbo::DASH_ACCURACY = 1e-6 on large curves (R=500px).
+    let cb = CubicBez::new((0.0, 0.0), (0.0, 276.0), (224.0, 500.0), (500.0, 500.0));
+    assert!(
+        (cubic_arc_acc(cb) - 1e-6).abs() < 1e-12,
+        "large cubic_arc_acc must clamp to 1e-6, got {}",
+        cubic_arc_acc(cb)
+    );
+
+    // 2. Closed ring with exact phi_end == 0.0 AND phi_end == dash_period - 1e-7 trims last run into gap midpoint.
+    for delta in [0.0_f64, -1e-7] {
+        // 2x2 runs on a closed rectangle whose perimeter is 200 + delta (period=20, dash_on=10, dash_off=10).
+        // Clip out the right side so runs.len() == 2 (first = top, last = left ending at (0,0)).
+        let side = 50.0 + 0.25 * delta;
+        let outer = KurboRect::new(0.0, 0.0, side, side);
+        let pieces = build_uniform_centerline_pieces(outer, outer, CornerRadii::ZERO);
+        let runs = clip_center_pieces_with_phase(
+            &pieces,
+            Some(KurboRect::new(-1.0, -1.0, 30.0, 30.0)),
+            10.0,
+            20.0,
+            true,
+        );
+        assert_eq!(runs.len(), 2, "expected 2 clipped runs (top + left)");
+        let last_len = runs[1].2;
+        // Visible tail of left side originally has length 30.0; trimming into gap midpoint removes ~0.5 * dash_off = 5.0.
+        assert!(
+            (last_len - 25.0).abs() < 0.01,
+            "phi_end near 0/period (delta={delta}) must trim last run to ~25.0 (mid-gap), got {last_len}"
+        );
+    }
+}

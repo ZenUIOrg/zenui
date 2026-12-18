@@ -753,12 +753,12 @@ impl CenterPiece {
 
 #[inline]
 fn cubic_arc_acc(cb: CubicBez) -> f64 {
-    (cb.p0.distance(cb.p3) * 1e-6).clamp(1e-12, 1e-4)
+    (cb.p0.distance(cb.p3) * 1e-6).clamp(1e-12, 1e-6)
 }
 
 #[inline]
 fn seg_arc_acc(seg: PathSeg) -> f64 {
-    (seg.start().distance(seg.end()) * 1e-6).clamp(1e-12, 1e-4)
+    (seg.start().distance(seg.end()) * 1e-6).clamp(1e-12, 1e-6)
 }
 
 fn path_arclen(path: &BezPath) -> f64 {
@@ -1148,7 +1148,8 @@ fn clip_center_pieces_with_phase(
             if can_wrap {
                 // 对齐 `kurbo::dash` 的 `ClosePath` 语义：末相位 `phi_end ∈ (phase_tol, dash_on + phase_tol]` 时
                 // 融合首尾活动段为单一连续实线拐角（含 `phi_end == dash_on` 零重叠合并）；
-                // 若 `phi_end ∈ (0, phase_tol]` 为整数倍周长的 ULP 残片，则将尾段回退至前一个空隙内避免重叠幽灵圆帽。
+                // 若 `phi_end` 落在整数倍周期双侧容差内（`<= phase_tol` 或 `>= dash_period - phase_tol`，含 `0.0`），
+                // 将尾段回退至前一个空隙中点，杜绝 `kurbo::dash` 弧长舍入触发的幽灵圆帽重叠。
                 let phi_end = phase.rem_euclid(dash_period);
                 if phi_end > phase_tol && phi_end <= dash_on + phase_tol {
                     let first = runs.remove(0);
@@ -1190,11 +1191,16 @@ fn clip_center_pieces_with_phase(
                     }
                     return out;
                 }
-                if phi_end > 0.0 && phi_end <= phase_tol {
+                if dash_off > 0.0 && (phi_end <= phase_tol || phi_end >= dash_period - phase_tol) {
+                    let overshoot = if phi_end <= phase_tol {
+                        phi_end
+                    } else {
+                        phi_end - dash_period
+                    };
                     let last_idx = runs.len() - 1;
                     let last_len = path_arclen(&runs[last_idx].path);
                     let split_eps = (last_len * 1e-14).max(f64::MIN_POSITIVE);
-                    let body_end = last_len - phi_end - 0.5 * dash_off;
+                    let body_end = last_len - overshoot - 0.5 * dash_off;
                     if body_end > split_eps {
                         let (trimmed, _) =
                             split_bezpath_at_arclen(&runs[last_idx].path, body_end, split_eps);

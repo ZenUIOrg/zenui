@@ -6223,3 +6223,279 @@ fn s03_r11_srgb_missing_offtile_lut_tiny_conic_border_join_collinear_and_anchore
         "AnchoredTileRep at -33554432px must preserve crisp 2px red / 2px blue stripes (r={atr_r}, b={atr_b})"
     );
 }
+
+#[test]
+fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn R12GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 660px; height: 320px; display: flex; flex-direction: column; gap: 8px; padding: 8px; background-color: #ffffff">
+                <view style="display: flex; flex-direction: row; gap: 8px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="LeadingPadLut"
+                        style="width: 200px; height: 40px; background-image: linear-gradient(to right, #ff0000 50%, #0000ff 50.01%, #00ff00 100%); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="TallRepeatLinWrap"
+                        style="width: 200px; height: 60px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view
+                            style="width: 200px; height: 100000px; background-image: linear-gradient(to bottom, #ff0000 0px, #ff0000 20px, #ffffff 20px, #ffffff 100%)"
+                        />
+                    </view>
+                    <view
+                        aria:label="TallRepeatRadWrap"
+                        style="width: 200px; height: 60px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view
+                            style="width: 200px; height: 100000px; background-image: radial-gradient(circle 50000px at 100px 30px, #ff0000 10px, #0000ff 10px, #00ff00 100%)"
+                        />
+                    </view>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="OffCenterConicBand"
+                        style="width: 200px; height: 200px; background-image: conic-gradient(at -50000px 100px, #ff0000 0deg, #ff0000 89.95deg, #0000ff 89.95deg, #0000ff 89.98deg, #00ff00 89.98deg, #00ff00 360deg); background-repeat: no-repeat"
+                    />
+                    <view style="display: flex; flex-direction: column; gap: 8px; background-color: #ffffff">
+                        <view
+                            aria:label="BigTileSiblingRepLin"
+                            style="width: 200px; height: 40px; background-image: repeating-linear-gradient(to right, #ff0000 0px, #0000ff 2px); background-size: 20000000px 40px; background-position: 100px 0px; background-repeat: repeat"
+                        />
+                        <view
+                            aria:label="FarCenterRadialSmooth8px"
+                            style="width: 120px; height: 20px; background-image: radial-gradient(circle 3px at -28193828px 50%, #ff0000 28203328px, #0000ff 28203336px); background-size: 19000px 20px; background-repeat: repeat-y; background-position: -9440px 0px"
+                        />
+                        <view
+                            aria:label="FarCenterRadial3px"
+                            style="width: 100px; height: 40px; background-image: radial-gradient(circle 100px at -33554400px 20px, #ff0000 33554410px, #0000ff 33554413px); background-repeat: no-repeat"
+                        />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R12GpuShowcase /> })
+        .expect("mount r12");
+    let snap = app.presentation().expect("r12 snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(660.0, 320.0, 1.0).expect("vp r12"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc r12");
+    let px = render(&context, &sc, format, 660, 320);
+
+    // 1. Item 1: LeadingPadLut preserves pure red across x < 100 (no LUT[0] overwrite by blue).
+    let lpl = sc
+        .node(snap.find_label("LeadingPadLut").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_lpl_lead = px.at((lpl.x + 20.0) as u32, (lpl.y + 20.0) as u32);
+    assert!(
+        p_lpl_lead[2] > 245 && p_lpl_lead[1] < 10 && p_lpl_lead[0] < 10,
+        "LeadingPadLut leading pad must stay pure red, got {p_lpl_lead:?}"
+    );
+    let p_lpl_blue = px.at((lpl.x + 104.0) as u32, (lpl.y + 20.0) as u32);
+    assert!(
+        p_lpl_blue[0] > 200 && p_lpl_blue[2] < 20,
+        "LeadingPadLut past 50.01% must be blue-dominant, got {p_lpl_blue:?}"
+    );
+    let p_lpl_green = px.at((lpl.x + 196.0) as u32, (lpl.y + 20.0) as u32);
+    assert!(
+        p_lpl_green[1] > 230 && p_lpl_green[2] < 20,
+        "LeadingPadLut near 100% must be green, got {p_lpl_green:?}"
+    );
+
+    // 2. Item 2A: TallRepeatLin (100000px default-repeat) preserves 20px red header band.
+    let trl = sc
+        .node(snap.find_label("TallRepeatLinWrap").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_trl_top = px.at((trl.x + 100.0) as u32, (trl.y + 10.0) as u32);
+    let p_trl_bot = px.at((trl.x + 100.0) as u32, (trl.y + 30.0) as u32);
+    assert!(
+        p_trl_top[2] > 245 && p_trl_top[1] < 10 && p_trl_top[0] < 10,
+        "TallRepeatLin top 20px must be pure red, got {p_trl_top:?}"
+    );
+    assert!(
+        p_trl_bot[2] > 245 && p_trl_bot[1] > 245 && p_trl_bot[0] > 245,
+        "TallRepeatLin below 20px must be pure white, got {p_trl_bot:?}"
+    );
+
+    // 3. Item 2B: TallRepeatRad (100000px default-repeat) preserves 10px red center disk.
+    let trr = sc
+        .node(snap.find_label("TallRepeatRadWrap").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_trr_center = px.at((trr.x + 100.0) as u32, (trr.y + 30.0) as u32);
+    let p_trr_ring = px.at((trr.x + 125.0) as u32, (trr.y + 30.0) as u32);
+    assert!(
+        p_trr_center[2] > 245 && p_trr_center[0] < 10,
+        "TallRepeatRad 10px center disk must be pure red, got {p_trr_center:?}"
+    );
+    assert!(
+        p_trr_ring[0] > 200 && p_trr_ring[2] < 20,
+        "TallRepeatRad outside 10px must be blue-dominant, got {p_trr_ring:?}"
+    );
+
+    // 4. Item 2C: OffCenterConicBand preserves 0.03deg blue band around y=65.
+    let ocb = sc
+        .node(snap.find_label("OffCenterConicBand").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_ocb_top = px.at((ocb.x + 100.0) as u32, (ocb.y + 30.0) as u32);
+    let p_ocb_band = px.at((ocb.x + 100.0) as u32, (ocb.y + 65.0) as u32);
+    let p_ocb_bot = px.at((ocb.x + 100.0) as u32, (ocb.y + 140.0) as u32);
+    assert!(
+        p_ocb_top[2] > 245 && p_ocb_top[0] < 10,
+        "OffCenterConicBand top must be red, got {p_ocb_top:?}"
+    );
+    assert!(
+        p_ocb_band[0] > 245 && p_ocb_band[2] < 10 && p_ocb_band[1] < 10,
+        "OffCenterConicBand 89.95..89.98deg band must be pure blue, got {p_ocb_band:?}"
+    );
+    assert!(
+        p_ocb_bot[1] > 245 && p_ocb_bot[2] < 10,
+        "OffCenterConicBand bottom must be green, got {p_ocb_bot:?}"
+    );
+
+    // 5. Item 4: BigTileSiblingRepLin preserves crisp 2px alternating stripes on BOTH Tile -1 (x<100) and Tile 0 (x>100).
+    // Pixel centers x=k+0.5 sample t=0.25 (r~191, b~64) and t=0.75 (r~64, b~191).
+    let bts = sc
+        .node(snap.find_label("BigTileSiblingRepLin").unwrap().id())
+        .unwrap()
+        .rect();
+    for (side, range) in [
+        ("left sibling tile", 10u32..90),
+        ("right primary tile", 110..190),
+    ] {
+        let (mut max_r, mut min_r, mut max_b, mut min_b) = (0u8, 255u8, 0u8, 255u8);
+        for dx in range {
+            let p = px.at(bts.x as u32 + dx, (bts.y + 20.0) as u32);
+            max_r = max_r.max(p[2]);
+            min_r = min_r.min(p[2]);
+            max_b = max_b.max(p[0]);
+            min_b = min_b.min(p[0]);
+        }
+        assert!(
+            max_r >= 180 && min_r <= 75 && max_b >= 180 && min_b <= 75,
+            "BigTileSiblingRepLin {side} must alternate t=0.25/0.75 red & blue (r={min_r}..{max_r}, b={min_b}..{max_b})"
+        );
+    }
+
+    // 6. Item 6A (Ultra Fast #1 exact repro): FarCenterRadialSmooth8px renders smooth 8px blend (no 5-band f32 quantization).
+    let fcr8 = sc
+        .node(snap.find_label("FarCenterRadialSmooth8px").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_f8_l = px.at((fcr8.x + 50.0) as u32, (fcr8.y + 10.0) as u32);
+    let p_f8_r = px.at((fcr8.x + 75.0) as u32, (fcr8.y + 10.0) as u32);
+    assert!(
+        p_f8_l[2] > 245 && p_f8_l[0] < 10,
+        "left must be red, got {p_f8_l:?}"
+    );
+    assert!(
+        p_f8_r[0] > 245 && p_f8_r[2] < 10,
+        "right must be blue, got {p_f8_r:?}"
+    );
+    let mut prev_r = 255u8;
+    for step in 0..8u32 {
+        let p = px.at(fcr8.x as u32 + 60 + step, (fcr8.y + 10.0) as u32);
+        let t_exp = (f64::from(step) + 0.5) / 8.0;
+        let exp_r = ((1.0 - t_exp) * 255.0).round() as u8;
+        let exp_b = (t_exp * 255.0).round() as u8;
+        assert!(
+            p[2].abs_diff(exp_r) <= 12 && p[0].abs_diff(exp_b) <= 12 && p[2] <= prev_r,
+            "FarCenterRadialSmooth8px pixel x={} must follow smooth linear blend (exp r={exp_r} b={exp_b}), got {p:?}",
+            60 + step
+        );
+        prev_r = p[2];
+    }
+
+    // 7. Item 6A (Step 5 #1 sibling): FarCenterRadial3px preserves crisp 3px transition at r=33.55M (not Solid).
+    let fcr3 = sc
+        .node(snap.find_label("FarCenterRadial3px").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_f3_l = px.at((fcr3.x + 4.0) as u32, (fcr3.y + 20.0) as u32);
+    let p_f3_r = px.at((fcr3.x + 20.0) as u32, (fcr3.y + 20.0) as u32);
+    assert!(
+        p_f3_l[2] > 245 && p_f3_l[0] < 10 && p_f3_r[0] > 245 && p_f3_r[2] < 10,
+        "FarCenterRadial3px must transition red->blue at x=10..13, got left={p_f3_l:?} right={p_f3_r:?}"
+    );
+
+    // 8. Item 3: Phase-accurate adaptive TinyConic on 800x800 viewport over green backdrop (zero quad-seam cracks!).
+    #[component]
+    fn R12TinyConicScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 800px; height: 800px; overflow: hidden; background-color: #00ff00">
+                <view
+                    style="width: 1600px; height: 1600px; background-image: repeating-conic-gradient(at -715797.5px 400px, #ff0000 0.0011%, #0000ff 0.004deg); background-repeat: no-repeat"
+                />
+            </view>
+        }
+    }
+    let mut app_tc = Runtime::new();
+    app_tc
+        .mount(|| view! { <R12TinyConicScene /> })
+        .expect("mount r12 tc");
+    let snap_tc = app_tc.presentation().expect("r12 tc snap");
+    let mut cache_tc = SceneCache::new();
+    let sc_tc = Scene::build_cached(
+        &snap_tc,
+        Viewport::new(800.0, 800.0, 1.0).expect("vp tc"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache_tc,
+    )
+    .expect("sc tc");
+    let px_tc = render(&context, &sc_tc, format, 800, 800);
+
+    let first_t = 0.000011_f64;
+    let span = (0.004_f64 / 360.0) - first_t;
+    // x >= 400 is strictly above the 0.5px Nyquist radius (r >= 716_197.5): verify exact analytical phase
+    // at 4 interior-ramp points (avoiding the frac=0.9999997 wrap discontinuity at (400.5, 400.5))!
+    for (sx, sy) in [(760u32, 650u32), (600, 760), (760, 760), (760, 40)] {
+        let dx = (f64::from(sx) + 0.5) - (-715_797.5);
+        let dy = (f64::from(sy) + 0.5) - 400.0;
+        let t_ang = dx.atan2(-dy).to_degrees().rem_euclid(360.0) / 360.0;
+        let frac = (t_ang - first_t).rem_euclid(span) / span;
+        let exp_r = ((1.0 - frac) * 255.0).round() as u8;
+        let exp_b = (frac * 255.0).round() as u8;
+        let p = px_tc.at(sx, sy);
+        assert!(
+            p[2].abs_diff(exp_r) <= 12 && p[0].abs_diff(exp_b) <= 12 && p[1] < 5,
+            "TinyConicPhaseAccurate at ({sx},{sy}) exp (r={exp_r}, g=0, b={exp_b}), got {p:?}"
+        );
+    }
+    // x = 40 is below 0.5px Nyquist radius (period = 0.49975px < 0.5px): folds cleanly to 50/50 purple average.
+    let p_sub = px_tc.at(40, 760);
+    assert!(
+        p_sub[2].abs_diff(128) <= 8 && p_sub[0].abs_diff(128) <= 8 && p_sub[1] < 5,
+        "TinyConicPhaseAccurate sub-Nyquist cell (40,760) must fold to 50/50 purple, got {p_sub:?}"
+    );
+    // Verify zero green backdrop AA hairline cracks along all 100px quad boundaries.
+    for b in [100u32, 200, 300, 400, 500, 600, 700] {
+        for off in [b - 1, b] {
+            for sample in (25u32..775).step_by(50) {
+                let pv = px_tc.at(off, sample);
+                let ph = px_tc.at(sample, off);
+                assert!(
+                    pv[1] < 5 && ph[1] < 5,
+                    "quad boundary seam leaked green backdrop at b={b}, sample={sample}: pv={pv:?} ph={ph:?}"
+                );
+            }
+        }
+    }
+}

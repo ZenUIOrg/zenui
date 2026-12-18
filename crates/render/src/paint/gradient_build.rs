@@ -10,11 +10,10 @@
 
 use std::f64::consts::PI;
 
-use vello_gpu::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Srgb};
+use vello_gpu::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
 use vello_gpu::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
 use vello_gpu::peniko::{
-    ColorStop, ColorStops, Extend, Gradient, GradientKind, RadialGradientPosition,
-    SweepGradientPosition,
+    ColorStops, Extend, Gradient, GradientKind, RadialGradientPosition, SweepGradientPosition,
 };
 use zenui_style::cascade::{
     BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer, GradientColorInterpolation,
@@ -22,11 +21,12 @@ use zenui_style::cascade::{
 };
 
 use super::PaintScale;
+use super::gradient::resolve_lp_f64;
 use super::gradient_avg::{
     average_1d_interval, average_conic_tile_2d, average_linear_tile_2d, average_radial_tile_2d,
 };
 use super::gradient_project::{
-    build_minor_averaged_1d_gradient, project_conic_1d, project_radial_1d,
+    project_conic_1d, project_diagonal_linear_averaged, project_radial_1d,
     single_axis_subpixel_mode,
 };
 #[cfg(test)]
@@ -38,6 +38,8 @@ use super::gradient_stops::{
 
 /// 亚像素单轴投影与重复周期 Nyquist 阈值（物理像素）。
 pub(super) const SUBPIXEL_REPEAT_THRESHOLD: f64 = 0.5;
+/// 微小角跨度重复圆锥单平面切向线性化允许的最大相位误差（周期数，`<= 2.5/255` 色差）。
+pub(super) const TINY_CONIC_MAX_PHASE_ERR: f64 = 0.01;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LinearAxis {
@@ -61,9 +63,10 @@ pub(super) enum BuiltGradient {
         paint_transform: Affine,
         linear_fast: Option<LinearFastPath>,
         avg_color: Option<AlphaColor<Srgb>>,
-        /// 微小角跨度重复圆锥按可见交集切线线性化时，多瓦片场景须逐瓦片按各自中心重算切向。
-        per_tile_conic_linear: bool,
     },
+    /// 微小角跨度重复圆锥（`angle_span_f32 <= 1.1e-6`）在可见区或兄弟瓦片上存在显著扇区曲率，
+    /// 由绘制阶段按严格相位误差上界自适应细分切向线性化。
+    TinyConic,
 }
 
 /// 构造线性渐变并在段长极小（`< 1e-2`）、极大（`> 1e30`）或起点远离原点（`> 1e4 * len`）时
@@ -97,122 +100,135 @@ pub(super) fn make_rescaled_linear(
     (grad, paint_transform)
 }
 
-enum ClampedRange {
+enum ClampedStops {
     Solid(AlphaColor<Srgb>),
-    Span {
-        lo: f64,
-        hi: f64,
-        preserve_left: bool,
-        preserve_right: bool,
-    },
+    Range(ColorStops, f64, f64, ColorSpaceTag, HueDirection),
 }
 
-/// 将非重复渐变色标范围夹紧到瓦片/可见区可达参数域 `[dom_lo, dom_hi]`，
-/// 消除域外超远色标压垮 4096 纹素 LUT，同时为紧贴域内首末硬切/退化提示预留 `1/256` 外延保护纹素。
-fn clamp_non_repeating_range(
+/// 将非重复渐变色标范围夹紧到瓦片/可见区可达参数域 `[dom_lo, dom_hi]` 并直接物化色标列表，
+/// 消除域外超远色标压垮 4096 纹素 LUT，同时无条件为域内真实外延首末色标预留 `1/256` 保护槽。
+fn clamp_and_materialize_non_repeating(
     entries: &[ResolvedEntry],
     dom_lo: f64,
     dom_hi: f64,
     cs: ColorSpaceTag,
+    hue: HueDirection,
     allow_below_zero: bool,
     min_span: f64,
-) -> ClampedRange {
+) -> ClampedStops {
     let first_t = entries[0].pos;
     let last_t = entries[entries.len() - 1].pos;
     if last_t <= dom_lo {
-        return ClampedRange::Solid(
+        return ClampedStops::Solid(
             resolve_edge_pad_color(entries, false, cs).to_alpha_color::<Srgb>(),
         );
     }
     if first_t >= dom_hi {
-        return ClampedRange::Solid(
+        return ClampedStops::Solid(
             resolve_edge_pad_color(entries, true, cs).to_alpha_color::<Srgb>(),
         );
     }
     let dom_span = (dom_hi - dom_lo).max(0.0);
     let lo_raw = first_t.max(dom_lo);
     let hi_raw = last_t.min(dom_hi);
-    if hi_raw - lo_raw <= (dom_span * 1e-12).max(min_span) {
-        let mid = 0.5 * (lo_raw + hi_raw);
-        let half = (mid - dom_lo).min(dom_hi - mid).max(0.5 * min_span);
-        let (lo, hi) = if half <= dom_span * 1e-12 || half >= 0.5 * dom_span {
-            if dom_span >= min_span {
-                (dom_lo, dom_hi)
-            } else {
-                let lo_c = if allow_below_zero {
-                    mid - 0.5 * min_span
+    let (lo, hi, preserve_left, preserve_right) =
+        if hi_raw - lo_raw <= (dom_span * 1e-12).max(min_span) {
+            let mid = 0.5 * (lo_raw + hi_raw);
+            let half = (mid - dom_lo).min(dom_hi - mid).max(0.5 * min_span);
+            let (lo, hi) = if half <= dom_span * 1e-12 || half >= 0.5 * dom_span {
+                if dom_span >= min_span {
+                    (dom_lo, dom_hi)
                 } else {
-                    (mid - 0.5 * min_span).max(0.0)
-                };
-                (lo_c, lo_c + min_span)
-            }
-        } else {
-            let lo_c = mid - half;
-            if !allow_below_zero && lo_c < 0.0 {
-                (0.0, (2.0 * mid).max(min_span))
+                    let lo_c = if allow_below_zero {
+                        mid - 0.5 * min_span
+                    } else {
+                        (mid - 0.5 * min_span).max(0.0)
+                    };
+                    (lo_c, lo_c + min_span)
+                }
             } else {
-                (lo_c, mid + half)
-            }
+                let lo_c = mid - half;
+                if !allow_below_zero && lo_c < 0.0 {
+                    (0.0, (2.0 * mid).max(min_span))
+                } else {
+                    (lo_c, mid + half)
+                }
+            };
+            (lo, hi, true, true)
+        } else {
+            let preserve_left = first_t > dom_lo + dom_span * 1e-12;
+            let preserve_right = last_t < dom_hi - dom_span * 1e-12;
+            let span = hi_raw - lo_raw;
+            // 无条件为域内真实外延首末色标预留 `1/256` 保护槽，确保 `vello_common` 任意 LUT 尺寸（>= 512）
+            // 下 `lut[0]` 与 `lut[n - 1]` 永不被窄首段、陡峭过渡提示或极坐标细分覆盖。
+            let pad_denom = if preserve_left && preserve_right {
+                254.0
+            } else {
+                255.0
+            };
+            let lo = if preserve_left {
+                let l = lo_raw - span / pad_denom;
+                if allow_below_zero { l } else { l.max(0.0) }
+            } else {
+                lo_raw
+            };
+            let hi = if preserve_right {
+                hi_raw + span / pad_denom
+            } else {
+                hi_raw
+            };
+            (lo, hi, preserve_left, preserve_right)
         };
-        return ClampedRange::Span {
-            lo,
-            hi,
-            preserve_left: true,
-            preserve_right: true,
-        };
-    }
-    let preserve_left = first_t > dom_lo + dom_span * 1e-12;
-    let preserve_right = last_t < dom_hi - dom_span * 1e-12;
-    let span = hi_raw - lo_raw;
-    let leading_hazard = preserve_left && entries.len() >= 2 && {
-        let s = entries[1].pos - first_t;
-        s <= span * 1e-5
-            || entries[1]
-                .hint_before
-                .is_some_and(|ha| s > 0.0 && ((ha - first_t) / s).clamp(0.0, 1.0) <= 1e-4)
-    };
-    let trailing_hazard = preserve_right && entries.len() >= 2 && {
-        let prev = entries[entries.len() - 2];
-        let s = last_t - prev.pos;
-        s <= span * 1e-5
-            || entries[entries.len() - 1]
-                .hint_before
-                .is_some_and(|ha| s > 0.0 && ((ha - prev.pos) / s).clamp(0.0, 1.0) >= 1.0 - 1e-4)
-    };
-    let pad_denom = if leading_hazard && trailing_hazard {
-        254.0
-    } else {
-        255.0
-    };
-    let lo = if leading_hazard {
-        let l = lo_raw - span / pad_denom;
-        if allow_below_zero { l } else { l.max(0.0) }
-    } else {
-        lo_raw
-    };
-    let hi = if trailing_hazard {
-        hi_raw + span / pad_denom
-    } else {
-        hi_raw
-    };
-    ClampedRange::Span {
-        lo,
-        hi,
-        preserve_left,
-        preserve_right,
-    }
+    let (stops, g_cs, g_hue) =
+        materialize_stops_for_range(entries, lo, hi, cs, hue, preserve_left, preserve_right);
+    ClampedStops::Range(stops, lo, hi, g_cs, g_hue)
 }
 
-fn non_repeating_eval_rect(
+/// 逐轴判断 `primary_tile` 是否在可见裁剪区 `v` 内唯一生效（不出现其他兄弟瓦片）。
+///
+/// `Space` 在 `n >= 2` 时按 `origin_rect` 均匀锚定而非 `primary_tile`，故严格排除。
+fn single_visible_tile_axes(
+    tile: KurboRect,
+    repeat: BackgroundRepeatLayer,
+    v: KurboRect,
+) -> (bool, bool) {
+    if v.width() <= 0.0 || v.height() <= 0.0 {
+        return (false, false);
+    }
+    let can_clip = |t0: f64, t1: f64, v0: f64, v1: f64, axis: BackgroundRepeatAxis| {
+        axis == BackgroundRepeatAxis::NoRepeat
+            || (matches!(
+                axis,
+                BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
+            ) && t0 <= v0
+                && t1 >= v1)
+    };
+    (
+        can_clip(tile.x0, tile.x1, v.x0, v.x1, repeat.x),
+        can_clip(tile.y0, tile.y1, v.y0, v.y1, repeat.y),
+    )
+}
+
+/// 逐轴收紧有效求值矩形至 `primary_tile ∩ visible_local_clip`，在默认 `repeat` 超大盒下仍能消除
+/// 不可见区拉伸导致的 LUT 精度塌缩与远心 `f32` 相消。
+fn visible_tile_eval_rect(
     tile: KurboRect,
     repeat: BackgroundRepeatLayer,
     visible_local_clip: Option<KurboRect>,
 ) -> KurboRect {
-    if repeat.x == BackgroundRepeatAxis::NoRepeat && repeat.y == BackgroundRepeatAxis::NoRepeat {
-        visible_local_clip
-            .map(|v| tile.intersect(v))
-            .filter(|r| r.width() > 0.0 && r.height() > 0.0)
-            .unwrap_or(tile)
+    let Some(v) = visible_local_clip else {
+        return tile;
+    };
+    let (cx, cy) = single_visible_tile_axes(tile, repeat, v);
+    if !cx && !cy {
+        return tile;
+    }
+    let rx0 = if cx { tile.x0.max(v.x0) } else { tile.x0 };
+    let rx1 = if cx { tile.x1.min(v.x1) } else { tile.x1 };
+    let ry0 = if cy { tile.y0.max(v.y0) } else { tile.y0 };
+    let ry1 = if cy { tile.y1.min(v.y1) } else { tile.y1 };
+    if rx1 > rx0 && ry1 > ry0 {
+        KurboRect::new(rx0, ry0, rx1, ry1)
     } else {
         tile
     }
@@ -407,8 +423,8 @@ pub(super) fn compute_tile_average(
             interpolation,
             stops,
         } => {
-            let cx = tile.x0 + f64::from(center.x.resolve_px(w as f32));
-            let cy = tile.y0 + f64::from(center.y.resolve_px(h as f32));
+            let cx = tile.x0 + resolve_lp_f64(center.x, w);
+            let cy = tile.y0 + resolve_lp_f64(center.y, h);
             let cs = map_color_space(interpolation.color_space);
             let hue = map_hue_direction(interpolation.hue_direction);
             let Some(entries) = resolve_author_entries(stops, 1.0, true, opacity) else {
@@ -466,8 +482,8 @@ fn resolve_radial_geom(
 ) -> (f64, f64, f64, f64) {
     let w = tile.width();
     let h = tile.height();
-    let cx = tile.x0 + f64::from(center.x.resolve_px(w as f32));
-    let cy = tile.y0 + f64::from(center.y.resolve_px(h as f32));
+    let cx = tile.x0 + resolve_lp_f64(center.x, w);
+    let cy = tile.y0 + resolve_lp_f64(center.y, h);
     let dx_min = (cx - tile.x0).abs().min((tile.x1 - cx).abs());
     let dx_max = (cx - tile.x0).abs().max((tile.x1 - cx).abs());
     let dy_min = (cy - tile.y0).abs().min((tile.y1 - cy).abs());
@@ -475,12 +491,12 @@ fn resolve_radial_geom(
 
     let (rx, ry) = match size {
         RadialSize::CircleRadius(r) => {
-            let v = f64::from(r.to_f32_px()).max(0.0);
+            let v = r.to_f64_px().max(0.0);
             (v, v)
         }
         RadialSize::EllipseRadii(rx_lp, ry_lp) => (
-            f64::from(rx_lp.resolve_px(w as f32)).max(0.0),
-            f64::from(ry_lp.resolve_px(h as f32)).max(0.0),
+            resolve_lp_f64(rx_lp, w).max(0.0),
+            resolve_lp_f64(ry_lp, h).max(0.0),
         ),
         RadialSize::Extent(extent) => match shape {
             RadialShape::Circle => {
@@ -511,7 +527,7 @@ fn resolve_radial_geom(
 fn project_diagonal_linear(
     tile: KurboRect,
     project_along_x: bool,
-    seamless_major: bool,
+    repeat: BackgroundRepeatLayer,
     entries: &[ResolvedEntry],
     repeating: bool,
     dx: f64,
@@ -529,13 +545,17 @@ fn project_diagonal_linear(
     let span = last_t - first_t;
     let cx = (tile.x0 + tile.x1) * 0.5;
     let cy = (tile.y0 + tile.y1) * 0.5;
-    let (center_major, major0, major1, major_len, minor_len, d_major, d_minor, axis, major_scale) =
+    let major_repeat = if project_along_x { repeat.x } else { repeat.y };
+    let seamless_major = matches!(
+        major_repeat,
+        BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
+    );
+    let (center_major, major0, major1, minor_len, d_major, d_minor, axis, major_scale) =
         if project_along_x {
             (
                 cx,
                 tile.x0,
                 tile.x1,
-                w,
                 h,
                 dx,
                 dy,
@@ -547,7 +567,6 @@ fn project_diagonal_linear(
                 cy,
                 tile.y0,
                 tile.y1,
-                h,
                 w,
                 dy,
                 dx,
@@ -579,169 +598,19 @@ fn project_diagonal_linear(
     };
 
     if !minor_negligible {
-        if repeating {
-            let period_log_major = if s.abs() > 0.0 {
-                (span / s).abs()
-            } else {
-                f64::INFINITY
-            };
-            let period_phys_major = period_log_major * major_scale;
-            if !period_phys_major.is_finite() || period_phys_major < SUBPIXEL_REPEAT_THRESHOLD {
-                return BuiltGradient::Solid(average_linear_tile_2d(
-                    entries, true, w, h, dx, dy, axis_len, cs, hue,
-                ));
-            }
-            // 主轴内含多个周期时，仅在单个周期 `[first_t, last_t]` 上卷积并构造 `Extend::Repeat` 线性渐变。
-            if period_log_major < major_len && dt_minor < span * 1e6 {
-                let mut t_seeds = Vec::with_capacity(entries.len() * 4 + 66);
-                t_seeds.push(0.0_f64);
-                t_seeds.push(1.0_f64);
-                for &pt in &unique_period_positions(entries, first_t, last_t) {
-                    for off in [-0.5 * dt_minor, 0.5 * dt_minor] {
-                        let frac = ((pt + off - first_t) / span).rem_euclid(1.0);
-                        if frac > 1e-12 && frac < 1.0 - 1e-12 {
-                            t_seeds.push(frac);
-                        }
-                    }
-                }
-                for k in 1..64 {
-                    t_seeds.push(k as f64 / 64.0);
-                }
-                t_seeds.sort_by(|a, b| a.total_cmp(b));
-                let mut fracs: Vec<f64> = Vec::with_capacity(t_seeds.len());
-                for f in t_seeds {
-                    if fracs.last().is_none_or(|&p| (f - p).abs() > 1e-12) {
-                        fracs.push(f);
-                    }
-                }
-                if fracs.last().copied().unwrap_or(0.0) < 1.0 {
-                    fracs.push(1.0);
-                }
-                let mut stops: Vec<ColorStop> = Vec::with_capacity(fracs.len());
-                for f in fracs {
-                    let t_c = first_t + f * span;
-                    let c = average_1d_interval(
-                        entries,
-                        true,
-                        t_c - 0.5 * dt_minor,
-                        t_c + 0.5 * dt_minor,
-                        cs,
-                        hue,
-                    );
-                    let offset = f as f32;
-                    let dc = DynamicColor::from_alpha_color(c);
-                    if !stops
-                        .last()
-                        .is_some_and(|prev| prev.offset == offset && prev.color == dc)
-                    {
-                        stops.push(ColorStop { offset, color: dc });
-                    }
-                }
-                let first_c = stops[0].color;
-                if stops.iter().all(|st| st.color == first_c) {
-                    return BuiltGradient::Solid(first_c.to_alpha_color::<Srgb>());
-                }
-                let (dir_x, dir_y) = if project_along_x {
-                    (d_major.signum(), 0.0)
-                } else {
-                    (0.0, d_major.signum())
-                };
-                let axis_len_major = axis_len / d_major.abs();
-                let (p0, p1) = anchor_repeating_linear_segment(
-                    tile,
-                    cx,
-                    cy,
-                    dir_x,
-                    dir_y,
-                    axis_len_major,
-                    first_t,
-                    period_log_major,
-                    visible_local_clip,
-                );
-                let (grad, paint_transform) = make_rescaled_linear(
-                    p0,
-                    p1,
-                    ColorStops::from(stops.as_slice()),
-                    Extend::Repeat,
-                    ColorSpaceTag::Srgb,
-                    HueDirection::Shorter,
-                );
-                return BuiltGradient::Gradient {
-                    gradient: Box::new(grad),
-                    paint_transform,
-                    linear_fast: Some(LinearFastPath {
-                        axis,
-                        tile_repeat_gradient: None,
-                    }),
-                    avg_color: None,
-                    per_tile_conic_linear: false,
-                };
-            }
-        }
-
-        // 通用非重复或大周期重复：在 `u ∈ [0, 1]` 上按次轴盒滤波 `t(u) ± 0.5 * dt_minor` 卷积。
-        let t_at_u = |u: f64| 0.5 + (major0 + u * major_len - center_major) * s;
-        let mut seed_knots = Vec::new();
-        if s.abs() > 0.0 {
-            let mut push_t = |t_target: f64| {
-                if seed_knots.len() >= 192 {
-                    return;
-                }
-                for off in [-0.5 * dt_minor, 0.5 * dt_minor] {
-                    let coord = center_major + (t_target + off - 0.5) / s;
-                    let u = (coord - major0) / major_len;
-                    if u.is_finite() && u > 1e-12 && u < 1.0 - 1e-12 {
-                        seed_knots.push(u);
-                    }
-                }
-            };
-            if !repeating {
-                for e in entries {
-                    push_t(e.pos);
-                }
-            } else {
-                let t0 = t_at_u(0.0);
-                let t1 = t_at_u(1.0);
-                let t_lo = t0.min(t1) - 0.5 * dt_minor;
-                let t_hi = t0.max(t1) + 0.5 * dt_minor;
-                let k_lo_f = ((t_lo - last_t) / span).ceil();
-                let k_hi_f = ((t_hi - first_t) / span).floor();
-                if k_lo_f.is_finite()
-                    && k_hi_f.is_finite()
-                    && k_lo_f.abs() < 1e15
-                    && k_hi_f.abs() < 1e15
-                    && k_hi_f >= k_lo_f
-                {
-                    let pts = unique_period_positions(entries, first_t, last_t);
-                    let k_lo = k_lo_f as i64;
-                    let count = (k_hi_f as i64).saturating_sub(k_lo).min(32);
-                    for step in 0..=count {
-                        let sh = ((k_lo + step) as f64) * span;
-                        for &pt in &pts {
-                            push_t(pt + sh);
-                        }
-                    }
-                }
-            }
-        }
-        return build_minor_averaged_1d_gradient(
+        return project_diagonal_linear_averaged(
             tile,
             project_along_x,
             seamless_major,
-            &seed_knots,
-            64,
-            None,
-            |u, _| {
-                let tc = t_at_u(u);
-                average_1d_interval(
-                    entries,
-                    repeating,
-                    tc - 0.5 * dt_minor,
-                    tc + 0.5 * dt_minor,
-                    cs,
-                    hue,
-                )
-            },
+            entries,
+            repeating,
+            dx,
+            dy,
+            axis_len,
+            cs,
+            hue,
+            paint_scale,
+            visible_local_clip,
         );
     }
 
@@ -791,22 +660,23 @@ fn project_diagonal_linear(
                 tile_repeat_gradient: None,
             }),
             avg_color: None,
-            per_tile_conic_linear: false,
         };
     }
 
-    let (lo, hi, preserve_left, preserve_right) =
-        match clamp_non_repeating_range(entries, t_lo, t_hi, cs, true, 0.0) {
-            ClampedRange::Solid(c) => return BuiltGradient::Solid(c),
-            ClampedRange::Span {
-                lo,
-                hi,
-                preserve_left,
-                preserve_right,
-            } => (lo, hi, preserve_left, preserve_right),
+    let eval_rect = visible_tile_eval_rect(tile, repeat, visible_local_clip);
+    let (eval_m0, eval_m1) = if project_along_x {
+        (eval_rect.x0, eval_rect.x1)
+    } else {
+        (eval_rect.y0, eval_rect.y1)
+    };
+    let et0 = 0.5 + (eval_m0 - center_major) * s;
+    let et1 = 0.5 + (eval_m1 - center_major) * s;
+    let (dom_lo, dom_hi) = if et0 <= et1 { (et0, et1) } else { (et1, et0) };
+    let (norm_stops, lo, hi, g_cs, g_hue) =
+        match clamp_and_materialize_non_repeating(entries, dom_lo, dom_hi, cs, hue, true, 0.0) {
+            ClampedStops::Solid(c) => return BuiltGradient::Solid(c),
+            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => (stops, lo, hi, g_cs, g_hue),
         };
-    let (norm_stops, g_cs, g_hue) =
-        materialize_stops_for_range(entries, lo, hi, cs, hue, preserve_left, preserve_right);
     let (gradient, paint_transform) = make_rescaled_linear(
         pt_for(pos_at(lo)),
         pt_for(pos_at(hi)),
@@ -816,20 +686,32 @@ fn project_diagonal_linear(
         g_hue,
     );
 
-    let (rep_stops, r_cs, r_hue) =
-        materialize_stops_for_range(entries, t_lo, t_hi, cs, hue, false, false);
-    let (rep, rep_xf) =
-        make_rescaled_linear(rep_p0, rep_p1, rep_stops, Extend::Repeat, r_cs, r_hue);
+    let major_covered = visible_local_clip.is_some_and(|v| {
+        let (cx_ok, cy_ok) = single_visible_tile_axes(tile, repeat, v);
+        if project_along_x { cx_ok } else { cy_ok }
+    });
+    let tile_repeat_gradient = if seamless_major {
+        if major_covered {
+            Some(Box::new((gradient.clone(), paint_transform)))
+        } else {
+            let (rep_stops, r_cs, r_hue) =
+                materialize_stops_for_range(entries, t_lo, t_hi, cs, hue, false, false);
+            let (rep, rep_xf) =
+                make_rescaled_linear(rep_p0, rep_p1, rep_stops, Extend::Repeat, r_cs, r_hue);
+            Some(Box::new((rep, rep_xf)))
+        }
+    } else {
+        None
+    };
 
     BuiltGradient::Gradient {
         gradient: Box::new(gradient),
         paint_transform,
         linear_fast: Some(LinearFastPath {
             axis,
-            tile_repeat_gradient: Some(Box::new((rep, rep_xf))),
+            tile_repeat_gradient,
         }),
         avg_color: None,
-        per_tile_conic_linear: false,
     }
 }
 
@@ -880,13 +762,12 @@ fn build_linear(
 
     // 单轴亚像素无缝平铺的斜向线性渐变先交由 1D 投影按主轴周期与次轴卷积判定，避免被 2D Nyquist 提前误折。
     if axis.is_none()
-        && let Some((project_along_x, seamless_major)) =
-            single_axis_subpixel_mode(tile, repeat, paint_scale)
+        && let Some((project_along_x, _)) = single_axis_subpixel_mode(tile, repeat, paint_scale)
     {
         return Some(project_diagonal_linear(
             tile,
             project_along_x,
-            seamless_major,
+            repeat,
             &entries,
             repeating,
             dx,
@@ -919,7 +800,7 @@ fn build_linear(
             materialize_stops_for_range(&entries, first_t, last_t, cs, hue, false, false);
         (stops, first_t, last_t, Extend::Repeat, g_cs, g_hue)
     } else {
-        let eval_rect = non_repeating_eval_rect(tile, repeat, visible_local_clip);
+        let eval_rect = visible_tile_eval_rect(tile, repeat, visible_local_clip);
         let corner_t = |x: f64, y: f64| 0.5 + ((x - cx) * dx + (y - cy) * dy) / axis_len;
         let ts = [
             corner_t(eval_rect.x0, eval_rect.y0),
@@ -929,19 +810,12 @@ fn build_linear(
         ];
         let dom_lo = ts.into_iter().fold(f64::INFINITY, f64::min);
         let dom_hi = ts.into_iter().fold(f64::NEG_INFINITY, f64::max);
-        let (lo, hi, preserve_left, preserve_right) =
-            match clamp_non_repeating_range(&entries, dom_lo, dom_hi, cs, true, 0.0) {
-                ClampedRange::Solid(c) => return Some(BuiltGradient::Solid(c)),
-                ClampedRange::Span {
-                    lo,
-                    hi,
-                    preserve_left,
-                    preserve_right,
-                } => (lo, hi, preserve_left, preserve_right),
-            };
-        let (stops, g_cs, g_hue) =
-            materialize_stops_for_range(&entries, lo, hi, cs, hue, preserve_left, preserve_right);
-        (stops, lo, hi, Extend::Pad, g_cs, g_hue)
+        match clamp_and_materialize_non_repeating(&entries, dom_lo, dom_hi, cs, hue, true, 0.0) {
+            ClampedStops::Solid(c) => return Some(BuiltGradient::Solid(c)),
+            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
+                (stops, lo, hi, Extend::Pad, g_cs, g_hue)
+            }
+        }
     };
 
     let base_sx = cx - dx * axis_len * 0.5;
@@ -969,28 +843,51 @@ fn build_linear(
         make_rescaled_linear(start, end, norm_stops, extend, g_cs, g_hue);
 
     let linear_fast = axis.map(|axis| {
-        let tile_repeat_gradient = if !repeating {
-            let (rep_stops, r_cs, r_hue) =
-                materialize_stops_for_range(&entries, 0.0, 1.0, cs, hue, false, false);
-            let (unit_start, unit_end) = match axis {
-                LinearAxis::Horizontal => {
-                    if dx >= 0.0 {
+        let varying_repeat = match axis {
+            LinearAxis::Horizontal => repeat.x,
+            LinearAxis::Vertical => repeat.y,
+        };
+        let seamless_varying = matches!(
+            varying_repeat,
+            BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
+        );
+        let varying_covered = visible_local_clip.is_some_and(|v| {
+            let (cx_ok, cy_ok) = single_visible_tile_axes(tile, repeat, v);
+            match axis {
+                LinearAxis::Horizontal => cx_ok,
+                LinearAxis::Vertical => cy_ok,
+            }
+        });
+        let tile_repeat_gradient = if !repeating && seamless_varying {
+            if varying_covered {
+                Some(Box::new((gradient.clone(), paint_transform)))
+            } else {
+                let (rep_stops, r_cs, r_hue) =
+                    materialize_stops_for_range(&entries, 0.0, 1.0, cs, hue, false, false);
+                let (unit_start, unit_end) = match axis {
+                    LinearAxis::Horizontal if dx >= 0.0 => {
                         (KurboPoint::new(tile.x0, 0.0), KurboPoint::new(tile.x1, 0.0))
-                    } else {
+                    }
+                    LinearAxis::Horizontal => {
                         (KurboPoint::new(tile.x1, 0.0), KurboPoint::new(tile.x0, 0.0))
                     }
-                }
-                LinearAxis::Vertical => {
-                    if dy >= 0.0 {
+                    LinearAxis::Vertical if dy >= 0.0 => {
                         (KurboPoint::new(0.0, tile.y0), KurboPoint::new(0.0, tile.y1))
-                    } else {
+                    }
+                    LinearAxis::Vertical => {
                         (KurboPoint::new(0.0, tile.y1), KurboPoint::new(0.0, tile.y0))
                     }
-                }
-            };
-            let (rep, rep_xf) =
-                make_rescaled_linear(unit_start, unit_end, rep_stops, Extend::Repeat, r_cs, r_hue);
-            Some(Box::new((rep, rep_xf)))
+                };
+                let (rep, rep_xf) = make_rescaled_linear(
+                    unit_start,
+                    unit_end,
+                    rep_stops,
+                    Extend::Repeat,
+                    r_cs,
+                    r_hue,
+                );
+                Some(Box::new((rep, rep_xf)))
+            }
         } else {
             None
         };
@@ -1005,7 +902,6 @@ fn build_linear(
         paint_transform,
         linear_fast,
         avg_color,
-        per_tile_conic_linear: false,
     })
 }
 
@@ -1085,6 +981,7 @@ fn build_radial(
         && h * paint_scale.perp_scale_y() < SUBPIXEL_REPEAT_THRESHOLD)
         .then(|| average_radial_tile_2d(&entries, repeating, tile, cx, cy, rx, ry, cs, hue));
 
+    let eval_rect = visible_tile_eval_rect(tile, repeat, visible_local_clip);
     let (norm_stops, start_r, end_r, extend, g_cs, g_hue) = if repeating {
         let lo = first_t.rem_euclid(span);
         let hi = lo + span;
@@ -1092,49 +989,111 @@ fn build_radial(
             materialize_stops_for_range(&entries, first_t, last_t, cs, hue, false, false);
         (stops, lo, hi, Extend::Repeat, g_cs, g_hue)
     } else {
-        let eval_rect = non_repeating_eval_rect(tile, repeat, visible_local_clip);
         let u0 = (eval_rect.x0 - cx) / rx;
         let u1 = (eval_rect.x1 - cx) / rx;
         let v0 = (eval_rect.y0 - cy) / ry;
         let v1 = (eval_rect.y1 - cy) / ry;
-        let u_min = if (u0 <= 0.0 && u1 >= 0.0) || (u0 >= 0.0 && u1 <= 0.0) {
-            0.0
-        } else {
-            u0.abs().min(u1.abs())
+        let min_abs_crossing = |a: f64, b: f64| {
+            if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+                0.0
+            } else {
+                a.abs().min(b.abs())
+            }
         };
-        let v_min = if (v0 <= 0.0 && v1 >= 0.0) || (v0 >= 0.0 && v1 <= 0.0) {
-            0.0
-        } else {
-            v0.abs().min(v1.abs())
-        };
-        let dom_lo = u_min.hypot(v_min);
+        let dom_lo = min_abs_crossing(u0, u1).hypot(min_abs_crossing(v0, v1));
         let dom_hi = u0.abs().max(u1.abs()).hypot(v0.abs().max(v1.abs()));
-        let (lo, hi, preserve_left, preserve_right) =
-            match clamp_non_repeating_range(&entries, dom_lo, dom_hi, cs, false, 0.0) {
-                ClampedRange::Solid(c) => return Some(BuiltGradient::Solid(c)),
-                ClampedRange::Span {
-                    lo,
-                    hi,
-                    preserve_left,
-                    preserve_right,
-                } => (lo, hi, preserve_left, preserve_right),
-            };
-        let (stops, g_cs, g_hue) =
-            materialize_stops_for_range(&entries, lo, hi, cs, hue, preserve_left, preserve_right);
-        (stops, lo, hi, Extend::Pad, g_cs, g_hue)
+        match clamp_and_materialize_non_repeating(&entries, dom_lo, dom_hi, cs, hue, false, 0.0) {
+            ClampedStops::Solid(c) => return Some(BuiltGradient::Solid(c)),
+            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
+                (stops, lo, hi, Extend::Pad, g_cs, g_hue)
+            }
+        }
     };
 
-    let r_ref = rx.max(ry);
     let dr = end_r - start_r;
+    let ec = eval_rect.center();
+    let uc = (ec.x - cx) / rx;
+    let vc = (ec.y - cy) / ry;
+    let rc = uc.hypot(vc);
+    // 远心径向（`r0 / dr` 或 `rc / dr > 1e4`）在 GPU 同心径向 `f32` 相消中损失 >13 bit 精度甚至退化为色带/纯色；
+    // 当有效矩形上精确椭圆矢高误差受控时，按水平集梯度在 `f64` 局部降维为等值线线性渐变。
+    let far_radial_linear = |sagitta_limit: f64| -> Option<(Gradient, Affine)> {
+        if !rc.is_finite() || rc <= 0.0 || !dr.is_finite() || dr <= 0.0 {
+            return None;
+        }
+        let nu = uc / rc;
+        let nv = vc / rc;
+        let hx_u = 0.5 * eval_rect.width() / rx;
+        let hy_v = 0.5 * eval_rect.height() / ry;
+        let h_r = hx_u * nu.abs() + hy_v * nv.abs();
+        let h_t = hx_u * nv.abs() + hy_v * nu.abs();
+        let r_min = rc - h_r;
+        if !r_min.is_finite() || r_min <= 0.0 {
+            return None;
+        }
+        let sagitta_phase = (h_t / r_min) * (h_t / (2.0 * dr));
+        if !sagitta_phase.is_finite() || sagitta_phase > sagitta_limit {
+            return None;
+        }
+        let gx = nu / rx;
+        let gy = nv / ry;
+        let g_sq = gx * gx + gy * gy;
+        if !g_sq.is_finite() || g_sq <= 0.0 {
+            return None;
+        }
+        let (dt0, dt1) = if repeating {
+            let phase = (rc - start_r).rem_euclid(dr);
+            (-phase, dr - phase)
+        } else {
+            (start_r - rc, end_r - rc)
+        };
+        let p0 = KurboPoint::new(ec.x + (dt0 / g_sq) * gx, ec.y + (dt0 / g_sq) * gy);
+        let p1 = KurboPoint::new(ec.x + (dt1 / g_sq) * gx, ec.y + (dt1 / g_sq) * gy);
+        if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() {
+            return None;
+        }
+        Some(make_rescaled_linear(
+            p0,
+            p1,
+            norm_stops.clone(),
+            extend,
+            g_cs,
+            g_hue,
+        ))
+    };
+    let ratio_far = if repeating { rc / dr } else { start_r / dr };
+    if ratio_far.is_finite()
+        && ratio_far > 1e4
+        && let Some((grad, xf)) = far_radial_linear(0.01)
+    {
+        return Some(BuiltGradient::Gradient {
+            gradient: Box::new(grad),
+            paint_transform: xf,
+            linear_fast: None,
+            avg_color,
+        });
+    }
+
+    let r_ref = rx.max(ry);
     // 局部半径过小（组合大缩放下的极小逻辑瓦片）或过大时，重映射到 `dr == 1.0` 局部空间并通过 `paint_transform` 补偿。
     let need_rescale = r_ref * dr < 1e-2 || r_ref * end_r > 1e30;
     let r_paint = if need_rescale { 1.0 / dr } else { r_ref };
     let sr_f32 = (start_r * r_paint) as f32;
     let er_f32 = (end_r * r_paint) as f32;
     if !sr_f32.is_finite() || !er_f32.is_finite() || er_f32 - sr_f32 <= 1e-5 {
-        let eval_rect = non_repeating_eval_rect(tile, repeat, visible_local_clip);
-        let mc = eval_rect.center();
-        let t_mid = ((mc.x - cx) / rx).hypot((mc.y - cy) / ry);
+        if let Some((grad, xf)) = far_radial_linear(0.25) {
+            return Some(BuiltGradient::Gradient {
+                gradient: Box::new(grad),
+                paint_transform: xf,
+                linear_fast: None,
+                avg_color,
+            });
+        }
+        let t_mid = if repeating {
+            first_t + (rc - first_t).rem_euclid(span)
+        } else {
+            rc
+        };
         return Some(BuiltGradient::Solid(
             eval_entries_at(&entries, t_mid, cs, hue, true).to_alpha_color::<Srgb>(),
         ));
@@ -1165,22 +1124,49 @@ fn build_radial(
         paint_transform,
         linear_fast: None,
         avg_color,
-        per_tile_conic_linear: false,
     })
 }
 
-/// 在局部参考点 `eval_center` 处将微小角跨度重复圆锥切向线性化为等周期 `Extend::Repeat` 线性渐变。
+/// 精确计算将圆锥周期 `span`（圈数）在矩形 `rect` 中心切向线性化后的最大相位误差上界（周期数）。
+///
+/// 若圆心落入 `rect` 切向包络内（`r_min <= 0`）或输入退化，返回 `None`。
+pub(super) fn tiny_conic_phase_err(rect: KurboRect, cx: f64, cy: f64, span: f64) -> Option<f64> {
+    if !span.is_finite() || span <= 0.0 || rect.width() < 0.0 || rect.height() < 0.0 {
+        return None;
+    }
+    let c = rect.center();
+    let dx = c.x - cx;
+    let dy = c.y - cy;
+    let r_c = dx.hypot(dy);
+    if !r_c.is_finite() || r_c <= 0.0 {
+        return None;
+    }
+    let ux = dx / r_c;
+    let uy = dy / r_c;
+    let hx = 0.5 * rect.width();
+    let hy = 0.5 * rect.height();
+    let h_r = hx * ux.abs() + hy * uy.abs();
+    let h_t = hx * uy.abs() + hy * ux.abs();
+    let r_min = r_c - h_r;
+    if !r_min.is_finite() || r_min <= 0.0 {
+        return None;
+    }
+    let angle_err = (h_r / r_c) * (h_t / r_min) + (h_t / r_min).powi(3) / 3.0;
+    let phase_err = angle_err / (2.0 * PI * span);
+    phase_err.is_finite().then_some(phase_err)
+}
+
+/// 在局部参考点 `eval_center` 处将预物化色标列表的微小角跨度重复圆锥切向线性化为等周期 `Extend::Repeat` 线性渐变。
 #[allow(clippy::too_many_arguments)]
-fn linearize_tiny_conic_at(
-    entries: &[ResolvedEntry],
+pub(super) fn linearize_tiny_conic_stops(
+    stops: ColorStops,
+    g_cs: ColorSpaceTag,
+    g_hue: HueDirection,
     first_t: f64,
-    last_t: f64,
     span: f64,
     cx: f64,
     cy: f64,
     from_deg: f64,
-    cs: ColorSpaceTag,
-    hue: HueDirection,
     eval_center: KurboPoint,
     anchor: KurboPoint,
 ) -> (Gradient, Affine) {
@@ -1196,8 +1182,6 @@ fn linearize_tiny_conic_at(
     let shift = (phase_dist + delta_proj).rem_euclid(period_log);
     let p0 = KurboPoint::new(anchor.x - nx * shift, anchor.y - ny * shift);
     let p1 = KurboPoint::new(p0.x + nx * period_log, p0.y + ny * period_log);
-    let (stops, g_cs, g_hue) =
-        materialize_stops_for_range(entries, first_t, last_t, cs, hue, false, false);
     make_rescaled_linear(p0, p1, stops, Extend::Repeat, g_cs, g_hue)
 }
 
@@ -1216,8 +1200,8 @@ fn build_conic(
 ) -> Option<BuiltGradient> {
     let w = tile.width();
     let h = tile.height();
-    let cx = tile.x0 + f64::from(center.x.resolve_px(w as f32));
-    let cy = tile.y0 + f64::from(center.y.resolve_px(h as f32));
+    let cx = tile.x0 + resolve_lp_f64(center.x, w);
+    let cy = tile.y0 + resolve_lp_f64(center.y, h);
     let cs = map_color_space(interpolation.color_space);
     let hue = map_hue_direction(interpolation.hue_direction);
     let entries = resolve_author_entries(raw_stops, 1.0, true, opacity)?;
@@ -1264,91 +1248,64 @@ fn build_conic(
             )));
         }
         if angle_span_f32 <= 1.1e-6 {
-            // `vello_common` 拒绝 `angle_span <= 1e-6` 的 Sweep：圆心远离 tile 或远离可见交集时，
-            // 扇区曲率误差可忽略，精确降维为等周期重复线性渐变。
-            let tile_c = tile.center();
-            let r_center = (tile_c.x - cx).hypot(tile_c.y - cy);
-            let tile_diag = w.hypot(h);
-            if r_center.is_finite() && r_center > 1000.0 * tile_diag && r_center > 0.0 {
+            // `vello_common` 拒绝 `angle_span <= 1e-6` 且 GPU `xy_to_unit_angle` 在小跨度下误差超周期：
+            // 仅当严格相位误差上界 `<= TINY_CONIC_MAX_PHASE_ERR` 时单平面切向线性化，否则交由绘制期自适应细分。
+            if tiny_conic_phase_err(tile, cx, cy, span)
+                .is_some_and(|e| e <= TINY_CONIC_MAX_PHASE_ERR)
+            {
+                let tile_c = tile.center();
                 let anchor = visible_local_clip
                     .and_then(|v| {
                         let inter = v.intersect(tile);
                         (inter.width() > 0.0 && inter.height() > 0.0).then_some(inter.center())
                     })
                     .unwrap_or(tile_c);
-                let (gradient, paint_transform) = linearize_tiny_conic_at(
-                    &entries, first_t, last_t, span, cx, cy, from_deg, cs, hue, tile_c, anchor,
+                let (stops, g_cs, g_hue) =
+                    materialize_stops_for_range(&entries, first_t, last_t, cs, hue, false, false);
+                let (gradient, paint_transform) = linearize_tiny_conic_stops(
+                    stops, g_cs, g_hue, first_t, span, cx, cy, from_deg, tile_c, anchor,
                 );
                 return Some(BuiltGradient::Gradient {
                     gradient: Box::new(gradient),
                     paint_transform,
                     linear_fast: None,
                     avg_color: None,
-                    per_tile_conic_linear: false,
                 });
             }
-            if let Some(vc) = visible_local_clip {
-                let is_tiled = repeat.x != BackgroundRepeatAxis::NoRepeat
-                    || repeat.y != BackgroundRepeatAxis::NoRepeat;
-                let single_visible_tile = !is_tiled
-                    || (tile.x0 <= vc.x0
-                        && tile.x1 >= vc.x1
-                        && tile.y0 <= vc.y0
-                        && tile.y1 >= vc.y1);
+            if let Some(vc) = visible_local_clip
+                && single_visible_tile_axes(tile, repeat, vc) == (true, true)
+            {
                 let vis = tile.intersect(vc);
-                if vis.width() > 0.0 && vis.height() > 0.0 {
-                    let vis_arc_phys =
-                        paint_scale.conic_max_radius_phys(vis, cx, cy) * 2.0 * PI * span;
-                    let vc_pt = vis.center();
-                    let r_v = (vc_pt.x - cx).hypot(vc_pt.y - cy);
-                    let v_diag = vis.width().hypot(vis.height());
-                    if vis_arc_phys >= SUBPIXEL_REPEAT_THRESHOLD
-                        && r_v.is_finite()
-                        && r_v > 100.0 * v_diag
-                        && r_v > 0.0
-                    {
-                        let (gradient, paint_transform) = linearize_tiny_conic_at(
-                            &entries, first_t, last_t, span, cx, cy, from_deg, cs, hue, vc_pt,
-                            vc_pt,
-                        );
-                        return Some(BuiltGradient::Gradient {
-                            gradient: Box::new(gradient),
-                            paint_transform,
-                            linear_fast: None,
-                            avg_color: None,
-                            per_tile_conic_linear: !single_visible_tile,
-                        });
-                    }
+                if vis.width() <= 0.0 || vis.height() <= 0.0 {
+                    return Some(BuiltGradient::Solid(average_conic_tile_2d(
+                        &entries, true, tile, cx, cy, from_deg, cs, hue,
+                    )));
                 }
-                if !single_visible_tile {
-                    // 主瓦片落在视口外或邻近圆心但兄弟瓦片可见且可能处于远圆心可分辨区：交由 `emit_gradient_tiles` 逐瓦片重算。
-                    let avg =
-                        average_conic_tile_2d(&entries, true, tile, cx, cy, from_deg, cs, hue);
-                    let c = DynamicColor::from_alpha_color(avg);
-                    let placeholder =
-                        Gradient::new_linear(KurboPoint::ZERO, KurboPoint::new(1.0, 0.0))
-                            .with_stops([
-                                ColorStop {
-                                    offset: 0.0,
-                                    color: c,
-                                },
-                                ColorStop {
-                                    offset: 1.0,
-                                    color: c,
-                                },
-                            ]);
+                let vis_arc_phys = paint_scale.conic_max_radius_phys(vis, cx, cy) * 2.0 * PI * span;
+                if !vis_arc_phys.is_finite() || vis_arc_phys < SUBPIXEL_REPEAT_THRESHOLD {
+                    return Some(BuiltGradient::Solid(average_conic_tile_2d(
+                        &entries, true, vis, cx, cy, from_deg, cs, hue,
+                    )));
+                }
+                if tiny_conic_phase_err(vis, cx, cy, span)
+                    .is_some_and(|e| e <= TINY_CONIC_MAX_PHASE_ERR)
+                {
+                    let vc_pt = vis.center();
+                    let (stops, g_cs, g_hue) = materialize_stops_for_range(
+                        &entries, first_t, last_t, cs, hue, false, false,
+                    );
+                    let (gradient, paint_transform) = linearize_tiny_conic_stops(
+                        stops, g_cs, g_hue, first_t, span, cx, cy, from_deg, vc_pt, vc_pt,
+                    );
                     return Some(BuiltGradient::Gradient {
-                        gradient: Box::new(placeholder),
-                        paint_transform: Affine::IDENTITY,
+                        gradient: Box::new(gradient),
+                        paint_transform,
                         linear_fast: None,
-                        avg_color: Some(avg),
-                        per_tile_conic_linear: true,
+                        avg_color: None,
                     });
                 }
             }
-            return Some(BuiltGradient::Solid(average_conic_tile_2d(
-                &entries, true, tile, cx, cy, from_deg, cs, hue,
-            )));
+            return Some(BuiltGradient::TinyConic);
         }
     }
 
@@ -1362,19 +1319,85 @@ fn build_conic(
         let lo = first_t.rem_euclid(span);
         (stops, lo, lo + span, Extend::Repeat, g_cs, g_hue)
     } else {
-        let (lo, hi, preserve_left, preserve_right) =
-            match clamp_non_repeating_range(&entries, 0.0, 1.0, cs, true, 1e-4) {
-                ClampedRange::Solid(c) => return Some(BuiltGradient::Solid(c)),
-                ClampedRange::Span {
-                    lo,
-                    hi,
-                    preserve_left,
-                    preserve_right,
-                } => (lo, hi, preserve_left, preserve_right),
-            };
-        let (stops, g_cs, g_hue) =
-            materialize_stops_for_range(&entries, lo, hi, cs, hue, preserve_left, preserve_right);
-        (stops, lo, hi, Extend::Pad, g_cs, g_hue)
+        let eval_rect = visible_tile_eval_rect(tile, repeat, visible_local_clip);
+        let corner_eps = eval_rect.width().hypot(eval_rect.height()) * 1e-12;
+        let center_outside = cx < eval_rect.x0 - corner_eps
+            || cx > eval_rect.x1 + corner_eps
+            || cy < eval_rect.y0 - corner_eps
+            || cy > eval_rect.y1 + corner_eps;
+        let mut clamped_domain = (0.0_f64, 1.0_f64, 1e-4_f64);
+        if center_outside {
+            let ec = eval_rect.center();
+            let mid_x = ec.x - cx;
+            let mid_y = ec.y - cy;
+            let r_c = mid_x.hypot(mid_y);
+            if r_c.is_finite() && r_c > 0.0 {
+                let tau_center =
+                    (mid_x.atan2(-mid_y).to_degrees() - from_deg).rem_euclid(360.0) / 360.0;
+                let mut d_min = f64::INFINITY;
+                let mut d_max = f64::NEG_INFINITY;
+                for (px, py) in [
+                    (eval_rect.x0, eval_rect.y0),
+                    (eval_rect.x1, eval_rect.y0),
+                    (eval_rect.x0, eval_rect.y1),
+                    (eval_rect.x1, eval_rect.y1),
+                ] {
+                    let vx = px - cx;
+                    let vy = py - cy;
+                    let delta =
+                        (mid_x * vy - mid_y * vx).atan2(mid_x * vx + mid_y * vy) / (2.0 * PI);
+                    d_min = d_min.min(delta);
+                    d_max = d_max.max(delta);
+                }
+                let u_min = tau_center + d_min;
+                let u_max = tau_center + d_max;
+                if u_min.is_finite() && u_max.is_finite() && u_max > u_min {
+                    let ux = mid_x / r_c;
+                    let uy = mid_y / r_c;
+                    let h_r =
+                        0.5 * eval_rect.width() * ux.abs() + 0.5 * eval_rect.height() * uy.abs();
+                    if u_min > 1e-9
+                        && u_max < 1.0 - 1e-9
+                        && u_max - u_min <= 1e-4
+                        && h_r <= r_c * 1e-3
+                    {
+                        let (stops, lo, hi, g_cs, g_hue) = match clamp_and_materialize_non_repeating(
+                            &entries, u_min, u_max, cs, hue, true, 0.0,
+                        ) {
+                            ClampedStops::Solid(c) => return Some(BuiltGradient::Solid(c)),
+                            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
+                                (stops, lo, hi, g_cs, g_hue)
+                            }
+                        };
+                        let nx = -uy;
+                        let ny = ux;
+                        let s0 = r_c * 2.0 * PI * (lo - tau_center);
+                        let s1 = r_c * 2.0 * PI * (hi - tau_center);
+                        let p0 = KurboPoint::new(ec.x + nx * s0, ec.y + ny * s0);
+                        let p1 = KurboPoint::new(ec.x + nx * s1, ec.y + ny * s1);
+                        let (gradient, paint_transform) =
+                            make_rescaled_linear(p0, p1, stops, Extend::Pad, g_cs, g_hue);
+                        return Some(BuiltGradient::Gradient {
+                            gradient: Box::new(gradient),
+                            paint_transform,
+                            linear_fast: None,
+                            avg_color,
+                        });
+                    }
+                    if u_min > 1e-4 && u_max < 1.0 - 1e-4 {
+                        clamped_domain = (u_min, u_max, 1e-6);
+                    }
+                }
+            }
+        }
+        let (dom_lo, dom_hi, min_span) = clamped_domain;
+        match clamp_and_materialize_non_repeating(&entries, dom_lo, dom_hi, cs, hue, true, min_span)
+        {
+            ClampedStops::Solid(c) => return Some(BuiltGradient::Solid(c)),
+            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
+                (stops, lo, hi, Extend::Pad, g_cs, g_hue)
+            }
+        }
     };
 
     // 始终将 Sweep 圆心置于局部原点并通过 `f64` `paint_transform` 平移/旋转/均匀缩放，
@@ -1427,7 +1450,6 @@ fn build_conic(
         paint_transform,
         linear_fast: None,
         avg_color,
-        per_tile_conic_linear: false,
     })
 }
 
@@ -1440,26 +1462,21 @@ fn norm_dir(x: f64, y: f64) -> (f64, f64) {
     }
 }
 
+fn last_stop_color(raw_stops: &[GradientStopItem], opacity: f32) -> Option<AlphaColor<Srgb>> {
+    raw_stops.iter().rev().find_map(|item| match item {
+        GradientStopItem::ColorStop { color: c, .. } => {
+            Some(to_dynamic_color(*c, opacity).to_alpha_color::<Srgb>())
+        }
+        GradientStopItem::Hint(_) => None,
+    })
+}
+
 fn last_stop_rgba(raw_stops: &[GradientStopItem], opacity: f32) -> AlphaColor<Srgb> {
-    raw_stops
-        .iter()
-        .rev()
-        .find_map(|item| match item {
-            GradientStopItem::ColorStop { color: c, .. } => {
-                Some(to_dynamic_color(*c, opacity).to_alpha_color::<Srgb>())
-            }
-            GradientStopItem::Hint(_) => None,
-        })
-        .unwrap_or(AlphaColor::<Srgb>::TRANSPARENT)
+    last_stop_color(raw_stops, opacity).unwrap_or(AlphaColor::<Srgb>::TRANSPARENT)
 }
 
 fn last_stop_solid(raw_stops: &[GradientStopItem], opacity: f32) -> Option<BuiltGradient> {
-    raw_stops.iter().rev().find_map(|item| match item {
-        GradientStopItem::ColorStop { color: c, .. } => Some(BuiltGradient::Solid(
-            to_dynamic_color(*c, opacity).to_alpha_color::<Srgb>(),
-        )),
-        GradientStopItem::Hint(_) => None,
-    })
+    last_stop_color(raw_stops, opacity).map(BuiltGradient::Solid)
 }
 
 #[cfg(test)]
