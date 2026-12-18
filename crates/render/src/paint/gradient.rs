@@ -418,6 +418,33 @@ fn fill_solid_bands(
     }
 }
 
+/// 将 `tile_repeat_gradient` 的局部变换沿重复轴平移整周期倍至 `target_center` 附近，
+/// 消除大负 `background-position` 或滚动偏移下 GPU `f32` 相位量化塌缩。
+fn anchor_tile_repeat_xf(
+    rep_xf: Affine,
+    origin: f64,
+    period: f64,
+    target_center: f64,
+    along_x: bool,
+) -> Affine {
+    if !period.is_finite() || period <= 0.0 {
+        return rep_xf;
+    }
+    let k = ((target_center - origin) / period).floor();
+    if k.is_finite() && k != 0.0 && k.abs() <= 9e15 {
+        let shift = k * period;
+        if shift.is_finite() {
+            let tr = if along_x {
+                Affine::translate((shift, 0.0))
+            } else {
+                Affine::translate((0.0, shift))
+            };
+            return tr * rep_xf;
+        }
+    }
+    rep_xf
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_tiled_image_layer(
     target: &mut vello_gpu::Scene,
@@ -490,6 +517,7 @@ fn paint_tiled_image_layer(
             paint_transform,
             linear_fast,
             avg_color,
+            per_tile_conic_linear,
         } => {
             let resolve_avg =
                 || avg_color.unwrap_or_else(|| compute_tile_average(image, primary_tile, opacity));
@@ -508,6 +536,11 @@ fn paint_tiled_image_layer(
                 }
                 emit_gradient_tiles(
                     target,
+                    image,
+                    opacity,
+                    paint_scale,
+                    cull_rect,
+                    *per_tile_conic_linear,
                     gradient,
                     *paint_transform,
                     primary_tile,
@@ -547,7 +580,13 @@ fn paint_tiled_image_layer(
                         if seamless_x
                             && let Some((rep_grad, rep_xf)) = fast.tile_repeat_gradient.as_deref()
                         {
-                            let rep_xf = *rep_xf;
+                            let rep_xf = anchor_tile_repeat_xf(
+                                *rep_xf,
+                                primary_tile.x0,
+                                tile_w,
+                                cull_rect.center().x,
+                                true,
+                            );
                             if seamless_y {
                                 *tile_budget = tile_budget.saturating_sub(1);
                                 if rep_xf != Affine::IDENTITY {
@@ -648,7 +687,13 @@ fn paint_tiled_image_layer(
                         if seamless_y
                             && let Some((rep_grad, rep_xf)) = fast.tile_repeat_gradient.as_deref()
                         {
-                            let rep_xf = *rep_xf;
+                            let rep_xf = anchor_tile_repeat_xf(
+                                *rep_xf,
+                                primary_tile.y0,
+                                tile_h,
+                                cull_rect.center().y,
+                                false,
+                            );
                             if seamless_x {
                                 *tile_budget = tile_budget.saturating_sub(1);
                                 if rep_xf != Affine::IDENTITY {
@@ -791,6 +836,11 @@ fn paint_tiled_image_layer(
 #[allow(clippy::too_many_arguments)]
 fn emit_gradient_tiles(
     target: &mut vello_gpu::Scene,
+    image: &BackgroundImageLayer,
+    opacity: f32,
+    paint_scale: PaintScale,
+    cull_rect: KurboRect,
+    per_tile_conic_linear: bool,
     gradient: &Gradient,
     paint_transform: Affine,
     primary_tile: KurboRect,
@@ -807,6 +857,38 @@ fn emit_gradient_tiles(
             }
             emitted += 1;
             let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
+            if per_tile_conic_linear {
+                if let Some(rebuilt) = build_gradient_paint(
+                    image,
+                    tile,
+                    BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat),
+                    opacity,
+                    paint_scale,
+                    Some(cull_rect),
+                ) {
+                    match rebuilt {
+                        BuiltGradient::Solid(c) => {
+                            target.set_paint(c);
+                            target.fill_rect(&tile);
+                        }
+                        BuiltGradient::Gradient {
+                            gradient: tile_grad,
+                            paint_transform: tile_xf,
+                            ..
+                        } => {
+                            if tile_xf != Affine::IDENTITY {
+                                target.set_paint_transform(tile_xf);
+                            }
+                            target.set_paint(*tile_grad);
+                            target.fill_rect(&tile);
+                            if tile_xf != Affine::IDENTITY {
+                                target.reset_paint_transform();
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let dx = tx - primary_tile.x0;
             let dy = ty - primary_tile.y0;
             let tile_xf = if dx == 0.0 && dy == 0.0 {
@@ -947,13 +1029,9 @@ fn tile_positions(
             }
         }
         BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round => {
-            let first = ((cull_min - tile_origin) / tile_size).floor() as i64;
-            let last = ((cull_max - tile_origin) / tile_size).ceil() as i64 - 1;
-            if last < first {
-                return empty;
-            }
-            let raw_count = last.saturating_sub(first).saturating_add(1);
-            if raw_count > MAX_REPEAT_TILES_PER_AXIS {
+            let first_f = ((cull_min - tile_origin) / tile_size).floor();
+            let last_f = ((cull_max - tile_origin) / tile_size).ceil() - 1.0;
+            if !first_f.is_finite() || !last_f.is_finite() {
                 return AxisTiles {
                     spans: vec![(cull_min, cull_max - cull_min)],
                     truncated: true,
@@ -961,11 +1039,25 @@ fn tile_positions(
                     coverage: 1.0,
                 };
             }
-            let spans = (0..raw_count)
-                .map(|i| {
-                    let idx = first.saturating_add(i);
-                    (tile_origin + (idx as f64) * tile_size, tile_size)
-                })
+            if last_f < first_f {
+                return empty;
+            }
+            let count_f = last_f - first_f + 1.0;
+            if !count_f.is_finite()
+                || count_f > MAX_REPEAT_TILES_PER_AXIS as f64
+                || first_f.abs() >= 1e15
+                || last_f.abs() >= 1e15
+            {
+                return AxisTiles {
+                    spans: vec![(cull_min, cull_max - cull_min)],
+                    truncated: true,
+                    seamless: true,
+                    coverage: 1.0,
+                };
+            }
+            let count = count_f as usize;
+            let spans = (0..count)
+                .map(|i| (tile_origin + (first_f + i as f64) * tile_size, tile_size))
                 .collect();
             AxisTiles {
                 spans,
@@ -976,8 +1068,16 @@ fn tile_positions(
         }
         BackgroundRepeatAxis::Space => {
             let origin_span = (origin_max - origin_min).max(0.0);
-            let n = (origin_span / tile_size).floor() as i64;
-            if n <= 1 {
+            let n_f = (origin_span / tile_size).floor();
+            if !n_f.is_finite() {
+                return AxisTiles {
+                    spans: vec![(cull_min, cull_max - cull_min)],
+                    truncated: true,
+                    seamless: true,
+                    coverage: 1.0,
+                };
+            }
+            if n_f <= 1.0 {
                 if tile_origin + tile_size <= cull_min || tile_origin >= cull_max {
                     empty
                 } else {
@@ -989,17 +1089,13 @@ fn tile_positions(
                     }
                 }
             } else {
-                let gap = (origin_span - (n as f64) * tile_size) / ((n - 1) as f64);
+                let gap = ((origin_span - n_f * tile_size) / (n_f - 1.0)).max(0.0);
                 let step = tile_size + gap;
                 let seamless = gap <= tile_size * 1e-9;
-                let k_first = ((cull_min - origin_min - tile_size) / step).floor() as i64 + 1;
-                let k_last = ((cull_max - origin_min) / step).ceil() as i64 - 1;
-                if k_last < k_first {
-                    return empty;
-                }
-                let raw_count = k_last.saturating_sub(k_first).saturating_add(1);
                 let coverage = (tile_size / step).clamp(0.0, 1.0) as f32;
-                if raw_count > MAX_REPEAT_TILES_PER_AXIS {
+                let k_first_f = ((cull_min - origin_min - tile_size) / step).floor() + 1.0;
+                let k_last_f = ((cull_max - origin_min) / step).ceil() - 1.0;
+                if !k_first_f.is_finite() || !k_last_f.is_finite() {
                     return AxisTiles {
                         spans: vec![(cull_min, cull_max - cull_min)],
                         truncated: true,
@@ -1007,11 +1103,25 @@ fn tile_positions(
                         coverage,
                     };
                 }
-                let spans = (0..raw_count)
-                    .map(|i| {
-                        let k = k_first.saturating_add(i);
-                        (origin_min + (k as f64) * step, tile_size)
-                    })
+                if k_last_f < k_first_f {
+                    return empty;
+                }
+                let count_f = k_last_f - k_first_f + 1.0;
+                if !count_f.is_finite()
+                    || count_f > MAX_REPEAT_TILES_PER_AXIS as f64
+                    || k_first_f.abs() >= 1e15
+                    || k_last_f.abs() >= 1e15
+                {
+                    return AxisTiles {
+                        spans: vec![(cull_min, cull_max - cull_min)],
+                        truncated: true,
+                        seamless,
+                        coverage,
+                    };
+                }
+                let count = count_f as usize;
+                let spans = (0..count)
+                    .map(|i| (origin_min + (k_first_f + i as f64) * step, tile_size))
                     .filter(|&(pos, sz)| pos + sz > cull_min && pos < cull_max)
                     .collect();
                 AxisTiles {
@@ -1104,5 +1214,57 @@ mod tests {
         );
         assert_eq!(tiny_tiles.spans.len(), 5);
         assert!(!tiny_tiles.truncated && tiny_tiles.seamless);
+
+        // Cluster C1: `anchor_tile_repeat_xf` translates huge negative origin into O(1) distance from cull_center.
+        let anchored_id = anchor_tile_repeat_xf(Affine::IDENTITY, -33_554_432.0, 10.0, 400.0, true);
+        let mapped = anchored_id.inverse() * vello_gpu::kurbo::Point::new(400.0, 0.0);
+        assert!(
+            (mapped.x - (-33_554_432.0)).abs() <= 10.0,
+            "identity tile_repeat_gradient must anchor within 1 period of cull center, got {}",
+            mapped.x + 33_554_432.0
+        );
+        let rescaled_xf = Affine::translate((-33_554_432.0, 0.0)) * Affine::scale(1e-4);
+        let anchored_rs = anchor_tile_repeat_xf(rescaled_xf, -33_554_432.0, 1e-4, 400.0, true);
+        let local_u = (anchored_rs.inverse() * vello_gpu::kurbo::Point::new(400.0, 0.0)).x;
+        assert!(
+            (0.0..=1.0).contains(&local_u),
+            "rescaled tile_repeat_gradient must land in [0, 1] at cull center, got {local_u}"
+        );
+
+        // Cluster F4: `tile_positions` avoids i64 saturation on 1e20+ ratios for both Space and Repeat.
+        let space_huge = tile_positions(
+            0.0,
+            1e-30,
+            0.0,
+            100.0,
+            0.0,
+            100.0,
+            BackgroundRepeatAxis::Space,
+        );
+        assert!(
+            space_huge.truncated && space_huge.seamless && (space_huge.coverage - 1.0).abs() < 1e-6,
+            "Space with 1e32 visible tiles must truncate with seamless=true, coverage=1.0, got trunc={} seamless={} cov={}",
+            space_huge.truncated,
+            space_huge.seamless,
+            space_huge.coverage
+        );
+        let space_large_origin =
+            tile_positions(0.0, 1.0, 0.0, 1e20, 0.0, 100.0, BackgroundRepeatAxis::Space);
+        assert!(
+            !space_large_origin.truncated
+                && space_large_origin.seamless
+                && (space_large_origin.coverage - 1.0).abs() < 1e-6
+                && space_large_origin.spans.len() == 100
+        );
+        let rep_huge = tile_positions(
+            -1e20,
+            1.0,
+            -1e20,
+            100.0,
+            0.0,
+            100.0,
+            BackgroundRepeatAxis::Repeat,
+        );
+        assert!(rep_huge.truncated && rep_huge.seamless);
     }
 }

@@ -6016,3 +6016,210 @@ fn s03_r10_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash
         "ClosedDashPhase33M second Top dash at x=28 (phase=0) must be red, got {p_d2:?}"
     );
 }
+
+#[test]
+fn s03_r11_srgb_missing_offtile_lut_tiny_conic_border_join_collinear_and_anchored_repeat() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn R11GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 460px; height: 290px; display: flex; flex-direction: column; gap: 8px; padding: 8px; background-color: #ffffff">
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
+                    <view
+                        aria:label="SrgbMissingLin"
+                        style="width: 80px; height: 24px; background-image: linear-gradient(90deg in srgb, rgb(255 0 0), color(srgb none 0 0))"
+                    />
+                    <view
+                        aria:label="SrgbMissingRad"
+                        style="width: 60px; height: 60px; background-image: radial-gradient(circle closest-side in srgb, #ff0000, color(srgb none 0 0) 100%)"
+                    />
+                    <view
+                        aria:label="OffTileLin"
+                        style="width: 80px; height: 24px; background-image: linear-gradient(to right, #ff0000 0%, #0000ff 100%, #ffff00 33554432px); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="OffTileConic"
+                        style="width: 60px; height: 60px; background-image: conic-gradient(from 0deg, #ff0000 0deg, #0000ff 360deg, #ffff00 2000000deg)"
+                    />
+                    <view
+                        aria:label="TinyConicCentered10M"
+                        style="width: 80px; height: 60px; background-size: 10000000px 60px; background-image: repeating-conic-gradient(#ff0000 0.0011%, #0000ff 0.004deg)"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="SharpDash20"
+                        style="width: 80px; height: 80px; box-sizing: border-box; background-color: #ffffff; border: 20px dashed #ff0000"
+                    />
+                    <view
+                        aria:label="CollinearConic3px"
+                        style="width: 150px; height: 24px; overflow: hidden; background-color: #ffffff"
+                    >
+                        <view
+                            style="width: 33554432px; height: 1px; transform: scale(29); transform-origin: 0 0; background-image: conic-gradient(from 0deg at 3px 50%, #ff0000, #0000ff); background-size: 33554432px 0.0166667px; background-repeat: repeat-y"
+                        />
+                    </view>
+                    <view
+                        aria:label="AnchoredTileRep"
+                        style="width: 80px; height: 24px; background-image: linear-gradient(to right, #ff0000 0%, #ff0000 50%, #0000ff 50%, #0000ff 100%); background-size: 4px 24px; background-position: -33554432px 0px; background-repeat: repeat"
+                    />
+                </view>
+                <view
+                    aria:label="DottedSeamAlpha33M"
+                    style="width: 33554432px; height: 107px; box-sizing: border-box; background-color: #ffffff; border: 1px dotted rgba(255, 0, 0, 0.5)"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R11GpuShowcase /> })
+        .expect("mount r11");
+    let snap = app.presentation().expect("r11 snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(460.0, 290.0, 1.0).expect("vp r11"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc r11");
+    let px = render(&context, &sc, format, 460, 290);
+
+    // 1. SrgbMissingLin & SrgbMissingRad: solid red across interior AND outer corners (no black zeroing).
+    let sml = sc
+        .node(snap.find_label("SrgbMissingLin").unwrap().id())
+        .unwrap()
+        .rect();
+    for dx in [4.0, 40.0, 76.0] {
+        let p = px.at((sml.x + dx) as u32, (sml.y + 12.0) as u32);
+        assert!(
+            p[2] > 245 && p[1] < 10 && p[0] < 10,
+            "SrgbMissingLin at dx={dx} must stay solid red, got {p:?}"
+        );
+    }
+    let smr = sc
+        .node(snap.find_label("SrgbMissingRad").unwrap().id())
+        .unwrap()
+        .rect();
+    for (dx, dy) in [(30.0, 30.0), (2.0, 2.0), (57.0, 57.0)] {
+        let p = px.at((smr.x + dx) as u32, (smr.y + dy) as u32);
+        assert!(
+            p[2] > 245 && p[1] < 10 && p[0] < 10,
+            "SrgbMissingRad at ({dx},{dy}) must stay solid red including exterior pad, got {p:?}"
+        );
+    }
+
+    // 2. OffTileLin & OffTileConic: midpoint is ~50/50 purple (not solid blue from LUT crush).
+    let otl = sc
+        .node(snap.find_label("OffTileLin").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_otl_mid = px.at((otl.x + 40.0) as u32, (otl.y + 12.0) as u32);
+    assert!(
+        p_otl_mid[2] > 100 && p_otl_mid[0] > 100 && p_otl_mid[1] < 20,
+        "OffTileLin midpoint must be ~50/50 purple, got {p_otl_mid:?}"
+    );
+    let otc = sc
+        .node(snap.find_label("OffTileConic").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_otc_bot = px.at((otc.x + 30.0) as u32, (otc.y + 52.0) as u32);
+    assert!(
+        p_otc_bot[2] > 100 && p_otc_bot[0] > 100 && p_otc_bot[1] < 20,
+        "OffTileConic 180deg midpoint must be ~50/50 purple, got {p_otc_bot:?}"
+    );
+
+    // 3. TinyConicCentered10M: visible edge renders alternating horizontal red/blue stripes.
+    let tcc = sc
+        .node(snap.find_label("TinyConicCentered10M").unwrap().id())
+        .unwrap()
+        .rect();
+    let (mut max_r, mut max_b) = (0u8, 0u8);
+    for dy in 2..58 {
+        let p = px.at((tcc.x + 40.0) as u32, (tcc.y + dy as f32) as u32);
+        max_r = max_r.max(p[2]);
+        max_b = max_b.max(p[0]);
+    }
+    assert!(
+        max_r > 200 && max_b > 200,
+        "TinyConicCentered10M must render alternating red/blue stripes, got max_r={max_r} max_b={max_b}"
+    );
+
+    // 4a. SharpDash20 (80x80, mid_side=60, period=100): active dashes wrap TL & BR corners with Join::Miter!
+    let sd20 = sc
+        .node(snap.find_label("SharpDash20").unwrap().id())
+        .unwrap()
+        .rect();
+    for (dx, dy) in [(1.0, 1.0), (78.0, 78.0)] {
+        let p = px.at((sd20.x + dx) as u32, (sd20.y + dy) as u32);
+        assert!(
+            p[2] > 235 && p[1] < 20 && p[0] < 20,
+            "SharpDash20 outer sharp corner ({dx},{dy}) must be solid red (Join::Miter), got {p:?}"
+        );
+    }
+
+    // 4b. DottedSeamAlpha33M: TL corner dot matches single-pass Top interior dot alpha (no 0.75 double-alpha overdraw) & clean white interior.
+    let dsa = sc
+        .node(snap.find_label("DottedSeamAlpha33M").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut min_corner_g = 255u8;
+    for dy in 0..3 {
+        for dx in 0..3 {
+            let p = px.at((dsa.x + dx as f32) as u32, (dsa.y + dy as f32) as u32);
+            min_corner_g = min_corner_g.min(p[1]);
+        }
+    }
+    let mut min_top_dot_g = 255u8;
+    for dx in 4..16 {
+        let p = px.at((dsa.x + dx as f32) as u32, dsa.y as u32);
+        min_top_dot_g = min_top_dot_g.min(p[1]);
+    }
+    assert!(
+        min_corner_g < 220 && min_top_dot_g < 220 && min_corner_g.abs_diff(min_top_dot_g) <= 20,
+        "DottedSeamAlpha33M TL dot must match single-pass 0.5-alpha Top dot (no 0.75 double overdraw), got corner_g={min_corner_g} top_g={min_top_dot_g}"
+    );
+    assert_eq!(
+        px.at((dsa.x + 12.0) as u32, (dsa.y + 12.0) as u32),
+        bgra([255, 255, 255, 255]),
+        "DottedSeamAlpha33M interior must stay pure white (no stray diagonal from origin)"
+    );
+
+    // 5. CollinearConic3px: x=20 (< 87px) is blue-dominant (-X ray), x=120 (> 87px) is red-dominant (+X ray).
+    let cc3 = sc
+        .node(snap.find_label("CollinearConic3px").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_cc_l = px.at((cc3.x + 20.0) as u32, (cc3.y + 12.0) as u32);
+    let p_cc_r = px.at((cc3.x + 120.0) as u32, (cc3.y + 12.0) as u32);
+    assert!(
+        p_cc_l[0] > p_cc_l[2] + 60 && p_cc_r[2] > p_cc_r[0] + 60,
+        "CollinearConic3px must switch from blue-dominant (<87px) to red-dominant (>87px), got left={p_cc_l:?} right={p_cc_r:?}"
+    );
+
+    // 6. AnchoredTileRep: -33554432px background-position with 4px tile preserves crisp alternating red & blue stripes!
+    let atr = sc
+        .node(snap.find_label("AnchoredTileRep").unwrap().id())
+        .unwrap()
+        .rect();
+    let (mut atr_r, mut atr_b) = (false, false);
+    for dx in 0..40 {
+        let p = px.at((atr.x + dx as f32) as u32, (atr.y + 12.0) as u32);
+        if p[2] > 200 && p[0] < 50 {
+            atr_r = true;
+        }
+        if p[0] > 200 && p[2] < 50 {
+            atr_b = true;
+        }
+    }
+    assert!(
+        atr_r && atr_b,
+        "AnchoredTileRep at -33554432px must preserve crisp 2px red / 2px blue stripes (r={atr_r}, b={atr_b})"
+    );
+}

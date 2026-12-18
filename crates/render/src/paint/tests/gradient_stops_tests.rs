@@ -462,3 +462,243 @@ fn materialize_stops_for_range_is_scale_invariant_for_sub_nanoscale_spans() {
         carry_100.components
     );
 }
+
+#[test]
+fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback() {
+    // 1. Cluster A: `linear-gradient(in srgb, rgb(255 0 0), color(srgb none 0 0))` resolves missing red to 1.0!
+    let red = srgb(1.0, 0.0, 0.0);
+    let blue = srgb(0.0, 0.0, 1.0);
+    let missing_r = DynamicColor {
+        cs: ColorSpaceTag::Srgb,
+        flags: Flags::from_missing(Missing::single(0)),
+        components: [0.0, 0.0, 0.0, 1.0],
+    };
+    let pair = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: missing_r,
+            hint_before: None,
+        },
+    ];
+    let (stops_pair, cs_pair, _) = materialize_stops_for_range(
+        &pair,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    assert_eq!(cs_pair, ColorSpaceTag::Srgb);
+    for st in stops_pair.iter() {
+        assert_eq!(
+            st.color.flags.missing(),
+            Missing::EMPTY,
+            "sRGB materialized stop must clear resolved Missing bit"
+        );
+        let rgba = st.color.to_alpha_color::<Srgb>().components;
+        assert!(
+            rgba[0] > 0.99 && rgba[1] < 0.01 && rgba[2] < 0.01,
+            "sRGB none red must carry forward from red stop, got {rgba:?}"
+        );
+    }
+
+    // 2. Cluster A: 3-stop `red 0%, color(srgb none 0 0) 50%, blue 100%` splits cleanly at 0.5 into red | black.
+    let triple = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 0.5,
+            color: missing_r,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: blue,
+            hint_before: None,
+        },
+    ];
+    let (stops_tri, _, _) = materialize_stops_for_range(
+        &triple,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    let at_half: Vec<[f32; 4]> = stops_tri
+        .iter()
+        .filter(|s| (s.offset - 0.5).abs() < 1e-5)
+        .map(|s| s.color.to_alpha_color::<Srgb>().components)
+        .collect();
+    assert!(
+        at_half.len() == 2 && at_half[0][0] > 0.99 && at_half[1][0] < 0.01 && at_half[1][2] < 0.01,
+        "triple sRGB missing stop at 0.5 must split into red | black, got {at_half:?}"
+    );
+
+    // 3. Cluster A: Outer pad in sRGB & Oklch carries forward resolved neighbor color, while zero-width edge hard stop / single stop stays 0.
+    let (stops_pad, _, _) = materialize_stops_for_range(
+        &pair,
+        0.0,
+        256.0 / 255.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        true,
+    );
+    let pad_rgba = stops_pad
+        .last()
+        .unwrap()
+        .color
+        .to_alpha_color::<Srgb>()
+        .components;
+    assert!(
+        pad_rgba[0] > 0.99 && pad_rgba[1] < 0.01,
+        "trailing pad of [red 0%, srgb(none 0 0) 100%] must carry red, got {pad_rgba:?}"
+    );
+    let oklch_missing = DynamicColor {
+        cs: ColorSpaceTag::Oklch,
+        flags: Flags::from_missing(Missing::single(0)),
+        components: [0.0, 0.0, 0.0, 1.0],
+    };
+    let oklch_pair = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: oklch_missing,
+            hint_before: None,
+        },
+    ];
+    let oklch_pad = resolve_edge_pad_color(&oklch_pair, false, ColorSpaceTag::Oklch)
+        .to_alpha_color::<Srgb>()
+        .components;
+    assert!(
+        oklch_pad[0] > 0.45 && oklch_pad[1] > 0.45 && oklch_pad[2] > 0.45,
+        "Oklch trailing pad with missing L must carry red's lightness (~gray, not black), got {oklch_pad:?}"
+    );
+    let edge_hard = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: missing_r,
+            hint_before: None,
+        },
+    ];
+    let edge_hard_pad = resolve_edge_pad_color(&edge_hard, false, ColorSpaceTag::Srgb)
+        .to_alpha_color::<Srgb>()
+        .components;
+    assert!(
+        edge_hard_pad[0] < 0.01 && edge_hard_pad[1] < 0.01 && edge_hard_pad[2] < 0.01,
+        "zero-width edge hard stop with missing red must resolve exterior pad to black, got {edge_hard_pad:?}"
+    );
+    let single = vec![ResolvedEntry {
+        pos: 0.5,
+        color: missing_r,
+        hint_before: None,
+    }];
+    let single_pad = resolve_edge_pad_color(&single, true, ColorSpaceTag::Srgb)
+        .to_alpha_color::<Srgb>()
+        .components;
+    assert!(single_pad[0] < 0.01 && single_pad[1] < 0.01 && single_pad[2] < 0.01);
+
+    // 4. Cluster E4: Macroscopic repeating `oklch longer hue` with sub-1e-7 dropped stop falls back to Oklab (NOT None/Solid).
+    let macro_entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1e-6,
+            color: srgb(0.0, 1.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 5e-6,
+            color: blue,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 40.0,
+            color: srgb(1.0, 1.0, 0.0),
+            hint_before: None,
+        },
+    ];
+    let projected = project_nonlinear_stops_1d(
+        &macro_entries,
+        true,
+        ColorSpaceTag::Oklch,
+        HueDirection::Longer,
+        &[2.5e-7],
+        false,
+        false,
+        0.5,
+        &[],
+        |u| 20.0 * u,
+    );
+    let (stops_macro, cs_macro) =
+        projected.expect("macroscopic repeating polar must NOT collapse to None");
+    assert_eq!(cs_macro, ColorSpaceTag::Oklab);
+    assert!(stops_macro.len() >= 10);
+
+    // 5. Cluster E4: `resample_nonlinear_1d_bounded` on conic crossing 0deg/360deg seam bisects the seam cleanly.
+    let seam_entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 0.5,
+            color: srgb(0.0, 1.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: blue,
+            hint_before: None,
+        },
+    ];
+    let (seam_stops, seam_cs) = resample_nonlinear_1d_bounded(
+        &seam_entries,
+        false,
+        ColorSpaceTag::Oklch,
+        HueDirection::Longer,
+        true,
+        &[],
+        &[],
+        &|u| (0.98 + 0.04 * u).rem_euclid(1.0),
+    );
+    assert_eq!(seam_cs, ColorSpaceTag::Oklab);
+    // Seam is at u = 0.5: no stop should pick up green (0.5) from backwards 359-deg complement averaging!
+    for st in &seam_stops {
+        let rgba = st.color.to_alpha_color::<Srgb>().components;
+        assert!(
+            rgba[1] < 0.25,
+            "conic seam bisection must never average backwards through green at 50%, got {rgba:?} at u={}",
+            st.offset
+        );
+    }
+}

@@ -357,3 +357,98 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
     let nan_len: f64 = nan_clip.iter().map(|(_, _, l)| *l).sum();
     assert!(!nan_len.is_finite());
 }
+
+#[test]
+fn r11_closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
+    // 1. Cluster D2 (Step 5 #1 #3): 33,554,432 x 107, 1px dotted (`dash_on=0.01, dash_period=2.01`),
+    //    P = 67,109,074 -> phi_end ~ 0.010000007 == dash_on + ULP -> must merge into 3 runs with valid MoveTo!
+    let dot_outer = KurboRect::new(0.0, 0.0, 33_554_432.0, 107.0);
+    let dot_mid = inset_rect(dot_outer, 0.5, 0.5, 0.5, 0.5);
+    let dot_pieces = build_uniform_centerline_pieces(dot_outer, dot_mid, CornerRadii::ZERO);
+    let (dot_pat, dot_period, _) = dotted_stroke_params(1.0);
+    let dot_runs = clip_center_pieces_with_phase(
+        &dot_pieces,
+        Some(KurboRect::new(-2.0, -2.0, 802.0, 602.0)),
+        dot_pat[0],
+        dot_period,
+        true,
+    );
+    assert_eq!(
+        dot_runs.len(),
+        3,
+        "exact phi_end == dash_on dotted ring must merge into 3 zero-overdraw runs, got {}",
+        dot_runs.len()
+    );
+    let corner = &dot_runs[1];
+    assert!(
+        corner.1.is_none(),
+        "middle run must be solid merged corner_dash"
+    );
+    match corner.0.elements().first().copied() {
+        Some(PathEl::MoveTo(pt)) => {
+            assert!(
+                (pt.x - 0.5).abs() < 1e-4 && (pt.y - 0.51).abs() < 1e-3,
+                "corner_dash must start with MoveTo near (0.5, 0.51), got {pt:?}"
+            );
+        }
+        other => panic!("corner_dash must start with MoveTo, got {other:?}"),
+    }
+
+    // 2. Cluster D1 (Neon #1 #2 & Neon #2 #2): `append_run_tail` on empty dst preserves MoveTo,
+    //    and tiny phi_end ~ 1e-8 ULP sliver trims Left back into gap without malformed paths.
+    let mut dst = BezPath::new();
+    let mut src = BezPath::new();
+    src.move_to((201.0, 201.0));
+    src.line_to((207.0, 201.0));
+    append_run_tail(&mut dst, &src);
+    assert_eq!(
+        dst.elements().first().copied(),
+        Some(PathEl::MoveTo(KurboPoint::new(201.0, 201.0)))
+    );
+
+    let sliver_outer = KurboRect::new(10_000.0, 10_000.0, 33_564_432.0, 118_061.0);
+    let w_f = f64::from(6849.0_f32 / 60.0_f32);
+    let sliver_mid = inset_rect(sliver_outer, w_f * 0.5, w_f * 0.5, w_f * 0.5, w_f * 0.5);
+    let sliver_pieces =
+        build_uniform_centerline_pieces(sliver_outer, sliver_mid, CornerRadii::ZERO);
+    let sliver_runs = clip_center_pieces_with_phase(
+        &sliver_pieces,
+        Some(KurboRect::new(-228.3, -228.3, 80_228.3, 60_228.3)),
+        w_f * 3.0,
+        w_f * 5.0,
+        true,
+    );
+    assert!(!sliver_runs.is_empty());
+    for (p, _, _) in &sliver_runs {
+        match p.elements().first().copied() {
+            Some(PathEl::MoveTo(pt)) => {
+                assert!(
+                    pt.x > 1000.0 && pt.y > 1000.0,
+                    "no run may start from origin (0,0), got {pt:?}"
+                );
+            }
+            other => panic!("every emitted run must start with MoveTo, got {other:?}"),
+        }
+    }
+
+    // 3. Cluster D4 (Step 5 #2 #3): tiny 3e-10 x 3e-10 ring survives scale-relative cutoffs.
+    let tiny_outer = KurboRect::new(0.0, 0.0, 3e-10, 3e-10);
+    let tiny_mid = inset_rect(tiny_outer, 0.5e-10, 0.5e-10, 0.5e-10, 0.5e-10);
+    let tiny_pieces = build_uniform_centerline_pieces(tiny_outer, tiny_mid, CornerRadii::ZERO);
+    let tiny_path = pieces_to_path(&tiny_pieces, true);
+    assert!(
+        !tiny_path.elements().is_empty(),
+        "3e-10 ring must survive pieces_to_path"
+    );
+    let tiny_clipped = clip_center_pieces_with_phase(
+        &tiny_pieces,
+        Some(KurboRect::new(-1e-9, -1e-9, 1e-9, 1e-9)),
+        3e-10,
+        5e-10,
+        true,
+    );
+    assert!(
+        !tiny_clipped.is_empty(),
+        "3e-10 ring must survive clip_center_pieces_with_phase"
+    );
+}

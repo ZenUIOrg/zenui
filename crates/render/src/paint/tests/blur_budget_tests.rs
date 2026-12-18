@@ -202,3 +202,16 @@ fn clamp_filter_blur_sigma_never_exceeds_exact_vello_intermediate_texture_budget
     );
     assert_eq!(singular, 0.0);
 }
+
+#[test]
+fn local_visible_clip_preserves_small_invertible_scale_and_rejects_singular() {
+    let clip_rect = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let clip = local_visible_clip_from_components([0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0], clip_rect)
+        .expect("scale(0.0005) has det=2.5e-7 > 0 and must invert");
+    assert!((clip.width() - 1_600_000.0).abs() < 1.0);
+    assert!((clip.height() - 1_200_000.0).abs() < 1.0);
+
+    assert!(
+        local_visible_clip_from_components([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], clip_rect).is_none()
+    );
+}

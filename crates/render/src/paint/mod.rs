@@ -679,21 +679,30 @@ fn paint_item(
 
 /// 将场景坐标下的 `item.clip` 在可逆仿射变换下反映射为局部包围盒，供平铺背景裁剪使用。
 fn local_visible_clip(item: &PaintItem) -> Option<KurboRect> {
-    let [a, b, c, d, tx, ty] = item.transform.components();
-    let det = f64::from(a) * f64::from(d) - f64::from(b) * f64::from(c);
-    if !det.is_finite() || det.abs() <= 1e-6 {
-        return None;
-    }
-    let inv = Affine::new([
+    local_visible_clip_from_components(item.transform.components(), item.clip)
+}
+
+fn local_visible_clip_from_components(
+    [a, b, c, d, tx, ty]: [f32; 6],
+    clip: Rect,
+) -> Option<KurboRect> {
+    let xf = Affine::new([
         f64::from(a),
         f64::from(b),
         f64::from(c),
         f64::from(d),
         f64::from(tx),
         f64::from(ty),
-    ])
-    .inverse();
-    let c_rect = logical_rect(item.clip);
+    ]);
+    let det = xf.determinant();
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let inv = xf.inverse();
+    if !inv.is_finite() {
+        return None;
+    }
+    let c_rect = logical_rect(clip);
     let pts = [
         inv * KurboPoint::new(c_rect.x0, c_rect.y0),
         inv * KurboPoint::new(c_rect.x1, c_rect.y0),
@@ -704,7 +713,13 @@ fn local_visible_clip(item: &PaintItem) -> Option<KurboRect> {
     let min_y = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
     let max_x = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
     let max_y = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
-    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+    if min_x.is_finite()
+        && min_y.is_finite()
+        && max_x.is_finite()
+        && max_y.is_finite()
+        && (max_x - min_x).is_finite()
+        && (max_y - min_y).is_finite()
+    {
         Some(KurboRect::new(min_x, min_y, max_x, max_y))
     } else {
         None

@@ -586,3 +586,126 @@ fn far_center_tiny_tiles_polar_longer_and_missing_hints_average_accurately() {
         deg_avg.components
     );
 }
+
+#[test]
+fn r11_conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
+    let red = srgb(1.0, 0.0, 0.0);
+    let blue = srgb(0.0, 0.0, 1.0);
+    let rb = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: blue,
+            hint_before: None,
+        },
+    ];
+
+    // 1. Cluster E1 Case A: far-center tiny conic straddling 0deg/360deg seam (50/50 purple, NOT red).
+    let avg_a = average_conic_tile_2d(
+        &rb,
+        false,
+        KurboRect::new(0.0, 0.0, 4e-5, 2.4e-5),
+        2e-5,
+        33_554_432.0,
+        0.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (avg_a.components[0] - 0.5).abs() < 0.02 && (avg_a.components[2] - 0.5).abs() < 0.02,
+        "far conic seam Case A must be 50/50 purple, got {:?}",
+        avg_a.components
+    );
+
+    // 2. Cluster E1 Case B: asymmetric seam split (20% blue / 80% red, u_min=-9.486e-13, u_max=+3.79e-12).
+    let avg_b = average_conic_tile_2d(
+        &rb,
+        false,
+        KurboRect::new(0.0, 0.0, 1e-3, 6e-4),
+        2e-4,
+        33_554_432.0,
+        0.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (avg_b.components[0] - 0.8).abs() < 0.02 && (avg_b.components[2] - 0.2).abs() < 0.02,
+        "far conic seam Case B must be 80% red / 20% blue, got {:?}",
+        avg_b.components
+    );
+
+    // 3. Cluster E1 Ultra-far ULP seam split (`average_conic_unwrapped_range` with -5e-17..+5e-17).
+    let avg_ultra = average_conic_unwrapped_range(
+        &rb,
+        false,
+        -5e-17,
+        5e-17,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (avg_ultra.components[0] - 0.5).abs() < 0.02
+            && (avg_ultra.components[2] - 0.5).abs() < 0.02,
+        "ultra-far unwrapped conic range must be 50/50 purple, got {:?}",
+        avg_ultra.components
+    );
+
+    // 4. Cluster E1 sibling: `average_conic_segment_1d` with dt_turn ~ 4e-13 crossing seam.
+    let seg_avg = average_conic_segment_1d(
+        &rb,
+        false,
+        (-4e-5, 0.0),
+        (4e-5, 0.0),
+        0.0,
+        33_554_432.0,
+        0.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (seg_avg.components[0] - 0.5).abs() < 0.02 && (seg_avg.components[2] - 0.5).abs() < 0.02,
+        "far conic segment crossing 0/360 seam must be 50/50 purple, got {:?}",
+        seg_avg.components
+    );
+
+    // 5. Cluster A: `average_radial_tile_2d` carries forward missing red on exterior pad (solid red, NOT dark).
+    let missing_r = DynamicColor {
+        cs: ColorSpaceTag::Srgb,
+        flags: Flags::from_missing(Missing::single(0)),
+        components: [0.0, 0.0, 0.0, 1.0],
+    };
+    let rad_missing = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: red,
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: missing_r,
+            hint_before: None,
+        },
+    ];
+    let rad_avg = average_radial_tile_2d(
+        &rad_missing,
+        false,
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        rad_avg.components[0] > 0.99
+            && rad_avg.components[1] < 0.01
+            && rad_avg.components[2] < 0.01,
+        "radial 2D average with missing red endpoint must stay solid red across interior + exterior pad, got {:?}",
+        rad_avg.components
+    );
+}

@@ -13,7 +13,8 @@ use vello_gpu::kurbo::Rect as KurboRect;
 
 use super::gradient_stops::{
     ResolvedEntry, blend_premul_srgb, degenerate_hint_color, eval_hint_progress,
-    eval_wrapped_entries_at, is_polar_color_space, resolve_interval_limit, unpremultiply_srgb,
+    eval_wrapped_entries_at, is_polar_color_space, resolve_edge_pad_color, resolve_interval_limit,
+    unpremultiply_srgb,
 };
 
 /// 重复渐变走逐周期精确权重积分的最大周期数，超出后按 16 区间精确质量守恒仿射拟合走 $O(1)$ 闭式累加。
@@ -73,7 +74,7 @@ fn integrate_entries_affine(
         add_const_affine(
             &mut acc,
             &mut w_sum,
-            first.color,
+            resolve_edge_pad_color(entries, true, cs),
             lo,
             hi.min(first.pos + shift),
         );
@@ -162,7 +163,7 @@ fn integrate_entries_affine(
         add_const_affine(
             &mut acc,
             &mut w_sum,
-            last.color,
+            resolve_edge_pad_color(entries, false, cs),
             lo.max(last.pos + shift),
             hi,
         );
@@ -355,7 +356,7 @@ fn integrate_weighted_monotonic(
                 add_premul_weighted(
                     acc,
                     w_sum,
-                    entries[0].color,
+                    resolve_edge_pad_color(entries, true, cs),
                     (cum_w(end) - cum_w(lo_c)).max(0.0),
                 );
             }
@@ -415,7 +416,7 @@ fn integrate_weighted_monotonic(
                 add_premul_weighted(
                     acc,
                     w_sum,
-                    entries[entries.len() - 1].color,
+                    resolve_edge_pad_color(entries, false, cs),
                     (cum_w(hi_c) - cum_w(start)).max(0.0),
                 );
             }
@@ -818,6 +819,63 @@ fn quad_swept_area(a0: (f64, f64), b0: (f64, f64), a1: (f64, f64), b1: (f64, f64
     0.5 * (c1.abs() + c2.abs())
 }
 
+/// 将可能跨 `0°/360°` 整数接缝的展开圆锥角度区间 `[u_min, u_max]` 按接缝拆段并折入 `[0, 1]` 做长度加权均色。
+fn average_conic_unwrapped_range(
+    entries: &[ResolvedEntry],
+    repeating: bool,
+    u_min: f64,
+    u_max: f64,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+) -> AlphaColor<Srgb> {
+    let mut cuts = Vec::with_capacity(6);
+    cuts.push(u_min);
+    for seam in [-1.0_f64, 0.0, 1.0, 2.0] {
+        if seam > u_min && seam < u_max {
+            cuts.push(seam);
+        }
+    }
+    cuts.push(u_max);
+    let mut acc = [0.0_f64; 4];
+    let mut w_sum = 0.0_f64;
+    for win in cuts.windows(2) {
+        let (s0, s1) = (win[0], win[1]);
+        let w = s1 - s0;
+        if !w.is_finite() || w <= 0.0 {
+            continue;
+        }
+        let shift = (0.5 * (s0 + s1)).floor();
+        let a = (s0 - shift).clamp(0.0, 1.0);
+        let b = (s1 - shift).clamp(0.0, 1.0);
+        let c = if b > a {
+            DynamicColor::from_alpha_color(average_1d_interval(entries, repeating, a, b, cs, hue))
+        } else {
+            // 极远端 `1.0 - eps == 1.0` 发生 ULP 合并时取接缝内侧单边极限。
+            let near_one = a >= 0.5;
+            eval_wrapped_entries_at(
+                entries,
+                repeating,
+                if near_one { 1.0 } else { 0.0 },
+                cs,
+                hue,
+                !near_one,
+            )
+        };
+        add_premul_weighted(&mut acc, &mut w_sum, c, w);
+    }
+    if !w_sum.is_finite() || w_sum <= 0.0 {
+        let mid = (0.5 * (u_min + u_max)).rem_euclid(1.0);
+        return eval_wrapped_entries_at(entries, repeating, mid, cs, hue, true)
+            .to_alpha_color::<Srgb>();
+    }
+    unpremultiply_srgb(
+        acc[0] / w_sum,
+        acc[1] / w_sum,
+        acc[2] / w_sum,
+        acc[3] / w_sum,
+    )
+}
+
 /// 圆锥渐变 2D tile 精确楔形面积加权预乘 sRGB 均值（拆分为至多 5 个无角点扇区逐段积分，零相消）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn average_conic_tile_2d(
@@ -870,7 +928,7 @@ pub(super) fn average_conic_tile_2d(
         cuts.push(1.0);
         cuts.sort_by(|a, b| a.total_cmp(b));
         for win in cuts.windows(2) {
-            if win[1] - win[0] > 1e-12 {
+            if win[1] - win[0] > 0.0 {
                 sectors.push((win[0], win[1]));
             }
         }
@@ -896,20 +954,21 @@ pub(super) fn average_conic_tile_2d(
         let u_min = u_cuts[0];
         let u_max = u_cuts[u_cuts.len() - 1];
         ext_u_range = Some((u_min, u_max));
+        let u_eps = ((u_max - u_min) * 1e-9).max(f64::MIN_POSITIVE);
         for seam in [-1.0_f64, 0.0, 1.0, 2.0] {
-            if seam > u_min + 1e-12 && seam < u_max - 1e-12 {
+            if seam > u_min && seam < u_max {
                 u_cuts.push(seam);
             }
         }
         u_cuts.sort_by(|a, b| a.total_cmp(b));
         for win in u_cuts.windows(2) {
-            if win[1] - win[0] <= 1e-12 {
+            if win[1] - win[0] <= u_eps {
                 continue;
             }
             let shift = (0.5 * (win[0] + win[1])).floor();
             let a = (win[0] - shift).clamp(0.0, 1.0);
             let b = (win[1] - shift).clamp(0.0, 1.0);
-            if b > a + 1e-12 {
+            if b > a + u_eps {
                 sectors.push((a, b));
             }
         }
@@ -950,13 +1009,13 @@ pub(super) fn average_conic_tile_2d(
             &cum_w,
         );
     }
-    if !w_sum.is_finite() || w_sum <= 0.0 {
+    if !w_sum.is_finite() || w_sum <= 0.0 || (ext_u_range.is_some() && w_sum < 0.9 * tile_area) {
         if let Some((u_min, u_max)) = ext_u_range
             && u_max > u_min
             && u_min.is_finite()
             && u_max.is_finite()
         {
-            return average_1d_interval(entries, repeating, u_min, u_max, cs, hue);
+            return average_conic_unwrapped_range(entries, repeating, u_min, u_max, cs, hue);
         }
         return eval_wrapped_entries_at(entries, repeating, tau_center, cs, hue, true)
             .to_alpha_color::<Srgb>();
@@ -993,7 +1052,14 @@ fn integrate_branch_1d_u(
     let t_hi = t_a.max(t_b);
     let mut w_sum = 0.0_f64;
     if !t_lo.is_finite() || !t_hi.is_finite() || t_hi - t_lo <= 1e-12 {
-        let c = eval_wrapped_entries_at(entries, repeating, 0.5 * (t_a + t_b), cs, hue, true);
+        let c = if t_lo.is_finite() && t_hi.is_finite() && t_hi > t_lo {
+            DynamicColor::from_alpha_color(average_1d_interval(
+                entries, repeating, t_lo, t_hi, cs, hue,
+            ))
+        } else {
+            let t_pt = 0.5 * (t_a + t_b);
+            eval_wrapped_entries_at(entries, repeating, t_pt, cs, hue, t_pt < 0.5)
+        };
         add_premul_weighted(acc, &mut w_sum, c, du);
         return w_sum;
     }
@@ -1041,7 +1107,14 @@ fn integrate_branch_1d_u(
         let bin_hi = tj0.max(tj1);
         let bin_du = uj1 - uj0;
         if bin_hi - bin_lo <= 1e-12 {
-            let c = eval_wrapped_entries_at(entries, repeating, 0.5 * (tj0 + tj1), cs, hue, true);
+            let c = if bin_hi > bin_lo {
+                DynamicColor::from_alpha_color(average_1d_interval(
+                    entries, repeating, bin_lo, bin_hi, cs, hue,
+                ))
+            } else {
+                let t_pt = 0.5 * (tj0 + tj1);
+                eval_wrapped_entries_at(entries, repeating, t_pt, cs, hue, t_pt < 0.5)
+            };
             add_premul_weighted(acc, &mut w_sum, c, bin_du);
             continue;
         }
@@ -1211,7 +1284,7 @@ pub(super) fn average_conic_segment_1d(
         return eval_wrapped_entries_at(entries, repeating, eval_t(0.5), cs, hue, true)
             .to_alpha_color::<Srgb>();
     }
-    if dt_turn.abs() <= 1e-12 {
+    if dt_turn == 0.0 {
         return eval_wrapped_entries_at(entries, repeating, eval_t(0.5), cs, hue, true)
             .to_alpha_color::<Srgb>();
     }
@@ -1229,12 +1302,9 @@ pub(super) fn average_conic_segment_1d(
         u.is_finite().then_some(u)
     };
 
-    let t0 = eval_t(0.0);
-    let t_end = t0 + dt_turn;
-    let crosses_seam = t0.min(t_end) < 0.0 || t0.max(t_end) > 1.0;
+    // 直接用精确笛卡尔射线求交检测 `0°/360°` 接缝（避免极远圆心处 `rem_euclid` ULP 丢失）。
     let mut branches: [(f64, f64); 2] = [(0.0, 0.0); 2];
-    let b_cnt = if crosses_seam
-        && let Some(u_seam) = ray_to_u(0.0)
+    let b_cnt = if let Some(u_seam) = ray_to_u(0.0)
         && u_seam > 1e-9
         && u_seam < 1.0 - 1e-9
     {
@@ -1250,12 +1320,38 @@ pub(super) fn average_conic_segment_1d(
         .then(|| compute_period_moments(entries, cs, hue));
     let mut acc = [0.0_f64; 4];
     let mut w_sum = 0.0_f64;
-    for &(u_a, u_b) in &branches[..b_cnt] {
+    for (b_idx, &(u_a, u_b)) in branches[..b_cnt].iter().enumerate() {
         let eps = ((u_b - u_a) * 1e-4).min(1e-7);
         let t_a_in = eval_t(u_a + eps);
         let t_b_in = eval_t(u_b - eps);
-        let t_a = resolve_interval_limit(eval_t(u_a), t_a_in, true);
-        let t_b = resolve_interval_limit(eval_t(u_b), t_b_in, true);
+        let mut t_a = resolve_interval_limit(eval_t(u_a), t_a_in, true);
+        let mut t_b = resolve_interval_limit(eval_t(u_b), t_b_in, true);
+        if b_cnt == 2 {
+            // 接缝两侧按 `dt_turn` 符号锁定单边极限，防止极远端 `1.0 - eps == 1.0` 误绕回 `0.0`。
+            if b_idx == 0 {
+                if dt_turn > 0.0 {
+                    t_b = 1.0;
+                    if t_a < 0.5 {
+                        t_a = 1.0;
+                    }
+                } else {
+                    t_b = 0.0;
+                    if t_a > 0.5 {
+                        t_a = 0.0;
+                    }
+                }
+            } else if dt_turn > 0.0 {
+                t_a = 0.0;
+                if t_b > 0.5 {
+                    t_b = 0.0;
+                }
+            } else {
+                t_a = 1.0;
+                if t_b < 0.5 {
+                    t_b = 1.0;
+                }
+            }
+        }
         let u_of_t = |t: f64| -> f64 {
             ray_to_u(t).unwrap_or_else(|| {
                 if (t - t_a).abs() <= (t - t_b).abs() {

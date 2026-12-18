@@ -438,11 +438,11 @@ fn paint_styled_ring(
             }
 
             let w = f64::from(side_width);
-            let (dash_pattern, dash_period, duty, cap) = if bs == BorderStyleVal::Dashed {
-                ([w * 3.0, w * 2.0], w * 5.0, 0.6_f32, Cap::Butt)
+            let (dash_pattern, dash_period, duty, cap, join) = if bs == BorderStyleVal::Dashed {
+                ([w * 3.0, w * 2.0], w * 5.0, 0.6_f32, Cap::Butt, Join::Miter)
             } else {
                 let (pattern, period, duty) = dotted_stroke_params(w);
-                (pattern, period, duty, Cap::Round)
+                (pattern, period, duty, Cap::Round, Join::Round)
             };
 
             let fill_ring_duty = |target: &mut vello_gpu::Scene, factor: f32| {
@@ -530,6 +530,7 @@ fn paint_styled_ring(
                 target.set_stroke(
                     Stroke::new(stroke_w)
                         .with_caps(cap)
+                        .with_join(join)
                         .with_dashes(0.0, dash_pattern),
                 );
                 target.stroke_path(&mid_path);
@@ -562,9 +563,9 @@ fn paint_styled_ring(
                 let stroke = match phase_opt {
                     Some(phase) => Stroke::new(stroke_w)
                         .with_caps(cap)
-                        .with_join(Join::Miter)
+                        .with_join(join)
                         .with_dashes(phase, dash_pattern),
-                    None => Stroke::new(stroke_w).with_caps(cap).with_join(Join::Miter),
+                    None => Stroke::new(stroke_w).with_caps(cap).with_join(join),
                 };
                 target.set_stroke(stroke);
                 target.stroke_path(&sub_path);
@@ -742,9 +743,26 @@ impl CenterPiece {
         match *self {
             Self::HLine { x0, x1, .. } => (x1 - x0).abs(),
             Self::VLine { y0, y1, .. } => (y1 - y0).abs(),
-            Self::Arc { p0, c1, c2, p1 } => CubicBez::new(p0, c1, c2, p1).arclen(0.1),
+            Self::Arc { p0, c1, c2, p1 } => {
+                let cb = CubicBez::new(p0, c1, c2, p1);
+                cb.arclen(cubic_arc_acc(cb))
+            }
         }
     }
+}
+
+#[inline]
+fn cubic_arc_acc(cb: CubicBez) -> f64 {
+    (cb.p0.distance(cb.p3) * 1e-6).clamp(1e-12, 1e-4)
+}
+
+#[inline]
+fn seg_arc_acc(seg: PathSeg) -> f64 {
+    (seg.start().distance(seg.end()) * 1e-6).clamp(1e-12, 1e-4)
+}
+
+fn path_arclen(path: &BezPath) -> f64 {
+    path.segments().map(|s| s.arclen(seg_arc_acc(s))).sum()
 }
 
 fn pieces_to_path(pieces: &[CenterPiece], close: bool) -> BezPath {
@@ -753,7 +771,7 @@ fn pieces_to_path(pieces: &[CenterPiece], close: bool) -> BezPath {
     for piece in pieces {
         match *piece {
             CenterPiece::HLine { y, x0, x1 } => {
-                if (x1 - x0).abs() <= 1e-9 {
+                if (x1 - x0).abs() <= x0.abs().max(x1.abs()) * 1e-12 {
                     continue;
                 }
                 if !started {
@@ -763,7 +781,7 @@ fn pieces_to_path(pieces: &[CenterPiece], close: bool) -> BezPath {
                 path.line_to((x1, y));
             }
             CenterPiece::VLine { x, y0, y1 } => {
-                if (y1 - y0).abs() <= 1e-9 {
+                if (y1 - y0).abs() <= y0.abs().max(y1.abs()) * 1e-12 {
                     continue;
                 }
                 if !started {
@@ -854,6 +872,12 @@ fn monotonic_cubic_interval_1d(
 }
 
 fn append_run_tail(dst: &mut BezPath, src: &BezPath) {
+    if dst.elements().is_empty() {
+        for el in src.elements() {
+            dst.push(*el);
+        }
+        return;
+    }
     for el in src.elements().iter().skip(1) {
         dst.push(*el);
     }
@@ -872,32 +896,40 @@ fn push_path_seg(dst: &mut BezPath, seg: PathSeg, need_move: &mut bool) {
 }
 
 /// 按弧长 `dist` 将单条开路径切分为前后两段 `(left, right)`（用于闭合环首尾斜切拐角实线融合）。
-fn split_bezpath_at_arclen(path: &BezPath, dist: f64) -> (BezPath, BezPath) {
+fn split_bezpath_at_arclen(path: &BezPath, dist: f64, eps: f64) -> (BezPath, BezPath) {
     let mut left = BezPath::new();
     let mut right = BezPath::new();
     let mut left_move = true;
     let mut right_move = true;
     let mut rem = dist.max(0.0);
-    let mut in_right = rem <= 1e-9;
+    let mut in_right = rem <= eps;
 
     for seg in path.segments() {
         if in_right {
             push_path_seg(&mut right, seg, &mut right_move);
             continue;
         }
-        let seg_len = seg.arclen(1e-4);
-        if seg_len <= rem + 1e-9 {
+        let acc = seg_arc_acc(seg);
+        let seg_len = seg.arclen(acc);
+        if seg_len <= rem + eps {
             push_path_seg(&mut left, seg, &mut left_move);
             rem = (rem - seg_len).max(0.0);
-            if rem <= 1e-9 {
+            if rem <= eps {
                 in_right = true;
             }
         } else {
-            let t = seg.inv_arclen(rem, 1e-4).clamp(0.0, 1.0);
-            if t > 1e-9 {
+            let right_rem = (seg_len - rem).max(0.0);
+            let t = match seg {
+                PathSeg::Line(_) => (rem / seg_len).clamp(0.0, 1.0),
+                _ if rem > 0.5 * seg_len => {
+                    (1.0 - seg.reverse().inv_arclen(right_rem, acc)).clamp(0.0, 1.0)
+                }
+                _ => seg.inv_arclen(rem, acc).clamp(0.0, 1.0),
+            };
+            if rem > eps && t > 0.0 {
                 push_path_seg(&mut left, seg.subsegment(0.0..t), &mut left_move);
             }
-            if t < 1.0 - 1e-9 {
+            if right_rem > eps && t < 1.0 {
                 push_path_seg(&mut right, seg.subsegment(t..1.0), &mut right_move);
             }
             in_right = true;
@@ -925,12 +957,19 @@ fn clip_center_pieces_with_phase(
         len: f64,
     }
 
+    let ring_scale = pieces
+        .iter()
+        .map(CenterPiece::length)
+        .fold(0.0_f64, f64::max);
+    let geom_eps = (ring_scale * 1e-12).max(f64::MIN_POSITIVE);
+    let join_eps = (ring_scale * 1e-9).min(1e-6).max(geom_eps);
+
     let mut runs: Vec<ClippedRun> = Vec::new();
     let push_run = |runs: &mut Vec<ClippedRun>, curr: ClippedRun| {
         if let Some(prev) = runs.last_mut()
             && !prev.clipped_end
             && !curr.clipped_start
-            && (prev.end_pt.0 - curr.start_pt.0).hypot(prev.end_pt.1 - curr.start_pt.1) <= 1e-6
+            && (prev.end_pt.0 - curr.start_pt.0).hypot(prev.end_pt.1 - curr.start_pt.1) <= join_eps
         {
             append_run_tail(&mut prev.path, &curr.path);
             prev.end_pt = curr.end_pt;
@@ -942,6 +981,67 @@ fn clip_center_pieces_with_phase(
     };
 
     let mut phase = 0.0_f64;
+    let emit_axis_line = |len: f64,
+                          fixed: f64,
+                          a0: f64,
+                          a1: f64,
+                          horiz: bool,
+                          phase: &mut f64,
+                          runs: &mut Vec<ClippedRun>| {
+        if len <= geom_eps {
+            return;
+        }
+        let mk_pt = |c: f64| if horiz { (c, fixed) } else { (fixed, c) };
+        let (s, e, start_dist, seg_len, cs, ce) = if let Some(v) = vis {
+            let (f0, f1, v0, v1) = if horiz {
+                (v.y0, v.y1, v.x0, v.x1)
+            } else {
+                (v.x0, v.x1, v.y0, v.y1)
+            };
+            if fixed < f0 || fixed > f1 {
+                *phase += len;
+                return;
+            }
+            let lo = a0.min(a1).max(v0);
+            let hi = a0.max(a1).min(v1);
+            if hi <= lo {
+                *phase += len;
+                return;
+            }
+            let (sa, ea, sd) = if a1 >= a0 {
+                (lo, hi, lo - a0)
+            } else {
+                (hi, lo, a0 - hi)
+            };
+            let sl = hi - lo;
+            (
+                mk_pt(sa),
+                mk_pt(ea),
+                sd,
+                sl,
+                sd > geom_eps,
+                (len - (sd + sl)) > geom_eps,
+            )
+        } else {
+            (mk_pt(a0), mk_pt(a1), 0.0, len, false, false)
+        };
+        let mut p = BezPath::new();
+        p.move_to(s);
+        p.line_to(e);
+        push_run(
+            runs,
+            ClippedRun {
+                path: p,
+                start_pt: s,
+                end_pt: e,
+                clipped_start: cs,
+                clipped_end: ce,
+                phase: (*phase + start_dist).rem_euclid(dash_period),
+                len: seg_len,
+            },
+        );
+        *phase += len;
+    };
     for &piece in pieces {
         let len = piece.length();
         if !len.is_finite() {
@@ -949,113 +1049,13 @@ fn clip_center_pieces_with_phase(
         }
         match piece {
             CenterPiece::HLine { y, x0, x1 } => {
-                if len <= 1e-9 {
-                    continue;
-                }
-                if let Some(v) = vis {
-                    if y < v.y0 || y > v.y1 {
-                        phase += len;
-                        continue;
-                    }
-                    let lo = x0.min(x1).max(v.x0);
-                    let hi = x0.max(x1).min(v.x1);
-                    if hi > lo {
-                        let (sx, ex, start_dist) = if x1 >= x0 {
-                            (lo, hi, lo - x0)
-                        } else {
-                            (hi, lo, x0 - hi)
-                        };
-                        let seg_len = hi - lo;
-                        let mut p = BezPath::new();
-                        p.move_to((sx, y));
-                        p.line_to((ex, y));
-                        push_run(
-                            &mut runs,
-                            ClippedRun {
-                                path: p,
-                                start_pt: (sx, y),
-                                end_pt: (ex, y),
-                                clipped_start: start_dist > 1e-9,
-                                clipped_end: (len - (start_dist + seg_len)) > 1e-9,
-                                phase: (phase + start_dist).rem_euclid(dash_period),
-                                len: seg_len,
-                            },
-                        );
-                    }
-                } else {
-                    let mut p = BezPath::new();
-                    p.move_to((x0, y));
-                    p.line_to((x1, y));
-                    push_run(
-                        &mut runs,
-                        ClippedRun {
-                            path: p,
-                            start_pt: (x0, y),
-                            end_pt: (x1, y),
-                            clipped_start: false,
-                            clipped_end: false,
-                            phase: phase.rem_euclid(dash_period),
-                            len,
-                        },
-                    );
-                }
-                phase += len;
+                emit_axis_line(len, y, x0, x1, true, &mut phase, &mut runs);
             }
             CenterPiece::VLine { x, y0, y1 } => {
-                if len <= 1e-9 {
-                    continue;
-                }
-                if let Some(v) = vis {
-                    if x < v.x0 || x > v.x1 {
-                        phase += len;
-                        continue;
-                    }
-                    let lo = y0.min(y1).max(v.y0);
-                    let hi = y0.max(y1).min(v.y1);
-                    if hi > lo {
-                        let (sy, ey, start_dist) = if y1 >= y0 {
-                            (lo, hi, lo - y0)
-                        } else {
-                            (hi, lo, y0 - hi)
-                        };
-                        let seg_len = hi - lo;
-                        let mut p = BezPath::new();
-                        p.move_to((x, sy));
-                        p.line_to((x, ey));
-                        push_run(
-                            &mut runs,
-                            ClippedRun {
-                                path: p,
-                                start_pt: (x, sy),
-                                end_pt: (x, ey),
-                                clipped_start: start_dist > 1e-9,
-                                clipped_end: (len - (start_dist + seg_len)) > 1e-9,
-                                phase: (phase + start_dist).rem_euclid(dash_period),
-                                len: seg_len,
-                            },
-                        );
-                    }
-                } else {
-                    let mut p = BezPath::new();
-                    p.move_to((x, y0));
-                    p.line_to((x, y1));
-                    push_run(
-                        &mut runs,
-                        ClippedRun {
-                            path: p,
-                            start_pt: (x, y0),
-                            end_pt: (x, y1),
-                            clipped_start: false,
-                            clipped_end: false,
-                            phase: phase.rem_euclid(dash_period),
-                            len,
-                        },
-                    );
-                }
-                phase += len;
+                emit_axis_line(len, x, y0, y1, false, &mut phase, &mut runs);
             }
             CenterPiece::Arc { p0, c1, c2, p1 } => {
-                if len <= 1e-9 {
+                if len <= geom_eps {
                     continue;
                 }
                 let cb = CubicBez::new(p0, c1, c2, p1);
@@ -1082,16 +1082,21 @@ fn clip_center_pieces_with_phase(
                     let ce = tb < 1.0 - 1e-12;
                     let sub = if cs || ce { cb.subsegment(ta..tb) } else { cb };
                     let sd = if cs {
-                        cb.subsegment(0.0..ta).arclen(0.05)
+                        let pre = cb.subsegment(0.0..ta);
+                        pre.arclen(cubic_arc_acc(pre))
                     } else {
                         0.0
                     };
-                    let sl = if cs || ce { sub.arclen(0.05) } else { len };
+                    let sl = if cs || ce {
+                        sub.arclen(cubic_arc_acc(sub))
+                    } else {
+                        len
+                    };
                     (sub, cs, ce, sd, sl)
                 } else {
                     (cb, false, false, 0.0, len)
                 };
-                if sub_len.is_finite() && start_dist.is_finite() && sub_len > 1e-9 {
+                if sub_len.is_finite() && start_dist.is_finite() && sub_len > geom_eps {
                     let mut p = BezPath::new();
                     p.move_to(sub.p0);
                     p.curve_to(sub.p1, sub.p2, sub.p3);
@@ -1118,51 +1123,90 @@ fn clip_center_pieces_with_phase(
             let r = &mut runs[0];
             if !r.clipped_start
                 && !r.clipped_end
-                && (r.end_pt.0 - r.start_pt.0).hypot(r.end_pt.1 - r.start_pt.1) <= 1e-6
+                && (r.end_pt.0 - r.start_pt.0).hypot(r.end_pt.1 - r.start_pt.1) <= join_eps
             {
                 r.path.close_path();
             }
         } else if runs.len() >= 2 {
+            let dash_off = (dash_period - dash_on).max(0.0);
+            let phase_tol = (phase.abs() * 1e-12)
+                .max(dash_period * 1e-6)
+                .min(if dash_off > 0.0 {
+                    0.25 * dash_off
+                } else {
+                    dash_period * 1e-6
+                });
             let can_wrap = {
                 let first = &runs[0];
                 let last = &runs[runs.len() - 1];
                 !last.clipped_end
                     && !first.clipped_start
-                    && first.phase <= 1e-6
+                    && first.phase <= phase_tol
                     && (last.end_pt.0 - first.start_pt.0).hypot(last.end_pt.1 - first.start_pt.1)
-                        <= 1e-6
+                        <= join_eps
             };
             if can_wrap {
-                // 对齐 `kurbo::dash` 的 `ClosePath` 语义：仅当周长末相位 `phi_end ∈ (0, dash_on)` 时，
-                // 尾段处于活动虚线内，需将尾段末 `phi_end` 与首段前 `dash_on` 拆出融合为一条实线拐角，
-                // 顶边余段自整周期起点 `dash_period` 起继续保持 `phase = 0.0`（零偏移、零重叠、零圆帽幽灵点）。
+                // 对齐 `kurbo::dash` 的 `ClosePath` 语义：末相位 `phi_end ∈ (phase_tol, dash_on + phase_tol]` 时
+                // 融合首尾活动段为单一连续实线拐角（含 `phi_end == dash_on` 零重叠合并）；
+                // 若 `phi_end ∈ (0, phase_tol]` 为整数倍周长的 ULP 残片，则将尾段回退至前一个空隙内避免重叠幽灵圆帽。
                 let phi_end = phase.rem_euclid(dash_period);
-                if dash_on > 2e-6 && phi_end > 1e-6 && phi_end < dash_on - 1e-6 {
+                if phi_end > phase_tol && phi_end <= dash_on + phase_tol {
                     let first = runs.remove(0);
                     let last = runs.pop().expect("runs had >= 2 items");
                     let mut out: Vec<(BezPath, Option<f64>, f64)> = runs
                         .into_iter()
                         .map(|r| (r.path, Some(r.phase), r.len))
                         .collect();
-                    let dash_off = (dash_period - dash_on).max(0.0);
-                    let d_tail = phi_end.min(last.len);
-                    let (_, tail_seg) =
-                        split_bezpath_at_arclen(&last.path, (last.len - d_tail).max(0.0));
-                    let body_end = last.len - phi_end - 0.5 * dash_off;
-                    if body_end > 1e-9 {
-                        let (last_body, _) = split_bezpath_at_arclen(&last.path, body_end);
-                        out.push((last_body, Some(last.phase), body_end));
+                    let last_len = path_arclen(&last.path);
+                    let first_len = path_arclen(&first.path);
+                    let split_eps = (last_len.max(first_len) * 1e-14).max(f64::MIN_POSITIVE);
+                    let d_tail = phi_end.min(dash_on).min(last_len);
+                    let (_, tail_seg) = split_bezpath_at_arclen(
+                        &last.path,
+                        (last_len - d_tail).max(0.0),
+                        split_eps,
+                    );
+                    let body_end = last_len - phi_end - 0.5 * dash_off;
+                    if body_end > split_eps {
+                        let (last_body, _) =
+                            split_bezpath_at_arclen(&last.path, body_end, split_eps);
+                        if !last_body.elements().is_empty() {
+                            out.push((last_body, Some(last.phase), body_end));
+                        }
                     }
-                    let d_head = dash_on.min(first.len);
-                    let (head_seg, _) = split_bezpath_at_arclen(&first.path, d_head);
+                    let d_head = dash_on.min(first_len);
+                    let (head_seg, _) = split_bezpath_at_arclen(&first.path, d_head, split_eps);
                     let mut corner_dash = tail_seg;
                     append_run_tail(&mut corner_dash, &head_seg);
-                    out.push((corner_dash, None, d_tail + d_head));
-                    if first.len > dash_period + 1e-9 {
-                        let (_, first_body) = split_bezpath_at_arclen(&first.path, dash_period);
-                        out.push((first_body, Some(0.0), first.len - dash_period));
+                    if !corner_dash.elements().is_empty() {
+                        out.push((corner_dash, None, d_tail + d_head));
+                    }
+                    if first_len > dash_period + split_eps {
+                        let (_, first_body) =
+                            split_bezpath_at_arclen(&first.path, dash_period, split_eps);
+                        if !first_body.elements().is_empty() {
+                            out.push((first_body, Some(0.0), first_len - dash_period));
+                        }
                     }
                     return out;
+                }
+                if phi_end > 0.0 && phi_end <= phase_tol {
+                    let last_idx = runs.len() - 1;
+                    let last_len = path_arclen(&runs[last_idx].path);
+                    let split_eps = (last_len * 1e-14).max(f64::MIN_POSITIVE);
+                    let body_end = last_len - phi_end - 0.5 * dash_off;
+                    if body_end > split_eps {
+                        let (trimmed, _) =
+                            split_bezpath_at_arclen(&runs[last_idx].path, body_end, split_eps);
+                        if !trimmed.elements().is_empty() {
+                            runs[last_idx].path = trimmed;
+                            runs[last_idx].len = body_end;
+                        } else {
+                            runs.pop();
+                        }
+                    } else {
+                        runs.pop();
+                    }
                 }
             }
         }

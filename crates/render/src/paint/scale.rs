@@ -86,15 +86,17 @@ impl PaintScale {
     pub(super) fn linear_period_phys(self, dx: f64, dy: f64, period_log: f64) -> f64 {
         let [a, b, c, d] = self.lin;
         let det = (a * d - b * c).abs();
-        let tangent_len = self.vec_len(-dy, dx);
-        let max_s = self.max_scale();
-        if tangent_len > 1e-12 * max_s && det.is_finite() {
-            period_log * (det / tangent_len)
-        } else if det == 0.0 {
-            0.0
-        } else {
-            period_log * self.vec_len(dx, dy)
+        if !det.is_finite() || det == 0.0 {
+            return 0.0;
         }
+        let tangent_len = self.vec_len(-dy, dx);
+        if tangent_len > 0.0 && tangent_len.is_finite() {
+            let perp = det / tangent_len;
+            if perp.is_finite() {
+                return period_log * perp;
+            }
+        }
+        period_log * self.vec_len(dx, dy)
     }
 
     /// 椭圆半轴 `(rx, ry)` 在物理像素下的最大半轴长 `σ_max(M · diag(rx, ry))`。
@@ -259,5 +261,13 @@ mod tests {
             skewed.perp_scale_x()
         );
         assert!((skewed.perp_scale_y() - 1.0).abs() < 1e-12);
+
+        // Cluster F2 (Step 5 #2 #2): extreme anisotropic + skew matrix uses exact `det / tangent_len`.
+        let aniso_skew = PaintScale::from_affine(Affine::new([1e-13, 0.0, 1000.0, 1.0, 0.0, 0.0]));
+        let period_y = aniso_skew.linear_period_phys(0.0, 1.0, 1.0);
+        assert!(
+            (period_y - 1.0).abs() < 1e-9,
+            "linear_period_phys under [1e-13, 0, 1000, 1] along Y must be 1.0, got {period_y}"
+        );
     }
 }

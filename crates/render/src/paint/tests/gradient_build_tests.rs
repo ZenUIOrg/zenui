@@ -43,6 +43,7 @@ fn subpixel_radial_preserves_exact_hard_stop_colliding_with_base_grid() {
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("built");
     let BuiltGradient::Gradient { gradient, .. } = built else {
@@ -150,6 +151,7 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("built");
     assert!(
@@ -178,6 +180,7 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("built_nonrep");
     let BuiltGradient::Gradient {
@@ -220,6 +223,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("polar_101");
     let BuiltGradient::Gradient {
@@ -253,6 +257,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("stripes_70");
     let BuiltGradient::Gradient {
@@ -283,6 +288,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("rep_oklch");
     let BuiltGradient::Gradient {
@@ -411,6 +417,7 @@ fn r7_tiny_repeating_period_5k_radial_stripes_and_near_center_conic_precision() 
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("rad_5k");
     let BuiltGradient::Gradient {
@@ -505,6 +512,7 @@ fn off_tile_radial_and_conic_centers_do_not_trigger_false_nyquist_collapse() {
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("radial");
     assert!(
@@ -527,6 +535,7 @@ fn off_tile_radial_and_conic_centers_do_not_trigger_false_nyquist_collapse() {
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("dense_in_tile");
     assert!(
@@ -662,6 +671,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
             repeat_both,
             1.0,
             PaintScale::IDENTITY,
+            None,
         )
         .expect("huge radial");
         let BuiltGradient::Gradient { gradient, .. } = built else {
@@ -691,6 +701,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("nonrep_huge_rad");
     let BuiltGradient::Gradient {
@@ -804,6 +815,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("neon2_hsl");
     if let BuiltGradient::Gradient { gradient, .. } = neon2_hsl {
@@ -837,6 +849,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("hint_1pct");
     let BuiltGradient::Gradient {
@@ -966,6 +979,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         repeat_both,
         1.0,
         scale_4m,
+        None,
     )
     .expect("tiny_ell");
     let BuiltGradient::Gradient {
@@ -1036,8 +1050,8 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         "far-center repeating conic with angle_span <= 1.1e-6 must lower to linear Gradient"
     );
 
-    // 2. Cluster C: Non-repeating radial trailing hard stop at last_t = 1.0 (and > 1.0) extends hi = last_t * 256/255!
-    for last_pct in [100.0_f64, 150.0] {
+    // 2. Cluster C: Non-repeating radial trailing hard stop within reachable tile domain (<= sqrt(2)*100%) extends hi = last_t * 256/255!
+    for last_pct in [100.0_f64, 120.0] {
         let built_pad = build_radial(
             false,
             RadialShape::Circle,
@@ -1053,6 +1067,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
             repeat_both,
             1.0,
             PaintScale::IDENTITY,
+            None,
         )
         .expect("radial trailing pad");
         let BuiltGradient::Gradient { gradient, .. } = built_pad else {
@@ -1129,6 +1144,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("thin_ell");
     let BuiltGradient::Gradient {
@@ -1195,6 +1211,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         repeat_both,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("rad_420");
     let BuiltGradient::Gradient {
@@ -1264,6 +1281,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         repeat_y_only,
         1.0,
         PaintScale::IDENTITY,
+        None,
     )
     .expect("uf1_rad");
     let BuiltGradient::Gradient {
@@ -1283,5 +1301,484 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
     assert!(
         has_hard_lime_blue,
         "huge normalized radial stop P=9.4e6 must emit crisp lime|blue hard stop at u=0.5"
+    );
+}
+
+#[test]
+fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+    let repeat_y_only = BackgroundRepeatLayer {
+        x: BackgroundRepeatAxis::NoRepeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+    let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
+
+    // 1. Cluster B: Off-tile stops on non-repeating linear (positive & negative), radial, and conic clip to reachable domain.
+    let lin_off = build_linear(
+        false,
+        LinearGradientDirection::ToRight,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+            px_stop([255, 255, 0, 255], 33_554_432.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("lin_off");
+    let BuiltGradient::Gradient {
+        gradient: g_lin, ..
+    } = lin_off
+    else {
+        panic!("expected linear gradient");
+    };
+    let GradientKind::Linear(lpos) = g_lin.kind else {
+        panic!("expected linear kind");
+    };
+    assert!(
+        (lpos.start.x - 0.0).abs() < 1e-3 && (lpos.end.x - 100.0).abs() < 1e-3,
+        "off-tile 33M stop must clip linear span to [0, 100], got {lpos:?}"
+    );
+    assert!(
+        g_lin
+            .stops
+            .last()
+            .unwrap()
+            .color
+            .to_alpha_color::<Srgb>()
+            .components[2]
+            > 0.99
+    );
+
+    let lin_neg_off = build_linear(
+        false,
+        LinearGradientDirection::ToRight,
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 255, 0, 255], -33_554_432.0),
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("lin_neg_off");
+    let BuiltGradient::Gradient {
+        gradient: g_lneg, ..
+    } = lin_neg_off
+    else {
+        panic!("expected linear gradient");
+    };
+    let GradientKind::Linear(lneg_pos) = g_lneg.kind else {
+        panic!("expected linear kind");
+    };
+    assert!((lneg_pos.start.x - 0.0).abs() < 1e-3 && (lneg_pos.end.x - 100.0).abs() < 1e-3);
+
+    // Tight-hugged leading hard stop `red 50%, blue 50%, green 60%` reserves leading pad slot so lo < 0.5!
+    let lin_lead = build_linear(
+        false,
+        LinearGradientDirection::ToRight,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 50.0),
+            solid_stop([0, 0, 255, 255], 50.0),
+            solid_stop([0, 255, 0, 255], 60.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("lin_lead");
+    let BuiltGradient::Gradient {
+        gradient: g_lead, ..
+    } = lin_lead
+    else {
+        panic!("expected leading-pad linear");
+    };
+    let GradientKind::Linear(lead_pos) = g_lead.kind else {
+        panic!("expected linear kind");
+    };
+    assert!(
+        lead_pos.start.x < 50.0 - 1e-3
+            && g_lead.stops[0].color.to_alpha_color::<Srgb>().components[0] > 0.99,
+        "leading hard stop must reserve leading LUT pad in red, got pos={lead_pos:?} stop0={:?}",
+        g_lead.stops[0]
+    );
+
+    let rad_off = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(50.0)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+            px_stop([255, 255, 0, 255], 33_554_432.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rad_off");
+    let BuiltGradient::Gradient {
+        gradient: g_rad, ..
+    } = rad_off
+    else {
+        panic!("expected radial gradient");
+    };
+    let GradientKind::Radial(rpos) = g_rad.kind else {
+        panic!("expected radial kind");
+    };
+    let expected_corner = (50.0 * std::f64::consts::SQRT_2) as f32;
+    assert!(
+        (rpos.end_radius - expected_corner).abs() < 0.5,
+        "off-tile 33M radial stop must clip end_radius to corner ~{expected_corner}, got {}",
+        rpos.end_radius
+    );
+
+    let conic_off = build_conic(
+        false,
+        FixedDeg::from_f64_deg(0.0),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([0, 0, 255, 255], 360.0),
+            angle_stop([255, 255, 0, 255], 2_000_000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("conic_off");
+    let BuiltGradient::Gradient {
+        gradient: g_conic, ..
+    } = conic_off
+    else {
+        panic!("expected conic gradient");
+    };
+    let GradientKind::Sweep(spos) = g_conic.kind else {
+        panic!("expected sweep kind");
+    };
+    assert!(
+        spos.start_angle.abs() < 1e-4 && (spos.end_angle - std::f32::consts::TAU).abs() < 1e-3,
+        "off-domain 2000000deg conic stop must clip to [0, 2pi], got {spos:?}"
+    );
+
+    // 2. Cluster C2: Tiny-span repeating conic (`0.0011% .. 0.004deg`) on centered 10M x 100 tile:
+    //    visible slice [0, 100] x [0, 100] lowers to linear Gradient (~3.49px period), while centered on (5M, 50) collapses to Solid.
+    let tiny_stops = [
+        solid_stop([255, 0, 0, 255], 0.0011),
+        angle_stop([0, 0, 255, 255], 0.004),
+    ];
+    let big_tile = KurboRect::new(0.0, 0.0, 10_000_000.0, 100.0);
+    let edge_vis = build_conic(
+        true,
+        FixedDeg::from_f64_deg(0.0),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &tiny_stops,
+        big_tile,
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 100.0, 100.0)),
+    )
+    .expect("edge_vis");
+    let BuiltGradient::Gradient {
+        gradient: g_edge,
+        paint_transform: xf_edge,
+        ..
+    } = edge_vis
+    else {
+        panic!("visible edge of 10M centered tiny-span conic must linearize, not Solid");
+    };
+    let GradientKind::Linear(epos) = g_edge.kind else {
+        panic!("expected linearized conic");
+    };
+    let ep0 = xf_edge * epos.start;
+    let ep1 = xf_edge * epos.end;
+    let period_edge = ep0.distance(ep1);
+    assert!(
+        (period_edge - 3.49).abs() < 0.05 && (ep1.y - ep0.y) < 0.0,
+        "left edge of 10M centered tile must have ~3.49px period pointing -Y, got len={period_edge}, dy={}",
+        ep1.y - ep0.y
+    );
+
+    let center_vis = build_conic(
+        true,
+        FixedDeg::from_f64_deg(0.0),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &tiny_stops,
+        big_tile,
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(4_999_950.0, 0.0, 5_000_050.0, 100.0)),
+    )
+    .expect("center_vis");
+    assert!(
+        matches!(center_vis, BuiltGradient::Solid(_)),
+        "visible slice right on conic center (5M, 50) is sub-Nyquist and must collapse to Solid"
+    );
+
+    // Straddling two tiles: left tile (-10M..0) has +Y tangent, right tile (0..10M) has -Y tangent.
+    let left_tile = KurboRect::new(-10_000_000.0, 0.0, 0.0, 100.0);
+    let left_vis = build_conic(
+        true,
+        FixedDeg::from_f64_deg(0.0),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &tiny_stops,
+        left_tile,
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(-50.0, 0.0, 50.0, 100.0)),
+    )
+    .expect("left_vis");
+    let BuiltGradient::Gradient {
+        gradient: g_left,
+        paint_transform: xf_left,
+        ..
+    } = left_vis
+    else {
+        panic!("expected linear on left straddling tile");
+    };
+    let GradientKind::Linear(lstr) = g_left.kind else {
+        panic!("expected linear");
+    };
+    assert!(
+        (xf_left * lstr.end).y - (xf_left * lstr.start).y > 0.0,
+        "right edge of left tile must have +Y tangent"
+    );
+
+    // 3. Cluster E2: `conic-gradient(from 0deg at 100% 0%, red 0 180, blue 180 360)` under scale(1, 0.004)
+    //    uses inward limit at u=1.0 -> folds to Solid(BLUE), never outward RED!
+    let at_100 = build_conic(
+        false,
+        FixedDeg::from_f64_deg(0.0),
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::from_f64_percent(100.0)),
+            y: LengthPercentage::Percent(FixedPercent::from_f64_percent(0.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([255, 0, 0, 255], 180.0),
+            angle_stop([0, 0, 255, 255], 180.0),
+            angle_stop([0, 0, 255, 255], 360.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        repeat_y_only,
+        1.0,
+        PaintScale::from_affine(Affine::scale_non_uniform(1.0, 0.004)),
+        None,
+    )
+    .expect("at_100");
+    match at_100 {
+        BuiltGradient::Solid(c) => {
+            assert!(
+                c.components[2] > 0.99 && c.components[0] < 0.01,
+                "conic at 100% 0% must fold to pure blue, got {:?}",
+                c.components
+            );
+        }
+        BuiltGradient::Gradient { gradient, .. } => {
+            let last_c = gradient
+                .stops
+                .last()
+                .unwrap()
+                .color
+                .to_alpha_color::<Srgb>()
+                .components;
+            assert!(
+                last_c[2] > 0.99 && last_c[0] < 0.01,
+                "u=1.0 stop must use inward blue limit (not outward red), got {last_c:?}"
+            );
+        }
+    }
+
+    // 4. Cluster E3: `33,554,432 x 1/60`, `scale(29)`, `conic-gradient(from 0deg at 3px 50%, red, blue)`
+    //    emits centered `Extend::Pad` step at x=3.0 with hard stop at exact offset=0.5!
+    let coll_3px = build_conic(
+        false,
+        FixedDeg::from_f64_deg(0.0),
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(3.0)),
+            y: LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([0, 0, 255, 255], 360.0),
+        ],
+        KurboRect::new(0.0, 0.0, 33_554_432.0, 1.0 / 60.0),
+        repeat_y_only,
+        1.0,
+        PaintScale::from_affine(Affine::scale(29.0)),
+        None,
+    )
+    .expect("coll_3px");
+    let BuiltGradient::Gradient {
+        gradient: g_coll,
+        paint_transform: xf_coll,
+        ..
+    } = coll_3px
+    else {
+        panic!("near-edge collinear conic at 3px on 33M tile must NOT collapse to Solid");
+    };
+    assert_eq!(g_coll.extend, Extend::Pad);
+    let GradientKind::Linear(cpos) = g_coll.kind else {
+        panic!("expected linear step");
+    };
+    let mid_x = 0.5 * ((xf_coll * cpos.start).x + (xf_coll * cpos.end).x);
+    assert!(
+        (mid_x - 3.0).abs() < 1e-6,
+        "step midpoint must be x=3.0, got {mid_x}"
+    );
+    assert!(
+        g_coll
+            .stops
+            .windows(2)
+            .any(|w| (w[0].offset - 0.5).abs() < 1e-6 && (w[1].offset - 0.5).abs() < 1e-6),
+        "near-edge collinear conic must place hard step at exact offset 0.5"
+    );
+
+    // 5. Cluster E5: `project_diagonal_linear` under `scale(1000, 1)` preserves box-filter edge `pt + 0.5*dt_minor`.
+    let diag_scale = build_linear(
+        true,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(45.0)),
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([255, 0, 0, 255], 25.0),
+            solid_stop([0, 0, 255, 255], 25.0),
+            solid_stop([0, 0, 255, 255], 50.0),
+        ],
+        KurboRect::new(0.0, 0.0, 2000.0, 0.0006),
+        repeat_both,
+        1.0,
+        PaintScale::from_affine(Affine::scale_non_uniform(1000.0, 1.0)),
+        None,
+    )
+    .expect("diag_scale");
+    let BuiltGradient::Gradient { gradient: g_ds, .. } = diag_scale else {
+        panic!("expected diagonal linear gradient");
+    };
+    let has_blue_edge = g_ds.stops.iter().any(|s| {
+        s.offset > 0.5 && s.offset < 0.5005 && s.color.to_alpha_color::<Srgb>().components[2] > 0.99
+    });
+    assert!(
+        has_blue_edge,
+        "box-filter right edge 0.5 + 3e-7 must be preserved in pure blue (not dropped by 1e-6 dedup)"
+    );
+
+    // 6. Cluster E6: thin ellipse (`b_max` vs `b_min`): `rx=100, ry=0.01`, `tile=200x0.2`, `span=0.002`
+    //    has `s_min=0, b_min=0, b_max=10`, so true max local period at `(0, b_max)` is ~20px >= 0.5px (NOT Solid!).
+    let thin_bmax = build_radial(
+        true,
+        RadialShape::Ellipse,
+        RadialSize::EllipseRadii(
+            LengthPercentage::Px(FixedPx::from_f64_px(100.0)),
+            LengthPercentage::Px(FixedPx::from_f64_px(0.01)),
+        ),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 0.2),
+        ],
+        KurboRect::new(0.0, 0.0, 200.0, 0.2),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("thin_bmax");
+    assert!(
+        matches!(thin_bmax, BuiltGradient::Gradient { .. }),
+        "thin ellipse with resolvable max local period at b_max must stay Gradient (not collapse via b_min)"
+    );
+
+    // 7. Cluster F3: `to top right` on extreme aspect ratio `1/60 x 33,554,432` is Diagonal (axis=None),
+    //    while exact cardinal angles 0/90/180/270 produce bit-exact unit directions.
+    assert_eq!(
+        resolve_linear_dir(
+            LinearGradientDirection::Angle(FixedDeg::from_f64_deg(0.0)),
+            10.0,
+            10.0
+        ),
+        (0.0, -1.0)
+    );
+    assert_eq!(
+        resolve_linear_dir(
+            LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+            10.0,
+            10.0
+        ),
+        (1.0, 0.0)
+    );
+    assert_eq!(
+        resolve_linear_dir(
+            LinearGradientDirection::Angle(FixedDeg::from_f64_deg(180.0)),
+            10.0,
+            10.0
+        ),
+        (0.0, 1.0)
+    );
+    assert_eq!(
+        resolve_linear_dir(
+            LinearGradientDirection::Angle(FixedDeg::from_f64_deg(270.0)),
+            10.0,
+            10.0
+        ),
+        (-1.0, 0.0)
+    );
+    let extreme_diag = build_linear(
+        false,
+        LinearGradientDirection::ToTopRight,
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 1.0 / 60.0, 33_554_432.0),
+        no_repeat,
+        1.0,
+        PaintScale::from_affine(Affine::scale_non_uniform(1e9, 1.0)),
+        None,
+    )
+    .expect("extreme_diag");
+    assert!(
+        matches!(
+            extreme_diag,
+            BuiltGradient::Gradient {
+                linear_fast: None,
+                ..
+            }
+        ),
+        "magic-corner ToTopRight on extreme aspect ratio must NOT misclassify as Horizontal"
     );
 }

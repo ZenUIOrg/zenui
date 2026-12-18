@@ -104,6 +104,7 @@ fn make_1d_projected_gradient(
             tile_repeat_gradient,
         }),
         avg_color: None,
+        per_tile_conic_linear: false,
     }
 }
 
@@ -126,13 +127,13 @@ pub(super) fn build_minor_averaged_1d_gradient(
     seeds.push(1.0_f64);
     if let Some(ud) = discontinuity_u
         && ud.is_finite()
-        && ud > 1e-7
-        && ud < 1.0 - 1e-7
+        && ud > 1e-12
+        && ud < 1.0 - 1e-12
     {
         seeds.push(ud);
     }
     for &u in seed_knots.iter().take(192) {
-        if u.is_finite() && u > 1e-7 && u < 1.0 - 1e-7 {
+        if u.is_finite() && u > 1e-12 && u < 1.0 - 1e-12 {
             seeds.push(u);
         }
     }
@@ -142,7 +143,7 @@ pub(super) fn build_minor_averaged_1d_gradient(
     seeds.sort_by(|a, b| a.total_cmp(b));
     let mut knots: Vec<f64> = Vec::with_capacity(seeds.len());
     for u in seeds {
-        if knots.last().is_none_or(|&prev| (u - prev).abs() > 1e-7) {
+        if knots.last().is_none_or(|&prev| (u - prev).abs() > 1e-12) {
             knots.push(u);
         }
     }
@@ -150,7 +151,7 @@ pub(super) fn build_minor_averaged_1d_gradient(
         knots.push(1.0);
     }
 
-    let is_disc = |u: f64| discontinuity_u.is_some_and(|ud| (u - ud).abs() <= 1e-7);
+    let is_disc = |u: f64| discontinuity_u.is_some_and(|ud| (u - ud).abs() <= 1e-12);
 
     #[derive(Clone, Copy)]
     struct AvgSeg {
@@ -197,7 +198,7 @@ pub(super) fn build_minor_averaged_1d_gradient(
     for win in knots.windows(2) {
         let u0 = win[0];
         let u1 = win[1];
-        if u1 - u0 <= 1e-9 {
+        if u1 - u0 <= 1e-12 {
             continue;
         }
         let c0 = if is_disc(u0) {
@@ -360,9 +361,9 @@ pub(super) fn project_radial_1d(
         1.0
     };
 
-    // 精确有限周期最大局部物理宽度（无 `s = 0` 虚假无穷大奇点）。
+    // 精确有限周期最大局部物理宽度（对任意 `b`，`Δs(s, b)` 沿 `|b|` 严格递增，最大值在 `(s_min, b_max)` 取得）。
     if repeating && span > 0.0 && span.is_finite() {
-        let t_min_all = s_min.hypot(if minor_significant { b_min } else { a.abs() });
+        let t_min_all = s_min.hypot(if minor_significant { b_max } else { a.abs() });
         let num = span * (2.0 * t_min_all + span);
         let denom = (num + s_min * s_min).sqrt() + s_min;
         let max_local_period_phys = if denom > 0.0 && denom.is_finite() {
@@ -655,16 +656,70 @@ fn build_collinear_conic_1d(
     } else {
         ((0.0, -1.0), (0.0, 1.0))
     };
-    if u_center <= 1e-7 {
+    if u_center <= 0.0 {
         return BuiltGradient::Solid(eval_ray(dir_pos.0, dir_pos.1).to_alpha_color::<Srgb>());
     }
-    if u_center >= 1.0 - 1e-7 {
+    if u_center >= 1.0 {
         return BuiltGradient::Solid(eval_ray(dir_neg.0, dir_neg.1).to_alpha_color::<Srgb>());
     }
     let c_left = eval_ray(dir_neg.0, dir_neg.1);
     let c_right = eval_ray(dir_pos.0, dir_pos.1);
     if c_left == c_right {
         return BuiltGradient::Solid(c_left.to_alpha_color::<Srgb>());
+    }
+    // 非无缝主轴或圆心距边缘不足 `1/2048` 时，直接以 `c_major` 为对称中点构造 `Extend::Pad` 硬切，
+    // 确保跃变严格落在 `offset = 0.5`（各占 2048 个 LUT 纹素），杜绝贴边圆心被 4096 LUT 量化吞没。
+    if !seamless_major || u_center < 1.0 / 2048.0 || u_center > 1.0 - 1.0 / 2048.0 {
+        let (major0, major1, c_major, axis) = if project_along_x {
+            (tile.x0, tile.x1, cx, LinearAxis::Horizontal)
+        } else {
+            (tile.y0, tile.y1, cy, LinearAxis::Vertical)
+        };
+        let half = (c_major - major0).min(major1 - c_major);
+        let (p0, p1) = if project_along_x {
+            (
+                KurboPoint::new(c_major - half, 0.0),
+                KurboPoint::new(c_major + half, 0.0),
+            )
+        } else {
+            (
+                KurboPoint::new(0.0, c_major - half),
+                KurboPoint::new(0.0, c_major + half),
+            )
+        };
+        let stops = ColorStops::from(
+            [
+                ColorStop {
+                    offset: 0.0,
+                    color: c_left,
+                },
+                ColorStop {
+                    offset: 0.5,
+                    color: c_left,
+                },
+                ColorStop {
+                    offset: 0.5,
+                    color: c_right,
+                },
+                ColorStop {
+                    offset: 1.0,
+                    color: c_right,
+                },
+            ]
+            .as_slice(),
+        );
+        let (gradient, paint_transform) =
+            make_rescaled_linear(p0, p1, stops, Extend::Pad, cs, HueDirection::Shorter);
+        return BuiltGradient::Gradient {
+            gradient: Box::new(gradient),
+            paint_transform,
+            linear_fast: Some(LinearFastPath {
+                axis,
+                tile_repeat_gradient: None,
+            }),
+            avg_color: None,
+            per_tile_conic_linear: false,
+        };
     }
     let u_c = u_center as f32;
     let stops = vec![
@@ -922,6 +977,10 @@ pub(super) fn project_conic_1d(
                 if off.abs() <= 1e-9 * minor_len || (side != 0 && (u - u_foot).abs() <= 1e-7) {
                     return eval_foot_side(if side != 0 {
                         side
+                    } else if u <= 1e-7 {
+                        1
+                    } else if u >= 1.0 - 1e-7 {
+                        -1
                     } else if off >= 0.0 {
                         1
                     } else {
