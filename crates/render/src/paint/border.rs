@@ -99,7 +99,9 @@ pub(super) fn paint_border(
         if paint[3] == 0 {
             return;
         }
-        paint_styled_ring(target, rect, widths, widths[0], corners, styles[0], paint);
+        paint_styled_ring(
+            target, rect, widths, widths[0], corners, styles[0], paint, None,
+        );
         return;
     }
 
@@ -121,7 +123,7 @@ pub(super) fn paint_border(
                 fill_border_ring(target, rect, widths, corners, paint);
             }
             BorderStyleVal::Double | BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
-                paint_styled_ring(target, rect, widths, w, corners, bs, paint);
+                paint_styled_ring(target, rect, widths, w, corners, bs, paint, Some(side));
             }
             BorderStyleVal::Inset | BorderStyleVal::Outset => {
                 let top_left = matches!(side, 0 | 3);
@@ -208,6 +210,7 @@ pub(super) fn paint_outline(
                 outer_corners,
                 outline_style,
                 paint,
+                None,
             );
         }
         BorderStyleVal::Groove
@@ -315,6 +318,7 @@ fn fill_border_ring(
     target.set_fill_rule(Fill::NonZero);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_styled_ring(
     target: &mut vello_gpu::Scene,
     outer_rect: KurboRect,
@@ -323,6 +327,7 @@ fn paint_styled_ring(
     outer_corners: CornerRadii,
     bs: BorderStyleVal,
     paint: [u8; 4],
+    only_side: Option<usize>,
 ) {
     if side_width <= 0.0 {
         return;
@@ -376,7 +381,12 @@ fn paint_styled_ring(
                     half_insets[3],
                 )
                 .clamp_overlap(mid_rect.width(), mid_rect.height());
-            let mid_path = build_rounded_rect_path(mid_rect, mid_corners);
+            let mid_path = match only_side {
+                Some(side) => {
+                    build_side_centerline_path(outer_rect, mid_rect, mid_corners, half_insets, side)
+                }
+                None => build_rounded_rect_path(mid_rect, mid_corners),
+            };
             let w = f64::from(side_width);
             let stroke = if bs == BorderStyleVal::Dashed {
                 Stroke::new(w)
@@ -420,6 +430,123 @@ fn paint_styled_ring(
         }
         _ => fill_border_ring(target, outer_rect, widths, outer_corners, paint),
     }
+}
+
+/// 构造单边开放中心线路径（仅含当前 `side` 直线段及两侧相邻圆角四分之一弧，不含其余三边），
+/// 防止逐边 `dashed`/`dotted` 描边时零宽或异宽邻边落入当前边的斜切扇区污染虚线间隙。
+fn build_side_centerline_path(
+    outer: KurboRect,
+    mid: KurboRect,
+    mid_corners: CornerRadii,
+    half_insets: [f64; 4],
+    side: usize,
+) -> BezPath {
+    if outer.width() <= 0.0 || outer.height() <= 0.0 {
+        return BezPath::new();
+    }
+    const KAPPA: f64 = 0.552_284_749_830_793_6;
+    let c = if mid.width() > 0.0 && mid.height() > 0.0 {
+        mid_corners.clamp_overlap(mid.width(), mid.height())
+    } else {
+        CornerRadii::ZERO
+    };
+    let (mx0, my0, mx1, my1) = (mid.x0, mid.y0, mid.x1, mid.y1);
+    let mut path = BezPath::new();
+    match side {
+        0 => {
+            let y = outer.y0 + half_insets[0];
+            if c.tl.0 > 0.0 && c.tl.1 > 0.0 {
+                path.move_to((mx0, my0 + c.tl.1));
+                path.curve_to(
+                    (mx0, my0 + c.tl.1 - c.tl.1 * KAPPA),
+                    (mx0 + c.tl.0 - c.tl.0 * KAPPA, my0),
+                    (mx0 + c.tl.0, my0),
+                );
+            } else {
+                path.move_to((outer.x0, y));
+            }
+            if c.tr.0 > 0.0 && c.tr.1 > 0.0 {
+                path.line_to((mx1 - c.tr.0, my0));
+                path.curve_to(
+                    (mx1 - c.tr.0 + c.tr.0 * KAPPA, my0),
+                    (mx1, my0 + c.tr.1 - c.tr.1 * KAPPA),
+                    (mx1, my0 + c.tr.1),
+                );
+            } else {
+                path.line_to((outer.x1, y));
+            }
+        }
+        1 => {
+            let x = outer.x1 - half_insets[1];
+            if c.tr.0 > 0.0 && c.tr.1 > 0.0 {
+                path.move_to((mx1 - c.tr.0, my0));
+                path.curve_to(
+                    (mx1 - c.tr.0 + c.tr.0 * KAPPA, my0),
+                    (mx1, my0 + c.tr.1 - c.tr.1 * KAPPA),
+                    (mx1, my0 + c.tr.1),
+                );
+            } else {
+                path.move_to((x, outer.y0));
+            }
+            if c.br.0 > 0.0 && c.br.1 > 0.0 {
+                path.line_to((mx1, my1 - c.br.1));
+                path.curve_to(
+                    (mx1, my1 - c.br.1 + c.br.1 * KAPPA),
+                    (mx1 - c.br.0 + c.br.0 * KAPPA, my1),
+                    (mx1 - c.br.0, my1),
+                );
+            } else {
+                path.line_to((x, outer.y1));
+            }
+        }
+        2 => {
+            let y = outer.y1 - half_insets[2];
+            if c.br.0 > 0.0 && c.br.1 > 0.0 {
+                path.move_to((mx1, my1 - c.br.1));
+                path.curve_to(
+                    (mx1, my1 - c.br.1 + c.br.1 * KAPPA),
+                    (mx1 - c.br.0 + c.br.0 * KAPPA, my1),
+                    (mx1 - c.br.0, my1),
+                );
+            } else {
+                path.move_to((outer.x1, y));
+            }
+            if c.bl.0 > 0.0 && c.bl.1 > 0.0 {
+                path.line_to((mx0 + c.bl.0, my1));
+                path.curve_to(
+                    (mx0 + c.bl.0 - c.bl.0 * KAPPA, my1),
+                    (mx0, my1 - c.bl.1 + c.bl.1 * KAPPA),
+                    (mx0, my1 - c.bl.1),
+                );
+            } else {
+                path.line_to((outer.x0, y));
+            }
+        }
+        _ => {
+            let x = outer.x0 + half_insets[3];
+            if c.bl.0 > 0.0 && c.bl.1 > 0.0 {
+                path.move_to((mx0 + c.bl.0, my1));
+                path.curve_to(
+                    (mx0 + c.bl.0 - c.bl.0 * KAPPA, my1),
+                    (mx0, my1 - c.bl.1 + c.bl.1 * KAPPA),
+                    (mx0, my1 - c.bl.1),
+                );
+            } else {
+                path.move_to((x, outer.y1));
+            }
+            if c.tl.0 > 0.0 && c.tl.1 > 0.0 {
+                path.line_to((mx0, my0 + c.tl.1));
+                path.curve_to(
+                    (mx0, my0 + c.tl.1 - c.tl.1 * KAPPA),
+                    (mx0 + c.tl.0 - c.tl.0 * KAPPA, my0),
+                    (mx0 + c.tl.0, my0),
+                );
+            } else {
+                path.line_to((x, outer.y0));
+            }
+        }
+    }
+    path
 }
 
 /// 构造第 `side`（0=上, 1=右, 2=下, 3=左）的四角按厚度加权斜切扇区裁剪区。
@@ -522,5 +649,14 @@ mod tests {
         let tri_bot = side_miter_sector(tri_box, [0.0, 20.0, 40.0, 20.0], 2).bounding_box();
         assert!((tri_bot.y0 - 0.0).abs() < 1e-6);
         assert!((tri_bot.y1 - 40.0).abs() < 1e-6);
+
+        // Single-side top dashed border centerline must only span the top edge (no bottom/side bleed).
+        let thin_box = KurboRect::new(0.0, 0.0, 100.0, 24.0);
+        let half_insets = [10.0, 0.0, 0.0, 0.0];
+        let mid = inset_rect(thin_box, 10.0, 0.0, 0.0, 0.0);
+        let top_line = build_side_centerline_path(thin_box, mid, CornerRadii::ZERO, half_insets, 0);
+        let bb = top_line.bounding_box();
+        assert!((bb.x0 - 0.0).abs() < 1e-6 && (bb.x1 - 100.0).abs() < 1e-6);
+        assert!((bb.y0 - 10.0).abs() < 1e-6 && (bb.y1 - 10.0).abs() < 1e-6);
     }
 }

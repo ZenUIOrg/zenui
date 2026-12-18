@@ -109,8 +109,7 @@ pub(super) fn paint_outer_shadows(
             cutout
         };
 
-        target.set_paint(color(paint));
-        if shadow.blur <= 0.0 {
+        let draw_sharp_outer = |target: &mut vello_gpu::Scene| {
             let cutout = build_cutout(4.0);
             target.set_fill_rule(Fill::EvenOdd);
             target.push_clip_path(&cutout);
@@ -121,6 +120,11 @@ pub(super) fn paint_outer_shadows(
                 target.fill_path(&build_rounded_rect_path(shadow_rect, shadow_corners));
             }
             target.pop_clip();
+        };
+
+        target.set_paint(color(paint));
+        if shadow.blur <= 0.0 {
+            draw_sharp_outer(target);
         } else if let Some(r) = shadow_corners.uniform_circular() {
             let pad = (f64::from(shadow.blur) * 2.0).min(16_384.0) + 4.0;
             let cutout = build_cutout(pad);
@@ -139,6 +143,9 @@ pub(super) fn paint_outer_shadows(
             let safe_sigma =
                 clamp_filter_blur_sigma(blur_ctx, shadow.blur / 2.0, shadow_rect, false);
             if safe_sigma <= 0.0 {
+                if !blur_ctx.is_degenerate() {
+                    draw_sharp_outer(target);
+                }
                 continue;
             }
             let cutout = build_cutout(f64::from(safe_sigma) * 3.0 + 4.0);
@@ -225,7 +232,7 @@ pub(super) fn paint_inset_shadows(
             .adjust_for_shadow(-shadow.spread)
             .clamp_overlap(hole_rect.width(), hole_rect.height());
 
-        if shadow.blur <= 0.0 {
+        let draw_sharp_inset = |target: &mut vello_gpu::Scene| {
             let hole_path = build_rounded_rect_path(hole_rect, hole_corners);
             let mut ring = pad_rect.inflate(2.0, 2.0).to_path(0.1);
             append_path(&mut ring, &hole_path);
@@ -234,6 +241,10 @@ pub(super) fn paint_inset_shadows(
             target.fill_path(&ring);
             target.set_fill_rule(Fill::NonZero);
             target.pop_clip();
+        };
+
+        if shadow.blur <= 0.0 {
+            draw_sharp_inset(target);
         } else if let Some(r) = hole_corners.uniform_circular() {
             target.fill_blurred_rounded_rect_in(
                 &pad_path,
@@ -257,6 +268,17 @@ pub(super) fn paint_inset_shadows(
             let base_shell = pad_rect.union(hole_rect);
             let safe_sigma = clamp_filter_blur_sigma(blur_ctx, req_sigma, base_shell, true);
             if safe_sigma <= 0.0 {
+                if !blur_ctx.is_degenerate() {
+                    if hole_rect.x1 <= pad_rect.x0
+                        || hole_rect.x0 >= pad_rect.x1
+                        || hole_rect.y1 <= pad_rect.y0
+                        || hole_rect.y0 >= pad_rect.y1
+                    {
+                        target.fill_path(&pad_path);
+                    } else {
+                        draw_sharp_inset(target);
+                    }
+                }
                 continue;
             }
             let reach_safe = f64::from(safe_sigma) * 3.0 + 2.0;

@@ -113,6 +113,8 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
         HueDirection::Shorter,
         || AlphaColor::<Srgb>::BLACK,
         &[0.5],
+        false,
+        false,
         1.0,
         |u| u,
     ) else {
@@ -152,9 +154,198 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
         1.0,
     )
     .expect("built");
-    if let BuiltGradient::Gradient { gradient, .. } = built {
-        assert!(gradient.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
+    assert!(
+        matches!(built, BuiltGradient::Solid(_)),
+        "pathological 2000-stop repeating radial must cleanly collapse to solid average"
+    );
+
+    // Pathological 3000-stop non-repeating radial must remain bounded AND span full [0.0, 1.0].
+    let mut huge_nonrep = Vec::with_capacity(3000);
+    for i in 0..3000 {
+        let c = if i % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        huge_nonrep.push(solid_stop(c, (i as f64) * (100.0 / 2999.0)));
     }
+    let built_nonrep = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(50.0)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &huge_nonrep,
+        KurboRect::new(0.0, 0.0, 100.0, 0.1),
+        repeat_both,
+        1.0,
+    )
+    .expect("built_nonrep");
+    let BuiltGradient::Gradient {
+        gradient: nonrep_grad,
+        ..
+    } = built_nonrep
+    else {
+        panic!("expected bounded resampled gradient for 3000-stop non-repeating radial");
+    };
+    assert!(nonrep_grad.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
+    assert_eq!(nonrep_grad.stops.first().unwrap().offset, 0.0);
+    assert_eq!(nonrep_grad.stops.last().unwrap().offset, 1.0);
+}
+
+#[test]
+fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_collinear_seam() {
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+
+    // 1. 101-stop non-repeating oklch longer hue radial must never truncate before offset 1.0.
+    let mut stops_101 = Vec::with_capacity(101);
+    for i in 0..=100 {
+        let c = if i % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 255, 255, 255]
+        };
+        stops_101.push(solid_stop(c, i as f64));
+    }
+    let polar_101 = build_radial(
+        false,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(50.0)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation {
+            color_space: GradientColorSpace::Oklch,
+            hue_direction: GradientHueDirection::Longer,
+        },
+        &stops_101,
+        KurboRect::new(0.0, 0.0, 100.0, 0.1),
+        repeat_both,
+        1.0,
+    )
+    .expect("polar_101");
+    let BuiltGradient::Gradient {
+        gradient: p101_grad,
+        ..
+    } = polar_101
+    else {
+        panic!("expected projected gradient for 101-stop oklch longer radial");
+    };
+    assert!(p101_grad.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
+    assert_eq!(p101_grad.stops.first().unwrap().offset, 0.0);
+    assert_eq!(p101_grad.stops.last().unwrap().offset, 1.0);
+
+    // 2. 70-period 10px repeating radial on 700x0.1px tile must stay striped (not collapse at 64 cycles).
+    let stripes_70 = build_radial(
+        true,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(10.0)),
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::ZERO),
+            y: LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([255, 0, 0, 255], 50.0),
+            solid_stop([0, 0, 255, 255], 50.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 700.0, 0.1),
+        repeat_both,
+        1.0,
+    )
+    .expect("stripes_70");
+    let BuiltGradient::Gradient {
+        gradient: s70_grad, ..
+    } = stripes_70
+    else {
+        panic!("70 crisp 10px radial stripes must not collapse to solid average");
+    };
+    assert_eq!(s70_grad.stops.first().unwrap().offset, 0.0);
+    assert_eq!(s70_grad.stops.last().unwrap().offset, 1.0);
+    assert!(s70_grad.stops.len() >= 140);
+
+    // 3. 20-period oklch (shorter) repeating radial on 100x0.1px must span full [0.0, 1.0].
+    let rep_oklch = build_radial(
+        true,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(2.5)),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation {
+            color_space: GradientColorSpace::Oklch,
+            hue_direction: GradientHueDirection::Shorter,
+        },
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 0.1),
+        repeat_both,
+        1.0,
+    )
+    .expect("rep_oklch");
+    let BuiltGradient::Gradient {
+        gradient: rep_oklch_grad,
+        ..
+    } = rep_oklch
+    else {
+        panic!("expected projected gradient for 20-period oklch repeating radial");
+    };
+    assert_eq!(rep_oklch_grad.stops.first().unwrap().offset, 0.0);
+    assert_eq!(rep_oklch_grad.stops.last().unwrap().offset, 1.0);
+
+    // 4. Vertical collinear conic at 0deg/360deg seam averages 1.0^- and 0.0^+ (purple, not pure red),
+    //    for both non-repeating and non-divisor repeating conics.
+    let col_v_nonrep = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([0, 0, 255, 255], 360.0),
+        ],
+        KurboRect::new(0.0, 0.0, 0.1, 60.0),
+        repeat_both,
+        1.0,
+    )
+    .expect("col_v_nonrep");
+    let top_rgb = match col_v_nonrep {
+        BuiltGradient::Solid(c) => c.components,
+        BuiltGradient::Gradient { gradient, .. } => {
+            gradient.stops[0].color.to_alpha_color::<Srgb>().components
+        }
+    };
+    assert!(
+        (top_rgb[0] - 0.5).abs() < 0.05 && (top_rgb[2] - 0.5).abs() < 0.05,
+        "vertical collinear conic 0deg/360deg top ray must blend red+blue to purple, got {top_rgb:?}"
+    );
+
+    let col_v_rep = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([255, 0, 0, 255], 50.0),
+            angle_stop([0, 0, 255, 255], 50.0),
+            angle_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 0.1, 60.0),
+        repeat_both,
+        1.0,
+    )
+    .expect("col_v_rep");
+    let rep_top_rgb = match col_v_rep {
+        BuiltGradient::Solid(c) => c.components,
+        BuiltGradient::Gradient { gradient, .. } => {
+            gradient.stops[0].color.to_alpha_color::<Srgb>().components
+        }
+    };
+    assert!(
+        (rep_top_rgb[0] - 0.5).abs() < 0.05 && (rep_top_rgb[2] - 0.5).abs() < 0.05,
+        "non-divisor repeating collinear conic top ray must wrap 360deg^- to blue (purple avg), got {rep_top_rgb:?}"
+    );
 }
 
 #[test]

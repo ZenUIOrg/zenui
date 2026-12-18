@@ -9,10 +9,10 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 /// CSS Backgrounds & Borders 3：单角任一轴半径为 0 时该角为直角，
 /// 统一归零避免后续叠角缩减误压缩相邻圆角或生成退化三次贝塞尔曲线。
 const fn normalize_corner(rx: f64, ry: f64) -> (f64, f64) {
-    if rx <= 0.0 || ry <= 0.0 {
-        (0.0, 0.0)
-    } else {
+    if rx > 0.0 && ry > 0.0 && rx.is_finite() && ry.is_finite() {
         (rx, ry)
+    } else {
+        (0.0, 0.0)
     }
 }
 
@@ -33,13 +33,14 @@ impl CornerRadii {
         bl: (0.0, 0.0),
     };
 
-    /// 构造四角等径圆角。
+    /// 构造四角等径圆角（任一轴 `<= 0` 或非有限时按 CSS 规范归零为直角）。
     pub(crate) const fn uniform(rx: f64, ry: f64) -> Self {
+        let c = normalize_corner(rx, ry);
         Self {
-            tl: (rx, ry),
-            tr: (rx, ry),
-            br: (rx, ry),
-            bl: (rx, ry),
+            tl: c,
+            tr: c,
+            br: c,
+            bl: c,
         }
     }
 
@@ -89,29 +90,33 @@ impl CornerRadii {
 
     /// 叠角等比缩减：按 `f = min(1, L_side / sum_radii)` 统一缩减四角超界半径，防止相邻弧段相交。
     pub(crate) fn clamp_overlap(self, width: f64, height: f64) -> Self {
+        let tl = normalize_corner(self.tl.0, self.tl.1);
+        let tr = normalize_corner(self.tr.0, self.tr.1);
+        let br = normalize_corner(self.br.0, self.br.1);
+        let bl = normalize_corner(self.bl.0, self.bl.1);
         let mut f = 1.0_f64;
-        let top_sum = self.tl.0 + self.tr.0;
+        let top_sum = tl.0 + tr.0;
         if top_sum > 0.0 {
             f = f.min(width / top_sum);
         }
-        let bot_sum = self.bl.0 + self.br.0;
+        let bot_sum = bl.0 + br.0;
         if bot_sum > 0.0 {
             f = f.min(width / bot_sum);
         }
-        let left_sum = self.tl.1 + self.bl.1;
+        let left_sum = tl.1 + bl.1;
         if left_sum > 0.0 {
             f = f.min(height / left_sum);
         }
-        let right_sum = self.tr.1 + self.br.1;
+        let right_sum = tr.1 + br.1;
         if right_sum > 0.0 {
             f = f.min(height / right_sum);
         }
         let f = f.clamp(0.0, 1.0);
         Self {
-            tl: (self.tl.0 * f, self.tl.1 * f),
-            tr: (self.tr.0 * f, self.tr.1 * f),
-            br: (self.br.0 * f, self.br.1 * f),
-            bl: (self.bl.0 * f, self.bl.1 * f),
+            tl: normalize_corner(tl.0 * f, tl.1 * f),
+            tr: normalize_corner(tr.0 * f, tr.1 * f),
+            br: normalize_corner(br.0 * f, br.1 * f),
+            bl: normalize_corner(bl.0 * f, bl.1 * f),
         }
     }
 
@@ -193,10 +198,10 @@ pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> 
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return BezPath::new();
     }
-    if corners.is_zero() {
+    let c = corners.clamp_overlap(rect.width(), rect.height());
+    if c.is_zero() {
         return rect.to_path(0.1);
     }
-    let c = corners.clamp_overlap(rect.width(), rect.height());
     if let Some(r) = c.uniform_circular() {
         return RoundedRect::from_rect(rect, r).to_path(0.1);
     }
@@ -353,5 +358,33 @@ mod tests {
         assert!((zero_axis.tl.0 - 190.0).abs() < 1e-6);
         assert!((zero_axis.tl.1 - 50.0).abs() < 1e-6);
         assert_eq!(zero_axis.tr, (0.0, 0.0));
+
+        // Uniform zero-axis corner (`rx > 0, ry == 0`) normalizes to sharp zero in every entry point
+        // and produces an exact sharp rectangle path (never a beveled parallelogram).
+        assert!(CornerRadii::uniform(30.0, 0.0).is_zero());
+        let raw_unnorm = CornerRadii {
+            tl: (30.0, 0.0),
+            tr: (30.0, 0.0),
+            br: (30.0, 0.0),
+            bl: (30.0, 0.0),
+        };
+        let thin_rect = KurboRect::new(0.0, 0.0, 200.0, 20.0);
+        let path = build_rounded_rect_path(thin_rect, raw_unnorm);
+        assert_eq!(path.bounding_box(), thin_rect);
+        assert!(
+            !path
+                .elements()
+                .iter()
+                .any(|el| matches!(el, PathEl::CurveTo(..))),
+            "zero-axis uniform corner must produce straight rect path, got {path:?}"
+        );
+        // Verify `path` visits exact sharp corners (0,0) and (200,0), not beveled (30,0)/(170,0).
+        let has_origin_corner = path.elements().iter().any(|el| {
+            matches!(el, PathEl::MoveTo(p) | PathEl::LineTo(p) if p.x.abs() < 1e-6 && p.y.abs() < 1e-6)
+        });
+        assert!(
+            has_origin_corner,
+            "sharp rect path must visit (0,0), got {path:?}"
+        );
     }
 }

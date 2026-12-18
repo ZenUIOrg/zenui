@@ -337,8 +337,11 @@ impl ResolvedStyle {
             let r = self.radius.max(0.0);
             (r, r)
         };
-        let scale_x = if rx > 0.0 { width / (2.0 * rx) } else { 1.0 };
-        let scale_y = if ry > 0.0 { height / (2.0 * ry) } else { 1.0 };
+        if rx <= 0.0 || ry <= 0.0 || !rx.is_finite() || !ry.is_finite() {
+            return (0.0, 0.0);
+        }
+        let scale_x = width / (2.0 * rx);
+        let scale_y = height / (2.0 * ry);
         let f = 1.0_f32.min(scale_x).min(scale_y);
         (rx * f, ry * f)
     }

@@ -1002,6 +1002,10 @@ fn percentage_and_calc_border_radius_resolve_elliptically_against_box_size() {
                         style="width: 200px; height: 100px; border-radius: calc(20% + 4px)"
                     />
                     <view
+                        aria:label="CalcZeroAxis"
+                        style="width: 200px; height: 20px; border-radius: calc(20% - 10px)"
+                    />
+                    <view
                         aria:label="Pill"
                         class="w-[200px] h-[100px] rounded-full"
                     />
@@ -1043,6 +1047,22 @@ fn percentage_and_calc_border_radius_resolve_elliptically_against_box_size() {
     assert!(
         (prx - 50.0).abs() < 0.1 && (pry - 50.0).abs() < 0.1,
         "rounded-full must stay circular pill (50, 50), got ({prx}, {pry})"
+    );
+
+    let calc_zero = scene
+        .node(snap.find_label("CalcZeroAxis").expect("CalcZeroAxis").id())
+        .expect("calc_zero");
+    assert_eq!(
+        calc_zero
+            .resolved_style()
+            .effective_radii(calc_zero.rect().width, calc_zero.rect().height),
+        (0.0, 0.0),
+        "calc(20% - 10px) on 200x20 resolves ry <= 0 and must normalize both axes to sharp (0, 0)"
+    );
+    assert_eq!(
+        calc_zero.resolved_style().effective_radii(20.0, 200.0),
+        (0.0, 0.0),
+        "calc(20% - 10px) on 20x200 resolves rx <= 0 and must normalize both axes to sharp (0, 0)"
     );
 }
 

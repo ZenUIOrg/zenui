@@ -397,11 +397,21 @@ impl GpuRenderer {
             .limits()
             .max_texture_dimension_2d
             .min(u32::from(u16::MAX));
+        // 窗口尺寸之外预留 512px 滤镜外扩余量（仍受设备 `max_texture_dimension_2d` 约束），
+        // 使 4K/5K 满宽元素的小/中模糊阴影无需退化，同时限制超大 blur 膨胀中间纹理。
         let max_filter_w = 4096_u32
-            .max(u32::from(self.config.width).next_multiple_of(4))
+            .max(
+                u32::from(self.config.width)
+                    .next_multiple_of(4)
+                    .saturating_add(512),
+            )
             .min(device_max);
         let max_filter_h = 4096_u32
-            .max(u32::from(self.config.height).next_multiple_of(4))
+            .max(
+                u32::from(self.config.height)
+                    .next_multiple_of(4)
+                    .saturating_add(512),
+            )
             .min(device_max);
         let glyph_fallbacks = crate::paint::encode(
             frame,

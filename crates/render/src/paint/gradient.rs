@@ -19,6 +19,7 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 
 use super::gradient_build::{
     BuiltGradient, LinearAxis, SUBPIXEL_REPEAT_THRESHOLD, build_gradient_paint,
+    compute_tile_average,
 };
 use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
 use super::{color, push_self_overflow_clip, with_opacity};
@@ -28,12 +29,13 @@ pub(super) const MAX_FRAME_BG_TILES: usize = 65_536;
 const MAX_LAYER_BG_TILES: usize = 16_384;
 const MAX_REPEAT_TILES_PER_AXIS: i64 = 4096;
 
-enum BgLayerOp {
+enum BgLayerOp<'a> {
     Color {
         rgba: [u8; 4],
         clip: BackgroundBoxVal,
     },
     Image {
+        image: &'a BackgroundImageLayer,
         built: BuiltGradient,
         origin_rect: KurboRect,
         primary_tile: KurboRect,
@@ -42,10 +44,27 @@ enum BgLayerOp {
     },
 }
 
-impl BgLayerOp {
+impl BgLayerOp<'_> {
     const fn clip(&self) -> BackgroundBoxVal {
         match self {
             Self::Color { clip, .. } | Self::Image { clip, .. } => *clip,
+        }
+    }
+}
+
+struct AxisTiles {
+    spans: Vec<(f64, f64)>,
+    truncated: bool,
+    /// `Space` 轴发生预算溢出时用于整带均值回退的覆盖率 `tile_size / step`（其余模式为 `1.0`）。
+    coverage: f32,
+}
+
+impl AxisTiles {
+    fn full(start: f64, len: f64) -> Self {
+        Self {
+            spans: vec![(start, len)],
+            truncated: false,
+            coverage: 1.0,
         }
     }
 }
@@ -183,6 +202,7 @@ pub(super) fn paint_background_layers(
                 continue;
             };
             ops.push(BgLayerOp::Image {
+                image,
                 built,
                 origin_rect,
                 primary_tile,
@@ -222,6 +242,7 @@ pub(super) fn paint_background_layers(
                         target.fill_rect(&text_cull);
                     }
                     BgLayerOp::Image {
+                        image,
                         built,
                         origin_rect,
                         primary_tile,
@@ -230,7 +251,9 @@ pub(super) fn paint_background_layers(
                     } => {
                         paint_tiled_image_layer(
                             target,
+                            image,
                             built,
+                            opacity,
                             *origin_rect,
                             *primary_tile,
                             *repeat,
@@ -265,6 +288,7 @@ pub(super) fn paint_background_layers(
                 fill_box(target, clip_rect, clip_corners, *rgba);
             }
             BgLayerOp::Image {
+                image,
                 built,
                 origin_rect,
                 primary_tile,
@@ -284,7 +308,9 @@ pub(super) fn paint_background_layers(
                 }
                 paint_tiled_image_layer(
                     target,
+                    image,
                     built,
+                    opacity,
                     *origin_rect,
                     *primary_tile,
                     *repeat,
@@ -297,38 +323,82 @@ pub(super) fn paint_background_layers(
     }
 }
 
+fn scale_alpha(c: AlphaColor<Srgb>, factor: f32) -> AlphaColor<Srgb> {
+    if (factor - 1.0).abs() <= 1e-4 {
+        return c;
+    }
+    AlphaColor::<Srgb>::new([
+        c.components[0],
+        c.components[1],
+        c.components[2],
+        (c.components[3] * factor).clamp(0.0, 1.0),
+    ])
+}
+
+/// 绘制纯色矩形带；若轴向或二维 tile 总数超出预算，则退化为覆盖全可见区/未截断带的均值纯色，杜绝尾部留白。
 fn fill_solid_bands(
     target: &mut vello_gpu::Scene,
     paint: AlphaColor<Srgb>,
-    xs: &[(f64, f64)],
-    ys: &[(f64, f64)],
+    xs: &AxisTiles,
+    ys: &AxisTiles,
+    cull_rect: KurboRect,
     tile_budget: &mut usize,
 ) {
-    let limit = (*tile_budget).min(MAX_LAYER_BG_TILES);
-    let mut emitted = 0usize;
-    target.set_paint(paint);
-    'solid: for &(tx, tw) in xs {
-        for &(ty, th) in ys {
-            if emitted >= limit {
-                break 'solid;
-            }
-            emitted += 1;
-            target.fill_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
-        }
+    if xs.spans.is_empty() || ys.spans.is_empty() {
+        return;
     }
-    *tile_budget = tile_budget.saturating_sub(emitted);
+    let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+    let total = xs.spans.len().saturating_mul(ys.spans.len());
+    if !xs.truncated && !ys.truncated && (total <= limit || total == 1) {
+        target.set_paint(paint);
+        for &(tx, tw) in &xs.spans {
+            for &(ty, th) in &ys.spans {
+                target.fill_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
+            }
+        }
+        *tile_budget = tile_budget.saturating_sub(total);
+        return;
+    }
+    if !ys.truncated
+        && (xs.truncated || xs.spans.len() > 1)
+        && (ys.spans.len() == 1 || ys.spans.len() <= limit)
+    {
+        target.set_paint(scale_alpha(paint, xs.coverage));
+        for &(ty, th) in &ys.spans {
+            target.fill_rect(&KurboRect::new(cull_rect.x0, ty, cull_rect.x1, ty + th));
+        }
+        *tile_budget = tile_budget.saturating_sub(ys.spans.len());
+        return;
+    }
+    if !xs.truncated
+        && (ys.truncated || ys.spans.len() > 1)
+        && (xs.spans.len() == 1 || xs.spans.len() <= limit)
+    {
+        target.set_paint(scale_alpha(paint, ys.coverage));
+        for &(tx, tw) in &xs.spans {
+            target.fill_rect(&KurboRect::new(tx, cull_rect.y0, tx + tw, cull_rect.y1));
+        }
+        *tile_budget = tile_budget.saturating_sub(xs.spans.len());
+        return;
+    }
+    target.set_paint(scale_alpha(paint, xs.coverage * ys.coverage));
+    target.fill_rect(&cull_rect);
+    *tile_budget = tile_budget.saturating_sub(1);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_tiled_image_layer(
     target: &mut vello_gpu::Scene,
+    image: &BackgroundImageLayer,
     built: &BuiltGradient,
+    opacity: f32,
     origin_rect: KurboRect,
     primary_tile: KurboRect,
     repeat: BackgroundRepeatLayer,
     cull_rect: KurboRect,
     tile_budget: &mut usize,
 ) {
-    if *tile_budget == 0 || cull_rect.width() <= 0.0 || cull_rect.height() <= 0.0 {
+    if cull_rect.width() <= 0.0 || cull_rect.height() <= 0.0 {
         return;
     }
     let tile_w = primary_tile.width();
@@ -341,8 +411,8 @@ fn paint_tiled_image_layer(
         repeat.y,
         BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round
     );
-    let full_x = [(cull_rect.x0, cull_rect.width())];
-    let full_y = [(cull_rect.y0, cull_rect.height())];
+    let full_x = AxisTiles::full(cull_rect.x0, cull_rect.width());
+    let full_y = AxisTiles::full(cull_rect.y0, cull_rect.height());
 
     match built {
         BuiltGradient::Solid(paint) => {
@@ -353,7 +423,7 @@ fn paint_tiled_image_layer(
                 return;
             }
             let xs = if seamless_x {
-                full_x.to_vec()
+                full_x
             } else {
                 tile_positions(
                     primary_tile.x0,
@@ -366,7 +436,7 @@ fn paint_tiled_image_layer(
                 )
             };
             let ys = if seamless_y {
-                full_y.to_vec()
+                full_y
             } else {
                 tile_positions(
                     primary_tile.y0,
@@ -378,7 +448,7 @@ fn paint_tiled_image_layer(
                     repeat.y,
                 )
             };
-            fill_solid_bands(target, *paint, &xs, &ys, tile_budget);
+            fill_solid_bands(target, *paint, &xs, &ys, cull_rect, tile_budget);
         }
         BuiltGradient::Gradient {
             gradient,
@@ -386,18 +456,44 @@ fn paint_tiled_image_layer(
             linear_fast,
             avg_color,
         } => {
+            let resolve_avg =
+                || avg_color.unwrap_or_else(|| compute_tile_average(image, primary_tile, opacity));
+            let emit_or_fallback = |target: &mut vello_gpu::Scene,
+                                    xs: &AxisTiles,
+                                    ys: &AxisTiles,
+                                    tile_budget: &mut usize| {
+                if xs.spans.is_empty() || ys.spans.is_empty() {
+                    return;
+                }
+                let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+                let total = xs.spans.len().saturating_mul(ys.spans.len());
+                if xs.truncated || ys.truncated || (total > 1 && total > limit) {
+                    fill_solid_bands(target, resolve_avg(), xs, ys, cull_rect, tile_budget);
+                    return;
+                }
+                emit_gradient_tiles(
+                    target,
+                    gradient,
+                    *paint_transform,
+                    primary_tile,
+                    &xs.spans,
+                    &ys.spans,
+                    tile_budget,
+                );
+            };
+
             // 1D 轴对齐线性渐变（含单轴亚像素投影渐变）合批：
-            // - 变化轴本身低于像素分辨极限且无缝重复时，先按预乘均色整带填充（同时避免
-            //   `repeating-linear-gradient` 落入 `tile_positions` 截断与大坐标 `f32` 端点坍缩）；
+            // - 变化轴本身低于像素分辨极限且无缝重复时，先按预乘均色整带填充；
             // - 平行轴无缝重复且存在 `Extend::Repeat` 规范化渐变时，整条平行轴仅 1 次 `fill_rect`；
             // - 垂直不变轴无缝重复时直接拉满整条裁剪带，避免按 `xs × ys` 二维展开。
             if let Some(fast) = linear_fast {
                 match fast.axis {
                     LinearAxis::Horizontal => {
                         if seamless_x && tile_w < SUBPIXEL_REPEAT_THRESHOLD {
+                            let avg = resolve_avg();
                             if seamless_y {
                                 *tile_budget = tile_budget.saturating_sub(1);
-                                target.set_paint(*avg_color);
+                                target.set_paint(avg);
                                 target.fill_rect(&cull_rect);
                             } else {
                                 let ys = tile_positions(
@@ -409,7 +505,7 @@ fn paint_tiled_image_layer(
                                     cull_rect.y1,
                                     repeat.y,
                                 );
-                                fill_solid_bands(target, *avg_color, &full_x, &ys, tile_budget);
+                                fill_solid_bands(target, avg, &full_x, &ys, cull_rect, tile_budget);
                             }
                             return;
                         }
@@ -429,14 +525,24 @@ fn paint_tiled_image_layer(
                                 cull_rect.y1,
                                 repeat.y,
                             );
-                            let limit = (*tile_budget).min(MAX_LAYER_BG_TILES);
-                            let mut emitted = 0usize;
-                            target.set_paint(rep_grad.clone());
-                            for &(ty, th) in &ys {
-                                if emitted >= limit {
-                                    break;
+                            if ys.spans.is_empty() {
+                                return;
+                            }
+                            let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+                            if ys.truncated || (ys.spans.len() > 1 && ys.spans.len() > limit) {
+                                if ys.coverage < 0.999 {
+                                    target.push_opacity_layer(ys.coverage);
                                 }
-                                emitted += 1;
+                                target.set_paint(rep_grad.clone());
+                                target.fill_rect(&cull_rect);
+                                if ys.coverage < 0.999 {
+                                    target.pop_layer();
+                                }
+                                *tile_budget = tile_budget.saturating_sub(1);
+                                return;
+                            }
+                            target.set_paint(rep_grad.clone());
+                            for &(ty, th) in &ys.spans {
                                 target.fill_rect(&KurboRect::new(
                                     cull_rect.x0,
                                     ty,
@@ -444,7 +550,7 @@ fn paint_tiled_image_layer(
                                     ty + th,
                                 ));
                             }
-                            *tile_budget = tile_budget.saturating_sub(emitted);
+                            *tile_budget = tile_budget.saturating_sub(ys.spans.len());
                             return;
                         }
                         if seamless_y {
@@ -457,23 +563,16 @@ fn paint_tiled_image_layer(
                                 cull_rect.x1,
                                 repeat.x,
                             );
-                            emit_gradient_tiles(
-                                target,
-                                gradient,
-                                *paint_transform,
-                                primary_tile,
-                                &xs,
-                                &full_y,
-                                tile_budget,
-                            );
+                            emit_or_fallback(target, &xs, &full_y, tile_budget);
                             return;
                         }
                     }
                     LinearAxis::Vertical => {
                         if seamless_y && tile_h < SUBPIXEL_REPEAT_THRESHOLD {
+                            let avg = resolve_avg();
                             if seamless_x {
                                 *tile_budget = tile_budget.saturating_sub(1);
-                                target.set_paint(*avg_color);
+                                target.set_paint(avg);
                                 target.fill_rect(&cull_rect);
                             } else {
                                 let xs = tile_positions(
@@ -485,7 +584,7 @@ fn paint_tiled_image_layer(
                                     cull_rect.x1,
                                     repeat.x,
                                 );
-                                fill_solid_bands(target, *avg_color, &xs, &full_y, tile_budget);
+                                fill_solid_bands(target, avg, &xs, &full_y, cull_rect, tile_budget);
                             }
                             return;
                         }
@@ -505,14 +604,24 @@ fn paint_tiled_image_layer(
                                 cull_rect.x1,
                                 repeat.x,
                             );
-                            let limit = (*tile_budget).min(MAX_LAYER_BG_TILES);
-                            let mut emitted = 0usize;
-                            target.set_paint(rep_grad.clone());
-                            for &(tx, tw) in &xs {
-                                if emitted >= limit {
-                                    break;
+                            if xs.spans.is_empty() {
+                                return;
+                            }
+                            let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+                            if xs.truncated || (xs.spans.len() > 1 && xs.spans.len() > limit) {
+                                if xs.coverage < 0.999 {
+                                    target.push_opacity_layer(xs.coverage);
                                 }
-                                emitted += 1;
+                                target.set_paint(rep_grad.clone());
+                                target.fill_rect(&cull_rect);
+                                if xs.coverage < 0.999 {
+                                    target.pop_layer();
+                                }
+                                *tile_budget = tile_budget.saturating_sub(1);
+                                return;
+                            }
+                            target.set_paint(rep_grad.clone());
+                            for &(tx, tw) in &xs.spans {
                                 target.fill_rect(&KurboRect::new(
                                     tx,
                                     cull_rect.y0,
@@ -520,7 +629,7 @@ fn paint_tiled_image_layer(
                                     cull_rect.y1,
                                 ));
                             }
-                            *tile_budget = tile_budget.saturating_sub(emitted);
+                            *tile_budget = tile_budget.saturating_sub(xs.spans.len());
                             return;
                         }
                         if seamless_x {
@@ -533,15 +642,7 @@ fn paint_tiled_image_layer(
                                 cull_rect.y1,
                                 repeat.y,
                             );
-                            emit_gradient_tiles(
-                                target,
-                                gradient,
-                                *paint_transform,
-                                primary_tile,
-                                &full_x,
-                                &ys,
-                                tile_budget,
-                            );
+                            emit_or_fallback(target, &full_x, &ys, tile_budget);
                             return;
                         }
                     }
@@ -553,7 +654,7 @@ fn paint_tiled_image_layer(
             if tile_w < SUBPIXEL_REPEAT_THRESHOLD && tile_h < SUBPIXEL_REPEAT_THRESHOLD {
                 if seamless_x && seamless_y {
                     *tile_budget = tile_budget.saturating_sub(1);
-                    target.set_paint(*avg_color);
+                    target.set_paint(resolve_avg());
                     target.fill_rect(&cull_rect);
                     return;
                 }
@@ -567,7 +668,7 @@ fn paint_tiled_image_layer(
                         cull_rect.y1,
                         repeat.y,
                     );
-                    fill_solid_bands(target, *avg_color, &full_x, &ys, tile_budget);
+                    fill_solid_bands(target, resolve_avg(), &full_x, &ys, cull_rect, tile_budget);
                     return;
                 }
                 if seamless_y {
@@ -580,7 +681,7 @@ fn paint_tiled_image_layer(
                         cull_rect.x1,
                         repeat.x,
                     );
-                    fill_solid_bands(target, *avg_color, &xs, &full_y, tile_budget);
+                    fill_solid_bands(target, resolve_avg(), &xs, &full_y, cull_rect, tile_budget);
                     return;
                 }
             }
@@ -603,15 +704,7 @@ fn paint_tiled_image_layer(
                 cull_rect.y1,
                 repeat.y,
             );
-            emit_gradient_tiles(
-                target,
-                gradient,
-                *paint_transform,
-                primary_tile,
-                &xs,
-                &ys,
-                tile_budget,
-            );
+            emit_or_fallback(target, &xs, &ys, tile_budget);
         }
     }
 }
@@ -626,7 +719,7 @@ fn emit_gradient_tiles(
     ys: &[(f64, f64)],
     tile_budget: &mut usize,
 ) {
-    let limit = (*tile_budget).min(MAX_LAYER_BG_TILES);
+    let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
     let mut emitted = 0usize;
     'tiles: for &(tx, tw) in xs {
         for &(ty, th) in ys {
@@ -747,43 +840,60 @@ fn tile_positions(
     cull_min: f64,
     cull_max: f64,
     axis: BackgroundRepeatAxis,
-) -> Vec<(f64, f64)> {
+) -> AxisTiles {
+    let empty = AxisTiles {
+        spans: Vec::new(),
+        truncated: false,
+        coverage: 1.0,
+    };
     if tile_size <= 1e-4 || cull_max <= cull_min {
-        return Vec::new();
+        return empty;
     }
     match axis {
         BackgroundRepeatAxis::NoRepeat => {
             if tile_origin + tile_size <= cull_min || tile_origin >= cull_max {
-                Vec::new()
+                empty
             } else {
-                vec![(tile_origin, tile_size)]
+                AxisTiles {
+                    spans: vec![(tile_origin, tile_size)],
+                    truncated: false,
+                    coverage: 1.0,
+                }
             }
         }
         BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round => {
             let first = ((cull_min - tile_origin) / tile_size).floor() as i64;
             let last = ((cull_max - tile_origin) / tile_size).ceil() as i64 - 1;
             if last < first {
-                return Vec::new();
+                return empty;
             }
-            let count = last
-                .saturating_sub(first)
-                .saturating_add(1)
-                .min(MAX_REPEAT_TILES_PER_AXIS);
-            (0..count)
+            let raw_count = last.saturating_sub(first).saturating_add(1);
+            let truncated = raw_count > MAX_REPEAT_TILES_PER_AXIS;
+            let count = raw_count.min(MAX_REPEAT_TILES_PER_AXIS);
+            let spans = (0..count)
                 .map(|i| {
                     let idx = first.saturating_add(i);
                     (tile_origin + (idx as f64) * tile_size, tile_size)
                 })
-                .collect()
+                .collect();
+            AxisTiles {
+                spans,
+                truncated,
+                coverage: 1.0,
+            }
         }
         BackgroundRepeatAxis::Space => {
             let origin_span = (origin_max - origin_min).max(0.0);
             let n = (origin_span / tile_size).floor() as i64;
             if n <= 1 {
                 if tile_origin + tile_size <= cull_min || tile_origin >= cull_max {
-                    Vec::new()
+                    empty
                 } else {
-                    vec![(tile_origin, tile_size)]
+                    AxisTiles {
+                        spans: vec![(tile_origin, tile_size)],
+                        truncated: false,
+                        coverage: 1.0,
+                    }
                 }
             } else {
                 let gap = (origin_span - (n as f64) * tile_size) / ((n - 1) as f64);
@@ -791,19 +901,23 @@ fn tile_positions(
                 let k_first = ((cull_min - origin_min - tile_size) / step).floor() as i64 + 1;
                 let k_last = ((cull_max - origin_min) / step).ceil() as i64 - 1;
                 if k_last < k_first {
-                    return Vec::new();
+                    return empty;
                 }
-                let count = k_last
-                    .saturating_sub(k_first)
-                    .saturating_add(1)
-                    .min(MAX_REPEAT_TILES_PER_AXIS);
-                (0..count)
+                let raw_count = k_last.saturating_sub(k_first).saturating_add(1);
+                let truncated = raw_count > MAX_REPEAT_TILES_PER_AXIS;
+                let count = raw_count.min(MAX_REPEAT_TILES_PER_AXIS);
+                let spans = (0..count)
                     .map(|i| {
                         let k = k_first.saturating_add(i);
                         (origin_min + (k as f64) * step, tile_size)
                     })
                     .filter(|&(pos, sz)| pos + sz > cull_min && pos < cull_max)
-                    .collect()
+                    .collect();
+                AxisTiles {
+                    spans,
+                    truncated,
+                    coverage: (tile_size / step).clamp(0.0, 1.0) as f32,
+                }
             }
         }
     }

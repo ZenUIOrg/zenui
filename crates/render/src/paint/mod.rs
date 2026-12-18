@@ -77,6 +77,14 @@ impl FilterBlurCtx {
             window_scale: window_scale.max(1e-6),
         }
     }
+
+    /// 变换矩阵双轴缩放均为零或非有限时返回 `true`（此时源几何本身已退化为零面积，不应绘制）。
+    pub(super) fn is_degenerate(self) -> bool {
+        let [a, b, c, d] = self.transform_coeffs;
+        let sx = (a.abs() + c.abs()) * self.window_scale;
+        let sy = (b.abs() + d.abs()) * self.window_scale;
+        (!sx.is_finite() || sx <= 1e-6) && (!sy.is_finite() || sy <= 1e-6)
+    }
 }
 
 /// 将请求的高斯标准差夹紧到当前每轴中间纹理尺寸预算内；若源几何或变换退化/无剩余滤镜预算则返回 `0.0`。
@@ -177,6 +185,10 @@ pub(super) fn with_clipped_filter_layer(
     draw_fn: impl FnOnce(&mut vello_gpu::Scene),
 ) {
     // 1. 临时弹出 `self_clip`，使 `raw_clips` 至多只剩 `item_clip`。
+    debug_assert!(
+        inner_clip.is_none() || clips.self_clip.is_none(),
+        "inner_clip must not silently override an active self_overflow_clip"
+    );
     if clips.self_clip.is_some() {
         target.pop_clip();
     }
@@ -820,11 +832,12 @@ fn paint_text_shadows(
         let ox = ts.offset_x.to_f32_px();
         let oy = ts.offset_y.to_f32_px();
         let blur = ts.blur_radius.to_f32_px().max(0.0);
-        if blur > 0.0 {
-            let safe_sigma = clamp_filter_blur_sigma(blur_ctx, blur / 2.0, text_bounds, false);
-            if safe_sigma <= 0.0 {
-                continue;
-            }
+        let safe_sigma = if blur > 0.0 {
+            clamp_filter_blur_sigma(blur_ctx, blur / 2.0, text_bounds, false)
+        } else {
+            0.0
+        };
+        if safe_sigma > 0.0 {
             let filter =
                 Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
             with_clipped_filter_layer(target, clips, None, filter, |scene| {
@@ -833,7 +846,8 @@ fn paint_text_shadows(
                     glyphs_offset(scene, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
                 }
             });
-        } else {
+        } else if blur <= 0.0 || !blur_ctx.is_degenerate() {
+            // 无模糊，或滤镜纹理预算耗尽且变换未退化：回退为清晰无模糊文本阴影，不静默丢弃。
             target.set_paint(color(rgba));
             for run in runs {
                 glyphs_offset(target, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
@@ -1379,16 +1393,39 @@ mod blur_budget_tests {
             "expected 1.0, got {near_edge}"
         );
 
-        // Singular zero-scale transform returns 0.0 cleanly.
+        // 4096px full-width box with +512px filter headroom preserves blur sigma cleanly.
+        let full_4k_ctx = FilterBlurCtx {
+            max_filter_w: 4608,
+            max_filter_h: 4096,
+            scene_w: 4096,
+            scene_h: 64,
+            transform_coeffs: [1.0, 0.0, 0.0, 1.0],
+            window_scale: 1.0,
+        };
+        assert!(!full_4k_ctx.is_degenerate());
+        let full_4k_sigma = clamp_filter_blur_sigma(
+            full_4k_ctx,
+            6.0,
+            KurboRect::new(0.0, 0.0, 4096.0, 24.0),
+            false,
+        );
+        assert!(
+            (full_4k_sigma - 6.0).abs() < 1e-6,
+            "expected full 6.0 sigma on 4096px box with 512px headroom, got {full_4k_sigma}"
+        );
+
+        // Singular zero-scale transform returns 0.0 and is flagged degenerate.
+        let singular_ctx = FilterBlurCtx {
+            max_filter_w: 4096,
+            max_filter_h: 4096,
+            scene_w: 800,
+            scene_h: 600,
+            transform_coeffs: [0.0, 0.0, 0.0, 0.0],
+            window_scale: 1.0,
+        };
+        assert!(singular_ctx.is_degenerate());
         let singular = clamp_filter_blur_sigma(
-            FilterBlurCtx {
-                max_filter_w: 4096,
-                max_filter_h: 4096,
-                scene_w: 800,
-                scene_h: 600,
-                transform_coeffs: [0.0, 0.0, 0.0, 0.0],
-                window_scale: 1.0,
-            },
+            singular_ctx,
             10.0,
             KurboRect::new(0.0, 0.0, 100.0, 60.0),
             false,

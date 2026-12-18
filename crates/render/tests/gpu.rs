@@ -4897,6 +4897,11 @@ fn s03_r5_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thic
         .unwrap()
         .rect();
     let cv_ref = px.at((col_v.x + 10.0) as u32, (col_v.y + 6.0) as u32);
+    // Top ray sits on the 0deg/360deg seam between red (0deg+) and blue (360deg-) -> ~50/50 purple.
+    assert!(
+        (100..=155).contains(&cv_ref[2]) && (100..=155).contains(&cv_ref[0]) && cv_ref[1] < 20,
+        "vertical collinear conic 0deg/360deg top ray must blend red+blue to ~50/50 purple, got {cv_ref:?}"
+    );
     for dy in [10, 14, 18, 22, 26] {
         let p = px.at((col_v.x + 10.0) as u32, (col_v.y + dy as f32) as u32);
         for ch in 0..4 {
@@ -5095,6 +5100,265 @@ fn s03_r5_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thic
         assert!(
             found_left_red && found_right_blue,
             "5120px background-clip: text must paint red glyphs near left ({found_left_red}) and blue glyphs near right ({found_right_blue})"
+        );
+    }
+}
+
+#[test]
+fn s03_r6_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4k_shadow() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn R6GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 740px; height: 320px; background-color: #ffffff; display: flex; flex-direction: column; gap: 14px; padding: 14px">
+                <view style="display: flex; flex-direction: row; gap: 16px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="CalcZeroAxisWide"
+                        style="width: 200px; height: 20px; background-color: #ff0000; border-radius: calc(20% - 10px)"
+                    />
+                    <view
+                        aria:label="CalcZeroAxisTall"
+                        style="width: 20px; height: 80px; background-color: #0000ff; border-radius: calc(20% - 10px)"
+                    />
+                    <view
+                        aria:label="SingleTopDashedThin"
+                        style="width: 100px; height: 24px; box-sizing: border-box; background-color: #ffffff; border-top: 20px dashed #ff0000; border-right: 0; border-bottom: 0; border-left: 0"
+                    />
+                    <view
+                        aria:label="SingleTopDashedSquare"
+                        style="width: 100px; height: 100px; box-sizing: border-box; background-color: #ffffff; border-top: 10px dashed #ff0000; border-right: 0; border-bottom: 0; border-left: 0"
+                    />
+                    <view
+                        aria:label="CollinearConicVRep"
+                        style="width: 20px; height: 60px; background-image: repeating-conic-gradient(#ff0000 0deg, #ff0000 50deg, #0000ff 50deg, #0000ff 100deg); background-size: 0.1px 60px; background-repeat: repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 12px; background-color: #ffffff">
+                    <view
+                        aria:label="Polar101Subpixel"
+                        style="width: 100px; height: 20px; background-image: radial-gradient(circle 50px at center in oklch longer hue, oklch(0.65 0.2 0deg) 0%, oklch(0.65 0.2 180deg) 1%, oklch(0.65 0.2 0deg) 2%, oklch(0.65 0.2 180deg) 3%, oklch(0.65 0.2 0deg) 4%, oklch(0.65 0.2 180deg) 5%, oklch(0.65 0.2 0deg) 6%, oklch(0.65 0.2 180deg) 7%, oklch(0.65 0.2 0deg) 8%, oklch(0.65 0.2 180deg) 9%, oklch(0.65 0.2 0deg) 10%, oklch(0.65 0.2 180deg) 11%, oklch(0.65 0.2 0deg) 12%, oklch(0.65 0.2 180deg) 13%, oklch(0.65 0.2 0deg) 14%, oklch(0.65 0.2 180deg) 15%, oklch(0.65 0.2 0deg) 16%, oklch(0.65 0.2 180deg) 17%, oklch(0.65 0.2 0deg) 18%, oklch(0.65 0.2 180deg) 19%, oklch(0.65 0.2 0deg) 20%, oklch(0.65 0.2 180deg) 21%, oklch(0.65 0.2 0deg) 22%, oklch(0.65 0.2 180deg) 23%, oklch(0.65 0.2 0deg) 24%, oklch(0.65 0.2 180deg) 25%, oklch(0.65 0.2 0deg) 26%, oklch(0.65 0.2 180deg) 27%, oklch(0.65 0.2 0deg) 28%, oklch(0.65 0.2 180deg) 29%, oklch(0.65 0.2 0deg) 30%, oklch(0.65 0.2 180deg) 31%, oklch(0.65 0.2 0deg) 32%, oklch(0.65 0.2 180deg) 33%, oklch(0.65 0.2 0deg) 34%, oklch(0.65 0.2 180deg) 35%, oklch(0.65 0.2 0deg) 36%, oklch(0.65 0.2 180deg) 37%, oklch(0.65 0.2 0deg) 38%, oklch(0.65 0.2 180deg) 39%, oklch(0.65 0.2 0deg) 40%, oklch(0.65 0.2 180deg) 41%, oklch(0.65 0.2 0deg) 42%, oklch(0.65 0.2 180deg) 43%, oklch(0.65 0.2 0deg) 44%, oklch(0.65 0.2 180deg) 45%, oklch(0.65 0.2 0deg) 46%, oklch(0.65 0.2 180deg) 47%, oklch(0.65 0.2 0deg) 48%, oklch(0.65 0.2 180deg) 49%, oklch(0.65 0.2 0deg) 50%, oklch(0.65 0.2 180deg) 51%, oklch(0.65 0.2 0deg) 52%, oklch(0.65 0.2 180deg) 53%, oklch(0.65 0.2 0deg) 54%, oklch(0.65 0.2 180deg) 55%, oklch(0.65 0.2 0deg) 56%, oklch(0.65 0.2 180deg) 57%, oklch(0.65 0.2 0deg) 58%, oklch(0.65 0.2 180deg) 59%, oklch(0.65 0.2 0deg) 60%, oklch(0.65 0.2 180deg) 61%, oklch(0.65 0.2 0deg) 62%, oklch(0.65 0.2 180deg) 63%, oklch(0.65 0.2 0deg) 64%, oklch(0.65 0.2 180deg) 65%, oklch(0.65 0.2 0deg) 66%, oklch(0.65 0.2 180deg) 67%, oklch(0.65 0.2 0deg) 68%, oklch(0.65 0.2 180deg) 69%, oklch(0.65 0.2 0deg) 70%, oklch(0.65 0.2 180deg) 71%, oklch(0.65 0.2 0deg) 72%, oklch(0.65 0.2 180deg) 73%, oklch(0.65 0.2 0deg) 74%, oklch(0.65 0.2 180deg) 75%, oklch(0.65 0.2 0deg) 76%, oklch(0.65 0.2 180deg) 77%, oklch(0.65 0.2 0deg) 78%, oklch(0.65 0.2 180deg) 79%, oklch(0.65 0.2 0deg) 80%, oklch(0.65 0.2 180deg) 81%, oklch(0.65 0.2 0deg) 82%, oklch(0.65 0.2 180deg) 83%, oklch(0.65 0.2 0deg) 84%, oklch(0.65 0.2 180deg) 85%, oklch(0.65 0.2 0deg) 86%, oklch(0.65 0.2 180deg) 87%, oklch(0.65 0.2 0deg) 88%, oklch(0.65 0.2 180deg) 89%, oklch(0.65 0.2 0deg) 90%, oklch(0.65 0.2 180deg) 91%, oklch(0.65 0.2 0deg) 92%, oklch(0.65 0.2 180deg) 93%, oklch(0.65 0.2 0deg) 94%, oklch(0.65 0.2 180deg) 95%, oklch(0.65 0.2 0deg) 96%, oklch(0.65 0.2 180deg) 97%, oklch(0.65 0.2 0deg) 98%, oklch(0.65 0.2 180deg) 99%, oklch(0.65 0.2 0deg) 100%); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="RepOklch20Subpixel"
+                        style="width: 100px; height: 20px; background-image: repeating-radial-gradient(circle 2.5px in oklch, #ff0000, #0000ff); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="Narrow16BandsSubpixel"
+                        style="width: 60px; height: 20px; background-image: linear-gradient(90deg, #0000ff 0%, #0000ff 2.625%, #ff0000 2.625%, #ff0000 3.625%, #0000ff 3.625%, #0000ff 8.875%, #ff0000 8.875%, #ff0000 9.875%, #0000ff 9.875%, #0000ff 15.125%, #ff0000 15.125%, #ff0000 16.125%, #0000ff 16.125%, #0000ff 21.375%, #ff0000 21.375%, #ff0000 22.375%, #0000ff 22.375%, #0000ff 27.625%, #ff0000 27.625%, #ff0000 28.625%, #0000ff 28.625%, #0000ff 33.875%, #ff0000 33.875%, #ff0000 34.875%, #0000ff 34.875%, #0000ff 40.125%, #ff0000 40.125%, #ff0000 41.125%, #0000ff 41.125%, #0000ff 46.375%, #ff0000 46.375%, #ff0000 47.375%, #0000ff 47.375%, #0000ff 52.625%, #ff0000 52.625%, #ff0000 53.625%, #0000ff 53.625%, #0000ff 58.875%, #ff0000 58.875%, #ff0000 59.875%, #0000ff 59.875%, #0000ff 65.125%, #ff0000 65.125%, #ff0000 66.125%, #0000ff 66.125%, #0000ff 71.375%, #ff0000 71.375%, #ff0000 72.375%, #0000ff 72.375%, #0000ff 77.625%, #ff0000 77.625%, #ff0000 78.625%, #0000ff 78.625%, #0000ff 83.875%, #ff0000 83.875%, #ff0000 84.875%, #0000ff 84.875%, #0000ff 90.125%, #ff0000 90.125%, #ff0000 91.125%, #0000ff 91.125%, #0000ff 96.375%, #ff0000 96.375%, #ff0000 97.375%, #0000ff 97.375%, #0000ff 100%); background-size: 0.2px 0.2px; background-repeat: repeat"
+                    />
+                </view>
+                <view
+                    aria:label="Radial70Stripes"
+                    style="width: 700px; height: 24px; background-image: repeating-radial-gradient(circle 10px at 0% 50%, #ff0000 0%, #ff0000 50%, #0000ff 50%, #0000ff 100%); background-size: 700px 0.1px; background-repeat: repeat"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R6GpuShowcase /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(740.0, 320.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 740, 320);
+
+    // 1. Uniform calc(20% - 10px) zero-axis radius renders sharp corners (no beveled parallelogram).
+    let wide_r = sc
+        .node(snap.find_label("CalcZeroAxisWide").unwrap().id())
+        .unwrap()
+        .rect();
+    for (dx, dy) in [(1.0_f32, 1.0_f32), (198.0, 1.0), (1.0, 18.0), (198.0, 18.0)] {
+        let p = px.at((wide_r.x + dx) as u32, (wide_r.y + dy) as u32);
+        assert!(
+            p[2] > 240 && p[0] < 15 && p[1] < 15,
+            "CalcZeroAxisWide sharp corner at ({dx},{dy}) must be pure red, got {p:?}"
+        );
+    }
+    let tall_r = sc
+        .node(snap.find_label("CalcZeroAxisTall").unwrap().id())
+        .unwrap()
+        .rect();
+    for (dx, dy) in [(1.0_f32, 1.0_f32), (18.0, 1.0), (1.0, 78.0), (18.0, 78.0)] {
+        let p = px.at((tall_r.x + dx) as u32, (tall_r.y + dy) as u32);
+        assert!(
+            p[0] > 240 && p[2] < 15 && p[1] < 15,
+            "CalcZeroAxisTall sharp corner at ({dx},{dy}) must be pure blue, got {p:?}"
+        );
+    }
+
+    // 2. Single-side dashed top borders have pure white dash gaps (zero non-active edge bleed).
+    let thin_dash = sc
+        .node(snap.find_label("SingleTopDashedThin").unwrap().id())
+        .unwrap()
+        .rect();
+    let td_ink = px.at((thin_dash.x + 20.0) as u32, (thin_dash.y + 10.0) as u32);
+    let td_gap = px.at((thin_dash.x + 80.0) as u32, (thin_dash.y + 10.0) as u32);
+    assert!(
+        td_ink[2] > 240 && td_ink[0] < 15 && td_ink[1] < 15,
+        "100x24 top dashed border dash ink at x=20 must be red, got {td_ink:?}"
+    );
+    assert_eq!(
+        td_gap,
+        bgra([255, 255, 255, 255]),
+        "100x24 top dashed border dash gap at x=80 must stay pure white (no bottom/right stroke bleed), got {td_gap:?}"
+    );
+
+    let sq_dash = sc
+        .node(snap.find_label("SingleTopDashedSquare").unwrap().id())
+        .unwrap()
+        .rect();
+    let sd_gap_mid = px.at((sq_dash.x + 40.0) as u32, (sq_dash.y + 5.0) as u32);
+    let sd_gap_right = px.at((sq_dash.x + 97.0) as u32, (sq_dash.y + 5.0) as u32);
+    assert_eq!(
+        sd_gap_mid,
+        bgra([255, 255, 255, 255]),
+        "100x100 top dashed border gap at x=40 must stay white, got {sd_gap_mid:?}"
+    );
+    assert_eq!(
+        sd_gap_right,
+        bgra([255, 255, 255, 255]),
+        "100x100 top dashed border trailing gap at x=97 must stay white (no right-edge bleed), got {sd_gap_right:?}"
+    );
+
+    // 3. Non-divisor repeating collinear vertical conic top ray wraps 360deg^- -> ~50/50 purple.
+    let col_v_rep = sc
+        .node(snap.find_label("CollinearConicVRep").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_cvr = px.at((col_v_rep.x + 10.0) as u32, (col_v_rep.y + 10.0) as u32);
+    assert!(
+        (100..=155).contains(&p_cvr[2]) && (100..=155).contains(&p_cvr[0]) && p_cvr[1] < 20,
+        "non-divisor repeating collinear conic top ray must wrap seam to ~50/50 purple, got {p_cvr:?}"
+    );
+
+    // 4. 101-stop oklch longer hue radial AND 20-period oklch repeating radial cover tail x=90 (not white/black).
+    for label in ["Polar101Subpixel", "RepOklch20Subpixel"] {
+        let r = sc
+            .node(snap.find_label(label).unwrap().id())
+            .unwrap()
+            .rect();
+        let tail = px.at((r.x + 90.0) as u32, (r.y + 10.0) as u32);
+        assert_ne!(
+            tail,
+            bgra([255, 255, 255, 255]),
+            "{label} tail at x=90 must not truncate to transparent white, got {tail:?}"
+        );
+        assert!(
+            tail[0] > 20 || tail[1] > 20 || tail[2] > 20,
+            "{label} tail at x=90 must not truncate to black, got {tail:?}"
+        );
+    }
+
+    // 5. 16 narrow 1% red bands centered at (i + 0.5)/16 average ~16% red / ~84% blue (NOT aliased 100% red).
+    let narrow_r = sc
+        .node(snap.find_label("Narrow16BandsSubpixel").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_nb = px.at((narrow_r.x + 30.0) as u32, (narrow_r.y + 10.0) as u32);
+    assert!(
+        p_nb[0] > 180 && p_nb[2] < 70,
+        "16x1% red bands in blue must average ~16% red / ~84% blue (dominant blue), got {p_nb:?}"
+    );
+
+    // 6. 70-period 10px repeating radial on 700px wide view preserves crisp red & blue stripes past x=640.
+    let s70 = sc
+        .node(snap.find_label("Radial70Stripes").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut tail_red = false;
+    let mut tail_blue = false;
+    for dx in 650..695 {
+        let p = px.at((s70.x + dx as f32) as u32, (s70.y + 12.0) as u32);
+        if p[2] > 220 && p[0] < 35 {
+            tail_red = true;
+        }
+        if p[0] > 220 && p[2] < 35 {
+            tail_blue = true;
+        }
+    }
+    assert!(
+        tail_red && tail_blue,
+        "70-period 10px repeating radial must stay crisply striped past x=650 (red={tail_red}, blue={tail_blue})"
+    );
+
+    // 7. Wide 5000px target: repeat-tile cap fallback paints x=4500 (zero blank tail past x=4096)
+    //    AND 4096px full-width non-uniform blurred box-shadow keeps blur headroom without vanishing.
+    if context.device().limits().max_texture_dimension_2d >= 5120 {
+        #[component]
+        fn WideTileCapAnd4kShadow() -> MountResult<MountPlan> {
+            view! {
+                <view style="width: 5000px; height: 96px; background-color: #ffffff; display: flex; flex-direction: column; gap: 16px">
+                    <view
+                        aria:label="WideRadialTileCap"
+                        style="width: 5000px; height: 20px; background-image: radial-gradient(circle, #ff0000, #0000ff); background-size: 1px 20px; background-repeat: repeat-x"
+                    />
+                    <view
+                        aria:label="FullWidth5kBlurredShadow"
+                        style="width: 5000px; height: 24px; background-color: #ffffff; border-top-left-radius: 6px; box-shadow: 0 6px 12px #00ff00"
+                    />
+                </view>
+            }
+        }
+
+        let mut wide_app = Runtime::new();
+        wide_app
+            .mount(|| view! { <WideTileCapAnd4kShadow /> })
+            .expect("mount wide r6");
+        let wide_snap = wide_app.presentation().expect("wide r6 snap");
+        let mut wide_cache = SceneCache::new();
+        let wide_scene = Scene::build_cached(
+            &wide_snap,
+            Viewport::new(5000.0, 96.0, 1.0).expect("wide r6 viewport"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut wide_cache,
+        )
+        .expect("wide r6 scene");
+
+        let px_wide = render(&context, &wide_scene, format, 5000, 96);
+
+        let cap_r = wide_scene
+            .node(wide_snap.find_label("WideRadialTileCap").unwrap().id())
+            .unwrap()
+            .rect();
+        let cap_head = px_wide.at((cap_r.x + 100.0) as u32, (cap_r.y + 10.0) as u32);
+        let cap_tail = px_wide.at((cap_r.x + 4500.0) as u32, (cap_r.y + 10.0) as u32);
+        assert_ne!(
+            cap_head,
+            bgra([255, 255, 255, 255]),
+            "WideRadialTileCap head at x=100 must be painted, got {cap_head:?}"
+        );
+        assert_ne!(
+            cap_tail,
+            bgra([255, 255, 255, 255]),
+            "WideRadialTileCap tail at x=4500 must be painted (not blank past 4096 tile cap), got {cap_tail:?}"
+        );
+
+        let sh_r = wide_scene
+            .node(
+                wide_snap
+                    .find_label("FullWidth5kBlurredShadow")
+                    .unwrap()
+                    .id(),
+            )
+            .unwrap()
+            .rect();
+        // At bottom + 8px (2px beyond sharp offset=6px), a truly blurred sigma=6 shadow paints soft green.
+        let sh_below = px_wide.at((sh_r.x + 2500.0) as u32, (sh_r.bottom() + 8.0) as u32);
+        assert!(
+            sh_below[1] > 200 && sh_below[2] < 235 && sh_below[0] < 235,
+            "FullWidth5kBlurredShadow (5000px full width matching 5000px target) must keep filter headroom and paint blurred green glow past offset=6px, got {sh_below:?}"
         );
     }
 }
