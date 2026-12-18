@@ -37,7 +37,7 @@ fn resolved_radius_lp(resolved: &ResolvedStyle) -> LengthPercentage {
     if let Some(lp) = resolved.radius_lp {
         lp
     } else if resolved.radius_full {
-        LengthPercentage::Px(FixedPx::from_f64_px(9999.0))
+        LengthPercentage::Px(FixedPx::MAX_CSS)
     } else {
         LengthPercentage::Px(FixedPx::from_f64_px(f64::from(resolved.radius)))
     }

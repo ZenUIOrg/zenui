@@ -4247,3 +4247,281 @@ fn s03_r3_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
         "offscreen empty text-input with ::placeholder onscreen green text-shadow must not be culled before shaping"
     );
 }
+
+#[test]
+fn s03_r4_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_radii() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let assets = TextAssets::new("Tuffy")
+        .with_font(FontAsset::new(TUFFY))
+        .with_system_fallback(false);
+
+    #[component]
+    fn R4GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="position: relative; width: 340px; height: 420px; background-color: #ffffff; display: flex; flex-direction: column; gap: 6px; padding: 6px">
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <view
+                        aria:label="LongerHueClip"
+                        style="width: 80px; height: 24px; background-image: linear-gradient(90deg in hsl longer hue, #ff0000 -50%, #0000ff 150%)"
+                    />
+                    <view
+                        aria:label="LongerHueHint"
+                        style="width: 80px; height: 24px; background-image: linear-gradient(90deg in hsl longer hue, #ff0000 0%, 25%, #0000ff 100%); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="LongerHuePad"
+                        style="width: 80px; height: 24px; background-image: linear-gradient(90deg in hsl longer hue, #ff0000 30%, #0000ff 70%); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="LongerHueRadial"
+                        style="width: 60px; height: 60px; background-image: radial-gradient(circle in hsl longer hue, #ff0000 -50%, #0000ff 50%); background-repeat: no-repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <view
+                        aria:label="DiagHardStop37"
+                        style="width: 100px; height: 20px; background-image: linear-gradient(45deg, #ff0000 37%, #0000ff 37%); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="DiagRepeating5Pct"
+                        style="width: 100px; height: 20px; background-image: repeating-linear-gradient(45deg, #ff0000 0%, #0000ff 5%); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="RepeatingLargePeriodSubpixel"
+                        style="width: 80px; height: 20px; background-image: repeating-linear-gradient(90deg, #ff0000 0px, #ff0000 5px, #0000ff 5px, #0000ff 10px); background-size: 0.2px 20px; background-repeat: repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <view
+                        aria:label="DiagP3Ref"
+                        style="width: 100px; height: 20px; background-image: linear-gradient(45deg in display-p3, color(display-p3 1 0 0), color(display-p3 0 1 0)); background-size: 100px 20px; background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="DiagP3Subpixel"
+                        style="width: 100px; height: 20px; background-image: linear-gradient(45deg in display-p3, color(display-p3 1 0 0), color(display-p3 0 1 0)); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="DiagP3SrgbStopsSubpixel"
+                        style="width: 100px; height: 20px; background-image: linear-gradient(45deg in display-p3, #ff0000, #00ff00); background-size: 100px 0.1px; background-repeat: repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 12px; background-color: #ffffff; padding: 24px">
+                    <view
+                        aria:label="RoundedTFull"
+                        style="width: 160px; height: 80px; background-color: #ff0000; border-top-left-radius: 9999px; border-top-right-radius: 9999px"
+                    />
+                    <view
+                        aria:label="CubicShadowSpread"
+                        style="width: 60px; height: 60px; background-color: #ffffff; border-radius: 1px; box-shadow: 0 0 0 20px #ff0000"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 10px; background-color: #ffffff">
+                    <text
+                        aria:label="HugeBlurText"
+                        style="font-size: 20px; color: #000000; text-shadow: 0 0 2000px #ff0000"
+                    >"X"</text>
+                    <view
+                        aria:label="HugeBlurOuterBox"
+                        style="width: 40px; height: 24px; background-color: #ffffff; border-top-left-radius: 10px; box-shadow: 0 0 2000px #00ff00"
+                    />
+                    <view
+                        aria:label="HugeBlurInsetBox"
+                        style="width: 40px; height: 24px; background-color: #ffffff; border-top-left-radius: 10px; box-shadow: inset 0 0 2000px #0000ff"
+                    />
+                    <text
+                        aria:label="ObliqueNeg90"
+                        style="font-size: 18px; font-style: oblique -90deg; color: #000000"
+                    >"A"</text>
+                </view>
+                <text
+                    aria:label="OffscreenOblique90Shadow"
+                    style="position: absolute; left: -80px; top: 340px; width: 60px; height: 32px; font-size: 24px; font-style: oblique 90deg; color: transparent; text-shadow: 110px 0 0 #ff0000"
+                >"HH"</text>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R4GpuShowcase /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(340.0, 420.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    // Must render without `IntermediateTextureError::TooLarge` even with `blur: 2000px` on all 3 filter paths!
+    let px = render(&context, &sc, format, 340, 420);
+
+    // 1. Polar `in hsl longer hue`: clipped repeat, color hint, pad region, and negative-stop radial.
+    let lh_clip = sc
+        .node(snap.find_label("LongerHueClip").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_clip = px.at((lh_clip.x + 40.0) as u32, (lh_clip.y + 12.0) as u32);
+    assert!(
+        p_clip[1] > 230 && p_clip[2] < 25 && p_clip[0] < 25,
+        "longer-hue clipped repeat midpoint must be pure green (not magenta), got {p_clip:?}"
+    );
+
+    let lh_hint = sc
+        .node(snap.find_label("LongerHueHint").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_hint = px.at((lh_hint.x + 5.0) as u32, (lh_hint.y + 12.0) as u32);
+    assert!(
+        p_hint[2] > 220 && p_hint[1] > 140 && p_hint[0] < 35,
+        "longer-hue 25% hint at 6.25% must stay warm yellow-orange along forward arc (not blue), got {p_hint:?}"
+    );
+
+    let lh_pad = sc
+        .node(snap.find_label("LongerHuePad").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_pad = px.at((lh_pad.x + 12.0) as u32, (lh_pad.y + 12.0) as u32);
+    assert!(
+        p_pad[2] > 240 && p_pad[1] < 15 && p_pad[0] < 15,
+        "longer-hue 30%..70% left pad region must be solid red (not 360deg rainbow), got {p_pad:?}"
+    );
+
+    let lh_rad = sc
+        .node(snap.find_label("LongerHueRadial").unwrap().id())
+        .unwrap()
+        .rect();
+    // Farthest corner of 60x60 box from center (30,30) is sqrt(30^2+30^2) ≈ 42.43px; r = 25% ≈ 10.6px from center.
+    let p_rad = px.at((lh_rad.x + 41.0) as u32, (lh_rad.y + 30.0) as u32);
+    assert!(
+        p_rad[1] > 180 && p_rad[0] > 180 && p_rad[2] < 50,
+        "longer-hue negative-stop radial at r=25% must be cyan (not red), got {p_rad:?}"
+    );
+
+    // 2. Exact analytical 1D projection for diagonal linear gradients: razor-sharp 37% hard stop,
+    //    exact 5% repeating period, and lossless wide-gamut `in display-p3` parity.
+    let hs37 = sc
+        .node(snap.find_label("DiagHardStop37").unwrap().id())
+        .unwrap()
+        .rect();
+    let hs_before = px.at((hs37.x + 36.0) as u32, (hs37.y + 10.0) as u32);
+    let hs_after = px.at((hs37.x + 38.0) as u32, (hs37.y + 10.0) as u32);
+    assert!(
+        hs_before[2] > 240 && hs_before[0] < 15,
+        "diagonal 37% hard stop at x=36px must remain pure red, got {hs_before:?}"
+    );
+    assert!(
+        hs_after[0] > 240 && hs_after[2] < 15,
+        "diagonal 37% hard stop at x=38px must remain pure blue, got {hs_after:?}"
+    );
+
+    let rep5 = sc
+        .node(snap.find_label("DiagRepeating5Pct").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_rep5 = px.at((rep5.x + 10.0) as u32, (rep5.y + 10.0) as u32);
+    assert!(
+        p_rep5[2] > 170 && p_rep5[0] < 90,
+        "diagonal 5% repeating subpixel projection at x=10px (phase ~0) must stay red-dominant, got {p_rep5:?}"
+    );
+
+    let p3_ref = sc
+        .node(snap.find_label("DiagP3Ref").unwrap().id())
+        .unwrap()
+        .rect();
+    let p3_sub = sc
+        .node(snap.find_label("DiagP3Subpixel").unwrap().id())
+        .unwrap()
+        .rect();
+    let p3_srgb_sub = sc
+        .node(snap.find_label("DiagP3SrgbStopsSubpixel").unwrap().id())
+        .unwrap()
+        .rect();
+    let center_p3_ref = px.at((p3_ref.x + 50.0) as u32, (p3_ref.y + 10.0) as u32);
+    let center_p3_sub = px.at((p3_sub.x + 50.0) as u32, (p3_sub.y + 10.0) as u32);
+    for ch in 0..4 {
+        assert!(
+            center_p3_ref[ch].abs_diff(center_p3_sub[ch]) <= 2,
+            "projected display-p3 diagonal gradient midpoint must match non-projected reference: ref={center_p3_ref:?} sub={center_p3_sub:?}"
+        );
+    }
+    let mid_p3_sub = px.at((p3_sub.x + 37.0) as u32, (p3_sub.y + 10.0) as u32);
+    let mid_srgb_sub = px.at((p3_srgb_sub.x + 37.0) as u32, (p3_srgb_sub.y + 10.0) as u32);
+    assert_ne!(
+        mid_p3_sub, mid_srgb_sub,
+        "projected display-p3 diagonal gradient must preserve lossless wide-gamut stops vs sRGB stops at x=37: p3={mid_p3_sub:?} srgb={mid_srgb_sub:?}"
+    );
+
+    // 3. Repeating sub-pixel gradient whose period (10px) exceeds tile width (0.2px) renders pure red (tile domain [0, 1]).
+    let large_per = sc
+        .node(
+            snap.find_label("RepeatingLargePeriodSubpixel")
+                .unwrap()
+                .id(),
+        )
+        .unwrap()
+        .rect();
+    let p_large = px.at((large_per.x + 40.0) as u32, (large_per.y + 10.0) as u32);
+    assert!(
+        p_large[2] > 240 && p_large[0] < 15 && p_large[1] < 15,
+        "subpixel repeating gradient with period > tile size must sample only tile domain [0, 1] (pure red), got {p_large:?}"
+    );
+
+    // 4. Partial `rounded-t-full` (160x80) scales to full 80px semicircular arch (not prematurely capped to 40px).
+    let rtf = sc
+        .node(snap.find_label("RoundedTFull").unwrap().id())
+        .unwrap()
+        .rect();
+    // At (16, 16) from top-left: distance to (80, 80) is sqrt(64^2+64^2)=90.5 > 80 (outside 80px arch -> white),
+    // whereas distance to (40, 40) is sqrt(24^2+24^2)=33.9 < 40 (would have been red under buggy 40px cap!).
+    let p_arch = px.at((rtf.x + 16.0) as u32, (rtf.y + 16.0) as u32);
+    assert_eq!(
+        p_arch,
+        bgra([255, 255, 255, 255]),
+        "rounded-t-full 160x80 must produce 80px top corner radius (white at +16,+16), got {p_arch:?}"
+    );
+
+    // 5. Cubic shadow corner expansion (`r=1, spread=20` => `r_shadow ≈ 3.85px`, not `21px`):
+    //    Point (+2, +2) inside the shadow's top-left corner (`box.x - 18, box.y - 18`) is inside r=3.85px corner -> red!
+    //    (Under buggy r=21px, corner inset is 21*(1-sqrt(2)/2) ≈ 6.15px, so (+2,+2) was white!)
+    let cs = sc
+        .node(snap.find_label("CubicShadowSpread").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_cubic = px.at((cs.x - 18.0) as u32, (cs.y - 18.0) as u32);
+    assert!(
+        p_cubic[2] > 240 && p_cubic[0] < 15 && p_cubic[1] < 15,
+        "shadow with r=1px spread=20px must use CSS cubic radius ~3.85px (red at corner+2,+2), got {p_cubic:?}"
+    );
+
+    // 6. Offscreen `font-style: oblique 90deg` with onscreen `text-shadow` still computes positive bounds & paints red shadow!
+    let ob90_el = sc
+        .node(snap.find_label("OffscreenOblique90Shadow").unwrap().id())
+        .unwrap();
+    assert!(
+        ob90_el.paint_bounds().width > 0.0 && ob90_el.paint_bounds().height > 0.0,
+        "oblique 90deg paint_bounds must remain strictly positive (not inverted by negative f32 tan(90deg)): {:?}",
+        ob90_el.paint_bounds()
+    );
+    assert!(
+        !ob90_el.text().is_empty(),
+        "offscreen oblique 90deg text with onscreen shadow must still shape runs"
+    );
+    let mut found_ob90_red = false;
+    for y in 330..395 {
+        for x in 0..340 {
+            let p = px.at(x, y);
+            if p[2] > 180 && p[1] < 60 && p[0] < 60 {
+                found_ob90_red = true;
+            }
+        }
+    }
+    assert!(
+        found_ob90_red,
+        "offscreen oblique 90deg text with onscreen red text-shadow must clamp skew and paint visible red pixels (paint_bounds={:?})",
+        ob90_el.paint_bounds(),
+    );
+}

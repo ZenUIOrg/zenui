@@ -386,10 +386,12 @@ impl GpuRenderer {
         // 绑定只包含本帧实际绘制的图像；占位与不可见元素不上传纹理。
         let bindings = self.sync_image_textures(frame)?;
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+        let max_filter_tex = 4096_u32.min(self.device.limits().max_texture_dimension_2d);
         let glyph_fallbacks = crate::paint::encode(
             frame,
             scene.viewport().scale(),
             palette,
+            max_filter_tex,
             &mut vello_scene,
             &mut self.resources,
         )?;

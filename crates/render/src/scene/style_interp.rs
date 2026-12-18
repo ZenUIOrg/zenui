@@ -19,7 +19,7 @@ use zenui_style::{
 
 use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect};
-use crate::text::{ShapedText, TextStyle, line_geometry};
+use crate::text::{MAX_SYNTHETIC_OBLIQUE_DEG, ShapedText, TextStyle, line_geometry};
 
 use super::style::{Intrinsic, ResolvedStyle};
 use super::{DecorationKind, PositionedGlyph, TextRun, Visual};
@@ -497,7 +497,7 @@ pub(super) fn expand_for_text_overflow_effects(
             } else {
                 (f32::from(style.font_oblique_angle_cdeg) / 100.0)
                     .abs()
-                    .clamp(0.0, 85.0)
+                    .clamp(0.0, MAX_SYNTHETIC_OBLIQUE_DEG)
             };
             style.size * deg.to_radians().tan()
         }
@@ -590,8 +590,12 @@ pub(super) fn paint_bounds(
     let mut text_bottom = f32::MIN;
     for run in runs {
         let size = run.font_size();
-        let skew_pad = if run.skew_degrees() != 0.0 {
-            size * run.skew_degrees().abs().to_radians().tan()
+        let skew_pad = if run.skew_degrees().is_finite() && run.skew_degrees() != 0.0 {
+            let deg = run
+                .skew_degrees()
+                .abs()
+                .clamp(0.0, MAX_SYNTHETIC_OBLIQUE_DEG);
+            (size * deg.to_radians().tan()).max(0.0)
         } else {
             0.0
         };

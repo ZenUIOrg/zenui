@@ -49,10 +49,7 @@ impl CornerRadii {
         {
             let eval_r = |lp: LengthPercentage, basis: f64| -> f64 {
                 match lp {
-                    LengthPercentage::Px(px) => {
-                        let v = f64::from(px.to_f32_px()).max(0.0);
-                        if v >= 9999.0 { w.min(h) * 0.5 } else { v }
-                    }
+                    LengthPercentage::Px(px) => f64::from(px.to_f32_px()).max(0.0),
                     other => f64::from(other.resolve_px(basis as f32)).max(0.0),
                 }
             };
@@ -66,7 +63,13 @@ impl CornerRadii {
                         other => eval_r(other, h),
                     },
                 };
-                (rx, ry)
+                // CSS Backgrounds & Borders 3：单角任一轴半径为 0 时该角为直角，
+                // 在叠角缩减前归零避免误压缩相邻圆角。
+                if rx <= 0.0 || ry <= 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    (rx, ry)
+                }
             };
             let raw = Self {
                 tl: corner(rx_spec.top_left, ry_spec.map(|y| y.top_left)),
@@ -131,16 +134,17 @@ impl CornerRadii {
         }
     }
 
-    /// 阴影扩散半径调整：直角保持直角，外扩平滑增径，负扩散按 `1 + (r/d - 1)^3` 连续收缩。
+    /// 阴影扩散半径调整（CSS Backgrounds & Borders 3）：直角保持直角；外扩（`spread > 0`）
+    /// 且 `0 < r < spread` 时按 `r + spread * (1 + (r/spread - 1)^3)` 连续平滑增径，其余直接 `max(0, r + spread)`。
     pub(crate) fn adjust_for_shadow(self, spread: f64) -> Self {
         let adj = |r: f64| {
             if r <= 0.0 {
                 0.0
-            } else if spread >= 0.0 || r >= -spread {
-                (r + spread).max(0.0)
-            } else {
-                let ratio = r / (-spread) - 1.0;
+            } else if spread > 0.0 && r < spread {
+                let ratio = r / spread - 1.0;
                 (r + spread * (1.0 + ratio * ratio * ratio)).max(0.0)
+            } else {
+                (r + spread).max(0.0)
             }
         };
         Self {
@@ -258,4 +262,74 @@ pub(crate) fn inset_rect(
     let x1 = (rect.x1 - right).max(x0);
     let y1 = (rect.y1 - bottom).max(y0);
     KurboRect::new(x0, y0, x1, y1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenui_style::cascade::{BorderRadii, FixedPx};
+
+    #[test]
+    fn adjust_for_shadow_matches_css_backgrounds_3_cubic_expansion_and_linear_contraction() {
+        let zero = CornerRadii::ZERO.adjust_for_shadow(20.0);
+        assert_eq!(zero.tl, (0.0, 0.0));
+
+        // 0 < r < spread (outer expansion): r + d * (1 + (r/d - 1)^3)
+        let small = CornerRadii::uniform(1.0, 2.0).adjust_for_shadow(20.0);
+        let expected_1 = 1.0 + 20.0 * (1.0 + (1.0_f64 / 20.0 - 1.0).powi(3));
+        let expected_2 = 2.0 + 20.0 * (1.0 + (2.0_f64 / 20.0 - 1.0).powi(3));
+        assert!((small.tl.0 - expected_1).abs() < 1e-9, "got {}", small.tl.0);
+        assert!((small.tl.1 - expected_2).abs() < 1e-9, "got {}", small.tl.1);
+
+        // r >= spread: r + spread
+        let large = CornerRadii::uniform(25.0, 25.0).adjust_for_shadow(20.0);
+        assert!((large.tl.0 - 45.0).abs() < 1e-9);
+
+        // spread < 0 (contraction): max(0, r + spread)
+        let shrunk = CornerRadii::uniform(10.0, 2.0).adjust_for_shadow(-4.0);
+        assert!((shrunk.tl.0 - 6.0).abs() < 1e-9);
+        assert_eq!(shrunk.tl.1, 0.0);
+    }
+
+    #[test]
+    fn resolve_partial_pill_and_zero_axis_corner_follow_css_overlap_scaling() {
+        let rect = KurboRect::new(0.0, 0.0, 200.0, 100.0);
+        let px = |v: f64| LengthPercentage::Px(FixedPx::from_f64_px(v));
+        let vis_top_full = PaintVisuals {
+            corner_radii_x: Some(BorderRadii {
+                top_left: px(9999.0),
+                top_right: px(9999.0),
+                bottom_right: px(0.0),
+                bottom_left: px(0.0),
+            }),
+            ..PaintVisuals::default()
+        };
+        let top_full = CornerRadii::resolve(ResolvedStyle::initial(), Some(&vis_top_full), rect);
+        assert!((top_full.tl.0 - 100.0).abs() < 1e-6);
+        assert!((top_full.tl.1 - 100.0).abs() < 1e-6);
+        assert!((top_full.tr.0 - 100.0).abs() < 1e-6);
+        assert_eq!(top_full.br, (0.0, 0.0));
+        assert_eq!(top_full.bl, (0.0, 0.0));
+
+        // Single corner with `ry == 0` is sharp and must not shrink adjacent rounded corner.
+        let vis_zero_axis = PaintVisuals {
+            corner_radii_x: Some(BorderRadii {
+                top_left: px(190.0),
+                top_right: px(20.0),
+                bottom_right: px(0.0),
+                bottom_left: px(0.0),
+            }),
+            corner_radii_y: Some(BorderRadii {
+                top_left: px(50.0),
+                top_right: px(0.0),
+                bottom_right: px(0.0),
+                bottom_left: px(0.0),
+            }),
+            ..PaintVisuals::default()
+        };
+        let zero_axis = CornerRadii::resolve(ResolvedStyle::initial(), Some(&vis_zero_axis), rect);
+        assert!((zero_axis.tl.0 - 190.0).abs() < 1e-6);
+        assert!((zero_axis.tl.1 - 50.0).abs() < 1e-6);
+        assert_eq!(zero_axis.tr, (0.0, 0.0));
+    }
 }

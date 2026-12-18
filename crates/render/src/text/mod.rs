@@ -814,6 +814,9 @@ impl TextShaper {
 
 /// 断行结果的容差：Parley 的 advance 是 `f32`，同一行可能在末位抖动。
 const WIDTH_EPSILON: f32 = 0.01;
+/// 合成斜体/倾斜倾角上限（度）：`±90°` 在 `f32` 下 `tan(90°)` 溢出为负值且斜切矩阵奇异，
+/// 在整形产出、包围盒外扩与字形绘制三处共享同一有限上界以保证一致且无奇异变换。
+pub(crate) const MAX_SYNTHETIC_OBLIQUE_DEG: f32 = 85.0;
 
 fn fits(layout: &Layout<()>, width: f32, max_lines: usize) -> bool {
     layout.len() <= max_lines && layout.width() <= width + WIDTH_EPSILON
@@ -828,7 +831,12 @@ pub(crate) fn runs(shaped: &ShapedText, origin: Point) -> Vec<TextRun> {
                 continue;
             };
             let run = glyph_run.run();
-            let skew_degrees = run.synthesis().skew().unwrap_or(0.0);
+            let raw_skew = run.synthesis().skew().unwrap_or(0.0);
+            let skew_degrees = if raw_skew.is_finite() {
+                raw_skew.clamp(-MAX_SYNTHETIC_OBLIQUE_DEG, MAX_SYNTHETIC_OBLIQUE_DEG)
+            } else {
+                0.0
+            };
             runs.push(TextRun::new(
                 run.font().clone(),
                 run.font_size(),

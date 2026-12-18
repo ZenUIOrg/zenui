@@ -33,26 +33,110 @@ use crate::layout::geometry::Rect;
 use crate::scene::{
     DecorationKind, IconPaint, PaintElement, PaintVisuals, ResolvedStyle, TextRun, Visual,
 };
+use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
 pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scrollbar::RADIUS;
 use self::shape::{CornerRadii, append_path, build_rounded_rect_path};
 
+/// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
+///
+/// `vello_gpu` 按 `LayersConfig::max_texture_size`（默认 4096 且不超过设备 `max_texture_dimension_2d`）
+/// 分配滤镜层中间纹理，并在两端各预留 `3σ` 滤波外扩与 `FILTER_ATLAS_PADDING`；在提交滤镜前统一夹紧
+/// `std_deviation` 可防止超大合法 CSS `blur` 触发 `IntermediateTextureError::TooLarge` 而中断整帧渲染。
+#[derive(Clone, Copy)]
+pub(super) struct FilterBlurCtx {
+    max_filter_tex: u32,
+    scene_w: u32,
+    scene_h: u32,
+    transform_coeffs: [f32; 4],
+    window_scale: f32,
+}
+
+impl FilterBlurCtx {
+    fn from_item(
+        item: &PaintItem,
+        window_scale: f32,
+        scene_w: u32,
+        scene_h: u32,
+        max_filter_tex: u32,
+    ) -> Self {
+        let [a, b, c, d, _, _] = item.transform.components();
+        Self {
+            max_filter_tex,
+            scene_w,
+            scene_h,
+            transform_coeffs: [a, b, c, d],
+            window_scale: window_scale.max(1e-6),
+        }
+    }
+}
+
+/// 将请求的高斯标准差夹紧到当前中间纹理尺寸预算内；若源几何本身已无剩余滤镜预算则返回 `0.0`。
+pub(super) fn clamp_filter_blur_sigma(
+    ctx: FilterBlurCtx,
+    requested_sigma: f32,
+    src_local_rect: KurboRect,
+    grows_with_blur: bool,
+) -> f32 {
+    if !requested_sigma.is_finite() || requested_sigma <= 0.0 {
+        return 0.0;
+    }
+    let [a, b, c, d] = ctx.transform_coeffs;
+    let w = src_local_rect.width().max(0.0) as f32;
+    let h = src_local_rect.height().max(0.0) as f32;
+    let src_dev_w = (w * a.abs() + h * c.abs()) * ctx.window_scale;
+    let src_dev_h = (w * b.abs() + h * d.abs()) * ctx.window_scale;
+    let scale_x = (a.abs() + c.abs()) * ctx.window_scale;
+    let scale_y = (b.abs() + d.abs()) * ctx.window_scale;
+    // 预留 `2 * FILTER_ATLAS_PADDING (12)` + tile 对齐余量（8）+ 安全边际（12）。
+    let usable = ctx.max_filter_tex.saturating_sub(32) as f32;
+
+    let axis_limit = |src_dev: f32, scene_dim: u32, axis_scale: f32| -> f32 {
+        if !axis_scale.is_finite() || axis_scale <= 1e-6 {
+            return f32::INFINITY;
+        }
+        let scene_f = scene_dim as f32;
+        if grows_with_blur {
+            // `inset` 阴影外包壳随 `4σ + 4` 双向外扩，实际光栅盒受 `min(src + 8σ + 8, scene + 6σ)` 约束，
+            // 叠加 `6σ` 滤镜外扩后取两者中较宽松的合法上界。
+            let by_src = if src_dev.is_finite() {
+                ((usable - src_dev - 8.0 * axis_scale - 24.0) / (14.0 * axis_scale)).max(0.0)
+            } else {
+                0.0
+            };
+            let by_scene = ((usable - scene_f - 24.0) / (12.0 * axis_scale)).max(0.0);
+            by_src.max(by_scene)
+        } else {
+            // 非膨胀源的实际光栅盒受 `min(src, scene + 6σ)` 约束，叠加 `6σ` 滤镜外扩。
+            let by_src = if src_dev.is_finite() {
+                ((usable - src_dev - 24.0) / (6.0 * axis_scale)).max(0.0)
+            } else {
+                0.0
+            };
+            let by_scene = ((usable - scene_f - 24.0) / (12.0 * axis_scale)).max(0.0);
+            by_src.max(by_scene)
+        }
+    };
+
+    let max_x = axis_limit(src_dev_w, ctx.scene_w, scale_x);
+    let max_y = axis_limit(src_dev_h, ctx.scene_h, scale_y);
+    requested_sigma.min(max_x).min(max_y).max(0.0)
+}
+
 pub(crate) fn encode(
     frame: &PaintFrame,
     scale: f32,
     palette: RenderPalette,
+    max_filter_tex: u32,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
 ) -> Result<u64, RenderError> {
     // 目标尺寸已经是物理像素；`physical_rect` 才把逻辑坐标乘以 scale。
-    let viewport_clip = KurboRect::new(
-        0.0,
-        0.0,
-        f64::from(target.width()),
-        f64::from(target.height()),
-    );
+    let scene_w = u32::from(target.width());
+    let scene_h = u32::from(target.height());
+    let viewport_clip = KurboRect::new(0.0, 0.0, f64::from(scene_w), f64::from(scene_h));
     let mut glyph_fallbacks = 0;
     let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
     for item in &frame.items {
@@ -63,6 +147,7 @@ pub(crate) fn encode(
             target.push_clip_rect(&clip);
         }
         set_item_transform(target, item, scale);
+        let blur_ctx = FilterBlurCtx::from_item(item, scale, scene_w, scene_h, max_filter_tex);
         paint_item(
             target,
             item,
@@ -70,6 +155,7 @@ pub(crate) fn encode(
             resources,
             &mut glyph_fallbacks,
             glyph_scale(item, scale),
+            blur_ctx,
             &mut tile_budget,
         )?;
         target.reset_transform();
@@ -183,6 +269,7 @@ pub(super) fn push_self_overflow_clip(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_item(
     target: &mut vello_gpu::Scene,
     item: &PaintItem,
@@ -190,6 +277,7 @@ fn paint_item(
     resources: &mut vello_gpu::Resources,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
+    blur_ctx: FilterBlurCtx,
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
     let element = &item.element;
@@ -200,7 +288,7 @@ fn paint_item(
     let border_widths = border::effective_border_widths(element.visual, style, visuals);
 
     // 1. 外阴影（位于背景之下，边框盒内挖空）
-    shadow::paint_outer_shadows(target, rect, corners, style, visuals);
+    shadow::paint_outer_shadows(target, rect, corners, style, visuals, blur_ctx);
 
     // 2. 背景底色与多图层渐变（单相按 CSS 声明逆序绘制全部盒裁剪与 `background-clip: text` 图层，
     //    `text` 图层经 `vello_gpu` 隔离 `SrcIn` 字形蒙版合成，保持严格层序与 O(glyphs) 单次字形提交）。
@@ -237,7 +325,15 @@ fn paint_item(
     );
 
     // 3. `inset` 内阴影（位于背景之上、边框之下，裁剪至 padding box）
-    shadow::paint_inset_shadows(target, rect, border_widths, corners, style, visuals);
+    shadow::paint_inset_shadows(
+        target,
+        rect,
+        border_widths,
+        corners,
+        style,
+        visuals,
+        blur_ctx,
+    );
 
     // 4. Checkbox 勾选块（遵循显式 `accent-color` 或主题 `palette.accent`）
     if let Visual::Checkbox { checked: true } = element.visual {
@@ -360,6 +456,7 @@ fn paint_item(
             &element.text,
             text_opacity,
             active_shadows,
+            blur_ctx,
             glyph_fallbacks,
             glyph_scale,
         );
@@ -532,18 +629,57 @@ fn paint_text_decoration(
     }
 }
 
-/// 按 CSS 逆序绘制全部 `text-shadow` 图层（含模糊时使用单原语 `GaussianBlur` 滤镜层）。
+/// 按 CSS 逆序绘制全部 `text-shadow` 图层（含模糊时使用单原语 `GaussianBlur` 滤镜层，
+/// 并按中间纹理预算夹紧 `std_deviation` 避免超大模糊中止整帧渲染）。
+#[allow(clippy::too_many_arguments)]
 fn paint_text_shadows(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     runs: &[TextRun],
     opacity: f32,
     shadows: Option<&[zenui_style::cascade::TextShadowLayer]>,
+    blur_ctx: FilterBlurCtx,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
 ) {
     let Some(shadows) = shadows else {
         return;
+    };
+    let mut t_left = f64::MAX;
+    let mut t_top = f64::MAX;
+    let mut t_right = f64::MIN;
+    let mut t_bottom = f64::MIN;
+    for run in runs {
+        let size = f64::from(run.font_size());
+        let deg = if run.skew_degrees().is_finite() {
+            f64::from(
+                run.skew_degrees()
+                    .abs()
+                    .clamp(0.0, MAX_SYNTHETIC_OBLIQUE_DEG),
+            )
+        } else {
+            0.0
+        };
+        let skew_pad = if deg > 0.0 {
+            size * deg.to_radians().tan()
+        } else {
+            0.0
+        };
+        let overhang = size * 0.5;
+        let baseline = f64::from(run.baseline());
+        for glyph in run.glyphs() {
+            let x0 = f64::from(glyph.x.min(glyph.x + glyph.advance)) - skew_pad - overhang;
+            let x1 = f64::from(glyph.x.max(glyph.x + glyph.advance)) + skew_pad + overhang;
+            t_left = t_left.min(x0);
+            t_top = t_top.min(baseline - size - overhang);
+            t_right = t_right.max(x1);
+            t_bottom = t_bottom.max(baseline + size + overhang);
+        }
+    }
+    let text_bounds = if t_left < t_right && t_top < t_bottom {
+        KurboRect::new(t_left, t_top, t_right, t_bottom)
+    } else {
+        KurboRect::ZERO
     };
     for ts in shadows.iter().rev() {
         let rgba = with_opacity(ts.color.0, opacity);
@@ -553,16 +689,25 @@ fn paint_text_shadows(
         let ox = ts.offset_x.to_f32_px();
         let oy = ts.offset_y.to_f32_px();
         let blur = ts.blur_radius.to_f32_px().max(0.0);
-        if blur > 0.0 {
+        let safe_sigma = if blur > 0.0 {
+            let s = clamp_filter_blur_sigma(blur_ctx, blur / 2.0, text_bounds, false);
+            if s <= 0.0 {
+                continue;
+            }
+            s
+        } else {
+            0.0
+        };
+        if safe_sigma > 0.0 {
             let filter =
-                Filter::from_primitive(FilterPrimitive::gaussian_blur(blur / 2.0, EdgeMode::None));
+                Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
             target.push_filter_layer(filter);
         }
         target.set_paint(color(rgba));
         for run in runs {
             glyphs_offset(target, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
         }
-        if blur > 0.0 {
+        if safe_sigma > 0.0 {
             target.pop_layer();
         }
     }
@@ -865,11 +1010,17 @@ where
         .font_size(run.font_size())
         .normalized_coords(run.normalized_coords())
         .atlas_cache(atlas_cache);
-    if run.skew_degrees() != 0.0 {
-        let tan = f64::from(run.skew_degrees()).to_radians().tan();
-        builder
-            .glyph_transform(Affine::skew(-tan, 0.0))
-            .fill_glyphs(glyphs)
+    let raw_skew = run.skew_degrees();
+    if raw_skew.is_finite() && raw_skew != 0.0 {
+        let clamped = raw_skew.clamp(-MAX_SYNTHETIC_OBLIQUE_DEG, MAX_SYNTHETIC_OBLIQUE_DEG);
+        let tan = f64::from(clamped).to_radians().tan();
+        if tan.is_finite() {
+            builder
+                .glyph_transform(Affine::skew(-tan, 0.0))
+                .fill_glyphs(glyphs)
+        } else {
+            builder.fill_glyphs(glyphs)
+        }
     } else {
         builder.fill_glyphs(glyphs)
     }

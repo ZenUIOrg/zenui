@@ -143,7 +143,7 @@ impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
     /// 未声明同级绘制顺序，文本使用 16 点、400 字重、1.5 倍行高与方向
     /// 相关起始对齐。
-    pub(super) const fn initial() -> Self {
+    pub(crate) const fn initial() -> Self {
         Self {
             background: None,
             text_color: None,
