@@ -425,6 +425,10 @@ fn wide_gamut_gradient_stops_and_var_sibling_position_gates() {
         ("transform-origin", "var(--x) 45deg"),
         ("transform-origin", "left right var(--x)"),
         ("background", "left right var(--x) / cover"),
+        ("background", "var(--a) 10px 20px 30px"),
+        ("background", "left 10px top 20px 30px"),
+        ("background", "center no-repeat var(--c) / cover"),
+        ("background", "var(--a) / cover center"),
     ] {
         assert!(
             m.check_declaration_css(prop, bad).is_err(),
@@ -438,6 +442,16 @@ fn wide_gamut_gradient_stops_and_var_sibling_position_gates() {
         ("transform-origin", "left var(--y)"),
         ("background", "left 10px top 20px var(--c)"),
         ("background", "var(--pos) / cover"),
+        ("background", "var(--bg) no-repeat center"),
+        ("background", "var(--bg) border-box center / cover"),
+        ("background", "var(--bg) left 10px top 20px"),
+        ("background", "left 10px top 20px var(--x) / cover"),
+        ("background", "left var(--x) 10px top 20px"),
+        ("background", "var(--a) no-repeat var(--b) / cover"),
+        (
+            "background",
+            "var(--a) var(--a) var(--a) var(--a) var(--a) var(--a) var(--a) var(--a) left 10px top 20px",
+        ),
     ] {
         assert!(
             m.check_declaration_css(prop, ok).is_ok(),

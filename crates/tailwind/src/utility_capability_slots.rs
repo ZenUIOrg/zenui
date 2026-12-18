@@ -417,7 +417,7 @@ fn check_tw_gradient_slot(
     }
 }
 
-fn check_tw_shadow_color_fallbacks(
+pub(super) fn check_tw_shadow_color_fallbacks(
     tw_prop: &str,
     val: &str,
     matrix: CapabilityMatrix,

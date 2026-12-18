@@ -371,7 +371,10 @@ pub(super) fn is_valid_position_with_vars(
     for tok in tokens {
         if matches!(tok, CssValue::Var { .. }) {
             has_var = true;
-            pat.push(PosTok::Var);
+            // 相邻 `var()` 通配符在位置文法匹配上等价于单个通配符，折叠后保证模式长度严格 O(1)。
+            if pat.last() != Some(&PosTok::Var) {
+                pat.push(PosTok::Var);
+            }
             continue;
         }
         let kind = match as_ident_lower(tok).as_deref() {
@@ -438,6 +441,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
     let mut boxes = 0usize;
     let mut saw_text_box = false;
     let mut pos_tokens: Vec<&CssValue> = Vec::new();
+    let mut concrete_pos_count = 0usize;
     let mut pos_ended = false;
     let mut saw_slash = false;
     let mut in_size = false;
@@ -451,13 +455,8 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             if in_size {
                 saw_var_in_size = true;
             } else if !pos_ended {
-                if pos_tokens.len() < 4 {
-                    pos_tokens.push(item);
-                    last_was_pos_or_var = true;
-                } else {
-                    pos_ended = true;
-                    last_was_pos_or_var = false;
-                }
+                pos_tokens.push(item);
+                last_was_pos_or_var = true;
             }
             continue;
         }
@@ -517,8 +516,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                 return false;
             }
             last_was_pos_or_var = false;
-            if !pos_tokens.is_empty() {
+            if concrete_pos_count > 0 {
                 pos_ended = true;
+            } else {
+                pos_tokens.clear();
             }
             if repeat_count > 0 {
                 repeat_ended = true;
@@ -535,8 +536,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     repeat_locked = true;
                     repeat_ended = true;
                     last_was_pos_or_var = false;
-                    if !pos_tokens.is_empty() {
+                    if concrete_pos_count > 0 {
                         pos_ended = true;
+                    } else {
+                        pos_tokens.clear();
                     }
                     continue;
                 }
@@ -546,8 +549,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     }
                     repeat_count += 1;
                     last_was_pos_or_var = false;
-                    if !pos_tokens.is_empty() {
+                    if concrete_pos_count > 0 {
                         pos_ended = true;
+                    } else {
+                        pos_tokens.clear();
                     }
                     continue;
                 }
@@ -563,8 +568,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                         return false;
                     }
                     last_was_pos_or_var = false;
-                    if !pos_tokens.is_empty() {
+                    if concrete_pos_count > 0 {
                         pos_ended = true;
+                    } else {
+                        pos_tokens.clear();
                     }
                     if repeat_count > 0 {
                         repeat_ended = true;
@@ -572,9 +579,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     continue;
                 }
                 "top" | "bottom" | "left" | "right" | "center" => {
-                    if pos_ended || pos_tokens.len() >= 4 {
+                    if pos_ended || concrete_pos_count >= 4 {
                         return false;
                     }
+                    concrete_pos_count += 1;
                     pos_tokens.push(item);
                     last_was_pos_or_var = true;
                     if repeat_count > 0 {
@@ -586,9 +594,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             }
         }
         if is_length_percentage(item) {
-            if pos_ended || pos_tokens.len() >= 4 {
+            if pos_ended || concrete_pos_count >= 4 {
                 return false;
             }
+            concrete_pos_count += 1;
             pos_tokens.push(item);
             last_was_pos_or_var = true;
             if repeat_count > 0 {
@@ -602,8 +611,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             }
             colors += 1;
             last_was_pos_or_var = false;
-            if !pos_tokens.is_empty() {
+            if concrete_pos_count > 0 {
                 pos_ended = true;
+            } else {
+                pos_tokens.clear();
             }
             if repeat_count > 0 {
                 repeat_ended = true;

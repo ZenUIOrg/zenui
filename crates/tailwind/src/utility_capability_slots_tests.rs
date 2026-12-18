@@ -466,9 +466,22 @@ fn s03_tailwind_paint_and_pseudo_utilities_lower_resolve_and_fail_closed() {
     );
 
     // 3. 闭默认拒绝：非法阴影色回退、`url()`、非法 `--tw-*` 槽位与 3D 变换。
+    for ok_shadow in [
+        "text-shadow-sm",
+        "text-shadow-[0_2px_4px_#ff0000]",
+        "text-shadow-[0_2px_4px_#ff0000]/50",
+    ] {
+        assert!(
+            ds.compile_checked(ok_shadow, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("`{ok_shadow}` must pass CURRENT: {err:?}"))
+                .is_some()
+        );
+    }
     for bad in [
         "shadow-[0_0_2px_boguscolor]",
         "inset-shadow-[0_0_2px_boguscolor]",
+        "text-shadow-[0_2px_4px_boguscolor]",
+        "text-shadow-[0_2px_4px_boguscolor]/50",
         "bg-[url(https://example.com/a.png)]",
         "[--tw-ring-inset:bogus]",
         "[--tw-gradient-position:bogus_dir]",

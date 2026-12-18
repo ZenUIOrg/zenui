@@ -379,7 +379,9 @@ fn paint_styled_ring(
             let mid_path = build_rounded_rect_path(mid_rect, mid_corners);
             let w = f64::from(side_width);
             let stroke = if bs == BorderStyleVal::Dashed {
-                Stroke::new(w).with_dashes(0.0, [w * 3.0, w * 2.0])
+                Stroke::new(w)
+                    .with_caps(Cap::Butt)
+                    .with_dashes(0.0, [w * 3.0, w * 2.0])
             } else {
                 Stroke::new(w)
                     .with_caps(Cap::Round)

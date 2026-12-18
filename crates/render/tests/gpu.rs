@@ -3832,12 +3832,12 @@ fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip()
                 </view>
                 <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
                     <view
-                        aria:label="GradSrgb"
-                        style="width: 100px; height: 30px; background-image: linear-gradient(90deg in srgb, #ff0000, #0000ff)"
+                        aria:label="GradP3SrgbStops"
+                        style="width: 100px; height: 30px; background-image: linear-gradient(90deg in display-p3, #ff0000, #00ff00)"
                     />
                     <view
                         aria:label="GradDisplayP3"
-                        style="width: 100px; height: 30px; background-image: linear-gradient(90deg in display-p3, color(display-p3 1 0 0), color(display-p3 0 0 1))"
+                        style="width: 100px; height: 30px; background-image: linear-gradient(90deg in display-p3, color(display-p3 1 0 0), color(display-p3 0 1 0))"
                     />
                 </view>
                 <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
@@ -3980,20 +3980,21 @@ fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip()
         "untouched bottom-right corner must retain legacy rounded-lg Y-radius (not flattened to 0px)"
     );
 
-    // 7. Lossless wide-gamut `in display-p3` gradient differs at midpoint from clipped `in srgb` gradient.
+    // 7. Lossless wide-gamut `color(display-p3 ...)` stops differ from sRGB-clipped `#ff0000/#00ff00`
+    //    even when both gradients interpolate `in display-p3` (would be byte-identical under lossy sRGB8 stops).
     let gs = sc
-        .node(snap.find_label("GradSrgb").unwrap().id())
+        .node(snap.find_label("GradP3SrgbStops").unwrap().id())
         .unwrap()
         .rect();
     let gp = sc
         .node(snap.find_label("GradDisplayP3").unwrap().id())
         .unwrap()
         .rect();
-    let mid_srgb = px.at((gs.x + 50.0) as u32, (gs.y + 15.0) as u32);
-    let mid_p3 = px.at((gp.x + 50.0) as u32, (gp.y + 15.0) as u32);
+    let mid_srgb_stops = px.at((gs.x + 50.0) as u32, (gs.y + 15.0) as u32);
+    let mid_p3_stops = px.at((gp.x + 50.0) as u32, (gp.y + 15.0) as u32);
     assert_ne!(
-        mid_srgb, mid_p3,
-        "display-p3 wide-gamut gradient midpoint must differ from sRGB midpoint: srgb={mid_srgb:?} p3={mid_p3:?}"
+        mid_srgb_stops, mid_p3_stops,
+        "lossless display-p3 stops must produce a distinct midpoint from sRGB-clipped stops inside `in display-p3`: srgb_stops={mid_srgb_stops:?} p3_stops={mid_p3_stops:?}"
     );
 
     // 8. `font-style: oblique 25deg` actually slants glyphs on upright-only Tuffy font.
@@ -4050,5 +4051,199 @@ fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip()
     assert!(
         p_end[2] >= 250 && p_end[1] == 0 && p_end[0] == 0,
         "1D coalesced 1x1 repeating linear gradient must paint completely past x=290, got {p_end:?}"
+    );
+}
+
+#[test]
+fn s03_r3_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let assets = TextAssets::new("Tuffy")
+        .with_font(FontAsset::new(TUFFY))
+        .with_system_fallback(false);
+
+    #[component]
+    fn R3GpuShowcase() -> MountResult<MountPlan> {
+        let input_val = signal(String::from("HHHH"));
+        let empty_val = signal(String::new());
+        view! {
+            <view style="position: relative; width: 260px; height: 320px; background-color: #ffffff; display: flex; flex-direction: column; gap: 6px; padding: 6px">
+                <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
+                    <view
+                        aria:label="LinearNegHardStop"
+                        style="width: 80px; height: 24px; background-image: linear-gradient(90deg, #ff0000 -20%, #ff0000 0%, #0000ff 0%, #0000ff 100%); background-repeat: repeat"
+                    />
+                    <view
+                        aria:label="RadialNegHardStop"
+                        style="width: 80px; height: 24px; background-image: radial-gradient(circle, #ff0000 -20%, #ff0000 0%, #0000ff 0%, #0000ff 100%)"
+                    />
+                </view>
+                <view
+                    aria:label="OneAxisSubpixelDiag"
+                    style="width: 100px; height: 20px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 100px 0.1px; background-repeat: repeat"
+                />
+                <view
+                    aria:label="SubpixelRepeatingLinear"
+                    style="width: 200px; height: 20px; background-image: repeating-linear-gradient(90deg, #ff0000 0%, #0000ff 100%); background-size: 0.02px 20px; background-repeat: repeat"
+                />
+                <view
+                    aria:label="SubpixelRepeatXRadial"
+                    style="width: 200px; height: 40px; background-image: radial-gradient(circle, #ff0000, #0000ff); background-size: 0.02px 40px; background-repeat: repeat-x"
+                />
+                <view
+                    aria:label="SubpixelRepeatingPeriodAvg"
+                    style="width: 80px; height: 20px; background-image: repeating-radial-gradient(#ff0000 0%, #0000ff 10%); background-size: 0.02px 0.02px; background-repeat: repeat"
+                />
+                <view
+                    aria:label="DashedBorderButt"
+                    style="width: 120px; height: 24px; background-color: #ffffff; border-top: 6px dashed #0000ff"
+                />
+                <text-input
+                    aria:label="OffscreenShadowInput"
+                    value={input_val}
+                    style="position: absolute; left: -90px; top: 210px; width: 70px; height: 32px; font-size: 24px; color: transparent; text-shadow: 110px 0 0 #ff0000"
+                />
+                <text-input
+                    aria:label="OffscreenPlaceholderInput"
+                    value={empty_val}
+                    placeholder="HHHH"
+                    class="placeholder:text-transparent placeholder:text-shadow-[110px_0_0_#00ff00]"
+                    style="position: absolute; left: -90px; top: 256px; width: 70px; height: 32px; font-size: 24px"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R3GpuShowcase /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(260.0, 320.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 260, 320);
+
+    // 1. Negative stop followed by 0% hard stop (`red -20%, red 0%, blue 0%, blue 100%`) paints pure blue.
+    for label in ["LinearNegHardStop", "RadialNegHardStop"] {
+        let r = sc
+            .node(snap.find_label(label).unwrap().id())
+            .unwrap()
+            .rect();
+        let p = px.at((r.x + 12.0) as u32, (r.y + 12.0) as u32);
+        assert!(
+            p[0] > 240 && p[2] < 15 && p[1] < 15,
+            "{label} must preserve right-limit blue after negative+0% hard stop, got {p:?}"
+        );
+    }
+
+    // 2. One-axis sub-pixel diagonal tile (`100px x 0.1px`) preserves horizontal red -> blue gradient.
+    let diag = sc
+        .node(snap.find_label("OneAxisSubpixelDiag").unwrap().id())
+        .unwrap()
+        .rect();
+    let d_left = px.at((diag.x + 4.0) as u32, (diag.y + 10.0) as u32);
+    let d_right = px.at((diag.x + 96.0) as u32, (diag.y + 10.0) as u32);
+    assert!(
+        d_left[2] > 220 && d_left[0] < 40,
+        "one-axis subpixel diagonal tile left edge must remain red, got {d_left:?}"
+    );
+    assert!(
+        d_right[0] > 220 && d_right[2] < 40,
+        "one-axis subpixel diagonal tile right edge must remain blue, got {d_right:?}"
+    );
+
+    // 3. Sub-pixel axis-aligned `repeating-linear-gradient` (`0.02px x 20px`) covers full 200px width (no 81.92px cutoff).
+    let rep_lin = sc
+        .node(snap.find_label("SubpixelRepeatingLinear").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_far = px.at((rep_lin.x + 190.0) as u32, (rep_lin.y + 10.0) as u32);
+    assert!(
+        p_far[2] > 90 && p_far[0] > 90 && p_far[1] < 20,
+        "sub-pixel repeating linear gradient must fill past x=190 with purple average, got {p_far:?}"
+    );
+
+    // 4. Single-axis `repeat-x` sub-pixel radial (`0.02px x 40px`) covers full 200px width AND preserves Y variation.
+    let rep_rad = sc
+        .node(snap.find_label("SubpixelRepeatXRadial").unwrap().id())
+        .unwrap()
+        .rect();
+    let r_mid = px.at((rep_rad.x + 190.0) as u32, (rep_rad.y + 20.0) as u32);
+    let r_top = px.at((rep_rad.x + 190.0) as u32, (rep_rad.y + 2.0) as u32);
+    assert!(
+        r_mid[2] > 200 && r_mid[0] < 60,
+        "repeat-x subpixel radial center at x=190 must stay red, got {r_mid:?}"
+    );
+    assert!(
+        r_top[0] > 180 && r_top[2] < 90,
+        "repeat-x subpixel radial top edge at x=190 must stay blue, got {r_top:?}"
+    );
+
+    // 5. Sub-pixel `repeating-radial-gradient(red 0%, blue 10%)` averages across `[0, 0.1]` period (balanced purple, not pure blue).
+    let avg_box = sc
+        .node(snap.find_label("SubpixelRepeatingPeriodAvg").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_avg = px.at((avg_box.x + 40.0) as u32, (avg_box.y + 10.0) as u32);
+    assert!(
+        p_avg[2] > 95 && p_avg[0] > 95 && p_avg[1] < 20,
+        "repeating gradient sub-pixel average must sample active period [0, 0.1], got {p_avg:?}"
+    );
+
+    // 6. Dashed border uses `Cap::Butt`: `w=6` yields `2w=12px` white gaps (vs `6px` under default round caps).
+    let db = sc
+        .node(snap.find_label("DashedBorderButt").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut max_white_run = 0usize;
+    let mut cur_white_run = 0usize;
+    let y_mid = (db.y + 3.0) as u32;
+    for x in ((db.x + 10.0) as u32)..((db.right() - 10.0) as u32) {
+        let p = px.at(x, y_mid);
+        if p[2] > 240 && p[1] > 240 && p[0] > 240 {
+            cur_white_run += 1;
+            max_white_run = max_white_run.max(cur_white_run);
+        } else {
+            cur_white_run = 0;
+        }
+    }
+    assert!(
+        max_white_run >= 10,
+        "dashed border with Cap::Butt must leave >=10px gaps for 6px stroke, got {max_white_run}px"
+    );
+
+    // 7. Offscreen `<text-input>` and `::placeholder` with onscreen `text-shadow` still shape and paint into viewport.
+    let mut found_input_red = false;
+    for y in 205..250 {
+        for x in 10..110 {
+            let p = px.at(x, y);
+            if p[2] > 180 && p[1] < 60 && p[0] < 60 {
+                found_input_red = true;
+            }
+        }
+    }
+    assert!(
+        found_input_red,
+        "offscreen text-input with onscreen red text-shadow must not be culled before shaping"
+    );
+    let mut found_ph_green = false;
+    for y in 250..300 {
+        for x in 10..110 {
+            let p = px.at(x, y);
+            if p[1] > 180 && p[2] < 60 && p[0] < 60 {
+                found_ph_green = true;
+            }
+        }
+    }
+    assert!(
+        found_ph_green,
+        "offscreen empty text-input with ::placeholder onscreen green text-shadow must not be culled before shaping"
     );
 }

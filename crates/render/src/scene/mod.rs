@@ -874,11 +874,11 @@ pub struct Scene {
     /// 绘制与命中只遍历这份索引；`elements` 仍保留全部已提交元素，供
     /// Node 查询与未来的辅助功能树使用。
     visible: Vec<u32>,
-    /// 可见元素的绘制记录载荷，与 `visible` 同序；内容坐标加这一帧的平移
-    /// 与裁剪。
+    /// 可见元素的绘制记录载荷，按绘制顺序排列（含 `::before`/`::after` 合成伪元素盒及
+    /// 边框盒离屏但外阴影/外轮廓/文本特效落入视口的墨迹可见元素）；内容坐标加这一帧的平移与裁剪。
     ///
-    /// 每个可见元素一条；不可见元素不绘制，也没有记录。宿主把它们与上次
-    /// 成功呈现的记录比较，产出 damage 并复用未变化的记录。
+    /// 每条记录以 [`PaintKey`] 唯一标识。宿主把它们与上次成功呈现的记录比较，产出 damage
+    /// 并复用未变化的记录。
     paint: Vec<PaintEntry>,
     /// 窗口化 `For` 的行带几何，保持挂载顺序。
     row_bands: Vec<SceneRowBand>,
@@ -1396,12 +1396,12 @@ impl Scene {
         self.id
     }
 
-    /// 可见元素的绘制记录载荷，与 [`Scene::visible_elements`] 同序。
+    /// 当前帧需绘制的元素与合成伪元素盒记录（以 [`PaintKey`] 标识，按绘制顺序排列）。
     pub(crate) fn paint_elements(&self) -> &[PaintEntry] {
         &self.paint
     }
 
-    /// 与视口相交的元素数；绘制记录数必须与它一致。
+    /// 边框盒与视口相交的真实元素数（供命中与可见枚举使用；`paint_elements()` 另含伪元素盒与墨迹可见元素）。
     pub(crate) fn visible_count(&self) -> usize {
         self.visible.len()
     }

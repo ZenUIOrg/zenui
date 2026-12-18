@@ -1041,12 +1041,14 @@ pub(super) fn emit_pseudo_node(
         let child_vis_rect = expand_for_text_overflow_effects(
             child_rect,
             paint_visuals.as_deref(),
-            context.style.size,
+            context.style,
+            false,
         );
         let child_vis_content = expand_for_text_overflow_effects(
             child_content,
             paint_visuals.as_deref(),
-            context.style.size,
+            context.style,
+            false,
         );
         let child_visible = if has_transform || own_content_paint_clip != own_content_clip {
             intersects(child_vis_rect, own_content_clip)

@@ -620,12 +620,14 @@ impl Emitter<'_> {
                 let child_vis_rect = expand_for_text_overflow_effects(
                     child_rect,
                     paint_visuals.as_deref(),
-                    context.style.size,
+                    context.style,
+                    false,
                 );
                 let child_vis_content = expand_for_text_overflow_effects(
                     child_content,
                     paint_visuals.as_deref(),
-                    context.style.size,
+                    context.style,
+                    false,
                 );
                 let child_visible = if has_transform || content_paint_clip != content_clip {
                     intersects(child_vis_rect, content_clip)
@@ -673,85 +675,99 @@ impl Emitter<'_> {
         let mut caret = None;
         let mut caret_stops = None;
         let mut word_ranges = None;
-        let input_visible = css_visible
-            && if has_transform || paint_clip != clip {
-                intersects(rect, clip) || intersects(world.map_rect(content_rect), paint_clip)
-            } else {
-                intersects(rect, clip)
-            };
         let mut is_placeholder_text = false;
-        if intrinsic == Intrinsic::TextInput && input_visible {
-            let (content, width) = content_box(content_rect, layout);
-            // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
-            // 与 caret stops 在内容坐标里先平移，再随场景统一平移；元素背景
-            // 与边框留在原处，裁剪是它自己的 padding box。
-            let text_origin = Point::new(
-                content.x - own_offset.x() as f32,
-                content.y - own_offset.y() as f32,
-            );
+        if intrinsic == Intrinsic::TextInput && css_visible {
             let display = display_text(element);
-            is_placeholder_text = display.placeholder;
             let input_text_style =
                 effective_input_text_style(display.placeholder, resolved, paint_visuals.as_deref());
-            let shaped = shaper.shape(&display.text, width, input_text_style);
-            let view = EditView {
-                element,
-                preedit: display.preedit,
-                composition: display.composition,
-                placeholder: display.placeholder,
-                shaped,
-                origin: text_origin,
-            };
-            content_runs.extend(crate::text::runs(&view.shaped, view.origin));
-            let ph_override = display
-                .placeholder
-                .then(|| {
-                    paint_visuals
-                        .as_deref()
-                        .and_then(|v| v.placeholder_visual.as_ref())
-                })
-                .flatten();
-            content_decorations.extend(placeholder_text_decorations(
-                input_text_style,
+            let input_vis_rect = expand_for_text_overflow_effects(
+                rect,
                 paint_visuals.as_deref(),
-                ph_override,
-                &view.shaped,
-                view.origin,
-            ));
-            add_edit_decorations(&view, focused, &mut content_decorations, &mut caret);
-            caret_stops = Some(
-                view.shaped
-                    .caret_stops(view.origin)
-                    .into_iter()
-                    .map(|(display_index, stop)| CaretStop {
-                        value_index: if view.placeholder {
-                            0
-                        } else {
-                            value_index(display_index, view.preedit, view.composition)
-                        },
-                        caret: stop,
-                    })
-                    .collect(),
+                input_text_style,
+                display.placeholder,
             );
-            if !view.placeholder {
-                // 词区间使用与整形相同的显示文本：preedit 偏移按同一映射
-                // 折回值空间，密码掩码保持逐字符对应。
-                let value_chars = element.text_value().unwrap_or_default().chars().count();
-                let mut ranges: Vec<(usize, usize)> = view
-                    .shaped
-                    .word_ranges()
-                    .into_iter()
-                    .map(|(start, end)| {
-                        (
-                            value_index(start, view.preedit, view.composition).min(value_chars),
-                            value_index(end, view.preedit, view.composition).min(value_chars),
-                        )
+            let input_vis_content = expand_for_text_overflow_effects(
+                content_rect,
+                paint_visuals.as_deref(),
+                input_text_style,
+                display.placeholder,
+            );
+            let input_visible = if has_transform || paint_clip != clip {
+                intersects(input_vis_rect, clip)
+                    || intersects(world.map_rect(input_vis_content), paint_clip)
+            } else {
+                intersects(input_vis_rect, clip)
+            };
+            if input_visible {
+                let (content, width) = content_box(content_rect, layout);
+                // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
+                // 与 caret stops 在内容坐标里先平移，再随场景统一平移；元素背景
+                // 与边框留在原处，裁剪是它自己的 padding box。
+                let text_origin = Point::new(
+                    content.x - own_offset.x() as f32,
+                    content.y - own_offset.y() as f32,
+                );
+                is_placeholder_text = display.placeholder;
+                let shaped = shaper.shape(&display.text, width, input_text_style);
+                let view = EditView {
+                    element,
+                    preedit: display.preedit,
+                    composition: display.composition,
+                    placeholder: display.placeholder,
+                    shaped,
+                    origin: text_origin,
+                };
+                content_runs.extend(crate::text::runs(&view.shaped, view.origin));
+                let ph_override = display
+                    .placeholder
+                    .then(|| {
+                        paint_visuals
+                            .as_deref()
+                            .and_then(|v| v.placeholder_visual.as_ref())
                     })
-                    .filter(|(start, end)| start < end)
-                    .collect();
-                ranges.sort_unstable();
-                ranges.dedup();
-                word_ranges = Some(ranges.into_boxed_slice());
+                    .flatten();
+                content_decorations.extend(placeholder_text_decorations(
+                    input_text_style,
+                    paint_visuals.as_deref(),
+                    ph_override,
+                    &view.shaped,
+                    view.origin,
+                ));
+                add_edit_decorations(&view, focused, &mut content_decorations, &mut caret);
+                caret_stops = Some(
+                    view.shaped
+                        .caret_stops(view.origin)
+                        .into_iter()
+                        .map(|(display_index, stop)| CaretStop {
+                            value_index: if view.placeholder {
+                                0
+                            } else {
+                                value_index(display_index, view.preedit, view.composition)
+                            },
+                            caret: stop,
+                        })
+                        .collect(),
+                );
+                if !view.placeholder {
+                    // 词区间使用与整形相同的显示文本：preedit 偏移按同一映射
+                    // 折回值空间，密码掩码保持逐字符对应。
+                    let value_chars = element.text_value().unwrap_or_default().chars().count();
+                    let mut ranges: Vec<(usize, usize)> = view
+                        .shaped
+                        .word_ranges()
+                        .into_iter()
+                        .map(|(start, end)| {
+                            (
+                                value_index(start, view.preedit, view.composition).min(value_chars),
+                                value_index(end, view.preedit, view.composition).min(value_chars),
+                            )
+                        })
+                        .filter(|(start, end)| start < end)
+                        .collect();
+                    ranges.sort_unstable();
+                    ranges.dedup();
+                    word_ranges = Some(ranges.into_boxed_slice());
+                }
             }
         }
 

@@ -19,9 +19,9 @@ use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
 use crate::utility_capability_slots::{
-    AtRuleVariantSource, check_tailwind_internal_prop, format_arbitrary_at_rule_qe,
-    has_forbidden_prelude_tokens, normalize_arbitrary_variant_for_check,
-    unwrap_compound_arbitrary_selector,
+    AtRuleVariantSource, check_tailwind_internal_prop, check_tw_shadow_color_fallbacks,
+    format_arbitrary_at_rule_qe, has_forbidden_prelude_tokens,
+    normalize_arbitrary_variant_for_check, unwrap_compound_arbitrary_selector,
 };
 pub(crate) use crate::utility_capability_slots::{
     LoweredVariantAtRule, check_utility_data_type_hints, format_data_or_aria_attr_selector,
@@ -1327,6 +1327,11 @@ pub(crate) fn check_ast_nodes_capability(
                 let status = matrix.property_name_status(property);
                 if !status.is_supported() {
                     return Err(CapabilityError::new(property.clone(), status));
+                }
+                if decoded_prop.eq_ignore_ascii_case("text-shadow")
+                    || decoded_prop.eq_ignore_ascii_case("box-shadow")
+                {
+                    check_tw_shadow_color_fallbacks(&decoded_prop, val, matrix)?;
                 }
                 matrix.check_declaration_css(property, val)?;
             }

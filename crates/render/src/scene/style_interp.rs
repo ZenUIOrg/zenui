@@ -9,7 +9,7 @@ use taffy::style::{
 };
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    FixedFactor, LengthPercentage, LengthPercentageOrAuto, TextDecorationLineFlags,
+    FixedFactor, FontStyleVal, LengthPercentage, LengthPercentageOrAuto, TextDecorationLineFlags,
     TransitionEasing, TransitionPropertyMask,
 };
 use zenui_style::token::{CubicBezier, LineHeight};
@@ -470,15 +470,14 @@ pub(super) fn translated_rect(rect: Rect, translation: Point) -> Rect {
     )
 }
 
-/// 将离屏文本叶子矩形按自身 `text-shadow` 与非默认装饰偏移外扩，使边框盒离屏但特效落入视口的文本仍被整形。
+/// 将离屏文本盒矩形按有效 `text-shadow`（含 `::placeholder` 覆写）、非默认装饰偏移/粗细与
+/// 斜体/合成倾斜外探量外扩，使边框盒离屏但文本特效落入视口的文本仍被整形。
 pub(super) fn expand_for_text_overflow_effects(
     rect: Rect,
     visuals: Option<&super::PaintVisuals>,
-    font_size: f32,
+    style: TextStyle,
+    is_placeholder_text: bool,
 ) -> Rect {
-    let Some(vis) = visuals else {
-        return rect;
-    };
     let mut left = rect.x;
     let mut top = rect.y;
     let mut right = rect.right();
@@ -489,25 +488,66 @@ pub(super) fn expand_for_text_overflow_effects(
         right = right.max(r.right());
         bottom = bottom.max(r.bottom());
     };
-    if let Some(shadows) = vis.text_shadows.as_deref() {
+    let skew_pad_x = match style.font_style {
+        FontStyleVal::Normal => 0.0,
+        FontStyleVal::Italic => style.size * 0.35,
+        FontStyleVal::Oblique => {
+            let deg = if style.font_oblique_angle_cdeg == 0 {
+                14.0
+            } else {
+                (f32::from(style.font_oblique_angle_cdeg) / 100.0)
+                    .abs()
+                    .clamp(0.0, 85.0)
+            };
+            style.size * deg.to_radians().tan()
+        }
+    };
+    if skew_pad_x > 0.0 {
+        include(Rect::new(
+            rect.x - skew_pad_x,
+            rect.y,
+            rect.width + skew_pad_x * 2.0,
+            rect.height,
+        ));
+    }
+    let Some(vis) = visuals else {
+        return Rect::new(left, top, right - left, bottom - top);
+    };
+    let ph = is_placeholder_text
+        .then_some(vis.placeholder_visual.as_ref())
+        .flatten();
+    let active_shadows = if let Some(ph) = ph
+        && ph.text_shadows_explicit
+    {
+        ph.text_shadows.as_deref()
+    } else {
+        vis.text_shadows.as_deref()
+    };
+    if let Some(shadows) = active_shadows {
         for ts in shadows {
             let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
             let ox = ts.offset_x.to_f32_px();
             let oy = ts.offset_y.to_f32_px();
             include(Rect::new(
-                rect.x + ox - blur,
+                rect.x - skew_pad_x + ox - blur,
                 rect.y + oy - blur,
-                rect.width + blur * 2.0,
+                rect.width + (skew_pad_x + blur) * 2.0,
                 rect.height + blur * 2.0,
             ));
         }
     }
-    let dec_pad_y = match vis.text_underline_offset {
+    let underline_offset = ph
+        .and_then(|p| p.text_underline_offset)
+        .unwrap_or(vis.text_underline_offset);
+    let decoration_thickness = ph
+        .and_then(|p| p.text_decoration_thickness)
+        .unwrap_or(vis.text_decoration_thickness);
+    let dec_pad_y = match underline_offset {
         LengthPercentageOrAuto::Auto => 0.0,
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size).abs(),
-    } + match vis.text_decoration_thickness {
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs(),
+    } + match decoration_thickness {
         LengthPercentageOrAuto::Auto => 0.0,
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size).abs() * 3.0,
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs() * 3.0,
     };
     if dec_pad_y > 0.0 {
         include(Rect::new(
