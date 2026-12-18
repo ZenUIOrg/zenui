@@ -133,6 +133,13 @@ pub enum SceneError {
         /// 找不到的锚点目标。
         anchor: NodeId,
     },
+    /// 元素声明了未在 `TextAssets` 中登记的字体族。
+    UnknownFontFamily {
+        /// 携带该声明的元素。
+        node: NodeId,
+        /// 未登记的字体族名。
+        family: String,
+    },
     /// Taffy 无法完成布局。
     Layout {
         /// Taffy 给出的错误描述。
@@ -223,6 +230,12 @@ impl fmt::Display for SceneError {
                 write!(
                     f,
                     "{node:?} is anchored to {anchor:?}, which is not a committed element of this scene"
+                )
+            }
+            Self::UnknownFontFamily { node, family } => {
+                write!(
+                    f,
+                    "{node:?} references font family `{family}` which is not registered in TextAssets"
                 )
             }
             Self::Layout { message } => write!(f, "scene layout failed: {message}"),

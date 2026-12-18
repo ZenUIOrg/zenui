@@ -326,28 +326,28 @@ macro_rules! class_styles {
 
 class_styles!(
     table_styles,
-    "flex-col w-full bg-surface border border-default rounded-md overflow-hidden"
+    "flex flex-col w-full bg-surface border border-default rounded-md overflow-hidden"
 );
 class_styles!(
     header_row_styles,
-    "flex-row items-center overflow-hidden bg-control border-b border-default"
+    "flex flex-row items-center shrink-0 overflow-hidden bg-control border-b border-default"
 );
-class_styles!(cell_fill, "flex-row items-center px-3 flex-1 min-w-0");
-class_styles!(cell_fixed, "flex-row items-center px-3");
+class_styles!(cell_fill, "flex flex-row items-center px-3 flex-1 min-w-0");
+class_styles!(cell_fixed, "flex flex-row items-center px-3");
 class_styles!(
     row_styles,
-    "relative flex-row overflow-hidden text-default focus-visible:ring disabled:opacity-50"
+    "relative flex flex-row shrink-0 overflow-hidden text-default focus-visible:ring disabled:opacity-50"
 );
 class_styles!(
     state_wrapper_styles,
-    "flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
+    "flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
 );
 class_styles!(zebra_styles, "absolute inset-0 bg-control");
 class_styles!(
     body_styles,
-    "flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:ring outline-offset-2"
+    "flex flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:ring outline-offset-2"
 );
-class_styles!(content_styles, "flex-col gap-0");
+class_styles!(content_styles, "flex flex-col shrink-0 gap-0");
 class_styles!(empty_styles, "p-4 text-sm text-muted");
 
 class_styles!(

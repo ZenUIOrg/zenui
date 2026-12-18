@@ -517,7 +517,7 @@ fn class_paint_renders_background_text_border_radius_and_opacity() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="bg-surface rounded-lg">
+            <view class="bg-surface rounded-lg" style:height={once(px(200.0))}>
                 <button class="bg-accent rounded-md">"Accent"</button>
                 <button class="bg-control border border-accent">"Border"</button>
                 <button class="bg-control opacity-50 rounded-lg">"Faded"</button>
@@ -699,7 +699,7 @@ fn text_classes_render_at_both_scales_without_clipping() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="bg-surface">
+            <view class="bg-surface" style:height={once(px(60.0))}>
                 <text aria:label="large" class="text-lg">"Large"</text>
             </view>
         }
@@ -1008,14 +1008,8 @@ fn fitting_content_paints_no_scrollbar() {
         return;
     };
     let mut app = Runtime::new();
-    app.mount(|| {
-        Ok(MountPlan::new(vec![zenui::view::element(
-            "view",
-            Vec::new(),
-            Vec::new(),
-        )]))
-    })
-    .expect("mount short content");
+    app.mount(|| view! { <view style:height={once(px(700.0))} /> })
+        .expect("mount short content");
     let snapshot = app.presentation().expect("snapshot");
     let viewport = Viewport::new(900.0, 700.0, 1.0).expect("viewport");
     let scene = Scene::build(&snapshot, viewport).expect("scene");
@@ -1409,7 +1403,7 @@ fn icon_leaves_render_builtin_and_registered_glyphs() {
         .map(|(index, icon)| icon_node(10 + index as u32, icon.name(), "w-6 h-6"))
         .collect();
     children.push(icon_node(100, "app-mark", "w-6 h-6"));
-    let snapshot = icon_snapshot(children, "flex-row flex-wrap gap-1", 1);
+    let snapshot = icon_snapshot(children, "flex flex-row flex-wrap gap-1", 1);
     let mark = IconShape::new([IconPath::filled([
         IconCommand::move_to(4.0, 4.0),
         IconCommand::line_to(20.0, 4.0),
@@ -2040,7 +2034,7 @@ fn a_paint_transform_moves_pixels_without_moving_geometry() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="p-8 flex-row">
+            <view class="p-8 flex flex-row">
                 <view aria:label="moved" class="w-10 h-10 bg-accent translate-y-2" />
                 <view aria:label="beside" class="w-10 h-10 bg-control" />
             </view>

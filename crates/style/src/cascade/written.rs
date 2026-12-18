@@ -173,6 +173,8 @@ pub struct ResolveOutput {
     pub written: WrittenProperties,
     /// 仅由本节点自身声明（不含纯祖先继承）写入的标准属性掩码。
     pub written_explicit: WrittenProperties,
+    /// 仅由非内置默认表（作者样式表、内联声明或 `revert`/`revert-layer`）胜出写入的标准属性掩码。
+    pub written_non_default: WrittenProperties,
     /// 本节点由 `Utilities`、`Inline` 或任意 `!important` 规则胜出写入的标准属性掩码
     /// （不含 `Base`/`Components` 普通规则与纯祖先继承，供 S01 并存桥按原点优先序裁决旧类声明）。
     pub written_utilities_or_above: WrittenProperties,
@@ -189,10 +191,12 @@ pub struct ResolveOutput {
 }
 
 impl ResolveOutput {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         style: ComputedStyle,
         written: WrittenProperties,
         written_explicit: WrittenProperties,
+        written_non_default: WrittenProperties,
         written_utilities_or_above: WrittenProperties,
         reverted_utilities_or_above: WrittenProperties,
         descendant_style: Option<Box<ComputedStyle>>,
@@ -202,6 +206,7 @@ impl ResolveOutput {
             style,
             written,
             written_explicit,
+            written_non_default,
             written_utilities_or_above,
             reverted_utilities_or_above,
             descendant_style,
@@ -248,6 +253,7 @@ pub(super) struct CoreResolveResult {
     pub(super) trace: ResolveTrace,
     pub(super) written: WrittenProperties,
     pub(super) written_explicit: WrittenProperties,
+    pub(super) written_non_default: WrittenProperties,
     pub(super) written_utilities_or_above: WrittenProperties,
     pub(super) reverted_utilities_or_above: WrittenProperties,
     pub(super) descendant_suppressed: WrittenProperties,
@@ -391,6 +397,7 @@ impl LegacyCoexistence {
 pub(crate) struct WrittenTracker {
     pub(crate) written: WrittenProperties,
     pub(crate) explicit: WrittenProperties,
+    pub(crate) non_default: WrittenProperties,
     pub(crate) utilities_or_above: WrittenProperties,
     pub(crate) reverted_utilities_or_above: WrittenProperties,
     pub(crate) descendant_suppressed: WrittenProperties,
@@ -399,6 +406,7 @@ pub(crate) struct WrittenTracker {
 
 pub(crate) struct SlotEvalOutcome {
     pub(crate) won: bool,
+    pub(crate) non_default: bool,
     pub(crate) util_or_above: bool,
     pub(crate) reverted_legacy: bool,
     pub(crate) suppress_descendant: bool,
@@ -408,6 +416,7 @@ pub(crate) struct SlotEvalOutcome {
 impl SlotEvalOutcome {
     pub(crate) const fn new(
         won: bool,
+        non_default: bool,
         util_or_above: bool,
         reverted_legacy: bool,
         suppress_descendant: bool,
@@ -415,6 +424,7 @@ impl SlotEvalOutcome {
     ) -> Self {
         Self {
             won,
+            non_default,
             util_or_above,
             reverted_legacy,
             suppress_descendant,
@@ -428,6 +438,7 @@ impl WrittenTracker {
         Self {
             written: written_inherited,
             explicit: WrittenProperties::EMPTY,
+            non_default: WrittenProperties::EMPTY,
             utilities_or_above: WrittenProperties::EMPTY,
             reverted_utilities_or_above: WrittenProperties::EMPTY,
             descendant_suppressed: WrittenProperties::EMPTY,
@@ -439,6 +450,9 @@ impl WrittenTracker {
         if outcome.won {
             self.written.insert(prop);
             self.explicit.insert(prop);
+            if outcome.non_default {
+                self.non_default.insert(prop);
+            }
             if outcome.util_or_above {
                 self.utilities_or_above.insert(prop);
             }
@@ -488,6 +502,7 @@ pub(crate) fn inject_legacy_coexistence(
                 label: None,
                 from_legacy_utility: true,
                 from_isolated_legacy_inline: false,
+                from_default_sheet: false,
             });
     };
     if let Some(rgba) = legacy.color {

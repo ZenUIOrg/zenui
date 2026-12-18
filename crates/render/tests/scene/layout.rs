@@ -230,7 +230,7 @@ fn absolute_children_do_not_contribute_to_parent_size_or_sibling_spacing() {
             vec![element(
                 2,
                 "parent",
-                "",
+                "flex flex-col gap-1",
                 Vec::new(),
                 vec![
                     element(3, "before", "", vec![width(10.0), height(20.0)], Vec::new()),
@@ -296,7 +296,7 @@ fn the_containing_block_is_the_nearest_positioned_ancestor() {
     assert_eq!(outer, Rect::new(24.0, 24.0, 300.0, 200.0));
     assert_eq!(
         rect(&scene, 4).y,
-        outer.y + 34.0,
+        outer.y + 30.0,
         "the declared parent is offset from the containing block"
     );
     assert_rect(
@@ -675,7 +675,7 @@ fn align_self_places_children_on_the_cross_axis() {
             vec![element(
                 2,
                 "row",
-                "flex-row",
+                "flex flex-row",
                 vec![width(300.0), height(100.0)],
                 vec![
                     element(
@@ -724,7 +724,7 @@ fn auto_insets_use_the_static_position_and_self_alignment() {
             vec![element(
                 2,
                 "parent",
-                "relative",
+                "relative flex flex-col",
                 vec![width(300.0), height(200.0)],
                 vec![element(
                     3,
@@ -757,7 +757,7 @@ fn relative_offsets_move_only_the_declaring_element() {
             vec![element(
                 2,
                 "row",
-                "flex-row",
+                "flex flex-row",
                 vec![width(300.0), height(100.0)],
                 vec![
                     element(
@@ -1043,7 +1043,7 @@ fn rtl_reverses_the_row_main_axis() {
         vec![element(
             1,
             "wrapper",
-            "flex-row w-full",
+            "flex flex-row w-full",
             Vec::new(),
             vec![
                 element(2, "a", "", vec![width(50.0), height(10.0)], Vec::new()),
@@ -1082,7 +1082,7 @@ fn rtl_mirrors_start_end_self_alignment_but_not_explicit_left_right() {
         vec![element(
             1,
             "wrapper",
-            "w-full",
+            "flex flex-col w-full",
             Vec::new(),
             vec![
                 element(
@@ -1414,7 +1414,7 @@ fn inline_length_max_constraints_resolve_like_explicit_sizes() {
         vec![element(
             1,
             "bounded",
-            "flex-col",
+            "flex flex-col",
             vec![
                 StyleDeclaration::inline(Property::MaxWidth, StyleValue::Length(px(50.0))),
                 StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(em(2.0))),
@@ -1431,7 +1431,7 @@ fn inline_length_max_constraints_resolve_like_explicit_sizes() {
     let scene = build(&snapshot);
     assert_eq!(
         rect(&scene, 1),
-        Rect::new(0.0, 0.0, 50.0, 28.0),
+        Rect::new(0.0, 0.0, 50.0, 32.0),
         "inline max-width/max-height clamp the auto-sized box; em resolves against the intrinsic font size"
     );
 }

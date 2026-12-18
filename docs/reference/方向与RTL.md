@@ -4,7 +4,7 @@
 
 ## 环境输入
 
-`Direction` 定义在 `zenui::style`，取值 `Ltr`（默认）与 `Rtl`。它是窗口/应用级环境输入；同一份方向同时驱动布局、对齐、滚动条侧、文本对齐、锚点逻辑侧与方向性图形镜像，组件不自行翻转布局。把逻辑值映射到物理轨道的组件在选项里接收同一方向，调用方负责与环境保持一致（见下文“滑块方向”）。
+`Direction` 定义在 `zenui::style`，取值 `Ltr`（默认）与 `Rtl`。窗口/应用级环境方向作为根元素的初始方向进入级联，同时驱动布局、对齐、滚动条侧、文本对齐、锚点逻辑侧与方向性图形镜像，组件不自行翻转布局；在此基础上，任意元素还可通过 CSS `direction: ltr | rtl`（继承属性）在局部子树内覆写有效方向（见下文“元素级 CSS `direction`”）。把逻辑值映射到物理轨道的组件在选项里接收同一方向，调用方负责与环境保持一致（见下文“滑块方向”）。
 
 | 入口 | 行为 |
 | --- | --- |
@@ -26,7 +26,11 @@ let config = zenui_windows::HostConfig::visible().with_direction(Direction::Rtl)
 host.set_direction(Direction::Rtl);
 ```
 
-方向是布局输入：切换方向会丢弃场景缓存中的保留布局并全量重建，不改变快照 revision、Node ID、应用模型或滚动偏移。`Scene::direction()` 报告本次构建采用的方向。
+窗口环境方向是整树布局输入：切换环境方向会丢弃场景缓存中的保留布局并全量重建，不改变快照 revision、Node ID、应用模型或滚动偏移。`Scene::direction()` 报告本次构建采用的环境方向。
+
+### 元素级 CSS `direction`
+
+任意元素可通过级联规则或 `style="direction: rtl"` / `style="direction: ltr"` 在局部子树内覆写方向；未声明时沿祖先链继承，根元素回退到 `SceneEnv::direction()`。元素级有效方向驱动该元素及其子树的布局流向、逻辑属性（`margin`/`padding`/`border`/`inset` 的行内起止边，以及按父级有效方向解析的 `float`/`clear`）、`text-start`/`text-end`、`object-start`/`object-end`、`mirror-rtl` 与 `slide-from`；`position: fixed` 的视口初始包含块仍保持窗口环境方向。元素级 `direction` 变化走保留级联的增量失效与局部重排，不触发整树全量重建。
 
 ### 滑块方向
 
@@ -41,9 +45,9 @@ host.set_direction(Direction::Rtl);
 
 ## 文本对齐
 
-图像 class 的 `object-start`/`object-end` 同样按环境方向解析水平放置，`object-left`/`object-right` 保持物理边；fit 与垂直放置不随方向改变（[图像](图像.md)）。
+图像 class 的 `object-start`/`object-end` 同样按元素有效方向解析水平放置，`object-left`/`object-right` 保持物理边；fit 与垂直放置不随方向改变（[图像](图像.md)）。
 
-文本 class 提供 `text-start`、`text-left`、`text-center`、`text-right`、`text-end`。`text-start`/`text-end` 按环境方向解析：LTR 中分别是左/右，RTL 中分别是右/左；`text-left`/`text-right` 始终是物理边。未声明时的默认对齐等于 `text-start`。
+文本 class 提供 `text-start`、`text-left`、`text-center`、`text-right`、`text-end`。`text-start`/`text-end` 按元素有效方向（窗口环境方向或继承的 CSS `direction`）解析：LTR 中分别是左/右，RTL 中分别是右/左；`text-left`/`text-right` 始终是物理边。未声明时的默认对齐等于 `text-start`。
 
 方向只决定文本行在文本盒内的对齐边；文本自身的 bidi 顺序、字形整形与断行仍由 Parley 处理，阿拉伯文/希伯来文与混排文本不会因为界面方向被重新排序。`ResolvedStyle::text_align()` 报告场景解析后的物理对齐。截断与行数限制在两种方向下使用同一份行几何：省略号跟随最后一条可见行的视觉末端，caret 与 UIA 偏移仍按源文本字符计算；完整映射见[文本排版参考](文本排版参考.md)。
 
@@ -98,7 +102,7 @@ gallery 的 RTL 页面在同一棵树上渲染 LTR 与 RTL 单元，覆盖行序
 
 ## 方向性图标
 
-只有显式声明 `mirror-rtl` 的元素在 RTL 中镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；`icon` 叶节点据此围绕内容盒水平中线翻转路径点与曲线控制点。方向性内建字形是 `chevron-left` 与 `chevron-right`；组件按语义决定是否添加标记，镜像不按字形名称自动推断。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
+只有显式声明 `mirror-rtl` 的元素在有效方向为 RTL 时镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；`icon` 叶节点据此围绕内容盒水平中线翻转路径点与曲线控制点。方向性内建字形是 `chevron-left` 与 `chevron-right`；组件按语义决定是否添加标记，镜像不按字形名称自动推断。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
 
 ## 验收
 

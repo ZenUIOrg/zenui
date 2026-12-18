@@ -305,7 +305,7 @@ fn flipping_window(_: WindowCtx) -> MountResult<MountPlan> {
             .arrow(false),
     )?;
     view! {
-        <view class="relative">
+        <view class="relative" style:height={once(px(240.0))}>
             <view class="absolute top-0 left-20">
                 <Tooltip
                     label="Tip top"
@@ -426,7 +426,7 @@ fn arrow_clamp_window(_: WindowCtx) -> MountResult<MountPlan> {
     let left = TooltipController::new(TooltipOptions::default().side(PlacementSide::Left))?;
     let right = TooltipController::new(TooltipOptions::default().side(PlacementSide::Right))?;
     view! {
-        <view class="relative">
+        <view class="relative" style:height={once(px(240.0))}>
             <view class="absolute top-20 left-20">
                 <Tooltip
                     label="Arrow top"

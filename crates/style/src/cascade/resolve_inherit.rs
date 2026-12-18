@@ -523,13 +523,18 @@ pub(crate) fn copy_property_from_parent(
                 .grid
                 .as_ref()
                 .and_then(|g| g.template_columns_typed.clone());
-            if typed.is_some() || style.grid.is_some() {
-                Arc::make_mut(
+            let names = parent
+                .grid
+                .as_ref()
+                .and_then(|g| g.template_column_names_typed.clone());
+            if typed.is_some() || names.is_some() || style.grid.is_some() {
+                let g = Arc::make_mut(
                     style
                         .grid
                         .get_or_insert_with(|| Arc::new(GridTracks::default())),
-                )
-                .template_columns_typed = typed;
+                );
+                g.template_columns_typed = typed;
+                g.template_column_names_typed = names;
             }
         }
         P::GridTemplateRows => {
@@ -543,21 +548,40 @@ pub(crate) fn copy_property_from_parent(
                 .grid
                 .as_ref()
                 .and_then(|g| g.template_rows_typed.clone());
+            let names = parent
+                .grid
+                .as_ref()
+                .and_then(|g| g.template_row_names_typed.clone());
+            if typed.is_some() || names.is_some() || style.grid.is_some() {
+                let g = Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                );
+                g.template_rows_typed = typed;
+                g.template_row_names_typed = names;
+            }
+        }
+        P::GridTemplateAreas => {
+            copy_grid_field(
+                style,
+                parent,
+                |g| &g.template_areas,
+                |g, v| g.template_areas = v,
+            );
+            let typed = parent
+                .grid
+                .as_ref()
+                .and_then(|g| g.template_areas_typed.clone());
             if typed.is_some() || style.grid.is_some() {
                 Arc::make_mut(
                     style
                         .grid
                         .get_or_insert_with(|| Arc::new(GridTracks::default())),
                 )
-                .template_rows_typed = typed;
+                .template_areas_typed = typed;
             }
         }
-        P::GridTemplateAreas => copy_grid_field(
-            style,
-            parent,
-            |g| &g.template_areas,
-            |g, v| g.template_areas = v,
-        ),
         P::GridAutoColumns => {
             copy_grid_field(
                 style,
@@ -600,7 +624,7 @@ pub(crate) fn copy_property_from_parent(
             let typed = parent
                 .grid
                 .as_ref()
-                .map_or_else(Default::default, |g| g.column_start_typed);
+                .map_or_else(Default::default, |g| g.column_start_typed.clone());
             if typed != Default::default() || style.grid.is_some() {
                 Arc::make_mut(
                     style
@@ -615,7 +639,7 @@ pub(crate) fn copy_property_from_parent(
             let typed = parent
                 .grid
                 .as_ref()
-                .map_or_else(Default::default, |g| g.column_end_typed);
+                .map_or_else(Default::default, |g| g.column_end_typed.clone());
             if typed != Default::default() || style.grid.is_some() {
                 Arc::make_mut(
                     style
@@ -630,7 +654,7 @@ pub(crate) fn copy_property_from_parent(
             let typed = parent
                 .grid
                 .as_ref()
-                .map_or_else(Default::default, |g| g.row_start_typed);
+                .map_or_else(Default::default, |g| g.row_start_typed.clone());
             if typed != Default::default() || style.grid.is_some() {
                 Arc::make_mut(
                     style
@@ -645,7 +669,7 @@ pub(crate) fn copy_property_from_parent(
             let typed = parent
                 .grid
                 .as_ref()
-                .map_or_else(Default::default, |g| g.row_end_typed);
+                .map_or_else(Default::default, |g| g.row_end_typed.clone());
             if typed != Default::default() || style.grid.is_some() {
                 Arc::make_mut(
                     style

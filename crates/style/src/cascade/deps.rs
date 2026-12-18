@@ -254,13 +254,15 @@ impl RuleRelationPlan {
         self.compound_lookup.get(&canonical).copied()
     }
 
-    /// 针对具体节点的静态事实重跑统一分析器，将本规则对该节点的精确有效依赖合并入 `out`。
+    /// 针对具体节点的静态事实重跑统一分析器，将本规则对该节点的精确有效依赖合并入 `out`；
+    /// 传入 `branch_filter` 时仅分析对应掩码为 `true` 的顶层逗号分支。
     pub(crate) fn collect_effective_deps_for_node(
         &self,
         selector: &SelectorList,
         conditions: &[std::sync::Arc<RuleCondition>],
         node: &NodeFacts,
         class_index: Option<&ClassIndex>,
+        branch_filter: Option<&[bool]>,
         out: &mut RelationDeps,
     ) {
         let mut sink = QueryDepsSink {
@@ -272,6 +274,7 @@ impl RuleRelationPlan {
             conditions,
             false,
             Some((node, class_index)),
+            branch_filter,
             &mut sink,
         );
     }
@@ -368,6 +371,7 @@ pub(crate) fn prepare_rule_relation_plan(
         conditions,
         match_subject_directly,
         None,
+        None,
         &mut sink,
     );
     sink.plan
@@ -445,6 +449,7 @@ fn analyze_selector_list_core(
     conditions: &[std::sync::Arc<RuleCondition>],
     match_subject_directly: bool,
     filter_node: Option<(&NodeFacts, Option<&ClassIndex>)>,
+    branch_filter: Option<&[bool]>,
     sink: &mut impl DepsSink,
 ) {
     let has_container_queries = conditions
@@ -467,7 +472,12 @@ fn analyze_selector_list_core(
     }
     let mut any_branch_matched = false;
     let mut stack: Vec<WorkItem<'_>> = Vec::with_capacity(selector.selectors.len() * 2);
-    for complex in selector.selectors.iter().rev() {
+    for (idx, complex) in selector.selectors.iter().enumerate().rev() {
+        if let Some(mask) = branch_filter
+            && !mask.get(idx).copied().unwrap_or(false)
+        {
+            continue;
+        }
         stack.push(WorkItem::Complex(complex, AnalyzeMode::Subject));
     }
 

@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             |_| {
                 let value = signal(String::from("A\u{1F600}"));
                 view! {
-                    <view role="main" class="flex-col gap-3 p-6 bg-surface">
+                    <view role="main" class="flex flex-col gap-3 p-6 bg-surface">
                         <text class="text-2xl">"Color glyphs A \u{1F600}"</text>
                         <view class="h-10">
                             <text-input

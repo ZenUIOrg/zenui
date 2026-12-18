@@ -20,12 +20,11 @@ use super::capability::{
 use super::capability_motion::check_substituted_s01_animation;
 use super::capability_props::standard_property_status;
 use super::capability_values::check_property_value;
-use super::computed::{ComputedStyle, ContainerTypeVal, CursorVal, DisplayVal, Inherited};
+use super::computed::{ComputedStyle, CursorVal, DisplayVal, Inherited};
 use super::property::{PropertyId, StandardProperty};
 use super::property_syntax::check_registered_property_for_current;
 use super::sheet::{CompiledSheet, StyleLayers};
 use super::shorthand::serialize_css_value_raw;
-use super::types::{FixedFactor, FixedPercent, FixedPx, LengthPercentage, SizeValue};
 use super::value::Decl;
 
 fn layer_unsupported_error() -> CapabilityError {
@@ -238,28 +237,8 @@ fn is_s01_cursor(cursor: CursorVal) -> bool {
     )
 }
 
-fn is_s01_inherited_flex_basis(parent_style: Option<&ComputedStyle>) -> bool {
-    let Some(parent) = parent_style else {
-        return false;
-    };
-    if has_text_override(parent, StandardProperty::FlexBasis) {
-        return false;
-    }
-    let is_zero_basis = matches!(
-        parent.layout.flex_basis,
-        SizeValue::Length(LengthPercentage::Px(px)) if px == FixedPx::ZERO
-    ) || matches!(
-        parent.layout.flex_basis,
-        SizeValue::Length(LengthPercentage::Percent(pct)) if pct == FixedPercent::ZERO
-    );
-    let is_flex_none = parent.layout.flex_basis == SizeValue::Auto
-        && parent.layout.flex_grow == FixedFactor::ZERO
-        && parent.layout.flex_shrink == FixedFactor::ZERO;
-    is_zero_basis || is_flex_none
-}
-
-/// 在 `CURRENT` 下校验经上下文相关 CSS-wide 关键字（`revert-layer`、`inherit` 或继承属性上的
-/// `unset`/`revert`）落定后的物理槽位结果，防止无下层/无父级时隐式回落到 S01 排除初始值。
+/// 在 `CURRENT` 下校验经上下文相关 CSS-wide 关键字（`revert`、`revert-layer`、`inherit`
+/// 或继承属性上的 `unset`）落定后的物理槽位结果，防止无下层/无父级时隐式回落到排除初始值。
 pub(super) fn check_resolved_s01_wide_outcome(
     prop: StandardProperty,
     style: &ComputedStyle,
@@ -278,7 +257,11 @@ pub(super) fn check_resolved_s01_wide_outcome(
         StandardProperty::Display => {
             if matches!(
                 style.layout.display,
-                DisplayVal::Flex | DisplayVal::Grid | DisplayVal::None
+                DisplayVal::Block
+                    | DisplayVal::FlowRoot
+                    | DisplayVal::Flex
+                    | DisplayVal::Grid
+                    | DisplayVal::None
             ) && !has_text_override(style, StandardProperty::Display)
             {
                 Ok(())
@@ -286,8 +269,8 @@ pub(super) fn check_resolved_s01_wide_outcome(
                 Err(CapabilityError::new(
                     format!("display: {kw_text}"),
                     CapabilityStatus::Unsupported {
-                        reason: "CSS-wide keyword resolved `display` to a value outside ZenUI S01 (`inline`)",
-                        suggestion: "provide a lower-layer or parent `display: flex | grid | none`, or declare it explicitly",
+                        reason: "CSS-wide keyword resolved `display` to an inline or unsupported display mode (`inline`)",
+                        suggestion: "provide a lower-layer/base or parent `display: block | flow-root | flex | grid | none`, or declare it explicitly (use `flex w-fit` for shrink-to-content flex)",
                     },
                 ))
             }
@@ -307,47 +290,8 @@ pub(super) fn check_resolved_s01_wide_outcome(
                 Err(CapabilityError::new(
                     format!("cursor: {kw_text}"),
                     CapabilityStatus::Unsupported {
-                        reason: "CSS-wide keyword resolved `cursor` to `auto` or a non-S01 cursor outside ZenUI's closed `Cursor` vocabulary",
-                        suggestion: "inherit from an ancestor with an S01 cursor or declare one of `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`",
-                    },
-                ))
-            }
-        }
-        StandardProperty::ContainerType => {
-            if matches!(
-                style.props.container_type,
-                ContainerTypeVal::InlineSize | ContainerTypeVal::Size
-            ) && !has_text_override(style, StandardProperty::ContainerType)
-            {
-                Ok(())
-            } else {
-                Err(CapabilityError::new(
-                    format!("container-type: {kw_text}"),
-                    CapabilityStatus::Deferred {
-                        step: "S02",
-                        reason: "CSS-wide keyword resolved `container-type` to `normal`, which lands in step S02 (S01 supports `inline-size` and `size`)",
-                        suggestion: Some(
-                            "provide a lower-layer or parent `inline-size`/`size`, or declare it explicitly",
-                        ),
-                    },
-                ))
-            }
-        }
-        StandardProperty::FlexBasis => {
-            let valid = matches!(kw, CssWideKeyword::Inherit)
-                && !has_text_override(style, StandardProperty::FlexBasis)
-                && is_s01_inherited_flex_basis(parent_style);
-            if valid {
-                Ok(())
-            } else {
-                Err(CapabilityError::new(
-                    format!("flex: {kw_text}"),
-                    CapabilityStatus::Deferred {
-                        step: "S02",
-                        reason: "CSS-wide keyword resolved `flex-basis` to CSS initial `auto` outside S01 `flex: 1` / `flex: none`, which lands in step S02",
-                        suggestion: Some(
-                            "provide a lower-layer or parent `flex: 1` / `flex: none`, or declare it explicitly",
-                        ),
+                        reason: "CSS-wide keyword resolved `cursor` to `auto` or a non-supported cursor outside ZenUI's closed `Cursor` vocabulary",
+                        suggestion: "inherit from an ancestor with a supported cursor or declare one of `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`",
                     },
                 ))
             }

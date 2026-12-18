@@ -71,10 +71,15 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
     }
 
     // 2. S02/S03/S04/S05 延后能力与受限选择器门禁（`divide-red-500`、任意滤镜/skew、`box-content`、`pointer-events-none`）。
+    for ok_s02 in ["box-content", "box-border", "flex-[2_2_100px]"] {
+        assert!(
+            ds.compile_checked(ok_s02, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_s02}` should pass CURRENT in S02"
+        );
+    }
     for (cls, expected_step) in [
-        ("box-content", "S02"),
-        ("box-border", "S02"),
-        ("flex-[2_2_100px]", "S02"),
         ("pointer-events-none", "S04"),
         ("blur-[4px]", "S05"),
         ("brightness-[150%]", "S05"),
@@ -102,12 +107,19 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
                 .is_some()
         );
     }
+    // `divide-x` 仍因 `--tw-divide-x-reverse` 延后至 S03；`divide-red-500` 经 `:where(& > :not(:last-child))`
+    // 施加均匀 `border-color`，随 S02 子项间距包装规则一并合法。
     assert!(matches!(
-        ds.compile_checked("divide-red-500", CapabilityMatrix::CURRENT)
+        ds.compile_checked("divide-x", CapabilityMatrix::CURRENT)
             .unwrap_err()
             .status,
-        CapabilityStatus::Unsupported { .. }
+        CapabilityStatus::Deferred { step: "S03", .. }
     ));
+    assert!(
+        ds.compile_checked("divide-red-500", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
 
     // 3. 括号逃逸注入被拒绝（`min-[...]`、`@[...]`、`@md/[...]`）：未配对分隔符在候选解析阶段
     //    直接拒绝（`Ok(None)`），配对但非法的容器名在能力门禁阶段拒绝（`Err(Unsupported)`），绝不允许返回 `Ok(Some(_))`。
@@ -703,19 +715,17 @@ fn at_rule_injection_compound_and_grammar_regressions() {
         );
     }
 
-    // 4. `container` 无 `/` 简写与 `line-clamp-2` 均按步骤延后，非法过渡/阴影/无单位 0 均被拒绝。
-    assert!(matches!(
+    // 4. `container` 无 `/` 简写在 S02 放行，`line-clamp-2` 按 S03 延后，非法过渡/阴影/无单位 0 均被拒绝。
+    assert!(
         ds.compile_checked("[container:inline-size]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S02", .. }
-    ));
-    assert!(matches!(
+            .unwrap()
+            .is_some()
+    );
+    assert!(
         ds.compile_checked("[container:sidebar]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S02", .. }
-    ));
+            .unwrap()
+            .is_some()
+    );
     assert!(matches!(
         ds.compile_checked("line-clamp-2", CapabilityMatrix::CURRENT)
             .unwrap_err()
@@ -848,19 +858,30 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
             "`{bad_tw_axis}` must be rejected as Unsupported in S01"
         );
     }
-    // `space-*-reverse` / `divide-*-reverse` 受限于 `:where(& > :not(:last-child))` 组合器（与 `divide-red-500` 同属 `Unsupported`），
-    // 直接写入对应 `--tw-*` 槽位也由内部槽门禁延后。
-    for restricted_reverse in ["space-x-reverse", "space-y-reverse", "divide-x-reverse"] {
-        assert!(matches!(
-            ds.compile_checked(restricted_reverse, CapabilityMatrix::CURRENT)
-                .unwrap_err()
-                .status,
-            CapabilityStatus::Unsupported { .. }
-        ));
+    // S02 解锁 `space-x-*`/`space-y-*` 与 `space-*-reverse` 及对应 `--tw-space-*-reverse` 槽位；
+    // `divide-*-reverse` 仍因 S03 逐边分隔线延后。
+    for ok_space in [
+        "space-x-4",
+        "space-y-2",
+        "space-x-reverse",
+        "space-y-reverse",
+        "[--tw-space-x-reverse:1]",
+        "[--tw-space-y-reverse:1]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_space, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_space}` should pass CURRENT in S02"
+        );
     }
+    assert!(matches!(
+        ds.compile_checked("divide-x-reverse", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
     for (deferred_tw, expected_step) in [
-        ("[--tw-space-x-reverse:1]", "S02"),
-        ("[--tw-space-y-reverse:1]", "S02"),
         ("from-red-500", "S03"),
         ("via-blue-500", "S03"),
         ("to-green-500", "S03"),

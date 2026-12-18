@@ -761,6 +761,7 @@ fn fmt_lp_auto(v: LengthPercentageOrAuto) -> String {
 fn fmt_size(v: SizeValue) -> String {
     match v {
         SizeValue::Auto => "auto".to_owned(),
+        SizeValue::Content => "content".to_owned(),
         SizeValue::None => "none".to_owned(),
         SizeValue::MinContent => "min-content".to_owned(),
         SizeValue::MaxContent => "max-content".to_owned(),

@@ -21,6 +21,7 @@ mod cascade_invalidation;
 mod cascade_tree;
 mod conditions;
 mod damage;
+mod defaults;
 mod error;
 mod hover_stability;
 mod interaction;
@@ -1284,6 +1285,9 @@ impl Scene {
     /// 锚点是否仍在自己的有效视口内，不是通用像素可见性 API。
     pub fn anchor_visibility(&self, anchor: NodeId) -> AnchorVisibility {
         if let Some(element) = self.node(anchor) {
+            if !element.resolved_style().is_css_visible() {
+                return AnchorVisibility::Hidden;
+            }
             return if compute_anchor_visible(element.rect(), element.clip()) {
                 AnchorVisibility::Visible
             } else {
@@ -1435,19 +1439,22 @@ impl Scene {
             .unwrap_or_default()
     }
 
-    /// 指定元素在指针按键瞬态下的光标；元素不在场景中时返回 `None`。
+    /// 指定元素在指针按键瞬态下的光标；元素不在场景中或因 `visibility: hidden | collapse`
+    /// 不可见时返回 `None`。
     ///
     /// 指针捕获期间宿主用捕获目标调用本方法，因此捕获目标在指针离开其
-    /// 矩形后仍保持同一光标；元素失效时宿主回退到 [`Scene::cursor_at`]。
+    /// 矩形后仍保持同一光标；元素失效或隐藏时宿主回退到默认光标（[`Cursor::Default`]）。
     pub fn cursor_for(&self, node: NodeId, pointer_down: bool) -> Option<Cursor> {
-        self.node(node).map(|element| {
-            let cursor = element.cursor();
-            if pointer_down {
-                cursor.pressed()
-            } else {
-                cursor
-            }
-        })
+        self.node(node)
+            .filter(|element| element.resolved_style().is_css_visible())
+            .map(|element| {
+                let cursor = element.cursor();
+                if pointer_down {
+                    cursor.pressed()
+                } else {
+                    cursor
+                }
+            })
     }
 
     /// 按绘制顺序排列的文本装饰：编辑 caret/selection/preedit 与

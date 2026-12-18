@@ -584,7 +584,7 @@ fn grid_interops_with_flex_siblings() {
         vec![element(
             1,
             "wrapper",
-            "flex-row w-full",
+            "flex flex-row w-full",
             vec![height(100.0)],
             vec![
                 element(

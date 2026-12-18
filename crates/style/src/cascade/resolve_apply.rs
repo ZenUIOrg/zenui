@@ -589,7 +589,7 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::GridTemplateAreas => {
-            let Some(txt) = super::shorthand_grid_flex::parse_and_format_grid_template_areas(value)
+            let Some((txt, typed)) = super::shorthand_grid_flex::parse_grid_template_areas(value)
             else {
                 return Ok(None);
             };
@@ -601,6 +601,7 @@ pub(crate) fn apply_standard_longhand(
                         .get_or_insert_with(|| Arc::new(GridTracks::default())),
                 );
                 grid.template_areas = stored;
+                grid.template_areas_typed = typed.map(Arc::new);
             }
             AppliedOutcome {
                 color: None,
@@ -638,13 +639,21 @@ pub(crate) fn apply_standard_longhand(
                 match prop {
                     P::GridTemplateColumns => {
                         grid.template_columns = stored;
-                        grid.template_columns_typed =
-                            super::computed_typed::eval_grid_template_typed(value, calc_ctx);
+                        let (tracks, names) =
+                            super::computed_typed::eval_grid_template_with_names_typed(
+                                value, calc_ctx,
+                            );
+                        grid.template_columns_typed = tracks;
+                        grid.template_column_names_typed = names;
                     }
                     P::GridTemplateRows => {
                         grid.template_rows = stored;
-                        grid.template_rows_typed =
-                            super::computed_typed::eval_grid_template_typed(value, calc_ctx);
+                        let (tracks, names) =
+                            super::computed_typed::eval_grid_template_with_names_typed(
+                                value, calc_ctx,
+                            );
+                        grid.template_rows_typed = tracks;
+                        grid.template_row_names_typed = names;
                     }
                     P::GridAutoColumns => {
                         grid.auto_columns = stored;

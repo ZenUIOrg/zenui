@@ -842,8 +842,8 @@ fn a_text_scale_change_rebuilds_fully_with_correct_measurement() {
     let body = scaled.node(text).expect("the text");
     let run = body.text().first().expect("a shaped run");
     assert!(
-        (run.font_size() - 28.0).abs() < 0.01,
-        "200% text scale doubles the 14 pt default, saw {}",
+        (run.font_size() - 32.0).abs() < 0.01,
+        "200% text scale doubles the 16 pt default, saw {}",
         run.font_size()
     );
 }

@@ -81,14 +81,13 @@ fn enforces_lowercase_data_type_hints_and_full_bracket_hint_stripping() {
             compiled.emissions
         );
     }
-    // `font-[family-name:var(--x)]` / `font-[generic-name:var(--x)]` 在 FULL_CASCADE 下可剥离，
-    // 在 S01 CURRENT 下因 `font-family` 延后至 S02 返回 Deferred。
-    for deferred_font in [
+    // `font-[family-name:var(--x)]` / `font-[generic-name:var(--x)]` 在 S02 下可剥离并在 CURRENT 与 FULL_CASCADE 均放行。
+    for ok_font in [
         "font-[family-name:var(--x)]",
         "font-[generic-name:var(--x)]",
     ] {
         let compiled = ds
-            .compile_checked(deferred_font, CapabilityMatrix::FULL_CASCADE)
+            .compile_checked(ok_font, CapabilityMatrix::FULL_CASCADE)
             .unwrap()
             .unwrap();
         assert!(compiled.all_nodes().any(|n| matches!(
@@ -96,10 +95,11 @@ fn enforces_lowercase_data_type_hints_and_full_bracket_hint_stripping() {
             AstNode::Declaration { property, value: Some(v), .. }
                 if property == "font-family" && v == "var(--x)"
         )));
-        assert!(matches!(
-            ds.compile_checked(deferred_font, CapabilityMatrix::CURRENT),
-            Err(e) if matches!(e.status, zenui_style::cascade::CapabilityStatus::Deferred { step: "S02", .. })
-        ));
+        assert!(
+            ds.compile_checked(ok_font, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some()
+        );
     }
     // 未知小写提示（如 `p-[foo-bar:10px]`）在 FULL_CASCADE 下可剥离，在 CURRENT 下闭默认拒绝。
     assert!(
@@ -1451,12 +1451,12 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
     assert!(c.check_capability(cur).is_err());
 
     let mut c = ds
-        .compile_candidate("supports-[display:table]:m-4")
+        .compile_candidate("supports-[display:table]:blur-sm")
         .unwrap();
     c.candidate.variants = vec![sup_flex];
     assert!(matches!(
         c.check_capability(cur).unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S02", .. }
+        CapabilityStatus::Deferred { step: "S05", .. }
     ));
     let mut c = ds
         .compile_candidate("supports-[display:flex]:@container")

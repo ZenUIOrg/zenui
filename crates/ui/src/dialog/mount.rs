@@ -24,16 +24,17 @@ use super::DialogController;
 use super::options::AlertDialogOptions;
 use crate::overlay_shell::WindowSurface;
 
-const FRAME_CLASSES: &str = "flex-col items-center justify-center z-modal transition-fast";
+const FRAME_CLASSES: &str = "flex flex-col items-center justify-center z-modal transition-fast";
 // 声明关闭进出场时根不携带过渡：场景据此跳过进入/退出帧，与 Sheet 的
 // `transition-none` 变体保持同一条路径。
-const FRAME_STILL_CLASSES: &str = "flex-col items-center justify-center z-modal transition-none";
+const FRAME_STILL_CLASSES: &str =
+    "flex flex-col items-center justify-center z-modal transition-none";
 const BACKDROP_CLASSES: &str = "absolute inset-0";
 const PANEL_CLASSES: &str =
-    "flex-col gap-3 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
+    "flex flex-col gap-3 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
 const TITLE_CLASSES: &str = "text-lg font-semibold text-default";
 const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
-const ACTIONS_CLASSES: &str = "flex-row justify-between gap-2";
+const ACTIONS_CLASSES: &str = "flex flex-row justify-between gap-2";
 const ACTIONS_SPACER_CLASSES: &str = "flex-1";
 const CANCEL_CLASSES: &str = "px-2 py-1 rounded-sm bg-control text-default border-0 hover:bg-control-hover focus-visible:ring";
 const CONFIRM_CLASSES: &str =

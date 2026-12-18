@@ -31,9 +31,9 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
     let menu = MenuHandle::new();
     let selected = signal(String::from("none"));
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text role="heading" level="1" class="text-xl font-bold">"Navigation"</text>
-            <view class="flex-col gap-2">
+            <view class="flex flex-col gap-2">
                 <text class="text-xs text-muted">"Breadcrumb"</text>
                 <Breadcrumb
                     label="Breadcrumb"
@@ -46,9 +46,9 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
                     options={BreadcrumbOptions::new().max_items(3)}
                 />
             </view>
-            <view class="flex-row gap-4">
-                <view class="flex-col gap-3 flex-1">
-                    <view class="flex-col gap-1">
+            <view class="flex flex-row gap-4">
+                <view class="flex flex-col gap-3 flex-1">
+                    <view class="flex flex-col gap-1">
                         <text class="text-xs text-muted">"Tabs"</text>
                         <Tabs
                             tabs={vec![
@@ -72,7 +72,7 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
                             options={TabsOptions::default()}
                         />
                     </view>
-                    <view class="flex-col gap-1">
+                    <view class="flex flex-col gap-1">
                         <text class="text-xs text-muted">"Accordion and collapsible"</text>
                         <Accordion
                             items={vec![
@@ -98,8 +98,8 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
                         />
                     </view>
                 </view>
-                <view class="flex-col gap-3 flex-1">
-                    <view class="flex-row gap-3 items-center">
+                <view class="flex flex-col gap-3 flex-1">
+                    <view class="flex flex-row gap-3 items-center">
                         <DropdownMenu
                             trigger="More actions"
                             items={menu_items()}
@@ -114,7 +114,7 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
                             trigger_label="Show help"
                             controller={help}
                             trigger={move || view! {
-                                <view class="flex-row gap-2 items-center px-3 py-1 rounded-sm bg-control">
+                                <view class="flex flex-row gap-2 items-center px-3 py-1 rounded-sm bg-control">
                                     <icon name="search" class="w-4 h-4" />
                                     <text class="text-sm">"Show help"</text>
                                 </view>

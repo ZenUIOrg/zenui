@@ -53,7 +53,7 @@ pub use options::{
 ///         description="The new name replaces the current one."
 ///         controller={controller.clone()}
 ///     >
-///         <view class="flex-row justify-end gap-2">
+///         <view class="flex flex-row justify-end gap-2">
 ///             <button label="Cancel" on:click={move || controller.close_pressed()}>"Cancel"</button>
 ///         </view>
 ///     </Dialog>

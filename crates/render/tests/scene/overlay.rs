@@ -299,7 +299,7 @@ fn an_anchored_overlay_places_below_the_trigger_and_paints_above_content() {
     );
 }
 
-/// 页面包含 100 点左内边距与 100 点 spacer，触发元素落在 `(100, 104)`。
+/// 页面包含 100 点左内边距与 100 点 spacer，触发元素落在 `(100, 100)`。
 fn centered_trigger(overlay: SnapshotNode) -> SnapshotNode {
     element(
         1,
@@ -334,7 +334,7 @@ fn every_side_and_alignment_places_against_the_anchor() {
             );
             let scene = build(&snapshot(vec![centered_trigger(overlay)]));
             let anchor = rect_of(&scene, 2);
-            assert_eq!(anchor, Rect::new(100.0, 104.0, 100.0, 30.0));
+            assert_eq!(anchor, Rect::new(100.0, 100.0, 100.0, 30.0));
             let rect = rect_of(&scene, 3);
             let placement = placement_of(&scene, 3);
             match side {
@@ -452,7 +452,7 @@ fn a_cross_axis_overflow_shifts_inside_the_safe_margin() {
         1,
         "view",
         "wrapper",
-        "relative",
+        "relative flex flex-col",
         vec![
             StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
             StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
@@ -589,7 +589,7 @@ fn a_window_frame_fills_the_viewport_and_centers_its_content() {
             3,
             "overlay",
             "frame",
-            "items-center justify-center",
+            "flex flex-col items-center justify-center",
             Vec::new(),
             attrs,
             vec![

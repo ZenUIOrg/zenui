@@ -14,7 +14,10 @@ use zenui_css::parser::{
     LayerOrderDecl, RuleCondition, parse_inline_style, parse_inline_style_full_cascade,
     parse_stylesheet,
 };
-use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_selector_list};
+use zenui_css::selector::{
+    Combinator, ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorProfile,
+    SimpleSelector, Specificity, parse_selector_list,
+};
 use zenui_css::value::validate_declaration_value_str;
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
@@ -26,7 +29,7 @@ use super::deps::{
 };
 use super::facts::{Environment, Facts, NodeFacts};
 use super::matcher::{conditions_active_with_deps, match_selector_list_with_plan};
-use super::matcher_conditions::document_conditions_active;
+use super::matcher_conditions::{conditions_active_without_container, document_conditions_active};
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
 };
@@ -305,6 +308,10 @@ pub(crate) struct CompiledRule {
     pub(crate) label: Option<String>,
     /// 仅 `ParseInput::StyleText` 构造的规则为 `true`，直接命中当前被解析主体节点。
     pub(crate) match_subject_directly: bool,
+    /// 该条规则是否通过祖先/子代组合符将样式作用于后代元素（供传播与按规则 `@container` 匹配共用）。
+    pub(crate) targets_descendants: bool,
+    /// 多分支逗号选择器仅部分分支作用于后代时的逐分支掩码（全同或单分支为 `None`，零堆分配）。
+    pub(crate) descendant_branches: Option<Arc<[bool]>>,
     /// 编译期预分析的关系位集与依赖摘要计划。
     pub(crate) plan: RuleRelationPlan,
 }
@@ -518,6 +525,8 @@ impl OriginLayerTable {
         &self,
         origin: Origin,
         sheets: &[&CompiledSheet],
+        default_sheet_count: usize,
+        ancestor_sheet_count: usize,
         facts: &Facts,
         inherited: &Inherited,
         prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
@@ -529,7 +538,11 @@ impl OriginLayerTable {
         mut dep_recorder: Option<&mut MatchDepRecorder>,
     ) {
         for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            let descendant_only = sheet_idx < ancestor_sheet_count;
             for rule in &sheet.data.rules {
+                if descendant_only && !rule.targets_descendants {
+                    continue;
+                }
                 if !conditions_active_with_deps(
                     &rule.conditions,
                     facts,
@@ -540,6 +553,9 @@ impl OriginLayerTable {
                 ) {
                     continue;
                 }
+                let branch_filter = descendant_only
+                    .then_some(rule.descendant_branches.as_deref())
+                    .flatten();
                 let Some(spec) = (if rule.match_subject_directly {
                     facts
                         .pseudo_element
@@ -551,6 +567,7 @@ impl OriginLayerTable {
                         &rule.plan,
                         facts,
                         env,
+                        branch_filter,
                         dep_recorder.as_deref_mut(),
                     )
                 }) else {
@@ -589,6 +606,7 @@ impl OriginLayerTable {
                         decl,
                         label: rule.label.clone(),
                         from_legacy_inline: false,
+                        from_default_sheet: sheet_idx < default_sheet_count,
                     };
                     match decl.property {
                         PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),
@@ -672,6 +690,145 @@ pub(crate) struct CompiledSheetData {
     pub(crate) theme_defaults: Arc<[(CustomPropId, Arc<str>)]>,
     /// 本表全部规则合并后的关系与状态依赖摘要。
     pub(crate) deps: RelationDeps,
+    /// 是否包含针对后代/子元素的组合符规则（如 `space-x-*`、`space-y-*`、`*:*`、`**:*`），
+    /// 需沿渲染树向后代元素的 `Origin::Utilities` 传播以使子元素匹配父级工具类。
+    pub(crate) targets_descendants: bool,
+    /// 是否存在同时满足「作用于后代元素」且「携带 `@container` 条件」的单条规则。
+    ///
+    /// 按单规则合取，避免同一样式表中互不相关的后代规则（如 `space-y-4`）与自身条件规则
+    /// （如 `@md:flex-row`）在表级布尔合并时产生误报。
+    pub(crate) descendant_has_container_queries: bool,
+}
+
+/// 复合选择器是否必然要求主体元素携带类名 `cls`（合取简单选择器，析取 `:is`/`:where` 内部分支）。
+fn compound_requires_class(comp: &CompoundSelector, cls: &str) -> bool {
+    comp.simples.iter().any(|s| match s {
+        SimpleSelector::Class(c) => c == cls,
+        SimpleSelector::PseudoClass(
+            PseudoClass::Is(inner)
+            | PseudoClass::Where(inner)
+            | PseudoClass::NthChildOf(_, inner)
+            | PseudoClass::NthLastChildOf(_, inner),
+        ) => {
+            !inner.is_empty()
+                && inner
+                    .iter()
+                    .all(|b| compound_requires_class(b.subject(), cls))
+        }
+        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+            compound_requires_class(inner, cls)
+        }
+        _ => false,
+    })
+}
+
+/// 计算复合选择器对目标锚点（`label = Some(cls)` 为携带 `.cls` 的元素，`None` 为任意祖先）的
+/// `(is_desc, is_anchor)` 可达性：`is_desc` 表示可约束为锚点的严格后代，`is_anchor` 表示可为锚点自身或后代。
+fn compound_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) {
+    let mut is_desc = false;
+    let mut is_anchor = label.is_none();
+    for simple in &comp.simples {
+        match simple {
+            SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
+                is_anchor = true;
+            }
+            SimpleSelector::PseudoClass(
+                PseudoClass::Is(inner)
+                | PseudoClass::Where(inner)
+                | PseudoClass::NthChildOf(_, inner)
+                | PseudoClass::NthLastChildOf(_, inner),
+            ) => {
+                for branch in inner {
+                    let (b_desc, b_anchor) = complex_reach(branch, label);
+                    is_desc |= b_desc;
+                    is_anchor |= b_anchor;
+                }
+            }
+            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                let (h_desc, h_anchor) = compound_reach(inner, label);
+                is_desc |= h_desc;
+                is_anchor |= h_anchor;
+            }
+            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
+                if label.is_some() && compound_reach(inner, label).1 =>
+            {
+                is_desc = true;
+                is_anchor = true;
+            }
+            _ => {}
+        }
+    }
+    (is_desc, is_anchor || is_desc)
+}
+
+/// 沿复杂选择器组合符链传播 `(is_desc, is_anchor)`：
+/// 锚点（或其后代）的 `>` / ` ` 到达严格后代；严格后代的 `+` / `~` 共享同一父节点故仍为严格后代，
+/// 而锚点自身的 `+` / `~` 仅为同级兄弟而非后代。
+fn complex_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
+    let (mut is_desc, mut is_anchor) = compound_reach(&complex.head, label);
+    for (comb, next) in &complex.tail {
+        let (next_desc, next_anchor) = compound_reach(next, label);
+        let propagated = match comb {
+            Combinator::Child | Combinator::Descendant => is_anchor,
+            Combinator::NextSibling | Combinator::SubsequentSibling => is_desc,
+        };
+        is_desc = propagated || next_desc;
+        is_anchor = is_desc || next_anchor;
+    }
+    (is_desc, is_anchor)
+}
+
+/// 单条复杂选择器是否作用于锚点的严格后代（而非仅作用于携带该类名的自身）。
+fn complex_targets_descendants(complex: &ComplexSelector, label: Option<&str>) -> bool {
+    !label.is_some_and(|lbl| compound_requires_class(complex.subject(), lbl))
+        && complex_reach(complex, label).0
+}
+
+/// 判断选择器列表是否包含将样式作用于后代/子元素（而非仅作用于携带该类名的自身）的规则。
+#[cfg(test)]
+pub(crate) fn selector_list_targets_descendants(list: &SelectorList, label: Option<&str>) -> bool {
+    list.selectors
+        .iter()
+        .any(|complex| complex_targets_descendants(complex, label))
+}
+
+/// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、逐分支掩码与后代 `@container` 合取标记。
+pub(super) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDeps, bool, bool) {
+    let mut deps = RelationDeps::default();
+    let mut targets_descendants = false;
+    let mut descendant_has_container_queries = false;
+    for (dense_idx, rule) in rules.iter_mut().enumerate() {
+        rule.rule_order = dense_idx as u32;
+        deps.union_with(&rule.plan.deps);
+        if rule.match_subject_directly {
+            rule.targets_descendants = false;
+            rule.descendant_branches = None;
+            continue;
+        }
+        let label = rule.label.as_deref();
+        let (rule_targets_desc, branch_mask) = match rule.selector.selectors.as_slice() {
+            [] => (false, None),
+            [single] => (complex_targets_descendants(single, label), None),
+            many => {
+                let flags: Vec<bool> = many
+                    .iter()
+                    .map(|c| complex_targets_descendants(c, label))
+                    .collect();
+                let any_desc = flags.iter().any(|&b| b);
+                let all_desc = flags.iter().all(|&b| b);
+                (any_desc, (any_desc && !all_desc).then(|| Arc::from(flags)))
+            }
+        };
+        rule.targets_descendants = rule_targets_desc;
+        rule.descendant_branches = branch_mask;
+        if rule_targets_desc {
+            targets_descendants = true;
+            if rule.plan.deps.has_container_queries {
+                descendant_has_container_queries = true;
+            }
+        }
+    }
+    (deps, targets_descendants, descendant_has_container_queries)
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -694,8 +851,45 @@ impl CompiledSheet {
                 checked_current: true,
                 theme_defaults: Arc::from([]),
                 deps: RelationDeps::default(),
+                targets_descendants: false,
+                descendant_has_container_queries: false,
             }),
         }
+    }
+
+    /// 是否包含作用于后代/子元素的组合符规则（如 `space-x-*`、`space-y-*`、`*:*`、`**:*`）。
+    pub fn targets_descendants(&self) -> bool {
+        self.data.targets_descendants
+    }
+
+    /// 是否存在同时作用于后代元素且受 `@container` 条件约束的规则。
+    pub fn has_descendant_container_queries(&self) -> bool {
+        self.data.descendant_has_container_queries
+    }
+
+    /// 以真实选择器匹配器与非容器外层条件（`@media`/`@supports`/`@starting-style`）判定本表是否存在
+    /// 命中当前节点的后代 `@container` 规则。
+    ///
+    /// 无后代 `@container` 规则时 O(1) 返回 `false`；复用与求值相同的 `RuleRelationPlan`、
+    /// 条件门控与匹配路径，杜绝表级粗粒度误报和影子匹配器漂移。
+    pub fn matches_descendant_container_query(&self, facts: &Facts, env: &Environment) -> bool {
+        if !self.data.descendant_has_container_queries {
+            return false;
+        }
+        self.data.rules.iter().any(|rule| {
+            rule.targets_descendants
+                && rule.plan.deps.has_container_queries
+                && conditions_active_without_container(&rule.conditions, facts, env)
+                && match_selector_list_with_plan(
+                    &rule.selector,
+                    &rule.plan,
+                    facts,
+                    env,
+                    rule.descendant_branches.as_deref(),
+                    None,
+                )
+                .is_some()
+        })
     }
 
     /// 样式表全部规则合并后的关系与状态依赖摘要。
@@ -713,24 +907,32 @@ impl CompiledSheet {
     /// 对共享组件 `css!` 作用域表的无关兄弟节点剪除静态主体必不命中的规则订阅，
     /// 避免整组件兄弟因不相关规则的关系变化被错误唤醒。
     pub fn effective_deps_for_node(&self, node: &NodeFacts) -> RelationDeps {
-        self.effective_deps_for_node_with_index(node, None)
+        self.effective_deps_for_node_with_index(node, None, false)
     }
 
     pub(crate) fn effective_deps_for_node_with_index(
         &self,
         node: &NodeFacts,
         class_index: Option<&super::facts_index::ClassIndex>,
+        descendant_only: bool,
     ) -> RelationDeps {
         let mut out = RelationDeps::default();
         for rule in &self.data.rules {
+            if descendant_only && !rule.targets_descendants {
+                continue;
+            }
+            let branch_filter = descendant_only
+                .then_some(rule.descendant_branches.as_deref())
+                .flatten();
             if rule.match_subject_directly {
                 out.union_with(&rule.plan.deps);
-            } else if rule.plan.has_filterable_subbranches {
+            } else if rule.plan.has_filterable_subbranches || branch_filter.is_some() {
                 rule.plan.collect_effective_deps_for_node(
                     &rule.selector,
                     &rule.conditions,
                     node,
                     class_index,
+                    branch_filter,
                     &mut out,
                 );
             } else if selector_list_static_subject_may_match(&rule.selector, node, class_index) {
@@ -795,6 +997,8 @@ impl CompiledSheet {
                 checked_current: shared.checked_current,
                 theme_defaults: Arc::clone(&shared.theme_defaults),
                 deps: shared.deps.clone(),
+                targets_descendants: shared.targets_descendants,
+                descendant_has_container_queries: shared.descendant_has_container_queries,
             },
         };
         data.theme_defaults = defaults;
@@ -930,6 +1134,8 @@ pub(crate) fn parse_inline_as_scope_sheet(
             layer: None,
             label: None,
             match_subject_directly: true,
+            targets_descendants: false,
+            descendant_branches: None,
             plan: RuleRelationPlan::default(),
         });
     }
@@ -944,6 +1150,8 @@ pub(crate) fn parse_inline_as_scope_sheet(
             checked_current: matrix.profile() == CapabilityProfile::Current,
             theme_defaults: Arc::from([]),
             deps: RelationDeps::default(),
+            targets_descendants: false,
+            descendant_has_container_queries: false,
         }),
     })
 }
@@ -1075,17 +1283,13 @@ impl SheetBuilder {
     /// 完成构建并按 `(rule_order, insertion_seq)` 稳定分配无碰撞稠密排序位产出 [`CompiledSheet`]。
     pub fn build(mut self) -> CompiledSheet {
         self.pending_rules.sort_by_key(|(ord, seq, _)| (*ord, *seq));
-        let mut deps = RelationDeps::default();
-        let rules: Vec<CompiledRule> = self
+        let mut rules: Vec<CompiledRule> = self
             .pending_rules
             .into_iter()
-            .enumerate()
-            .map(|(dense_idx, (_, _, mut rule))| {
-                rule.rule_order = dense_idx as u32;
-                deps.union_with(&rule.plan.deps);
-                rule
-            })
+            .map(|(_, _, rule)| rule)
             .collect();
+        let (deps, targets_descendants, descendant_has_container_queries) =
+            finalize_compiled_rules(&mut rules);
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
@@ -1097,6 +1301,8 @@ impl SheetBuilder {
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
                 theme_defaults: Arc::from([]),
                 deps,
+                targets_descendants,
+                descendant_has_container_queries,
             }),
         }
     }

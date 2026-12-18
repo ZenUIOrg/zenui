@@ -592,18 +592,22 @@ fn animation_range_scroll_text_overflow_string_text_indent_flags_and_stretch_mat
     assert_eq!(sz_tr.computed_value("flex-shrink"), "0");
     assert_eq!(sz_tr.computed_value("flex-basis"), "stretch");
 
-    for cur_deferred in ["width: stretch", "max-width: stretch", "flex: 1 1 stretch"] {
+    // S02 在 `width`/`height`/`flex-basis` 上解锁 `stretch`；`min-*`/`max-*` 受 Taffy 0.15 `LengthPercentageAuto` 限制显式拒绝。
+    for cur_ok in ["width: stretch", "flex: 1 1 stretch"] {
         assert!(
-            matches!(
-                CapabilityMatrix::CURRENT.check_inline_style_css(cur_deferred),
-                Err(CapabilityError {
-                    status: CapabilityStatus::Deferred { step: "S02", .. },
-                    ..
-                })
-            ),
-            "CURRENT must defer `{cur_deferred}` to S02"
+            CapabilityMatrix::CURRENT
+                .check_inline_style_css(cur_ok)
+                .is_ok(),
+            "CURRENT must allow `{cur_ok}` in S02"
         );
     }
+    assert!(matches!(
+        CapabilityMatrix::CURRENT.check_inline_style_css("max-width: stretch"),
+        Err(CapabilityError {
+            status: CapabilityStatus::Unsupported { .. },
+            ..
+        })
+    ));
 }
 
 #[test]

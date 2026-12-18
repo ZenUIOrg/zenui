@@ -273,6 +273,90 @@ impl ColorRgba {
     }
 }
 
+/// CSS 通用字体族关键字（与 Parley `GenericFamily` 对齐）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GenericFontFamily {
+    /// `serif`
+    Serif,
+    /// `sans-serif`
+    SansSerif,
+    /// `monospace`
+    Monospace,
+    /// `cursive`
+    Cursive,
+    /// `fantasy`
+    Fantasy,
+    /// `system-ui`（含 `-apple-system` / `BlinkMacSystemFont` 别名）
+    SystemUi,
+    /// `ui-serif`
+    UiSerif,
+    /// `ui-sans-serif`
+    UiSansSerif,
+    /// `ui-monospace`
+    UiMonospace,
+    /// `ui-rounded`
+    UiRounded,
+    /// `emoji`
+    Emoji,
+    /// `math`
+    Math,
+    /// `fangsong`
+    FangSong,
+}
+
+impl GenericFontFamily {
+    /// 解析未加引号的 CSS 通用字体族关键字（ASCII 大小写无关）。
+    pub fn from_css_keyword(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("serif") {
+            Some(Self::Serif)
+        } else if name.eq_ignore_ascii_case("sans-serif") {
+            Some(Self::SansSerif)
+        } else if name.eq_ignore_ascii_case("monospace") {
+            Some(Self::Monospace)
+        } else if name.eq_ignore_ascii_case("cursive") {
+            Some(Self::Cursive)
+        } else if name.eq_ignore_ascii_case("fantasy") {
+            Some(Self::Fantasy)
+        } else if name.eq_ignore_ascii_case("system-ui")
+            || name.eq_ignore_ascii_case("-apple-system")
+            || name.eq_ignore_ascii_case("blinkmacsystemfont")
+        {
+            Some(Self::SystemUi)
+        } else if name.eq_ignore_ascii_case("ui-serif") {
+            Some(Self::UiSerif)
+        } else if name.eq_ignore_ascii_case("ui-sans-serif") {
+            Some(Self::UiSansSerif)
+        } else if name.eq_ignore_ascii_case("ui-monospace") {
+            Some(Self::UiMonospace)
+        } else if name.eq_ignore_ascii_case("ui-rounded") {
+            Some(Self::UiRounded)
+        } else if name.eq_ignore_ascii_case("emoji") {
+            Some(Self::Emoji)
+        } else if name.eq_ignore_ascii_case("math") {
+            Some(Self::Math)
+        } else if name.eq_ignore_ascii_case("fangsong") {
+            Some(Self::FangSong)
+        } else {
+            None
+        }
+    }
+}
+
+/// 驻留字体族回退链中的单项（具名家族或通用关键字）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontFamilyItem {
+    /// 具名字体族（已解引号与转义）。
+    Named(&'static str),
+    /// CSS 通用字体族关键字。
+    Generic(GenericFontFamily),
+}
+
+/// 内部构造阶段拥有的字体族项（驻留写入表时转为 `'static`）。
+pub(crate) enum OwnedFontFamilyItem {
+    Named(String),
+    Generic(GenericFontFamily),
+}
+
 /// 驻留后的字体族链句柄（`Copy + Eq + Hash`，保持 `TextStyle: Copy`）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FontFamilyId(u32);
@@ -283,20 +367,51 @@ impl FontFamilyId {
 
     /// 驻留一条字体族链字符串；超容量或超出字节上限时返回 [`InternCapacityError`]。
     pub fn try_intern(family: &str) -> Result<Self, InternCapacityError> {
+        if family == DEFAULT_FONT_SANS {
+            return Ok(Self::DEFAULT_SANS);
+        }
+        Self::try_intern_entries(family, parse_font_family_items_fallback(family))
+    }
+
+    /// 以结构化 AST 项驻留一条已格式化字体族链（按键名 + 结构化项种类区分具名与通用关键字，避免冲突）。
+    pub(crate) fn try_intern_entries(
+        family: &str,
+        items: Vec<OwnedFontFamilyItem>,
+    ) -> Result<Self, InternCapacityError> {
         if family.len() > MAX_INTERNED_FONT_FAMILY_BYTES {
             return Err(InternCapacityError);
         }
         let mut table = font_family_table();
-        if let Some(&id) = table.by_name.get(family) {
-            return Ok(Self(id));
+        if let Some(bucket) = table.by_name.get(family) {
+            for &id in bucket {
+                if font_family_items_match(table.items[id as usize], &items) {
+                    return Ok(Self(id));
+                }
+            }
         }
         if table.names.len() >= MAX_INTERNED_FONT_FAMILIES {
             return Err(InternCapacityError);
         }
-        let leaked: &'static str = Box::leak(family.to_owned().into_boxed_str());
+        let existing_key: Option<&'static str> = table
+            .by_name
+            .get(family)
+            .and_then(|bucket| bucket.first().map(|&id| table.names[id as usize]));
+        let leaked: &'static str =
+            existing_key.unwrap_or_else(|| Box::leak(family.to_owned().into_boxed_str()));
+        let parsed: Vec<FontFamilyItem> = items
+            .into_iter()
+            .map(|item| match item {
+                OwnedFontFamilyItem::Named(name) => {
+                    FontFamilyItem::Named(Box::leak(name.into_boxed_str()))
+                }
+                OwnedFontFamilyItem::Generic(g) => FontFamilyItem::Generic(g),
+            })
+            .collect();
+        let leaked_items: &'static [FontFamilyItem] = Box::leak(parsed.into_boxed_slice());
         let id = table.names.len() as u32;
         table.names.push(leaked);
-        table.by_name.insert(leaked, id);
+        table.items.push(leaked_items);
+        table.by_name.entry(leaked).or_default().push(id);
         Ok(Self(id))
     }
 
@@ -308,6 +423,16 @@ impl FontFamilyId {
             .get(self.0 as usize)
             .copied()
             .unwrap_or(DEFAULT_FONT_SANS)
+    }
+
+    /// 取回驻留的结构化字体族回退链（供渲染器零解析直接映射到 Parley）。
+    pub fn families(self) -> &'static [FontFamilyItem] {
+        let table = font_family_table();
+        table
+            .items
+            .get(self.0 as usize)
+            .copied()
+            .unwrap_or(DEFAULT_FONT_SANS_ITEMS)
     }
 }
 
@@ -326,9 +451,61 @@ impl fmt::Debug for FontFamilyId {
 /// 默认无衬线字体回退栈（与 Tailwind / 语料默认 `--font-sans` 一致）。
 pub const DEFAULT_FONT_SANS: &str = "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", \"Noto Sans\", Arial, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Segoe UI Symbol\", \"Noto Color Emoji\"";
 
+const DEFAULT_FONT_SANS_ITEMS: &[FontFamilyItem] = &[
+    FontFamilyItem::Generic(GenericFontFamily::SystemUi),
+    FontFamilyItem::Generic(GenericFontFamily::SystemUi),
+    FontFamilyItem::Named("Segoe UI"),
+    FontFamilyItem::Named("Roboto"),
+    FontFamilyItem::Named("Helvetica Neue"),
+    FontFamilyItem::Named("Noto Sans"),
+    FontFamilyItem::Named("Arial"),
+    FontFamilyItem::Generic(GenericFontFamily::SansSerif),
+    FontFamilyItem::Named("Apple Color Emoji"),
+    FontFamilyItem::Named("Segoe UI Emoji"),
+    FontFamilyItem::Named("Segoe UI Symbol"),
+    FontFamilyItem::Named("Noto Color Emoji"),
+];
+
+fn parse_font_family_items_fallback(raw: &str) -> Vec<OwnedFontFamilyItem> {
+    let Ok(val) = zenui_css::value::parse_value(raw) else {
+        return Vec::new();
+    };
+    let items = match &val {
+        zenui_css::value::CssValue::List {
+            separator: zenui_css::value::ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = super::resolve_apply_fx::extract_font_family_name(item);
+        if name.is_empty() {
+            continue;
+        }
+        let is_quoted = matches!(item, zenui_css::value::CssValue::String(_));
+        if !is_quoted && let Some(generic) = GenericFontFamily::from_css_keyword(&name) {
+            out.push(OwnedFontFamilyItem::Generic(generic));
+        } else {
+            out.push(OwnedFontFamilyItem::Named(name));
+        }
+    }
+    out
+}
+
+fn font_family_items_match(stored: &[FontFamilyItem], cand: &[OwnedFontFamilyItem]) -> bool {
+    stored.len() == cand.len()
+        && stored.iter().zip(cand.iter()).all(|(a, b)| match (a, b) {
+            (FontFamilyItem::Named(na), OwnedFontFamilyItem::Named(nb)) => *na == nb.as_str(),
+            (FontFamilyItem::Generic(ga), OwnedFontFamilyItem::Generic(gb)) => ga == gb,
+            _ => false,
+        })
+}
+
 struct FontFamilyTable {
-    by_name: HashMap<&'static str, u32>,
+    by_name: HashMap<&'static str, Vec<u32>>,
     names: Vec<&'static str>,
+    items: Vec<&'static [FontFamilyItem]>,
 }
 
 static FONT_FAMILIES: OnceLock<Mutex<FontFamilyTable>> = OnceLock::new();
@@ -337,8 +514,9 @@ fn font_family_table() -> std::sync::MutexGuard<'static, FontFamilyTable> {
     FONT_FAMILIES
         .get_or_init(|| {
             Mutex::new(FontFamilyTable {
-                by_name: HashMap::from([(DEFAULT_FONT_SANS, 0)]),
+                by_name: HashMap::from([(DEFAULT_FONT_SANS, vec![0])]),
                 names: vec![DEFAULT_FONT_SANS],
+                items: vec![DEFAULT_FONT_SANS_ITEMS],
             })
         })
         .lock()
@@ -408,6 +586,8 @@ pub enum SizeValue {
     /// `auto`
     #[default]
     Auto,
+    /// `content`（仅 `flex-basis`）
+    Content,
     /// `none`（仅 `max-width` / `max-height`）
     None,
     /// `min-content`

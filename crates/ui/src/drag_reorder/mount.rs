@@ -263,12 +263,12 @@ fn parsed(literal: &'static str) -> Vec<StyleDeclaration> {
     })
 }
 
-static ROOT: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex-col w-full"));
+static ROOT: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex flex-col w-full"));
 static SCROLLABLE_ROOT: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-col w-full overflow-y-auto"));
+    LazyLock::new(|| parsed("flex flex-col w-full overflow-y-auto"));
 static ROW: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex-row items-center gap-2 px-2 rounded-sm text-sm text-default bg-surface \
+        "flex flex-row items-center gap-2 px-2 rounded-sm text-sm text-default bg-surface \
          hover:bg-control focus:bg-control selected:bg-accent selected:text-inverse \
          highlighted:bg-control-hover disabled:opacity-50 disabled:text-disabled shrink-0",
     )

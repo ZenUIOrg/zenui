@@ -201,10 +201,10 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
     })
 }
 
-static WRAPPER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex-col"));
+static WRAPPER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex flex-col"));
 static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex-row items-center gap-2 px-3 py-2 rounded-sm bg-control text-default border border-default hover:bg-control-hover disabled:opacity-50 disabled:text-disabled focus-visible:ring focus-visible:outline-offset-2",
+        "flex flex-row items-center gap-2 px-3 py-2 rounded-sm bg-control text-default border border-default hover:bg-control-hover disabled:opacity-50 disabled:text-disabled focus-visible:ring focus-visible:outline-offset-2",
     )
 });
 static PLACEHOLDER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("text-muted"));

@@ -13,13 +13,13 @@ use zenui::ui::{
 #[component]
 pub(crate) fn HighContrastPage() -> MountResult<MountPlan> {
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"High contrast"</text>
             <text class="text-sm text-muted">
                 "The high-contrast cell maps every color role to the fixed sample system palette."
             </text>
-            <view class="flex-row gap-4">
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md" style:width={once(px(260.0))}>
+            <view class="flex flex-row gap-4">
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md" style:width={once(px(260.0))}>
                     <text class="text-sm font-semibold">"Borders and text"</text>
                     <view class="p-2 border rounded-sm">
                         <text class="text-sm">"Window text on window"</text>
@@ -31,7 +31,7 @@ pub(crate) fn HighContrastPage() -> MountResult<MountPlan> {
                         <text class="text-sm text-muted">"Secondary text on button face"</text>
                     </view>
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md" style:width={once(px(260.0))}>
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md" style:width={once(px(260.0))}>
                     <text class="text-sm font-semibold">"Focus rings"</text>
                     <view class="p-2 bg-surface rounded-md ring">
                         <text class="text-sm">"ring"</text>
@@ -43,9 +43,9 @@ pub(crate) fn HighContrastPage() -> MountResult<MountPlan> {
                         <text class="text-sm">"ring with border color"</text>
                     </view>
                 </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md" style:width={once(px(260.0))}>
+                <view class="flex flex-col gap-2 p-3 bg-surface border rounded-md" style:width={once(px(260.0))}>
                     <text class="text-sm font-semibold">"Controls"</text>
-                    <view class="flex-row gap-2 items-center">
+                    <view class="flex flex-row gap-2 items-center">
                         <Button
                             label="Contrast action"
                             on_click={|| {}}
@@ -57,7 +57,7 @@ pub(crate) fn HighContrastPage() -> MountResult<MountPlan> {
                             options={ButtonOptions::default()}
                         />
                     </view>
-                    <view class="flex-row gap-2 items-center">
+                    <view class="flex flex-row gap-2 items-center">
                         <Checkbox
                             checked={true}
                             label="Contrast checked"
@@ -73,7 +73,7 @@ pub(crate) fn HighContrastPage() -> MountResult<MountPlan> {
                     </view>
                 </view>
             </view>
-            <view class="flex-row gap-2 items-center">
+            <view class="flex flex-row gap-2 items-center">
                 <icon name="eye" class="w-6 h-6" />
                 <text class="text-sm">"Icons consume the same palette-derived text color."</text>
             </view>

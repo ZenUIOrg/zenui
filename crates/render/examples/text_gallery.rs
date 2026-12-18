@@ -11,7 +11,7 @@ const LATIN: &str = "the quick brown fox jumps over the lazy dog";
 
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-4 p-8">
+        <view class="flex flex-col gap-4 p-8">
             <text aria:label="truncate" class="truncate w-24 text-sm">{LATIN}</text>
             <text aria:label="clamp" class="line-clamp-2 w-24 text-sm">{LATIN}</text>
             <text aria:label="underline" class="underline w-24">"underlined"</text>

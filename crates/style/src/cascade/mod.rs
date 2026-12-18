@@ -30,6 +30,7 @@ mod capability_paint;
 mod capability_props;
 mod capability_resolve;
 mod capability_values;
+mod capability_values_sizing;
 mod color_eval;
 mod color_spaces;
 pub mod computed;
@@ -70,6 +71,7 @@ mod resolve_format_fx;
 mod resolve_inherit;
 mod resolve_layers;
 mod resolve_reset;
+mod resolve_slot;
 mod resolve_theme;
 mod resolve_var;
 pub mod sheet;
@@ -87,15 +89,16 @@ mod written;
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal,
-    BlendModeVal, BorderStyleVal, BoxShadowLayer, BuiltinAnimationVal, ClearVal,
+    BlendModeVal, BorderStyleVal, BoxShadowLayer, BoxSizingVal, BuiltinAnimationVal, ClearVal,
     ComputedLineHeight, ComputedStyle, ContainerTypeVal, CursorVal, CustomPropValue, CustomProps,
     DisplayVal, Effects, FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal,
-    FontVariantCapsVal, FontVariantNumericFlags, GridAutoFlowVal, GridLinePlacement,
-    GridRepeatCount, GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal,
-    ImageRenderingVal, Inherited, IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps,
-    ObjectFitVal, ObjectPositionVal, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle,
-    PointerEventsVal, PositionVal, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal,
-    TabSizeVal, TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal,
+    FontVariantCapsVal, FontVariantNumericFlags, GridAutoFlowVal, GridLineNameList, GridLineNames,
+    GridLinePlacement, GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal,
+    GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal, ImageRenderingVal,
+    Inherited, IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps, ObjectFitVal,
+    ObjectPositionVal, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal,
+    PositionVal, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal,
+    TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal,
     TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, Transform2dOp,
     TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
     WordBreakVal, ZIndexVal,
@@ -127,10 +130,11 @@ pub use sheet::{
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,
     CascadePseudoElement, ColorRgba, ColorSchemePref, ContrastPref, DEFAULT_FONT_SANS, FixedDeg,
-    FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, ForcedColorsPref,
-    GapVal, HoverPref, LengthPercentage, LengthPercentageOrAuto, MAX_CSS_PX_VALUE,
-    MAX_INTERNED_FONT_FAMILIES, MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS,
-    MathLengthId, PointerPref, ReducedMotionPref, SizeValue,
+    FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, FontFamilyItem, ForcedColorAdjust,
+    ForcedColorsPref, GapVal, GenericFontFamily, HoverPref, LengthPercentage,
+    LengthPercentageOrAuto, MAX_CSS_PX_VALUE, MAX_INTERNED_FONT_FAMILIES,
+    MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
+    ReducedMotionPref, SizeValue,
 };
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
@@ -869,10 +873,64 @@ impl StyleSet {
                 .chain(parts.utilities())
             {
                 if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
-                    deps.union_with(&compiled.effective_deps_for_node_with_index(node, class_idx));
+                    deps.union_with(
+                        &compiled.effective_deps_for_node_with_index(node, class_idx, false),
+                    );
                 }
             }
             Ok(deps)
+        })
+    }
+
+    /// 按树内节点及其惰性排序 class 索引计算样式集（含祖先传播的后代工具类表）的有效 [`RelationDeps`]。
+    ///
+    /// # Errors
+    ///
+    /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
+    pub fn try_effective_deps_for_tree_node_with_ancestors(
+        self,
+        ancestor_utilities: &[SheetRef],
+        tree: &ElementTree,
+        node_id: NodeId,
+    ) -> Result<RelationDeps, SheetParseError> {
+        let mut deps = self.try_effective_deps_for_tree_node(tree, node_id)?;
+        if ancestor_utilities.is_empty() {
+            return Ok(deps);
+        }
+        let Some(node) = tree.node(node_id) else {
+            return Ok(deps);
+        };
+        let class_idx = tree.tree_index().class_index(node_id);
+        for sheet in ancestor_utilities {
+            if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
+                deps.union_with(
+                    &compiled.effective_deps_for_node_with_index(node, class_idx, true),
+                );
+            }
+        }
+        Ok(deps)
+    }
+
+    /// 收集本样式集 `utilities` 原点中包含后代/子元素规则（如 `space-x-*`、`*:*`、`**:*`）的表引用；
+    /// 常规节点返回空 `Vec`（零堆分配）。
+    pub fn descendant_utility_sheets(self) -> Vec<SheetRef> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        self.with_parts(|parts| {
+            let mut out = Vec::new();
+            for &sheet in parts.utilities() {
+                if sheet
+                    .sheet()
+                    .try_compiled_ref()
+                    .ok()
+                    .flatten()
+                    .is_some_and(CompiledSheet::targets_descendants)
+                {
+                    out.push(sheet);
+                }
+            }
+            out
         })
     }
 
@@ -984,6 +1042,9 @@ pub struct ResolveInput<'a> {
     facts: &'a Facts,
     inherited: &'a Inherited,
     parent_style: Option<&'a ComputedStyle>,
+    default_base: Option<&'a CompiledSheet>,
+    default_components: Option<&'a CompiledSheet>,
+    ancestor_utilities: &'a [SheetRef],
     environment: &'a Environment,
     theme: ThemeGeneration,
 }
@@ -1002,6 +1063,9 @@ impl<'a> ResolveInput<'a> {
             facts,
             inherited,
             parent_style: None,
+            default_base: None,
+            default_components: None,
+            ancestor_utilities: &[],
             environment,
             theme,
         }
@@ -1012,6 +1076,27 @@ impl<'a> ResolveInput<'a> {
     #[must_use]
     pub const fn with_parent_style(mut self, parent: &'a ComputedStyle) -> Self {
         self.parent_style = Some(parent);
+        self
+    }
+
+    /// 附带框架内置默认样式表：分别前置到 `Origin::Base`（preflight）与 `Origin::Components`（控件固有基底）
+    /// 之前，可被任意作者规则按标准级联覆盖，并在 [`ResolveOutput::written_non_default`] 中与作者声明区分。
+    #[must_use]
+    pub const fn with_default_sheets(
+        mut self,
+        base: Option<&'a CompiledSheet>,
+        components: Option<&'a CompiledSheet>,
+    ) -> Self {
+        self.default_base = base;
+        self.default_components = components;
+        self
+    }
+
+    /// 附带从祖先传播而来的后代/子元素工具类表（如父级 `space-x-*`、`*:*`、`**:*`），
+    /// 前置到本元素 `Origin::Utilities` 之前，使子元素自身工具类在同权重平手时胜出。
+    #[must_use]
+    pub const fn with_ancestor_utilities(mut self, utilities: &'a [SheetRef]) -> Self {
+        self.ancestor_utilities = utilities;
         self
     }
 
@@ -1108,7 +1193,12 @@ impl Resolve {
         dep_recorder: Option<&mut MatchDepRecorder>,
     ) -> Result<ResolveOutput, ResolveError> {
         input.style_set.with_parts(|parts| {
-            let mut base_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.base().len());
+            let default_base_count = usize::from(input.default_base.is_some());
+            let mut base_refs: Vec<&CompiledSheet> =
+                Vec::with_capacity(default_base_count + parts.base().len());
+            if let Some(sheet) = input.default_base {
+                base_refs.push(sheet);
+            }
             for s in parts.base() {
                 if let Some(compiled) = s
                     .sheet()
@@ -1118,7 +1208,12 @@ impl Resolve {
                     base_refs.push(compiled);
                 }
             }
-            let mut comp_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.components().len());
+            let default_comp_count = usize::from(input.default_components.is_some());
+            let mut comp_refs: Vec<&CompiledSheet> =
+                Vec::with_capacity(default_comp_count + parts.components().len());
+            if let Some(sheet) = input.default_components {
+                comp_refs.push(sheet);
+            }
             for s in parts.components() {
                 if let Some(compiled) = s
                     .sheet()
@@ -1128,7 +1223,18 @@ impl Resolve {
                     comp_refs.push(compiled);
                 }
             }
-            let mut util_refs: Vec<&CompiledSheet> = Vec::with_capacity(parts.utilities().len());
+            let mut util_refs: Vec<&CompiledSheet> =
+                Vec::with_capacity(input.ancestor_utilities.len() + parts.utilities().len());
+            for s in input.ancestor_utilities {
+                if let Some(compiled) = s
+                    .sheet()
+                    .try_compiled_ref()
+                    .map_err(ResolveError::SheetCompile)?
+                {
+                    util_refs.push(compiled);
+                }
+            }
+            let ancestor_utility_count = util_refs.len();
             for s in parts.utilities() {
                 if let Some(compiled) = s
                     .sheet()
@@ -1154,8 +1260,10 @@ impl Resolve {
                 utilities: &util_refs,
                 inline: &combined_inline,
             };
-            resolve::resolve_layers_with_coexistence_inner(
+            resolve::resolve_layers_with_coexistence_and_defaults_inner(
                 &layers,
+                (default_base_count, default_comp_count),
+                ancestor_utility_count,
                 legacy_coexistence,
                 input.facts,
                 input.inherited,
@@ -1319,5 +1427,7 @@ mod resolve_values_and_invariants_tests;
 mod resolve_var_attr_syntax_tests;
 #[cfg(test)]
 mod resolve_vendor_scheme_canon_tests;
+#[cfg(test)]
+mod s02_vocabulary_tests;
 #[cfg(test)]
 mod tests;

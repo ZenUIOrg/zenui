@@ -448,8 +448,8 @@ fn measure(
             continue;
         }
         let child_extent = measure(layout, child, bases, origins, extents);
-        // 绝对定位子节点归属它的包含块；只有包含块自己聚合它们。
-        if bases.get(&child).is_some_and(|base| *base != node) {
+        // 绝对定位子节点归属它的包含块；`position: fixed` 永远相对视口定位，不撑开任何容器滚动范围。
+        if bases.get(&child).is_some_and(|base| *base != node) || is_position_fixed(layout, child) {
             continue;
         }
         combined_right = combined_right.max(child_extent.right);
@@ -471,13 +471,25 @@ fn measure(
     extent
 }
 
-/// 节点的 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
+/// 节点是否为 `position: fixed`（永远相对视口定位，不撑开任意滚动容器的内容范围）。
+fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId) -> bool {
+    layout
+        .meta
+        .get(&node)
+        .and_then(|meta| meta.style.as_ref())
+        .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
+}
+
+/// 节点的有效 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
 fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, Overflow) {
     match layout.meta.get(&node) {
         Some(meta) => meta
             .resolved
             .map_or((Overflow::Visible, Overflow::Visible), |resolved| {
-                (resolved.overflow_x(), resolved.overflow_y())
+                (
+                    resolved.effective_overflow_x(),
+                    resolved.effective_overflow_y(),
+                )
             }),
         None => (Overflow::Visible, Overflow::Visible),
     }
@@ -529,7 +541,9 @@ fn collect_containers(
                 .map(|children| children.to_vec())
                 .unwrap_or_default();
             for child in children {
-                if bases.get(&child).is_some_and(|base| *base != node) {
+                if bases.get(&child).is_some_and(|base| *base != node)
+                    || is_position_fixed(layout, child)
+                {
                     continue;
                 }
                 if let Some(extent) = extents.get(&child) {

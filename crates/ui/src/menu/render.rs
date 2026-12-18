@@ -380,28 +380,29 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
 static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("transition-fast"));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed("flex-col gap-1 p-1 bg-surface rounded-md shadow-md border border-default min-w-24")
+    parsed("flex flex-col gap-1 p-1 bg-surface rounded-md shadow-md border border-default min-w-24")
 });
 static ROW_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex-row items-center gap-2 px-2 py-1 rounded-sm text-sm text-default hover:bg-control focus:bg-control disabled:opacity-50 disabled:text-disabled",
+        "flex flex-row items-center gap-2 px-2 py-1 rounded-sm text-sm text-default hover:bg-control focus:bg-control disabled:opacity-50 disabled:text-disabled",
     )
 });
 static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex-row items-center gap-2 px-3 py-2 rounded-sm bg-control text-default hover:bg-control-hover disabled:opacity-50 focus-visible:ring focus-visible:outline-offset-2",
+        "flex flex-row items-center gap-2 px-3 py-2 rounded-sm bg-control text-default hover:bg-control-hover disabled:opacity-50 focus-visible:ring focus-visible:outline-offset-2",
     )
 });
-static WRAPPER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex-col"));
+static WRAPPER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex flex-col"));
 static SHORTCUT_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("text-xs text-muted"));
-static GROUP_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex-col gap-1"));
+static GROUP_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed("flex flex-col gap-1"));
 static GROUP_LABEL_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("text-xs text-muted px-2 py-1"));
 static INDICATOR_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-row items-center w-4 h-4"));
+    LazyLock::new(|| parsed("flex flex-row items-center w-4 h-4"));
 static RADIO_INDICATOR_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex-row items-center w-4 h-4 p-1"));
+    LazyLock::new(|| parsed("flex flex-row items-center w-4 h-4 p-1"));
 static DOT_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("w-2 h-2 rounded-full bg-accent"));
 static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("w-4 h-4"));

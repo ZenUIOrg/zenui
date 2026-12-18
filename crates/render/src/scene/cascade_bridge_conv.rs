@@ -6,13 +6,18 @@ use taffy::prelude::{
     LengthPercentageAuto as TaffyLPA, MaxTrackSizingFunction, MinTrackSizingFunction, TaffyAuto,
     TaffyMaxContent, TaffyMinContent, TrackSizingFunction,
 };
-use taffy::style::{GridTemplateComponent, GridTemplateRepetition, RepetitionCount};
-use zenui_style::cascade::{
-    AlignVal, CursorVal, FixedDeg, FixedFactor, FixedPx, GridLinePlacement, GridRepeatCount,
-    GridTrackBreadth, GridTrackEntry, GridTrackSize, LengthPercentage, LengthPercentageOrAuto,
-    OverflowVal, SizeValue, Transform2dOp,
+use taffy::style::{
+    BoxSizing as TaffyBoxSizing, Clear as TaffyClear, Float as TaffyFloat, GridTemplateArea,
+    GridTemplateAreas, GridTemplateComponent, GridTemplateRepetition, Overflow as TaffyOverflow,
+    RepetitionCount,
 };
-use zenui_style::{Cursor, ImageAlignX, ImageAlignY, Overflow, PaintTransform};
+use zenui_style::cascade::{
+    AlignVal, BoxSizingVal, CascadeDirection, ClearVal, CursorVal, FixedDeg, FixedFactor, FixedPx,
+    FloatVal, GridLineNameList, GridLinePlacement, GridRepeatCount, GridTemplateAreasVal,
+    GridTrackBreadth, GridTrackEntry, GridTrackSize, LengthPercentage, LengthPercentageOrAuto,
+    OverflowVal, ResolveOutput, SizeValue, StandardProperty, Transform2dOp,
+};
+use zenui_style::{Cursor, ImageAlignX, ImageAlignY, Overflow, PaintTransform, Property};
 
 use crate::layout::calc_tree::{CalcArena, CalcEntry};
 
@@ -123,12 +128,12 @@ pub(super) fn lpa_to_taffy(lpa: LengthPercentageOrAuto, calcs: &mut CalcArena) -
 
 pub(super) fn size_to_taffy(val: SizeValue, calcs: &mut CalcArena) -> Dimension {
     match val {
-        SizeValue::Auto
-        | SizeValue::None
-        | SizeValue::MinContent
-        | SizeValue::MaxContent
-        | SizeValue::FitContent
-        | SizeValue::Stretch => Dimension::AUTO,
+        SizeValue::Auto | SizeValue::None => Dimension::AUTO,
+        SizeValue::MinContent => Dimension::min_content(),
+        SizeValue::MaxContent => Dimension::max_content(),
+        SizeValue::FitContent => Dimension::fit_content(),
+        SizeValue::Stretch => Dimension::stretch(),
+        SizeValue::Content => Dimension::content(),
         SizeValue::Length(lp) => match lp {
             LengthPercentage::Px(px) => Dimension::length(px.to_f32_px()),
             LengthPercentage::Percent(pct) => Dimension::percent(pct.to_f32_ratio()),
@@ -150,8 +155,58 @@ pub(super) fn size_to_lpa(val: SizeValue, calcs: &mut CalcArena) -> TaffyLPA {
         | SizeValue::MinContent
         | SizeValue::MaxContent
         | SizeValue::FitContent
-        | SizeValue::Stretch => TaffyLPA::AUTO,
+        | SizeValue::Stretch
+        | SizeValue::Content => TaffyLPA::AUTO,
         SizeValue::Length(lp) => lpa_to_taffy(LengthPercentageOrAuto::Value(lp), calcs),
+    }
+}
+
+pub(super) const fn box_sizing_to_taffy(v: BoxSizingVal) -> TaffyBoxSizing {
+    match v {
+        BoxSizingVal::BorderBox => TaffyBoxSizing::BorderBox,
+        BoxSizingVal::ContentBox => TaffyBoxSizing::ContentBox,
+    }
+}
+
+pub(super) const fn float_to_taffy(v: FloatVal, dir: CascadeDirection) -> TaffyFloat {
+    match v {
+        FloatVal::None => TaffyFloat::None,
+        FloatVal::Left => TaffyFloat::Left,
+        FloatVal::Right => TaffyFloat::Right,
+        FloatVal::InlineStart => match dir {
+            CascadeDirection::Ltr => TaffyFloat::Left,
+            CascadeDirection::Rtl => TaffyFloat::Right,
+        },
+        FloatVal::InlineEnd => match dir {
+            CascadeDirection::Ltr => TaffyFloat::Right,
+            CascadeDirection::Rtl => TaffyFloat::Left,
+        },
+    }
+}
+
+pub(super) const fn clear_to_taffy(v: ClearVal, dir: CascadeDirection) -> TaffyClear {
+    match v {
+        ClearVal::None => TaffyClear::None,
+        ClearVal::Left => TaffyClear::Left,
+        ClearVal::Right => TaffyClear::Right,
+        ClearVal::Both => TaffyClear::Both,
+        ClearVal::InlineStart => match dir {
+            CascadeDirection::Ltr => TaffyClear::Left,
+            CascadeDirection::Rtl => TaffyClear::Right,
+        },
+        ClearVal::InlineEnd => match dir {
+            CascadeDirection::Ltr => TaffyClear::Right,
+            CascadeDirection::Rtl => TaffyClear::Left,
+        },
+    }
+}
+
+pub(super) const fn overflow_to_taffy(v: Overflow) -> TaffyOverflow {
+    match v {
+        Overflow::Visible => TaffyOverflow::Visible,
+        Overflow::Hidden => TaffyOverflow::Hidden,
+        Overflow::Clip => TaffyOverflow::Clip,
+        Overflow::Scroll | Overflow::Auto => TaffyOverflow::Scroll,
     }
 }
 
@@ -182,12 +237,35 @@ pub(super) fn align_self_to_taffy(v: AlignVal) -> Option<TaffyAlignSelf> {
     }
 }
 
-pub(super) fn justify_items_to_taffy(v: AlignVal) -> JustifyItems {
-    align_items_to_taffy(v)
+pub(super) fn justify_items_to_taffy(v: AlignVal, dir: CascadeDirection) -> JustifyItems {
+    let rtl = dir == CascadeDirection::Rtl;
+    match v {
+        AlignVal::Left => {
+            if rtl {
+                JustifyItems::END
+            } else {
+                JustifyItems::START
+            }
+        }
+        AlignVal::Right => {
+            if rtl {
+                JustifyItems::START
+            } else {
+                JustifyItems::END
+            }
+        }
+        other => align_items_to_taffy(other),
+    }
 }
 
-pub(super) fn justify_self_to_taffy(v: AlignVal) -> Option<JustifySelf> {
-    align_self_to_taffy(v)
+pub(super) fn justify_self_to_taffy(
+    v: AlignVal,
+    parent_dir: CascadeDirection,
+) -> Option<JustifySelf> {
+    match v {
+        AlignVal::Auto => None,
+        other => Some(justify_items_to_taffy(other, parent_dir)),
+    }
 }
 
 pub(super) fn align_content_to_taffy(v: AlignVal) -> AlignContent {
@@ -208,8 +286,31 @@ pub(super) fn align_content_to_taffy(v: AlignVal) -> AlignContent {
     }
 }
 
-pub(super) fn justify_content_to_taffy(v: AlignVal) -> JustifyContent {
-    align_content_to_taffy(v)
+pub(super) fn justify_content_to_taffy(
+    v: AlignVal,
+    dir: CascadeDirection,
+    vertical_main_axis: bool,
+) -> JustifyContent {
+    let rtl = dir == CascadeDirection::Rtl;
+    match v {
+        AlignVal::Left if vertical_main_axis => JustifyContent::START,
+        AlignVal::Right if vertical_main_axis => JustifyContent::START,
+        AlignVal::Left => {
+            if rtl {
+                JustifyContent::END
+            } else {
+                JustifyContent::START
+            }
+        }
+        AlignVal::Right => {
+            if rtl {
+                JustifyContent::START
+            } else {
+                JustifyContent::END
+            }
+        }
+        other => align_content_to_taffy(other),
+    }
 }
 
 pub(super) fn grid_entry_to_taffy(
@@ -220,7 +321,11 @@ pub(super) fn grid_entry_to_taffy(
         GridTrackEntry::Single(size) => {
             GridTemplateComponent::Single(grid_track_size_to_taffy(*size, calcs))
         }
-        GridTrackEntry::Repeat { count, tracks } => {
+        GridTrackEntry::Repeat {
+            count,
+            tracks,
+            line_names,
+        } => {
             let rep_count = match *count {
                 GridRepeatCount::Count(n) => RepetitionCount::Count(n.max(1)),
                 GridRepeatCount::AutoFill => RepetitionCount::AutoFill,
@@ -230,10 +335,11 @@ pub(super) fn grid_entry_to_taffy(
                 .iter()
                 .map(|t| grid_track_size_to_taffy(*t, calcs))
                 .collect();
+            let converted_names = grid_line_names_to_taffy(line_names);
             GridTemplateComponent::Repeat(GridTemplateRepetition {
                 count: rep_count,
                 tracks: converted,
-                line_names: Vec::new(),
+                line_names: converted_names,
             })
         }
     }
@@ -318,18 +424,49 @@ fn max_breadth_to_taffy(b: GridTrackBreadth, calcs: &mut CalcArena) -> MaxTrackS
     }
 }
 
-pub(super) fn grid_line_to_taffy(line: GridLinePlacement) -> GridPlacement<String> {
+pub(super) fn grid_line_names_to_taffy(names: &GridLineNameList) -> Vec<Vec<String>> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .map(|set| set.iter().map(|s| s.to_string()).collect())
+        .collect()
+}
+
+pub(super) fn grid_areas_to_taffy(areas: &GridTemplateAreasVal) -> GridTemplateAreas<String> {
+    GridTemplateAreas {
+        areas: areas
+            .areas
+            .iter()
+            .map(|rect| GridTemplateArea {
+                name: rect.name.to_string(),
+                row_start: rect.row_start,
+                row_end: rect.row_end,
+                column_start: rect.column_start,
+                column_end: rect.column_end,
+            })
+            .collect(),
+        row_count: areas.row_count,
+        column_count: areas.column_count,
+    }
+}
+
+pub(super) fn grid_line_to_taffy(line: &GridLinePlacement) -> GridPlacement<String> {
     match line {
         GridLinePlacement::Auto => GridPlacement::Auto,
-        GridLinePlacement::Line(n) => GridPlacement::Line(n.into()),
-        GridLinePlacement::Span(n) => GridPlacement::Span(n.max(1)),
+        GridLinePlacement::Line(n) => GridPlacement::Line((*n).into()),
+        GridLinePlacement::Span(n) => GridPlacement::Span((*n).max(1)),
+        GridLinePlacement::NamedLine(name, idx) => GridPlacement::NamedLine(name.to_string(), *idx),
+        GridLinePlacement::NamedSpan(name, n) => GridPlacement::NamedSpan(name.to_string(), *n),
     }
 }
 
 pub(super) fn overflow_to_zenui(v: OverflowVal) -> Overflow {
     match v {
         OverflowVal::Visible => Overflow::Visible,
-        OverflowVal::Hidden | OverflowVal::Clip => Overflow::Hidden,
+        OverflowVal::Hidden => Overflow::Hidden,
+        OverflowVal::Clip => Overflow::Clip,
         OverflowVal::Scroll => Overflow::Scroll,
         OverflowVal::Auto => Overflow::Auto,
     }
@@ -394,4 +531,86 @@ pub(super) fn cursor_to_zenui(v: CursorVal) -> Option<Cursor> {
         CursorVal::NotAllowed | CursorVal::NoDrop => Some(Cursor::NotAllowed),
         _ => Some(Cursor::Default),
     }
+}
+
+/// 判断旧 `StyleList` 中因缺失主题令牌而延后的属性是否已被级联 `utilities` 以上写入或回退完全覆盖。
+pub(super) fn legacy_property_superseded_by_cascade(prop: Property, out: &ResolveOutput) -> bool {
+    let targets: &[StandardProperty] = match prop {
+        Property::PaddingX => &[
+            StandardProperty::PaddingLeft,
+            StandardProperty::PaddingRight,
+        ],
+        Property::PaddingY => &[
+            StandardProperty::PaddingTop,
+            StandardProperty::PaddingBottom,
+        ],
+        Property::PaddingTop => &[StandardProperty::PaddingTop],
+        Property::PaddingRight => &[StandardProperty::PaddingRight],
+        Property::PaddingBottom => &[StandardProperty::PaddingBottom],
+        Property::PaddingLeft => &[StandardProperty::PaddingLeft],
+        Property::Gap => &[StandardProperty::RowGap, StandardProperty::ColumnGap],
+        Property::RowGap => &[StandardProperty::RowGap],
+        Property::ColumnGap => &[StandardProperty::ColumnGap],
+        Property::Width => &[StandardProperty::Width],
+        Property::Height => &[StandardProperty::Height],
+        Property::MinWidth => &[StandardProperty::MinWidth],
+        Property::MinHeight => &[StandardProperty::MinHeight],
+        Property::MaxWidth => &[StandardProperty::MaxWidth],
+        Property::MaxHeight => &[StandardProperty::MaxHeight],
+        Property::InsetTop => &[StandardProperty::Top],
+        Property::InsetRight => &[StandardProperty::Right],
+        Property::InsetBottom => &[StandardProperty::Bottom],
+        Property::InsetLeft => &[StandardProperty::Left],
+        Property::GridTemplateColumns => &[StandardProperty::GridTemplateColumns],
+        Property::GridTemplateRows => &[StandardProperty::GridTemplateRows],
+        Property::GridAutoColumns => &[StandardProperty::GridAutoColumns],
+        Property::GridAutoRows => &[StandardProperty::GridAutoRows],
+        Property::Radius => &[
+            StandardProperty::BorderTopLeftRadius,
+            StandardProperty::BorderTopRightRadius,
+            StandardProperty::BorderBottomRightRadius,
+            StandardProperty::BorderBottomLeftRadius,
+        ],
+        Property::ZIndex => &[StandardProperty::ZIndex],
+        Property::ScrollbarWidth => &[StandardProperty::ScrollbarWidth],
+        Property::FontSize => &[StandardProperty::FontSize],
+        Property::FontWeight => &[StandardProperty::FontWeight],
+        Property::LineHeight => &[StandardProperty::LineHeight],
+        Property::LetterSpacing => &[StandardProperty::LetterSpacing],
+        Property::BorderWidth => &[
+            StandardProperty::BorderTopWidth,
+            StandardProperty::BorderRightWidth,
+            StandardProperty::BorderBottomWidth,
+            StandardProperty::BorderLeftWidth,
+        ],
+        Property::BorderTop => &[StandardProperty::BorderTopWidth],
+        Property::BorderRight => &[StandardProperty::BorderRightWidth],
+        Property::BorderBottom => &[StandardProperty::BorderBottomWidth],
+        Property::BorderLeft => &[StandardProperty::BorderLeftWidth],
+        Property::IconStroke => &[StandardProperty::StrokeWidth],
+        Property::OutlineWidth => &[StandardProperty::OutlineWidth],
+        Property::OutlineOffset => &[StandardProperty::OutlineOffset],
+        Property::Background => &[StandardProperty::BackgroundColor],
+        Property::TextColor => &[StandardProperty::Color],
+        Property::BorderColor => &[
+            StandardProperty::BorderTopColor,
+            StandardProperty::BorderRightColor,
+            StandardProperty::BorderBottomColor,
+            StandardProperty::BorderLeftColor,
+        ],
+        Property::OutlineColor => &[StandardProperty::OutlineColor],
+        Property::Shadow => &[StandardProperty::BoxShadow],
+        Property::Opacity => &[StandardProperty::Opacity],
+        Property::Transform => &[StandardProperty::Transform],
+        Property::Transition => &[
+            StandardProperty::TransitionDuration,
+            StandardProperty::TransitionTimingFunction,
+        ],
+        _ => &[],
+    };
+    !targets.is_empty()
+        && targets.iter().all(|&sp| {
+            out.written_utilities_or_above.contains(sp)
+                || out.reverted_utilities_or_above.contains(sp)
+        })
 }

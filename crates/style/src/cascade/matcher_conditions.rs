@@ -71,6 +71,37 @@ impl TriBool {
     }
 }
 
+/// 判断单条非容器外层条件（`@media`、`@supports`、`@starting-style`）是否成立；
+/// 遇到 `@container` 返回 `None`，交由调用方按求值或预判语义分别处理。
+fn non_container_condition_active(
+    cond: &RuleCondition,
+    facts: &Facts,
+    env: &Environment,
+) -> Option<bool> {
+    match cond {
+        RuleCondition::Media(list) => Some(eval_media_query_list(list, env)),
+        RuleCondition::Supports(sup) => Some(eval_supports_condition(sup, env.capability)),
+        RuleCondition::StartingStyle => Some(
+            facts
+                .subject()
+                .is_some_and(|n| n.states.contains(PseudoStateFlags::STARTING_STYLE)),
+        ),
+        RuleCondition::Container(_) => None,
+    }
+}
+
+/// 判断规则的全部外层非容器条件（`@media`、`@supports`、`@starting-style`）是否同时成立；
+/// 遇到 `@container` 视为放行，供容器查询预判复用与求值一致的前置条件门控。
+pub(crate) fn conditions_active_without_container(
+    conditions: &[Arc<RuleCondition>],
+    facts: &Facts,
+    env: &Environment,
+) -> bool {
+    conditions
+        .iter()
+        .all(|cond| non_container_condition_active(cond, facts, env).unwrap_or(true))
+}
+
 /// 判断规则的全部外层条件（`@media`、`@container`、`@supports`、`@starting-style`）是否同时成立，
 /// 并在存在 `@container` 条件时将咨询的祖先链记入 [`MatchDepRecorder`]。
 pub(crate) fn conditions_active_with_deps(
@@ -81,26 +112,25 @@ pub(crate) fn conditions_active_with_deps(
     env: &Environment,
     mut dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> bool {
-    conditions.iter().all(|cond| match cond.as_ref() {
-        RuleCondition::Media(list) => eval_media_query_list(list, env),
-        RuleCondition::Container(list) => {
-            if let Some(rec) = dep_recorder.as_deref_mut()
-                && let FactsInner::InTree { tree, node } = &facts.inner
-            {
-                let mut ancestor = tree.parent(*node);
-                while let Some(a) = ancestor {
-                    rec.record(a);
-                    ancestor = tree.parent(a);
-                }
-            }
-            list.queries
-                .iter()
-                .any(|query| eval_container_query(query, facts, inherited, prop_defs, env))
+    conditions.iter().all(|cond| {
+        if let Some(active) = non_container_condition_active(cond, facts, env) {
+            return active;
         }
-        RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
-        RuleCondition::StartingStyle => facts
-            .subject()
-            .is_some_and(|n| n.states.contains(PseudoStateFlags::STARTING_STYLE)),
+        let RuleCondition::Container(list) = cond.as_ref() else {
+            unreachable!();
+        };
+        if let Some(rec) = dep_recorder.as_deref_mut()
+            && let FactsInner::InTree { tree, node } = &facts.inner
+        {
+            let mut ancestor = tree.parent(*node);
+            while let Some(a) = ancestor {
+                rec.record(a);
+                ancestor = tree.parent(a);
+            }
+        }
+        list.queries
+            .iter()
+            .any(|query| eval_container_query(query, facts, inherited, prop_defs, env))
     })
 }
 

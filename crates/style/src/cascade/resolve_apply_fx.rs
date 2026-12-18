@@ -414,27 +414,6 @@ pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
     }
 }
 
-pub(crate) fn is_generic_font_family(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "serif"
-            | "sans-serif"
-            | "monospace"
-            | "cursive"
-            | "fantasy"
-            | "system-ui"
-            | "ui-serif"
-            | "ui-sans-serif"
-            | "ui-monospace"
-            | "ui-rounded"
-            | "emoji"
-            | "math"
-            | "fangsong"
-            | "-apple-system"
-            | "blinkmacsystemfont"
-    )
-}
-
 pub(crate) fn is_predefined_list_style_keyword(lower: &str) -> bool {
     matches!(
         lower,

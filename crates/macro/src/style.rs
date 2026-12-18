@@ -308,6 +308,7 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
                 zenui_style::Overflow,
                 Visible,
                 Hidden,
+                Clip,
                 Scroll,
                 Auto
             );

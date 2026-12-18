@@ -14,17 +14,18 @@ use zenui_style::{StyleDeclaration, parse_class_literal};
 
 const PANEL: &str = "flex flex-col overflow-y-auto p-1 bg-surface rounded-md border border-default";
 
-const ROW: &str = "flex flex-row items-center gap-2 px-2 overflow-hidden rounded-sm text-sm text-default cursor-pointer hover:bg-control focus-visible:ring outline-offset-2 selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled transition-fast";
+const ROW: &str = "flex flex-row items-center gap-2 px-2 shrink-0 overflow-hidden rounded-sm text-sm text-default cursor-pointer hover:bg-control focus-visible:ring outline-offset-2 selected:bg-accent selected:text-inverse disabled:opacity-50 disabled:text-disabled transition-fast";
 
 const ICON: &str = "w-4 h-4 text-muted";
 
 const CHEVRON: &str = "w-4 h-4 text-muted mirror-rtl";
 
-const CHECKBOX: &str = "w-4 h-4 flex-row items-center justify-center rounded-sm border border-default bg-surface checked:bg-accent checked:border-accent indeterminate:bg-accent indeterminate:border-accent disabled:opacity-50";
+const CHECKBOX: &str = "w-4 h-4 flex flex-row items-center justify-center rounded-sm border border-default bg-surface checked:bg-accent checked:border-accent indeterminate:bg-accent indeterminate:border-accent disabled:opacity-50";
 
 const CHECKBOX_MARK: &str = "w-3 h-3 text-inverse";
 
-const STATUS: &str = "flex flex-row items-center gap-2 px-2 overflow-hidden text-sm text-muted";
+const STATUS: &str =
+    "flex flex-row items-center gap-2 px-2 shrink-0 overflow-hidden text-sm text-muted";
 
 /// 树容器：有界视口的纵向滚动容器与辅助功能 Tree 根。
 pub(crate) fn panel_styles() -> &'static [StyleDeclaration] {

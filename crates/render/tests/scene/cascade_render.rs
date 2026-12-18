@@ -1802,14 +1802,14 @@ fn ancestor_display_none_hides_overlay_without_exit_animation_and_anchor_visibil
 #[component]
 fn ContainerTransformCycleProbe() -> MountResult<MountPlan> {
     css! {
-        .wrap { container-type: inline-size; align-items: flex-start; }
+        .wrap { display: flex; flex-direction: column; container-type: inline-size; align-items: flex-start; }
         .driver { width: 150px; height: 20px; }
         @container (width >= 100px) { .driver { width: 300px; } }
         .target { width: 100px; height: 20px; }
         @container (width >= 250px) { .target { transform: translateX(50%); } }
     }
     view! {
-        <view style="align-items: flex-start">
+        <view style="display: flex; flex-direction: column; align-items: flex-start">
             <view class="wrap">
                 <view class="driver" />
                 <view class="target" aria:label="Target" />
@@ -1821,14 +1821,14 @@ fn ContainerTransformCycleProbe() -> MountResult<MountPlan> {
 #[component]
 fn ContainerCursorCycleProbe() -> MountResult<MountPlan> {
     css! {
-        .wrap { container-type: inline-size; align-items: flex-start; }
+        .wrap { display: flex; flex-direction: column; container-type: inline-size; align-items: flex-start; }
         .driver { width: 150px; height: 20px; }
         @container (width >= 100px) { .driver { width: 300px; } }
         .target { width: 100px; height: 20px; }
         @container (width >= 250px) { .target { cursor: pointer; } }
     }
     view! {
-        <view style="align-items: flex-start">
+        <view style="display: flex; flex-direction: column; align-items: flex-start">
             <view class="wrap">
                 <view class="driver" />
                 <view class="target" aria:label="CursorTarget" />
@@ -2371,8 +2371,8 @@ fn mixed_legacy_border_outline_flex_and_revert_precedence_invariants() {
         .node(snap.find_label("LegacyBorderTopInner").unwrap().id())
         .unwrap();
     assert!(
-        (b1_inner.rect().y - b1_top_node.rect().y).abs() < 0.01,
-        "legacy border-t stays out of Taffy layout border (not overridden by CSS initial 3px)"
+        (b1_inner.rect().y - b1_top_node.rect().y - 1.0).abs() < 0.01,
+        "legacy border-t = 1px enters Taffy layout border (not overridden by CSS initial 3px)"
     );
     assert!(
         (b1_inner.rect().x - b1_top_node.rect().x).abs() < 0.01,
@@ -2495,7 +2495,7 @@ fn iacvt_display_keeps_s01_flex_and_theme_radius_full_none_parity() {
     let scene = Scene::build_with(&snap, vp(400.0, 400.0), &env, &InteractionPaths::default())
         .expect("scene");
 
-    // IACVT `display: var(--missing)` resets to CSS initial `inline`, which S01 maps to default Flex (preserving `gap`).
+    // IACVT `display: var(--missing)` resets to `display: block` under S02 (so flex `gap` does not apply).
     let c1 = scene
         .node(snap.find_label("IacvtC1").unwrap().id())
         .unwrap()
@@ -2505,8 +2505,8 @@ fn iacvt_display_keeps_s01_flex_and_theme_radius_full_none_parity() {
         .unwrap()
         .rect();
     assert!(
-        (c2.y - c1.bottom() - 10.0).abs() < 0.5,
-        "IACVT display must remain S01 flex with 10px gap, got c1={c1:?}, c2={c2:?}"
+        (c2.y - c1.bottom()).abs() < 0.5,
+        "IACVT display must reset to block (no flex gap), got c1={c1:?}, c2={c2:?}"
     );
 
     let (lf_rx, lf_ry) = scene
@@ -3088,10 +3088,10 @@ fn mixed_legacy_coexistence_feeds_current_color_em_lh_and_width_only_borders() {
         .node(snap.find_label("MixedInlineEm").unwrap().id())
         .unwrap();
     assert!(
-        (inline_em.resolved_style().font_size() - 28.0).abs() < 0.01,
-        "inline font-size: 2em must resolve against default parent 14pt, not own legacy text-lg"
+        (inline_em.resolved_style().font_size() - 32.0).abs() < 0.01,
+        "inline font-size: 2em must resolve against default parent 16pt, not own legacy text-lg"
     );
-    assert!((inline_em.rect().width - 28.0).abs() < 0.01);
+    assert!((inline_em.rect().width - 32.0).abs() < 0.01);
 
     let solid_outer = scene
         .node(snap.find_label("WidthOverLegacySolid").unwrap().id())

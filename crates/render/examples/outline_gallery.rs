@@ -10,7 +10,7 @@ use zenui_render::{InteractionPaths, Scene, SceneEnv, Viewport};
 
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-4 p-8">
+        <view class="flex flex-col gap-4 p-8">
             <view aria:label="hairline" class="w-10 h-6 outline outline-ring" />
             <view
                 aria:label="accent offset"

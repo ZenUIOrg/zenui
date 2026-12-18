@@ -123,19 +123,21 @@ pub(crate) fn match_selector_list(
     facts: &Facts,
     env: &Environment,
 ) -> Option<CascadeSpecificity> {
-    match_selector_list_inner(list, None, facts, env, None)
+    match_selector_list_inner(list, None, facts, env, None, None)
 }
 
 /// 结合预分析 [`RuleRelationPlan`] 匹配选择器列表：单组合符与纯局部 `:has(...)`
-/// 走树级关系位集 O(1) 判定，复杂结构分支通过 [`MatchDepRecorder`] 收集咨询节点反向依赖边。
+/// 走树级关系位集 O(1) 判定，复杂结构分支通过 [`MatchDepRecorder`] 收集咨询节点反向依赖边；
+/// 传入 `branch_filter` 时仅评估对应掩码为 `true` 的逗号分支（供祖先传播工具类按分支隔离）。
 pub(crate) fn match_selector_list_with_plan(
     list: &SelectorList,
     plan: &RuleRelationPlan,
     facts: &Facts,
     env: &Environment,
+    branch_filter: Option<&[bool]>,
     recorder: Option<&mut MatchDepRecorder>,
 ) -> Option<CascadeSpecificity> {
-    match_selector_list_inner(list, Some(plan), facts, env, recorder)
+    match_selector_list_inner(list, Some(plan), facts, env, branch_filter, recorder)
 }
 
 fn match_selector_list_inner(
@@ -143,6 +145,7 @@ fn match_selector_list_inner(
     plan: Option<&RuleRelationPlan>,
     facts: &Facts,
     env: &Environment,
+    branch_filter: Option<&[bool]>,
     recorder: Option<&mut MatchDepRecorder>,
 ) -> Option<CascadeSpecificity> {
     let mut best: Option<CascadeSpecificity> = None;
@@ -151,7 +154,12 @@ fn match_selector_list_inner(
         FactsInner::Standalone { .. } => None,
     };
     let mut ctx = MatchCtx::new(plan, recorder, subject_node);
-    for sel in &list.selectors {
+    for (idx, sel) in list.selectors.iter().enumerate() {
+        if let Some(mask) = branch_filter
+            && !mask.get(idx).copied().unwrap_or(false)
+        {
+            continue;
+        }
         if ctx.exhausted() {
             break;
         }

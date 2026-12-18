@@ -122,6 +122,7 @@ fn typed_s01_fields_evaluate_without_string_parsing() {
                 GridTrackBreadth::Px(FixedPx::ZERO),
                 GridTrackBreadth::Fr(FixedFactor::ONE),
             )]),
+            line_names: Arc::from([]),
         }
     );
     assert_eq!(
@@ -556,7 +557,8 @@ fn iacvt_and_cyclic_declarations_mark_written_and_explicit_masks() {
 #[test]
 fn scope_css_compile_failure_propagates_as_resolve_error_without_poisoning() {
     static BAD_CACHE: OnceLock<CompiledSheet> = OnceLock::new();
-    static BAD_SCOPE: Sheet = Sheet::scope_css(&["bad"], ".bad { float: left; }", &BAD_CACHE);
+    static BAD_SCOPE: Sheet =
+        Sheet::scope_css(&["bad"], ".bad { backdrop-filter: blur(4px); }", &BAD_CACHE);
     let mut input = ComposeInput::new();
     input.push_scope(SheetRef::new(&BAD_SCOPE));
     let set = Compose::run(input).expect("compose");
@@ -624,7 +626,11 @@ fn inline_decl_parse_css_cached_reuses_slice_and_surfaces_errors_without_poisoni
     assert_eq!(a.len(), 1);
 
     static ERR_CACHE: OnceLock<Box<[InlineDecl]>> = OnceLock::new();
-    let err = InlineDecl::parse_css_cached(&ERR_CACHE, "float: left", CapabilityMatrix::CURRENT);
+    let err = InlineDecl::parse_css_cached(
+        &ERR_CACHE,
+        "backdrop-filter: blur(4px)",
+        CapabilityMatrix::CURRENT,
+    );
     assert!(err.is_err());
     assert!(ERR_CACHE.get().is_none());
 }

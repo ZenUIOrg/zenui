@@ -14,7 +14,7 @@ use zenui_view::{PlanNode, semantic_role, show, styled_element};
 use super::controller::FilePickerController;
 use crate::action::{ActivateHandler, ButtonOptions, ButtonVariant, button_node};
 
-const ROOT_CLASSES: &str = "flex-col gap-2";
+const ROOT_CLASSES: &str = "flex flex-col gap-2";
 const STATUS_CLASSES: &str = "text-sm text-muted";
 
 static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));

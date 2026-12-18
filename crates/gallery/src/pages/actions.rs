@@ -14,12 +14,12 @@ pub(crate) fn ActionsPage() -> MountResult<MountPlan> {
     let pinned = signal(true);
     let visited = signal(false);
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Actions"</text>
             <text class="text-sm text-muted">
                 "Button covers primary, secondary, ghost and destructive variants; sizes, icons, toggles and links share the same pressable behavior."
             </text>
-            <view class="flex-row flex-wrap gap-3 items-center">
+            <view class="flex flex-row flex-wrap gap-3 items-center">
                 <Button
                     label="Primary action"
                     on_click={move || last.set(String::from("primary"))}
@@ -62,7 +62,7 @@ pub(crate) fn ActionsPage() -> MountResult<MountPlan> {
                     options={ButtonOptions::default().loading(true)}
                 />
             </view>
-            <view class="flex-row flex-wrap gap-3 items-center">
+            <view class="flex flex-row flex-wrap gap-3 items-center">
                 <Button
                     label="Small action"
                     on_click={move || last.set(String::from("small"))}
@@ -100,7 +100,7 @@ pub(crate) fn ActionsPage() -> MountResult<MountPlan> {
                 />
             </view>
             <form
-                class="flex-row gap-2 items-center p-3 bg-control rounded-md"
+                class="flex flex-row gap-2 items-center p-3 bg-control rounded-md"
                 on:submit={move |_event: &mut SubmitEvent| last.set(String::from("submit"))}
             >
                 <TextField

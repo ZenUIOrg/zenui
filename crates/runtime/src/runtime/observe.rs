@@ -1111,10 +1111,12 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
     }
 }
 
-/// 元素按声明溢出是否在垂直轴上裁剪。
+/// 元素是否按独立静态事实对垂直轴建立裁剪（规则与渲染层 `ResolvedStyle::effective_overflow_y().clips()` 一致）。
 ///
-/// 任一轴非 `visible` 时两轴都生效（`visible` 轴按 CSS 规则变成 `auto`），
-/// 因此垂直裁剪等价于“至少一个轴不是 `visible`”。
+/// 按 CSS Overflow 3：任一轴为 `hidden` / `scroll` / `auto` 时另一轴的 `visible` 计算为 `auto`
+/// 因而两轴都裁剪；但 `overflow-x: clip; overflow-y: visible` 仅裁剪水平轴，不裁剪垂直轴。
+/// 运行时侧仅基于元素自身静态样式集与默认环境做最佳努力归属；依赖祖先传播工具类或尺寸条件的
+/// 溢出由渲染层 `SceneRowBand` 在最终场景构建时权威重解析。
 pub(super) fn element_clips_vertically(state: &State, element: usize) -> bool {
     let mut overflow_x = zenui_style::Overflow::Visible;
     let mut overflow_y = zenui_style::Overflow::Visible;
@@ -1141,8 +1143,6 @@ pub(super) fn element_clips_vertically(state: &State, element: usize) -> bool {
     }
     let style_set = state.element_style_set(element);
     let dyn_inline = style_mount::snapshot_dynamic_inline_decls(state, element);
-    let mut x_clips = !matches!(overflow_x, zenui_style::Overflow::Visible);
-    let mut y_clips = !matches!(overflow_y, zenui_style::Overflow::Visible);
     if style_set.has_compiled_cascade() || !dyn_inline.is_empty() {
         let elem_attrs = snapshot_attrs(state, element);
         let (cascade_ox, cascade_oy) = style_mount::element_style_set_overflow(
@@ -1154,14 +1154,27 @@ pub(super) fn element_clips_vertically(state: &State, element: usize) -> bool {
             &dyn_inline,
             (legacy_has_ox, legacy_has_oy),
         );
+        let map_val = |v: zenui_style::cascade::OverflowVal| match v {
+            zenui_style::cascade::OverflowVal::Visible => zenui_style::Overflow::Visible,
+            zenui_style::cascade::OverflowVal::Hidden => zenui_style::Overflow::Hidden,
+            zenui_style::cascade::OverflowVal::Clip => zenui_style::Overflow::Clip,
+            zenui_style::cascade::OverflowVal::Scroll => zenui_style::Overflow::Scroll,
+            zenui_style::cascade::OverflowVal::Auto => zenui_style::Overflow::Auto,
+        };
         if let Some(ox) = cascade_ox {
-            x_clips = !matches!(ox, zenui_style::cascade::OverflowVal::Visible);
+            overflow_x = map_val(ox);
         }
         if let Some(oy) = cascade_oy {
-            y_clips = !matches!(oy, zenui_style::cascade::OverflowVal::Visible);
+            overflow_y = map_val(oy);
         }
     }
-    x_clips || y_clips
+    !matches!(overflow_y, zenui_style::Overflow::Visible)
+        || matches!(
+            overflow_x,
+            zenui_style::Overflow::Hidden
+                | zenui_style::Overflow::Scroll
+                | zenui_style::Overflow::Auto
+        )
 }
 
 #[cfg(test)]

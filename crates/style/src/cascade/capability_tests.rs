@@ -216,18 +216,16 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     assert_eq!(ghost_sheet.rules.len(), 1);
     assert_eq!(ghost_sheet.hooks, vec!["alive"]);
 
-    // `container` 简写省略 `/` 表示 `container-name` + `container-type: normal`（S02）。
-    for deferred_c in [
+    // S02 解锁 `container` 简写省略 `/`（等价 `container-type: normal`）。
+    for ok_c in [
         "container: inline-size",
         "container: size",
         "container: sidebar",
     ] {
         assert!(
-            matches!(
-                check_decl(deferred_c).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S02", .. }
-            ),
-            "`{deferred_c}` should be Deferred(S02)"
+            check_decl(ok_c).is_ok(),
+            "`{ok_c}` should pass CURRENT in S02, got {:?}",
+            check_decl(ok_c)
         );
     }
     assert!(matches!(
@@ -395,10 +393,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         check_decl("outline: 1px hidden red").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(matches!(
-        check_decl("border-style: hidden").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("border-style: hidden").is_ok());
     assert!(matches!(
         check_decl("text-decoration: underline none")
             .unwrap_err()
@@ -716,17 +711,15 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
             .status,
         CapabilityStatus::Deferred { step: "S06", .. }
     ));
-    for deferred_ar in [
+    for ok_ar in [
         "aspect-ratio: auto 16 / 9",
         "aspect-ratio: 16 / 9 auto",
         "aspect-ratio: auto 1.5",
     ] {
         assert!(
-            matches!(
-                check_decl(deferred_ar).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S02", .. }
-            ),
-            "`{deferred_ar}` should be Deferred(S02)"
+            check_decl(ok_ar).is_ok(),
+            "`{ok_ar}` should pass CURRENT in S02, got {:?}",
+            check_decl(ok_ar)
         );
     }
     for bad_ar in [
@@ -862,10 +855,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
 
     assert!(check_decl("flex: calc(1)").is_ok());
     assert!(check_decl("flex: calc(1 + 1)").is_ok());
-    assert!(matches!(
-        check_decl("flex: calc(1px)").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S02", .. }
-    ));
+    assert!(check_decl("flex: calc(1px)").is_ok());
     assert!(matches!(
         check_decl("flex: calc(1deg)").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
@@ -897,10 +887,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         check_decl("position: sticky").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(matches!(
-        check_decl("position: fixed").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S02", .. }
-    ));
+    assert!(check_decl("position: fixed").is_ok());
 
     // 5. 非 `calc()` 的 `±infinity` 拒绝驻留、`calc(infinity * 1px)` 保持合法、
     // `repeat()` / `steps()` `<integer>` 严格记号校验、`transition: var(--dur) -150ms`、
@@ -1257,7 +1244,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         );
     }
 
-    for def_s02_flex in [
+    for ok_s02_flex in [
         "flex: 0px 1 1",
         "flex: calc(0px) 1 1",
         "flex: auto 0 0",
@@ -1267,11 +1254,9 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "flex: calc(var(--x) * 2) 1 1",
     ] {
         assert!(
-            matches!(
-                check_decl(def_s02_flex).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S02", .. }
-            ),
-            "`{def_s02_flex}` should be Deferred(S02)"
+            check_decl(ok_s02_flex).is_ok(),
+            "`{ok_s02_flex}` should pass CURRENT in S02, got {:?}",
+            check_decl(ok_s02_flex)
         );
     }
 

@@ -998,28 +998,28 @@ macro_rules! class_styles {
 
 class_styles!(
     grid_styles,
-    "flex-col w-full bg-surface border border-default rounded-md overflow-hidden"
+    "flex flex-col w-full bg-surface border border-default rounded-md overflow-hidden"
 );
 class_styles!(
     header_row_styles,
-    "relative flex-row items-center overflow-hidden bg-control border-b border-default"
+    "relative flex flex-row items-center shrink-0 overflow-hidden bg-control border-b border-default"
 );
 class_styles!(
     header_flow_styles,
-    "flex-row items-center flex-1 min-w-0 self-stretch overflow-hidden"
+    "flex flex-row items-center flex-1 min-w-0 self-stretch overflow-hidden"
 );
 class_styles!(flow_spacer_styles, "shrink-0 self-stretch");
 class_styles!(
     pinned_left_styles,
-    "absolute inset-y-0 left-0 flex-row items-center z-sticky overflow-hidden"
+    "absolute inset-y-0 left-0 flex flex-row items-center z-sticky overflow-hidden"
 );
 class_styles!(
     pinned_right_styles,
-    "absolute inset-y-0 right-0 flex-row items-center z-sticky overflow-hidden"
+    "absolute inset-y-0 right-0 flex flex-row items-center z-sticky overflow-hidden"
 );
 class_styles!(
     header_cell_styles,
-    "relative flex-row items-center px-3 shrink-0 self-stretch overflow-hidden cursor-pointer focus-visible:ring outline-offset-2"
+    "relative flex flex-row items-center px-3 shrink-0 self-stretch overflow-hidden cursor-pointer focus-visible:ring outline-offset-2"
 );
 class_styles!(
     separator_styles,
@@ -1028,22 +1028,22 @@ class_styles!(
 class_styles!(sort_icon_styles, "w-3 h-3 shrink-0 text-muted");
 class_styles!(
     cell_styles,
-    "relative flex-row items-center px-3 shrink-0 self-stretch overflow-hidden focus-visible:ring outline-offset-2"
+    "relative flex flex-row items-center px-3 shrink-0 self-stretch overflow-hidden focus-visible:ring outline-offset-2"
 );
 class_styles!(
     row_styles,
-    "relative flex-row overflow-hidden text-default disabled:opacity-50"
+    "relative flex flex-row shrink-0 overflow-hidden text-default disabled:opacity-50"
 );
 class_styles!(
     state_wrapper_styles,
-    "flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
+    "flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
 );
 class_styles!(zebra_styles, "absolute inset-0 bg-control");
 class_styles!(
     body_styles,
-    "flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:ring outline-offset-2"
+    "flex flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:ring outline-offset-2"
 );
-class_styles!(content_styles, "flex-col gap-0");
+class_styles!(content_styles, "flex flex-col shrink-0 gap-0");
 class_styles!(empty_styles, "p-4 text-sm text-muted");
 class_styles!(text_branch_styles, "w-full min-w-0");
 class_styles!(

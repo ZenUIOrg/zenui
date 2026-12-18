@@ -65,14 +65,49 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         assert!(compiled.is_some(), "`{ok_cls}` should compile");
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S02–S09），在 FULL_CASCADE 中放行。
+    // S02 解锁项在 CURRENT 下应正常通过。
+    for ok_s02 in [
+        "m-4",
+        "-mx-2",
+        "mx-auto",
+        "ms-2",
+        "me-4",
+        "block",
+        "flow-root",
+        "w-min",
+        "w-max",
+        "w-fit",
+        "flex-auto",
+        "basis-1/2",
+        "font-sans",
+        "[color-scheme:dark]",
+        "fixed",
+        "visible",
+        "invisible",
+        "collapse",
+        "float-left",
+        "float-start",
+        "clear-both",
+        "order-2",
+        "content-between",
+        "justify-items-center",
+        "justify-self-end",
+        "place-items-center",
+        "overflow-clip",
+        "space-x-4",
+        "space-y-2",
+        "space-x-reverse",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s02, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("S02 utility `{ok_s02}` rejected: {err}"))
+                .is_some(),
+            "`{ok_s02}` should compile in S02"
+        );
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S03–S09），在 FULL_CASCADE 中放行。
     let deferred = [
-        ("m-4", "S02"),
-        ("block", "S02"),
-        ("w-min", "S02"),
-        ("flex-auto", "S02"),
-        ("font-sans", "S02"),
-        ("[color-scheme:dark]", "S02"),
         ("shadow-sm", "S03"),
         ("before:content-['x']", "S03"),
         ("placeholder-red-500", "S03"),

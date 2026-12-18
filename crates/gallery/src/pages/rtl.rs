@@ -10,17 +10,17 @@ use zenui::ui::{Button, ButtonOptions, TabEntry, Tabs, TabsOptions};
 pub(crate) fn RtlPage() -> MountResult<MountPlan> {
     let tab = signal(Some(0_usize));
     view! {
-        <view role="main" class="flex-col gap-4 p-6 bg-surface">
+        <view role="main" class="flex flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"RTL and logical alignment"</text>
             <text class="text-sm text-muted">
                 "The same tree is rendered in LTR and RTL cells; flex order, alignment, directional icons and tab strips flip."
             </text>
-            <view class="flex-row justify-between items-center p-3 bg-control rounded-md">
+            <view class="flex flex-row justify-between items-center p-3 bg-control rounded-md">
                 <text class="text-sm">"Inline start"</text>
                 <text class="text-sm">"Center"</text>
                 <text class="text-sm">"Inline end"</text>
             </view>
-            <view class="flex-row gap-3 items-center">
+            <view class="flex flex-row gap-3 items-center">
                 <icon name="chevron-right" class="mirror-rtl w-4 h-4" />
                 <text class="text-sm">"mirror-rtl chevron-right"</text>
                 <icon name="chevron-left" class="w-4 h-4" />
@@ -31,7 +31,7 @@ pub(crate) fn RtlPage() -> MountResult<MountPlan> {
                     options={ButtonOptions::default().icon("chevron-right")}
                 />
             </view>
-            <view class="flex-col gap-1 p-3 bg-surface border rounded-md" style:width={once(px(360.0))}>
+            <view class="flex flex-col gap-1 p-3 bg-surface border rounded-md" style:width={once(px(360.0))}>
                 <text class="text-sm text-start">"text-start follows the inline start."</text>
                 <text class="text-sm text-center">"text-center stays centered."</text>
                 <text class="text-sm text-end">"text-end follows the inline end."</text>
@@ -49,7 +49,7 @@ pub(crate) fn RtlPage() -> MountResult<MountPlan> {
                 on_change={move |index: usize, _| tab.set(Some(index))}
                 options={TabsOptions::default()}
             />
-            <view class="flex-row gap-2 items-center p-3 bg-control rounded-md">
+            <view class="flex flex-row gap-2 items-center p-3 bg-control rounded-md">
                 <view class="px-3 py-2 bg-surface border rounded-sm" style:width={once(px(120.0))}>
                     <text class="text-sm">"First"</text>
                 </view>

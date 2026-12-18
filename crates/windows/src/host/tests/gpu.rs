@@ -269,10 +269,10 @@ fn a_transient_paint_survives_a_skipped_present() {
     host.render().expect("present the initial frame");
     let (center, scale) = {
         let scene = host.scene(MAIN).expect("scene");
-        let viewport = scene.viewport();
+        let rect = scene.elements()[0].rect();
         (
-            Point::new(viewport.width() / 2.0, viewport.height() / 2.0),
-            viewport.scale(),
+            Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+            scene.viewport().scale(),
         )
     };
     let x = (center.x * scale) as i32;

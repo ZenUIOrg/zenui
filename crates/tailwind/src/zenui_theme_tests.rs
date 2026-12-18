@@ -270,3 +270,163 @@ fn zenui_semantic_colors_are_omitted_from_sheet_theme_defaults_and_report_missin
         "expected MissingThemeToken(--color-success), got {err:?}"
     );
 }
+
+#[test]
+fn s02_tailwind_layout_vocabulary_and_space_utilities_lower_and_resolve() {
+    use zenui_style::cascade::{
+        CapabilityStatus, ElementTree, FixedPx, LengthPercentage, LengthPercentageOrAuto,
+    };
+
+    let mut ds = DesignSystem::zenui();
+    let s02_utils = [
+        "block",
+        "flow-root",
+        "fixed",
+        "invisible",
+        "collapse",
+        "visible",
+        "order-2",
+        "-order-1",
+        "-m-4",
+        "mx-auto",
+        "ms-2",
+        "me-3",
+        "w-fit",
+        "w-min",
+        "w-max",
+        "w-1/2",
+        "basis-auto",
+        "basis-1/3",
+        "flex-auto",
+        "box-content",
+        "box-border",
+        "overflow-clip",
+        "overflow-x-scroll",
+        "float-start",
+        "clear-end",
+        "place-items-center",
+        "place-content-between",
+        "justify-items-end",
+        "justify-self-start",
+        "content-center",
+        "@container-normal",
+        "space-x-4",
+        "space-y-2",
+        "space-x-reverse",
+        "font-sans",
+        "scheme-dark",
+    ];
+    let lowered = ds
+        .lower_candidates_with_defaults(&s02_utils, CapabilityMatrix::CURRENT)
+        .expect("all S02 Tailwind utilities must pass CURRENT lowering");
+    assert!(lowered.sheet.rule_count() >= s02_utils.len());
+
+    // Rejected utilities fail explicitly with `CapabilityStatus::Unsupported`.
+    for bad in [
+        "inline",
+        "inline-block",
+        "inline-flex",
+        "inline-grid",
+        "min-w-fit",
+        "max-w-min",
+    ] {
+        let err = ds
+            .lower_candidates_checked(&[bad], CapabilityMatrix::CURRENT)
+            .expect_err(&format!("must reject `{bad}` in CURRENT"));
+        assert!(
+            matches!(
+                err,
+                crate::lower::LowerError::Capability(ref ce)
+                    if matches!(ce.status, CapabilityStatus::Unsupported { .. })
+            ),
+            "expected Unsupported for `{bad}`, got {err:?}"
+        );
+    }
+
+    // Verify `space-x-4` and `space-x-reverse` apply margins to non-last children via `:where(& > :not(:last-child))`.
+    let env = Environment::new();
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(
+            None,
+            NodeFacts::new("view").with_classes(["flex", "space-x-4"]),
+        )
+        .unwrap();
+    let c1 = tree.add_node(Some(parent), NodeFacts::new("view")).unwrap();
+    let c2 = tree.add_node(Some(parent), NodeFacts::new("view")).unwrap();
+    let tree = Arc::new(tree);
+
+    let space_sheet = ds
+        .lower_candidates_with_defaults(
+            &["space-x-4", "space-x-reverse"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("space-x lowering")
+        .sheet;
+    let layers = StyleLayers {
+        utilities: &[&space_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let inherited = Inherited::root(&env);
+
+    let out_c1 = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), c1),
+        &inherited,
+        None,
+        &env,
+    )
+    .expect("resolve c1");
+    let out_c2 = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), c2),
+        &inherited,
+        None,
+        &env,
+    )
+    .expect("resolve c2");
+    assert_eq!(
+        out_c1.layout.margin.right,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(16)))
+    );
+    assert_eq!(
+        out_c1.layout.margin.left,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::ZERO))
+    );
+    assert_eq!(
+        out_c2.layout.margin.right,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::ZERO))
+    );
+
+    // Adding `space-x-reverse` flips the margin to the inline-start (left in LTR) side.
+    let mut tree_rev = ElementTree::new();
+    let p_rev = tree_rev
+        .add_node(
+            None,
+            NodeFacts::new("view").with_classes(["flex", "space-x-4", "space-x-reverse"]),
+        )
+        .unwrap();
+    let r1 = tree_rev
+        .add_node(Some(p_rev), NodeFacts::new("view"))
+        .unwrap();
+    let _r2 = tree_rev
+        .add_node(Some(p_rev), NodeFacts::new("view"))
+        .unwrap();
+    let tree_rev = Arc::new(tree_rev);
+    let out_r1 = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(tree_rev, r1),
+        &inherited,
+        None,
+        &env,
+    )
+    .expect("resolve r1");
+    assert_eq!(
+        out_r1.layout.margin.left,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(16)))
+    );
+    assert_eq!(
+        out_r1.layout.margin.right,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::ZERO))
+    );
+}

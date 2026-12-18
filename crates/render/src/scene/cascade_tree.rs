@@ -17,7 +17,7 @@ use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedStyle, ContainerTypeFact,
     ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts, FixedFactor, FixedPx,
     ForcedColorsPref, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags,
-    ReducedMotionPref, RelationDeps, SystemColorPalette, ThemeVars,
+    ReducedMotionPref, RelationDeps, SheetRef, SystemColorPalette, ThemeVars,
 };
 use zenui_style::vocabulary::{Intrinsic as VocabIntrinsic, Role};
 use zenui_style::{Cursor, Direction, Layer};
@@ -61,6 +61,10 @@ pub(super) struct RetainedCascadeTree {
     reverse_deps: HashMap<CascadeNodeId, BTreeSet<CascadeNodeId>>,
     /// 曾触发匹配步数预算上限的主体节点（保守随任意变更失效）。
     budget_fallback_nodes: BTreeSet<CascadeNodeId>,
+    /// 每节点自身 `StyleSet::utilities` 中含后代/子元素规则的表（常规节点为空，零堆分配）。
+    node_own_desc_utils: Vec<Vec<SheetRef>>,
+    /// 每节点从严格祖先继承的后代/子元素工具类表（常规节点为空，零堆分配）。
+    node_ancestor_utils: Vec<Vec<SheetRef>>,
     /// 当前快照是否存在至少一个走新级联引擎的元素。
     any_cascade: bool,
     /// 已解析的级联计算样式双 `Arc` 缓存（按 `PresentationKey` 索引）。
@@ -88,6 +92,8 @@ impl RetainedCascadeTree {
             node_consulted: Vec::new(),
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
+            node_own_desc_utils: Vec::new(),
+            node_ancestor_utils: Vec::new(),
             any_cascade: false,
             computed: HashMap::new(),
             last_hover_members: Vec::new(),
@@ -145,6 +151,21 @@ impl RetainedCascadeTree {
             apply_windowed_row_bands(&mut tree, snapshot, &id_to_node, &root_nodes);
         }
         let len = tree.len();
+        let mut node_own_desc_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
+        let mut node_ancestor_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
+        for (i, element) in elements_by_node.iter().enumerate() {
+            let nid = key_to_node[&node_to_key[i]];
+            let own = element.style_set().descendant_utility_sheets();
+            let ancestor_utils = match tree.parent(nid) {
+                Some(parent_id) => merge_sheet_refs(
+                    &node_ancestor_utils[parent_id.index()],
+                    &node_own_desc_utils[parent_id.index()],
+                ),
+                None => Vec::new(),
+            };
+            node_own_desc_utils.push(own);
+            node_ancestor_utils.push(ancestor_utils);
+        }
         let mut node_deps: Vec<RelationDeps> = Vec::with_capacity(len);
         let mut node_self_states: Vec<PseudoStateFlags> = Vec::with_capacity(len);
         let mut node_legacy_drag_over: Vec<bool> = Vec::with_capacity(len);
@@ -152,7 +173,11 @@ impl RetainedCascadeTree {
             let nid = key_to_node[&node_to_key[i]];
             let deps = element
                 .style_set()
-                .try_effective_deps_for_tree_node(&tree, nid)
+                .try_effective_deps_for_tree_node_with_ancestors(
+                    &node_ancestor_utils[i],
+                    &tree,
+                    nid,
+                )
                 .unwrap_or_default();
             let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
             node_self_states.push(deps.self_states.union(legacy_states));
@@ -176,6 +201,8 @@ impl RetainedCascadeTree {
             node_consulted: vec![Vec::new(); len],
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
+            node_own_desc_utils,
+            node_ancestor_utils,
             any_cascade: true,
             computed: HashMap::new(),
             last_hover_members,
@@ -190,6 +217,14 @@ impl RetainedCascadeTree {
     /// 本树是否启用了新级联引擎。
     pub(super) const fn is_active(&self) -> bool {
         self.any_cascade
+    }
+
+    /// 返回指定元素从严格祖先继承的后代/子元素工具类表（如 `space-x-*`、`*:*`、`**:*`）。
+    pub(super) fn ancestor_utilities(&self, key: PresentationKey) -> &[SheetRef] {
+        self.key_to_node
+            .get(&key)
+            .and_then(|nid| self.node_ancestor_utils.get(nid.index()))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// 构造指定元素的树内 [`Facts`]（主体派生容器类型/名称由本次 `Resolve` 单源产出）。
@@ -541,17 +576,40 @@ impl RetainedCascadeTree {
                 self.enqueue_subtree(node_id, dirty);
             }
         }
+        let new_own_desc = element.style_set().descendant_utility_sheets();
+        let desc_utils_changed = self.node_own_desc_utils[node_id.index()] != new_own_desc;
+        if desc_utils_changed {
+            self.node_own_desc_utils[node_id.index()] = new_own_desc;
+            let mut stack: Vec<CascadeNodeId> = self.tree.children(node_id).to_vec();
+            while let Some(child_id) = stack.pop() {
+                let parent_id = self
+                    .tree
+                    .parent(child_id)
+                    .expect("descendant always has a parent");
+                self.node_ancestor_utils[child_id.index()] = merge_sheet_refs(
+                    &self.node_ancestor_utils[parent_id.index()],
+                    &self.node_own_desc_utils[parent_id.index()],
+                );
+                dirty.insert(child_id);
+                stack.extend_from_slice(self.tree.children(child_id));
+            }
+        }
         let new_deps = element
             .style_set()
-            .try_effective_deps_for_tree_node(&self.tree, node_id)
+            .try_effective_deps_for_tree_node_with_ancestors(
+                &self.node_ancestor_utils[node_id.index()],
+                &self.tree,
+                node_id,
+            )
             .unwrap_or_default();
         let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
         self.node_self_states[node_id.index()] = new_deps.self_states.union(legacy_states);
         self.node_legacy_drag_over[node_id.index()] = legacy_drag;
-        match self.tree.node_relation_deps(node_id) {
+        let deps_changed = match self.tree.node_relation_deps(node_id) {
             Some(old) => *old != new_deps,
             None => !new_deps.all_relation_compounds().is_empty(),
-        }
+        };
+        deps_changed || desc_utils_changed
     }
 
     /// 当非拓扑增量变更修改了某个节点的动态 `class` 关系订阅时，原位重建树级关系位集索引。
@@ -569,7 +627,11 @@ impl RetainedCascadeTree {
             if let Some(&nid) = self.key_to_node.get(&element.key()) {
                 let deps = element
                     .style_set()
-                    .try_effective_deps_for_tree_node(&self.tree, nid)
+                    .try_effective_deps_for_tree_node_with_ancestors(
+                        &self.node_ancestor_utils[nid.index()],
+                        &self.tree,
+                        nid,
+                    )
                     .unwrap_or_default();
                 let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
                 self.node_self_states[nid.index()] = deps.self_states.union(legacy_states);
@@ -659,6 +721,7 @@ pub(super) fn build_cascade_environment_with_theme_vars(
     viewport: Viewport,
     env: &SceneEnv,
     theme_vars: Arc<ThemeVars>,
+    registered_fonts: Option<Arc<[String]>>,
 ) -> Environment {
     let dark = snapshot.appearance() == Appearance::Dark;
     let color_scheme = if dark {
@@ -702,8 +765,23 @@ pub(super) fn build_cascade_environment_with_theme_vars(
         system_colors,
         theme_vars,
         capability: CapabilityMatrix::CURRENT,
+        registered_fonts,
         ..Environment::default()
     }
+}
+
+fn merge_sheet_refs(a: &[SheetRef], b: &[SheetRef]) -> Vec<SheetRef> {
+    if a.is_empty() && b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    for &sheet in b {
+        if !out.contains(&sheet) {
+            out.push(sheet);
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

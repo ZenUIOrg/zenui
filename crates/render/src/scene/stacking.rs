@@ -103,11 +103,7 @@ impl Stacking {
                 hidden,
             });
         }
-        let logical_order: HashMap<NodeId, u64> = snapshot
-            .elements()
-            .enumerate()
-            .map(|(index, element)| (element.id(), index as u64))
-            .collect();
+        let logical_order = build_paint_order(snapshot, layout);
         let mut units = Vec::new();
         let mut hidden = HashSet::new();
         for root in snapshot.roots() {
@@ -331,6 +327,73 @@ fn collect_hidden(element: &zenui_presentation::SnapshotElement, hidden: &mut Ha
     }
 }
 
+/// 按绘制树有效子序为每个元素分配单调序号：Flex/Grid 容器内的流内子项按 `(order, DOM 序)` 稳定重排，
+/// 脱离正常流的子项与普通容器保持声明顺序；用于同级提升 overlay 单元的稳定排序。
+fn build_paint_order(
+    snapshot: &PresentationSnapshot,
+    layout: &RetainedLayout,
+) -> HashMap<NodeId, u64> {
+    fn walk(
+        element: &zenui_presentation::SnapshotElement,
+        layout: &RetainedLayout,
+        next: &mut u64,
+        out: &mut HashMap<NodeId, u64>,
+    ) {
+        out.insert(element.id(), *next);
+        *next += 1;
+        let reorderable = layout
+            .element_node(element.id())
+            .and_then(|node| layout.meta.get(&node))
+            .and_then(|meta| meta.style.as_ref())
+            .is_some_and(|s| {
+                matches!(
+                    s.display,
+                    taffy::prelude::Display::Flex | taffy::prelude::Display::Grid
+                )
+            });
+        if !reorderable {
+            for child in element.children() {
+                if let SnapshotNode::Element(child_el) = child {
+                    walk(child_el, layout, next, out);
+                }
+            }
+            return;
+        }
+        let children: Vec<&SnapshotNode> = element.children().collect();
+        let ordered = crate::layout::calc_tree::reorder_in_flow_slots(&children, |child| {
+            let SnapshotNode::Element(child_el) = child else {
+                return Some(0);
+            };
+            if child_el.tag() == "overlay" {
+                return None;
+            }
+            let node = layout.element_node(child_el.id())?;
+            let meta = layout.meta.get(&node)?;
+            if meta.style.as_ref().is_some_and(|s| {
+                s.position.is_out_of_flow() || s.display == taffy::prelude::Display::None
+            }) {
+                None
+            } else {
+                Some(meta.order)
+            }
+        });
+        for child in ordered.as_deref().unwrap_or(&children) {
+            if let SnapshotNode::Element(child_el) = child {
+                walk(child_el, layout, next, out);
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+    let mut next = 0_u64;
+    for root in snapshot.roots() {
+        if let SnapshotNode::Element(element) = root {
+            walk(element, layout, &mut next, &mut out);
+        }
+    }
+    out
+}
+
 fn sort_units(
     units: &mut [LiftedRoot],
     layout: &RetainedLayout,
@@ -352,7 +415,7 @@ pub(super) fn paint_children(
     layout: &RetainedLayout,
     node: TaffyNodeId,
 ) -> Result<Vec<TaffyNodeId>, SceneError> {
-    let children = layout.tree.children(node).map_err(layout_error)?;
+    let children = layout.tree.layout_children(node).map_err(layout_error)?;
     let mut elements: Vec<(i32, usize, TaffyNodeId)> = children
         .iter()
         .enumerate()

@@ -26,6 +26,7 @@ mod outline;
 mod overlay;
 mod presentation_view;
 mod retained;
+mod s02_layout;
 mod scene;
 mod segmentation;
 mod size_conditions;

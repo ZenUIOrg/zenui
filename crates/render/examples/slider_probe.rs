@@ -15,7 +15,7 @@ use zenui_render::{InteractionPaths, Scene, SceneEnv, Viewport, accessibility};
 
 fn probe(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-4">
+        <view class="flex flex-col gap-4">
             <Slider
                 label="Volume"
                 value={30.0}

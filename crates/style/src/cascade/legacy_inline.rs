@@ -919,6 +919,7 @@ fn format_overflow(o: Overflow) -> &'static str {
     match o {
         Overflow::Visible => "visible",
         Overflow::Hidden => "hidden",
+        Overflow::Clip => "clip",
         Overflow::Scroll => "scroll",
         Overflow::Auto => "auto",
     }
@@ -1116,6 +1117,7 @@ pub(crate) fn collect_inline_candidates(
             decl,
             label: None,
             from_legacy_inline: is_legacy,
+            from_default_sheet: false,
         };
         match decl.property {
             PropertyId::Custom(id) => raw_custom.entry(id).or_default().push(cand),

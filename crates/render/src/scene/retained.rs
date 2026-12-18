@@ -47,6 +47,8 @@ pub(super) struct NodeMeta {
     pub(super) intrinsic: Option<Intrinsic>,
     /// 元素交给 Taffy 的样式；文本 leaf 为 `None`。
     pub(super) style: Option<Style>,
+    /// 元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
+    pub(super) order: i32,
     /// 文本测量输入；文本 leaf 与 `text-input` 都有。
     pub(super) text: Option<TextContext>,
     /// 元素的绘制样式；文本 leaf 沿用父元素的文本样式。
@@ -91,6 +93,7 @@ impl NodeMeta {
             kind: Kind::Element(id),
             intrinsic: Some(intrinsic),
             style: None,
+            order: 0,
             text: None,
             resolved: None,
             cascade_transform: None,
@@ -117,6 +120,7 @@ impl NodeMeta {
             kind: Kind::Text,
             intrinsic: None,
             style: None,
+            order: 0,
             text: Some(context),
             resolved: None,
             cascade_transform: None,
@@ -157,6 +161,8 @@ pub(super) struct RetainedLayout {
     theme: Theme,
     /// 与 `theme` 同步缓存的级联 `ThemeVars`（悬停/按下/焦点刷新零重复投影分配）。
     theme_vars: Arc<ThemeVars>,
+    /// 随 `SceneCache` 固定的 `TextAssets` 字体族白名单（未配置资产时为 `None`）。
+    registered_fonts: Option<Arc<[String]>>,
     /// 自定义图标登记表；变化时重解析全部元素（形状是绘制输入）。
     icons: IconRegistry,
     /// 图像登记表；变化时重解析全部元素（内容身份是绘制输入）。
@@ -232,7 +238,8 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         shaper: &mut TextShaper,
     ) -> Result<(Self, u64, u64), SceneError> {
-        let mut builder = Builder::new(snapshot, env, paths, viewport);
+        let registered_fonts = shaper.registered_fonts();
+        let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone());
         let root = builder.build_roots()?;
         compute_layout(&mut builder.tree, root, viewport, shaper)?;
         // overlay 子树与页面根断开，不计入页面布局；它们每次场景构建都会
@@ -258,6 +265,7 @@ impl RetainedLayout {
             drag_over: env.drag_over(),
             theme: env.theme().clone(),
             theme_vars: builder.theme_vars,
+            registered_fonts,
             icons: env.icons().clone(),
             images: env.images().clone(),
             cascade: builder.cascade,
@@ -290,6 +298,7 @@ impl RetainedLayout {
             viewport,
             env,
             Arc::clone(&self.theme_vars),
+            self.registered_fonts.clone(),
         )
     }
 
@@ -880,7 +889,6 @@ impl RetainedLayout {
         if meta.intrinsic != Some(intrinsic) {
             return Ok(None);
         }
-        let top_level = !index.parents.contains_key(&key);
         let size = self.size_context_for(index, key, viewport);
         let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
         let fresh = element_layout(
@@ -888,7 +896,6 @@ impl RetainedLayout {
             env,
             paths,
             element,
-            top_level,
             size,
             &self.cascade,
             cascade_env,
@@ -897,7 +904,8 @@ impl RetainedLayout {
             None,
         )?;
         debug_assert!(!self.cascade.is_active());
-        let mut layout_changed = meta.style.as_ref() != Some(&fresh.style);
+        let mut layout_changed =
+            meta.style.as_ref() != Some(&fresh.style) || meta.order != fresh.order;
         if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {
             layout_changed = true;
         }
@@ -913,6 +921,7 @@ impl RetainedLayout {
         }
         let meta = self.meta.get_mut(&tnode).expect("a retained element node");
         meta.style = Some(fresh.style);
+        meta.order = fresh.order;
         meta.resolved = Some(fresh.resolved);
         meta.cascade_transform = fresh.cascade_transform;
         meta.logical_parent = index.parent(key);
@@ -952,6 +961,7 @@ impl RetainedLayout {
         } else {
             let meta = self.meta.get(&tnode).expect("a retained element node");
             let desired_style = meta.style.clone().expect("an element has a style");
+            let desired_order = meta.order;
             let desired_text = meta.text.clone();
             let resolved = meta.resolved.expect("an element has a resolved style");
             if self.tree.style(tnode).map_err(layout_error)? != &desired_style {
@@ -959,6 +969,14 @@ impl RetainedLayout {
                     .set_style(tnode, desired_style)
                     .map_err(layout_error)?;
                 invalidate(&self.tree, self.root, tnode, invalidated);
+            }
+            if self
+                .tree
+                .set_order(tnode, desired_order)
+                .map_err(layout_error)?
+                && let Some(parent) = self.tree.parent(tnode)
+            {
+                invalidate(&self.tree, self.root, parent, invalidated);
             }
             let current = self.tree.get_node_context(tnode);
             let context_changed = match (&current, &desired_text) {
@@ -1096,7 +1114,6 @@ impl RetainedLayout {
                             env,
                             paths,
                             element,
-                            false,
                             size,
                             &self.cascade,
                             cascade_env,
@@ -1169,6 +1186,11 @@ impl RetainedLayout {
                     element.children().map(SnapshotNode::key).collect();
                 let meta = match full_layout {
                     Some(layout) => {
+                        if layout.order != 0 {
+                            self.tree
+                                .set_order(made, layout.order)
+                                .map_err(layout_error)?;
+                        }
                         let text = layout
                             .display_text
                             .map(|display| TextContext::new(display, layout.resolved.text_style()));
@@ -1176,6 +1198,7 @@ impl RetainedLayout {
                             kind: Kind::Element(element.id()),
                             intrinsic: Some(layout.intrinsic),
                             style: Some(layout.style),
+                            order: layout.order,
                             text,
                             resolved: Some(layout.resolved),
                             cascade_transform: layout.cascade_transform,
@@ -1356,9 +1379,18 @@ pub(super) fn compute_layout(
         width: AvailableSpace::Definite(viewport.width()),
         height: AvailableSpace::MaxContent,
     };
-    tree.compute_layout_with_measure(root, available, |inputs, _node, context, style, calcs| {
-        measure_leaf(shaper, inputs, context, style, calcs)
-    })
+    let fixed_icb = TaffySize {
+        width: viewport.width(),
+        height: viewport.height(),
+    };
+    let fixed_icb_direction = tree.style(root).map_err(layout_error)?.direction;
+    tree.compute_layout_with_viewport(
+        root,
+        available,
+        fixed_icb,
+        fixed_icb_direction,
+        |inputs, _node, context, style, calcs| measure_leaf(shaper, inputs, context, style, calcs),
+    )
     .map_err(layout_error)
 }
 

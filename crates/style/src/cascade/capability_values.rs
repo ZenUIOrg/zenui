@@ -10,11 +10,11 @@ use super::capability::{CapabilityError, CapabilityStatus};
 pub(super) use super::capability_calc::{
     TimingStatus, as_ident_lower, classify_timing_function,
     function_first_arg_numbers_are_integers, is_angle_value, is_border_width_token, is_color_value,
-    is_finite_number, is_integer_value, is_length_percentage, is_length_unit, is_length_value,
-    is_non_negative_length_percentage, is_non_negative_length_value, is_number_or_percentage,
-    is_time_unit, space_items, top_level_numbers_are_integers,
+    is_finite_calc_number, is_finite_number, is_integer_value, is_length_percentage,
+    is_length_unit, is_length_value, is_non_negative_length_percentage,
+    is_non_negative_length_value, is_number_or_percentage, is_time_unit, space_items,
+    top_level_numbers_are_integers,
 };
-use super::capability_calc::{eval_const_number, is_finite_calc_number};
 use super::capability_motion::{
     check_s01_animation, check_s01_transition_duration, check_s01_transition_property,
     check_s01_transition_shorthand, check_s01_transition_timing,
@@ -24,6 +24,11 @@ use super::capability_paint::{
     check_s01_border_width_list, check_s01_box_shadow, check_s01_grid_placement,
     check_s01_grid_tracks, check_s01_rotate, check_s01_scale, check_s01_stroke_shorthand,
     check_s01_stroke_style_only, check_s01_transform, check_s01_translate,
+};
+use super::capability_values_sizing::{
+    SizeKind, check_s01_aspect_ratio, check_s01_flex, check_s01_font_weight, check_s01_gap,
+    check_s01_line_height, check_s01_size, check_s02_color_scheme, check_s02_font_family,
+    check_s02_grid_template_areas, check_s02_grid_template_or_grid, check_s02_place_shorthand,
 };
 use super::property::StandardProperty;
 
@@ -131,10 +136,9 @@ pub(super) fn check_property_value(
     if matches!(prop, StandardProperty::Animation) {
         return check_s01_animation(value, raw_value);
     }
-    // 在 S01 中，若 CSS 初始值本身被门禁排除（`Unsupported` 或 `Deferred`），
-    // 则在解析期阻断静态必落入初始值的 CSS-wide 关键字（`initial`，以及 6 个非继承属性上的
-    // `unset`/`revert`）；上下文相关的 `revert-layer`、`inherit` 与继承属性 `cursor` 的
-    // `unset`/`revert` 在 resolve 期落定后按最终计算值复核。
+    // 若 CSS 初始值本身被门禁排除（`Unsupported` 或 `Deferred`），在解析期阻断静态必落入初始值的
+    // CSS-wide 关键字（`initial`，以及非继承属性 `display`/`transition*` 上的 `unset`/`revert`）；
+    // 上下文相关的 `revert-layer`、`inherit` 与继承属性 `cursor` 的 `unset`/`revert` 在 resolve 期落定后复核。
     if let CssValue::Wide(kw) = value {
         let resets_to_initial = matches!(
             kw,
@@ -145,35 +149,15 @@ pub(super) fn check_property_value(
                 return Err(unsupported(
                     prop_name,
                     raw_value,
-                    "CSS initial `display` is `inline`, which is unsupported in ZenUI S01; `initial`, `unset`, and `revert` cannot bypass the S01 display gate",
-                    "use `display: flex`, `display: grid`, or `display: none`",
-                ));
-            }
-            StandardProperty::ContainerType | StandardProperty::Container if resets_to_initial => {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S02",
-                    "resetting `container-type` to CSS initial `normal` lands in step S02 (S01 supports `inline-size` and `size`)",
-                    Some("use `inline-size`, `size`, `revert-layer`, or `inherit` in S01"),
-                ));
-            }
-            StandardProperty::Flex if resets_to_initial => {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S02",
-                    "resetting `flex` to CSS initial `0 1 auto` sets `flex-basis: auto`, which lands in step S02",
-                    Some(
-                        "use `flex: 1`, `flex: none`, `revert-layer`, or `flex-grow`/`flex-shrink` in S01",
-                    ),
+                    "CSS initial `display` is `inline`, which is unsupported in ZenUI; `initial`, `unset`, and `revert` cannot bypass the display gate",
+                    "use `display: block`, `flow-root`, `flex` (or `flex w-fit`), `grid`, `none`, or `revert-layer`",
                 ));
             }
             StandardProperty::Cursor if *kw == CssWideKeyword::Initial => {
                 return Err(unsupported(
                     prop_name,
                     raw_value,
-                    "CSS initial `cursor` is `auto`, which is outside ZenUI's closed S01 `Cursor` vocabulary",
+                    "CSS initial `cursor` is `auto`, which is outside ZenUI's closed `Cursor` vocabulary",
                     "use `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`, or `inherit`",
                 ));
             }
@@ -186,7 +170,7 @@ pub(super) fn check_property_value(
                     "S06",
                     "resetting `transition-property` to CSS initial `all` lands in step S06",
                     Some(
-                        "use `transition-property: none`, explicit S01 paint properties, `revert-layer`, or `inherit` in S01",
+                        "use `transition-property: none`, explicit supported paint properties, `revert-layer`, or `inherit`",
                     ),
                 ));
             }
@@ -204,6 +188,67 @@ pub(super) fn check_property_value(
     match prop {
         P::Display => check_s01_display(value, raw_value),
         P::Position => check_s01_position(value, raw_value),
+        P::Direction => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &["ltr", "rtl"],
+            "`direction` only accepts `ltr` or `rtl`",
+            "use `ltr` or `rtl`",
+        ),
+        P::BoxSizing => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &["border-box", "content-box"],
+            "`box-sizing` only accepts `border-box` or `content-box`",
+            "use `border-box` or `content-box`",
+        ),
+        P::Visibility => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &["visible", "hidden", "collapse"],
+            "`visibility` only accepts `visible`, `hidden`, or `collapse`",
+            "use `visible`, `hidden`, or `collapse`",
+        ),
+        P::Float => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &["none", "left", "right", "inline-start", "inline-end"],
+            "unsupported `float` value",
+            "use `none`, `left`, `right`, `inline-start`, or `inline-end`",
+        ),
+        P::Clear => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &[
+                "none",
+                "left",
+                "right",
+                "both",
+                "inline-start",
+                "inline-end",
+            ],
+            "unsupported `clear` value",
+            "use `none`, `left`, `right`, `both`, `inline-start`, or `inline-end`",
+        ),
+        P::Order => {
+            if is_integer_value(value) && top_level_numbers_are_integers(raw_value) {
+                Ok(())
+            } else {
+                Err(unsupported(
+                    prop_name,
+                    raw_value,
+                    "`order` expects a CSS integer",
+                    "use an integer such as `-1`, `0`, or `2`",
+                ))
+            }
+        }
+        P::FontFamily => check_s02_font_family(value, raw_value),
+        P::ColorScheme => check_s02_color_scheme(value, raw_value),
         P::ScrollbarWidth => check_keyword_allowlist(
             prop_name,
             value,
@@ -292,7 +337,9 @@ pub(super) fn check_property_value(
             check_s01_text_decoration(prop_name, value, raw_value)
         }
         P::Overflow => check_s01_overflow(prop_name, value, raw_value, 2),
-        P::OverflowX | P::OverflowY => check_s01_overflow(prop_name, value, raw_value, 1),
+        P::OverflowX | P::OverflowY | P::OverflowInline | P::OverflowBlock => {
+            check_s01_overflow(prop_name, value, raw_value, 1)
+        }
         P::FlexDirection => check_keyword_allowlist(
             prop_name,
             value,
@@ -309,7 +356,7 @@ pub(super) fn check_property_value(
             "invalid `flex-wrap` value",
             "use `nowrap`, `wrap`, or `wrap-reverse`",
         ),
-        P::AlignItems => check_keyword_allowlist(
+        P::AlignContent => check_keyword_allowlist(
             prop_name,
             value,
             raw_value,
@@ -323,10 +370,33 @@ pub(super) fn check_property_value(
                 "flex-end",
                 "flow-start",
                 "flow-end",
+                "space-between",
+                "space-around",
+                "space-evenly",
+            ],
+            "unsupported `align-content` value",
+            "use `normal`, `stretch`, `center`, `start`, `end`, `flex-start`, `flex-end`, `space-between`, `space-around`, or `space-evenly`",
+        ),
+        P::AlignItems => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &[
+                "normal",
+                "stretch",
+                "center",
+                "start",
+                "end",
+                "self-start",
+                "self-end",
+                "flex-start",
+                "flex-end",
+                "flow-start",
+                "flow-end",
                 "baseline",
             ],
-            "unsupported `align-items` value in S01",
-            "use `stretch`, `center`, `start`, `end`, `flex-start`, `flex-end`, or `baseline`",
+            "unsupported `align-items` value",
+            "use `normal`, `stretch`, `center`, `start`, `end`, `self-start`, `self-end`, `flex-start`, `flex-end`, or `baseline`",
         ),
         P::JustifyContent => check_keyword_allowlist(
             prop_name,
@@ -348,8 +418,31 @@ pub(super) fn check_property_value(
                 "space-evenly",
                 "stretch",
             ],
-            "unsupported `justify-content` value in S01",
+            "unsupported `justify-content` value",
             "use `flex-start`, `flex-end`, `center`, `space-between`, `space-around`, `space-evenly`, or `stretch`",
+        ),
+        P::JustifyItems => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &[
+                "normal",
+                "stretch",
+                "center",
+                "start",
+                "end",
+                "self-start",
+                "self-end",
+                "flex-start",
+                "flex-end",
+                "flow-start",
+                "flow-end",
+                "left",
+                "right",
+                "baseline",
+            ],
+            "unsupported `justify-items` value",
+            "use `normal`, `stretch`, `center`, `start`, `end`, `self-start`, `self-end`, `flex-start`, `flex-end`, `left`, `right`, or `baseline`",
         ),
         P::AlignSelf => check_keyword_allowlist(
             prop_name,
@@ -357,18 +450,59 @@ pub(super) fn check_property_value(
             raw_value,
             &[
                 "auto",
+                "normal",
                 "start",
                 "end",
+                "self-start",
+                "self-end",
                 "flex-start",
                 "flex-end",
                 "flow-start",
                 "flow-end",
                 "center",
                 "stretch",
+                "baseline",
             ],
-            "unsupported `align-self` value in S01",
-            "use `auto`, `start`, `end`, `flex-start`, `flex-end`, `center`, or `stretch`",
+            "unsupported `align-self` value",
+            "use `auto`, `normal`, `start`, `end`, `self-start`, `self-end`, `flex-start`, `flex-end`, `center`, `stretch`, or `baseline`",
         ),
+        P::JustifySelf => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &[
+                "auto",
+                "normal",
+                "start",
+                "end",
+                "self-start",
+                "self-end",
+                "flex-start",
+                "flex-end",
+                "flow-start",
+                "flow-end",
+                "left",
+                "right",
+                "center",
+                "stretch",
+                "baseline",
+            ],
+            "unsupported `justify-self` value",
+            "use `auto`, `normal`, `start`, `end`, `self-start`, `self-end`, `flex-start`, `flex-end`, `left`, `right`, `center`, `stretch`, or `baseline`",
+        ),
+        P::PlaceContent => check_s02_place_shorthand(
+            prop_name,
+            value,
+            raw_value,
+            P::AlignContent,
+            P::JustifyContent,
+        ),
+        P::PlaceItems => {
+            check_s02_place_shorthand(prop_name, value, raw_value, P::AlignItems, P::JustifyItems)
+        }
+        P::PlaceSelf => {
+            check_s02_place_shorthand(prop_name, value, raw_value, P::AlignSelf, P::JustifySelf)
+        }
         P::GridAutoFlow => check_s01_grid_auto_flow(value, raw_value),
         P::ObjectFit => check_keyword_allowlist(
             prop_name,
@@ -379,10 +513,16 @@ pub(super) fn check_property_value(
             "use `contain`, `cover`, `fill`, `none`, or `scale-down`",
         ),
         P::ObjectPosition => check_s01_object_position(value, raw_value),
-        P::Width | P::Height | P::MinWidth | P::MinHeight => {
-            check_s01_size(prop_name, value, raw_value, false)
+        P::Width | P::Height | P::InlineSize | P::BlockSize => {
+            check_s01_size(prop_name, value, raw_value, SizeKind::Primary)
         }
-        P::MaxWidth | P::MaxHeight => check_s01_size(prop_name, value, raw_value, true),
+        P::MinWidth | P::MinHeight | P::MinInlineSize | P::MinBlockSize => {
+            check_s01_size(prop_name, value, raw_value, SizeKind::Min)
+        }
+        P::MaxWidth | P::MaxHeight | P::MaxInlineSize | P::MaxBlockSize => {
+            check_s01_size(prop_name, value, raw_value, SizeKind::Max)
+        }
+        P::FlexBasis => check_s01_size(prop_name, value, raw_value, SizeKind::FlexBasis),
         P::Flex => check_s01_flex(value, raw_value),
         P::FlexGrow | P::FlexShrink => {
             if matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
@@ -425,6 +565,18 @@ pub(super) fn check_property_value(
         | P::Right
         | P::Bottom
         | P::Left => check_length_list(prop_name, value, raw_value, 1, true, true, false),
+        P::Margin => check_length_list(prop_name, value, raw_value, 4, true, true, false),
+        P::MarginInline | P::MarginBlock => {
+            check_length_list(prop_name, value, raw_value, 2, true, true, false)
+        }
+        P::MarginInlineStart
+        | P::MarginInlineEnd
+        | P::MarginBlockStart
+        | P::MarginBlockEnd
+        | P::MarginTop
+        | P::MarginRight
+        | P::MarginBottom
+        | P::MarginLeft => check_length_list(prop_name, value, raw_value, 1, true, true, false),
         P::Padding => check_length_list(prop_name, value, raw_value, 4, false, true, true),
         P::PaddingInline | P::PaddingBlock => {
             check_length_list(prop_name, value, raw_value, 2, false, true, true)
@@ -541,6 +693,9 @@ pub(super) fn check_property_value(
         P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd => {
             check_s01_grid_placement(prop_name, value, raw_value, 0)
         }
+        P::GridTemplateAreas => check_s02_grid_template_areas(value, raw_value),
+        P::GridTemplate => check_s02_grid_template_or_grid(prop, value, raw_value, false),
+        P::Grid => check_s02_grid_template_or_grid(prop, value, raw_value, true),
         P::GridTemplateColumns | P::GridTemplateRows => {
             check_s01_grid_tracks(prop_name, value, raw_value, true)
         }
@@ -604,17 +759,11 @@ fn check_s01_flex_flow(value: &CssValue, raw_value: &str) -> Result<(), Capabili
 
 fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "flex" | "grid" | "none") {
+        if matches!(
+            kw.as_str(),
+            "block" | "flow" | "flow-root" | "flex" | "grid" | "none"
+        ) {
             return Ok(());
-        }
-        if matches!(kw.as_str(), "block" | "flow" | "flow-root") {
-            return Err(deferred(
-                "display",
-                raw_value,
-                "S02",
-                "`display: block`, `display: flow`, and `display: flow-root` land with the S02 block-flow box model",
-                Some("use `display: flex`, `display: grid`, or `display: none` in S01"),
-            ));
         }
         if kw == "-webkit-box" {
             return Err(deferred(
@@ -622,38 +771,81 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
                 raw_value,
                 "S03",
                 "`display: -webkit-box` line clamping (`line-clamp-*`) lands with extended typography in step S03",
-                Some("use `truncate` or `display: flex` in S01"),
+                Some("use `truncate` or `display: flex` until S03"),
             ));
+        }
+        if kw == "inline-flex" {
+            return Err(unsupported(
+                "display",
+                raw_value,
+                "`display: inline-flex` is outside ZenUI's block/flex/grid box model (inline layout is unsupported)",
+                "use `flex w-fit` (`display: flex; width: fit-content;`) for shrink-to-content flex containers",
+            ));
+        }
+        if kw == "inline-grid" {
+            return Err(unsupported(
+                "display",
+                raw_value,
+                "`display: inline-grid` is outside ZenUI's block/flex/grid box model (inline layout is unsupported)",
+                "use `grid w-fit` (`display: grid; width: fit-content;`) for shrink-to-content grid containers",
+            ));
+        }
+        if matches!(kw.as_str(), "inline" | "inline-block") {
+            return Err(unsupported(
+                "display",
+                raw_value,
+                "`display: inline*` is outside ZenUI's block/flex/grid box model",
+                "use `flex w-fit` for shrink-to-content horizontal flow, or `block` / `flow-root`",
+            ));
+        }
+    }
+    if let Some(items) = space_items(value) {
+        let kws: Vec<Option<String>> = items.iter().map(as_ident_lower).collect();
+        match kws.as_slice() {
+            [Some(a), Some(b)]
+                if (a == "block"
+                    && matches!(b.as_str(), "flow" | "flow-root" | "flex" | "grid"))
+                    || (b == "block"
+                        && matches!(a.as_str(), "flow" | "flow-root" | "flex" | "grid")) =>
+            {
+                return Ok(());
+            }
+            [Some(a), Some(b)] if a == "inline" || b == "inline" => {
+                let inner = if a == "inline" { b } else { a };
+                let suggestion = match inner.as_str() {
+                    "flex" => "use `flex w-fit` (`display: flex; width: fit-content;`)",
+                    "grid" => "use `grid w-fit` (`display: grid; width: fit-content;`)",
+                    _ => "use `flex w-fit`, `block`, or `flow-root`",
+                };
+                return Err(unsupported(
+                    "display",
+                    raw_value,
+                    "`display: inline*` is outside ZenUI's block/flex/grid box model",
+                    suggestion,
+                ));
+            }
+            _ => {}
         }
     }
     Err(unsupported(
         "display",
         raw_value,
-        "ZenUI S01 only supports `display: flex`, `grid`, or `none` (inline/table/multi-keyword display modes are unsupported)",
-        "use `display: flex` (with `w-fit` for shrink-to-content inline-flex replacements), `display: grid`, or `display: none`",
+        "ZenUI supports `display: block`, `flow`, `flow-root`, `flex`, `grid`, or `none` (inline/table display modes are unsupported)",
+        "use `block`, `flow-root`, `flex` (or `flex w-fit` for shrink-to-content), `grid`, or `none`",
     ))
 }
 
 fn check_s01_position(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "static" | "relative" | "absolute") {
+        if matches!(kw.as_str(), "static" | "relative" | "absolute" | "fixed") {
             return Ok(());
-        }
-        if kw == "fixed" {
-            return Err(deferred(
-                "position",
-                raw_value,
-                "S02",
-                "`position: fixed` is planned for step S02",
-                Some("use `position: absolute` inside an `overlay` or `relative` container in S01"),
-            ));
         }
         if kw == "sticky" {
             return Err(unsupported(
                 "position",
                 raw_value,
                 "`position: sticky` is outside ZenUI's layout positioning model",
-                "use `position: relative` or `position: absolute` with explicit scroll state",
+                "use `position: relative`, `absolute`, or `fixed` with explicit scroll state",
             ));
         }
     }
@@ -661,7 +853,7 @@ fn check_s01_position(value: &CssValue, raw_value: &str) -> Result<(), Capabilit
         "position",
         raw_value,
         "unsupported `position` value",
-        "use `static`, `relative`, or `absolute`",
+        "use `static`, `relative`, `absolute`, or `fixed`",
     ))
 }
 
@@ -673,25 +865,16 @@ fn check_s01_container_type(
     if matches!(value, CssValue::Var { .. }) {
         return Ok(());
     }
-    if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "inline-size" | "size") {
-            return Ok(());
-        }
-        if kw == "normal" {
-            return Err(deferred(
-                prop_name,
-                raw_value,
-                "S02",
-                "`container-type: normal` reset lands in step S02 (S01 supports `inline-size` and `size`)",
-                Some("omit `container-type` or use `inline-size` / `size` in S01"),
-            ));
-        }
+    if let Some(kw) = as_ident_lower(value)
+        && matches!(kw.as_str(), "normal" | "inline-size" | "size")
+    {
+        return Ok(());
     }
     Err(unsupported(
         prop_name,
         raw_value,
-        "unsupported `container-type` value in S01",
-        "use `inline-size` or `size`",
+        "unsupported `container-type` value",
+        "use `normal`, `inline-size`, or `size`",
     ))
 }
 
@@ -781,16 +964,8 @@ fn check_s01_container_shorthand(value: &CssValue, raw_value: &str) -> Result<()
         check_s01_container_name(&name_val, raw_value)?;
         return check_s01_container_type("container", &types[0], raw_value);
     }
-    // CSS Containment Level 3：`container: <name>` 省略 `/ <type>` 时等价于把 `container-type`
-    // 重置为 `normal`，因此合法容器名在 S01 属于 S02 延后项而非 `container-type`。
-    check_s01_container_name(value, raw_value)?;
-    Err(deferred(
-        "container",
-        raw_value,
-        "S02",
-        "omitting `/ <container-type>` in `container` resets `container-type` to `normal`, which lands in step S02",
-        Some("use `container: <name> / inline-size` or `container-type: inline-size` in S01"),
-    ))
+    // CSS Containment Level 3：`container: <name>` 省略 `/ <type>` 时等价于 `container-type: normal`。
+    check_s01_container_name(value, raw_value)
 }
 
 fn check_s01_text_wrap(
@@ -1058,32 +1233,21 @@ fn check_s01_overflow(
             "use 1 or 2 values from `visible`, `hidden`, `scroll`, `auto`",
         ));
     }
-    let mut saw_clip = false;
     for item in items {
         if matches!(item, CssValue::Var { .. }) {
             continue;
         }
         match as_ident_lower(item).as_deref() {
-            Some("visible" | "hidden" | "scroll" | "auto") => {}
-            Some("clip") => saw_clip = true,
+            Some("visible" | "hidden" | "clip" | "scroll" | "auto") => {}
             _ => {
                 return Err(unsupported(
                     prop_name,
                     raw_value,
                     "unsupported `overflow` value",
-                    "use `visible`, `hidden`, `scroll`, or `auto`",
+                    "use `visible`, `hidden`, `clip`, `scroll`, or `auto`",
                 ));
             }
         }
-    }
-    if saw_clip {
-        return Err(deferred(
-            prop_name,
-            raw_value,
-            "S02",
-            "`overflow: clip` lands in step S02 (S01 supports `visible`, `hidden`, `scroll`, and `auto`)",
-            Some("use `overflow: hidden` in S01"),
-        ));
     }
     Ok(())
 }
@@ -1205,265 +1369,4 @@ fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), Ca
             "use `left`, `right`, `top`, `bottom`, or `center`",
         )),
     }
-}
-
-fn check_s01_size(
-    prop_name: &str,
-    value: &CssValue,
-    raw_value: &str,
-    allow_none: bool,
-) -> Result<(), CapabilityError> {
-    if let Some(kw) = as_ident_lower(value) {
-        if kw == "auto" && !allow_none {
-            return Ok(());
-        }
-        if kw == "none" && allow_none {
-            return Ok(());
-        }
-        if matches!(
-            kw.as_str(),
-            "min-content" | "max-content" | "fit-content" | "stretch"
-        ) {
-            return Err(deferred(
-                prop_name,
-                raw_value,
-                "S02",
-                "intrinsic sizing keywords (`min-content`, `max-content`, `fit-content`, `stretch`) land in step S02",
-                Some("use an explicit length, percentage, `calc(...)`, or `auto` in S01"),
-            ));
-        }
-    }
-    if is_non_negative_length_percentage(value) {
-        return Ok(());
-    }
-    if super::calc_size::is_valid_calc_size_for_prop(value, !allow_none, false, true) {
-        return Err(unsupported(
-            prop_name,
-            raw_value,
-            "`calc-size()` intrinsic sizing calculation is outside ZenUI's desktop layout model",
-            "use an explicit length, percentage, `calc(...)`, or `auto`/`none`",
-        ));
-    }
-    Err(unsupported(
-        prop_name,
-        raw_value,
-        "invalid CSS sizing value",
-        "use a CSS length, percentage, `calc(...)`, `var(--...)`, or `auto`/`none`",
-    ))
-}
-
-fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
-    if as_ident_lower(value).as_deref() == Some("none") {
-        return Ok(());
-    }
-    if matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-        || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
-    {
-        return Ok(());
-    }
-    if as_ident_lower(value).as_deref() == Some("auto") {
-        return Err(deferred(
-            "flex",
-            raw_value,
-            "S02",
-            "`flex: auto` sets `flex-basis: auto` which lands with `flex-basis` in step S02",
-            Some("use `flex: 1`, `flex: none`, or `flex-grow`/`flex-shrink` in S01"),
-        ));
-    }
-    if let Some(items) = space_items(value) {
-        let is_zero_basis = |v: &CssValue| {
-            matches!(v, CssValue::Number(n) if *n == 0.0)
-                || matches!(v, CssValue::Percentage(p) if *p == 0.0)
-                || matches!(v, CssValue::Dimension { value, unit } if *value == 0.0 && is_length_unit(unit))
-        };
-        let is_flex1 = items.len() == 3
-            && matches!(items[0], CssValue::Number(g) if g.is_finite() && g >= 0.0)
-            && matches!(items[1], CssValue::Number(s) if s.is_finite() && s >= 0.0)
-            && is_zero_basis(&items[2]);
-        let is_flex_none = items.len() == 3
-            && matches!(items[0], CssValue::Number(g) if g == 0.0)
-            && matches!(items[1], CssValue::Number(s) if s == 0.0)
-            && as_ident_lower(&items[2]).as_deref() == Some("auto");
-        if is_flex1 || is_flex_none {
-            return Ok(());
-        }
-        let is_non_neg_num = |v: &CssValue| {
-            matches!(v, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-                || matches!(v, CssValue::Calc(e) if is_finite_calc_number(e))
-                || matches!(v, CssValue::Var { .. })
-        };
-        let is_basis = |v: &CssValue| {
-            is_non_negative_length_percentage(v)
-                || matches!(
-                    as_ident_lower(v).as_deref(),
-                    Some(
-                        "auto"
-                            | "content"
-                            | "min-content"
-                            | "max-content"
-                            | "fit-content"
-                            | "stretch"
-                    )
-                )
-        };
-        // CSS Flexbox 1：前置 `<flex-basis>` 不允许无单位数字（如 `flex: 0 1 1` 非法）；
-        // 纯数值 `calc()`（如 `flex: calc(0) 1 1`）已由 `is_basis` 拒绝，同时放行动态 `flex: calc(var(--x)) 1 1`。
-        let is_leading_basis = |v: &CssValue| !matches!(v, CssValue::Number(_)) && is_basis(v);
-        let is_valid_multi_flex = match items {
-            [a] => is_leading_basis(a),
-            [a, b] => {
-                (is_non_neg_num(a) && (is_non_neg_num(b) || is_basis(b)))
-                    || (is_leading_basis(a) && is_non_neg_num(b))
-            }
-            [a, b, c] => {
-                (is_non_neg_num(a) && is_non_neg_num(b) && is_basis(c))
-                    || (is_leading_basis(a) && is_non_neg_num(b) && is_non_neg_num(c))
-            }
-            _ => false,
-        };
-        if is_valid_multi_flex {
-            return Err(deferred(
-                "flex",
-                raw_value,
-                "S02",
-                "multi-value `flex` shorthands with explicit or `auto` `flex-basis` land in step S02",
-                Some(
-                    "use `flex: 1`, `flex: none`, or `flex-grow`/`flex-shrink` with `width` in S01",
-                ),
-            ));
-        }
-    }
-    Err(unsupported(
-        "flex",
-        raw_value,
-        "invalid `flex` shorthand value",
-        "use `flex: 1`, `flex: none`, or `flex-grow`/`flex-shrink`",
-    ))
-}
-
-fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
-    let is_positive_num = |v: &CssValue| {
-        matches!(v, CssValue::Number(n) if n.is_finite() && *n > 0.0)
-            || matches!(
-                v,
-                CssValue::Calc(e)
-                    if is_finite_calc_number(e) && eval_const_number(e).is_none_or(|n| n > 0.0)
-            )
-            || matches!(v, CssValue::Var { .. })
-    };
-    let is_ratio_slice = |slice: &[CssValue]| match slice {
-        [single] => is_positive_num(single),
-        [num, CssValue::Delim('/'), den] => is_positive_num(num) && is_positive_num(den),
-        _ => false,
-    };
-    if as_ident_lower(value).as_deref() == Some("auto")
-        || matches!(
-            value,
-            CssValue::Ratio {
-                numerator,
-                denominator
-            } if numerator.is_finite() && denominator.is_finite() && *numerator > 0.0 && *denominator > 0.0
-        )
-        || space_items(value).is_some_and(is_ratio_slice)
-    {
-        return Ok(());
-    }
-    // CSS Sizing Level 4：`auto <ratio>` 与 `<ratio> auto`（替换元素优先固有比例、缺失时回退给定比例）合法，延后至 S02。
-    if let Some(items) = space_items(value) {
-        let is_auto_and_ratio = match items {
-            [first, rest @ ..] if as_ident_lower(first).as_deref() == Some("auto") => {
-                is_ratio_slice(rest)
-            }
-            [rest @ .., last] if as_ident_lower(last).as_deref() == Some("auto") => {
-                is_ratio_slice(rest)
-            }
-            _ => false,
-        };
-        if is_auto_and_ratio {
-            return Err(deferred(
-                "aspect-ratio",
-                raw_value,
-                "S02",
-                "`auto <ratio>` intrinsic-fallback `aspect-ratio` lands in step S02 (S01 supports `auto` or a single ratio)",
-                Some("use `auto` or an explicit ratio such as `16 / 9` in S01"),
-            ));
-        }
-    }
-    Err(unsupported(
-        "aspect-ratio",
-        raw_value,
-        "`aspect-ratio` expects `auto`, a positive number, or `numerator / denominator`",
-        "use `auto`, `1 / 1`, or `16 / 9`",
-    ))
-}
-
-fn check_s01_gap(
-    prop_name: &str,
-    value: &CssValue,
-    raw_value: &str,
-    max_items: usize,
-) -> Result<(), CapabilityError> {
-    let Some(items) = space_items(value) else {
-        return Err(unsupported(
-            prop_name,
-            raw_value,
-            "invalid `gap` value",
-            "use `normal` or 1–2 CSS lengths/percentages",
-        ));
-    };
-    if items.is_empty() || items.len() > max_items {
-        return Err(unsupported(
-            prop_name,
-            raw_value,
-            "unexpected number of `gap` values",
-            "provide 1 or 2 CSS lengths/percentages",
-        ));
-    }
-    for item in items {
-        if as_ident_lower(item).as_deref() == Some("normal")
-            || is_non_negative_length_percentage(item)
-        {
-            continue;
-        }
-        return Err(unsupported(
-            prop_name,
-            raw_value,
-            "invalid `gap` length component",
-            "use a non-negative CSS length, percentage, `calc(...)`, or `normal`",
-        ));
-    }
-    Ok(())
-}
-
-fn check_s01_line_height(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
-    if as_ident_lower(value).as_deref() == Some("normal")
-        || is_non_negative_length_percentage(value)
-        || matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-        || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
-    {
-        return Ok(());
-    }
-    Err(unsupported(
-        "line-height",
-        raw_value,
-        "`line-height` expects `normal`, a non-negative number, length, or percentage",
-        "use `normal`, a unitless ratio (e.g. `1.5`), or a length (e.g. `24px`)",
-    ))
-}
-
-fn check_s01_font_weight(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
-    if matches!(
-        as_ident_lower(value).as_deref(),
-        Some("normal" | "bold" | "bolder" | "lighter")
-    ) || matches!(value, CssValue::Number(n) if n.is_finite() && (1.0..=1000.0).contains(n))
-        || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
-    {
-        return Ok(());
-    }
-    Err(unsupported(
-        "font-weight",
-        raw_value,
-        "`font-weight` expects `normal`, `bold`, `bolder`, `lighter`, or a weight in `1..=1000`",
-        "use `normal`, `bold`, or a numeric weight such as `500` or `600`",
-    ))
 }

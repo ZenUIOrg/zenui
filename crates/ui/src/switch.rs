@@ -142,7 +142,7 @@ pub fn Switch(
         <view
             ref={root}
             role="switch"
-            class="flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
+            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
             aria:label={label}
             checked={checked_read.clone()}
             disabled={disabled}

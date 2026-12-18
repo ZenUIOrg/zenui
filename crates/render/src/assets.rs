@@ -168,6 +168,7 @@ impl Error for TextAssetError {}
 pub(crate) struct TextFonts {
     pub(crate) context: FontContext,
     pub(crate) families: Vec<FontFamilyName<'static>>,
+    pub(crate) registered_families: Arc<[String]>,
     pub(crate) dictionary: Option<Arc<dyn DictionaryProvider>>,
 }
 
@@ -226,6 +227,7 @@ impl TextAssets {
                 source_cache: Default::default(),
             },
             families,
+            registered_families: Arc::from(available),
             dictionary: self.dictionary,
         })
     }

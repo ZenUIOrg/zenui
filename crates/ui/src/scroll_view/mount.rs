@@ -117,44 +117,44 @@ macro_rules! class_styles {
 // 焦点环只在键盘模态下绘制，颜色与宽度来自主题 ring token。
 class_styles!(
     vertical_auto,
-    "relative overflow-x-hidden overflow-y-auto scrollbar-auto focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-col overflow-x-hidden overflow-y-auto scrollbar-auto focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     vertical_thin,
-    "relative overflow-x-hidden overflow-y-auto scrollbar-thin focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-col overflow-x-hidden overflow-y-auto scrollbar-thin focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     vertical_hidden,
-    "relative overflow-x-hidden overflow-y-auto scrollbar-none focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-col overflow-x-hidden overflow-y-auto scrollbar-none focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     horizontal_auto,
-    "relative flex-row overflow-y-hidden overflow-x-auto scrollbar-auto focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-row overflow-y-hidden overflow-x-auto scrollbar-auto focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     horizontal_thin,
-    "relative flex-row overflow-y-hidden overflow-x-auto scrollbar-thin focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-row overflow-y-hidden overflow-x-auto scrollbar-thin focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     horizontal_hidden,
-    "relative flex-row overflow-y-hidden overflow-x-auto scrollbar-none focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-row overflow-y-hidden overflow-x-auto scrollbar-none focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     both_auto,
-    "relative overflow-auto scrollbar-auto focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-col overflow-auto scrollbar-auto focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     both_thin,
-    "relative overflow-auto scrollbar-thin focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-col overflow-auto scrollbar-thin focus-visible:ring focus-visible:outline-offset-2"
 );
 class_styles!(
     both_hidden,
-    "relative overflow-auto scrollbar-none focus-visible:ring focus-visible:outline-offset-2"
+    "relative flex flex-col overflow-auto scrollbar-none focus-visible:ring focus-visible:outline-offset-2"
 );
 // 内容视图不参与视口方向的压缩。水平视口的内容按行排列，并由内容宽度
 // 自然决定滚动范围；视口本身的 flex 方向已经由上面的 `flex-row` 固定。
-class_styles!(content_styles, "shrink-0");
-class_styles!(content_row_styles, "shrink-0 flex-row");
+class_styles!(content_styles, "flex flex-col shrink-0");
+class_styles!(content_row_styles, "flex shrink-0 flex-row");
 
 #[cfg(test)]
 mod tests {

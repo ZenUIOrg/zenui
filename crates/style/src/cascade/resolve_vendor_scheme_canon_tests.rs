@@ -503,13 +503,11 @@ fn subgrid_auto_fill_cap_canonical_serializations_display_and_text_decoration_ma
             "`{bad_display}`"
         );
     }
-    assert!(matches!(
-        CapabilityMatrix::CURRENT.check_inline_style_css("display: flow"),
-        Err(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S02", .. },
-            ..
-        })
-    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css("display: flow")
+            .is_ok()
+    );
     assert!(matches!(
         CapabilityMatrix::CURRENT.check_inline_style_css("display: inline list-item"),
         Err(CapabilityError {

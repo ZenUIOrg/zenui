@@ -9,7 +9,7 @@ pub(crate) mod geometry;
 use self::calc_tree::CalcArena;
 
 use taffy::prelude::{
-    AlignItems, Display, FlexDirection, JustifyContent, Style, auto, length, zero,
+    AlignItems, BoxSizing, Display, FlexDirection, JustifyContent, Style, auto, length, percent,
 };
 use taffy::style::Direction as TaffyDirection;
 use taffy::{
@@ -41,27 +41,32 @@ pub(crate) fn measure_leaf(
     let border = style
         .border
         .resolve_or_zero(inputs.parent_size.width, resolve_calc);
-    // Taffy 的 known dimension 是 border box；文本按 content box 断行，
-    // 否则带 padding 的文本（如 text-input）会按更宽的盒子测量，
-    // 却在更窄的内容盒里绘制，行数和高度都对不上。
+    // Taffy 的 known dimension 是 border box，而回调接收的 `available_space` 已由
+    // `compute_leaf_layout` 按 `box-sizing`（`border-box` / `content-box`）与
+    // `min`/`max` 夹取后扣除 padding + border，直接代表文本内容盒可用宽度。
     let inset =
         |size: Option<f32>, start: f32, end: f32| size.map(|size| (size - start - end).max(0.0));
-    let known = TaffySize {
-        width: inset(
-            inputs.known_dimensions.width,
-            padding.left + border.left,
-            padding.right + border.right,
-        ),
-        height: inset(
-            inputs.known_dimensions.height,
-            padding.top + border.top,
-            padding.bottom + border.bottom,
-        ),
-    };
-    let (size, baseline) =
-        shaper.measure(&context.text, known, inputs.available_space, context.style);
-    let mut output = compute_leaf_layout(inputs, style, resolve_calc, |_, _| size);
-    output.baselines = Baselines::from_first(Some(baseline + padding.top + border.top));
+    let mut measured_baseline = None;
+    let mut output = compute_leaf_layout(inputs, style, resolve_calc, |known_dims, avail_space| {
+        let known = TaffySize {
+            width: inset(
+                known_dims.width,
+                padding.left + border.left,
+                padding.right + border.right,
+            ),
+            height: inset(
+                known_dims.height,
+                padding.top + border.top,
+                padding.bottom + border.bottom,
+            ),
+        };
+        let (size, baseline) = shaper.measure(&context.text, known, avail_space, context.style);
+        measured_baseline = Some(baseline);
+        size
+    });
+    if let Some(baseline) = measured_baseline {
+        output.baselines = Baselines::from_first(Some(baseline + padding.top + border.top));
+    }
     output
 }
 
@@ -92,31 +97,17 @@ pub(crate) fn content_box_rect(rect: Rect, layout: &taffy::Layout) -> Rect {
     Rect::new(origin.x, origin.y, width, height)
 }
 
-/// 顶层元素占满交叉轴：合成根是纵向 flex，顶层元素需要 `flex-grow`。
-pub(crate) fn with_grow(mut style: Style, top_level: bool) -> Style {
-    if top_level {
-        style.flex_grow = 1.0;
-    }
-    style
-}
-
-/// 合成根的样式：viewport 宽度、至少 viewport 高度、纵向排列。
+/// 合成根的样式（ADR-0075）：视口宽度、至少视口高度、标准块级容器（无隐式 flex 或 8pt 间距）。
 ///
-/// 合成根不是快照元素，但仍携带环境方向；顶层元素相对它的交叉轴对齐与
+/// 合成根不是快照元素，但仍携带环境方向；顶层元素相对它的行内方向与
 /// 绝对定位都使用同一份方向。
 pub(crate) fn root_style(viewport: Viewport, direction: Direction) -> Style {
     Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         direction: match direction {
             Direction::Ltr => TaffyDirection::Ltr,
             Direction::Rtl => TaffyDirection::Rtl,
-        },
-        align_items: AlignItems::STRETCH,
-        justify_content: JustifyContent::FLEX_START,
-        gap: TaffySize {
-            width: zero(),
-            height: length(8.0),
         },
         size: TaffySize {
             width: length(viewport.width()),
@@ -130,59 +121,32 @@ pub(crate) fn root_style(viewport: Viewport, direction: Direction) -> Style {
     }
 }
 
-/// `view` / `form` 容器的默认样式；`row` 与 `main` 由 intrinsic 与 role 派生。
-pub(crate) fn container_style(row: bool, main: bool) -> Style {
-    let gap = if row || main { 8.0 } else { 4.0 };
+/// `view` / `form` 容器的默认样式（ADR-0075）：标准 `display: block`、`box-sizing: border-box`，零外边距/内边距/间距。
+pub(crate) fn container_style() -> Style {
     Style {
-        display: Display::Flex,
-        flex_direction: if row {
-            FlexDirection::Row
-        } else {
-            FlexDirection::Column
-        },
-        align_items: if row {
-            AlignItems::CENTER
-        } else {
-            AlignItems::STRETCH
-        },
-        justify_content: JustifyContent::FLEX_START,
-        padding: if main {
-            TaffyRect::length(16.0)
-        } else {
-            TaffyRect::length(0.0)
-        },
-        gap: TaffySize {
-            width: if row { length(gap) } else { zero() },
-            height: if row { zero() } else { length(gap) },
-        },
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         ..Style::default()
     }
 }
 
-/// `overlay` 容器的默认样式：纵向排布、子节点拉伸，尺寸由内容决定。
+/// `overlay` 容器的默认样式（ADR-0075）：标准 `display: block`、`box-sizing: border-box`，尺寸由内容决定。
 ///
 /// overlay 根不在页面 Taffy 子树中；它按 `MaxContent` 独立测量，因此这里的
 /// 默认样式只描述内容排布，不参与页面流。
 pub(crate) fn overlay_style() -> Style {
     Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        align_items: AlignItems::STRETCH,
-        justify_content: JustifyContent::FLEX_START,
-        gap: TaffySize {
-            width: zero(),
-            height: length(4.0),
-        },
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         ..Style::default()
     }
 }
 
-/// `text` 容器的默认样式。
+/// `text` 容器的默认样式（ADR-0075）：标准 `display: block`、`box-sizing: border-box`。
 pub(crate) fn text_container_style() -> Style {
     Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        align_items: AlignItems::STRETCH,
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         ..Style::default()
     }
 }
@@ -190,15 +154,18 @@ pub(crate) fn text_container_style() -> Style {
 /// 裸文本 leaf 的默认样式。
 pub(crate) fn text_leaf_style() -> Style {
     Style {
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         flex_shrink: 1.0,
         ..Style::default()
     }
 }
 
-/// `button` 的默认样式。
+/// `button` 的默认样式（ADR-0075 `Origin::Components` 固有基底）。
 pub(crate) fn button_style() -> Style {
     Style {
         display: Display::Flex,
+        box_sizing: BoxSizing::BorderBox,
         flex_direction: FlexDirection::Row,
         align_items: AlignItems::CENTER,
         justify_content: JustifyContent::CENTER,
@@ -218,24 +185,29 @@ pub(crate) fn button_style() -> Style {
     }
 }
 
-/// `checkbox` 的默认样式。
+/// `checkbox` 的默认样式（ADR-0075 `Origin::Components` 固有基底）。
 pub(crate) fn checkbox_style() -> Style {
     Style {
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         size: TaffySize {
             width: length(16.0),
             height: length(16.0),
         },
+        border: TaffyRect::length(1.0),
         flex_shrink: 0.0,
         ..Style::default()
     }
 }
 
-/// `icon` 的默认样式：16×16 叶子，不参与 flex 收缩。
+/// `icon` 的默认样式（ADR-0075 `Origin::Components` 固有基底）：16×16 叶子，不参与 flex 收缩。
 ///
 /// `w-*`、`h-*` 与 `style:width`/`style:height` 可以在声明合并时覆盖尺寸；
 /// 内边距与边框把字形限制在内容盒内。
 pub(crate) fn icon_style() -> Style {
     Style {
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         size: TaffySize {
             width: length(16.0),
             height: length(16.0),
@@ -245,25 +217,33 @@ pub(crate) fn icon_style() -> Style {
     }
 }
 
-/// `image` 的默认样式：按内容固有像素尺寸（一个图像像素一个逻辑点）布局。
+/// `image` 的默认样式（ADR-0075 preflight：`display: block; max-width: 100%`）：按内容固有像素尺寸布局。
 ///
 /// 没有可解析内容时调用方传入 64×64 的占位尺寸；`w-*`、`h-*`、`style:width`
 /// 与 `style:height` 可以在声明合并时覆盖任一轴。不适配的图像不随 flex
 /// 收缩：内容盒由声明决定，fit 只改变绘制。
 pub(crate) fn image_style(width: f32, height: f32) -> Style {
     Style {
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         size: TaffySize {
             width: length(width),
             height: length(height),
+        },
+        max_size: TaffySize {
+            width: percent(1.0),
+            height: auto(),
         },
         flex_shrink: 0.0,
         ..Style::default()
     }
 }
 
-/// `text-input` 的默认样式。
+/// `text-input` 的默认样式（ADR-0075 `Origin::Components` 固有基底）。
 pub(crate) fn input_style() -> Style {
     Style {
+        display: Display::Block,
+        box_sizing: BoxSizing::BorderBox,
         min_size: TaffySize {
             width: length(80.0),
             height: length(24.0),

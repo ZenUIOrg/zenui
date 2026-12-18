@@ -86,6 +86,12 @@ pub enum GridRepeatCount {
     AutoFit,
 }
 
+/// 单条网格线位置上的一组具名线标识。
+pub type GridLineNames = Arc<[Arc<str>]>;
+
+/// 按轨道线位置对齐的具名线集合（为空或严格等于相邻轨道项数加一）。
+pub type GridLineNameList = Arc<[GridLineNames]>;
+
 /// CSS Grid 模板轨道列表项（单轨或 `repeat(...)`）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GridTrackEntry {
@@ -97,19 +103,51 @@ pub enum GridTrackEntry {
         count: GridRepeatCount,
         /// 每次重复的轨道模板。
         tracks: Arc<[GridTrackSize]>,
+        /// 每次重复内按轨道线位置对齐的具名线集合（为空或严格等于 `tracks.len() + 1`）。
+        line_names: GridLineNameList,
     },
 }
 
+/// `grid-template-areas` 中单个具名矩形区域的 1-based 网格线范围。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GridTemplateAreaRect {
+    /// 区域名称。
+    pub name: Arc<str>,
+    /// 起始行线（1-based，含）。
+    pub row_start: u16,
+    /// 结束行线（1-based，不含，严格大于 `row_start`）。
+    pub row_end: u16,
+    /// 起始列线（1-based，含）。
+    pub column_start: u16,
+    /// 结束列线（1-based，不含，严格大于 `column_start`）。
+    pub column_end: u16,
+}
+
+/// `grid-template-areas` 的类型化矩形模板（含 `.` 匿名单元决定的行列总数）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GridTemplateAreasVal {
+    /// 规范排序后的具名区域列表。
+    pub areas: Arc<[GridTemplateAreaRect]>,
+    /// 模板总行数。
+    pub row_count: u16,
+    /// 模板总列数。
+    pub column_count: u16,
+}
+
 /// `grid-column-start/end` 与 `grid-row-start/end` 的类型化线定位。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GridLinePlacement {
     /// `auto`
     #[default]
     Auto,
     /// 非零网格线编号（支持负索引从末尾计数）。
     Line(i16),
+    /// 具名网格线或区域定位（`index == 0` 表示未显式写编号，优先解析 `<name>-start`/`<name>-end`）。
+    NamedLine(Arc<str>, i16),
     /// `span <n>`（正整数跨轨数）。
     Span(u16),
+    /// `span <n>? <custom-ident>`（`count == 0` 表示省略计数，等价于跨至第 1 条同名线）。
+    NamedSpan(Arc<str>, u16),
 }
 
 /// 单步 2D `transform` 操作（保持作者声明顺序，支持含百分比的平移）。
@@ -435,13 +473,37 @@ fn eval_grid_track_size_typed(v: &CssValue, ctx: &CalcContext) -> Option<GridTra
     eval_grid_breadth_typed(v, ctx).map(GridTrackSize::Breadth)
 }
 
-/// 从已解析的 `grid-template-columns`/`grid-template-rows` AST 求值类型化轨道列表。
-pub(crate) fn eval_grid_template_typed(
+fn extract_bracket_line_names(inner: &CssValue) -> Vec<Arc<str>> {
+    if matches!(inner, CssValue::Empty) {
+        return Vec::new();
+    }
+    let items: &[CssValue] = match inner {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    items
+        .iter()
+        .filter_map(|it| super::value::extract_custom_ident_excluding(it, &["auto", "span"]))
+        .map(Arc::<str>::from)
+        .collect()
+}
+
+/// 类型化 `grid-template-columns` / `grid-template-rows` 解析结果（轨道列表 + 可选按线位置对齐的具名线表）。
+pub(crate) type TypedGridTemplate = (
+    Option<Arc<[GridTrackEntry]>>,
+    Option<Arc<[Arc<[Arc<str>]>]>>,
+);
+
+/// 从已解析的 `grid-template-columns`/`grid-template-rows` AST 求值类型化轨道与具名线表。
+pub(crate) fn eval_grid_template_with_names_typed(
     value: &CssValue,
     ctx: &CalcContext,
-) -> Option<Arc<[GridTrackEntry]>> {
+) -> TypedGridTemplate {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return None;
+        return (None, None);
     }
     let items: &[CssValue] = match value {
         CssValue::List {
@@ -451,7 +513,19 @@ pub(crate) fn eval_grid_template_typed(
         other => std::slice::from_ref(other),
     };
     let mut out = Vec::with_capacity(items.len());
+    let mut line_names: Vec<Vec<Arc<str>>> = vec![Vec::new()];
+    let mut any_named_line = false;
     for item in items {
+        if let CssValue::BracketBlock(inner) = item {
+            let names = extract_bracket_line_names(inner);
+            if !names.is_empty() {
+                any_named_line = true;
+                if let Some(slot) = line_names.last_mut() {
+                    slot.extend(names);
+                }
+            }
+            continue;
+        }
         if let CssValue::Function { name, args } = item
             && name.eq_ignore_ascii_case("repeat")
             && args.len() == 2
@@ -464,9 +538,11 @@ pub(crate) fn eval_grid_template_typed(
                     GridRepeatCount::AutoFit
                 }
                 other => {
-                    let n = eval_integer(other, ctx)?;
+                    let Some(n) = eval_integer(other, ctx) else {
+                        return (None, None);
+                    };
                     if n < 1 {
-                        return None;
+                        return (None, None);
                     }
                     GridRepeatCount::Count(u16::try_from(n).unwrap_or(u16::MAX))
                 }
@@ -479,29 +555,65 @@ pub(crate) fn eval_grid_template_typed(
                 other => std::slice::from_ref(other),
             };
             let mut inner = Vec::with_capacity(track_items.len());
+            let mut inner_names: Vec<Vec<Arc<str>>> = vec![Vec::new()];
+            let mut inner_any_named = false;
             for t in track_items {
-                if matches!(t, CssValue::BracketBlock(_)) {
+                if let CssValue::BracketBlock(blk) = t {
+                    let names = extract_bracket_line_names(blk);
+                    if !names.is_empty() {
+                        inner_any_named = true;
+                        if let Some(slot) = inner_names.last_mut() {
+                            slot.extend(names);
+                        }
+                    }
                     continue;
                 }
-                inner.push(eval_grid_track_size_typed(t, ctx)?);
+                let Some(track_size) = eval_grid_track_size_typed(t, ctx) else {
+                    return (None, None);
+                };
+                inner.push(track_size);
+                inner_names.push(Vec::new());
             }
             if inner.is_empty() {
-                return None;
+                return (None, None);
             }
+            let packed_inner_names: Arc<[Arc<[Arc<str>]>]> = if inner_any_named {
+                any_named_line = true;
+                Arc::from(
+                    inner_names
+                        .into_iter()
+                        .map(Arc::<[Arc<str>]>::from)
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                Arc::from([])
+            };
             out.push(GridTrackEntry::Repeat {
                 count,
                 tracks: Arc::from(inner),
+                line_names: packed_inner_names,
             });
+            line_names.push(Vec::new());
             continue;
         }
-        if matches!(item, CssValue::BracketBlock(_)) {
-            continue;
-        }
-        out.push(GridTrackEntry::Single(eval_grid_track_size_typed(
-            item, ctx,
-        )?));
+        let Some(track_size) = eval_grid_track_size_typed(item, ctx) else {
+            return (None, None);
+        };
+        out.push(GridTrackEntry::Single(track_size));
+        line_names.push(Vec::new());
     }
-    (!out.is_empty()).then(|| Arc::from(out))
+    if out.is_empty() {
+        return (None, None);
+    }
+    let packed_names = any_named_line.then(|| {
+        Arc::from(
+            line_names
+                .into_iter()
+                .map(Arc::<[Arc<str>]>::from)
+                .collect::<Vec<_>>(),
+        )
+    });
+    (Some(Arc::from(out)), packed_names)
 }
 
 /// 从已解析的 `grid-auto-columns`/`grid-auto-rows` AST 求值类型化轨道列表。
@@ -526,7 +638,7 @@ pub(crate) fn eval_grid_auto_tracks_typed(
     (!out.is_empty()).then(|| Arc::from(out))
 }
 
-/// 从已解析的 `grid-{column,row}-{start,end}` AST 求值类型化线定位。
+/// 从已解析的 `grid-{column,row}-{start,end}` AST 求值类型化线定位（含具名线与具名区域）。
 pub(crate) fn eval_grid_line_typed(value: &CssValue, ctx: &CalcContext) -> GridLinePlacement {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
         return GridLinePlacement::Auto;
@@ -540,26 +652,36 @@ pub(crate) fn eval_grid_line_typed(value: &CssValue, ctx: &CalcContext) -> GridL
     };
     let mut is_span = false;
     let mut number: Option<i32> = None;
+    let mut ident: Option<Arc<str>> = None;
     for item in items {
         if matches!(item, CssValue::Ident(s) if s.eq_ignore_ascii_case("span")) {
             is_span = true;
         } else if let Some(n) = eval_integer(item, ctx) {
             number = Some(n);
+        } else if let Some(name) =
+            super::value::extract_custom_ident_excluding(item, &["auto", "span"])
+        {
+            ident = Some(Arc::from(name));
         }
     }
-    if is_span {
-        let n = number.unwrap_or(1);
-        if n >= 1 {
+    match (is_span, number, ident) {
+        (true, Some(n), None) if n >= 1 => {
             GridLinePlacement::Span(u16::try_from(n).unwrap_or(u16::MAX))
-        } else {
-            GridLinePlacement::Auto
         }
-    } else if let Some(n) = number
-        && n != 0
-    {
-        GridLinePlacement::Line(n.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
-    } else {
-        GridLinePlacement::Auto
+        (true, Some(n), Some(name)) if n >= 1 => {
+            GridLinePlacement::NamedSpan(name, u16::try_from(n).unwrap_or(u16::MAX))
+        }
+        (true, None, Some(name)) => GridLinePlacement::NamedSpan(name, 0),
+        (true, None, None) => GridLinePlacement::Span(1),
+        (false, Some(n), None) if n != 0 => {
+            GridLinePlacement::Line(n.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+        }
+        (false, Some(n), Some(name)) if n != 0 => GridLinePlacement::NamedLine(
+            name,
+            n.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        ),
+        (false, None, Some(name)) => GridLinePlacement::NamedLine(name, 0),
+        _ => GridLinePlacement::Auto,
     }
 }
 

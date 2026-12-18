@@ -29,15 +29,15 @@ use super::SheetController;
 use super::options::SheetSide;
 use crate::overlay_shell::WindowSurface;
 
-const PANEL_LEFT: &str = "flex-col gap-3 bg-surface text-default border border-default shadow-lg \
+const PANEL_LEFT: &str = "flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                           p-4 overflow-y-auto shrink-0 absolute top-0 bottom-0 left-0";
-const PANEL_RIGHT: &str = "flex-col gap-3 bg-surface text-default border border-default shadow-lg \
+const PANEL_RIGHT: &str = "flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                            p-4 overflow-y-auto shrink-0 absolute top-0 bottom-0 right-0";
-const PANEL_TOP: &str = "flex-col gap-3 bg-surface text-default border border-default shadow-lg \
+const PANEL_TOP: &str = "flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                          p-4 overflow-y-auto shrink-0 absolute top-0 left-0 right-0";
-const PANEL_BOTTOM: &str = "flex-col gap-3 bg-surface text-default border border-default shadow-lg \
+const PANEL_BOTTOM: &str = "flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                             p-4 overflow-y-auto shrink-0 absolute bottom-0 left-0 right-0";
-const PANEL_INLINE: &str = "flex-col gap-3 bg-surface text-default border border-default shadow-lg \
+const PANEL_INLINE: &str = "flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                             p-4 overflow-y-auto shrink-0 h-full";
 const TITLE_CLASSES: &str = "text-lg font-semibold text-default";
 const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
@@ -45,14 +45,14 @@ const BACKDROP_CLASSES: &str = "absolute inset-0";
 const DISMISS_CLASSES: &str = "absolute inset-0";
 const SPACER_CLASSES: &str = "flex-1";
 
-const FRAME_MODAL: &str = "relative z-modal transition-fast";
-const FRAME_MODAL_ROW: &str = "relative z-modal transition-fast flex-row";
-const FRAME_MODAL_STILL: &str = "relative z-modal transition-none";
-const FRAME_MODAL_STILL_ROW: &str = "relative z-modal transition-none flex-row";
-const FRAME_DRAWER: &str = "relative z-overlay transition-fast";
-const FRAME_DRAWER_ROW: &str = "relative z-overlay transition-fast flex-row";
-const FRAME_DRAWER_STILL: &str = "relative z-overlay transition-none";
-const FRAME_DRAWER_STILL_ROW: &str = "relative z-overlay transition-none flex-row";
+const FRAME_MODAL: &str = "relative flex flex-col z-modal transition-fast";
+const FRAME_MODAL_ROW: &str = "relative flex flex-row z-modal transition-fast";
+const FRAME_MODAL_STILL: &str = "relative flex flex-col z-modal transition-none";
+const FRAME_MODAL_STILL_ROW: &str = "relative flex flex-row z-modal transition-none";
+const FRAME_DRAWER: &str = "relative flex flex-col z-overlay transition-fast";
+const FRAME_DRAWER_ROW: &str = "relative flex flex-row z-overlay transition-fast";
+const FRAME_DRAWER_STILL: &str = "relative flex flex-col z-overlay transition-none";
+const FRAME_DRAWER_STILL_ROW: &str = "relative flex flex-row z-overlay transition-none";
 
 static PANEL_LEFT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_LEFT));
 static PANEL_RIGHT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_RIGHT));

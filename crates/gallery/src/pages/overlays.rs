@@ -39,15 +39,15 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
     let last_confirm = last;
     let last_profile = last;
     view! {
-        <view role="main" class="flex-col gap-4 px-6 pb-6 bg-surface">
-            <view class="flex-row items-center gap-3">
+        <view role="main" class="flex flex-col gap-4 px-6 pb-6 bg-surface">
+            <view class="flex flex-row items-center gap-3">
                 <Tooltip
                     label="Opens the help topic"
                     trigger_label="Show help"
                     controller={edge_tip}
                     trigger={move || view! { <text>"Show help"</text> }}
                 >
-                    <view class="flex-col gap-1">
+                    <view class="flex flex-col gap-1">
                         <text>"Opens the help topic."</text>
                         <text>"Opened after a 500 ms delay."</text>
                         <text>"Escape closes it while focus is on the trigger."</text>
@@ -61,7 +61,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
             <text class="text-sm text-muted">
                 "Hover or focus a trigger: the tooltip opens after 500 ms. Arrowed tooltips keep the requested side and clamp inside the viewport; Escape closes them while focus is on the trigger or inside the tooltip, and pointer leave also closes them. The hover card keeps interactive content open while the pointer is inside."
             </text>
-            <view class="flex-row justify-center gap-3 items-center">
+            <view class="flex flex-row justify-center gap-3 items-center">
                 <Tooltip
                     label="Anchored below the trigger"
                     trigger_label="Show bottom tip"
@@ -103,14 +103,14 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                     <text>"Disabled trigger never opens."</text>
                 </Tooltip>
             </view>
-            <view class="flex-row items-center gap-3">
+            <view class="flex flex-row items-center gap-3">
                 <HoverCard
                     label="Account details"
                     trigger_label="Account"
                     controller={card}
                     trigger={move || view! { <text>"Account"</text> }}
                 >
-                    <view class="flex-col gap-2">
+                    <view class="flex flex-col gap-2">
                         <text class="text-sm font-semibold">"Ada Lovelace"</text>
                         <text class="text-xs text-muted">"Mathematician"</text>
                         <button
@@ -124,7 +124,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                     "The hover card stays open while the pointer is inside; Escape closes it when focus is in the trigger or card."
                 </text>
             </view>
-            <view class="flex-row gap-3 items-center">
+            <view class="flex flex-row gap-3 items-center">
                 <button
                     class="bg-control rounded-md px-3 py-1"
                     label="Open dialog"
@@ -134,7 +134,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                     "The disabled trigger never opens a tooltip."
                 </text>
             </view>
-            <view class="flex-col gap-2 p-4 bg-control rounded-md" style:height={once(px(240.0))}>
+            <view class="flex flex-col gap-2 p-4 bg-control rounded-md" style:height={once(px(240.0))}>
                 <text class="text-sm text-muted">"Page content stays painted under the overlay layer."</text>
                 <text class="text-sm">"Use the buttons above to open the dialog."</text>
                 <text class="text-xs text-muted">{move || format!("Last overlay action: {}", last.get())}</text>
@@ -147,7 +147,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                 <text class="text-sm text-muted">
                     "Choose an action; the dialog traps focus until it closes."
                 </text>
-                <view class="flex-row justify-between items-center gap-2">
+                <view class="flex flex-row justify-between items-center gap-2">
                     <button
                         class="bg-control rounded-md px-3 py-1"
                         label="Cancel rename"
@@ -156,7 +156,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                             last_rename.set(String::from("dialog cancelled"));
                         }}
                     >"Cancel"</button>
-                    <view class="flex-row gap-2">
+                    <view class="flex flex-row gap-2">
                         <button
                             class="bg-control rounded-md px-3 py-1"
                             label="Delete file"
