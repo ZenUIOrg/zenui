@@ -17,7 +17,7 @@ use zenui_presentation::{
     NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
 use zenui_style::ContainerType;
-use zenui_style::cascade::{ComputedStyle, Environment, MatchDepRecorder};
+use zenui_style::cascade::{CompiledSheet, ComputedStyle, Environment, MatchDepRecorder};
 
 use crate::SceneError;
 use crate::layout::geometry::Viewport;
@@ -45,18 +45,20 @@ struct VerifiedCondition {
     dep_recorder: Option<MatchDepRecorder>,
 }
 
-/// 快照里是否有 container 尺寸条件；没有时场景跳过整个第二次布局。
+/// 快照里是否有 container 尺寸条件（静态快速检测，用于决定是否进入第二次布局阶段）。
 pub(super) fn has_container_conditions(snapshot: &PresentationSnapshot) -> bool {
-    snapshot.elements().any(element_has_container_condition)
+    snapshot.elements().any(|element| {
+        element_has_legacy_container_condition(element)
+            || element.style_set().has_container_queries()
+    })
 }
 
-/// 单个元素是否声明了 container 尺寸条件（旧 `Condition` 或新级联 `@container` 规则）。
-pub(super) fn element_has_container_condition(element: &SnapshotElement) -> bool {
+/// 单个元素是否声明了旧 `StyleList` 路径的 container 尺寸条件。
+fn element_has_legacy_container_condition(element: &SnapshotElement) -> bool {
     element
         .styles()
         .iter()
         .any(|declaration| declaration.condition().is_container_size())
-        || element.style_set().has_container_queries()
 }
 
 /// 解析一个元素的尺寸环境：当前视口 + 最近合格容器的测量。
@@ -108,45 +110,46 @@ fn element_id(meta: &NodeMeta) -> Option<NodeId> {
 }
 
 impl RetainedLayout {
-    /// 祖先传播的后代工具类表是否存在真实命中当前元素的 `@container` 规则。
-    fn ancestor_matches_descendant_container_query(
-        &self,
-        key: PresentationKey,
-        cascade_env: &Environment,
-    ) -> bool {
-        if !self.cascade.is_active() {
-            return false;
-        }
-        let utils = self.cascade.ancestor_utilities(key);
-        if !utils.iter().any(|s| {
-            s.sheet()
-                .try_compiled_ref()
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.has_descendant_container_queries())
-        }) {
-            return false;
-        }
-        let Some(facts) = self.cascade.facts_for(key) else {
-            return false;
-        };
-        utils.iter().any(|s| {
-            s.sheet()
-                .try_compiled_ref()
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.matches_descendant_container_query(&facts, cascade_env))
-        })
-    }
-
-    /// 元素自身或从祖先传播的后代工具类表是否含实际作用于本元素的级联 `@container` 查询。
+    /// 元素自身样式表或从祖先传播的后代工具类表是否含实际命中当前元素的级联 `@container` 查询。
+    ///
+    /// 先以 O(1) 表级静态标记快速剪枝，再对候选元素单次取树内 `Facts`，复用与求值一致的
+    /// 非容器条件（`@media`/`@supports`/`@starting-style`）与真实选择器匹配路径。
     fn element_has_cascade_container_query(
         &self,
         element: &SnapshotElement,
         cascade_env: &Environment,
     ) -> bool {
-        element.style_set().has_container_queries()
-            || self.ancestor_matches_descendant_container_query(element.key(), cascade_env)
+        let own_has_cq = element.style_set().has_container_queries();
+        let utils = if self.cascade.is_active() {
+            self.cascade.ancestor_utilities(element.key())
+        } else {
+            &[]
+        };
+        let ancestor_has_cq = utils.iter().any(|s| {
+            s.sheet()
+                .try_compiled_ref()
+                .ok()
+                .flatten()
+                .is_some_and(CompiledSheet::has_descendant_container_queries)
+        });
+        if !own_has_cq && !ancestor_has_cq {
+            return false;
+        }
+        let Some(facts) = self.cascade.facts_for(element.key()) else {
+            return own_has_cq;
+        };
+        (own_has_cq
+            && element
+                .style_set()
+                .matches_container_query(&facts, cascade_env))
+            || (ancestor_has_cq
+                && utils.iter().any(|s| {
+                    s.sheet()
+                        .try_compiled_ref()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.matches_descendant_container_query(&facts, cascade_env))
+                }))
     }
 
     /// 元素自身声明或经祖先工具类传播是否受 container 尺寸条件影响。
@@ -155,7 +158,7 @@ impl RetainedLayout {
         element: &SnapshotElement,
         cascade_env: &Environment,
     ) -> bool {
-        element_has_container_condition(element)
+        element_has_legacy_container_condition(element)
             || self.element_has_cascade_container_query(element, cascade_env)
     }
 

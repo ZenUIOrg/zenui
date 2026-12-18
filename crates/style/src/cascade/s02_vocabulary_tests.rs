@@ -872,3 +872,290 @@ fn s02_r3_ancestor_utility_rule_isolation_and_non_container_condition_gate() {
     .expect("host_ctx");
     assert!(!host_ctx.targets_descendants());
 }
+
+#[test]
+fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
+    use std::sync::Arc;
+
+    use super::{
+        Compose, ComposeInput, ElementTree, Facts, FixedPx, Inherited, LengthPercentage, NodeFacts,
+        PseudoStateFlags, Resolve, ResolveInput, Sheet, SizeValue, ThemeGeneration,
+    };
+
+    let full_env = Environment {
+        capability: CapabilityMatrix::FULL_CASCADE,
+        ..Environment::new()
+    };
+
+    // 1. FULL_CASCADE single-branch mixed `:is(#hero, .host > text):hover` (and CSS nesting
+    //    `#hero, .host > text { &:hover { width: 50px; } }`) under `ancestor_utilities`:
+    //    - must NOT leak onto descendant `<view id="hero">:hover`;
+    //    - MUST match descendant `<text>:hover` under `.host` AND preserve `:is(#hero, ...)` specificity (1,1,0)
+    //      so it beats a competing `.host > text:hover { width: 12px; }` (0,2,1) rule!
+    let nested_mixed = CompiledSheet::parse_css(
+        "@container (width >= 200px) { \
+             #hero, .host > text { &:hover { width: 50px; } } \
+             .host > text:hover { width: 12px; } \
+         }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parse nested mixed");
+    assert!(nested_mixed.targets_descendants());
+    assert!(nested_mixed.has_descendant_container_queries());
+
+    let mut tree = ElementTree::new();
+    let container = tree
+        .add_node(
+            None,
+            NodeFacts::new("view").with_container(
+                super::ContainerTypeFact::InlineSize,
+                Vec::new(),
+                Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200))),
+            ),
+        )
+        .expect("container");
+    let host = tree
+        .add_node(
+            Some(container),
+            NodeFacts::new("view")
+                .with_class("host")
+                .with_id("hero")
+                .with_states(PseudoStateFlags::HOVER),
+        )
+        .expect("host");
+    let child_hero_view = tree
+        .add_node(
+            Some(host),
+            NodeFacts::new("view")
+                .with_id("hero")
+                .with_states(PseudoStateFlags::HOVER),
+        )
+        .expect("child_hero_view");
+    let child_text = tree
+        .add_node(
+            Some(host),
+            NodeFacts::new("text").with_states(PseudoStateFlags::HOVER),
+        )
+        .expect("child_text");
+    let tree = Arc::new(tree);
+
+    let hero_view_facts = Facts::in_tree(Arc::clone(&tree), child_hero_view);
+    let text_facts = Facts::in_tree(Arc::clone(&tree), child_text);
+    assert!(
+        !nested_mixed.matches_descendant_container_query(&hero_view_facts, &full_env),
+        "inner non-descendant `#hero` branch inside `:is(#hero, .host > text):hover` must not match descendant view"
+    );
+    assert!(
+        nested_mixed.matches_descendant_container_query(&text_facts, &full_env),
+        "inner descendant `.host > text` branch must match descendant text"
+    );
+
+    let nested_sheet = Sheet::try_intern_compiled(nested_mixed).expect("intern nested");
+    let host_set = Compose::run(ComposeInput::new().with_caller(nested_sheet)).expect("compose");
+    let ancestor_utils = host_set.descendant_utility_sheets();
+    assert_eq!(ancestor_utils.len(), 1);
+
+    let view_deps = super::StyleSet::EMPTY
+        .try_effective_deps_for_tree_node_with_ancestors(&ancestor_utils, &tree, child_hero_view)
+        .expect("hero view deps");
+    assert!(!view_deps.has_container_queries);
+    assert!(!view_deps.self_states.contains(PseudoStateFlags::HOVER));
+
+    let view_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &hero_view_facts,
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&ancestor_utils),
+    )
+    .expect("resolve hero view");
+    assert_eq!(
+        view_out.style.layout.width,
+        SizeValue::Auto,
+        "non-descendant `#hero` inner branch must not leak width onto descendant view"
+    );
+
+    let text_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &text_facts,
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&ancestor_utils),
+    )
+    .expect("resolve text");
+    assert_eq!(
+        text_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(50))),
+        "pruned `:is(#hero, .host > text):hover` must keep original (1,1,0) specificity and beat `.host > text:hover` (0,2,1)"
+    );
+
+    // 2. `:nth-child(2n of view, .host > text)` must preserve 2n sibling counting across BOTH `view`
+    //    and `.host > text` siblings while refusing to leak onto `view` via `ancestor_utilities`.
+    let nth_sheet_compiled = CompiledSheet::parse_css(
+        ":nth-child(2n of view, .host > text) { width: 64px; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("parse nth-child of");
+    assert!(nth_sheet_compiled.targets_descendants());
+    let nth_sheet = Sheet::try_intern_compiled(nth_sheet_compiled).expect("intern nth");
+    let nth_host_set = Compose::run(ComposeInput::new().with_caller(nth_sheet)).expect("compose");
+    let nth_ancestors = nth_host_set.descendant_utility_sheets();
+
+    let mut tree_nth = ElementTree::new();
+    let h_nth = tree_nth
+        .add_node(None, NodeFacts::new("view").with_class("host"))
+        .expect("h_nth");
+    // Child 1 is `<view>` (1st matching `view, .host > text`), Child 2 is `<text>` (2nd -> 2n!).
+    // Child 3 is `<view>` (3rd), Child 4 is `<view>` (4th -> 2n, but NOT descendant branch!).
+    let _c1_view = tree_nth
+        .add_node(Some(h_nth), NodeFacts::new("view"))
+        .expect("c1");
+    let c2_text = tree_nth
+        .add_node(Some(h_nth), NodeFacts::new("text"))
+        .expect("c2");
+    let _c3_view = tree_nth
+        .add_node(Some(h_nth), NodeFacts::new("view"))
+        .expect("c3");
+    let c4_view = tree_nth
+        .add_node(Some(h_nth), NodeFacts::new("view"))
+        .expect("c4");
+    let tree_nth = Arc::new(tree_nth);
+
+    let c2_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree_nth), c2_text),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&nth_ancestors),
+    )
+    .expect("resolve c2");
+    assert_eq!(
+        c2_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(64))),
+        "2nd matching sibling `<text>` (after 1st `<view>`) must still count as 2n"
+    );
+    let c4_out = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree_nth), c4_view),
+            &Inherited::root(&full_env),
+            &full_env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&nth_ancestors),
+    )
+    .expect("resolve c4");
+    assert_eq!(
+        c4_out.style.layout.width,
+        SizeValue::Auto,
+        "4th sibling `<view>` must NOT match via ancestor_utilities even though it is 2n"
+    );
+
+    // 3. Labeled `:is(.a, .cls) > view` prunes `.a` and falls back to structural deps cleanly.
+    let mut b_lbl = super::SheetBuilder::for_lowered_rules_with_matrix(CapabilityMatrix::CURRENT);
+    b_lbl
+        .push_lowered_rule(
+            0,
+            ":is(.a, .cls) > view",
+            &[],
+            &[("width".to_owned(), "30px".to_owned(), false)],
+            Some("cls"),
+        )
+        .expect("push labeled mixed");
+    let lbl_compiled = b_lbl.build();
+    assert!(lbl_compiled.targets_descendants());
+    let lbl_sheet = Sheet::try_intern_compiled(lbl_compiled).expect("intern lbl");
+    let lbl_set = Compose::run(ComposeInput::new().with_caller(lbl_sheet)).expect("compose lbl");
+    let lbl_ancestors = lbl_set.descendant_utility_sheets();
+
+    let mut tree_lbl = ElementTree::new();
+    let parent_a = tree_lbl
+        .add_node(None, NodeFacts::new("view").with_class("a"))
+        .expect("parent_a");
+    let child_under_a = tree_lbl
+        .add_node(Some(parent_a), NodeFacts::new("view"))
+        .expect("child_under_a");
+    let parent_cls = tree_lbl
+        .add_node(None, NodeFacts::new("view").with_class("cls"))
+        .expect("parent_cls");
+    let child_under_cls = tree_lbl
+        .add_node(Some(parent_cls), NodeFacts::new("view"))
+        .expect("child_under_cls");
+    let tree_lbl = Arc::new(tree_lbl);
+
+    let deps_lbl = super::StyleSet::EMPTY
+        .try_effective_deps_for_tree_node_with_ancestors(&lbl_ancestors, &tree_lbl, child_under_cls)
+        .expect("lbl deps");
+    assert!(
+        deps_lbl.has_structural_selectors,
+        "pruned compound missing from original lookup must fall back to structural deps"
+    );
+    let env_cur = Environment::new();
+    let out_a = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree_lbl), child_under_a),
+            &Inherited::root(&env_cur),
+            &env_cur,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&lbl_ancestors),
+    )
+    .expect("resolve under a");
+    assert_eq!(out_a.style.layout.width, SizeValue::Auto);
+    let out_cls = Resolve::run_with_written(
+        ResolveInput::new(
+            super::StyleSet::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree_lbl), child_under_cls),
+            &Inherited::root(&env_cur),
+            &env_cur,
+            ThemeGeneration::INITIAL,
+        )
+        .with_ancestor_utilities(&lbl_ancestors),
+    )
+    .expect("resolve under cls");
+    assert_eq!(
+        out_cls.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(30)))
+    );
+
+    // 4. Own-sheet `CompiledSheet::matches_container_query` & `StyleSet::matches_container_query`
+    //    gate on outer `@media` and real selector match (and fail-closed on broken scope_css).
+    let own_cq_compiled = CompiledSheet::parse_css(
+        "@media (width >= 640px) { @container (width >= 200px) { .card { width: 50px; } } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("own cq");
+    let own_cq_sheet = Sheet::try_intern_compiled(own_cq_compiled).expect("intern own cq");
+    let own_cq_set =
+        Compose::run(ComposeInput::new().with_caller(own_cq_sheet)).expect("compose own cq");
+
+    let mut tree_own = ElementTree::new();
+    let plain_node = tree_own
+        .add_node(None, NodeFacts::new("view"))
+        .expect("plain");
+    let card_node = tree_own
+        .add_node(None, NodeFacts::new("view").with_class("card"))
+        .expect("card");
+    let tree_own = Arc::new(tree_own);
+    let plain_facts = Facts::in_tree(Arc::clone(&tree_own), plain_node);
+    let card_facts = Facts::in_tree(Arc::clone(&tree_own), card_node);
+
+    let mut narrow_env = Environment::new();
+    narrow_env.viewport_width = FixedPx::from_px_i32(400);
+    let mut wide_env = Environment::new();
+    wide_env.viewport_width = FixedPx::from_px_i32(800);
+
+    assert!(!own_cq_set.matches_container_query(&card_facts, &narrow_env));
+    assert!(!own_cq_set.matches_container_query(&plain_facts, &wide_env));
+    assert!(own_cq_set.matches_container_query(&card_facts, &wide_env));
+}

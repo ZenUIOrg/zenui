@@ -2194,7 +2194,7 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
     assert_eq!(scene.node(n(4)).unwrap().rect().width, 0.0);
     assert_eq!(scene.node(n(2)).unwrap().rect().width, 50.0);
 
-    // 2. Same comma-separated rule with a matching descendant `<text>` inside `<overlay>` (under `.host`)
+    // 2. Same comma-separated rule with a matching descendant `<text>` inside `<overlay>` (matched by `view text`)
     //    MUST reject with UnsupportedSizeCondition.
     let comma_desc = zenui_style::cascade::CompiledSheet::parse_css(
         "@container (width >= 200px) { view, view text { width: 50px; } }",
@@ -2305,5 +2305,175 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
     assert!(
         abs_pos < flow_pos,
         "pinned Abs at slot 1 must paint before Flow(order: 1) reordered past Text(order: 0) to slot 2 (got abs={abs_pos}, flow={flow_pos})"
+    );
+}
+
+#[test]
+fn s02_nb_own_sheet_container_query_gates_media_selector_and_hover_incrementally() {
+    // 1. Own-sheet `sm:@md:w-10` inside `<overlay>`: inactive `sm:` (400px < 640px) must NOT
+    //    falsely reject `<overlay>`; active `sm:` (800px >= 640px) MUST reject with UnsupportedSizeCondition.
+    let mut rt_ov = Runtime::new();
+    rt_ov
+        .mount(|| {
+            view! {
+                <view class="@container" style="width: 500px">
+                    <overlay open={true} anchor-x={10} anchor-y={10}>
+                        <view class="sm:@md:w-10" style="width: 20px; height: 20px" />
+                    </overlay>
+                </view>
+            }
+        })
+        .expect("mount own media+cq overlay");
+    let snap_ov = rt_ov.presentation().expect("snap_ov");
+    Scene::build(&snap_ov, vp(400.0, 300.0))
+        .expect("inactive own sm: gate must not falsely reject overlay under sm:@md:w-10");
+    let err_ov = Scene::build(&snap_ov, vp(800.0, 300.0))
+        .expect_err("active own sm: gate must reject overlay under sm:@md:w-10");
+    assert!(matches!(
+        err_ov,
+        SceneError::UnsupportedSizeCondition { .. }
+    ));
+
+    // 2. Own-sheet `sm:@md:w-10` outside `<overlay>`: zero spurious Pass 1/2 refresh when `sm:` is inactive,
+    //    and applies `w-10` (40px) when `sm:` becomes active.
+    let mut rt_page = Runtime::new();
+    rt_page
+        .mount(|| {
+            view! {
+                <view class="@container" style="width: 500px">
+                    <view aria:label="Target" class="sm:@md:w-10" style="height: 20px" />
+                </view>
+            }
+        })
+        .expect("mount own media+cq page");
+    let snap_page = rt_page.presentation().expect("snap_page");
+    let target_id = snap_page.find_label("Target").unwrap().id();
+    let narrow_scene = Scene::build(&snap_page, vp(400.0, 300.0)).expect("narrow scene");
+    assert_eq!(
+        narrow_scene.node(target_id).unwrap().rect().width,
+        500.0,
+        "inactive sm:@md:w-10 must leave block child at full container width"
+    );
+    assert_eq!(
+        narrow_scene.layout_stats().styles_resolved(),
+        2,
+        "inactive sm:@md:w-10 must skip Pass 1/2 container refresh (only Pass 0 for 2 nodes)"
+    );
+    let wide_scene = Scene::build(&snap_page, vp(800.0, 300.0)).expect("wide scene");
+    assert_eq!(
+        wide_scene.node(target_id).unwrap().rect().width,
+        40.0,
+        "active sm:@md:w-10 must resolve w-10 (40px) on second pass"
+    );
+    assert_eq!(
+        wide_scene.layout_stats().styles_resolved(),
+        4,
+        "active sm:@md:w-10 must run Pass 0 (2) + Pass 1 refresh (1) + Pass 2 verify (1)"
+    );
+
+    // 3. Own scoped `css!` with `@container (width >= 200px) { .card { width: 50px; } }` inside `<overlay>`:
+    //    non-matching `<view>` succeeds, while matching `<view class="card">` rejects.
+    #[component]
+    fn OverlayScopedPlain() -> MountResult<MountPlan> {
+        css! {
+            @container (width >= 200px) {
+                .card { width: 50px; }
+            }
+        }
+        view! {
+            <view class="@container" style="width: 500px">
+                <overlay open={true} anchor-x={10} anchor-y={10}>
+                    <view style="width: 20px; height: 20px" />
+                </overlay>
+            </view>
+        }
+    }
+    #[component]
+    fn OverlayScopedCard() -> MountResult<MountPlan> {
+        css! {
+            @container (width >= 200px) {
+                .card { width: 50px; }
+            }
+        }
+        view! {
+            <view class="@container" style="width: 500px">
+                <overlay open={true} anchor-x={10} anchor-y={10}>
+                    <view class="card" style="width: 20px; height: 20px" />
+                </overlay>
+            </view>
+        }
+    }
+    let mut rt_plain = Runtime::new();
+    rt_plain
+        .mount(|| view! { <OverlayScopedPlain /> })
+        .expect("mount scoped plain");
+    Scene::build(&rt_plain.presentation().unwrap(), vp(400.0, 300.0))
+        .expect("unmatched `.card` @container rule in overlay child's own css! must not reject");
+    let mut rt_card = Runtime::new();
+    rt_card
+        .mount(|| view! { <OverlayScopedCard /> })
+        .expect("mount scoped card");
+    let err_card = Scene::build(&rt_card.presentation().unwrap(), vp(400.0, 300.0))
+        .expect_err("matched `.card` @container rule in overlay child's own css! must reject");
+    assert!(matches!(
+        err_card,
+        SceneError::UnsupportedSizeCondition { .. }
+    ));
+
+    // 4. Incremental hover toggle on own `hover:@md:w-10` inside `@container` (500px):
+    //    not hovered -> 500px, hovered -> 40px, unhovered -> 500px (zero full rebuilds).
+    let mut rt_hov = Runtime::new();
+    rt_hov
+        .mount(|| {
+            view! {
+                <view class="@container" style="width: 500px">
+                    <view aria:label="HovBox" class="hover:@md:w-10" style="height: 20px" />
+                </view>
+            }
+        })
+        .expect("mount hover cq");
+    let snap_hov = rt_hov.presentation().expect("snap_hov");
+    let hov_id = snap_hov.find_label("HovBox").unwrap().id();
+    let mut cache = SceneCache::new();
+    let s1 = Scene::build_cached(
+        &snap_hov,
+        vp(500.0, 300.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s1");
+    assert_eq!(s1.node(hov_id).unwrap().rect().width, 500.0);
+
+    let hover_paths = InteractionPaths::new(vec![hov_id], Vec::new(), Vec::new(), 1);
+    let s2 = Scene::build_cached(
+        &snap_hov,
+        vp(500.0, 300.0),
+        &SceneEnv::default(),
+        &hover_paths,
+        &mut cache,
+    )
+    .expect("s2");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s2.node(hov_id).unwrap().rect().width,
+        40.0,
+        "hovering hover:@md:w-10 must resolve w-10 against cached 500px container measure"
+    );
+
+    let unhover_paths = InteractionPaths::default().with_generation(2);
+    let s3 = Scene::build_cached(
+        &snap_hov,
+        vp(500.0, 300.0),
+        &SceneEnv::default(),
+        &unhover_paths,
+        &mut cache,
+    )
+    .expect("s3");
+    assert_eq!(s3.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s3.node(hov_id).unwrap().rect().width,
+        500.0,
+        "unhovering hover:@md:w-10 must restore 500px width"
     );
 }

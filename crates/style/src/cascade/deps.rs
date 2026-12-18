@@ -254,15 +254,13 @@ impl RuleRelationPlan {
         self.compound_lookup.get(&canonical).copied()
     }
 
-    /// 针对具体节点的静态事实重跑统一分析器，将本规则对该节点的精确有效依赖合并入 `out`；
-    /// 传入 `branch_filter` 时仅分析对应掩码为 `true` 的顶层逗号分支。
+    /// 针对具体节点的静态事实重跑统一分析器，将本规则对该节点的精确有效依赖合并入 `out`。
     pub(crate) fn collect_effective_deps_for_node(
         &self,
         selector: &SelectorList,
         conditions: &[std::sync::Arc<RuleCondition>],
         node: &NodeFacts,
         class_index: Option<&ClassIndex>,
-        branch_filter: Option<&[bool]>,
         out: &mut RelationDeps,
     ) {
         let mut sink = QueryDepsSink {
@@ -274,7 +272,6 @@ impl RuleRelationPlan {
             conditions,
             false,
             Some((node, class_index)),
-            branch_filter,
             &mut sink,
         );
     }
@@ -349,6 +346,9 @@ impl DepsSink for QueryDepsSink<'_> {
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector) {
         if let Some(&cid) = self.lookup.get(&canonical) {
             self.out.insert_axis(axis, cid);
+        } else {
+            // 剪枝后的复合选择器未在原计划中驻留时回退到结构依赖，与 matcher 的结构匹配回退对齐。
+            self.out.has_structural_selectors = true;
         }
     }
 }
@@ -370,7 +370,6 @@ pub(crate) fn prepare_rule_relation_plan(
         selector,
         conditions,
         match_subject_directly,
-        None,
         None,
         &mut sink,
     );
@@ -449,7 +448,6 @@ fn analyze_selector_list_core(
     conditions: &[std::sync::Arc<RuleCondition>],
     match_subject_directly: bool,
     filter_node: Option<(&NodeFacts, Option<&ClassIndex>)>,
-    branch_filter: Option<&[bool]>,
     sink: &mut impl DepsSink,
 ) {
     let has_container_queries = conditions
@@ -472,12 +470,7 @@ fn analyze_selector_list_core(
     }
     let mut any_branch_matched = false;
     let mut stack: Vec<WorkItem<'_>> = Vec::with_capacity(selector.selectors.len() * 2);
-    for (idx, complex) in selector.selectors.iter().enumerate().rev() {
-        if let Some(mask) = branch_filter
-            && !mask.get(idx).copied().unwrap_or(false)
-        {
-            continue;
-        }
+    for complex in selector.selectors.iter().rev() {
         stack.push(WorkItem::Complex(complex, AnalyzeMode::Subject));
     }
 

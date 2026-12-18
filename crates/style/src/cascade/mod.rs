@@ -75,6 +75,7 @@ mod resolve_slot;
 mod resolve_theme;
 mod resolve_var;
 pub mod sheet;
+mod sheet_descendant;
 mod sheet_intern;
 mod shorthand;
 mod shorthand_bg_font;
@@ -785,6 +786,43 @@ impl StyleSet {
     /// 由随后 `Resolve` 返回显式 [`ResolveError::SheetCompile`]）。
     pub fn has_container_queries(self) -> bool {
         self.try_has_container_queries().unwrap_or(true)
+    }
+
+    /// 以真实选择器匹配器与非容器外层条件（`@media`/`@supports`/`@starting-style`）判定样式集自身
+    /// 是否存在命中当前节点的 `@container` 规则，并显式暴露 `scope_css` 懒编译失败。
+    ///
+    /// # Errors
+    ///
+    /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
+    pub fn try_matches_container_query(
+        self,
+        facts: &Facts,
+        env: &Environment,
+    ) -> Result<bool, SheetParseError> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        self.with_parts(|parts| {
+            for sheet in parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+            {
+                if let Some(compiled) = sheet.sheet().try_compiled_ref()?
+                    && compiled.matches_container_query(facts, env)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// 样式集自身是否存在命中当前节点的 `@container` 规则（懒编译失败时保守返回 `true`，
+    /// 与 [`Self::has_container_queries`] 一致）。
+    pub fn matches_container_query(self, facts: &Facts, env: &Environment) -> bool {
+        self.try_matches_container_query(facts, env).unwrap_or(true)
     }
 
     /// 检查样式集是否声明了兄弟关系选择器（`+`/`~`/`peer-*`/`:has(+)`/`:has(~)`），
