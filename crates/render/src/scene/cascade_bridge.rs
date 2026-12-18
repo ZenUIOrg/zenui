@@ -131,27 +131,7 @@ pub(super) fn apply_cascade_overlay(
         element.inline_decls(),
         dep_recorder,
     )
-    .map_err(|err| match err {
-        ResolveError::MissingThemeToken { ref name } => {
-            if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
-                SceneError::MissingStyleToken {
-                    node: element.id(),
-                    token: zenui_style::token::TokenId::Color(token),
-                }
-            } else {
-                SceneError::Layout {
-                    message: format!("style cascade failed for node {:?}: {err}", element.id()),
-                }
-            }
-        }
-        ResolveError::UnknownFontFamily { family } => SceneError::UnknownFontFamily {
-            node: element.id(),
-            family,
-        },
-        other => SceneError::Layout {
-            message: format!("style cascade failed for node {:?}: {other}", element.id()),
-        },
-    })?;
+    .map_err(|err| map_resolve_error(element.id(), err))?;
 
     // 若高优先级级联声明（`utilities` / `inline` / `!important`）或 `revert`/`revert-layer`
     // 覆盖了某旧属性对应的全部物理长手，则落败旧声明的缺失主题令牌错误不再触发；否则原样报错。
@@ -223,8 +203,32 @@ pub(super) fn should_apply(
     out.written_utilities_or_above.contains(prop)
 }
 
+/// 将级联 [`ResolveError`] 统一映射为场景构建期 [`SceneError`]（源元素与伪元素共用）。
+pub(super) fn map_resolve_error(node: zenui_presentation::NodeId, err: ResolveError) -> SceneError {
+    match err {
+        ResolveError::MissingThemeToken { ref name } => {
+            if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
+                SceneError::MissingStyleToken {
+                    node,
+                    token: zenui_style::token::TokenId::Color(token),
+                }
+            } else {
+                SceneError::Layout {
+                    message: format!("style cascade failed for node {node:?}: {err}"),
+                }
+            }
+        }
+        ResolveError::UnknownFontFamily { family } => {
+            SceneError::UnknownFontFamily { node, family }
+        }
+        other => SceneError::Layout {
+            message: format!("style cascade failed for node {node:?}: {other}"),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn overlay_computed_style(
+pub(super) fn overlay_computed_style(
     out: &ResolveOutput,
     parent_dir: CascadeDirection,
     has_intrinsic_border: bool,
@@ -1123,7 +1127,7 @@ fn overlay_borders_and_paint(
     }
 }
 
-fn overlay_typography(
+pub(super) fn overlay_typography(
     out: &ResolveOutput,
     legacy_winners: LegacyWinners,
     resolved: &mut ResolvedStyle,

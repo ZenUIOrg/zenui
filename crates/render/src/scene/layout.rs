@@ -37,6 +37,7 @@ use super::motion::{Motion, PaintMatrix};
 use super::overlay::{
     AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
 };
+use super::pseudo::{effective_input_text_style, emit_pseudo_node};
 use super::retained::{RetainedLayout, count_nodes};
 use super::scroll::{
     ContainerPlan, DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan,
@@ -44,9 +45,11 @@ use super::scroll::{
 use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
 use super::style::{Intrinsic, ResolvedStyle, visual};
 use super::style_interp::taffy_direction;
-use super::style_interp::{paint_bounds, text_decorations, translated_rect, translated_runs};
+use super::style_interp::{
+    paint_bounds, placeholder_text_decorations, text_decorations, translated_rect, translated_runs,
+};
 use super::{
-    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, Scene,
+    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, PaintKey, Scene,
     SceneCache, SceneElement, SceneKey, SceneRowBand, TextRun, display_text, next_scene_id,
     value_index,
 };
@@ -172,6 +175,7 @@ fn emit(
         scroll_containers: Vec::new(),
         scrollbars: Vec::new(),
         elements: Vec::new(),
+        pseudo_elements: Vec::new(),
         visible: Vec::new(),
         paint: Vec::new(),
         row_bands: Vec::new(),
@@ -448,8 +452,30 @@ impl Emitter<'_> {
             .ok_or_else(|| SceneError::Layout {
                 message: String::from("a laid-out node has no retained metadata"),
             })?;
-        let Kind::Element(id) = meta.kind else {
-            return Ok(());
+        let id = match meta.kind {
+            Kind::Element(id) => id,
+            Kind::Pseudo(owner_id, slot) => {
+                return emit_pseudo_node(
+                    self.layout,
+                    self.motion,
+                    self.env,
+                    self.viewport,
+                    node,
+                    owner_id,
+                    slot,
+                    origin,
+                    content_origin,
+                    clip,
+                    paint_clip,
+                    inherited_disabled,
+                    ancestor,
+                    enter_opacity,
+                    shaper,
+                    scene,
+                    layer,
+                );
+            }
+            Kind::Text => return Ok(()),
         };
         // `display: none` 节点不参与布局、绘制、命中与辅助功能树，整棵子树直接跳过。
         if meta
@@ -652,6 +678,7 @@ impl Emitter<'_> {
             } else {
                 intersects(rect, clip)
             };
+        let mut is_placeholder_text = false;
         if intrinsic == Intrinsic::TextInput && input_visible {
             let (content, width) = content_box(content_rect, layout);
             // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
@@ -662,7 +689,10 @@ impl Emitter<'_> {
                 content.y - own_offset.y() as f32,
             );
             let display = display_text(element);
-            let shaped = shaper.shape(&display.text, width, resolved.text_style());
+            is_placeholder_text = display.placeholder;
+            let input_text_style =
+                effective_input_text_style(display.placeholder, resolved, paint_visuals.as_deref());
+            let shaped = shaper.shape(&display.text, width, input_text_style);
             let view = EditView {
                 element,
                 preedit: display.preedit,
@@ -672,9 +702,18 @@ impl Emitter<'_> {
                 origin: text_origin,
             };
             content_runs.extend(crate::text::runs(&view.shaped, view.origin));
-            content_decorations.extend(text_decorations(
-                resolved.text_style(),
+            let ph_override = display
+                .placeholder
+                .then(|| {
+                    paint_visuals
+                        .as_deref()
+                        .and_then(|v| v.placeholder_visual.as_ref())
+                })
+                .flatten();
+            content_decorations.extend(placeholder_text_decorations(
+                input_text_style,
                 paint_visuals.as_deref(),
+                ph_override,
                 &view.shaped,
                 view.origin,
             ));
@@ -794,9 +833,11 @@ impl Emitter<'_> {
             outline_extent,
             resolved.shadow(),
             paint_visuals.as_deref(),
+            is_placeholder_text,
         );
         let paint_bounds = world.map_rect(local_bounds);
         let paint = PaintElement {
+            paint_key: PaintKey::Node(id),
             id,
             rect: content_rect,
             bounds: local_bounds,
@@ -812,6 +853,7 @@ impl Emitter<'_> {
             disabled: element.disabled(),
             hovered,
             pointer_pressed,
+            is_placeholder_text,
             decorations: content_decorations,
             text: content_runs,
             caret,
@@ -1181,7 +1223,7 @@ impl Emitter<'_> {
                 && let Some(entry) = scene
                     .paint
                     .iter_mut()
-                    .find(|entry| entry.element.id == unit.id)
+                    .find(|entry| entry.key() == PaintKey::Node(unit.id))
             {
                 entry.element.window_frame_overlay = true;
             }

@@ -38,6 +38,10 @@ use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_th
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
 use super::motion::{CascadeTransform, SlideSide};
+use super::pseudo::{
+    PseudoNodeEntry, PseudoSlot, ResolvedPseudoBox, create_pseudo_taffy_node,
+    effective_input_text_style, merge_pseudo_paint_visuals, resolve_pseudo_elements,
+};
 use super::retained::NodeMeta;
 use super::style::{ElementState, Intrinsic, ResolvedStyle, SizeContext, resolve_style};
 use super::style_interp::physical_text_align;
@@ -84,6 +88,7 @@ pub(super) const OVERLAY_ATTRS: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Element(NodeId),
+    Pseudo(NodeId, PseudoSlot),
     Text,
 }
 
@@ -92,8 +97,8 @@ pub(super) struct ElementLayout {
     pub(super) intrinsic: Intrinsic,
     pub(super) style: Style,
     pub(super) resolved: ResolvedStyle,
-    /// `text-input` 的显示文本（value + preedit）；其他 intrinsic 为 `None`。
-    pub(super) display_text: Option<String>,
+    /// `text-input` 的显示文本与最终整形样式（含 `::placeholder` 覆写）；其他 intrinsic 为 `None`。
+    pub(super) display_text: Option<TextContext>,
     /// `icon` 已解析的字形；其他 intrinsic 或解析失败前为 `None`。
     pub(super) icon: Option<IconShape>,
     /// `image` 已解析的内容；其他 intrinsic 或解析失败前为 `None`。
@@ -114,6 +119,10 @@ pub(super) struct ElementLayout {
     pub(super) paint_visuals: Option<Arc<super::PaintVisuals>>,
     /// 元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
     pub(super) order: i32,
+    /// 已解析的 `::before` 合成盒（未生成时为 `None`）。
+    pub(super) pseudo_before: Option<ResolvedPseudoBox>,
+    /// 已解析的 `::after` 合成盒（未生成时为 `None`）。
+    pub(super) pseudo_after: Option<ResolvedPseudoBox>,
 }
 
 /// 解析一个元素。
@@ -131,7 +140,7 @@ pub(super) fn element_layout(
     cascade_env: &Environment,
     parent_computed: Option<&ComputedStyle>,
     calcs: &mut CalcArena,
-    dep_recorder: Option<&mut MatchDepRecorder>,
+    mut dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<ElementLayout, SceneError> {
     let intrinsic =
         Intrinsic::from_tag(element.tag()).ok_or_else(|| SceneError::UnsupportedTag {
@@ -250,7 +259,7 @@ pub(super) fn element_layout(
         &mut style,
         &mut resolved,
         &mut declared_cursor,
-        dep_recorder,
+        dep_recorder.as_deref_mut(),
     )?;
     // 逻辑文本对齐与方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
@@ -260,7 +269,7 @@ pub(super) fn element_layout(
         cascade_written,
         cascade_reverted,
         cascade_transform,
-        paint_visuals,
+        mut paint_visuals,
         order,
     ) = match cascade_overlay {
         Some(res) => (
@@ -279,6 +288,27 @@ pub(super) fn element_layout(
             None,
             0,
         ),
+    };
+    let (pseudo_before, pseudo_after) = if let Some((ref primary, ..)) = cascade_computed
+        && let Some(pseudos) = resolve_pseudo_elements(
+            cascade,
+            cascade_env,
+            element,
+            intrinsic,
+            primary,
+            resolved,
+            calcs,
+            dep_recorder,
+        )? {
+        merge_pseudo_paint_visuals(
+            &mut paint_visuals,
+            pseudos.placeholder,
+            pseudos.selection_bg,
+            pseudos.selection_fg,
+        );
+        (pseudos.before, pseudos.after)
+    } else {
+        (None, None)
     };
     // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
     // 显式高度与溢出声明仍由作者赢；仅统计当前激活且未被高优先级 `revert`/`revert-layer` 回退的
@@ -322,7 +352,12 @@ pub(super) fn element_layout(
         }
     });
     let cursor_control = Cursor::is_control(vocabulary_intrinsic, role);
-    let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).text);
+    let display_text = (intrinsic == Intrinsic::TextInput).then(|| {
+        let display = display_text(element);
+        let style =
+            effective_input_text_style(display.placeholder, resolved, paint_visuals.as_deref());
+        TextContext::new(display.text, style)
+    });
     let icon = (intrinsic == Intrinsic::Icon)
         .then(|| resolve_icon(element, env))
         .transpose()?;
@@ -372,6 +407,8 @@ pub(super) fn element_layout(
         cascade_transform,
         paint_visuals,
         order,
+        pseudo_before,
+        pseudo_after,
     })
 }
 
@@ -504,6 +541,8 @@ pub(super) struct Builder<'a> {
     pub(super) meta: HashMap<TaffyNodeId, NodeMeta>,
     /// 与页面根断开的 overlay 子树根；成员资格供层叠与发射查询。
     pub(super) overlays: Vec<OverlayRoot>,
+    /// 挂接在源元素 Taffy 节点下的 `::before` / `::after` 合成节点记录。
+    pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
 }
 
 /// 元素是否是 overlay intrinsic；调用方据此把子树从页面流中摘出。
@@ -554,6 +593,7 @@ impl<'a> Builder<'a> {
             nodes: HashMap::new(),
             meta: HashMap::new(),
             overlays: Vec::new(),
+            pseudo_nodes: HashMap::new(),
         }
     }
 
@@ -617,8 +657,9 @@ impl<'a> Builder<'a> {
         }
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {
-                let display = layout.display_text.clone().unwrap_or_default();
-                let context = TextContext::new(display, layout.resolved.text_style());
+                let context = layout.display_text.clone().unwrap_or_else(|| {
+                    TextContext::new(String::new(), layout.resolved.text_style())
+                });
                 self.tree
                     .new_leaf_with_context(layout.style.clone(), context)
                     .map_err(layout_error)?
@@ -631,13 +672,15 @@ impl<'a> Builder<'a> {
             | Intrinsic::Text
             | Intrinsic::View
             | Intrinsic::Form
-            | Intrinsic::Overlay => {
-                self.container(element, layout.style.clone(), layout.resolved)?
-            }
+            | Intrinsic::Overlay => self.container(
+                element,
+                layout.style.clone(),
+                layout.resolved,
+                layout.pseudo_before,
+                layout.pseudo_after,
+            )?,
         };
-        let text = layout
-            .display_text
-            .map(|display| TextContext::new(display, layout.resolved.text_style()));
+        let text = layout.display_text;
         if layout.order != 0 {
             self.tree
                 .set_order(node, layout.order)
@@ -675,9 +718,27 @@ impl<'a> Builder<'a> {
         element: &SnapshotElement,
         style: Style,
         resolved: ResolvedStyle,
+        pseudo_before: Option<ResolvedPseudoBox>,
+        pseudo_after: Option<ResolvedPseudoBox>,
     ) -> Result<TaffyNodeId, SceneError> {
         let parent_key = Some(element.key());
+        let viewport_size = SizeContext::viewport(self.viewport.width(), self.viewport.height());
         let mut children = Vec::new();
+        let before_entry = match pseudo_before {
+            Some(spec) => {
+                let entry = create_pseudo_taffy_node(
+                    &mut self.tree,
+                    &mut self.meta,
+                    element.id(),
+                    PseudoSlot::Before,
+                    spec,
+                    viewport_size,
+                )?;
+                children.push(entry.box_node);
+                Some(entry)
+            }
+            None => None,
+        };
         for (idx, child) in element.children().enumerate() {
             match child {
                 SnapshotNode::Element(element) if is_overlay_element(element) => {
@@ -700,9 +761,32 @@ impl<'a> Builder<'a> {
                 )?),
             }
         }
-        self.tree
+        let after_entry = match pseudo_after {
+            Some(spec) => {
+                let entry = create_pseudo_taffy_node(
+                    &mut self.tree,
+                    &mut self.meta,
+                    element.id(),
+                    PseudoSlot::After,
+                    spec,
+                    viewport_size,
+                )?;
+                children.push(entry.box_node);
+                Some(entry)
+            }
+            None => None,
+        };
+        let made = self
+            .tree
             .new_with_children(style, &children)
-            .map_err(layout_error)
+            .map_err(layout_error)?;
+        if let Some(entry) = before_entry {
+            self.pseudo_nodes.insert((made, PseudoSlot::Before), entry);
+        }
+        if let Some(entry) = after_entry {
+            self.pseudo_nodes.insert((made, PseudoSlot::After), entry);
+        }
+        Ok(made)
     }
 
     fn build_text(

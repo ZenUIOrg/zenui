@@ -772,10 +772,10 @@ impl Motion {
             for entry in scene
                 .paint_elements()
                 .iter()
-                .filter(|entry| is_within(scene, entry.id(), *root))
+                .filter(|entry| is_within(scene, entry.owner_id(), *root))
             {
                 entries.push(entry.clone());
-                slides.push(slide_offset(scene, &self.slide_offsets, entry.id()));
+                slides.push(slide_offset(scene, &self.slide_offsets, entry.owner_id()));
             }
             let slide = slides
                 .iter()

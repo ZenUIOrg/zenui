@@ -480,6 +480,7 @@ pub(super) fn paint_bounds(
     outline_extent: f32,
     shadow: Option<Shadow>,
     visuals: Option<&super::PaintVisuals>,
+    is_placeholder_text: bool,
 ) -> Rect {
     let mut left = rect.x;
     let mut top = rect.y;
@@ -511,8 +512,18 @@ pub(super) fn paint_bounds(
             text_bottom = text_bottom.max(g.bottom());
         }
     }
+    let active_text_shadows = visuals.and_then(|v| {
+        if is_placeholder_text
+            && let Some(ph) = v.placeholder_visual.as_ref()
+            && ph.text_shadows_explicit
+        {
+            ph.text_shadows.as_deref()
+        } else {
+            v.text_shadows.as_deref()
+        }
+    });
     if text_left < text_right
-        && let Some(text_shadows) = visuals.and_then(|v| v.text_shadows.as_deref())
+        && let Some(text_shadows) = active_text_shadows
     {
         for ts in text_shadows {
             let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
@@ -571,8 +582,30 @@ pub(super) fn text_decorations(
     shaped: &ShapedText,
     origin: Point,
 ) -> Vec<(DecorationKind, Rect)> {
-    let flags = visuals
-        .and_then(|v| v.text_decoration_line)
+    text_decorations_with_overrides(style, visuals, None, shaped, origin)
+}
+
+/// 占位符文本装饰线（优先应用 `::placeholder` 显式声明的装饰线掩码、粗细与下划线偏移）。
+pub(super) fn placeholder_text_decorations(
+    style: TextStyle,
+    visuals: Option<&super::PaintVisuals>,
+    placeholder: Option<&super::pseudo::PlaceholderVisual>,
+    shaped: &ShapedText,
+    origin: Point,
+) -> Vec<(DecorationKind, Rect)> {
+    text_decorations_with_overrides(style, visuals, placeholder, shaped, origin)
+}
+
+fn text_decorations_with_overrides(
+    style: TextStyle,
+    visuals: Option<&super::PaintVisuals>,
+    placeholder: Option<&super::pseudo::PlaceholderVisual>,
+    shaped: &ShapedText,
+    origin: Point,
+) -> Vec<(DecorationKind, Rect)> {
+    let flags = placeholder
+        .and_then(|ph| ph.text_decoration_line)
+        .or_else(|| visuals.and_then(|v| v.text_decoration_line))
         .unwrap_or(match style.decoration {
             TextDecoration::None => TextDecorationLineFlags::NONE,
             TextDecoration::Underline => TextDecorationLineFlags::UNDERLINE,
@@ -581,17 +614,24 @@ pub(super) fn text_decorations(
     if flags == TextDecorationLineFlags::NONE {
         return Vec::new();
     }
-    let thickness = match visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
-        v.text_decoration_thickness
-    }) {
+    let thickness = match placeholder
+        .and_then(|ph| ph.text_decoration_thickness)
+        .unwrap_or_else(|| {
+            visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
+                v.text_decoration_thickness
+            })
+        }) {
         LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
         LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(1.0),
     };
-    let underline_offset =
-        match visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset) {
-            LengthPercentageOrAuto::Auto => (style.size * 0.1).max(1.0),
-            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size),
-        };
+    let underline_offset = match placeholder
+        .and_then(|ph| ph.text_underline_offset)
+        .unwrap_or_else(|| {
+            visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+        }) {
+        LengthPercentageOrAuto::Auto => (style.size * 0.1).max(1.0),
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size),
+    };
     let mut out = Vec::new();
     for line in line_geometry(shaped.layout(), origin) {
         let width = line.right - line.left;

@@ -74,6 +74,12 @@ pub(crate) struct PaintVisuals {
     pub(crate) transform_origin: Option<(LengthPercentage, LengthPercentage)>,
     /// 变换参考盒（默认 `ViewBox`，对常规盒等同 `BorderBox`）。
     pub(crate) transform_box: TransformBoxVal,
+    /// `::placeholder` 伪元素在 `<text-input>` 占位态下的文本绘制覆写。
+    pub(crate) placeholder_visual: Option<super::pseudo::PlaceholderVisual>,
+    /// `::selection` 伪元素显式背景色（`None` 时沿用 `palette.selection`）。
+    pub(crate) selection_bg: Option<Color>,
+    /// `::selection` 伪元素显式文本前景色（`None` 时沿用正常文本色）。
+    pub(crate) selection_fg: Option<Color>,
 }
 
 impl Default for PaintVisuals {
@@ -105,6 +111,9 @@ impl Default for PaintVisuals {
             forced_color_adjust: ForcedColorAdjust::Auto,
             transform_origin: None,
             transform_box: TransformBoxVal::ViewBox,
+            placeholder_visual: None,
+            selection_bg: None,
+            selection_fg: None,
         }
     }
 }
@@ -141,6 +150,9 @@ impl PaintVisuals {
                 self.transform_box,
                 TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
             )
+            && self.placeholder_visual.is_none()
+            && self.selection_bg.is_none()
+            && self.selection_fg.is_none()
     }
 }
 

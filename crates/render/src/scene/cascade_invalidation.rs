@@ -33,7 +33,7 @@ use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 fn element_id(meta: &NodeMeta) -> Option<NodeId> {
     match meta.kind {
         Kind::Element(id) => Some(id),
-        Kind::Text => None,
+        Kind::Pseudo(_, _) | Kind::Text => None,
     }
 }
 
@@ -402,10 +402,7 @@ impl RetainedLayout {
             {
                 invalidate(&self.tree, self.root, parent, invalidated);
             }
-            let desired_text = fresh
-                .display_text
-                .map(|display| TextContext::new(display, fresh.resolved.text_style()));
-            if let Some(desired) = desired_text {
+            if let Some(desired) = fresh.display_text {
                 let current = self.tree.get_node_context(tnode);
                 let equal = current.is_some_and(|context| {
                     context.text == desired.text && context.style == desired.style
@@ -423,6 +420,14 @@ impl RetainedLayout {
             if text_style_changed {
                 self.refresh_text_children(element, fresh.resolved, invalidated)?;
             }
+            self.sync_pseudo_children(
+                tnode,
+                element.id(),
+                fresh.pseudo_before,
+                fresh.pseudo_after,
+                size,
+                invalidated,
+            )?;
             if let Some(meta) = self.meta.get_mut(&tnode) {
                 meta.style = Some(new_style);
                 meta.order = fresh.order;
@@ -589,10 +594,7 @@ impl RetainedLayout {
         {
             invalidate(&self.tree, self.root, parent, invalidated);
         }
-        let desired_text = fresh
-            .display_text
-            .map(|display| TextContext::new(display, fresh.resolved.text_style()));
-        if let Some(desired) = desired_text {
+        if let Some(desired) = fresh.display_text {
             let current = self.tree.get_node_context(node);
             let equal = current.is_some_and(|context| {
                 context.text == desired.text && context.style == desired.style
@@ -610,6 +612,14 @@ impl RetainedLayout {
         if text_style_changed || self.cascade.is_active() {
             self.refresh_text_children(element, fresh.resolved, invalidated)?;
         }
+        self.sync_pseudo_children(
+            node,
+            element.id(),
+            fresh.pseudo_before,
+            fresh.pseudo_after,
+            size,
+            invalidated,
+        )?;
         if let Some(meta) = self.meta.get_mut(&node) {
             meta.style = Some(new_style);
             meta.order = fresh.order;

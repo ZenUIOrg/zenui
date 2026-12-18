@@ -1,0 +1,1131 @@
+//! 伪元素盒（`::before` / `::after`）与伪元素文本覆写（`::placeholder` / `::selection`）。
+//!
+//! 职责边界：
+//! - `::before` 与 `::after` 作为源元素 Taffy 树内的合成子节点参与布局、绘制与
+//!   [`PaintCache`](crate::PaintCache) 增量 damage，但**绝不进入** [`Scene::elements`]、
+//!   指针命中测试或 UIA 辅助功能树；
+//! - `::placeholder` 与 `::selection` 作为稀疏字段挂在 [`PaintVisuals`] 上，驱动
+//!   `<text-input>` 占位符与文本选区高亮的整形和绘制；
+//! - 所有级联求值与属性叠加复用 `cascade_bridge::overlay_computed_style` 单源转换，
+//!   无影子样式表或分叉转换路径。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use taffy::NodeId as TaffyNodeId;
+use taffy::prelude::Style;
+use zenui_presentation::{NodeId, SnapshotElement};
+use zenui_style::Color;
+use zenui_style::cascade::{
+    CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment, Inherited,
+    LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask, Resolve,
+    ResolveInput, ResolveOutput, StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal,
+    TextShadowLayer, ThemeGeneration,
+};
+
+use crate::SceneError;
+use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
+use crate::layout::geometry::{Point, Rect, Viewport, intersects, viewport_intersects};
+use crate::layout::{container_style, layout_error, text_leaf_style};
+use crate::text::{TextContext, TextShaper, TextStyle};
+
+use super::build::Kind;
+use super::cascade_bridge::{map_resolve_error, overlay_computed_style, overlay_typography};
+use super::cascade_bridge_conv::overflow_to_taffy;
+use super::cascade_tree::RetainedCascadeTree;
+use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
+use super::interaction::SceneEnv;
+use super::motion::{CascadeTransform, Motion, PaintMatrix, SampledTransform};
+use super::paint_visuals::{PaintVisuals, compute_transform_origin};
+use super::retained::{NodeMeta, RetainedLayout, invalidate};
+use super::stacking::SceneLayer;
+use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
+use super::style_interp::{
+    paint_bounds, physical_text_align, taffy_direction, text_decorations, translated_runs,
+};
+use super::{DecorationKind, PaintElement, PaintEntry, Scene, TextRun, Visual};
+
+/// 生成盒伪元素槽位（`::before` / `::after`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PseudoSlot {
+    /// 源元素首个子节点之前生成的 `::before` 盒。
+    Before,
+    /// 源元素末个子节点之后生成的 `::after` 盒。
+    After,
+}
+
+impl PseudoSlot {
+    /// 映射到级联引擎的 [`CascadePseudoElement`]。
+    pub(super) const fn to_cascade(self) -> CascadePseudoElement {
+        match self {
+            Self::Before => CascadePseudoElement::Before,
+            Self::After => CascadePseudoElement::After,
+        }
+    }
+}
+
+/// 绘制记录的稳定增量身份：区分源元素与其 `::before`/`::after` 合成盒。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PaintKey {
+    /// 快照中的真实元素节点。
+    Node(NodeId),
+    /// 归属于指定源元素的 `::before` 或 `::after` 合成伪元素盒。
+    Pseudo(NodeId, PseudoSlot),
+}
+
+impl PaintKey {
+    /// 返回该绘制条目归属的真实元素 `NodeId`（供退出 overlay 子树判定等复用）。
+    pub(crate) const fn owner_id(self) -> NodeId {
+        match self {
+            Self::Node(id) | Self::Pseudo(id, _) => id,
+        }
+    }
+}
+
+/// 场景中的只读伪元素盒快照（`::before` / `::after`）。
+///
+/// 伪元素盒参与布局、绘制与增量 damage，但绝不进入 [`Scene::elements`]、
+/// 指针命中测试或 UIA 辅助功能树。
+#[derive(Clone, Debug)]
+pub struct PseudoSceneElement {
+    owner: NodeId,
+    slot: PseudoSlot,
+    rect: Rect,
+    clip: Rect,
+    content_rect: Rect,
+    paint_bounds: Rect,
+    resolved: ResolvedStyle,
+    layer: SceneLayer,
+    text: Vec<TextRun>,
+    text_content: String,
+}
+
+impl PseudoSceneElement {
+    /// 所属源元素的稳定 [`NodeId`]。
+    pub const fn owner(&self) -> NodeId {
+        self.owner
+    }
+
+    /// 伪元素槽位（[`PseudoSlot::Before`] 或 [`PseudoSlot::After`]）。
+    pub const fn slot(&self) -> PseudoSlot {
+        self.slot
+    }
+
+    /// 伪元素边框盒的绝对场景逻辑矩形。
+    pub const fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// 伪元素生效的裁剪矩形（场景坐标）。
+    pub const fn clip(&self) -> Rect {
+        self.clip
+    }
+
+    /// 未平移的内容坐标边框盒。
+    pub const fn content_rect(&self) -> Rect {
+        self.content_rect
+    }
+
+    /// 变换、阴影与外轮廓扩展后的保守绘制边界（场景坐标）。
+    pub const fn paint_bounds(&self) -> Rect {
+        self.paint_bounds
+    }
+
+    /// 伪元素解析后的绘制样式。
+    pub const fn resolved_style(&self) -> ResolvedStyle {
+        self.resolved
+    }
+
+    /// 伪元素所处的窗口层。
+    pub const fn layer(&self) -> SceneLayer {
+        self.layer
+    }
+
+    /// 伪元素生成的已整形字形 run（场景坐标）。
+    pub fn text(&self) -> &[TextRun] {
+        &self.text
+    }
+
+    /// 伪元素 `content` 求值后的文本内容。
+    pub fn text_content(&self) -> &str {
+        &self.text_content
+    }
+}
+
+/// `::placeholder` 伪元素在 `<text-input>` 显示占位符时的完整文本绘制覆写。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlaceholderVisual {
+    /// 显式 `::placeholder { color }`（`None` 时沿用控件文本色）。
+    pub(crate) color: Option<Color>,
+    /// `::placeholder { opacity }`（默认 `1.0`，绘制时乘以控件自身不透明度）。
+    pub(crate) opacity: f32,
+    /// 叠加 `::placeholder` 排版属性后的占位符整形样式。
+    pub(crate) text_style: TextStyle,
+    /// `::placeholder` 是否显式声明了 `text-shadow`。
+    pub(crate) text_shadows_explicit: bool,
+    /// `::placeholder` 显式声明的 `text-shadow` 列表。
+    pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
+    /// `::placeholder` 显式声明的装饰线掩码（`None` 时沿用源控件）。
+    pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
+    /// `::placeholder` 显式声明的装饰线颜色（`None` 时沿用占位符文本色）。
+    pub(crate) text_decoration_color: Option<Color>,
+    /// `::placeholder` 显式声明的装饰线样式（`None` 时沿用源控件）。
+    pub(crate) text_decoration_style: Option<TextDecorationStyleVal>,
+    /// `::placeholder` 显式声明的装饰线粗细（`None` 时沿用源控件）。
+    pub(crate) text_decoration_thickness: Option<LengthPercentageOrAuto>,
+    /// `::placeholder` 显式声明的下划线偏移（`None` 时沿用源控件）。
+    pub(crate) text_underline_offset: Option<LengthPercentageOrAuto>,
+}
+
+/// 已解析的单个 `::before` 或 `::after` 合成盒布局与绘制输入。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ResolvedPseudoBox {
+    pub(super) style: Style,
+    pub(super) order: i32,
+    pub(super) resolved: ResolvedStyle,
+    pub(super) cascade_transform: Option<CascadeTransform>,
+    pub(super) paint_visuals: Option<Arc<PaintVisuals>>,
+    pub(super) text: String,
+}
+
+/// 保留在 Taffy 树中的单个伪元素合成节点记录。
+#[derive(Clone, Debug)]
+pub(super) struct PseudoNodeEntry {
+    pub(super) box_node: TaffyNodeId,
+    pub(super) text_node: Option<TaffyNodeId>,
+    pub(super) text_content: String,
+}
+
+/// 元素级伪元素解析结果（生成盒 + `::placeholder` / `::selection` 覆写）。
+pub(super) struct ResolvedPseudos {
+    pub(super) before: Option<ResolvedPseudoBox>,
+    pub(super) after: Option<ResolvedPseudoBox>,
+    pub(super) placeholder: Option<PlaceholderVisual>,
+    pub(super) selection_bg: Option<Color>,
+    pub(super) selection_fg: Option<Color>,
+}
+
+/// 计算 `<text-input>` 当前显示文本应使用的 [`TextStyle`]（占位符激活时应用 `::placeholder` 排版覆写）。
+pub(super) fn effective_input_text_style(
+    is_placeholder: bool,
+    resolved: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+) -> TextStyle {
+    if is_placeholder && let Some(ph) = visuals.and_then(|v| v.placeholder_visual.as_ref()) {
+        return ph.text_style;
+    }
+    resolved.text_style()
+}
+
+/// 按元素有效 [`PseudoElementMask`] 解析 `::before`/`::after`/`::placeholder`/`::selection`。
+///
+/// 无任何伪元素规则命中掩码时 O(1) 短路返回，零额外 `Resolve` 调用与堆分配。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_pseudo_elements(
+    cascade: &RetainedCascadeTree,
+    cascade_env: &Environment,
+    element: &SnapshotElement,
+    intrinsic: Intrinsic,
+    primary_computed: &ComputedStyle,
+    owner_resolved: ResolvedStyle,
+    calcs: &mut CalcArena,
+    mut dep_recorder: Option<&mut MatchDepRecorder>,
+) -> Result<Option<ResolvedPseudos>, SceneError> {
+    let mask = cascade.pseudo_mask(element.key());
+    if mask.is_empty() {
+        return Ok(None);
+    }
+    let Some(base_facts) = cascade.facts_for(element.key()) else {
+        return Ok(None);
+    };
+    let inherited = Inherited::from_parent(primary_computed);
+    let ancestor_utils = cascade.ancestor_utilities(element.key());
+
+    let allow_boxes = !intrinsic.is_leaf();
+    let before = if allow_boxes && mask.contains(PseudoElementMask::BEFORE) {
+        resolve_generated_box(
+            element,
+            PseudoSlot::Before,
+            &base_facts,
+            &inherited,
+            primary_computed,
+            owner_resolved,
+            ancestor_utils,
+            cascade_env,
+            calcs,
+            dep_recorder.as_deref_mut(),
+        )?
+    } else {
+        None
+    };
+    let after = if allow_boxes && mask.contains(PseudoElementMask::AFTER) {
+        resolve_generated_box(
+            element,
+            PseudoSlot::After,
+            &base_facts,
+            &inherited,
+            primary_computed,
+            owner_resolved,
+            ancestor_utils,
+            cascade_env,
+            calcs,
+            dep_recorder.as_deref_mut(),
+        )?
+    } else {
+        None
+    };
+    let placeholder =
+        if intrinsic == Intrinsic::TextInput && mask.contains(PseudoElementMask::PLACEHOLDER) {
+            resolve_placeholder_visual(
+                element,
+                &base_facts,
+                &inherited,
+                primary_computed,
+                owner_resolved,
+                ancestor_utils,
+                cascade_env,
+                dep_recorder.as_deref_mut(),
+            )?
+        } else {
+            None
+        };
+    let (selection_bg, selection_fg) = if mask.contains(PseudoElementMask::SELECTION) {
+        resolve_selection_colors(
+            element,
+            &base_facts,
+            &inherited,
+            primary_computed,
+            ancestor_utils,
+            cascade_env,
+            dep_recorder,
+        )?
+    } else {
+        (None, None)
+    };
+
+    if before.is_none()
+        && after.is_none()
+        && placeholder.is_none()
+        && selection_bg.is_none()
+        && selection_fg.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedPseudos {
+        before,
+        after,
+        placeholder,
+        selection_bg,
+        selection_fg,
+    }))
+}
+
+/// 将 `::placeholder` 与 `::selection` 覆写并入稀疏 `Option<Arc<PaintVisuals>>`。
+pub(super) fn merge_pseudo_paint_visuals(
+    paint_visuals: &mut Option<Arc<PaintVisuals>>,
+    placeholder: Option<PlaceholderVisual>,
+    selection_bg: Option<Color>,
+    selection_fg: Option<Color>,
+) {
+    if placeholder.is_none() && selection_bg.is_none() && selection_fg.is_none() {
+        return;
+    }
+    let pv = paint_visuals.get_or_insert_with(|| Arc::new(PaintVisuals::default()));
+    let inner = Arc::make_mut(pv);
+    inner.placeholder_visual = placeholder;
+    inner.selection_bg = selection_bg;
+    inner.selection_fg = selection_fg;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pseudo_resolve(
+    element: &SnapshotElement,
+    pseudo: CascadePseudoElement,
+    base_facts: &zenui_style::cascade::Facts,
+    inherited: &Inherited,
+    primary_computed: &ComputedStyle,
+    ancestor_utils: &[zenui_style::cascade::SheetRef],
+    cascade_env: &Environment,
+    dep_recorder: Option<&mut MatchDepRecorder>,
+) -> Result<ResolveOutput, SceneError> {
+    let facts = base_facts.clone().with_pseudo_element(Some(pseudo));
+    let input = ResolveInput::new(
+        element.style_set(),
+        &facts,
+        inherited,
+        cascade_env,
+        ThemeGeneration::new(0),
+    )
+    .with_default_sheets(
+        Some(preflight_base_sheet()),
+        Some(intrinsic_components_sheet()),
+    )
+    .with_ancestor_utilities(ancestor_utils)
+    .with_parent_style(primary_computed);
+    // CSS 内联 `style="..."` 永不作用于伪元素，因此传入空内联声明切片。
+    Resolve::run_with_coexistence_and_deps(input, LegacyCoexistence::EMPTY, &[], dep_recorder)
+        .map_err(|err| map_resolve_error(element.id(), err))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_generated_box(
+    element: &SnapshotElement,
+    slot: PseudoSlot,
+    base_facts: &zenui_style::cascade::Facts,
+    inherited: &Inherited,
+    primary_computed: &ComputedStyle,
+    owner_resolved: ResolvedStyle,
+    ancestor_utils: &[zenui_style::cascade::SheetRef],
+    cascade_env: &Environment,
+    calcs: &mut CalcArena,
+    dep_recorder: Option<&mut MatchDepRecorder>,
+) -> Result<Option<ResolvedPseudoBox>, SceneError> {
+    let out = run_pseudo_resolve(
+        element,
+        slot.to_cascade(),
+        base_facts,
+        inherited,
+        primary_computed,
+        ancestor_utils,
+        cascade_env,
+        dep_recorder,
+    )?;
+    // CSS Generated Content：仅当 `content` 为文本值（含空串 `""`）且 `display != none` 时生成盒。
+    let ContentVal::Text(content_text) = &out.style.props.content_val else {
+        return Ok(None);
+    };
+    if out.style.layout.display == DisplayVal::None {
+        return Ok(None);
+    }
+
+    let mut style = container_style();
+    style.direction = taffy_direction(owner_resolved.direction());
+    let mut resolved = ResolvedStyle::initial();
+    resolved.direction = owner_resolved.direction();
+    resolved.visibility = owner_resolved.visibility;
+    resolved.text = owner_resolved.text;
+    resolved.text_color = owner_resolved.text_color;
+    let mut ignored_cursor = None;
+
+    let (cascade_transform, paint_visuals, order) = overlay_computed_style(
+        &out,
+        primary_computed.props.direction,
+        false,
+        None,
+        LegacyWinners::default(),
+        calcs,
+        &mut style,
+        &mut resolved,
+        &mut ignored_cursor,
+    );
+    resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
+    resolved.mirrored &= resolved.direction().is_rtl();
+    style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
+    style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
+    style.scrollbar_width = 0.0;
+
+    Ok(Some(ResolvedPseudoBox {
+        style,
+        order,
+        resolved,
+        cascade_transform,
+        paint_visuals,
+        text: content_text.to_string(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_placeholder_visual(
+    element: &SnapshotElement,
+    base_facts: &zenui_style::cascade::Facts,
+    inherited: &Inherited,
+    primary_computed: &ComputedStyle,
+    owner_resolved: ResolvedStyle,
+    ancestor_utils: &[zenui_style::cascade::SheetRef],
+    cascade_env: &Environment,
+    dep_recorder: Option<&mut MatchDepRecorder>,
+) -> Result<Option<PlaceholderVisual>, SceneError> {
+    let out = run_pseudo_resolve(
+        element,
+        CascadePseudoElement::Placeholder,
+        base_facts,
+        inherited,
+        primary_computed,
+        ancestor_utils,
+        cascade_env,
+        dep_recorder,
+    )?;
+    if out.written_explicit.is_empty() {
+        return Ok(None);
+    }
+    let exp = out.written_explicit;
+    let mut ph_resolved = owner_resolved;
+    // 只叠加 `::placeholder` 显式写入的排版属性，保留源控件上旧类或级联确立的字号/字重等基线。
+    let mut explicit_out = out.clone();
+    explicit_out.written = exp;
+    overlay_typography(&explicit_out, LegacyWinners::default(), &mut ph_resolved);
+    ph_resolved.text.align =
+        physical_text_align(ph_resolved.text.align, owner_resolved.direction());
+
+    let color = exp
+        .contains(StandardProperty::Color)
+        .then_some(Color::Literal(out.style.text.color.0));
+    let opacity = if exp.contains(StandardProperty::Opacity) {
+        out.style.paint.opacity.to_f32().clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow);
+    let text_shadows = if text_shadows_explicit {
+        out.style
+            .paint
+            .text_shadow
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+    } else {
+        None
+    };
+    let text_decoration_line = exp
+        .contains(StandardProperty::TextDecorationLine)
+        .then_some(out.style.text.text_decoration_line);
+    let text_decoration_color = exp
+        .contains(StandardProperty::TextDecorationColor)
+        .then_some(Color::Literal(out.style.text.text_decoration_color.0));
+    let text_decoration_style = exp
+        .contains(StandardProperty::TextDecorationStyle)
+        .then_some(out.style.text.text_decoration_style);
+    let text_decoration_thickness = exp
+        .contains(StandardProperty::TextDecorationThickness)
+        .then_some(out.style.text.text_decoration_thickness);
+    let text_underline_offset = exp
+        .contains(StandardProperty::TextUnderlineOffset)
+        .then_some(out.style.text.text_underline_offset);
+
+    if color.is_none()
+        && (opacity - 1.0).abs() < f32::EPSILON
+        && ph_resolved.text_style() == owner_resolved.text_style()
+        && !text_shadows_explicit
+        && text_decoration_line.is_none()
+        && text_decoration_color.is_none()
+        && text_decoration_style.is_none()
+        && text_decoration_thickness.is_none()
+        && text_underline_offset.is_none()
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(PlaceholderVisual {
+        color,
+        opacity,
+        text_style: ph_resolved.text_style(),
+        text_shadows_explicit,
+        text_shadows,
+        text_decoration_line,
+        text_decoration_color,
+        text_decoration_style,
+        text_decoration_thickness,
+        text_underline_offset,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_selection_colors(
+    element: &SnapshotElement,
+    base_facts: &zenui_style::cascade::Facts,
+    inherited: &Inherited,
+    primary_computed: &ComputedStyle,
+    ancestor_utils: &[zenui_style::cascade::SheetRef],
+    cascade_env: &Environment,
+    dep_recorder: Option<&mut MatchDepRecorder>,
+) -> Result<(Option<Color>, Option<Color>), SceneError> {
+    let out = run_pseudo_resolve(
+        element,
+        CascadePseudoElement::Selection,
+        base_facts,
+        inherited,
+        primary_computed,
+        ancestor_utils,
+        cascade_env,
+        dep_recorder,
+    )?;
+    if out.written_explicit.is_empty() {
+        return Ok((None, None));
+    }
+    let bg = out
+        .written_explicit
+        .contains(StandardProperty::BackgroundColor);
+    let fg = out.written_explicit.contains(StandardProperty::Color);
+    Ok((
+        bg.then_some(Color::Literal(out.style.paint.background_color.0)),
+        fg.then_some(Color::Literal(out.style.text.color.0)),
+    ))
+}
+
+/// 在 Taffy 树中新建一个 `::before` 或 `::after` 合成节点（含可选文本叶节点）。
+pub(super) fn create_pseudo_taffy_node(
+    tree: &mut CalcTaffyTree<TextContext>,
+    meta: &mut HashMap<TaffyNodeId, NodeMeta>,
+    owner_id: NodeId,
+    slot: PseudoSlot,
+    spec: ResolvedPseudoBox,
+    viewport_size: SizeContext,
+) -> Result<PseudoNodeEntry, SceneError> {
+    let text_node = if spec.text.is_empty() {
+        None
+    } else {
+        let context = TextContext::new(spec.text.clone(), spec.resolved.text_style());
+        let leaf = tree
+            .new_leaf_with_context(text_leaf_style(), context.clone())
+            .map_err(layout_error)?;
+        meta.insert(
+            leaf,
+            NodeMeta {
+                kind: Kind::Text,
+                intrinsic: None,
+                style: None,
+                order: 0,
+                text: Some(context),
+                resolved: None,
+                cascade_transform: None,
+                paint_visuals: None,
+                logical_parent: None,
+                child_index: 0,
+                icon: None,
+                image: None,
+                cursor: None,
+                cursor_control: false,
+                slide: None,
+                hit_transparent: false,
+                child_keys: Vec::new(),
+                size_context: viewport_size,
+            },
+        );
+        Some(leaf)
+    };
+    let box_node = match text_node {
+        Some(leaf) => tree
+            .new_with_children(spec.style.clone(), &[leaf])
+            .map_err(layout_error)?,
+        None => tree
+            .new_with_children(spec.style.clone(), &[])
+            .map_err(layout_error)?,
+    };
+    if spec.order != 0 {
+        tree.set_order(box_node, spec.order).map_err(layout_error)?;
+    }
+    meta.insert(
+        box_node,
+        NodeMeta {
+            kind: Kind::Pseudo(owner_id, slot),
+            intrinsic: None,
+            style: Some(spec.style),
+            order: spec.order,
+            text: None,
+            resolved: Some(spec.resolved),
+            cascade_transform: spec.cascade_transform,
+            paint_visuals: spec.paint_visuals,
+            logical_parent: None,
+            child_index: 0,
+            icon: None,
+            image: None,
+            cursor: None,
+            cursor_control: false,
+            slide: None,
+            hit_transparent: true,
+            child_keys: Vec::new(),
+            size_context: viewport_size,
+        },
+    );
+    Ok(PseudoNodeEntry {
+        box_node,
+        text_node,
+        text_content: spec.text,
+    })
+}
+
+impl RetainedLayout {
+    /// 读取指定源元素 Taffy 节点下挂接的伪元素盒节点（若存在）。
+    pub(super) fn pseudo_box_node(
+        &self,
+        owner_node: TaffyNodeId,
+        slot: PseudoSlot,
+    ) -> Option<TaffyNodeId> {
+        self.pseudo_nodes
+            .get(&(owner_node, slot))
+            .map(|entry| entry.box_node)
+    }
+
+    /// 源元素被 `delta.removed()` 删除时，同步清理其合成伪元素 Taffy 节点与元数据，杜绝泄露。
+    pub(super) fn remove_pseudo_nodes_for(
+        &mut self,
+        owner_node: TaffyNodeId,
+        removed_nodes: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        for slot in [PseudoSlot::Before, PseudoSlot::After] {
+            if let Some(entry) = self.pseudo_nodes.remove(&(owner_node, slot)) {
+                if let Some(leaf) = entry.text_node {
+                    removed_nodes.insert(leaf);
+                    self.meta.remove(&leaf);
+                    self.tree.remove(leaf).map_err(layout_error)?;
+                }
+                removed_nodes.insert(entry.box_node);
+                self.meta.remove(&entry.box_node);
+                self.tree.remove(entry.box_node).map_err(layout_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 增量同步单个源元素的 `::before` 与 `::after` 合成 Taffy 子节点。
+    ///
+    /// - 仅绘制属性变化时就地更新 `NodeMeta`，不弄脏 Taffy 几何；
+    /// - 伪元素出现/消失或样式/文本/排序变化时精确更新子节点顺序并标脏受影响节点。
+    pub(super) fn sync_pseudo_children(
+        &mut self,
+        owner_node: TaffyNodeId,
+        owner_id: NodeId,
+        fresh_before: Option<ResolvedPseudoBox>,
+        fresh_after: Option<ResolvedPseudoBox>,
+        viewport_size: SizeContext,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        let old_before = self.pseudo_box_node(owner_node, PseudoSlot::Before);
+        let old_after = self.pseudo_box_node(owner_node, PseudoSlot::After);
+        if old_before.is_none()
+            && old_after.is_none()
+            && fresh_before.is_none()
+            && fresh_after.is_none()
+        {
+            return Ok(());
+        }
+
+        let mut to_remove: Vec<PseudoNodeEntry> = Vec::new();
+        let new_before = self.reconcile_pseudo_slot(
+            owner_node,
+            owner_id,
+            PseudoSlot::Before,
+            fresh_before,
+            viewport_size,
+            invalidated,
+            &mut to_remove,
+        )?;
+        let new_after = self.reconcile_pseudo_slot(
+            owner_node,
+            owner_id,
+            PseudoSlot::After,
+            fresh_after,
+            viewport_size,
+            invalidated,
+            &mut to_remove,
+        )?;
+
+        if old_before != new_before || old_after != new_after {
+            let current = self.tree.children(owner_node).map_err(layout_error)?;
+            let mut next = Vec::with_capacity(current.len() + 2);
+            if let Some(before_node) = new_before {
+                next.push(before_node);
+            }
+            for child in current {
+                if Some(child) != old_before && Some(child) != old_after {
+                    next.push(child);
+                }
+            }
+            if let Some(after_node) = new_after {
+                next.push(after_node);
+            }
+            self.tree
+                .set_children(owner_node, &next)
+                .map_err(layout_error)?;
+            for entry in to_remove {
+                if let Some(leaf) = entry.text_node {
+                    self.meta.remove(&leaf);
+                    self.tree.remove(leaf).map_err(layout_error)?;
+                }
+                self.meta.remove(&entry.box_node);
+                self.tree.remove(entry.box_node).map_err(layout_error)?;
+            }
+            invalidate(&self.tree, self.root, owner_node, invalidated);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_pseudo_slot(
+        &mut self,
+        owner_node: TaffyNodeId,
+        owner_id: NodeId,
+        slot: PseudoSlot,
+        fresh: Option<ResolvedPseudoBox>,
+        viewport_size: SizeContext,
+        invalidated: &mut HashSet<TaffyNodeId>,
+        to_remove: &mut Vec<PseudoNodeEntry>,
+    ) -> Result<Option<TaffyNodeId>, SceneError> {
+        let key = (owner_node, slot);
+        match (self.pseudo_nodes.get(&key).cloned(), fresh) {
+            (None, None) => Ok(None),
+            (None, Some(spec)) => {
+                let entry = create_pseudo_taffy_node(
+                    &mut self.tree,
+                    &mut self.meta,
+                    owner_id,
+                    slot,
+                    spec,
+                    viewport_size,
+                )?;
+                let box_node = entry.box_node;
+                self.pseudo_nodes.insert(key, entry);
+                Ok(Some(box_node))
+            }
+            (Some(_), None) => {
+                if let Some(removed) = self.pseudo_nodes.remove(&key) {
+                    to_remove.push(removed);
+                }
+                Ok(None)
+            }
+            (Some(mut entry), Some(spec)) => {
+                let box_node = entry.box_node;
+                let (style_changed, order_changed) =
+                    self.meta.get(&box_node).map_or((true, true), |m| {
+                        (m.style.as_ref() != Some(&spec.style), m.order != spec.order)
+                    });
+                if style_changed {
+                    self.tree
+                        .set_style(box_node, spec.style.clone())
+                        .map_err(layout_error)?;
+                    invalidate(&self.tree, self.root, box_node, invalidated);
+                }
+                if order_changed
+                    && self
+                        .tree
+                        .set_order(box_node, spec.order)
+                        .map_err(layout_error)?
+                {
+                    invalidate(&self.tree, self.root, owner_node, invalidated);
+                }
+                // 同步内部文本叶节点
+                let next_text_node = match (entry.text_node, spec.text.is_empty()) {
+                    (None, true) => None,
+                    (None, false) => {
+                        let context =
+                            TextContext::new(spec.text.clone(), spec.resolved.text_style());
+                        let leaf = self
+                            .tree
+                            .new_leaf_with_context(text_leaf_style(), context.clone())
+                            .map_err(layout_error)?;
+                        self.meta.insert(
+                            leaf,
+                            NodeMeta {
+                                kind: Kind::Text,
+                                intrinsic: None,
+                                style: None,
+                                order: 0,
+                                text: Some(context),
+                                resolved: None,
+                                cascade_transform: None,
+                                paint_visuals: None,
+                                logical_parent: None,
+                                child_index: 0,
+                                icon: None,
+                                image: None,
+                                cursor: None,
+                                cursor_control: false,
+                                slide: None,
+                                hit_transparent: false,
+                                child_keys: Vec::new(),
+                                size_context: viewport_size,
+                            },
+                        );
+                        self.tree
+                            .set_children(box_node, &[leaf])
+                            .map_err(layout_error)?;
+                        invalidate(&self.tree, self.root, box_node, invalidated);
+                        Some(leaf)
+                    }
+                    (Some(leaf), true) => {
+                        self.tree
+                            .set_children(box_node, &[])
+                            .map_err(layout_error)?;
+                        self.meta.remove(&leaf);
+                        self.tree.remove(leaf).map_err(layout_error)?;
+                        invalidate(&self.tree, self.root, box_node, invalidated);
+                        None
+                    }
+                    (Some(leaf), false) => {
+                        let desired =
+                            TextContext::new(spec.text.clone(), spec.resolved.text_style());
+                        let equal = self.tree.get_node_context(leaf).is_some_and(|cur| {
+                            cur.text == desired.text && cur.style == desired.style
+                        });
+                        if !equal {
+                            self.tree
+                                .set_node_context(leaf, Some(desired.clone()))
+                                .map_err(layout_error)?;
+                            invalidate(&self.tree, self.root, leaf, invalidated);
+                        }
+                        if let Some(m) = self.meta.get_mut(&leaf) {
+                            m.text = Some(desired);
+                        }
+                        Some(leaf)
+                    }
+                };
+                if let Some(m) = self.meta.get_mut(&box_node) {
+                    m.style = Some(spec.style);
+                    m.order = spec.order;
+                    m.resolved = Some(spec.resolved);
+                    m.cascade_transform = spec.cascade_transform;
+                    m.paint_visuals = spec.paint_visuals;
+                    m.size_context = viewport_size;
+                }
+                entry.text_node = next_text_node;
+                entry.text_content = spec.text;
+                self.pseudo_nodes.insert(key, entry);
+                Ok(Some(box_node))
+            }
+        }
+    }
+
+    /// 校验 `@container` 第二次布局后伪元素盒是否达到固定点（用于条件循环检测）。
+    pub(super) fn pseudo_box_matches(
+        &self,
+        owner_node: TaffyNodeId,
+        slot: PseudoSlot,
+        fresh: Option<&ResolvedPseudoBox>,
+    ) -> bool {
+        match (self.pseudo_nodes.get(&(owner_node, slot)), fresh) {
+            (None, None) => true,
+            (Some(entry), Some(spec)) => {
+                let Some(meta) = self.meta.get(&entry.box_node) else {
+                    return false;
+                };
+                entry.text_content == spec.text
+                    && meta.style.as_ref() == Some(&spec.style)
+                    && meta.order == spec.order
+                    && meta.resolved == Some(spec.resolved)
+                    && meta.cascade_transform == spec.cascade_transform
+                    && meta.paint_visuals == spec.paint_visuals
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 发射单个 `::before` 或 `::after` 合成盒到 [`Scene::pseudo_elements`] 与 [`Scene::paint`]。
+///
+/// 伪元素绝不进入 [`Scene::elements`] 或 [`Scene::visible`]，从而结构性保证零命中与零 UIA 暴露。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_pseudo_node(
+    layout_state: &RetainedLayout,
+    motion: &mut Motion,
+    env: &SceneEnv,
+    viewport: Viewport,
+    node: TaffyNodeId,
+    owner_id: NodeId,
+    slot: PseudoSlot,
+    origin: Point,
+    content_origin: Point,
+    clip: Rect,
+    paint_clip: Rect,
+    inherited_disabled: bool,
+    ancestor: PaintMatrix,
+    enter_opacity: f32,
+    shaper: &mut TextShaper,
+    scene: &mut Scene,
+    layer: SceneLayer,
+) -> Result<(), SceneError> {
+    let layout = layout_state.tree.layout(node).map_err(layout_error)?;
+    let rect = Rect::new(
+        origin.x + layout.location.x,
+        origin.y + layout.location.y,
+        layout.size.width,
+        layout.size.height,
+    );
+    let content_rect = Rect::new(
+        content_origin.x + layout.location.x,
+        content_origin.y + layout.location.y,
+        layout.size.width,
+        layout.size.height,
+    );
+    let meta = layout_state
+        .meta
+        .get(&node)
+        .ok_or_else(|| SceneError::Layout {
+            message: String::from("a laid-out pseudo-element node has no retained metadata"),
+        })?;
+    if meta
+        .style
+        .as_ref()
+        .is_some_and(|s| s.display == taffy::prelude::Display::None)
+    {
+        return Ok(());
+    }
+    let mut resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
+        message: String::from("a laid-out pseudo-element has no resolved style"),
+    })?;
+    if enter_opacity < 1.0 {
+        resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
+    }
+    let cascade_transform = meta.cascade_transform.clone();
+    let paint_visuals = meta.paint_visuals.clone();
+
+    let elem_content_box = Rect::new(
+        rect.x + layout.border.left + layout.padding.left,
+        rect.y + layout.border.top + layout.padding.top,
+        (rect.width
+            - layout.border.left
+            - layout.border.right
+            - layout.padding.left
+            - layout.padding.right)
+            .max(0.0),
+        (rect.height
+            - layout.border.top
+            - layout.border.bottom
+            - layout.padding.top
+            - layout.padding.bottom)
+            .max(0.0),
+    );
+    let transform_origin =
+        compute_transform_origin(rect, elem_content_box, paint_visuals.as_deref());
+    let sampled_transform = SampledTransform::from_pair(resolved.transform(), cascade_transform);
+    let mut own = sampled_transform.to_matrix(rect, transform_origin);
+    if let Some(frame) = motion.loop_frame(resolved, env) {
+        if let Some(rotation) = frame.rotation {
+            own = own.then(PaintMatrix::from_transform(rotation, transform_origin));
+        }
+        resolved = resolved.with_opacity(resolved.opacity() * frame.opacity);
+    }
+    let translation = Point::new(rect.x - content_rect.x, rect.y - content_rect.y);
+    let has_transform = !ancestor.is_identity() || !own.is_identity();
+    let world = ancestor
+        .then(own)
+        .then(PaintMatrix::translate(translation.x, translation.y));
+
+    let css_visible = resolved.is_css_visible();
+    let mut content_runs: Vec<TextRun> = Vec::new();
+    let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
+    let mut text_content = String::new();
+    let children = layout_state.tree.children(node).map_err(layout_error)?;
+    for child in &children {
+        if layout_state.meta.get(child).map(|m| m.kind) != Some(Kind::Text) {
+            continue;
+        }
+        let Some(context) = layout_state.tree.get_node_context(*child) else {
+            continue;
+        };
+        text_content.push_str(&context.text);
+        if !css_visible {
+            continue;
+        }
+        let child_layout = layout_state.tree.layout(*child).map_err(layout_error)?;
+        let child_rect = Rect::new(
+            rect.x + child_layout.location.x,
+            rect.y + child_layout.location.y,
+            child_layout.size.width,
+            child_layout.size.height,
+        );
+        let child_content = Rect::new(
+            content_rect.x + child_layout.location.x,
+            content_rect.y + child_layout.location.y,
+            child_layout.size.width,
+            child_layout.size.height,
+        );
+        let child_visible = if has_transform || paint_clip != clip {
+            intersects(child_rect, clip) || intersects(world.map_rect(child_content), paint_clip)
+        } else {
+            intersects(child_rect, clip)
+        };
+        if !child_visible {
+            continue;
+        }
+        let shaped = shaper.shape(&context.text, child_content.width, context.style);
+        let text_origin = Point::new(child_content.x, child_content.y);
+        content_runs.extend(crate::text::runs(&shaped, text_origin));
+        content_decorations.extend(text_decorations(
+            context.style,
+            paint_visuals.as_deref(),
+            &shaped,
+            text_origin,
+        ));
+    }
+
+    let outline_extent = if resolved.outline_width() > 0.0 {
+        resolved.outline_offset() + resolved.outline_width()
+    } else {
+        0.0
+    };
+    let local_bounds = paint_bounds(
+        content_rect,
+        &content_runs,
+        &content_decorations,
+        None,
+        None,
+        outline_extent,
+        resolved.shadow(),
+        paint_visuals.as_deref(),
+        false,
+    );
+    let paint_bounds = world.map_rect(local_bounds);
+    let scene_runs = translated_runs(&content_runs, translation);
+    scene.pseudo_elements.push(PseudoSceneElement {
+        owner: owner_id,
+        slot,
+        rect,
+        clip,
+        content_rect,
+        paint_bounds,
+        resolved,
+        layer,
+        text: scene_runs,
+        text_content,
+    });
+
+    let overlaps_clip = |r: Rect, c: Rect| {
+        c.width > 0.0
+            && c.height > 0.0
+            && r.x < c.right()
+            && r.right() > c.x
+            && r.y < c.bottom()
+            && r.bottom() > c.y
+    };
+    let visible = css_visible
+        && if has_transform || paint_clip != clip {
+            let transformed_rect = world.map_rect(content_rect);
+            (viewport_intersects(rect, viewport) && overlaps_clip(rect, clip))
+                || (viewport_intersects(transformed_rect, viewport)
+                    && overlaps_clip(transformed_rect, paint_clip))
+        } else {
+            viewport_intersects(rect, viewport) && overlaps_clip(rect, clip)
+        };
+    if visible {
+        scene.paint.push(PaintEntry {
+            element: PaintElement {
+                paint_key: PaintKey::Pseudo(owner_id, slot),
+                id: owner_id,
+                rect: content_rect,
+                bounds: local_bounds,
+                visual: Visual::Text,
+                resolved,
+                paint_visuals,
+                padding: [
+                    layout.padding.top,
+                    layout.padding.right,
+                    layout.padding.bottom,
+                    layout.padding.left,
+                ],
+                disabled: inherited_disabled,
+                hovered: false,
+                pointer_pressed: false,
+                is_placeholder_text: false,
+                decorations: content_decorations,
+                text: content_runs,
+                caret: None,
+                icon: None,
+                image: None,
+                window_frame_overlay: false,
+            },
+            transform: world,
+            clip: paint_clip,
+        });
+    }
+    Ok(())
+}

@@ -31,6 +31,7 @@ mod motion_transform;
 mod overlay;
 mod paint_visuals;
 mod placement;
+mod pseudo;
 mod retained;
 mod scroll;
 mod stacking;
@@ -49,6 +50,8 @@ pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub(crate) use paint_visuals::PaintVisuals;
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
+pub(crate) use pseudo::PaintKey;
+pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
 use std::sync::Arc;
@@ -567,6 +570,9 @@ impl Decoration {
 /// 调色板，颜色角色在编码时按当前调色板解析。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintElement {
+    /// 绘制记录的唯一增量身份（区分真实元素与其 `::before`/`::after` 合成盒）。
+    pub(crate) paint_key: PaintKey,
+    /// 归属的真实元素 `NodeId`（伪元素记录携带源元素 ID）。
     pub(crate) id: NodeId,
     /// 元素边框盒；内容坐标。
     pub(crate) rect: Rect,
@@ -581,6 +587,8 @@ pub(crate) struct PaintElement {
     pub(crate) disabled: bool,
     pub(crate) hovered: bool,
     pub(crate) pointer_pressed: bool,
+    /// 当前绘制的文本是否为 `<text-input>` 占位符（决定是否应用 `::placeholder` 文本覆写）。
+    pub(crate) is_placeholder_text: bool,
     /// selection 与 preedit 下划线，按绘制顺序；内容坐标。
     pub(crate) decorations: Vec<(DecorationKind, Rect)>,
     /// 该元素盒内的字形 run；内容坐标。
@@ -613,8 +621,12 @@ pub(crate) struct PaintEntry {
 }
 
 impl PaintEntry {
-    pub(crate) const fn id(&self) -> NodeId {
-        self.element.id
+    pub(crate) const fn key(&self) -> PaintKey {
+        self.element.paint_key
+    }
+
+    pub(crate) const fn owner_id(&self) -> NodeId {
+        self.element.paint_key.owner_id()
     }
 }
 
@@ -842,6 +854,8 @@ pub struct Scene {
     /// 覆盖式滚动条（根在前），按发射顺序；命中反向读取。
     scrollbars: Vec<Scrollbar>,
     elements: Vec<SceneElement>,
+    /// 仅参与布局与绘制的合成伪元素盒（`::before` / `::after`），不进入 `elements`、命中或 UIA。
+    pseudo_elements: Vec<PseudoSceneElement>,
     /// 与视口相交的元素在 `elements` 中的下标，按绘制顺序。
     ///
     /// 绘制与命中只遍历这份索引；`elements` 仍保留全部已提交元素，供
@@ -1272,6 +1286,21 @@ impl Scene {
     /// stops；窗口变大、滚动或内容移动后按新 viewport 重新生成。
     pub fn elements(&self) -> &[SceneElement] {
         &self.elements
+    }
+
+    /// 场景中已生成的 `::before` 与 `::after` 伪元素盒，按绘制顺序排列。
+    ///
+    /// 伪元素盒参与布局、绘制与增量 damage，但绝不进入 [`Scene::elements`]、
+    /// [`Scene::hit_test`] 或 UIA 辅助功能树。
+    pub fn pseudo_elements(&self) -> &[PseudoSceneElement] {
+        &self.pseudo_elements
+    }
+
+    /// 按源元素与伪元素槽位查找对应的只读伪元素盒；未生成时返回 `None`。
+    pub fn pseudo_element(&self, owner: NodeId, slot: PseudoSlot) -> Option<&PseudoSceneElement> {
+        self.pseudo_elements
+            .iter()
+            .find(|pseudo| pseudo.owner() == owner && pseudo.slot() == slot)
     }
 
     /// 按 Node ID 查找场景元素；离屏元素同样可查询。

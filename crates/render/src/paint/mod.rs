@@ -20,7 +20,7 @@ use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
 use vello_gpu::kurbo::{
     Affine, BezPath, Cap, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
-use vello_gpu::peniko::{ImageBrush, ImageQuality, ImageSampler};
+use vello_gpu::peniko::{Fill, ImageBrush, ImageQuality, ImageSampler};
 use vello_gpu::{ImageSource, TextureId, TextureRegion};
 
 use zenui_style::cascade::{ImageRenderingVal, TextDecorationStyleVal};
@@ -35,7 +35,7 @@ use self::gradient::TextClipPaint;
 pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scrollbar::RADIUS;
-use self::shape::{CornerRadii, build_rounded_rect_path};
+use self::shape::{CornerRadii, append_path, build_rounded_rect_path};
 
 pub(crate) fn encode(
     frame: &PaintFrame,
@@ -191,19 +191,43 @@ fn paint_item(
     }
 
     // 7. 文本背景选区、下划线/上划线/删除线、preedit 与助记符装饰
-    let text_rgba = text_paint(element, style, palette);
-    let dec_color = visuals
-        .and_then(|v| v.text_decoration_color)
+    let placeholder_override = element
+        .is_placeholder_text
+        .then(|| visuals.and_then(|v| v.placeholder_visual.as_ref()))
+        .flatten();
+    let base_text_rgba = text_paint(element, style, palette);
+    let text_rgba = placeholder_override
+        .and_then(|ph| ph.color)
+        .map_or(base_text_rgba, resolve_color);
+    let text_opacity = style.opacity() * placeholder_override.map_or(1.0, |ph| ph.opacity);
+    let dec_color = placeholder_override
+        .and_then(|ph| ph.text_decoration_color)
+        .or_else(|| {
+            if placeholder_override.is_some_and(|ph| ph.text_decoration_line.is_some()) {
+                None
+            } else {
+                visuals.and_then(|v| v.text_decoration_color)
+            }
+        })
         .map_or(text_rgba, resolve_color);
-    let dec_style = visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style);
+    let dec_style = placeholder_override
+        .and_then(|ph| ph.text_decoration_style)
+        .unwrap_or_else(|| {
+            visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style)
+        });
+    let selection_bg = visuals
+        .and_then(|v| v.selection_bg)
+        .map_or(palette.selection, resolve_color);
+    let mut selection_rects: Vec<KurboRect> = Vec::new();
     for (kind, decoration) in &element.decorations {
         let dec_rect = logical_rect(*decoration);
         match kind {
             DecorationKind::Selection => {
+                selection_rects.push(dec_rect);
                 fill(
                     target,
                     dec_rect,
-                    with_opacity(palette.selection, style.opacity()),
+                    with_opacity(selection_bg, style.opacity()),
                 );
             }
             DecorationKind::PreeditUnderline => {
@@ -214,7 +238,7 @@ fn paint_item(
                 );
             }
             DecorationKind::AccessKey => {
-                fill(target, dec_rect, with_opacity(text_rgba, style.opacity()));
+                fill(target, dec_rect, with_opacity(text_rgba, text_opacity));
             }
             DecorationKind::Underline
             | DecorationKind::Overline
@@ -222,7 +246,7 @@ fn paint_item(
                 paint_text_decoration(
                     target,
                     dec_rect,
-                    with_opacity(dec_color, style.opacity()),
+                    with_opacity(dec_color, text_opacity),
                     dec_style,
                 );
             }
@@ -230,17 +254,38 @@ fn paint_item(
         }
     }
 
-    // 8. 文本阴影与字形 run（支持 `background-clip: text` 渐变填充）
+    // 8. 文本阴影与字形 run（支持 `background-clip: text`、`::placeholder` 与 `::selection` 前景色）
     if !element.text.is_empty() {
+        let active_shadows = if let Some(ph) = placeholder_override
+            && ph.text_shadows_explicit
+        {
+            ph.text_shadows.as_deref()
+        } else {
+            visuals.and_then(|v| v.text_shadows.as_deref())
+        };
         paint_text_shadows(
             target,
             resources,
             &element.text,
-            style,
-            visuals,
+            text_opacity,
+            active_shadows,
             glyph_fallbacks,
             glyph_scale,
         );
+        let selection_fg = (!element.is_placeholder_text && !selection_rects.is_empty())
+            .then(|| visuals.and_then(|v| v.selection_fg))
+            .flatten();
+        if selection_fg.is_some() {
+            // `Fill::EvenOdd` 镂空选区矩形，使正常字形不在选区内留下抗锯齿暗边。
+            let mut inverse = BezPath::new();
+            append_path(&mut inverse, &logical_rect(element.bounds).to_path(0.1));
+            for &sel_rect in &selection_rects {
+                append_path(&mut inverse, &sel_rect.to_path(0.1));
+            }
+            target.set_fill_rule(Fill::EvenOdd);
+            target.push_clip_path(&inverse);
+            target.set_fill_rule(Fill::NonZero);
+        }
         match text_clip {
             Some(TextClipPaint::Gradient {
                 gradient,
@@ -280,7 +325,7 @@ fn paint_item(
                 }
             }
             None => {
-                target.set_paint(color(with_opacity(text_rgba, style.opacity())));
+                target.set_paint(color(with_opacity(text_rgba, text_opacity)));
                 for run in &element.text {
                     glyphs_offset(
                         target,
@@ -292,6 +337,26 @@ fn paint_item(
                         glyph_scale,
                     );
                 }
+            }
+        }
+        if let Some(sel_fg) = selection_fg {
+            target.pop_clip();
+            let sel_rgba = with_opacity(resolve_color(sel_fg), style.opacity());
+            for &sel_rect in &selection_rects {
+                target.push_clip_rect(&sel_rect);
+                target.set_paint(color(sel_rgba));
+                for run in &element.text {
+                    glyphs_offset(
+                        target,
+                        resources,
+                        run,
+                        0.0,
+                        0.0,
+                        glyph_fallbacks,
+                        glyph_scale,
+                    );
+                }
+                target.pop_clip();
             }
         }
     }
@@ -378,15 +443,14 @@ fn paint_text_shadows(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     runs: &[TextRun],
-    style: ResolvedStyle,
-    visuals: Option<&PaintVisuals>,
+    opacity: f32,
+    shadows: Option<&[zenui_style::cascade::TextShadowLayer]>,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
 ) {
-    let Some(shadows) = visuals.and_then(|v| v.text_shadows.as_deref()) else {
+    let Some(shadows) = shadows else {
         return;
     };
-    let opacity = style.opacity();
     for ts in shadows.iter().rev() {
         let rgba = with_opacity(ts.color.0, opacity);
         if rgba[3] == 0 {
