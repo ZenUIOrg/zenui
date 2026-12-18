@@ -45,7 +45,7 @@ use self::shape::{CornerRadii, append_path, build_rounded_rect_path};
 
 /// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
 ///
-/// `vello_gpu` 按每轴中间纹理预算分配滤镜层纹理（默认上限 `max(4096, scene_dim)` 并受设备
+/// `vello_gpu` 按每轴中间纹理预算分配滤镜层纹理（默认上限 `max(4096, scene_dim + 512)` 并受设备
 /// `max_texture_dimension_2d` 约束），并在两端各预留 `3σ` 滤波外扩、tile 对齐与 `FILTER_ATLAS_PADDING = 6`；
 /// 在提交滤镜前统一夹紧 `std_deviation` 可防止超大合法 CSS `blur` 触发 `IntermediateTextureError::TooLarge`
 /// 或过度膨胀常驻显存。
@@ -499,9 +499,18 @@ fn paint_item(
         corners,
         style,
         visuals,
+        visible_local_clip,
         palette,
     );
-    border::paint_outline(target, rect, corners, style, visuals, palette);
+    border::paint_outline(
+        target,
+        rect,
+        corners,
+        style,
+        visuals,
+        visible_local_clip,
+        palette,
+    );
 
     // 6. 图标与图像叶节点
     if let Some(icon) = &element.icon {
@@ -576,6 +585,7 @@ fn paint_item(
                     dec_rect,
                     with_opacity(dec_color, text_opacity),
                     dec_style,
+                    visible_local_clip,
                 );
             }
             DecorationKind::Caret => {}
@@ -692,18 +702,34 @@ fn local_visible_clip(item: &PaintItem) -> Option<KurboRect> {
     }
 }
 
-/// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`）。
+/// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`），按可见裁剪窗与周期上限防护超长装饰线 DoS。
 fn paint_text_decoration(
     target: &mut vello_gpu::Scene,
     rect: KurboRect,
     paint: [u8; 4],
     style: TextDecorationStyleVal,
+    visible_local_clip: Option<KurboRect>,
 ) {
+    const MAX_DECORATION_PERIODS: f64 = 4096.0;
     if paint[3] == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
     let h = rect.height().max(1.0);
     let mid_y = rect.y0 + h * 0.5;
+    let (vis_x0, vis_x1) = match visible_local_clip {
+        Some(v) => {
+            let pad = h * 3.0 + 4.0;
+            let lo = rect.x0.max(v.x0 - pad);
+            let hi = rect.x1.min(v.x1 + pad);
+            if hi <= lo {
+                return;
+            }
+            (lo, hi)
+        }
+        None => (rect.x0, rect.x1),
+    };
+    let vis_len = vis_x1 - vis_x0;
+    let skip_x = (vis_x0 - rect.x0).max(0.0);
     match style {
         TextDecorationStyleVal::Solid => fill(target, rect, paint),
         TextDecorationStyleVal::Double => {
@@ -725,38 +751,49 @@ fn paint_text_decoration(
                 paint,
             );
         }
-        TextDecorationStyleVal::Dashed => {
+        TextDecorationStyleVal::Dashed | TextDecorationStyleVal::Dotted => {
+            let (pattern, period, cap) = if style == TextDecorationStyleVal::Dashed {
+                ([h * 3.0, h * 2.0], h * 5.0, Cap::Butt)
+            } else {
+                let gap = (h * 2.0).max(2.0);
+                ([0.01, gap], 0.01 + gap, Cap::Round)
+            };
+            if vis_len > period * MAX_DECORATION_PERIODS {
+                fill(
+                    target,
+                    KurboRect::new(vis_x0, rect.y0, vis_x1, rect.y1),
+                    paint,
+                );
+                return;
+            }
             let mut line = BezPath::new();
-            line.move_to((rect.x0, mid_y));
-            line.line_to((rect.x1, mid_y));
+            line.move_to((vis_x0, mid_y));
+            line.line_to((vis_x1, mid_y));
             target.set_paint(color(paint));
             target.set_stroke(
                 Stroke::new(h)
-                    .with_caps(Cap::Butt)
-                    .with_dashes(0.0, [h * 3.0, h * 2.0]),
-            );
-            target.stroke_path(&line);
-        }
-        TextDecorationStyleVal::Dotted => {
-            let mut line = BezPath::new();
-            line.move_to((rect.x0, mid_y));
-            line.line_to((rect.x1, mid_y));
-            target.set_paint(color(paint));
-            target.set_stroke(
-                Stroke::new(h)
-                    .with_caps(Cap::Round)
-                    .with_dashes(0.0, [0.01, (h * 2.0).max(2.0)]),
+                    .with_caps(cap)
+                    .with_dashes(skip_x.rem_euclid(period), pattern),
             );
             target.stroke_path(&line);
         }
         TextDecorationStyleVal::Wavy => {
             let amp = (h * 1.1).max(1.5);
             let step = (h * 2.0).max(3.0);
+            if vis_len > step * MAX_DECORATION_PERIODS {
+                fill(
+                    target,
+                    KurboRect::new(vis_x0, rect.y0, vis_x1, rect.y1),
+                    paint,
+                );
+                return;
+            }
+            let k0 = (skip_x / step).floor() as i64;
+            let mut x = rect.x0 + (k0 as f64) * step;
+            let mut up = k0.rem_euclid(2) == 0;
             let mut wave = BezPath::new();
-            wave.move_to((rect.x0, mid_y));
-            let mut x = rect.x0;
-            let mut up = true;
-            while x < rect.x1 {
+            wave.move_to((x, mid_y));
+            while x < vis_x1 {
                 let next_x = (x + step).min(rect.x1);
                 let ctrl_x = (x + next_x) * 0.5;
                 let ctrl_y = if up { mid_y - amp } else { mid_y + amp };
@@ -1412,6 +1449,27 @@ mod blur_budget_tests {
         assert!(
             (full_4k_sigma - 6.0).abs() < 1e-6,
             "expected full 6.0 sigma on 4096px box with 512px headroom, got {full_4k_sigma}"
+        );
+
+        // Budget-exhausted 4096px target on 4096px GPU limit clamps sigma to 0.0 while remaining non-degenerate
+        // (triggering the sharp unblurred shadow fallback instead of silently dropping the shadow).
+        let exhausted_ctx = FilterBlurCtx {
+            max_filter_w: 4096,
+            max_filter_h: 4096,
+            scene_w: 4096,
+            scene_h: 64,
+            transform_coeffs: [1.0, 0.0, 0.0, 1.0],
+            window_scale: 1.0,
+        };
+        assert!(!exhausted_ctx.is_degenerate());
+        assert_eq!(
+            clamp_filter_blur_sigma(
+                exhausted_ctx,
+                6.0,
+                KurboRect::new(0.0, 0.0, 4096.0, 24.0),
+                false
+            ),
+            0.0
         );
 
         // Singular zero-scale transform returns 0.0 and is flagged degenerate.

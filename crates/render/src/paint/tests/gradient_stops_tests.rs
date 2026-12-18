@@ -1,0 +1,315 @@
+use super::*;
+
+fn srgb(r: f32, g: f32, b: f32) -> DynamicColor {
+    DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([r, g, b, 1.0]))
+}
+
+fn p3(r: f32, g: f32, b: f32) -> DynamicColor {
+    DynamicColor {
+        cs: ColorSpaceTag::DisplayP3,
+        flags: Flags::from_missing(Missing::EMPTY),
+        components: [r, g, b, 1.0],
+    }
+}
+
+#[test]
+fn polar_longer_lowers_losslessly_in_declared_color_space_without_srgb_clamping() {
+    let entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: p3(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: p3(0.0, 1.0, 0.0),
+            hint_before: None,
+        },
+    ];
+    let (stops, cs, hue) = materialize_stops_for_range(
+        &entries,
+        0.0,
+        1.0,
+        ColorSpaceTag::Oklch,
+        HueDirection::Longer,
+        true,
+        true,
+    );
+    assert_eq!(cs, ColorSpaceTag::Oklch);
+    assert_eq!(hue, HueDirection::Shorter);
+    assert!(stops.len() >= 9, "expected >= 9 stops, got {}", stops.len());
+    for stop in stops.iter() {
+        assert_eq!(stop.color.cs, ColorSpaceTag::Oklch);
+    }
+    let srgb_green_c = srgb(0.0, 1.0, 0.0).convert(ColorSpaceTag::Oklch).components[1];
+    let last_c = stops.last().expect("last").color.components[1];
+    assert!(
+        last_c > srgb_green_c + 0.02,
+        "DisplayP3 chroma {last_c} should exceed sRGB green chroma {srgb_green_c}"
+    );
+    for win in stops.windows(2) {
+        let dh = (win[1].color.components[2] - win[0].color.components[2]).abs();
+        assert!(dh <= 46.0, "step hue delta {dh} exceeded 45deg");
+    }
+}
+
+#[test]
+fn extreme_color_hint_hits_exact_midpoint_at_1_percent() {
+    let entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: Some(0.01),
+        },
+    ];
+    let (stops, _, _) = materialize_stops_for_range(
+        &entries,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        true,
+        true,
+    );
+    let at_hint = stops
+        .iter()
+        .find(|s| (s.offset - 0.01).abs() < 1e-4)
+        .expect("exact hint midpoint stop at offset 0.01");
+    assert!(
+        (at_hint.color.components[0] - 0.5).abs() < 0.02
+            && (at_hint.color.components[2] - 0.5).abs() < 0.02,
+        "expected ~0.5 purple at 1% hint, got {:?}",
+        at_hint.color.components
+    );
+}
+
+#[test]
+fn average_1d_and_diagonal_2d_handle_visible_domains_tiny_spans_and_narrow_bands() {
+    let entries = vec![
+        ResolvedEntry {
+            pos: 0.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 1.0,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        },
+        ResolvedEntry {
+            pos: 2.0,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        },
+    ];
+    // Visible [0, 16.97] covers ~8.5 red/blue periods -> ~50/50 purple.
+    let multi = average_1d_interval(
+        &entries,
+        true,
+        0.0,
+        16.97,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (multi.components[0] - 0.5).abs() < 0.08 && (multi.components[2] - 0.5).abs() < 0.08,
+        "expected balanced purple over [0, 16.97], got {:?}",
+        multi.components
+    );
+
+    // Visible [0, 1] with span = 2.0 stays strictly inside red half -> 100% red.
+    let red_only = average_1d_interval(
+        &entries,
+        true,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        red_only.components[0] > 0.99 && red_only.components[2] < 0.01,
+        "expected pure red over [0, 1], got {:?}",
+        red_only.components
+    );
+
+    // Tiny positive repeating periods (2.54e-7 and 5e-10) must average ~50/50 purple, not blue or transparent.
+    for tiny_span in [2.54e-7_f64, 5e-10_f64] {
+        let tiny_entries = vec![
+            ResolvedEntry {
+                pos: 0.0,
+                color: srgb(1.0, 0.0, 0.0),
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: tiny_span,
+                color: srgb(0.0, 0.0, 1.0),
+                hint_before: None,
+            },
+        ];
+        let tiny_avg = average_1d_interval(
+            &tiny_entries,
+            true,
+            0.0,
+            1.0,
+            ColorSpaceTag::Srgb,
+            HueDirection::Shorter,
+        );
+        assert!(
+            (tiny_avg.components[0] - 0.5).abs() < 0.02
+                && (tiny_avg.components[2] - 0.5).abs() < 0.02
+                && tiny_avg.components[3] > 0.99,
+            "tiny repeating span {tiny_span} must average ~50/50 purple, got {:?}",
+            tiny_avg.components
+        );
+    }
+
+    // 16 narrow 1% red bands centered at (i + 0.5)/16 on blue background:
+    // both 1D axis-aligned AND 45deg diagonal 2D integration must yield exact 16% red / 84% blue.
+    let mut narrow = Vec::new();
+    let mut cursor = 0.0_f64;
+    for i in 0..16 {
+        let center = (i as f64 + 0.5) / 16.0;
+        let lo = center - 0.005;
+        let hi = center + 0.005;
+        narrow.push(ResolvedEntry {
+            pos: cursor,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        });
+        narrow.push(ResolvedEntry {
+            pos: lo,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        });
+        narrow.push(ResolvedEntry {
+            pos: lo,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        });
+        narrow.push(ResolvedEntry {
+            pos: hi,
+            color: srgb(1.0, 0.0, 0.0),
+            hint_before: None,
+        });
+        narrow.push(ResolvedEntry {
+            pos: hi,
+            color: srgb(0.0, 0.0, 1.0),
+            hint_before: None,
+        });
+        cursor = hi;
+    }
+    narrow.push(ResolvedEntry {
+        pos: 1.0,
+        color: srgb(0.0, 0.0, 1.0),
+        hint_before: None,
+    });
+    let narrow_avg = average_1d_interval(
+        &narrow,
+        false,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (narrow_avg.components[0] - 0.16).abs() < 0.01
+            && (narrow_avg.components[2] - 0.84).abs() < 0.01,
+        "expected exact 16% red / 84% blue for 16x1% narrow bands, got {:?}",
+        narrow_avg.components
+    );
+
+    let d45 = std::f64::consts::FRAC_1_SQRT_2;
+    let axis_len = 0.2 * d45 + 0.2 * d45;
+    let diag_avg = average_linear_tile_2d(
+        &narrow,
+        false,
+        0.2,
+        0.2,
+        d45,
+        -d45,
+        axis_len,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        (diag_avg.components[0] - 0.16).abs() < 0.01
+            && (diag_avg.components[2] - 0.84).abs() < 0.01,
+        "expected exact 16% red / 84% blue for 45deg diagonal narrow bands (no 8x8 aliasing), got {:?}",
+        diag_avg.components
+    );
+
+    // Single 1% red band at center (t=0.5) has ~2x area weight vs 1D (triangular PDF peak = 2.0),
+    // while at corner (t=0.05) it has ~0.2x weight (triangular PDF = 0.2).
+    let band_at = |center: f64| {
+        vec![
+            ResolvedEntry {
+                pos: 0.0,
+                color: srgb(0.0, 0.0, 1.0),
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: center - 0.005,
+                color: srgb(0.0, 0.0, 1.0),
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: center - 0.005,
+                color: srgb(1.0, 0.0, 0.0),
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: center + 0.005,
+                color: srgb(1.0, 0.0, 0.0),
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: center + 0.005,
+                color: srgb(0.0, 0.0, 1.0),
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: 1.0,
+                color: srgb(0.0, 0.0, 1.0),
+                hint_before: None,
+            },
+        ]
+    };
+    let center_red = average_linear_tile_2d(
+        &band_at(0.5),
+        false,
+        0.2,
+        0.2,
+        d45,
+        -d45,
+        axis_len,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    )
+    .components[0];
+    let corner_red = average_linear_tile_2d(
+        &band_at(0.05),
+        false,
+        0.2,
+        0.2,
+        d45,
+        -d45,
+        axis_len,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    )
+    .components[0];
+    assert!(
+        (center_red - 0.0199).abs() < 0.002 && (corner_red - 0.002).abs() < 0.001,
+        "45deg triangular PDF must weight center ~0.0199 vs corner ~0.002, got center={center_red} corner={corner_red}"
+    );
+}

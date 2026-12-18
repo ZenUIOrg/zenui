@@ -23,9 +23,9 @@ use zenui_style::cascade::{
 use super::gradient_stops::MAX_NONLINEAR_PROJ_STOPS;
 use super::gradient_stops::{
     MAX_NONLINEAR_PROJ_KNOTS, ResolvedEntry, average_1d_interval, average_2d_grid,
-    blend_premul_srgb, eval_wrapped_entries_at, map_color_space, map_hue_direction,
-    materialize_stops_for_range, project_nonlinear_stops_1d, resolve_author_entries,
-    to_dynamic_color,
+    average_linear_tile_2d, blend_premul_srgb, eval_wrapped_entries_at, map_color_space,
+    map_hue_direction, materialize_stops_for_range, project_nonlinear_stops_1d,
+    resolve_author_entries, to_dynamic_color,
 };
 
 /// 亚像素单轴投影阈值（像素）：低于该阈值的无缝重复轴已超过物理像素分辨极限。
@@ -343,22 +343,11 @@ pub(super) fn compute_tile_average(
             }
             let cs = map_color_space(interpolation.color_space);
             let hue = map_hue_direction(interpolation.hue_direction);
-            let Some(entries) = resolve_author_entries(stops, axis_len, false, opacity) else {
-                return AlphaColor::<Srgb>::TRANSPARENT;
+            let entries = match resolve_author_entries(stops, axis_len, false, opacity) {
+                Some(e) => e,
+                None => return AlphaColor::<Srgb>::TRANSPARENT,
             };
-            let axis_aligned = dy.abs() <= 1e-9 || dx.abs() <= 1e-9;
-            linear_tile_average(
-                &entries,
-                *repeating,
-                w,
-                h,
-                dx,
-                dy,
-                axis_len,
-                axis_aligned,
-                cs,
-                hue,
-            )
+            linear_tile_average(&entries, *repeating, w, h, dx, dy, axis_len, cs, hue)
         }
         BackgroundImageLayer::RadialGradient {
             repeating,
@@ -436,23 +425,36 @@ fn linear_tile_average(
     dx: f64,
     dy: f64,
     axis_len: f64,
-    axis_aligned: bool,
     cs: ColorSpaceTag,
     hue: HueDirection,
 ) -> AlphaColor<Srgb> {
-    if entries.len() == 1 {
-        return entries[0].color.to_alpha_color::<Srgb>();
-    }
-    let first_t = entries[0].pos;
-    let last_t = entries[entries.len() - 1].pos;
+    average_linear_tile_2d(entries, repeating, w, h, dx, dy, axis_len, cs, hue)
+}
+
+/// 收集重复渐变单周期内的去重作者断点（位置与过渡提示，排除周期末端点避免与下一周期首端重合）。
+fn unique_period_positions(entries: &[ResolvedEntry], first_t: f64, last_t: f64) -> Vec<f64> {
+    let mut pts = Vec::with_capacity(entries.len() * 2);
     let span = last_t - first_t;
-    if axis_aligned || (repeating && span > 1e-6 && span <= 0.25) {
-        average_1d_interval(entries, repeating, 0.0, 1.0, cs, hue)
-    } else {
-        average_2d_grid(entries, repeating, cs, hue, |u, v| {
-            0.5 + ((u - 0.5) * w * dx + (v - 0.5) * h * dy) / axis_len
-        })
+    let eps = (span * 1e-7).clamp(1e-12, 1e-9);
+    for e in entries {
+        if let Some(ha) = e.hint_before
+            && ha >= first_t
+            && ha < last_t - eps
+        {
+            pts.push(ha);
+        }
+        if e.pos >= first_t && e.pos < last_t - eps {
+            pts.push(e.pos);
+        }
     }
+    pts.sort_by(|a, b| a.total_cmp(b));
+    let mut dedup: Vec<f64> = Vec::with_capacity(pts.len());
+    for v in pts {
+        if dedup.last().is_none_or(|&prev| (v - prev).abs() > eps) {
+            dedup.push(v);
+        }
+    }
+    dedup
 }
 
 fn resolve_radial_geom(
@@ -527,7 +529,7 @@ fn radial_tile_average(
     let py = cy.clamp(tile.y0, tile.y1);
     let t_min_2d = ((px - cx) / rx).hypot((py - cy) / ry);
     let t_max_2d = (dx_max / rx).hypot(dy_max / ry);
-    if repeating && span > 1e-6 && (t_max_2d - t_min_2d) >= 4.0 * span {
+    if repeating && span > 0.0 && span.is_finite() && (t_max_2d - t_min_2d) >= 4.0 * span {
         average_1d_interval(entries, true, first_t, last_t, cs, hue)
     } else {
         let w = tile.width();
@@ -558,7 +560,11 @@ fn conic_tile_average(
     let last_t = entries[entries.len() - 1].pos;
     let span = last_t - first_t;
     let center_in_tile = cx >= tile.x0 && cx <= tile.x1 && cy >= tile.y0 && cy <= tile.y1;
-    if repeating && span > 1e-6 && center_in_tile && 1.0 >= 4.0 * span {
+    if repeating
+        && span > 0.0
+        && span.is_finite()
+        && (span <= 1e-6 || (center_in_tile && 1.0 >= 4.0 * span))
+    {
         average_1d_interval(entries, true, first_t, last_t, cs, hue)
     } else {
         let w = tile.width();
@@ -597,10 +603,18 @@ fn build_linear(
     }
     let first_t = entries.first()?.pos;
     let last_t = entries.last()?.pos;
-    if repeating && last_t - first_t <= 1e-6 {
-        return Some(BuiltGradient::Solid(
-            entries.last()?.color.to_alpha_color::<Srgb>(),
-        ));
+    let span = last_t - first_t;
+    if repeating {
+        if !span.is_finite() || span <= 0.0 {
+            return Some(BuiltGradient::Solid(
+                entries.last()?.color.to_alpha_color::<Srgb>(),
+            ));
+        }
+        if axis_len * span < SUBPIXEL_REPEAT_THRESHOLD || span <= 1e-6 {
+            return Some(BuiltGradient::Solid(linear_tile_average(
+                &entries, true, w, h, dx, dy, axis_len, cs, hue,
+            )));
+        }
     }
     let cx = (tile.x0 + tile.x1) * 0.5;
     let cy = (tile.y0 + tile.y1) * 0.5;
@@ -629,20 +643,8 @@ fn build_linear(
         ));
     }
 
-    let avg_color = (w < SUBPIXEL_REPEAT_THRESHOLD || h < SUBPIXEL_REPEAT_THRESHOLD).then(|| {
-        linear_tile_average(
-            &entries,
-            repeating,
-            w,
-            h,
-            dx,
-            dy,
-            axis_len,
-            axis.is_some(),
-            cs,
-            hue,
-        )
-    });
+    let avg_color = (w < SUBPIXEL_REPEAT_THRESHOLD || h < SUBPIXEL_REPEAT_THRESHOLD)
+        .then(|| linear_tile_average(&entries, repeating, w, h, dx, dy, axis_len, cs, hue));
 
     let (norm_stops, t0, t1, extend, g_cs, g_hue) = if repeating {
         let (stops, g_cs, g_hue) =
@@ -725,10 +727,15 @@ fn build_radial(
     let last_t = entries.last()?.pos;
     let span = last_t - first_t;
     if repeating {
-        if span <= 1e-6 {
+        if !span.is_finite() || span <= 0.0 {
             return Some(BuiltGradient::Solid(
                 entries.last()?.color.to_alpha_color::<Srgb>(),
             ));
+        }
+        if rx.max(ry) * span < SUBPIXEL_REPEAT_THRESHOLD || span <= 1e-6 {
+            return Some(BuiltGradient::Solid(radial_tile_average(
+                &entries, true, tile, cx, cy, rx, ry, dx_max, dy_max, cs, hue,
+            )));
         }
     } else if last_t <= 1e-9 {
         return Some(BuiltGradient::Solid(
@@ -755,7 +762,7 @@ fn build_radial(
         let t_max = t0.max(t1);
         // 统一同时覆盖“圆心在 tile 外（单调区间 `[t_min, t_max]`）”与“圆心在 tile 内（往返 `t0 -> t_min -> t1`）”。
         let total_t_variation = (t0 - t_min) + (t1 - t_min);
-        let periods_on_major = if repeating && span > 1e-6 {
+        let periods_on_major = if repeating && span > 0.0 && span.is_finite() {
             total_t_variation / span
         } else {
             1.0
@@ -765,44 +772,54 @@ fn build_radial(
         if u_center > 1e-7 && u_center < 1.0 - 1e-7 {
             extra_knots.push(u_center);
         }
-        let mut push_t_knots = |t_val: f64| {
+        let mut exact_overflow = false;
+        let mut push_in_range_u = |u: f64| -> bool {
+            if u.is_finite() && u > 1e-7 && u < 1.0 - 1e-7 {
+                if extra_knots.len() >= MAX_NONLINEAR_PROJ_KNOTS {
+                    exact_overflow = true;
+                    return false;
+                }
+                extra_knots.push(u);
+            }
+            true
+        };
+        let mut push_t_knots = |t_val: f64| -> bool {
             if t_val >= t_min - 1e-9 && t_val <= t_max + 1e-9 {
                 let d = (t_val * t_val - a * a).max(0.0).sqrt() * r_major;
-                extra_knots.push(((c_major - d) - major0) / major_len);
-                extra_knots.push(((c_major + d) - major0) / major_len);
+                if !push_in_range_u(((c_major - d) - major0) / major_len) {
+                    return false;
+                }
+                if d > 1e-9 && !push_in_range_u(((c_major + d) - major0) / major_len) {
+                    return false;
+                }
             }
+            true
         };
-        let mut exact_overflow = false;
         if !repeating {
             for e in &entries {
                 if let Some(ha) = e.hint_before
                     && ha >= 0.0
+                    && !push_t_knots(ha)
                 {
-                    push_t_knots(ha);
+                    break;
                 }
-                if e.pos >= 0.0 {
-                    push_t_knots(e.pos);
+                if e.pos >= 0.0 && !push_t_knots(e.pos) {
+                    break;
                 }
             }
-        } else if span > 1e-6 {
+        } else if span > 0.0 && span.is_finite() {
             if periods_on_major > 1e-6 && major_len / periods_on_major < SUBPIXEL_REPEAT_THRESHOLD {
                 return Some(BuiltGradient::Solid(fallback_avg()));
             }
+            let period_pts = unique_period_positions(&entries, first_t, last_t);
             let k_lo = ((t_min - last_t) / span).floor() as i64;
             let k_hi = ((t_max - first_t) / span).ceil() as i64;
             let count = k_hi.saturating_sub(k_lo).saturating_add(1).max(0) as usize;
-            if count.saturating_mul(entries.len()).saturating_mul(2)
-                > MAX_NONLINEAR_PROJ_KNOTS.saturating_mul(2)
-            {
-                exact_overflow = true;
-            } else {
-                for step in 0..count {
-                    let shift = ((k_lo + step as i64) as f64) * span;
-                    for e in &entries {
-                        if let Some(ha) = e.hint_before {
-                            push_t_knots(ha + shift);
-                        }
-                        push_t_knots(e.pos + shift);
+            'radial_periods: for step in 0..count {
+                let shift = ((k_lo + step as i64) as f64) * span;
+                for &pt in &period_pts {
+                    if !push_t_knots(pt + shift) {
+                        break 'radial_periods;
                     }
                 }
             }
@@ -1011,12 +1028,19 @@ fn build_conic(
     let first_t = entries.first()?.pos;
     let last_t = entries.last()?.pos;
     let span = last_t - first_t;
-    if repeating && span <= 1e-6 {
-        return Some(BuiltGradient::Solid(
-            entries.last()?.color.to_alpha_color::<Srgb>(),
-        ));
-    }
     let from_deg = from_angle.to_f64_deg();
+    if repeating {
+        if !span.is_finite() || span <= 0.0 {
+            return Some(BuiltGradient::Solid(
+                entries.last()?.color.to_alpha_color::<Srgb>(),
+            ));
+        }
+        if span <= 1e-6 {
+            return Some(BuiltGradient::Solid(conic_tile_average(
+                &entries, true, tile, cx, cy, from_deg, cs, hue,
+            )));
+        }
+    }
 
     if let Some((project_along_x, seamless_major)) = single_axis_subpixel_mode(tile, repeat) {
         let (p0, p1, major_len) = if project_along_x {
@@ -1058,7 +1082,7 @@ fn build_conic(
         let dot = dx0 * dx1 + dy0 * dy1;
         let delta_theta = cross.atan2(dot);
         let dt_turn = delta_theta / (2.0 * PI);
-        let periods_on_major = if repeating && span > 1e-6 {
+        let periods_on_major = if repeating && span > 0.0 && span.is_finite() {
             dt_turn.abs() / span
         } else {
             1.0
@@ -1125,69 +1149,91 @@ fn build_conic(
         };
 
         let mut extra_knots = Vec::new();
-        let mut push_angle_knot = |t_val: f64| {
+        let mut exact_overflow = false;
+        let (u_foot, h_off) = if project_along_x {
+            ((cx - tile.x0) / w, (tile.y0 + h * 0.5 - cy).abs())
+        } else {
+            ((cy - tile.y0) / h, (tile.x0 + w * 0.5 - cx).abs())
+        };
+        if u_foot > 1e-7 && u_foot < 1.0 - 1e-7 {
+            extra_knots.push(u_foot);
+        }
+        // 近中线非共线圆锥在垂足附近以 `h_off` 为特征尺度发生急剧角跃变，显式锚定垂足与对数尺度节点消除涂抹。
+        if h_off > 1e-9 && h_off < major_len * 0.25 {
+            for mult in [0.5_f64, 1.0, 2.0, 4.0, 8.0, 16.0] {
+                let du = (h_off * mult) / major_len;
+                if u_foot - du > 1e-7 && u_foot - du < 1.0 - 1e-7 {
+                    extra_knots.push(u_foot - du);
+                }
+                if u_foot + du > 1e-7 && u_foot + du < 1.0 - 1e-7 {
+                    extra_knots.push(u_foot + du);
+                }
+            }
+        }
+        let mut push_angle_knot = |t_val: f64| -> bool {
             let theta = (from_deg + t_val * 360.0).to_radians();
             let dir_x = theta.sin();
             let dir_y = -theta.cos();
-            if project_along_x {
+            let u = if project_along_x {
                 let y_mid = tile.y0 + h * 0.5;
-                if dir_y.abs() > 1e-9 {
-                    let s = (y_mid - cy) / dir_y;
-                    if s > 0.0 {
-                        extra_knots.push((cx + s * dir_x - tile.x0) / w);
-                    }
+                if dir_y.abs() <= 1e-9 {
+                    return true;
                 }
+                let s = (y_mid - cy) / dir_y;
+                if s <= 0.0 {
+                    return true;
+                }
+                (cx + s * dir_x - tile.x0) / w
             } else {
                 let x_mid = tile.x0 + w * 0.5;
-                if dir_x.abs() > 1e-9 {
-                    let s = (x_mid - cx) / dir_x;
-                    if s > 0.0 {
-                        extra_knots.push((cy + s * dir_y - tile.y0) / h);
-                    }
+                if dir_x.abs() <= 1e-9 {
+                    return true;
                 }
+                let s = (x_mid - cx) / dir_x;
+                if s <= 0.0 {
+                    return true;
+                }
+                (cy + s * dir_y - tile.y0) / h
+            };
+            if u.is_finite() && u > 1e-7 && u < 1.0 - 1e-7 {
+                if extra_knots.len() >= MAX_NONLINEAR_PROJ_KNOTS {
+                    exact_overflow = true;
+                    return false;
+                }
+                extra_knots.push(u);
             }
+            true
         };
         if crosses_seam {
             push_angle_knot(0.0);
         }
-        let mut exact_overflow = false;
         if !repeating {
             for e in &entries {
                 if let Some(ha) = e.hint_before
                     && (0.0..=1.0).contains(&ha)
+                    && !push_angle_knot(ha)
                 {
-                    push_angle_knot(ha);
+                    break;
                 }
-                if (0.0..=1.0).contains(&e.pos) {
-                    push_angle_knot(e.pos);
+                if (0.0..=1.0).contains(&e.pos) && !push_angle_knot(e.pos) {
+                    break;
                 }
             }
-        } else if span > 1e-6 {
+        } else if span > 0.0 && span.is_finite() {
             if periods_on_major > 1e-6 && major_len / periods_on_major < SUBPIXEL_REPEAT_THRESHOLD {
                 return Some(BuiltGradient::Solid(fallback_avg()));
             }
-            let mut total_est = 0usize;
-            for &(iv_a, iv_b) in &intervals {
+            let period_pts = unique_period_positions(&entries, first_t, last_t);
+            'conic_periods: for &(iv_a, iv_b) in &intervals {
                 let k_lo = ((iv_a - last_t) / span).floor() as i64;
                 let k_hi = ((iv_b - first_t) / span).ceil() as i64;
                 let count = k_hi.saturating_sub(k_lo).saturating_add(1).max(0) as usize;
-                total_est = total_est.saturating_add(count.saturating_mul(entries.len()));
-                if total_est > MAX_NONLINEAR_PROJ_KNOTS.saturating_mul(2) {
-                    exact_overflow = true;
-                    break;
-                }
                 for step in 0..count {
                     let shift = ((k_lo + step as i64) as f64) * span;
-                    for e in &entries {
-                        if let Some(ha) = e.hint_before {
-                            let h_shifted = ha + shift;
-                            if (iv_a..=iv_b).contains(&h_shifted) {
-                                push_angle_knot(h_shifted);
-                            }
-                        }
-                        let t_shifted = e.pos + shift;
-                        if (iv_a..=iv_b).contains(&t_shifted) {
-                            push_angle_knot(t_shifted);
+                    for &pt in &period_pts {
+                        let t_shifted = pt + shift;
+                        if (iv_a..=iv_b).contains(&t_shifted) && !push_angle_knot(t_shifted) {
+                            break 'conic_periods;
                         }
                     }
                 }

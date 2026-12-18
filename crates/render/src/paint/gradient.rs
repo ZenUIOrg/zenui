@@ -359,10 +359,29 @@ fn fill_solid_bands(
         *tile_budget = tile_budget.saturating_sub(total);
         return;
     }
-    if !ys.truncated
+    let can_collapse_x = !ys.truncated
         && (xs.truncated || xs.spans.len() > 1)
-        && (ys.spans.len() == 1 || ys.spans.len() <= limit)
+        && (ys.spans.len() == 1 || ys.spans.len() <= limit);
+    let can_collapse_y = !xs.truncated
+        && (ys.truncated || ys.spans.len() > 1)
+        && (xs.spans.len() == 1 || xs.spans.len() <= limit);
+    // 若双轴均无缝铺满（`coverage == 1.0`）且二维展开超预算，直接单次填充 `cull_rect`；
+    // 否则优先合并无缝轴，保留 `Space` 轴可见间隙。
+    if !xs.truncated
+        && !ys.truncated
+        && xs.spans.len() > 1
+        && ys.spans.len() > 1
+        && xs.coverage >= 0.999
+        && ys.coverage >= 0.999
     {
+        target.set_paint(paint);
+        target.fill_rect(&cull_rect);
+        *tile_budget = tile_budget.saturating_sub(1);
+        return;
+    }
+    let prefer_y =
+        can_collapse_y && (!can_collapse_x || (ys.coverage >= 0.999 && xs.coverage < 0.999));
+    if !prefer_y && can_collapse_x {
         target.set_paint(scale_alpha(paint, xs.coverage));
         for &(ty, th) in &ys.spans {
             target.fill_rect(&KurboRect::new(cull_rect.x0, ty, cull_rect.x1, ty + th));
@@ -370,10 +389,7 @@ fn fill_solid_bands(
         *tile_budget = tile_budget.saturating_sub(ys.spans.len());
         return;
     }
-    if !xs.truncated
-        && (ys.truncated || ys.spans.len() > 1)
-        && (xs.spans.len() == 1 || xs.spans.len() <= limit)
-    {
+    if can_collapse_y {
         target.set_paint(scale_alpha(paint, ys.coverage));
         for &(tx, tw) in &xs.spans {
             target.fill_rect(&KurboRect::new(tx, cull_rect.y0, tx + tw, cull_rect.y1));
@@ -868,9 +884,14 @@ fn tile_positions(
                 return empty;
             }
             let raw_count = last.saturating_sub(first).saturating_add(1);
-            let truncated = raw_count > MAX_REPEAT_TILES_PER_AXIS;
-            let count = raw_count.min(MAX_REPEAT_TILES_PER_AXIS);
-            let spans = (0..count)
+            if raw_count > MAX_REPEAT_TILES_PER_AXIS {
+                return AxisTiles {
+                    spans: vec![(cull_min, cull_max - cull_min)],
+                    truncated: true,
+                    coverage: 1.0,
+                };
+            }
+            let spans = (0..raw_count)
                 .map(|i| {
                     let idx = first.saturating_add(i);
                     (tile_origin + (idx as f64) * tile_size, tile_size)
@@ -878,7 +899,7 @@ fn tile_positions(
                 .collect();
             AxisTiles {
                 spans,
-                truncated,
+                truncated: false,
                 coverage: 1.0,
             }
         }
@@ -904,9 +925,15 @@ fn tile_positions(
                     return empty;
                 }
                 let raw_count = k_last.saturating_sub(k_first).saturating_add(1);
-                let truncated = raw_count > MAX_REPEAT_TILES_PER_AXIS;
-                let count = raw_count.min(MAX_REPEAT_TILES_PER_AXIS);
-                let spans = (0..count)
+                let coverage = (tile_size / step).clamp(0.0, 1.0) as f32;
+                if raw_count > MAX_REPEAT_TILES_PER_AXIS {
+                    return AxisTiles {
+                        spans: vec![(cull_min, cull_max - cull_min)],
+                        truncated: true,
+                        coverage,
+                    };
+                }
+                let spans = (0..raw_count)
                     .map(|i| {
                         let k = k_first.saturating_add(i);
                         (origin_min + (k as f64) * step, tile_size)
@@ -915,8 +942,8 @@ fn tile_positions(
                     .collect();
                 AxisTiles {
                     spans,
-                    truncated,
-                    coverage: (tile_size / step).clamp(0.0, 1.0) as f32,
+                    truncated: false,
+                    coverage,
                 }
             }
         }

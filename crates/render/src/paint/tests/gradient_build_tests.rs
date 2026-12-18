@@ -132,7 +132,7 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
         gradient.stops
     );
 
-    // Pathological 2,000-stop repeating radial gradient is cleanly bounded <= MAX_NONLINEAR_PROJ_STOPS.
+    // Pathological 2,000-stop repeating radial gradient cleanly collapses to solid average.
     let mut huge_stops = Vec::with_capacity(2000);
     for i in 0..2000 {
         let c = if i % 2 == 0 {
@@ -345,6 +345,129 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
     assert!(
         (rep_top_rgb[0] - 0.5).abs() < 0.05 && (rep_top_rgb[2] - 0.5).abs() < 0.05,
         "non-divisor repeating collinear conic top ray must wrap 360deg^- to blue (purple avg), got {rep_top_rgb:?}"
+    );
+}
+
+#[test]
+fn r7_tiny_repeating_period_5k_radial_stripes_and_near_center_conic_precision() {
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+
+    // 1. Positive tiny repeating period (0.0167px on 65535px tile -> span ~2.54e-7) averages ~50/50 purple.
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let tiny_lin = build_linear(
+        true,
+        LinearGradientDirection::ToRight,
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 1.0 / 60.0),
+        ],
+        KurboRect::new(0.0, 0.0, 65535.0, 20.0),
+        repeat_both,
+        1.0,
+    )
+    .expect("tiny_lin");
+    let BuiltGradient::Solid(tiny_lin_c) = tiny_lin else {
+        panic!("expected super-Nyquist solid average for tiny positive repeating period");
+    };
+    assert!(
+        (tiny_lin_c.components[0] - 0.5).abs() < 0.03
+            && (tiny_lin_c.components[2] - 0.5).abs() < 0.03,
+        "tiny positive repeating linear period must average purple (not last-stop blue), got {:?}",
+        tiny_lin_c.components
+    );
+
+    // 2. 5000px x 0.1px tile with 9px repeating radial (4 entries, 2 unique positions/period -> ~1111 knots):
+    //    must NOT falsely overflow to Solid; preserves striped 1D gradient across [0.0, 1.0].
+    let rad_5k = build_radial(
+        true,
+        RadialShape::Circle,
+        RadialSize::CircleRadius(FixedPx::from_f64_px(9.0)),
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::ZERO),
+            y: LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([255, 0, 0, 255], 50.0),
+            solid_stop([0, 0, 255, 255], 50.0),
+            solid_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(0.0, 0.0, 5000.0, 0.1),
+        repeat_both,
+        1.0,
+    )
+    .expect("rad_5k");
+    let BuiltGradient::Gradient {
+        gradient: rad_5k_grad,
+        ..
+    } = rad_5k
+    else {
+        panic!(
+            "5000px 9px repeating radial (1111 unique knots <= 2048) must stay striped Gradient"
+        );
+    };
+    assert_eq!(rad_5k_grad.stops.first().unwrap().offset, 0.0);
+    assert_eq!(rad_5k_grad.stops.last().unwrap().offset, 1.0);
+    assert!(rad_5k_grad.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
+
+    // 3. Near-center non-collinear conic `at 50% 0%` on 100x0.1px tile anchors perpendicular foot & scale knots
+    //    so u=0.495 (x=49.5px) resolves near t=0.734 (b ~0.73) and u=0.505 (x=50.5px) near t=0.266 (r ~0.73).
+    let near_conic = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal {
+            x: LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
+            y: LengthPercentage::Percent(FixedPercent::ZERO),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([0, 0, 255, 255], 360.0),
+        ],
+        KurboRect::new(0.0, 0.0, 100.0, 0.1),
+        repeat_both,
+        1.0,
+    )
+    .expect("near_conic");
+    let BuiltGradient::Gradient {
+        gradient: nc_grad, ..
+    } = near_conic
+    else {
+        panic!("expected projected gradient for near-center conic");
+    };
+    let sample_ramp = |u: f32| -> [f32; 4] {
+        for win in nc_grad.stops.windows(2) {
+            if u >= win[0].offset && u <= win[1].offset {
+                let d = win[1].offset - win[0].offset;
+                let t = if d <= 1e-7 {
+                    0.0
+                } else {
+                    (u - win[0].offset) / d
+                };
+                let c0 = win[0].color.to_alpha_color::<Srgb>().components;
+                let c1 = win[1].color.to_alpha_color::<Srgb>().components;
+                return [
+                    c0[0] + (c1[0] - c0[0]) * t,
+                    c0[1] + (c1[1] - c0[1]) * t,
+                    c0[2] + (c1[2] - c0[2]) * t,
+                    c0[3] + (c1[3] - c0[3]) * t,
+                ];
+            }
+        }
+        panic!("offset {u} out of stops");
+    };
+    let left_c = sample_ramp(0.495);
+    let right_c = sample_ramp(0.505);
+    assert!(
+        (left_c[2] - 0.734).abs() < 0.04 && (right_c[0] - 0.734).abs() < 0.04,
+        "near-center conic must track sharp atan2 transition (left blue ~0.734, right red ~0.734), got left={left_c:?} right={right_c:?}"
     );
 }
 

@@ -5362,3 +5362,181 @@ fn s03_r6_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4
         );
     }
 }
+
+#[test]
+fn s03_r7_dashed_border_corner_outline_dos_tiny_period_diagonal_bands_and_near_conic() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn R7GpuShowcase() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 480px; height: 280px; background-color: #ffffff; display: flex; flex-direction: column; gap: 16px; padding: 16px">
+                <view style="display: flex; flex-direction: row; gap: 20px; align-items: flex-start; background-color: #ffffff">
+                    <view
+                        aria:label="ThickRoundedTopDashed"
+                        style="width: 100px; height: 100px; box-sizing: border-box; background-color: #ffffff; border-top: 30px dashed #ff0000; border-right: 0; border-bottom: 0; border-left: 0; border-radius: 20px"
+                    />
+                    <view style="display: flex; flex-direction: column; gap: 14px; background-color: #ffffff">
+                        <view
+                            aria:label="CollapsedDashedOutline"
+                            style="width: 100px; height: 4px; background-color: #ffffff; outline: 4px dashed #ff0000; outline-offset: -4px"
+                        />
+                        <view
+                            aria:label="TinyRepeatingPeriodLinear"
+                            style="width: 100px; height: 20px; background-image: repeating-linear-gradient(90deg, #ff0000 0px, #0000ff 0.0167px); background-size: 65535px 20px; background-repeat: repeat"
+                        />
+                        <view
+                            aria:label="Diag45Narrow16Bands"
+                            style="width: 60px; height: 20px; background-image: linear-gradient(45deg, #0000ff 0%, #0000ff 2.625%, #ff0000 2.625%, #ff0000 3.625%, #0000ff 3.625%, #0000ff 8.875%, #ff0000 8.875%, #ff0000 9.875%, #0000ff 9.875%, #0000ff 15.125%, #ff0000 15.125%, #ff0000 16.125%, #0000ff 16.125%, #0000ff 21.375%, #ff0000 21.375%, #ff0000 22.375%, #0000ff 22.375%, #0000ff 27.625%, #ff0000 27.625%, #ff0000 28.625%, #0000ff 28.625%, #0000ff 33.875%, #ff0000 33.875%, #ff0000 34.875%, #0000ff 34.875%, #0000ff 40.125%, #ff0000 40.125%, #ff0000 41.125%, #0000ff 41.125%, #0000ff 46.375%, #ff0000 46.375%, #ff0000 47.375%, #0000ff 47.375%, #0000ff 52.625%, #ff0000 52.625%, #ff0000 53.625%, #0000ff 53.625%, #0000ff 58.875%, #ff0000 58.875%, #ff0000 59.875%, #0000ff 59.875%, #0000ff 65.125%, #ff0000 65.125%, #ff0000 66.125%, #0000ff 66.125%, #0000ff 71.375%, #ff0000 71.375%, #ff0000 72.375%, #0000ff 72.375%, #0000ff 77.625%, #ff0000 77.625%, #ff0000 78.625%, #0000ff 78.625%, #0000ff 83.875%, #ff0000 83.875%, #ff0000 84.875%, #0000ff 84.875%, #0000ff 90.125%, #ff0000 90.125%, #ff0000 91.125%, #0000ff 91.125%, #0000ff 96.375%, #ff0000 96.375%, #ff0000 97.375%, #0000ff 97.375%, #0000ff 100%); background-size: 0.2px 0.2px; background-repeat: repeat"
+                        />
+                    </view>
+                    <view style="display: flex; flex-direction: column; gap: 14px; background-color: #ffffff">
+                        <view
+                            aria:label="NearCenterConic"
+                            style="width: 100px; height: 20px; background-image: conic-gradient(at 50% 0%, #ff0000, #0000ff); background-size: 100px 0.1px; background-repeat: repeat"
+                        />
+                        <view
+                            aria:label="Radial5kTile9px"
+                            style="width: 160px; height: 20px; background-image: repeating-radial-gradient(circle 9px at 0% 50%, #ff0000 0%, #ff0000 50%, #0000ff 50%, #0000ff 100%); background-size: 5000px 0.1px; background-repeat: repeat"
+                        />
+                    </view>
+                </view>
+                <view
+                    aria:label="Huge33mDashedBorder"
+                    style="width: 33554432px; height: 24px; box-sizing: border-box; background-color: #ffffff; border-top: 2px dashed #ff0000; border-right: 0; border-bottom: 0; border-left: 0"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <R7GpuShowcase /> }).expect("mount");
+    let snap = app.presentation().expect("snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(480.0, 280.0, 1.0).expect("viewport"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 480, 280);
+
+    // 1. Thick rounded per-side dashed border (`w=30, r=20`): NO unpainted triangular notch at (3, 25).
+    let trd = sc
+        .node(snap.find_label("ThickRoundedTopDashed").unwrap().id())
+        .unwrap()
+        .rect();
+    let notch_pt = px.at((trd.x + 3.0) as u32, (trd.y + 25.0) as u32);
+    assert!(
+        notch_pt[2] > 240 && notch_pt[0] < 15 && notch_pt[1] < 15,
+        "thick rounded dashed top border must fill corner wall at (3,25) solidly red (no notch), got {notch_pt:?}"
+    );
+    let corner_outside = px.at((trd.x + 2.0) as u32, (trd.y + 2.0) as u32);
+    assert_eq!(
+        corner_outside,
+        bgra([255, 255, 255, 255]),
+        "outer 20px border-radius corner must remain clipped white at (2,2), got {corner_outside:?}"
+    );
+
+    // 2. Collapsed uniform dashed outline (`100x4`, `outline: 4px dashed`, `offset: -4px`): visible red dashes & white gaps.
+    let cdo = sc
+        .node(snap.find_label("CollapsedDashedOutline").unwrap().id())
+        .unwrap()
+        .rect();
+    let cdo_ink = px.at((cdo.x + 4.0) as u32, (cdo.y + 2.0) as u32);
+    let cdo_gap = px.at((cdo.x + 16.0) as u32, (cdo.y + 2.0) as u32);
+    assert!(
+        cdo_ink[2] > 240 && cdo_ink[0] < 15 && cdo_ink[1] < 15,
+        "collapsed dashed outline must paint visible red dash ink, got {cdo_ink:?}"
+    );
+    assert_eq!(
+        cdo_gap,
+        bgra([255, 255, 255, 255]),
+        "collapsed dashed outline must preserve white dash gap, got {cdo_gap:?}"
+    );
+
+    // 3. Tiny positive repeating period (0.0167px on 65535px tile) averages ~50/50 purple (not last-stop blue).
+    let tiny_r = sc
+        .node(snap.find_label("TinyRepeatingPeriodLinear").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_tiny = px.at((tiny_r.x + 50.0) as u32, (tiny_r.y + 10.0) as u32);
+    assert!(
+        (100..=155).contains(&p_tiny[2]) && (100..=155).contains(&p_tiny[0]) && p_tiny[1] < 20,
+        "tiny positive repeating linear period must average ~50/50 purple, got {p_tiny:?}"
+    );
+
+    // 4. Diagonal 45deg narrow 16x1% red bands average ~16% red / ~84% blue (NOT 0% red from 8x8 aliasing).
+    let d45_r = sc
+        .node(snap.find_label("Diag45Narrow16Bands").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_d45 = px.at((d45_r.x + 30.0) as u32, (d45_r.y + 10.0) as u32);
+    assert!(
+        (25..=60).contains(&p_d45[2]) && p_d45[0] > 190 && p_d45[1] < 15,
+        "45deg diagonal 16x1% red bands must average ~16% red / ~84% blue, got {p_d45:?}"
+    );
+
+    // 5. Near-center non-collinear conic `at 50% 0%` preserves crisp atan2 transition at x=48 vs x=51.
+    let nc_r = sc
+        .node(snap.find_label("NearCenterConic").unwrap().id())
+        .unwrap()
+        .rect();
+    let nc_left = px.at((nc_r.x + 48.0) as u32, (nc_r.y + 10.0) as u32);
+    let nc_right = px.at((nc_r.x + 51.0) as u32, (nc_r.y + 10.0) as u32);
+    assert!(
+        nc_left[0] > 175 && nc_left[2] < 80,
+        "near-center conic at x=48 must stay close to 75% blue (no 6px purple smear), got {nc_left:?}"
+    );
+    assert!(
+        nc_right[2] > 175 && nc_right[0] < 80,
+        "near-center conic at x=51 must stay close to 75% red (no 6px purple smear), got {nc_right:?}"
+    );
+
+    // 6. 5000px-wide tile with 9px repeating radial stays crisply striped (red & blue, not collapsed purple).
+    let r5k = sc
+        .node(snap.find_label("Radial5kTile9px").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut r5k_red = false;
+    let mut r5k_blue = false;
+    for dx in 2..155 {
+        let p = px.at((r5k.x + dx as f32) as u32, (r5k.y + 10.0) as u32);
+        if p[2] > 220 && p[0] < 35 {
+            r5k_red = true;
+        }
+        if p[0] > 220 && p[2] < 35 {
+            r5k_blue = true;
+        }
+    }
+    assert!(
+        r5k_red && r5k_blue,
+        "5000px tile 9px repeating radial must preserve red & blue stripes (red={r5k_red}, blue={r5k_blue})"
+    );
+
+    // 7. Huge 33,554,432px dashed top border renders fast & bounded with crisp dashes and white gaps in viewport.
+    let huge_r = sc
+        .node(snap.find_label("Huge33mDashedBorder").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut saw_dash = false;
+    let mut saw_gap = false;
+    for dx in 0..40 {
+        let p = px.at((huge_r.x + dx as f32) as u32, (huge_r.y + 1.0) as u32);
+        if p[2] > 220 && p[0] < 35 {
+            saw_dash = true;
+        }
+        if p == bgra([255, 255, 255, 255]) {
+            saw_gap = true;
+        }
+    }
+    assert!(
+        saw_dash && saw_gap,
+        "33,554,432px dashed border must render bounded crisp dashes & gaps in viewport (dash={saw_dash}, gap={saw_gap})"
+    );
+}
