@@ -848,7 +848,7 @@ impl Emitter<'_> {
             caret,
             content_icon.as_ref(),
             outline_extent,
-            resolved.shadow(),
+            resolved,
             paint_visuals.as_deref(),
             is_placeholder_text,
         );

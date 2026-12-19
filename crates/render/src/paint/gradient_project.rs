@@ -19,9 +19,12 @@ use super::gradient_avg::{
     average_1d_interval, average_conic_line_1d, average_conic_segment_1d, average_conic_tile_2d,
     average_linear_tile_2d, average_radial_line_1d, average_radial_tile_2d, blend_premul_srgb,
 };
+use super::gradient_bands::{
+    anchor_repeating_linear_segment, is_linear_stops_lut_safe, make_1d_projected_gradient,
+};
 use super::gradient_build::{
-    BuiltGradient, LinearAxis, LinearFastPath, SUBPIXEL_REPEAT_THRESHOLD,
-    anchor_repeating_linear_segment, make_rescaled_linear, unique_period_positions,
+    BuiltGradient, LinearAxis, LinearFastPath, SUBPIXEL_REPEAT_THRESHOLD, make_rescaled_linear,
+    unique_period_positions,
 };
 use super::gradient_stops::{
     MAX_NONLINEAR_PROJ_KNOTS, ResolvedEntry, eval_wrapped_entries_at, project_nonlinear_stops_1d,
@@ -61,60 +64,17 @@ pub(super) fn single_axis_subpixel_mode(
     }
 }
 
-fn make_1d_projected_gradient(
-    tile: KurboRect,
-    project_along_x: bool,
-    seamless_major: bool,
-    stops: Vec<ColorStop>,
-    cs: ColorSpaceTag,
-) -> BuiltGradient {
-    let (p0, p1, axis) = if project_along_x {
-        (
-            KurboPoint::new(tile.x0, 0.0),
-            KurboPoint::new(tile.x1, 0.0),
-            LinearAxis::Horizontal,
-        )
-    } else {
-        (
-            KurboPoint::new(0.0, tile.y0),
-            KurboPoint::new(0.0, tile.y1),
-            LinearAxis::Vertical,
-        )
-    };
-    let extend = if seamless_major {
-        Extend::Repeat
-    } else {
-        Extend::Pad
-    };
-    let (grad, paint_transform) = make_rescaled_linear(
-        p0,
-        p1,
-        ColorStops::from(stops.as_slice()),
-        extend,
-        cs,
-        HueDirection::Shorter,
-    );
-    let tile_repeat_gradient = seamless_major.then(|| Box::new((grad.clone(), paint_transform)));
-    BuiltGradient::Gradient {
-        gradient: Box::new(grad),
-        paint_transform,
-        linear_fast: Some(LinearFastPath {
-            axis,
-            tile_repeat_gradient,
-        }),
-        avg_color: None,
-    }
-}
-
 /// 沿次轴做精确预乘 sRGB 面积均值并自适应细分的通用 1D 投影构造器。
 ///
 /// `eval_avg_at_u(u, side)` 在 `side == 0` 时返回 `u` 处常规次轴均值；若存在 `discontinuity_u`
 /// （如圆锥垂足跨 `0°/360°` 接缝），在间断点左右分别以 `side = -1` / `side = 1` 取单侧极限，
 /// 自动保留锐利硬切换。
+#[allow(clippy::too_many_arguments)]
 fn build_minor_averaged_1d_gradient(
     tile: KurboRect,
     project_along_x: bool,
     seamless_major: bool,
+    paint_scale: PaintScale,
     seed_knots: &[f64],
     uniform_steps: usize,
     discontinuity_u: Option<f64>,
@@ -264,6 +224,7 @@ fn build_minor_averaged_1d_gradient(
         seamless_major,
         stops,
         ColorSpaceTag::Srgb,
+        paint_scale,
     )
 }
 
@@ -396,10 +357,22 @@ pub(super) fn project_diagonal_linear_averaged(
                 period_log_major,
                 visible_local_clip,
             );
+            let color_stops = ColorStops::from(stops.as_slice());
+            if !is_linear_stops_lut_safe(&color_stops, ColorSpaceTag::Srgb, period_phys_major) {
+                return BuiltGradient::Bands1D {
+                    axis,
+                    p0,
+                    p1,
+                    extend: Extend::Repeat,
+                    stops: Box::new(color_stops),
+                    cs: ColorSpaceTag::Srgb,
+                    hue: HueDirection::Shorter,
+                };
+            }
             let (grad, paint_transform) = make_rescaled_linear(
                 p0,
                 p1,
-                ColorStops::from(stops.as_slice()),
+                color_stops,
                 Extend::Repeat,
                 ColorSpaceTag::Srgb,
                 HueDirection::Shorter,
@@ -465,6 +438,7 @@ pub(super) fn project_diagonal_linear_averaged(
         tile,
         project_along_x,
         seamless_major,
+        paint_scale,
         &seed_knots,
         64,
         None,
@@ -656,6 +630,7 @@ pub(super) fn project_radial_1d(
             tile,
             project_along_x,
             seamless_major,
+            paint_scale,
             &seed_knots,
             64,
             None,
@@ -804,7 +779,14 @@ pub(super) fn project_radial_1d(
     if stops.len() == 1 {
         return BuiltGradient::Solid(stops[0].color.to_alpha_color::<Srgb>());
     }
-    make_1d_projected_gradient(tile, project_along_x, seamless_major, stops, out_cs)
+    make_1d_projected_gradient(
+        tile,
+        project_along_x,
+        seamless_major,
+        stops,
+        out_cs,
+        paint_scale,
+    )
 }
 
 /// 当圆锥中心落在单轴亚像素投影中线上且次轴角跨度可忽略时，沿中线只有至多两条恒定角度射线。
@@ -820,6 +802,7 @@ fn build_collinear_conic_1d(
     from_deg: f64,
     cs: ColorSpaceTag,
     hue: HueDirection,
+    paint_scale: PaintScale,
 ) -> BuiltGradient {
     let w = tile.width();
     let h = tile.height();
@@ -880,15 +863,48 @@ fn build_collinear_conic_1d(
     if c_left == c_right {
         return BuiltGradient::Solid(c_left.to_alpha_color::<Srgb>());
     }
-    // 非无缝主轴或圆心距边缘不足 `1/2048` 时，直接以 `c_major` 为对称中点构造 `Extend::Pad` 硬切，
-    // 确保跃变严格落在 `offset = 0.5`（各占 2048 个 LUT 纹素），杜绝贴边圆心被 4096 LUT 量化吞没。
-    if !seamless_major || u_center < 1.0 / 2048.0 || u_center > 1.0 - 1.0 / 2048.0 {
+    let (major_len, major_scale) = if project_along_x {
+        (w, paint_scale.perp_scale_x())
+    } else {
+        (h, paint_scale.perp_scale_y())
+    };
+    let u_c = u_center as f32;
+    let rep_stops = vec![
+        ColorStop {
+            offset: 0.0,
+            color: c_left,
+        },
+        ColorStop {
+            offset: u_c,
+            color: c_left,
+        },
+        ColorStop {
+            offset: u_c,
+            color: c_right,
+        },
+        ColorStop {
+            offset: 1.0,
+            color: c_right,
+        },
+    ];
+    let rep_lut_safe = seamless_major
+        && (1.0 / 2048.0..=1.0 - 1.0 / 2048.0).contains(&u_center)
+        && is_linear_stops_lut_safe(
+            &ColorStops::from(rep_stops.as_slice()),
+            cs,
+            major_len * major_scale,
+        );
+    // 非无缝主轴、贴边圆心或大瓦片硬切超出单 LUT 精度时，将 `Extend::Pad` 对称硬切夹紧在 `<= 2px` 物理宽内，
+    // 确保跃变严格落在 `offset = 0.5`（纹素宽 <= 0.0005px），单次绘制即可零偏移还原任意尺寸瓦片。
+    if !rep_lut_safe {
         let (major0, major1, c_major, axis) = if project_along_x {
             (tile.x0, tile.x1, cx, LinearAxis::Horizontal)
         } else {
             (tile.y0, tile.y1, cy, LinearAxis::Vertical)
         };
-        let half = (c_major - major0).min(major1 - c_major);
+        let half = (c_major - major0)
+            .min(major1 - c_major)
+            .min(1.0 / major_scale.max(1e-9));
         let (p0, p1) = if project_along_x {
             (
                 KurboPoint::new(c_major - half, 0.0),
@@ -933,26 +949,14 @@ fn build_collinear_conic_1d(
             avg_color: None,
         };
     }
-    let u_c = u_center as f32;
-    let stops = vec![
-        ColorStop {
-            offset: 0.0,
-            color: c_left,
-        },
-        ColorStop {
-            offset: u_c,
-            color: c_left,
-        },
-        ColorStop {
-            offset: u_c,
-            color: c_right,
-        },
-        ColorStop {
-            offset: 1.0,
-            color: c_right,
-        },
-    ];
-    make_1d_projected_gradient(tile, project_along_x, seamless_major, stops, cs)
+    make_1d_projected_gradient(
+        tile,
+        project_along_x,
+        seamless_major,
+        rep_stops,
+        cs,
+        paint_scale,
+    )
 }
 
 /// 圆锥渐变在单轴无缝亚像素重复时的 1D 投影（含次轴面积均值、精确最大局部周期与局部 sub-Nyquist 折叠区）。
@@ -1180,6 +1184,7 @@ pub(super) fn project_conic_1d(
             tile,
             project_along_x,
             seamless_major,
+            paint_scale,
             &seed_knots,
             128,
             disc_u,
@@ -1227,6 +1232,7 @@ pub(super) fn project_conic_1d(
             from_deg,
             cs,
             hue,
+            paint_scale,
         );
     }
 
@@ -1474,5 +1480,12 @@ pub(super) fn project_conic_1d(
     if stops.len() == 1 {
         return BuiltGradient::Solid(stops[0].color.to_alpha_color::<Srgb>());
     }
-    make_1d_projected_gradient(tile, project_along_x, seamless_major, stops, out_cs)
+    make_1d_projected_gradient(
+        tile,
+        project_along_x,
+        seamless_major,
+        stops,
+        out_cs,
+        paint_scale,
+    )
 }

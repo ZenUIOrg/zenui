@@ -459,3 +459,50 @@ fn wide_gamut_gradient_stops_and_var_sibling_position_gates() {
         );
     }
 }
+
+#[test]
+fn c20_webkit_box_orient_and_current_color_helpers() {
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("box"));
+
+    // 1. `display: -webkit-box` + `-webkit-box-orient` 四种关键字解析、重置与格式化。
+    for (kw, expected) in [
+        ("horizontal", WebkitBoxOrientVal::Horizontal),
+        ("vertical", WebkitBoxOrientVal::Vertical),
+        ("inline-axis", WebkitBoxOrientVal::InlineAxis),
+        ("block-axis", WebkitBoxOrientVal::BlockAxis),
+    ] {
+        let css = format!(".box {{ display: -webkit-box; -webkit-box-orient: {kw}; }}");
+        let st = resolve_current(&css, &facts, None);
+        assert!(st.display_webkit_box);
+        assert_eq!(st.layout.display, DisplayVal::FlowRoot);
+        assert_eq!(st.webkit_box_orient, expected);
+        assert_eq!(
+            resolve_format::format_computed_property_default(
+                StandardProperty::WebkitBoxOrient,
+                &st,
+                None,
+            ),
+            kw
+        );
+    }
+
+    let flow_root = resolve_current(".box { display: flow-root; }", &facts, None);
+    assert!(!flow_root.display_webkit_box);
+
+    // 2. `is_direct_current_color` 与 `has_current_color_expr` 精准区分符号 `currentColor` 与字面色。
+    let dec_short = resolve_current(".box { text-decoration: underline; }", &facts, None);
+    assert!(dec_short.is_direct_current_color(StandardProperty::TextDecorationColor));
+
+    let dec_lit = resolve_current(".box { text-decoration: underline #ff0000; }", &facts, None);
+    assert!(!dec_lit.is_direct_current_color(StandardProperty::TextDecorationColor));
+
+    let icon_cc = resolve_current(
+        ".box { fill: currentColor; stroke: currentColor; caret-color: currentColor; text-shadow: 0px 4px 0px; }",
+        &facts,
+        None,
+    );
+    assert!(icon_cc.is_direct_current_color(StandardProperty::Fill));
+    assert!(icon_cc.is_direct_current_color(StandardProperty::Stroke));
+    assert!(icon_cc.is_direct_current_color(StandardProperty::CaretColor));
+    assert!(icon_cc.has_current_color_expr(StandardProperty::TextShadow));
+}

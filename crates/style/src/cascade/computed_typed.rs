@@ -999,3 +999,30 @@ pub(crate) fn eval_builtin_animation_name(value: &CssValue) -> BuiltinAnimationV
 pub(crate) fn eval_px_opt(value: &CssValue, ctx: &CalcContext) -> Option<FixedPx> {
     eval_length_px(value, ctx).map(FixedPx::from_f64_px)
 }
+
+/// `-webkit-box-orient` 计算值枚举，决定旧式 `display: -webkit-box` 的排列轴向与截断生效条件。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WebkitBoxOrientVal {
+    /// 水平排列子盒（默认值）。
+    #[default]
+    Horizontal,
+    /// 垂直堆叠子盒（与 `-webkit-line-clamp` 配合激活多行截断）。
+    Vertical,
+    /// 沿行内轴排列（当前写入模式下等价于水平）。
+    InlineAxis,
+    /// 沿块轴排列（当前写入模式下等价于垂直）。
+    BlockAxis,
+}
+
+impl WebkitBoxOrientVal {
+    /// 返回规范 CSS 序列化关键字。
+    #[must_use]
+    pub const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+            Self::InlineAxis => "inline-axis",
+            Self::BlockAxis => "block-axis",
+        }
+    }
+}

@@ -638,8 +638,8 @@ fn c19_linear_bands_emission_and_solid_space_collapse() {
     );
     assert_eq!(
         1000 - b_2m,
-        2,
-        "2M px multi-tile linear gradient on 800x100 must clamp to exact 2 leaves"
+        3,
+        "2M px multi-tile linear gradient on 800x100 must clamp to exact 3 LUT-safe leaves (Tile -1 solid blue + Tile 0 [100,200] 256-texel ramp + [200,800] solid blue)"
     );
 
     // 2. Single 8000x100 tile with 0..1px..8000px splits cleanly into exact 2 bands.
@@ -751,5 +751,290 @@ fn c19_linear_bands_emission_and_solid_space_collapse() {
     assert!(
         (6..=16).contains(&used_cen),
         "centered 4000x4000 134.98..135.02deg conic must emit 6..=16 convex wedges, got {used_cen}"
+    );
+}
+
+#[test]
+fn c20_singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
+    use std::sync::Arc;
+
+    use super::super::gradient_overlay::collect_centered_non_repeating_conic_wedges;
+    use super::super::gradient_stops::{
+        ResolvedEntry, materialize_stops_for_range, resolve_author_entries,
+    };
+    use super::super::gradient_subdiv::{LeafPaint, LeafShape};
+    use vello_gpu::kurbo::PathEl;
+    use zenui_style::cascade::{
+        BackgroundLayers, ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation,
+        GradientStopColor, GradientStopItem, GradientStopPos, LinearGradientDirection,
+        ObjectPositionVal,
+    };
+
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+
+    // 1. Singular transforms (`scaleX(0)`, `scaleY(0)`, `matrix(1, 2, 2, 4, 0, 0)`) leave `*tile_budget` untouched
+    //    and `build_gradient_paint` returns `None`.
+    let linear_img = BackgroundImageLayer::LinearGradient {
+        repeating: false,
+        direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 1.0),
+            px_stop([0, 0, 255, 255], 10_000.0),
+        ]
+        .into(),
+    };
+    let singular_affines = [
+        Affine::scale_non_uniform(0.0, 1.0),
+        Affine::scale_non_uniform(1.0, 0.0),
+        Affine::new([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]),
+    ];
+    let visuals = PaintVisuals {
+        bg_layers: Some(Arc::new(BackgroundLayers {
+            images: Some(Arc::from([linear_img.clone()])),
+            ..BackgroundLayers::default()
+        })),
+        ..PaintVisuals::default()
+    };
+    let mut scene = vello_gpu::Scene::new(200, 200);
+    for xf in singular_affines {
+        let ps = PaintScale::from_affine(xf);
+        assert!(!ps.is_invertible());
+        assert!(
+            build_gradient_paint(
+                &linear_img,
+                KurboRect::new(0.0, 0.0, 100.0, 100.0),
+                BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat),
+                1.0,
+                ps,
+                None,
+            )
+            .is_none(),
+            "singular transform must short-circuit build_gradient_paint to None"
+        );
+        let mut budget = MAX_FRAME_BG_TILES;
+        paint_background_layers(
+            &mut scene,
+            KurboRect::new(0.0, 0.0, 100.0, 100.0),
+            [0.0; 4],
+            [0.0; 4],
+            crate::paint::shape::CornerRadii::ZERO,
+            None,
+            ResolvedStyle::initial(),
+            Some(&visuals),
+            None,
+            ps,
+            xf,
+            false,
+            KurboRect::new(0.0, 0.0, 100.0, 100.0),
+            &mut budget,
+            |_| {},
+        );
+        assert_eq!(
+            budget, MAX_FRAME_BG_TILES,
+            "singular transform must charge 0 tile_budget"
+        );
+    }
+
+    // 2. `collect_centered_non_repeating_conic_wedges` strictly obeys `leaves.len() <= tile_cap` for all caps
+    //    including `tile_cap ∈ {1, 3, 5, 6, 7, 12, 32}`, isolates pads when `cap >= 12`, and keeps radial ratio <= 1.09.
+    let pct_stop = |rgba: [u8; 4], pct: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Percent(
+            zenui_style::cascade::FixedPercent::from_f64_percent(pct),
+        )),
+    };
+    let tiny_span_stops = [
+        pct_stop([255, 0, 0, 255], 37.5000),
+        pct_stop([0, 0, 255, 255], 37.5001),
+    ];
+    let tiny_entries = resolve_author_entries(&tiny_span_stops, 1.0, false, 1.0).expect("tiny");
+    let tile_big = KurboRect::new(0.0, 0.0, 20_000.0, 20_000.0);
+    for cap in [1usize, 3, 5, 6, 7, 12, 32] {
+        let leaves = collect_centered_non_repeating_conic_wedges(
+            tile_big,
+            tile_big,
+            10_000.0,
+            10_000.0,
+            0.0,
+            &tiny_entries,
+            vello_gpu::color::ColorSpaceTag::Srgb,
+            vello_gpu::color::HueDirection::Shorter,
+            PaintScale::IDENTITY,
+            cap,
+        );
+        assert!(
+            !leaves.is_empty() && leaves.len() <= cap,
+            "centered wedges must strictly obey 1 <= len <= {cap}, got {}",
+            leaves.len()
+        );
+        if cap >= 12 {
+            // Sector containing [1/3, 1/2] must isolate red & blue pads around the 1e-6 ramp instead of collapsing!
+            assert!(
+                leaves.len() >= 8,
+                "cap={cap} must isolate edge pads around tiny 1e-6 ramp (got {} leaves)",
+                leaves.len()
+            );
+        }
+    }
+
+    // Verify radial band ratio <= 1.09 on zoomed centered wedge when budget allows (arc_phys ≈ 0.89px > 0.25px).
+    let zoomed_leaves = collect_centered_non_repeating_conic_wedges(
+        KurboRect::new(0.0, 0.0, 2000.0, 2000.0),
+        KurboRect::new(0.0, 0.0, 2000.0, 2000.0),
+        1000.0,
+        1000.0,
+        0.0,
+        &tiny_entries,
+        vello_gpu::color::ColorSpaceTag::Srgb,
+        vello_gpu::color::HueDirection::Shorter,
+        PaintScale::from_affine(Affine::scale(100.0)),
+        64,
+    );
+    assert!(zoomed_leaves.len() <= 64);
+    let mut checked_radial_bands = 0usize;
+    for leaf in &zoomed_leaves {
+        if let LeafShape::Poly(path) = &leaf.shape
+            && matches!(leaf.paint, LeafPaint::Gradient(_, _))
+        {
+            let mut r_min = f64::INFINITY;
+            let mut r_max = 0.0_f64;
+            for el in path.elements() {
+                if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
+                    let r = (p.x - 1000.0).hypot(p.y - 1000.0);
+                    r_min = r_min.min(r);
+                    r_max = r_max.max(r);
+                }
+            }
+            if r_min > 1.0 {
+                checked_radial_bands += 1;
+                assert!(
+                    r_max / r_min <= 1.095,
+                    "log-spaced radial band ratio must stay <= 1.09, got {}",
+                    r_max / r_min
+                );
+            }
+        }
+    }
+    assert!(
+        checked_radial_bands >= 2,
+        "zoomed 1e-6 conic wedge must actually emit log-spaced radial bands, got {checked_radial_bands}"
+    );
+
+    // 3. Multi-tile `emit_adaptive_tiles` on 200 visible tiles with `limit = 600` covers all 200 tiles (`emitted <= 600`).
+    let xs_200: Vec<(f64, f64)> = (0..200).map(|i| (i as f64 * 10.0, 10.0)).collect();
+    let mut b_200 = 600usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::NonRepeatingConic,
+        &BackgroundImageLayer::ConicGradient {
+            repeating: false,
+            from_angle: FixedDeg::ZERO,
+            center: ObjectPositionVal::CENTER,
+            interpolation: GradientColorInterpolation::default(),
+            stops: tiny_span_stops.to_vec().into(),
+        },
+        1.0,
+        PaintScale::IDENTITY,
+        (2, 1),
+        KurboRect::new(0.0, 0.0, 2000.0, 10.0),
+        &xs_200,
+        &[(0.0, 10.0)],
+        &mut b_200,
+    );
+    let used_200 = 600 - b_200;
+    assert!(
+        (200..=600).contains(&used_200),
+        "200 visible tiles under limit=600 must cover every tile within budget, got {used_200}"
+    );
+
+    // 4. `AdaptivePlan::LinearBands` on `0.2px x 100px` repeat tile folds to 1 solid draw via `try_fold_subpixel_linear_axis`.
+    let vis_fold = PaintVisuals {
+        bg_layers: Some(Arc::new(BackgroundLayers {
+            images: Some(Arc::from([BackgroundImageLayer::LinearGradient {
+                repeating: false,
+                direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+                interpolation: GradientColorInterpolation::default(),
+                stops: vec![
+                    px_stop([255, 0, 0, 255], 0.0),
+                    px_stop([0, 0, 255, 255], 0.05),
+                    px_stop([0, 0, 255, 255], 0.2),
+                ]
+                .into(),
+            }])),
+            sizes: Some(Arc::from([BackgroundSizeLayer::Explicit(
+                LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_f64_px(0.2))),
+                LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_f64_px(100.0))),
+            )])),
+            repeats: Some(Arc::from([BackgroundRepeatLayer::both(
+                BackgroundRepeatAxis::Repeat,
+            )])),
+            ..BackgroundLayers::default()
+        })),
+        ..PaintVisuals::default()
+    };
+    let mut b_fold = 1000usize;
+    paint_background_layers(
+        &mut scene,
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        [0.0; 4],
+        [0.0; 4],
+        crate::paint::shape::CornerRadii::ZERO,
+        None,
+        ResolvedStyle::initial(),
+        Some(&vis_fold),
+        None,
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+        false,
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        &mut b_fold,
+        |_| {},
+    );
+    assert_eq!(
+        1000 - b_fold,
+        1,
+        "sub-0.5px seamless repeating linear tile must fold to 1 solid draw"
+    );
+
+    // 5. `materialize_stops_for_range` with 500 extreme-hinted segments stays <= 3,000 stops.
+    let mut hinted: Vec<ResolvedEntry> = Vec::with_capacity(501);
+    for i in 0..=500 {
+        let pos = i as f64 / 500.0;
+        let color = if i % 2 == 0 {
+            vello_gpu::color::DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([
+                1.0, 0.0, 0.0, 1.0,
+            ]))
+        } else {
+            vello_gpu::color::DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([
+                0.0, 0.0, 1.0, 1.0,
+            ]))
+        };
+        let hint_before = (i > 0).then(|| ((i - 1) as f64 + 0.01) / 500.0);
+        hinted.push(ResolvedEntry {
+            pos,
+            color,
+            hint_before,
+        });
+    }
+    let (h_stops, _, _) = materialize_stops_for_range(
+        &hinted,
+        0.0,
+        1.0,
+        vello_gpu::color::ColorSpaceTag::Srgb,
+        vello_gpu::color::HueDirection::Shorter,
+        false,
+        false,
+    );
+    assert!(
+        h_stops.len() <= 3_000,
+        "500 extreme-hinted segments must stay bounded <= 3000 stops, got {}",
+        h_stops.len()
     );
 }

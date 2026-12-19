@@ -74,6 +74,20 @@ impl PaintScale {
         }
     }
 
+    /// 2×2 线性变换可逆且两垂直轴像素缩放均严格为正（奇异/零缩放/非有限变换返回 `false`）。
+    pub(super) fn is_invertible(self) -> bool {
+        let [a, b, c, d] = self.lin;
+        let det = (a * d - b * c).abs();
+        a.is_finite()
+            && b.is_finite()
+            && c.is_finite()
+            && d.is_finite()
+            && det.is_finite()
+            && det > 0.0
+            && self.perp_scale_x() > 0.0
+            && self.perp_scale_y() > 0.0
+    }
+
     /// 2×2 线性矩阵精确最大奇异值 `σ_max`（对旋转、缩放与斜切均精确）。
     pub(super) fn max_scale(self) -> f64 {
         let [a, b, c, d] = self.lin;
@@ -114,6 +128,15 @@ impl PaintScale {
             lin: [a * rx, b * rx, c * ry, d * ry],
         }
         .max_scale()
+    }
+
+    /// 椭圆半轴 `(rx, ry)` 在物理像素下的最小半轴长 `σ_min(M · diag(rx, ry))`。
+    pub(super) fn ellipse_min_radius_phys(self, rx: f64, ry: f64) -> f64 {
+        let [a, b, c, d] = self.lin;
+        Self {
+            lin: [a * rx, b * rx, c * ry, d * ry],
+        }
+        .min_scale()
     }
 
     /// 计算重复椭圆径向渐变在矩形 `rect` 上精确的最大局部物理垂直周期 `max_{p in rect} λ_phys(p)`。

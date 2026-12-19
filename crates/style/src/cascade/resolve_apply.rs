@@ -68,6 +68,8 @@ pub(crate) fn apply_standard_longhand(
                 return Ok(None);
             };
             style.layout.display = val;
+            style.display_webkit_box =
+                matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("-webkit-box"));
             AppliedOutcome {
                 color: None,
                 css_text: css_text.to_owned(),

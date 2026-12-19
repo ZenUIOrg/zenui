@@ -5,6 +5,7 @@ use vello_gpu::peniko::ColorStop;
 use zenui_style::cascade::{
     BackgroundRepeatAxis, ColorRgba, FixedDeg, FixedPercent, FixedPx, GradientColorSpace,
     GradientHueDirection, GradientStopColor, GradientStopPos, LengthPercentage, ObjectPositionVal,
+    RadialExtent,
 };
 
 fn solid_stop(rgba: [u8; 4], pct: f64) -> GradientStopItem {
@@ -260,15 +261,14 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         None,
     )
     .expect("stripes_70");
-    let BuiltGradient::Gradient {
-        gradient: s70_grad, ..
-    } = stripes_70
-    else {
-        panic!("70 crisp 10px radial stripes must not collapse to solid average");
+    let s70_stops = match &stripes_70 {
+        BuiltGradient::Gradient { gradient, .. } => &gradient.stops,
+        BuiltGradient::Bands1D { stops, .. } => stops.as_ref(),
+        _ => panic!("70 crisp 10px radial stripes must not collapse to solid average"),
     };
-    assert_eq!(s70_grad.stops.first().unwrap().offset, 0.0);
-    assert_eq!(s70_grad.stops.last().unwrap().offset, 1.0);
-    assert!(s70_grad.stops.len() >= 140);
+    assert_eq!(s70_stops.first().unwrap().offset, 0.0);
+    assert_eq!(s70_stops.last().unwrap().offset, 1.0);
+    assert!(s70_stops.len() >= 140);
 
     // 3. 20-period oklch (shorter) repeating radial on 100x0.1px must span full [0.0, 1.0].
     let rep_oklch = build_radial(
@@ -324,6 +324,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         BuiltGradient::Gradient { gradient, .. } => {
             gradient.stops[0].color.to_alpha_color::<Srgb>().components
         }
+        BuiltGradient::Bands1D { stops, .. } => stops[0].color.to_alpha_color::<Srgb>().components,
         BuiltGradient::AdaptiveSubdiv(_) | BuiltGradient::Layered { .. } => {
             panic!("unexpected AdaptiveSubdiv/Layered")
         }
@@ -356,6 +357,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
         BuiltGradient::Gradient { gradient, .. } => {
             gradient.stops[0].color.to_alpha_color::<Srgb>().components
         }
+        BuiltGradient::Bands1D { stops, .. } => stops[0].color.to_alpha_color::<Srgb>().components,
         BuiltGradient::AdaptiveSubdiv(_) | BuiltGradient::Layered { .. } => {
             panic!("unexpected AdaptiveSubdiv/Layered")
         }
@@ -426,18 +428,18 @@ fn r7_tiny_repeating_period_5k_radial_stripes_and_near_center_conic_precision() 
         None,
     )
     .expect("rad_5k");
-    let BuiltGradient::Gradient {
-        gradient: rad_5k_grad,
+    let BuiltGradient::Bands1D {
+        stops: rad_5k_stops,
         ..
     } = rad_5k
     else {
         panic!(
-            "5000px 9px repeating radial (1111 unique knots <= 2048) must stay striped Gradient"
+            "5000px 9px repeating radial (1111 unique knots, texel_phys=1.22px > 0.5px) must stay striped Bands1D"
         );
     };
-    assert_eq!(rad_5k_grad.stops.first().unwrap().offset, 0.0);
-    assert_eq!(rad_5k_grad.stops.last().unwrap().offset, 1.0);
-    assert!(rad_5k_grad.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
+    assert_eq!(rad_5k_stops.first().unwrap().offset, 0.0);
+    assert_eq!(rad_5k_stops.last().unwrap().offset, 1.0);
+    assert!(rad_5k_stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
 
     // 3. Near-center non-collinear conic `at 50% 0%` on 100x0.1px tile anchors perpendicular foot & scale knots
     //    so u=0.495 (x=49.5px) resolves near t=0.734 (b ~0.73) and u=0.505 (x=50.5px) near t=0.266 (r ~0.73).
@@ -1301,13 +1303,15 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         None,
     )
     .expect("uf1_rad");
-    let BuiltGradient::Gradient {
-        gradient: uf1_g, ..
+    let BuiltGradient::Bands1D {
+        stops: uf1_stops, ..
     } = uf1_rad
     else {
-        panic!("expected projected radial");
+        panic!(
+            "19000px projected radial with hard stop (texel_phys=4.64px > 0.5px) must route to Bands1D"
+        );
     };
-    let has_hard_lime_blue = uf1_g.stops.windows(2).any(|w| {
+    let has_hard_lime_blue = uf1_stops.windows(2).any(|w| {
         let c0 = w[0].color.to_alpha_color::<Srgb>().components;
         let c1 = w[1].color.to_alpha_color::<Srgb>().components;
         (w[0].offset - 0.5).abs() < 1e-4
@@ -1635,6 +1639,18 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
                 "u=1.0 stop must use inward blue limit (not outward red), got {last_c:?}"
             );
         }
+        BuiltGradient::Bands1D { stops, .. } => {
+            let last_c = stops
+                .last()
+                .unwrap()
+                .color
+                .to_alpha_color::<Srgb>()
+                .components;
+            assert!(
+                last_c[2] > 0.99 && last_c[0] < 0.01,
+                "u=1.0 stop must use inward blue limit (not outward red), got {last_c:?}"
+            );
+        }
         BuiltGradient::AdaptiveSubdiv(_) | BuiltGradient::Layered { .. } => {
             panic!("unexpected AdaptiveSubdiv/Layered")
         }
@@ -1704,10 +1720,13 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
         None,
     )
     .expect("diag_scale");
-    let BuiltGradient::Gradient { gradient: g_ds, .. } = diag_scale else {
-        panic!("expected diagonal linear gradient");
+    let BuiltGradient::Bands1D {
+        stops: ds_stops, ..
+    } = diag_scale
+    else {
+        panic!("2M px scaled diagonal linear with hard stop must route to LUT-safe Bands1D");
     };
-    let has_blue_edge = g_ds.stops.iter().any(|s| {
+    let has_blue_edge = ds_stops.iter().any(|s| {
         s.offset > 0.5 && s.offset < 0.5005 && s.color.to_alpha_color::<Srgb>().components[2] > 0.99
     });
     assert!(
@@ -3339,8 +3358,34 @@ fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
         );
     }
 
-    // U3b: Repeating conic with wide 10deg period & narrow 0.1deg sub-period stop routes to RepeatingConicSweepFan.
-    let rep_sub = build_conic(
+    // U3b: Repeating conic with LUT-safe 5deg period & 0.1deg sub-period stop routes to RepeatingConicSweepFan,
+    //      while LUT-unsafe 10deg period (texel_phys=0.966px, n_texels=5.1) unrolls via NonRepeatingConic.
+    let rep_sub_safe = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 0.1),
+            deg_stop([255, 0, 0, 255], 5.0),
+        ],
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rep_sub_safe");
+    assert!(
+        matches!(
+            rep_sub_safe,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConicSweepFan { .. })
+        ),
+        "5deg repeating conic with 0.1deg sub-period stop (texel_phys <= 0.5px) must route to RepeatingConicSweepFan"
+    );
+
+    let rep_sub_unsafe = build_conic(
         true,
         FixedDeg::ZERO,
         ObjectPositionVal::CENTER,
@@ -3356,13 +3401,13 @@ fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
         PaintScale::IDENTITY,
         None,
     )
-    .expect("rep_sub");
+    .expect("rep_sub_unsafe");
     assert!(
         matches!(
-            rep_sub,
-            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConicSweepFan { .. })
+            rep_sub_unsafe,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
         ),
-        "10deg repeating conic with 0.1deg sub-period stop must route to RepeatingConicSweepFan"
+        "10deg repeating conic with 0.1deg stop at 4000x4000 (LUT-unsafe) must unroll via NonRepeatingConic"
     );
 
     // U3c: Centered 4000x4000 & multi-tile 20000x20000 non-repeating conic (134.98..135.02deg) route to NonRepeatingConic.
@@ -3440,4 +3485,419 @@ fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
         ),
         "far elliptical repeating radial with 0.45px center but > 4px corners must route to FarRadial, NOT Solid"
     );
+}
+
+#[test]
+fn c20_lut_safety_domain_clamping_radial_rings_and_conic_unrolling() {
+    use super::super::gradient_bands::find_lut_split_offset;
+    use super::super::gradient_overlay::OverlayPaint;
+    use super::super::gradient_radial::{collect_far_radial_leaves, collect_radial_ring_leaves};
+    use super::super::gradient_subdiv::LeafPaint;
+
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+    let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let pct_stop = |rgba: [u8; 4], pct: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Percent(FixedPercent::from_f64_percent(
+            pct,
+        ))),
+    };
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+    let cstop = |u: f32, r: f32, g: f32, b: f32| {
+        ColorStop::from((u, AlphaColor::<Srgb>::new([r, g, b, 1.0])))
+    };
+
+    // 1. `find_lut_split_offset`: wide 200k ramp (`red 0px, blue 100px, blue 200000px`), `0.1px` near-hard stop,
+    //    `20px` flat edge band (`20px / 200000px`), normal 2/3/4/10-stop sRGB/Oklch, and `span_phys <= 0 / NaN`.
+    let ramp_200k = ColorStops::from(
+        [
+            cstop(0.0, 1.0, 0.0, 0.0),
+            cstop(5e-4, 0.0, 0.0, 1.0),
+            cstop(1.0, 0.0, 0.0, 1.0),
+        ]
+        .as_slice(),
+    );
+    let split_200k = find_lut_split_offset(&ramp_200k, ColorSpaceTag::Srgb, 200_000.0)
+        .expect("200kpx ramp with dx=5e-4 (n_texels=2.05) must split");
+    assert!((split_200k.0 - 5e-4).abs() < 1e-6);
+
+    let near_hard = ColorStops::from(
+        [
+            cstop(0.0, 1.0, 0.0, 0.0),
+            cstop(0.5, 1.0, 0.0, 0.0),
+            cstop(0.5 + 5e-7, 0.0, 0.0, 1.0),
+            cstop(1.0, 0.0, 0.0, 1.0),
+        ]
+        .as_slice(),
+    );
+    assert!(
+        find_lut_split_offset(&near_hard, ColorSpaceTag::Srgb, 200_000.0).is_some(),
+        "0.1px near-hard stop on 200kpx tile must split"
+    );
+
+    let flat_edge_20 = ColorStops::from(
+        [
+            cstop(0.0, 1.0, 0.0, 0.0),
+            cstop(1e-4, 1.0, 0.0, 0.0),
+            cstop(1e-3, 0.0, 0.0, 1.0),
+            cstop(1.0, 0.0, 0.0, 1.0),
+        ]
+        .as_slice(),
+    );
+    assert!(
+        find_lut_split_offset(&flat_edge_20, ColorSpaceTag::Srgb, 200_000.0).is_some(),
+        "20px flat edge band on 200kpx tile (n_texels=0.41) must split"
+    );
+
+    for n in [2usize, 3, 4, 10] {
+        let std_stops: Vec<ColorStop> = (0..n)
+            .map(|i| {
+                let u = i as f32 / (n - 1) as f32;
+                cstop(u, 1.0 - u, 0.2, u)
+            })
+            .collect();
+        let cs_stops = ColorStops::from(std_stops.as_slice());
+        assert!(
+            find_lut_split_offset(&cs_stops, ColorSpaceTag::Srgb, 2000.0).is_none(),
+            "standard {n}-stop full-span sRGB gradient must not split"
+        );
+        assert!(
+            find_lut_split_offset(&cs_stops, ColorSpaceTag::Oklch, 2000.0).is_none(),
+            "standard {n}-stop full-span Oklch gradient must not split"
+        );
+    }
+    assert!(find_lut_split_offset(&ramp_200k, ColorSpaceTag::Srgb, 0.0).is_none());
+    assert!(find_lut_split_offset(&ramp_200k, ColorSpaceTag::Srgb, -5.0).is_none());
+    assert!(find_lut_split_offset(&ramp_200k, ColorSpaceTag::Srgb, f64::NAN).is_none());
+
+    // 2. `project_diagonal_linear` (repeating & non-repeating) routes LUT-unsafe 200k tile to `ProjectedLinear1D`.
+    for rep in [false, true] {
+        let diag = build_linear(
+            rep,
+            LinearGradientDirection::Angle(FixedDeg::from_f64_deg(45.0)),
+            GradientColorInterpolation::default(),
+            &[
+                px_stop([255, 0, 0, 255], 0.0),
+                px_stop([0, 0, 255, 255], 100.0),
+                px_stop([0, 0, 255, 255], 200_000.0),
+            ],
+            KurboRect::new(0.0, 0.0, 200_000.0, 0.2),
+            repeat_both,
+            1.0,
+            PaintScale::IDENTITY,
+            None,
+        )
+        .expect("diag 200k");
+        assert!(
+            matches!(
+                diag,
+                BuiltGradient::AdaptiveSubdiv(AdaptivePlan::ProjectedLinear1D {
+                    axis: LinearAxis::Horizontal
+                }) | BuiltGradient::Bands1D { .. }
+            ),
+            "LUT-unsafe 200k diagonal linear (repeating={rep}) must route to ProjectedLinear1D/Bands1D"
+        );
+    }
+
+    // 3. `build_collinear_conic_1d` on `200_000 x 0.2` tile clamps `Extend::Pad` span_phys <= 2.0px & passes LUT safety.
+    let coll_200k = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 360.0),
+        ],
+        KurboRect::new(0.0, 0.0, 200_000.0, 0.2),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("coll_200k");
+    let BuiltGradient::Gradient {
+        gradient: g_coll,
+        paint_transform: xf_coll,
+        ..
+    } = coll_200k
+    else {
+        panic!("200k collinear conic must emit clamped LUT-safe Gradient");
+    };
+    let GradientKind::Linear(cpos) = g_coll.kind else {
+        panic!("expected linear collinear conic");
+    };
+    let span_px = ((xf_coll * cpos.end) - (xf_coll * cpos.start)).hypot();
+    assert!(
+        span_px <= 2.01 && is_linear_grad_lut_safe(&g_coll, xf_coll, PaintScale::IDENTITY),
+        "200k collinear conic must clamp span_px <= 2.0px & pass LUT safety, got {span_px}"
+    );
+
+    // 4. Repeating radial `0..100px..2_000_000px` on `400x400` clamps to single-period `Extend::Pad` LUT-safe draw.
+    let rep_rad_2m = build_radial(
+        true,
+        RadialShape::Circle,
+        RadialSize::Extent(RadialExtent::FarthestCorner),
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 100.0),
+            px_stop([0, 0, 255, 255], 2_000_000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 400.0, 400.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rep_rad_2m");
+    let BuiltGradient::Gradient {
+        gradient: rr_grad, ..
+    } = rep_rad_2m
+    else {
+        panic!(
+            "single-period 2M repeating radial on 400x400 must clamp to single Extend::Pad Radial"
+        );
+    };
+    assert_eq!(rr_grad.extend, Extend::Pad);
+    let GradientKind::Radial(rr_pos) = rr_grad.kind else {
+        panic!("expected Radial");
+    };
+    assert!(
+        f64::from(rr_pos.end_radius) <= 283.5
+            && is_linear_stops_lut_safe(
+                &rr_grad.stops,
+                rr_grad.interpolation_cs,
+                f64::from(rr_pos.end_radius - rr_pos.start_radius)
+            ),
+        "single-period clamped radial must clamp 2M period to dom_hi (<= 283.5px) and be LUT-safe, got {}",
+        rr_pos.end_radius
+    );
+
+    // 5. Centered large radial hard stop (`circle 20000px`, hard stop `18000px`) & interior narrow ramp (`18000..18050px`)
+    //    route to `AdaptivePlan::RadialRings` and emit <= 4 LUT-safe rings.
+    for stops in [
+        vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 255, 0, 255], 18_000.0),
+            px_stop([0, 0, 255, 255], 18_000.0),
+            px_stop([0, 0, 255, 255], 20_000.0),
+        ],
+        vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([255, 0, 0, 255], 18_000.0),
+            px_stop([0, 0, 255, 255], 18_050.0),
+            px_stop([0, 0, 255, 255], 20_000.0),
+        ],
+    ] {
+        let built = build_radial(
+            false,
+            RadialShape::Circle,
+            RadialSize::CircleRadius(FixedPx::from_f64_px(20_000.0)),
+            ObjectPositionVal::CENTER,
+            GradientColorInterpolation::default(),
+            &stops,
+            KurboRect::new(0.0, 0.0, 40_000.0, 40_000.0),
+            no_repeat,
+            1.0,
+            PaintScale::IDENTITY,
+            None,
+        )
+        .expect("large radial rings");
+        assert!(
+            matches!(
+                built,
+                BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RadialRings)
+            ),
+            "centered 20000px radial with 18000px feature must route to RadialRings"
+        );
+        let entries = resolve_author_entries(&stops, 20_000.0, false, 1.0).expect("entries");
+        let rings = collect_radial_ring_leaves(
+            KurboRect::new(0.0, 0.0, 40_000.0, 40_000.0),
+            false,
+            20_000.0,
+            20_000.0,
+            20_000.0,
+            20_000.0,
+            &entries,
+            ColorSpaceTag::Srgb,
+            HueDirection::Shorter,
+            PaintScale::IDENTITY,
+            16,
+        );
+        assert!(
+            (2..=4).contains(&rings.len()),
+            "expected 2..=4 rings, got {}",
+            rings.len()
+        );
+        for ring in &rings {
+            if let OverlayPaint::Gradient(g, _) = &ring.paint {
+                assert!(
+                    is_linear_stops_lut_safe(
+                        &g.stops,
+                        g.interpolation_cs,
+                        (ring.r_hi - ring.r_lo) * 20_000.0
+                    ),
+                    "every emitted RadialRingLeaf must be LUT-safe"
+                );
+            }
+        }
+    }
+
+    // 6. `repeating-conic-gradient(red 0deg, blue 90deg, blue 100000deg)` unrolls to single LUT-safe `Extend::Pad` Sweep,
+    //    while `red 0deg, blue 10deg, blue 100000deg` (14 texels on 360deg -> banding) further upgrades to `NonRepeatingConic`.
+    let rep_conic_100k_wide = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 90.0),
+            deg_stop([0, 0, 255, 255], 100_000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rep_conic_100k_wide");
+    let BuiltGradient::Gradient {
+        gradient: rc_grad, ..
+    } = rep_conic_100k_wide
+    else {
+        panic!("0..90..100000deg repeating conic must unroll to non-repeating LUT-safe Sweep");
+    };
+    assert_eq!(rc_grad.extend, Extend::Pad);
+    let GradientKind::Sweep(rc_pos) = rc_grad.kind else {
+        panic!("expected Sweep");
+    };
+    let rc_span_phys =
+        100.0 * std::f64::consts::SQRT_2 * f64::from(rc_pos.end_angle - rc_pos.start_angle);
+    assert!(
+        is_linear_stops_lut_safe(&rc_grad.stops, rc_grad.interpolation_cs, rc_span_phys),
+        "unrolled 100000deg repeating conic must be LUT-safe"
+    );
+
+    let rep_conic_100k_narrow = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 10.0),
+            deg_stop([0, 0, 255, 255], 100_000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rep_conic_100k_narrow");
+    assert!(
+        matches!(
+            rep_conic_100k_narrow,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
+        ),
+        "0..10..100000deg repeating conic must unroll AND promote past 14-texel LUT banding to NonRepeatingConic"
+    );
+
+    // 7. Non-repeating conic hard stops (`30.0585deg` on `800x800`, `90%` centered on `2000x2000`,
+    //    and `0..134.8..135.2..360deg` on `200x200` used by GPU G4a) all route to `NonRepeatingConic`.
+    for (size, stops, label) in [
+        (
+            800.0,
+            vec![
+                deg_stop([255, 0, 0, 255], 0.0),
+                deg_stop([255, 0, 0, 255], 30.0585),
+                deg_stop([0, 0, 255, 255], 30.0585),
+                deg_stop([0, 0, 255, 255], 360.0),
+            ],
+            "800x800 30.0585deg hard stop",
+        ),
+        (
+            2000.0,
+            vec![
+                pct_stop([255, 0, 0, 255], 0.0),
+                pct_stop([0, 255, 0, 255], 90.0),
+                pct_stop([0, 0, 255, 255], 90.0),
+            ],
+            "2000x2000 90% hard stop",
+        ),
+        (
+            200.0,
+            vec![
+                deg_stop([255, 0, 0, 255], 0.0),
+                deg_stop([255, 0, 0, 255], 134.8),
+                deg_stop([0, 0, 255, 255], 135.2),
+                deg_stop([0, 0, 255, 255], 360.0),
+            ],
+            "200x200 134.8..135.2deg centered wedge",
+        ),
+    ] {
+        let built = build_conic(
+            false,
+            FixedDeg::ZERO,
+            ObjectPositionVal::CENTER,
+            GradientColorInterpolation::default(),
+            &stops,
+            KurboRect::new(0.0, 0.0, size, size),
+            no_repeat,
+            1.0,
+            PaintScale::IDENTITY,
+            None,
+        )
+        .expect(label);
+        assert!(
+            matches!(
+                built,
+                BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
+            ),
+            "{label} must route to AdaptivePlan::NonRepeatingConic"
+        );
+    }
+
+    // 8. Far repeating radial with `2_000_000px` period clamps single-period leaves so every leaf is LUT-safe.
+    let far_stops = [
+        px_stop([255, 0, 0, 255], 0.0),
+        px_stop([0, 0, 255, 255], 100.0),
+        px_stop([0, 0, 255, 255], 2_000_000.0),
+    ];
+    let far_entries = resolve_author_entries(&far_stops, 100.0, false, 1.0).expect("far_entries");
+    let far_leaves = collect_far_radial_leaves(
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        true,
+        -500.0,
+        100.0,
+        100.0,
+        100.0,
+        &far_entries,
+        None,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(!far_leaves.is_empty() && far_leaves.len() <= 64);
+    for leaf in &far_leaves {
+        if let LeafPaint::Gradient(g, xf) = &leaf.paint {
+            assert!(
+                is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+                "every far-radial leaf must pass is_linear_grad_lut_safe"
+            );
+        }
+    }
 }

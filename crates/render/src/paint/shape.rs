@@ -1,7 +1,9 @@
 //! 圆角矩形几何原语：支持四角独立与椭圆半径、叠角等比缩减、
 //! 内盒半径扣减、阴影扩散半径调整与 `EvenOdd` 复合路径构造。
 
-use vello_gpu::kurbo::{BezPath, PathEl, Rect as KurboRect, RoundedRect, Shape};
+use vello_gpu::kurbo::{
+    BezPath, PathEl, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape,
+};
 use zenui_style::cascade::LengthPercentage;
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
@@ -268,6 +270,94 @@ pub(crate) fn inset_rect(
     let x1 = (rect.x1 - right).max(x0);
     let y1 = (rect.y1 - bottom).max(y0);
     KurboRect::new(x0, y0, x1, y1)
+}
+
+/// 用过 `(cx, cy)`、法向 `(nx, ny)` 的半平面裁剪凸多边形（`keep_pos = true` 保留点积 `>= 0` 一侧）。
+pub(super) fn clip_poly_by_halfplane(
+    poly: &[(f64, f64)],
+    cx: f64,
+    cy: f64,
+    nx: f64,
+    ny: f64,
+    keep_pos: bool,
+) -> Vec<(f64, f64)> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let sign = if keep_pos { 1.0 } else { -1.0 };
+    let eval = |p: (f64, f64)| sign * ((p.0 - cx) * nx + (p.1 - cy) * ny);
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let da = eval(a);
+        let db = eval(b);
+        let in_a = da >= 0.0;
+        let in_b = db >= 0.0;
+        if in_a {
+            out.push(a);
+        }
+        if in_a != in_b && da != 0.0 && db != 0.0 {
+            let denom = da - db;
+            if denom.abs() > 0.0 {
+                let t = (da / denom).clamp(0.0, 1.0);
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn poly_area_and_centroid(poly: &[(f64, f64)]) -> (f64, KurboPoint) {
+    if poly.len() < 3 {
+        return (0.0, KurboPoint::ZERO);
+    }
+    let mut area2 = 0.0_f64;
+    let (mut sx, mut sy) = (0.0_f64, 0.0_f64);
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        area2 += a.0 * b.1 - b.0 * a.1;
+        sx += a.0;
+        sy += a.1;
+    }
+    let n = poly.len() as f64;
+    (0.5 * area2.abs(), KurboPoint::new(sx / n, sy / n))
+}
+
+pub(super) fn poly_to_bezpath(poly: &[(f64, f64)]) -> BezPath {
+    let mut path = BezPath::new();
+    if let Some(&first) = poly.first() {
+        path.move_to(first);
+        for &pt in &poly[1..] {
+            path.line_to(pt);
+        }
+        path.close_path();
+    }
+    path
+}
+
+pub(super) fn poly_bbox(poly: &[(f64, f64)]) -> KurboRect {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for &(px, py) in poly {
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px);
+        y1 = y1.max(py);
+    }
+    if x0 <= x1 && y0 <= y1 {
+        KurboRect::new(x0, y0, x1, y1)
+    } else {
+        KurboRect::ZERO
+    }
+}
+
+pub(super) fn rect_corners(r: KurboRect) -> [(f64, f64); 4] {
+    [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
 }
 
 #[cfg(test)]

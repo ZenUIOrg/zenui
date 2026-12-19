@@ -20,13 +20,15 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 use super::PaintScale;
 use super::gradient_avg::{average_conic_tile_2d, average_linear_tile_2d, average_radial_tile_2d};
 use super::gradient_bands::{
-    compute_tile_grid_strides, emit_1d_repeat_strips, emit_gradient_tiles, plan_solid_band_grid,
+    compute_tile_grid_strides, emit_1d_repeat_strips, emit_gradient_tiles, emit_stops_1d_tiles,
+    plan_solid_band_grid, tile_positions,
 };
 use super::gradient_build::{
     BuiltGradient, LinearAxis, SUBPIXEL_REPEAT_THRESHOLD, build_gradient_paint, last_stop_rgba,
-    resolve_linear_dir, resolve_radial_geom,
+    resolve_linear_dir,
 };
 use super::gradient_overlay::emit_overlay_tiles;
+use super::gradient_radial::resolve_radial_geom;
 use super::gradient_stops::{map_color_space, map_hue_direction, resolve_author_entries};
 use super::gradient_subdiv::{AdaptivePlan, emit_adaptive_tiles};
 use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
@@ -35,7 +37,7 @@ use super::{color, push_self_overflow_clip, with_opacity};
 /// 单帧所有背景图层共享的最大 tile 绘制预算，防止多层小尺寸 2D 渐变放大为帧级 CPU/GPU DoS。
 pub(super) const MAX_FRAME_BG_TILES: usize = 65_536;
 pub(super) const MAX_LAYER_BG_TILES: usize = 16_384;
-const MAX_REPEAT_TILES_PER_AXIS: i64 = 4096;
+pub(super) const MAX_REPEAT_TILES_PER_AXIS: i64 = 4096;
 
 enum BgLayerOp<'a> {
     Color {
@@ -99,6 +101,9 @@ pub(super) fn paint_background_layers(
     tile_budget: &mut usize,
     mut draw_glyph_mask: impl FnMut(&mut vello_gpu::Scene),
 ) {
+    if !paint_scale.is_invertible() || !item_transform.inverse().is_finite() {
+        return;
+    }
     let opacity = 1.0_f32;
     let layers = visuals.and_then(|v| v.bg_layers.as_deref());
     let images = layers
@@ -655,6 +660,74 @@ fn paint_tiled_image_layer(
     let full_x = AxisTiles::full(cull_rect.x0, cull_rect.width());
     let full_y = AxisTiles::full(cull_rect.y0, cull_rect.height());
 
+    let try_fold_subpixel_linear_axis = |target: &mut vello_gpu::Scene,
+                                         axis: LinearAxis,
+                                         resolve_avg: &dyn Fn() -> AlphaColor<Srgb>,
+                                         tile_budget: &mut usize|
+     -> bool {
+        match axis {
+            LinearAxis::Horizontal if seamless_x && phys_tile_w < SUBPIXEL_REPEAT_THRESHOLD => {
+                let avg = resolve_avg();
+                if seamless_y {
+                    *tile_budget = tile_budget.saturating_sub(1);
+                    target.set_paint(avg);
+                    target.fill_rect(&cull_rect);
+                } else {
+                    let ys = tile_positions(
+                        primary_tile.y0,
+                        tile_h,
+                        origin_rect.y0,
+                        origin_rect.y1,
+                        cull_rect.y0,
+                        cull_rect.y1,
+                        repeat.y,
+                    );
+                    fill_solid_bands(
+                        target,
+                        avg,
+                        &full_x,
+                        &ys,
+                        cull_rect,
+                        paint_scale,
+                        item_transform,
+                        tile_budget,
+                    );
+                }
+                true
+            }
+            LinearAxis::Vertical if seamless_y && phys_tile_h < SUBPIXEL_REPEAT_THRESHOLD => {
+                let avg = resolve_avg();
+                if seamless_x {
+                    *tile_budget = tile_budget.saturating_sub(1);
+                    target.set_paint(avg);
+                    target.fill_rect(&cull_rect);
+                } else {
+                    let xs = tile_positions(
+                        primary_tile.x0,
+                        tile_w,
+                        origin_rect.x0,
+                        origin_rect.x1,
+                        cull_rect.x0,
+                        cull_rect.x1,
+                        repeat.x,
+                    );
+                    fill_solid_bands(
+                        target,
+                        avg,
+                        &xs,
+                        &full_y,
+                        cull_rect,
+                        paint_scale,
+                        item_transform,
+                        tile_budget,
+                    );
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+
     match built {
         BuiltGradient::Solid(paint) => {
             if seamless_x && seamless_y {
@@ -701,7 +774,20 @@ fn paint_tiled_image_layer(
             );
         }
         BuiltGradient::AdaptiveSubdiv(plan) => {
-            if let AdaptivePlan::LinearBands { axis: Some(axis) } = *plan {
+            let axis_opt = match *plan {
+                AdaptivePlan::LinearBands { axis } => axis,
+                AdaptivePlan::ProjectedLinear1D { axis } => Some(axis),
+                _ => None,
+            };
+            if let Some(axis) = axis_opt {
+                if try_fold_subpixel_linear_axis(
+                    target,
+                    axis,
+                    &|| compute_tile_average(image, primary_tile, opacity),
+                    tile_budget,
+                ) {
+                    return;
+                }
                 let collapse_inv = match axis {
                     LinearAxis::Horizontal if seamless_y => Some((
                         tile_positions(
@@ -781,10 +867,7 @@ fn paint_tiled_image_layer(
                     return;
                 }
             }
-            let cost_per_tile = match *plan {
-                AdaptivePlan::RepeatingConicSweepFan { sectors } => usize::from(sectors) + 1,
-                _ => 1,
-            };
+            let cost_per_tile = plan.cost_per_tile(image, primary_tile);
             if let Some((xs, ys, strides)) = prepare_2d_tiles(
                 target,
                 || compute_tile_average(image, primary_tile, opacity),
@@ -808,6 +891,126 @@ fn paint_tiled_image_layer(
                     opacity,
                     paint_scale,
                     strides,
+                    cull_rect,
+                    &xs.spans,
+                    &ys.spans,
+                    tile_budget,
+                );
+            }
+        }
+        BuiltGradient::Bands1D {
+            axis,
+            p0,
+            p1,
+            extend,
+            stops,
+            cs,
+            hue,
+        } => {
+            if try_fold_subpixel_linear_axis(
+                target,
+                *axis,
+                &|| compute_tile_average(image, primary_tile, opacity),
+                tile_budget,
+            ) {
+                return;
+            }
+            let collapse_inv = match *axis {
+                LinearAxis::Horizontal if seamless_y => Some((
+                    tile_positions(
+                        primary_tile.x0,
+                        tile_w,
+                        origin_rect.x0,
+                        origin_rect.x1,
+                        cull_rect.x0,
+                        cull_rect.x1,
+                        repeat.x,
+                    ),
+                    full_y,
+                )),
+                LinearAxis::Vertical if seamless_x => Some((
+                    full_x,
+                    tile_positions(
+                        primary_tile.y0,
+                        tile_h,
+                        origin_rect.y0,
+                        origin_rect.y1,
+                        cull_rect.y0,
+                        cull_rect.y1,
+                        repeat.y,
+                    ),
+                )),
+                _ => None,
+            };
+            if let Some((xs, ys)) = collapse_inv {
+                if xs.spans.is_empty() || ys.spans.is_empty() {
+                    return;
+                }
+                let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+                let total = xs.spans.len().saturating_mul(ys.spans.len());
+                if xs.truncated
+                    || ys.truncated
+                    || (total > 1 && total > limit)
+                    || compute_tile_grid_strides(&xs.spans, &ys.spans, paint_scale, item_transform)
+                        .is_none()
+                {
+                    fill_solid_bands(
+                        target,
+                        compute_tile_average(image, primary_tile, opacity),
+                        &xs,
+                        &ys,
+                        cull_rect,
+                        paint_scale,
+                        item_transform,
+                        tile_budget,
+                    );
+                    return;
+                }
+                emit_stops_1d_tiles(
+                    target,
+                    primary_tile,
+                    *axis,
+                    *p0,
+                    *p1,
+                    *extend,
+                    stops,
+                    *cs,
+                    *hue,
+                    paint_scale,
+                    cull_rect,
+                    &xs.spans,
+                    &ys.spans,
+                    tile_budget,
+                );
+                return;
+            }
+            if let Some((xs, ys, _)) = prepare_2d_tiles(
+                target,
+                || compute_tile_average(image, primary_tile, opacity),
+                origin_rect,
+                primary_tile,
+                repeat,
+                cull_rect,
+                phys_tile_w,
+                phys_tile_h,
+                seamless_x,
+                seamless_y,
+                paint_scale,
+                item_transform,
+                1,
+                tile_budget,
+            ) {
+                emit_stops_1d_tiles(
+                    target,
+                    primary_tile,
+                    *axis,
+                    *p0,
+                    *p1,
+                    *extend,
+                    stops,
+                    *cs,
+                    *hue,
+                    paint_scale,
                     cull_rect,
                     &xs.spans,
                     &ys.spans,
@@ -915,37 +1118,11 @@ fn paint_tiled_image_layer(
             // - 平行轴无缝重复且存在 `Extend::Repeat` 规范化渐变时，整条平行轴仅 1 次 `fill_rect`；
             // - 垂直不变轴无缝重复时直接拉满整条裁剪带，避免按 `xs × ys` 二维展开。
             if let Some(fast) = linear_fast {
+                if try_fold_subpixel_linear_axis(target, fast.axis, &resolve_avg, tile_budget) {
+                    return;
+                }
                 match fast.axis {
                     LinearAxis::Horizontal => {
-                        if seamless_x && phys_tile_w < SUBPIXEL_REPEAT_THRESHOLD {
-                            let avg = resolve_avg();
-                            if seamless_y {
-                                *tile_budget = tile_budget.saturating_sub(1);
-                                target.set_paint(avg);
-                                target.fill_rect(&cull_rect);
-                            } else {
-                                let ys = tile_positions(
-                                    primary_tile.y0,
-                                    tile_h,
-                                    origin_rect.y0,
-                                    origin_rect.y1,
-                                    cull_rect.y0,
-                                    cull_rect.y1,
-                                    repeat.y,
-                                );
-                                fill_solid_bands(
-                                    target,
-                                    avg,
-                                    &full_x,
-                                    &ys,
-                                    cull_rect,
-                                    paint_scale,
-                                    item_transform,
-                                    tile_budget,
-                                );
-                            }
-                            return;
-                        }
                         if seamless_x
                             && let Some((rep_grad, rep_xf)) = fast.tile_repeat_gradient.as_deref()
                         {
@@ -1009,35 +1186,6 @@ fn paint_tiled_image_layer(
                         }
                     }
                     LinearAxis::Vertical => {
-                        if seamless_y && phys_tile_h < SUBPIXEL_REPEAT_THRESHOLD {
-                            let avg = resolve_avg();
-                            if seamless_x {
-                                *tile_budget = tile_budget.saturating_sub(1);
-                                target.set_paint(avg);
-                                target.fill_rect(&cull_rect);
-                            } else {
-                                let xs = tile_positions(
-                                    primary_tile.x0,
-                                    tile_w,
-                                    origin_rect.x0,
-                                    origin_rect.x1,
-                                    cull_rect.x0,
-                                    cull_rect.x1,
-                                    repeat.x,
-                                );
-                                fill_solid_bands(
-                                    target,
-                                    avg,
-                                    &xs,
-                                    &full_y,
-                                    cull_rect,
-                                    paint_scale,
-                                    item_transform,
-                                    tile_budget,
-                                );
-                            }
-                            return;
-                        }
                         if seamless_y
                             && let Some((rep_grad, rep_xf)) = fast.tile_repeat_gradient.as_deref()
                         {
@@ -1284,152 +1432,6 @@ fn resolve_tile_size(origin: KurboRect, size: BackgroundSizeLayer) -> (f64, f64)
                 LengthPercentageOrAuto::Value(lp) => lp.resolve_px_f64(h).max(0.0),
             };
             (rw, rh)
-        }
-    }
-}
-
-/// 按 CSS Backgrounds 3 计算单轴平铺区间 `(pos, size)`：
-/// - `Round` 的尺寸已在调用方相对 `origin` 缩放完毕，这里与 `Repeat` 共享同一套锚定于 `tile_origin` 的周期网格；
-/// - `Space` 相对定位区 `[origin_min, origin_max]` 计算间距，并在绘制区超出定位区时按相同周期延展。
-#[allow(clippy::too_many_arguments)]
-fn tile_positions(
-    tile_origin: f64,
-    tile_size: f64,
-    origin_min: f64,
-    origin_max: f64,
-    cull_min: f64,
-    cull_max: f64,
-    axis: BackgroundRepeatAxis,
-) -> AxisTiles {
-    let empty = AxisTiles {
-        spans: Vec::new(),
-        truncated: false,
-        seamless: false,
-        coverage: 1.0,
-    };
-    if !tile_size.is_finite()
-        || tile_size <= 0.0
-        || cull_max <= cull_min
-        || !((cull_max - cull_min) / tile_size).is_finite()
-    {
-        return empty;
-    }
-    match axis {
-        BackgroundRepeatAxis::NoRepeat => {
-            if tile_origin + tile_size <= cull_min || tile_origin >= cull_max {
-                empty
-            } else {
-                AxisTiles {
-                    spans: vec![(tile_origin, tile_size)],
-                    truncated: false,
-                    seamless: false,
-                    coverage: 1.0,
-                }
-            }
-        }
-        BackgroundRepeatAxis::Repeat | BackgroundRepeatAxis::Round => {
-            let first_f = ((cull_min - tile_origin) / tile_size).floor();
-            let last_f = ((cull_max - tile_origin) / tile_size).ceil() - 1.0;
-            if !first_f.is_finite() || !last_f.is_finite() {
-                return AxisTiles {
-                    spans: vec![(cull_min, cull_max - cull_min)],
-                    truncated: true,
-                    seamless: true,
-                    coverage: 1.0,
-                };
-            }
-            if last_f < first_f {
-                return empty;
-            }
-            let count_f = last_f - first_f + 1.0;
-            if !count_f.is_finite()
-                || count_f > MAX_REPEAT_TILES_PER_AXIS as f64
-                || first_f.abs() >= 1e15
-                || last_f.abs() >= 1e15
-            {
-                return AxisTiles {
-                    spans: vec![(cull_min, cull_max - cull_min)],
-                    truncated: true,
-                    seamless: true,
-                    coverage: 1.0,
-                };
-            }
-            let count = count_f as usize;
-            let spans = (0..count)
-                .map(|i| (tile_origin + (first_f + i as f64) * tile_size, tile_size))
-                .collect();
-            AxisTiles {
-                spans,
-                truncated: false,
-                seamless: true,
-                coverage: 1.0,
-            }
-        }
-        BackgroundRepeatAxis::Space => {
-            let origin_span = (origin_max - origin_min).max(0.0);
-            let n_f = (origin_span / tile_size).floor();
-            if !n_f.is_finite() {
-                return AxisTiles {
-                    spans: vec![(cull_min, cull_max - cull_min)],
-                    truncated: true,
-                    seamless: true,
-                    coverage: 1.0,
-                };
-            }
-            if n_f <= 1.0 {
-                if tile_origin + tile_size <= cull_min || tile_origin >= cull_max {
-                    empty
-                } else {
-                    AxisTiles {
-                        spans: vec![(tile_origin, tile_size)],
-                        truncated: false,
-                        seamless: false,
-                        coverage: 1.0,
-                    }
-                }
-            } else {
-                let gap = ((origin_span - n_f * tile_size) / (n_f - 1.0)).max(0.0);
-                let step = tile_size + gap;
-                let seamless = gap <= tile_size * 1e-9;
-                let coverage = (tile_size / step).clamp(0.0, 1.0) as f32;
-                let k_first_f = ((cull_min - origin_min - tile_size) / step).floor() + 1.0;
-                let k_last_f = ((cull_max - origin_min) / step).ceil() - 1.0;
-                if !k_first_f.is_finite() || !k_last_f.is_finite() {
-                    return AxisTiles {
-                        spans: vec![(cull_min, cull_max - cull_min)],
-                        truncated: true,
-                        seamless,
-                        coverage,
-                    };
-                }
-                if k_last_f < k_first_f {
-                    return empty;
-                }
-                let count_f = k_last_f - k_first_f + 1.0;
-                if !count_f.is_finite()
-                    || count_f > MAX_REPEAT_TILES_PER_AXIS as f64
-                    || k_first_f.abs() >= 1e15
-                    || k_last_f.abs() >= 1e15
-                {
-                    return AxisTiles {
-                        spans: vec![(cull_min, cull_max - cull_min)],
-                        truncated: true,
-                        seamless,
-                        coverage,
-                    };
-                }
-                let count = count_f as usize;
-                let spans = (0..count)
-                    .map(|i| (origin_min + (k_first_f + i as f64) * step, tile_size))
-                    .filter(|&(pos, sz)| pos + sz > cull_min && pos < cull_max)
-                    .collect();
-                AxisTiles {
-                    spans,
-                    truncated: false,
-                    seamless,
-                    coverage,
-                }
-            }
         }
     }
 }

@@ -197,13 +197,17 @@ pub(crate) fn reset_property_to_initial(
         P::Direction => style.props.direction = CascadeDirection::Ltr,
 
         // --- 布局 ---
-        P::Display => style.layout.display = init.layout.display,
+        P::Display => {
+            style.layout.display = init.layout.display;
+            style.display_webkit_box = false;
+        }
         P::Position => style.layout.position = init.layout.position,
         P::BoxSizing => style.layout.box_sizing = init.layout.box_sizing,
         P::Visibility => style.layout.visibility = init.layout.visibility,
         P::Isolation => style.layout.isolation = init.layout.isolation,
         P::ZIndex => style.layout.z_index = init.layout.z_index,
         P::Order => style.layout.order = init.layout.order,
+        P::WebkitBoxOrient => style.webkit_box_orient = init.webkit_box_orient,
         P::Float => style.layout.float = init.layout.float,
         P::Clear => style.layout.clear = init.layout.clear,
         P::Top => style.layout.insets.top = init.layout.insets.top,
@@ -827,7 +831,6 @@ pub(crate) fn reset_property_to_initial(
         | P::TextWrap
         | P::WhiteSpace
         | P::TextDecoration
-        | P::WebkitBoxOrient
         | P::Outline
         | P::Transition
         | P::TransitionBehavior

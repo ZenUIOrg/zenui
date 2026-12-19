@@ -48,7 +48,7 @@ pub use hover_stability::{
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
-pub(crate) use paint_visuals::{IconPaint, PaintVisuals};
+pub(crate) use paint_visuals::{DynamicColorOverride, IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub(crate) use pseudo::PaintKey;
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
@@ -56,6 +56,7 @@ pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
 use std::sync::Arc;
 pub use style::{PaintTransition, ResolvedStyle, Shadow};
+pub(crate) use style_interp::effective_decoration_flags;
 pub use view::{PresentationApply, PresentationView};
 
 pub(crate) use motion::PaintMatrix;

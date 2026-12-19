@@ -23,7 +23,8 @@ use zenui_style::cascade::{
     MatchDepRecorder, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError,
     ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
     TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
-    TransitionEasing, TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
+    TransitionEasing, TransitionPropertyMask, WebkitBoxOrientVal, WordBreakVal, WrittenProperties,
+    ZIndexVal,
 };
 use zenui_style::{
     Color, ContainerType, Cursor, Direction, LetterSpacing, LoopAnimation, ObjectFit, OverflowWrap,
@@ -317,19 +318,33 @@ fn overlay_layout(
         StandardProperty::Display,
         legacy_winners,
         &[Property::Display],
-    ) {
-        style.display = match l.display {
-            DisplayVal::None => TaffyDisplay::None,
-            DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
-            DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
-            DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
-            _ => TaffyDisplay::Block,
-        };
-        if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
-            && !out.written.contains(StandardProperty::FlexDirection)
-            && !legacy_winners.contains(Property::FlexDirection)
-        {
-            style.flex_direction = FlexDirection::Row;
+    ) || (out.style.display_webkit_box
+        && should_apply(out, StandardProperty::WebkitBoxOrient, legacy_winners, &[]))
+    {
+        if l.display == DisplayVal::FlowRoot && out.style.display_webkit_box {
+            match out.style.webkit_box_orient {
+                WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis => {
+                    style.display = TaffyDisplay::Flex;
+                    style.flex_direction = FlexDirection::Row;
+                }
+                WebkitBoxOrientVal::Vertical | WebkitBoxOrientVal::BlockAxis => {
+                    style.display = TaffyDisplay::FlowRoot;
+                }
+            }
+        } else {
+            style.display = match l.display {
+                DisplayVal::None => TaffyDisplay::None,
+                DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
+                DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
+                DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
+                _ => TaffyDisplay::Block,
+            };
+            if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
+                && !out.written.contains(StandardProperty::FlexDirection)
+                && !legacy_winners.contains(Property::FlexDirection)
+            {
+                style.flex_direction = FlexDirection::Row;
+            }
         }
     }
     if should_apply(
@@ -493,12 +508,14 @@ fn overlay_layout(
     if should_apply(out, StandardProperty::MarginLeft, legacy_winners, &[]) {
         style.margin.left = lpa_to_taffy(l.margin.left, calcs);
     }
-    if should_apply(
-        out,
-        StandardProperty::FlexDirection,
-        legacy_winners,
-        &[Property::FlexDirection],
-    ) {
+    if !out.style.display_webkit_box
+        && should_apply(
+            out,
+            StandardProperty::FlexDirection,
+            legacy_winners,
+            &[Property::FlexDirection],
+        )
+    {
         style.flex_direction = match l.flex_direction {
             FlexDirectionVal::Row => FlexDirection::Row,
             FlexDirectionVal::RowReverse => FlexDirection::RowReverse,
@@ -985,6 +1002,14 @@ pub(super) fn overlay_typography(
         &[Property::LineClamp],
     ) {
         resolved.text.line_clamp = (t.line_clamp > 0).then_some(t.line_clamp);
+    }
+    if out.style.display_webkit_box
+        && matches!(
+            out.style.webkit_box_orient,
+            WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis
+        )
+    {
+        resolved.text.line_clamp = None;
     }
     if should_apply(
         out,

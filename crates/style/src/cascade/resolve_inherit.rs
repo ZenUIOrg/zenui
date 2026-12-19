@@ -450,12 +450,16 @@ pub(crate) fn copy_property_from_parent(
 
     match prop {
         // --- 布局 ---
-        P::Display => style.layout.display = parent.layout.display,
+        P::Display => {
+            style.layout.display = parent.layout.display;
+            style.display_webkit_box = parent.display_webkit_box;
+        }
         P::Position => style.layout.position = parent.layout.position,
         P::BoxSizing => style.layout.box_sizing = parent.layout.box_sizing,
         P::Isolation => style.layout.isolation = parent.layout.isolation,
         P::ZIndex => style.layout.z_index = parent.layout.z_index,
         P::Order => style.layout.order = parent.layout.order,
+        P::WebkitBoxOrient => style.webkit_box_orient = parent.webkit_box_orient,
         P::Float => style.layout.float = parent.layout.float,
         P::Clear => style.layout.clear = parent.layout.clear,
         P::Top => style.layout.insets.top = parent.layout.insets.top,
@@ -1374,7 +1378,6 @@ pub(crate) fn copy_property_from_parent(
         | P::TextWrap
         | P::WhiteSpace
         | P::TextDecoration
-        | P::WebkitBoxOrient
         | P::Outline
         | P::Transition
         | P::TransitionBehavior

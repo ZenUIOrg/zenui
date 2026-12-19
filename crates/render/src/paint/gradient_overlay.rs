@@ -12,17 +12,20 @@ use vello_gpu::peniko::{
 use zenui_style::cascade::LengthPercentage;
 
 use super::PaintScale;
-use super::gradient_avg::average_conic_tile_2d;
-use super::gradient_bands::find_lut_split_offset;
+use super::gradient_avg::{average_1d_interval, average_conic_tile_2d};
+use super::gradient_bands::{find_lut_split_offset, is_linear_stops_lut_safe};
 use super::gradient_build::BuiltGradient;
 use super::gradient_stops::{
     ResolvedEntry, eval_entries_at, materialize_stops_for_range, resolve_edge_pad_color,
 };
 use super::gradient_subdiv::{
-    LeafPaint, LeafShape, SubdivLeaf, clip_poly_by_halfplane, emit_seamless_leaves,
-    poly_area_and_centroid, poly_bbox, poly_to_bezpath, rect_corners,
+    LeafPaint, LeafShape, SWEEP_OCTANT_JUMP_RAD, SWEEP_OCTANT_JUMP_TURNS, SubdivLeaf,
+    emit_seamless_leaves, min_feature_span_in_range,
 };
-use super::shape::append_path;
+use super::shape::{
+    append_path, clip_poly_by_halfplane, poly_area_and_centroid, poly_bbox, poly_to_bezpath,
+    rect_corners,
+};
 
 /// `BuiltGradient::Layered` 的底图与叠加层画笔（支持纯色或渐变）。
 pub(super) enum OverlayPaint {
@@ -188,6 +191,10 @@ pub(super) fn try_build_radial_narrow_core(
     let preserve_right = entries[entries.len() - 1].pos < dom_hi - dom_hi * 1e-12;
     let (stops, g_cs, g_hue) =
         materialize_stops_for_range(entries, lo_w, hi_w, cs, hue, true, preserve_right);
+    let dr_phys = paint_scale.ellipse_max_radius_phys(rx * (hi_w - lo_w), ry * (hi_w - lo_w));
+    if !is_linear_stops_lut_safe(&stops, g_cs, dr_phys) {
+        return None;
+    }
     let (gradient, paint_transform) =
         make_rescaled_radial(cx, cy, rx, ry, lo_w, hi_w, stops, Extend::Pad, g_cs, g_hue)?;
     Some(BuiltGradient::Gradient {
@@ -243,6 +250,11 @@ pub(super) fn try_build_radial_leading_overlay(
     let preserve_right = entries[entries.len() - 1].pos < dom_hi - dom_hi * 1e-12;
     let (base_stops, b_cs, b_hue) =
         materialize_stops_for_range(entries, r_split, end_r, cs, hue, false, preserve_right);
+    let base_phys =
+        paint_scale.ellipse_max_radius_phys(rx * (end_r - r_split), ry * (end_r - r_split));
+    if !is_linear_stops_lut_safe(&base_stops, b_cs, base_phys) {
+        return None;
+    }
     let (base_grad, base_xf) = make_rescaled_radial(
         cx,
         cy,
@@ -261,6 +273,10 @@ pub(super) fn try_build_radial_leading_overlay(
     } else {
         let (core_stops, c_cs, c_hue) =
             materialize_stops_for_range(entries, 0.0, r_split, cs, hue, false, false);
+        let core_phys = paint_scale.ellipse_max_radius_phys(rx * r_split, ry * r_split);
+        if !is_linear_stops_lut_safe(&core_stops, c_cs, core_phys) {
+            return None;
+        }
         let (core_grad, core_xf) = make_rescaled_radial(
             cx,
             cy,
@@ -335,6 +351,12 @@ pub(super) fn try_build_conic_leading_overlay(
     let preserve_right = entries[entries.len() - 1].pos < dom_hi - dom_hi * 1e-12;
     let (base_stops, b_cs, b_hue) =
         materialize_stops_for_range(entries, t_split, hi, cs, hue, false, preserve_right);
+    let base_ms = min_feature_span_in_range(entries, t_split, hi).unwrap_or(hi - t_split);
+    if !is_linear_stops_lut_safe(&base_stops, b_cs, eval_r_phys * 2.0 * PI * (hi - t_split))
+        || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5 && SWEEP_OCTANT_JUMP_TURNS > 0.01 * base_ms)
+    {
+        return None;
+    }
     let xf_right = sweep_xf * Affine::rotate(-FRAC_PI_2);
     let xf_left = sweep_xf * Affine::rotate(FRAC_PI_2);
 
@@ -385,6 +407,19 @@ pub(super) fn try_build_conic_leading_overlay(
     } else {
         let (w_stops, w_cs, w_hue) =
             materialize_stops_for_range(entries, 0.0, t_split, cs, hue, false, false);
+        let w_ms = min_feature_span_in_range(entries, 0.0, t_split).unwrap_or(t_split);
+        // 首扇区经 `xf_right` 旋转至 `+Y` (`phi ∈ [0.25, 0.25 + t_split]`)，在 `t_split < 0.124` 时不跨越任何八分象限跳变点，
+        // 仅存在 `xy_to_unit_angle` 在 `+Y` 附近的光滑多项式斜率误差 `<= 3.5e-5 * tan(2π * t_split)`。
+        let wedge_err_turns = if t_split < 0.124 {
+            (3.5e-5 * (2.0 * PI * t_split).tan()).min(SWEEP_OCTANT_JUMP_TURNS)
+        } else {
+            SWEEP_OCTANT_JUMP_TURNS
+        };
+        if !is_linear_stops_lut_safe(&w_stops, w_cs, eval_r_phys * 2.0 * PI * t_split)
+            || (eval_r_phys * 2.0 * PI * wedge_err_turns >= 0.5 && wedge_err_turns > 0.01 * w_ms)
+        {
+            return None;
+        }
         let w_start = (0.25 * 2.0 * PI) as f32;
         let w_end = ((0.25 + t_split) * 2.0 * PI) as f32;
         if w_end - w_start <= 1.1e-6 {
@@ -811,6 +846,9 @@ pub(super) fn emit_repeating_conic_fan_tiles(
     ys: &[(f64, f64)],
     tile_budget: &mut usize,
 ) {
+    if !paint_scale.is_invertible() {
+        return;
+    }
     let k = usize::from(sectors.max(6));
     let alpha = (2.0 * PI) / (k as f64);
     let delta = 0.5 * alpha;
@@ -1043,6 +1081,9 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
     paint_scale: PaintScale,
     tile_cap: usize,
 ) -> Vec<SubdivLeaf> {
+    if !paint_scale.is_invertible() || tile_cap == 0 || entries.is_empty() {
+        return Vec::new();
+    }
     let from_rad = from_deg.to_radians();
     let base_rad = (from_deg - 90.0).to_radians();
     let sigma_max = paint_scale.max_scale().max(1e-9);
@@ -1050,13 +1091,38 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
     let corners = rect_corners(vis);
     let first_t = entries[0].pos;
     let last_t = entries[entries.len() - 1].pos;
-
-    let mut queue: std::collections::VecDeque<(f64, f64, u8)> = std::collections::VecDeque::new();
-    for i in 0..6 {
-        queue.push_back((i as f64 / 6.0, (i + 1) as f64 / 6.0, 0));
-    }
-    let mut leaves = Vec::new();
     let cap = tile_cap.min(256);
+
+    // 预裁剪初始 6 个 60° 扇区；若非空扇区数超过 `cap`，直接退化为单叶精确 2D 均色，严格守住 `len <= tile_cap`。
+    let mut initial: Vec<(f64, f64)> = Vec::with_capacity(6);
+    for i in 0..6 {
+        let a = i as f64 / 6.0;
+        let b = (i + 1) as f64 / 6.0;
+        let th_a = from_rad + a * 2.0 * PI;
+        let th_b = from_rad + b * 2.0 * PI;
+        let poly = clip_poly_by_halfplane(&corners, cx, cy, th_a.cos(), th_a.sin(), true);
+        let poly = clip_poly_by_halfplane(&poly, cx, cy, th_b.cos(), th_b.sin(), false);
+        let (area, _) = poly_area_and_centroid(&poly);
+        if area > 1e-12 {
+            initial.push((a, b));
+        }
+    }
+    if initial.is_empty() {
+        return Vec::new();
+    }
+    if initial.len() > cap {
+        return vec![SubdivLeaf {
+            shape: LeafShape::Rect(vis),
+            bbox: vis,
+            paint: LeafPaint::Solid(average_conic_tile_2d(
+                entries, false, vis, cx, cy, from_deg, cs, hue,
+            )),
+        }];
+    }
+
+    let mut queue: std::collections::VecDeque<(f64, f64, u8)> =
+        initial.into_iter().map(|(a, b)| (a, b, 0)).collect();
+    let mut leaves = Vec::new();
 
     while let Some((a, b, depth)) = queue.pop_front() {
         let th_a = from_rad + a * 2.0 * PI;
@@ -1087,18 +1153,22 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                 let span_w = hi - lo;
                 let arc_phys = r_poly * 2.0 * PI * span_w;
                 let delta = PI * (b - a);
-                let ms = super::gradient_subdiv::min_feature_span_in_range(entries, a, b)
-                    .unwrap_or(b - a);
+                let ms = min_feature_span_in_range(entries, a, b).unwrap_or(b - a);
                 let poly_err = 5.0e-4 * delta.powi(3);
                 let poly_ok =
                     (ms <= 0.0 || poly_err <= 0.002 * ms) && r_poly * 2.0 * PI * poly_err <= 0.15;
                 let lut_split = find_lut_split_offset(&stops, g_cs, arc_phys);
                 let pure_hard = hi_raw - lo_raw <= eps;
+                let has_unisolated_pad = lo_raw > a + eps || hi_raw < b - eps;
                 let can_split = depth < 16 && leaves.len() + queue.len() + 2 <= cap;
 
                 if can_split && (pure_hard || lut_split.is_some() || !poly_ok || span_w < 2e-6) {
-                    let split = if pure_hard && lo_raw > a + eps && lo_raw < b - eps {
+                    let prioritize_pad =
+                        pure_hard || span_w < 2e-6 || (has_unisolated_pad && lut_split.is_some());
+                    let split = if prioritize_pad && lo_raw > a + eps && lo_raw < b - eps {
                         Some(lo_raw)
+                    } else if prioritize_pad && hi_raw < b - eps && hi_raw > a + eps {
+                        Some(hi_raw)
                     } else if let Some((u_s, _)) = lut_split {
                         let t_s = lo + u_s * span_w;
                         if t_s > a + eps && t_s < b - eps {
@@ -1125,20 +1195,21 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                     }
                 }
 
-                // 极窄扇区（`< 2e-6` 圈 ≈ `0.0007°`）：物理宽度 <= 0.25px 直接中线纯色；否则沿径向对数分段切向线性化。
+                // 极窄扇区（`< 2e-6` 圈 ≈ `0.0007°`）：未隔离外延区或物理宽 <= 0.25px 走精确区间均色；
+                // 否则在剩余预算 `rad_budget` 内按紧比值 `γ <= 1.08` 径向对数分段切向线性化（严格守住 `<= cap`）。
                 let tau_m = 0.5 * (a + b);
                 let k_chord = sweep_poly_chord_scale(delta);
                 let sa = ((0.25 + (lo - tau_m) * k_chord) * 2.0 * PI) as f32;
                 let ea = ((0.25 + (hi - tau_m) * k_chord) * 2.0 * PI) as f32;
                 if span_w < 2e-6 || ea - sa <= 1.1e-6 {
-                    if arc_phys <= 0.25 || !r_poly.is_finite() {
+                    let rad_budget = cap.saturating_sub(leaves.len() + queue.len()).max(1);
+                    if has_unisolated_pad || arc_phys <= 0.25 || !r_poly.is_finite() {
                         leaves.push(SubdivLeaf {
                             shape: LeafShape::Poly(poly_to_bezpath(&poly)),
                             bbox,
-                            paint: LeafPaint::Solid(
-                                eval_entries_at(entries, tau_m, cs, hue, true)
-                                    .to_alpha_color::<Srgb>(),
-                            ),
+                            paint: LeafPaint::Solid(average_1d_interval(
+                                entries, false, a, b, cs, hue,
+                            )),
                         });
                     } else {
                         let th_m = from_rad + tau_m * 2.0 * PI;
@@ -1147,13 +1218,34 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                             .iter()
                             .map(|&(px, py)| (px - cx) * ux + (py - cy) * uy)
                             .fold(0.0_f64, f64::max);
+                        if rad_budget == 1 || r_max_w <= 1e-12 {
+                            let r_mid = 0.5 * r_max_w;
+                            let anchor = KurboPoint::new(cx + r_mid * ux, cy + r_mid * uy);
+                            let paint = if r_mid > 1e-12 {
+                                match super::gradient_subdiv::linearize_non_repeating_conic(
+                                    entries, anchor, cx, cy, a, b, tau_m, r_mid, cs, hue,
+                                ) {
+                                    Ok((g, xf)) => LeafPaint::Gradient(g, xf),
+                                    Err(c) => LeafPaint::Solid(c),
+                                }
+                            } else {
+                                LeafPaint::Solid(average_1d_interval(entries, false, a, b, cs, hue))
+                            };
+                            leaves.push(SubdivLeaf {
+                                shape: LeafShape::Poly(poly_to_bezpath(&poly)),
+                                bbox,
+                                paint,
+                            });
+                            continue;
+                        }
                         let r_sub = (0.25 / (2.0 * PI * span_w.max(1e-12) * sigma_max))
-                            .min(r_max_w * 0.5)
-                            .max(r_max_w / 256.0);
-                        let mut r_lo = 0.0_f64;
-                        let mut r_hi = r_sub;
-                        for step in 0..10 {
-                            let r_top = if step == 9 { r_max_w } else { r_hi };
+                            .clamp(r_max_w * 1e-6, r_max_w * 0.99);
+                        let outer_budget = (rad_budget - 1).min(32);
+                        let ratio = (r_max_w / r_sub).max(1.0);
+                        let n_outer = ((ratio.ln() / 1.08_f64.ln()).ceil().max(1.0) as usize)
+                            .min(outer_budget)
+                            .max(1);
+                        let mut push_band = |r_lo: f64, r_top: f64, is_tip: bool| {
                             let mut band = poly.clone();
                             if r_lo > 0.0 {
                                 band = clip_poly_by_halfplane(
@@ -1177,14 +1269,14 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                             }
                             let (band_area, _) = poly_area_and_centroid(&band);
                             if band_area > 1e-12 {
-                                let r_mid = 0.5 * (r_lo + r_top.min(r_max_w));
-                                let anchor = KurboPoint::new(cx + r_mid * ux, cy + r_mid * uy);
-                                let paint = if r_lo == 0.0 {
-                                    LeafPaint::Solid(
-                                        eval_entries_at(entries, tau_m, cs, hue, true)
-                                            .to_alpha_color::<Srgb>(),
-                                    )
+                                let paint = if is_tip {
+                                    LeafPaint::Solid(average_1d_interval(
+                                        entries, false, a, b, cs, hue,
+                                    ))
                                 } else {
+                                    // 调和中点 `2 r_lo r_hi / (r_lo + r_hi)` 使两端角跨度拉伸对称且 `<= 3.8%`。
+                                    let r_mid = (2.0 * r_lo * r_top) / (r_lo + r_top);
+                                    let anchor = KurboPoint::new(cx + r_mid * ux, cy + r_mid * uy);
                                     match super::gradient_subdiv::linearize_non_repeating_conic(
                                         entries, anchor, cx, cy, a, b, tau_m, r_mid, cs, hue,
                                     ) {
@@ -1198,11 +1290,16 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                                     paint,
                                 });
                             }
-                            if r_top >= r_max_w {
-                                break;
-                            }
-                            r_lo = r_top;
-                            r_hi = (r_top * 2.0).min(r_max_w);
+                        };
+                        push_band(0.0, r_sub, true);
+                        for step in 0..n_outer {
+                            let r_lo = r_sub * ratio.powf(step as f64 / n_outer as f64);
+                            let r_top = if step + 1 == n_outer {
+                                r_max_w
+                            } else {
+                                r_sub * ratio.powf((step + 1) as f64 / n_outer as f64)
+                            };
+                            push_band(r_lo, r_top, false);
                         }
                     }
                     continue;

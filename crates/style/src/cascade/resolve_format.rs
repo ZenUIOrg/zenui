@@ -648,7 +648,7 @@ pub(crate) fn format_computed_property_typed(
         P::MaskPosition => "0% 0%".to_owned(),
         P::MaskRepeat => "repeat".to_owned(),
         P::VerticalAlign => "baseline".to_owned(),
-        P::WebkitBoxOrient => "horizontal".to_owned(),
+        P::WebkitBoxOrient => style.webkit_box_orient.as_css_str().to_owned(),
         P::TransitionBehavior => "normal".to_owned(),
         P::Contain => "none".to_owned(),
 

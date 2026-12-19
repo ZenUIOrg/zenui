@@ -907,3 +907,154 @@ fn c19_zero_subpixel_decoration_thickness_and_selection_bounds() {
         sel_plain.paint_bounds()
     );
 }
+
+#[test]
+fn c20_selection_zero_thickness_bounds_and_webkit_box_orient_layout() {
+    #[component]
+    fn C20Scene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 400px; height: 400px; display: flex; flex-direction: column; gap: 12px">
+                <text-input
+                    aria:label="SelFromZero"
+                    value="AAAA"
+                    class="underline decoration-0 selection:decoration-6 selection:underline-offset-[20px]"
+                    style="width: 120px; height: 32px; font-size: 16px"
+                />
+                <text-input
+                    aria:label="SelPlain"
+                    value="AAAA"
+                    style="width: 120px; height: 32px; font-size: 16px"
+                />
+                <view
+                    aria:label="BoxHoriz"
+                    style="width: 160px; display: -webkit-box; -webkit-box-orient: horizontal"
+                >
+                    <view aria:label="H0" style="width: 40px; height: 20px" />
+                    <view aria:label="H1" style="width: 40px; height: 20px" />
+                </view>
+                <view
+                    aria:label="BoxVert"
+                    style="width: 160px; display: -webkit-box; -webkit-box-orient: vertical"
+                >
+                    <view aria:label="V0" style="width: 40px; height: 20px" />
+                    <view aria:label="V1" style="width: 40px; height: 20px" />
+                </view>
+                <text
+                    aria:label="ClampHoriz"
+                    style="width: 60px; font-size: 14px; display: -webkit-box; -webkit-box-orient: horizontal; -webkit-line-clamp: 1; overflow: hidden"
+                >
+                    "one two three four five six seven eight"
+                </text>
+                <text
+                    aria:label="ClampVert"
+                    style="width: 60px; font-size: 14px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden"
+                >
+                    "one two three four five six seven eight"
+                </text>
+                <text
+                    aria:label="TwClamp2"
+                    class="line-clamp-2"
+                    style="width: 60px; font-size: 14px"
+                >
+                    "one two three four five six seven eight"
+                </text>
+                <text
+                    aria:label="TwClampNone"
+                    class="line-clamp-2 line-clamp-none"
+                    style="width: 60px; font-size: 14px"
+                >
+                    "one two three four five six seven eight"
+                </text>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <C20Scene /> }).expect("mount");
+    let sel_id = rt
+        .presentation()
+        .expect("pre")
+        .find_label("SelFromZero")
+        .unwrap()
+        .id();
+    rt.select_all_node(sel_id).expect("select all");
+    let snap = rt.presentation().expect("snap");
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached(
+        &snap,
+        vp(400.0, 400.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    // 1. Base `underline decoration-0` + `::selection { decoration-6; underline-offset-[20px] }` expands paint_bounds
+    //    down to `baseline + 20 + 6` (extending >= 9px below the 32px input box; previously 0px when base thickness == 0).
+    let sel_zero = scene.node(sel_id).unwrap();
+    let sel_plain = scene
+        .node(snap.find_label("SelPlain").unwrap().id())
+        .unwrap();
+    let sel_base = sel_zero.text()[0].baseline();
+    let delta_bottom = (sel_zero.paint_bounds().bottom() - sel_zero.rect().bottom())
+        - (sel_plain.paint_bounds().bottom() - sel_plain.rect().bottom());
+    assert!(
+        sel_zero.paint_bounds().bottom() >= sel_base + 25.5 && delta_bottom >= 9.0,
+        "base decoration-0 + ::selection thickness=6px offset=20px must cover baseline+26 ({}) and expand paint_bounds.bottom() by >= 9px (got pb={} delta={delta_bottom})",
+        sel_base + 26.0,
+        sel_zero.paint_bounds().bottom()
+    );
+
+    // 2. `-webkit-box-orient: horizontal` lays out children side-by-side; `vertical` stacks vertically.
+    let h0 = scene
+        .node(snap.find_label("H0").unwrap().id())
+        .unwrap()
+        .rect();
+    let h1 = scene
+        .node(snap.find_label("H1").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (h1.x - h0.right()).abs() < 0.1 && (h1.y - h0.y).abs() < 0.1,
+        "horizontal -webkit-box must lay out children side-by-side: h0={h0:?} h1={h1:?}"
+    );
+    let v0 = scene
+        .node(snap.find_label("V0").unwrap().id())
+        .unwrap()
+        .rect();
+    let v1 = scene
+        .node(snap.find_label("V1").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (v1.x - v0.x).abs() < 0.1 && (v1.y - v0.bottom()).abs() < 0.1,
+        "vertical -webkit-box must stack children vertically: v0={v0:?} v1={v1:?}"
+    );
+
+    // 3. `-webkit-box-orient: horizontal` suppresses `-webkit-line-clamp`, while `vertical` & Tailwind `line-clamp-2` clamp,
+    //    and Tailwind `line-clamp-none` restores full multi-line height.
+    let ch = scene
+        .node(snap.find_label("ClampHoriz").unwrap().id())
+        .unwrap();
+    let cv = scene
+        .node(snap.find_label("ClampVert").unwrap().id())
+        .unwrap();
+    assert!(
+        ch.text().len() > cv.text().len() && cv.text().len() == 1,
+        "horizontal -webkit-box must suppress line-clamp while vertical clamps to 1 line: horiz={} vert={}",
+        ch.text().len(),
+        cv.text().len()
+    );
+    let tw2 = scene
+        .node(snap.find_label("TwClamp2").unwrap().id())
+        .unwrap();
+    let twn = scene
+        .node(snap.find_label("TwClampNone").unwrap().id())
+        .unwrap();
+    assert!(
+        tw2.text().len() == 2 && twn.text().len() > 2,
+        "Tailwind line-clamp-2 must clamp to 2 lines and line-clamp-none must unclamp: clamp2={} none={}",
+        tw2.text().len(),
+        twn.text().len()
+    );
+}

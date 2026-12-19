@@ -545,47 +545,74 @@ pub(super) fn expand_for_text_overflow_effects(
     if let Some(sel_shadows) = sel.and_then(|s| s.text_shadows.as_deref()) {
         include_shadow_extents(sel_shadows);
     }
-    let mut include_dec_pad = |offset: LengthPercentageOrAuto,
-                               thickness: LengthPercentageOrAuto| {
-        let t_px = match thickness {
-            LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
-            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(0.0),
+    let mut include_dec_pad =
+        |offset: LengthPercentageOrAuto,
+         thickness: LengthPercentageOrAuto,
+         dec_style: zenui_style::cascade::TextDecorationStyleVal| {
+            let t_px = match thickness {
+                LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
+                LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(0.0),
+            };
+            if !t_px.is_finite() || t_px <= 0.0 {
+                return;
+            }
+            let style_pad = match dec_style {
+                zenui_style::cascade::TextDecorationStyleVal::Double
+                | zenui_style::cascade::TextDecorationStyleVal::Wavy => t_px * 3.0,
+                _ => match thickness {
+                    LengthPercentageOrAuto::Auto => 0.0,
+                    LengthPercentageOrAuto::Value(_) => t_px * 3.0,
+                },
+            };
+            let dec_pad_y = match offset {
+                LengthPercentageOrAuto::Auto => 0.0,
+                LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs(),
+            } + style_pad;
+            if dec_pad_y > 0.0 {
+                include(Rect::new(
+                    rect.x - dec_pad_y,
+                    rect.y - dec_pad_y,
+                    rect.width + dec_pad_y * 2.0,
+                    rect.height + dec_pad_y * 2.0,
+                ));
+            }
         };
-        if !t_px.is_finite() || t_px <= 0.0 {
-            return;
-        }
-        let dec_pad_y = match offset {
-            LengthPercentageOrAuto::Auto => 0.0,
-            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs(),
-        } + match thickness {
-            LengthPercentageOrAuto::Auto => 0.0,
-            LengthPercentageOrAuto::Value(_) => t_px * 3.0,
-        };
-        if dec_pad_y > 0.0 {
-            include(Rect::new(
-                rect.x - dec_pad_y,
-                rect.y - dec_pad_y,
-                rect.width + dec_pad_y * 2.0,
-                rect.height + dec_pad_y * 2.0,
-            ));
-        }
-    };
     let underline_offset = ph
         .and_then(|p| p.text_underline_offset)
         .unwrap_or(vis.text_underline_offset);
     let decoration_thickness = ph
         .and_then(|p| p.text_decoration_thickness)
         .unwrap_or(vis.text_decoration_thickness);
-    include_dec_pad(underline_offset, decoration_thickness);
+    let decoration_style = ph
+        .and_then(|p| p.text_decoration_style)
+        .unwrap_or(vis.text_decoration_style);
+    include_dec_pad(underline_offset, decoration_thickness, decoration_style);
     if let Some(sel) = sel.filter(|s| s.has_decoration_override()) {
         include_dec_pad(
             sel.text_underline_offset
                 .unwrap_or(vis.text_underline_offset),
             sel.text_decoration_thickness
                 .unwrap_or(vis.text_decoration_thickness),
+            sel.text_decoration_style
+                .unwrap_or(vis.text_decoration_style),
         );
     }
     Rect::new(left, top, right - left, bottom - top)
+}
+
+/// 单源解析有效文本装饰线位掩码（供 `text_decorations_with_overrides`、`paint_bounds` 与 `paint_item` 共用）。
+pub(crate) fn effective_decoration_flags(
+    base: TextDecoration,
+    visuals: Option<&super::PaintVisuals>,
+    override_line: Option<TextDecorationLineFlags>,
+) -> TextDecorationLineFlags {
+    override_line
+        .or_else(|| visuals.and_then(|v| v.text_decoration_line))
+        .unwrap_or(match base {
+            TextDecoration::None => TextDecorationLineFlags::NONE,
+            TextDecoration::Underline => TextDecorationLineFlags::UNDERLINE,
+            TextDecoration::LineThrough => TextDecorationLineFlags::LINE_THROUGH,
+        })
 }
 
 /// 返回 `(local_ink_bounds, local_damage_bounds)`：前者为不含 1px 抗锯齿余量的精确墨迹范围
@@ -598,7 +625,7 @@ pub(super) fn paint_bounds(
     caret: Option<Rect>,
     icon: Option<&IconElement>,
     outline_extent: f32,
-    shadow: Option<Shadow>,
+    resolved: ResolvedStyle,
     visuals: Option<&super::PaintVisuals>,
     is_placeholder_text: bool,
 ) -> (Rect, Rect) {
@@ -704,27 +731,11 @@ pub(super) fn paint_bounds(
         include(expanded);
     }
     if has_selection && let Some(sel) = active_sel.filter(|s| s.has_decoration_override()) {
-        let sel_flags = sel
-            .text_decoration_line
-            .or_else(|| visuals.and_then(|v| v.text_decoration_line))
-            .unwrap_or_else(|| {
-                let mut f = TextDecorationLineFlags::NONE;
-                for (k, _) in decorations {
-                    match k {
-                        DecorationKind::Underline => {
-                            f = f.union(TextDecorationLineFlags::UNDERLINE);
-                        }
-                        DecorationKind::Overline => {
-                            f = f.union(TextDecorationLineFlags::OVERLINE);
-                        }
-                        DecorationKind::Strikethrough => {
-                            f = f.union(TextDecorationLineFlags::LINE_THROUGH);
-                        }
-                        _ => {}
-                    }
-                }
-                f
-            });
+        let sel_flags = effective_decoration_flags(
+            resolved.text_decoration(),
+            visuals,
+            sel.text_decoration_line,
+        );
         if sel_flags != TextDecorationLineFlags::NONE {
             let sel_style = sel.text_decoration_style.unwrap_or_else(|| {
                 visuals.map_or(zenui_style::cascade::TextDecorationStyleVal::Solid, |v| {
@@ -834,7 +845,7 @@ pub(super) fn paint_bounds(
                 layer.spread_radius.to_f32_px(),
             );
         }
-    } else if let Some(shadow) = shadow {
+    } else if let Some(shadow) = resolved.shadow() {
         include_outer_shadow(
             shadow.offset_x(),
             shadow.offset_y(),
@@ -930,14 +941,11 @@ fn text_decorations_with_overrides(
     shaped: &ShapedText,
     origin: Point,
 ) -> Vec<(DecorationKind, Rect)> {
-    let flags = placeholder
-        .and_then(|ph| ph.text_decoration_line)
-        .or_else(|| visuals.and_then(|v| v.text_decoration_line))
-        .unwrap_or(match style.decoration {
-            TextDecoration::None => TextDecorationLineFlags::NONE,
-            TextDecoration::Underline => TextDecorationLineFlags::UNDERLINE,
-            TextDecoration::LineThrough => TextDecorationLineFlags::LINE_THROUGH,
-        });
+    let flags = effective_decoration_flags(
+        style.decoration,
+        visuals,
+        placeholder.and_then(|ph| ph.text_decoration_line),
+    );
     if flags == TextDecorationLineFlags::NONE {
         return Vec::new();
     }

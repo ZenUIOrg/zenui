@@ -33,6 +33,18 @@ pub(crate) enum IconPaint {
     Color(Color),
 }
 
+/// 可动态追踪 `currentColor` 的三态颜色覆写（供 `caret-color`、`accent-color` 与伪元素装饰线共用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum DynamicColorOverride {
+    /// 未覆写：沿用宿主基线或调色板默认色。
+    #[default]
+    Inherit,
+    /// 显式解析为符号 `currentColor`：绘制时动态取当前文本前景色。
+    CurrentColor,
+    /// 显式字面颜色（含 `color-mix()` 等复合求值结果）。
+    Literal(Color),
+}
+
 fn resolved_radius_lp(resolved: &ResolvedStyle) -> LengthPercentage {
     if let Some(lp) = resolved.radius_lp {
         lp
@@ -103,10 +115,10 @@ pub(crate) struct PaintVisuals {
     pub(crate) text_decoration_thickness: LengthPercentageOrAuto,
     /// 下划线垂直偏移量（`Auto` 按字号 10% 计算）。
     pub(crate) text_underline_offset: LengthPercentageOrAuto,
-    /// 显式 `caret-color`（`None` 时沿用 `palette.caret`）。
-    pub(crate) caret_color: Option<Color>,
-    /// 显式 `accent-color`（`None` 时沿用 `palette.accent`）。
-    pub(crate) accent_color: Option<Color>,
+    /// 显式 `caret-color`（`Inherit` 沿用 `palette.caret`，`CurrentColor` 动态跟随文本前景色）。
+    pub(crate) caret_color: DynamicColorOverride,
+    /// 显式 `accent-color`（`Inherit` 沿用 `palette.accent`，`CurrentColor` 动态跟随文本前景色）。
+    pub(crate) accent_color: DynamicColorOverride,
     /// 矢量图标 `fill` 三态覆写（`InheritText` / `None` / `Color`）。
     pub(crate) fill: IconPaint,
     /// 矢量图标 `stroke` 三态覆写（`InheritText` / `None` / `Color`）。
@@ -144,8 +156,8 @@ impl Default for PaintVisuals {
             text_decoration_style: TextDecorationStyleVal::Solid,
             text_decoration_thickness: LengthPercentageOrAuto::Auto,
             text_underline_offset: LengthPercentageOrAuto::Auto,
-            caret_color: None,
-            accent_color: None,
+            caret_color: DynamicColorOverride::Inherit,
+            accent_color: DynamicColorOverride::Inherit,
             fill: IconPaint::InheritText,
             stroke: IconPaint::InheritText,
             image_rendering: ImageRenderingVal::Auto,
@@ -178,8 +190,8 @@ impl PaintVisuals {
             && self.text_decoration_style == TextDecorationStyleVal::Solid
             && self.text_decoration_thickness == LengthPercentageOrAuto::Auto
             && self.text_underline_offset == LengthPercentageOrAuto::Auto
-            && self.caret_color.is_none()
-            && self.accent_color.is_none()
+            && self.caret_color == DynamicColorOverride::Inherit
+            && self.accent_color == DynamicColorOverride::Inherit
             && self.fill == IconPaint::InheritText
             && self.stroke == IconPaint::InheritText
             && self.image_rendering == ImageRenderingVal::Auto
@@ -586,6 +598,7 @@ pub(super) fn overlay_remaining_paint_visuals(
     }
     if should_apply(out, P::TextDecorationColor, legacy_winners, &[])
         && out.written_non_default.contains(P::TextDecorationColor)
+        && !out.style.is_direct_current_color(P::TextDecorationColor)
     {
         vis.text_decoration_color = Some(Color::Literal(t.text_decoration_color.0));
     }
@@ -602,21 +615,45 @@ pub(super) fn overlay_remaining_paint_visuals(
     // 8. 控件色、矢量图标色与采样策略（`fill`/`stroke` 为可继承属性，直接用 `should_apply`
     //    保留祖先继承色，并以三态 [`IconPaint`] 区分未声明与显式 `none`）。
     if should_apply(out, P::CaretColor, legacy_winners, &[]) {
-        vis.caret_color = p.caret_color.map(|c| Color::Literal(c.0));
+        vis.caret_color = if p.caret_color.is_none() {
+            DynamicColorOverride::Inherit
+        } else if out.style.is_direct_current_color(P::CaretColor) {
+            DynamicColorOverride::CurrentColor
+        } else if let Some(c) = p.caret_color {
+            DynamicColorOverride::Literal(Color::Literal(c.0))
+        } else {
+            DynamicColorOverride::Inherit
+        };
     }
     if should_apply(out, P::AccentColor, legacy_winners, &[]) {
-        vis.accent_color = p.accent_color.map(|c| Color::Literal(c.0));
+        vis.accent_color = if p.accent_color.is_none() {
+            DynamicColorOverride::Inherit
+        } else if out.style.is_direct_current_color(P::AccentColor) {
+            DynamicColorOverride::CurrentColor
+        } else if let Some(c) = p.accent_color {
+            DynamicColorOverride::Literal(Color::Literal(c.0))
+        } else {
+            DynamicColorOverride::Inherit
+        };
     }
     if should_apply(out, P::Fill, legacy_winners, &[]) {
-        vis.fill = match p.fill {
-            Some(c) => IconPaint::Color(Color::Literal(c.0)),
-            None => IconPaint::None,
+        vis.fill = if out.style.is_direct_current_color(P::Fill) {
+            IconPaint::InheritText
+        } else {
+            match p.fill {
+                Some(c) => IconPaint::Color(Color::Literal(c.0)),
+                None => IconPaint::None,
+            }
         };
     }
     if should_apply(out, P::Stroke, legacy_winners, &[]) {
-        vis.stroke = match p.stroke {
-            Some(c) => IconPaint::Color(Color::Literal(c.0)),
-            None => IconPaint::None,
+        vis.stroke = if out.style.is_direct_current_color(P::Stroke) {
+            IconPaint::InheritText
+        } else {
+            match p.stroke {
+                Some(c) => IconPaint::Color(Color::Literal(c.0)),
+                None => IconPaint::None,
+            }
         };
     }
     if should_apply(out, P::ImageRendering, legacy_winners, &[]) {
@@ -670,4 +707,159 @@ pub(crate) fn compute_transform_origin(ref_box: Rect, visuals: Option<&PaintVisu
         ref_box.x + ox.resolve_px(ref_box.width),
         ref_box.y + oy.resolve_px(ref_box.height),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InteractionPaths, Scene, SceneCache, SceneEnv, Viewport};
+    use zenui::prelude::*;
+
+    #[test]
+    fn c20_current_color_overrides_and_selection_shadow_inheritance() {
+        #[component]
+        fn CurrentColorScene() -> MountResult<MountPlan> {
+            css! {
+                .sel-shorthand::selection {
+                    text-decoration: underline;
+                }
+                .sel-longhand::selection {
+                    text-decoration-line: overline;
+                }
+                .sel-shadow-color::selection {
+                    color: #ff0000;
+                }
+            }
+            view! {
+                <view style="width: 300px; height: 200px">
+                    <text
+                        aria:label="DecShort"
+                        style="text-decoration: underline"
+                    >
+                        "hello"
+                    </text>
+                    <text
+                        aria:label="DecShortOffset"
+                        style="text-decoration: underline; text-underline-offset: 4px"
+                    >
+                        "hello"
+                    </text>
+                    <text-input
+                        aria:label="SelShort"
+                        value="AAAA"
+                        class="sel-shorthand"
+                        style="width: 100px; height: 32px; text-decoration: underline #00ff00; caret-color: currentColor"
+                    />
+                    <text-input
+                        aria:label="SelLong"
+                        value="AAAA"
+                        class="sel-longhand"
+                        style="width: 100px; height: 32px; text-decoration: underline #00ff00"
+                    />
+                    <text-input
+                        aria:label="SelShadow"
+                        value="AAAA"
+                        class="sel-shadow-color"
+                        style="width: 100px; height: 32px; color: #0000ff; text-shadow: 0px 10px 0px"
+                    />
+                    <icon
+                        aria:label="IconCc"
+                        name="check"
+                        style="width: 16px; height: 16px; fill: currentColor; stroke: currentColor"
+                    />
+                </view>
+            }
+        }
+
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <CurrentColorScene /> }).expect("mount");
+        let snap = rt.presentation().expect("snap");
+        let mut cache = SceneCache::new();
+        let scene = Scene::build_cached(
+            &snap,
+            Viewport::new(300.0, 200.0, 1.0).expect("vp"),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+
+        let visuals_of = |label: &str| -> &PaintVisuals {
+            let id = snap.find_label(label).unwrap().id();
+            scene
+                .paint_elements()
+                .iter()
+                .find(|entry| entry.element.id == id)
+                .and_then(|entry| entry.element.paint_visuals.as_deref())
+                .unwrap_or_else(|| panic!("{label} visuals"))
+        };
+
+        // 1. `text-decoration: underline` (omitted color -> currentColor) stays zero-alloc & keeps `text_decoration_color == None`.
+        let dec_short_id = snap.find_label("DecShort").unwrap().id();
+        let dec_short_pv = scene
+            .paint_elements()
+            .iter()
+            .find(|entry| entry.element.id == dec_short_id)
+            .and_then(|entry| entry.element.paint_visuals.as_deref());
+        assert!(
+            dec_short_pv.is_none(),
+            "plain text-decoration: underline must not allocate PaintVisuals or bake currentColor"
+        );
+        let dec_short_off = visuals_of("DecShortOffset");
+        assert!(
+            dec_short_off.text_decoration_color.is_none(),
+            "text-decoration: underline with offset must keep text_decoration_color == None"
+        );
+
+        // 2. `::selection { text-decoration: underline }` -> `CurrentColor`; `caret-color: currentColor` -> `CurrentColor`.
+        let sel_short = visuals_of("SelShort");
+        assert_eq!(sel_short.caret_color, DynamicColorOverride::CurrentColor);
+        assert_eq!(
+            sel_short
+                .selection_visual
+                .as_ref()
+                .expect("SelShort selection")
+                .text_decoration_color,
+            DynamicColorOverride::CurrentColor
+        );
+
+        // 3. `::selection { text-decoration-line: overline }` -> `Inherit` (preserves base `#00ff00`).
+        let sel_long = visuals_of("SelLong");
+        assert_eq!(
+            sel_long
+                .selection_visual
+                .as_ref()
+                .expect("SelLong selection")
+                .text_decoration_color,
+            DynamicColorOverride::Inherit
+        );
+
+        // 4. `::selection { color: #ff0000 }` re-evaluates inherited `currentColor` `text-shadow` to red.
+        let sel_shadow = visuals_of("SelShadow");
+        let sel_shadows = sel_shadow
+            .selection_visual
+            .as_ref()
+            .expect("SelShadow selection")
+            .text_shadows
+            .as_ref()
+            .expect("re-evaluated inherited text-shadow");
+        assert_eq!(
+            sel_shadows[0].color,
+            zenui_style::cascade::ColorRgba([255, 0, 0, 255])
+        );
+
+        // 5. `fill: currentColor` / `stroke: currentColor` keep `IconPaint::InheritText` (zero-alloc default PaintVisuals).
+        let icon_cc_id = snap.find_label("IconCc").unwrap().id();
+        let icon_cc_pv = scene
+            .paint_elements()
+            .iter()
+            .find(|entry| entry.element.id == icon_cc_id)
+            .and_then(|entry| entry.element.paint_visuals.as_deref());
+        assert!(
+            icon_cc_pv.is_none_or(
+                |v| v.fill == IconPaint::InheritText && v.stroke == IconPaint::InheritText
+            ),
+            "fill/stroke: currentColor must resolve to IconPaint::InheritText (not baked BLACK)"
+        );
+    }
 }

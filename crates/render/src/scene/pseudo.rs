@@ -36,7 +36,9 @@ use super::cascade_tree::RetainedCascadeTree;
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::interaction::SceneEnv;
 use super::motion::{CascadeTransform, Motion, PaintMatrix, SampledTransform};
-use super::paint_visuals::{PaintVisuals, compute_transform_origin, transform_reference_box};
+use super::paint_visuals::{
+    DynamicColorOverride, PaintVisuals, compute_transform_origin, transform_reference_box,
+};
 use super::retained::{NodeMeta, RetainedLayout, invalidate};
 use super::stacking::SceneLayer;
 use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
@@ -170,8 +172,8 @@ pub(crate) struct PlaceholderVisual {
     pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
     /// `::placeholder` 显式声明的装饰线掩码（`None` 时沿用源控件）。
     pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
-    /// `::placeholder` 显式声明的装饰线颜色（`None` 时沿用占位符文本色）。
-    pub(crate) text_decoration_color: Option<Color>,
+    /// `::placeholder` 显式声明的装饰线颜色（区分未覆写、动态 `currentColor` 与字面色）。
+    pub(crate) text_decoration_color: DynamicColorOverride,
     /// `::placeholder` 显式声明的装饰线样式（`None` 时沿用源控件）。
     pub(crate) text_decoration_style: Option<TextDecorationStyleVal>,
     /// `::placeholder` 显式声明的装饰线粗细（`None` 时沿用源控件）。
@@ -189,7 +191,7 @@ pub(crate) struct SelectionVisual {
     pub(crate) text_shadows_explicit: bool,
     pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
     pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
-    pub(crate) text_decoration_color: Option<Color>,
+    pub(crate) text_decoration_color: DynamicColorOverride,
     pub(crate) text_decoration_style: Option<TextDecorationStyleVal>,
     pub(crate) text_decoration_thickness: Option<LengthPercentageOrAuto>,
     pub(crate) text_underline_offset: Option<LengthPercentageOrAuto>,
@@ -198,7 +200,7 @@ pub(crate) struct SelectionVisual {
 impl SelectionVisual {
     pub(crate) fn has_decoration_override(&self) -> bool {
         self.text_decoration_line.is_some()
-            || self.text_decoration_color.is_some()
+            || self.text_decoration_color != DynamicColorOverride::Inherit
             || self.text_decoration_style.is_some()
             || self.text_decoration_thickness.is_some()
             || self.text_underline_offset.is_some()
@@ -507,7 +509,9 @@ fn resolve_placeholder_visual(
     } else {
         1.0
     };
-    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow);
+    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow)
+        || (exp.contains(StandardProperty::Color)
+            && primary_computed.has_current_color_expr(StandardProperty::TextShadow));
     let text_shadows = if text_shadows_explicit {
         out.style
             .paint
@@ -521,9 +525,18 @@ fn resolve_placeholder_visual(
     let text_decoration_line = exp
         .contains(StandardProperty::TextDecorationLine)
         .then_some(out.style.text.text_decoration_line);
-    let text_decoration_color = exp
-        .contains(StandardProperty::TextDecorationColor)
-        .then_some(Color::Literal(out.style.text.text_decoration_color.0));
+    let text_decoration_color = if exp.contains(StandardProperty::TextDecorationColor) {
+        if out
+            .style
+            .is_direct_current_color(StandardProperty::TextDecorationColor)
+        {
+            DynamicColorOverride::CurrentColor
+        } else {
+            DynamicColorOverride::Literal(Color::Literal(out.style.text.text_decoration_color.0))
+        }
+    } else {
+        DynamicColorOverride::Inherit
+    };
     let text_decoration_style = exp
         .contains(StandardProperty::TextDecorationStyle)
         .then_some(out.style.text.text_decoration_style);
@@ -540,7 +553,7 @@ fn resolve_placeholder_visual(
         && ph_resolved.text_style() == owner_resolved.text_style()
         && !text_shadows_explicit
         && text_decoration_line.is_none()
-        && text_decoration_color.is_none()
+        && text_decoration_color == DynamicColorOverride::Inherit
         && text_decoration_style.is_none()
         && text_decoration_thickness.is_none()
         && text_underline_offset.is_none()
@@ -593,7 +606,9 @@ fn resolve_selection_visual(
     let color = exp
         .contains(StandardProperty::Color)
         .then_some(Color::Literal(out.style.text.color.0));
-    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow);
+    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow)
+        || (exp.contains(StandardProperty::Color)
+            && primary_computed.has_current_color_expr(StandardProperty::TextShadow));
     let text_shadows = if text_shadows_explicit {
         out.style
             .paint
@@ -607,9 +622,18 @@ fn resolve_selection_visual(
     let text_decoration_line = exp
         .contains(StandardProperty::TextDecorationLine)
         .then_some(out.style.text.text_decoration_line);
-    let text_decoration_color = exp
-        .contains(StandardProperty::TextDecorationColor)
-        .then_some(Color::Literal(out.style.text.text_decoration_color.0));
+    let text_decoration_color = if exp.contains(StandardProperty::TextDecorationColor) {
+        if out
+            .style
+            .is_direct_current_color(StandardProperty::TextDecorationColor)
+        {
+            DynamicColorOverride::CurrentColor
+        } else {
+            DynamicColorOverride::Literal(Color::Literal(out.style.text.text_decoration_color.0))
+        }
+    } else {
+        DynamicColorOverride::Inherit
+    };
     let text_decoration_style = exp
         .contains(StandardProperty::TextDecorationStyle)
         .then_some(out.style.text.text_decoration_style);
@@ -623,7 +647,7 @@ fn resolve_selection_visual(
         && color.is_none()
         && !text_shadows_explicit
         && text_decoration_line.is_none()
-        && text_decoration_color.is_none()
+        && text_decoration_color == DynamicColorOverride::Inherit
         && text_decoration_style.is_none()
         && text_decoration_thickness.is_none()
         && text_underline_offset.is_none()
@@ -1152,7 +1176,7 @@ pub(super) fn emit_pseudo_node(
         None,
         None,
         outline_extent,
-        resolved.shadow(),
+        resolved,
         paint_visuals.as_deref(),
         false,
     );

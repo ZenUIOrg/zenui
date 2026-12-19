@@ -12,6 +12,7 @@ mod gradient_bands;
 mod gradient_build;
 mod gradient_overlay;
 mod gradient_project;
+mod gradient_radial;
 mod gradient_stops;
 mod gradient_subdiv;
 mod records;
@@ -34,7 +35,6 @@ use vello_gpu::kurbo::{
 use vello_gpu::peniko::{Fill, ImageBrush, ImageQuality, ImageSampler};
 use vello_gpu::{ImageSource, TextureId, TextureRegion};
 
-use zenui_style::TextDecoration;
 use zenui_style::cascade::{
     ImageRenderingVal, LengthPercentageOrAuto, TextDecorationLineFlags, TextDecorationStyleVal,
 };
@@ -44,7 +44,8 @@ use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
-    DecorationKind, IconPaint, PaintElement, PaintVisuals, ResolvedStyle, TextRun, Visual,
+    DecorationKind, DynamicColorOverride, IconPaint, PaintElement, PaintVisuals, ResolvedStyle,
+    TextRun, Visual, effective_decoration_flags,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
@@ -52,8 +53,10 @@ pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
-use self::shape::{CornerRadii, append_path, build_rounded_rect_path};
-use self::text_effects::{TextShadowMask, paint_text_decoration, paint_text_shadows};
+use self::shape::{CornerRadii, build_rounded_rect_path};
+use self::text_effects::{
+    TextShadowMask, build_cutout_path, build_union_path, paint_text_decoration, paint_text_shadows,
+};
 
 /// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
 ///
@@ -344,9 +347,12 @@ pub(crate) fn encode(
             let el_border_widths = border::effective_border_widths(el.visual, el_style, el_visuals);
             let self_clipped =
                 push_self_overflow_clip(target, el_rect, el_border_widths, el_corners, el_style);
-            let caret_rgba = el_visuals
-                .and_then(|v| v.caret_color)
-                .map_or(palette.caret, resolve_color);
+            let caret_rgba =
+                match el_visuals.map_or(DynamicColorOverride::Inherit, |v| v.caret_color) {
+                    DynamicColorOverride::Inherit => palette.caret,
+                    DynamicColorOverride::CurrentColor => text_paint(el, el_style, palette),
+                    DynamicColorOverride::Literal(c) => resolve_color(c),
+                };
             let mut c = color(caret_rgba);
             c.components[3] *= el_opacity;
             target.set_paint(c);
@@ -504,9 +510,11 @@ fn paint_item(
 
     // 4. Checkbox 勾选块（遵循显式 `accent-color` 或主题 `palette.accent`）
     if let Visual::Checkbox { checked: true } = element.visual {
-        let accent = visuals
-            .and_then(|v| v.accent_color)
-            .map_or(palette.accent, resolve_color);
+        let accent = match visuals.map_or(DynamicColorOverride::Inherit, |v| v.accent_color) {
+            DynamicColorOverride::Inherit => palette.accent,
+            DynamicColorOverride::CurrentColor => text_paint(element, style, palette),
+            DynamicColorOverride::Literal(c) => resolve_color(c),
+        };
         let inset = 4.0;
         fill(
             target,
@@ -574,16 +582,15 @@ fn paint_item(
     let text_rgba = placeholder_override
         .and_then(|ph| ph.color)
         .map_or(base_text_rgba, resolve_color);
-    let dec_color = placeholder_override
-        .and_then(|ph| ph.text_decoration_color)
-        .or_else(|| {
-            if placeholder_override.is_some_and(|ph| ph.text_decoration_line.is_some()) {
-                None
-            } else {
-                visuals.and_then(|v| v.text_decoration_color)
-            }
-        })
-        .map_or(text_rgba, resolve_color);
+    let dec_color = match placeholder_override
+        .map_or(DynamicColorOverride::Inherit, |ph| ph.text_decoration_color)
+    {
+        DynamicColorOverride::Literal(c) => resolve_color(c),
+        DynamicColorOverride::CurrentColor => text_rgba,
+        DynamicColorOverride::Inherit => visuals
+            .and_then(|v| v.text_decoration_color)
+            .map_or(text_rgba, resolve_color),
+    };
     let dec_style = placeholder_override
         .and_then(|ph| ph.text_decoration_style)
         .unwrap_or_else(|| {
@@ -601,11 +608,16 @@ fn paint_item(
         match kind {
             DecorationKind::Selection => {
                 selection_rects.push(dec_rect);
-                fill(target, dec_rect, selection_bg);
             }
             DecorationKind::PreeditUnderline => fill(target, dec_rect, palette.accent),
             _ => {}
         }
+    }
+    if selection_bg[3] > 0
+        && let Some(sel_bg_union) = build_union_path(&selection_rects)
+    {
+        target.set_paint(color(selection_bg));
+        target.fill_path(&sel_bg_union);
     }
     let active_sel = active_sel.filter(|_| !selection_rects.is_empty());
     let sel_has_dec = active_sel.is_some_and(|s| {
@@ -692,30 +704,28 @@ fn paint_item(
                             })
                             .map(|(i, _)| i);
                         let pad = dec_rect.height().max(1.0) * 4.0 + 4.0;
-                        let mut inv = BezPath::new();
-                        let mut any = false;
+                        let mut holes: Vec<KurboRect> = Vec::new();
                         for (sr, &ri) in selection_rects.iter().zip(&sel_run_indices) {
                             if line_idx.is_none() || ri == line_idx {
-                                if !any {
-                                    let outer = KurboRect::new(
-                                        dec_rect.x0 - pad,
-                                        dec_rect.y0 - pad,
-                                        dec_rect.x1 + pad,
-                                        dec_rect.y1 + pad,
-                                    );
-                                    append_path(&mut inv, &outer.to_path(0.1));
-                                    any = true;
-                                }
-                                let hole = KurboRect::new(
+                                holes.push(KurboRect::new(
                                     sr.x0,
                                     dec_rect.y0 - pad,
                                     sr.x1,
                                     dec_rect.y1 + pad,
-                                );
-                                append_path(&mut inv, &hole.to_path(0.1));
+                                ));
                             }
                         }
-                        any.then_some(inv)
+                        if holes.is_empty() {
+                            None
+                        } else {
+                            let outer = KurboRect::new(
+                                dec_rect.x0 - pad,
+                                dec_rect.y0 - pad,
+                                dec_rect.x1 + pad,
+                                dec_rect.y1 + pad,
+                            );
+                            build_cutout_path(outer, &holes)
+                        }
                     } else {
                         None
                     };
@@ -742,26 +752,20 @@ fn paint_item(
             }
         }
         if let Some(sel) = active_sel.filter(|_| sel_has_dec) {
-            let sel_flags = sel
-                .text_decoration_line
-                .or_else(|| visuals.and_then(|v| v.text_decoration_line))
-                .unwrap_or(match style.text_decoration() {
-                    TextDecoration::None => TextDecorationLineFlags::NONE,
-                    TextDecoration::Underline => TextDecorationLineFlags::UNDERLINE,
-                    TextDecoration::LineThrough => TextDecorationLineFlags::LINE_THROUGH,
-                });
+            let sel_flags = effective_decoration_flags(
+                style.text_decoration(),
+                visuals,
+                sel.text_decoration_line,
+            );
             if sel_flags != TextDecorationLineFlags::NONE {
                 let sel_text_rgba = sel.color.map_or(text_rgba, resolve_color);
-                let sel_dec_color = sel
-                    .text_decoration_color
-                    .or_else(|| {
-                        if sel.text_decoration_line.is_some() {
-                            None
-                        } else {
-                            visuals.and_then(|v| v.text_decoration_color)
-                        }
-                    })
-                    .map_or(sel_text_rgba, resolve_color);
+                let sel_dec_color = match sel.text_decoration_color {
+                    DynamicColorOverride::Literal(c) => resolve_color(c),
+                    DynamicColorOverride::CurrentColor => sel_text_rgba,
+                    DynamicColorOverride::Inherit => visuals
+                        .and_then(|v| v.text_decoration_color)
+                        .map_or(sel_text_rgba, resolve_color),
+                };
                 let sel_dec_style = sel.text_decoration_style.unwrap_or(dec_style);
                 let sel_thick_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
                     visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
@@ -854,15 +858,13 @@ fn paint_item(
                 );
             }
             let selection_fg = active_sel.and_then(|s| s.color);
-            if selection_fg.is_some() {
-                // `Fill::EvenOdd` 镂空选区矩形，使正常字形不在选区内留下抗锯齿暗边。
-                let mut inverse = BezPath::new();
-                append_path(&mut inverse, &logical_rect(element.bounds).to_path(0.1));
-                for &sel_rect in &selection_rects {
-                    append_path(&mut inverse, &sel_rect.to_path(0.1));
-                }
+            let sel_cutout = selection_fg.and_then(|_| {
+                // `Fill::EvenOdd` 镂空不相交分解后的选区矩形，避免正常字形留下抗锯齿暗边或重叠区奇偶回翻。
+                build_cutout_path(logical_rect(element.bounds), &selection_rects)
+            });
+            if let Some(inverse) = &sel_cutout {
                 target.set_fill_rule(Fill::EvenOdd);
-                target.push_clip_path(&inverse);
+                target.push_clip_path(inverse);
                 target.set_fill_rule(Fill::NonZero);
             }
             if text_rgba[3] > 0 {
@@ -879,11 +881,15 @@ fn paint_item(
                     );
                 }
             }
-            if let Some(sel_fg) = selection_fg {
+            if sel_cutout.is_some() {
                 target.pop_clip();
+            }
+            if let Some(sel_fg) = selection_fg
+                && let Some(sel_union) = build_union_path(&selection_rects)
+            {
                 let sel_rgba = resolve_color(sel_fg);
-                for &sel_rect in &selection_rects {
-                    target.push_clip_rect(&sel_rect);
+                if sel_rgba[3] > 0 {
+                    target.push_clip_path(&sel_union);
                     target.set_paint(color(sel_rgba));
                     for run in &element.text {
                         glyphs_offset(

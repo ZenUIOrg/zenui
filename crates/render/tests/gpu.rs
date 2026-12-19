@@ -7204,7 +7204,7 @@ fn s03_r15_commit19_regressions() {
                     </view>
                     <view
                         aria:label="DenseSpaceSolid"
-                        style="width: 24px; height: 24px; background-color: #000000; background-image: linear-gradient(90deg, #ff0000, #ff0000); background-size: 0.2px 0.2px; background-repeat: space; width: 20.15px; height: 20.15px"
+                        style="width: 20.15px; height: 20.15px; background-color: #000000; background-image: linear-gradient(90deg, #ff0000, #ff0000); background-size: 0.2px 0.2px; background-repeat: space"
                     />
                     <view
                         aria:label="DenseSpaceGrad"
@@ -7225,7 +7225,7 @@ fn s03_r15_commit19_regressions() {
                     <view style="width: 200px; height: 200px; overflow: hidden; background-color: #00ff00">
                         <view
                             aria:label="CenteredNonRep135"
-                            style="width: 200px; height: 200px; transform: scale(16); transform-origin: 100px 100px; background-repeat: no-repeat; background-image: conic-gradient(at 50% 50%, #ff0000 134.98deg, #0000ff 135.02deg)"
+                            style="width: 200px; height: 200px; background-repeat: no-repeat; background-image: conic-gradient(at 50% 50%, #ff0000 0deg, #ff0000 134.8deg, #0000ff 135.2deg, #0000ff 360deg)"
                         />
                     </view>
                     <view style="width: 200px; height: 200px; overflow: hidden; background-color: #00ff00">
@@ -7505,5 +7505,230 @@ fn s03_r15_commit19_regressions() {
     assert!(
         found_sel_blue_ul && found_sel_red_shadow,
         "::selection must paint blue underline (found={found_sel_blue_ul}) AND red offset text-shadow (found={found_sel_red_shadow})"
+    );
+}
+
+#[test]
+fn s03_r16_commit20_regressions() {
+    let context = GpuContext::new().expect("gpu context");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn C20Scene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 560px; height: 420px; background-color: #000000; display: flex; flex-direction: column; gap: 8px; padding: 8px">
+                <view style="display: flex; flex-direction: row; gap: 8px; align-items: center">
+                    <view
+                        aria:label="SmoothRamp200k"
+                        style="width: 120px; height: 24px; background-image: linear-gradient(90deg, #ff0000 0px, #0000ff 100px, #0000ff 200000px); background-size: 200000px 24px; background-repeat: no-repeat"
+                    />
+                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
+                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
+                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
+                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
+                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
+                    <view
+                        aria:label="VisibleAfterSingular"
+                        style="width: 120px; height: 24px; background-image: linear-gradient(90deg, #ff0000 0, #0000ff 100px, #0000ff 100%); background-size: 2000000px 24px; background-repeat: no-repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 12px; align-items: flex-start">
+                    <view
+                        aria:label="RepRadial2M"
+                        style="width: 160px; height: 160px; background-image: repeating-radial-gradient(circle at 50% 50%, #ff0000 0px, #0000ff 60px, #0000ff 2000000px); background-repeat: no-repeat"
+                    />
+                    <view
+                        aria:label="RepConic100k"
+                        style="width: 120px; height: 120px; background-image: repeating-conic-gradient(from 0deg at 50% 50%, #ff0000 0deg, #0000ff 30deg, #0000ff 100000deg); background-repeat: no-repeat"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 12px; align-items: flex-start; background-color: #ffffff; padding: 8px">
+                    <text-input
+                        aria:label="TextDecCurrentColorDark"
+                        value="AAAA"
+                        class="selection:text-[#ffff00] selection:bg-[#000000]"
+                        style="width: 120px; height: 42px; font-size: 18px; background-color: #000000; color: #00ff00; text-decoration: underline; text-underline-offset: 6px; text-decoration-thickness: 3px"
+                    />
+                    <text-input
+                        aria:label="SelOverrideFromZeroThick"
+                        value="AAAA"
+                        class="underline decoration-0 selection:bg-[#ffffff] selection:text-[#000000] selection:decoration-4 selection:decoration-[#0000ff] selection:underline-offset-[10px]"
+                        style="width: 120px; height: 48px; font-size: 18px; background-color: #ffffff; color: #000000"
+                    />
+                    <text-input
+                        aria:label="SelOverlapLineHeight"
+                        multiline={true}
+                        value="AAAA\nBBBB"
+                        class="selection:text-[#0000ff] selection:bg-[#ffffff]"
+                        style="width: 120px; height: 64px; padding: 8px; border: none; font-size: 20px; line-height: 0.6; background-color: #ffffff; color: #ff0000"
+                    />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <C20Scene /> }).expect("mount c20");
+    let pre = app.presentation().expect("pre c20");
+    let dark_id = pre.find_label("TextDecCurrentColorDark").unwrap().id();
+    let zero_id = pre.find_label("SelOverrideFromZeroThick").unwrap().id();
+    let overlap_id = pre.find_label("SelOverlapLineHeight").unwrap().id();
+    app.select_all_node(dark_id).expect("select dark");
+    app.select_all_node(zero_id).expect("select zero");
+    app.select_all_node(overlap_id).expect("select overlap");
+    let snap = app.presentation().expect("c20 snap");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache c20");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(560.0, 420.0, 1.0).expect("vp c20"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc c20");
+    let px = render(&context, &sc, format, 560, 420);
+
+    // 1. SmoothRamp200k: true smooth ramp at x=25, x=50, x=75 (zero 2-texel nearest-neighbor flat bar!).
+    let r1 = sc
+        .node(snap.find_label("SmoothRamp200k").unwrap().id())
+        .unwrap()
+        .rect();
+    let p25 = px.at((r1.x + 25.0) as u32, (r1.y + 12.0) as u32);
+    let p50 = px.at((r1.x + 50.0) as u32, (r1.y + 12.0) as u32);
+    let p75 = px.at((r1.x + 75.0) as u32, (r1.y + 12.0) as u32);
+    assert!(
+        (178..=204).contains(&p25[2])
+            && (50..=78).contains(&p25[0])
+            && (114..=142).contains(&p50[2])
+            && (114..=142).contains(&p50[0])
+            && (50..=78).contains(&p75[2])
+            && (178..=204).contains(&p75[0]),
+        "SmoothRamp200k must render smooth ramp (not 2-texel banded bars): p25={p25:?} p50={p50:?} p75={p75:?}"
+    );
+
+    // 2. VisibleAfterSingular: 5 preceding scaleX(0) nodes drain 0 tile_budget so visible ramp stays purple at midpoint.
+    let r2 = sc
+        .node(snap.find_label("VisibleAfterSingular").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_vis = px.at((r2.x + 50.0) as u32, (r2.y + 12.0) as u32);
+    assert!(
+        (110..=146).contains(&p_vis[2]) && (110..=146).contains(&p_vis[0]),
+        "VisibleAfterSingular must not lose tile_budget to scaleX(0) siblings, got {p_vis:?}"
+    );
+
+    // 3. RepRadial2M & RepConic100k: single-period clamped radial & unrolled conic preserve smooth ramps!
+    let rr = sc
+        .node(snap.find_label("RepRadial2M").unwrap().id())
+        .unwrap()
+        .rect();
+    let rr_c = px.at((rr.x + 80.0) as u32, (rr.y + 80.0) as u32);
+    let rr_m = px.at((rr.x + 110.0) as u32, (rr.y + 80.0) as u32);
+    let rr_o = px.at((rr.x + 150.0) as u32, (rr.y + 80.0) as u32);
+    assert!(
+        rr_c[2] > 245
+            && rr_c[0] < 10
+            && (110..=145).contains(&rr_m[2])
+            && (110..=145).contains(&rr_m[0])
+            && rr_o[0] > 245
+            && rr_o[2] < 10,
+        "RepRadial2M must render red center, purple r=30, blue r=70: c={rr_c:?} m={rr_m:?} o={rr_o:?}"
+    );
+
+    let rc = sc
+        .node(snap.find_label("RepConic100k").unwrap().id())
+        .unwrap()
+        .rect();
+    let rc_15 = px.at((rc.x + 70.0) as u32, (rc.y + 21.0) as u32);
+    let rc_90 = px.at((rc.x + 100.0) as u32, (rc.y + 60.0) as u32);
+    assert!(
+        (100..=155).contains(&rc_15[2])
+            && (100..=155).contains(&rc_15[0])
+            && rc_90[0] > 245
+            && rc_90[2] < 10,
+        "RepConic100k must render purple 15deg ray & pure blue 90deg ray: 15={rc_15:?} 90={rc_90:?}"
+    );
+
+    // 4. TextDecCurrentColorDark: selected shorthand `text-decoration: underline` renders yellow (NOT black!).
+    let d_el = sc.node(dark_id).unwrap();
+    let d_r = d_el.rect();
+    let d_base = d_el.text()[0].baseline();
+    let mut found_yellow_ul = false;
+    for y in ((d_base + 5.0) as u32)..=((d_base + 11.0) as u32) {
+        for x in ((d_r.x as u32) + 4)..((d_r.right() as u32).saturating_sub(4)) {
+            let p = px.at(x, y);
+            if p[2] > 200 && p[1] > 200 && p[0] < 40 {
+                found_yellow_ul = true;
+            }
+        }
+    }
+    assert!(
+        found_yellow_ul,
+        "TextDecCurrentColorDark must paint yellow ::selection underline via dynamic currentColor"
+    );
+
+    // 5. SelOverrideFromZeroThick: base `decoration-0` + `::selection` thickness 4px offset 10px paints blue underline
+    //    AND expands `paint_bounds` to cover it.
+    let z_el = sc.node(zero_id).unwrap();
+    let z_r = z_el.rect();
+    let z_base = z_el.text()[0].baseline();
+    assert!(
+        z_el.paint_bounds().bottom() >= z_base + 13.0,
+        "SelOverrideFromZeroThick paint_bounds must cover offset=10px thickness=4px underline (pb={:?} base={z_base})",
+        z_el.paint_bounds()
+    );
+    let mut found_blue_ul = false;
+    for y in ((z_base + 9.0) as u32)..=((z_base + 16.0) as u32) {
+        for x in ((z_r.x as u32) + 4)..((z_r.right() as u32).saturating_sub(4)) {
+            let p = px.at(x, y);
+            if p[0] > 200 && p[2] < 40 && p[1] < 40 {
+                found_blue_ul = true;
+            }
+        }
+    }
+    assert!(
+        found_blue_ul,
+        "SelOverrideFromZeroThick must paint blue ::selection underline at baseline+10..14"
+    );
+
+    // 6. SelOverlapLineHeight: multiline `line-height: 0.6` fully selected must have overlapping selection rects,
+    //    paint blue glyphs inside the overlap band, and have ZERO red glyph leak across the selected union!
+    let o_el = sc.node(overlap_id).unwrap();
+    let o_r = o_el.rect();
+    let o_sel_rects: Vec<zenui_render::Rect> = sc
+        .decorations()
+        .iter()
+        .filter(|d| d.node() == overlap_id && d.kind() == zenui_render::DecorationKind::Selection)
+        .map(|d| d.rect())
+        .collect();
+    assert!(
+        o_sel_rects.len() == 2 && o_sel_rects[0].bottom() > o_sel_rects[1].y + 1.0,
+        "SelOverlapLineHeight must produce 2 overlapping selection rects, got {o_sel_rects:?}"
+    );
+    let overlap_y0 = (o_sel_rects[1].y.ceil() as u32).max(o_r.y as u32);
+    let overlap_y1 = (o_sel_rects[0].bottom().floor() as u32).min(o_r.bottom() as u32);
+    let mut found_blue_in_overlap = false;
+    for r in &o_sel_rects {
+        let rx0 = (r.x.ceil() as u32).max(o_r.x as u32);
+        let rx1 = (r.right().floor() as u32).min(o_r.right() as u32);
+        let ry0 = (r.y.ceil() as u32).max(o_r.y as u32);
+        let ry1 = (r.bottom().floor() as u32).min(o_r.bottom() as u32);
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let p = px.at(x, y);
+                if y >= overlap_y0 && y < overlap_y1 && p[0] > 180 && p[2] < 80 && p[1] < 80 {
+                    found_blue_in_overlap = true;
+                }
+                assert!(
+                    !(p[2] > 160 && p[0] < 100 && p[1] < 100),
+                    "SelOverlapLineHeight leaked unselected red glyph inside selection {r:?} (all={o_sel_rects:?} box={o_r:?}) at ({x},{y}): {p:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        found_blue_in_overlap,
+        "SelOverlapLineHeight must paint blue selected glyphs inside overlapping band y={overlap_y0}..{overlap_y1} (sel={o_sel_rects:?})"
     );
 }

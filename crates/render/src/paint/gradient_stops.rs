@@ -531,6 +531,22 @@ pub(super) fn materialize_stops_for_range(
         push_stop(&mut out, lo, leading_pad);
     }
 
+    // 多段非中点提示全局采样预算：单提示保持 64 步，百段级对抗样式平滑降步防止单 LUT 爆炸。
+    let hinted_segs = entries
+        .windows(2)
+        .filter(|w| {
+            let s = w[1].pos - w[0].pos;
+            w[1].pos >= lo - eps
+                && w[0].pos <= hi + eps
+                && s > eps
+                && w[1].hint_before.is_some_and(|ha| {
+                    let h = ((ha - w[0].pos) / s).clamp(0.0, 1.0);
+                    h > 0.0 && h < 1.0 && (h - 0.5).abs() > 1e-3
+                })
+        })
+        .count();
+    let per_hint_steps = (1024 / hinted_segs.max(1)).clamp(4, 64) as u32;
+
     for (idx, win) in entries.windows(2).enumerate() {
         let e0 = win[0];
         let e1 = win[1];
@@ -591,9 +607,13 @@ pub(super) fn materialize_stops_for_range(
         xs.push(x_a);
         if let Some(h) = h_norm.filter(|&h| (h - 0.5).abs() > 1e-3) {
             // 沿输出插值进度 `u = k / steps` 反求 `x = u^(ln(h) / ln(0.5))`（中点精确命中 `x = h`）；
-            // 陡峭提示加密至 64 步并补充尾部分位与粗网格点，使全区间 `[1e-6, 1 - 1e-6]` 误差 <= 1.7/255。
+            // 陡峭提示在预算内加密至 64 步并补充尾部分位与粗网格点，使全区间 `[1e-6, 1 - 1e-6]` 误差 <= 1.7/255。
             let extreme = !(0.35..=0.65).contains(&h);
-            let steps: u32 = if extreme { 64 } else { 24 };
+            let steps: u32 = if extreme {
+                per_hint_steps
+            } else {
+                per_hint_steps.min(24)
+            };
             let inv_exp = h.ln() / (0.5_f64).ln();
             for k in 1..steps {
                 let u = f64::from(k) / f64::from(steps);
@@ -602,8 +622,8 @@ pub(super) fn materialize_stops_for_range(
                     xs.push(x);
                 }
             }
-            let tail_us: &[f64] = if extreme {
-                &[
+            if per_hint_steps >= 16 {
+                const EXTREME_TAIL_US: [f64; 8] = [
                     1.0 / 256.0,
                     1.0 / 128.0,
                     3.0 / 256.0,
@@ -612,25 +632,21 @@ pub(super) fn materialize_stops_for_range(
                     253.0 / 256.0,
                     127.0 / 128.0,
                     255.0 / 256.0,
-                ]
-            } else {
-                &[1.0 / 64.0, 63.0 / 64.0]
-            };
-            for &u in tail_us {
-                let x = u.powf(inv_exp);
-                if x > x_a + 1e-12 && x < x_b - 1e-12 {
-                    xs.push(x);
-                }
-            }
-            let coarse_xs: &[f64] = if extreme {
-                &[0.005, 0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98, 0.995]
-            } else {
-                &[0.25, 0.5, 0.75]
-            };
-            for &x_coarse in coarse_xs {
-                if x_coarse > x_a + 1e-12 && x_coarse < x_b - 1e-12 {
-                    xs.push(x_coarse);
-                }
+                ];
+                const EXTREME_COARSE_XS: [f64; 9] =
+                    [0.005, 0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98, 0.995];
+                let (tail_us, coarse_xs): (&[f64], &[f64]) = if extreme {
+                    (&EXTREME_TAIL_US, &EXTREME_COARSE_XS)
+                } else {
+                    (&[1.0 / 64.0, 63.0 / 64.0], &[0.25, 0.5, 0.75])
+                };
+                xs.extend(
+                    tail_us
+                        .iter()
+                        .map(|&u| u.powf(inv_exp))
+                        .chain(coarse_xs.iter().copied())
+                        .filter(|&x| x > x_a + 1e-12 && x < x_b - 1e-12),
+                );
             }
         } else if lower_polar {
             // 8 步细分保证每步 `|Δh| <= 360° / 8 = 45° < 180°`，在 `HueDirection::Shorter` 下精确保弧。

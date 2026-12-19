@@ -107,8 +107,8 @@ pub use computed::{
     ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationLineFlags,
     TextDecorationStyleVal, TextOverflowVal, TextShadowLayer, TextStyle, TextTransformVal,
     TextWrapModeVal, TextWrapStyleVal, Transform2dOp, TransformBoxVal, TransitionEasing,
-    TransitionPropertyMask, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal, WordBreakVal,
-    ZIndexVal,
+    TransitionPropertyMask, UserSelectVal, VisibilityVal, WebkitBoxOrientVal,
+    WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal,
 };
 pub use deps::{MatchDepRecorder, RelationDeps};
 pub use facts::{

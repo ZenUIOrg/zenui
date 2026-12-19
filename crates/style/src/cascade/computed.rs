@@ -24,7 +24,7 @@ pub use super::computed_typed::{
     BuiltinAnimationVal, ContentVal, GridLineNameList, GridLineNames, GridLinePlacement,
     GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry,
     GridTrackSize, ObjectPositionVal, Transform2dOp, TransformBoxVal, TransitionEasing,
-    TransitionPropertyMask,
+    TransitionPropertyMask, WebkitBoxOrientVal,
 };
 use super::facts::Environment;
 use super::property::{CustomPropId, StandardProperty};
@@ -589,6 +589,10 @@ pub struct ComputedStyle {
     pub(crate) cssom: Option<Box<CssomExtras>>,
     /// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
     pub(crate) initial_current_color_mask: InitialCurrentColorMask,
+    /// `display: -webkit-box` 标志（与 `initial_current_color_mask` 共用对齐填充字节，零尺寸增长）。
+    pub display_webkit_box: bool,
+    /// `-webkit-box-orient` 计算关键字（与 `initial_current_color_mask` 共用对齐填充字节）。
+    pub webkit_box_orient: WebkitBoxOrientVal,
     /// 本节点及祖先已写入的继承标准属性 8 B 紧凑位掩码（内联零堆分配，不参与本元素 `Eq`）。
     pub(crate) written_inherited: PropagationCarrier<CompactInheritedWritten>,
     /// 仅供 `Inherited::from_parent` 沿树传播的容器/宿主/祖先元数据装箱块（不参与本元素 `Eq`）。
@@ -871,6 +875,18 @@ impl ComputedStyle {
             return Some("currentcolor");
         }
         None
+    }
+
+    /// 返回 `prop` 的计算值是否为直接符号 `currentColor`（不含 `color-mix()` 等复合表达式）。
+    #[must_use]
+    pub fn is_direct_current_color(&self, prop: StandardProperty) -> bool {
+        self.current_color_expr(prop) == Some("currentcolor")
+    }
+
+    /// 返回 `prop` 的计算值是否包含符号 `currentColor` 引用（含省略阴影色与 `color-mix()`）。
+    #[must_use]
+    pub fn has_current_color_expr(&self, prop: StandardProperty) -> bool {
+        self.current_color_expr(prop).is_some()
     }
 }
 

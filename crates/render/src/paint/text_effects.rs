@@ -231,22 +231,24 @@ pub(super) fn paint_text_shadows(
                 }
                 TextShadowMask::Exclude(rects, bounds) => {
                     let outer = shift_r(bounds.union(text_bounds).inflate(4.0, 4.0));
-                    let mut inv = BezPath::new();
-                    append_path(&mut inv, &outer.to_path(0.1));
-                    for &r in rects {
-                        append_path(&mut inv, &shift_r(r).to_path(0.1));
+                    let shifted: Vec<KurboRect> = rects.iter().map(|&r| shift_r(r)).collect();
+                    let cutout = build_cutout_path(outer, &shifted);
+                    if let Some(inv) = &cutout {
+                        scene.set_fill_rule(Fill::EvenOdd);
+                        scene.push_clip_path(inv);
+                        scene.set_fill_rule(Fill::NonZero);
                     }
-                    scene.set_fill_rule(Fill::EvenOdd);
-                    scene.push_clip_path(&inv);
-                    scene.set_fill_rule(Fill::NonZero);
                     for run in runs {
                         glyphs_offset(scene, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
                     }
-                    scene.pop_clip();
+                    if cutout.is_some() {
+                        scene.pop_clip();
+                    }
                 }
                 TextShadowMask::Include(rects) => {
-                    for &r in rects {
-                        scene.push_clip_rect(&shift_r(r));
+                    let shifted: Vec<KurboRect> = rects.iter().map(|&r| shift_r(r)).collect();
+                    if let Some(union) = build_union_path(&shifted) {
+                        scene.push_clip_path(&union);
                         for run in runs {
                             glyphs_offset(
                                 scene,
@@ -271,5 +273,140 @@ pub(super) fn paint_text_shadows(
             // 无模糊，或滤镜纹理预算耗尽且变换未退化：回退为清晰无模糊文本阴影，不静默丢弃。
             draw_masked(target);
         }
+    }
+}
+
+/// 将任意一组可能垂直重叠（如 `line-height < 1.0`）或乱序的矩形分解为严格内点不相交、
+/// 面积并集完全相等的水平带状矩形集合，避免 `EvenOdd` 奇偶翻转与半透明重绘叠色。
+pub(super) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
+    let valid: Vec<KurboRect> = rects
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.x0.is_finite()
+                && r.y0.is_finite()
+                && r.x1.is_finite()
+                && r.y1.is_finite()
+                && r.x1 > r.x0
+                && r.y1 > r.y0
+        })
+        .collect();
+    if valid.len() <= 1 {
+        return valid;
+    }
+    let mut ys: Vec<f64> = Vec::with_capacity(valid.len() * 2);
+    for r in &valid {
+        ys.push(r.y0);
+        ys.push(r.y1);
+    }
+    ys.sort_by(f64::total_cmp);
+    ys.dedup();
+    let mut out = Vec::with_capacity(valid.len());
+    let mut xs: Vec<(f64, f64)> = Vec::new();
+    for w in ys.windows(2) {
+        let (ya, yb) = (w[0], w[1]);
+        if yb <= ya {
+            continue;
+        }
+        xs.clear();
+        for r in &valid {
+            if r.y0 <= ya && r.y1 >= yb {
+                xs.push((r.x0, r.x1));
+            }
+        }
+        if xs.is_empty() {
+            continue;
+        }
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut cur = xs[0];
+        for &(x0, x1) in &xs[1..] {
+            if x0 <= cur.1 {
+                cur.1 = cur.1.max(x1);
+            } else {
+                out.push(KurboRect::new(cur.0, ya, cur.1, yb));
+                cur = (x0, x1);
+            }
+        }
+        out.push(KurboRect::new(cur.0, ya, cur.1, yb));
+    }
+    out
+}
+
+/// 构造 `enclosing \ union(holes)` 的 `Fill::EvenOdd` 镂空路径：`enclosing` 自动包络全部孔洞，
+/// 且孔洞已做不相交分解，彻底消除越界外溢与重叠区奇偶回翻。
+pub(super) fn build_cutout_path(outer: KurboRect, holes: &[KurboRect]) -> Option<BezPath> {
+    let disjoint = disjoint_rect_union(holes);
+    if disjoint.is_empty() {
+        return None;
+    }
+    let enclosing = disjoint
+        .iter()
+        .fold(outer, |acc, r| acc.union(*r))
+        .inflate(2.0, 2.0);
+    let mut inv = BezPath::new();
+    append_path(&mut inv, &enclosing.to_path(0.1));
+    for r in disjoint {
+        append_path(&mut inv, &r.to_path(0.1));
+    }
+    Some(inv)
+}
+
+/// 构造 `union(rects)` 的不相交 `Fill::NonZero` 路径，避免重叠选区对半透明色/字形二次叠绘。
+pub(super) fn build_union_path(rects: &[KurboRect]) -> Option<BezPath> {
+    let disjoint = disjoint_rect_union(rects);
+    if disjoint.is_empty() {
+        return None;
+    }
+    let mut path = BezPath::new();
+    for r in disjoint {
+        append_path(&mut path, &r.to_path(0.1));
+    }
+    Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vello_gpu::kurbo::Shape;
+
+    #[test]
+    fn disjoint_rect_union_and_cutout_handle_overlapping_and_protruding_rects() {
+        // 模拟 `line-height: 0.5` 时上下两行选区在 `[10, 20]` 垂直重叠，且第二行向外突出 `outer`。
+        let outer = KurboRect::new(0.0, 0.0, 80.0, 30.0);
+        let r0 = KurboRect::new(10.0, 0.0, 60.0, 20.0);
+        let r1 = KurboRect::new(20.0, 10.0, 95.0, 35.0);
+        let pieces = disjoint_rect_union(&[r0, r1]);
+        assert!(pieces.len() >= 3);
+
+        // 1. 任意两片内部严格不相交。
+        for i in 0..pieces.len() {
+            for j in (i + 1)..pieces.len() {
+                let inter = pieces[i].intersect(pieces[j]);
+                assert!(
+                    inter.area() <= 1e-12,
+                    "disjoint pieces must not overlap: {:?} vs {:?}",
+                    pieces[i],
+                    pieces[j]
+                );
+            }
+        }
+
+        // 2. 总面积精确等于 `area(r0) + area(r1) - area(r0 ∩ r1)`。
+        let union_area: f64 = pieces.iter().map(KurboRect::area).sum();
+        let expected_area = r0.area() + r1.area() - r0.intersect(r1).area();
+        assert!(
+            (union_area - expected_area).abs() < 1e-9,
+            "union area mismatch: got {union_area}, expected {expected_area}"
+        );
+
+        // 3. `build_cutout_path` 外包络完整包住突出孔洞 `r1`，且 `build_union_path` 覆盖完整并集包围盒。
+        let cutout = build_cutout_path(outer, &[r0, r1]).expect("cutout");
+        let cutout_bb = cutout.bounding_box();
+        assert!(cutout_bb.x0 < r0.x0 && cutout_bb.x1 > r1.x1 && cutout_bb.y1 > r1.y1);
+
+        let union_path = build_union_path(&[r0, r1]).expect("union");
+        let union_bb = union_path.bounding_box();
+        assert!((union_bb.x0 - 10.0).abs() < 1e-6 && (union_bb.x1 - 95.0).abs() < 1e-6);
+        assert!((union_bb.y0 - 0.0).abs() < 1e-6 && (union_bb.y1 - 35.0).abs() < 1e-6);
     }
 }

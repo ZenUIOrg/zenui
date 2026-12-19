@@ -14,7 +14,7 @@ use super::computed::{
     ImageRenderingVal, Inherited, ListStylePositionVal, ObjectFitVal, OverflowWrapVal,
     PointerEventsVal, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal,
     TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
-    UserSelectVal, WhiteSpaceCollapseVal, WordBreakVal,
+    UserSelectVal, WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal,
 };
 use super::decl_validate_fn::{eval_color_scheme, is_valid_timing_fn};
 use super::facts::{Environment, Facts, ResolveError};
@@ -1450,14 +1450,30 @@ pub(crate) fn apply_typography_and_effects(
         | P::ScrollSnapStop
         | P::TableLayout
         | P::TransformStyle
-        | P::TransitionBehavior
-        | P::WebkitBoxOrient => {
+        | P::TransitionBehavior => {
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
                 return Ok(None);
             }
             AppliedOutcome {
                 color: None,
                 css_text: format_keyword_value(value),
+            }
+        }
+        P::WebkitBoxOrient => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let orient = match s.to_ascii_lowercase().as_str() {
+                "horizontal" => WebkitBoxOrientVal::Horizontal,
+                "vertical" => WebkitBoxOrientVal::Vertical,
+                "inline-axis" => WebkitBoxOrientVal::InlineAxis,
+                "block-axis" => WebkitBoxOrientVal::BlockAxis,
+                _ => return Ok(None),
+            };
+            style.webkit_box_orient = orient;
+            AppliedOutcome {
+                color: None,
+                css_text: orient.as_css_str().to_owned(),
             }
         }
         _ => {
