@@ -771,6 +771,7 @@ pub(super) fn paint_bounds(
         super::text_decoration::include_selection_decoration_bounds(
             runs,
             decorations,
+            propagated_decorations,
             resolved,
             visuals,
             sel,

@@ -86,12 +86,15 @@ pub(crate) struct PropagatedDecorationDraw {
 pub(crate) struct SelectionDecorationPlan {
     /// 需从元素自身 `decorations` 扣减的线型位掩码。
     pub(crate) own_cutout_flags: TextDecorationLineFlags,
-    /// 需从 `propagated_decorations` 扣减的线型位掩码（仅当选区显式声明对应线型时扣减）。
+    /// 需从 `propagated_decorations` 扣减的线型位掩码。
     pub(crate) propagated_cutout_flags: TextDecorationLineFlags,
-    /// 使用 `::selection` 自身样式/粗细/偏移/颜色绘制的线型位掩码。
+    /// 使用 `::selection` 自身样式/粗细/偏移/颜色绘制的线型位掩码（自身覆写与显式新增线型）。
     pub(crate) draw_flags: TextDecorationLineFlags,
-    /// 仅因 `::selection { color }` 变更而按基线样式/粗细/偏移重染色的基线 `currentColor` 线型位掩码。
+    /// 仅因 `::selection { color }` 变更而按基线样式/粗细/偏移重染色的自身 `currentColor` 线型位掩码。
     pub(crate) recolor_base_flags: TextDecorationLineFlags,
+    /// 选区未声明 `text-decoration-line` 但声明了颜色/样式/粗细/偏移覆写时，
+    /// 按各祖先装饰项自身默认值叠加选区覆写后重绘的传播装饰线型位掩码。
+    pub(crate) restyle_propagated_flags: TextDecorationLineFlags,
 }
 
 fn flags_is_empty(f: TextDecorationLineFlags) -> bool {
@@ -132,6 +135,7 @@ impl SelectionDecorationPlan {
         propagated_cutout_flags: TextDecorationLineFlags::NONE,
         draw_flags: TextDecorationLineFlags::NONE,
         recolor_base_flags: TextDecorationLineFlags::NONE,
+        restyle_propagated_flags: TextDecorationLineFlags::NONE,
     };
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -139,6 +143,7 @@ impl SelectionDecorationPlan {
             && flags_is_empty(self.propagated_cutout_flags)
             && flags_is_empty(self.draw_flags)
             && flags_is_empty(self.recolor_base_flags)
+            && flags_is_empty(self.restyle_propagated_flags)
     }
 }
 
@@ -152,15 +157,27 @@ pub(crate) const fn decoration_kind_flag(kind: DecorationKind) -> TextDecoration
     }
 }
 
+/// 汇总已物化祖先传播装饰的活跃线型位掩码。
+pub(crate) fn propagated_decoration_flags(
+    propagated: &[PropagatedDecorationDraw],
+) -> TextDecorationLineFlags {
+    let mut out = TextDecorationLineFlags::NONE;
+    for draw in propagated {
+        out = out.union(decoration_kind_flag(draw.kind));
+    }
+    out
+}
+
 /// 单源计算 `::selection` 装饰线扣减与重绘计划。
 ///
 /// 遵循 CSS Text Decoration 3：
-/// - `::selection { text-decoration-line: none }`（含 `text-decoration: none` 简写）既不新增也不抑制基线装饰；
-///   若同时覆盖 `color` 且基线装饰跟随 `currentColor`，则按基线原样式/粗细/偏移仅重染色，避免简写重置 `solid`/`auto` 覆写基线波浪/粗细；
-/// - `::selection { text-decoration-line: overline }` 仅绘制并扣减 `overline`，保持基线 `underline` 完整可见；
-/// - `::selection` 仅覆写颜色/样式/粗细/偏移而未声明 `text-decoration-line` 时，对基线装饰线按选区样式重绘。
+/// - `::selection { text-decoration-line: none }`（含 `text-decoration: none` 简写）既不新增也不抑制自身与祖先传播装饰；
+///   若同时覆盖 `color` 且自身基线装饰跟随 `currentColor`，则按自身原样式/粗细/偏移仅重染色，避免简写重置 `solid`/`auto` 覆写基线波浪/粗细；
+/// - `::selection { text-decoration-line: overline }` 仅绘制并扣减 `overline`，保持基线与祖先 `underline` 完整可见；
+/// - `::selection` 仅覆写颜色/样式/粗细/偏移而未声明 `text-decoration-line` 时，对自身与祖先传播装饰均在选区切片内按选区覆写重绘（祖先未覆写维度沿用各自默认值）。
 pub(crate) fn resolve_selection_decoration_plan(
     base_flags: TextDecorationLineFlags,
+    propagated_flags: TextDecorationLineFlags,
     primary_dec_tracks_cc: bool,
     sel: &SelectionVisual,
 ) -> SelectionDecorationPlan {
@@ -173,6 +190,7 @@ pub(crate) fn resolve_selection_decoration_plan(
                     propagated_cutout_flags: TextDecorationLineFlags::NONE,
                     draw_flags: TextDecorationLineFlags::NONE,
                     recolor_base_flags: base_flags,
+                    restyle_propagated_flags: TextDecorationLineFlags::NONE,
                 }
             } else {
                 SelectionDecorationPlan::EMPTY
@@ -186,23 +204,31 @@ pub(crate) fn resolve_selection_decoration_plan(
             };
             SelectionDecorationPlan {
                 own_cutout_flags: flags_and(base_flags, flags).union(recolor_base_flags),
-                propagated_cutout_flags: flags,
+                propagated_cutout_flags: flags_and(propagated_flags, flags),
                 draw_flags: flags,
                 recolor_base_flags,
+                restyle_propagated_flags: TextDecorationLineFlags::NONE,
             }
         }
         None => {
-            if (sel.has_non_line_decoration_override() || recolor_all)
-                && base_flags != TextDecorationLineFlags::NONE
-            {
-                SelectionDecorationPlan {
-                    own_cutout_flags: base_flags,
-                    propagated_cutout_flags: TextDecorationLineFlags::NONE,
-                    draw_flags: base_flags,
-                    recolor_base_flags: TextDecorationLineFlags::NONE,
-                }
+            let non_line = sel.has_non_line_decoration_override();
+            let own_draw =
+                if (non_line || recolor_all) && base_flags != TextDecorationLineFlags::NONE {
+                    base_flags
+                } else {
+                    TextDecorationLineFlags::NONE
+                };
+            let restyle_prop = if non_line && propagated_flags != TextDecorationLineFlags::NONE {
+                propagated_flags
             } else {
-                SelectionDecorationPlan::EMPTY
+                TextDecorationLineFlags::NONE
+            };
+            SelectionDecorationPlan {
+                own_cutout_flags: own_draw,
+                propagated_cutout_flags: restyle_prop,
+                draw_flags: own_draw,
+                recolor_base_flags: TextDecorationLineFlags::NONE,
+                restyle_propagated_flags: restyle_prop,
             }
         }
     }
@@ -363,88 +389,140 @@ pub(super) fn include_propagated_overflow_pads(
 pub(super) fn include_selection_decoration_bounds(
     runs: &[TextRun],
     decorations: &[(DecorationKind, Rect)],
+    propagated: &[PropagatedDecorationDraw],
     resolved: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     sel: &SelectionVisual,
     include: &mut impl FnMut(Rect),
 ) {
     let base_flags = effective_decoration_flags(resolved.text_decoration(), visuals, None);
+    let prop_flags = propagated_decoration_flags(propagated);
     let primary_dec_tracks_cc = visuals
         .is_none_or(|v| !matches!(v.text_decoration_color, DynamicColorOverride::Literal(_)));
-    let plan = resolve_selection_decoration_plan(base_flags, primary_dec_tracks_cc, sel);
-    if plan.draw_flags == TextDecorationLineFlags::NONE {
+    let plan =
+        resolve_selection_decoration_plan(base_flags, prop_flags, primary_dec_tracks_cc, sel);
+    if plan.draw_flags == TextDecorationLineFlags::NONE
+        && plan.restyle_propagated_flags == TextDecorationLineFlags::NONE
+    {
         return;
     }
-    let sel_style = sel.text_decoration_style.unwrap_or_else(|| {
-        visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style)
-    });
-    let sel_thickness_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
-        visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
-            v.text_decoration_thickness
-        })
-    });
-    let sel_offset_spec = sel.text_underline_offset.unwrap_or_else(|| {
-        visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
-    });
     let line_index = VisualLineIndex::build(runs);
-    for (kind, sel_rect) in decorations {
-        if *kind != DecorationKind::Selection {
-            continue;
+    if plan.draw_flags != TextDecorationLineFlags::NONE {
+        let sel_style = sel.text_decoration_style.unwrap_or_else(|| {
+            visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style)
+        });
+        let sel_thickness_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
+            visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
+                v.text_decoration_thickness
+            })
+        });
+        let sel_offset_spec = sel.text_underline_offset.unwrap_or_else(|| {
+            visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+        });
+        for (kind, sel_rect) in decorations {
+            if *kind != DecorationKind::Selection {
+                continue;
+            }
+            let mid_y = f64::from(sel_rect.y + sel_rect.height * 0.5);
+            let (baseline, font_size, font_ul) = line_index
+                .nearest_by_mid_y(mid_y)
+                .and_then(|i| line_index.lines.get(i))
+                .map_or(
+                    (
+                        sel_rect.bottom() - sel_rect.height * 0.2,
+                        sel_rect.height.max(1.0),
+                        0.0,
+                    ),
+                    |l| (l.baseline as f32, l.font_size, l.font_underline_thickness),
+                );
+            let thickness = resolve_decoration_thickness(sel_thickness_spec, font_size, font_ul);
+            if !thickness.is_finite() || thickness <= 0.0 {
+                continue;
+            }
+            let underline_offset = match sel_offset_spec {
+                LengthPercentageOrAuto::Auto => (font_size * 0.1).max(1.0),
+                LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size),
+            };
+            if plan.draw_flags.contains(TextDecorationLineFlags::UNDERLINE) {
+                include(decoration_paint_extent(
+                    Rect::new(
+                        sel_rect.x,
+                        baseline + underline_offset,
+                        sel_rect.width,
+                        thickness,
+                    ),
+                    sel_style,
+                ));
+            }
+            if plan.draw_flags.contains(TextDecorationLineFlags::OVERLINE) {
+                include(decoration_paint_extent(
+                    Rect::new(
+                        sel_rect.x,
+                        baseline - font_size * 0.85,
+                        sel_rect.width,
+                        thickness,
+                    ),
+                    sel_style,
+                ));
+            }
+            if plan
+                .draw_flags
+                .contains(TextDecorationLineFlags::LINE_THROUGH)
+            {
+                include(decoration_paint_extent(
+                    Rect::new(
+                        sel_rect.x,
+                        baseline - font_size * 0.3,
+                        sel_rect.width,
+                        thickness,
+                    ),
+                    sel_style,
+                ));
+            }
         }
-        let mid_y = f64::from(sel_rect.y + sel_rect.height * 0.5);
-        let (baseline, font_size, font_ul) = line_index
-            .nearest_by_mid_y(mid_y)
-            .and_then(|i| line_index.lines.get(i))
-            .map_or(
-                (
-                    sel_rect.bottom() - sel_rect.height * 0.2,
-                    sel_rect.height.max(1.0),
-                    0.0,
-                ),
-                |l| (l.baseline as f32, l.font_size, l.font_underline_thickness),
-            );
-        let thickness = resolve_decoration_thickness(sel_thickness_spec, font_size, font_ul);
-        if !thickness.is_finite() || thickness <= 0.0 {
-            continue;
-        }
-        let underline_offset = match sel_offset_spec {
-            LengthPercentageOrAuto::Auto => (font_size * 0.1).max(1.0),
-            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size),
-        };
-        if plan.draw_flags.contains(TextDecorationLineFlags::UNDERLINE) {
+    }
+    if plan.restyle_propagated_flags != TextDecorationLineFlags::NONE {
+        for draw in propagated {
+            if !plan
+                .restyle_propagated_flags
+                .contains(decoration_kind_flag(draw.kind))
+            {
+                continue;
+            }
+            let est_base = match draw.kind {
+                DecorationKind::Underline => {
+                    f64::from(draw.rect.y) - f64::from(draw.underline_offset)
+                }
+                DecorationKind::Overline => {
+                    f64::from(draw.rect.y) + f64::from(draw.font_size) * 0.85
+                }
+                _ => f64::from(draw.rect.y) + f64::from(draw.font_size) * 0.3,
+            };
+            let (baseline, font_size, font_ul) = line_index
+                .nearest_by_baseline(est_base)
+                .and_then(|i| line_index.lines.get(i))
+                .map_or((est_base as f32, draw.font_size, 0.0), |l| {
+                    (l.baseline as f32, l.font_size, l.font_underline_thickness)
+                });
+            let thickness = match sel.text_decoration_thickness {
+                Some(spec) => resolve_decoration_thickness(spec, font_size, font_ul),
+                None => draw.rect.height,
+            };
+            if !thickness.is_finite() || thickness <= 0.0 {
+                continue;
+            }
+            let y0 = match draw.kind {
+                DecorationKind::Underline => match sel.text_underline_offset {
+                    Some(LengthPercentageOrAuto::Auto) => baseline + (font_size * 0.1).max(1.0),
+                    Some(LengthPercentageOrAuto::Value(lp)) => baseline + lp.resolve_px(font_size),
+                    None => draw.rect.y,
+                },
+                _ => draw.rect.y,
+            };
+            let line_style = sel.text_decoration_style.unwrap_or(draw.style);
             include(decoration_paint_extent(
-                Rect::new(
-                    sel_rect.x,
-                    baseline + underline_offset,
-                    sel_rect.width,
-                    thickness,
-                ),
-                sel_style,
-            ));
-        }
-        if plan.draw_flags.contains(TextDecorationLineFlags::OVERLINE) {
-            include(decoration_paint_extent(
-                Rect::new(
-                    sel_rect.x,
-                    baseline - font_size * 0.85,
-                    sel_rect.width,
-                    thickness,
-                ),
-                sel_style,
-            ));
-        }
-        if plan
-            .draw_flags
-            .contains(TextDecorationLineFlags::LINE_THROUGH)
-        {
-            include(decoration_paint_extent(
-                Rect::new(
-                    sel_rect.x,
-                    baseline - font_size * 0.3,
-                    sel_rect.width,
-                    thickness,
-                ),
-                sel_style,
+                Rect::new(draw.rect.x, y0, draw.rect.width, thickness),
+                line_style,
             ));
         }
     }

@@ -5062,7 +5062,7 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
         LeafPaint::Gradient(g, xf) => is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
     }));
 
-    // 6. 单瓦片多叶渐变计划在帧预算耗尽（`tile_budget == 0` -> `limit == 1`）时必须触发均色回退，
+    // 5. 单瓦片多叶渐变计划在帧预算耗尽（`tile_budget == 0` -> `limit == 1`）时必须触发均色回退，
     //    不允许 `cost_per_tile > 1` 绕过剩余预算，同时保留单叶计划（`cost_per_tile == 1`）的最低 1 瓦片配额。
     let mut target_scene = vello_gpu::Scene::new(128, 128);
     let one_tile = KurboRect::new(0.0, 0.0, 100.0, 100.0);
@@ -5155,7 +5155,7 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
         "single-tile 17-leaf fan must be admitted when remaining tile_budget >= 17"
     );
 
-    // 5. 居中重复圆锥 >64 周期（100 周期，单周期 3.6°）且单周期 LUT 不安全时必须路由到
+    // 6. 居中重复圆锥 >64 周期（100 周期，单周期 3.6°）且单周期 LUT 不安全时必须路由到
     //    `AdaptivePlan::RepeatingConic`，绝不进入 `RepeatingConicSweepFan`。
     let huge_conic_tile = KurboRect::new(0.0, 0.0, 2_000_000.0, 2_000_000.0);
     let built = build_conic(

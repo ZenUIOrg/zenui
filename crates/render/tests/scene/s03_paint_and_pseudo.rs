@@ -2884,4 +2884,62 @@ fn transition_coexistence_bucket_c_placeholder_and_decoration_propagation() {
             "float inside flex container stays in-flow and must still receive propagated underline"
         );
     }
+
+    // 4e. 纯祖先传播装饰线在 `::selection` 仅覆写偏移/粗细/样式（未声明 `text-decoration-line`）时，
+    //     选中态 `paint_bounds` 必须外扩覆盖重绘后的选区装饰切片。
+    #[component]
+    fn ParentOnlySelBoundsScene() -> MountResult<MountPlan> {
+        css! {
+            .sel-restyle::selection {
+                text-underline-offset: 28px;
+                text-decoration-thickness: 6px;
+                text-decoration-style: wavy;
+            }
+        }
+        view! {
+            <view style="width: 320px; text-decoration-line: underline; text-decoration-thickness: 2px; text-underline-offset: 2px">
+                <text-input
+                    aria:label="ParentOnlySelInput"
+                    class="sel-restyle"
+                    value="HELLO"
+                    style="width: 200px; height: 28px; border: none; padding: 0px; font-size: 16px"
+                />
+            </view>
+        }
+    }
+    {
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <ParentOnlySelBoundsScene /> })
+            .expect("mount parent-only sel bounds");
+        let snap_unsel = rt.presentation().expect("snap unsel");
+        let inp_id = snap_unsel.find_label("ParentOnlySelInput").unwrap().id();
+        let mut cache = tuffy_cache();
+        let sc_unsel = Scene::build_cached(
+            &snap_unsel,
+            vp(340.0, 200.0),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("sc unsel");
+        let unsel_el = sc_unsel.node(inp_id).unwrap();
+        let unsel_bottom = unsel_el.paint_bounds().bottom();
+
+        rt.select_all_node(inp_id).expect("select all");
+        let snap_sel = rt.presentation().expect("snap sel");
+        let sc_sel = Scene::build_cached(
+            &snap_sel,
+            vp(340.0, 200.0),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("sc sel");
+        let sel_el = sc_sel.node(inp_id).unwrap();
+        let sel_bottom = sel_el.paint_bounds().bottom();
+        assert!(
+            sel_bottom >= unsel_bottom + 18.0,
+            "selection non-line override on parent-only propagated underline must expand paint_bounds: unsel={unsel_bottom} sel={sel_bottom}"
+        );
+    }
 }

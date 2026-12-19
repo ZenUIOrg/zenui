@@ -382,6 +382,25 @@ impl CapabilityMatrix {
         self.check_declaration(&parsed[0])
     }
 
+    /// 校验内联 `style="..."` 中的单条声明（在 `CURRENT` 下额外拒绝仅限 `::before`/`::after` 的 `content`）。
+    pub(crate) fn check_inline_declaration(
+        self,
+        decl: &ParsedDeclaration,
+    ) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::Current)
+            && decl.property.eq_ignore_ascii_case("content")
+        {
+            return Err(CapabilityError::new(
+                decl.property.clone(),
+                CapabilityStatus::Unsupported {
+                    reason: "`content` is only supported on `::before` and `::after` generated pseudo-elements under `CapabilityMatrix::CURRENT`",
+                    suggestion: "declare `content` inside a `::before` or `::after` rule (or use Tailwind `before:content-[...]` / `after:content-[...]`)",
+                },
+            ));
+        }
+        self.check_declaration(decl)
+    }
+
     /// 按当前能力矩阵解析并校验内联 CSS 声明串（支持多条声明与 `!important`）。
     ///
     /// # Errors
@@ -402,7 +421,7 @@ impl CapabilityMatrix {
             )
         })?;
         for decl in &decls {
-            self.check_declaration(decl)?;
+            self.check_inline_declaration(decl)?;
         }
         Ok(())
     }
@@ -1135,6 +1154,13 @@ impl CapabilityMatrix {
                     .iter()
                     .any(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
                     || selector_has_dynamic_condition(selector);
+                let targets_generated_pseudo = !selector.selectors.is_empty()
+                    && selector.selectors.iter().all(|sel| {
+                        matches!(
+                            sel.tail.last().map_or(&sel.head, |(_, c)| c).pseudo_element,
+                            Some(PseudoElement::Before | PseudoElement::After)
+                        )
+                    });
                 for decl in declarations {
                     if has_dynamic_condition
                         && (decl.property.eq_ignore_ascii_case("container-type")
@@ -1145,6 +1171,15 @@ impl CapabilityMatrix {
                             CapabilityStatus::Unsupported {
                                 reason: "`container-type` cannot be declared conditionally because container queries require a static containment graph",
                                 suggestion: "declare `container-type` unconditionally on the element; only `container-name` or descendant styles may vary under conditions",
+                            },
+                        ));
+                    }
+                    if !targets_generated_pseudo && decl.property.eq_ignore_ascii_case("content") {
+                        return Err(CapabilityError::new(
+                            decl.property.clone(),
+                            CapabilityStatus::Unsupported {
+                                reason: "`content` is only supported on `::before` and `::after` generated pseudo-elements under `CapabilityMatrix::CURRENT`",
+                                suggestion: "declare `content` inside a `::before` or `::after` rule (or use Tailwind `before:content-[...]` / `after:content-[...]`)",
                             },
                         ));
                     }

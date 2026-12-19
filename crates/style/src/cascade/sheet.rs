@@ -1036,7 +1036,7 @@ pub(crate) fn parse_inline_decls(
                 Err(e) => return Err(SheetParseError::Intern(e)),
             }
         } else {
-            matrix.check_declaration(decl)?;
+            matrix.check_inline_declaration(decl)?;
             prepared.push(Decl::prepare_from_parsed(decl)?);
         }
     }

@@ -496,6 +496,8 @@ fn s03_tailwind_paint_and_pseudo_utilities_lower_resolve_and_fail_closed() {
         "[--tw-gradient-stops:var(--tw-gradient-via-stops,bogus_tokens)]",
         "[--tw-skew-x:rotateX(45deg)]",
         "[--tw-content:counter(x)]",
+        "content-['x']",
+        "placeholder:content-['x']",
         "rotate-x-45",
     ] {
         let err = ds
@@ -505,6 +507,13 @@ fn s03_tailwind_paint_and_pseudo_utilities_lower_resolve_and_fail_closed() {
             matches!(err.status, CapabilityStatus::Unsupported { .. }),
             "`{bad}` expected Unsupported, got {:?}",
             err.status
+        );
+    }
+    for ok_pseudo_content in ["before:content-['x']", "after:content-['y']"] {
+        assert!(
+            ds.compile_checked(ok_pseudo_content, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_pseudo_content}` must pass CURRENT: {e:?}"))
+                .is_some()
         );
     }
 }

@@ -1446,4 +1446,43 @@ fn compound_current_color_lazy_template_text_is_deferred_and_legacy_scrollbar_au
             "legacy ScrollbarWidth({pts}pt) must lower to `{expected}`"
         );
     }
+
+    // 3. `CapabilityMatrix::CURRENT` 下 `content` 仅允许用于 `::before`/`::after` 规则，
+    //    拒绝普通元素规则、混合选择器、`::placeholder`/`::selection` 与内联声明；`FULL_CASCADE` 仍放行。
+    for bad_rule in [
+        ".card { content: \"x\"; }",
+        ".card::placeholder { content: \"x\"; }",
+        ".card::selection { content: \"x\"; }",
+        ".card, .badge::before { content: \"x\"; }",
+    ] {
+        assert!(
+            CompiledSheet::parse_css(bad_rule, CapabilityMatrix::CURRENT).is_err(),
+            "CURRENT must reject non-generated-pseudo content rule `{bad_rule}`"
+        );
+    }
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css("content: 'replacement'")
+            .is_err(),
+        "CURRENT check_inline_style_css must reject inline content"
+    );
+    assert!(
+        InlineDecl::parse_css("content: 'replacement'", CapabilityMatrix::CURRENT).is_err(),
+        "CURRENT InlineDecl::parse_css must reject inline content"
+    );
+    for ok_rule in [
+        ".card::before { content: \"x\"; }",
+        ".card::after { content: none; }",
+        ".card::before, .badge::after { content: var(--tw-content); }",
+    ] {
+        assert!(
+            CompiledSheet::parse_css(ok_rule, CapabilityMatrix::CURRENT).is_ok(),
+            "CURRENT must accept generated-pseudo content rule `{ok_rule}`"
+        );
+    }
+    assert!(
+        CompiledSheet::parse_css(".card { content: \"x\"; }", CapabilityMatrix::FULL_CASCADE)
+            .is_ok()
+            && InlineDecl::parse_css("content: 'x'", CapabilityMatrix::FULL_CASCADE).is_ok()
+    );
 }

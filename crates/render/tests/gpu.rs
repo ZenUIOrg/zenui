@@ -8658,9 +8658,15 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
             .caret-muted-ph::placeholder {
                 color: #ff0000;
             }
+            .sel-prop-restyle::selection {
+                text-decoration-color: #00ff00;
+                text-underline-offset: 14px;
+                background-color: #ffffff;
+                color: #000000;
+            }
         }
         view! {
-            <view style="width: 560px; height: 420px; background-color: #ffffff; display: flex; flex-direction: column; gap: 12px; padding: 12px">
+            <view style="width: 560px; height: 480px; background-color: #ffffff; display: flex; flex-direction: column; gap: 12px; padding: 12px">
                 <view
                     style="position: relative; display: flex; flex-direction: row; gap: 18px; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px"
                 >
@@ -8713,13 +8719,23 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
                         />
                     </view>
                 </view>
-                <text-input
-                    aria:label="CaretCurrentColor"
-                    class="caret-muted-ph"
-                    value=""
-                    placeholder="P"
-                    style="width: 140px; height: 36px; border: none; padding: 4px; font-size: 18px; background-color: #ffffff; color: #00ff00"
-                />
+                <view style="display: flex; flex-direction: row; gap: 14px">
+                    <view style="color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 4px; text-underline-offset: 5px">
+                        <text-input
+                            aria:label="ParentOnlyRestyleSel"
+                            class="sel-prop-restyle"
+                            value="AAAA"
+                            style="width: 140px; height: 52px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000"
+                        />
+                    </view>
+                    <text-input
+                        aria:label="CaretCurrentColor"
+                        class="caret-muted-ph"
+                        value=""
+                        placeholder="P"
+                        style="width: 140px; height: 36px; border: none; padding: 4px; font-size: 18px; background-color: #ffffff; color: #00ff00"
+                    />
+                </view>
             </view>
         }
     }
@@ -8732,11 +8748,13 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     let ss_id = pre.find_label("SelShortKeep").unwrap().id();
     let so_id = pre.find_label("SelAddOver").unwrap().id();
     let ao_id = pre.find_label("ParentOnlySel").unwrap().id();
+    let pr_id = pre.find_label("ParentOnlyRestyleSel").unwrap().id();
     let cc_id = pre.find_label("CaretCurrentColor").unwrap().id();
     app.select_all_node(sn_id).expect("sel none");
     app.select_all_node(ss_id).expect("sel short");
     app.select_all_node(so_id).expect("sel over");
     app.select_all_node(ao_id).expect("sel parent only");
+    app.select_all_node(pr_id).expect("sel parent restyle");
     app.focus_node(cc_id).expect("focus caret");
     let snap = app.presentation().expect("snap");
 
@@ -8744,13 +8762,13 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     let mut cache = SceneCache::with_text_assets(assets).expect("cache");
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(560.0, 420.0, 1.0).expect("vp"),
+        Viewport::new(560.0, 480.0, 1.0).expect("vp"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("scene");
-    let px = render(&context, &sc, format, 560, 420);
+    let px = render(&context, &sc, format, 560, 480);
 
     let count_red = |r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
         let mut n = 0_u32;
@@ -8825,6 +8843,28 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         );
     }
 
+    // 3b. `::selection { text-decoration-color: rgb(0, 255, 0); text-underline-offset: 14px }`（未声明线型）
+    //     作用于纯祖先红色下划线时，须扣减原 5px 红色下划线并在 14px 偏移处以祖先 4px 粗细重绘绿色下划线。
+    let pr_el = sc.node(pr_id).unwrap();
+    let pr_base = pr_el.text()[0].baseline();
+    assert_eq!(
+        count_red(
+            pr_el.rect(),
+            (pr_base + 4.0) as u32,
+            (pr_base + 10.0) as u32
+        ),
+        0,
+        "selection non-line override must cut out ancestor red underline inside selection slice"
+    );
+    assert!(
+        count_green(
+            pr_el.rect(),
+            (pr_base + 13.0) as u32,
+            (pr_base + 19.0) as u32
+        ) >= 40,
+        "selection non-line override must repaint ancestor underline in green at overridden 14px offset"
+    );
+
     // 4. `caret-color: auto` 在元素显式声明 `color: rgb(0, 255, 0)` 且存在红色 `::placeholder` 时仍绘制绿色光标。
     let cc_el = sc.node(cc_id).unwrap();
     let cc_r = cc_el.rect();
@@ -8834,8 +8874,9 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     );
 
     // 5. 预算耗尽公开 CSS 回归：4 个 128×128 瓦片填充器耗尽 `MAX_FRAME_BG_TILES` 后，
-    //    超扁偏心硬边径向渐变与单瓦片多叶 `BuiltGradient::Layered`（`RadialCore`，`cost_per_tile == 2`）
-    //    均受剩余预算约束退化为均匀均色单矩形；独立满预算正对照确认后者确实命中 `RadialCore`（中心红核、四角纯蓝）。
+    //    远心超扁径向渐变（`FarRadial`，单瓦片单叶上限）保持均匀无错位蓝带，
+    //    单瓦片多叶 `BuiltGradient::Layered`（`RadialCore`，`cost_per_tile == 2`）受剩余预算约束退化为均匀均色单矩形；
+    //    独立满预算正对照确认后者确实命中 `RadialCore`（中心红核、四角纯蓝）。
     #[component]
     fn FreshLayeredRadialControl() -> MountResult<MountPlan> {
         view! {
@@ -8919,7 +8960,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     }
     assert!(
         rad_left[0] > 180 && rad_left[2] < 80,
-        "budget-exhausted 10%-red/90%-blue radial average must be strongly blue-dominant, got {rad_left:?}"
+        "budget-exhausted FarRadial single-leaf output must stay uniform blue without LUT displacement, got {rad_left:?}"
     );
     let el = b_sc
         .node(b_snap.find_label("ExhaustedLayered").unwrap().id())
