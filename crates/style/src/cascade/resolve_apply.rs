@@ -22,8 +22,9 @@ use super::resolve_apply_eval::{
     eval_lp, eval_lp_or_auto, eval_size,
 };
 use super::resolve_apply_text_fx::apply_typography_and_effects;
-use super::resolve_current_color::{
-    CurrentColorTemplate, compile_current_color_template, single_color_current_color_template,
+use super::resolve_current_color::{CurrentColorTemplate, compile_current_color_template};
+use super::resolve_current_color_compound::{
+    CompiledColorSlot, CompiledCompoundKind, CompiledCompoundTemplate,
 };
 use super::resolve_format::{format_grid_line_value, format_grid_tracks_value};
 use super::shorthand::serialize_css_value_raw;
@@ -866,9 +867,13 @@ pub(crate) fn apply_standard_longhand(
                         css_text: format!("{url_txt} none"),
                     }
                 } else if let Some(c) = eval_css_color(fb, color_ctx) {
-                    if let Some(color_tmpl) = single_color_current_color_template(fb, color_ctx) {
-                        current_color_template = Some(CurrentColorTemplate::CompoundExpr(
-                            Arc::from(format!("{url_txt} {color_tmpl}")),
+                    let (fallback, has_cc) = CompiledColorSlot::compile(fb, c, color_ctx);
+                    if has_cc {
+                        current_color_template = Some(CurrentColorTemplate::Compound(
+                            CompiledCompoundTemplate::new(CompiledCompoundKind::UrlPaintFallback {
+                                url_text: url_txt.clone().into_boxed_str(),
+                                fallback,
+                            }),
                         ));
                     }
                     AppliedOutcome {
@@ -930,7 +935,6 @@ pub(crate) fn apply_standard_longhand(
         }
 
         _ => {
-            let mut compound_tmpl: Option<String> = None;
             let Some(out) = apply_typography_and_effects(
                 prop,
                 value,
@@ -940,7 +944,7 @@ pub(crate) fn apply_standard_longhand(
                 facts,
                 inherited,
                 env,
-                &mut compound_tmpl,
+                &mut current_color_template,
             )?
             else {
                 return Ok(None);
@@ -948,8 +952,7 @@ pub(crate) fn apply_standard_longhand(
             return Ok(Some(AppliedLonghand {
                 color: out.color,
                 css_text: out.css_text,
-                current_color_template: compound_tmpl
-                    .map(|s| CurrentColorTemplate::CompoundExpr(Arc::from(s))),
+                current_color_template,
             }));
         }
     };

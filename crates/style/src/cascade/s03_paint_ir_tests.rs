@@ -461,7 +461,7 @@ fn wide_gamut_gradient_stops_and_var_sibling_position_gates() {
 }
 
 #[test]
-fn c20_webkit_box_orient_and_current_color_helpers() {
+fn webkit_box_orient_and_current_color_helpers() {
     let facts = Facts::standalone(NodeFacts::new("view").with_class("box"));
 
     // 1. `display: -webkit-box` + `-webkit-box-orient` 四种关键字解析、重置与格式化。
@@ -508,7 +508,7 @@ fn c20_webkit_box_orient_and_current_color_helpers() {
 }
 
 #[test]
-fn c21_eval_current_color_expr_and_composite_re_evaluation() {
+fn eval_current_color_expr_and_composite_re_evaluation() {
     let facts = Facts::standalone(NodeFacts::new("view").with_class("cc"));
 
     // 1. `color-mix` 与相对颜色 `rgb(from currentColor ...)` 通过预编译 `CompiledCurrentColorExpr` 零解析重求值。
@@ -565,7 +565,7 @@ fn c21_eval_current_color_expr_and_composite_re_evaluation() {
 }
 
 #[test]
-fn c22_compiled_current_color_dark_root_scheme_and_from_font_thickness() {
+fn compiled_current_color_dark_root_scheme_and_from_font_thickness() {
     assert!(std::mem::size_of::<ComputedStyle>() <= 1024);
     assert_eq!(
         std::mem::size_of::<TextDecorationThicknessVal>(),
@@ -692,7 +692,7 @@ fn c22_compiled_current_color_dark_root_scheme_and_from_font_thickness() {
 }
 
 #[test]
-fn c23_compiled_current_color_ir_zero_parse_wide_gamut_mask_and_default_root_color() {
+fn compiled_current_color_ir_zero_parse_wide_gamut_mask_and_default_root_color() {
     let env = Environment::new();
     let facts = Facts::standalone(NodeFacts::new("view").with_class("x"));
 
@@ -947,5 +947,433 @@ fn c23_compiled_current_color_ir_zero_parse_wide_gamut_mask_and_default_root_col
     assert_eq!(
         dark_child.text.color,
         SystemColorPalette::dark().canvas_text
+    );
+}
+
+#[test]
+fn forced_colors_clears_stale_current_color_expr_and_preserves_direct_and_system_colors() {
+    let env = Environment {
+        forced_colors: ForcedColorsPref::Active,
+        ..Environment::new()
+    };
+    let palette = SystemColorPalette::light();
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("x"));
+    let child_facts = Facts::standalone(NodeFacts::new("view").with_class("c"));
+
+    // 1. `forced-colors: active` + `forced-color-adjust: auto` 下 9 个被覆写颜色槽均解析为 `CanvasText`
+    //    且清除陈旧作者复合 `currentColor` 模板，子元素关闭强制色彩后不会复活父级作者混合色。
+    let all_forced_props = [
+        StandardProperty::BorderTopColor,
+        StandardProperty::BorderRightColor,
+        StandardProperty::BorderBottomColor,
+        StandardProperty::BorderLeftColor,
+        StandardProperty::OutlineColor,
+        StandardProperty::TextDecorationColor,
+        StandardProperty::Fill,
+        StandardProperty::Stroke,
+        StandardProperty::CaretColor,
+    ];
+    let parent_sheet = CompiledSheet::parse_css(
+        ".x {
+            color: #ff0000;
+            border-top-color: color-mix(in srgb, currentColor 50%, #0000ff);
+            border-right-color: color-mix(in srgb, currentColor 50%, #0000ff);
+            border-bottom-color: color-mix(in srgb, currentColor 50%, #0000ff);
+            border-left-color: color-mix(in srgb, currentColor 50%, #0000ff);
+            outline-color: color-mix(in srgb, currentColor 50%, #0000ff);
+            text-decoration-color: color-mix(in srgb, currentColor 50%, #0000ff);
+            fill: color-mix(in srgb, currentColor 50%, #0000ff);
+            stroke: color-mix(in srgb, currentColor 50%, #0000ff);
+            caret-color: color-mix(in srgb, currentColor 50%, #0000ff);
+        }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("forced parent sheet");
+    let parent = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&parent_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve forced parent");
+    assert_eq!(parent.paint.border_color.top, palette.canvas_text);
+    assert_eq!(parent.paint.border_color.right, palette.canvas_text);
+    assert_eq!(parent.paint.border_color.bottom, palette.canvas_text);
+    assert_eq!(parent.paint.border_color.left, palette.canvas_text);
+    assert_eq!(parent.paint.outline_color, palette.canvas_text);
+    assert_eq!(parent.text.text_decoration_color, palette.canvas_text);
+    assert_eq!(parent.paint.fill, Some(palette.canvas_text));
+    assert_eq!(parent.paint.stroke, Some(palette.canvas_text));
+    assert_eq!(parent.paint.caret_color, Some(palette.canvas_text));
+    for prop in all_forced_props {
+        assert!(
+            parent.compiled_current_color_expr(prop).is_none()
+                && !parent.has_current_color_expr(prop),
+            "forced-colors override must clear stale author currentColor expr on {prop:?}"
+        );
+    }
+
+    let unforced_child_sheet = CompiledSheet::parse_css(
+        ".c {
+            forced-color-adjust: none;
+            color: #00ff00;
+            border-top-color: inherit;
+            outline-color: inherit;
+            text-decoration-color: inherit;
+        }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("unforced child sheet");
+    let unforced_child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&unforced_child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&parent),
+        Some(&parent),
+        &env,
+    )
+    .expect("resolve unforced child");
+    assert_eq!(unforced_child.paint.border_color.top, palette.canvas_text);
+    assert_eq!(unforced_child.paint.outline_color, palette.canvas_text);
+    assert_eq!(
+        unforced_child.text.text_decoration_color,
+        palette.canvas_text
+    );
+    assert_eq!(unforced_child.paint.fill, Some(palette.canvas_text));
+    assert_eq!(unforced_child.paint.stroke, Some(palette.canvas_text));
+    assert_eq!(unforced_child.paint.caret_color, Some(palette.canvas_text));
+
+    // 2. 直接 `fill: currentColor` 与未声明边框的 `InitialCurrentColorMask` 在强制色彩下保持动态追踪；
+    //    显式系统色 `border-top-color: LinkText` 同样保留系统色且可被子元素继承。
+    let direct_sheet = CompiledSheet::parse_css(
+        ".x { color: #ff0000; fill: currentColor; border-top-color: LinkText; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("direct sheet");
+    let direct_parent = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&direct_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve direct parent");
+    assert!(direct_parent.is_direct_current_color(StandardProperty::Fill));
+    assert_eq!(direct_parent.paint.border_color.top, palette.link_text);
+    assert_eq!(
+        direct_parent
+            .compiled_current_color_expr(StandardProperty::BorderRightColor)
+            .expect("untouched border keeps initial currentColor mask")
+            .eval(ColorRgba([10, 20, 30, 255])),
+        Some(ColorRgba([10, 20, 30, 255]))
+    );
+
+    let link_child_sheet = CompiledSheet::parse_css(
+        ".c { color: LinkText; border-top-color: inherit; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("link child sheet");
+    let link_child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&link_child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&direct_parent),
+        Some(&direct_parent),
+        &env,
+    )
+    .expect("resolve link child");
+    assert_eq!(link_child.paint.fill, Some(palette.link_text));
+    assert_eq!(link_child.paint.border_color.top, palette.link_text);
+}
+
+#[test]
+fn compound_current_color_zero_parse_lossless_channels_and_all_properties() {
+    let env_cur = Environment::new();
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("p"));
+    let child_facts = Facts::standalone(NodeFacts::new("view").with_class("c"));
+
+    // 1. 复合属性 `text-shadow` / `box-shadow` / `background-image` 在继承链中零二次解析重求值，
+    //    并完整保留负 `hsl`/`hwb` 相对色通道（不被钳制到 `0%`）：
+    //    - `hsl(from #00ff00 h -100 l)` => `[255, 0, 255, 255]`（若钳制到 0% 会错误变成灰 `[128, 128, 128, 255]`）；
+    //    - `color-mix(in hwb, hwb(from #00ff00 h -50 50) 50%, white)` => `[64, 191, 64, 255]`（若钳制到 0% 会错误变成 `[128, 191, 128, 255]`）。
+    let cur_parent_sheet = CompiledSheet::parse_css(
+        ".p {
+            color: #ff0000;
+            text-shadow:
+                0 2px 0 hsl(from currentColor h -100 l),
+                0 4px 0 color-mix(in hwb, hwb(from currentColor h -50 50) 50%, white);
+            box-shadow: 0 2px 0 hsl(from currentColor h -100 l);
+            background-image: linear-gradient(hsl(from currentColor h -100 l) 0% 50%, currentColor 50% 100%);
+        }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("compound CURRENT parent");
+    let cur_parent = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&cur_parent_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env_cur),
+        None,
+        &env_cur,
+    )
+    .expect("resolve compound CURRENT parent");
+    let cur_child_sheet = CompiledSheet::parse_css(
+        ".c {
+            color: #00ff00;
+            box-shadow: inherit;
+            background-image: inherit;
+        }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("compound CURRENT child");
+    let cur_child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&cur_child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&cur_parent),
+        Some(&cur_parent),
+        &env_cur,
+    )
+    .expect("resolve compound CURRENT child");
+
+    let expected_magenta = ColorRgba([255, 0, 255, 255]);
+    let expected_hwb_mix = ColorRgba([64, 191, 64, 255]);
+    let ts = cur_child
+        .paint
+        .text_shadow
+        .as_deref()
+        .expect("child text-shadow");
+    assert_eq!(ts.len(), 2);
+    assert_eq!(ts[0].color, expected_magenta);
+    assert_eq!(ts[1].color, expected_hwb_mix);
+
+    let bs = cur_child
+        .paint
+        .box_shadow
+        .as_deref()
+        .expect("child box-shadow");
+    assert_eq!(bs.len(), 1);
+    assert_eq!(bs[0].color, expected_magenta);
+
+    let bg_imgs = cur_child
+        .paint
+        .background_images_typed()
+        .expect("child typed bg images");
+    match &bg_imgs[0] {
+        BackgroundImageLayer::LinearGradient { stops, .. } => {
+            assert_eq!(stops.len(), 4);
+            match stops[0] {
+                GradientStopItem::ColorStop { color, .. } => {
+                    assert_eq!(color.to_rgba8(), expected_magenta);
+                }
+                _ => panic!("expected first color stop"),
+            }
+            match stops[2] {
+                GradientStopItem::ColorStop { color, .. } => {
+                    assert_eq!(color.to_rgba8(), ColorRgba([0, 255, 0, 255]));
+                }
+                _ => panic!("expected third color stop"),
+            }
+        }
+        other => panic!("expected LinearGradient, got {other:?}"),
+    }
+
+    // 2. 动态插值空间切换：父级全 sRGB 渐变默认 `Srgb`，子元素覆写 `color: oklch(...)` 并
+    //    `background-image: inherit` 后自动切换到 `Oklab` 且首色标保留无损宽色域 `Oklch`。
+    let space_parent_sheet = CompiledSheet::parse_css(
+        ".p { color: #00ff00; background-image: linear-gradient(currentColor, red); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("space parent");
+    let space_parent = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&space_parent_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env_cur),
+        None,
+        &env_cur,
+    )
+    .expect("resolve space parent");
+    match &space_parent
+        .paint
+        .background_images_typed()
+        .expect("parent bg")[0]
+    {
+        BackgroundImageLayer::LinearGradient { interpolation, .. } => {
+            assert_eq!(interpolation.color_space, GradientColorSpace::Srgb);
+        }
+        other => panic!("expected parent LinearGradient, got {other:?}"),
+    }
+    let space_child_sheet = CompiledSheet::parse_css(
+        ".c { color: oklch(0.7 0.2 140); background-image: inherit; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("space child");
+    let space_child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&space_child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&space_parent),
+        Some(&space_parent),
+        &env_cur,
+    )
+    .expect("resolve space child");
+    match &space_child
+        .paint
+        .background_images_typed()
+        .expect("child bg")[0]
+    {
+        BackgroundImageLayer::LinearGradient {
+            interpolation,
+            stops,
+            ..
+        } => {
+            assert_eq!(interpolation.color_space, GradientColorSpace::Oklab);
+            match stops[0] {
+                GradientStopItem::ColorStop { color, .. } => {
+                    assert!(
+                        color.wide_components().is_some(),
+                        "oklch currentColor stop must preserve lossless wide-gamut representation"
+                    );
+                }
+                _ => panic!("expected color stop"),
+            }
+        }
+        other => panic!("expected child LinearGradient, got {other:?}"),
+    }
+
+    // 3. 覆盖其余全部 7 类复合 `currentColor` 属性（`scrollbar-color`、`filter`、`backdrop-filter`、
+    //    `fill`/`stroke` 的 `url() <fallback>`、`mask-image`、`list-style-image`、`content`）。
+    let env_all = Environment {
+        capability: CapabilityMatrix::FULL_CASCADE,
+        ..Environment::new()
+    };
+    let all_parent_sheet = CompiledSheet::parse_css(
+        ".p {
+            color: #ff0000;
+            scrollbar-color: hsl(from currentColor h -100 l) currentColor;
+            filter: drop-shadow(0 2px 0 color-mix(in srgb, currentColor 50%, #0000ff));
+            backdrop-filter: drop-shadow(0 4px 0 color-mix(in srgb, currentColor 50%, #0000ff));
+            fill: url(#g) color-mix(in srgb, currentColor 50%, #0000ff);
+            stroke: url(#g) color-mix(in srgb, currentColor 50%, #0000ff);
+            mask-image: linear-gradient(currentColor, #0000ff);
+            list-style-image: linear-gradient(currentColor, #0000ff);
+            content: linear-gradient(currentColor, #0000ff);
+        }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("all compound parent");
+    let all_parent = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&all_parent_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env_all),
+        None,
+        &env_all,
+    )
+    .expect("resolve all compound parent");
+    let all_child_sheet = CompiledSheet::parse_css(
+        ".c {
+            color: #00ff00;
+            filter: inherit;
+            backdrop-filter: inherit;
+            mask-image: inherit;
+            content: inherit;
+        }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("all compound child");
+    let all_child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&all_child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&all_parent),
+        Some(&all_parent),
+        &env_all,
+    )
+    .expect("resolve all compound child");
+
+    assert_eq!(
+        all_child.props.scrollbar_color,
+        Some((expected_magenta, ColorRgba([0, 255, 0, 255])))
+    );
+    let filt = all_child
+        .effects
+        .as_deref()
+        .and_then(|e| e.filter.as_deref())
+        .expect("child filter");
+    assert!(
+        filt.contains("color(srgb 0 0.5 0.5)"),
+        "inherited filter drop-shadow must re-evaluate with child green, got {filt}"
+    );
+    let bfilt = all_child
+        .effects
+        .as_deref()
+        .and_then(|e| e.backdrop_filter.as_deref())
+        .expect("child backdrop-filter");
+    assert!(
+        bfilt.contains("color(srgb 0 0.5 0.5)"),
+        "inherited backdrop-filter drop-shadow must re-evaluate with child green, got {bfilt}"
+    );
+    let fill_txt =
+        resolve_format::format_computed_property_default(StandardProperty::Fill, &all_child, None);
+    assert!(
+        fill_txt.contains("url(\"#g\")") && fill_txt.contains("color(srgb 0 0.5 0.5)"),
+        "inherited fill url() fallback must re-evaluate with child green, got {fill_txt}"
+    );
+    let stroke_txt = resolve_format::format_computed_property_default(
+        StandardProperty::Stroke,
+        &all_child,
+        None,
+    );
+    assert!(
+        stroke_txt.contains("url(\"#g\")") && stroke_txt.contains("color(srgb 0 0.5 0.5)"),
+        "inherited stroke url() fallback must re-evaluate with child green, got {stroke_txt}"
+    );
+    let mask_txt = resolve_format::format_computed_property_default(
+        StandardProperty::MaskImage,
+        &all_child,
+        None,
+    );
+    assert!(
+        mask_txt.contains("rgb(0, 255, 0)"),
+        "inherited mask-image gradient must re-evaluate with child green, got {mask_txt}"
+    );
+    let list_img_txt = resolve_format::format_computed_property_default(
+        StandardProperty::ListStyleImage,
+        &all_child,
+        None,
+    );
+    assert!(
+        list_img_txt.contains("rgb(0, 255, 0)"),
+        "inherited list-style-image gradient must re-evaluate with child green, got {list_img_txt}"
+    );
+    let content_txt = all_child.props.content.as_deref().expect("child content");
+    assert!(
+        content_txt.contains("rgb(0, 255, 0)"),
+        "inherited content gradient must re-evaluate with child green, got {content_txt}"
     );
 }

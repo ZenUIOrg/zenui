@@ -40,7 +40,8 @@ use super::resolve_apply_fx::{
     eval_scroll_snap_align, eval_scrollbar_gutter, eval_text_indent, eval_text_shadow,
     eval_touch_action, extract_font_family_name, is_predefined_list_style_keyword,
 };
-use super::resolve_current_color::scrollbar_color_template;
+use super::resolve_current_color::CurrentColorTemplate;
+use super::resolve_current_color_compound::CompiledCompoundTemplate;
 use super::resolve_format::format_timing_fn;
 use super::resolve_format_fx::{
     eval_perspective_value, format_animation_range, format_animation_timeline, format_clip_path,
@@ -62,7 +63,7 @@ pub(crate) fn apply_typography_and_effects(
     facts: &Facts,
     inherited: &Inherited,
     env: &Environment,
-    current_color_template: &mut Option<String>,
+    current_color_template: &mut Option<CurrentColorTemplate>,
 ) -> Result<Option<AppliedOutcome>, ResolveError> {
     use StandardProperty as P;
     let out = match prop {
@@ -1149,8 +1150,9 @@ pub(crate) fn apply_typography_and_effects(
                     eval_css_color(&items[1], color_ctx),
                 )
             {
-                *current_color_template =
-                    scrollbar_color_template(&items[0], &items[1], thumb, track, color_ctx);
+                *current_color_template = CompiledCompoundTemplate::from_scrollbar_color(
+                    &items[0], &items[1], thumb, track, color_ctx,
+                );
                 style.props.scrollbar_color = Some((thumb.to_rgba8(), track.to_rgba8()));
                 AppliedOutcome {
                     color: None,
@@ -1301,7 +1303,7 @@ pub(crate) fn apply_typography_and_effects(
                 let Some((img, tmpl)) = eval_single_image_fn(value, calc_ctx, color_ctx) else {
                     return Ok(None);
                 };
-                *current_color_template = tmpl;
+                *current_color_template = CompiledCompoundTemplate::from_single_image(tmpl);
                 img
             };
             AppliedOutcome {
@@ -1313,7 +1315,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some((_, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
-            *current_color_template = tmpl;
+            *current_color_template = CompiledCompoundTemplate::from_image_list(tmpl);
             AppliedOutcome {
                 color: None,
                 css_text: txt,

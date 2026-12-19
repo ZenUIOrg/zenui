@@ -3790,7 +3790,7 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
 }
 
 #[test]
-fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip() {
+fn s03_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip() {
     let Some(context) = context() else {
         return;
     };
@@ -3800,7 +3800,7 @@ fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip()
         .with_system_fallback(false);
 
     #[component]
-    fn R2GpuShowcase() -> MountResult<MountPlan> {
+    fn BgStackShowcase() -> MountResult<MountPlan> {
         let legacy_elliptical =
             zenui::view::ClassList::from_vec(parse_class_literal("rounded-lg").expect("rounded"));
         view! {
@@ -3866,7 +3866,7 @@ fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip()
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R2GpuShowcase /> }).expect("mount");
+    app.mount(|| view! { <BgStackShowcase /> }).expect("mount");
     app.focus("ClippedCaretInput").expect("focus caret input");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::with_text_assets(assets).expect("cache");
@@ -4055,7 +4055,7 @@ fn s03_r2_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip()
 }
 
 #[test]
-fn s03_r3_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
+fn s03_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
     let Some(context) = context() else {
         return;
     };
@@ -4065,7 +4065,7 @@ fn s03_r3_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
         .with_system_fallback(false);
 
     #[component]
-    fn R3GpuShowcase() -> MountResult<MountPlan> {
+    fn HardStopAndDashedShowcase() -> MountResult<MountPlan> {
         let input_val = signal(String::from("HHHH"));
         let empty_val = signal(String::new());
         view! {
@@ -4117,7 +4117,8 @@ fn s03_r3_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R3GpuShowcase /> }).expect("mount");
+    app.mount(|| view! { <HardStopAndDashedShowcase /> })
+        .expect("mount");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::with_text_assets(assets).expect("cache");
     let sc = Scene::build_cached(
@@ -4249,7 +4250,7 @@ fn s03_r3_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
 }
 
 #[test]
-fn s03_r4_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_radii() {
+fn s03_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_radii() {
     let Some(context) = context() else {
         return;
     };
@@ -4259,7 +4260,7 @@ fn s03_r4_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_r
         .with_system_fallback(false);
 
     #[component]
-    fn R4GpuShowcase() -> MountResult<MountPlan> {
+    fn PolarHueAndShadowShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="position: relative; width: 340px; height: 420px; background-color: #ffffff; display: flex; flex-direction: column; gap: 6px; padding: 6px">
                 <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
@@ -4347,7 +4348,8 @@ fn s03_r4_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_r
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R4GpuShowcase /> }).expect("mount");
+    app.mount(|| view! { <PolarHueAndShadowShowcase /> })
+        .expect("mount");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::with_text_assets(assets).expect("cache");
     let sc = Scene::build_cached(
@@ -4547,7 +4549,7 @@ fn s03_r4_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_r
 }
 
 #[test]
-fn s03_r5_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thick_borders() {
+fn s03_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thick_borders() {
     let Some(context) = context() else {
         return;
     };
@@ -4557,7 +4559,7 @@ fn s03_r5_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thic
         .with_system_fallback(false);
 
     #[component]
-    fn R5GpuShowcase() -> MountResult<MountPlan> {
+    fn FilteredShadowAndClipShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="position: relative; width: 460px; height: 520px; background-color: #ffffff; display: flex; flex-direction: column; gap: 16px; padding: 18px">
                 <view style="display: flex; flex-direction: row; gap: 44px; background-color: #ffffff; padding: 8px">
@@ -4662,7 +4664,8 @@ fn s03_r5_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thic
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R5GpuShowcase /> }).expect("mount");
+    app.mount(|| view! { <FilteredShadowAndClipShowcase /> })
+        .expect("mount");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::with_text_assets(assets.clone()).expect("cache");
     let sc = Scene::build_cached(
@@ -5105,14 +5108,14 @@ fn s03_r5_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thic
 }
 
 #[test]
-fn s03_r6_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4k_shadow() {
+fn s03_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4k_shadow() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn R6GpuShowcase() -> MountResult<MountPlan> {
+    fn ZeroAxisRadiusAndTileCapShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="width: 740px; height: 320px; background-color: #ffffff; display: flex; flex-direction: column; gap: 14px; padding: 14px">
                 <view style="display: flex; flex-direction: row; gap: 16px; align-items: flex-start; background-color: #ffffff">
@@ -5160,7 +5163,8 @@ fn s03_r6_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R6GpuShowcase /> }).expect("mount");
+    app.mount(|| view! { <ZeroAxisRadiusAndTileCapShowcase /> })
+        .expect("mount");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::new();
     let sc = Scene::build_cached(
@@ -5364,14 +5368,14 @@ fn s03_r6_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4
 }
 
 #[test]
-fn s03_r7_dashed_border_corner_outline_dos_tiny_period_diagonal_bands_and_near_conic() {
+fn s03_dashed_border_corner_outline_dos_tiny_period_diagonal_bands_and_near_conic() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn R7GpuShowcase() -> MountResult<MountPlan> {
+    fn TinyPeriodAndCornerOutlineShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="width: 480px; height: 280px; background-color: #ffffff; display: flex; flex-direction: column; gap: 16px; padding: 16px">
                 <view style="display: flex; flex-direction: row; gap: 20px; align-items: flex-start; background-color: #ffffff">
@@ -5413,7 +5417,8 @@ fn s03_r7_dashed_border_corner_outline_dos_tiny_period_diagonal_bands_and_near_c
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R7GpuShowcase /> }).expect("mount");
+    app.mount(|| view! { <TinyPeriodAndCornerOutlineShowcase /> })
+        .expect("mount");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::new();
     let sc = Scene::build_cached(
@@ -5542,14 +5547,14 @@ fn s03_r7_dashed_border_corner_outline_dos_tiny_period_diagonal_bands_and_near_c
 }
 
 #[test]
-fn s03_r9_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_wedge() {
+fn s03_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_wedge() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn R9GpuShowcase() -> MountResult<MountPlan> {
+    fn AsymmetricDashAndConicWedgeShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="width: 520px; height: 340px; background-color: #ffffff; display: flex; flex-direction: column; gap: 12px; padding: 12px">
                 <view style="display: flex; flex-direction: row; gap: 16px; align-items: flex-start; background-color: #ffffff">
@@ -5589,7 +5594,8 @@ fn s03_r9_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_w
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R9GpuShowcase /> }).expect("mount");
+    app.mount(|| view! { <AsymmetricDashAndConicWedgeShowcase /> })
+        .expect("mount");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::new();
     let sc = Scene::build_cached(
@@ -5769,14 +5775,14 @@ fn s03_r9_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_w
 }
 
 #[test]
-fn s03_r10_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash_phase() {
+fn s03_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash_phase() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn R10GpuShowcase() -> MountResult<MountPlan> {
+    fn ComposedScalesAndDashPhaseShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="width: 560px; height: 320px; background-color: #ffffff; display: flex; flex-direction: column; gap: 8px; padding: 8px">
                 <view style="display: flex; flex-direction: row; gap: 10px; align-items: flex-start; background-color: #ffffff">
@@ -5816,7 +5822,7 @@ fn s03_r10_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash
                     />
                     <view style="display: flex; flex-direction: column; gap: 6px; background-color: #ffffff">
                         <view
-                            aria:label="Neon1ConicNoWrap"
+                            aria:label="ProjConicNoWrap"
                             style="width: 120px; height: 20px; background-image: repeating-conic-gradient(from 0deg at 0% 50.1%, #ff0000 0deg, #0000ff 90deg); background-size: 1000px 0.1px; background-repeat: repeat; background-position: -300px 0px"
                         />
                         <view
@@ -5838,18 +5844,18 @@ fn s03_r10_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R10GpuShowcase /> })
-        .expect("mount r10");
-    let snap = app.presentation().expect("r10 snap");
+    app.mount(|| view! { <ComposedScalesAndDashPhaseShowcase /> })
+        .expect("mount composed scales");
+    let snap = app.presentation().expect("composed scales snap");
     let mut cache = SceneCache::new();
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(560.0, 320.0, 1.0).expect("vp r10"),
+        Viewport::new(560.0, 320.0, 1.0).expect("vp composed scales"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc r10");
+    .expect("sc composed scales");
     let px = render(&context, &sc, format, 560, 320);
 
     // 1. Scale4MLinearClip: composed scale(4e6) on tiny logical repeating linear renders alternating 8px red/blue stripes.
@@ -5944,16 +5950,19 @@ fn s03_r10_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash
         );
     }
 
-    // 7. Neon1ConicNoWrap: u in [0.3, 0.42] renders pure blue across all pixels (zero false red sawtooth!).
-    let n1 = sc
-        .node(snap.find_label("Neon1ConicNoWrap").unwrap().id())
+    // 7. ProjConicNoWrap: u in [0.3, 0.42] renders pure blue across all pixels (zero false red sawtooth!).
+    let proj_conic = sc
+        .node(snap.find_label("ProjConicNoWrap").unwrap().id())
         .unwrap()
         .rect();
     for dx in (5..115).step_by(5) {
-        let p = px.at((n1.x + dx as f32) as u32, (n1.y + 10.0) as u32);
+        let p = px.at(
+            (proj_conic.x + dx as f32) as u32,
+            (proj_conic.y + 10.0) as u32,
+        );
         assert!(
             p[0] > 240 && p[2] < 15,
-            "Neon1ConicNoWrap at dx={dx} must stay pure blue (zero false period wrap), got {p:?}"
+            "ProjConicNoWrap at dx={dx} must stay pure blue (zero false period wrap), got {p:?}"
         );
     }
 
@@ -6018,14 +6027,14 @@ fn s03_r10_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash
 }
 
 #[test]
-fn s03_r11_srgb_missing_offtile_lut_tiny_conic_border_join_collinear_and_anchored_repeat() {
+fn s03_srgb_missing_offtile_lut_tiny_conic_border_join_collinear_and_anchored_repeat() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn R11GpuShowcase() -> MountResult<MountPlan> {
+    fn SrgbMissingAndAnchoredRepeatShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="width: 460px; height: 290px; display: flex; flex-direction: column; gap: 8px; padding: 8px; background-color: #ffffff">
                 <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff">
@@ -6077,18 +6086,18 @@ fn s03_r11_srgb_missing_offtile_lut_tiny_conic_border_join_collinear_and_anchore
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R11GpuShowcase /> })
-        .expect("mount r11");
-    let snap = app.presentation().expect("r11 snap");
+    app.mount(|| view! { <SrgbMissingAndAnchoredRepeatShowcase /> })
+        .expect("mount anchored repeat");
+    let snap = app.presentation().expect("anchored repeat snap");
     let mut cache = SceneCache::new();
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(460.0, 290.0, 1.0).expect("vp r11"),
+        Viewport::new(460.0, 290.0, 1.0).expect("vp anchored repeat"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc r11");
+    .expect("sc anchored repeat");
     let px = render(&context, &sc, format, 460, 290);
 
     // 1. SrgbMissingLin & SrgbMissingRad: solid red across interior AND outer corners (no black zeroing).
@@ -6225,14 +6234,14 @@ fn s03_r11_srgb_missing_offtile_lut_tiny_conic_border_join_collinear_and_anchore
 }
 
 #[test]
-fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
+fn s03_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn R12GpuShowcase() -> MountResult<MountPlan> {
+    fn LutPadAndFarRadialShowcase() -> MountResult<MountPlan> {
         view! {
             <view style="width: 660px; height: 320px; display: flex; flex-direction: column; gap: 8px; padding: 8px; background-color: #ffffff">
                 <view style="display: flex; flex-direction: row; gap: 8px; align-items: flex-start; background-color: #ffffff">
@@ -6282,21 +6291,21 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R12GpuShowcase /> })
-        .expect("mount r12");
-    let snap = app.presentation().expect("r12 snap");
+    app.mount(|| view! { <LutPadAndFarRadialShowcase /> })
+        .expect("mount lut pad");
+    let snap = app.presentation().expect("lut pad snap");
     let mut cache = SceneCache::new();
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(660.0, 320.0, 1.0).expect("vp r12"),
+        Viewport::new(660.0, 320.0, 1.0).expect("vp lut pad"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc r12");
+    .expect("sc lut pad");
     let px = render(&context, &sc, format, 660, 320);
 
-    // 1. Item 1: LeadingPadLut preserves pure red across x < 100 (no LUT[0] overwrite by blue).
+    // 1. LeadingPadLut preserves pure red across x < 100 (no LUT[0] overwrite by blue).
     let lpl = sc
         .node(snap.find_label("LeadingPadLut").unwrap().id())
         .unwrap()
@@ -6317,7 +6326,7 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         "LeadingPadLut near 100% must be green, got {p_lpl_green:?}"
     );
 
-    // 2. Item 2A: TallRepeatLin (100000px default-repeat) preserves 20px red header band.
+    // 2. TallRepeatLin (100000px default-repeat) preserves 20px red header band.
     let trl = sc
         .node(snap.find_label("TallRepeatLinWrap").unwrap().id())
         .unwrap()
@@ -6333,7 +6342,7 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         "TallRepeatLin below 20px must be pure white, got {p_trl_bot:?}"
     );
 
-    // 3. Item 2B: TallRepeatRad (100000px default-repeat) preserves 10px red center disk.
+    // 3. TallRepeatRad (100000px default-repeat) preserves 10px red center disk.
     let trr = sc
         .node(snap.find_label("TallRepeatRadWrap").unwrap().id())
         .unwrap()
@@ -6349,7 +6358,7 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         "TallRepeatRad outside 10px must be blue-dominant, got {p_trr_ring:?}"
     );
 
-    // 4. Item 2C: OffCenterConicBand preserves 0.03deg blue band around y=65.
+    // 4. OffCenterConicBand preserves 0.03deg blue band around y=65.
     let ocb = sc
         .node(snap.find_label("OffCenterConicBand").unwrap().id())
         .unwrap()
@@ -6370,7 +6379,7 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         "OffCenterConicBand bottom must be green, got {p_ocb_bot:?}"
     );
 
-    // 5. Item 4: BigTileSiblingRepLin preserves crisp 2px alternating stripes on BOTH Tile -1 (x<100) and Tile 0 (x>100).
+    // 5. BigTileSiblingRepLin preserves crisp 2px alternating stripes on BOTH Tile -1 (x<100) and Tile 0 (x>100).
     // Pixel centers x=k+0.5 sample t=0.25 (r~191, b~64) and t=0.75 (r~64, b~191).
     let bts = sc
         .node(snap.find_label("BigTileSiblingRepLin").unwrap().id())
@@ -6435,9 +6444,9 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         "FarCenterRadial3px must transition red->blue at x=10..13, got left={p_f3_l:?} right={p_f3_r:?}"
     );
 
-    // 8. Item 3: Phase-accurate adaptive TinyConic on 800x800 viewport over green backdrop (zero quad-seam cracks!).
+    // 8. Phase-accurate adaptive TinyConic on 800x800 viewport over green backdrop (zero quad-seam cracks!).
     #[component]
-    fn R12TinyConicScene() -> MountResult<MountPlan> {
+    fn TinyConicSeamScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 800px; height: 800px; overflow: hidden; background-color: #00ff00">
                 <view
@@ -6448,9 +6457,9 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
     }
     let mut app_tc = Runtime::new();
     app_tc
-        .mount(|| view! { <R12TinyConicScene /> })
-        .expect("mount r12 tc");
-    let snap_tc = app_tc.presentation().expect("r12 tc snap");
+        .mount(|| view! { <TinyConicSeamScene /> })
+        .expect("mount tiny conic");
+    let snap_tc = app_tc.presentation().expect("tiny conic snap");
     let mut cache_tc = SceneCache::new();
     let sc_tc = Scene::build_cached(
         &snap_tc,
@@ -6501,16 +6510,16 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
 }
 
 #[test]
-fn s03_r13_root_cause_regressions() {
+fn s03_gradient_overlay_far_radial_and_zero_seam_regressions() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
-    // Scene A: Cluster 1 (Math f64), Cluster 2A (per-layer cull with padding-top), Cluster 2B (tile_repeat LUT),
-    //          Cluster 3.3 (far-radial adaptive), Cluster 4.2 (radial & conic lut[0] leading overlays).
+    // Scene A: f64 calc lengths, per-layer cull with padding-top, tile_repeat LUT guard,
+    //          far-radial adaptive subdivision, and radial/conic lut[0] leading overlays.
     #[component]
-    fn R13MainScene() -> MountResult<MountPlan> {
+    fn GradientOverlayMainScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 820px; height: 420px; background-color: #ffffff; display: flex; flex-direction: column">
                 <view style="display: flex; flex-direction: row">
@@ -6566,18 +6575,18 @@ fn s03_r13_root_cause_regressions() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <R13MainScene /> })
-        .expect("mount r13 main");
-    let snap = app.presentation().expect("r13 main snap");
+    app.mount(|| view! { <GradientOverlayMainScene /> })
+        .expect("mount overlay main");
+    let snap = app.presentation().expect("overlay main snap");
     let mut cache = SceneCache::new();
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(820.0, 420.0, 1.0).expect("vp r13 main"),
+        Viewport::new(820.0, 420.0, 1.0).expect("vp overlay main"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc r13 main");
+    .expect("sc overlay main");
     let px = render(&context, &sc, format, 820, 420);
 
     // 1. MathF64Stop: left red (33554424px < 33554431px), right blue (33554431.5px > 33554431px).
@@ -6728,9 +6737,9 @@ fn s03_r13_root_cause_regressions() {
         "ConicSeamAxis must preserve 0deg/360deg discontinuity, got left={p_sa_l:?} right={p_sa_r:?}"
     );
 
-    // Scene B: Cluster 3.1 Zero-seam compositing under translateY(0.5px), rotate(37deg), and semi-transparent stops.
+    // Scene B: Zero-seam compositing under translateY(0.5px), rotate(37deg), and semi-transparent stops.
     #[component]
-    fn R13ZeroSeamScene() -> MountResult<MountPlan> {
+    fn ZeroSeamConicScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 800px; height: 800px; overflow: hidden; background-color: #00ff00">
                 <view
@@ -6741,18 +6750,18 @@ fn s03_r13_root_cause_regressions() {
     }
     let mut app_zs = Runtime::new();
     app_zs
-        .mount(|| view! { <R13ZeroSeamScene /> })
-        .expect("mount r13 zs");
-    let snap_zs = app_zs.presentation().expect("r13 zs snap");
+        .mount(|| view! { <ZeroSeamConicScene /> })
+        .expect("mount zero seam");
+    let snap_zs = app_zs.presentation().expect("zero seam snap");
     let mut cache_zs = SceneCache::new();
     let sc_zs = Scene::build_cached(
         &snap_zs,
-        Viewport::new(800.0, 800.0, 1.0).expect("vp r13 zs"),
+        Viewport::new(800.0, 800.0, 1.0).expect("vp zero seam"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache_zs,
     )
-    .expect("sc r13 zs");
+    .expect("sc zero seam");
     let px_zs = render(&context, &sc_zs, format, 800, 800);
     for b in [100u32, 200, 300, 400, 500, 600, 700] {
         for off in [b - 1, b, b + 1] {
@@ -6773,7 +6782,7 @@ fn s03_r13_root_cause_regressions() {
     );
 
     #[component]
-    fn R13ZeroSeamSemiRotScene() -> MountResult<MountPlan> {
+    fn ZeroSeamSemiRotScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 800px; height: 800px; display: flex; flex-direction: row; background-color: #00ff00">
                 <view style="width: 400px; height: 800px; overflow: hidden; background-color: #00ff00">
@@ -6791,18 +6800,18 @@ fn s03_r13_root_cause_regressions() {
     }
     let mut app_sr = Runtime::new();
     app_sr
-        .mount(|| view! { <R13ZeroSeamSemiRotScene /> })
-        .expect("mount r13 sr");
-    let snap_sr = app_sr.presentation().expect("r13 sr snap");
+        .mount(|| view! { <ZeroSeamSemiRotScene /> })
+        .expect("mount semi rot");
+    let snap_sr = app_sr.presentation().expect("semi rot snap");
     let mut cache_sr = SceneCache::new();
     let sc_sr = Scene::build_cached(
         &snap_sr,
-        Viewport::new(800.0, 800.0, 1.0).expect("vp r13 sr"),
+        Viewport::new(800.0, 800.0, 1.0).expect("vp semi rot"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache_sr,
     )
-    .expect("sc r13 sr");
+    .expect("sc semi rot");
     let px_sr = render(&context, &sc_sr, format, 800, 800);
     // Semi-transparent 50% paint over green backdrop: G must stay ~128 across y=398..=402 (zero double-blend/leak).
     for y in 398u32..=402 {
@@ -6825,7 +6834,7 @@ fn s03_r13_root_cause_regressions() {
 }
 
 #[test]
-fn s03_r14_commit18_regressions() {
+fn s03_group_opacity_pill_radius_and_conic_wedge_regressions() {
     let Some(context) = context() else {
         return;
     };
@@ -6834,7 +6843,7 @@ fn s03_r14_commit18_regressions() {
     // Scene 1: Group opacity, ::placeholder background-color, pill 9999px, provable RadialCore,
     // tiled translateX(0.5px) linear/radial/conic, seam-crossing conic, centered narrow radial, and 0.0001% hints.
     #[component]
-    fn C18MainScene() -> MountResult<MountPlan> {
+    fn GroupOpacityAndPillScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 820px; height: 520px; background-color: #000000; display: flex; flex-direction: column">
                 <view style="display: flex; flex-direction: row; background-color: #000000">
@@ -6914,7 +6923,7 @@ fn s03_r14_commit18_regressions() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <C18MainScene /> })
+    app.mount(|| view! { <GroupOpacityAndPillScene /> })
         .expect("mount c18 main");
     let snap = app.presentation().expect("c18 main snap");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
@@ -7080,7 +7089,7 @@ fn s03_r14_commit18_regressions() {
     // Scene 2: 3-piece rotated ConicWedge (from 45deg + translateY(0.5px)), centered RepeatingConicSweepFan,
     // and wide off-center NonRepeatingConic (134.98..135.02deg).
     #[component]
-    fn C18ConicScene() -> MountResult<MountPlan> {
+    fn ConicWedgeSeamScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 820px; height: 420px; background-color: #00ff00; display: flex; flex-direction: row">
                 <view style="width: 400px; height: 400px; overflow: hidden; background-color: #00ff00">
@@ -7104,7 +7113,7 @@ fn s03_r14_commit18_regressions() {
     }
 
     let mut app2 = Runtime::new();
-    app2.mount(|| view! { <C18ConicScene /> })
+    app2.mount(|| view! { <ConicWedgeSeamScene /> })
         .expect("mount c18 conic");
     let snap2 = app2.presentation().expect("c18 conic snap");
     let mut cache2 = SceneCache::new();
@@ -7179,16 +7188,16 @@ fn s03_r14_commit18_regressions() {
 }
 
 #[test]
-fn s03_r15_commit19_regressions() {
+fn s03_gradient_hard_stop_fan_and_placeholder_opacity_regressions() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
-    // Scene 1: G1 HugeTileLinear2M, G2 Sub256LinearQuarterPx, G3 SweepFan001Deg,
-    // G4 CenteredNonRep135 & MultiTileNonRep135, G5 DenseSpaceSolid & DenseSpaceGrad, G6 FarEllipticalWings.
+    // Scene 1: HugeTileLinear2M, Sub256LinearQuarterPx, SweepFan001Deg,
+    // CenteredNonRep135 & MultiTileNonRep135, DenseSpaceSolid & DenseSpaceGrad, FarEllipticalWings.
     #[component]
-    fn C19GradScene() -> MountResult<MountPlan> {
+    fn HardStopFanGradScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 820px; height: 520px; background-color: #000000; display: flex; flex-direction: column; gap: 6px; padding: 6px">
                 <view
@@ -7240,7 +7249,7 @@ fn s03_r15_commit19_regressions() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <C19GradScene /> })
+    app.mount(|| view! { <HardStopFanGradScene /> })
         .expect("mount c19 grad");
     let snap = app.presentation().expect("c19 grad snap");
     let mut cache = SceneCache::new();
@@ -7254,7 +7263,7 @@ fn s03_r15_commit19_regressions() {
     .expect("sc c19 grad");
     let px = render(&context, &sc, format, 820, 520);
 
-    // G1. HugeTileLinear2M: Tile -1 pure blue, Tile 0 100px ramp red -> purple -> pure blue (NOT crushed to blue!).
+    // 1. HugeTileLinear2M: Tile -1 pure blue, Tile 0 100px ramp red -> purple -> pure blue (NOT crushed to blue!).
     let g1 = sc
         .node(snap.find_label("HugeTileLinear2M").unwrap().id())
         .unwrap()
@@ -7275,7 +7284,7 @@ fn s03_r15_commit19_regressions() {
         "HugeTileLinear2M must render Tile-1 blue + Tile-0 100px ramp: 50={p_g1_50:?} 102={p_g1_102:?} 150={p_g1_150:?} 220={p_g1_220:?}"
     );
 
-    // G2. Sub256LinearQuarterPx: Tile 1 clamped to [256, 300] samples pixel center 256.10 (t=0.40 on 0..0.25px ramp,
+    // 2. Sub256LinearQuarterPx: Tile 1 clamped to [256, 300] samples pixel center 256.10 (t=0.40 on 0..0.25px ramp,
     //     0.60 tile-1 coverage + 0.40 tile-0 blue -> R~92..102, B~153..163, zero green seam), NOT crushed lut[0] (R~153, B~102)!
     let g2 = sc
         .node(snap.find_label("Sub256LinearQuarterPx").unwrap().id())
@@ -7289,7 +7298,7 @@ fn s03_r15_commit19_regressions() {
         "Sub256LinearQuarterPx must render true 0.25px red->blue ramp (R~92..102, B~153..163, zero green seam) at x=256, got {p_g2_seam:?}"
     );
 
-    // G3. SweepFan001Deg: crisp alternating red/blue stripes across K=66 sector boundary with zero green seams.
+    // 3. SweepFan001Deg: crisp alternating red/blue stripes across K=66 sector boundary with zero green seams.
     let g3 = sc
         .node(snap.find_label("SweepFan001Deg").unwrap().id())
         .unwrap()
@@ -7351,7 +7360,7 @@ fn s03_r15_commit19_regressions() {
         "MultiTileNonRep135 must cross 135deg smoothly without octant jump: a={p_g4b_a:?} m={p_g4b_m:?} b={p_g4b_b:?}"
     );
 
-    // G5. DenseSpaceSolid & DenseSpaceGrad: coverage-weighted collapse (~98.5% = 251 red / 126 purple), NOT SrcOver-depleted ~163 / ~81!
+    // 5. DenseSpaceSolid & DenseSpaceGrad: coverage-weighted collapse (~98.5% = 251 red / 126 purple), NOT SrcOver-depleted ~163 / ~81!
     let g5s = sc
         .node(snap.find_label("DenseSpaceSolid").unwrap().id())
         .unwrap()
@@ -7371,7 +7380,7 @@ fn s03_r15_commit19_regressions() {
         "DenseSpaceGrad must preserve exact area coverage (~126 red/blue, no SrcOver alpha loss), got {p_g5g:?}"
     );
 
-    // G6. FarEllipticalWings: center (x=200, y=92) is sub-Nyquist averaged purple while left wing (x=5..60, y=52)
+    // 6. FarEllipticalWings: center (x=200, y=92) is sub-Nyquist averaged purple while left wing (x=5..60, y=52)
     //     preserves crisp high-contrast alternating red & blue stripes (NOT collapsed to flat purple!).
     let g6 = sc
         .node(snap.find_label("FarEllipticalWings").unwrap().id())
@@ -7393,9 +7402,9 @@ fn s03_r15_commit19_regressions() {
         "FarEllipticalWings must keep sub-Nyquist purple center ({p_g6_mid:?}) AND crisp red/blue wing stripes (max_r={g6_wing_r} max_b={g6_wing_b})"
     );
 
-    // Scene 2: G7 text-decoration-thickness 0px vs 0.5px vs 1px, and G8 ::selection text-shadow & text-decoration.
+    // Scene 2: text-decoration-thickness 0px vs 0.5px vs 1px, and ::selection text-shadow & text-decoration.
     #[component]
-    fn C19TextScene() -> MountResult<MountPlan> {
+    fn PlaceholderOpacityTextScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 360px; height: 220px; background-color: #ffffff; display: flex; flex-direction: column; gap: 18px; padding: 12px">
                 <view style="display: flex; flex-direction: row; gap: 20px; background-color: #ffffff">
@@ -7430,7 +7439,7 @@ fn s03_r15_commit19_regressions() {
     }
 
     let mut app2 = Runtime::new();
-    app2.mount(|| view! { <C19TextScene /> })
+    app2.mount(|| view! { <PlaceholderOpacityTextScene /> })
         .expect("mount c19 text");
     app2.focus("SelShadowDec").expect("focus SelShadowDec");
     let sel_id = app2
@@ -7453,7 +7462,7 @@ fn s03_r15_commit19_regressions() {
     .expect("sc2");
     let px2 = render(&context, &sc2, format, 360, 220);
 
-    // G7. `text-decoration-thickness: 0px` paints zero red underline pixels; `0.5px` is strictly lighter than `1px`.
+    // 7. `text-decoration-thickness: 0px` paints zero red underline pixels; `0.5px` is strictly lighter than `1px`.
     let d0 = sc2.node(snap2.find_label("Dec0Px").unwrap().id()).unwrap();
     let d_half = sc2
         .node(snap2.find_label("DecHalfPx").unwrap().id())
@@ -7480,7 +7489,7 @@ fn s03_r15_commit19_regressions() {
         "text-decoration-thickness must paint 0px=white (g={g_zero}), 0.5px=antialiased pink (g={g_half}), 1px=solid red (g={g_one})"
     );
 
-    // G8. `::selection` paints blue underline at baseline+4 AND red text-shadow at baseline+14!
+    // 8. `::selection` paints blue underline at baseline+4 AND red text-shadow at baseline+14!
     let sel_el = sc2.node(sel_id).unwrap();
     let sel_r = sel_el.rect();
     let sel_base = sel_el.text()[0].baseline();
@@ -7509,14 +7518,14 @@ fn s03_r15_commit19_regressions() {
 }
 
 #[test]
-fn s03_r16_commit20_regressions() {
+fn s03_conic_unroll_radial_rings_and_current_color_regressions() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn C20Scene() -> MountResult<MountPlan> {
+    fn ConicUnrollAndRadialRingsScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 560px; height: 420px; background-color: #000000; display: flex; flex-direction: column; gap: 8px; padding: 8px">
                 <view style="position: relative; display: flex; flex-direction: row; gap: 8px; align-items: center">
@@ -7572,25 +7581,26 @@ fn s03_r16_commit20_regressions() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <C20Scene /> }).expect("mount c20");
-    let pre = app.presentation().expect("pre c20");
+    app.mount(|| view! { <ConicUnrollAndRadialRingsScene /> })
+        .expect("mount conic unroll");
+    let pre = app.presentation().expect("pre conic unroll");
     let dark_id = pre.find_label("TextDecCurrentColorDark").unwrap().id();
     let zero_id = pre.find_label("SelOverrideFromZeroThick").unwrap().id();
     let overlap_id = pre.find_label("SelOverlapLineHeight").unwrap().id();
     app.select_all_node(dark_id).expect("select dark");
     app.select_all_node(zero_id).expect("select zero");
     app.select_all_node(overlap_id).expect("select overlap");
-    let snap = app.presentation().expect("c20 snap");
+    let snap = app.presentation().expect("conic unroll snap");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
-    let mut cache = SceneCache::with_text_assets(assets).expect("cache c20");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache conic unroll");
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(560.0, 420.0, 1.0).expect("vp c20"),
+        Viewport::new(560.0, 420.0, 1.0).expect("vp conic unroll"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc c20");
+    .expect("sc conic unroll");
     let px = render(&context, &sc, format, 560, 420);
 
     // 1. SmoothRamp200k: multi-tile (`background-position: 20px 0; repeat`) forces `AdaptivePlan::LinearBands`:
@@ -7747,19 +7757,19 @@ fn s03_r16_commit20_regressions() {
 }
 
 #[test]
-fn s03_r17_commit21_regressions() {
+fn s03_balanced_lut_split_packed_radial_rings_and_composite_current_color_regressions() {
     let Some(context) = context() else {
         return;
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
-    fn C21Scene() -> MountResult<MountPlan> {
+    fn PackedRingsAndCompositeCcScene() -> MountResult<MountPlan> {
         css! {
-            .c21-ph::placeholder {
+            .ph-mix-cc::placeholder {
                 color: #ff0000;
             }
-            .c21-sel::selection {
+            .sel-mix-cc::selection {
                 color: #ff0000;
                 background-color: #000000;
             }
@@ -7780,7 +7790,7 @@ fn s03_r17_commit21_regressions() {
                         style="width: 200px; height: 200px; background-repeat: no-repeat; background-image: repeating-conic-gradient(from 0deg at 40% 300%, #ff0000 0deg, #0000ff 90deg, #00ff00 180deg)"
                     />
                     <view
-                        aria:label="RadRings20Cluster"
+                        aria:label="RadRings20Packed"
                         style="width: 100px; height: 100px; background-repeat: no-repeat; background-image: radial-gradient(circle 10000px at 50% 50%, #ff0000 0px, #ff0000 2px, #0000ff 2px, #0000ff 4px, #ff0000 4px, #ff0000 6px, #0000ff 6px, #0000ff 8px, #ff0000 8px, #ff0000 10px, #0000ff 10px, #0000ff 12px, #ff0000 12px, #ff0000 14px, #0000ff 14px, #0000ff 16px, #ff0000 16px, #ff0000 18px, #0000ff 18px, #0000ff 20px, #ff0000 20px, #ff0000 22px, #0000ff 22px, #0000ff 24px, #ff0000 24px, #ff0000 26px, #0000ff 26px, #0000ff 28px, #ff0000 28px, #ff0000 30px, #0000ff 30px, #0000ff 32px, #ff0000 32px, #ff0000 34px, #0000ff 34px, #0000ff 36px, #ff0000 36px, #ff0000 38px, #0000ff 38px, #0000ff 40px, #0000ff 10000px)"
                     />
                 </view>
@@ -7798,13 +7808,13 @@ fn s03_r17_commit21_regressions() {
                             aria:label="CompositeCcPlaceholder"
                             value=""
                             placeholder="AAAA"
-                            class="c21-ph"
+                            class="ph-mix-cc"
                             style="width: 140px; height: 42px; font-size: 18px; background-color: #000000; color: #0000ff; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff); text-underline-offset: 6px; text-decoration-thickness: 3px"
                         />
                         <text-input
                             aria:label="CompositeCcSelection"
                             value="AAAA"
-                            class="c21-sel"
+                            class="sel-mix-cc"
                             style="width: 140px; height: 42px; font-size: 18px; background-color: #000000; color: #0000ff; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff); text-underline-offset: 6px; text-decoration-thickness: 3px"
                         />
                     </view>
@@ -7814,25 +7824,26 @@ fn s03_r17_commit21_regressions() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <C21Scene /> }).expect("mount c21");
-    let pre = app.presentation().expect("pre c21");
+    app.mount(|| view! { <PackedRingsAndCompositeCcScene /> })
+        .expect("mount packed rings");
+    let pre = app.presentation().expect("pre packed rings");
     let ph_id = pre.find_label("CompositeCcPlaceholder").unwrap().id();
     let sel_id = pre.find_label("CompositeCcSelection").unwrap().id();
-    app.select_all_node(sel_id).expect("select c21");
-    let snap = app.presentation().expect("c21 snap");
+    app.select_all_node(sel_id).expect("select packed rings");
+    let snap = app.presentation().expect("packed rings snap");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
-    let mut cache = SceneCache::with_text_assets(assets).expect("cache c21");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache packed rings");
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(660.0, 480.0, 1.0).expect("vp c21"),
+        Viewport::new(660.0, 480.0, 1.0).expect("vp packed rings"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc c21");
+    .expect("sc packed rings");
     let px = render(&context, &sc, format, 660, 480);
 
-    // G1. ProjLin200k: repeating 60deg on `primary_tile` 3000x0.2px places 100px hard stop at x=115.4px
+    // 1. ProjLin200k: repeating 60deg on `primary_tile` 3000x0.2px places 100px hard stop at x=115.4px
     //     so x=100 is pure red & x=130 is pure blue (broken cull_rect shifted hard stop to x=92.4px -> blue at x=100!).
     let g1 = sc
         .node(snap.find_label("ProjLin200k").unwrap().id())
@@ -7845,7 +7856,7 @@ fn s03_r17_commit21_regressions() {
         "ProjLin200k must use primary_tile geometry (hard stop at x=115.4px, not cull_rect-shifted 92.4px): red100={g1_red:?} blue130={g1_blue:?}"
     );
 
-    // G2. FarRadialK1Curved: midline (38, 110) has r=1038 (< 1040 -> red) while top (38, 5) has r=1043.3 (> 1040 -> blue).
+    // 2. FarRadialK1Curved: midline (38, 110) has r=1038 (< 1040 -> red) while top (38, 5) has r=1043.3 (> 1040 -> blue).
     let g2 = sc
         .node(snap.find_label("FarRadialK1Curved").unwrap().id())
         .unwrap()
@@ -7857,7 +7868,7 @@ fn s03_r17_commit21_regressions() {
         "FarRadialK1Curved must curve hard stop at k0=1 (mid red, top blue): mid={g2_mid:?} top={g2_top:?}"
     );
 
-    // G3. RepConicWrap0Deg: integer-cycle repeating conic straddling 0deg ray (x=80) paints green left & red right!
+    // 3. RepConicWrap0Deg: integer-cycle repeating conic straddling 0deg ray (x=80) paints green left & red right!
     let g3 = sc
         .node(snap.find_label("RepConicWrap0Deg").unwrap().id())
         .unwrap()
@@ -7869,9 +7880,9 @@ fn s03_r17_commit21_regressions() {
         "RepConicWrap0Deg must unwrap across 0deg ray (left green, right red): left={g3_left:?} right={g3_right:?}"
     );
 
-    // G4. RadRings20Cluster: 20 alternating 2px bands in 0..0.4% keep crisp red/blue at bands 0, 1, 18, 19.
+    // 4. RadRings20Packed: 20 alternating 2px bands in 0..0.4% keep crisp red/blue at bands 0, 1, 18, 19.
     let g4 = sc
-        .node(snap.find_label("RadRings20Cluster").unwrap().id())
+        .node(snap.find_label("RadRings20Packed").unwrap().id())
         .unwrap()
         .rect();
     let g4_b0 = px.at((g4.x + 51.0) as u32, (g4.y + 50.0) as u32);
@@ -7887,10 +7898,10 @@ fn s03_r17_commit21_regressions() {
             && g4_b18[0] < 20
             && g4_b19[0] > 235
             && g4_b19[2] < 20,
-        "RadRings20Cluster must resolve all 20 clustered rings without depth-16 fallback: b0={g4_b0:?} b1={g4_b1:?} b18={g4_b18:?} b19={g4_b19:?}"
+        "RadRings20Packed must resolve all 20 clustered rings without depth-16 fallback: b0={g4_b0:?} b1={g4_b1:?} b18={g4_b18:?} b19={g4_b19:?}"
     );
 
-    // G5. ScaledConicWrap: `scale(20)` 10x10 conic keeps sharp red (< 44deg), purple (exact 45deg at pixel center (160.5, 39.5)), blue (> 46deg).
+    // 5. ScaledConicWrap: `scale(20)` 10x10 conic keeps sharp red (< 44deg), purple (exact 45deg at pixel center (160.5, 39.5)), blue (> 46deg).
     let g5 = sc
         .node(snap.find_label("ScaledConicWrap").unwrap().id())
         .unwrap()
@@ -7908,7 +7919,7 @@ fn s03_r17_commit21_regressions() {
         "ScaledConicWrap under scale(20) must preserve exact 44..46deg ramp: r={g5_r:?} m={g5_m:?} b={g5_b:?}"
     );
 
-    // G6. Composite `color-mix(in srgb, currentColor 50%, #ffffff)` on both `::placeholder` and `::selection`
+    // 6. Composite `color-mix(in srgb, currentColor 50%, #ffffff)` on both `::placeholder` and `::selection`
     //     re-evaluates against red pseudo foreground -> pink `[128, 128, 255, 255]` (BGRA), NOT light-blue `[255, 128, 128, 255]`!
     for (id, label) in [
         (ph_id, "CompositeCcPlaceholder"),
@@ -7938,7 +7949,7 @@ fn s03_r17_commit21_regressions() {
 }
 
 #[test]
-fn s03_r18_commit22_regressions() {
+fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() {
     use zenui::style::theme::Theme;
 
     let Some(context) = context() else {
@@ -7946,10 +7957,10 @@ fn s03_r18_commit22_regressions() {
     };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
-    // Scene 1: Light canvas testing G1 (A1 multi-run cutout), G2 (A2a vertical clip + large offset),
-    // G3 (A2b tight line-height partial vertical clip), G4 (A2c horizontal clip dashed phase), G6 (from-font vs auto).
+    // Scene 1: Light canvas testing multi-run cutout, vertical clip + large offset,
+    // tight line-height partial vertical clip, horizontal clip dashed phase, and from-font vs auto thickness.
     #[component]
-    fn C22LightScene() -> MountResult<MountPlan> {
+    fn AnisotropicRingLightScene() -> MountResult<MountPlan> {
         css! {
             .sel-none::selection {
                 text-decoration-line: none;
@@ -8035,9 +8046,9 @@ fn s03_r18_commit22_regressions() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <C22LightScene /> })
-        .expect("mount c22 light");
-    let pre = app.presentation().expect("pre c22 light");
+    app.mount(|| view! { <AnisotropicRingLightScene /> })
+        .expect("mount aniso light");
+    let pre = app.presentation().expect("pre aniso light");
     let mr_id = pre.find_label("MultiRunCutout").unwrap().id();
     let lo_id = pre.find_label("LargeOffsetInput").unwrap().id();
     let tlh_id = pre.find_label("TightLHInput").unwrap().id();
@@ -8049,21 +8060,21 @@ fn s03_r18_commit22_regressions() {
         .expect("sel line0 only");
     app.select_all_node(dr_id).expect("sel dr");
     app.select_all_node(ds_id).expect("sel ds");
-    let snap = app.presentation().expect("snap c22 light");
+    let snap = app.presentation().expect("snap aniso light");
 
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
-    let mut cache = SceneCache::with_text_assets(assets).expect("cache c22 light");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache aniso light");
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(560.0, 420.0, 1.0).expect("vp c22 light"),
+        Viewport::new(560.0, 420.0, 1.0).expect("vp aniso light"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc c22 light");
+    .expect("sc aniso light");
     let px = render(&context, &sc, format, 560, 420);
 
-    // G1. MultiRunCutout: bidi line produces >= 2 runs on the same baseline; `::selection { text-decoration-line: none }`
+    // 1. MultiRunCutout: bidi line produces >= 2 runs on the same baseline; `::selection { text-decoration-line: none }`
     //     cuts out the ENTIRE base red underline with ZERO red bleed!
     let mr_el = sc.node(mr_id).unwrap();
     assert!(
@@ -8083,7 +8094,7 @@ fn s03_r18_commit22_regressions() {
         }
     }
 
-    // G2. LargeOffsetInput: line box is above clip y0, underline at baseline+20 is inside clip ->
+    // 2. LargeOffsetInput: line box is above clip y0, underline at baseline+20 is inside clip ->
     //     base blue underline is cut out and `::selection` red underline paints cleanly!
     let lo_box = sc
         .node(snap.find_label("ClipLargeOffset").unwrap().id())
@@ -8107,7 +8118,7 @@ fn s03_r18_commit22_regressions() {
         "LargeOffsetInput must paint red ::selection underline and cut out blue base underline even when line box is above clip (red={found_lo_red}, blue={found_lo_blue})"
     );
 
-    // G3. TightLHInput: only line 0 ("AA") is selected; clipped line 0 must NOT misassign to line 1 ("BBBBBB"),
+    // 3. TightLHInput: only line 0 ("AA") is selected; clipped line 0 must NOT misassign to line 1 ("BBBBBB"),
     //     so line 1's underline stays blue (uncut) and has zero red ::selection underline on line 1's baseline!
     let tlh_el = sc.node(tlh_id).unwrap();
     let tlh_box = sc
@@ -8134,7 +8145,7 @@ fn s03_r18_commit22_regressions() {
         "TightLHInput clipped line 0 selection must not misassign onto unselected line 1 (line1_blue={found_line1_blue}, line1_red={found_line1_red})"
     );
 
-    // G4. DashRefBox vs DashShiftBox (`margin-left: -13px`): pixel-exact dash phase match in overlapping region!
+    // 4. DashRefBox vs DashShiftBox (`margin-left: -13px`): pixel-exact dash phase match in overlapping region!
     let dr_box = sc
         .node(snap.find_label("DashRefBox").unwrap().id())
         .unwrap()
@@ -8169,7 +8180,7 @@ fn s03_r18_commit22_regressions() {
         "dashed ::selection must show alternating dashes and gaps (red={red_hits}, white={white_hits})"
     );
 
-    // G6. ThickFromFont vs ThickAuto on Tuffy at 36px: from-font draws strictly fewer vertical red pixels than auto (2.88px)!
+    // 6. ThickFromFont vs ThickAuto on Tuffy at 36px: from-font draws strictly fewer vertical red pixels than auto (2.88px)!
     let ta_el = sc.node(snap.find_label("ThickAuto").unwrap().id()).unwrap();
     let tf_el = sc
         .node(snap.find_label("ThickFromFont").unwrap().id())
@@ -8192,9 +8203,9 @@ fn s03_r18_commit22_regressions() {
         "from-font (Tuffy ~0.88px) must render strictly thinner underline than auto (2.88px): auto_cov={auto_cov} ff_cov={ff_cov}"
     );
 
-    // Scene 2: G5 Dark-theme `currentColor` GPU pixels (undeclared `color` on `Theme::dark()`, black canvas).
+    // Scene 2: Dark-theme `currentColor` GPU pixels (undeclared `color` on `Theme::dark()`, black canvas).
     #[component]
-    fn C22DarkScene() -> MountResult<MountPlan> {
+    fn DarkCurrentColorScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 220px; height: 120px; background-color: #000000; padding: 12px">
                 <text
@@ -8209,18 +8220,18 @@ fn s03_r18_commit22_regressions() {
 
     let mut dark_app = Runtime::new();
     dark_app
-        .mount(|| view! { <C22DarkScene /> })
-        .expect("mount c22 dark");
-    let dark_snap = dark_app.presentation().expect("snap c22 dark");
+        .mount(|| view! { <DarkCurrentColorScene /> })
+        .expect("mount dark cc");
+    let dark_snap = dark_app.presentation().expect("snap dark cc");
     let dark_env = test_env().with_theme(Theme::dark());
     let dark_sc = Scene::build_cached(
         &dark_snap,
-        Viewport::new(220.0, 120.0, 1.0).expect("vp c22 dark"),
+        Viewport::new(220.0, 120.0, 1.0).expect("vp dark cc"),
         &dark_env,
         &InteractionPaths::default(),
         &mut cache,
     )
-    .expect("sc c22 dark");
+    .expect("sc dark cc");
     let dark_px = render(&context, &dark_sc, format, 220, 120);
 
     let db_el = dark_sc
@@ -8265,7 +8276,7 @@ fn s03_r18_commit22_regressions() {
 }
 
 #[test]
-fn s03_r19_commit23_regressions() {
+fn s03_selection_dotted_extent_and_high_contrast_current_color_regressions() {
     let Some(context) = context() else {
         return;
     };
@@ -8276,7 +8287,7 @@ fn s03_r19_commit23_regressions() {
     // 1. Non-vacuous GPU pixel verification of `::selection { text-decoration-thickness: from-font }` vs `auto`
     //    AND relative-color math `rgb(from currentColor calc(r * 0.5) g b)` on `::selection`!
     #[component]
-    fn C23SelGpuScene() -> MountResult<MountPlan> {
+    fn SelectionDottedGpuScene() -> MountResult<MountPlan> {
         css! {
             .sel-auto::selection {
                 background-color: transparent;
@@ -8324,8 +8335,8 @@ fn s03_r19_commit23_regressions() {
     }
 
     let mut rt = Runtime::new();
-    rt.mount(|| view! { <C23SelGpuScene /> })
-        .expect("mount c23 sel");
+    rt.mount(|| view! { <SelectionDottedGpuScene /> })
+        .expect("mount sel dotted");
     let s0 = rt.presentation().expect("s0");
     for label in ["SelThickAuto", "SelThickFromFont", "SelRelMath"] {
         let id = s0.find_label(label).unwrap().id();
@@ -8333,7 +8344,7 @@ fn s03_r19_commit23_regressions() {
     }
     let snap = rt.presentation().expect("snap");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
-    let mut cache = SceneCache::with_text_assets(assets).expect("cache c23");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache sel dotted");
     let sc = Scene::build_cached(
         &snap,
         Viewport::new(320.0, 260.0, 1.0).expect("vp"),
@@ -8385,7 +8396,7 @@ fn s03_r19_commit23_regressions() {
 
     // 2. `Appearance::Dark` + HighContrast Dark (`window_text = yellow`): border-color: currentColor renders yellow!
     #[component]
-    fn C23HcBox() -> MountResult<MountPlan> {
+    fn HighContrastCcBox() -> MountResult<MountPlan> {
         view! {
             <view style="width: 160px; height: 80px; background-color: #000000; padding: 12px">
                 <view aria:label="HcBorder" style="width: 120px; height: 40px; border: 4px solid currentColor" />
@@ -8394,7 +8405,9 @@ fn s03_r19_commit23_regressions() {
     }
     let mut hc_rt = Runtime::new();
     hc_rt.set_appearance(Appearance::Dark).expect("dark app");
-    hc_rt.mount(|| view! { <C23HcBox /> }).expect("mount hc");
+    hc_rt
+        .mount(|| view! { <HighContrastCcBox /> })
+        .expect("mount hc");
     let hc_snap = hc_rt.presentation().expect("hc snap");
     let hc_theme = Theme::high_contrast(zenui_render::HighContrastColors {
         window: [0, 0, 0, 255],
@@ -8425,5 +8438,184 @@ fn s03_r19_commit23_regressions() {
     assert!(
         p_hc[2] > 240 && p_hc[1] > 240 && p_hc[0] < 20,
         "Appearance::Dark + HighContrast border: currentColor must render yellow, got BGRA {p_hc:?}"
+    );
+}
+
+#[test]
+fn s03_compound_current_color_elongated_radial_and_legacy_pseudo_inherit() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+
+    #[component]
+    fn CompoundRadialAndLegacyScene() -> MountResult<MountPlan> {
+        css! {
+            .sel-blue-shadow::selection {
+                background-color: #ffffff;
+                color: #0000ff;
+            }
+            text::before {
+                content: "PPPP";
+                text-decoration-line: inherit;
+                text-decoration-color: #ff0000;
+                text-decoration-thickness: 4px;
+            }
+            .rad-40-circle {
+                width: 400px;
+                height: 400px;
+                background-image: radial-gradient(
+                    circle 200px at center,
+                    #ff0000 0% 2.5%, #0000ff 2.5% 5%, #ff0000 5% 7.5%, #0000ff 7.5% 10%,
+                    #ff0000 10% 12.5%, #0000ff 12.5% 15%, #ff0000 15% 17.5%, #0000ff 17.5% 20%,
+                    #ff0000 20% 22.5%, #0000ff 22.5% 25%, #ff0000 25% 27.5%, #0000ff 27.5% 30%,
+                    #ff0000 30% 32.5%, #0000ff 32.5% 35%, #ff0000 35% 37.5%, #0000ff 37.5% 40%,
+                    #ff0000 40% 42.5%, #0000ff 42.5% 45%, #ff0000 45% 47.5%, #0000ff 47.5% 50%,
+                    #ff0000 50% 52.5%, #0000ff 52.5% 55%, #ff0000 55% 57.5%, #0000ff 57.5% 60%,
+                    #ff0000 60% 62.5%, #0000ff 62.5% 65%, #ff0000 65% 67.5%, #0000ff 67.5% 70%,
+                    #ff0000 70% 72.5%, #0000ff 72.5% 75%, #ff0000 75% 77.5%, #0000ff 77.5% 80%,
+                    #ff0000 80% 82.5%, #0000ff 82.5% 85%, #ff0000 85% 87.5%, #0000ff 87.5% 90%,
+                    #ff0000 90% 92.5%, #0000ff 92.5% 95%, #ff0000 95% 97.5%, #0000ff 97.5% 100%
+                );
+            }
+            .rad-40-ellipse {
+                width: 400px;
+                height: 12px;
+                background-image: radial-gradient(
+                    200px 2px at center,
+                    #ff0000 0% 2.5%, #0000ff 2.5% 5%, #ff0000 5% 7.5%, #0000ff 7.5% 10%,
+                    #ff0000 10% 12.5%, #0000ff 12.5% 15%, #ff0000 15% 17.5%, #0000ff 17.5% 20%,
+                    #ff0000 20% 22.5%, #0000ff 22.5% 25%, #ff0000 25% 27.5%, #0000ff 27.5% 30%,
+                    #ff0000 30% 32.5%, #0000ff 32.5% 35%, #ff0000 35% 37.5%, #0000ff 37.5% 40%,
+                    #ff0000 40% 42.5%, #0000ff 42.5% 45%, #ff0000 45% 47.5%, #0000ff 47.5% 50%,
+                    #ff0000 50% 52.5%, #0000ff 52.5% 55%, #ff0000 55% 57.5%, #0000ff 57.5% 60%,
+                    #ff0000 60% 62.5%, #0000ff 62.5% 65%, #ff0000 65% 67.5%, #0000ff 67.5% 70%,
+                    #ff0000 70% 72.5%, #0000ff 72.5% 75%, #ff0000 75% 77.5%, #0000ff 77.5% 80%,
+                    #ff0000 80% 82.5%, #0000ff 82.5% 85%, #ff0000 85% 87.5%, #0000ff 87.5% 90%,
+                    #ff0000 90% 92.5%, #0000ff 92.5% 95%, #ff0000 95% 97.5%, #0000ff 97.5% 100%
+                );
+            }
+        }
+        let ul_cls = zenui::view::ClassList::from_vec(
+            parse_class_literal("underline").expect("legacy underline"),
+        );
+        view! {
+            <view style="display: flex; flex-direction: column; width: 440px; height: 620px; padding: 8px; gap: 8px; background-color: #ffffff">
+                <view style="display: flex; flex-direction: row; gap: 12px; color: #ff0000; text-shadow: 0px 14px 0px color-mix(in srgb, currentColor 50%, #ffffff); background-image: linear-gradient(90deg, currentColor 0% 50%, #0000ff 50% 100%)">
+                    <view aria:label="InheritGradChild" style="width: 100px; height: 28px; color: #00ff00; background-image: inherit" />
+                    <text-input
+                        aria:label="InheritShadowSel"
+                        class="sel-blue-shadow"
+                        value="MMMM"
+                        style="flex-grow: 0; width: 120px; height: 46px; font-size: 20px; color: #00ff00; background-color: #ffffff; border: 0px solid transparent; padding: 2px"
+                    />
+                </view>
+                <text
+                    aria:label="LegacyUlPseudo"
+                    class={ul_cls}
+                    style="font-size: 22px; color: #000000; background-color: #ffffff"
+                >"H"</text>
+                <view aria:label="Radial40Ellipse" class="rad-40-ellipse" />
+                <view aria:label="Radial40Circle" class="rad-40-circle" />
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <CompoundRadialAndLegacyScene /> })
+        .expect("mount compound radial legacy");
+    let pre = rt.presentation().expect("pre snap");
+    let sel_id = pre.find_label("InheritShadowSel").unwrap().id();
+    rt.select_all_node(sel_id).expect("select all shadow input");
+    let snap = rt.presentation().expect("snap");
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(440.0, 620.0, 1.0).expect("vp"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 440, 620);
+
+    // 1. 复合 `background-image: inherit` 子元素使用自身 `color: #00ff00`（左半纯绿，右半纯蓝）。
+    let grad_r = sc
+        .node(snap.find_label("InheritGradChild").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_left = px.at((grad_r.x + 20.0) as u32, (grad_r.y + 14.0) as u32);
+    let p_right = px.at((grad_r.x + 80.0) as u32, (grad_r.y + 14.0) as u32);
+    assert!(
+        p_left[1] > 235 && p_left[2] < 20 && p_left[0] < 20,
+        "inherited gradient left half must render child green, got BGRA {p_left:?}"
+    );
+    assert!(
+        p_right[0] > 235 && p_right[1] < 20 && p_right[2] < 20,
+        "inherited gradient right half must render blue, got BGRA {p_right:?}"
+    );
+
+    // 2. 选区 `::selection`（白底蓝字）继承父级 `text-shadow` 的 `color-mix(currentColor 50%, white)`，
+    //    渲染蓝白混合阴影（R/G ~ 128, B > 220）。
+    let sel_el = sc.node(sel_id).unwrap();
+    let sel_r = sel_el.rect();
+    let mut found_blue_shadow = false;
+    for y in ((sel_r.y + 18.0) as u32)..((sel_r.bottom() - 2.0) as u32) {
+        for x in ((sel_r.x + 2.0) as u32)..((sel_r.right() - 2.0) as u32) {
+            let p = px.at(x, y);
+            if p[0] > 215 && (95..=165).contains(&p[1]) && (95..=165).contains(&p[2]) {
+                found_blue_shadow = true;
+            }
+        }
+    }
+    assert!(
+        found_blue_shadow,
+        "selected text inheriting parent text-shadow must render blue-mixed shadow pixels"
+    );
+
+    // 3. 40 条红蓝交替环带在 400×400 圆与 400×12 狭长椭圆上均保留独立纯红与纯蓝像素，不坍缩为纯紫均色。
+    for label in ["Radial40Circle", "Radial40Ellipse"] {
+        let r = sc
+            .node(snap.find_label(label).unwrap().id())
+            .unwrap()
+            .rect();
+        let mid_y = (r.y + r.height * 0.5) as u32;
+        let mut red_hits = 0_u32;
+        let mut blue_hits = 0_u32;
+        for x in ((r.x + 2.0) as u32)..((r.right() - 2.0) as u32) {
+            let p = px.at(x, mid_y);
+            if p[2] > 200 && p[0] < 60 && p[1] < 60 {
+                red_hits += 1;
+            }
+            if p[0] > 200 && p[2] < 60 && p[1] < 60 {
+                blue_hits += 1;
+            }
+        }
+        assert!(
+            red_hits >= 40 && blue_hits >= 40,
+            "{label} must preserve alternating red & blue bands across major axis: red_hits={red_hits} blue_hits={blue_hits}"
+        );
+    }
+
+    // 4. 旧 `ClassList("underline")` 宿主搭配 `::before { text-decoration-line: inherit; text-decoration-color: #ff0000 }`：
+    //    在生成的 `"PPPP"` 伪元素下方渲染红色下划线像素。
+    let ul_host_id = snap.find_label("LegacyUlPseudo").unwrap().id();
+    let ul_before = sc
+        .pseudo_element(ul_host_id, zenui_render::PseudoSlot::Before)
+        .expect("LegacyUlPseudo ::before");
+    let br = ul_before.rect();
+    let mut red_ul_pixels = 0_u32;
+    for y in (br.y as u32)..((br.bottom() + 4.0).min(619.0) as u32) {
+        for x in (br.x as u32)..((br.right()).min(439.0) as u32) {
+            let p = px.at(x, y);
+            if p[2] > 200 && p[1] < 60 && p[0] < 60 {
+                red_ul_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        red_ul_pixels >= 30,
+        "legacy underline projected to ::before must paint red underline pixels under generated text, got {red_ul_pixels}"
     );
 }

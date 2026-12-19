@@ -917,13 +917,17 @@ impl ComputedStyle {
     /// 返回 `prop` 的计算值是否为直接符号 `currentColor`（不含 `color-mix()` 等复合表达式）。
     #[must_use]
     pub fn is_direct_current_color(&self, prop: StandardProperty) -> bool {
-        self.current_color_expr(prop) == Some("currentcolor")
+        self.current_color_template(prop).map_or_else(
+            || self.initial_current_color_mask.contains(prop),
+            CurrentColorTemplate::is_direct_current_color,
+        )
     }
 
     /// 返回 `prop` 的计算值是否包含符号 `currentColor` 引用（含省略阴影色与 `color-mix()`）。
     #[must_use]
     pub fn has_current_color_expr(&self, prop: StandardProperty) -> bool {
-        self.current_color_expr(prop).is_some()
+        self.current_color_template(prop).is_some()
+            || self.initial_current_color_mask.contains(prop)
     }
 }
 

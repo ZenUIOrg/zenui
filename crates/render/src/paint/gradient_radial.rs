@@ -738,14 +738,15 @@ pub(super) fn emit_radial_rings(
                         continue;
                     }
                     let min_r_phys = paint_scale.ellipse_min_radius_phys(rx, ry);
+                    let max_r_phys = paint_scale.ellipse_max_radius_phys(rx, ry);
                     let dr_sep = if min_r_phys.is_finite() && min_r_phys > 0.0 {
                         1.5 / min_r_phys
                     } else {
                         f64::INFINITY
                     };
                     let batches = cap_radial_ring_batches(
-                        rings, dr_sep, entries, repeating, vis, cx, cy, rx, ry, dom_lo, dom_hi, cs,
-                        hue,
+                        rings, dr_sep, max_r_phys, entries, repeating, vis, cx, cy, rx, ry, dom_lo,
+                        dom_hi, cs, hue,
                     );
                     max_rb = max_rb.max(batches.len());
                     group.push(TileRings {
@@ -870,12 +871,14 @@ fn materialize_batches(
         .collect()
 }
 
-/// 按物理间距 `dr_sep` 对同心环带分批，并在密集微环超出 [`MAX_RADIAL_RING_BATCHES`] 时
-/// 渐进合并相邻窄环为均色纯色环（保留宏观外环不变），确保单瓦片组混合层数严格有界。
+/// 按物理间距 `dr_sep` 对同心环带分批，并在密集环带超出 [`MAX_RADIAL_RING_BATCHES`] 时
+/// 渐进合并相邻窄环（扁长椭圆下若合并区间沿长轴仍为宏观跨度则重标定物化为径向渐变，保留长轴结构；
+/// 双轴均次像素或跨多周期重复时折算为精确 1D 均色），确保单瓦片组混合层数严格有界。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn cap_radial_ring_batches(
     mut rings: Vec<RadialRingLeaf>,
     dr_sep: f64,
+    max_r_phys: f64,
     entries: &[ResolvedEntry],
     repeating: bool,
     vis: KurboRect,
@@ -894,8 +897,8 @@ pub(super) fn cap_radial_ring_batches(
         return materialize_batches(rings, grouped);
     }
     if dr_sep.is_finite() && dr_sep > 0.0 {
-        let mut merge_dr = dr_sep * 0.125;
-        for _ in 0..4 {
+        let mut merge_dr = dr_sep / (MAX_RADIAL_RING_BATCHES as f64);
+        for _ in 0..6 {
             let mut merged: Vec<RadialRingLeaf> = Vec::with_capacity(rings.len());
             let mut iter = rings.into_iter().peekable();
             while let Some(first) = iter.next() {
@@ -915,13 +918,42 @@ pub(super) fn cap_radial_ring_batches(
                 if count == 1 {
                     merged.push(first);
                 } else {
-                    merged.push(RadialRingLeaf {
-                        r_lo,
-                        r_hi,
-                        paint: OverlayPaint::Solid(average_1d_interval(
+                    let merged_span_max_phys = (r_hi - r_lo) * max_r_phys;
+                    let paint = if !repeating
+                        && merged_span_max_phys.is_finite()
+                        && merged_span_max_phys > 1.5
+                    {
+                        match clamp_and_materialize_non_repeating(
+                            entries, r_lo, r_hi, cs, hue, 0.0, 0.0,
+                        ) {
+                            ClampedStops::Solid(c) => OverlayPaint::Solid(c),
+                            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
+                                if let Some((grad, xf)) = make_rescaled_radial(
+                                    cx,
+                                    cy,
+                                    rx,
+                                    ry,
+                                    lo.max(0.0),
+                                    hi,
+                                    stops,
+                                    Extend::Pad,
+                                    g_cs,
+                                    g_hue,
+                                ) {
+                                    OverlayPaint::Gradient(Box::new(grad), xf)
+                                } else {
+                                    OverlayPaint::Solid(average_1d_interval(
+                                        entries, false, r_lo, r_hi, cs, hue,
+                                    ))
+                                }
+                            }
+                        }
+                    } else {
+                        OverlayPaint::Solid(average_1d_interval(
                             entries, repeating, r_lo, r_hi, cs, hue,
-                        )),
-                    });
+                        ))
+                    };
+                    merged.push(RadialRingLeaf { r_lo, r_hi, paint });
                 }
             }
             rings = merged;

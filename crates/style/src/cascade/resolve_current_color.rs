@@ -8,7 +8,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{
     CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
     ListSeparator, Unit,
@@ -24,7 +23,7 @@ use super::color_eval::{
     parse_relative_color_kind, rel_space_spec, split_slash_alpha,
 };
 use super::color_spaces::{ExactColor, sanitize_bounded};
-use super::property::StandardProperty;
+use super::resolve_current_color_compound::CompiledCompoundTemplate;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{ColorRgba, ColorSchemePref, MathF64};
 
@@ -660,25 +659,29 @@ impl CompiledCurrentColorExpr {
     }
 }
 
-/// 内部保存的 `currentColor` 模板：单色属性保留预编译颜色 IR，复合属性（阴影/渐变/滚动条色）保留规范串。
+/// 内部保存的 `currentColor` 模板：单色属性保留预编译颜色 IR，复合属性（阴影/渐变/滤镜/滚动条色等）保留零解析类型化模板。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CurrentColorTemplate {
     CompiledColor(CompiledCurrentColorExpr),
-    CompoundExpr(Arc<str>),
+    Compound(Arc<CompiledCompoundTemplate>),
 }
 
 impl CurrentColorTemplate {
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::CompiledColor(expr) => expr.as_str(),
-            Self::CompoundExpr(s) => s.as_ref(),
+            Self::Compound(compound) => compound.as_str(),
         }
+    }
+
+    pub(crate) fn is_direct_current_color(&self) -> bool {
+        matches!(self, Self::CompiledColor(expr) if expr.is_direct_current_color())
     }
 
     pub(crate) fn into_compiled_color(self) -> Option<CompiledCurrentColorExpr> {
         match self {
             Self::CompiledColor(expr) => Some(expr),
-            Self::CompoundExpr(_) => None,
+            Self::Compound(_) => None,
         }
     }
 }
@@ -1135,51 +1138,6 @@ fn format_rel_channel_locking_lengths(v: &CssValue, calc: &CalcContext) -> Strin
         }
         other => serialize_css_value_raw(other),
     }
-}
-
-/// 为单个 `<color>` 表达式构造保留 `currentColor` 的继承模板；若不依赖 `currentColor` 则返回 `None`（零堆分配）。
-pub(crate) fn single_color_current_color_template(
-    val: &CssValue,
-    color_ctx: &ColorEvalCtx,
-) -> Option<String> {
-    if !css_value_contains_current_color(val) {
-        return None;
-    }
-    let collapsed = collapse_light_dark_ast(val, color_ctx)?;
-    if !css_value_contains_current_color(&collapsed) {
-        return None;
-    }
-    format_color_preserving_current_color(&collapsed, color_ctx)
-}
-
-/// 为 `scrollbar-color: <thumb> <track>` 构造保留 `currentColor` 的继承模板。
-pub(crate) fn scrollbar_color_template(
-    thumb_val: &CssValue,
-    track_val: &CssValue,
-    thumb_eval: EvaluatedColor,
-    track_eval: EvaluatedColor,
-    color_ctx: &ColorEvalCtx,
-) -> Option<String> {
-    let t1 = single_color_current_color_template(thumb_val, color_ctx);
-    let t2 = single_color_current_color_template(track_val, color_ctx);
-    if t1.is_none() && t2.is_none() {
-        return None;
-    }
-    Some(format!(
-        "{} {}",
-        t1.unwrap_or_else(|| thumb_eval.to_css_string()),
-        t2.unwrap_or_else(|| track_eval.to_css_string())
-    ))
-}
-
-/// 将继承链保存的符号 `currentColor` 复合属性模板重新解析为指定标准属性的 [`CssValue`]。
-pub(crate) fn reparse_property_value(prop: StandardProperty, expr: &str) -> Option<CssValue> {
-    let decl_text = format!("{}: {expr}", prop.css_name());
-    let parsed = parse_inline_style(&decl_text).ok()?;
-    let [decl] = parsed.as_slice() else {
-        return None;
-    };
-    Some(decl.value.clone())
 }
 
 fn compile_rel_channel(

@@ -8,24 +8,21 @@ use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited};
 use super::facts::{Environment, Facts};
 use super::property::StandardProperty;
-use super::resolve_apply::{apply_standard_longhand, write_single_color_property};
-use super::resolve_current_color::{CurrentColorTemplate, reparse_property_value};
+use super::resolve_apply::write_single_color_property;
+use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
     evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
 };
 use super::types::{ForcedColorAdjust, ForcedColorsPref};
 
-/// 按当前元素的 `color` 重新求值从父级继承的符号 `currentColor` 模板，并保持模板向后代继续传播。
+/// 按当前元素的 `color` 重新求值从父级继承的符号 `currentColor` 模板（全程零字符串解析），并保持模板向后代继续传播。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reapply_current_color_expr(
     prop: StandardProperty,
     expr: &CurrentColorTemplate,
     style: &mut ComputedStyle,
-    calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-    facts: &Facts,
-    inherited: &Inherited,
     env: &Environment,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
@@ -41,19 +38,15 @@ pub(crate) fn reapply_current_color_expr(
             }
             (Some(c), (!is_current).then(|| c.to_css_string()))
         }
-        CurrentColorTemplate::CompoundExpr(raw) => {
-            let Some(val) = reparse_property_value(prop, raw) else {
+        CurrentColorTemplate::Compound(compound) => {
+            let Some(css_opt) = compound.apply(prop, color_ctx.current_color, style, is_current)
+            else {
                 return false;
             };
-            let Ok(Some(outcome)) = apply_standard_longhand(
-                prop, &val, style, calc_ctx, color_ctx, facts, inherited, env,
-            ) else {
-                return false;
-            };
-            (outcome.color, (!is_current).then_some(outcome.css_text))
+            (None, css_opt)
         }
     };
-    if expr.as_str() == "currentcolor" {
+    if expr.is_direct_current_color() {
         current_color_props.insert(prop);
     } else {
         current_color_props.remove(&prop);
@@ -93,9 +86,9 @@ pub(crate) fn copy_property_from_parent(
     style: &mut ComputedStyle,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
-    calc_ctx: &CalcContext,
+    _calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-    facts: &Facts,
+    _facts: &Facts,
     env: &Environment,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
@@ -119,10 +112,7 @@ pub(crate) fn copy_property_from_parent(
                 prop,
                 expr,
                 style,
-                calc_ctx,
                 color_ctx,
-                facts,
-                inherited,
                 env,
                 exact_colors,
                 current_color_props,

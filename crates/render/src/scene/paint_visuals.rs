@@ -797,7 +797,7 @@ mod tests {
     use zenui::prelude::*;
 
     #[test]
-    fn c20_current_color_overrides_and_selection_shadow_inheritance() {
+    fn current_color_overrides_and_selection_shadow_inheritance() {
         #[component]
         fn CurrentColorScene() -> MountResult<MountPlan> {
             css! {
@@ -946,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn c21_composite_current_color_expr_preserved_on_text_decoration_caret_accent_and_icon() {
+    fn composite_current_color_expr_preserved_on_text_decoration_caret_accent_and_icon() {
         #[component]
         fn CompositeCcScene() -> MountResult<MountPlan> {
             css! {
@@ -1043,6 +1043,163 @@ mod tests {
                 .stroke
                 .resolve_with_current([0, 0, 255, 255], resolve_rgba),
             Some([128, 128, 255, 255])
+        );
+    }
+
+    #[test]
+    fn forced_colors_paint_visuals_and_legacy_projection_guard() {
+        use super::super::cascade_bridge_conv::project_legacy_winners_into_computed;
+        use zenui::style::parse_class_literal;
+        use zenui::view::ClassList;
+        use zenui_style::TextDecoration;
+        use zenui_style::cascade::{
+            CapabilityMatrix, ColorRgba, Environment, Facts, ForcedColorsPref, Inherited,
+            InlineDecl, NodeFacts, Resolve, ResolveInput, StyleSet, SystemColorPalette,
+            TextDecorationLineFlags, ThemeGeneration, WrittenProperties,
+        };
+
+        let env = Environment {
+            forced_colors: ForcedColorsPref::Active,
+            ..Environment::new()
+        };
+        let palette = SystemColorPalette::light();
+        let facts = Facts::standalone(NodeFacts::new("text").with_class("fc"));
+
+        // 1. `forced-colors: active` 下 `PaintVisuals` 对 `text-decoration-color` / `caret-color` /
+        //    `fill` / `stroke` 输出 `CanvasText` 字面色，而非陈旧作者 `color-mix`。
+        let decls = InlineDecl::parse_css(
+            "color: #ff0000; \
+             text-decoration-line: underline; \
+             text-decoration-color: color-mix(in srgb, currentColor 50%, #0000ff); \
+             caret-color: color-mix(in srgb, currentColor 50%, #0000ff); \
+             fill: color-mix(in srgb, currentColor 50%, #0000ff); \
+             stroke: color-mix(in srgb, currentColor 50%, #0000ff)",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("forced visuals inline decls");
+        let root_inherited = Inherited::root(&env);
+        let input = ResolveInput::new(
+            StyleSet::EMPTY,
+            &facts,
+            &root_inherited,
+            &env,
+            ThemeGeneration::new(0),
+        );
+        let out = Resolve::run_with_extra_inline(input, &decls).expect("resolve forced visuals");
+        let mut vis = PaintVisuals::default();
+        overlay_remaining_paint_visuals(&out, LegacyWinners::default(), &mut vis);
+
+        let expected = Color::Literal(palette.canvas_text.0);
+        assert_eq!(
+            vis.text_decoration_color,
+            DynamicColorOverride::Literal(expected)
+        );
+        assert_eq!(vis.caret_color, DynamicColorOverride::Literal(expected));
+        assert_eq!(vis.fill, IconPaint::Color(expected));
+        assert_eq!(vis.stroke, IconPaint::Color(expected));
+
+        // 2. `forced_auto == true` 时旧 `ClassList` 投影不得以未强制作者背景色覆盖强制 `Canvas`，
+        //    同时非颜色属性（如 `underline`）仍正常投影给伪元素 `inherit`。
+        let empty_in = ResolveInput::new(
+            StyleSet::EMPTY,
+            &facts,
+            &root_inherited,
+            &env,
+            ThemeGeneration::new(0),
+        );
+        let empty_out = Resolve::run_with_written(empty_in).expect("resolve forced empty");
+        let (mut primary, mut descendant) = empty_out.into_primary_and_descendant();
+        let mut legacy_winners = LegacyWinners::default();
+        legacy_winners.insert(Property::Background);
+        legacy_winners.insert(Property::TextDecoration);
+        let mut resolved = ResolvedStyle::initial();
+        resolved.background = Some(Color::Literal([255, 0, 0, 255]));
+        resolved.text.decoration = TextDecoration::Underline;
+        project_legacy_winners_into_computed(
+            WrittenProperties::EMPTY,
+            WrittenProperties::EMPTY,
+            legacy_winners,
+            true,
+            &Style::default(),
+            &resolved,
+            None,
+            &mut primary,
+            &mut descendant,
+        );
+        assert_ne!(
+            primary.paint.background_color,
+            ColorRgba([255, 0, 0, 255]),
+            "forced-colors auto must not overwrite forced Canvas background with legacy red"
+        );
+        assert_eq!(
+            primary.text.text_decoration_line,
+            TextDecorationLineFlags::UNDERLINE
+        );
+        assert_eq!(
+            descendant.text.text_decoration_line,
+            TextDecorationLineFlags::UNDERLINE
+        );
+
+        // 3. 逐角椭圆圆角同步：宿主旧 `rounded-lg` 与内联 `border-top-left-radius: 20px 10px` 共存时，
+        //    `::before` 继承左上角保留完整 `20px / 10px` 椭圆半径，右上角保持旧等圆角。
+        #[component]
+        fn MixedRadiusPseudoScene() -> MountResult<MountPlan> {
+            css! {
+                text::before {
+                    content: "P";
+                    border-top-left-radius: inherit;
+                    border-top-right-radius: inherit;
+                }
+            }
+            let partial_radius_cls =
+                ClassList::from_vec(parse_class_literal("rounded-lg").expect("rounded-lg"));
+            view! {
+                <text
+                    aria:label="MixedRadiusHost"
+                    class=partial_radius_cls
+                    style="border-top-left-radius: 20px 10px"
+                >"Mixed"</text>
+            }
+        }
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <MixedRadiusPseudoScene /> })
+            .expect("mount mixed radius");
+        let snap = rt.presentation().expect("snap");
+        let mut cache = SceneCache::new();
+        let sc = Scene::build_cached(
+            &snap,
+            Viewport::new(300.0, 120.0, 1.0).expect("vp"),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+        let mixed_id = snap.find_label("MixedRadiusHost").unwrap().id();
+        assert!(
+            sc.pseudo_element(mixed_id, crate::PseudoSlot::Before)
+                .is_some(),
+            "MixedRadiusHost ::before"
+        );
+        let before_pv = sc
+            .paint_elements()
+            .iter()
+            .find(|entry| {
+                entry.element.paint_key
+                    == crate::scene::PaintKey::Pseudo(mixed_id, crate::PseudoSlot::Before)
+            })
+            .and_then(|entry| entry.element.paint_visuals.as_deref())
+            .expect("MixedRadiusHost ::before paint visuals");
+        let rx = before_pv.corner_radii_x.expect("corner_radii_x");
+        let ry = before_pv.corner_radii_y.expect("corner_radii_y");
+        assert!(
+            (rx.top_left.resolve_px(100.0) - 20.0).abs() < 0.01
+                && (ry.top_left.resolve_px(100.0) - 10.0).abs() < 0.01,
+            "inline elliptical top-left radius must survive legacy rounded-lg projection on other corners: rx={rx:?} ry={ry:?}"
+        );
+        assert!(
+            (rx.top_right.resolve_px(100.0) - ry.top_right.resolve_px(100.0)).abs() < 0.01
+                && rx.top_right.resolve_px(100.0) > 1.0,
+            "legacy rounded-lg top-right corner must stay circular: rx={rx:?} ry={ry:?}"
         );
     }
 }

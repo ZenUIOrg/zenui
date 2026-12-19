@@ -1009,17 +1009,21 @@ pub(crate) fn apply_forced_colors(
         ];
         for (prop, field) in border_slots {
             let is_current_color = current_color_props.contains(&prop);
-            match exact_colors.get(&prop).copied() {
-                Some(eval) if !is_current_color && (eval.is_system() || has_saved_sys(prop)) => {}
-                _ => {
-                    *field = final_fg_rgba;
-                    cleared_overrides.push(prop);
-                    sys_updates.push((prop, Some(fg_sys)));
-                    exact_colors.insert(prop, final_fg_eval);
-                    if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                        tr.value = final_fg_eval.to_css_string();
-                    }
-                }
+            if !is_current_color
+                && (exact_colors
+                    .get(&prop)
+                    .copied()
+                    .is_some_and(EvaluatedColor::is_system)
+                    || has_saved_sys(prop))
+            {
+                continue;
+            }
+            *field = final_fg_rgba;
+            cleared_overrides.push(prop);
+            sys_updates.push((prop, Some(fg_sys)));
+            exact_colors.insert(prop, final_fg_eval);
+            if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                tr.value = final_fg_eval.to_css_string();
             }
         }
     }
@@ -1059,6 +1063,11 @@ pub(crate) fn apply_forced_colors(
     }
     for prop in cleared_overrides {
         style.clear_text_override(prop);
+        // 保留直接 `currentColor`（含 `InitialCurrentColorMask` 与显式 `fill: currentColor`），
+        // 仅清除已被强制配色取代的复合表达式（如 `color-mix` / 相对颜色），避免渲染层或后代继承复原被压制的作者色。
+        if !style.is_direct_current_color(prop) {
+            style.clear_current_color_expr(prop);
+        }
     }
     for (prop, sys_opt) in sys_updates {
         if let Some(sys) = sys_opt {

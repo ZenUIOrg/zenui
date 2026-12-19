@@ -65,6 +65,7 @@ mod resolve_apply_fx;
 mod resolve_apply_text_fx;
 mod resolve_attr;
 mod resolve_current_color;
+mod resolve_current_color_compound;
 mod resolve_custom;
 mod resolve_custom_commit;
 mod resolve_custom_defer;

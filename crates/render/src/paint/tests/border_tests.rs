@@ -359,7 +359,7 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
 }
 
 #[test]
-fn r11_closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
+fn closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
     // 1. Wide 33,554,432 x 107 1px dotted border (`dash_on=0.01, dash_period=2.01`),
     //    P = 67,109,074 -> phi_end ~ 0.010000007 == dash_on + ULP -> must merge into 3 runs with valid MoveTo!
     let dot_outer = KurboRect::new(0.0, 0.0, 33_554_432.0, 107.0);
@@ -454,7 +454,7 @@ fn r11_closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
 }
 
 #[test]
-fn r12_border_cubic_arc_acc_and_symmetric_period_trim() {
+fn border_cubic_arc_acc_and_symmetric_period_trim() {
     // 1. cubic_arc_acc clamps to kurbo::DASH_ACCURACY = 1e-6 on large curves (R=500px).
     let cb = CubicBez::new((0.0, 0.0), (0.0, 276.0), (224.0, 500.0), (500.0, 500.0));
     assert!(

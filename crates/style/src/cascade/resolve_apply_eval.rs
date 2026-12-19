@@ -20,6 +20,10 @@ pub(crate) use super::resolve_apply_bg::{
     eval_background_attachment_list, eval_background_image, eval_background_repeat_list,
     eval_blend_mode_list, eval_font_style, eval_object_position_value, eval_single_image_fn,
 };
+use super::resolve_current_color::CurrentColorTemplate;
+use super::resolve_current_color_compound::{
+    CompiledCompoundKind, CompiledCompoundTemplate, CompiledContentItem,
+};
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_1_or_2;
@@ -978,7 +982,11 @@ pub(crate) fn eval_content_value(
     value: &CssValue,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(String, super::computed::ContentVal, Option<String>)> {
+) -> Option<(
+    String,
+    super::computed::ContentVal,
+    Option<CurrentColorTemplate>,
+)> {
     use super::computed::ContentVal;
     if let CssValue::Ident(s) = value {
         let lower = s.to_ascii_lowercase();
@@ -1034,18 +1042,20 @@ pub(crate) fn eval_content_value(
         }
         Some(Arc::from(combined))
     };
-    let format_content_seq = |seq: &[CssValue], is_alt: bool| -> Option<(String, Option<String>)> {
+    let format_content_seq = |seq: &[CssValue],
+                              is_alt: bool|
+     -> Option<(String, Option<Box<[CompiledContentItem]>>)> {
         if !is_alt && let Some(combined) = extract_plain_text(seq) {
             return Some((escape_css_string_literal(&combined), None));
         }
         let mut parts = Vec::with_capacity(seq.len());
-        let mut tmpl_parts = Vec::with_capacity(seq.len());
+        let mut tmpl_items = Vec::with_capacity(seq.len());
         let mut has_cc = false;
         for item in seq {
             match item {
                 CssValue::String(s) => {
                     let lit = escape_css_string_literal(s);
-                    tmpl_parts.push(lit.clone());
+                    tmpl_items.push(CompiledContentItem::Static(lit.clone().into_boxed_str()));
                     parts.push(lit);
                 }
                 CssValue::Ident(s)
@@ -1056,7 +1066,7 @@ pub(crate) fn eval_content_value(
                         ) =>
                 {
                     let lower = s.to_ascii_lowercase();
-                    tmpl_parts.push(lower.clone());
+                    tmpl_items.push(CompiledContentItem::Static(lower.clone().into_boxed_str()));
                     parts.push(lower);
                 }
                 CssValue::Function { name, args }
@@ -1066,16 +1076,16 @@ pub(crate) fn eval_content_value(
                         return None;
                     }
                     let raw = format_counter_fn(name, args);
-                    tmpl_parts.push(raw.clone());
+                    tmpl_items.push(CompiledContentItem::Static(raw.clone().into_boxed_str()));
                     parts.push(raw);
                 }
                 CssValue::Function { .. } if !is_alt => {
                     let (img, img_tmpl) = eval_single_image_fn(item, calc_ctx, color_ctx)?;
                     if let Some(t) = img_tmpl {
                         has_cc = true;
-                        tmpl_parts.push(t);
+                        tmpl_items.push(CompiledContentItem::Image(t));
                     } else {
-                        tmpl_parts.push(img.clone());
+                        tmpl_items.push(CompiledContentItem::Static(img.clone().into_boxed_str()));
                     }
                     parts.push(img);
                 }
@@ -1085,16 +1095,34 @@ pub(crate) fn eval_content_value(
         if parts.is_empty() {
             return None;
         }
-        Some((parts.join(" "), has_cc.then(|| tmpl_parts.join(" "))))
+        Some((
+            parts.join(" "),
+            has_cc.then(|| tmpl_items.into_boxed_slice()),
+        ))
     };
     let (main_txt, main_tmpl) = format_content_seq(main_items, false)?;
     let typed = extract_plain_text(main_items).map_or(ContentVal::Normal, ContentVal::Text);
     if let Some(alt_seq) = alt_items {
         let (alt_txt, _) = format_content_seq(alt_seq, true)?;
-        let tmpl = main_tmpl.map(|m| format!("{m} / {alt_txt}"));
+        let tmpl = main_tmpl.map(|items| {
+            CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
+                CompiledCompoundKind::Content {
+                    items,
+                    alt_suffix: Some(alt_txt.clone().into_boxed_str()),
+                },
+            ))
+        });
         Some((format!("{main_txt} / {alt_txt}"), typed, tmpl))
     } else {
-        Some((main_txt, typed, main_tmpl))
+        let tmpl = main_tmpl.map(|items| {
+            CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
+                CompiledCompoundKind::Content {
+                    items,
+                    alt_suffix: None,
+                },
+            ))
+        });
+        Some((main_txt, typed, tmpl))
     }
 }
 

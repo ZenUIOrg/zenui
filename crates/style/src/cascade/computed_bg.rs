@@ -20,6 +20,10 @@ use super::color_eval::{ColorEvalCtx, EvalColorSpace, EvaluatedColor, eval_css_c
 use super::computed_enums::{BackgroundBoxVal, BackgroundRepeatVal};
 use super::computed_typed::{ObjectPositionVal, eval_typed_lp};
 use super::resolve_apply_bg::parse_background_box_layer;
+use super::resolve_current_color::CurrentColorTemplate;
+use super::resolve_current_color_compound::{
+    CompiledCompoundKind, CompiledCompoundTemplate, CompiledTypedBgLayer,
+};
 use super::shorthand_bg_font::normalize_position_strict;
 use super::types::{
     ColorRgba, FixedDeg, FixedPercent, FixedPx, LengthPercentage, LengthPercentageOrAuto,
@@ -710,9 +714,9 @@ fn eval_single_gradient_layer(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<BackgroundImageLayer> {
+) -> Option<(BackgroundImageLayer, Option<GradientColorInterpolation>)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return Some(BackgroundImageLayer::None);
+        return Some((BackgroundImageLayer::None, None));
     }
     let CssValue::Function { name, args } = value else {
         return None;
@@ -807,12 +811,15 @@ fn eval_single_gradient_layer(
                 }
                 _ => return None,
             };
-            Some(BackgroundImageLayer::LinearGradient {
-                repeating,
-                direction,
-                interpolation,
-                stops,
-            })
+            Some((
+                BackgroundImageLayer::LinearGradient {
+                    repeating,
+                    direction,
+                    interpolation,
+                    stops,
+                },
+                parsed_interp,
+            ))
         }
         1 => {
             let at_idx = geom
@@ -859,14 +866,17 @@ fn eval_single_gradient_layer(
                 [rx, ry] => (RadialShape::Ellipse, RadialSize::EllipseRadii(*rx, *ry)),
                 _ => return None,
             };
-            Some(BackgroundImageLayer::RadialGradient {
-                repeating,
-                shape,
-                size,
-                center,
-                interpolation,
-                stops,
-            })
+            Some((
+                BackgroundImageLayer::RadialGradient {
+                    repeating,
+                    shape,
+                    size,
+                    center,
+                    interpolation,
+                    stops,
+                },
+                parsed_interp,
+            ))
         }
         _ => {
             let at_idx = geom
@@ -894,23 +904,29 @@ fn eval_single_gradient_layer(
                 }
                 _ => return None,
             };
-            Some(BackgroundImageLayer::ConicGradient {
-                repeating,
-                from_angle,
-                center,
-                interpolation,
-                stops,
-            })
+            Some((
+                BackgroundImageLayer::ConicGradient {
+                    repeating,
+                    from_angle,
+                    center,
+                    interpolation,
+                    stops,
+                },
+                parsed_interp,
+            ))
         }
     }
 }
 
-/// 从 `background-image` AST 直接求值类型化图层列表（含 `url()`/`image-set()` 等非渐变源时返回 `None`）。
+pub(crate) type TypedBgImagesWithTemplate =
+    (Arc<[BackgroundImageLayer]>, Box<[CompiledTypedBgLayer]>);
+
+/// 从 `background-image` AST 直接求值类型化图层列表及各层显式插值空间（含非渐变源时返回 `None`）。
 pub(crate) fn eval_background_images_typed(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<Arc<[BackgroundImageLayer]>> {
+) -> Option<TypedBgImagesWithTemplate> {
     let layers: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Comma,
@@ -922,15 +938,20 @@ pub(crate) fn eval_background_images_typed(
         return None;
     }
     let mut out = Vec::with_capacity(layers.len());
+    let mut tpl = Vec::with_capacity(layers.len());
     let mut any_gradient = false;
     for layer in layers {
-        let typed = eval_single_gradient_layer(layer, ctx, color_ctx)?;
+        let (typed, explicit_interp) = eval_single_gradient_layer(layer, ctx, color_ctx)?;
         if !matches!(typed, BackgroundImageLayer::None) {
             any_gradient = true;
         }
+        tpl.push(CompiledTypedBgLayer {
+            base: typed.clone(),
+            explicit_interp,
+        });
         out.push(typed);
     }
-    (any_gradient || out.len() > 1).then(|| Arc::from(out))
+    (any_gradient || out.len() > 1).then(|| (Arc::from(out), tpl.into_boxed_slice()))
 }
 
 /// 从 `background-size` AST 直接求值类型化图层尺寸列表（单层 `auto auto` 折叠为 `None`）。
@@ -1185,7 +1206,7 @@ pub(crate) fn apply_background_layer_prop(
     style: &mut super::computed::ComputedStyle,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-    current_color_template: &mut Option<String>,
+    current_color_template: &mut Option<CurrentColorTemplate>,
 ) -> Option<String> {
     use super::property::StandardProperty as P;
     use super::resolve_apply_bg::{
@@ -1194,9 +1215,20 @@ pub(crate) fn apply_background_layer_prop(
     };
     match prop {
         P::BackgroundImage => {
-            let (img, txt, tmpl) = eval_background_image(value, calc_ctx, color_ctx)?;
-            let typed = eval_background_images_typed(value, calc_ctx, color_ctx);
-            *current_color_template = tmpl;
+            let (img, txt, tmpl_layers) = eval_background_image(value, calc_ctx, color_ctx)?;
+            let typed_pair = eval_background_images_typed(value, calc_ctx, color_ctx);
+            let (typed, typed_tpl) = match typed_pair {
+                Some((layers, tpl)) => (Some(layers), Some(tpl)),
+                None => (None, None),
+            };
+            *current_color_template = tmpl_layers.map(|layers| {
+                CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
+                    CompiledCompoundKind::BackgroundImage {
+                        layers,
+                        typed_layers: typed_tpl,
+                    },
+                ))
+            });
             style.paint.background_image = img;
             style.paint.set_bg_layer(typed, |b, v| b.images = v);
             Some(txt)

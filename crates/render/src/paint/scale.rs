@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn c19_radial_max_period_phys_exact_extremes() {
+    fn radial_max_period_phys_exact_extremes() {
         // 1. Corner-dominated elliptical wing: center period is 0.45px, top wing corner is ~4.8px.
         let rect = KurboRect::new(0.0, 0.0, 400.0, 20_000.0);
         let max_wing =

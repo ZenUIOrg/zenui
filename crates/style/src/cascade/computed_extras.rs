@@ -326,6 +326,37 @@ impl ComputedStyle {
         self.written_inherited.0 = CompactInheritedWritten::from_written(written);
     }
 
+    /// 清除指定物理属性上的 `currentColor` 模板、默认 `currentColor` 掩码、系统色标记与 CSSOM 文本覆写。
+    ///
+    /// 供宿主机将胜出的旧 `StyleList` 实色投影回 [`ComputedStyle`] 时调用，确保伪元素或子元素
+    /// 显式 `inherit` 读到旧通道的最终实色，而非陈旧的 `InitialCurrentColorMask` 或落败组件层表达式。
+    pub fn clear_legacy_projected_color_slot(&mut self, prop: StandardProperty) {
+        self.clear_current_color_expr(prop);
+        self.clear_text_override(prop);
+        self.clear_system_color_prop(prop);
+    }
+
+    /// 将指定圆角槽位的垂直椭圆半径同步为水平圆角（当旧 `StyleList` 等圆角在该角胜出时
+    /// 消除残留级联垂直半径，同时保留其他由更高优先级内联声明控制的椭圆角）。
+    pub fn sync_border_radius_y_corner(
+        &mut self,
+        prop: StandardProperty,
+        val: super::types::LengthPercentage,
+    ) {
+        if let Some(ref mut ry) = self.paint.border_radius_y {
+            match prop {
+                StandardProperty::BorderTopLeftRadius => ry.top_left = val,
+                StandardProperty::BorderTopRightRadius => ry.top_right = val,
+                StandardProperty::BorderBottomRightRadius => ry.bottom_right = val,
+                StandardProperty::BorderBottomLeftRadius => ry.bottom_left = val,
+                _ => return,
+            }
+            if **ry == self.paint.border_radius {
+                self.paint.border_radius_y = None;
+            }
+        }
+    }
+
     pub(crate) fn collapse_default_cssom(&mut self) {
         if self.cssom.as_deref().is_some_and(CssomExtras::is_default) {
             self.cssom = None;

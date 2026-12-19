@@ -41,7 +41,7 @@ use super::cascade_bridge_conv::{
     grid_line_names_to_taffy, grid_line_to_taffy, grid_track_size_to_taffy,
     justify_content_to_taffy, justify_items_to_taffy, justify_self_to_taffy,
     legacy_property_superseded_by_cascade, lp_to_taffy, lpa_to_taffy, overflow_to_zenui,
-    size_to_lpa, size_to_taffy, try_pack_legacy_transform,
+    project_legacy_winners_into_computed, size_to_lpa, size_to_taffy, try_pack_legacy_transform,
 };
 
 use super::cascade_tree::RetainedCascadeTree;
@@ -147,7 +147,13 @@ pub(super) fn apply_cascade_overlay(
     let mut paint_visuals = None;
     let mut order = 0;
     let parent_dir = parent_computed.map_or(cascade_env.direction, |p| p.props.direction);
-    if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
+    let will_overlay = !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty();
+    // 叠加级联前保留未受污染的旧 `ClassList` 求值结果（例如非均匀圆角或复合变换在
+    // `overlay_computed_style` 中会清零 `resolved.radius` / `resolved.transform`，
+    // 投影回 `ComputedStyle` 时必须读取叠加前各胜出槽位的原始旧值）。
+    let legacy_snapshot = (will_overlay && !legacy_winners.is_empty())
+        .then(|| (style.clone(), *resolved, *declared_cursor));
+    if will_overlay {
         let (tr, pv, ord) = overlay_computed_style(
             &out,
             parent_dir,
@@ -164,9 +170,29 @@ pub(super) fn apply_cascade_overlay(
         order = ord;
     }
     let written = out.written;
+    let written_utilities_or_above = out.written_utilities_or_above;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
     let read_parent_non_inherited = out.read_parent_non_inherited;
-    let (primary, descendant) = out.into_primary_and_descendant();
+    let forced_auto = cascade_env.forced_colors == zenui_style::cascade::ForcedColorsPref::Active
+        && out.style.props.forced_color_adjust == zenui_style::cascade::ForcedColorAdjust::Auto;
+    let (mut primary, mut descendant) = out.into_primary_and_descendant();
+    if !legacy_winners.is_empty() {
+        let (leg_style, leg_resolved, leg_cursor) = match legacy_snapshot.as_ref() {
+            Some((s, r, c)) => (s, r, *c),
+            None => (&*style, &*resolved, *declared_cursor),
+        };
+        project_legacy_winners_into_computed(
+            written_utilities_or_above,
+            reverted_utilities_or_above,
+            legacy_winners,
+            forced_auto,
+            leg_style,
+            leg_resolved,
+            leg_cursor,
+            &mut primary,
+            &mut descendant,
+        );
+    }
     Ok(Some(CascadeOverlayResult {
         primary,
         descendant,

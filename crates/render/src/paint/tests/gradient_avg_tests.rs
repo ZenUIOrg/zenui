@@ -588,7 +588,7 @@ fn far_center_tiny_tiles_polar_longer_and_missing_hints_average_accurately() {
 }
 
 #[test]
-fn r11_conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
+fn conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
     let red = srgb(1.0, 0.0, 0.0);
     let blue = srgb(0.0, 0.0, 1.0);
     let rb = vec![
@@ -604,7 +604,7 @@ fn r11_conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
         },
     ];
 
-    // 1. Cluster E1 Case A: far-center tiny conic straddling 0deg/360deg seam (50/50 purple, NOT red).
+    // 1. Far-center tiny conic straddling 0deg/360deg seam averages 50/50 purple (NOT red).
     let avg_a = average_conic_tile_2d(
         &rb,
         false,
@@ -617,11 +617,11 @@ fn r11_conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
     );
     assert!(
         (avg_a.components[0] - 0.5).abs() < 0.02 && (avg_a.components[2] - 0.5).abs() < 0.02,
-        "far conic seam Case A must be 50/50 purple, got {:?}",
+        "far conic symmetric seam split must be 50/50 purple, got {:?}",
         avg_a.components
     );
 
-    // 2. Cluster E1 Case B: asymmetric seam split (20% blue / 80% red, u_min=-9.486e-13, u_max=+3.79e-12).
+    // 2. Asymmetric seam split (20% blue / 80% red, u_min=-9.486e-13, u_max=+3.79e-12).
     let avg_b = average_conic_tile_2d(
         &rb,
         false,
@@ -634,11 +634,11 @@ fn r11_conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
     );
     assert!(
         (avg_b.components[0] - 0.8).abs() < 0.02 && (avg_b.components[2] - 0.2).abs() < 0.02,
-        "far conic seam Case B must be 80% red / 20% blue, got {:?}",
+        "far conic asymmetric seam split must be 80% red / 20% blue, got {:?}",
         avg_b.components
     );
 
-    // 3. Cluster E1 Ultra-far ULP seam split (`average_conic_unwrapped_range` with -5e-17..+5e-17).
+    // 3. Ultra-far ULP seam split (`average_conic_unwrapped_range` with -5e-17..+5e-17).
     let avg_ultra = average_conic_unwrapped_range(
         &rb,
         false,
@@ -654,7 +654,7 @@ fn r11_conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
         avg_ultra.components
     );
 
-    // 4. Cluster E1 sibling: `average_conic_segment_1d` with dt_turn ~ 4e-13 crossing seam.
+    // 4. `average_conic_segment_1d` with dt_turn ~ 4e-13 crossing seam.
     let seg_avg = average_conic_segment_1d(
         &rb,
         false,
@@ -672,7 +672,7 @@ fn r11_conic_far_seam_wrapping_and_radial_missing_outer_pad_average() {
         seg_avg.components
     );
 
-    // 5. Cluster A: `average_radial_tile_2d` carries forward missing red on exterior pad (solid red, NOT dark).
+    // 5. `average_radial_tile_2d` carries forward missing red on exterior pad (solid red, NOT dark).
     let missing_r = DynamicColor {
         cs: ColorSpaceTag::Srgb,
         flags: Flags::from_missing(Missing::single(0)),

@@ -80,7 +80,7 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
     assert_eq!(tiny_tiles.spans.len(), 5);
     assert!(!tiny_tiles.truncated && tiny_tiles.seamless);
 
-    // Cluster C1: `anchor_tile_repeat_xf` translates huge negative origin into O(1) distance from cull_center.
+    // `anchor_tile_repeat_xf` translates huge negative origin into O(1) distance from cull_center.
     let anchored_id = anchor_tile_repeat_xf(Affine::IDENTITY, -33_554_432.0, 10.0, 400.0, true);
     let mapped = anchored_id.inverse() * vello_gpu::kurbo::Point::new(400.0, 0.0);
     assert!(
@@ -96,7 +96,7 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
         "rescaled tile_repeat_gradient must land in [0, 1] at cull center, got {local_u}"
     );
 
-    // Cluster F4: `tile_positions` avoids i64 saturation on 1e20+ ratios for both Space and Repeat.
+    // `tile_positions` avoids i64 saturation on 1e20+ ratios for both Space and Repeat.
     let space_huge = tile_positions(
         0.0,
         1e-30,
@@ -134,7 +134,7 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
 }
 
 #[test]
-fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
+fn emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
     use super::super::gradient_subdiv::AdaptivePlan;
     use zenui_style::cascade::{
         ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
@@ -229,7 +229,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
 }
 
 #[test]
-fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
+fn far_radial_tangential_splits_and_conic_seam_leaves() {
     use super::super::gradient_subdiv::AdaptivePlan;
     use zenui_style::cascade::{
         ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
@@ -403,7 +403,7 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
 }
 
 #[test]
-fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
+fn cost_budget_fan_wide_seam_and_skew_subdiv() {
     use super::super::gradient_subdiv::AdaptivePlan;
     use zenui_style::cascade::{
         ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
@@ -592,7 +592,7 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
 }
 
 #[test]
-fn c19_linear_bands_emission_and_solid_space_collapse() {
+fn linear_bands_emission_and_solid_space_collapse() {
     use super::super::gradient_subdiv::AdaptivePlan;
     use zenui_style::cascade::{
         ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
@@ -767,7 +767,7 @@ fn c19_linear_bands_emission_and_solid_space_collapse() {
 }
 
 #[test]
-fn c20_singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
+fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
     use std::sync::Arc;
 
     use super::super::gradient_overlay::collect_centered_non_repeating_conic_wedges;
@@ -1072,7 +1072,7 @@ fn c20_singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
 }
 
 #[test]
-fn c21_projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
+fn projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
     use super::super::gradient_build::{BuiltGradient, LinearAxis, build_gradient_paint};
     use super::super::gradient_radial::{collect_far_radial_leaves, collect_radial_ring_leaves};
     use super::super::gradient_stops::{materialize_stops_for_range, resolve_author_entries};
@@ -1098,7 +1098,7 @@ fn c21_projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
     };
     let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
 
-    // 1. F1: `ProjectedLinear1D` (repeating `60deg` on `3000x0.2px` AND multi-tile non-repeating `45deg` on `200_000x0.2px`)
+    // 1. `ProjectedLinear1D` (repeating `60deg` on `3000x0.2px` AND multi-tile non-repeating `45deg` on `200_000x0.2px`)
     //    must route to `ProjectedLinear1D(Horizontal)` and emit leaves using `primary_tile` (NOT collapsed `200x100`!).
     let cull = KurboRect::new(0.0, 0.0, 200.0, 100.0);
     let rep_proj = BackgroundImageLayer::LinearGradient {
@@ -1181,7 +1181,7 @@ fn c21_projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
         );
     }
 
-    // 2. F2 + S2a: `collect_far_radial_leaves` at `k0 = 50` with repeating hard stop & negative-stop entries
+    // 2. `collect_far_radial_leaves` at `k0 = 50` with repeating hard stop & negative-stop entries
     //    must pass period-local bounds to `far_radial_sagitta_ok` and subdivide curved hard stops (`leaves.len() > 1`).
     let far_hard_stops = [
         px_stop([255, 0, 0, 255], 0.0),
@@ -1221,7 +1221,7 @@ fn c21_projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
         far_hard_leaves.len()
     );
 
-    // S2a: Negative-stop repeating radial (`-20px .. 80px`, `first_t = -0.2`) at `k0 = 50` (`FarRadial`)
+    // Negative-stop repeating radial (`-20px .. 80px`, `first_t = -0.2`) at `k0 = 50` (`FarRadial`)
     //      and `k = 1` (`RadialRings`) must never clamp `lo` to `0.0` or collapse.
     let neg_rep_stops = [
         px_stop([255, 0, 0, 255], -20.0),
@@ -1288,7 +1288,7 @@ fn c21_projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
         "negative-stop RadialRings must keep strictly positive non-empty radii"
     );
 
-    // 3. F3: Integer-cycle repeating conic (`span = 0.5`, `has_seam_disc == false`) straddling `from_deg = 0deg`
+    // 3. Integer-cycle repeating conic (`span = 0.5`, `has_seam_disc == false`) straddling `from_deg = 0deg`
     //    must keep unwrapped `[u_min, u_max]` across `1.0` so pixels clockwise of `0deg` render red (NOT clamped green!).
     let wrap_stops = [
         deg_stop([255, 0, 0, 255], 0.0),

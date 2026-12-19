@@ -523,7 +523,7 @@ fn s03_transform_transitions_decoration_bounds_and_negative_outline_bounds() {
 }
 
 #[test]
-fn s03_r2_transform_box_finite_chain_offscreen_ink_wavy_bounds_and_pseudo_text_isolation() {
+fn s03_transform_box_finite_chain_offscreen_ink_wavy_bounds_and_pseudo_text_isolation() {
     use zenui::style::{BorderStyle, TextAlign, TextDecoration, TextOverflow, parse_class_literal};
 
     #[component]
@@ -545,7 +545,7 @@ fn s03_r2_transform_box_finite_chain_offscreen_ink_wavy_bounds_and_pseudo_text_i
     }
 
     #[component]
-    fn R2SceneApp() -> MountResult<MountPlan> {
+    fn TransformAndPseudoScene() -> MountResult<MountPlan> {
         let legacy_rounded =
             zenui::view::ClassList::from_vec(parse_class_literal("rounded-lg").expect("rounded"));
         css! {
@@ -613,7 +613,8 @@ fn s03_r2_transform_box_finite_chain_offscreen_ink_wavy_bounds_and_pseudo_text_i
     }
 
     let mut rt = Runtime::new();
-    rt.mount(|| view! { <R2SceneApp /> }).expect("mount");
+    rt.mount(|| view! { <TransformAndPseudoScene /> })
+        .expect("mount");
     let snap = rt.presentation().expect("snap");
     let mut cache = tuffy_cache();
     let scene = Scene::build_cached(
@@ -735,9 +736,9 @@ fn s03_r2_transform_box_finite_chain_offscreen_ink_wavy_bounds_and_pseudo_text_i
 }
 
 #[test]
-fn c18_border_radius_10000px_and_rounded_full() {
+fn border_radius_10000px_and_rounded_full() {
     #[component]
-    fn C18RadiusScene() -> MountResult<MountPlan> {
+    fn LargePillRadiusScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 400px; height: 200px; display: flex; flex-direction: row">
                 <view aria:label="Rad10k" style="width: 100px; height: 100px; border-radius: 10000px" />
@@ -748,7 +749,8 @@ fn c18_border_radius_10000px_and_rounded_full() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <C18RadiusScene /> }).expect("mount");
+    app.mount(|| view! { <LargePillRadiusScene /> })
+        .expect("mount");
     let snap = app.presentation().expect("snap");
     let mut cache = SceneCache::new();
     let scene = Scene::build_cached(
@@ -797,9 +799,9 @@ fn c18_border_radius_10000px_and_rounded_full() {
 }
 
 #[test]
-fn c19_zero_subpixel_decoration_thickness_and_selection_bounds() {
+fn zero_subpixel_decoration_thickness_and_selection_bounds() {
     #[component]
-    fn C19TextDecSelectionScene() -> MountResult<MountPlan> {
+    fn ZeroSubpixelDecorationScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 400px; height: 240px; display: flex; flex-direction: column; gap: 12px; padding: 8px">
                 <text
@@ -837,7 +839,7 @@ fn c19_zero_subpixel_decoration_thickness_and_selection_bounds() {
     }
 
     let mut rt = Runtime::new();
-    rt.mount(|| view! { <C19TextDecSelectionScene /> })
+    rt.mount(|| view! { <ZeroSubpixelDecorationScene /> })
         .expect("mount");
     rt.focus("SelEffects").expect("focus SelEffects");
     let sel_id = rt
@@ -909,9 +911,9 @@ fn c19_zero_subpixel_decoration_thickness_and_selection_bounds() {
 }
 
 #[test]
-fn c20_selection_zero_thickness_bounds_and_webkit_box_orient_layout() {
+fn selection_zero_thickness_bounds_and_webkit_box_orient_layout() {
     #[component]
-    fn C20Scene() -> MountResult<MountPlan> {
+    fn SelectionZeroThicknessScene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 400px; height: 400px; display: flex; flex-direction: column; gap: 12px">
                 <text-input
@@ -970,7 +972,8 @@ fn c20_selection_zero_thickness_bounds_and_webkit_box_orient_layout() {
     }
 
     let mut rt = Runtime::new();
-    rt.mount(|| view! { <C20Scene /> }).expect("mount");
+    rt.mount(|| view! { <SelectionZeroThicknessScene /> })
+        .expect("mount");
     let sel_id = rt
         .presentation()
         .expect("pre")
@@ -1060,7 +1063,7 @@ fn c20_selection_zero_thickness_bounds_and_webkit_box_orient_layout() {
 }
 
 #[test]
-fn c21_webkit_box_adr0074_coexistence() {
+fn webkit_box_adr0074_coexistence() {
     use zenui::style::parse_class_literal;
     use zenui::view::ClassList;
 
@@ -1248,7 +1251,7 @@ fn c21_webkit_box_adr0074_coexistence() {
 }
 
 #[test]
-fn c22_dark_theme_current_color_and_from_font_thickness() {
+fn dark_theme_current_color_and_from_font_thickness() {
     use zenui::style::theme::Theme;
     use zenui::style::token::ColorToken;
 
@@ -1438,7 +1441,7 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
 }
 
 #[test]
-fn c23_theme_foreground_appearance_matrix_and_selection_from_font_bounds() {
+fn theme_foreground_appearance_matrix_and_selection_from_font_bounds() {
     use zenui::style::theme::{Theme, ThemeMode};
     use zenui::style::token::{ColorToken, TOKENS, TokenId, TokenValue};
     use zenui_presentation::Appearance;
@@ -1694,5 +1697,116 @@ fn c23_theme_foreground_appearance_matrix_and_selection_from_font_bounds() {
         (ff_delta - (80.0 + ff_ul + 1.0)).abs() < 0.05
             && ((t12_delta - ff_delta) - (12.0 - ff_ul)).abs() < 0.05,
         "selection from-font vs 12px paint_bounds overhang must differ by 12 - {ff_ul}, got ff={ff_delta} t12={t12_delta}"
+    );
+}
+
+#[test]
+fn legacy_class_list_projection_for_pseudo_elements_and_child_inherit() {
+    use zenui::style::theme::Theme;
+    use zenui::style::token::ColorToken;
+    use zenui::style::{TextAlign, TextDecoration, parse_class_literal};
+    use zenui::view::ClassList;
+
+    fn legacy_cls(s: &'static str) -> ClassList {
+        ClassList::from_vec(parse_class_literal(s).expect(s))
+    }
+
+    #[component]
+    fn LegacyProjectionScene() -> MountResult<MountPlan> {
+        css! {
+            text::before {
+                content: "P";
+                text-decoration-line: inherit;
+                background-color: inherit;
+                border-top-color: inherit;
+            }
+        }
+        let host_cls =
+            legacy_cls("underline font-bold bg-danger border-2 border-accent rounded-lg");
+        let inline_override_cls = legacy_cls("underline");
+        let isolate_parent_cls = legacy_cls("font-bold text-center bg-danger");
+        view! {
+            <view style="display: flex; flex-direction: column; width: 320px; gap: 8px">
+                <text aria:label="LegacyPseudoHost" class={host_cls}>"Host"</text>
+                <text
+                    aria:label="InlineOverrideHost"
+                    class={inline_override_cls}
+                    style="text-decoration-line: none"
+                >"NoUl"</text>
+                <view aria:label="IsolateParent" class={isolate_parent_cls}>
+                    <text aria:label="PlainChild">"Child"</text>
+                    <view aria:label="ExplicitInheritChild" style="background-color: inherit; width: 20px; height: 20px" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <LegacyProjectionScene /> })
+        .expect("mount legacy projection");
+    let snap = rt.presentation().expect("snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        vp(400.0, 320.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    let light = Theme::light();
+    let danger_rgba = light.color(ColorToken::Destructive).expect("danger");
+    let accent_rgba = light.color(ColorToken::Primary).expect("accent");
+
+    // 1. 宿主仅由旧 `ClassList` 声明 `underline font-bold bg-danger border-2 border-accent`：
+    //    `::before` 既能通过 `inherit` 继承非继承属性，又能隐式继承 `font-bold`。
+    let host_id = snap.find_label("LegacyPseudoHost").unwrap().id();
+    let before = sc
+        .pseudo_element(host_id, PseudoSlot::Before)
+        .expect("LegacyPseudoHost ::before");
+    assert_eq!(
+        before.resolved_style().text_decoration(),
+        TextDecoration::Underline
+    );
+    assert_eq!(before.resolved_style().font_weight(), 700);
+    assert_eq!(
+        before.resolved_style().background(),
+        Some(zenui::style::Color::Literal(danger_rgba))
+    );
+    assert_eq!(
+        before.resolved_style().border_color(),
+        Some(zenui::style::Color::Literal(accent_rgba))
+    );
+
+    // 2. ADR-0074 优先级：内联 `text-decoration-line: none` 击败旧 `underline`，`::before` 继承 `None`。
+    let ov_id = snap.find_label("InlineOverrideHost").unwrap().id();
+    let ov_before = sc
+        .pseudo_element(ov_id, PseudoSlot::Before)
+        .expect("InlineOverrideHost ::before");
+    assert_eq!(
+        ov_before.resolved_style().text_decoration(),
+        TextDecoration::None
+    );
+
+    // 3. S01 旧类非继承隔离：普通子元素 `<text>` 不隐式继承父级旧 `font-bold`/`text-center`，
+    //    而显式声明 `background-color: inherit` 的子元素正确读取父级 `bg-danger`。
+    let plain_id = snap.find_label("PlainChild").unwrap().id();
+    let plain_st = sc.node(plain_id).unwrap().resolved_style();
+    assert_ne!(
+        plain_st.font_weight(),
+        700,
+        "plain child must not implicitly inherit legacy ClassList font-bold"
+    );
+    assert_ne!(
+        plain_st.text_align(),
+        TextAlign::Center,
+        "plain child must not implicitly inherit legacy ClassList text-center"
+    );
+    let exp_id = snap.find_label("ExplicitInheritChild").unwrap().id();
+    assert_eq!(
+        sc.node(exp_id).unwrap().resolved_style().background(),
+        Some(zenui::style::Color::Literal(danger_rgba)),
+        "explicit background-color: inherit must read parent legacy ClassList bg-danger"
     );
 }

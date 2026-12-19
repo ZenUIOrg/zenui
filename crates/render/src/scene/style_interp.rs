@@ -310,6 +310,11 @@ impl LegacyWinners {
     pub(crate) const fn contains(self, property: Property) -> bool {
         (self.0 & (1u128 << (property as usize))) != 0
     }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 pub(super) fn lerp(from: f32, to: f32, progress: f32) -> f32 {
@@ -1177,7 +1182,7 @@ mod tests {
     use zenui_style::cascade::TextDecorationStyleVal;
 
     #[test]
-    fn c23_paint_bounds_selection_from_font_multi_run_and_dotted_extent() {
+    fn paint_bounds_selection_from_font_multi_run_and_dotted_extent() {
         // 1. `Dotted` 圆帽仅水平外扩 `h / 2`，纵向严格保持 `[y, y + h]`。
         let r = Rect::new(10.0, 20.0, 100.0, 8.0);
         let ext = decoration_paint_extent(r, TextDecorationStyleVal::Dotted);

@@ -648,8 +648,8 @@ mod tests {
     }
 
     #[test]
-    fn c22_disjoint_union_signed_zero_and_visual_line_dedup() {
-        // 1. A3: 混用 `-0.0` 与 `+0.0` 的重叠矩形不 panic 且面积并集精确。
+    fn disjoint_union_signed_zero_and_visual_line_dedup() {
+        // 1. 混用 `-0.0` 与 `+0.0` 的重叠矩形不 panic 且面积并集精确。
         let r_neg = KurboRect::new(-0.0, -0.0, 40.0, 20.0);
         let r_pos = KurboRect::new(0.0, 0.0, 60.0, 10.0);
         let r_mid = KurboRect::new(-10.0, -0.0, 0.0, 15.0);
@@ -658,7 +658,7 @@ mod tests {
         assert!((area - (800.0 + 200.0 + 150.0)).abs() < 1e-9);
         assert!(build_union_path(&[r_neg, r_pos, r_mid]).is_some());
 
-        // 2. A1: 同一视觉行 3 个共享基线的 `TextRun` 合并为唯一行索引 `0`，无论 `target_y < Y`、`== Y` 或 `> Y` 均命中 `Some(0)`。
+        // 2. 同一视觉行 3 个共享基线的 `TextRun` 合并为唯一行索引 `0`，无论 `target_y < Y`、`== Y` 或 `> Y` 均命中 `Some(0)`。
         let font = parley::FontData::new(
             parley::fontique::Blob::new(std::sync::Arc::new(zenui_test_support::TUFFY)),
             0,

@@ -369,7 +369,7 @@ fn subpixel_projection_covers_full_tile_for_101_polar_stops_70_periods_and_colli
 }
 
 #[test]
-fn r7_tiny_repeating_period_5k_radial_stripes_and_near_center_conic_precision() {
+fn tiny_repeating_period_5k_radial_stripes_and_near_center_conic_precision() {
     let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
 
     // 1. Positive tiny repeating period (0.0167px on 65535px tile -> span ~2.54e-7) averages ~50/50 purple.
@@ -608,7 +608,7 @@ fn off_tile_radial_and_conic_centers_do_not_trigger_false_nyquist_collapse() {
 }
 
 #[test]
-fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_conic_dos_cap() {
+fn physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_conic_dos_cap() {
     let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
     let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
         color: GradientStopColor::srgb(ColorRgba(rgba)),
@@ -814,7 +814,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         }
     };
 
-    let neon2_hsl = build_radial(
+    let hsl_increasing_rad = build_radial(
         true,
         RadialShape::Circle,
         RadialSize::CircleRadius(FixedPx::from_f64_px(1.0)),
@@ -836,15 +836,15 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         PaintScale::IDENTITY,
         None,
     )
-    .expect("neon2_hsl");
-    if let BuiltGradient::Gradient { gradient, .. } = neon2_hsl {
+    .expect("hsl_increasing_rad");
+    if let BuiltGradient::Gradient { gradient, .. } = hsl_increasing_rad {
         assert!(gradient.stops.len() <= MAX_NONLINEAR_PROJ_STOPS);
         assert_hue_signed(
             &gradient.stops,
             ColorSpaceTag::Hsl,
             0,
             &|_| true,
-            "neon2_hsl_increasing",
+            "hsl_increasing_radial_proj",
         );
     }
 
@@ -931,7 +931,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
 }
 
 #[test]
-fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_unwrapping() {
+fn rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_unwrapping() {
     let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
     let repeat_y_only = BackgroundRepeatLayer {
         x: BackgroundRepeatAxis::NoRepeat,
@@ -944,7 +944,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         ))),
     };
 
-    // 1. Cluster A: Composed scale(4e6) on tiny logical repeating linear (period_log = 2e-6, phys = 8px)
+    // 1. Composed scale(4e6) on tiny logical repeating linear (period_log = 2e-6, phys = 8px)
     //    must stay Gradient with O(1) rescaled endpoints + compensating paint_transform!
     let scale_4m = PaintScale::uniform(4_000_000.0);
     let tiny_rep_lin = build_linear(
@@ -980,7 +980,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         "tiny logical linear must rescale to unit length + paint_transform, got len={seg_len} xf={trl_xf:?}"
     );
 
-    // 1b. Cluster A: Tiny logical ellipse (rx=1e-4, ry=2e-4 under scale(4e6) -> 400x800px) stays elliptical + rescaled!
+    // 1b. Tiny logical ellipse (rx=1e-4, ry=2e-4 under scale(4e6) -> 400x800px) stays elliptical + rescaled!
     let tiny_ell = build_radial(
         false,
         RadialShape::Ellipse,
@@ -1018,7 +1018,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         "tiny logical ellipse must preserve 1:2 aspect ratio & O(1) radius, got pos={te_pos:?} xf={te_xf:?}"
     );
 
-    // 1c. Cluster A: Anisotropic scale(100, 1) on 0.2x20 repeating conic (0.2deg) stays Gradient!
+    // 1c. Anisotropic scale(100, 1) on 0.2x20 repeating conic (0.2deg) stays Gradient!
     let aniso_conic = build_conic(
         true,
         FixedDeg::ZERO,
@@ -1040,7 +1040,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         "scale(100, 1) repeating conic with 3.5px physical stripes must NOT collapse to Solid"
     );
 
-    // 1d. Cluster A: Far-center tiny angle_span repeating conic (`0.005deg`..`0.0014%` -> span = 1.11e-7 turn,
+    // 1d. Far-center tiny angle_span repeating conic (`0.005deg`..`0.0014%` -> span = 1.11e-7 turn,
     //     angle_span = 6.98e-7 rad <= 1.1e-6, physical arc period = 6.98px) lowers to linear Gradient!
     let far_tiny_sweep = build_conic(
         true,
@@ -1069,7 +1069,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         "far-center repeating conic with angle_span <= 1.1e-6 must lower to linear Gradient"
     );
 
-    // 2. Cluster C: Non-repeating radial trailing hard stop within reachable tile domain (<= sqrt(2)*100%) extends hi = last_t * 256/255!
+    // 2. Non-repeating radial trailing hard stop within reachable tile domain (<= sqrt(2)*100%) extends hi = last_t * 256/255!
     for last_pct in [100.0_f64, 120.0] {
         let built_pad = build_radial(
             false,
@@ -1113,7 +1113,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         );
     }
 
-    // 2b. Cluster C: Diagonal 45deg repeating linear on 33M x 40 anchored at viewport keeps BOTH x & y near anchor!
+    // 2b. Diagonal 45deg repeating linear on 33M x 40 anchored at viewport keeps BOTH x & y near anchor!
     let diag_33m = build_linear(
         true,
         LinearGradientDirection::Angle(FixedDeg::from_f64_deg(45.0)),
@@ -1144,7 +1144,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         d33_pos.start
     );
 
-    // 3. Cluster D.1: Thin ellipse `ellipse 100px 0.1px at center, red, blue` on 100x0.1 averages minor axis
+    // 3. Thin ellipse `ellipse 100px 0.1px at center, red, blue` on 100x0.1 averages minor axis
     //    to ~75% red / 25% blue at center u=0.5 (NOT midline 100% red!).
     let thin_ell = build_radial(
         false,
@@ -1209,7 +1209,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         "repeating conic with visible outer stripes must NOT collapse by harmonic mean"
     );
 
-    // 5. Cluster D.3: Non-repeating 420-stop `oklch longer hue` radial falls back to rectangular `Oklab`
+    // 5. Non-repeating 420-stop `oklch longer hue` radial falls back to rectangular `Oklab`
     //    with zero reversed hue!
     let mut stops_420 = Vec::with_capacity(420);
     let palette = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
@@ -1249,7 +1249,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
 
     // 6. `repeating-conic-gradient(from 0deg at 0% 50.1%, red 0deg, blue 90deg)`
     //    on 1000x0.1 stays pure blue across u in [0.19, 1.0] (NO 1e-7 sawtooth wrap to red!).
-    let neon1_conic = build_conic(
+    let proj_conic_nowrap = build_conic(
         true,
         FixedDeg::ZERO,
         ObjectPositionVal {
@@ -1267,11 +1267,14 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         PaintScale::IDENTITY,
         None,
     )
-    .expect("neon1_conic");
-    let BuiltGradient::Gradient { gradient: n1_g, .. } = neon1_conic else {
+    .expect("proj_conic_nowrap");
+    let BuiltGradient::Gradient {
+        gradient: nowrap_g, ..
+    } = proj_conic_nowrap
+    else {
         panic!("expected projected conic");
     };
-    for st in n1_g.stops.iter().filter(|s| s.offset >= 0.19) {
+    for st in nowrap_g.stops.iter().filter(|s| s.offset >= 0.19) {
         let c = st.color.to_alpha_color::<Srgb>().components;
         assert!(
             c[2] > 0.99 && c[0] < 0.01,
@@ -1282,7 +1285,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
 
     // 7. `circle 3px at -28193828px 50%` with lime|blue hard stop at 28203328px
     //    on 19000x0.4 repeat-y preserves sharp lime->blue hard stop at u = 0.5!
-    let uf1_rad = build_radial(
+    let far_proj_rad = build_radial(
         false,
         RadialShape::Circle,
         RadialSize::CircleRadius(FixedPx::from_f64_px(3.0)),
@@ -1302,16 +1305,17 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         PaintScale::IDENTITY,
         None,
     )
-    .expect("uf1_rad");
+    .expect("far_proj_rad");
     let BuiltGradient::Bands1D {
-        stops: uf1_stops, ..
-    } = uf1_rad
+        stops: far_proj_stops,
+        ..
+    } = far_proj_rad
     else {
         panic!(
             "19000px projected radial with hard stop (texel_phys=4.64px > 0.5px) must route to Bands1D"
         );
     };
-    let has_hard_lime_blue = uf1_stops.windows(2).any(|w| {
+    let has_hard_lime_blue = far_proj_stops.windows(2).any(|w| {
         let c0 = w[0].color.to_alpha_color::<Srgb>().components;
         let c1 = w[1].color.to_alpha_color::<Srgb>().components;
         (w[0].offset - 0.5).abs() < 1e-4
@@ -1326,7 +1330,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
 }
 
 #[test]
-fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
+fn offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
     let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
         color: GradientStopColor::srgb(ColorRgba(rgba)),
         position: Some(GradientStopPos::Length(LengthPercentage::Px(
@@ -1340,7 +1344,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
     };
     let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
 
-    // 1. Cluster B: Off-tile stops on non-repeating linear (positive & negative), radial, and conic clip to reachable domain.
+    // 1. Off-tile stops on non-repeating linear (positive & negative), radial, and conic clip to reachable domain.
     let lin_off = build_linear(
         false,
         LinearGradientDirection::ToRight,
@@ -1506,7 +1510,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
         "off-domain 2000000deg conic stop must clip to [0, 2pi], got {spos:?}"
     );
 
-    // 2. Cluster C2: Tiny-span repeating conic (`0.0011% .. 0.004deg`) on centered 10M x 100 tile:
+    // 2. Tiny-span repeating conic (`0.0011% .. 0.004deg`) on centered 10M x 100 tile:
     //    visible slice [0, 100] x [0, 100] lowers to linear Gradient (~3.49px period), while centered on (5M, 50) collapses to Solid.
     let tiny_stops = [
         solid_stop([255, 0, 0, 255], 0.0011),
@@ -1595,7 +1599,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
         "right edge of left tile must have +Y tangent"
     );
 
-    // 3. Cluster E2: `conic-gradient(from 0deg at 100% 0%, red 0 180, blue 180 360)` under scale(1, 0.004)
+    // 3. `conic-gradient(from 0deg at 100% 0%, red 0 180, blue 180 360)` under scale(1, 0.004)
     //    uses inward limit at u=1.0 -> folds to Solid(BLUE), never outward RED!
     let at_100 = build_conic(
         false,
@@ -1656,7 +1660,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
         }
     }
 
-    // 4. Cluster E3: `33,554,432 x 1/60`, `scale(29)`, `conic-gradient(from 0deg at 3px 50%, red, blue)`
+    // 4. `33,554,432 x 1/60`, `scale(29)`, `conic-gradient(from 0deg at 3px 50%, red, blue)`
     //    emits centered `Extend::Pad` step at x=3.0 with hard stop at exact offset=0.5!
     let coll_3px = build_conic(
         false,
@@ -1702,7 +1706,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
         "near-edge collinear conic must place hard step at exact offset 0.5"
     );
 
-    // 5. Cluster E5: `project_diagonal_linear` under `scale(1000, 1)` preserves box-filter edge `pt + 0.5*dt_minor`.
+    // 5. `project_diagonal_linear` under `scale(1000, 1)` preserves box-filter edge `pt + 0.5*dt_minor`.
     let diag_scale = build_linear(
         true,
         LinearGradientDirection::Angle(FixedDeg::from_f64_deg(45.0)),
@@ -1734,7 +1738,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
         "box-filter right edge 0.5 + 3e-7 must be preserved in pure blue (not dropped by 1e-6 dedup)"
     );
 
-    // 6. Cluster E6: thin ellipse (`b_max` vs `b_min`): `rx=100, ry=0.01`, `tile=200x0.2`, `span=0.002`
+    // 6. Thin ellipse (`b_max` vs `b_min`): `rx=100, ry=0.01`, `tile=200x0.2`, `span=0.002`
     //    has `s_min=0, b_min=0, b_max=10`, so true max local period at `(0, b_max)` is ~20px >= 0.5px (NOT Solid!).
     let thin_bmax = build_radial(
         true,
@@ -1761,7 +1765,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
         "thin ellipse with resolvable max local period at b_max must stay Gradient (not collapse via b_min)"
     );
 
-    // 7. Cluster F3: `to top right` on extreme aspect ratio `1/60 x 33,554,432` is Diagonal (axis=None),
+    // 7. `to top right` on extreme aspect ratio `1/60 x 33,554,432` is Diagonal (axis=None),
     //    while exact cardinal angles 0/90/180/270 produce bit-exact unit directions.
     assert_eq!(
         resolve_linear_dir(
@@ -1823,7 +1827,7 @@ fn r11_offtile_lut_clip_tiny_conic_collinear_diagonal_and_axis_invariants() {
 }
 
 #[test]
-fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_radial() {
+fn unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_radial() {
     let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
     let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
     let space_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Space);
@@ -1844,7 +1848,7 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
 
-    // 1. Item 1: Unconditional 1/256 leading pad slot for narrow first segment, steep hint, and polar space.
+    // 1. Unconditional 1/256 leading pad slot for narrow first segment, steep hint, and polar space.
     let narrow_lead = build_linear(
         false,
         LinearGradientDirection::ToRight,
@@ -1934,7 +1938,7 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
     };
     assert!((g_pl.stops[1].offset - 1.0 / 256.0).abs() < 1e-4);
 
-    // 2. Item 2: Per-axis visible clip on default-repeat tall boxes + tile_repeat_gradient reuse + off-center conic.
+    // 2. Per-axis visible clip on default-repeat tall boxes + tile_repeat_gradient reuse + off-center conic.
     let vis_800x600 = KurboRect::new(0.0, 0.0, 800.0, 600.0);
     let partial_eval = visible_tile_eval_rect(
         KurboRect::new(0.0, 0.0, 10_000.0, 500.0),
@@ -2017,7 +2021,7 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         pos_tr.end_radius
     );
 
-    // Case C: Off-center non-repeating conic with hard stops at r=50_000px lowers directly to tangent Linear
+    // Off-center non-repeating conic with hard stops at r=50_000px lowers directly to tangent Linear
     // (avoiding GPU xy_to_unit_angle 45deg octant jump), while smooth wide-span off-center stays clamped Sweep.
     let off_conic = build_conic(
         false,
@@ -2100,7 +2104,7 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         "smooth off-center conic Sweep must clamp to ~0.23deg visible wedge, got {wedge_deg}deg"
     );
 
-    // Case C1: Far off-center non-repeating conic lowers directly to tangent Extend::Pad Linear.
+    // Far off-center non-repeating conic lowers directly to tangent Extend::Pad Linear.
     let far_conic = build_conic(
         false,
         FixedDeg::ZERO,
@@ -2150,10 +2154,10 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         "far conic step at 24.9999% (r=10M) must land near y=37.17, got {step_y}"
     );
 
-    // 3. Item 3 & Item 5: Exact tiny_conic_phase_err bound, TinyConic dispatch, Space exclusion, anisotropic center-corner.
+    // 3. Exact tiny_conic_phase_err bound, TinyConic dispatch, Space exclusion, anisotropic center-corner.
     let vis_800 = KurboRect::new(0.0, 0.0, 800.0, 800.0);
-    let span_step5 = (0.004 / 360.0) - 0.000011;
-    let err_root = tiny_conic_phase_err(vis_800, -715_797.5, 400.0, span_step5).expect("err_root");
+    let tiny_span = (0.004 / 360.0) - 0.000011;
+    let err_root = tiny_conic_phase_err(vis_800, -715_797.5, 400.0, tiny_span).expect("err_root");
     assert!(
         err_root > 0.4 && err_root < 0.5,
         "root phase error should be ~0.447, got {err_root}"
@@ -2162,14 +2166,14 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         KurboRect::new(700.0, 700.0, 800.0, 800.0),
         -715_797.5,
         400.0,
-        span_step5,
+        tiny_span,
     )
     .expect("err_100");
     assert!(
         err_100 <= TINY_CONIC_MAX_PHASE_ERR,
         "100x100 sub-quad phase error must be <= 0.01, got {err_100}"
     );
-    let step5_conic = build_conic(
+    let tiny_curved_conic = build_conic(
         true,
         FixedDeg::ZERO,
         ObjectPositionVal {
@@ -2187,10 +2191,10 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         PaintScale::IDENTITY,
         Some(vis_800),
     )
-    .expect("step5_conic");
+    .expect("tiny_curved_conic");
     assert!(
         matches!(
-            step5_conic,
+            tiny_curved_conic,
             BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic)
         ),
         "high-curvature tiny conic must route to adaptive AdaptivePlan::RepeatingConic"
@@ -2260,7 +2264,7 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
     );
 
     // 4. Far-center radial tangent linear lowering (8px + 0.6px/3px + repeating 2px).
-    let uf1_rad = build_radial(
+    let far_tan_rad = build_radial(
         false,
         RadialShape::Circle,
         RadialSize::CircleRadius(FixedPx::from_f64_px(3.0)),
@@ -2282,30 +2286,30 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         PaintScale::IDENTITY,
         Some(KurboRect::new(0.0, 0.0, 120.0, 20.0)),
     )
-    .expect("uf1_rad");
+    .expect("far_tan_rad");
     let BuiltGradient::Gradient {
-        gradient: g_uf1,
-        paint_transform: xf_uf1,
+        gradient: g_far_tan,
+        paint_transform: xf_far_tan,
         ..
-    } = uf1_rad
+    } = far_tan_rad
     else {
         panic!("expected far-center radial gradient");
     };
-    let GradientKind::Linear(pos_uf1) = g_uf1.kind else {
+    let GradientKind::Linear(pos_far_tan) = g_far_tan.kind else {
         panic!(
             "large r0/dr radial must lower to Linear to avoid f32 cancellation, got {:?}",
-            g_uf1.kind
+            g_far_tan.kind
         );
     };
-    assert_eq!(g_uf1.extend, Extend::Pad);
-    let x0_uf1 = (xf_uf1 * pos_uf1.start).x;
-    let x1_uf1 = (xf_uf1 * pos_uf1.end).x;
+    assert_eq!(g_far_tan.extend, Extend::Pad);
+    let x0_far_tan = (xf_far_tan * pos_far_tan.start).x;
+    let x1_far_tan = (xf_far_tan * pos_far_tan.end).x;
     assert!(
-        (x0_uf1 - 60.0).abs() < 0.1 && (x1_uf1 - 68.0).abs() < 0.1,
-        "far-center radial linear transition must span ~[60, 68], got [{x0_uf1}, {x1_uf1}]"
+        (x0_far_tan - 60.0).abs() < 0.1 && (x1_far_tan - 68.0).abs() < 0.1,
+        "far-center radial linear transition must span ~[60, 68], got [{x0_far_tan}, {x1_far_tan}]"
     );
 
-    let step5_sib = build_radial(
+    let far_sub_ulp_rad = build_radial(
         false,
         RadialShape::Circle,
         RadialSize::CircleRadius(FixedPx::from_f64_px(100.0)),
@@ -2324,10 +2328,10 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         PaintScale::uniform(100.0),
         Some(KurboRect::new(0.0, 0.0, 1.0, 1.0)),
     )
-    .expect("step5_sib");
+    .expect("far_sub_ulp_rad");
     assert!(
         matches!(
-            step5_sib,
+            far_sub_ulp_rad,
             BuiltGradient::Gradient { gradient, .. }
                 if matches!(gradient.kind, GradientKind::Linear(_)) && gradient.extend == Extend::Pad
         ),
@@ -2374,7 +2378,7 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
 }
 
 #[test]
-fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
+fn tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
     use super::super::gradient_overlay::OverlayPaint;
     let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
     let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
@@ -2395,7 +2399,7 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
 
-    // 1. Cluster 2B: Huge tile with narrow 100px band disables unsafe full-tile Extend::Repeat fast path,
+    // 1. Huge tile with narrow 100px band disables unsafe full-tile Extend::Repeat fast path,
     //    while 2px tile keeps tile_repeat_gradient enabled.
     let huge_tile_lin = build_linear(
         false,
@@ -2451,7 +2455,7 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
         "2px tile must keep single-draw tile_repeat_gradient fast path"
     );
 
-    // 2. Cluster 3.2: Conic 45deg smooth ramp lowers to single-plane Linear; non-integer repeating seam
+    // 2. Conic 45deg smooth ramp lowers to single-plane Linear; non-integer repeating seam
     //    routes to AdaptiveSubdiv(RepeatingConic); centered 0..10deg stays native Sweep.
     let conic_45 = build_conic(
         false,
@@ -2532,7 +2536,7 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
         "ordinary centered 0..10deg repeating conic must stay native GPU Sweep"
     );
 
-    // 3. Cluster 3.3: All 4 far-center radial repros with sagitta > 0.01 route to AdaptivePlan::FarRadial.
+    // 3. All 4 far-center radial repros with sagitta > 0.01 route to AdaptivePlan::FarRadial.
     let far_cases = [
         (
             true,
@@ -2800,7 +2804,7 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
 }
 
 #[test]
-fn c18_tile_repeat_overlay_fan_narrow_radial_and_nyquist() {
+fn tile_repeat_overlay_fan_narrow_radial_and_nyquist() {
     use super::super::gradient_overlay::{LeadingOverlay, OverlayPaint};
     use super::super::gradient_subdiv::AdaptivePlan;
     use zenui_style::cascade::{
@@ -3125,7 +3129,7 @@ fn c18_tile_repeat_overlay_fan_narrow_radial_and_nyquist() {
 }
 
 #[test]
-fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
+fn linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
     use super::super::gradient_bands::is_tile_repeat_lut_safe;
     use super::super::gradient_overlay::{fan_sector_count, sweep_poly_chord_scale};
     use vello_gpu::peniko::{ColorStop, ColorStops};
@@ -3488,7 +3492,7 @@ fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
 }
 
 #[test]
-fn c20_lut_safety_domain_clamping_radial_rings_and_conic_unrolling() {
+fn lut_safety_domain_clamping_radial_rings_and_conic_unrolling() {
     use super::super::gradient_bands::find_lut_split_offset;
     use super::super::gradient_overlay::OverlayPaint;
     use super::super::gradient_radial::{collect_far_radial_leaves, collect_radial_ring_leaves};
@@ -3903,7 +3907,7 @@ fn c20_lut_safety_domain_clamping_radial_rings_and_conic_unrolling() {
 }
 
 #[test]
-fn c21_balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
+fn balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
     use super::super::gradient_bands::{
         collect_linear_band_leaves, collect_stops_1d_leaves, find_lut_split_offset,
         is_linear_grad_lut_safe, is_linear_stops_lut_safe, slice_color_stops,
@@ -3926,7 +3930,7 @@ fn c21_balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
     let red = [1.0, 0.0, 0.0, 1.0];
     let blue = [0.0, 0.0, 1.0, 1.0];
 
-    // 1. F4a: 20 narrow alternating bands clustered in `0..0.2%` + flat tail `[0.2%, 100%]`:
+    // 1. 20 narrow alternating bands clustered in `0..0.2%` + flat tail `[0.2%, 100%]`:
     //    `find_lut_split_offset` isolates the entire cluster in 1 cut (`0.002`), and all 3 band engines
     //    emit 100% LUT-safe leaves with zero depth-16 fallback!
     let mut cluster_raw = Vec::new();
@@ -4042,7 +4046,7 @@ fn c21_balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
         }
     }
 
-    // 2. F4b: 40 evenly spaced hard stops on `200_000px` must converge via balanced median cuts in O(log K) depth
+    // 2. 40 evenly spaced hard stops on `200_000px` must converge via balanced median cuts in O(log K) depth
     //    with 100% LUT-safe leaves (previously linear depth-16 starvation!).
     let mut dense40 = Vec::new();
     for i in 0..40 {
@@ -4085,7 +4089,7 @@ fn c21_balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
         }
     }
 
-    // 3. F4c: Sub-`1e-6` segment `[0, 1e-7]` on `10_000_000px` must return `Some(1e-7)` (not `None`).
+    // 3. Sub-`1e-6` segment `[0, 1e-7]` on `10_000_000px` must return `Some(1e-7)` (not `None`).
     let tiny_seg =
         ColorStops::from([make_cs(0.0, red), make_cs(1e-7, blue), make_cs(1.0, blue)].as_slice());
     let (u_tiny, _) = find_lut_split_offset(&tiny_seg, ColorSpaceTag::Srgb, 10_000_000.0)
@@ -4152,7 +4156,7 @@ fn c21_balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
 }
 
 #[test]
-fn c22_subpixel_anisotropic_radial_ring_collapse_and_conic_seam_sliver() {
+fn subpixel_anisotropic_radial_ring_collapse_and_conic_seam_sliver() {
     use super::super::gradient_avg::average_radial_tile_2d;
     use super::super::gradient_bands::is_linear_grad_lut_safe;
     use super::super::gradient_overlay::OverlayPaint;
@@ -4218,7 +4222,7 @@ fn c22_subpixel_anisotropic_radial_ring_collapse_and_conic_seam_sliver() {
         }
     }
 
-    // 2. D1-c: Conic seam sliver crossing `from_deg` near `0+` or `1-` emits only LUT-safe or `Solid` leaves.
+    // 2. Conic seam sliver crossing `from_deg` near `0+` or `1-` emits only LUT-safe or `Solid` leaves.
     let conic_stops = [
         angle_stop([255, 0, 0, 255], 0.0),
         angle_stop([0, 0, 255, 255], 0.01),
@@ -4263,7 +4267,7 @@ fn c22_subpixel_anisotropic_radial_ring_collapse_and_conic_seam_sliver() {
 }
 
 #[test]
-fn c23_flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
+fn flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
     use super::super::gradient_avg::average_radial_tile_2d;
     use super::super::gradient_bands::average_color_stops;
     use super::super::gradient_overlay::OverlayPaint;
@@ -4377,6 +4381,7 @@ fn c23_flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
     let capped = cap_radial_ring_batches(
         dense_rings,
         0.5,
+        100.0,
         &flat_entries,
         false,
         KurboRect::new(0.0, 0.0, 200.0, 200.0),
@@ -4435,5 +4440,164 @@ fn c23_flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
     assert!(
         rainbow_avg.components[1] > 0.15 && rainbow_avg.components[2] > 0.15,
         "oklch longer hue same-endpoint average must integrate full hue wheel, got {rainbow_avg:?}"
+    );
+}
+
+#[test]
+fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_bands() {
+    use super::super::gradient_radial::{
+        MAX_RADIAL_RING_BATCHES, RadialRingLeaf, cap_radial_ring_batches,
+        collect_radial_ring_leaves,
+    };
+
+    // 构造 40 条红蓝交替硬边环带（分布在 0..1 之间，每条宽度 0.025）。
+    let mut stops = Vec::with_capacity(80);
+    for i in 0..40 {
+        let c = if i % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        let p0 = (i as f64) * 2.5;
+        let p1 = ((i + 1) as f64) * 2.5;
+        stops.push(solid_stop(c, p0));
+        stops.push(solid_stop(c, p1));
+    }
+    let entries = resolve_author_entries(&stops, 1000.0, false, 1.0).expect("40 band entries");
+
+    // 1. 2000×2000 圆形上 40 条宏观宽环带（每条 25px，远超 dr_sep）：合并后严格 <= 2 批且零实色坍缩。
+    let circle_tile = KurboRect::new(0.0, 0.0, 2000.0, 2000.0);
+    let circle_rings = collect_radial_ring_leaves(
+        circle_tile,
+        false,
+        1000.0,
+        1000.0,
+        1000.0,
+        1000.0,
+        &entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        256,
+    );
+    let circle_batches = cap_radial_ring_batches(
+        circle_rings,
+        1000.0,
+        1000.0,
+        &entries,
+        false,
+        circle_tile,
+        1000.0,
+        1000.0,
+        1000.0,
+        1000.0,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        circle_batches.len() <= 2 && circle_batches.len() <= MAX_RADIAL_RING_BATCHES,
+        "40 macroscopic 25px circle bands should pack into <= 2 batches, got {}",
+        circle_batches.len()
+    );
+    assert!(
+        circle_batches
+            .iter()
+            .flatten()
+            .all(|r| !matches!(r.paint, OverlayPaint::Solid(_))),
+        "macroscopic circle bands must not collapse into solid averages"
+    );
+
+    // 2. 狭长椭圆（2000×2px，rx=1000, ry=1）上 40 条径向环带：
+    //    批次数严格 <= MAX_RADIAL_RING_BATCHES，且长轴宏观合并区间（宽 > 1.5px）
+    //    保留为 `OverlayPaint::Gradient`（局部重标定径向渐变）而非整轴坍缩成单色均色块。
+    let ellipse_tile = KurboRect::new(0.0, 0.0, 2000.0, 2.0);
+    let ellipse_rings: Vec<RadialRingLeaf> = (0..40)
+        .map(|i| {
+            let r_lo = (i as f64) * 0.025;
+            let r_hi = ((i + 1) as f64) * 0.025;
+            let c = if i % 2 == 0 {
+                [1.0, 0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            RadialRingLeaf {
+                r_lo,
+                r_hi,
+                paint: OverlayPaint::Solid(AlphaColor::<Srgb>::new(c)),
+            }
+        })
+        .collect();
+    let ellipse_batches = cap_radial_ring_batches(
+        ellipse_rings,
+        1.0,
+        1000.0,
+        &entries,
+        false,
+        ellipse_tile,
+        1000.0,
+        1.0,
+        1000.0,
+        1.0,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        ellipse_batches.len() <= MAX_RADIAL_RING_BATCHES,
+        "elongated ellipse batches must stay <= {MAX_RADIAL_RING_BATCHES}, got {}",
+        ellipse_batches.len()
+    );
+    let macro_grad_count = ellipse_batches
+        .iter()
+        .flatten()
+        .filter(|r| {
+            (r.r_hi - r.r_lo) * 1000.0 > 1.5 && matches!(r.paint, OverlayPaint::Gradient { .. })
+        })
+        .count();
+    assert!(
+        macro_grad_count > 0,
+        "elongated ellipse macroscopic merged intervals must preserve OverlayPaint::Gradient rather than collapsing to a single solid blob"
+    );
+
+    // 3. 双轴均亚像素的密集微环（20×2px 上 80 条位于 [0, 0.05] 的微环，单环长轴仅 0.00625px）：
+    //    批次数仍 <= MAX_RADIAL_RING_BATCHES，且双轴亚像素簇正常坍缩为 `OverlayPaint::Solid`。
+    let tiny_tile = KurboRect::new(0.0, 0.0, 20.0, 2.0);
+    let micro_rings: Vec<RadialRingLeaf> = (0..80)
+        .map(|i| RadialRingLeaf {
+            r_lo: (i as f64) * 0.000625,
+            r_hi: ((i + 1) as f64) * 0.000625,
+            paint: OverlayPaint::Solid(AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0])),
+        })
+        .collect();
+    let micro_batches = cap_radial_ring_batches(
+        micro_rings,
+        1.0,
+        10.0,
+        &entries,
+        false,
+        tiny_tile,
+        10.0,
+        1.0,
+        10.0,
+        1.0,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        micro_batches.len() <= MAX_RADIAL_RING_BATCHES,
+        "subpixel micro-ring batches must stay <= {MAX_RADIAL_RING_BATCHES}, got {}",
+        micro_batches.len()
+    );
+    assert!(
+        micro_batches
+            .iter()
+            .flatten()
+            .all(|r| matches!(r.paint, OverlayPaint::Solid(_))),
+        "genuinely subpixel clusters on both axes must collapse to OverlayPaint::Solid"
     );
 }

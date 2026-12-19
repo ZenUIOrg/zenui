@@ -464,8 +464,8 @@ fn materialize_stops_for_range_is_scale_invariant_for_sub_nanoscale_spans() {
 }
 
 #[test]
-fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback() {
-    // 1. Cluster A: `linear-gradient(in srgb, rgb(255 0 0), color(srgb none 0 0))` resolves missing red to 1.0!
+fn srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback() {
+    // 1. `linear-gradient(in srgb, rgb(255 0 0), color(srgb none 0 0))` resolves missing red to 1.0!
     let red = srgb(1.0, 0.0, 0.0);
     let blue = srgb(0.0, 0.0, 1.0);
     let missing_r = DynamicColor {
@@ -508,7 +508,7 @@ fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback(
         );
     }
 
-    // 2. Cluster A: 3-stop `red 0%, color(srgb none 0 0) 50%, blue 100%` splits cleanly at 0.5 into red | black.
+    // 2. 3-stop `red 0%, color(srgb none 0 0) 50%, blue 100%` splits cleanly at 0.5 into red | black.
     let triple = vec![
         ResolvedEntry {
             pos: 0.0,
@@ -545,7 +545,7 @@ fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback(
         "triple sRGB missing stop at 0.5 must split into red | black, got {at_half:?}"
     );
 
-    // 3. Cluster A: Outer pad in sRGB & Oklch carries forward resolved neighbor color, while zero-width edge hard stop / single stop stays 0.
+    // 3. Outer pad in sRGB & Oklch carries forward resolved neighbor color, while zero-width edge hard stop / single stop stays 0.
     let (stops_pad, _, _) = materialize_stops_for_range(
         &pair,
         0.0,
@@ -623,7 +623,7 @@ fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback(
         .components;
     assert!(single_pad[0] < 0.01 && single_pad[1] < 0.01 && single_pad[2] < 0.01);
 
-    // 4. Cluster E4: Macroscopic repeating `oklch longer hue` with sub-1e-7 dropped stop falls back to Oklab (NOT None/Solid).
+    // 4. Macroscopic repeating `oklch longer hue` with sub-1e-7 dropped stop falls back to Oklab (NOT None/Solid).
     let macro_entries = vec![
         ResolvedEntry {
             pos: 0.0,
@@ -663,7 +663,7 @@ fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback(
     assert_eq!(cs_macro, ColorSpaceTag::Oklab);
     assert!(stops_macro.len() >= 10);
 
-    // 5. Cluster E4: `resample_nonlinear_1d_bounded` on conic crossing 0deg/360deg seam bisects the seam cleanly.
+    // 5. `resample_nonlinear_1d_bounded` on conic crossing 0deg/360deg seam bisects the seam cleanly.
     let seam_entries = vec![
         ResolvedEntry {
             pos: 0.0,
@@ -704,7 +704,7 @@ fn r11_srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback(
 }
 
 #[test]
-fn c18_exact_hint_curve_1e6_and_hint_feature_span() {
+fn exact_hint_curve_1e6_and_hint_feature_span() {
     use super::super::PaintScale;
     use super::super::gradient_subdiv::{far_radial_sagitta_ok, min_feature_span_in_range};
 
@@ -832,7 +832,7 @@ fn c18_exact_hint_curve_1e6_and_hint_feature_span() {
 }
 
 #[test]
-fn c19_hint_error_under_2_u8_across_full_domain() {
+fn hint_error_under_2_u8_across_full_domain() {
     let red = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]));
     let blue = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([0.0, 0.0, 1.0, 1.0]));
 
