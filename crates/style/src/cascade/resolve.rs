@@ -323,6 +323,8 @@ fn resolve_layers_core(
             &mut raw_custom,
             &mut raw_standard,
         )?;
+    } else if is_current && !layers.inline.is_empty() {
+        super::legacy_inline::validate_inline_for_current(layers.inline, env.theme_vars.as_ref())?;
     }
 
     // 阶段 2：求值自定义属性（确定性活跃依赖图 + Tarjan SCC 循环检测 + 记号级 `var()`/`attr()` 代换）。

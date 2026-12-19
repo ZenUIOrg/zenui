@@ -2942,4 +2942,75 @@ fn transition_coexistence_bucket_c_placeholder_and_decoration_propagation() {
             "selection non-line override on parent-only propagated underline must expand paint_bounds: unsel={unsel_bottom} sel={sel_bottom}"
         );
     }
+
+    // 4f. 离屏 `<text-input>` 依赖「祖先传播装饰 + `::selection` 非线型覆写」组合维度伸入视口时，
+    //     预整形外扩必须合并两者维度，避免整块提前裁剪（覆盖双向组合：祖先大偏移+选区粗双线、祖先粗线+选区大偏移双线）。
+    #[component]
+    fn OffscreenCombinedRestyleScene() -> MountResult<MountPlan> {
+        css! {
+            .restyle-thick::selection {
+                text-decoration-thickness: 30px;
+                text-decoration-style: double;
+                text-decoration-color: #00ff00;
+            }
+            .restyle-offset::selection {
+                text-underline-offset: 80px;
+                text-decoration-style: double;
+                text-decoration-color: #00ff00;
+            }
+        }
+        view! {
+            <view style="width: 420px; height: 200px; overflow: hidden; display: flex; flex-direction: row; align-items: flex-start">
+                <view style="margin-top: -130px; text-decoration-line: underline; text-decoration-thickness: 2px; text-underline-offset: 100px">
+                    <text-input
+                        aria:label="OffscreenThick"
+                        class="restyle-thick"
+                        value="AAAA"
+                        style="width: 180px; height: 20px; border: none; padding: 0px; font-size: 16px"
+                    />
+                </view>
+                <view style="margin-top: -124px; text-decoration-line: underline; text-decoration-thickness: 24px; text-underline-offset: 2px">
+                    <text-input
+                        aria:label="OffscreenOffset"
+                        class="restyle-offset"
+                        value="BBBB"
+                        style="width: 180px; height: 24px; border: none; padding: 0px; font-size: 16px"
+                    />
+                </view>
+            </view>
+        }
+    }
+    {
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <OffscreenCombinedRestyleScene /> })
+            .expect("mount offscreen combined restyle");
+        let snap0 = rt.presentation().expect("snap0");
+        let thick_id = snap0.find_label("OffscreenThick").unwrap().id();
+        let offset_id = snap0.find_label("OffscreenOffset").unwrap().id();
+        rt.select_all_node(thick_id).expect("select thick");
+        rt.select_all_node(offset_id).expect("select offset");
+        let snap = rt.presentation().expect("snap");
+        let mut cache = tuffy_cache();
+        let sc = Scene::build_cached(
+            &snap,
+            vp(420.0, 200.0),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("sc");
+        for label in ["OffscreenThick", "OffscreenOffset"] {
+            let id = snap.find_label(label).unwrap().id();
+            let el = sc.node(id).unwrap_or_else(|| panic!("{label} must exist"));
+            assert!(
+                !el.text().is_empty(),
+                "{label} must survive pre-shaping culling and shape its text runs"
+            );
+            assert!(
+                el.paint_bounds().bottom() > 10.0,
+                "{label} restyled propagated underline must extend into visible viewport, got bottom={}",
+                el.paint_bounds().bottom()
+            );
+        }
+    }
 }

@@ -67,8 +67,10 @@ pub(crate) use style_interp::{
     VisualLineIndex, effective_decoration_flags, resolve_decoration_thickness,
 };
 pub(crate) use text_decoration::{
-    SelectionDecorationPlan, decoration_kind_flag, propagated_decoration_flags,
-    resolve_selection_decoration_plan,
+    SelectionDecorationPlan, decoration_kind_flag, decoration_paint_margins,
+    double_decoration_metrics, estimate_decoration_baseline, propagated_decoration_flags,
+    resolve_restyled_propagated_line, resolve_selection_decoration_plan,
+    resolve_selection_line_metrics, resolve_underline_offset_px, wavy_decoration_metrics,
 };
 pub use view::{PresentationApply, PresentationView};
 

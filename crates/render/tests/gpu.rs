@@ -8978,4 +8978,192 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         exh_center[0] > 150 && exh_center[2] > 20 && exh_center[2] < 100,
         "collapsed 20%-red/80%-blue Layered RadialCore average must be uniform blue-purple (no red center bypass), got {exh_center:?}"
     );
+
+    // 6. 选区切片水平裁剪（防 `dotted` 圆帽与 `wavy` 斜切描边溢出至未选区）、离屏组合 restyle 预裁剪可见性，
+    //    以及全选覆盖自身粗 `dotted` 装饰线时不残留首尾红帽残影。
+    #[component]
+    fn SelectionSliceClipAndOffscreenScene() -> MountResult<MountPlan> {
+        css! {
+            .sel-dot::selection {
+                text-decoration-line: underline;
+                text-decoration-style: dotted;
+                text-decoration-thickness: 8px;
+                text-underline-offset: 6px;
+                text-decoration-color: #ff0000;
+                background-color: #ffffff;
+                color: #000000;
+            }
+            .sel-wavy::selection {
+                text-decoration-line: underline;
+                text-decoration-style: wavy;
+                text-decoration-thickness: 8px;
+                text-underline-offset: 8px;
+                text-decoration-color: #ff0000;
+                background-color: #ffffff;
+                color: #000000;
+            }
+            .sel-dot-recolor::selection {
+                text-decoration-color: #00ff00;
+                background-color: #ffffff;
+                color: #000000;
+            }
+            .offscreen-restyle::selection {
+                text-decoration-thickness: 30px;
+                text-decoration-style: double;
+                text-decoration-color: #00ff00;
+                background-color: #ffffff;
+                color: #000000;
+            }
+        }
+        view! {
+            <view style="width: 320px; height: 280px; overflow: hidden; background-color: #ffffff; display: flex; flex-direction: column">
+                <view style="margin-top: -130px; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 2px; text-underline-offset: 100px">
+                    <text-input
+                        aria:label="OffscreenGreenRestyle"
+                        class="offscreen-restyle"
+                        value="AAAA"
+                        style="width: 180px; height: 20px; border: none; padding: 0px; font-size: 16px; background-color: #ffffff; color: #000000"
+                    />
+                </view>
+                <view style="margin-top: 180px; display: flex; flex-direction: column; gap: 16px; padding-left: 24px">
+                    <text-input
+                        aria:label="DotPartial"
+                        class="sel-dot"
+                        value="WXYZ"
+                        style="width: 160px; height: 40px; padding: 12px; border: none; font-size: 16px; background-color: #ffffff; color: #000000"
+                    />
+                    <text-input
+                        aria:label="WavyPartial"
+                        class="sel-wavy"
+                        value="WXYZ"
+                        style="width: 160px; height: 48px; padding: 12px; border: none; font-size: 16px; background-color: #ffffff; color: #000000"
+                    />
+                    <text-input
+                        aria:label="DotFullRecolor"
+                        class="sel-dot-recolor"
+                        value="ABCD"
+                        style="width: 160px; height: 40px; padding: 12px; border: none; font-size: 16px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-style: dotted; text-decoration-thickness: 8px; text-underline-offset: 6px; text-decoration-color: #ff0000"
+                    />
+                </view>
+            </view>
+        }
+    }
+    let mut s_app = Runtime::new();
+    s_app
+        .mount(|| view! { <SelectionSliceClipAndOffscreenScene /> })
+        .expect("mount selection slice clip scene");
+    let s_snap0 = s_app.presentation().expect("s snap0");
+    let off_id = s_snap0.find_label("OffscreenGreenRestyle").unwrap().id();
+    let dot_id = s_snap0.find_label("DotPartial").unwrap().id();
+    let wavy_id = s_snap0.find_label("WavyPartial").unwrap().id();
+    let recolor_id = s_snap0.find_label("DotFullRecolor").unwrap().id();
+    s_app.select_all_node(off_id).expect("select offscreen");
+    s_app
+        .set_selection_node(dot_id, 1, 2)
+        .expect("select mid char dot");
+    s_app
+        .set_selection_node(wavy_id, 1, 2)
+        .expect("select mid char wavy");
+    s_app
+        .select_all_node(recolor_id)
+        .expect("select all dot recolor");
+    let s_snap = s_app.presentation().expect("s snap");
+    let s_sc = Scene::build_cached(
+        &s_snap,
+        Viewport::new(320.0, 280.0, 1.0).expect("vp"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut SceneCache::new(),
+    )
+    .expect("s sc");
+    let s_px = render(&context, &s_sc, format, 320, 280);
+
+    let count_red_box = |x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+        let mut n = 0usize;
+        for y in y0.min(280)..y1.min(280) {
+            for x in x0.min(320)..x1.min(320) {
+                let p = s_px.at(x, y);
+                if p[2] > 180 && p[1] < 80 && p[0] < 80 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let count_green_box = |x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+        let mut n = 0usize;
+        for y in y0.min(280)..y1.min(280) {
+            for x in x0.min(320)..x1.min(320) {
+                let p = s_px.at(x, y);
+                if p[1] > 180 && p[2] < 80 && p[0] < 80 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    // 6a. 离屏输入经组合祖先偏移 + 选区粗双线重绘的绿色下划线必须真实渲染入视口顶部 `[0, 48]`。
+    assert!(
+        count_green_box(0, 180, 0, 48) >= 40,
+        "offscreen combined ancestor+selection restyled underline must paint green pixels into visible viewport"
+    );
+
+    // 6b. `dotted` 与 `wavy` 单字选区装饰线必须严格落在选区水平范围 `[sel.x, sel.right()]` 内，左右零红像素溢出。
+    for (id, label, band_lo, band_hi) in [
+        (dot_id, "DotPartial", 4.0_f32, 18.0_f32),
+        (wavy_id, "WavyPartial", 0.0_f32, 24.0_f32),
+    ] {
+        let el = s_sc.node(id).unwrap();
+        let sel_r = s_sc
+            .decorations()
+            .iter()
+            .find(|d| d.node() == id && d.kind() == zenui_render::DecorationKind::Selection)
+            .expect("selection rect")
+            .rect();
+        let base = el.text()[0].baseline();
+        let y0 = (base + band_lo).max(0.0) as u32;
+        let y1 = (base + band_hi).min(280.0) as u32;
+        let sx0 = sel_r.x.floor().max(0.0) as u32;
+        let sx1 = sel_r.right().ceil().min(320.0) as u32;
+        let inside = count_red_box(sx0, sx1, y0, y1);
+        let left_bleed = count_red_box(el.rect().x.max(0.0) as u32, sx0.saturating_sub(1), y0, y1);
+        let right_bleed = count_red_box(
+            (sx1 + 1).min(320),
+            el.rect().right().min(320.0) as u32,
+            y0,
+            y1,
+        );
+        assert!(
+            inside >= 12,
+            "{label} must paint red selection decoration inside [{sx0}, {sx1}], got {inside}"
+        );
+        assert_eq!(
+            left_bleed, 0,
+            "{label} must not bleed red decoration pixels left of selection slice x={sx0}"
+        );
+        assert_eq!(
+            right_bleed, 0,
+            "{label} must not bleed red decoration pixels right of selection slice x={sx1}"
+        );
+    }
+
+    // 6c. 全选重染色自身 8px 红色 `dotted` 下划线时，绿色选区点线完整绘制且左右首尾不残留任何红色圆帽残影。
+    {
+        let el = s_sc.node(recolor_id).unwrap();
+        let base = el.text()[0].baseline();
+        let y0 = (base + 4.0).max(0.0) as u32;
+        let y1 = (base + 18.0).min(280.0) as u32;
+        let x0 = el.rect().x.max(0.0) as u32;
+        let x1 = el.rect().right().min(320.0) as u32;
+        assert!(
+            count_green_box(x0, x1, y0, y1) >= 24,
+            "full selection over own dotted underline must render green dots"
+        );
+        assert_eq!(
+            count_red_box(x0, x1, y0, y1),
+            0,
+            "full selection over own 8px dotted underline must cut out red end-cap stubs completely"
+        );
+    }
 }

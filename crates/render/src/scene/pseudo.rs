@@ -199,10 +199,6 @@ pub(crate) struct SelectionVisual {
 }
 
 impl SelectionVisual {
-    pub(crate) fn has_decoration_override(&self) -> bool {
-        self.text_decoration_line.is_some() || self.has_non_line_decoration_override()
-    }
-
     pub(crate) fn has_non_line_decoration_override(&self) -> bool {
         self.text_decoration_color != DynamicColorOverride::Inherit
             || self.text_decoration_style.is_some()

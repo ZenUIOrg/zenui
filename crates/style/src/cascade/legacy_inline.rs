@@ -1078,6 +1078,22 @@ fn paint_transform_ast(tr: PaintTransform) -> (CssValue, String) {
     }
 }
 
+/// 在伪元素解析路径下仅校验 `layers.inline` 的 `CURRENT` 准入，不将其并入伪元素候选集。
+pub(crate) fn validate_inline_for_current(
+    inline: &[InlineDecl],
+    theme_vars: &ThemeVars,
+) -> Result<(), ResolveError> {
+    let lowered_inline = lower_inline_batch(inline, theme_vars)?;
+    for (_, decl, is_legacy) in lowered_inline {
+        super::capability_resolve::check_compiled_decl_for_current(
+            decl,
+            is_legacy,
+            super::capability::RuleTargetContext::INLINE,
+        )?;
+    }
+    Ok(())
+}
+
 /// 将 `layers.inline` 下沉为标准/自定义属性的 `RawCandidate` 并按当前能力矩阵校验。
 pub(crate) fn collect_inline_candidates(
     inline: &[InlineDecl],
@@ -1093,7 +1109,11 @@ pub(crate) fn collect_inline_candidates(
     let lowered_inline = lower_inline_batch(inline, theme_vars)?;
     for (order, decl, is_legacy) in lowered_inline {
         if is_current {
-            super::capability_resolve::check_compiled_decl_for_current(decl, is_legacy)?;
+            super::capability_resolve::check_compiled_decl_for_current(
+                decl,
+                is_legacy,
+                super::capability::RuleTargetContext::INLINE,
+            )?;
         } else if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
             continue;
         }

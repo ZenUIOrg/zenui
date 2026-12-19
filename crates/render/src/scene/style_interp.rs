@@ -495,7 +495,14 @@ pub(super) fn expand_for_text_overflow_effects(
         right = right.max(r.right());
         bottom = bottom.max(r.bottom());
     };
-    super::text_decoration::include_propagated_overflow_pads(rect, propagated, &mut include);
+    super::text_decoration::include_all_pre_shaping_decoration_pads(
+        rect,
+        style,
+        visuals,
+        propagated,
+        is_placeholder_text,
+        &mut include,
+    );
     let skew_pad_x = match style.font_style {
         FontStyleVal::Normal => 0.0,
         FontStyleVal::Italic => style.size * 0.35,
@@ -552,64 +559,6 @@ pub(super) fn expand_for_text_overflow_effects(
         .flatten();
     if let Some(sel_shadows) = sel.and_then(|s| s.text_shadows.as_deref()) {
         include_shadow_extents(sel_shadows);
-    }
-    let mut include_dec_pad =
-        |offset: LengthPercentageOrAuto,
-         thickness: TextDecorationThicknessVal,
-         dec_style: zenui_style::cascade::TextDecorationStyleVal| {
-            let t_px = match thickness {
-                TextDecorationThicknessVal::Auto => (style.size * 0.08).max(1.0),
-                // 预塑形阶段尚未获知字体下划线度量，取保守上界 `0.20em` 避免粗体展示字体被提前裁切。
-                TextDecorationThicknessVal::FromFont => (style.size * 0.20).max(1.0),
-                TextDecorationThicknessVal::Value(lp) => lp.resolve_px(style.size).max(0.0),
-            };
-            if !t_px.is_finite() || t_px <= 0.0 {
-                return;
-            }
-            let style_pad = match dec_style {
-                zenui_style::cascade::TextDecorationStyleVal::Double
-                | zenui_style::cascade::TextDecorationStyleVal::Wavy => t_px * 3.0,
-                _ => match thickness {
-                    TextDecorationThicknessVal::Auto => 0.0,
-                    TextDecorationThicknessVal::FromFont | TextDecorationThicknessVal::Value(_) => {
-                        t_px * 3.0
-                    }
-                },
-            };
-            let dec_pad_y = match offset {
-                LengthPercentageOrAuto::Auto => 0.0,
-                LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs(),
-            } + style_pad;
-            if dec_pad_y > 0.0 {
-                include(Rect::new(
-                    rect.x - dec_pad_y,
-                    rect.y - dec_pad_y,
-                    rect.width + dec_pad_y * 2.0,
-                    rect.height + dec_pad_y * 2.0,
-                ));
-            }
-        };
-    let underline_offset = ph
-        .and_then(|p| p.text_underline_offset)
-        .unwrap_or(vis.text_underline_offset);
-    let decoration_thickness = ph
-        .and_then(|p| p.text_decoration_thickness)
-        .unwrap_or(vis.text_decoration_thickness);
-    let decoration_style = ph
-        .and_then(|p| p.text_decoration_style)
-        .unwrap_or(vis.text_decoration_style);
-    include_dec_pad(underline_offset, decoration_thickness, decoration_style);
-    if let Some(sel) = sel.filter(|s| s.has_decoration_override())
-        && sel.text_decoration_line != Some(TextDecorationLineFlags::NONE)
-    {
-        include_dec_pad(
-            sel.text_underline_offset
-                .unwrap_or(vis.text_underline_offset),
-            sel.text_decoration_thickness
-                .unwrap_or(vis.text_decoration_thickness),
-            sel.text_decoration_style
-                .unwrap_or(vis.text_decoration_style),
-        );
     }
     Rect::new(left, top, right - left, bottom - top)
 }
@@ -755,7 +704,7 @@ pub(super) fn paint_bounds(
             DecorationKind::Underline
             | DecorationKind::Overline
             | DecorationKind::Strikethrough => {
-                decoration_paint_extent(*decoration, active_dec_style)
+                super::text_decoration::decoration_paint_extent(*decoration, active_dec_style)
             }
             DecorationKind::Selection
             | DecorationKind::PreeditUnderline
@@ -765,9 +714,11 @@ pub(super) fn paint_bounds(
         include(expanded);
     }
     for draw in propagated_decorations {
-        include(decoration_paint_extent(draw.rect, draw.style));
+        include(super::text_decoration::decoration_paint_extent(
+            draw.rect, draw.style,
+        ));
     }
-    if has_selection && let Some(sel) = active_sel.filter(|s| s.has_decoration_override()) {
+    if has_selection && let Some(sel) = active_sel {
         super::text_decoration::include_selection_decoration_bounds(
             runs,
             decorations,
@@ -939,51 +890,6 @@ impl VisualLineIndex {
     }
 }
 
-/// 返回文本装饰线按 `TextDecorationStyleVal` 实际绘制时的保守包围盒（与 `paint_text_decoration` 共享公式）。
-pub(crate) fn decoration_paint_extent(
-    rect: Rect,
-    style: zenui_style::cascade::TextDecorationStyleVal,
-) -> Rect {
-    use zenui_style::cascade::TextDecorationStyleVal;
-    if !rect.width.is_finite()
-        || !rect.height.is_finite()
-        || rect.width <= 0.0
-        || rect.height <= 0.0
-    {
-        return rect;
-    }
-    let h = rect.height;
-    let min_s = h.min(1.0);
-    match style {
-        TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => rect,
-        TextDecorationStyleVal::Dotted => {
-            // `Stroke::new(h).with_caps(Cap::Round)` 沿 `mid_y = rect.y + h * 0.5` 水平描边，
-            // 圆帽半径 `h / 2` 仅在 X 两端外扩 `±h / 2`，纵向严格落在 `[rect.y, rect.y + h]` 内。
-            let cap = h * 0.5;
-            Rect::new(rect.x - cap, rect.y, rect.width + cap * 2.0, h)
-        }
-        TextDecorationStyleVal::Double => {
-            let stripe = (h * 0.6).max(min_s);
-            let gap = (h * 0.8).max(min_s);
-            Rect::new(rect.x, rect.y, rect.width, stripe * 2.0 + gap)
-        }
-        TextDecorationStyleVal::Wavy => {
-            let amp = (h * 1.1).max(1.5 * min_s);
-            let stroke = (h * 0.85).max(min_s);
-            let mid_y = rect.y + h * 0.5;
-            // 二次贝塞尔极值在 `±0.5 * amp`，再外扩半描边覆盖波峰与端点斜切/圆帽水平突出。
-            let half_extent = amp * 0.5 + stroke * 0.5 + 0.5;
-            let pad_x = stroke * 0.5;
-            Rect::new(
-                rect.x - pad_x,
-                mid_y - half_extent,
-                rect.width + pad_x * 2.0,
-                half_extent * 2.0,
-            )
-        }
-    }
-}
-
 /// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局（支持下划线/上划线/删除线组合及粗细偏移）。
 pub(super) fn text_decorations(
     style: TextStyle,
@@ -1027,14 +933,14 @@ fn text_decorations_with_overrides(
                 v.text_decoration_thickness
             })
         });
-    let underline_offset = match placeholder
-        .and_then(|ph| ph.text_underline_offset)
-        .unwrap_or_else(|| {
-            visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
-        }) {
-        LengthPercentageOrAuto::Auto => (style.size * 0.1).max(1.0),
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size),
-    };
+    let underline_offset = super::text_decoration::resolve_underline_offset_px(
+        placeholder
+            .and_then(|ph| ph.text_underline_offset)
+            .unwrap_or_else(|| {
+                visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+            }),
+        style.size,
+    );
     let mut out = Vec::new();
     for line in line_geometry(shaped.layout(), origin) {
         let thickness =
@@ -1122,7 +1028,10 @@ mod tests {
     fn paint_bounds_selection_from_font_multi_run_and_dotted_extent() {
         // 1. `Dotted` 圆帽仅水平外扩 `h / 2`，纵向严格保持 `[y, y + h]`。
         let r = Rect::new(10.0, 20.0, 100.0, 8.0);
-        let ext = decoration_paint_extent(r, TextDecorationStyleVal::Dotted);
+        let ext = super::super::text_decoration::decoration_paint_extent(
+            r,
+            TextDecorationStyleVal::Dotted,
+        );
         assert!((ext.x - 6.0).abs() < 1e-6);
         assert!((ext.y - 20.0).abs() < 1e-6);
         assert!((ext.width - 108.0).abs() < 1e-6);

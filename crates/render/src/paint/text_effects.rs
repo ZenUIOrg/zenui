@@ -12,8 +12,10 @@ use crate::gpu::{RenderPalette, resolve_color};
 use crate::scene::{
     DecorationKind, DynamicColorOverride, PaintElement, PaintVisuals, ResolvedStyle,
     SelectionDecorationPlan, TextRun, VisualLineIndex, decoration_kind_flag,
-    effective_decoration_flags, propagated_decoration_flags, resolve_decoration_thickness,
-    resolve_selection_decoration_plan,
+    decoration_paint_margins, double_decoration_metrics, effective_decoration_flags,
+    estimate_decoration_baseline, propagated_decoration_flags, resolve_decoration_thickness,
+    resolve_restyled_propagated_line, resolve_selection_decoration_plan,
+    resolve_selection_line_metrics, resolve_underline_offset_px, wavy_decoration_metrics,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
@@ -51,7 +53,6 @@ pub(super) fn paint_text_decoration(
         return;
     }
     let h = rect.height();
-    let min_s = h.min(1.0);
     let mid_y = rect.y0 + h * 0.5;
     let scale_x = paint_scale.axis_x();
     let (vis_x0, vis_x1) = match visible_local_clip {
@@ -71,8 +72,7 @@ pub(super) fn paint_text_decoration(
     match style {
         TextDecorationStyleVal::Solid => fill(target, rect, paint),
         TextDecorationStyleVal::Double => {
-            let stripe = (h * 0.6).max(min_s);
-            let gap = (h * 0.8).max(min_s);
+            let (stripe, gap) = double_decoration_metrics(h);
             fill(
                 target,
                 KurboRect::new(rect.x0, rect.y0, rect.x1, rect.y0 + stripe),
@@ -121,8 +121,7 @@ pub(super) fn paint_text_decoration(
             target.stroke_path(&line);
         }
         TextDecorationStyleVal::Wavy => {
-            let amp = (h * 1.1).max(1.5 * min_s);
-            let step = (h * 2.0).max(3.0 * min_s);
+            let (amp, step, stroke_w) = wavy_decoration_metrics(h);
             if !step.is_finite()
                 || !scale_x.is_finite()
                 || step * scale_x < gradient_build::SUBPIXEL_REPEAT_THRESHOLD
@@ -153,7 +152,7 @@ pub(super) fn paint_text_decoration(
                 up = !up;
             }
             target.set_paint(color(paint));
-            target.set_stroke(Stroke::new((h * 0.85).max(min_s)));
+            target.set_stroke(Stroke::new(stroke_w));
             target.stroke_path(&wave);
         }
     }
@@ -377,20 +376,81 @@ fn seg_collect(
     seg_collect(tree, node * 2 + 2, mid, nr, xs, spans);
 }
 
-/// 返回指定装饰线样式与粗细相对中心矩形 `(x0..x1, y0..y0+h)` 所需的保守外扩 `(pad_x, pad_y)`。
-pub(super) fn decoration_style_extents(
-    style: TextDecorationStyleVal,
-    thickness: f64,
-) -> (f64, f64) {
-    let h = thickness.max(0.0);
-    match style {
-        TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => (0.5, 0.5),
-        // `Stroke::new(h).with_caps(Cap::Round)` 沿 `mid_y = y0 + h / 2` 水平描边：
-        // 圆帽仅在水平两端外扩 `±h / 2`，纵向严格落在 `[y0, y0 + h]` 内。
-        TextDecorationStyleVal::Dotted => (h * 0.5 + 0.5, 0.5),
-        TextDecorationStyleVal::Double => (0.5, h * 3.0 + 1.0),
-        TextDecorationStyleVal::Wavy => (h * 0.5 + 1.0, (h * 1.15).max(1.5) + h * 0.5 + 1.0),
+/// 合并同行重叠或相邻的水平选区区间，避免半透明选区装饰线在同一切片上二次叠绘。
+pub(super) fn merge_horizontal_spans(
+    spans: impl IntoIterator<Item = (f64, f64)>,
+) -> Vec<(f64, f64)> {
+    let mut intervals: Vec<(f64, f64)> = spans
+        .into_iter()
+        .filter(|&(a, b)| a.is_finite() && b.is_finite() && b > a)
+        .collect();
+    if intervals.len() <= 1 {
+        return intervals;
     }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (a, b) in intervals {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    merged
+}
+
+/// 沿 `full_line` 相位对齐绘制装饰线，并按 `[clip_x0, clip_x1]` 水平裁剪以防圆帽/波浪越界，
+/// 同时将有效裁剪窗收窄至 `slice_clip ∩ visible_local_clip` 避免超长行短选区触发周期上限回退。
+#[allow(clippy::too_many_arguments)]
+fn paint_clipped_decoration_slice(
+    target: &mut vello_gpu::Scene,
+    full_line: KurboRect,
+    clip_x0: f64,
+    clip_x1: f64,
+    paint_rgba: [u8; 4],
+    line_style: TextDecorationStyleVal,
+    visible_local_clip: Option<KurboRect>,
+    paint_scale: PaintScale,
+) {
+    if !clip_x0.is_finite() || !clip_x1.is_finite() || clip_x1 <= clip_x0 {
+        return;
+    }
+    let h = full_line.height();
+    if !h.is_finite() || h <= 0.0 || paint_rgba[3] == 0 {
+        return;
+    }
+    let m = decoration_paint_margins(line_style, h);
+    let slice_clip = KurboRect::new(
+        clip_x0,
+        full_line.y0 - m.pad_top - 2.0,
+        clip_x1,
+        full_line.y1 + m.pad_bottom + 2.0,
+    );
+    let effective_clip = match visible_local_clip {
+        Some(vc) => {
+            let inter_x0 = vc.x0.max(slice_clip.x0);
+            let inter_y0 = vc.y0.max(slice_clip.y0);
+            let inter_x1 = vc.x1.min(slice_clip.x1);
+            let inter_y1 = vc.y1.min(slice_clip.y1);
+            if inter_x1 <= inter_x0 || inter_y1 <= inter_y0 {
+                return;
+            }
+            KurboRect::new(inter_x0, inter_y0, inter_x1, inter_y1)
+        }
+        None => slice_clip,
+    };
+    target.push_clip_rect(&slice_clip);
+    paint_text_decoration(
+        target,
+        full_line,
+        paint_rgba,
+        line_style,
+        Some(effective_clip),
+        paint_scale,
+    );
+    target.pop_clip();
 }
 
 /// 按装饰线可达范围过滤选区矩形并保持原始未裁切坐标（避免行匹配偏移与虚线/波浪线相位漂移）。
@@ -603,10 +663,10 @@ pub(super) fn paint_text_decorations_and_selection(
         .unwrap_or_else(|| {
             visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
         });
-    let dec_underline_offset = f64::from(match base_off_spec {
-        LengthPercentageOrAuto::Auto => (style.font_size() * 0.1).max(1.0),
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.font_size()),
-    });
+    let dec_underline_offset = f64::from(resolve_underline_offset_px(
+        base_off_spec,
+        style.font_size(),
+    ));
     let sel_dec_style = active_sel
         .and_then(|s| s.text_decoration_style)
         .unwrap_or(dec_style);
@@ -624,7 +684,6 @@ pub(super) fn paint_text_decorations_and_selection(
         VisualLineIndex::build(&[])
     };
     let mut dec_selection_rects: Vec<KurboRect> = Vec::new();
-    let mut sel_line_indices: Vec<Option<usize>> = Vec::new();
     let mut sel_by_line: Vec<Vec<KurboRect>> = Vec::new();
     if need_dec_lines {
         let mut max_fs = style.font_size();
@@ -643,33 +702,32 @@ pub(super) fn paint_text_decorations_and_selection(
             max_fs,
             max_ul_font,
         ));
-        let sel_u_off = f64::from(match sel_off_spec {
-            LengthPercentageOrAuto::Auto => (max_fs * 0.1).max(1.0),
-            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(max_fs),
-        });
-        let (b_px, b_py) = decoration_style_extents(dec_style, base_t);
-        let (s_px, s_py) = decoration_style_extents(sel_dec_style, sel_t);
+        let sel_u_off = f64::from(resolve_underline_offset_px(sel_off_spec, max_fs));
+        let m_base = decoration_paint_margins(dec_style, base_t);
+        let m_sel = decoration_paint_margins(sel_dec_style, sel_t);
         let mut max_t = base_t.max(sel_t);
-        let mut max_px = b_px.max(s_px);
-        let mut max_py = b_py.max(s_py);
+        let mut max_px = m_base.pad_x.max(m_sel.pad_x);
+        let mut max_pt = m_base.pad_top.max(m_sel.pad_top);
+        let mut max_pb = m_base.pad_bottom.max(m_sel.pad_bottom);
         let mut max_pos_off = dec_underline_offset.max(sel_u_off).max(0.0);
         let mut max_neg_off = (-dec_underline_offset).max(-sel_u_off).max(0.0);
         if plan.propagated_cutout_flags != TextDecorationLineFlags::NONE {
             let sel_override_style = active_sel.and_then(|s| s.text_decoration_style);
             for draw in &element.propagated_decorations {
                 let dt = f64::from(draw.rect.height);
-                let (p_px, p_py) = decoration_style_extents(draw.style, dt);
+                let m_prop = decoration_paint_margins(draw.style, dt);
                 let eff_style = sel_override_style.unwrap_or(draw.style);
-                let (r_px, r_py) = decoration_style_extents(eff_style, dt.max(sel_t));
+                let m_restyle = decoration_paint_margins(eff_style, dt.max(sel_t));
                 max_t = max_t.max(dt);
-                max_px = max_px.max(p_px).max(r_px);
-                max_py = max_py.max(p_py).max(r_py);
+                max_px = max_px.max(m_prop.pad_x).max(m_restyle.pad_x);
+                max_pt = max_pt.max(m_prop.pad_top).max(m_restyle.pad_top);
+                max_pb = max_pb.max(m_prop.pad_bottom).max(m_restyle.pad_bottom);
                 max_pos_off = max_pos_off.max(f64::from(draw.underline_offset));
                 max_neg_off = max_neg_off.max(f64::from(-draw.underline_offset));
             }
         }
-        let reach_above = f64::from(max_fs) * 1.2 + max_neg_off + max_t + max_py + 4.0;
-        let reach_below = f64::from(max_fs) * 0.5 + max_pos_off + max_t + max_py + 4.0;
+        let reach_above = f64::from(max_fs) * 1.2 + max_neg_off + max_t + max_pt + 4.0;
+        let reach_below = f64::from(max_fs) * 0.5 + max_pos_off + max_t + max_pb + 4.0;
         let pad_x = max_px + 4.0;
         dec_selection_rects = filter_selection_rects_for_decorations(
             selection_rects,
@@ -678,14 +736,11 @@ pub(super) fn paint_text_decorations_and_selection(
             reach_below,
             pad_x,
         );
-        sel_line_indices.reserve(dec_selection_rects.len());
         if !line_index.lines.is_empty() {
             sel_by_line.resize_with(line_index.lines.len(), Vec::new);
         }
         for &r in &dec_selection_rects {
-            let li = line_index.nearest_by_mid_y(r.center().y);
-            sel_line_indices.push(li);
-            if let Some(i) = li {
+            if let Some(i) = line_index.nearest_by_mid_y(r.center().y) {
                 sel_by_line[i].push(r);
             }
         }
@@ -699,18 +754,20 @@ pub(super) fn paint_text_decorations_and_selection(
                                    kind: DecorationKind,
                                    u_offset: f64,
                                    fs: f64| {
-        let pad = dec_rect.height().max(1.0) * 4.0 + 4.0;
+        let m = decoration_paint_margins(d_style, dec_rect.height());
+        let pad_x = m.pad_x + 2.0;
+        let pad_top = m.pad_top + 2.0;
+        let pad_bottom = m.pad_bottom + 2.0;
         if let Some(vc) = visible_local_clip
-            && (dec_rect.y1 + pad < vc.y0 || dec_rect.y0 - pad > vc.y1)
+            && (dec_rect.y1 + pad_bottom < vc.y0
+                || dec_rect.y0 - pad_top > vc.y1
+                || dec_rect.x1 + pad_x < vc.x0
+                || dec_rect.x0 - pad_x > vc.x1)
         {
             return;
         }
         let cutout = if do_cutout && !dec_selection_rects.is_empty() {
-            let est_base = match kind {
-                DecorationKind::Underline => dec_rect.y0 - u_offset,
-                DecorationKind::Overline => dec_rect.y0 + fs * 0.85,
-                _ => dec_rect.y0 + fs * 0.3,
-            };
+            let est_base = estimate_decoration_baseline(kind, dec_rect.y0, u_offset, fs);
             let matching: &[KurboRect] = match line_index.nearest_by_baseline(est_base) {
                 Some(idx) => &sel_by_line[idx],
                 None => &dec_selection_rects,
@@ -720,13 +777,25 @@ pub(super) fn paint_text_decorations_and_selection(
             } else {
                 let holes: Vec<KurboRect> = matching
                     .iter()
-                    .map(|sr| KurboRect::new(sr.x0, dec_rect.y0 - pad, sr.x1, dec_rect.y1 + pad))
+                    .map(|sr| {
+                        let hx0 = if sr.x0 <= dec_rect.x0 + 1e-3 {
+                            sr.x0.min(dec_rect.x0 - pad_x)
+                        } else {
+                            sr.x0
+                        };
+                        let hx1 = if sr.x1 >= dec_rect.x1 - 1e-3 {
+                            sr.x1.max(dec_rect.x1 + pad_x)
+                        } else {
+                            sr.x1
+                        };
+                        KurboRect::new(hx0, dec_rect.y0 - pad_top, hx1, dec_rect.y1 + pad_bottom)
+                    })
                     .collect();
                 let outer = KurboRect::new(
-                    dec_rect.x0 - pad,
-                    dec_rect.y0 - pad,
-                    dec_rect.x1 + pad,
-                    dec_rect.y1 + pad,
+                    dec_rect.x0 - pad_x,
+                    dec_rect.y0 - pad_top,
+                    dec_rect.x1 + pad_x,
+                    dec_rect.y1 + pad_bottom,
                 );
                 build_cutout_path(outer, &holes)
             }
@@ -770,7 +839,7 @@ pub(super) fn paint_text_decorations_and_selection(
     }
 
     // 1b. 选区仅覆写颜色/样式/粗细/偏移（未声明 `text-decoration-line`）时，在选区切片内按各祖先装饰自身默认
-    //     叠加选区覆写属性重绘被扣减的祖先传播装饰线，并沿整行起点相位对齐且按选区水平切片裁剪防溢边。
+    //     叠加选区覆写属性重绘被扣减的祖先传播装饰线，沿整行起点相位对齐并合并重叠切片后水平裁剪防溢边。
     if let Some(sel) = active_sel
         && plan.restyle_propagated_flags != TextDecorationLineFlags::NONE
         && !dec_selection_rects.is_empty()
@@ -782,16 +851,11 @@ pub(super) fn paint_text_decorations_and_selection(
             {
                 continue;
             }
-            let draw_base = match draw.kind {
-                DecorationKind::Underline => {
-                    f64::from(draw.rect.y) - f64::from(draw.underline_offset)
-                }
-                DecorationKind::Overline => {
-                    f64::from(draw.rect.y) + f64::from(draw.font_size) * 0.85
-                }
-                _ => f64::from(draw.rect.y) + f64::from(draw.font_size) * 0.3,
+            let Some((line_idx, y0, thick, line_style)) =
+                resolve_restyled_propagated_line(draw, &line_index, sel)
+            else {
+                continue;
             };
-            let line_idx = line_index.nearest_by_baseline(draw_base);
             let matching: &[KurboRect] = match line_idx {
                 Some(idx) => &sel_by_line[idx],
                 None => &dec_selection_rects,
@@ -799,30 +863,6 @@ pub(super) fn paint_text_decorations_and_selection(
             if matching.is_empty() {
                 continue;
             }
-            let (baseline, fs, font_ul) = line_idx
-                .and_then(|i| line_index.lines.get(i))
-                .map_or((draw_base, draw.font_size, 0.0), |l| {
-                    (l.baseline, l.font_size, l.font_underline_thickness)
-                });
-            let thick = match sel.text_decoration_thickness {
-                Some(spec) => f64::from(resolve_decoration_thickness(spec, fs, font_ul)),
-                None => f64::from(draw.rect.height),
-            };
-            if !thick.is_finite() || thick <= 0.0 {
-                continue;
-            }
-            let y0 = match draw.kind {
-                DecorationKind::Underline => match sel.text_underline_offset {
-                    Some(LengthPercentageOrAuto::Auto) => baseline + f64::from((fs * 0.1).max(1.0)),
-                    Some(LengthPercentageOrAuto::Value(lp)) => {
-                        baseline + f64::from(lp.resolve_px(fs))
-                    }
-                    None => f64::from(draw.rect.y),
-                },
-                _ => f64::from(draw.rect.y),
-            };
-            let line_style = sel.text_decoration_style.unwrap_or(draw.style);
-            let (pad_x, pad_y) = decoration_style_extents(line_style, thick);
             let draw_rgba = draw.color.resolve(palette, resolve_color);
             let paint_rgba = sel.text_decoration_color.resolve_with_current(
                 sel_text_rgba,
@@ -835,37 +875,29 @@ pub(super) fn paint_text_decorations_and_selection(
                 f64::from(draw.rect.right()),
                 y0 + thick,
             );
-            for sr in matching {
-                let x0 = sr.x0.max(full_line.x0);
-                let x1 = sr.x1.min(full_line.x1);
-                if x1 <= x0 {
-                    continue;
-                }
-                if let Some(vc) = visible_local_clip
-                    && (y0 + thick + pad_y < vc.y0
-                        || y0 - pad_y > vc.y1
-                        || x1 + pad_x < vc.x0
-                        || x0 - pad_x > vc.x1)
-                {
-                    continue;
-                }
-                let slice_clip = KurboRect::new(x0, y0 - pad_y - 2.0, x1, y0 + thick + pad_y + 2.0);
-                target.push_clip_rect(&slice_clip);
-                paint_text_decoration(
+            let merged = merge_horizontal_spans(
+                matching
+                    .iter()
+                    .map(|sr| (sr.x0.max(full_line.x0), sr.x1.min(full_line.x1))),
+            );
+            for (x0, x1) in merged {
+                paint_clipped_decoration_slice(
                     target,
                     full_line,
+                    x0,
+                    x1,
                     paint_rgba,
                     line_style,
                     visible_local_clip,
                     paint_scale,
                 );
-                target.pop_clip();
             }
         }
     }
 
-    // 2. 元素自身装饰线与助记符。
+    // 2. 元素自身装饰线与助记符（同步记录每条视觉行的自身装饰起止横坐标，供选区相位连续对齐）。
     let fs64 = f64::from(style.font_size());
+    let mut own_line_spans: Vec<[Option<(f64, f64)>; 3]> = vec![[None; 3]; line_index.lines.len()];
     for (kind, decoration) in &element.decorations {
         let dec_rect = logical_rect(*decoration);
         match kind {
@@ -873,6 +905,25 @@ pub(super) fn paint_text_decorations_and_selection(
             DecorationKind::Underline
             | DecorationKind::Overline
             | DecorationKind::Strikethrough => {
+                if !own_line_spans.is_empty() {
+                    let slot = match kind {
+                        DecorationKind::Underline => 0,
+                        DecorationKind::Overline => 1,
+                        _ => 2,
+                    };
+                    let est_base = estimate_decoration_baseline(
+                        *kind,
+                        dec_rect.y0,
+                        dec_underline_offset,
+                        fs64,
+                    );
+                    if let Some(li) = line_index.nearest_by_baseline(est_base) {
+                        own_line_spans[li][slot] = Some(match own_line_spans[li][slot] {
+                            Some((x0, x1)) => (x0.min(dec_rect.x0), x1.max(dec_rect.x1)),
+                            None => (dec_rect.x0, dec_rect.x1),
+                        });
+                    }
+                }
                 let do_cutout = plan.own_cutout_flags.contains(decoration_kind_flag(*kind));
                 paint_cutout_decoration(
                     target,
@@ -900,29 +951,27 @@ pub(super) fn paint_text_decorations_and_selection(
         if flags == TextDecorationLineFlags::NONE || dec_selection_rects.is_empty() {
             return;
         }
-        for (&sel_rect, &li) in dec_selection_rects.iter().zip(&sel_line_indices) {
-            let (baseline, fs, font_ul) = li.and_then(|i| line_index.lines.get(i)).map_or(
-                (
-                    sel_rect.y1 - f64::from(style.font_size()) * 0.2,
-                    style.font_size(),
-                    0.0,
-                ),
-                |l| (l.baseline, l.font_size, l.font_underline_thickness),
-            );
+        let paint_line_spans = |target: &mut vello_gpu::Scene,
+                                li: Option<usize>,
+                                baseline: f64,
+                                fs: f32,
+                                font_ul: f32,
+                                spans: &[(f64, f64)]| {
             let thick = f64::from(resolve_decoration_thickness(thick_spec, fs, font_ul));
             if !thick.is_finite() || thick <= 0.0 {
-                continue;
+                return;
             }
-            let u_off = f64::from(match off_spec {
-                LengthPercentageOrAuto::Auto => (fs * 0.1).max(1.0),
-                LengthPercentageOrAuto::Value(lp) => lp.resolve_px(fs),
-            });
-            let (pad_x, pad_y) = decoration_style_extents(line_style, thick);
+            let u_off = f64::from(resolve_underline_offset_px(off_spec, fs));
             let l_fs64 = f64::from(fs);
-            for (flag, y0) in [
-                (TextDecorationLineFlags::UNDERLINE, baseline + u_off),
-                (TextDecorationLineFlags::OVERLINE, baseline - l_fs64 * 0.85),
+            for (slot, flag, y0) in [
+                (0usize, TextDecorationLineFlags::UNDERLINE, baseline + u_off),
                 (
+                    1usize,
+                    TextDecorationLineFlags::OVERLINE,
+                    baseline - l_fs64 * 0.85,
+                ),
+                (
+                    2usize,
                     TextDecorationLineFlags::LINE_THROUGH,
                     baseline - l_fs64 * 0.3,
                 ),
@@ -930,21 +979,51 @@ pub(super) fn paint_text_decorations_and_selection(
                 if !flags.contains(flag) {
                     continue;
                 }
-                if let Some(vc) = visible_local_clip
-                    && (y0 + thick + pad_y < vc.y0
-                        || y0 - pad_y > vc.y1
-                        || sel_rect.x1 + pad_x < vc.x0
-                        || sel_rect.x0 - pad_x > vc.x1)
-                {
+                let own_span = li.and_then(|i| own_line_spans[i][slot]);
+                for &(sx0, sx1) in spans {
+                    let (fx0, fx1) =
+                        own_span.map_or((sx0, sx1), |(ox0, ox1)| (ox0.min(sx0), ox1.max(sx1)));
+                    paint_clipped_decoration_slice(
+                        target,
+                        KurboRect::new(fx0, y0, fx1, y0 + thick),
+                        sx0,
+                        sx1,
+                        line_color,
+                        line_style,
+                        visible_local_clip,
+                        paint_scale,
+                    );
+                }
+            }
+        };
+        if !line_index.lines.is_empty() {
+            for (li, rects) in sel_by_line.iter().enumerate() {
+                if rects.is_empty() {
                     continue;
                 }
-                paint_text_decoration(
+                let merged = merge_horizontal_spans(rects.iter().map(|r| (r.x0, r.x1)));
+                if merged.is_empty() {
+                    continue;
+                }
+                let (baseline, fs, font_ul) =
+                    resolve_selection_line_metrics(&line_index, Some(li), 0.0, style.font_size());
+                paint_line_spans(target, Some(li), baseline, fs, font_ul, &merged);
+            }
+        } else {
+            for &sel_rect in &dec_selection_rects {
+                let (baseline, fs, font_ul) = resolve_selection_line_metrics(
+                    &line_index,
+                    None,
+                    sel_rect.y1,
+                    style.font_size(),
+                );
+                paint_line_spans(
                     target,
-                    KurboRect::new(sel_rect.x0, y0, sel_rect.x1, y0 + thick),
-                    line_color,
-                    line_style,
-                    visible_local_clip,
-                    paint_scale,
+                    None,
+                    baseline,
+                    fs,
+                    font_ul,
+                    &[(sel_rect.x0, sel_rect.x1)],
                 );
             }
         }
@@ -1112,9 +1191,13 @@ mod tests {
         assert_eq!(idx.nearest_by_mid_y(idx.lines[0].mid_y + 1.0), Some(0));
 
         // 3. 装饰线过滤窗口保留原始未裁切坐标，并保留行盒离开视口但下划线仍可见的选区矩形；
-        //    同时校验 `Dotted` 水平圆帽外扩 `h / 2 + 0.5` 与纵向零外扩 (`0.5`) 契约一致。
-        let (dot_px, dot_py) = decoration_style_extents(TextDecorationStyleVal::Dotted, 8.0);
-        assert!((dot_px - 4.5).abs() < 1e-9 && (dot_py - 0.5).abs() < 1e-9);
+        //    同时校验单源 `decoration_paint_margins` 对 `Dotted` 仅水平外扩 `h / 2` 且纵向零外扩。
+        let dot_m = decoration_paint_margins(TextDecorationStyleVal::Dotted, 8.0);
+        assert!(
+            (dot_m.pad_x - 4.0).abs() < 1e-9
+                && dot_m.pad_top.abs() < 1e-9
+                && dot_m.pad_bottom.abs() < 1e-9
+        );
         let vc = KurboRect::new(30.0, 22.0, 130.0, 62.0);
         let above_visible_ul = KurboRect::new(4.0, 0.0, 160.0, 18.0);
         let far_above = KurboRect::new(4.0, -120.0, 160.0, -100.0);
@@ -1126,5 +1209,16 @@ mod tests {
             4.0,
         );
         assert_eq!(kept, vec![above_visible_ul]);
+
+        // 4. 同行重叠与相邻选区水平片段合并为严格不相交区间，杜绝半透明选区装饰线二次叠绘。
+        let merged = merge_horizontal_spans([
+            (25.0, 55.0),
+            (10.0, 40.0),
+            (55.0, 70.0),
+            (90.0, 100.0),
+            (40.0, 40.0),
+            (f64::NAN, 10.0),
+        ]);
+        assert_eq!(merged, vec![(10.0, 70.0), (90.0, 100.0)]);
     }
 }
