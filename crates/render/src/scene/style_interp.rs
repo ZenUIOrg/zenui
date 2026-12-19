@@ -523,7 +523,7 @@ pub(super) fn expand_for_text_overflow_effects(
     } else {
         vis.text_shadows.as_deref()
     };
-    if let Some(shadows) = active_shadows {
+    let mut include_shadow_extents = |shadows: &[zenui_style::cascade::TextShadowLayer]| {
         for ts in shadows {
             let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
             let ox = ts.offset_x.to_f32_px();
@@ -535,27 +535,55 @@ pub(super) fn expand_for_text_overflow_effects(
                 rect.height + blur * 2.0,
             ));
         }
+    };
+    if let Some(shadows) = active_shadows {
+        include_shadow_extents(shadows);
     }
+    let sel = (!is_placeholder_text)
+        .then_some(vis.selection_visual.as_ref())
+        .flatten();
+    if let Some(sel_shadows) = sel.and_then(|s| s.text_shadows.as_deref()) {
+        include_shadow_extents(sel_shadows);
+    }
+    let mut include_dec_pad = |offset: LengthPercentageOrAuto,
+                               thickness: LengthPercentageOrAuto| {
+        let t_px = match thickness {
+            LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
+            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(0.0),
+        };
+        if !t_px.is_finite() || t_px <= 0.0 {
+            return;
+        }
+        let dec_pad_y = match offset {
+            LengthPercentageOrAuto::Auto => 0.0,
+            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs(),
+        } + match thickness {
+            LengthPercentageOrAuto::Auto => 0.0,
+            LengthPercentageOrAuto::Value(_) => t_px * 3.0,
+        };
+        if dec_pad_y > 0.0 {
+            include(Rect::new(
+                rect.x - dec_pad_y,
+                rect.y - dec_pad_y,
+                rect.width + dec_pad_y * 2.0,
+                rect.height + dec_pad_y * 2.0,
+            ));
+        }
+    };
     let underline_offset = ph
         .and_then(|p| p.text_underline_offset)
         .unwrap_or(vis.text_underline_offset);
     let decoration_thickness = ph
         .and_then(|p| p.text_decoration_thickness)
         .unwrap_or(vis.text_decoration_thickness);
-    let dec_pad_y = match underline_offset {
-        LengthPercentageOrAuto::Auto => 0.0,
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs(),
-    } + match decoration_thickness {
-        LengthPercentageOrAuto::Auto => 0.0,
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).abs() * 3.0,
-    };
-    if dec_pad_y > 0.0 {
-        include(Rect::new(
-            rect.x - dec_pad_y,
-            rect.y - dec_pad_y,
-            rect.width + dec_pad_y * 2.0,
-            rect.height + dec_pad_y * 2.0,
-        ));
+    include_dec_pad(underline_offset, decoration_thickness);
+    if let Some(sel) = sel.filter(|s| s.has_decoration_override()) {
+        include_dec_pad(
+            sel.text_underline_offset
+                .unwrap_or(vis.text_underline_offset),
+            sel.text_decoration_thickness
+                .unwrap_or(vis.text_decoration_thickness),
+        );
     }
     Rect::new(left, top, right - left, bottom - top)
 }
@@ -620,10 +648,8 @@ pub(super) fn paint_bounds(
             v.text_shadows.as_deref()
         }
     });
-    if text_left < text_right
-        && let Some(text_shadows) = active_text_shadows
-    {
-        for ts in text_shadows {
+    let mut include_text_shadows = |shadows: &[zenui_style::cascade::TextShadowLayer]| {
+        for ts in shadows {
             let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
             let ox = ts.offset_x.to_f32_px();
             let oy = ts.offset_y.to_f32_px();
@@ -634,6 +660,23 @@ pub(super) fn paint_bounds(
                 (text_bottom - text_top) + blur * 2.0,
             ));
         }
+    };
+    if text_left < text_right
+        && let Some(text_shadows) = active_text_shadows
+    {
+        include_text_shadows(text_shadows);
+    }
+    let active_sel = (!is_placeholder_text)
+        .then(|| visuals.and_then(|v| v.selection_visual.as_ref()))
+        .flatten();
+    let has_selection = decorations
+        .iter()
+        .any(|(kind, _)| *kind == DecorationKind::Selection);
+    if has_selection
+        && text_left < text_right
+        && let Some(sel_shadows) = active_sel.and_then(|s| s.text_shadows.as_deref())
+    {
+        include_text_shadows(sel_shadows);
     }
     let active_dec_style = if is_placeholder_text
         && let Some(ph_style) = visuals
@@ -659,6 +702,108 @@ pub(super) fn paint_bounds(
             | DecorationKind::Caret => *decoration,
         };
         include(expanded);
+    }
+    if has_selection && let Some(sel) = active_sel.filter(|s| s.has_decoration_override()) {
+        let sel_flags = sel
+            .text_decoration_line
+            .or_else(|| visuals.and_then(|v| v.text_decoration_line))
+            .unwrap_or_else(|| {
+                let mut f = TextDecorationLineFlags::NONE;
+                for (k, _) in decorations {
+                    match k {
+                        DecorationKind::Underline => {
+                            f = f.union(TextDecorationLineFlags::UNDERLINE);
+                        }
+                        DecorationKind::Overline => {
+                            f = f.union(TextDecorationLineFlags::OVERLINE);
+                        }
+                        DecorationKind::Strikethrough => {
+                            f = f.union(TextDecorationLineFlags::LINE_THROUGH);
+                        }
+                        _ => {}
+                    }
+                }
+                f
+            });
+        if sel_flags != TextDecorationLineFlags::NONE {
+            let sel_style = sel.text_decoration_style.unwrap_or_else(|| {
+                visuals.map_or(zenui_style::cascade::TextDecorationStyleVal::Solid, |v| {
+                    v.text_decoration_style
+                })
+            });
+            let sel_thickness_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
+                visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
+                    v.text_decoration_thickness
+                })
+            });
+            let sel_offset_spec = sel.text_underline_offset.unwrap_or_else(|| {
+                visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+            });
+            for (kind, sel_rect) in decorations {
+                if *kind != DecorationKind::Selection {
+                    continue;
+                }
+                let mid_y = sel_rect.y + sel_rect.height * 0.5;
+                let (baseline, font_size) = runs
+                    .iter()
+                    .min_by(|a, b| {
+                        let da = ((a.baseline() - a.font_size() * 0.35) - mid_y).abs();
+                        let db = ((b.baseline() - b.font_size() * 0.35) - mid_y).abs();
+                        da.total_cmp(&db)
+                    })
+                    .map_or(
+                        (
+                            sel_rect.bottom() - sel_rect.height * 0.2,
+                            sel_rect.height.max(1.0),
+                        ),
+                        |r| (r.baseline(), r.font_size()),
+                    );
+                let thickness = match sel_thickness_spec {
+                    LengthPercentageOrAuto::Auto => (font_size * 0.08).max(1.0),
+                    LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size).max(0.0),
+                };
+                if !thickness.is_finite() || thickness <= 0.0 {
+                    continue;
+                }
+                let underline_offset = match sel_offset_spec {
+                    LengthPercentageOrAuto::Auto => (font_size * 0.1).max(1.0),
+                    LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size),
+                };
+                if sel_flags.contains(TextDecorationLineFlags::UNDERLINE) {
+                    include(decoration_paint_extent(
+                        Rect::new(
+                            sel_rect.x,
+                            baseline + underline_offset,
+                            sel_rect.width,
+                            thickness,
+                        ),
+                        sel_style,
+                    ));
+                }
+                if sel_flags.contains(TextDecorationLineFlags::OVERLINE) {
+                    include(decoration_paint_extent(
+                        Rect::new(
+                            sel_rect.x,
+                            baseline - font_size * 0.85,
+                            sel_rect.width,
+                            thickness,
+                        ),
+                        sel_style,
+                    ));
+                }
+                if sel_flags.contains(TextDecorationLineFlags::LINE_THROUGH) {
+                    include(decoration_paint_extent(
+                        Rect::new(
+                            sel_rect.x,
+                            baseline - font_size * 0.3,
+                            sel_rect.width,
+                            thickness,
+                        ),
+                        sel_style,
+                    ));
+                }
+            }
+        }
     }
     if let Some(caret) = caret {
         include(caret);
@@ -720,25 +865,29 @@ pub(crate) fn decoration_paint_extent(
     style: zenui_style::cascade::TextDecorationStyleVal,
 ) -> Rect {
     use zenui_style::cascade::TextDecorationStyleVal;
-    if rect.width <= 0.0 || rect.height <= 0.0 {
+    if !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
         return rect;
     }
-    let h = rect.height.max(1.0);
+    let h = rect.height;
+    let min_s = h.min(1.0);
     match style {
-        TextDecorationStyleVal::Solid => rect,
-        TextDecorationStyleVal::Dashed => Rect::new(rect.x, rect.y, rect.width, h),
+        TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => rect,
         TextDecorationStyleVal::Dotted => {
             let cap = h * 0.5;
             Rect::new(rect.x - cap, rect.y, rect.width + cap * 2.0, h)
         }
         TextDecorationStyleVal::Double => {
-            let stripe = (h * 0.6).max(1.0);
-            let gap = (h * 0.8).max(1.0);
+            let stripe = (h * 0.6).max(min_s);
+            let gap = (h * 0.8).max(min_s);
             Rect::new(rect.x, rect.y, rect.width, stripe * 2.0 + gap)
         }
         TextDecorationStyleVal::Wavy => {
-            let amp = (h * 1.1).max(1.5);
-            let stroke = (h * 0.85).max(1.0);
+            let amp = (h * 1.1).max(1.5 * min_s);
+            let stroke = (h * 0.85).max(min_s);
             let mid_y = rect.y + h * 0.5;
             // 二次贝塞尔极值在 `±0.5 * amp`，再外扩半描边覆盖波峰与端点斜切/圆帽水平突出。
             let half_extent = amp * 0.5 + stroke * 0.5 + 0.5;
@@ -800,8 +949,11 @@ fn text_decorations_with_overrides(
             })
         }) {
         LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(1.0),
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(0.0),
     };
+    if !thickness.is_finite() || thickness <= 0.0 {
+        return Vec::new();
+    }
     let underline_offset = match placeholder
         .and_then(|ph| ph.text_underline_offset)
         .unwrap_or_else(|| {

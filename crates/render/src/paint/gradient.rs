@@ -9,7 +9,7 @@
 
 use vello_gpu::color::{AlphaColor, Srgb};
 use vello_gpu::kurbo::{Affine, Rect as KurboRect};
-use vello_gpu::peniko::{BlendMode, Compose, Extend, Gradient, GradientKind, Mix};
+use vello_gpu::peniko::{BlendMode, Compose, Extend, Mix};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer,
     BackgroundSizeLayer, FixedPercent, LengthPercentage, LengthPercentageOrAuto,
@@ -19,11 +19,14 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 
 use super::PaintScale;
 use super::gradient_avg::{average_conic_tile_2d, average_linear_tile_2d, average_radial_tile_2d};
+use super::gradient_bands::{
+    compute_tile_grid_strides, emit_1d_repeat_strips, emit_gradient_tiles, plan_solid_band_grid,
+};
 use super::gradient_build::{
     BuiltGradient, LinearAxis, SUBPIXEL_REPEAT_THRESHOLD, build_gradient_paint, last_stop_rgba,
     resolve_linear_dir, resolve_radial_geom,
 };
-use super::gradient_overlay::{compute_tile_grid_strides, emit_overlay_tiles};
+use super::gradient_overlay::emit_overlay_tiles;
 use super::gradient_stops::{map_color_space, map_hue_direction, resolve_author_entries};
 use super::gradient_subdiv::{AdaptivePlan, emit_adaptive_tiles};
 use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
@@ -57,13 +60,13 @@ impl BgLayerOp<'_> {
     }
 }
 
-struct AxisTiles {
-    spans: Vec<(f64, f64)>,
-    truncated: bool,
+pub(super) struct AxisTiles {
+    pub(super) spans: Vec<(f64, f64)>,
+    pub(super) truncated: bool,
     /// 该轴是否严格无缝（`Repeat`/`Round` 或 `gap <= 1e-9` 的 `Space`），避免极小真间隙被 `coverage` 近似吞掉。
-    seamless: bool,
+    pub(super) seamless: bool,
     /// `Space` 轴发生预算溢出时用于整带均值回退的覆盖率 `tile_size / step`（其余模式为 `1.0`）。
-    coverage: f32,
+    pub(super) coverage: f32,
 }
 
 impl AxisTiles {
@@ -381,73 +384,85 @@ fn scale_alpha(c: AlphaColor<Srgb>, factor: f32) -> AlphaColor<Srgb> {
     ])
 }
 
-/// 绘制纯色矩形带；若轴向或二维 tile 总数超出预算，则退化为覆盖全可见区/未截断带的均值纯色，杜绝尾部留白。
+/// 绘制纯色矩形带；统一经 `plan_solid_band_grid` 折叠无缝/截断/超预算/亚像素 `space` 轴，
+/// 并对未折叠且相邻瓦片共享设备像素的网格按 `(s_x, s_y)` 以 `Compose::Plus` 无损合批。
+#[allow(clippy::too_many_arguments)]
 fn fill_solid_bands(
     target: &mut vello_gpu::Scene,
     paint: AlphaColor<Srgb>,
     xs: &AxisTiles,
     ys: &AxisTiles,
     cull_rect: KurboRect,
+    paint_scale: PaintScale,
+    item_transform: Affine,
     tile_budget: &mut usize,
 ) {
     if xs.spans.is_empty() || ys.spans.is_empty() {
         return;
     }
     let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
-    let mut collapse_x = xs.seamless || xs.truncated;
-    let mut collapse_y = ys.seamless || ys.truncated;
-    if !collapse_x && !collapse_y {
-        let total = xs.spans.len().saturating_mul(ys.spans.len());
-        if total > 1 && total > limit {
-            if ys.spans.len() <= limit
-                && (xs.spans.len() > limit || xs.spans.len() >= ys.spans.len())
-            {
-                collapse_x = true;
-            } else if xs.spans.len() <= limit {
-                collapse_y = true;
-            } else {
-                collapse_x = true;
-                collapse_y = true;
+    let (collapse_x, collapse_y, s_x, s_y) = plan_solid_band_grid(
+        &xs.spans,
+        xs.seamless,
+        xs.truncated,
+        &ys.spans,
+        ys.seamless,
+        ys.truncated,
+        limit,
+        paint_scale,
+        item_transform,
+    );
+    let full_x_arr = [(cull_rect.x0, cull_rect.width())];
+    let full_y_arr = [(cull_rect.y0, cull_rect.height())];
+    let (eff_xs, eff_ys, eff_paint) = match (collapse_x, collapse_y) {
+        (true, true) => (
+            full_x_arr.as_slice(),
+            full_y_arr.as_slice(),
+            scale_alpha(paint, xs.coverage * ys.coverage),
+        ),
+        (true, false) => (
+            full_x_arr.as_slice(),
+            ys.spans.as_slice(),
+            scale_alpha(paint, xs.coverage),
+        ),
+        (false, true) => (
+            xs.spans.as_slice(),
+            full_y_arr.as_slice(),
+            scale_alpha(paint, ys.coverage),
+        ),
+        (false, false) => (xs.spans.as_slice(), ys.spans.as_slice(), paint),
+    };
+    if s_x <= 1 && s_y <= 1 {
+        target.set_paint(eff_paint);
+        for &(tx, tw) in eff_xs {
+            for &(ty, th) in eff_ys {
+                target.fill_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
             }
         }
-    }
-    if collapse_x && !collapse_y && ys.spans.len() > 1 && ys.spans.len() > limit {
-        collapse_y = true;
-    }
-    if collapse_y && !collapse_x && xs.spans.len() > 1 && xs.spans.len() > limit {
-        collapse_x = true;
-    }
-    match (collapse_x, collapse_y) {
-        (true, true) => {
-            target.set_paint(scale_alpha(paint, xs.coverage * ys.coverage));
-            target.fill_rect(&cull_rect);
-            *tile_budget = tile_budget.saturating_sub(1);
-        }
-        (true, false) => {
-            target.set_paint(scale_alpha(paint, xs.coverage));
-            for &(ty, th) in &ys.spans {
-                target.fill_rect(&KurboRect::new(cull_rect.x0, ty, cull_rect.x1, ty + th));
-            }
-            *tile_budget = tile_budget.saturating_sub(ys.spans.len());
-        }
-        (false, true) => {
-            target.set_paint(scale_alpha(paint, ys.coverage));
-            for &(tx, tw) in &xs.spans {
-                target.fill_rect(&KurboRect::new(tx, cull_rect.y0, tx + tw, cull_rect.y1));
-            }
-            *tile_budget = tile_budget.saturating_sub(xs.spans.len());
-        }
-        (false, false) => {
-            target.set_paint(paint);
-            for &(tx, tw) in &xs.spans {
-                for &(ty, th) in &ys.spans {
-                    target.fill_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
+    } else {
+        target.push_layer(None, None, None, None, None);
+        let mut first = true;
+        for bx in 0..s_x {
+            for by in 0..s_y {
+                let plus = !first;
+                first = false;
+                if plus {
+                    target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::Plus));
+                }
+                target.set_paint(eff_paint);
+                for &(tx, tw) in eff_xs.iter().skip(bx).step_by(s_x) {
+                    for &(ty, th) in eff_ys.iter().skip(by).step_by(s_y) {
+                        target.fill_rect(&KurboRect::new(tx, ty, tx + tw, ty + th));
+                    }
+                }
+                if plus {
+                    target.pop_layer();
                 }
             }
-            *tile_budget =
-                tile_budget.saturating_sub(xs.spans.len().saturating_mul(ys.spans.len()));
         }
+        target.pop_layer();
     }
+    *tile_budget = tile_budget.saturating_sub(eff_xs.len().saturating_mul(eff_ys.len()));
 }
 
 /// 将 `tile_repeat_gradient` 的局部变换沿重复轴平移整周期倍至 `target_center` 附近，
@@ -516,7 +531,16 @@ fn prepare_2d_tiles(
                 cull_rect.y1,
                 repeat.y,
             );
-            fill_solid_bands(target, resolve_avg(), &full_x, &ys, cull_rect, tile_budget);
+            fill_solid_bands(
+                target,
+                resolve_avg(),
+                &full_x,
+                &ys,
+                cull_rect,
+                paint_scale,
+                item_transform,
+                tile_budget,
+            );
             return None;
         }
         if seamless_y {
@@ -529,7 +553,16 @@ fn prepare_2d_tiles(
                 cull_rect.x1,
                 repeat.x,
             );
-            fill_solid_bands(target, resolve_avg(), &xs, &full_y, cull_rect, tile_budget);
+            fill_solid_bands(
+                target,
+                resolve_avg(),
+                &xs,
+                &full_y,
+                cull_rect,
+                paint_scale,
+                item_transform,
+                tile_budget,
+            );
             return None;
         }
     }
@@ -560,13 +593,31 @@ fn prepare_2d_tiles(
         || ys.truncated
         || (total > 1 && total.saturating_mul(cost_per_tile.max(1)) > limit)
     {
-        fill_solid_bands(target, resolve_avg(), &xs, &ys, cull_rect, tile_budget);
+        fill_solid_bands(
+            target,
+            resolve_avg(),
+            &xs,
+            &ys,
+            cull_rect,
+            paint_scale,
+            item_transform,
+            tile_budget,
+        );
         return None;
     }
     let Some(strides) =
         compute_tile_grid_strides(&xs.spans, &ys.spans, paint_scale, item_transform)
     else {
-        fill_solid_bands(target, resolve_avg(), &xs, &ys, cull_rect, tile_budget);
+        fill_solid_bands(
+            target,
+            resolve_avg(),
+            &xs,
+            &ys,
+            cull_rect,
+            paint_scale,
+            item_transform,
+            tile_budget,
+        );
         return None;
     };
     Some((xs, ys, strides))
@@ -638,14 +689,103 @@ fn paint_tiled_image_layer(
                     repeat.y,
                 )
             };
-            fill_solid_bands(target, *paint, &xs, &ys, cull_rect, tile_budget);
+            fill_solid_bands(
+                target,
+                *paint,
+                &xs,
+                &ys,
+                cull_rect,
+                paint_scale,
+                item_transform,
+                tile_budget,
+            );
         }
         BuiltGradient::AdaptiveSubdiv(plan) => {
+            if let AdaptivePlan::LinearBands { axis: Some(axis) } = *plan {
+                let collapse_inv = match axis {
+                    LinearAxis::Horizontal if seamless_y => Some((
+                        tile_positions(
+                            primary_tile.x0,
+                            tile_w,
+                            origin_rect.x0,
+                            origin_rect.x1,
+                            cull_rect.x0,
+                            cull_rect.x1,
+                            repeat.x,
+                        ),
+                        full_y,
+                    )),
+                    LinearAxis::Vertical if seamless_x => Some((
+                        full_x,
+                        tile_positions(
+                            primary_tile.y0,
+                            tile_h,
+                            origin_rect.y0,
+                            origin_rect.y1,
+                            cull_rect.y0,
+                            cull_rect.y1,
+                            repeat.y,
+                        ),
+                    )),
+                    _ => None,
+                };
+                if let Some((xs, ys)) = collapse_inv {
+                    if xs.spans.is_empty() || ys.spans.is_empty() {
+                        return;
+                    }
+                    let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
+                    let total = xs.spans.len().saturating_mul(ys.spans.len());
+                    if xs.truncated || ys.truncated || (total > 1 && total > limit) {
+                        fill_solid_bands(
+                            target,
+                            compute_tile_average(image, primary_tile, opacity),
+                            &xs,
+                            &ys,
+                            cull_rect,
+                            paint_scale,
+                            item_transform,
+                            tile_budget,
+                        );
+                        return;
+                    }
+                    let Some(strides) = compute_tile_grid_strides(
+                        &xs.spans,
+                        &ys.spans,
+                        paint_scale,
+                        item_transform,
+                    ) else {
+                        fill_solid_bands(
+                            target,
+                            compute_tile_average(image, primary_tile, opacity),
+                            &xs,
+                            &ys,
+                            cull_rect,
+                            paint_scale,
+                            item_transform,
+                            tile_budget,
+                        );
+                        return;
+                    };
+                    emit_adaptive_tiles(
+                        target,
+                        *plan,
+                        image,
+                        opacity,
+                        paint_scale,
+                        strides,
+                        cull_rect,
+                        &xs.spans,
+                        &ys.spans,
+                        tile_budget,
+                    );
+                    return;
+                }
+            }
             let cost_per_tile = match *plan {
                 AdaptivePlan::RepeatingConicSweepFan { sectors } => usize::from(sectors) + 1,
                 _ => 1,
             };
-            if let Some((xs, ys, _)) = prepare_2d_tiles(
+            if let Some((xs, ys, strides)) = prepare_2d_tiles(
                 target,
                 || compute_tile_average(image, primary_tile, opacity),
                 origin_rect,
@@ -667,7 +807,7 @@ fn paint_tiled_image_layer(
                     image,
                     opacity,
                     paint_scale,
-                    item_transform,
+                    strides,
                     cull_rect,
                     &xs.spans,
                     &ys.spans,
@@ -730,13 +870,31 @@ fn paint_tiled_image_layer(
                 let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
                 let total = xs.spans.len().saturating_mul(ys.spans.len());
                 if xs.truncated || ys.truncated || (total > 1 && total > limit) {
-                    fill_solid_bands(target, resolve_avg(), xs, ys, cull_rect, tile_budget);
+                    fill_solid_bands(
+                        target,
+                        resolve_avg(),
+                        xs,
+                        ys,
+                        cull_rect,
+                        paint_scale,
+                        item_transform,
+                        tile_budget,
+                    );
                     return;
                 }
                 let Some(strides) =
                     compute_tile_grid_strides(&xs.spans, &ys.spans, paint_scale, item_transform)
                 else {
-                    fill_solid_bands(target, resolve_avg(), xs, ys, cull_rect, tile_budget);
+                    fill_solid_bands(
+                        target,
+                        resolve_avg(),
+                        xs,
+                        ys,
+                        cull_rect,
+                        paint_scale,
+                        item_transform,
+                        tile_budget,
+                    );
                     return;
                 };
                 emit_gradient_tiles(
@@ -775,7 +933,16 @@ fn paint_tiled_image_layer(
                                     cull_rect.y1,
                                     repeat.y,
                                 );
-                                fill_solid_bands(target, avg, &full_x, &ys, cull_rect, tile_budget);
+                                fill_solid_bands(
+                                    target,
+                                    avg,
+                                    &full_x,
+                                    &ys,
+                                    cull_rect,
+                                    paint_scale,
+                                    item_transform,
+                                    tile_budget,
+                                );
                             }
                             return;
                         }
@@ -858,7 +1025,16 @@ fn paint_tiled_image_layer(
                                     cull_rect.x1,
                                     repeat.x,
                                 );
-                                fill_solid_bands(target, avg, &xs, &full_y, cull_rect, tile_budget);
+                                fill_solid_bands(
+                                    target,
+                                    avg,
+                                    &xs,
+                                    &full_y,
+                                    cull_rect,
+                                    paint_scale,
+                                    item_transform,
+                                    tile_budget,
+                                );
                             }
                             return;
                         }
@@ -959,197 +1135,6 @@ fn paint_tiled_image_layer(
             }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_1d_repeat_strips(
-    target: &mut vello_gpu::Scene,
-    rep_grad: &Gradient,
-    rep_xf: Affine,
-    cull_rect: KurboRect,
-    axis: &AxisTiles,
-    horizontal_strips: bool,
-    paint_scale: PaintScale,
-    item_transform: Affine,
-    tile_budget: &mut usize,
-) {
-    if axis.spans.is_empty() {
-        return;
-    }
-    let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
-    let full_x = [(cull_rect.x0, cull_rect.width())];
-    let full_y = [(cull_rect.y0, cull_rect.height())];
-    let strides = if horizontal_strips {
-        compute_tile_grid_strides(&full_x, &axis.spans, paint_scale, item_transform)
-    } else {
-        compute_tile_grid_strides(&axis.spans, &full_y, paint_scale, item_transform)
-    };
-    let Some((s_x, s_y)) =
-        strides.filter(|_| !axis.truncated && !(axis.spans.len() > 1 && axis.spans.len() > limit))
-    else {
-        let dim = !axis.seamless && axis.coverage < 1.0 - 1e-4;
-        if dim {
-            target.push_opacity_layer(axis.coverage);
-        }
-        if rep_xf != Affine::IDENTITY {
-            target.set_paint_transform(rep_xf);
-        }
-        target.set_paint(rep_grad.clone());
-        target.fill_rect(&cull_rect);
-        if rep_xf != Affine::IDENTITY {
-            target.reset_paint_transform();
-        }
-        if dim {
-            target.pop_layer();
-        }
-        *tile_budget = tile_budget.saturating_sub(1);
-        return;
-    };
-    let stride = if horizontal_strips { s_y } else { s_x };
-    let draw_strip = |target: &mut vello_gpu::Scene, pos: f64, len: f64| {
-        if rep_xf != Affine::IDENTITY {
-            target.set_paint_transform(rep_xf);
-        }
-        target.set_paint(rep_grad.clone());
-        if horizontal_strips {
-            target.fill_rect(&KurboRect::new(cull_rect.x0, pos, cull_rect.x1, pos + len));
-        } else {
-            target.fill_rect(&KurboRect::new(pos, cull_rect.y0, pos + len, cull_rect.y1));
-        }
-        if rep_xf != Affine::IDENTITY {
-            target.reset_paint_transform();
-        }
-    };
-    if stride <= 1 {
-        for &(pos, len) in &axis.spans {
-            draw_strip(target, pos, len);
-        }
-    } else {
-        target.push_layer(None, None, None, None, None);
-        for batch in 0..stride {
-            if batch > 0 {
-                target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::Plus));
-            }
-            for &(pos, len) in axis.spans.iter().skip(batch).step_by(stride) {
-                draw_strip(target, pos, len);
-            }
-            if batch > 0 {
-                target.pop_layer();
-            }
-        }
-        target.pop_layer();
-    }
-    *tile_budget = tile_budget.saturating_sub(axis.spans.len());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_gradient_tiles(
-    target: &mut vello_gpu::Scene,
-    cull_rect: KurboRect,
-    gradient: &Gradient,
-    paint_transform: Affine,
-    primary_tile: KurboRect,
-    strides: (usize, usize),
-    xs: &[(f64, f64)],
-    ys: &[(f64, f64)],
-    tile_budget: &mut usize,
-) {
-    let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
-    let mut emitted = 0usize;
-    let draw_tile = |target: &mut vello_gpu::Scene, tx: f64, tw: f64, ty: f64, th: f64| {
-        let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
-        let dx = tx - primary_tile.x0;
-        let dy = ty - primary_tile.y0;
-        let mut tile_xf = if dx == 0.0 && dy == 0.0 {
-            paint_transform
-        } else {
-            Affine::translate((dx, dy)) * paint_transform
-        };
-        // 对所有 `Extend::Repeat` 线性渐变（重复线性、对角 1D 投影、远心线性化圆锥/径向）按周期取模并沿等值线
-        // 正交重锚定到当前瓦片可见中心，防止超大平铺位移（如 `-20_000_000px`）在 GPU `f32` 中丢失相位。
-        if gradient.extend == Extend::Repeat
-            && let GradientKind::Linear(pos) = gradient.kind
-        {
-            let [a, b, c, d, _, _] = paint_transform.as_coeffs();
-            let v = pos.end - pos.start;
-            let px = a * v.x + c * v.y;
-            let py = b * v.x + d * v.y;
-            let p_sq = px * px + py * py;
-            if p_sq.is_finite() && p_sq > 0.0 {
-                let vis = tile.intersect(cull_rect);
-                let anchor = if vis.width() > 0.0 && vis.height() > 0.0 {
-                    vis.center()
-                } else {
-                    tile.center()
-                };
-                let base_o = paint_transform * pos.start;
-                let rel_x = (anchor.x - base_o.x) - dx;
-                let rel_y = (anchor.y - base_o.y) - dy;
-                if dx != 0.0 || dy != 0.0 || rel_x.abs().max(rel_y.abs()) > 1024.0 * p_sq.sqrt() {
-                    let alpha = (rel_x * px + rel_y * py) / p_sq;
-                    let beta = (rel_x * (-py) + rel_y * px) / p_sq;
-                    let k = alpha.floor();
-                    if k.is_finite() && beta.is_finite() && k.abs() <= 9e15 {
-                        let sx = k * px - beta * py;
-                        let sy = k * py + beta * px;
-                        if sx.is_finite() && sy.is_finite() {
-                            tile_xf = Affine::translate((dx + sx, dy + sy)) * paint_transform;
-                        }
-                    }
-                }
-            }
-        }
-        if tile_xf != Affine::IDENTITY {
-            target.set_paint_transform(tile_xf);
-        }
-        target.set_paint(gradient.clone());
-        target.fill_rect(&tile);
-        if tile_xf != Affine::IDENTITY {
-            target.reset_paint_transform();
-        }
-    };
-
-    let (s_x, s_y) = strides;
-    if s_x <= 1 && s_y <= 1 {
-        'tiles: for &(tx, tw) in xs {
-            for &(ty, th) in ys {
-                if emitted >= limit {
-                    break 'tiles;
-                }
-                emitted += 1;
-                draw_tile(target, tx, tw, ty, th);
-            }
-        }
-    } else {
-        target.push_layer(None, None, None, None, None);
-        let mut first_batch = true;
-        'batches: for bx in 0..s_x {
-            for by in 0..s_y {
-                if emitted >= limit {
-                    break 'batches;
-                }
-                let pushed_blend = !first_batch;
-                first_batch = false;
-                if pushed_blend {
-                    target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::Plus));
-                }
-                'batch_tiles: for &(tx, tw) in xs.iter().skip(bx).step_by(s_x) {
-                    for &(ty, th) in ys.iter().skip(by).step_by(s_y) {
-                        if emitted >= limit {
-                            break 'batch_tiles;
-                        }
-                        emitted += 1;
-                        draw_tile(target, tx, tw, ty, th);
-                    }
-                }
-                if pushed_blend {
-                    target.pop_layer();
-                }
-            }
-        }
-        target.pop_layer();
-    }
-    *tile_budget = tile_budget.saturating_sub(emitted);
 }
 
 /// 按给定渐变与 tile 尺寸惰性计算 tile 真实面积均值（供平铺预算溢出与 2D 亚像素回退共享同一实现）。

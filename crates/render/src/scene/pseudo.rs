@@ -180,6 +180,31 @@ pub(crate) struct PlaceholderVisual {
     pub(crate) text_underline_offset: Option<LengthPercentageOrAuto>,
 }
 
+/// `::selection` 伪元素在文本选区上的绘制覆写（涵盖 `background-color`、`color`、
+/// `text-shadow` 与 `text-decoration-*`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SelectionVisual {
+    pub(crate) background_color: Option<Color>,
+    pub(crate) color: Option<Color>,
+    pub(crate) text_shadows_explicit: bool,
+    pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
+    pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
+    pub(crate) text_decoration_color: Option<Color>,
+    pub(crate) text_decoration_style: Option<TextDecorationStyleVal>,
+    pub(crate) text_decoration_thickness: Option<LengthPercentageOrAuto>,
+    pub(crate) text_underline_offset: Option<LengthPercentageOrAuto>,
+}
+
+impl SelectionVisual {
+    pub(crate) fn has_decoration_override(&self) -> bool {
+        self.text_decoration_line.is_some()
+            || self.text_decoration_color.is_some()
+            || self.text_decoration_style.is_some()
+            || self.text_decoration_thickness.is_some()
+            || self.text_underline_offset.is_some()
+    }
+}
+
 /// 已解析的单个 `::before` 或 `::after` 合成盒布局与绘制输入。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ResolvedPseudoBox {
@@ -204,8 +229,7 @@ pub(super) struct ResolvedPseudos {
     pub(super) before: Option<ResolvedPseudoBox>,
     pub(super) after: Option<ResolvedPseudoBox>,
     pub(super) placeholder: Option<PlaceholderVisual>,
-    pub(super) selection_bg: Option<Color>,
-    pub(super) selection_fg: Option<Color>,
+    pub(super) selection: Option<SelectionVisual>,
 }
 
 /// 计算 `<text-input>` 当前显示文本应使用的 [`TextStyle`]（占位符激活时应用 `::placeholder` 排版覆写）。
@@ -295,8 +319,8 @@ pub(super) fn resolve_pseudo_elements(
         } else {
             None
         };
-    let (selection_bg, selection_fg) = if mask.contains(PseudoElementMask::SELECTION) {
-        resolve_selection_colors(
+    let selection = if mask.contains(PseudoElementMask::SELECTION) {
+        resolve_selection_visual(
             element,
             &base_facts,
             &inherited,
@@ -306,23 +330,17 @@ pub(super) fn resolve_pseudo_elements(
             dep_recorder,
         )?
     } else {
-        (None, None)
+        None
     };
 
-    if before.is_none()
-        && after.is_none()
-        && placeholder.is_none()
-        && selection_bg.is_none()
-        && selection_fg.is_none()
-    {
+    if before.is_none() && after.is_none() && placeholder.is_none() && selection.is_none() {
         return Ok(None);
     }
     Ok(Some(ResolvedPseudos {
         before,
         after,
         placeholder,
-        selection_bg,
-        selection_fg,
+        selection,
     }))
 }
 
@@ -330,17 +348,15 @@ pub(super) fn resolve_pseudo_elements(
 pub(super) fn merge_pseudo_paint_visuals(
     paint_visuals: &mut Option<Arc<PaintVisuals>>,
     placeholder: Option<PlaceholderVisual>,
-    selection_bg: Option<Color>,
-    selection_fg: Option<Color>,
+    selection: Option<SelectionVisual>,
 ) {
-    if placeholder.is_none() && selection_bg.is_none() && selection_fg.is_none() {
+    if placeholder.is_none() && selection.is_none() {
         return;
     }
     let pv = paint_visuals.get_or_insert_with(|| Arc::new(PaintVisuals::default()));
     let inner = Arc::make_mut(pv);
     inner.placeholder_visual = placeholder;
-    inner.selection_bg = selection_bg;
-    inner.selection_fg = selection_fg;
+    inner.selection_visual = selection;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -548,7 +564,7 @@ fn resolve_placeholder_visual(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_selection_colors(
+fn resolve_selection_visual(
     element: &SnapshotElement,
     base_facts: &zenui_style::cascade::Facts,
     inherited: &Inherited,
@@ -556,7 +572,7 @@ fn resolve_selection_colors(
     ancestor_utils: &[zenui_style::cascade::SheetRef],
     cascade_env: &Environment,
     dep_recorder: Option<&mut MatchDepRecorder>,
-) -> Result<(Option<Color>, Option<Color>), SceneError> {
+) -> Result<Option<SelectionVisual>, SceneError> {
     let out = run_pseudo_resolve(
         element,
         CascadePseudoElement::Selection,
@@ -567,17 +583,64 @@ fn resolve_selection_colors(
         cascade_env,
         dep_recorder,
     )?;
-    if out.written_explicit.is_empty() {
-        return Ok((None, None));
+    let exp = out.written_explicit;
+    if exp.is_empty() {
+        return Ok(None);
     }
-    let bg = out
-        .written_explicit
-        .contains(StandardProperty::BackgroundColor);
-    let fg = out.written_explicit.contains(StandardProperty::Color);
-    Ok((
-        bg.then_some(Color::Literal(out.style.paint.background_color.0)),
-        fg.then_some(Color::Literal(out.style.text.color.0)),
-    ))
+    let background_color = exp
+        .contains(StandardProperty::BackgroundColor)
+        .then_some(Color::Literal(out.style.paint.background_color.0));
+    let color = exp
+        .contains(StandardProperty::Color)
+        .then_some(Color::Literal(out.style.text.color.0));
+    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow);
+    let text_shadows = if text_shadows_explicit {
+        out.style
+            .paint
+            .text_shadow
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+    } else {
+        None
+    };
+    let text_decoration_line = exp
+        .contains(StandardProperty::TextDecorationLine)
+        .then_some(out.style.text.text_decoration_line);
+    let text_decoration_color = exp
+        .contains(StandardProperty::TextDecorationColor)
+        .then_some(Color::Literal(out.style.text.text_decoration_color.0));
+    let text_decoration_style = exp
+        .contains(StandardProperty::TextDecorationStyle)
+        .then_some(out.style.text.text_decoration_style);
+    let text_decoration_thickness = exp
+        .contains(StandardProperty::TextDecorationThickness)
+        .then_some(out.style.text.text_decoration_thickness);
+    let text_underline_offset = exp
+        .contains(StandardProperty::TextUnderlineOffset)
+        .then_some(out.style.text.text_underline_offset);
+    if background_color.is_none()
+        && color.is_none()
+        && !text_shadows_explicit
+        && text_decoration_line.is_none()
+        && text_decoration_color.is_none()
+        && text_decoration_style.is_none()
+        && text_decoration_thickness.is_none()
+        && text_underline_offset.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(SelectionVisual {
+        background_color,
+        color,
+        text_shadows_explicit,
+        text_shadows,
+        text_decoration_line,
+        text_decoration_color,
+        text_decoration_style,
+        text_decoration_thickness,
+        text_underline_offset,
+    }))
 }
 
 /// 在 Taffy 树中新建一个 `::before` 或 `::after` 合成节点（含可选文本叶节点）。

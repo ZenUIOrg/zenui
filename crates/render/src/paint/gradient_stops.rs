@@ -591,9 +591,9 @@ pub(super) fn materialize_stops_for_range(
         xs.push(x_a);
         if let Some(h) = h_norm.filter(|&h| (h - 0.5).abs() > 1e-3) {
             // 沿输出插值进度 `u = k / steps` 反求 `x = u^(ln(h) / ln(0.5))`（中点精确命中 `x = h`）；
-            // 极端陡峭提示加密至 32 步并补充尾部分位与粗网格点，使全区间 `[1e-6, 1 - 1e-6]` 误差 <= 2.2/255。
-            let extreme = !(0.15..=0.85).contains(&h);
-            let steps: u32 = if extreme { 32 } else { 16 };
+            // 陡峭提示加密至 64 步并补充尾部分位与粗网格点，使全区间 `[1e-6, 1 - 1e-6]` 误差 <= 1.7/255。
+            let extreme = !(0.35..=0.65).contains(&h);
+            let steps: u32 = if extreme { 64 } else { 24 };
             let inv_exp = h.ln() / (0.5_f64).ln();
             for k in 1..steps {
                 let u = f64::from(k) / f64::from(steps);
@@ -602,30 +602,34 @@ pub(super) fn materialize_stops_for_range(
                     xs.push(x);
                 }
             }
-            if extreme {
-                for u in [
-                    1.0_f64 / 256.0,
+            let tail_us: &[f64] = if extreme {
+                &[
+                    1.0 / 256.0,
                     1.0 / 128.0,
+                    3.0 / 256.0,
                     1.0 / 64.0,
                     63.0 / 64.0,
+                    253.0 / 256.0,
                     127.0 / 128.0,
                     255.0 / 256.0,
-                ] {
-                    let x = u.powf(inv_exp);
-                    if x > x_a + 1e-12 && x < x_b - 1e-12 {
-                        xs.push(x);
-                    }
-                }
-                for x_coarse in [0.005, 0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98, 0.995] {
-                    if x_coarse > x_a + 1e-12 && x_coarse < x_b - 1e-12 {
-                        xs.push(x_coarse);
-                    }
-                }
+                ]
             } else {
-                for x_coarse in [0.25, 0.5, 0.75] {
-                    if x_coarse > x_a + 1e-12 && x_coarse < x_b - 1e-12 {
-                        xs.push(x_coarse);
-                    }
+                &[1.0 / 64.0, 63.0 / 64.0]
+            };
+            for &u in tail_us {
+                let x = u.powf(inv_exp);
+                if x > x_a + 1e-12 && x < x_b - 1e-12 {
+                    xs.push(x);
+                }
+            }
+            let coarse_xs: &[f64] = if extreme {
+                &[0.005, 0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98, 0.995]
+            } else {
+                &[0.25, 0.5, 0.75]
+            };
+            for &x_coarse in coarse_xs {
+                if x_coarse > x_a + 1e-12 && x_coarse < x_b - 1e-12 {
+                    xs.push(x_coarse);
                 }
             }
         } else if lower_polar {

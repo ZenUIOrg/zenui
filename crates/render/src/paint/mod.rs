@@ -8,6 +8,7 @@
 mod border;
 mod gradient;
 mod gradient_avg;
+mod gradient_bands;
 mod gradient_build;
 mod gradient_overlay;
 mod gradient_project;
@@ -18,6 +19,7 @@ mod scale;
 mod scrollbar;
 mod shadow;
 mod shape;
+mod text_effects;
 
 use std::borrow::Cow;
 
@@ -25,14 +27,17 @@ pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 
 use vello_gpu::color::{AlphaColor, Srgb};
-use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
+use vello_gpu::filter_effects::Filter;
 use vello_gpu::kurbo::{
-    Affine, BezPath, Cap, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
+    Affine, BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
 use vello_gpu::peniko::{Fill, ImageBrush, ImageQuality, ImageSampler};
 use vello_gpu::{ImageSource, TextureId, TextureRegion};
 
-use zenui_style::cascade::{ImageRenderingVal, TextDecorationStyleVal};
+use zenui_style::TextDecoration;
+use zenui_style::cascade::{
+    ImageRenderingVal, LengthPercentageOrAuto, TextDecorationLineFlags, TextDecorationStyleVal,
+};
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
@@ -48,6 +53,7 @@ use self::records::PaintItem;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 use self::shape::{CornerRadii, append_path, build_rounded_rect_path};
+use self::text_effects::{TextShadowMask, paint_text_decoration, paint_text_shadows};
 
 /// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
 ///
@@ -341,11 +347,10 @@ pub(crate) fn encode(
             let caret_rgba = el_visuals
                 .and_then(|v| v.caret_color)
                 .map_or(palette.caret, resolve_color);
-            fill(
-                target,
-                logical_rect(caret),
-                with_opacity(caret_rgba, el_opacity),
-            );
+            let mut c = color(caret_rgba);
+            c.components[3] *= el_opacity;
+            target.set_paint(c);
+            target.fill_rect(&logical_rect(caret));
             if self_clipped.is_some() {
                 target.pop_clip();
             }
@@ -584,8 +589,11 @@ fn paint_item(
         .unwrap_or_else(|| {
             visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style)
         });
-    let selection_bg = visuals
-        .and_then(|v| v.selection_bg)
+    let active_sel = (!element.is_placeholder_text)
+        .then(|| visuals.and_then(|v| v.selection_visual.as_ref()))
+        .flatten();
+    let selection_bg = active_sel
+        .and_then(|s| s.background_color)
         .map_or(palette.selection, resolve_color);
     let mut selection_rects: Vec<KurboRect> = Vec::new();
     for (kind, decoration) in &element.decorations {
@@ -599,6 +607,39 @@ fn paint_item(
             _ => {}
         }
     }
+    let active_sel = active_sel.filter(|_| !selection_rects.is_empty());
+    let sel_has_dec = active_sel.is_some_and(|s| {
+        s.has_decoration_override()
+            || (s.color.is_some() && visuals.is_none_or(|v| v.text_decoration_color.is_none()))
+    });
+    let match_sel_run = |r: KurboRect| -> Option<usize> {
+        let mid_y = r.center().y;
+        element
+            .text
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (f64::from(a.baseline() - a.font_size() * 0.35) - mid_y).abs();
+                let db = (f64::from(b.baseline() - b.font_size() * 0.35) - mid_y).abs();
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i)
+    };
+    let sel_run_indices: Vec<Option<usize>> = if sel_has_dec {
+        selection_rects.iter().map(|&r| match_sel_run(r)).collect()
+    } else {
+        Vec::new()
+    };
+    let dec_underline_offset = f64::from(
+        match placeholder_override
+            .and_then(|ph| ph.text_underline_offset)
+            .unwrap_or_else(|| {
+                visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+            }) {
+            LengthPercentageOrAuto::Auto => (style.font_size() * 0.1).max(1.0),
+            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.font_size()),
+        },
+    );
 
     let ph_layer =
         placeholder_override.is_some() && placeholder_opacity > 0.0 && placeholder_opacity < 1.0;
@@ -633,6 +674,56 @@ fn paint_item(
                 DecorationKind::Underline
                 | DecorationKind::Overline
                 | DecorationKind::Strikethrough => {
+                    let cutout = if sel_has_dec {
+                        let fs = f64::from(style.font_size());
+                        let est_base = match kind {
+                            DecorationKind::Underline => dec_rect.y0 - dec_underline_offset,
+                            DecorationKind::Overline => dec_rect.y0 + fs * 0.85,
+                            _ => dec_rect.y0 + fs * 0.3,
+                        };
+                        let line_idx = element
+                            .text
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                let da = (f64::from(a.baseline()) - est_base).abs();
+                                let db = (f64::from(b.baseline()) - est_base).abs();
+                                da.total_cmp(&db)
+                            })
+                            .map(|(i, _)| i);
+                        let pad = dec_rect.height().max(1.0) * 4.0 + 4.0;
+                        let mut inv = BezPath::new();
+                        let mut any = false;
+                        for (sr, &ri) in selection_rects.iter().zip(&sel_run_indices) {
+                            if line_idx.is_none() || ri == line_idx {
+                                if !any {
+                                    let outer = KurboRect::new(
+                                        dec_rect.x0 - pad,
+                                        dec_rect.y0 - pad,
+                                        dec_rect.x1 + pad,
+                                        dec_rect.y1 + pad,
+                                    );
+                                    append_path(&mut inv, &outer.to_path(0.1));
+                                    any = true;
+                                }
+                                let hole = KurboRect::new(
+                                    sr.x0,
+                                    dec_rect.y0 - pad,
+                                    sr.x1,
+                                    dec_rect.y1 + pad,
+                                );
+                                append_path(&mut inv, &hole.to_path(0.1));
+                            }
+                        }
+                        any.then_some(inv)
+                    } else {
+                        None
+                    };
+                    if let Some(inv) = &cutout {
+                        target.set_fill_rule(Fill::EvenOdd);
+                        target.push_clip_path(inv);
+                        target.set_fill_rule(Fill::NonZero);
+                    }
                     paint_text_decoration(
                         target,
                         dec_rect,
@@ -641,14 +732,86 @@ fn paint_item(
                         visible_local_clip,
                         paint_scale,
                     );
+                    if cutout.is_some() {
+                        target.pop_clip();
+                    }
                 }
                 DecorationKind::Selection
                 | DecorationKind::PreeditUnderline
                 | DecorationKind::Caret => {}
             }
         }
+        if let Some(sel) = active_sel.filter(|_| sel_has_dec) {
+            let sel_flags = sel
+                .text_decoration_line
+                .or_else(|| visuals.and_then(|v| v.text_decoration_line))
+                .unwrap_or(match style.text_decoration() {
+                    TextDecoration::None => TextDecorationLineFlags::NONE,
+                    TextDecoration::Underline => TextDecorationLineFlags::UNDERLINE,
+                    TextDecoration::LineThrough => TextDecorationLineFlags::LINE_THROUGH,
+                });
+            if sel_flags != TextDecorationLineFlags::NONE {
+                let sel_text_rgba = sel.color.map_or(text_rgba, resolve_color);
+                let sel_dec_color = sel
+                    .text_decoration_color
+                    .or_else(|| {
+                        if sel.text_decoration_line.is_some() {
+                            None
+                        } else {
+                            visuals.and_then(|v| v.text_decoration_color)
+                        }
+                    })
+                    .map_or(sel_text_rgba, resolve_color);
+                let sel_dec_style = sel.text_decoration_style.unwrap_or(dec_style);
+                let sel_thick_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
+                    visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
+                        v.text_decoration_thickness
+                    })
+                });
+                let sel_off_spec = sel.text_underline_offset.unwrap_or_else(|| {
+                    visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+                });
+                for (&sel_rect, &ri) in selection_rects.iter().zip(&sel_run_indices) {
+                    let (baseline, fs) = ri.and_then(|i| element.text.get(i)).map_or(
+                        (
+                            sel_rect.y1 - f64::from(style.font_size()) * 0.2,
+                            style.font_size(),
+                        ),
+                        |r| (f64::from(r.baseline()), r.font_size()),
+                    );
+                    let thick = f64::from(match sel_thick_spec {
+                        LengthPercentageOrAuto::Auto => (fs * 0.08).max(1.0),
+                        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(fs).max(0.0),
+                    });
+                    if !thick.is_finite() || thick <= 0.0 {
+                        continue;
+                    }
+                    let u_off = f64::from(match sel_off_spec {
+                        LengthPercentageOrAuto::Auto => (fs * 0.1).max(1.0),
+                        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(fs),
+                    });
+                    let fs64 = f64::from(fs);
+                    for (flag, y0) in [
+                        (TextDecorationLineFlags::UNDERLINE, baseline + u_off),
+                        (TextDecorationLineFlags::OVERLINE, baseline - fs64 * 0.85),
+                        (TextDecorationLineFlags::LINE_THROUGH, baseline - fs64 * 0.3),
+                    ] {
+                        if sel_flags.contains(flag) {
+                            paint_text_decoration(
+                                target,
+                                KurboRect::new(sel_rect.x0, y0, sel_rect.x1, y0 + thick),
+                                sel_dec_color,
+                                sel_dec_style,
+                                visible_local_clip,
+                                paint_scale,
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
-        // 8. 文本阴影与字形 run（支持 `background-clip: text`、`::placeholder` 与 `::selection` 前景色）
+        // 8. 文本阴影与字形 run（支持 `background-clip: text`、`::placeholder` 与 `::selection` 覆写）
         if !element.text.is_empty() {
             let active_shadows = if let Some(ph) = placeholder_override
                 && ph.text_shadows_explicit
@@ -657,19 +820,40 @@ fn paint_item(
             } else {
                 visuals.and_then(|v| v.text_shadows.as_deref())
             };
+            let sel_shadow_override = active_sel.is_some_and(|s| s.text_shadows_explicit);
+            let base_shadow_mask = if sel_shadow_override {
+                TextShadowMask::Exclude(&selection_rects, logical_rect(element.bounds))
+            } else {
+                TextShadowMask::All
+            };
             paint_text_shadows(
                 target,
                 resources,
                 &element.text,
                 active_shadows,
+                base_shadow_mask,
                 blur_ctx,
                 &clips,
                 glyph_fallbacks,
                 glyph_scale,
             );
-            let selection_fg = (!element.is_placeholder_text && !selection_rects.is_empty())
-                .then(|| visuals.and_then(|v| v.selection_fg))
-                .flatten();
+            if let Some(sel_shadows) = active_sel
+                .filter(|s| s.text_shadows_explicit)
+                .and_then(|s| s.text_shadows.as_deref())
+            {
+                paint_text_shadows(
+                    target,
+                    resources,
+                    &element.text,
+                    Some(sel_shadows),
+                    TextShadowMask::Include(&selection_rects),
+                    blur_ctx,
+                    &clips,
+                    glyph_fallbacks,
+                    glyph_scale,
+                );
+            }
+            let selection_fg = active_sel.and_then(|s| s.color);
             if selection_fg.is_some() {
                 // `Fill::EvenOdd` 镂空选区矩形，使正常字形不在选区内留下抗锯齿暗边。
                 let mut inverse = BezPath::new();
@@ -772,211 +956,6 @@ fn local_visible_clip_from_components(
         Some(KurboRect::new(min_x, min_y, max_x, max_y))
     } else {
         None
-    }
-}
-
-/// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`），按物理像素分辨极限、可见裁剪窗与周期上限防护超长装饰线 DoS。
-fn paint_text_decoration(
-    target: &mut vello_gpu::Scene,
-    rect: KurboRect,
-    paint: [u8; 4],
-    style: TextDecorationStyleVal,
-    visible_local_clip: Option<KurboRect>,
-    paint_scale: PaintScale,
-) {
-    const MAX_DECORATION_PERIODS: f64 = 4096.0;
-    if paint[3] == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    let h = rect.height().max(1.0);
-    let mid_y = rect.y0 + h * 0.5;
-    let scale_x = paint_scale.axis_x();
-    let (vis_x0, vis_x1) = match visible_local_clip {
-        Some(v) => {
-            let pad = h * 3.0 + 4.0;
-            let lo = rect.x0.max(v.x0 - pad);
-            let hi = rect.x1.min(v.x1 + pad);
-            if hi <= lo {
-                return;
-            }
-            (lo, hi)
-        }
-        None => (rect.x0, rect.x1),
-    };
-    let vis_len = vis_x1 - vis_x0;
-    let skip_x = (vis_x0 - rect.x0).max(0.0);
-    match style {
-        TextDecorationStyleVal::Solid => fill(target, rect, paint),
-        TextDecorationStyleVal::Double => {
-            let stripe = (h * 0.6).max(1.0);
-            let gap = (h * 0.8).max(1.0);
-            fill(
-                target,
-                KurboRect::new(rect.x0, rect.y0, rect.x1, rect.y0 + stripe),
-                paint,
-            );
-            fill(
-                target,
-                KurboRect::new(
-                    rect.x0,
-                    rect.y0 + stripe + gap,
-                    rect.x1,
-                    rect.y0 + stripe * 2.0 + gap,
-                ),
-                paint,
-            );
-        }
-        TextDecorationStyleVal::Dashed | TextDecorationStyleVal::Dotted => {
-            let (pattern, period, duty, cap) = if style == TextDecorationStyleVal::Dashed {
-                ([h * 3.0, h * 2.0], h * 5.0, 0.6_f32, Cap::Butt)
-            } else {
-                let (pattern, period, duty) = border::dotted_stroke_params(h);
-                (pattern, period, duty, Cap::Round)
-            };
-            if !period.is_finite()
-                || !scale_x.is_finite()
-                || period * scale_x < gradient_build::SUBPIXEL_REPEAT_THRESHOLD
-                || !vis_len.is_finite()
-                || vis_len > period * MAX_DECORATION_PERIODS
-            {
-                fill(
-                    target,
-                    KurboRect::new(vis_x0, rect.y0, vis_x1, rect.y1),
-                    with_opacity(paint, duty),
-                );
-                return;
-            }
-            let mut line = BezPath::new();
-            line.move_to((vis_x0, mid_y));
-            line.line_to((vis_x1, mid_y));
-            target.set_paint(color(paint));
-            target.set_stroke(
-                Stroke::new(h)
-                    .with_caps(cap)
-                    .with_dashes(skip_x.rem_euclid(period), pattern),
-            );
-            target.stroke_path(&line);
-        }
-        TextDecorationStyleVal::Wavy => {
-            let amp = (h * 1.1).max(1.5);
-            let step = (h * 2.0).max(3.0);
-            if !step.is_finite()
-                || !scale_x.is_finite()
-                || step * scale_x < gradient_build::SUBPIXEL_REPEAT_THRESHOLD
-                || !vis_len.is_finite()
-                || vis_len > step * MAX_DECORATION_PERIODS
-            {
-                fill(
-                    target,
-                    KurboRect::new(vis_x0, rect.y0, vis_x1, rect.y1),
-                    with_opacity(paint, 0.6),
-                );
-                return;
-            }
-            let (mut x, mut up) = if skip_x.is_finite() && (skip_x / step).abs() <= 1e15 {
-                let k0 = (skip_x / step).floor() as i64;
-                (rect.x0 + (k0 as f64) * step, k0.rem_euclid(2) == 0)
-            } else {
-                (vis_x0, true)
-            };
-            let mut wave = BezPath::new();
-            wave.move_to((x, mid_y));
-            while x < vis_x1 {
-                let next_x = (x + step).min(rect.x1);
-                let ctrl_x = (x + next_x) * 0.5;
-                let ctrl_y = if up { mid_y - amp } else { mid_y + amp };
-                wave.quad_to((ctrl_x, ctrl_y), (next_x, mid_y));
-                x = next_x;
-                up = !up;
-            }
-            target.set_paint(color(paint));
-            target.set_stroke(Stroke::new((h * 0.85).max(1.0)));
-            target.stroke_path(&wave);
-        }
-    }
-}
-
-/// 按 CSS 逆序绘制全部 `text-shadow` 图层（含模糊时使用单原语 `GaussianBlur` 滤镜层，
-/// 经 [`with_clipped_filter_layer`] 保证模糊前源字形不被裁剪且模糊后严格受 `item.clip`/`overflow` 裁剪）。
-#[allow(clippy::too_many_arguments)]
-fn paint_text_shadows(
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
-    runs: &[TextRun],
-    shadows: Option<&[zenui_style::cascade::TextShadowLayer]>,
-    blur_ctx: FilterBlurCtx,
-    clips: &ActiveClips,
-    glyph_fallbacks: &mut u64,
-    glyph_scale: f32,
-) {
-    let Some(shadows) = shadows else {
-        return;
-    };
-    let mut t_left = f64::MAX;
-    let mut t_top = f64::MAX;
-    let mut t_right = f64::MIN;
-    let mut t_bottom = f64::MIN;
-    for run in runs {
-        let size = f64::from(run.font_size());
-        let deg = if run.skew_degrees().is_finite() {
-            f64::from(
-                run.skew_degrees()
-                    .abs()
-                    .clamp(0.0, MAX_SYNTHETIC_OBLIQUE_DEG),
-            )
-        } else {
-            0.0
-        };
-        let skew_pad = if deg > 0.0 {
-            size * deg.to_radians().tan()
-        } else {
-            0.0
-        };
-        let overhang = size * 0.5;
-        let baseline = f64::from(run.baseline());
-        for glyph in run.glyphs() {
-            let x0 = f64::from(glyph.x.min(glyph.x + glyph.advance)) - skew_pad - overhang;
-            let x1 = f64::from(glyph.x.max(glyph.x + glyph.advance)) + skew_pad + overhang;
-            t_left = t_left.min(x0);
-            t_top = t_top.min(baseline - size - overhang);
-            t_right = t_right.max(x1);
-            t_bottom = t_bottom.max(baseline + size + overhang);
-        }
-    }
-    let text_bounds = if t_left < t_right && t_top < t_bottom {
-        KurboRect::new(t_left, t_top, t_right, t_bottom)
-    } else {
-        KurboRect::ZERO
-    };
-    for ts in shadows.iter().rev() {
-        let rgba = ts.color.0;
-        if rgba[3] == 0 {
-            continue;
-        }
-        let ox = ts.offset_x.to_f32_px();
-        let oy = ts.offset_y.to_f32_px();
-        let blur = ts.blur_radius.to_f32_px().max(0.0);
-        let safe_sigma = if blur > 0.0 {
-            clamp_filter_blur_sigma(blur_ctx, blur / 2.0, text_bounds, false)
-        } else {
-            0.0
-        };
-        if safe_sigma > 0.0 {
-            let filter =
-                Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
-            with_clipped_filter_layer(target, clips, None, filter, |scene| {
-                scene.set_paint(color(rgba));
-                for run in runs {
-                    glyphs_offset(scene, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
-                }
-            });
-        } else if blur <= 0.0 || !blur_ctx.is_degenerate() {
-            // 无模糊，或滤镜纹理预算耗尽且变换未退化：回退为清晰无模糊文本阴影，不静默丢弃。
-            target.set_paint(color(rgba));
-            for run in runs {
-                glyphs_offset(target, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
-            }
-        }
     }
 }
 
@@ -1225,7 +1204,7 @@ fn intersect_rect(left: Rect, right: Rect) -> Rect {
 }
 
 /// 绘制一个字形 run（可附加阴影偏移），并把无法绘制的字形替换成确定性标记。
-fn glyphs_offset(
+pub(super) fn glyphs_offset(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     run: &TextRun,
@@ -1333,7 +1312,7 @@ fn paint_glyph_fallback(
     target.stroke_path(&diagonal);
 }
 
-fn fill(target: &mut vello_gpu::Scene, rect: KurboRect, paint: [u8; 4]) {
+pub(super) fn fill(target: &mut vello_gpu::Scene, rect: KurboRect, paint: [u8; 4]) {
     target.set_paint(color(paint));
     target.fill_rect(&rect);
 }

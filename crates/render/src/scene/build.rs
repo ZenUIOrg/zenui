@@ -302,12 +302,7 @@ pub(super) fn element_layout(
             calcs,
             dep_recorder,
         )? {
-        merge_pseudo_paint_visuals(
-            &mut paint_visuals,
-            pseudos.placeholder,
-            pseudos.selection_bg,
-            pseudos.selection_fg,
-        );
+        merge_pseudo_paint_visuals(&mut paint_visuals, pseudos.placeholder, pseudos.selection);
         (pseudos.before, pseudos.after)
     } else {
         (None, None)

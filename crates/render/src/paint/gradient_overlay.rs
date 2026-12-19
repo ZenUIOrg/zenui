@@ -13,13 +13,14 @@ use zenui_style::cascade::LengthPercentage;
 
 use super::PaintScale;
 use super::gradient_avg::average_conic_tile_2d;
+use super::gradient_bands::find_lut_split_offset;
 use super::gradient_build::BuiltGradient;
 use super::gradient_stops::{
     ResolvedEntry, eval_entries_at, materialize_stops_for_range, resolve_edge_pad_color,
 };
 use super::gradient_subdiv::{
     LeafPaint, LeafShape, SubdivLeaf, clip_poly_by_halfplane, emit_seamless_leaves,
-    poly_area_and_centroid, poly_to_bezpath, rect_corners,
+    poly_area_and_centroid, poly_bbox, poly_to_bezpath, rect_corners,
 };
 use super::shape::append_path;
 
@@ -124,131 +125,6 @@ pub(super) fn make_rescaled_radial(
         ..Default::default()
     };
     Some((gradient, paint_transform))
-}
-
-/// 精确判定全瓦片 `Extend::Repeat` LUT 是否安全（匹配 `vello_common` 4096 纹素上界）。
-pub(super) fn is_tile_repeat_lut_safe(
-    rep_stops: &ColorStops,
-    r_cs: ColorSpaceTag,
-    t_lo: f64,
-    t_hi: f64,
-    clamped_lo: f64,
-    clamped_hi: f64,
-    tile_phys: f64,
-) -> bool {
-    if !tile_phys.is_finite() || tile_phys <= 0.0 {
-        return false;
-    }
-    if tile_phys <= 256.0 {
-        return true;
-    }
-    let min_dx = rep_stops
-        .windows(2)
-        .map(|w| f64::from(w[1].offset - w[0].offset))
-        .filter(|&d| d > 0.0)
-        .fold(1.0_f64, f64::min);
-    let range_count = rep_stops
-        .windows(2)
-        .filter(|w| w[1].offset > w[0].offset)
-        .count();
-    let base_lut: usize = if r_cs != ColorSpaceTag::Srgb {
-        1024
-    } else {
-        match range_count {
-            0..=1 => 256,
-            2 => 512,
-            _ => 1024,
-        }
-    };
-    let min_size = if min_dx < 1.0 {
-        ((1.0 / min_dx).ceil().min(4096.0) as usize).next_power_of_two()
-    } else {
-        0
-    };
-    let lut_size = base_lut.max(min_size).min(4096) as f64;
-    let crushed = rep_stops.windows(2).any(|w| {
-        let dx = f64::from(w[1].offset - w[0].offset);
-        dx > 0.0
-            && dx * tile_phys >= 0.25
-            && (dx * lut_size < 2.0 || (r_cs != ColorSpaceTag::Srgb && dx < 1.0 / 64.0))
-    });
-    if crushed {
-        return false;
-    }
-    let full_span = (t_hi - t_lo).abs();
-    let clamped_span = (clamped_hi - clamped_lo).abs();
-    if full_span > 0.0
-        && clamped_span < 0.9 * full_span
-        && tile_phys / lut_size > 0.5
-        && rep_stops
-            .iter()
-            .any(|s| s.offset > 1e-6 && s.offset < 1.0 - 1e-6)
-    {
-        return false;
-    }
-    true
-}
-
-/// 判断 2D 规则平铺网格是否可走零图层快路径，否则返回无共享设备像素的最小模步长 `(s_x, s_y)`。
-/// 返回 `Some((1, 1))` 表示零图层直接绘制；`None` 表示亚像素极密间隙需退化为均值纯色带。
-pub(super) fn compute_tile_grid_strides(
-    xs: &[(f64, f64)],
-    ys: &[(f64, f64)],
-    paint_scale: PaintScale,
-    item_transform: Affine,
-) -> Option<(usize, usize)> {
-    let (nx, ny) = (xs.len(), ys.len());
-    if nx <= 1 && ny <= 1 {
-        return Some((1, 1));
-    }
-    let perp_x = paint_scale.perp_scale_x();
-    let perp_y = paint_scale.perp_scale_y();
-    if !perp_x.is_finite() || perp_x <= 0.0 || !perp_y.is_finite() || perp_y <= 0.0 {
-        return Some((1, 1));
-    }
-    let pad_x = 1.5 / perp_x;
-    let pad_y = 1.5 / perp_y;
-    let gap_x = if nx > 1 {
-        (xs[1].0 - (xs[0].0 + xs[0].1)).max(0.0)
-    } else {
-        f64::INFINITY
-    };
-    let gap_y = if ny > 1 {
-        (ys[1].0 - (ys[0].0 + ys[0].1)).max(0.0)
-    } else {
-        f64::INFINITY
-    };
-    if gap_x >= pad_x && gap_y >= pad_y {
-        return Some((1, 1));
-    }
-    let [a, b, c, d, tx, ty] = item_transform.as_coeffs();
-    if b.abs() <= 1e-9 && c.abs() <= 1e-9 {
-        let int_aligned = |v: f64| (v - v.round()).abs() <= 1e-5;
-        let x_ok = nx <= 1
-            || xs
-                .iter()
-                .all(|&(x, w)| int_aligned(a * x + tx) && int_aligned(a * (x + w) + tx));
-        let y_ok = ny <= 1
-            || ys
-                .iter()
-                .all(|&(y, h)| int_aligned(d * y + ty) && int_aligned(d * (y + h) + ty));
-        if x_ok && y_ok {
-            return Some((1, 1));
-        }
-    }
-    let stride_for = |spans: &[(f64, f64)], pad: f64| -> usize {
-        if spans.len() <= 1 {
-            return 1;
-        }
-        let step = (spans[1].0 - spans[0].0).abs();
-        if !step.is_finite() || step <= 0.0 {
-            return spans.len();
-        }
-        (((spans[0].1 + pad) / step).ceil() as usize).clamp(1, spans.len())
-    };
-    let s_x = stride_for(xs, pad_x);
-    let s_y = stride_for(ys, pad_y);
-    (s_x.saturating_mul(s_y) <= 16).then_some((s_x, s_y))
 }
 
 /// 居中/近圆心超窄非重复径向（`start_r / dr > 1e5` 或 `f32` 退化）精确处理：
@@ -551,20 +427,6 @@ fn overlay_paint_opaque(paint: &OverlayPaint) -> bool {
     }
 }
 
-fn poly_bbox(poly: &[(f64, f64)]) -> KurboRect {
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for &(px, py) in poly {
-        x0 = x0.min(px);
-        y0 = y0.min(py);
-        x1 = x1.max(px);
-        y1 = y1.max(py);
-    }
-    KurboRect::new(x0, y0, x1, y1)
-}
-
 /// 绘制带首段精确叠加层的径向/圆锥瓦片：
 /// - `ConicWedge` 全瓦片 3 片凸扇区经单次 `emit_seamless_leaves` 零接缝输出（无 `EvenOdd`、无外缘 `c^2` 损失）；
 /// - `RadialCore` 仅在单/整像素网格且内核严格内含于缩进 `2/perp` 的可见盒时走零层快路径，
@@ -840,19 +702,91 @@ fn draw_overlay_paint(
     }
 }
 
-/// 根据周期圈数 `span` 计算零锚定旋转 `Sweep` 扇区群的偶数扇区数 `K ∈ [4, 128]`，
-/// 使 `+Y` 邻域内 `vello_gpu` `atan` 近似误差满足 `< 0.008` 周期且彻底规避 45° 八分跳转。
-pub(super) fn fan_sector_count(span: f64) -> u16 {
-    let target = (0.006 * span - 1.5e-8).max(1e-9);
-    let delta_max = (target / 0.0012).cbrt();
-    let mut k = ((PI / delta_max).ceil() as usize).max(4);
+/// 计算圆锥 `Sweep` 局部坐标无损缩放因子，规避 `vello_gpu` 着色器 `abs(sample_xy) < 1/4096` 截断。
+pub(super) fn conic_s_scale(tile: KurboRect, cx: f64, cy: f64, paint_scale: PaintScale) -> f64 {
+    let tile_min = tile.width().min(tile.height());
+    let max_s = paint_scale.max_scale();
+    let eff_min = if max_s.is_finite() && max_s > 1.0 {
+        tile_min.min(1.0 / max_s)
+    } else {
+        tile_min
+    };
+    let r_max_log = rect_corners(tile)
+        .into_iter()
+        .map(|(x, y)| (x - cx).hypot(y - cy))
+        .fold(0.0_f64, f64::max);
+    if eff_min > 0.0 && eff_min < 1.0 {
+        (eff_min / 100.0).max(r_max_log / 1e30)
+    } else {
+        1.0
+    }
+}
+
+/// 将 `Sweep` 圆心置于局部原点并通过 `f64` `paint_transform` 平移/旋转/均匀缩放。
+pub(super) fn conic_sweep_xf(
+    tile: KurboRect,
+    cx: f64,
+    cy: f64,
+    from_deg: f64,
+    paint_scale: PaintScale,
+) -> Affine {
+    let base_rad = (from_deg - 90.0).to_radians();
+    let s_conic = conic_s_scale(tile, cx, cy, paint_scale);
+    let mut xf = Affine::translate((cx, cy));
+    if base_rad.abs() > 1e-9 {
+        xf *= Affine::rotate(base_rad);
+    }
+    if (s_conic - 1.0).abs() > 1e-12 {
+        xf *= Affine::scale(s_conic);
+    }
+    xf
+}
+
+/// 计算 `vello_gpu_shaders::xy_to_unit_angle` 在 `+Y` 邻域 `[-delta, +delta]` 端点处的弦长比 `k_chord`。
+/// 使用 `span_eff = span * k_chord` 补偿一次项斜率偏差（`-2.12e-4`），使扇区边界相位跳变归零、内部残差降为 `O(delta^3)`。
+pub(super) fn sweep_poly_chord_scale(delta: f64) -> f64 {
+    if !delta.is_finite() || delta <= 1e-12 || delta >= std::f64::consts::FRAC_PI_4 {
+        return 1.0;
+    }
+    let slope = delta.tan();
+    let s = slope * slope;
+    let p = slope
+        * (0.159_121_170_639_991_76
+            + s * (-5.185_396_969_318_39e-2
+                + s * (2.476_101_927_459_24e-2 + s * (-7.054_738_234_728_575e-3))));
+    let k = p / (delta / (2.0 * PI));
+    if k.is_finite() && (0.99..=1.01).contains(&k) {
+        k
+    } else {
+        1.0
+    }
+}
+
+/// 根据周期 `span`、最小子特征跨度 `ms` 与最大物理半径 `eval_r_phys` 计算弦补偿旋转 `Sweep` 扇区数 `K ∈ [6, 128]`，
+/// 使全 `[7.59e-6, 1]` 周期域的 `f32` 最大相位误差严格 `<= 0.008` 周期且物理偏移 `<= 0.15px`。
+pub(super) fn fan_sector_count(span: f64, ms: f64, eval_r_phys: f64) -> u16 {
+    let ms_pos = if ms.is_finite() && ms > 0.0 { ms } else { span };
+    let target_phase = (0.002 * ms_pos).max(1e-12);
+    let target_phys = if eval_r_phys.is_finite() && eval_r_phys > 0.0 {
+        0.15 / (2.0 * PI * eval_r_phys)
+    } else {
+        f64::INFINITY
+    };
+    let target = if ms <= 0.0 {
+        target_phase.min(target_phys)
+    } else {
+        target_phase
+    }
+    .max(1e-12);
+    let delta_max = (target / 5.0e-4).cbrt();
+    let mut k = ((PI / delta_max).ceil() as usize).max(6);
     if !k.is_multiple_of(2) {
         k += 1;
     }
     k.min(128) as u16
 }
 
-/// 零锚定旋转 `Sweep` 扇区群绘制居中/大范围 `repeating-conic-gradient`：
+/// 零锚定弦补偿旋转 `Sweep` 扇区群绘制居中/大范围 `repeating-conic-gradient`：
 /// 每个扇区中轴对齐 `+Y`（`φ = 0.25`，绕过 45° 八分跳转与 `0°/360°` 回绕），
 /// 亚像素中心正 K 边形折叠为单纯色凸多边形，按精确极坐标模步长 `s` 以 `Compose::Plus` 合批（常规仅 3 批）。
 #[allow(clippy::too_many_arguments)]
@@ -871,15 +805,16 @@ pub(super) fn emit_repeating_conic_fan_tiles(
     g_cs: ColorSpaceTag,
     g_hue: HueDirection,
     paint_scale: PaintScale,
-    item_transform: Affine,
+    strides: (usize, usize),
     cull_rect: KurboRect,
     xs: &[(f64, f64)],
     ys: &[(f64, f64)],
     tile_budget: &mut usize,
 ) {
-    let k = usize::from(sectors.max(4));
+    let k = usize::from(sectors.max(6));
     let alpha = (2.0 * PI) / (k as f64);
     let delta = 0.5 * alpha;
+    let span_eff = span * sweep_poly_chord_scale(delta);
     let from_rad = from_deg.to_radians();
     let base_rad = (from_deg - 90.0).to_radians();
     let sigma_max = paint_scale.max_scale().max(1e-9);
@@ -893,8 +828,7 @@ pub(super) fn emit_repeating_conic_fan_tiles(
         })
         .collect();
 
-    let (s_x, s_y) =
-        compute_tile_grid_strides(xs, ys, paint_scale, item_transform).unwrap_or((1, 1));
+    let (s_x, s_y) = strides;
     let mut emitted = 0usize;
     let mut opened_iso = false;
     let mut first_pass = true;
@@ -992,25 +926,7 @@ pub(super) fn emit_repeating_conic_fan_tiles(
             let mut center_polys: Vec<(BezPath, LeafPaint)> = Vec::new();
 
             for &(tile, vis, cx, cy, use_center_poly) in &tile_list {
-                let tile_min = tile.width().min(tile.height());
-                let eff_min = if sigma_max > 1.0 {
-                    tile_min.min(1.0 / sigma_max)
-                } else {
-                    tile_min
-                };
-                let r_max_log = [
-                    (tile.x0 - cx).hypot(tile.y0 - cy),
-                    (tile.x1 - cx).hypot(tile.y0 - cy),
-                    (tile.x0 - cx).hypot(tile.y1 - cy),
-                    (tile.x1 - cx).hypot(tile.y1 - cy),
-                ]
-                .into_iter()
-                .fold(0.0_f64, f64::max);
-                let s_conic = if eff_min > 0.0 && eff_min < 1.0 {
-                    (eff_min / 100.0).max(r_max_log / 1e30)
-                } else {
-                    1.0
-                };
+                let s_conic = conic_s_scale(tile, cx, cy, paint_scale);
                 let corners = rect_corners(vis);
                 let mut center_poly = if use_center_poly {
                     corners.to_vec()
@@ -1050,9 +966,10 @@ pub(super) fn emit_repeating_conic_fan_tiles(
                         continue;
                     }
                     let tau_m = (idx as f64 + 0.5) / (k as f64);
-                    // 将 `t0` 锚定到 `[0, span)` 以避免 `f32` `end_angle - start_angle` 精度相消。
-                    let t0 = (0.25 - (tau_m - first_t)).rem_euclid(span);
-                    let t1 = t0 + span;
+                    // 弦补偿 `span_eff` + 锚定 `t0 ∈ [0, span_eff)`，消除扇区边界跳变与 `f32` 相消。
+                    let phase_m = ((tau_m - first_t) / span).rem_euclid(1.0);
+                    let t0 = (0.25 - phase_m * span_eff).rem_euclid(span_eff);
+                    let t1 = t0 + span_eff;
                     let mut sector_xf = Affine::translate((cx, cy))
                         * Affine::rotate(base_rad + tau_m * 2.0 * PI - FRAC_PI_2);
                     if (s_conic - 1.0).abs() > 1e-12 {
@@ -1109,4 +1026,208 @@ pub(super) fn emit_repeating_conic_fan_tiles(
         target.pop_layer();
     }
     *tile_budget = tile_budget.saturating_sub(emitted);
+}
+
+/// 当非重复圆锥的圆心落在可见瓦片 `vis` 内部时，按 `+Y` 对齐的弦补偿凸扇区精确拆分：
+/// 规避 45° 八分跳转、0/1 接缝回绕、4096-LUT 压垮与 `f32` `Sweep` 最小跨度截断，常规定为 6–12 片。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_centered_non_repeating_conic_wedges(
+    tile: KurboRect,
+    vis: KurboRect,
+    cx: f64,
+    cy: f64,
+    from_deg: f64,
+    entries: &[ResolvedEntry],
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+    paint_scale: PaintScale,
+    tile_cap: usize,
+) -> Vec<SubdivLeaf> {
+    let from_rad = from_deg.to_radians();
+    let base_rad = (from_deg - 90.0).to_radians();
+    let sigma_max = paint_scale.max_scale().max(1e-9);
+    let s_conic = conic_s_scale(tile, cx, cy, paint_scale);
+    let corners = rect_corners(vis);
+    let first_t = entries[0].pos;
+    let last_t = entries[entries.len() - 1].pos;
+
+    let mut queue: std::collections::VecDeque<(f64, f64, u8)> = std::collections::VecDeque::new();
+    for i in 0..6 {
+        queue.push_back((i as f64 / 6.0, (i + 1) as f64 / 6.0, 0));
+    }
+    let mut leaves = Vec::new();
+    let cap = tile_cap.min(256);
+
+    while let Some((a, b, depth)) = queue.pop_front() {
+        let th_a = from_rad + a * 2.0 * PI;
+        let th_b = from_rad + b * 2.0 * PI;
+        let poly = clip_poly_by_halfplane(&corners, cx, cy, th_a.cos(), th_a.sin(), true);
+        let poly = clip_poly_by_halfplane(&poly, cx, cy, th_b.cos(), th_b.sin(), false);
+        let (area, _) = poly_area_and_centroid(&poly);
+        if area <= 1e-12 {
+            continue;
+        }
+        let bbox = poly_bbox(&poly);
+        let r_poly = paint_scale.conic_max_radius_phys(bbox, cx, cy);
+        let eps = ((b - a) * 1e-9).max(1e-15);
+
+        match super::gradient_build::clamp_and_materialize_non_repeating(
+            entries, a, b, cs, hue, true, 0.0,
+        ) {
+            super::gradient_build::ClampedStops::Solid(c) => {
+                leaves.push(SubdivLeaf {
+                    shape: LeafShape::Poly(poly_to_bezpath(&poly)),
+                    bbox,
+                    paint: LeafPaint::Solid(c),
+                });
+            }
+            super::gradient_build::ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
+                let lo_raw = first_t.max(a);
+                let hi_raw = last_t.min(b);
+                let span_w = hi - lo;
+                let arc_phys = r_poly * 2.0 * PI * span_w;
+                let delta = PI * (b - a);
+                let ms = super::gradient_subdiv::min_feature_span_in_range(entries, a, b)
+                    .unwrap_or(b - a);
+                let poly_err = 5.0e-4 * delta.powi(3);
+                let poly_ok =
+                    (ms <= 0.0 || poly_err <= 0.002 * ms) && r_poly * 2.0 * PI * poly_err <= 0.15;
+                let lut_split = find_lut_split_offset(&stops, g_cs, arc_phys);
+                let pure_hard = hi_raw - lo_raw <= eps;
+                let can_split = depth < 16 && leaves.len() + queue.len() + 2 <= cap;
+
+                if can_split && (pure_hard || lut_split.is_some() || !poly_ok || span_w < 2e-6) {
+                    let split = if pure_hard && lo_raw > a + eps && lo_raw < b - eps {
+                        Some(lo_raw)
+                    } else if let Some((u_s, _)) = lut_split {
+                        let t_s = lo + u_s * span_w;
+                        if t_s > a + eps && t_s < b - eps {
+                            Some(t_s)
+                        } else {
+                            Some(0.5 * (a + b))
+                        }
+                    } else if lo_raw > a + eps {
+                        Some(lo_raw)
+                    } else if hi_raw < b - eps {
+                        Some(hi_raw)
+                    } else if !poly_ok {
+                        Some(0.5 * (a + b))
+                    } else {
+                        None
+                    };
+                    if let Some(t_s) = split
+                        && t_s > a + eps
+                        && t_s < b - eps
+                    {
+                        queue.push_back((a, t_s, depth + 1));
+                        queue.push_back((t_s, b, depth + 1));
+                        continue;
+                    }
+                }
+
+                // 极窄扇区（`< 2e-6` 圈 ≈ `0.0007°`）：物理宽度 <= 0.25px 直接中线纯色；否则沿径向对数分段切向线性化。
+                let tau_m = 0.5 * (a + b);
+                let k_chord = sweep_poly_chord_scale(delta);
+                let sa = ((0.25 + (lo - tau_m) * k_chord) * 2.0 * PI) as f32;
+                let ea = ((0.25 + (hi - tau_m) * k_chord) * 2.0 * PI) as f32;
+                if span_w < 2e-6 || ea - sa <= 1.1e-6 {
+                    if arc_phys <= 0.25 || !r_poly.is_finite() {
+                        leaves.push(SubdivLeaf {
+                            shape: LeafShape::Poly(poly_to_bezpath(&poly)),
+                            bbox,
+                            paint: LeafPaint::Solid(
+                                eval_entries_at(entries, tau_m, cs, hue, true)
+                                    .to_alpha_color::<Srgb>(),
+                            ),
+                        });
+                    } else {
+                        let th_m = from_rad + tau_m * 2.0 * PI;
+                        let (ux, uy) = (th_m.sin(), -th_m.cos());
+                        let r_max_w = poly
+                            .iter()
+                            .map(|&(px, py)| (px - cx) * ux + (py - cy) * uy)
+                            .fold(0.0_f64, f64::max);
+                        let r_sub = (0.25 / (2.0 * PI * span_w.max(1e-12) * sigma_max))
+                            .min(r_max_w * 0.5)
+                            .max(r_max_w / 256.0);
+                        let mut r_lo = 0.0_f64;
+                        let mut r_hi = r_sub;
+                        for step in 0..10 {
+                            let r_top = if step == 9 { r_max_w } else { r_hi };
+                            let mut band = poly.clone();
+                            if r_lo > 0.0 {
+                                band = clip_poly_by_halfplane(
+                                    &band,
+                                    cx + r_lo * ux,
+                                    cy + r_lo * uy,
+                                    ux,
+                                    uy,
+                                    true,
+                                );
+                            }
+                            if r_top < r_max_w {
+                                band = clip_poly_by_halfplane(
+                                    &band,
+                                    cx + r_top * ux,
+                                    cy + r_top * uy,
+                                    ux,
+                                    uy,
+                                    false,
+                                );
+                            }
+                            let (band_area, _) = poly_area_and_centroid(&band);
+                            if band_area > 1e-12 {
+                                let r_mid = 0.5 * (r_lo + r_top.min(r_max_w));
+                                let anchor = KurboPoint::new(cx + r_mid * ux, cy + r_mid * uy);
+                                let paint = if r_lo == 0.0 {
+                                    LeafPaint::Solid(
+                                        eval_entries_at(entries, tau_m, cs, hue, true)
+                                            .to_alpha_color::<Srgb>(),
+                                    )
+                                } else {
+                                    match super::gradient_subdiv::linearize_non_repeating_conic(
+                                        entries, anchor, cx, cy, a, b, tau_m, r_mid, cs, hue,
+                                    ) {
+                                        Ok((g, xf)) => LeafPaint::Gradient(g, xf),
+                                        Err(c) => LeafPaint::Solid(c),
+                                    }
+                                };
+                                leaves.push(SubdivLeaf {
+                                    shape: LeafShape::Poly(poly_to_bezpath(&band)),
+                                    bbox: poly_bbox(&band),
+                                    paint,
+                                });
+                            }
+                            if r_top >= r_max_w {
+                                break;
+                            }
+                            r_lo = r_top;
+                            r_hi = (r_top * 2.0).min(r_max_w);
+                        }
+                    }
+                    continue;
+                }
+
+                let mut sector_xf = Affine::translate((cx, cy))
+                    * Affine::rotate(base_rad + tau_m * 2.0 * PI - FRAC_PI_2);
+                if (s_conic - 1.0).abs() > 1e-12 {
+                    sector_xf *= Affine::scale(s_conic);
+                }
+                let grad = Gradient {
+                    kind: GradientKind::Sweep(SweepGradientPosition::new(KurboPoint::ZERO, sa, ea)),
+                    extend: Extend::Pad,
+                    interpolation_cs: g_cs,
+                    hue_direction: g_hue,
+                    stops,
+                    ..Default::default()
+                };
+                leaves.push(SubdivLeaf {
+                    shape: LeafShape::Poly(poly_to_bezpath(&poly)),
+                    bbox,
+                    paint: LeafPaint::Gradient(grad, sector_xf),
+                });
+            }
+        }
+    }
+    leaves
 }

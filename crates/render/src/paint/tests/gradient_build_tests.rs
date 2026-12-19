@@ -2955,7 +2955,7 @@ fn c18_tile_repeat_overlay_fan_narrow_radial_and_nyquist() {
     );
 
     // 3. Centered 4000x4000 repeating conic routes to RepeatingConicSweepFan (not native Sweep or planar BFS).
-    for (deg, expect_sectors) in [(0.36, 20u16), (0.1, 30u16)] {
+    for (deg, expect_sectors) in [(0.36, 20u16), (0.1, 32u16)] {
         let fan = build_conic(
             true,
             FixedDeg::ZERO,
@@ -3102,5 +3102,342 @@ fn c18_tile_repeat_overlay_fan_narrow_radial_and_nyquist() {
     assert!(
         matches!(far_minor_nyq, BuiltGradient::Solid(_)),
         "far elliptical repeating radial with 0.2px minor-axis physical period must fold to Solid"
+    );
+}
+
+#[test]
+fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
+    use super::super::gradient_bands::is_tile_repeat_lut_safe;
+    use super::super::gradient_overlay::{fan_sector_count, sweep_poly_chord_scale};
+    use vello_gpu::peniko::{ColorStop, ColorStops};
+
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+    let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let pct_stop = |rgba: [u8; 4], pct: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Percent(FixedPercent::from_f64_percent(
+            pct,
+        ))),
+    };
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+
+    // U1a. Step 5 #1 #1: 2M px multi-tile linear gradient with 0..100px..100% routes to LinearBands.
+    let huge_2m = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 100.0),
+            pct_stop([0, 0, 255, 255], 100.0),
+        ],
+        KurboRect::new(100.0, 0.0, 2_000_100.0, 100.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 800.0, 100.0)),
+    )
+    .expect("huge_2m");
+    assert!(
+        matches!(
+            huge_2m,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::LinearBands {
+                axis: Some(LinearAxis::Horizontal)
+            })
+        ),
+        "2M px multi-tile linear gradient must route to LinearBands (Horizontal)"
+    );
+
+    // U1b. Step 5 #2 #1: 256px tile with 0..0.25px ramp disables tile_repeat_gradient (no <= 256px bypass!),
+    //      and 0..0.25px..256px routes to LinearBands.
+    let sub256_clamped = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 0.25),
+        ],
+        KurboRect::new(0.0, 0.0, 256.0, 40.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 600.0, 40.0)),
+    )
+    .expect("sub256_clamped");
+    assert!(
+        matches!(
+            sub256_clamped,
+            BuiltGradient::Gradient {
+                linear_fast: Some(lf),
+                ..
+            } if lf.tile_repeat_gradient.is_none()
+        ),
+        "256px tile with 0.25px ramp must disable Extend::Repeat LUT fast path"
+    );
+
+    let sub256_full = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 0.25),
+            px_stop([0, 0, 255, 255], 256.0),
+        ],
+        KurboRect::new(0.0, 0.0, 256.0, 40.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 600.0, 40.0)),
+    )
+    .expect("sub256_full");
+    assert!(
+        matches!(
+            sub256_full,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::LinearBands {
+                axis: Some(LinearAxis::Horizontal)
+            })
+        ),
+        "256px tile with 0..0.25px..256px must route to LinearBands"
+    );
+
+    // U1c & U1d: Single 8000px tile (0..1px..8000px) & repeating linear (0..1px..10000px) route to LinearBands.
+    let single_8k = build_linear(
+        false,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 1.0),
+            px_stop([0, 0, 255, 255], 8000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 8000.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("single_8k");
+    assert!(matches!(
+        single_8k,
+        BuiltGradient::AdaptiveSubdiv(AdaptivePlan::LinearBands {
+            axis: Some(LinearAxis::Horizontal)
+        })
+    ));
+
+    let rep_10k = build_linear(
+        true,
+        LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 1.0),
+            px_stop([0, 255, 0, 255], 10_000.0),
+        ],
+        KurboRect::new(0.0, 0.0, 800.0, 100.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rep_10k");
+    assert!(matches!(
+        rep_10k,
+        BuiltGradient::AdaptiveSubdiv(AdaptivePlan::LinearBands {
+            axis: Some(LinearAxis::Horizontal)
+        })
+    ));
+
+    // U1e: Direct is_tile_repeat_lut_safe rejects 256px tile with dx = 1/1024.
+    let rep_stops = ColorStops::from(
+        [
+            ColorStop::from((0.0_f32, AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]))),
+            ColorStop::from((
+                1.0_f32 / 1024.0,
+                AlphaColor::<Srgb>::new([0.0, 0.0, 1.0, 1.0]),
+            )),
+            ColorStop::from((1.0_f32, AlphaColor::<Srgb>::new([0.0, 0.0, 1.0, 1.0]))),
+        ]
+        .as_slice(),
+    );
+    assert!(
+        !is_tile_repeat_lut_safe(
+            &rep_stops,
+            ColorSpaceTag::Srgb,
+            0.0,
+            1.0,
+            0.0,
+            1.0 / 1024.0,
+            256.0
+        ),
+        "is_tile_repeat_lut_safe must reject dx=1/1024 on tile_phys=256.0"
+    );
+
+    // U3a: Exact f32 simulation of vello_gpu_shaders::xy_to_unit_angle with chord compensation across [7.59e-6, 1e-3].
+    let xy_to_unit_angle_f32 = |x: f32, y: f32| -> f32 {
+        let ax = x.abs();
+        let ay = y.abs();
+        let slope = ax.min(ay) / ax.max(ay);
+        let s = slope * slope;
+        let mut a =
+            slope * (0.15912117 + s * (-5.185397e-2 + s * (2.476102e-2 + s * -7.054738e-3)));
+        if ax < ay {
+            a = 0.25 - a;
+        }
+        if x < 0.0 {
+            a = 0.5 - a;
+        }
+        if y < 0.0 {
+            a = 1.0 - a;
+        }
+        a
+    };
+    let two_pi_f32 = std::f32::consts::TAU;
+    for span in [7.59e-6_f64, 1e-5, 2.778e-5, 1e-4, 2.778e-4, 1e-3] {
+        let k = usize::from(fan_sector_count(span, span, 2828.0));
+        let delta = PI / (k as f64);
+        let span_eff = span * sweep_poly_chord_scale(delta);
+        let mut max_err = 0.0_f64;
+        let mut max_seam = 0.0_f64;
+        for s_idx in 0..k.min(8) {
+            let tau_m = (s_idx as f64 + 0.5) / (k as f64);
+            let phase_m = (tau_m / span).rem_euclid(1.0);
+            let t0 = (0.25 - phase_m * span_eff).rem_euclid(span_eff);
+            let sa = (t0 * 2.0 * PI) as f32;
+            let ea = ((t0 + span_eff) * 2.0 * PI) as f32;
+            let inv_span = 1.0_f32 / (ea - sa);
+            for step in 0..=40 {
+                let th = -delta + (2.0 * delta) * (step as f64 / 40.0);
+                // Local sector coords: +Y axis rotated to tau_m -> (x = -sin(th), y = cos(th)) maps to phi = 0.25 + P(tan th).
+                let phi = xy_to_unit_angle_f32((-th.sin()) as f32, th.cos() as f32);
+                let t_gpu = f64::from(((phi * two_pi_f32 - sa) * inv_span).rem_euclid(1.0));
+                let tau_true = tau_m + th / (2.0 * PI);
+                let t_true = (tau_true / span).rem_euclid(1.0);
+                let mut diff = (t_gpu - t_true).abs();
+                if diff > 0.5 {
+                    diff = 1.0 - diff;
+                }
+                max_err = max_err.max(diff);
+                if step == 0 || step == 40 {
+                    max_seam = max_seam.max(diff);
+                }
+            }
+        }
+        assert!(
+            max_err < 0.0085 && max_seam < 0.0075,
+            "chord-compensated fan at span={span} (K={k}) exceeded error bound: max_err={max_err:.5} max_seam={max_seam:.5}"
+        );
+    }
+
+    // U3b: Repeating conic with wide 10deg period & narrow 0.1deg sub-period stop routes to RepeatingConicSweepFan.
+    let rep_sub = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 0.0),
+            deg_stop([0, 0, 255, 255], 0.1),
+            deg_stop([255, 0, 0, 255], 10.0),
+        ],
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("rep_sub");
+    assert!(
+        matches!(
+            rep_sub,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConicSweepFan { .. })
+        ),
+        "10deg repeating conic with 0.1deg sub-period stop must route to RepeatingConicSweepFan"
+    );
+
+    // U3c: Centered 4000x4000 & multi-tile 20000x20000 non-repeating conic (134.98..135.02deg) route to NonRepeatingConic.
+    let centered_nr = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 134.98),
+            deg_stop([0, 0, 255, 255], 135.02),
+        ],
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("centered_nr");
+    assert!(matches!(
+        centered_nr,
+        BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
+    ));
+
+    let multi_nr = build_conic(
+        false,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            deg_stop([255, 0, 0, 255], 134.98),
+            deg_stop([0, 0, 255, 255], 135.02),
+        ],
+        KurboRect::new(-19_700.0, -19_700.0, 300.0, 300.0),
+        repeat_both,
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 400.0, 400.0)),
+    )
+    .expect("multi_nr");
+    assert!(matches!(
+        multi_nr,
+        BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
+    ));
+
+    // U4: Neon #1 #3 far elliptical wings (rc/dr = 22,223 > 1e4, 0.45px at center, > 4px at top corners)
+    //     must route to FarRadial, NOT fold to Solid!
+    let far_wings = build_radial(
+        true,
+        RadialShape::Ellipse,
+        RadialSize::EllipseRadii(
+            LengthPercentage::Px(FixedPx::from_f64_px(3.0)),
+            LengthPercentage::Px(FixedPx::from_f64_px(0.225)),
+        ),
+        ObjectPositionVal {
+            x: LengthPercentage::Px(FixedPx::from_f64_px(200.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(-0.5)),
+        },
+        GradientColorInterpolation::default(),
+        &[
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 6.0),
+        ],
+        KurboRect::new(0.0, 0.0, 400.0, 20_000.0),
+        no_repeat,
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    )
+    .expect("far_wings");
+    assert!(
+        matches!(
+            far_wings,
+            BuiltGradient::AdaptiveSubdiv(AdaptivePlan::FarRadial)
+        ),
+        "far elliptical repeating radial with 0.45px center but > 4px corners must route to FarRadial, NOT Solid"
     );
 }

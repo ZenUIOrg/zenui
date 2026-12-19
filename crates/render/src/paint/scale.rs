@@ -116,6 +116,93 @@ impl PaintScale {
         .max_scale()
     }
 
+    /// 计算重复椭圆径向渐变在矩形 `rect` 上精确的最大局部物理垂直周期 `max_{p in rect} λ_phys(p)`。
+    ///
+    /// 因 `λ_phys(u, v) = dr * |det M| / ||M J ∇R||` 对射线方向 `(u, v)` 零次齐次，
+    /// 其全局最大值必在 `rect` 四角或二次型 `H` 最小特征向量射线与 `rect` 的交集处取得（无相消公式）。
+    pub(super) fn radial_max_period_phys(
+        self,
+        rect: KurboRect,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        dr: f64,
+    ) -> f64 {
+        let [a, b, c, d] = self.lin;
+        let det = (a * d - b * c).abs();
+        if !det.is_finite()
+            || det <= 0.0
+            || !rx.is_finite()
+            || !ry.is_finite()
+            || rx <= 0.0
+            || ry <= 0.0
+            || !dr.is_finite()
+            || dr <= 0.0
+        {
+            return 0.0;
+        }
+        let (eux, euy) = (c / rx, d / rx);
+        let (evx, evy) = (-a / ry, -b / ry);
+        let s = eux.abs().max(euy.abs()).max(evx.abs()).max(evy.abs());
+        if !s.is_finite() || s <= 0.0 {
+            return 0.0;
+        }
+        let (nux, nuy, nvx, nvy) = (eux / s, euy / s, evx / s, evy / s);
+        let qa = nux * nux + nuy * nuy;
+        let qb = nux * nvx + nuy * nvy;
+        let qc = nvx * nvx + nvy * nvy;
+        let eval_uv = |u: f64, v: f64| -> f64 {
+            let r = u.hypot(v);
+            if !r.is_finite() || r <= 0.0 {
+                return 0.0;
+            }
+            let (nu, nv) = (u / r, v / r);
+            let q = (qa * nu * nu + 2.0 * qb * nu * nv + qc * nv * nv).max(0.0);
+            if q > 0.0 && q.is_finite() {
+                dr * (det / s) / q.sqrt()
+            } else {
+                0.0
+            }
+        };
+        let u_a = (rect.x0 - cx) / rx;
+        let u_b = (rect.x1 - cx) / rx;
+        let v_a = (rect.y0 - cy) / ry;
+        let v_b = (rect.y1 - cy) / ry;
+        let (u0, u1) = (u_a.min(u_b), u_a.max(u_b));
+        let (v0, v1) = (v_a.min(v_b), v_a.max(v_b));
+        let mut best = eval_uv(u0, v0)
+            .max(eval_uv(u1, v0))
+            .max(eval_uv(u0, v1))
+            .max(eval_uv(u1, v1));
+
+        // 最小特征值对应特征向量（无相消形式：`A >= C` 用 `(-B, mu_max - C)`，否则用 `(mu_max - A, -B)`）。
+        let mu_max = 0.5 * (qa + qc + (qa - qc).hypot(2.0 * qb));
+        let (wu, wv) = if qa >= qc {
+            (-qb, mu_max - qc)
+        } else {
+            (mu_max - qa, -qb)
+        };
+        let wn = wu.hypot(wv);
+        if wn.is_finite() && wn > 0.0 {
+            let (du, dv) = (wu / wn, wv / wn);
+            let slab = |lo: f64, hi: f64, w: f64| -> Option<(f64, f64)> {
+                if w.abs() <= 1e-15 {
+                    (lo <= 0.0 && hi >= 0.0).then_some((f64::NEG_INFINITY, f64::INFINITY))
+                } else {
+                    let (t0, t1) = (lo / w, hi / w);
+                    Some((t0.min(t1), t0.max(t1)))
+                }
+            };
+            if let (Some((tu0, tu1)), Some((tv0, tv1))) = (slab(u0, u1, du), slab(v0, v1, dv))
+                && tu0.max(tv0) <= tu1.min(tv1)
+            {
+                best = best.max(dr * self.ellipse_max_radius_phys(rx, ry));
+            }
+        }
+        best
+    }
+
     /// 圆锥中心 `(cx, cy)` 在 `tile` 上的精确最大物理等效半径
     /// `max_{p in tile} |det M| · ||p - c||^2 / ||M(p - c)||`。
     ///
@@ -276,6 +363,61 @@ mod tests {
         assert!(
             (period_y - 1.0).abs() < 1e-9,
             "linear_period_phys under [1e-13, 0, 1000, 1] along Y must be 1.0, got {period_y}"
+        );
+    }
+
+    #[test]
+    fn c19_radial_max_period_phys_exact_extremes() {
+        // 1. Corner-dominated elliptical wing (Neon #1 #3): center period is 0.45px, top wing corner is ~4.8px.
+        let rect = KurboRect::new(0.0, 0.0, 400.0, 20_000.0);
+        let max_wing =
+            PaintScale::IDENTITY.radial_max_period_phys(rect, 200.0, -0.5, 3.0, 0.225, 2.0);
+        let (u0, v0) = (-200.0_f64 / 3.0, 0.5_f64 / 0.225);
+        let expected = 2.0 * u0.hypot(v0) / (u0 / 3.0).hypot(v0 / 0.225);
+        assert!(
+            (max_wing - expected).abs() < 1e-9 && max_wing > 4.0,
+            "wing corner max period must match exact analytical {expected}, got {max_wing}"
+        );
+
+        // 2. Interior major-axis crossing (`v = 0` inside rect): achieves full `dr * rx = 100.0`.
+        let crossing = KurboRect::new(50.0, -20.0, 150.0, 20.0);
+        let max_cross =
+            PaintScale::IDENTITY.radial_max_period_phys(crossing, 0.0, 0.0, 50.0, 0.2, 2.0);
+        assert!(
+            (max_cross - 100.0).abs() < 1e-9,
+            "interior major-axis ray crossing must reach exact dr * rx = 100.0, got {max_cross}"
+        );
+
+        // 3. Skewed rotated ellipse: matches 4-edge dense boundary scan within 1e-4 (degree-0 homogeneous).
+        let skew_rot = PaintScale::from_affine(
+            Affine::rotate(0.47) * Affine::new([1.5, 0.0, 2.3, 0.8, 0.0, 0.0]),
+        );
+        let box_r = KurboRect::new(10.0, -30.0, 110.0, 50.0);
+        let exact = skew_rot.radial_max_period_phys(box_r, -20.0, 5.0, 30.0, 2.0, 1.5);
+        let mut edge_max = 0.0_f64;
+        let edges = [
+            ((box_r.x0, box_r.y0), (box_r.x1, box_r.y0)),
+            ((box_r.x1, box_r.y0), (box_r.x1, box_r.y1)),
+            ((box_r.x1, box_r.y1), (box_r.x0, box_r.y1)),
+            ((box_r.x0, box_r.y1), (box_r.x0, box_r.y0)),
+        ];
+        for ((x0, y0), (x1, y1)) in edges {
+            for k in 0..=20_000 {
+                let t = k as f64 / 20_000.0;
+                let x = x0 + (x1 - x0) * t;
+                let y = y0 + (y1 - y0) * t;
+                let (uu, vv) = ((x + 20.0) / 30.0, (y - 5.0) / 2.0);
+                let r = uu.hypot(vv);
+                let gx = (uu / r) / 30.0;
+                let gy = (vv / r) / 2.0;
+                let g_len = gx.hypot(gy);
+                let p = skew_rot.linear_period_phys(gx / g_len, gy / g_len, 1.5 / g_len);
+                edge_max = edge_max.max(p);
+            }
+        }
+        assert!(
+            exact >= edge_max - 1e-9 && (exact - edge_max) / exact < 1e-4,
+            "skewed rotated radial_max_period_phys exact={exact} vs edge_max={edge_max}"
         );
     }
 }

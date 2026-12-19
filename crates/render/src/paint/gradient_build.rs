@@ -22,8 +22,11 @@ use super::PaintScale;
 use super::gradient_avg::{
     average_1d_interval, average_conic_tile_2d, average_linear_tile_2d, average_radial_tile_2d,
 };
+use super::gradient_bands::{
+    is_linear_grad_lut_safe, is_linear_stops_lut_safe, is_tile_repeat_lut_safe,
+};
 use super::gradient_overlay::{
-    LeadingOverlay, OverlayPaint, fan_sector_count, is_tile_repeat_lut_safe, make_rescaled_radial,
+    LeadingOverlay, OverlayPaint, conic_sweep_xf, fan_sector_count, make_rescaled_radial,
     radial_f32_params, try_build_conic_leading_overlay, try_build_radial_leading_overlay,
     try_build_radial_narrow_core,
 };
@@ -39,16 +42,16 @@ use super::gradient_stops::{
 };
 use super::gradient_subdiv::{
     AdaptivePlan, SWEEP_ANGLE_ULP_TURNS, SWEEP_OCTANT_JUMP_RAD, SWEEP_OCTANT_JUMP_TURNS,
-    TINY_CONIC_MAX_PHASE_ERR, conic_angle_err_rad, conic_rect_angle_range, far_radial_sagitta,
-    far_radial_sagitta_ok, linearize_far_radial, linearize_non_repeating_conic,
-    linearize_repeating_conic_stops, min_feature_span_in_range, radial_domain_on_rect,
-    rect_crosses_conic_seam, tiny_conic_phase_err,
+    TINY_CONIC_MAX_PHASE_ERR, conic_angle_err_rad, conic_non_rep_angle_ok, conic_rect_angle_range,
+    far_radial_sagitta, far_radial_sagitta_ok, linearize_far_radial, linearize_non_repeating_conic,
+    linearize_repeating_conic_stops, min_feature_span_in_range, min_repeating_feature_span,
+    radial_domain_on_rect, rect_crosses_conic_seam, tiny_conic_phase_err,
 };
 
 /// 亚像素单轴投影与重复周期 Nyquist 阈值（物理像素）。
 pub(super) const SUBPIXEL_REPEAT_THRESHOLD: f64 = 0.5;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinearAxis {
     /// 沿 X 变化、沿 Y 恒定（如 `90deg` / `270deg` / `to right` / `to left`）。
     Horizontal,
@@ -781,6 +784,13 @@ fn build_linear(
         }
     };
 
+    let seg_phys = paint_scale.linear_period_phys(dx, dy, axis_len * (t1 - t0));
+    if !is_linear_stops_lut_safe(&norm_stops, g_cs, seg_phys) {
+        return Some(BuiltGradient::AdaptiveSubdiv(AdaptivePlan::LinearBands {
+            axis,
+        }));
+    }
+
     let base_sx = cx - dx * axis_len * 0.5;
     let base_sy = cy - dy * axis_len * 0.5;
     let (start, end) = if repeating {
@@ -984,17 +994,11 @@ fn build_radial(
     let needs_far = (ratio_far.is_finite() && ratio_far > 1e4) || f32_collapsed;
     if needs_far {
         if let Some((sagitta, _, _, sag_rc, nu, nv)) = sag {
-            // 远心扁椭圆重复径向沿短轴方向的局部周期低于 Nyquist 阈值时直接折叠为精确面积均值纯色。
+            // 仅当整个有效求值矩形的最大局部物理周期低于 Nyquist 阈值时才整盒折叠为面积均值纯色。
             if repeating {
-                let gx = nu / rx;
-                let gy = nv / ry;
-                let g_len = gx.hypot(gy);
-                let local_period_phys = if g_len.is_finite() && g_len > 0.0 {
-                    paint_scale.linear_period_phys(gx / g_len, gy / g_len, dr / g_len)
-                } else {
-                    0.0
-                };
-                if !local_period_phys.is_finite() || local_period_phys < SUBPIXEL_REPEAT_THRESHOLD {
+                let max_period_phys =
+                    paint_scale.radial_max_period_phys(eval_rect, cx, cy, rx, ry, dr);
+                if !max_period_phys.is_finite() || max_period_phys < SUBPIXEL_REPEAT_THRESHOLD {
                     return Some(BuiltGradient::Solid(average_radial_tile_2d(
                         &entries, true, eval_rect, cx, cy, rx, ry, cs, hue,
                     )));
@@ -1186,12 +1190,13 @@ fn build_conic(
                 )));
             }
         }
+        let ms_rep = min_repeating_feature_span(&entries, span);
         let cycles = 1.0 / span;
         let has_seam_disc = !cycles.is_finite() || (cycles - cycles.round()).abs() > 1e-4;
         let angle_span_f32 = (span * 2.0 * PI) as f32;
         let sweep_rejected_or_ulp = angle_span_f32 <= 1.1e-6 || SWEEP_ANGLE_ULP_TURNS > 0.01 * span;
         let sweep_octant_bad =
-            SWEEP_OCTANT_JUMP_TURNS > 0.01 * span && eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5;
+            SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms_rep && eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5;
         if sweep_rejected_or_ulp || sweep_octant_bad {
             let try_plane = |rect: KurboRect, anchor: KurboPoint| -> Option<BuiltGradient> {
                 if has_seam_disc && rect_crosses_conic_seam(rect, cx, cy, from_deg) {
@@ -1243,7 +1248,7 @@ fn build_conic(
             }
             return Some(BuiltGradient::AdaptiveSubdiv(
                 AdaptivePlan::RepeatingConicSweepFan {
-                    sectors: fan_sector_count(span),
+                    sectors: fan_sector_count(span, ms_rep, eval_r_phys),
                 },
             ));
         }
@@ -1261,21 +1266,20 @@ fn build_conic(
         (stops, lo, lo + span, Extend::Repeat, g_cs, g_hue)
     } else {
         let mut clamped_domain = (0.0_f64, 1.0_f64, 1e-4_f64);
+        let range_inaccurate = |lo: f64, hi: f64, check_lut: bool| -> Option<(f64, bool)> {
+            let ms = min_feature_span_in_range(&entries, lo, hi)?;
+            let dom_w = (hi - lo).max(0.0);
+            let bad = (dom_w <= 1e-4)
+                || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5
+                    && SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms)
+                || SWEEP_ANGLE_ULP_TURNS > 0.01 * ms.max(dom_w)
+                || (check_lut && ms < dom_w / 2048.0 && eval_r_phys * 2.0 * PI * ms >= 0.25);
+            Some((ms, bad))
+        };
         if let Some((tau_c, u_min, u_max, r_c)) =
             conic_rect_angle_range(eval_rect, cx, cy, from_deg)
         {
-            let crosses_seam = rect_crosses_conic_seam(eval_rect, cx, cy, from_deg);
-            let half_inaccurate = |lo: f64, hi: f64| -> bool {
-                let Some(ms) = min_feature_span_in_range(&entries, lo, hi) else {
-                    return false;
-                };
-                (hi - lo <= 1e-4)
-                    || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5
-                        && SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms)
-                    || SWEEP_ANGLE_ULP_TURNS > 0.01 * ms.max(hi - lo)
-                    || (ms < 1.0 / 2048.0 && eval_r_phys * 2.0 * PI * ms >= 0.25)
-            };
-            if crosses_seam {
+            if rect_crosses_conic_seam(eval_rect, cx, cy, from_deg) {
                 let (pos_hi, neg_lo) = if u_min < 0.0 {
                     (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
                 } else if u_max > 1.0 {
@@ -1283,8 +1287,9 @@ fn build_conic(
                 } else {
                     (u_max.clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
                 };
-                if (pos_hi > 1e-12 && half_inaccurate(0.0, pos_hi))
-                    || (neg_lo < 1.0 - 1e-12 && half_inaccurate(neg_lo, 1.0))
+                if (pos_hi > 1e-12 && range_inaccurate(0.0, pos_hi, true).is_some_and(|(_, b)| b))
+                    || (neg_lo < 1.0 - 1e-12
+                        && range_inaccurate(neg_lo, 1.0, true).is_some_and(|(_, b)| b))
                 {
                     return Some(BuiltGradient::AdaptiveSubdiv(
                         AdaptivePlan::NonRepeatingConic,
@@ -1293,47 +1298,43 @@ fn build_conic(
             } else {
                 let lo = u_min.clamp(0.0, 1.0);
                 let hi = u_max.clamp(0.0, 1.0);
-                let Some(ms) = min_feature_span_in_range(&entries, lo, hi) else {
+                let Some((ms, sweep_inaccurate)) = range_inaccurate(lo, hi, true) else {
                     return Some(BuiltGradient::Solid(
                         eval_entries_at(&entries, tau_c, cs, hue, true).to_alpha_color::<Srgb>(),
                     ));
                 };
-                let sweep_inaccurate = (hi - lo <= 1e-4)
-                    || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5
-                        && SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms)
-                    || SWEEP_ANGLE_ULP_TURNS > 0.01 * ms.max(hi - lo);
                 if sweep_inaccurate {
                     let err_rad = conic_angle_err_rad(eval_rect, cx, cy);
-                    let single_plane_ok = err_rad.is_some_and(|er| {
-                        if ms <= 0.0 {
-                            er * eval_r_phys <= 0.5
-                        } else {
-                            er / (2.0 * PI) <= 0.01 * ms || er * eval_r_phys <= 0.5
-                        }
-                    });
-                    if single_plane_ok {
-                        return Some(
-                            match linearize_non_repeating_conic(
-                                &entries,
-                                eval_rect.center(),
-                                cx,
-                                cy,
-                                lo,
-                                hi,
-                                tau_c,
-                                r_c,
-                                cs,
-                                hue,
-                            ) {
-                                Ok((gradient, paint_transform)) => BuiltGradient::Gradient {
+                    if err_rad.is_some_and(|er| conic_non_rep_angle_ok(er, eval_r_phys, ms)) {
+                        match linearize_non_repeating_conic(
+                            &entries,
+                            eval_rect.center(),
+                            cx,
+                            cy,
+                            lo,
+                            hi,
+                            tau_c,
+                            r_c,
+                            cs,
+                            hue,
+                        ) {
+                            Ok((gradient, paint_transform))
+                                if is_linear_grad_lut_safe(
+                                    &gradient,
+                                    paint_transform,
+                                    paint_scale,
+                                ) =>
+                            {
+                                return Some(BuiltGradient::Gradient {
                                     gradient: Box::new(gradient),
                                     paint_transform,
                                     linear_fast: None,
                                     avg_color,
-                                },
-                                Err(c) => BuiltGradient::Solid(c),
-                            },
-                        );
+                                });
+                            }
+                            Err(c) => return Some(BuiltGradient::Solid(c)),
+                            Ok(_) => {}
+                        }
                     }
                     return Some(BuiltGradient::AdaptiveSubdiv(
                         AdaptivePlan::NonRepeatingConic,
@@ -1342,6 +1343,53 @@ fn build_conic(
                 if lo > 1e-4 && hi < 1.0 - 1e-4 {
                     clamped_domain = (lo, hi, 1e-6);
                 }
+            }
+        } else {
+            let Some(ms) = min_feature_span_in_range(&entries, 0.0, 1.0) else {
+                return Some(BuiltGradient::Solid(
+                    eval_entries_at(&entries, 0.5, cs, hue, true).to_alpha_color::<Srgb>(),
+                ));
+            };
+            let active_span = (last_t.min(1.0) - first_t.max(0.0)).max(0.0);
+            let centered_bad = (active_span <= 1e-4
+                && eval_r_phys * 2.0 * PI * active_span.max(1e-4) >= 0.5)
+                || (active_span <= 1e-4 && eval_r_phys * 2.0 * PI * active_span >= 0.25)
+                || (eval_r_phys * SWEEP_OCTANT_JUMP_RAD >= 0.5
+                    && SWEEP_OCTANT_JUMP_TURNS > 0.01 * ms)
+                || SWEEP_ANGLE_ULP_TURNS > 0.01 * ms.max(active_span)
+                || (ms < 1.0 / 2048.0 && eval_r_phys * 2.0 * PI * ms >= 0.25);
+            if centered_bad {
+                // 优先保留 `lo == 0` 3 片旋转 `ConicWedge` 快路径（仅当外段 `[t_split, hi]` 自身无八分跳变/LUT 压垮）。
+                if first_t <= 1e-12 {
+                    let paint_transform = conic_sweep_xf(tile, cx, cy, from_deg, paint_scale);
+                    if let ClampedStops::Range(_, lo, hi, _, _) =
+                        clamp_and_materialize_non_repeating(&entries, 0.0, 1.0, cs, hue, true, 1e-4)
+                        && lo <= 1e-12
+                        && let Some((base_paint, overlay)) = try_build_conic_leading_overlay(
+                            &entries,
+                            cx,
+                            cy,
+                            from_deg,
+                            hi,
+                            1.0,
+                            cs,
+                            hue,
+                            eval_r_phys,
+                            paint_transform,
+                        )
+                        && let LeadingOverlay::ConicWedge { t_split, .. } = &overlay
+                        && range_inaccurate(*t_split, hi, true).is_none_or(|(_, b)| !b)
+                    {
+                        return Some(BuiltGradient::Layered {
+                            base_paint,
+                            overlay: Box::new(overlay),
+                            avg_color,
+                        });
+                    }
+                }
+                return Some(BuiltGradient::AdaptiveSubdiv(
+                    AdaptivePlan::NonRepeatingConic,
+                ));
             }
         }
         let (dom_lo, dom_hi, min_span) = clamped_domain;
@@ -1357,34 +1405,7 @@ fn build_conic(
 
     // 始终将 Sweep 圆心置于局部原点并通过 `f64` `paint_transform` 平移/旋转/均匀缩放，
     // 彻底消除 `vello_common` `-center as f32` 截断与着色器 `abs(sample_xy) < 1/4096` 分量清零陷阱。
-    let base_rad = (from_deg - 90.0).to_radians();
-    let tile_min = w.min(h);
-    let max_s = paint_scale.max_scale();
-    let eff_min = if max_s.is_finite() && max_s > 1.0 {
-        tile_min.min(1.0 / max_s)
-    } else {
-        tile_min
-    };
-    let r_max_log = [
-        (tile.x0 - cx).hypot(tile.y0 - cy),
-        (tile.x1 - cx).hypot(tile.y0 - cy),
-        (tile.x0 - cx).hypot(tile.y1 - cy),
-        (tile.x1 - cx).hypot(tile.y1 - cy),
-    ]
-    .into_iter()
-    .fold(0.0_f64, f64::max);
-    let s_conic = if eff_min > 0.0 && eff_min < 1.0 {
-        (eff_min / 100.0).max(r_max_log / 1e30)
-    } else {
-        1.0
-    };
-    let mut paint_transform = Affine::translate((cx, cy));
-    if base_rad.abs() > 1e-9 {
-        paint_transform *= Affine::rotate(base_rad);
-    }
-    if (s_conic - 1.0).abs() > 1e-12 {
-        paint_transform *= Affine::scale(s_conic);
-    }
+    let paint_transform = conic_sweep_xf(tile, cx, cy, from_deg, paint_scale);
 
     if !repeating
         && t0 <= 1e-12

@@ -17,11 +17,14 @@ use zenui_style::cascade::BackgroundImageLayer;
 use super::PaintScale;
 use super::gradient::MAX_LAYER_BG_TILES;
 use super::gradient_avg::{average_conic_tile_2d, average_radial_tile_2d};
+use super::gradient_bands::{collect_linear_band_leaves, is_linear_grad_lut_safe};
 use super::gradient_build::{
-    ClampedStops, SUBPIXEL_REPEAT_THRESHOLD, clamp_and_materialize_non_repeating,
-    make_rescaled_linear, resolve_radial_geom,
+    ClampedStops, LinearAxis, SUBPIXEL_REPEAT_THRESHOLD, clamp_and_materialize_non_repeating,
+    make_rescaled_linear, resolve_linear_dir, resolve_radial_geom,
 };
-use super::gradient_overlay::emit_repeating_conic_fan_tiles;
+use super::gradient_overlay::{
+    collect_centered_non_repeating_conic_wedges, emit_repeating_conic_fan_tiles,
+};
 use super::gradient_stops::{
     ResolvedEntry, eval_entries_at, map_color_space, map_hue_direction,
     materialize_stops_for_range, resolve_author_entries,
@@ -42,6 +45,7 @@ pub(super) enum AdaptivePlan {
     RepeatingConicSweepFan { sectors: u16 },
     NonRepeatingConic,
     FarRadial,
+    LinearBands { axis: Option<LinearAxis> },
 }
 
 pub(super) enum LeafShape {
@@ -145,7 +149,7 @@ pub(super) fn min_feature_span_in_range(
     let mut min_span = f64::INFINITY;
     for win in entries.windows(2) {
         let (p0, p1) = (win[0].pos, win[1].pos);
-        if p1 < dom_lo - eps || p0 > dom_hi + eps {
+        if p1 <= dom_lo + eps || p0 >= dom_hi - eps {
             continue;
         }
         let seg = p1 - p0;
@@ -211,6 +215,43 @@ pub(super) fn min_feature_span_in_range(
         min_span = min_span.min((last_t - first_t).max(0.0));
     }
     min_span.is_finite().then_some(min_span)
+}
+
+/// 计算重复渐变单周期内的最小可分辨特征跨度（周期回绕色差或零宽硬切返回 `0.0`，供远心径向与重复圆锥共享）。
+pub(super) fn min_repeating_feature_span(entries: &[ResolvedEntry], span: f64) -> f64 {
+    let eps = (span * 1e-12).max(1e-15);
+    if entries[0].color != entries[entries.len() - 1].color {
+        return 0.0;
+    }
+    entries
+        .windows(2)
+        .map(|w| {
+            let seg = w[1].pos - w[0].pos;
+            if seg <= eps {
+                return 0.0;
+            }
+            if let Some(ha) = w[1].hint_before {
+                let h = ((ha - w[0].pos) / seg).clamp(0.0, 1.0);
+                if h <= 0.0 || h >= 1.0 {
+                    return 0.0;
+                }
+                if (h - 0.5).abs() > 1e-3 {
+                    return (2.0 * h.min(1.0 - h) * seg).min(seg);
+                }
+            }
+            seg
+        })
+        .fold(span, f64::min)
+}
+
+/// 非重复圆锥单平面切向线性化容差：已分辨平滑过渡（`> 1px`）严格要求 `<= 1%` 颜色误差；硬切/亚像素过渡允许 `<= 0.5px` 空间偏移。
+pub(super) fn conic_non_rep_angle_ok(er: f64, r_phys: f64, ms: f64) -> bool {
+    let ramp_phys = 2.0 * PI * ms * r_phys;
+    if ms <= 0.0 || ramp_phys <= 1.0 {
+        er * r_phys <= 0.5
+    } else {
+        er / (2.0 * PI) <= 0.01 * ms
+    }
 }
 
 /// 判断圆锥 `0°/360°`（`from_deg`）接缝射线是否严格穿过 `rect` 内部。
@@ -376,30 +417,7 @@ pub(super) fn far_radial_sagitta_ok(
         0.0
     };
     let ms = if repeating {
-        let eps = (dr * 1e-12).max(1e-15);
-        if entries[0].color != entries[entries.len() - 1].color {
-            0.0
-        } else {
-            entries
-                .windows(2)
-                .map(|w| {
-                    let seg = w[1].pos - w[0].pos;
-                    if seg <= eps {
-                        return 0.0;
-                    }
-                    if let Some(ha) = w[1].hint_before {
-                        let h = ((ha - w[0].pos) / seg).clamp(0.0, 1.0);
-                        if h <= 0.0 || h >= 1.0 {
-                            return 0.0;
-                        }
-                        if (h - 0.5).abs() > 1e-3 {
-                            return (2.0 * h.min(1.0 - h) * seg).min(seg);
-                        }
-                    }
-                    seg
-                })
-                .fold(dr, f64::min)
-        }
+        min_repeating_feature_span(entries, dr)
     } else {
         min_feature_span_in_range(entries, dom_lo, dom_hi).unwrap_or(dr)
     };
@@ -511,6 +529,24 @@ pub(super) fn poly_to_bezpath(poly: &[(f64, f64)]) -> BezPath {
         path.close_path();
     }
     path
+}
+
+pub(super) fn poly_bbox(poly: &[(f64, f64)]) -> KurboRect {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for &(px, py) in poly {
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px);
+        y1 = y1.max(py);
+    }
+    if x0 <= x1 && y0 <= y1 {
+        KurboRect::new(x0, y0, x1, y1)
+    } else {
+        KurboRect::ZERO
+    }
 }
 
 pub(super) fn rect_corners(r: KurboRect) -> [(f64, f64); 4] {
@@ -820,6 +856,7 @@ fn collect_repeating_conic_leaves(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_non_repeating_conic_leaves(
+    tile: KurboRect,
     vis: KurboRect,
     cx: f64,
     cy: f64,
@@ -830,6 +867,20 @@ fn collect_non_repeating_conic_leaves(
     paint_scale: PaintScale,
     tile_cap: usize,
 ) -> Vec<SubdivLeaf> {
+    if conic_rect_angle_range(vis, cx, cy, from_deg).is_none() {
+        return collect_centered_non_repeating_conic_wedges(
+            tile,
+            vis,
+            cx,
+            cy,
+            from_deg,
+            entries,
+            cs,
+            hue,
+            paint_scale,
+            tile_cap,
+        );
+    }
     let sx = paint_scale.axis_x();
     let sy = paint_scale.axis_y();
     let theta = from_deg.to_radians();
@@ -840,13 +891,6 @@ fn collect_non_repeating_conic_leaves(
     let mut queue: VecDeque<(KurboRect, u8)> = VecDeque::new();
     queue.push_back((vis, 0));
     let mut leaves: Vec<SubdivLeaf> = Vec::new();
-    let angle_ok = |er: f64, sub_r_phys: f64, ms: f64| -> bool {
-        if ms <= 0.0 {
-            er * sub_r_phys <= 0.5
-        } else {
-            er / (2.0 * PI) <= 0.01 * ms || er * sub_r_phys <= 0.5
-        }
-    };
     while let Some((sub, depth)) = queue.pop_front() {
         let Some((tau_c, u_min, u_max, r_c)) = conic_rect_angle_range(sub, cx, cy, from_deg) else {
             leaves.push(SubdivLeaf {
@@ -883,14 +927,17 @@ fn collect_non_repeating_conic_leaves(
             } else {
                 (u_max.clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
             };
-            let pos_ok = min_feature_span_in_range(entries, 0.0, pos_hi)
-                .is_none_or(|ms| err_rad.is_some_and(|er| angle_ok(er, sub_r_phys, ms)));
-            let neg_ok = min_feature_span_in_range(entries, neg_lo, 1.0)
-                .is_none_or(|ms| err_rad.is_some_and(|er| angle_ok(er, sub_r_phys, ms)));
+            let pos_ok = min_feature_span_in_range(entries, 0.0, pos_hi).is_none_or(|ms| {
+                err_rad.is_some_and(|er| conic_non_rep_angle_ok(er, sub_r_phys, ms))
+            });
+            let neg_ok = min_feature_span_in_range(entries, neg_lo, 1.0).is_none_or(|ms| {
+                err_rad.is_some_and(|er| conic_non_rep_angle_ok(er, sub_r_phys, ms))
+            });
             if (pos_ok && neg_ok) || !can_2 {
                 if leaves.len() + queue.len() + 2 <= tile_cap {
                     let corners = rect_corners(sub);
-                    let mut pushed = false;
+                    let mut pending = Vec::with_capacity(2);
+                    let mut lut_unsafe = false;
                     for (keep_pos, lo_s, hi_s) in [(true, 0.0, pos_hi), (false, neg_lo, 1.0)] {
                         let poly =
                             clip_poly_by_halfplane(&corners, cx, cy, seam_nx, seam_ny, keep_pos);
@@ -920,29 +967,48 @@ fn collect_non_repeating_conic_leaves(
                             match linearize_non_repeating_conic(
                                 entries, centroid, cx, cy, lo_s, hi_s, tau_p, r_p, cs, hue,
                             ) {
-                                Ok((g, xf)) => LeafPaint::Gradient(g, xf),
+                                Ok((g, xf)) => {
+                                    if can_2 && !is_linear_grad_lut_safe(&g, xf, paint_scale) {
+                                        lut_unsafe = true;
+                                        break;
+                                    }
+                                    LeafPaint::Gradient(g, xf)
+                                }
                                 Err(c) => LeafPaint::Solid(c),
                             }
                         };
-                        leaves.push(SubdivLeaf {
+                        pending.push(SubdivLeaf {
                             shape: LeafShape::Poly(poly_to_bezpath(&poly)),
                             bbox: sub,
                             paint,
                         });
-                        pushed = true;
                     }
-                    if pushed {
+                    if !lut_unsafe && !pending.is_empty() {
+                        leaves.extend(pending);
                         continue;
                     }
+                    if lut_unsafe {
+                        // 接缝一侧线性化仍超 LUT 精度时继续细分。
+                    } else {
+                        leaves.push(SubdivLeaf {
+                            shape: LeafShape::Rect(sub),
+                            bbox: sub,
+                            paint: LeafPaint::Solid(average_conic_tile_2d(
+                                entries, false, sub, cx, cy, from_deg, cs, hue,
+                            )),
+                        });
+                        continue;
+                    }
+                } else {
+                    leaves.push(SubdivLeaf {
+                        shape: LeafShape::Rect(sub),
+                        bbox: sub,
+                        paint: LeafPaint::Solid(average_conic_tile_2d(
+                            entries, false, sub, cx, cy, from_deg, cs, hue,
+                        )),
+                    });
+                    continue;
                 }
-                leaves.push(SubdivLeaf {
-                    shape: LeafShape::Rect(sub),
-                    bbox: sub,
-                    paint: LeafPaint::Solid(average_conic_tile_2d(
-                        entries, false, sub, cx, cy, from_deg, cs, hue,
-                    )),
-                });
-                continue;
             }
         } else {
             let lo = u_min.clamp(0.0, 1.0);
@@ -957,9 +1023,9 @@ fn collect_non_repeating_conic_leaves(
                 });
                 continue;
             };
-            let linear_ok = err_rad.is_some_and(|er| angle_ok(er, sub_r_phys, ms));
+            let linear_ok = err_rad.is_some_and(|er| conic_non_rep_angle_ok(er, sub_r_phys, ms));
             if linear_ok || !can_2 {
-                let paint = match linearize_non_repeating_conic(
+                let linearized = linearize_non_repeating_conic(
                     entries,
                     sub.center(),
                     cx,
@@ -970,16 +1036,23 @@ fn collect_non_repeating_conic_leaves(
                     r_c,
                     cs,
                     hue,
-                ) {
-                    Ok((g, xf)) => LeafPaint::Gradient(g, xf),
-                    Err(c) => LeafPaint::Solid(c),
+                );
+                let accept = match &linearized {
+                    Ok((g, xf)) => !can_2 || is_linear_grad_lut_safe(g, *xf, paint_scale),
+                    Err(_) => true,
                 };
-                leaves.push(SubdivLeaf {
-                    shape: LeafShape::Rect(sub),
-                    bbox: sub,
-                    paint,
-                });
-                continue;
+                if accept {
+                    let paint = match linearized {
+                        Ok((g, xf)) => LeafPaint::Gradient(g, xf),
+                        Err(c) => LeafPaint::Solid(c),
+                    };
+                    leaves.push(SubdivLeaf {
+                        shape: LeafShape::Rect(sub),
+                        bbox: sub,
+                        paint,
+                    });
+                    continue;
+                }
             }
         }
         if can_4 && pw >= 1.5 && ph >= 1.5 && pw <= 2.0 * ph && ph <= 2.0 * pw {
@@ -1065,15 +1138,8 @@ fn collect_far_radial_leaves(
         };
 
         if repeating {
-            let gx = nu / rx;
-            let gy = nv / ry;
-            let g_len = gx.hypot(gy);
-            let local_period_phys = if g_len.is_finite() && g_len > 0.0 {
-                paint_scale.linear_period_phys(gx / g_len, gy / g_len, dr / g_len)
-            } else {
-                0.0
-            };
-            if !local_period_phys.is_finite() || local_period_phys < SUBPIXEL_REPEAT_THRESHOLD {
+            let max_period_phys = paint_scale.radial_max_period_phys(sub, cx, cy, rx, ry, dr);
+            if !max_period_phys.is_finite() || max_period_phys < SUBPIXEL_REPEAT_THRESHOLD {
                 leaves.push(SubdivLeaf {
                     shape: LeafShape::Rect(sub),
                     bbox: sub,
@@ -1139,7 +1205,7 @@ pub(super) fn emit_adaptive_tiles(
     image: &BackgroundImageLayer,
     opacity: f32,
     paint_scale: PaintScale,
-    item_transform: Affine,
+    strides: (usize, usize),
     cull_rect: KurboRect,
     xs: &[(f64, f64)],
     ys: &[(f64, f64)],
@@ -1187,7 +1253,7 @@ pub(super) fn emit_adaptive_tiles(
             g_cs,
             g_hue,
             paint_scale,
-            item_transform,
+            strides,
             cull_rect,
             xs,
             ys,
@@ -1287,6 +1353,7 @@ pub(super) fn emit_adaptive_tiles(
                     let cx = tile.x0 + center.x.resolve_px_f64(tile.width());
                     let cy = tile.y0 + center.y.resolve_px_f64(tile.height());
                     collect_non_repeating_conic_leaves(
+                        tile,
                         vis,
                         cx,
                         cy,
@@ -1353,6 +1420,46 @@ pub(super) fn emit_adaptive_tiles(
                     try_,
                     &entries,
                     rep_stops.as_ref(),
+                    cs,
+                    hue,
+                    paint_scale,
+                    fair_cap,
+                )
+            }));
+        }
+        (
+            AdaptivePlan::LinearBands { .. },
+            BackgroundImageLayer::LinearGradient {
+                repeating,
+                direction,
+                interpolation,
+                stops: raw_stops,
+            },
+        ) => {
+            let cs = map_color_space(interpolation.color_space);
+            let hue = map_hue_direction(interpolation.hue_direction);
+            let (base_tile, _) = vis_tiles[0];
+            let (dx, dy) = resolve_linear_dir(*direction, base_tile.width(), base_tile.height());
+            let axis_len = (base_tile.width() * dx).abs() + (base_tile.height() * dy).abs();
+            if !axis_len.is_finite() || axis_len <= 0.0 {
+                return;
+            }
+            let Some(entries) = resolve_author_entries(raw_stops, axis_len, false, opacity) else {
+                return;
+            };
+            if entries.len() < 2 {
+                return;
+            }
+            let repeating = *repeating;
+            run_tiles(Box::new(move |tile, vis, fair_cap| {
+                collect_linear_band_leaves(
+                    tile,
+                    vis,
+                    repeating,
+                    dx,
+                    dy,
+                    axis_len,
+                    &entries,
                     cs,
                     hue,
                     paint_scale,

@@ -7177,3 +7177,333 @@ fn s03_r14_commit18_regressions() {
         "WideNonRep135 must smoothly cross 135deg without octant jump: a={p_wnr_a:?} m={p_wnr_m:?} b={p_wnr_b:?}"
     );
 }
+
+#[test]
+fn s03_r15_commit19_regressions() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    // Scene 1: G1 HugeTileLinear2M, G2 Sub256LinearQuarterPx, G3 SweepFan001Deg,
+    // G4 CenteredNonRep135 & MultiTileNonRep135, G5 DenseSpaceSolid & DenseSpaceGrad, G6 FarEllipticalWings.
+    #[component]
+    fn C19GradScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 820px; height: 520px; background-color: #000000; display: flex; flex-direction: column; gap: 6px; padding: 6px">
+                <view
+                    aria:label="HugeTileLinear2M"
+                    style="width: 800px; height: 36px; background-image: linear-gradient(90deg, #ff0000 0, #0000ff 100px, #0000ff 100%); background-size: 2000000px 36px; background-position: 100px 0px; background-repeat: repeat"
+                />
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #000000">
+                    <view style="width: 300px; height: 32px; overflow: hidden; background-color: #00ff00">
+                        <view
+                            aria:label="Sub256LinearQuarterPx"
+                            style="width: 300px; height: 32px; transform: translateX(0.4px); background-image: linear-gradient(90deg, #ff0000 0px, #0000ff 0.25px, #0000ff 256px); background-size: 256px 32px; background-repeat: repeat"
+                        />
+                    </view>
+                    <view
+                        aria:label="DenseSpaceSolid"
+                        style="width: 24px; height: 24px; background-color: #000000; background-image: linear-gradient(90deg, #ff0000, #ff0000); background-size: 0.2px 0.2px; background-repeat: space; width: 20.15px; height: 20.15px"
+                    />
+                    <view
+                        aria:label="DenseSpaceGrad"
+                        style="width: 20.15px; height: 20.15px; background-color: #000000; background-image: linear-gradient(90deg, #ff0000, #0000ff); background-size: 0.2px 0.2px; background-repeat: space"
+                    />
+                    <view
+                        aria:label="FarEllipticalWings"
+                        style="width: 400px; height: 100px; background-color: #000000; background-size: 20000px 20000px; background-position: -9800px -19950px; background-repeat: repeat; background-image: repeating-radial-gradient(ellipse 3px 0.225px at 50% -0.5px, #ff0000 0px, #0000ff 6px)"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 8px; background-color: #00ff00">
+                    <view style="width: 360px; height: 140px; overflow: hidden; background-color: #00ff00">
+                        <view
+                            aria:label="SweepFan001Deg"
+                            style="width: 360px; height: 140px; background-size: 40000px 40000px; background-position: -39650px -19000px; background-repeat: repeat; background-image: repeating-conic-gradient(from 0deg at 50% 50%, #ff0000 0deg, #0000ff 0.01deg)"
+                        />
+                    </view>
+                    <view style="width: 200px; height: 200px; overflow: hidden; background-color: #00ff00">
+                        <view
+                            aria:label="CenteredNonRep135"
+                            style="width: 200px; height: 200px; transform: scale(16); transform-origin: 100px 100px; background-repeat: no-repeat; background-image: conic-gradient(at 50% 50%, #ff0000 134.98deg, #0000ff 135.02deg)"
+                        />
+                    </view>
+                    <view style="width: 200px; height: 200px; overflow: hidden; background-color: #00ff00">
+                        <view
+                            aria:label="MultiTileNonRep135"
+                            style="width: 200px; height: 200px; background-size: 20000px 20000px; background-position: -19850px -19850px; background-repeat: repeat; background-image: conic-gradient(at 50% 50%, #ff0000 134.98deg, #0000ff 135.02deg)"
+                        />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <C19GradScene /> })
+        .expect("mount c19 grad");
+    let snap = app.presentation().expect("c19 grad snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(820.0, 520.0, 1.0).expect("vp c19 grad"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc c19 grad");
+    let px = render(&context, &sc, format, 820, 520);
+
+    // G1. HugeTileLinear2M: Tile -1 pure blue, Tile 0 100px ramp red -> purple -> pure blue (NOT crushed to blue!).
+    let g1 = sc
+        .node(snap.find_label("HugeTileLinear2M").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_g1_50 = px.at((g1.x + 50.0) as u32, (g1.y + 18.0) as u32);
+    let p_g1_102 = px.at((g1.x + 102.0) as u32, (g1.y + 18.0) as u32);
+    let p_g1_150 = px.at((g1.x + 150.0) as u32, (g1.y + 18.0) as u32);
+    let p_g1_220 = px.at((g1.x + 220.0) as u32, (g1.y + 18.0) as u32);
+    assert!(
+        p_g1_50[0] > 245
+            && p_g1_50[2] < 10
+            && p_g1_102[2] > 235
+            && p_g1_102[0] < 20
+            && (110..=145).contains(&p_g1_150[0])
+            && (110..=145).contains(&p_g1_150[2])
+            && p_g1_220[0] > 245
+            && p_g1_220[2] < 10,
+        "HugeTileLinear2M must render Tile-1 blue + Tile-0 100px ramp: 50={p_g1_50:?} 102={p_g1_102:?} 150={p_g1_150:?} 220={p_g1_220:?}"
+    );
+
+    // G2. Sub256LinearQuarterPx: Tile 1 clamped to [256, 300] samples pixel center 256.10 (t=0.40 on 0..0.25px ramp,
+    //     0.60 tile-1 coverage + 0.40 tile-0 blue -> R~92..102, B~153..163, zero green seam), NOT crushed lut[0] (R~153, B~102)!
+    let g2 = sc
+        .node(snap.find_label("Sub256LinearQuarterPx").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_g2_seam = px.at((g2.x as u32) + 256, (g2.y as u32) + 16);
+    assert!(
+        (85..=115).contains(&p_g2_seam[2])
+            && (140..=170).contains(&p_g2_seam[0])
+            && p_g2_seam[1] < 5,
+        "Sub256LinearQuarterPx must render true 0.25px red->blue ramp (R~92..102, B~153..163, zero green seam) at x=256, got {p_g2_seam:?}"
+    );
+
+    // G3. SweepFan001Deg: crisp alternating red/blue stripes across K=66 sector boundary with zero green seams.
+    let g3 = sc
+        .node(snap.find_label("SweepFan001Deg").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut g3_max_r = 0u8;
+    let mut g3_max_b = 0u8;
+    for y in 15u32..125 {
+        for x in 20u32..260 {
+            let p = px.at((g3.x as u32) + x, (g3.y as u32) + y);
+            assert!(
+                p[1] < 5,
+                "SweepFan001Deg leaked green backdrop at ({x},{y}): {p:?}"
+            );
+            g3_max_r = g3_max_r.max(p[2]);
+            g3_max_b = g3_max_b.max(p[0]);
+        }
+    }
+    assert!(
+        g3_max_r > 210 && g3_max_b > 210,
+        "SweepFan001Deg must render crisp alternating red/blue stripes, got max_r={g3_max_r} max_b={g3_max_b}"
+    );
+
+    // G4a. CenteredNonRep135: centered convex wedges keep zero green seams and crisp red/blue split across 135deg.
+    let g4a = sc
+        .node(snap.find_label("CenteredNonRep135").unwrap().id())
+        .unwrap()
+        .rect();
+    for y in 20u32..180 {
+        for x in (20u32..180).step_by(8) {
+            let p = px.at((g4a.x as u32) + x, (g4a.y as u32) + y);
+            assert!(
+                p[1] < 5,
+                "CenteredNonRep135 leaked green seam at ({x},{y}): {p:?}"
+            );
+        }
+    }
+    let p_g4a_red = px.at((g4a.x as u32) + 170, (g4a.y as u32) + 150);
+    let p_g4a_blue = px.at((g4a.x as u32) + 150, (g4a.y as u32) + 170);
+    assert!(
+        p_g4a_red[2] > 245 && p_g4a_red[0] < 5 && p_g4a_blue[0] > 245 && p_g4a_blue[2] < 5,
+        "CenteredNonRep135 must preserve exact red/blue split across 135deg: red={p_g4a_red:?} blue={p_g4a_blue:?}"
+    );
+
+    // G4b. MultiTileNonRep135: multi-tile off-center 135deg ray has smooth red -> purple -> blue ramp, zero octant jump.
+    let g4b = sc
+        .node(snap.find_label("MultiTileNonRep135").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_g4b_a = px.at((g4b.x as u32) + 88, (g4b.y as u32) + 62);
+    let p_g4b_m = px.at((g4b.x as u32) + 75, (g4b.y as u32) + 75);
+    let p_g4b_b = px.at((g4b.x as u32) + 62, (g4b.y as u32) + 88);
+    assert!(
+        p_g4b_a[2] > 240
+            && p_g4b_a[0] < 10
+            && (90..=165).contains(&p_g4b_m[2])
+            && (90..=165).contains(&p_g4b_m[0])
+            && p_g4b_b[0] > 240
+            && p_g4b_b[2] < 10,
+        "MultiTileNonRep135 must cross 135deg smoothly without octant jump: a={p_g4b_a:?} m={p_g4b_m:?} b={p_g4b_b:?}"
+    );
+
+    // G5. DenseSpaceSolid & DenseSpaceGrad: coverage-weighted collapse (~98.5% = 251 red / 126 purple), NOT SrcOver-depleted ~163 / ~81!
+    let g5s = sc
+        .node(snap.find_label("DenseSpaceSolid").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_g5s = px.at((g5s.x as u32) + 10, (g5s.y as u32) + 10);
+    assert!(
+        p_g5s[2].abs_diff(251) <= 6 && p_g5s[0] < 5 && p_g5s[1] < 5,
+        "DenseSpaceSolid must preserve exact area coverage (~251 red, no SrcOver alpha loss), got {p_g5s:?}"
+    );
+    let g5g = sc
+        .node(snap.find_label("DenseSpaceGrad").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_g5g = px.at((g5g.x as u32) + 10, (g5g.y as u32) + 10);
+    assert!(
+        p_g5g[2].abs_diff(126) <= 8 && p_g5g[0].abs_diff(126) <= 8 && p_g5g[1] < 5,
+        "DenseSpaceGrad must preserve exact area coverage (~126 red/blue, no SrcOver alpha loss), got {p_g5g:?}"
+    );
+
+    // G6. FarEllipticalWings: center (x=200, y=92) is sub-Nyquist averaged purple while left wing (x=5..60, y=52)
+    //     preserves crisp high-contrast alternating red & blue stripes (NOT collapsed to flat purple!).
+    let g6 = sc
+        .node(snap.find_label("FarEllipticalWings").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_g6_mid = px.at((g6.x as u32) + 200, (g6.y as u32) + 92);
+    let mut g6_wing_r = 0u8;
+    let mut g6_wing_b = 0u8;
+    for x in 4u32..60 {
+        let p = px.at((g6.x as u32) + x, (g6.y as u32) + 52);
+        g6_wing_r = g6_wing_r.max(p[2]);
+        g6_wing_b = g6_wing_b.max(p[0]);
+    }
+    assert!(
+        (100..=155).contains(&p_g6_mid[2])
+            && (100..=155).contains(&p_g6_mid[0])
+            && g6_wing_r > 200
+            && g6_wing_b > 200,
+        "FarEllipticalWings must keep sub-Nyquist purple center ({p_g6_mid:?}) AND crisp red/blue wing stripes (max_r={g6_wing_r} max_b={g6_wing_b})"
+    );
+
+    // Scene 2: G7 text-decoration-thickness 0px vs 0.5px vs 1px, and G8 ::selection text-shadow & text-decoration.
+    #[component]
+    fn C19TextScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 360px; height: 220px; background-color: #ffffff; display: flex; flex-direction: column; gap: 18px; padding: 12px">
+                <view style="display: flex; flex-direction: row; gap: 20px; background-color: #ffffff">
+                    <text
+                        aria:label="Dec0Px"
+                        class="underline decoration-0"
+                        style="font-size: 16px; color: #000000; text-decoration-color: #ff0000; text-underline-offset: 8px"
+                    >
+                        "AAAA"
+                    </text>
+                    <text
+                        aria:label="DecHalfPx"
+                        style="font-size: 16px; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 0.5px; text-underline-offset: 8px"
+                    >
+                        "AAAA"
+                    </text>
+                    <text
+                        aria:label="DecOnePx"
+                        style="font-size: 16px; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 1px; text-underline-offset: 8px"
+                    >
+                        "AAAA"
+                    </text>
+                </view>
+                <text-input
+                    aria:label="SelShadowDec"
+                    value="AAAA"
+                    class="selection:bg-[#ffffff] selection:text-[#000000] selection:underline selection:decoration-[#0000ff] selection:decoration-2 selection:underline-offset-[4px] selection:text-shadow-[0px_14px_0px_#ff0000]"
+                    style="width: 140px; height: 48px; font-size: 18px; background-color: #ffffff; color: #000000"
+                />
+            </view>
+        }
+    }
+
+    let mut app2 = Runtime::new();
+    app2.mount(|| view! { <C19TextScene /> })
+        .expect("mount c19 text");
+    app2.focus("SelShadowDec").expect("focus SelShadowDec");
+    let sel_id = app2
+        .presentation()
+        .expect("pre-snap")
+        .find_label("SelShadowDec")
+        .unwrap()
+        .id();
+    app2.select_all_node(sel_id).expect("select all");
+    let snap2 = app2.presentation().expect("c19 text snap");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache2 = SceneCache::with_text_assets(assets).expect("cache2");
+    let sc2 = Scene::build_cached(
+        &snap2,
+        Viewport::new(360.0, 220.0, 1.0).expect("vp c19 text"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sc2");
+    let px2 = render(&context, &sc2, format, 360, 220);
+
+    // G7. `text-decoration-thickness: 0px` paints zero red underline pixels; `0.5px` is strictly lighter than `1px`.
+    let d0 = sc2.node(snap2.find_label("Dec0Px").unwrap().id()).unwrap();
+    let d_half = sc2
+        .node(snap2.find_label("DecHalfPx").unwrap().id())
+        .unwrap();
+    let d_one = sc2
+        .node(snap2.find_label("DecOnePx").unwrap().id())
+        .unwrap();
+    let base_y = d_one.text()[0].baseline();
+    let ul_y = (base_y + 8.0).floor() as u32;
+    let min_green_in_band = |r: zenui_render::Rect| -> u8 {
+        let mut mg = 255u8;
+        for y in ul_y..=(ul_y + 2) {
+            for x in ((r.x as u32) + 2)..((r.right() as u32).saturating_sub(2)) {
+                mg = mg.min(px2.at(x, y)[1]);
+            }
+        }
+        mg
+    };
+    let g_zero = min_green_in_band(d0.rect());
+    let g_half = min_green_in_band(d_half.rect());
+    let g_one = min_green_in_band(d_one.rect());
+    assert!(
+        g_zero > 250 && (60..=210).contains(&g_half) && g_one < 30 && g_half > g_one + 40,
+        "text-decoration-thickness must paint 0px=white (g={g_zero}), 0.5px=antialiased pink (g={g_half}), 1px=solid red (g={g_one})"
+    );
+
+    // G8. `::selection` paints blue underline at baseline+4 AND red text-shadow at baseline+14!
+    let sel_el = sc2.node(sel_id).unwrap();
+    let sel_r = sel_el.rect();
+    let sel_base = sel_el.text()[0].baseline();
+    let mut found_sel_blue_ul = false;
+    for y in ((sel_base + 3.0) as u32)..=((sel_base + 7.0) as u32) {
+        for x in ((sel_r.x as u32) + 4)..((sel_r.right() as u32).saturating_sub(4)) {
+            let p = px2.at(x, y);
+            if p[0] > 200 && p[2] < 40 && p[1] < 40 {
+                found_sel_blue_ul = true;
+            }
+        }
+    }
+    let mut found_sel_red_shadow = false;
+    for y in ((sel_base + 8.0) as u32)..=((sel_base + 18.0) as u32) {
+        for x in ((sel_r.x as u32) + 2)..((sel_r.right() as u32).saturating_sub(2)) {
+            let p = px2.at(x, y);
+            if p[2] > 180 && p[0] < 60 && p[1] < 60 {
+                found_sel_red_shadow = true;
+            }
+        }
+    }
+    assert!(
+        found_sel_blue_ul && found_sel_red_shadow,
+        "::selection must paint blue underline (found={found_sel_blue_ul}) AND red offset text-shadow (found={found_sel_red_shadow})"
+    );
+}

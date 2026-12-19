@@ -119,10 +119,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) transform_box: TransformBoxVal,
     /// `::placeholder` 伪元素在 `<text-input>` 占位态下的文本绘制覆写。
     pub(crate) placeholder_visual: Option<super::pseudo::PlaceholderVisual>,
-    /// `::selection` 伪元素显式背景色（`None` 时沿用 `palette.selection`）。
-    pub(crate) selection_bg: Option<Color>,
-    /// `::selection` 伪元素显式文本前景色（`None` 时沿用正常文本色）。
-    pub(crate) selection_fg: Option<Color>,
+    /// `::selection` 伪元素在文本选区上的绘制覆写（背景色、前景色、文本阴影与装饰线）。
+    pub(crate) selection_visual: Option<super::pseudo::SelectionVisual>,
 }
 
 impl Default for PaintVisuals {
@@ -154,8 +152,7 @@ impl Default for PaintVisuals {
             transform_origin: None,
             transform_box: TransformBoxVal::ViewBox,
             placeholder_visual: None,
-            selection_bg: None,
-            selection_fg: None,
+            selection_visual: None,
         }
     }
 }
@@ -192,8 +189,7 @@ impl PaintVisuals {
                 TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
             )
             && self.placeholder_visual.is_none()
-            && self.selection_bg.is_none()
-            && self.selection_fg.is_none()
+            && self.selection_visual.is_none()
     }
 }
 

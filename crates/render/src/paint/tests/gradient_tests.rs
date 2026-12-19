@@ -29,6 +29,8 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
         &spaced,
         &full_y,
         KurboRect::new(0.0, 0.0, 2001.0, 100.0),
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
         &mut budget,
     );
     // Must emit 2 distinct vertical strips (preserving the 1px gap), NOT collapse to 1 rect!
@@ -54,6 +56,8 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
         &trunc_x,
         &seamless_y,
         KurboRect::new(0.0, 0.0, 100.0, 200.0),
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
         &mut budget2,
     );
     assert_eq!(
@@ -166,7 +170,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &image,
         1.0,
         PaintScale::IDENTITY,
-        Affine::IDENTITY,
+        (1, 1),
         KurboRect::new(0.0, 0.0, 800.0, 800.0),
         &[(0.0, 1600.0)],
         &[(0.0, 1600.0)],
@@ -188,7 +192,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &image,
         1.0,
         PaintScale::IDENTITY,
-        Affine::IDENTITY,
+        (1, 1),
         KurboRect::new(0.0, 0.0, 800.0, 800.0),
         &[(0.0, 1600.0)],
         &[(0.0, 1600.0)],
@@ -208,7 +212,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &image,
         1.0,
         PaintScale::IDENTITY,
-        Affine::IDENTITY,
+        (1, 1),
         KurboRect::new(0.0, 0.0, 1600.0, 1600.0),
         &[(0.0, 800.0), (800.0, 800.0)],
         &[(0.0, 800.0), (800.0, 800.0)],
@@ -340,7 +344,7 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
             img,
             1.0,
             PaintScale::IDENTITY,
-            Affine::IDENTITY,
+            (1, 1),
             KurboRect::new(0.0, 0.0, *w, *h),
             &[(0.0, *w)],
             &[(0.0, *h)],
@@ -379,7 +383,7 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
             &img,
             1.0,
             PaintScale::IDENTITY,
-            Affine::IDENTITY,
+            (1, 1),
             KurboRect::new(0.0, 0.0, w, h),
             &[(0.0, w)],
             &[(0.0, h)],
@@ -456,11 +460,11 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
     let mut b_fan = 10_000usize;
     emit_adaptive_tiles(
         &mut scene,
-        AdaptivePlan::RepeatingConicSweepFan { sectors: 30 },
+        AdaptivePlan::RepeatingConicSweepFan { sectors: 32 },
         &fan_img,
         1.0,
         PaintScale::IDENTITY,
-        Affine::IDENTITY,
+        (1, 1),
         KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
         &[(0.0, 4000.0)],
         &[(0.0, 4000.0)],
@@ -468,8 +472,8 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
     );
     let used_fan = 10_000 - b_fan;
     assert!(
-        (20..=31).contains(&used_fan),
-        "centered 4000x4000 0.1deg fan must emit 30 wedges + 1 central K-gon (<= 31 draws), got {used_fan}"
+        (20..=33).contains(&used_fan),
+        "centered 4000x4000 0.1deg fan must emit 32 wedges + 1 central K-gon (<= 33 draws), got {used_fan}"
     );
 
     // 3. Wide off-center non-repeating conic converges cleanly in < 1000 leaves; seam-crossing in exact 2 leaves.
@@ -494,7 +498,7 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         &wide_img,
         1.0,
         PaintScale::IDENTITY,
-        Affine::IDENTITY,
+        (1, 1),
         KurboRect::new(0.0, 0.0, 2400.0, 2400.0),
         &[(0.0, 2400.0)],
         &[(0.0, 2400.0)],
@@ -527,7 +531,7 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         &seam_img,
         1.0,
         PaintScale::IDENTITY,
-        Affine::IDENTITY,
+        (1, 1),
         KurboRect::new(0.0, 0.0, 100.0, 100.0),
         &[(0.0, 100.0)],
         &[(0.0, 100.0)],
@@ -539,15 +543,16 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         "seam-crossing 359.999..360deg conic must converge in exact 2 leaves"
     );
 
-    // 4. Skewed stopping uses axis_x/y (not crushed perp_scale_x/y): 10px strip under skewX(85deg) still subdivides.
+    // 4. Skewed stopping uses axis_x/y (not crushed perp_scale_x/y): 10x1 strip under skewX(85deg) still subdivides
+    //    (on old perp_scale_x = 0.0872, 10 * 0.0872 = 0.872 < 1.5 && 1.0 < 1.5 yielded strictly 1 leaf!).
     let skew_xf = Affine::new([1.0, 0.0, 11.43, 1.0, 0.0, 0.0]);
     let skew_scale = PaintScale::from_affine(skew_xf);
     let skew_img = BackgroundImageLayer::ConicGradient {
         repeating: false,
         from_angle: FixedDeg::ZERO,
         center: ObjectPositionVal {
-            x: LengthPercentage::Px(FixedPx::from_f64_px(-10.0)),
-            y: LengthPercentage::Px(FixedPx::from_f64_px(5.0)),
+            x: LengthPercentage::Px(FixedPx::from_f64_px(-1.0)),
+            y: LengthPercentage::Px(FixedPx::from_f64_px(0.5)),
         },
         interpolation: GradientColorInterpolation::default(),
         stops: vec![
@@ -563,16 +568,188 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         &skew_img,
         1.0,
         skew_scale,
-        skew_xf,
-        KurboRect::new(0.0, 0.0, 10.0, 10.0),
+        (1, 1),
+        KurboRect::new(0.0, 0.0, 10.0, 1.0),
         &[(0.0, 10.0)],
-        &[(0.0, 10.0)],
+        &[(0.0, 1.0)],
         &mut b_skew,
     );
     assert!(
         1000 - b_skew > 4,
-        "skewX(85deg) 10x10 conic must still subdivide using axis_x/y (perp_scale_x={}), got {} leaves",
+        "skewX(85deg) 10x1 conic must still subdivide using axis_x/y (perp_scale_x={}), got {} leaves",
         skew_scale.perp_scale_x(),
         1000 - b_skew
+    );
+}
+
+#[test]
+fn c19_linear_bands_emission_and_solid_space_collapse() {
+    use super::super::gradient_subdiv::AdaptivePlan;
+    use zenui_style::cascade::{
+        ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
+        GradientStopItem, GradientStopPos, LinearGradientDirection, ObjectPositionVal,
+    };
+
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let pct_stop = |rgba: [u8; 4], pct: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Percent(FixedPercent::from_f64_percent(
+            pct,
+        ))),
+    };
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+
+    let mut scene = vello_gpu::Scene::new(800, 100);
+
+    // 1. Step 5 #1 #1 (2M px tile at pos 100px 0 on 800x100): clamps per visible tile -> exact 2 leaves!
+    let huge_2m = BackgroundImageLayer::LinearGradient {
+        repeating: false,
+        direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 100.0),
+            pct_stop([0, 0, 255, 255], 100.0),
+        ]
+        .into(),
+    };
+    let mut b_2m = 1000usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::LinearBands {
+            axis: Some(LinearAxis::Horizontal),
+        },
+        &huge_2m,
+        1.0,
+        PaintScale::IDENTITY,
+        (1, 1),
+        KurboRect::new(0.0, 0.0, 800.0, 100.0),
+        &[(-1_999_900.0, 2_000_000.0), (100.0, 2_000_000.0)],
+        &[(0.0, 100.0)],
+        &mut b_2m,
+    );
+    assert_eq!(
+        1000 - b_2m,
+        2,
+        "2M px multi-tile linear gradient on 800x100 must clamp to exact 2 leaves"
+    );
+
+    // 2. Single 8000x100 tile with 0..1px..8000px splits cleanly into exact 2 bands.
+    let single_8k = BackgroundImageLayer::LinearGradient {
+        repeating: false,
+        direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 1.0),
+            px_stop([0, 0, 255, 255], 8000.0),
+        ]
+        .into(),
+    };
+    let mut b_8k = 1000usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::LinearBands {
+            axis: Some(LinearAxis::Horizontal),
+        },
+        &single_8k,
+        1.0,
+        PaintScale::IDENTITY,
+        (1, 1),
+        KurboRect::new(0.0, 0.0, 8000.0, 100.0),
+        &[(0.0, 8000.0)],
+        &[(0.0, 100.0)],
+        &mut b_8k,
+    );
+    assert_eq!(
+        1000 - b_8k,
+        2,
+        "8000px linear gradient with 1px leading ramp must split into exact 2 bands"
+    );
+
+    // 3. Dense sub-Nyquist `space` in `fill_solid_bands` collapses to 1 rect (NOT 6400 SrcOver rects!),
+    //    while `space no-repeat` collapses only X and preserves exact single-tile NoRepeat Y bounds.
+    let dense_x = tile_positions(0.0, 0.2, 0.0, 20.0, 0.0, 20.0, BackgroundRepeatAxis::Space);
+    let dense_y = tile_positions(0.0, 0.2, 0.0, 20.0, 0.0, 20.0, BackgroundRepeatAxis::Space);
+    let mut b_dense = 10_000usize;
+    fill_solid_bands(
+        &mut scene,
+        AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]),
+        &dense_x,
+        &dense_y,
+        KurboRect::new(0.0, 0.0, 20.0, 20.0),
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+        &mut b_dense,
+    );
+    assert_eq!(
+        10_000 - b_dense,
+        1,
+        "dense sub-Nyquist 2D space grid must collapse to 1 coverage-weighted rect"
+    );
+
+    let single_y = tile_positions(
+        0.0,
+        0.2,
+        0.0,
+        20.0,
+        0.0,
+        20.0,
+        BackgroundRepeatAxis::NoRepeat,
+    );
+    let mut b_mixed = 10_000usize;
+    fill_solid_bands(
+        &mut scene,
+        AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]),
+        &dense_x,
+        &single_y,
+        KurboRect::new(0.0, 0.0, 20.0, 20.0),
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+        &mut b_mixed,
+    );
+    assert_eq!(
+        10_000 - b_mixed,
+        1,
+        "space no-repeat must collapse only X and preserve single NoRepeat Y span"
+    );
+
+    // 4. Centered 4000x4000 non-repeating conic (134.98..135.02deg) emits <= 16 convex wedges (NOT 1 Solid or 7462 quads!).
+    let centered_135 = BackgroundImageLayer::ConicGradient {
+        repeating: false,
+        from_angle: FixedDeg::ZERO,
+        center: ObjectPositionVal::CENTER,
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            deg_stop([255, 0, 0, 255], 134.98),
+            deg_stop([0, 0, 255, 255], 135.02),
+        ]
+        .into(),
+    };
+    let mut b_cen = 10_000usize;
+    emit_adaptive_tiles(
+        &mut scene,
+        AdaptivePlan::NonRepeatingConic,
+        &centered_135,
+        1.0,
+        PaintScale::IDENTITY,
+        (1, 1),
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
+        &[(0.0, 4000.0)],
+        &[(0.0, 4000.0)],
+        &mut b_cen,
+    );
+    let used_cen = 10_000 - b_cen;
+    assert!(
+        (6..=16).contains(&used_cen),
+        "centered 4000x4000 134.98..135.02deg conic must emit 6..=16 convex wedges, got {used_cen}"
     );
 }

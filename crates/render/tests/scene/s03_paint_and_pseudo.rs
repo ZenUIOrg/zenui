@@ -795,3 +795,115 @@ fn c18_border_radius_10000px_and_rounded_full() {
         "legacy border-radius: 9999px on 200x100 must still clamp to pill (50, 50), got {eff_pill:?}"
     );
 }
+
+#[test]
+fn c19_zero_subpixel_decoration_thickness_and_selection_bounds() {
+    #[component]
+    fn C19TextDecSelectionScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 400px; height: 240px; display: flex; flex-direction: column; gap: 12px; padding: 8px">
+                <text
+                    aria:label="DecZero"
+                    class="underline decoration-0"
+                    style="font-size: 16px; text-underline-offset: 24px"
+                >
+                    "Hello"
+                </text>
+                <text
+                    aria:label="DecPlain"
+                    style="font-size: 16px"
+                >
+                    "Hello"
+                </text>
+                <text
+                    aria:label="DecHalf"
+                    style="font-size: 16px; text-decoration-line: underline; text-decoration-thickness: 0.5px"
+                >
+                    "Hello"
+                </text>
+                <text-input
+                    aria:label="SelEffects"
+                    value="AAAA"
+                    class="selection:text-shadow-[0px_24px_0px_#ff0000] selection:underline selection:underline-offset-[20px] selection:decoration-2"
+                    style="width: 120px; height: 32px; font-size: 16px"
+                />
+                <text-input
+                    aria:label="SelPlain"
+                    value="AAAA"
+                    style="width: 120px; height: 32px; font-size: 16px"
+                />
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <C19TextDecSelectionScene /> })
+        .expect("mount");
+    rt.focus("SelEffects").expect("focus SelEffects");
+    let sel_id = rt
+        .presentation()
+        .expect("pre-snap")
+        .find_label("SelEffects")
+        .unwrap()
+        .id();
+    rt.select_all_node(sel_id).expect("select all");
+    let snap = rt.presentation().expect("snap");
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached(
+        &snap,
+        vp(400.0, 240.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    // 1. `text-decoration-thickness: 0px` (`decoration-0`) emits 0 underline decorations and does NOT inflate paint_bounds.
+    let dec_zero_id = snap.find_label("DecZero").unwrap().id();
+    let dec_zero = scene.node(dec_zero_id).unwrap();
+    let dec_plain = scene
+        .node(snap.find_label("DecPlain").unwrap().id())
+        .unwrap();
+    assert!(
+        scene
+            .decorations()
+            .iter()
+            .all(|d| !(d.node() == dec_zero_id && d.kind() == DecorationKind::Underline)),
+        "text-decoration-thickness: 0px must emit zero underline decorations"
+    );
+    assert!(
+        (dec_zero.paint_bounds().height - dec_plain.paint_bounds().height).abs() < 0.1,
+        "text-decoration-thickness: 0px must not expand paint_bounds for text-underline-offset (zero={:?} plain={:?})",
+        dec_zero.paint_bounds(),
+        dec_plain.paint_bounds()
+    );
+
+    // 2. `text-decoration-thickness: 0.5px` preserves exact 0.5px height (not clamped to 1.0px).
+    let dec_half_id = snap.find_label("DecHalf").unwrap().id();
+    let half_rect = scene
+        .decorations()
+        .iter()
+        .find(|d| d.node() == dec_half_id && d.kind() == DecorationKind::Underline)
+        .expect("0.5px underline")
+        .rect();
+    assert!(
+        (half_rect.height - 0.5).abs() < 1e-4,
+        "text-decoration-thickness: 0.5px must preserve exact 0.5px height, got {}",
+        half_rect.height
+    );
+
+    // 3. `::selection { text-shadow; text-decoration-*; }` expands paint_bounds to cover selection shadow & underline.
+    let sel_fx = scene.node(sel_id).unwrap();
+    let sel_plain = scene
+        .node(snap.find_label("SelPlain").unwrap().id())
+        .unwrap();
+    assert!(
+        sel_fx.paint_bounds().bottom() - sel_fx.rect().bottom()
+            > sel_plain.paint_bounds().bottom() - sel_plain.rect().bottom() + 6.0,
+        "::selection text-shadow/underline must expand paint_bounds downward (fx={:?}/{:?} plain={:?}/{:?})",
+        sel_fx.rect(),
+        sel_fx.paint_bounds(),
+        sel_plain.rect(),
+        sel_plain.paint_bounds()
+    );
+}

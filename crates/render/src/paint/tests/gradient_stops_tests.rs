@@ -830,3 +830,77 @@ fn c18_exact_hint_curve_1e6_and_hint_feature_span() {
         "far_radial_sagitta_ok must reject repeating radial whose sagitta (2px) blows past a 0.001% hint knee"
     );
 }
+
+#[test]
+fn c19_hint_error_under_2_u8_across_full_domain() {
+    let red = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]));
+    let blue = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([0.0, 0.0, 1.0, 1.0]));
+
+    for (h, bound) in [
+        (1e-6_f64, 2.0 / 255.0),
+        (1e-4, 2.0 / 255.0),
+        (1e-3, 2.0 / 255.0),
+        (0.01, 2.0 / 255.0),
+        (0.05, 2.0 / 255.0),
+        (0.15, 2.0 / 255.0),
+        (0.25, 2.0 / 255.0),
+        (0.35, 2.0 / 255.0),
+        (0.65, 2.0 / 255.0),
+        (0.85, 2.0 / 255.0),
+        (0.999, 2.0 / 255.0),
+        (0.9999, 2.0 / 255.0),
+        // `1 - 1e-6` sits at the irreducible `f32` `ColorStop.offset` ULP floor near 1.0 (~4.3/255).
+        (1.0 - 1e-6, 5.0 / 255.0),
+    ] {
+        let entries = [
+            ResolvedEntry {
+                pos: 0.0,
+                color: red,
+                hint_before: None,
+            },
+            ResolvedEntry {
+                pos: 1.0,
+                color: blue,
+                hint_before: Some(h),
+            },
+        ];
+        let (stops, _, _) = materialize_stops_for_range(
+            &entries,
+            0.0,
+            1.0,
+            ColorSpaceTag::Srgb,
+            HueDirection::Shorter,
+            false,
+            false,
+        );
+        let p = (0.5_f64).ln() / h.ln();
+        let mut max_err = 0.0_f64;
+        for w in stops.windows(2) {
+            let x0 = f64::from(w[0].offset);
+            let x1 = f64::from(w[1].offset);
+            if x1 <= x0 + 1e-12 {
+                continue;
+            }
+            let y0 = f64::from(w[0].color.to_alpha_color::<Srgb>().components[2]);
+            let y1 = f64::from(w[1].color.to_alpha_color::<Srgb>().components[2]);
+            let slope = (y1 - y0) / (x1 - x0);
+            // Analytical extremum of x^p - lerp on [x0, x1] occurs at p * x^(p-1) = slope.
+            let x_star = if (p - 1.0).abs() > 1e-9 && slope > 0.0 {
+                (slope / p).powf(1.0 / (p - 1.0)).clamp(x0, x1)
+            } else {
+                0.5 * (x0 + x1)
+            };
+            for x in [x0, x_star, 0.5 * (x0 + x1), x1] {
+                let exact = x.powf(p);
+                let approx = y0 + slope * (x - x0);
+                max_err = max_err.max((exact - approx).abs());
+            }
+        }
+        assert!(
+            max_err < bound,
+            "CSS hint h={h} analytical max error {:.3}/255 exceeded {:.1}/255",
+            max_err * 255.0,
+            bound * 255.0
+        );
+    }
+}
