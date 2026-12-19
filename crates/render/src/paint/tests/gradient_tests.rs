@@ -967,7 +967,8 @@ fn c20_singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
         "200 visible tiles under limit=600 must cover every tile within budget, got {used_200}"
     );
 
-    // 4. `AdaptivePlan::LinearBands` on `0.2px x 100px` repeat tile folds to 1 solid draw via `try_fold_subpixel_linear_axis`.
+    // 4. Verify `0.2px x 100px` repeating linear tile first routes to `AdaptivePlan::LinearBands(Horizontal)`
+    //    and then folds to 1 solid draw via `try_fold_subpixel_linear_axis` in `paint_background_layers`.
     let fold_img = BackgroundImageLayer::LinearGradient {
         repeating: true,
         direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),

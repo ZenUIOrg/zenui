@@ -7936,3 +7936,330 @@ fn s03_r17_commit21_regressions() {
         );
     }
 }
+
+#[test]
+fn s03_r18_commit22_regressions() {
+    use zenui::style::theme::Theme;
+
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    // Scene 1: Light canvas testing G1 (A1 multi-run cutout), G2 (A2a vertical clip + large offset),
+    // G3 (A2b tight line-height partial vertical clip), G4 (A2c horizontal clip dashed phase), G6 (from-font vs auto).
+    #[component]
+    fn C22LightScene() -> MountResult<MountPlan> {
+        css! {
+            .sel-none::selection {
+                text-decoration-line: none;
+                background-color: #ffffff;
+                color: #000000;
+            }
+            .sel-red::selection {
+                color: #ff0000;
+                text-decoration-color: #ff0000;
+                background-color: #ffffff;
+            }
+            .sel-dash::selection {
+                color: #000000;
+                text-decoration-line: underline;
+                text-decoration-style: dashed;
+                text-decoration-color: #ff0000;
+                text-decoration-thickness: 2px;
+                text-underline-offset: 6px;
+                background-color: #ffffff;
+            }
+        }
+        view! {
+            <view style="width: 560px; height: 420px; background-color: #ffffff; display: flex; flex-direction: column; gap: 12px; padding: 10px">
+                <view style="display: flex; flex-direction: row; gap: 12px; align-items: flex-start">
+                    <text-input
+                        aria:label="MultiRunCutout"
+                        value="AA \u{05D0}\u{05D1}"
+                        class="sel-none"
+                        style="width: 160px; height: 40px; border: none; padding: 4px; font-size: 16px; background-color: #ffffff; color: #000000; text-decoration: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 4px"
+                    />
+                    <view aria:label="ClipLargeOffset" style="width: 140px; height: 40px; overflow: hidden; background-color: #ffffff">
+                        <text-input
+                            aria:label="LargeOffsetInput"
+                            value="AAAA"
+                            class="sel-red"
+                            style="margin-top: -22px; width: 140px; height: 60px; padding: 0px; border: none; font-size: 16px; background-color: #ffffff; color: #000000; text-decoration: underline; text-underline-offset: 20px; text-decoration-thickness: 3px; text-decoration-color: #0000ff"
+                        />
+                    </view>
+                    <view aria:label="ClipTightLH" style="width: 140px; height: 44px; overflow: hidden; background-color: #ffffff">
+                        <text-input
+                            aria:label="TightLHInput"
+                            multiline={true}
+                            value="AA\nBBBBBB"
+                            class="sel-red"
+                            style="margin-top: -18px; width: 140px; height: 80px; padding: 0px; border: none; font-size: 20px; line-height: 0.5; background-color: #ffffff; color: #000000; text-decoration: underline; text-decoration-thickness: 3px; text-underline-offset: 6px; text-decoration-color: #0000ff"
+                        />
+                    </view>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 12px; align-items: flex-start">
+                    <view aria:label="DashRefBox" style="width: 120px; height: 40px; overflow: hidden; background-color: #ffffff">
+                        <text-input
+                            aria:label="DashRefInput"
+                            value="AAAAAAAAAAAA"
+                            class="sel-dash"
+                            style="margin-left: 0px; width: 220px; height: 40px; padding: 0px; border: none; font-size: 16px; background-color: #ffffff; color: #000000"
+                        />
+                    </view>
+                    <view aria:label="DashShiftBox" style="width: 120px; height: 40px; overflow: hidden; background-color: #ffffff">
+                        <text-input
+                            aria:label="DashShiftInput"
+                            value="AAAAAAAAAAAA"
+                            class="sel-dash"
+                            style="margin-left: -13px; width: 220px; height: 40px; padding: 0px; border: none; font-size: 16px; background-color: #ffffff; color: #000000"
+                        />
+                    </view>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 20px; align-items: flex-start">
+                    <text
+                        aria:label="ThickAuto"
+                        style="font-size: 36px; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: auto; text-underline-offset: 10px"
+                    >
+                        "AAAA"
+                    </text>
+                    <text
+                        aria:label="ThickFromFont"
+                        style="font-size: 36px; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: from-font; text-underline-offset: 10px"
+                    >
+                        "AAAA"
+                    </text>
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <C22LightScene /> })
+        .expect("mount c22 light");
+    let pre = app.presentation().expect("pre c22 light");
+    let mr_id = pre.find_label("MultiRunCutout").unwrap().id();
+    let lo_id = pre.find_label("LargeOffsetInput").unwrap().id();
+    let tlh_id = pre.find_label("TightLHInput").unwrap().id();
+    let dr_id = pre.find_label("DashRefInput").unwrap().id();
+    let ds_id = pre.find_label("DashShiftInput").unwrap().id();
+    app.select_all_node(mr_id).expect("sel mr");
+    app.select_all_node(lo_id).expect("sel lo");
+    app.set_selection_node(tlh_id, 0, 2)
+        .expect("sel line0 only");
+    app.select_all_node(dr_id).expect("sel dr");
+    app.select_all_node(ds_id).expect("sel ds");
+    let snap = app.presentation().expect("snap c22 light");
+
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache c22 light");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(560.0, 420.0, 1.0).expect("vp c22 light"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc c22 light");
+    let px = render(&context, &sc, format, 560, 420);
+
+    // G1. MultiRunCutout: bidi line produces >= 2 runs on the same baseline; `::selection { text-decoration-line: none }`
+    //     cuts out the ENTIRE base red underline with ZERO red bleed!
+    let mr_el = sc.node(mr_id).unwrap();
+    assert!(
+        mr_el.text().len() >= 2,
+        "MultiRunCutout must shape into >= 2 TextRuns on one visual line, got {}",
+        mr_el.text().len()
+    );
+    let mr_r = mr_el.rect();
+    let mr_base = mr_el.text()[0].baseline();
+    for y in ((mr_base + 3.0) as u32)..=((mr_base + 9.0) as u32) {
+        for x in ((mr_r.x as u32) + 2)..((mr_r.right() as u32).saturating_sub(2)) {
+            let p = px.at(x, y);
+            assert!(
+                !(p[2] > 160 && p[1] < 100 && p[0] < 100),
+                "MultiRunCutout leaked uncut base red underline at ({x},{y}): {p:?}"
+            );
+        }
+    }
+
+    // G2. LargeOffsetInput: line box is above clip y0, underline at baseline+20 is inside clip ->
+    //     base blue underline is cut out and `::selection` red underline paints cleanly!
+    let lo_box = sc
+        .node(snap.find_label("ClipLargeOffset").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut found_lo_red = false;
+    let mut found_lo_blue = false;
+    for y in (lo_box.y as u32)..(lo_box.bottom() as u32) {
+        for x in ((lo_box.x as u32) + 2)..((lo_box.right() as u32).saturating_sub(2)) {
+            let p = px.at(x, y);
+            if p[2] > 200 && p[0] < 40 && p[1] < 40 {
+                found_lo_red = true;
+            }
+            if p[0] > 200 && p[2] < 40 && p[1] < 40 {
+                found_lo_blue = true;
+            }
+        }
+    }
+    assert!(
+        found_lo_red && !found_lo_blue,
+        "LargeOffsetInput must paint red ::selection underline and cut out blue base underline even when line box is above clip (red={found_lo_red}, blue={found_lo_blue})"
+    );
+
+    // G3. TightLHInput: only line 0 ("AA") is selected; clipped line 0 must NOT misassign to line 1 ("BBBBBB"),
+    //     so line 1's underline stays blue (uncut) and has zero red ::selection underline on line 1's baseline!
+    let tlh_el = sc.node(tlh_id).unwrap();
+    let tlh_box = sc
+        .node(snap.find_label("ClipTightLH").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(tlh_el.text().len() >= 2);
+    let line1_ul_y = (tlh_el.text()[1].baseline() + 6.0) as u32;
+    let mut found_line1_blue = false;
+    let mut found_line1_red = false;
+    for y in line1_ul_y..=(line1_ul_y + 3).min((tlh_box.bottom() as u32).saturating_sub(1)) {
+        for x in ((tlh_box.x as u32) + 2)..((tlh_box.x as u32) + 30) {
+            let p = px.at(x, y);
+            if p[0] > 200 && p[2] < 40 && p[1] < 40 {
+                found_line1_blue = true;
+            }
+            if p[2] > 200 && p[0] < 40 && p[1] < 40 {
+                found_line1_red = true;
+            }
+        }
+    }
+    assert!(
+        found_line1_blue && !found_line1_red,
+        "TightLHInput clipped line 0 selection must not misassign onto unselected line 1 (line1_blue={found_line1_blue}, line1_red={found_line1_red})"
+    );
+
+    // G4. DashRefBox vs DashShiftBox (`margin-left: -13px`): pixel-exact dash phase match in overlapping region!
+    let dr_box = sc
+        .node(snap.find_label("DashRefBox").unwrap().id())
+        .unwrap()
+        .rect();
+    let ds_box = sc
+        .node(snap.find_label("DashShiftBox").unwrap().id())
+        .unwrap()
+        .rect();
+    let dr_base = sc.node(dr_id).unwrap().text()[0].baseline();
+    let ds_base = sc.node(ds_id).unwrap().text()[0].baseline();
+    let dr_y = (dr_base + 7.0) as u32;
+    let ds_y = (ds_base + 7.0) as u32;
+    let mut red_hits = 0usize;
+    let mut white_hits = 0usize;
+    for dx in 0u32..80 {
+        let p_ref = px.at((dr_box.x as u32) + 13 + dx, dr_y);
+        let p_shf = px.at((ds_box.x as u32) + dx, ds_y);
+        let ref_is_red = p_ref[2] > 180 && p_ref[0] < 80;
+        let shf_is_red = p_shf[2] > 180 && p_shf[0] < 80;
+        if ref_is_red {
+            red_hits += 1;
+        } else {
+            white_hits += 1;
+        }
+        assert_eq!(
+            ref_is_red, shf_is_red,
+            "dashed ::selection phase drifted at offset dx={dx}: ref={p_ref:?} shifted={p_shf:?}"
+        );
+    }
+    assert!(
+        red_hits > 10 && white_hits > 10,
+        "dashed ::selection must show alternating dashes and gaps (red={red_hits}, white={white_hits})"
+    );
+
+    // G6. ThickFromFont vs ThickAuto on Tuffy at 36px: from-font draws strictly fewer vertical red pixels than auto (2.88px)!
+    let ta_el = sc.node(snap.find_label("ThickAuto").unwrap().id()).unwrap();
+    let tf_el = sc
+        .node(snap.find_label("ThickFromFont").unwrap().id())
+        .unwrap();
+    let red_col_sum = |el: &zenui_render::SceneElement| -> u32 {
+        let r = el.rect();
+        let base = el.text()[0].baseline();
+        let x = (r.x + r.width * 0.5) as u32;
+        let mut sum = 0u32;
+        for y in ((base + 8.0) as u32)..=((base + 16.0) as u32) {
+            let p = px.at(x, y);
+            sum += u32::from(255u8.saturating_sub(p[1]));
+        }
+        sum
+    };
+    let auto_cov = red_col_sum(ta_el);
+    let ff_cov = red_col_sum(tf_el);
+    assert!(
+        auto_cov > 600 && ff_cov > 120 && auto_cov > ff_cov + 250,
+        "from-font (Tuffy ~0.88px) must render strictly thinner underline than auto (2.88px): auto_cov={auto_cov} ff_cov={ff_cov}"
+    );
+
+    // Scene 2: G5 Dark-theme `currentColor` GPU pixels (undeclared `color` on `Theme::dark()`, black canvas).
+    #[component]
+    fn C22DarkScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 220px; height: 120px; background-color: #000000; padding: 12px">
+                <text
+                    aria:label="DarkBox"
+                    style="width: 180px; height: 80px; padding: 8px; font-size: 18px; border: 3px solid currentColor; text-shadow: 0px 24px 0px currentColor; text-decoration: underline; text-decoration-thickness: 3px; text-underline-offset: 6px; text-decoration-color: color-mix(in srgb, currentColor 50%, #ff0000)"
+                >
+                    "AAAA"
+                </text>
+            </view>
+        }
+    }
+
+    let mut dark_app = Runtime::new();
+    dark_app
+        .mount(|| view! { <C22DarkScene /> })
+        .expect("mount c22 dark");
+    let dark_snap = dark_app.presentation().expect("snap c22 dark");
+    let dark_env = test_env().with_theme(Theme::dark());
+    let dark_sc = Scene::build_cached(
+        &dark_snap,
+        Viewport::new(220.0, 120.0, 1.0).expect("vp c22 dark"),
+        &dark_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc c22 dark");
+    let dark_px = render(&context, &dark_sc, format, 220, 120);
+
+    let db_el = dark_sc
+        .node(dark_snap.find_label("DarkBox").unwrap().id())
+        .unwrap();
+    let db_r = db_el.rect();
+    // Top border (y = db_r.y + 1) must be bright near-white (~250), NOT black!
+    let p_border = dark_px.at((db_r.x + 60.0) as u32, (db_r.y + 1.0) as u32);
+    assert!(
+        p_border[0] > 230 && p_border[1] > 230 && p_border[2] > 230,
+        "dark-theme border-color: currentColor must render bright foreground, got {p_border:?}"
+    );
+    // Underline (`color-mix(in srgb, currentColor 50%, #ff0000)` -> ~rgb(253, 125, 125)) must be bright pink, NOT dark red!
+    let db_base = db_el.text()[0].baseline();
+    let mut found_dark_pink_ul = false;
+    for y in ((db_base + 5.0) as u32)..=((db_base + 11.0) as u32) {
+        for x in ((db_r.x as u32) + 8)..((db_r.x as u32) + 60) {
+            let p = dark_px.at(x, y);
+            if p[2] > 230 && (105..=145).contains(&p[1]) && (105..=145).contains(&p[0]) {
+                found_dark_pink_ul = true;
+            }
+        }
+    }
+    assert!(
+        found_dark_pink_ul,
+        "dark-theme color-mix(currentColor, red) underline must render bright pink"
+    );
+    // Text-shadow offset +24px must be bright near-white, NOT black!
+    let mut found_white_shadow = false;
+    for y in ((db_base + 16.0) as u32)..=((db_base + 30.0) as u32) {
+        for x in ((db_r.x as u32) + 8)..((db_r.x as u32) + 60) {
+            let p = dark_px.at(x, y);
+            if p[0] > 180 && p[1] > 180 && p[2] > 180 {
+                found_white_shadow = true;
+            }
+        }
+    }
+    assert!(
+        found_white_shadow,
+        "dark-theme text-shadow: currentColor must render bright foreground shadow"
+    );
+}

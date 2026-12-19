@@ -19,6 +19,7 @@ use super::computed_ancestors::{
 };
 use super::facts::NodeId;
 use super::property::{CustomPropId, StandardProperty};
+use super::resolve_current_color::CurrentColorTemplate;
 use super::types::{BoxEdges, FixedPx, MathF64};
 use super::value::CascadeSystemColor;
 use super::written::{CompactInheritedWritten, WrittenProperties};
@@ -116,7 +117,7 @@ pub(crate) struct CssomExtras {
     /// 非 `color` 颜色属性保留的 CSS Color 4 系统色身份。
     pub(crate) system_color_props: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
     /// 非 `color` 颜色属性保留的符号 `currentColor` 表达式模板。
-    pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, CurrentColorTemplate>>>,
     /// 携带 `attr()` 污点的自定义属性集合。
     pub(crate) attr_tainted_custom: Option<Arc<BTreeSet<CustomPropId>>>,
     /// 记录与自定义属性关联的缺失主题令牌根因（完整主题为 `None`，热路径零开销）。

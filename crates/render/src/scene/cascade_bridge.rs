@@ -295,6 +295,28 @@ fn webkit_box_active(out: &ResolveOutput, legacy_winners: LegacyWinners) -> bool
         )
 }
 
+/// 判定 `-webkit-box` / `-webkit-box-orient` 是否允许覆盖旧 `ClassList` 上对应的冲突属性（`FlexDirection` 或 `LineClamp`）。
+fn webkit_box_overrides_legacy(
+    out: &ResolveOutput,
+    legacy_winners: LegacyWinners,
+    legacy_conflict: Property,
+) -> bool {
+    if !legacy_winners.contains(legacy_conflict) {
+        return true;
+    }
+    out.written_utilities_or_above
+        .contains(StandardProperty::Display)
+        || out
+            .reverted_utilities_or_above
+            .contains(StandardProperty::Display)
+        || out
+            .written_utilities_or_above
+            .contains(StandardProperty::WebkitBoxOrient)
+        || out
+            .reverted_utilities_or_above
+            .contains(StandardProperty::WebkitBoxOrient)
+}
+
 fn overlay_layout(
     out: &ResolveOutput,
     parent_dir: CascadeDirection,
@@ -333,12 +355,16 @@ fn overlay_layout(
     );
     let webkit_box =
         display_applies && out.style.display_webkit_box && l.display == DisplayVal::FlowRoot;
+    let webkit_box_orient_applies =
+        webkit_box && webkit_box_overrides_legacy(out, legacy_winners, Property::FlexDirection);
     if display_applies {
         if webkit_box {
             match out.style.webkit_box_orient {
                 WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis => {
                     style.display = TaffyDisplay::Flex;
-                    style.flex_direction = FlexDirection::Row;
+                    if webkit_box_orient_applies {
+                        style.flex_direction = FlexDirection::Row;
+                    }
                 }
                 WebkitBoxOrientVal::Vertical | WebkitBoxOrientVal::BlockAxis => {
                     style.display = TaffyDisplay::FlowRoot;
@@ -521,7 +547,7 @@ fn overlay_layout(
     if should_apply(out, StandardProperty::MarginLeft, legacy_winners, &[]) {
         style.margin.left = lpa_to_taffy(l.margin.left, calcs);
     }
-    if !webkit_box
+    if !webkit_box_orient_applies
         && should_apply(
             out,
             StandardProperty::FlexDirection,
@@ -1017,6 +1043,7 @@ pub(super) fn overlay_typography(
         resolved.text.line_clamp = (t.line_clamp > 0).then_some(t.line_clamp);
     }
     if webkit_box_active(out, legacy_winners)
+        && webkit_box_overrides_legacy(out, legacy_winners, Property::LineClamp)
         && matches!(
             out.style.webkit_box_orient,
             WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis

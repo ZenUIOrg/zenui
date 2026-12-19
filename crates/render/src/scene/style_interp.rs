@@ -10,7 +10,7 @@ use taffy::style::{
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
     FixedFactor, FontStyleVal, LengthPercentage, LengthPercentageOrAuto, TextDecorationLineFlags,
-    TransitionEasing, TransitionPropertyMask,
+    TextDecorationThicknessVal, TransitionEasing, TransitionPropertyMask,
 };
 use zenui_style::token::{CubicBezier, LineHeight};
 use zenui_style::{
@@ -456,6 +456,7 @@ pub(super) fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextR
                     })
                     .collect(),
                 run.skew_degrees(),
+                run.underline_thickness(),
             )
         })
         .collect()
@@ -547,11 +548,12 @@ pub(super) fn expand_for_text_overflow_effects(
     }
     let mut include_dec_pad =
         |offset: LengthPercentageOrAuto,
-         thickness: LengthPercentageOrAuto,
+         thickness: TextDecorationThicknessVal,
          dec_style: zenui_style::cascade::TextDecorationStyleVal| {
             let t_px = match thickness {
-                LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
-                LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(0.0),
+                TextDecorationThicknessVal::Auto => (style.size * 0.08).max(1.0),
+                TextDecorationThicknessVal::FromFont => (style.size * 0.12).max(1.0),
+                TextDecorationThicknessVal::Value(lp) => lp.resolve_px(style.size).max(0.0),
             };
             if !t_px.is_finite() || t_px <= 0.0 {
                 return;
@@ -560,8 +562,10 @@ pub(super) fn expand_for_text_overflow_effects(
                 zenui_style::cascade::TextDecorationStyleVal::Double
                 | zenui_style::cascade::TextDecorationStyleVal::Wavy => t_px * 3.0,
                 _ => match thickness {
-                    LengthPercentageOrAuto::Auto => 0.0,
-                    LengthPercentageOrAuto::Value(_) => t_px * 3.0,
+                    TextDecorationThicknessVal::Auto => 0.0,
+                    TextDecorationThicknessVal::FromFont | TextDecorationThicknessVal::Value(_) => {
+                        t_px * 3.0
+                    }
                 },
             };
             let dec_pad_y = match offset {
@@ -598,6 +602,25 @@ pub(super) fn expand_for_text_overflow_effects(
         );
     }
     Rect::new(left, top, right - left, bottom - top)
+}
+
+/// 单源解析有效文本装饰线粗细（`Auto` 按字号 8%，`FromFont` 取字体下划线度量，缺度量时回退 `Auto`）。
+pub(crate) fn resolve_decoration_thickness(
+    spec: TextDecorationThicknessVal,
+    font_size: f32,
+    font_underline_size: f32,
+) -> f32 {
+    match spec {
+        TextDecorationThicknessVal::Auto => (font_size * 0.08).max(1.0),
+        TextDecorationThicknessVal::FromFont => {
+            if font_underline_size.is_finite() && font_underline_size > 0.0 {
+                font_underline_size
+            } else {
+                (font_size * 0.08).max(1.0)
+            }
+        }
+        TextDecorationThicknessVal::Value(lp) => lp.resolve_px(font_size).max(0.0),
+    }
 }
 
 /// 单源解析有效文本装饰线位掩码（供 `text_decorations_with_overrides`、`paint_bounds` 与 `paint_item` 共用）。
@@ -743,7 +766,7 @@ pub(super) fn paint_bounds(
                 })
             });
             let sel_thickness_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
-                visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
+                visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
                     v.text_decoration_thickness
                 })
             });
@@ -755,7 +778,7 @@ pub(super) fn paint_bounds(
                     continue;
                 }
                 let mid_y = sel_rect.y + sel_rect.height * 0.5;
-                let (baseline, font_size) = runs
+                let (baseline, font_size, font_ul) = runs
                     .iter()
                     .min_by(|a, b| {
                         let da = ((a.baseline() - a.font_size() * 0.35) - mid_y).abs();
@@ -766,13 +789,12 @@ pub(super) fn paint_bounds(
                         (
                             sel_rect.bottom() - sel_rect.height * 0.2,
                             sel_rect.height.max(1.0),
+                            0.0,
                         ),
-                        |r| (r.baseline(), r.font_size()),
+                        |r| (r.baseline(), r.font_size(), r.underline_thickness()),
                     );
-                let thickness = match sel_thickness_spec {
-                    LengthPercentageOrAuto::Auto => (font_size * 0.08).max(1.0),
-                    LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size).max(0.0),
-                };
+                let thickness =
+                    resolve_decoration_thickness(sel_thickness_spec, font_size, font_ul);
                 if !thickness.is_finite() || thickness <= 0.0 {
                     continue;
                 }
@@ -949,19 +971,13 @@ fn text_decorations_with_overrides(
     if flags == TextDecorationLineFlags::NONE {
         return Vec::new();
     }
-    let thickness = match placeholder
+    let thickness_spec = placeholder
         .and_then(|ph| ph.text_decoration_thickness)
         .unwrap_or_else(|| {
-            visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
+            visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
                 v.text_decoration_thickness
             })
-        }) {
-        LengthPercentageOrAuto::Auto => (style.size * 0.08).max(1.0),
-        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.size).max(0.0),
-    };
-    if !thickness.is_finite() || thickness <= 0.0 {
-        return Vec::new();
-    }
+        });
     let underline_offset = match placeholder
         .and_then(|ph| ph.text_underline_offset)
         .unwrap_or_else(|| {
@@ -972,6 +988,11 @@ fn text_decorations_with_overrides(
     };
     let mut out = Vec::new();
     for line in line_geometry(shaped.layout(), origin) {
+        let thickness =
+            resolve_decoration_thickness(thickness_spec, style.size, line.underline_thickness);
+        if !thickness.is_finite() || thickness <= 0.0 {
+            continue;
+        }
         let width = line.right - line.left;
         if flags.contains(TextDecorationLineFlags::UNDERLINE) {
             out.push((

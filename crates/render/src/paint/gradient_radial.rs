@@ -486,6 +486,22 @@ pub(super) fn collect_radial_ring_leaves(
         let k0 = ((dom_lo - first_t) / span).floor();
         let k1 = (((dom_hi - first_t) / span).ceil() - 1.0).max(k0);
         let k_count = k1 - k0 + 1.0;
+        // 扁平椭圆短轴单周期低于 Nyquist 极限且周期数超出环带/细分预算时，直接以 2D 面积均色折叠，
+        // 避免超限后回退至已知 LUT 不安全的原生 `Extend::Repeat` 或在 BFS 中段耗尽 64 环预算。
+        let minor_subpixel =
+            !min_r_phys.is_finite() || min_r_phys * span < SUBPIXEL_REPEAT_THRESHOLD;
+        if minor_subpixel
+            && (k_count > ring_cap as f64
+                || ((dom_hi - dom_lo) * min_r_phys < 4.0 && k_count > 16.0))
+        {
+            return vec![RadialRingLeaf {
+                r_lo: dom_lo,
+                r_hi: dom_hi,
+                paint: OverlayPaint::Solid(average_radial_tile_2d(
+                    entries, true, vis, cx, cy, rx, ry, cs, hue,
+                )),
+            }];
+        }
         if !k_count.is_finite()
             || k_count < 1.0
             || k_count > ring_cap as f64

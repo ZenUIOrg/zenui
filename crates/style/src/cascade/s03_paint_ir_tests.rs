@@ -511,8 +511,7 @@ fn c20_webkit_box_orient_and_current_color_helpers() {
 fn c21_eval_current_color_expr_and_composite_re_evaluation() {
     let facts = Facts::standalone(NodeFacts::new("view").with_class("cc"));
 
-    // 1. `color-mix` 与相对颜色 `rgb(from currentColor ...)` 在 `ComputedStyle::current_color_expr` 中完整保留，
-    //    并通过 `eval_current_color_expr` 随任意目标前景色重新求值。
+    // 1. `color-mix` 与相对颜色 `rgb(from currentColor ...)` 通过预编译 `CompiledCurrentColorExpr` 零解析重求值。
     let mix_st = resolve_current(
         ".cc { color: #0000ff; text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff); caret-color: rgb(from currentColor r g b / 0.5); accent-color: color-mix(in srgb, currentColor 50%, light-dark(#ffffff, #000000)); fill: color-mix(in srgb, currentColor 50%, #000000); stroke: currentColor; }",
         &facts,
@@ -520,21 +519,22 @@ fn c21_eval_current_color_expr_and_composite_re_evaluation() {
     );
 
     let dec_expr = mix_st
-        .current_color_expr(StandardProperty::TextDecorationColor)
-        .expect("color-mix text-decoration-color must preserve currentColor expr");
+        .compiled_current_color_expr(StandardProperty::TextDecorationColor)
+        .expect("color-mix text-decoration-color must preserve compiled currentColor expr");
     assert_eq!(
-        eval_current_color_expr(dec_expr, ColorRgba([255, 0, 0, 255])),
+        dec_expr.eval(ColorRgba([255, 0, 0, 255])),
         Some(ColorRgba([255, 128, 128, 255]))
     );
     assert_eq!(
-        eval_current_color_expr(dec_expr, ColorRgba([0, 255, 0, 255])),
+        dec_expr.eval(ColorRgba([0, 255, 0, 255])),
         Some(ColorRgba([128, 255, 128, 255]))
     );
 
     let caret_expr = mix_st
-        .current_color_expr(StandardProperty::CaretColor)
-        .expect("relative color caret-color must preserve currentColor expr");
-    let caret_red = eval_current_color_expr(caret_expr, ColorRgba([255, 0, 0, 255]))
+        .compiled_current_color_expr(StandardProperty::CaretColor)
+        .expect("relative color caret-color must preserve compiled currentColor expr");
+    let caret_red = caret_expr
+        .eval(ColorRgba([255, 0, 0, 255]))
         .expect("eval relative color");
     assert!(
         caret_red.0[0] == 255
@@ -546,20 +546,147 @@ fn c21_eval_current_color_expr_and_composite_re_evaluation() {
 
     // 2. `light-dark()` 在声明处已按当前主题冻结，重求值仅替换 `currentColor`。
     let accent_expr = mix_st
-        .current_color_expr(StandardProperty::AccentColor)
-        .expect("light-dark + currentColor must preserve expr");
+        .compiled_current_color_expr(StandardProperty::AccentColor)
+        .expect("light-dark + currentColor must preserve compiled expr");
     assert_eq!(
-        eval_current_color_expr(accent_expr, ColorRgba([255, 0, 0, 255])),
+        accent_expr.eval(ColorRgba([255, 0, 0, 255])),
         Some(ColorRgba([255, 128, 128, 255]))
     );
 
-    // 3. 默认黑色上下文下的 `color-mix(in srgb, currentColor 50%, black)` 仍保留表达式供伪元素/图标重求值。
+    // 3. 默认黑色上下文下的 `color-mix(in srgb, currentColor 50%, black)` 仍保留预编译表达式供伪元素/图标重求值。
     let fill_expr = mix_st
-        .current_color_expr(StandardProperty::Fill)
-        .expect("fill color-mix must preserve expr");
+        .compiled_current_color_expr(StandardProperty::Fill)
+        .expect("fill color-mix must preserve compiled expr");
     assert_eq!(
-        eval_current_color_expr(fill_expr, ColorRgba([0, 255, 0, 255])),
+        fill_expr.eval(ColorRgba([0, 255, 0, 255])),
         Some(ColorRgba([0, 128, 0, 255]))
     );
     assert!(mix_st.is_direct_current_color(StandardProperty::Stroke));
+}
+
+#[test]
+fn c22_compiled_current_color_dark_root_scheme_and_from_font_thickness() {
+    assert!(std::mem::size_of::<ComputedStyle>() <= 1024);
+    assert_eq!(
+        std::mem::size_of::<TextDecorationThicknessVal>(),
+        std::mem::size_of::<LengthPercentageOrAuto>()
+    );
+
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("x"));
+
+    // 1. `CompiledCurrentColorExpr::eval` 在 `oklch`、`rgb(from ...)` 与 `light-dark()` 下与全量求值完全一致。
+    let expr_css = ".x { color: #0000ff; text-decoration-color: color-mix(in oklch, currentColor 50%, #ff0000); caret-color: rgb(from currentColor calc(r * 0.5) g b / 0.8); accent-color: light-dark(color-mix(in srgb, currentColor 50%, #ffffff), color-mix(in srgb, currentColor 50%, #000000)); }";
+    let st = resolve_current(expr_css, &facts, None);
+    let expected_green = resolve_current(
+        ".x { color: #00ff00; text-decoration-color: color-mix(in oklch, currentColor 50%, #ff0000); caret-color: rgb(from currentColor calc(r * 0.5) g b / 0.8); accent-color: light-dark(color-mix(in srgb, currentColor 50%, #ffffff), color-mix(in srgb, currentColor 50%, #000000)); }",
+        &facts,
+        None,
+    );
+    assert_eq!(
+        st.compiled_current_color_expr(StandardProperty::TextDecorationColor)
+            .unwrap()
+            .eval(ColorRgba([0, 255, 0, 255])),
+        Some(expected_green.text.text_decoration_color)
+    );
+    assert_eq!(
+        st.compiled_current_color_expr(StandardProperty::CaretColor)
+            .unwrap()
+            .eval(ColorRgba([0, 255, 0, 255])),
+        expected_green.paint.caret_color
+    );
+    assert_eq!(
+        st.compiled_current_color_expr(StandardProperty::AccentColor)
+            .unwrap()
+            .eval(ColorRgba([0, 255, 0, 255])),
+        expected_green.paint.accent_color
+    );
+
+    // 2. 深色宿主根元素（无 `color` 声明）按深色 `CanvasText`（白色）求值 `color` 与 `color-mix(..., currentColor, ...)`，
+    //    同时验证含超界 `calc(120%)` 的 `color-mix()` 预编译模板在子元素继承后按子元素 `color` 正确重求值。
+    let mut dark_env = Environment::new();
+    dark_env.color_scheme = ColorSchemePref::Dark;
+    dark_env.system_colors = SystemColorPalette::dark();
+    let root_facts = Facts::standalone(
+        NodeFacts::new("view")
+            .with_class("r")
+            .with_states(super::PseudoStateFlags::ROOT),
+    );
+    let root_sheet = CompiledSheet::parse_css(
+        ".r { border-top-color: color-mix(in srgb, currentColor 50%, #ff0000); background-color: color-mix(in srgb, currentColor calc(120%), #ff0000); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("root sheet");
+    let root_layers = StyleLayers {
+        utilities: &[&root_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let root_st = Resolve::resolve_layers(
+        &root_layers,
+        &root_facts,
+        &Inherited::root(&dark_env),
+        None,
+        &dark_env,
+    )
+    .expect("root dark");
+    assert_eq!(root_st.text.color, SystemColorPalette::dark().canvas_text);
+    assert_eq!(
+        root_st.paint.border_color.top,
+        ColorRgba([255, 128, 128, 255])
+    );
+    let compiled_bg = root_st
+        .compiled_current_color_expr(StandardProperty::BackgroundColor)
+        .expect("compiled calc(120%) color-mix");
+    assert_eq!(
+        compiled_bg.eval(ColorRgba([0, 0, 255, 255])),
+        Some(ColorRgba([0, 0, 255, 255]))
+    );
+
+    let child_sheet = CompiledSheet::parse_css(
+        ".c { color: #0000ff; background-color: inherit; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("child sheet");
+    let child_layers = StyleLayers {
+        utilities: &[&child_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let child_facts = Facts::standalone(NodeFacts::new("view").with_class("c"));
+    let child_st = Resolve::resolve_layers(
+        &child_layers,
+        &child_facts,
+        &Inherited::from_parent(&root_st),
+        Some(&root_st),
+        &dark_env,
+    )
+    .expect("child inherit");
+    assert_eq!(child_st.paint.background_color, ColorRgba([0, 0, 255, 255]));
+
+    // 3. `text-decoration-thickness: from-font` 在 `CURRENT` 与 `FULL_CASCADE` 均保留 `FromFont` 并序列化为 `"from-font"`。
+    for matrix in [CapabilityMatrix::CURRENT, CapabilityMatrix::FULL_CASCADE] {
+        let mut env = Environment::new();
+        env.capability = matrix;
+        let sheet = CompiledSheet::parse_css(
+            ".x { text-decoration-line: underline; text-decoration-thickness: from-font; }",
+            matrix,
+        )
+        .expect("from-font sheet");
+        let layers = StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        };
+        let resolved = Resolve::resolve_layers(&layers, &facts, &Inherited::root(&env), None, &env)
+            .expect("resolve from-font");
+        assert_eq!(
+            resolved.text.text_decoration_thickness,
+            TextDecorationThicknessVal::FromFont
+        );
+        assert_eq!(
+            resolve_format::format_computed_property_default(
+                StandardProperty::TextDecorationThickness,
+                &resolved,
+                None,
+            ),
+            "from-font"
+        );
+    }
 }

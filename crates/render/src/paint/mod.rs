@@ -37,6 +37,7 @@ use vello_gpu::{ImageSource, TextureId, TextureRegion};
 
 use zenui_style::cascade::{
     ImageRenderingVal, LengthPercentageOrAuto, TextDecorationLineFlags, TextDecorationStyleVal,
+    TextDecorationThicknessVal,
 };
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
@@ -45,7 +46,7 @@ use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
     DecorationKind, DynamicColorOverride, PaintElement, PaintVisuals, ResolvedStyle, TextRun,
-    Visual, effective_decoration_flags,
+    Visual, effective_decoration_flags, resolve_decoration_thickness,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
@@ -55,7 +56,8 @@ use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 use self::shape::{CornerRadii, build_rounded_rect_path};
 use self::text_effects::{
-    TextShadowMask, build_cutout_path, build_union_path, paint_text_decoration, paint_text_shadows,
+    TextShadowMask, VisualLineIndex, build_cutout_path, build_union_path, decoration_style_extents,
+    filter_selection_rects_for_decorations, paint_text_decoration, paint_text_shadows,
 };
 
 /// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
@@ -350,7 +352,7 @@ pub(crate) fn encode(
             let caret_rgba = el_visuals.map_or(palette.caret, |v| {
                 v.caret_color.resolve_with_current(
                     text_paint(el, el_style, palette),
-                    palette.caret,
+                    || palette.caret,
                     resolve_color,
                 )
             });
@@ -514,7 +516,7 @@ fn paint_item(
         let accent = visuals.map_or(palette.accent, |v| {
             v.accent_color.resolve_with_current(
                 text_paint(element, style, palette),
-                palette.accent,
+                || palette.accent,
                 resolve_color,
             )
         });
@@ -569,10 +571,14 @@ fn paint_item(
         .is_placeholder_text
         .then(|| visuals.and_then(|v| v.placeholder_visual.as_ref()))
         .flatten();
-    let placeholder_bg = placeholder_override
-        .and_then(|ph| ph.background_color)
-        .map(resolve_color);
     let placeholder_opacity = placeholder_override.map_or(1.0, |ph| ph.opacity.clamp(0.0, 1.0));
+    let base_text_rgba = text_paint(element, style, palette);
+    let text_rgba = placeholder_override
+        .and_then(|ph| ph.color)
+        .map_or(base_text_rgba, resolve_color);
+    let placeholder_bg = placeholder_override
+        .and_then(|ph| ph.background_color.as_ref())
+        .map(|bg| bg.resolve_with_current(text_rgba, || text_rgba, resolve_color));
     clips.self_clip = if !element.decorations.is_empty()
         || !element.text.is_empty()
         || placeholder_bg.is_some()
@@ -581,14 +587,10 @@ fn paint_item(
     } else {
         None
     };
-    let base_text_rgba = text_paint(element, style, palette);
-    let text_rgba = placeholder_override
-        .and_then(|ph| ph.color)
-        .map_or(base_text_rgba, resolve_color);
     let resolve_primary_dec_color = |cur_text: [u8; 4]| -> [u8; 4] {
         visuals.map_or(cur_text, |v| {
             v.text_decoration_color
-                .resolve_with_current(cur_text, cur_text, resolve_color)
+                .resolve_with_current(cur_text, || cur_text, resolve_color)
         })
     };
     let dec_color = placeholder_override.map_or_else(
@@ -596,7 +598,7 @@ fn paint_item(
         |ph| {
             ph.text_decoration_color.resolve_with_current(
                 text_rgba,
-                resolve_primary_dec_color(text_rgba),
+                || resolve_primary_dec_color(text_rgba),
                 resolve_color,
             )
         },
@@ -609,10 +611,16 @@ fn paint_item(
     let active_sel = (!element.is_placeholder_text)
         .then(|| visuals.and_then(|v| v.selection_visual.as_ref()))
         .flatten();
+    let sel_text_rgba = active_sel
+        .and_then(|s| s.color)
+        .map_or(text_rgba, resolve_color);
     let selection_bg = active_sel
-        .and_then(|s| s.background_color)
-        .map_or(palette.selection, resolve_color);
+        .and_then(|s| s.background_color.as_ref())
+        .map_or(palette.selection, |bg| {
+            bg.resolve_with_current(sel_text_rgba, || palette.selection, resolve_color)
+        });
     let mut selection_rects: Vec<KurboRect> = Vec::new();
+    let mut has_base_text_dec = false;
     for (kind, decoration) in &element.decorations {
         let dec_rect = logical_rect(*decoration);
         match kind {
@@ -620,6 +628,9 @@ fn paint_item(
                 selection_rects.push(dec_rect);
             }
             DecorationKind::PreeditUnderline => fill(target, dec_rect, palette.accent),
+            DecorationKind::Underline
+            | DecorationKind::Overline
+            | DecorationKind::Strikethrough => has_base_text_dec = true,
             _ => {}
         }
     }
@@ -646,53 +657,6 @@ fn paint_item(
     let sel_has_dec = active_sel.is_some_and(|s| {
         s.has_decoration_override() || (s.color.is_some() && primary_dec_tracks_cc)
     });
-    let mut run_mid_ys: Vec<(f64, usize)> = Vec::new();
-    let mut run_base_ys: Vec<(f64, usize)> = Vec::new();
-    if sel_has_dec && !element.text.is_empty() {
-        run_mid_ys.reserve(element.text.len());
-        run_base_ys.reserve(element.text.len());
-        for (i, r) in element.text.iter().enumerate() {
-            run_mid_ys.push((f64::from(r.baseline() - r.font_size() * 0.35), i));
-            run_base_ys.push((f64::from(r.baseline()), i));
-        }
-        run_mid_ys.sort_by(|a, b| a.0.total_cmp(&b.0));
-        run_base_ys.sort_by(|a, b| a.0.total_cmp(&b.0));
-    }
-    let nearest_run = |sorted: &[(f64, usize)], target_y: f64| -> Option<usize> {
-        if sorted.is_empty() {
-            return None;
-        }
-        let pos = sorted.partition_point(|&(y, _)| y < target_y);
-        match (
-            pos.checked_sub(1).map(|i| sorted[i]),
-            sorted.get(pos).copied(),
-        ) {
-            (Some((yl, il)), Some((yr, ir))) => {
-                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
-                    il
-                } else {
-                    ir
-                })
-            }
-            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
-            (None, None) => None,
-        }
-    };
-    let mut sel_run_indices: Vec<Option<usize>> = Vec::new();
-    let mut sel_by_run: Vec<Vec<KurboRect>> = Vec::new();
-    if sel_has_dec && !visible_selection_rects.is_empty() {
-        sel_run_indices.reserve(visible_selection_rects.len());
-        if !element.text.is_empty() {
-            sel_by_run.resize_with(element.text.len(), Vec::new);
-        }
-        for &r in &visible_selection_rects {
-            let ri = nearest_run(&run_mid_ys, r.center().y);
-            sel_run_indices.push(ri);
-            if let Some(i) = ri {
-                sel_by_run[i].push(r);
-            }
-        }
-    }
     let dec_underline_offset = f64::from(
         match placeholder_override
             .and_then(|ph| ph.text_underline_offset)
@@ -703,6 +667,93 @@ fn paint_item(
             LengthPercentageOrAuto::Value(lp) => lp.resolve_px(style.font_size()),
         },
     );
+    let sel_flags = active_sel
+        .filter(|_| sel_has_dec)
+        .map_or(TextDecorationLineFlags::NONE, |s| {
+            effective_decoration_flags(style.text_decoration(), visuals, s.text_decoration_line)
+        });
+    let sel_dec_style = active_sel
+        .and_then(|s| s.text_decoration_style)
+        .unwrap_or(dec_style);
+    let sel_thick_spec = active_sel
+        .and_then(|s| s.text_decoration_thickness)
+        .unwrap_or_else(|| {
+            visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
+                v.text_decoration_thickness
+            })
+        });
+    let sel_off_spec = active_sel
+        .and_then(|s| s.text_underline_offset)
+        .unwrap_or_else(|| {
+            visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+        });
+    let need_dec_lines = sel_has_dec
+        && !selection_rects.is_empty()
+        && (has_base_text_dec || sel_flags != TextDecorationLineFlags::NONE);
+    let line_index = if need_dec_lines {
+        VisualLineIndex::build(&element.text)
+    } else {
+        VisualLineIndex::build(&[])
+    };
+    let mut dec_selection_rects: Vec<KurboRect> = Vec::new();
+    let mut sel_line_indices: Vec<Option<usize>> = Vec::new();
+    let mut sel_by_line: Vec<Vec<KurboRect>> = Vec::new();
+    if need_dec_lines {
+        let mut max_fs = style.font_size();
+        let mut max_ul_font = 0.0_f32;
+        for l in &line_index.lines {
+            max_fs = max_fs.max(l.font_size);
+            max_ul_font = max_ul_font.max(l.font_underline_thickness);
+        }
+        let base_thick_spec = placeholder_override
+            .and_then(|ph| ph.text_decoration_thickness)
+            .unwrap_or_else(|| {
+                visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
+                    v.text_decoration_thickness
+                })
+            });
+        let base_t = f64::from(resolve_decoration_thickness(
+            base_thick_spec,
+            max_fs,
+            max_ul_font,
+        ));
+        let sel_t = f64::from(resolve_decoration_thickness(
+            sel_thick_spec,
+            max_fs,
+            max_ul_font,
+        ));
+        let sel_u_off = f64::from(match sel_off_spec {
+            LengthPercentageOrAuto::Auto => (max_fs * 0.1).max(1.0),
+            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(max_fs),
+        });
+        let (b_px, b_py) = decoration_style_extents(dec_style, base_t);
+        let (s_px, s_py) = decoration_style_extents(sel_dec_style, sel_t);
+        let max_t = base_t.max(sel_t);
+        let max_py = b_py.max(s_py);
+        let max_pos_off = dec_underline_offset.max(sel_u_off).max(0.0);
+        let max_neg_off = (-dec_underline_offset).max(-sel_u_off).max(0.0);
+        let reach_above = f64::from(max_fs) * 1.2 + max_neg_off + max_t + max_py + 4.0;
+        let reach_below = f64::from(max_fs) * 0.5 + max_pos_off + max_t + max_py + 4.0;
+        let pad_x = b_px.max(s_px) + 4.0;
+        dec_selection_rects = filter_selection_rects_for_decorations(
+            &selection_rects,
+            visible_local_clip,
+            reach_above,
+            reach_below,
+            pad_x,
+        );
+        sel_line_indices.reserve(dec_selection_rects.len());
+        if !line_index.lines.is_empty() {
+            sel_by_line.resize_with(line_index.lines.len(), Vec::new);
+        }
+        for &r in &dec_selection_rects {
+            let li = line_index.nearest_by_mid_y(r.center().y);
+            sel_line_indices.push(li);
+            if let Some(i) = li {
+                sel_by_line[i].push(r);
+            }
+        }
+    }
 
     let ph_layer =
         placeholder_override.is_some() && placeholder_opacity > 0.0 && placeholder_opacity < 1.0;
@@ -743,16 +794,17 @@ fn paint_item(
                     {
                         continue;
                     }
-                    let cutout = if sel_has_dec && !visible_selection_rects.is_empty() {
+                    let cutout = if sel_has_dec && !dec_selection_rects.is_empty() {
                         let fs = f64::from(style.font_size());
                         let est_base = match kind {
                             DecorationKind::Underline => dec_rect.y0 - dec_underline_offset,
                             DecorationKind::Overline => dec_rect.y0 + fs * 0.85,
                             _ => dec_rect.y0 + fs * 0.3,
                         };
-                        let matching: &[KurboRect] = match nearest_run(&run_base_ys, est_base) {
-                            Some(idx) => &sel_by_run[idx],
-                            None => &visible_selection_rects,
+                        let matching: &[KurboRect] = match line_index.nearest_by_baseline(est_base)
+                        {
+                            Some(idx) => &sel_by_line[idx],
+                            None => &dec_selection_rects,
                         };
                         if matching.is_empty() {
                             None
@@ -801,64 +853,58 @@ fn paint_item(
                 | DecorationKind::Caret => {}
             }
         }
-        if let Some(sel) = active_sel.filter(|_| sel_has_dec) {
-            let sel_flags = effective_decoration_flags(
-                style.text_decoration(),
-                visuals,
-                sel.text_decoration_line,
+        if let Some(sel) = active_sel.filter(|_| sel_has_dec)
+            && sel_flags != TextDecorationLineFlags::NONE
+            && !dec_selection_rects.is_empty()
+        {
+            let sel_dec_color = sel.text_decoration_color.resolve_with_current(
+                sel_text_rgba,
+                || resolve_primary_dec_color(sel_text_rgba),
+                resolve_color,
             );
-            if sel_flags != TextDecorationLineFlags::NONE && !visible_selection_rects.is_empty() {
-                let sel_text_rgba = sel.color.map_or(text_rgba, resolve_color);
-                let sel_dec_color = sel.text_decoration_color.resolve_with_current(
-                    sel_text_rgba,
-                    resolve_primary_dec_color(sel_text_rgba),
-                    resolve_color,
+            for (&sel_rect, &li) in dec_selection_rects.iter().zip(&sel_line_indices) {
+                let (baseline, fs, font_ul) = li.and_then(|i| line_index.lines.get(i)).map_or(
+                    (
+                        sel_rect.y1 - f64::from(style.font_size()) * 0.2,
+                        style.font_size(),
+                        0.0,
+                    ),
+                    |l| (l.baseline, l.font_size, l.font_underline_thickness),
                 );
-                let sel_dec_style = sel.text_decoration_style.unwrap_or(dec_style);
-                let sel_thick_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
-                    visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
-                        v.text_decoration_thickness
-                    })
+                let thick = f64::from(resolve_decoration_thickness(sel_thick_spec, fs, font_ul));
+                if !thick.is_finite() || thick <= 0.0 {
+                    continue;
+                }
+                let u_off = f64::from(match sel_off_spec {
+                    LengthPercentageOrAuto::Auto => (fs * 0.1).max(1.0),
+                    LengthPercentageOrAuto::Value(lp) => lp.resolve_px(fs),
                 });
-                let sel_off_spec = sel.text_underline_offset.unwrap_or_else(|| {
-                    visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
-                });
-                for (&sel_rect, &ri) in visible_selection_rects.iter().zip(&sel_run_indices) {
-                    let (baseline, fs) = ri.and_then(|i| element.text.get(i)).map_or(
-                        (
-                            sel_rect.y1 - f64::from(style.font_size()) * 0.2,
-                            style.font_size(),
-                        ),
-                        |r| (f64::from(r.baseline()), r.font_size()),
-                    );
-                    let thick = f64::from(match sel_thick_spec {
-                        LengthPercentageOrAuto::Auto => (fs * 0.08).max(1.0),
-                        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(fs).max(0.0),
-                    });
-                    if !thick.is_finite() || thick <= 0.0 {
+                let (pad_x, pad_y) = decoration_style_extents(sel_dec_style, thick);
+                let fs64 = f64::from(fs);
+                for (flag, y0) in [
+                    (TextDecorationLineFlags::UNDERLINE, baseline + u_off),
+                    (TextDecorationLineFlags::OVERLINE, baseline - fs64 * 0.85),
+                    (TextDecorationLineFlags::LINE_THROUGH, baseline - fs64 * 0.3),
+                ] {
+                    if !sel_flags.contains(flag) {
                         continue;
                     }
-                    let u_off = f64::from(match sel_off_spec {
-                        LengthPercentageOrAuto::Auto => (fs * 0.1).max(1.0),
-                        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(fs),
-                    });
-                    let fs64 = f64::from(fs);
-                    for (flag, y0) in [
-                        (TextDecorationLineFlags::UNDERLINE, baseline + u_off),
-                        (TextDecorationLineFlags::OVERLINE, baseline - fs64 * 0.85),
-                        (TextDecorationLineFlags::LINE_THROUGH, baseline - fs64 * 0.3),
-                    ] {
-                        if sel_flags.contains(flag) {
-                            paint_text_decoration(
-                                target,
-                                KurboRect::new(sel_rect.x0, y0, sel_rect.x1, y0 + thick),
-                                sel_dec_color,
-                                sel_dec_style,
-                                visible_local_clip,
-                                paint_scale,
-                            );
-                        }
+                    if let Some(vc) = visible_local_clip
+                        && (y0 + thick + pad_y < vc.y0
+                            || y0 - pad_y > vc.y1
+                            || sel_rect.x1 + pad_x < vc.x0
+                            || sel_rect.x0 - pad_x > vc.x1)
+                    {
+                        continue;
                     }
+                    paint_text_decoration(
+                        target,
+                        KurboRect::new(sel_rect.x0, y0, sel_rect.x1, y0 + thick),
+                        sel_dec_color,
+                        sel_dec_style,
+                        visible_local_clip,
+                        paint_scale,
+                    );
                 }
             }
         }

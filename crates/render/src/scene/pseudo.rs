@@ -19,7 +19,7 @@ use zenui_style::cascade::{
     CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment, Inherited,
     LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask, Resolve,
     ResolveInput, ResolveOutput, StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal,
-    TextShadowLayer, ThemeGeneration,
+    TextDecorationThicknessVal, TextShadowLayer, ThemeGeneration,
 };
 use zenui_style::{Color, TextAlign, TextDecoration, TextOverflow};
 
@@ -162,7 +162,7 @@ pub(crate) struct PlaceholderVisual {
     /// 显式 `::placeholder { color }`（`None` 时沿用控件文本色）。
     pub(crate) color: Option<Color>,
     /// 显式 `::placeholder { background-color }`（仅在显示占位符时绘制于内容盒）。
-    pub(crate) background_color: Option<Color>,
+    pub(crate) background_color: Option<DynamicColorOverride>,
     /// `::placeholder { opacity }`（默认 `1.0`，绘制时在外层元素不透明度隔离组内单独成组）。
     pub(crate) opacity: f32,
     /// 叠加 `::placeholder` 排版属性后的占位符整形样式。
@@ -178,7 +178,7 @@ pub(crate) struct PlaceholderVisual {
     /// `::placeholder` 显式声明的装饰线样式（`None` 时沿用源控件）。
     pub(crate) text_decoration_style: Option<TextDecorationStyleVal>,
     /// `::placeholder` 显式声明的装饰线粗细（`None` 时沿用源控件）。
-    pub(crate) text_decoration_thickness: Option<LengthPercentageOrAuto>,
+    pub(crate) text_decoration_thickness: Option<TextDecorationThicknessVal>,
     /// `::placeholder` 显式声明的下划线偏移（`None` 时沿用源控件）。
     pub(crate) text_underline_offset: Option<LengthPercentageOrAuto>,
 }
@@ -187,14 +187,14 @@ pub(crate) struct PlaceholderVisual {
 /// `text-shadow` 与 `text-decoration-*`）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SelectionVisual {
-    pub(crate) background_color: Option<Color>,
+    pub(crate) background_color: Option<DynamicColorOverride>,
     pub(crate) color: Option<Color>,
     pub(crate) text_shadows_explicit: bool,
     pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
     pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
     pub(crate) text_decoration_color: DynamicColorOverride,
     pub(crate) text_decoration_style: Option<TextDecorationStyleVal>,
-    pub(crate) text_decoration_thickness: Option<LengthPercentageOrAuto>,
+    pub(crate) text_decoration_thickness: Option<TextDecorationThicknessVal>,
     pub(crate) text_underline_offset: Option<LengthPercentageOrAuto>,
 }
 
@@ -502,9 +502,13 @@ fn resolve_placeholder_visual(
     let color = exp
         .contains(StandardProperty::Color)
         .then_some(Color::Literal(out.style.text.color.0));
-    let background_color = exp
-        .contains(StandardProperty::BackgroundColor)
-        .then_some(Color::Literal(out.style.paint.background_color.0));
+    let background_color = exp.contains(StandardProperty::BackgroundColor).then(|| {
+        dynamic_color_from_computed(
+            &out.style,
+            StandardProperty::BackgroundColor,
+            out.style.paint.background_color,
+        )
+    });
     let opacity = if exp.contains(StandardProperty::Opacity) {
         out.style.paint.opacity.to_f32().clamp(0.0, 1.0)
     } else {
@@ -598,9 +602,13 @@ fn resolve_selection_visual(
     if exp.is_empty() {
         return Ok(None);
     }
-    let background_color = exp
-        .contains(StandardProperty::BackgroundColor)
-        .then_some(Color::Literal(out.style.paint.background_color.0));
+    let background_color = exp.contains(StandardProperty::BackgroundColor).then(|| {
+        dynamic_color_from_computed(
+            &out.style,
+            StandardProperty::BackgroundColor,
+            out.style.paint.background_color,
+        )
+    });
     let color = exp
         .contains(StandardProperty::Color)
         .then_some(Color::Literal(out.style.text.color.0));

@@ -49,7 +49,7 @@ use super::resolve_format_fx::{
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
     CascadeDirection, FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
-    GenericFontFamily, LengthPercentage, LengthPercentageOrAuto, MathF64, OwnedFontFamilyItem,
+    GenericFontFamily, LengthPercentage, MathF64, OwnedFontFamilyItem, TextDecorationThicknessVal,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -371,22 +371,29 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
-        P::TextDecorationThickness | P::TextUnderlineOffset => {
-            let (v, txt) = if prop == P::TextDecorationThickness
-                && matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font"))
-            {
-                (LengthPercentageOrAuto::Auto, "from-font".to_owned())
-            } else {
-                let Some(pair) = eval_lp_or_auto(value, calc_ctx, false) else {
-                    return Ok(None);
-                };
-                pair
+        P::TextDecorationThickness => {
+            let (v, txt) = match value {
+                CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font") => {
+                    (TextDecorationThicknessVal::FromFont, "from-font".to_owned())
+                }
+                _ => {
+                    let Some((lp, t)) = eval_lp_or_auto(value, calc_ctx, false) else {
+                        return Ok(None);
+                    };
+                    (TextDecorationThicknessVal::from_lp_or_auto(lp), t)
+                }
             };
-            if prop == P::TextDecorationThickness {
-                style.text.text_decoration_thickness = v;
-            } else {
-                style.text.text_underline_offset = v;
+            style.text.text_decoration_thickness = v;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
             }
+        }
+        P::TextUnderlineOffset => {
+            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, false) else {
+                return Ok(None);
+            };
+            style.text.text_underline_offset = v;
             AppliedOutcome {
                 color: None,
                 css_text: txt,

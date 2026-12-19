@@ -9,7 +9,7 @@ use super::computed::{ComputedStyle, Effects, GridTracks, Inherited};
 use super::facts::{Environment, Facts};
 use super::property::StandardProperty;
 use super::resolve_apply::apply_standard_longhand;
-use super::resolve_current_color::reparse_property_value;
+use super::resolve_current_color::{CurrentColorTemplate, reparse_property_value};
 use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
     evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
@@ -20,7 +20,7 @@ use super::types::{ForcedColorAdjust, ForcedColorsPref};
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reapply_current_color_expr(
     prop: StandardProperty,
-    expr: &str,
+    expr: &CurrentColorTemplate,
     style: &mut ComputedStyle,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
@@ -30,20 +30,28 @@ pub(crate) fn reapply_current_color_expr(
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
 ) -> bool {
-    let Some(val) = reparse_property_value(prop, expr) else {
+    let reparsed;
+    let val = match expr {
+        CurrentColorTemplate::CompiledColor(compiled) => compiled.ast_value(),
+        CurrentColorTemplate::CompoundExpr(raw) => {
+            let Some(v) = reparse_property_value(prop, raw) else {
+                return false;
+            };
+            reparsed = v;
+            &reparsed
+        }
+    };
+    let Ok(Some(outcome)) =
+        apply_standard_longhand(prop, val, style, calc_ctx, color_ctx, facts, inherited, env)
+    else {
         return false;
     };
-    let Ok(Some(outcome)) = apply_standard_longhand(
-        prop, &val, style, calc_ctx, color_ctx, facts, inherited, env,
-    ) else {
-        return false;
-    };
-    if expr == "currentcolor" {
+    if expr.as_str() == "currentcolor" {
         current_color_props.insert(prop);
     } else {
         current_color_props.remove(&prop);
     }
-    style.set_current_color_expr(prop, Arc::from(expr));
+    style.set_current_color_expr(prop, expr.clone());
     if let Some(c) = outcome.color {
         exact_colors.insert(prop, c);
         if let Some(sys) = c.system_kind() {
@@ -96,11 +104,11 @@ pub(crate) fn copy_property_from_parent(
             inherited
                 .inherited_current_color_exprs
                 .as_ref()
-                .and_then(|m| m.get(&prop).map(Arc::as_ref))
+                .and_then(|m| m.get(&prop).cloned())
         } else {
-            parent_style.and_then(|p| p.current_color_expr(prop))
+            parent_style.and_then(|p| p.current_color_template_owned(prop))
         };
-        if let Some(expr) = parent_cc
+        if let Some(ref expr) = parent_cc
             && reapply_current_color_expr(
                 prop,
                 expr,

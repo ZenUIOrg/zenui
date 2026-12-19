@@ -17,6 +17,7 @@ use zenui_style::cascade::{BackgroundRepeatAxis, BackgroundRepeatLayer};
 
 use super::PaintScale;
 use super::gradient::{AxisTiles, MAX_LAYER_BG_TILES, MAX_REPEAT_TILES_PER_AXIS};
+use super::gradient_avg::average_1d_interval;
 use super::gradient_build::{
     BuiltGradient, ClampedStops, LinearAxis, LinearFastPath, SUBPIXEL_REPEAT_THRESHOLD,
     clamp_and_materialize_non_repeating, make_rescaled_linear,
@@ -594,6 +595,15 @@ pub(super) fn collect_linear_band_leaves(
             || k0.abs() > 9e15
             || k1.abs() > 9e15
         {
+            if !px_per_t.is_finite() || px_per_t * span < SUBPIXEL_REPEAT_THRESHOLD {
+                return vec![SubdivLeaf {
+                    shape: LeafShape::Rect(vis),
+                    bbox: vis,
+                    paint: LeafPaint::Solid(average_1d_interval(
+                        entries, true, dom_lo, dom_hi, cs, hue,
+                    )),
+                }];
+            }
             let (stops, g_cs, g_hue) =
                 materialize_stops_for_range(entries, first_t, last_t, cs, hue, false, false);
             let (p0, p1) = anchor_repeating_linear_segment(
@@ -952,6 +962,50 @@ pub(super) fn slice_color_stops(
     Ok(ColorStops::from(out.as_slice()))
 }
 
+fn average_color_stops(stops: &ColorStops) -> AlphaColor<Srgb> {
+    if stops.is_empty() {
+        return AlphaColor::<Srgb>::TRANSPARENT;
+    }
+    let premul = |c: DynamicColor| c.to_alpha_color::<Srgb>().premultiply().components;
+    let mut acc = [0.0_f64; 4];
+    let first_u = f64::from(stops[0].offset).clamp(0.0, 1.0);
+    if first_u > 0.0 {
+        let p = premul(stops[0].color);
+        for i in 0..4 {
+            acc[i] += f64::from(p[i]) * first_u;
+        }
+    }
+    for w in stops.windows(2) {
+        let a = f64::from(w[0].offset).clamp(0.0, 1.0);
+        let b = f64::from(w[1].offset).clamp(0.0, 1.0);
+        let du = (b - a).max(0.0);
+        if du > 0.0 {
+            let p0 = premul(w[0].color);
+            let p1 = premul(w[1].color);
+            for i in 0..4 {
+                acc[i] += 0.5 * (f64::from(p0[i]) + f64::from(p1[i])) * du;
+            }
+        }
+    }
+    let last_u = f64::from(stops[stops.len() - 1].offset).clamp(0.0, 1.0);
+    if last_u < 1.0 {
+        let p = premul(stops[stops.len() - 1].color);
+        for i in 0..4 {
+            acc[i] += f64::from(p[i]) * (1.0 - last_u);
+        }
+    }
+    let a = acc[3].clamp(0.0, 1.0);
+    if a <= 1e-12 {
+        return AlphaColor::<Srgb>::TRANSPARENT;
+    }
+    AlphaColor::<Srgb>::new([
+        (acc[0] / a).clamp(0.0, 1.0) as f32,
+        (acc[1] / a).clamp(0.0, 1.0) as f32,
+        (acc[2] / a).clamp(0.0, 1.0) as f32,
+        a as f32,
+    ])
+}
+
 /// 为 `BuiltGradient::Bands1D` 在可见瓦片 `vis` 上按 `find_lut_split_offset` 有界切分已有 `ColorStops` 子带。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_stops_1d_leaves(
@@ -1025,6 +1079,13 @@ pub(super) fn collect_stops_1d_leaves(
             || k0.abs() > 9e15
             || k1.abs() > 9e15
         {
+            if !px_per_u.is_finite() || px_per_u < SUBPIXEL_REPEAT_THRESHOLD {
+                return vec![SubdivLeaf {
+                    shape: LeafShape::Rect(vis),
+                    bbox: vis,
+                    paint: LeafPaint::Solid(average_color_stops(stops)),
+                }];
+            }
             let k_anchor = (0.5 * (dom_lo + dom_hi)).floor();
             let (ap0, ap1) = if k_anchor.is_finite() && k_anchor.abs() <= 9e15 {
                 (pt_at(k_anchor), pt_at(k_anchor + 1.0))

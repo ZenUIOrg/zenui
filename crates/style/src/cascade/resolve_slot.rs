@@ -356,12 +356,12 @@ pub(super) fn eval_physical_slot(
                         current_color_props.remove(&prop);
                     }
                 } else if let Some(tmpl) = outcome.current_color_template {
-                    if tmpl == "currentcolor" {
+                    if tmpl.as_str() == "currentcolor" {
                         current_color_props.insert(prop);
                     } else {
                         current_color_props.remove(&prop);
                     }
-                    style.set_current_color_expr(prop, Arc::from(tmpl.as_str()));
+                    style.set_current_color_expr(prop, tmpl);
                 } else {
                     current_color_props.remove(&prop);
                     style.clear_current_color_expr(prop);

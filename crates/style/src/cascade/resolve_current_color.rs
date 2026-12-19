@@ -6,6 +6,9 @@
 //! 渐变色标与 `drop-shadow()`）在计算值层保留符号引用，直至后代元素消费时按其自身 `color` 求值；
 //! 而长度单位（如 `em`）与 `light-dark()` 配色方案分支在声明元素处即已锁定。
 
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{
     CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
@@ -13,10 +16,109 @@ use zenui_css::value::{
 };
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_calc_number, format_css_number};
-use super::color_eval::{ColorEvalCtx, EvaluatedColor, color_space_css_name, eval_css_color};
+use super::color_eval::{
+    ColorEvalCtx, EvaluatedColor, color_space_css_name, eval_css_color, eval_mix_percentage,
+};
+use super::color_spaces::EvalColorSpace;
 use super::property::StandardProperty;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{ColorRgba, ColorSchemePref};
+
+/// 预编译的单个 `<color>` 符号 `currentColor` 表达式（在 `Resolve` 阶段冻结 `light-dark()`、系统色与相对长度）。
+///
+/// 不对外暴露底层 `zenui_css` AST，绘制阶段可直接按目标前景色零解析、零字符串分配求值。
+#[derive(Clone, Debug)]
+pub struct CompiledCurrentColorExpr {
+    css_text: Arc<str>,
+    ast: Arc<CssValue>,
+}
+
+impl PartialEq for CompiledCurrentColorExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.css_text == other.css_text
+    }
+}
+
+impl Eq for CompiledCurrentColorExpr {}
+
+impl Hash for CompiledCurrentColorExpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.css_text.hash(state);
+    }
+}
+
+impl CompiledCurrentColorExpr {
+    /// 构造直接符号 `currentColor` 预编译表达式（零解析、零回退）。
+    #[must_use]
+    pub fn direct_current_color() -> Self {
+        Self {
+            css_text: Arc::from("currentcolor"),
+            ast: Arc::new(CssValue::Color(CssColor::CurrentColor(None))),
+        }
+    }
+
+    /// 返回规范化后的 CSS 模板串。
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.css_text
+    }
+
+    pub(crate) fn ast_value(&self) -> &CssValue {
+        &self.ast
+    }
+
+    /// 用给定的 `currentColor` RGBA8 值直接求值预编译颜色 AST（零词法/语法解析、零字符串分配）。
+    #[must_use]
+    pub fn eval(&self, current_color: ColorRgba) -> Option<ColorRgba> {
+        if self.css_text.as_ref() == "currentcolor" {
+            return Some(current_color);
+        }
+        let ctx = ColorEvalCtx {
+            current_color: EvaluatedColor::from_rgba8(current_color),
+            system_colors: super::facts::SystemColorPalette::light(),
+            used_color_scheme: ColorSchemePref::Light,
+            calc: super::decl_validate::dummy_calc_ctx(),
+        };
+        Some(eval_css_color(&self.ast, &ctx)?.to_rgba8())
+    }
+}
+
+/// 内部保存的 `currentColor` 模板：单色属性保留预编译 AST，复合属性（阴影/渐变/滚动条色）保留规范串。
+#[derive(Clone, Debug)]
+pub(crate) enum CurrentColorTemplate {
+    CompiledColor(CompiledCurrentColorExpr),
+    CompoundExpr(Arc<str>),
+}
+
+impl CurrentColorTemplate {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::CompiledColor(expr) => expr.as_str(),
+            Self::CompoundExpr(s) => s.as_ref(),
+        }
+    }
+
+    pub(crate) fn as_compiled_color(&self) -> Option<&CompiledCurrentColorExpr> {
+        match self {
+            Self::CompiledColor(expr) => Some(expr),
+            Self::CompoundExpr(_) => None,
+        }
+    }
+}
+
+impl PartialEq for CurrentColorTemplate {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for CurrentColorTemplate {}
+
+impl Hash for CurrentColorTemplate {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
 
 /// 检查 CSS 值 AST 中是否引用了 `currentColor`。
 pub(crate) fn css_value_contains_current_color(val: &CssValue) -> bool {
@@ -507,7 +609,7 @@ pub(crate) fn scrollbar_color_template(
     ))
 }
 
-/// 将继承链保存的符号 `currentColor` 模板重新解析为指定标准属性的 [`CssValue`]。
+/// 将继承链保存的符号 `currentColor` 复合属性模板重新解析为指定标准属性的 [`CssValue`]。
 pub(crate) fn reparse_property_value(prop: StandardProperty, expr: &str) -> Option<CssValue> {
     let decl_text = format!("{}: {expr}", prop.css_name());
     let parsed = parse_inline_style(&decl_text).ok()?;
@@ -517,20 +619,274 @@ pub(crate) fn reparse_property_value(prop: StandardProperty, expr: &str) -> Opti
     Some(decl.value.clone())
 }
 
-/// 用给定的 `currentColor` RGBA 值重新求值 [`super::ComputedStyle::current_color_expr`] 保存的单个颜色模板。
-///
-/// 模板在声明元素处已完成 `light-dark()`、系统色与相对长度折叠，`currentcolor` 是唯一自由变量。
-#[must_use]
-pub fn eval_current_color_expr(expr: &str, current_color: ColorRgba) -> Option<ColorRgba> {
-    if expr == "currentcolor" {
-        return Some(current_color);
+fn chan_val(v: Option<f64>) -> CssValue {
+    match v {
+        Some(n) => CssValue::Number(n),
+        None => CssValue::Ident("none".to_owned()),
     }
-    let val = reparse_property_value(StandardProperty::TextDecorationColor, expr)?;
-    let ctx = ColorEvalCtx {
-        current_color: EvaluatedColor::from_rgba8(current_color),
-        system_colors: super::facts::SystemColorPalette::light(),
-        used_color_scheme: ColorSchemePref::Light,
-        calc: super::decl_validate::dummy_calc_ctx(),
-    };
-    Some(eval_css_color(&val, &ctx)?.to_rgba8())
+}
+
+fn evaluated_color_to_css_value(c: EvaluatedColor) -> CssValue {
+    match c {
+        EvaluatedColor::System(_, rgba) => CssValue::Color(CssColor::Hex(rgba.0)),
+        EvaluatedColor::Color {
+            space,
+            channels: [c0, c1, c2],
+            alpha,
+        } => match space {
+            EvalColorSpace::LegacySrgb => CssValue::Color(CssColor::Rgb {
+                r: Box::new(chan_val(c0.map(|v| v * 255.0))),
+                g: Box::new(chan_val(c1.map(|v| v * 255.0))),
+                b: Box::new(chan_val(c2.map(|v| v * 255.0))),
+                alpha: Some(Box::new(chan_val(alpha))),
+            }),
+            EvalColorSpace::Hsl => CssValue::Color(CssColor::Hsl {
+                h: Box::new(chan_val(c0)),
+                s: Box::new(chan_val(c1)),
+                l: Box::new(chan_val(c2)),
+                alpha: Some(Box::new(chan_val(alpha))),
+                legacy_comma: false,
+            }),
+            EvalColorSpace::Oklch => CssValue::Color(CssColor::Oklch {
+                l: Box::new(chan_val(c0)),
+                c: Box::new(chan_val(c1)),
+                h: Box::new(chan_val(c2)),
+                alpha: Some(Box::new(chan_val(alpha))),
+            }),
+            EvalColorSpace::Oklab
+            | EvalColorSpace::Lab
+            | EvalColorSpace::Lch
+            | EvalColorSpace::Hwb => {
+                let fn_name = match space {
+                    EvalColorSpace::Oklab => "oklab",
+                    EvalColorSpace::Lab => "lab",
+                    EvalColorSpace::Lch => "lch",
+                    EvalColorSpace::Hwb => "hwb",
+                    _ => unreachable!(),
+                };
+                CssValue::Function {
+                    name: fn_name.to_owned(),
+                    args: vec![CssValue::List {
+                        separator: ListSeparator::Space,
+                        items: vec![
+                            chan_val(c0),
+                            chan_val(c1),
+                            chan_val(c2),
+                            CssValue::Delim('/'),
+                            chan_val(alpha),
+                        ],
+                    }],
+                }
+            }
+            _ => {
+                let sp_name = space.color_fn_name().unwrap_or("srgb");
+                CssValue::Function {
+                    name: "color".to_owned(),
+                    args: vec![CssValue::List {
+                        separator: ListSeparator::Space,
+                        items: vec![
+                            CssValue::Ident(sp_name.to_owned()),
+                            chan_val(c0),
+                            chan_val(c1),
+                            chan_val(c2),
+                            CssValue::Delim('/'),
+                            chan_val(alpha),
+                        ],
+                    }],
+                }
+            }
+        },
+    }
+}
+
+fn freeze_calc_locking_lengths(expr: &CalcExpr, calc: &CalcContext) -> CalcExpr {
+    match expr {
+        CalcExpr::Dimension { value, unit } => {
+            if let Some(EvalQty::Px(px)) = eval_css_qty(
+                &CssValue::Dimension {
+                    value: *value,
+                    unit: unit.clone(),
+                },
+                calc,
+            ) {
+                CalcExpr::Dimension {
+                    value: px,
+                    unit: Unit::Px,
+                }
+            } else {
+                expr.clone()
+            }
+        }
+        CalcExpr::Neg(inner) => CalcExpr::Neg(Box::new(freeze_calc_locking_lengths(inner, calc))),
+        CalcExpr::Add(a, b) => CalcExpr::Add(
+            Box::new(freeze_calc_locking_lengths(a, calc)),
+            Box::new(freeze_calc_locking_lengths(b, calc)),
+        ),
+        CalcExpr::Sub(a, b) => CalcExpr::Sub(
+            Box::new(freeze_calc_locking_lengths(a, calc)),
+            Box::new(freeze_calc_locking_lengths(b, calc)),
+        ),
+        CalcExpr::Mul(a, b) => CalcExpr::Mul(
+            Box::new(freeze_calc_locking_lengths(a, calc)),
+            Box::new(freeze_calc_locking_lengths(b, calc)),
+        ),
+        CalcExpr::Div(a, b) => CalcExpr::Div(
+            Box::new(freeze_calc_locking_lengths(a, calc)),
+            Box::new(freeze_calc_locking_lengths(b, calc)),
+        ),
+        CalcExpr::Min(items) => CalcExpr::Min(
+            items
+                .iter()
+                .map(|i| freeze_calc_locking_lengths(i, calc))
+                .collect(),
+        ),
+        CalcExpr::Max(items) => CalcExpr::Max(
+            items
+                .iter()
+                .map(|i| freeze_calc_locking_lengths(i, calc))
+                .collect(),
+        ),
+        CalcExpr::Clamp(a, b, c) => CalcExpr::Clamp(
+            Box::new(freeze_calc_locking_lengths(a, calc)),
+            Box::new(freeze_calc_locking_lengths(b, calc)),
+            Box::new(freeze_calc_locking_lengths(c, calc)),
+        ),
+        CalcExpr::MathFn { name, args } => CalcExpr::MathFn {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| match arg {
+                    CalcMathArg::Expr(e) => CalcMathArg::Expr(freeze_calc_locking_lengths(e, calc)),
+                    CalcMathArg::Keyword(k) => CalcMathArg::Keyword(k.clone()),
+                })
+                .collect(),
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn freeze_value_locking_lengths(v: &CssValue, calc: &CalcContext) -> CssValue {
+    match v {
+        CssValue::Dimension { value, unit } => {
+            if let Some(EvalQty::Px(px)) = eval_css_qty(v, calc) {
+                CssValue::Dimension {
+                    value: px,
+                    unit: Unit::Px,
+                }
+            } else {
+                CssValue::Dimension {
+                    value: *value,
+                    unit: unit.clone(),
+                }
+            }
+        }
+        CssValue::Calc(expr) => CssValue::Calc(freeze_calc_locking_lengths(expr, calc)),
+        CssValue::List { separator, items } => CssValue::List {
+            separator: *separator,
+            items: items
+                .iter()
+                .map(|i| freeze_value_locking_lengths(i, calc))
+                .collect(),
+        },
+        CssValue::ParenBlock(inner) => {
+            CssValue::ParenBlock(Box::new(freeze_value_locking_lengths(inner, calc)))
+        }
+        CssValue::Function { name, args } => CssValue::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| freeze_value_locking_lengths(a, calc))
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn freeze_current_color_ast(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<CssValue> {
+    if !css_value_contains_current_color(val) {
+        return Some(evaluated_color_to_css_value(eval_css_color(
+            val, color_ctx,
+        )?));
+    }
+    match val {
+        CssValue::Color(CssColor::CurrentColor(_)) => {
+            Some(CssValue::Color(CssColor::CurrentColor(None)))
+        }
+        CssValue::Ident(s) if s.eq_ignore_ascii_case("currentcolor") => {
+            Some(CssValue::Color(CssColor::CurrentColor(None)))
+        }
+        CssValue::Color(CssColor::ColorMix {
+            space,
+            hue_method,
+            left,
+            right,
+        }) => {
+            let freeze_pct = |pct: &Option<CssValue>| -> Option<Option<CssValue>> {
+                match pct.as_ref() {
+                    None => Some(None),
+                    Some(p) => Some(Some(CssValue::Percentage(eval_mix_percentage(
+                        p, color_ctx,
+                    )?))),
+                }
+            };
+            Some(CssValue::Color(CssColor::ColorMix {
+                space: *space,
+                hue_method: *hue_method,
+                left: Box::new(ColorMixStop {
+                    color: freeze_current_color_ast(&left.color, color_ctx)?,
+                    percentage: freeze_pct(&left.percentage)?,
+                }),
+                right: Box::new(ColorMixStop {
+                    color: freeze_current_color_ast(&right.color, color_ctx)?,
+                    percentage: freeze_pct(&right.percentage)?,
+                }),
+            }))
+        }
+        CssValue::Function { name, args } if args.len() == 1 => {
+            let flat = flatten_space_values(args);
+            if flat.len() >= 2
+                && matches!(flat[0], CssValue::Ident(s) if s.eq_ignore_ascii_case("from"))
+            {
+                let mut items = Vec::with_capacity(flat.len());
+                items.push(CssValue::Ident("from".to_owned()));
+                items.push(freeze_current_color_ast(flat[1], color_ctx)?);
+                for item in &flat[2..] {
+                    items.push(freeze_value_locking_lengths(item, &color_ctx.calc));
+                }
+                return Some(CssValue::Function {
+                    name: name.clone(),
+                    args: vec![CssValue::List {
+                        separator: ListSeparator::Space,
+                        items,
+                    }],
+                });
+            }
+            Some(freeze_value_locking_lengths(val, &color_ctx.calc))
+        }
+        other => Some(freeze_value_locking_lengths(other, &color_ctx.calc)),
+    }
+}
+
+/// 为单个 `<color>` 表达式构造预编译 `currentColor` 模板（冻结 `light-dark()`、系统色与相对长度）。
+///
+/// 不依赖 `currentColor` 时返回 `None`（热路径零堆分配）。
+pub(crate) fn compile_current_color_template(
+    val: &CssValue,
+    color_ctx: &ColorEvalCtx,
+) -> Option<CurrentColorTemplate> {
+    if !css_value_contains_current_color(val) {
+        return None;
+    }
+    let collapsed = collapse_light_dark_ast(val, color_ctx)?;
+    if !css_value_contains_current_color(&collapsed) {
+        return None;
+    }
+    let css_text = format_color_preserving_current_color(&collapsed, color_ctx)?;
+    let ast = freeze_current_color_ast(&collapsed, color_ctx)?;
+    Some(CurrentColorTemplate::CompiledColor(
+        CompiledCurrentColorExpr {
+            css_text: Arc::from(css_text),
+            ast: Arc::new(ast),
+        },
+    ))
 }

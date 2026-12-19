@@ -492,6 +492,8 @@ pub(crate) struct LineGeometry {
     pub(crate) left: f32,
     /// 行内字形的最大右缘（含原点）。
     pub(crate) right: f32,
+    /// 字体度量表声明的下划线粗细（逻辑像素；无效或缺失时为 `0.0`）。
+    pub(crate) underline_thickness: f32,
 }
 
 /// 每一非空文本行的视觉范围；装饰线按这些范围发射。
@@ -501,11 +503,18 @@ pub(crate) fn line_geometry(layout: &Layout<()>, origin: Point) -> Vec<LineGeome
         let mut baseline = None;
         let mut left = f32::MAX;
         let mut right = f32::MIN;
+        let mut underline_thickness = 0.0_f32;
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
             baseline.get_or_insert(origin.y + glyph_run.baseline());
+            if underline_thickness <= 0.0 {
+                let u = glyph_run.run().font_metrics().underline_size;
+                if u.is_finite() && u > 0.0 {
+                    underline_thickness = u;
+                }
+            }
             for glyph in glyph_run.positioned_glyphs() {
                 left = left.min(origin.x + glyph.x);
                 right = right.max(origin.x + glyph.x + glyph.advance);
@@ -518,6 +527,7 @@ pub(crate) fn line_geometry(layout: &Layout<()>, origin: Point) -> Vec<LineGeome
                 baseline,
                 left,
                 right,
+                underline_thickness,
             });
         }
     }
@@ -855,6 +865,7 @@ pub(crate) fn runs(shaped: &ShapedText, origin: Point) -> Vec<TextRun> {
                     })
                     .collect(),
                 skew_degrees,
+                run.font_metrics().underline_size,
             ));
         }
     }

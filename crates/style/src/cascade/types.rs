@@ -831,3 +831,33 @@ pub enum ForcedColorAdjust {
     /// 继承父级 `color`（仍允许其它属性受强制配色调整）。
     PreserveParentColor,
 }
+
+/// `text-decoration-thickness` 的计算值（区分 `auto`、`from-font` 与显式长度/百分比）。
+///
+/// 利用 [`LengthPercentage`] 判别式 niche，体积与 [`LengthPercentageOrAuto`] 完全相等（12 字节）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecorationThicknessVal {
+    /// 由渲染器按字号启发式决定粗细。
+    #[default]
+    Auto,
+    /// 使用字体度量表中的下划线粗细（字体缺失有效度量时回落至 `Auto`）。
+    FromFont,
+    /// 显式长度或相对字号的百分比。
+    Value(LengthPercentage),
+}
+
+impl TextDecorationThicknessVal {
+    /// 将 [`LengthPercentageOrAuto`] 转为 [`TextDecorationThicknessVal`]。
+    #[must_use]
+    pub const fn from_lp_or_auto(v: LengthPercentageOrAuto) -> Self {
+        match v {
+            LengthPercentageOrAuto::Auto => Self::Auto,
+            LengthPercentageOrAuto::Value(lp) => Self::Value(lp),
+        }
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<TextDecorationThicknessVal>()
+        == std::mem::size_of::<LengthPercentageOrAuto>()
+);

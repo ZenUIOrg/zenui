@@ -4150,3 +4150,114 @@ fn c21_balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
         aniso_rings.len()
     );
 }
+
+#[test]
+fn c22_subpixel_anisotropic_radial_ring_collapse_and_conic_seam_sliver() {
+    use super::super::gradient_avg::average_radial_tile_2d;
+    use super::super::gradient_bands::is_linear_grad_lut_safe;
+    use super::super::gradient_overlay::OverlayPaint;
+    use super::super::gradient_radial::collect_radial_ring_leaves;
+    use super::super::gradient_stops::{materialize_stops_for_range, resolve_author_entries};
+    use super::super::gradient_subdiv::{LeafPaint, collect_repeating_conic_leaves};
+
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+
+    // 1. Flat-ellipse subpixel repeating radial (`ellipse 200000px 1px`, `k_count = 67` and `k_count = 40`):
+    //    both must fold directly to 1 `OverlayPaint::Solid` matching `average_radial_tile_2d` (no LUT-unsafe `Extend::Repeat`).
+    let vis = KurboRect::new(0.0, 0.0, 200.0, 2.0);
+    for (period_px, label) in [(3000.0, "k_count=67"), (5000.0, "k_count=40")] {
+        let stops = [
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 0.016_666_7),
+            px_stop([0, 0, 255, 255], period_px),
+        ];
+        let entries = resolve_author_entries(&stops, 200_000.0, false, 1.0).expect(label);
+        let rings = collect_radial_ring_leaves(
+            vis,
+            true,
+            100.0,
+            1.0,
+            200_000.0,
+            1.0,
+            &entries,
+            ColorSpaceTag::Srgb,
+            HueDirection::Shorter,
+            PaintScale::IDENTITY,
+            256,
+        );
+        assert_eq!(
+            rings.len(),
+            1,
+            "{label} subpixel flat ellipse must fold to 1 solid leaf, got {}",
+            rings.len()
+        );
+        let expected = average_radial_tile_2d(
+            &entries,
+            true,
+            vis,
+            100.0,
+            1.0,
+            200_000.0,
+            1.0,
+            ColorSpaceTag::Srgb,
+            HueDirection::Shorter,
+        );
+        let OverlayPaint::Solid(actual) = rings[0].paint else {
+            panic!("{label} must emit OverlayPaint::Solid, never LUT-unsafe Extend::Repeat");
+        };
+        for ch in 0..4 {
+            assert!(
+                (actual.components[ch] - expected.components[ch]).abs() <= 1e-4,
+                "{label} solid average mismatch: actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+
+    // 2. D1-c: Conic seam sliver crossing `from_deg` near `0+` or `1-` emits only LUT-safe or `Solid` leaves.
+    let conic_stops = [
+        angle_stop([255, 0, 0, 255], 0.0),
+        angle_stop([0, 0, 255, 255], 0.01),
+        angle_stop([0, 0, 255, 255], 100.0),
+    ];
+    let conic_entries = resolve_author_entries(&conic_stops, 360.0, true, 1.0).expect("conic");
+    let (norm, g_cs, g_hue) = materialize_stops_for_range(
+        &conic_entries,
+        0.0,
+        100.0 / 360.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    let leaves = collect_repeating_conic_leaves(
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
+        -100_000.0,
+        100_000.001,
+        45.0,
+        &conic_entries,
+        0.0,
+        100.0 / 360.0,
+        true,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        &norm,
+        g_cs,
+        g_hue,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(!leaves.is_empty());
+    for leaf in &leaves {
+        if let LeafPaint::Gradient(g, xf) = &leaf.paint {
+            assert!(
+                is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+                "oblique seam sliver leaf must stay LUT-safe"
+            );
+        }
+    }
+}

@@ -1016,7 +1016,7 @@ fn eval_color_mix(
     Some(from_space_components(space, out, final_alpha))
 }
 
-fn eval_mix_percentage(val: &CssValue, ctx: &ColorEvalCtx) -> Option<f64> {
+pub(crate) fn eval_mix_percentage(val: &CssValue, ctx: &ColorEvalCtx) -> Option<f64> {
     match val {
         CssValue::Percentage(p) => (p.is_finite() && (0.0..=100.0).contains(p)).then_some(*p),
         CssValue::Calc(_) => match eval_css_qty(val, &ctx.calc)? {

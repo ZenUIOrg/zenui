@@ -1061,51 +1061,74 @@ fn c20_selection_zero_thickness_bounds_and_webkit_box_orient_layout() {
 
 #[test]
 fn c21_webkit_box_adr0074_coexistence() {
+    use zenui::style::parse_class_literal;
+    use zenui::view::ClassList;
+
+    fn legacy_class(s: &'static str) -> ClassList {
+        ClassList::from_vec(parse_class_literal(s).expect(s))
+    }
+
     #[component]
     fn CoexistScene() -> MountResult<MountPlan> {
+        let legacy_bare_flex_col = legacy_class("flex-col");
+        let legacy_flex_col = legacy_class("flex flex-col");
+        let legacy_grid = legacy_class("grid grid-cols-2");
+        let legacy_col_for_inline = legacy_class("flex-col");
+        let legacy_clamp2 = legacy_class("line-clamp-2");
         css! {
-            .wb-horiz {
+            view[data-wb="horiz"],
+            text[data-wb="horiz"] {
                 display: -webkit-box;
                 -webkit-box-orient: horizontal;
             }
-            .wb-vert {
-                display: -webkit-box;
-                -webkit-box-orient: vertical;
-            }
         }
         view! {
-            <view style="width: 300px; height: 300px; display: flex; flex-direction: column; gap: 8px">
-                // 1. Legacy Tailwind `flex flex-col` (utilities) MUST beat component `.wb-horiz`
-                //    so children stack vertically rather than horizontally!
-                <view aria:label="LegacyFlexCol" class="wb-horiz flex flex-col" style="width: 160px">
+            <view style="width: 300px; height: 420px; display: flex; flex-direction: column; gap: 8px">
+                // 1. Bare legacy `ClassList("flex-col")` (NO `Property::Display`) MUST beat component `-webkit-box-orient: horizontal`.
+                <view aria:label="LegacyBareFlexCol" data:wb="horiz" class={legacy_bare_flex_col} style="width: 160px">
+                    <view aria:label="BFC0" style="width: 40px; height: 20px" />
+                    <view aria:label="BFC1" style="width: 40px; height: 20px" />
+                </view>
+                // 2. Legacy `ClassList("flex flex-col")` beats component `display: -webkit-box; -webkit-box-orient: horizontal`.
+                <view aria:label="LegacyFlexCol" data:wb="horiz" class={legacy_flex_col} style="width: 160px">
                     <view aria:label="FC0" style="width: 40px; height: 20px" />
                     <view aria:label="FC1" style="width: 40px; height: 20px" />
                 </view>
-                // 2. Legacy Tailwind `grid grid-cols-2` MUST NOT be clobbered to `Display::Flex` by `.wb-horiz`.
-                <view aria:label="LegacyGrid" class="wb-horiz grid grid-cols-2" style="width: 120px">
+                // 3. Legacy `ClassList("grid grid-cols-2")` is not clobbered to Flex by component `-webkit-box`.
+                <view aria:label="LegacyGrid" data:wb="horiz" class={legacy_grid} style="width: 120px">
                     <view aria:label="G0" style="height: 20px" />
                     <view aria:label="G1" style="height: 20px" />
                     <view aria:label="G2" style="height: 20px" />
                 </view>
-                // 3. Inline `style="flex-direction: column-reverse"` on a legacy `flex` box MUST NOT be clobbered
-                //    by component `.wb-horiz`.
+                // 4. Inline `flex-direction: column-reverse` beats legacy `ClassList("flex-col")` even with component `-webkit-box`.
                 <view
                     aria:label="InlineColRev"
-                    class="wb-horiz flex"
+                    data:wb="horiz"
+                    class={legacy_col_for_inline}
                     style="width: 160px; flex-direction: column-reverse"
                 >
                     <view aria:label="CR0" style="width: 40px; height: 20px" />
                     <view aria:label="CR1" style="width: 40px; height: 20px" />
                 </view>
-                // 4. Legacy Tailwind `line-clamp-2` sets `display: -webkit-box; -webkit-box-orient: vertical`
-                //    at utilities layer, beating component `.wb-horiz` so clamping stays active at 2 lines!
+                // 5. Bare legacy `ClassList("line-clamp-2")` (NO `Property::Display`) MUST stay clamped at 2 lines over component `-webkit-box-orient: horizontal`.
                 <text
                     aria:label="LegacyClamp2"
-                    class="wb-horiz line-clamp-2"
+                    data:wb="horiz"
+                    class={legacy_clamp2}
                     style="width: 60px; font-size: 14px"
                 >
                     "one two three four five six seven eight"
                 </text>
+                // 6. Pure CSS `display: -webkit-box; -webkit-box-orient: horizontal` + `flex-direction: column` (no legacy ClassList)
+                //    stays horizontal per Chromium `-webkit-box` semantics.
+                <view
+                    aria:label="PureCssWebkitBox"
+                    data:wb="horiz"
+                    style="width: 160px; flex-direction: column"
+                >
+                    <view aria:label="PC0" style="width: 40px; height: 20px" />
+                    <view aria:label="PC1" style="width: 40px; height: 20px" />
+                </view>
             </view>
         }
     }
@@ -1113,17 +1136,43 @@ fn c21_webkit_box_adr0074_coexistence() {
     let mut rt = Runtime::new();
     rt.mount(|| view! { <CoexistScene /> }).expect("mount");
     let snap = rt.presentation().expect("snap");
+    for label in [
+        "LegacyBareFlexCol",
+        "LegacyFlexCol",
+        "LegacyGrid",
+        "InlineColRev",
+        "LegacyClamp2",
+    ] {
+        assert!(
+            !snap.find_label(label).unwrap().styles().is_empty(),
+            "{label} must carry real legacy ClassList declarations so ADR-0074 coexistence is exercised"
+        );
+    }
     let mut cache = tuffy_cache();
     let scene = Scene::build_cached(
         &snap,
-        vp(300.0, 300.0),
+        vp(300.0, 420.0),
         &SceneEnv::default(),
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("scene");
 
-    // 1. LegacyFlexCol: FC1 sits BELOW FC0 (vertical), not to the right!
+    // 1. LegacyBareFlexCol: BFC1 sits BELOW BFC0!
+    let bfc0 = scene
+        .node(snap.find_label("BFC0").unwrap().id())
+        .unwrap()
+        .rect();
+    let bfc1 = scene
+        .node(snap.find_label("BFC1").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (bfc1.x - bfc0.x).abs() < 0.1 && (bfc1.y - bfc0.bottom()).abs() < 0.1,
+        "bare legacy `flex-col` must not be clobbered by component `-webkit-box-orient: horizontal`: bfc0={bfc0:?} bfc1={bfc1:?}"
+    );
+
+    // 2. LegacyFlexCol: FC1 sits BELOW FC0!
     let fc0 = scene
         .node(snap.find_label("FC0").unwrap().id())
         .unwrap()
@@ -1134,10 +1183,10 @@ fn c21_webkit_box_adr0074_coexistence() {
         .rect();
     assert!(
         (fc1.x - fc0.x).abs() < 0.1 && (fc1.y - fc0.bottom()).abs() < 0.1,
-        "legacy `flex flex-col` must beat component `.wb-horiz`: fc0={fc0:?} fc1={fc1:?}"
+        "legacy `flex flex-col` must beat component `-webkit-box`: fc0={fc0:?} fc1={fc1:?}"
     );
 
-    // 2. LegacyGrid: G0 & G1 share row 0 (each ~60px wide), G2 wraps to row 1 below G0!
+    // 3. LegacyGrid: 2-column grid layout preserved.
     let g0 = scene
         .node(snap.find_label("G0").unwrap().id())
         .unwrap()
@@ -1155,10 +1204,10 @@ fn c21_webkit_box_adr0074_coexistence() {
             && (g1.x - g0.right()).abs() < 0.5
             && (g2.y - g0.bottom()).abs() < 0.5
             && (g2.x - g0.x).abs() < 0.5,
-        "legacy `grid grid-cols-2` must not be overridden by component `.wb-horiz`: g0={g0:?} g1={g1:?} g2={g2:?}"
+        "legacy `grid grid-cols-2` must not be clobbered by component `-webkit-box`: g0={g0:?} g1={g1:?} g2={g2:?}"
     );
 
-    // 3. InlineColRev: CR0 sits BELOW CR1 (column-reverse)!
+    // 4. InlineColRev: CR0 sits BELOW CR1 (inline beats legacy `flex-col`).
     let cr0 = scene
         .node(snap.find_label("CR0").unwrap().id())
         .unwrap()
@@ -1169,17 +1218,192 @@ fn c21_webkit_box_adr0074_coexistence() {
         .rect();
     assert!(
         (cr0.x - cr1.x).abs() < 0.1 && (cr0.y - cr1.bottom()).abs() < 0.1,
-        "inline `flex-direction: column-reverse` must beat component `.wb-horiz`: cr0={cr0:?} cr1={cr1:?}"
+        "inline `flex-direction: column-reverse` must beat legacy `flex-col` & component `-webkit-box`: cr0={cr0:?} cr1={cr1:?}"
     );
 
-    // 4. LegacyClamp2: stays clamped to 2 lines despite component `.wb-horiz`!
+    // 5. LegacyClamp2: stays clamped to 2 lines over component `-webkit-box-orient: horizontal`.
     let lc2 = scene
         .node(snap.find_label("LegacyClamp2").unwrap().id())
         .unwrap();
     assert_eq!(
         lc2.text().len(),
         2,
-        "legacy `line-clamp-2` must stay clamped to 2 lines over component `.wb-horiz`, got {}",
+        "bare legacy `line-clamp-2` must stay clamped to 2 lines over component `-webkit-box-orient: horizontal`, got {}",
         lc2.text().len()
+    );
+
+    // 6. PureCssWebkitBox: PC1 sits to the RIGHT of PC0 (pure CSS `-webkit-box-orient` governs).
+    let pc0 = scene
+        .node(snap.find_label("PC0").unwrap().id())
+        .unwrap()
+        .rect();
+    let pc1 = scene
+        .node(snap.find_label("PC1").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (pc1.x - pc0.right()).abs() < 0.1 && (pc1.y - pc0.y).abs() < 0.1,
+        "pure CSS horizontal `-webkit-box` must lay out children horizontally even with `flex-direction: column`: pc0={pc0:?} pc1={pc1:?}"
+    );
+}
+
+#[test]
+fn c22_dark_theme_current_color_and_from_font_thickness() {
+    use zenui::style::theme::Theme;
+    use zenui::style::token::ColorToken;
+
+    #[component]
+    fn DarkAndFromFontScene() -> MountResult<MountPlan> {
+        css! {
+            .ff-ph::placeholder {
+                text-decoration-line: underline;
+                text-decoration-thickness: from-font;
+            }
+            .ff-sel::selection {
+                text-decoration-line: underline;
+                text-decoration-thickness: from-font;
+            }
+        }
+        view! {
+            <view style="width: 400px; height: 320px; display: flex; flex-direction: column; gap: 8px">
+                <text
+                    aria:label="DarkCurrentColor"
+                    style="font-size: 16px; border: 2px solid currentColor; outline: 2px solid currentColor; box-shadow: 0px 2px 0px currentColor; text-shadow: 0px 2px 0px currentColor; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 50%, #ff0000); background-image: linear-gradient(currentColor, currentColor)"
+                >
+                    "Dark"
+                </text>
+                <text
+                    aria:label="AutoThick"
+                    style="font-size: 36px; text-decoration-line: underline; text-decoration-thickness: auto"
+                >
+                    "AAAA"
+                </text>
+                <text
+                    aria:label="FromFontThick"
+                    style="font-size: 36px; text-decoration-line: underline; text-decoration-thickness: from-font"
+                >
+                    "AAAA"
+                </text>
+                <text-input
+                    aria:label="FromFontPlaceholder"
+                    value=""
+                    placeholder="AAAA"
+                    class="ff-ph"
+                    style="width: 140px; height: 52px; font-size: 36px"
+                />
+                <text-input
+                    aria:label="FromFontSelection"
+                    value="AAAA"
+                    class="ff-sel"
+                    style="width: 140px; height: 52px; font-size: 36px"
+                />
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <DarkAndFromFontScene /> })
+        .expect("mount");
+    let sel_id = rt
+        .presentation()
+        .expect("pre")
+        .find_label("FromFontSelection")
+        .unwrap()
+        .id();
+    rt.select_all_node(sel_id).expect("select all");
+    let snap = rt.presentation().expect("snap");
+
+    // 1. Dark theme foreground `[250, 250, 250, 255]` propagates into border, outline, box-shadow, and text-shadow.
+    let dark_theme = Theme::dark();
+    let dark_fg = dark_theme.color(ColorToken::Foreground).expect("dark fg");
+    let dark_env = SceneEnv::default().with_theme(dark_theme);
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached(
+        &snap,
+        vp(400.0, 320.0),
+        &dark_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("dark scene");
+
+    let dark_id = snap.find_label("DarkCurrentColor").unwrap().id();
+    let dark_node = scene.node(dark_id).unwrap();
+    assert_eq!(
+        dark_node.resolved_style().border_color(),
+        Some(zenui::style::Color::Literal(dark_fg)),
+        "dark-theme border-color: currentColor must use Theme::dark() Foreground"
+    );
+    assert_eq!(
+        dark_node.resolved_style().outline_color(),
+        Some(zenui::style::Color::Literal(dark_fg)),
+        "dark-theme outline-color: currentColor must use Theme::dark() Foreground"
+    );
+    // High-contrast theme foreground syncs identically.
+    let hc_theme = Theme::high_contrast(zenui_render::HighContrastColors {
+        window: [0, 0, 0, 255],
+        window_text: [255, 255, 0, 255],
+        button_face: [0, 0, 0, 255],
+        button_highlight: [255, 255, 255, 255],
+        button_shadow: [128, 128, 128, 255],
+        gray_text: [63, 242, 63, 255],
+        highlight: [26, 235, 255, 255],
+        highlight_text: [0, 0, 0, 255],
+        window_frame: [255, 255, 255, 255],
+    });
+    let hc_fg = hc_theme.color(ColorToken::Foreground).expect("hc fg");
+    let hc_env = SceneEnv::default().with_theme(hc_theme);
+    let hc_scene = Scene::build_cached(
+        &snap,
+        vp(400.0, 320.0),
+        &hc_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("hc scene");
+    assert_eq!(
+        hc_scene
+            .node(dark_id)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        Some(zenui::style::Color::Literal(hc_fg)),
+        "high-contrast border-color: currentColor must use Theme::high_contrast() Foreground"
+    );
+
+    // 2. `text-decoration-thickness: from-font` on Tuffy at 36px uses Tuffy's real font underline metric
+    //    (strictly different from `auto` `36 * 0.08 = 2.88px`) on base, `::placeholder`, and `::selection`!
+    let auto_id = snap.find_label("AutoThick").unwrap().id();
+    let ff_id = snap.find_label("FromFontThick").unwrap().id();
+    let ff_ph_id = snap.find_label("FromFontPlaceholder").unwrap().id();
+
+    let ul_height = |id| -> f32 {
+        scene
+            .decorations()
+            .iter()
+            .find(|d| d.node() == id && d.kind() == DecorationKind::Underline)
+            .expect("underline decoration")
+            .rect()
+            .height
+    };
+    let auto_h = ul_height(auto_id);
+    let ff_h = ul_height(ff_id);
+    let ff_ph_h = ul_height(ff_ph_id);
+    let run_font_ul = scene.node(ff_id).unwrap().text()[0].underline_thickness();
+    assert!(
+        run_font_ul > 0.0 && (auto_h - 36.0 * 0.08).abs() < 1e-3,
+        "expected Tuffy underline_thickness > 0 and auto=2.88px, got font={run_font_ul} auto={auto_h}"
+    );
+    assert!(
+        (ff_h - run_font_ul).abs() < 1e-4 && (ff_h - auto_h).abs() > 0.5,
+        "from-font base underline must match Tuffy metric ({run_font_ul}) and differ from auto ({auto_h}), got {ff_h}"
+    );
+    assert!(
+        (ff_ph_h - run_font_ul).abs() < 1e-4,
+        "from-font ::placeholder underline must match Tuffy metric ({run_font_ul}), got {ff_ph_h}"
+    );
+    assert!(
+        (scene.node(sel_id).unwrap().text()[0].underline_thickness() - run_font_ul).abs() < 1e-4,
+        "TextRun on ::selection node must carry exact Tuffy underline_thickness ({run_font_ul})"
     );
 }

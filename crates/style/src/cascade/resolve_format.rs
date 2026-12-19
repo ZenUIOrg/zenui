@@ -22,6 +22,7 @@ use super::resolve_apply_eval::{eval_integer, format_lp_text, format_value_with_
 use super::shorthand::{canonical_physical_prop, serialize_css_value_raw};
 use super::types::{
     CascadeDirection, ForcedColorAdjust, GapVal, LengthPercentageOrAuto, SizeValue,
+    TextDecorationThicknessVal,
 };
 
 /// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串（优先返回无损稀疏覆盖）。
@@ -247,7 +248,11 @@ pub(crate) fn format_computed_property_typed(
             .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.text.text_decoration_color))
             .to_css_string(),
         P::TextDecorationStyle => style.text.text_decoration_style.as_css_str().to_owned(),
-        P::TextDecorationThickness => fmt_lp_auto(style.text.text_decoration_thickness),
+        P::TextDecorationThickness => match style.text.text_decoration_thickness {
+            TextDecorationThicknessVal::Auto => "auto".to_owned(),
+            TextDecorationThicknessVal::FromFont => "from-font".to_owned(),
+            TextDecorationThicknessVal::Value(lp) => format_length_percentage(lp),
+        },
         P::TextUnderlineOffset => fmt_lp_auto(style.text.text_underline_offset),
         P::TextWrapMode => style.text.text_wrap_mode.as_css_str().to_owned(),
         P::TextWrapStyle => style.text.text_wrap_style.as_css_str().to_owned(),

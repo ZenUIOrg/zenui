@@ -127,7 +127,7 @@ pub use relation::{
 pub use resolve::{
     LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
 };
-pub use resolve_current_color::eval_current_color_expr;
+pub use resolve_current_color::CompiledCurrentColorExpr;
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
     LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
@@ -142,7 +142,7 @@ pub use types::{
     ForcedColorsPref, GapVal, GenericFontFamily, HoverPref, LengthPercentage,
     LengthPercentageOrAuto, MAX_CSS_PX_VALUE, MAX_INTERNED_FONT_FAMILIES,
     MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
-    PseudoElementMask, ReducedMotionPref, SizeValue,
+    PseudoElementMask, ReducedMotionPref, SizeValue, TextDecorationThicknessVal,
 };
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,

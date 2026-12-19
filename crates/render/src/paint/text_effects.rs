@@ -368,15 +368,159 @@ fn seg_collect(
     seg_collect(tree, node * 2 + 2, mid, nr, xs, spans);
 }
 
+/// 去重后的文本视觉行度量（合并同一视觉行上多 `TextRun` 的重复基线，消除二分重复键偏置）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VisualLine {
+    pub(super) baseline: f64,
+    pub(super) font_size: f32,
+    pub(super) font_underline_thickness: f32,
+    pub(super) mid_y: f64,
+}
+
+/// 按视觉行去重的 `O(log L)` 行查找索引（同时支持按基线与按行中线无偏查找）。
+pub(super) struct VisualLineIndex {
+    pub(super) lines: Vec<VisualLine>,
+    mid_order: Vec<(f64, usize)>,
+}
+
+impl VisualLineIndex {
+    pub(super) fn build(runs: &[TextRun]) -> Self {
+        if runs.is_empty() {
+            return Self {
+                lines: Vec::new(),
+                mid_order: Vec::new(),
+            };
+        }
+        let mut raw: Vec<(f64, f32, f32)> = runs
+            .iter()
+            .map(|r| {
+                (
+                    f64::from(r.baseline()),
+                    r.font_size(),
+                    r.underline_thickness(),
+                )
+            })
+            .collect();
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut lines: Vec<VisualLine> = Vec::with_capacity(raw.len());
+        for (b, fs, ul) in raw {
+            if let Some(prev) = lines.last_mut()
+                && (b - prev.baseline).abs() <= 1e-3
+            {
+                if fs > prev.font_size {
+                    prev.font_size = fs;
+                    prev.mid_y = prev.baseline - 0.35 * f64::from(fs);
+                }
+                if prev.font_underline_thickness <= 0.0 && ul > 0.0 {
+                    prev.font_underline_thickness = ul;
+                }
+            } else {
+                lines.push(VisualLine {
+                    baseline: b,
+                    font_size: fs,
+                    font_underline_thickness: ul,
+                    mid_y: b - 0.35 * f64::from(fs),
+                });
+            }
+        }
+        let mut mid_order: Vec<(f64, usize)> = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (l.mid_y, idx))
+            .collect();
+        mid_order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self { lines, mid_order }
+    }
+
+    pub(super) fn nearest_by_baseline(&self, target_y: f64) -> Option<usize> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let pos = self.lines.partition_point(|l| l.baseline < target_y);
+        match (
+            pos.checked_sub(1).map(|i| (self.lines[i].baseline, i)),
+            self.lines.get(pos).map(|l| (l.baseline, pos)),
+        ) {
+            (Some((yl, il)), Some((yr, ir))) => {
+                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
+                    il
+                } else {
+                    ir
+                })
+            }
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn nearest_by_mid_y(&self, target_y: f64) -> Option<usize> {
+        if self.mid_order.is_empty() {
+            return None;
+        }
+        let pos = self.mid_order.partition_point(|&(y, _)| y < target_y);
+        match (
+            pos.checked_sub(1).map(|i| self.mid_order[i]),
+            self.mid_order.get(pos).copied(),
+        ) {
+            (Some((yl, il)), Some((yr, ir))) => {
+                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
+                    il
+                } else {
+                    ir
+                })
+            }
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
+            (None, None) => None,
+        }
+    }
+}
+
+/// 返回指定装饰线样式与粗细相对中心矩形 `(x0..x1, y0..y0+h)` 所需的保守外扩 `(pad_x, pad_y)`。
+pub(super) fn decoration_style_extents(
+    style: TextDecorationStyleVal,
+    thickness: f64,
+) -> (f64, f64) {
+    let h = thickness.max(0.0);
+    match style {
+        TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => (0.5, 0.5),
+        TextDecorationStyleVal::Dotted => (h * 0.5 + 0.5, h * 0.5 + 0.5),
+        TextDecorationStyleVal::Double => (0.5, h * 3.0 + 1.0),
+        TextDecorationStyleVal::Wavy => (h * 0.5 + 1.0, (h * 1.15).max(1.5) + h * 0.5 + 1.0),
+    }
+}
+
+/// 按装饰线可达范围过滤选区矩形并保持原始未裁切坐标（避免行匹配偏移与虚线/波浪线相位漂移）。
+pub(super) fn filter_selection_rects_for_decorations(
+    rects: &[KurboRect],
+    vc: Option<KurboRect>,
+    reach_above: f64,
+    reach_below: f64,
+    pad_x: f64,
+) -> Vec<KurboRect> {
+    let Some(vc) = vc else {
+        return rects.to_vec();
+    };
+    rects
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.x1 + pad_x >= vc.x0
+                && r.x0 - pad_x <= vc.x1
+                && r.y1 + reach_below >= vc.y0
+                && r.y0 - reach_above <= vc.y1
+        })
+        .collect()
+}
+
 /// 将任意一组可能垂直重叠（如 `line-height < 1.0`）或乱序的矩形分解为严格内点不相交、
 /// 面积并集完全相等的水平带状矩形集合，避免 `EvenOdd` 奇偶翻转与半透明重绘叠色。
 ///
 /// 对常规单调无重叠多行/双向选区走 `O(N)` 零排序快路径；存在重叠时走坐标压缩 + 覆盖计数线段树
 /// Y 扫描线（`O((N + M) log N)`）并合并纵向连续同宽行带，消除大行数选区 `O(N²)` 退化。
 pub(super) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
+    let nz = |v: f64| if v == 0.0 { 0.0 } else { v };
     let valid: Vec<KurboRect> = rects
         .iter()
-        .copied()
         .filter(|r| {
             r.x0.is_finite()
                 && r.y0.is_finite()
@@ -385,6 +529,7 @@ pub(super) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
                 && r.x1 > r.x0
                 && r.y1 > r.y0
         })
+        .map(|r| KurboRect::new(nz(r.x0), nz(r.y0), nz(r.x1), nz(r.y1)))
         .collect();
     if valid.len() <= 1 {
         return valid;
@@ -419,7 +564,7 @@ pub(super) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
         xs.push(r.x1);
     }
     xs.sort_by(f64::total_cmp);
-    xs.dedup();
+    xs.dedup_by(|a, b| a.total_cmp(b).is_eq());
     let m = xs.len().saturating_sub(1);
     if m == 0 {
         return Vec::new();
@@ -605,5 +750,47 @@ mod tests {
             .collect();
         let merged = disjoint_rect_union(&stacked);
         assert_eq!(merged, vec![KurboRect::new(12.0, 0.0, 112.0, 2004.0)]);
+    }
+
+    #[test]
+    fn c22_disjoint_union_signed_zero_and_visual_line_dedup() {
+        // 1. A3: 混用 `-0.0` 与 `+0.0` 的重叠矩形不 panic 且面积并集精确。
+        let r_neg = KurboRect::new(-0.0, -0.0, 40.0, 20.0);
+        let r_pos = KurboRect::new(0.0, 0.0, 60.0, 10.0);
+        let r_mid = KurboRect::new(-10.0, -0.0, 0.0, 15.0);
+        let pieces = disjoint_rect_union(&[r_neg, r_pos, r_mid]);
+        let area: f64 = pieces.iter().map(KurboRect::area).sum();
+        assert!((area - (800.0 + 200.0 + 150.0)).abs() < 1e-9);
+        assert!(build_union_path(&[r_neg, r_pos, r_mid]).is_some());
+
+        // 2. A1: 同一视觉行 3 个共享基线的 `TextRun` 合并为唯一行索引 `0`，无论 `target_y < Y`、`== Y` 或 `> Y` 均命中 `Some(0)`。
+        let font = parley::FontData::new(
+            parley::fontique::Blob::new(std::sync::Arc::new(zenui_test_support::TUFFY)),
+            0,
+        );
+        let run0 = TextRun::new(font.clone(), 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 0.0);
+        let run1 = TextRun::new(font.clone(), 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 1.25);
+        let run2 = TextRun::new(font, 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 0.0);
+        let idx = VisualLineIndex::build(&[run0, run1, run2]);
+        assert_eq!(idx.lines.len(), 1);
+        assert!((idx.lines[0].font_underline_thickness - 1.25).abs() < 1e-6);
+        assert_eq!(idx.nearest_by_baseline(19.9), Some(0));
+        assert_eq!(idx.nearest_by_baseline(20.0), Some(0));
+        assert_eq!(idx.nearest_by_baseline(20.1), Some(0));
+        assert_eq!(idx.nearest_by_mid_y(idx.lines[0].mid_y - 1.0), Some(0));
+        assert_eq!(idx.nearest_by_mid_y(idx.lines[0].mid_y + 1.0), Some(0));
+
+        // 3. A2: 装饰线过滤窗口保留原始未裁切坐标，并保留行盒离开视口但下划线仍可见的选区矩形。
+        let vc = KurboRect::new(30.0, 22.0, 130.0, 62.0);
+        let above_visible_ul = KurboRect::new(4.0, 0.0, 160.0, 18.0);
+        let far_above = KurboRect::new(4.0, -120.0, 160.0, -100.0);
+        let kept = filter_selection_rects_for_decorations(
+            &[above_visible_ul, far_above],
+            Some(vc),
+            20.0,
+            30.0,
+            4.0,
+        );
+        assert_eq!(kept, vec![above_visible_ul]);
     }
 }

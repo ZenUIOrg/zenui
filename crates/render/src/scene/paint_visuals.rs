@@ -9,10 +9,10 @@ use std::sync::Arc;
 use taffy::prelude::{Layout as TaffyLayout, LengthPercentage as TaffyLP, Style};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
-    BoxShadowLayer, ColorRgba, ComputedStyle, FixedPercent, FixedPx, ImageRenderingVal,
-    LengthPercentage, LengthPercentageOrAuto, ResolveOutput, StandardProperty,
-    TextDecorationLineFlags, TextDecorationStyleVal, TextShadowLayer, TransformBoxVal,
-    eval_current_color_expr,
+    BoxShadowLayer, ColorRgba, CompiledCurrentColorExpr, ComputedStyle, FixedPercent, FixedPx,
+    ImageRenderingVal, LengthPercentage, LengthPercentageOrAuto, ResolveOutput, StandardProperty,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
+    TransformBoxVal,
 };
 use zenui_style::{BorderStyle, Color, Property};
 
@@ -22,11 +22,11 @@ use crate::layout::geometry::{Point, Rect};
 use super::cascade_bridge::should_apply;
 use super::style::{LegacyWinners, ResolvedStyle};
 
-/// 复合 `currentColor` 颜色表达式模板（如 `color-mix(in srgb, currentColor 50%, white)`），
-/// 在绘制期当前文本前景色不同于级联基线 `base_cc` 时按需重算。
+/// 预编译的复合 `currentColor` 颜色表达式（如 `color-mix(in srgb, currentColor 50%, white)`），
+/// 在绘制期当前文本前景色不同于级联基线 `base_cc` 时零解析直接按 AST 求值。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CurrentColorExpr {
-    pub(crate) expr: Arc<str>,
+    pub(crate) expr: CompiledCurrentColorExpr,
     pub(crate) base_cc: [u8; 4],
     pub(crate) evaluated: Color,
 }
@@ -40,7 +40,8 @@ impl CurrentColorExpr {
         if current_color == self.base_cc {
             resolve_color(self.evaluated)
         } else {
-            eval_current_color_expr(&self.expr, ColorRgba(current_color))
+            self.expr
+                .eval(ColorRgba(current_color))
                 .map_or_else(|| resolve_color(self.evaluated), |c| c.0)
         }
     }
@@ -93,11 +94,11 @@ impl DynamicColorOverride {
     pub(crate) fn resolve_with_current(
         &self,
         current_color: [u8; 4],
-        inherit_fallback: [u8; 4],
+        inherit_fallback: impl FnOnce() -> [u8; 4],
         resolve_color: impl Fn(Color) -> [u8; 4],
     ) -> [u8; 4] {
         match self {
-            Self::Inherit => inherit_fallback,
+            Self::Inherit => inherit_fallback(),
             Self::CurrentColor => current_color,
             Self::Literal(c) => resolve_color(*c),
             Self::Expr(e) => e.resolve(current_color, resolve_color),
@@ -110,15 +111,17 @@ pub(super) fn dynamic_color_from_computed(
     prop: StandardProperty,
     evaluated: ColorRgba,
 ) -> DynamicColorOverride {
-    match style.current_color_expr(prop) {
-        Some("currentcolor") => DynamicColorOverride::CurrentColor,
-        Some(expr) => DynamicColorOverride::Expr(Box::new(CurrentColorExpr {
-            expr: Arc::from(expr),
+    if style.is_direct_current_color(prop) {
+        return DynamicColorOverride::CurrentColor;
+    }
+    if let Some(expr) = style.compiled_current_color_expr(prop) {
+        return DynamicColorOverride::Expr(Box::new(CurrentColorExpr {
+            expr,
             base_cc: style.text.color.0,
             evaluated: Color::Literal(evaluated.0),
-        })),
-        None => DynamicColorOverride::Literal(Color::Literal(evaluated.0)),
+        }));
     }
+    DynamicColorOverride::Literal(Color::Literal(evaluated.0))
 }
 
 fn icon_paint_from_computed(
@@ -129,15 +132,17 @@ fn icon_paint_from_computed(
     let Some(c) = evaluated else {
         return IconPaint::None;
     };
-    match style.current_color_expr(prop) {
-        Some("currentcolor") => IconPaint::InheritText,
-        Some(expr) => IconPaint::Expr(Box::new(CurrentColorExpr {
-            expr: Arc::from(expr),
+    if style.is_direct_current_color(prop) {
+        return IconPaint::InheritText;
+    }
+    if let Some(expr) = style.compiled_current_color_expr(prop) {
+        return IconPaint::Expr(Box::new(CurrentColorExpr {
+            expr,
             base_cc: style.text.color.0,
             evaluated: Color::Literal(c.0),
-        })),
-        None => IconPaint::Color(Color::Literal(c.0)),
+        }));
     }
+    IconPaint::Color(Color::Literal(c.0))
 }
 
 fn resolved_radius_lp(resolved: &ResolvedStyle) -> LengthPercentage {
@@ -206,17 +211,17 @@ pub(crate) struct PaintVisuals {
     pub(crate) text_decoration_color: DynamicColorOverride,
     /// 文本装饰线样式（`Solid`/`Double`/`Dotted`/`Dashed`/`Wavy`）。
     pub(crate) text_decoration_style: TextDecorationStyleVal,
-    /// 文本装饰线粗细（`Auto` 按字号 8% 计算）。
-    pub(crate) text_decoration_thickness: LengthPercentageOrAuto,
+    /// 文本装饰线粗细（`Auto` 按字号 8% 计算，`FromFont` 取字体下划线度量）。
+    pub(crate) text_decoration_thickness: TextDecorationThicknessVal,
     /// 下划线垂直偏移量（`Auto` 按字号 10% 计算）。
     pub(crate) text_underline_offset: LengthPercentageOrAuto,
-    /// 显式 `caret-color`（`Inherit` 沿用 `palette.caret`，`CurrentColor` 动态跟随文本前景色）。
+    /// 显式 `caret-color`（`Inherit` 沿用 `palette.caret`，`CurrentColor` / `Expr` 动态跟随文本前景色）。
     pub(crate) caret_color: DynamicColorOverride,
-    /// 显式 `accent-color`（`Inherit` 沿用 `palette.accent`，`CurrentColor` 动态跟随文本前景色）。
+    /// 显式 `accent-color`（`Inherit` 沿用 `palette.accent`，`CurrentColor` / `Expr` 动态跟随文本前景色）。
     pub(crate) accent_color: DynamicColorOverride,
-    /// 矢量图标 `fill` 三态覆写（`InheritText` / `None` / `Color`）。
+    /// 矢量图标 `fill` 四态覆写（`InheritText` / `None` / `Color` / `Expr`）。
     pub(crate) fill: IconPaint,
-    /// 矢量图标 `stroke` 三态覆写（`InheritText` / `None` / `Color`）。
+    /// 矢量图标 `stroke` 四态覆写（`InheritText` / `None` / `Color` / `Expr`）。
     pub(crate) stroke: IconPaint,
     /// 位图采样策略（`Pixelated`/`CrispEdges` 切最近邻 `ImageQuality::Low`）。
     pub(crate) image_rendering: ImageRenderingVal,
@@ -249,7 +254,7 @@ impl Default for PaintVisuals {
             text_decoration_line: None,
             text_decoration_color: DynamicColorOverride::Inherit,
             text_decoration_style: TextDecorationStyleVal::Solid,
-            text_decoration_thickness: LengthPercentageOrAuto::Auto,
+            text_decoration_thickness: TextDecorationThicknessVal::Auto,
             text_underline_offset: LengthPercentageOrAuto::Auto,
             caret_color: DynamicColorOverride::Inherit,
             accent_color: DynamicColorOverride::Inherit,
@@ -283,7 +288,7 @@ impl PaintVisuals {
             && self.text_decoration_line.is_none()
             && self.text_decoration_color == DynamicColorOverride::Inherit
             && self.text_decoration_style == TextDecorationStyleVal::Solid
-            && self.text_decoration_thickness == LengthPercentageOrAuto::Auto
+            && self.text_decoration_thickness == TextDecorationThicknessVal::Auto
             && self.text_underline_offset == LengthPercentageOrAuto::Auto
             && self.caret_color == DynamicColorOverride::Inherit
             && self.accent_color == DynamicColorOverride::Inherit
@@ -870,7 +875,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{label} visuals"))
         };
 
-        // 1. `text-decoration: underline` (omitted color -> currentColor) stays zero-alloc & keeps `text_decoration_color == None`.
+        // 1. `text-decoration: underline` (omitted color -> currentColor) stays zero-alloc & keeps `text_decoration_color == Inherit`.
         let dec_short_id = snap.find_label("DecShort").unwrap().id();
         let dec_short_pv = scene
             .paint_elements()
@@ -1008,7 +1013,7 @@ mod tests {
         assert_eq!(
             mix_in.text_decoration_color.resolve_with_current(
                 [255, 0, 0, 255],
-                [0, 0, 0, 255],
+                || [0, 0, 0, 255],
                 resolve_rgba,
             ),
             [255, 128, 128, 255]

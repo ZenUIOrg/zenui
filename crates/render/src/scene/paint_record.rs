@@ -54,6 +54,7 @@ pub struct TextRun {
     baseline: f32,
     glyphs: Vec<PositionedGlyph>,
     skew_degrees: f32,
+    underline_thickness: f32,
     color_format: crate::text::ColorGlyphFormat,
 }
 
@@ -65,6 +66,7 @@ impl TextRun {
         baseline: f32,
         glyphs: Vec<PositionedGlyph>,
         skew_degrees: f32,
+        underline_thickness: f32,
     ) -> Self {
         let color_format = crate::text::classify_color_glyphs(&font);
         let skew_degrees = if !skew_degrees.is_finite() || skew_degrees.abs() < 1e-4 {
@@ -75,6 +77,11 @@ impl TextRun {
                 crate::text::MAX_SYNTHETIC_OBLIQUE_DEG,
             )
         };
+        let underline_thickness = if underline_thickness.is_finite() && underline_thickness > 0.0 {
+            underline_thickness
+        } else {
+            0.0
+        };
         Self {
             font,
             font_size,
@@ -82,6 +89,7 @@ impl TextRun {
             baseline,
             glyphs,
             skew_degrees,
+            underline_thickness,
             color_format,
         }
     }
@@ -89,6 +97,11 @@ impl TextRun {
     /// 字体合成倾斜角度（度，`0.0` 表示无合成倾斜，由 Parley `synthesis().skew()` 传入）。
     pub const fn skew_degrees(&self) -> f32 {
         self.skew_degrees
+    }
+
+    /// 字体度量表声明的下划线粗细（逻辑像素；无效或缺失时为 `0.0`）。
+    pub const fn underline_thickness(&self) -> f32 {
+        self.underline_thickness
     }
 
     /// 该 run 使用的字体句柄。

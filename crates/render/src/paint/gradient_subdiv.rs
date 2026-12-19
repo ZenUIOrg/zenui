@@ -31,7 +31,7 @@ use super::gradient_overlay::{
 pub(super) use super::gradient_radial::far_radial_sagitta_ok;
 use super::gradient_radial::{collect_far_radial_leaves, emit_radial_rings, resolve_radial_geom};
 use super::gradient_stops::{
-    ResolvedEntry, eval_entries_at, map_color_space, map_hue_direction,
+    ResolvedEntry, eval_entries_at, eval_wrapped_entries_at, map_color_space, map_hue_direction,
     materialize_stops_for_range, resolve_author_entries,
 };
 use super::shape::{clip_poly_by_halfplane, poly_area_and_centroid, poly_to_bezpath, rect_corners};
@@ -579,13 +579,15 @@ pub(super) fn collect_repeating_conic_leaves(
                 if leaves.len() + queue.len() + 2 <= tile_cap {
                     let corners = rect_corners(sub);
                     let seam_bounds = conic_rect_angle_range(sub, cx, cy, from_deg).map(
-                        |(_, u_min, u_max, _)| {
+                        |(tau_center, u_min, u_max, _)| {
                             if u_min < 0.0 {
                                 (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
                             } else if u_max > 1.0 {
                                 ((u_max - 1.0).clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
+                            } else if tau_center < 0.5 {
+                                (u_max.clamp(0.0, 1.0), 1.0)
                             } else {
-                                (u_max.clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
+                                (0.0, u_min.clamp(0.0, 1.0))
                             }
                         },
                     );
@@ -622,12 +624,25 @@ pub(super) fn collect_repeating_conic_leaves(
                                 } else {
                                     (neg_lo, 1.0)
                                 };
-                                if let Some(unrolled) =
+                                let dx_p = centroid.x - cx;
+                                let dy_p = centroid.y - cy;
+                                let r_p = dx_p.hypot(dy_p);
+                                if hi_s <= lo_s + 1e-12 || !r_p.is_finite() || r_p <= 1e-12 {
+                                    leaf_paint = LeafPaint::Solid(
+                                        eval_wrapped_entries_at(
+                                            entries,
+                                            true,
+                                            if keep_pos { 0.0 } else { 1.0 },
+                                            cs,
+                                            hue,
+                                            keep_pos,
+                                        )
+                                        .to_alpha_color::<Srgb>(),
+                                    );
+                                    leaf_safe = true;
+                                } else if let Some(unrolled) =
                                     unwrap_repeating_conic_entries(entries, lo_s, hi_s, 2)
                                 {
-                                    let dx_p = centroid.x - cx;
-                                    let dy_p = centroid.y - cy;
-                                    let r_p = dx_p.hypot(dy_p);
                                     let mut tau_p = (dx_p.atan2(-dy_p).to_degrees() - from_deg)
                                         .rem_euclid(360.0)
                                         / 360.0;
