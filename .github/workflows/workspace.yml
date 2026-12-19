@@ -16,7 +16,7 @@ concurrency:
 jobs:
   changes:
     name: changes
-    runs-on: groundbox-auto-changes-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-changes-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       code_count: ${{ steps.filter.outputs.code_count }}
@@ -58,16 +58,22 @@ jobs:
   # windows-host；macOS 没有独立 job，required leg 仍运行完整 workspace 测试。
   # 这两个 job 名是 branch protection 的 required context，不能改名。
   workspace:
-    name: workspace (${{ matrix.os }})
+    name: workspace (${{ matrix.context }})
     needs: changes
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && matrix.groundbox || matrix.fallback }}
     # trybuild 为每个 fixture 再构建一次 facade 及其依赖，Linux leg 还要
     # 复制模板并构建 git scratch app，因此在原有 45 分钟上留出余量。
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [groundbox-auto-workspace-ubuntu-2604, groundbox-macos]
+        include:
+          - context: blacksmith-4vcpu-ubuntu-2604
+            groundbox: groundbox-auto-workspace-ubuntu-2604
+            fallback: ubuntu-latest
+          - context: blacksmith-6vcpu-macos-15
+            groundbox: groundbox-macos
+            fallback: macos-15
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -229,7 +235,7 @@ jobs:
     name: linux-headless (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: groundbox-auto-linux-headless-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-linux-headless-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
@@ -269,7 +275,7 @@ jobs:
     name: clippy (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: groundbox-auto-clippy-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-clippy-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -306,7 +312,7 @@ jobs:
     name: docs (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0' || needs.changes.outputs.docs_count != '0'
-    runs-on: groundbox-auto-docs-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-docs-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -356,7 +362,7 @@ jobs:
     name: msrv (1.90.0)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: groundbox-auto-msrv-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-msrv-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
@@ -390,7 +396,7 @@ jobs:
     name: architecture (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: groundbox-auto-architecture-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-architecture-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -426,7 +432,7 @@ jobs:
     name: supply-chain (${{ matrix.check }})
     needs: changes
     if: needs.changes.outputs.code_count != '0' || needs.changes.outputs.docs_count != '0'
-    runs-on: groundbox-auto-supply-chain-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-supply-chain-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -464,10 +470,10 @@ jobs:
   # 拆分后各 job 不再共享 target，模板的冷编译变长，但它们都在并行分支上，
   # 临界路径仍是 windows-test。
   windows-lint:
-    name: windows-lint (blacksmith-4vcpu-windows-2025)
+    name: windows-lint (windows)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: groundbox-windows-4vcpu
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-windows-4vcpu' || 'windows-latest' }}
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
@@ -556,8 +562,8 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # 与 windows-template-test 共用同一份 dev/test 缓存；只有 integration
-          # shard（构建的依赖最全）在 main 上保存。
+          # 由 integration shard（构建的依赖最全）在 main 上保存 dev/test 缓存，
+          # 供全部 windows-host-shard 复用。
           shared-key: windows-test
           workspaces: "."
           cache-bin: "false"
@@ -578,16 +584,16 @@ jobs:
     name: windows-host (windows-latest)
     needs: [changes, windows-host-shard]
     if: ${{ !cancelled() && needs.changes.outputs.code_count != '0' }}
-    runs-on: groundbox-auto-windows-host-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-windows-host-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - run: test "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}" = true
 
   windows-template-lint:
-    name: windows-template-lint (blacksmith-4vcpu-windows-2025)
+    name: windows-template-lint (windows)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: groundbox-windows-4vcpu
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-windows-4vcpu' || 'windows-latest' }}
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
@@ -646,7 +652,7 @@ jobs:
           # windows-test 缓存、从不保存模板产物，所以每次都冷编译。改用自己的
           # 缓存键，只在 main 保存。
           shared-key: windows-template-test
-          workspaces: "."
+          workspaces: "templates/minimal-app -> ../../target"
           cache-bin: "false"
           cache-on-failure: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -658,10 +664,10 @@ jobs:
   # 字体与许可复制到 exe 旁的 assets/；哈希不符视为资产被替换。
   # release profile 与 dev/test 不共享产物，单独放在并行 job 不损失复用。
   windows-template-release:
-    name: windows-template-release (blacksmith-4vcpu-windows-2025)
+    name: windows-template-release (windows)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: groundbox-windows-4vcpu
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-windows-4vcpu' || 'windows-latest' }}
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
@@ -716,7 +722,7 @@ jobs:
     name: workspace (windows-latest)
     needs: [changes, windows-lint, windows-host, windows-template-lint, windows-template-test, windows-template-release]
     if: always()
-    runs-on: groundbox-auto-windows-ubuntu-2604
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-windows-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Verify the Windows jobs
