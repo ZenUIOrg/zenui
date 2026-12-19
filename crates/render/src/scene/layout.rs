@@ -816,18 +816,19 @@ impl Emitter<'_> {
                 })
                 .collect()
         });
-        for (kind, decoration) in &content_decorations {
-            scene.decorations.push(Decoration {
-                node: id,
-                kind: *kind,
-                rect: translated_rect(*decoration, translation),
-            });
-        }
+        // 按实际绘制顺序发射：祖先传播装饰先于元素自身装饰，保持与 `paint_text_decorations_and_selection` 同序。
         for draw in &content_propagated {
             scene.decorations.push(Decoration {
                 node: id,
                 kind: draw.kind,
                 rect: translated_rect(draw.rect, translation),
+            });
+        }
+        for (kind, decoration) in &content_decorations {
+            scene.decorations.push(Decoration {
+                node: id,
+                kind: *kind,
+                rect: translated_rect(*decoration, translation),
             });
         }
         if let Some(caret) = caret {
@@ -859,16 +860,14 @@ impl Emitter<'_> {
         );
         let paint_bounds = world.map_rect(local_bounds);
         let ink_world = world.map_rect(local_ink_bounds);
-        let own_prop_spec = css_visible
-            .then(|| {
-                spec_for_element(
-                    resolved,
-                    paint_visuals.as_deref(),
-                    element.disabled(),
-                    matches!(visual, super::Visual::Button { pressed: true }),
-                )
-            })
-            .flatten();
+        // `visibility: hidden` 仅隐藏祖先自身绘制，不阻断装饰线向 `visibility: visible` 后代传播。
+        let own_prop_spec = spec_for_element(
+            resolved,
+            paint_visuals.as_deref(),
+            element.disabled(),
+            matches!(visual, super::Visual::Button { pressed: true }),
+            shaper,
+        );
         let paint = PaintElement {
             paint_key: PaintKey::Node(id),
             id,
@@ -968,7 +967,27 @@ impl Emitter<'_> {
         } else {
             active_propagated
         };
+        // 仅在块级容器（`block`/`flow-root`）下，`float` 使子项与合成伪元素脱离文档流并阻断祖先装饰传播；
+        // Flex/Grid 容器中 `float` 不生效，子项保持在流内继续接收装饰。
+        let parent_is_block = meta.style.as_ref().is_some_and(|s| {
+            matches!(
+                s.display,
+                taffy::prelude::Display::Block | taffy::prelude::Display::FlowRoot
+            )
+        });
         for child in paint_children(self.layout, node)? {
+            let child_floated = parent_is_block
+                && self
+                    .layout
+                    .meta
+                    .get(&child)
+                    .and_then(|m| m.style.as_ref())
+                    .is_some_and(|s| s.float != taffy::Float::None);
+            let child_prop = if child_floated {
+                &[][..]
+            } else {
+                child_propagated
+            };
             self.emit_child(
                 child,
                 content_scene_origin,
@@ -980,7 +999,7 @@ impl Emitter<'_> {
                 effective_disabled,
                 child_ancestor,
                 enter_opacity,
-                child_propagated,
+                child_prop,
                 shaper,
                 scene,
                 layer,

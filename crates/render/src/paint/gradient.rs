@@ -499,7 +499,7 @@ fn anchor_tile_repeat_xf(
 
 /// 2D 瓦片预检：处理双轴亚像素无缝均值填充、计算可见网格并在截断或预算溢出时整带均色回退。
 #[allow(clippy::too_many_arguments)]
-fn prepare_2d_tiles(
+pub(super) fn prepare_2d_tiles(
     target: &mut vello_gpu::Scene,
     resolve_avg: impl FnOnce() -> AlphaColor<Srgb>,
     origin_rect: KurboRect,
@@ -594,10 +594,10 @@ fn prepare_2d_tiles(
     }
     let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
     let total = xs.spans.len().saturating_mul(ys.spans.len());
-    if xs.truncated
-        || ys.truncated
-        || (total > 1 && total.saturating_mul(cost_per_tile.max(1)) > limit)
-    {
+    // 单瓦片多叶计划（`cost_per_tile > 1`，如 `RepeatingConicSweepFan`/`Layered`/居中圆锥/环带）
+    // 在帧预算耗尽（`limit == 1`）时也必须受 `total * cost_per_tile <= limit` 约束并退化为均色单矩形；
+    // 单瓦片单叶计划（`cost_per_tile == 1`）因 `1 * 1 <= limit` 自然保留至少 1 块瓦片。
+    if xs.truncated || ys.truncated || total.saturating_mul(cost_per_tile.max(1)) > limit {
         fill_solid_bands(
             target,
             resolve_avg(),
@@ -821,7 +821,7 @@ fn paint_tiled_image_layer(
                     }
                     let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
                     let total = xs.spans.len().saturating_mul(ys.spans.len());
-                    if xs.truncated || ys.truncated || (total > 1 && total > limit) {
+                    if xs.truncated || ys.truncated || total > limit {
                         fill_solid_bands(
                             target,
                             compute_tile_average(image, primary_tile, opacity),
@@ -952,7 +952,7 @@ fn paint_tiled_image_layer(
                 let total = xs.spans.len().saturating_mul(ys.spans.len());
                 if xs.truncated
                     || ys.truncated
-                    || (total > 1 && total > limit)
+                    || total > limit
                     || compute_tile_grid_strides(&xs.spans, &ys.spans, paint_scale, item_transform)
                         .is_none()
                 {
@@ -1074,7 +1074,7 @@ fn paint_tiled_image_layer(
                 }
                 let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
                 let total = xs.spans.len().saturating_mul(ys.spans.len());
-                if xs.truncated || ys.truncated || (total > 1 && total > limit) {
+                if xs.truncated || ys.truncated || total > limit {
                     fill_solid_bands(
                         target,
                         resolve_avg(),

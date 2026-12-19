@@ -2123,8 +2123,7 @@ fn legacy_projection_cursor_post_overlay_overflow_scrollbar_and_defeated_compani
 }
 
 #[test]
-fn transition_coexistence_bucket_c_implicit_pseudo_placeholder_metrics_and_text_decoration_propagation()
- {
+fn transition_coexistence_bucket_c_placeholder_and_decoration_propagation() {
     use zenui::style::theme::Theme;
     use zenui::style::{TextDecoration, parse_class_literal};
     use zenui::view::ClassList;
@@ -2568,19 +2567,6 @@ fn transition_coexistence_bucket_c_implicit_pseudo_placeholder_metrics_and_text_
         assert_eq!(sc1.layout_stats().full_rebuilds(), 0);
         assert_eq!(sc1.layout_stats().nodes_recomputed(), 0);
         assert_eq!(sc1.layout_stats().styles_resolved(), 1);
-        let fresh1 = Scene::build_cached(
-            &snap,
-            vp(300.0, 120.0),
-            &env_hover,
-            &hover_paths,
-            &mut tuffy_cache(),
-        )
-        .expect("fresh1");
-        assert_eq!(sc1.decorations(), fresh1.decorations());
-        assert_eq!(
-            sc1.node(leaf_id).unwrap().paint_bounds(),
-            fresh1.node(leaf_id).unwrap().paint_bounds()
-        );
         let ul1 = sc1
             .decorations()
             .iter()
@@ -2617,5 +2603,285 @@ fn transition_coexistence_bucket_c_implicit_pseudo_placeholder_metrics_and_text_
             "hover exit ancestor underline must emit damage covering previous descendant underline"
         );
         p_cache.commit();
+
+        // 在同一 `FontContext` 的 `sc_cache` 上借另一份快照清空保留树并执行全量冷重建，
+        // 再用独立 `PaintCache` 交叉比对 `fresh -> incremental`：零 damage 证明全部 `PaintElement`
+        // （含 `propagated_decorations` 颜色/样式/偏移/矩形）与冷重建逐位一致。
+        let mut flush_rt = Runtime::new();
+        flush_rt
+            .mount(|| view! { <view style="width: 10px; height: 10px" /> })
+            .expect("mount flush");
+        let flush_snap = flush_rt.presentation().expect("flush snap");
+        let _ = Scene::build_cached(
+            &flush_snap,
+            vp(300.0, 120.0),
+            &env_idle,
+            &idle_paths,
+            &mut sc_cache,
+        )
+        .expect("flush cache");
+        let fresh1 = Scene::build_cached(
+            &snap,
+            vp(300.0, 120.0),
+            &env_hover,
+            &hover_paths,
+            &mut sc_cache,
+        )
+        .expect("fresh1");
+        assert_eq!(fresh1.layout_stats().full_rebuilds(), 1);
+        assert_eq!(sc1.decorations(), fresh1.decorations());
+        assert_eq!(
+            sc1.node(leaf_id).unwrap().paint_bounds(),
+            fresh1.node(leaf_id).unwrap().paint_bounds()
+        );
+        let mut fresh_pc1 = PaintCache::new();
+        let _ = fresh_pc1.prepare(&fresh1);
+        fresh_pc1.commit();
+        let parity1 = fresh_pc1.prepare(&sc1);
+        assert!(
+            !parity1.full_rebuild() && parity1.damage().is_empty(),
+            "incremental scene must match fresh PaintElement payload bit-for-bit on hover enter: {:?}",
+            parity1.damage()
+        );
+
+        let _ = Scene::build_cached(
+            &flush_snap,
+            vp(300.0, 120.0),
+            &env_idle,
+            &idle_paths,
+            &mut sc_cache,
+        )
+        .expect("flush cache 2");
+        let fresh2 = Scene::build_cached(
+            &snap,
+            vp(300.0, 120.0),
+            &env_idle,
+            &unhover_paths,
+            &mut sc_cache,
+        )
+        .expect("fresh2");
+        assert_eq!(fresh2.layout_stats().full_rebuilds(), 1);
+        let mut fresh_pc2 = PaintCache::new();
+        let _ = fresh_pc2.prepare(&fresh2);
+        fresh_pc2.commit();
+        let parity2 = fresh_pc2.prepare(&sc2);
+        assert!(
+            !parity2.full_rebuild() && parity2.damage().is_empty(),
+            "incremental scene must match fresh PaintElement payload bit-for-bit on hover exit: {:?}",
+            parity2.damage()
+        );
+    }
+
+    // 4. `visibility: hidden` 祖先装饰向 `visibility: visible` 后代传播、声明祖先字体上下文
+    //    （`auto` 偏移与 `from-font` 跨字体族粗细）以及块级容器 `float` 出流阻断 vs Flex `float` 穿透。
+    fn make_thick_tuffy_font() -> Vec<u8> {
+        let mut data = TUFFY.to_vec();
+        let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let sfnt_checksum = |slice: &[u8]| -> u32 {
+            let mut sum = 0_u32;
+            let mut i = 0;
+            while i < slice.len() {
+                let b0 = u32::from(slice[i]);
+                let b1 = u32::from(*slice.get(i + 1).unwrap_or(&0));
+                let b2 = u32::from(*slice.get(i + 2).unwrap_or(&0));
+                let b3 = u32::from(*slice.get(i + 3).unwrap_or(&0));
+                sum = sum.wrapping_add((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+                i += 4;
+            }
+            sum
+        };
+        for t in 0..num_tables {
+            let rec = 12 + t * 16;
+            let tag = &data[rec..rec + 4];
+            let offset =
+                u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
+                    as usize;
+            let len = u32::from_be_bytes([
+                data[rec + 12],
+                data[rec + 13],
+                data[rec + 14],
+                data[rec + 15],
+            ]) as usize;
+            if tag == b"post" && len >= 12 {
+                // `post` 表 +10..+12 为 big-endian `i16` `underlineThickness`（设为 420 FUnits，显著粗于原 Tuffy）。
+                let thick: i16 = 420;
+                data[offset + 10..offset + 12].copy_from_slice(&thick.to_be_bytes());
+                let cs = sfnt_checksum(&data[offset..offset + len]);
+                data[rec + 4..rec + 8].copy_from_slice(&cs.to_be_bytes());
+            } else if tag == b"name" {
+                let slice = &mut data[offset..offset + len];
+                let ascii_from = b"Tuffy";
+                let ascii_to = b"Thick";
+                for i in 0..=slice.len().saturating_sub(ascii_from.len()) {
+                    if &slice[i..i + ascii_from.len()] == ascii_from {
+                        slice[i..i + ascii_to.len()].copy_from_slice(ascii_to);
+                    }
+                }
+                let u16_from = b"\0T\0u\0f\0f\0y";
+                let u16_to = b"\0T\0h\0i\0c\0k";
+                for i in 0..=slice.len().saturating_sub(u16_from.len()) {
+                    if &slice[i..i + u16_from.len()] == u16_from {
+                        slice[i..i + u16_to.len()].copy_from_slice(u16_to);
+                    }
+                }
+                let cs = sfnt_checksum(&data[offset..offset + len]);
+                data[rec + 4..rec + 8].copy_from_slice(&cs.to_be_bytes());
+            }
+        }
+        data
+    }
+
+    #[component]
+    fn DecContextAndFloatScene() -> MountResult<MountPlan> {
+        css! {
+            view[data-case="vis-hidden-host"]::before {
+                content: "VB";
+                visibility: visible;
+            }
+            view[data-case="block-float-pseudo"]::before {
+                content: "FP";
+                float: left;
+            }
+        }
+        view! {
+            <view style="display: flex; flex-direction: column; width: 380px; gap: 6px">
+                <view
+                    aria:label="VisHiddenHost"
+                    data:case="vis-hidden-host"
+                    style="visibility: hidden; text-decoration-line: underline; text-decoration-thickness: 4px; text-underline-offset: 28px"
+                >
+                    <text aria:label="VisRestoredChild" style="visibility: visible; font-size: 16px">"VisibleChild"</text>
+                </view>
+                <view style="font-size: 16px; text-decoration-line: underline; text-underline-offset: auto">
+                    <text aria:label="AutoOffDescendant" style="font-size: 48px">"BigDescendant"</text>
+                </view>
+                <view style="font-family: Tuffy; font-size: 24px; text-decoration-line: underline; text-decoration-thickness: from-font">
+                    <text aria:label="ThinParentThickChild" style="font-family: Thick; font-size: 24px">"ThinParent"</text>
+                </view>
+                <view style="font-family: Thick; font-size: 24px; text-decoration-line: underline; text-decoration-thickness: from-font">
+                    <text aria:label="ThickParentThinChild" style="font-family: Tuffy; font-size: 24px">"ThickParent"</text>
+                </view>
+                <view
+                    aria:label="BlockFloatHost"
+                    data:case="block-float-pseudo"
+                    style="display: flow-root; width: 320px; text-decoration-line: underline; text-decoration-thickness: 4px; text-underline-offset: 28px"
+                >
+                    <view style="float: left; width: 100px">
+                        <text aria:label="BlockFloatText" style="font-size: 16px">"Floated"</text>
+                    </view>
+                    <text aria:label="BlockInFlowText" style="font-size: 16px">"InFlow"</text>
+                </view>
+                <view style="display: flex; width: 320px; text-decoration-line: underline">
+                    <view style="float: left; width: 100px">
+                        <text aria:label="FlexFloatText" style="font-size: 16px">"FlexFloat"</text>
+                    </view>
+                </view>
+            </view>
+        }
+    }
+    {
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <DecContextAndFloatScene /> })
+            .expect("mount dec context float");
+        let snap = rt.presentation().expect("snap");
+        let thick_bytes: &'static [u8] = Box::leak(make_thick_tuffy_font().into_boxed_slice());
+        let assets = TextAssets::new("Tuffy")
+            .with_font(FontAsset::new(TUFFY))
+            .with_font(FontAsset::new(thick_bytes));
+        let mut cache = SceneCache::with_text_assets(assets).expect("dual font cache");
+        let sc = Scene::build_cached(
+            &snap,
+            vp(420.0, 900.0),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+
+        // 4a. `visibility: hidden` 祖先的装饰线仍传播到 `visibility: visible` 后代与 `::before`。
+        let vis_child_id = snap.find_label("VisRestoredChild").unwrap().id();
+        let vis_ul = sc
+            .decorations()
+            .iter()
+            .find(|d| d.node() == vis_child_id && d.kind() == DecorationKind::Underline)
+            .expect("visibility: visible descendant must receive underline from visibility: hidden ancestor");
+        assert!((vis_ul.rect().height - 4.0).abs() < 0.1);
+        let vis_host_id = snap.find_label("VisHiddenHost").unwrap().id();
+        let vis_before = sc
+            .pseudo_element(vis_host_id, PseudoSlot::Before)
+            .expect("VisHiddenHost ::before");
+        let vis_before_ext = vis_before.paint_bounds().bottom() - vis_before.rect().bottom();
+        assert!(
+            vis_before_ext >= 20.0,
+            "visibility: visible ::before under visibility: hidden ancestor must expand paint_bounds for 28px-offset underline: ext={vis_before_ext}"
+        );
+
+        // 4b. `text-underline-offset: auto` 使用声明祖先 `16px` 字号（`1.6px`），而非后代 `48px` 字号（`4.8px`）。
+        let auto_id = snap.find_label("AutoOffDescendant").unwrap().id();
+        let auto_el = sc.node(auto_id).unwrap();
+        let auto_ul = sc
+            .decorations()
+            .iter()
+            .find(|d| d.node() == auto_id && d.kind() == DecorationKind::Underline)
+            .expect("AutoOffDescendant underline");
+        let auto_offset = auto_ul.rect().y - auto_el.text()[0].baseline();
+        assert!(
+            (auto_offset - 1.6).abs() < 0.15,
+            "propagated auto underline offset must use declaring 16px font-size (1.6px, not descendant 4.8px), got {auto_offset}"
+        );
+
+        // 4c. `text-decoration-thickness: from-font` 使用声明祖先字体族度量（`Tuffy` vs `Thick`），不随后代字体族漂移。
+        let thin_parent_id = snap.find_label("ThinParentThickChild").unwrap().id();
+        let thick_parent_id = snap.find_label("ThickParentThinChild").unwrap().id();
+        let thin_parent_h = sc
+            .decorations()
+            .iter()
+            .find(|d| d.node() == thin_parent_id && d.kind() == DecorationKind::Underline)
+            .expect("ThinParentThickChild underline")
+            .rect()
+            .height;
+        let thick_parent_h = sc
+            .decorations()
+            .iter()
+            .find(|d| d.node() == thick_parent_id && d.kind() == DecorationKind::Underline)
+            .expect("ThickParentThinChild underline")
+            .rect()
+            .height;
+        assert!(
+            thick_parent_h > thin_parent_h * 2.5,
+            "propagated from-font thickness must follow declaring ancestor font metric (Thick={thick_parent_h} vs Tuffy={thin_parent_h})"
+        );
+
+        // 4d. `display: flow-root` 内 `float: left` 子项与浮动 `::before` 均阻断传播；同容器在流子项与 Flex 内 `float: left` 仍接收。
+        let bf_id = snap.find_label("BlockFloatText").unwrap().id();
+        assert!(
+            !sc.decorations()
+                .iter()
+                .any(|d| d.node() == bf_id && d.kind() == DecorationKind::Underline),
+            "floated child inside block/flow-root container must NOT receive propagated underline"
+        );
+        let bf_host_id = snap.find_label("BlockFloatHost").unwrap().id();
+        let bf_before = sc
+            .pseudo_element(bf_host_id, PseudoSlot::Before)
+            .expect("BlockFloatHost ::before");
+        let bf_before_ext = bf_before.paint_bounds().bottom() - bf_before.rect().bottom();
+        assert!(
+            bf_before_ext <= 11.0,
+            "floated ::before inside block/flow-root container must NOT expand paint_bounds for 28px-offset underline: ext={bf_before_ext}"
+        );
+        let bi_id = snap.find_label("BlockInFlowText").unwrap().id();
+        assert!(
+            sc.decorations()
+                .iter()
+                .any(|d| d.node() == bi_id && d.kind() == DecorationKind::Underline),
+            "in-flow sibling inside block/flow-root container must receive propagated underline"
+        );
+        let ff_id = snap.find_label("FlexFloatText").unwrap().id();
+        assert!(
+            sc.decorations()
+                .iter()
+                .any(|d| d.node() == ff_id && d.kind() == DecorationKind::Underline),
+            "float inside flex container stays in-flow and must still receive propagated underline"
+        );
     }
 }

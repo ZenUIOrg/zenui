@@ -560,6 +560,30 @@ impl TextShaper {
         self.registered_fonts.as_ref().map(Arc::clone)
     }
 
+    /// 查询声明样式首可用字体的下划线粗细（逻辑像素；缺失或无效时返回 `0.0`）。
+    ///
+    /// 供祖先 `text-decoration-thickness: from-font` 传播规格在声明元素自身字体上下文中解析，
+    /// 不随后代字体族或字号漂移；复用 `shaped` 缓存，单字探针近似零开销。
+    pub(crate) fn font_underline_thickness(&mut self, style: TextStyle) -> f32 {
+        let probe_style = TextStyle {
+            line_height: 1.2,
+            align: TextAlign::Start,
+            decoration: TextDecoration::None,
+            letter_spacing: StyleLetterSpacing::from_fixed(0),
+            word_break: WordBreak::Normal,
+            text_wrap: TextWrapMode::NoWrap,
+            overflow_wrap: OverflowWrap::Normal,
+            text_overflow: TextOverflow::Clip,
+            line_clamp: None,
+            ..style
+        };
+        let width = (style.size * 4.0).max(64.0);
+        let shaped = self.shape("x", width, probe_style);
+        line_geometry(shaped.layout(), Point::ZERO)
+            .first()
+            .map_or(0.0, |line| line.underline_thickness)
+    }
+
     fn from_fonts(
         fonts: FontContext,
         family: Option<Vec<FontFamilyName<'static>>>,

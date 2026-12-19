@@ -8655,11 +8655,14 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
                 background-color: #ffffff;
                 color: #000000;
             }
+            .caret-muted-ph::placeholder {
+                color: #ff0000;
+            }
         }
         view! {
-            <view style="width: 520px; height: 340px; background-color: #ffffff; display: flex; flex-direction: column; gap: 14px; padding: 12px">
+            <view style="width: 560px; height: 420px; background-color: #ffffff; display: flex; flex-direction: column; gap: 12px; padding: 12px">
                 <view
-                    style="position: relative; display: flex; flex-direction: row; gap: 20px; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                    style="position: relative; display: flex; flex-direction: row; gap: 18px; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px"
                 >
                     <text aria:label="PropHit" style="font-size: 20px; color: #000000">"AAAA"</text>
                     <text aria:label="PropStop" style="font-size: 20px; color: #000000; text-decoration-line: none">"BBBB"</text>
@@ -8667,29 +8670,54 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
                         <text aria:label="PropAbs" style="font-size: 20px; color: #000000">"CCCC"</text>
                     </view>
                 </view>
-                <view style="display: flex; flex-direction: row; gap: 12px">
+                <view style="display: flex; flex-direction: row; gap: 18px">
+                    <view style="visibility: hidden; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px">
+                        <text aria:label="VisChild" style="visibility: visible; font-size: 20px; color: #000000">"VVVV"</text>
+                    </view>
+                    <view style="display: flow-root; width: 140px; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px">
+                        <view style="float: left; width: 100px">
+                            <text aria:label="BlockFloatNoLine" style="font-size: 20px; color: #000000">"FFFF"</text>
+                        </view>
+                    </view>
+                    <view style="display: flex; width: 140px; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px">
+                        <view style="float: left; width: 100px">
+                            <text aria:label="FlexFloatHasLine" style="font-size: 20px; color: #000000">"LLLL"</text>
+                        </view>
+                    </view>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 10px">
                     <text-input
                         aria:label="SelNoneKeep"
                         class="sel-keep-none"
                         value="AAAA"
-                        style="width: 140px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                        style="width: 120px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
                     />
                     <text-input
                         aria:label="SelShortKeep"
                         class="sel-keep-short"
                         value="AAAA"
-                        style="width: 140px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-style: wavy; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                        style="width: 120px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-style: wavy; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
                     />
                     <text-input
                         aria:label="SelAddOver"
                         class="sel-add-over"
                         value="AAAA"
-                        style="width: 140px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                        style="width: 120px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
                     />
+                    <view style="color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px">
+                        <text-input
+                            aria:label="ParentOnlySel"
+                            class="sel-add-over"
+                            value="AAAA"
+                            style="width: 120px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000"
+                        />
+                    </view>
                 </view>
                 <text-input
                     aria:label="CaretCurrentColor"
+                    class="caret-muted-ph"
                     value=""
+                    placeholder="P"
                     style="width: 140px; height: 36px; border: none; padding: 4px; font-size: 18px; background-color: #ffffff; color: #00ff00"
                 />
             </view>
@@ -8703,10 +8731,12 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     let sn_id = pre.find_label("SelNoneKeep").unwrap().id();
     let ss_id = pre.find_label("SelShortKeep").unwrap().id();
     let so_id = pre.find_label("SelAddOver").unwrap().id();
+    let ao_id = pre.find_label("ParentOnlySel").unwrap().id();
     let cc_id = pre.find_label("CaretCurrentColor").unwrap().id();
     app.select_all_node(sn_id).expect("sel none");
     app.select_all_node(ss_id).expect("sel short");
     app.select_all_node(so_id).expect("sel over");
+    app.select_all_node(ao_id).expect("sel parent only");
     app.focus_node(cc_id).expect("focus caret");
     let snap = app.presentation().expect("snap");
 
@@ -8714,13 +8744,13 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     let mut cache = SceneCache::with_text_assets(assets).expect("cache");
     let sc = Scene::build_cached(
         &snap,
-        Viewport::new(520.0, 340.0, 1.0).expect("vp"),
+        Viewport::new(560.0, 420.0, 1.0).expect("vp"),
         &test_env(),
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("scene");
-    let px = render(&context, &sc, format, 520, 340);
+    let px = render(&context, &sc, format, 560, 420);
 
     let count_red = |r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
         let mut n = 0_u32;
@@ -8747,18 +8777,16 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         n
     };
 
-    // 1. 祖先红色下划线穿过 PropHit（子元素黑色文本不受影响），并在 PropStop 与绝对定位 PropAbs 处停止。
-    let hit_el = sc.node(snap.find_label("PropHit").unwrap().id()).unwrap();
-    let hit_base = hit_el.text()[0].baseline();
-    assert!(
-        count_red(
-            hit_el.rect(),
-            (hit_base + 4.0) as u32,
-            (hit_base + 9.0) as u32
-        ) >= 40,
-        "ancestor red underline must paint under child text"
-    );
-    for label in ["PropStop", "PropAbs"] {
+    // 1. 祖先红色下划线穿过 PropHit、VisChild 与 FlexFloatHasLine，在 PropStop、PropAbs 与块级 BlockFloatNoLine 处停止。
+    for label in ["PropHit", "VisChild", "FlexFloatHasLine"] {
+        let el = sc.node(snap.find_label(label).unwrap().id()).unwrap();
+        let base = el.text()[0].baseline();
+        assert!(
+            count_red(el.rect(), (base + 4.0) as u32, (base + 9.0) as u32) >= 40,
+            "{label} must paint ancestor red underline"
+        );
+    }
+    for label in ["PropStop", "PropAbs", "BlockFloatNoLine"] {
         let el = sc.node(snap.find_label(label).unwrap().id()).unwrap();
         let base = el.text()[0].baseline();
         assert_eq!(
@@ -8778,43 +8806,87 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         );
     }
 
-    // 3. `::selection { text-decoration-line: overline; text-decoration-color: #00ff00 }` 保留基线红色下划线并叠加绿色上划线。
-    let so_el = sc.node(so_id).unwrap();
-    let so_base = so_el.text()[0].baseline();
-    assert!(
-        count_red(so_el.rect(), (so_base + 4.0) as u32, (so_base + 9.0) as u32) >= 30,
-        "selection overline must keep base red underline intact"
-    );
-    assert!(
-        count_green(
-            so_el.rect(),
-            (so_base - 19.0).max(0.0) as u32,
-            (so_base - 12.0).max(0.0) as u32
-        ) >= 30,
-        "selection overline must paint green overline above baseline"
-    );
+    // 3. `::selection { text-decoration-line: overline; text-decoration-color: rgb(0, 255, 0) }` 对自身装饰与纯祖先传播装饰
+    //    均保留基线红色下划线并叠加绿色上划线。
+    for id in [so_id, ao_id] {
+        let el = sc.node(id).unwrap();
+        let base = el.text()[0].baseline();
+        assert!(
+            count_red(el.rect(), (base + 4.0) as u32, (base + 9.0) as u32) >= 30,
+            "selection overline must keep base/propagated red underline intact"
+        );
+        assert!(
+            count_green(
+                el.rect(),
+                (base - 19.0).max(0.0) as u32,
+                (base - 12.0).max(0.0) as u32
+            ) >= 30,
+            "selection overline must paint green overline above baseline"
+        );
+    }
 
-    // 4. `caret-color: auto` 在元素显式声明 `color: #00ff00` 时绘制绿色光标。
+    // 4. `caret-color: auto` 在元素显式声明 `color: rgb(0, 255, 0)` 且存在红色 `::placeholder` 时仍绘制绿色光标。
     let cc_el = sc.node(cc_id).unwrap();
     let cc_r = cc_el.rect();
     assert!(
         count_green(cc_r, cc_r.y as u32, cc_r.bottom() as u32) >= 8,
-        "caret-color: auto must follow explicit color: #00ff00"
+        "caret-color: auto must follow explicit green input color rather than red placeholder"
     );
 
     // 5. 预算耗尽公开 CSS 回归：4 个 128×128 瓦片填充器耗尽 `MAX_FRAME_BG_TILES` 后，
-    //    `2×2` 超扁硬边径向渐变节点仍正常渲染且像素保持红蓝均值混合（不触发 LUT 错位）。
+    //    超扁偏心硬边径向渐变与单瓦片多叶 `BuiltGradient::Layered`（`RadialCore`，`cost_per_tile == 2`）
+    //    均受剩余预算约束退化为均匀均色单矩形；独立满预算正对照确认后者确实命中 `RadialCore`（中心红核、四角纯蓝）。
+    #[component]
+    fn FreshLayeredRadialControl() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 100px; height: 100px; background-color: #ffffff">
+                <view
+                    aria:label="FreshLayered"
+                    style="width: 80px; height: 80px; background-image: radial-gradient(circle closest-side at 50% 50%, #ff0000 50%, #0000ff 50.0001%); background-repeat: no-repeat"
+                />
+            </view>
+        }
+    }
+    let mut ctrl_app = Runtime::new();
+    ctrl_app
+        .mount(|| view! { <FreshLayeredRadialControl /> })
+        .expect("mount fresh layered control");
+    let ctrl_snap = ctrl_app.presentation().expect("ctrl snap");
+    let ctrl_sc = Scene::build_cached(
+        &ctrl_snap,
+        Viewport::new(100.0, 100.0, 1.0).expect("vp"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut SceneCache::new(),
+    )
+    .expect("ctrl sc");
+    let ctrl_px = render(&context, &ctrl_sc, format, 100, 100);
+    let cr = ctrl_sc
+        .node(ctrl_snap.find_label("FreshLayered").unwrap().id())
+        .unwrap()
+        .rect();
+    let ctrl_center = ctrl_px.at(cr.x as u32 + 40, cr.y as u32 + 40);
+    let ctrl_corner = ctrl_px.at(cr.x as u32 + 70, cr.y as u32 + 70);
+    assert!(
+        ctrl_center[2] > 200 && ctrl_center[0] < 50 && ctrl_corner[0] > 200 && ctrl_corner[2] < 50,
+        "fresh budget control must render distinct red RadialCore center and blue outer corner: center={ctrl_center:?} corner={ctrl_corner:?}"
+    );
+
     #[component]
     fn BudgetExhaustionRadialScene() -> MountResult<MountPlan> {
         view! {
-            <view style="width: 300px; height: 300px; background-color: #ffffff; display: flex; flex-wrap: wrap">
+            <view style="width: 300px; height: 420px; background-color: #ffffff; display: flex; flex-wrap: wrap">
                 <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
                 <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
                 <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
                 <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
                 <view
                     aria:label="ExhaustedRadial"
-                    style="width: 2px; height: 2px; background-image: radial-gradient(ellipse 16777216px 1px, #ff0000 0%, #ff0000 50%, #0000ff 50%, #0000ff 100%)"
+                    style="width: 60px; height: 20px; background-image: radial-gradient(ellipse 16777216px 20px at 16777216px 10px, #ff0000 0%, #ff0000 10%, #0000ff 10%, #0000ff 100%)"
+                />
+                <view
+                    aria:label="ExhaustedLayered"
+                    style="width: 80px; height: 80px; background-image: radial-gradient(circle closest-side at 50% 50%, #ff0000 50%, #0000ff 50.0001%); background-repeat: no-repeat"
                 />
             </view>
         }
@@ -8826,20 +8898,43 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     let b_snap = b_app.presentation().expect("b snap");
     let b_sc = Scene::build_cached(
         &b_snap,
-        Viewport::new(300.0, 300.0, 1.0).expect("vp"),
+        Viewport::new(300.0, 420.0, 1.0).expect("vp"),
         &test_env(),
         &InteractionPaths::default(),
         &mut SceneCache::new(),
     )
     .expect("b sc");
-    let b_px = render(&context, &b_sc, format, 300, 300);
+    let b_px = render(&context, &b_sc, format, 300, 420);
     let er = b_sc
         .node(b_snap.find_label("ExhaustedRadial").unwrap().id())
         .unwrap()
         .rect();
-    let center_p = b_px.at(er.x as u32, er.y as u32);
+    let rad_left = b_px.at(er.x as u32 + 5, er.y as u32 + 10);
+    let rad_right = b_px.at(er.x as u32 + 50, er.y as u32 + 10);
+    for ch in 0..3 {
+        assert!(
+            rad_left[ch].abs_diff(rad_right[ch]) <= 2,
+            "budget-exhausted ultra-flat radial must degrade to uniform solid average: left={rad_left:?} right={rad_right:?}"
+        );
+    }
     assert!(
-        center_p[2] > 80 && center_p[0] > 80,
-        "budget-exhausted 2x2 ultra-flat radial must degrade to safe red/blue solid average, got {center_p:?}"
+        rad_left[0] > 180 && rad_left[2] < 80,
+        "budget-exhausted 10%-red/90%-blue radial average must be strongly blue-dominant, got {rad_left:?}"
+    );
+    let el = b_sc
+        .node(b_snap.find_label("ExhaustedLayered").unwrap().id())
+        .unwrap()
+        .rect();
+    let exh_center = b_px.at(el.x as u32 + 40, el.y as u32 + 40);
+    let exh_corner = b_px.at(el.x as u32 + 70, el.y as u32 + 70);
+    for ch in 0..3 {
+        assert!(
+            exh_center[ch].abs_diff(exh_corner[ch]) <= 2,
+            "budget-exhausted single-tile Layered RadialCore must collapse to uniform solid average: center={exh_center:?} corner={exh_corner:?}"
+        );
+    }
+    assert!(
+        exh_center[0] > 150 && exh_center[2] > 20 && exh_center[2] < 100,
+        "collapsed 20%-red/80%-blue Layered RadialCore average must be uniform blue-purple (no red center bypass), got {exh_center:?}"
     );
 }

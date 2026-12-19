@@ -4809,6 +4809,10 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
         PaintScale::IDENTITY,
         64,
     );
+    assert!(
+        !deep_rings.is_empty(),
+        "deep_rings must emit at least one ring"
+    );
     assert!(deep_rings.iter().all(|r| match &r.paint {
         OverlayPaint::Solid(_) => true,
         OverlayPaint::Gradient(g, xf) => is_radial_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
@@ -4937,6 +4941,10 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
         PaintScale::IDENTITY,
         1,
     );
+    assert!(
+        !far_leaves.is_empty(),
+        "far_leaves must emit at least one leaf"
+    );
     assert!(far_leaves.iter().all(|l| match &l.paint {
         LeafPaint::Solid(_) => true,
         LeafPaint::Gradient(g, xf) => is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
@@ -4956,13 +4964,33 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
         PaintScale::IDENTITY,
         6,
     );
+    assert!(
+        !wedge_leaves.is_empty(),
+        "wedge_leaves must emit at least one wedge"
+    );
     assert!(wedge_leaves.iter().all(|l| match &l.paint {
         LeafPaint::Solid(_) => true,
-        LeafPaint::Gradient(g, _) => is_linear_stops_lut_safe(
-            &g.stops,
-            g.interpolation_cs,
-            10_000.0 * 2.0 * std::f64::consts::PI / 6.0,
-        ),
+        LeafPaint::Gradient(g, xf) => match g.kind {
+            vello_gpu::peniko::GradientKind::Linear(_) => {
+                is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY)
+            }
+            vello_gpu::peniko::GradientKind::Sweep(s) => {
+                let b = l.bbox;
+                let max_r = [
+                    (b.x0 - 10_000.0).hypot(b.y0 - 10_000.0),
+                    (b.x1 - 10_000.0).hypot(b.y0 - 10_000.0),
+                    (b.x0 - 10_000.0).hypot(b.y1 - 10_000.0),
+                    (b.x1 - 10_000.0).hypot(b.y1 - 10_000.0),
+                ]
+                .into_iter()
+                .fold(0.0_f64, f64::max);
+                let arc_phys = max_r * f64::from((s.end_angle - s.start_angle).abs());
+                is_linear_stops_lut_safe(&g.stops, g.interpolation_cs, arc_phys)
+            }
+            vello_gpu::peniko::GradientKind::Radial(_) => {
+                is_radial_grad_lut_safe(g, *xf, PaintScale::IDENTITY)
+            }
+        },
     }));
 
     let off_conic = KurboRect::new(10_000.0, 0.0, 20_000.0, 2_000.0);
@@ -4977,6 +5005,10 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
         HueDirection::Shorter,
         PaintScale::IDENTITY,
         1,
+    );
+    assert!(
+        !non_rep_conic.is_empty(),
+        "non_rep_conic must emit at least one leaf"
     );
     assert!(non_rep_conic.iter().all(|l| match &l.paint {
         LeafPaint::Solid(_) => true,
@@ -5021,10 +5053,107 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
         PaintScale::IDENTITY,
         1,
     );
+    assert!(
+        !rep_conic_leaves.is_empty(),
+        "rep_conic_leaves must emit at least one leaf"
+    );
     assert!(rep_conic_leaves.iter().all(|l| match &l.paint {
         LeafPaint::Solid(_) => true,
         LeafPaint::Gradient(g, xf) => is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
     }));
+
+    // 6. 单瓦片多叶渐变计划在帧预算耗尽（`tile_budget == 0` -> `limit == 1`）时必须触发均色回退，
+    //    不允许 `cost_per_tile > 1` 绕过剩余预算，同时保留单叶计划（`cost_per_tile == 1`）的最低 1 瓦片配额。
+    let mut target_scene = vello_gpu::Scene::new(128, 128);
+    let one_tile = KurboRect::new(0.0, 0.0, 100.0, 100.0);
+    let no_rep = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
+    let solid_avg = vello_gpu::peniko::color::AlphaColor::<vello_gpu::peniko::color::Srgb>::new([
+        0.5, 0.0, 0.5, 1.0,
+    ]);
+    let mut budget_zero = 0_usize;
+    assert!(
+        super::super::gradient::prepare_2d_tiles(
+            &mut target_scene,
+            || solid_avg,
+            one_tile,
+            one_tile,
+            no_rep,
+            one_tile,
+            100.0,
+            100.0,
+            false,
+            false,
+            PaintScale::IDENTITY,
+            Affine::IDENTITY,
+            17,
+            &mut budget_zero,
+        )
+        .is_none(),
+        "single-tile 17-leaf fan must fall back to solid average when tile_budget == 0"
+    );
+    let mut budget_zero_layered = 0_usize;
+    assert!(
+        super::super::gradient::prepare_2d_tiles(
+            &mut target_scene,
+            || solid_avg,
+            one_tile,
+            one_tile,
+            no_rep,
+            one_tile,
+            100.0,
+            100.0,
+            false,
+            false,
+            PaintScale::IDENTITY,
+            Affine::IDENTITY,
+            2,
+            &mut budget_zero_layered,
+        )
+        .is_none(),
+        "single-tile 2-leaf layered overlay must fall back to solid average when tile_budget == 0"
+    );
+    let mut budget_zero_unit = 0_usize;
+    assert!(
+        super::super::gradient::prepare_2d_tiles(
+            &mut target_scene,
+            || solid_avg,
+            one_tile,
+            one_tile,
+            no_rep,
+            one_tile,
+            100.0,
+            100.0,
+            false,
+            false,
+            PaintScale::IDENTITY,
+            Affine::IDENTITY,
+            1,
+            &mut budget_zero_unit,
+        )
+        .is_some(),
+        "single-tile cost-1 plan must still keep 1-tile floor when tile_budget == 0"
+    );
+    let mut budget_ample = 64_usize;
+    assert!(
+        super::super::gradient::prepare_2d_tiles(
+            &mut target_scene,
+            || solid_avg,
+            one_tile,
+            one_tile,
+            no_rep,
+            one_tile,
+            100.0,
+            100.0,
+            false,
+            false,
+            PaintScale::IDENTITY,
+            Affine::IDENTITY,
+            17,
+            &mut budget_ample,
+        )
+        .is_some(),
+        "single-tile 17-leaf fan must be admitted when remaining tile_budget >= 17"
+    );
 
     // 5. 居中重复圆锥 >64 周期（100 周期，单周期 3.6°）且单周期 LUT 不安全时必须路由到
     //    `AdaptivePlan::RepeatingConic`，绝不进入 `RepeatingConicSweepFan`。

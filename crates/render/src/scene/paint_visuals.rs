@@ -218,7 +218,7 @@ pub(crate) struct PaintVisuals {
     pub(crate) text_decoration_thickness: TextDecorationThicknessVal,
     /// 下划线垂直偏移量（`Auto` 按字号 10% 计算）。
     pub(crate) text_underline_offset: LengthPercentageOrAuto,
-    /// 显式 `caret-color`（`Inherit` 沿用 `palette.caret`，`CurrentColor` / `Expr` 动态跟随文本前景色）。
+    /// 显式 `caret-color`（`Inherit` 表示 `auto`，跟随输入框有效文本色并回退 `palette.caret`；`CurrentColor` / `Expr` 动态跟随文本前景色）。
     pub(crate) caret_color: DynamicColorOverride,
     /// 显式 `accent-color`（`Inherit` 沿用 `palette.accent`，`CurrentColor` / `Expr` 动态跟随文本前景色）。
     pub(crate) accent_color: DynamicColorOverride,

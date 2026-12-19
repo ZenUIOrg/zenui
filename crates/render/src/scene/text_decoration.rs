@@ -2,8 +2,8 @@
 //!
 //! 职责：
 //! - 遵循 CSS Text Decoration 3：文本装饰属性不进入 `ComputedStyle` 继承链，而在场景发射期沿流内后代传播，
-//!   并在后代显式声明 `text-decoration-line: none` / `no-underline` 或脱离文档流（`absolute`/`fixed`/overlay）时停止；
-//! - 颜色在声明祖先的上下文求值（保留祖先前景色、`disabled`/`pressed` 与 `currentColor` 表达式），不随后代 `color` 漂移；
+//!   并在后代显式声明 `text-decoration-line: none` / `no-underline` 或脱离文档流（`absolute`/`fixed`/块级容器内的 `float`/overlay）时停止；
+//! - 颜色与字体相对度量（`auto` 偏移与 `from-font` 粗细）均在声明祖先的上下文求值，不随后代 `color`、字号或字体族漂移；
 //! - `SelectionDecorationPlan` 单源统一 `paint_bounds`、预整形外扩与 `paint` 扣减/重绘，确保 `::selection { text-decoration-line: none }`
 //!   不抑制基线装饰，且 `::selection { text-decoration-line: overline }` 仅替换同名装饰线而不抹除基线 `underline`。
 
@@ -16,7 +16,7 @@ use zenui_style::cascade::{
 
 use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Point, Rect};
-use crate::text::{CharRange, ShapedText, line_geometry};
+use crate::text::{CharRange, ShapedText, TextShaper, line_geometry};
 
 use super::paint_record::{DecorationKind, TextRun};
 use super::paint_visuals::{DynamicColorOverride, PaintVisuals};
@@ -62,9 +62,12 @@ pub(crate) struct PropagatedDecorationSpec {
     pub(crate) flags: TextDecorationLineFlags,
     pub(crate) color: PropagatedDecorationColor,
     pub(crate) style: TextDecorationStyleVal,
-    pub(crate) thickness: TextDecorationThicknessVal,
-    pub(crate) underline_offset: LengthPercentageOrAuto,
-    pub(crate) declaring_font_size: f32,
+    /// 在声明祖先自身字体与字号上下文中已解析的装饰线粗细（逻辑像素，恒为有限正值）。
+    pub(crate) thickness_px: f32,
+    /// 在声明祖先自身字号上下文中已解析的下划线偏移（逻辑像素）。
+    pub(crate) underline_offset_px: f32,
+    /// 声明祖先是否显式指定了非 `auto` 的粗细（用于预整形保守外扩）。
+    pub(crate) explicit_thickness: bool,
 }
 
 /// 已按后代文本行几何物化的单个祖先文本装饰绘制项。
@@ -205,17 +208,38 @@ pub(crate) fn resolve_selection_decoration_plan(
     }
 }
 
-/// 从可见声明元素构造供其流内后代继承绘制的装饰规格；无活跃装饰线时返回 `None`。
+/// 从声明元素构造供其流内后代继承绘制的装饰规格（不受祖先自身 `visibility: hidden` 阻断，
+/// 让 `visibility: visible` 后代仍接收祖先装饰）；无活跃装饰线或粗细为 0 时返回 `None`。
 pub(super) fn spec_for_element(
     resolved: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     disabled: bool,
     button_pressed: bool,
+    shaper: &mut TextShaper,
 ) -> Option<PropagatedDecorationSpec> {
     let flags = effective_decoration_flags(resolved.text_decoration(), visuals, None);
     if flags == TextDecorationLineFlags::NONE {
         return None;
     }
+    let declaring_font_size = resolved.font_size();
+    let thickness_spec = visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
+        v.text_decoration_thickness
+    });
+    let font_ul = if matches!(thickness_spec, TextDecorationThicknessVal::FromFont) {
+        shaper.font_underline_thickness(resolved.text)
+    } else {
+        0.0
+    };
+    let thickness_px = resolve_decoration_thickness(thickness_spec, declaring_font_size, font_ul);
+    if !thickness_px.is_finite() || thickness_px <= 0.0 {
+        return None;
+    }
+    let underline_offset_spec =
+        visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset);
+    let underline_offset_px = match underline_offset_spec {
+        LengthPercentageOrAuto::Auto => (declaring_font_size * 0.1).max(1.0),
+        LengthPercentageOrAuto::Value(lp) => lp.resolve_px(declaring_font_size),
+    };
     let override_color = visuals.map_or(DynamicColorOverride::Inherit, |v| {
         v.text_decoration_color.clone()
     });
@@ -228,11 +252,9 @@ pub(super) fn spec_for_element(
             override_color,
         },
         style: visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style),
-        thickness: visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
-            v.text_decoration_thickness
-        }),
-        underline_offset: visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset),
-        declaring_font_size: resolved.font_size(),
+        thickness_px,
+        underline_offset_px,
+        explicit_thickness: !matches!(thickness_spec, TextDecorationThicknessVal::Auto),
     })
 }
 
@@ -252,19 +274,12 @@ pub(super) fn materialize_propagated_decorations(
     }
     let mut out = Vec::with_capacity(specs.len() * lines.len());
     for spec in specs {
-        let underline_offset = match spec.underline_offset {
-            LengthPercentageOrAuto::Auto => (style_font_size * 0.1).max(1.0),
-            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(spec.declaring_font_size),
-        };
+        let thickness = spec.thickness_px;
+        if !thickness.is_finite() || thickness <= 0.0 {
+            continue;
+        }
+        let underline_offset = spec.underline_offset_px;
         for line in &lines {
-            let thickness = resolve_decoration_thickness(
-                spec.thickness,
-                spec.declaring_font_size,
-                line.underline_thickness,
-            );
-            if !thickness.is_finite() || thickness <= 0.0 {
-                continue;
-            }
             let width = line.right - line.left;
             if spec.flags.contains(TextDecorationLineFlags::UNDERLINE) {
                 out.push(PropagatedDecorationDraw {
@@ -323,28 +338,16 @@ pub(super) fn include_propagated_overflow_pads(
     include: &mut impl FnMut(Rect),
 ) {
     for spec in specs {
-        let fs = spec.declaring_font_size;
-        let t_px = match spec.thickness {
-            TextDecorationThicknessVal::Auto => (fs * 0.08).max(1.0),
-            TextDecorationThicknessVal::FromFont => (fs * 0.20).max(1.0),
-            TextDecorationThicknessVal::Value(lp) => lp.resolve_px(fs).max(0.0),
-        };
+        let t_px = spec.thickness_px;
         if !t_px.is_finite() || t_px <= 0.0 {
             continue;
         }
         let style_pad = match spec.style {
             TextDecorationStyleVal::Double | TextDecorationStyleVal::Wavy => t_px * 3.0,
-            _ => match spec.thickness {
-                TextDecorationThicknessVal::Auto => 0.0,
-                TextDecorationThicknessVal::FromFont | TextDecorationThicknessVal::Value(_) => {
-                    t_px * 3.0
-                }
-            },
+            _ if spec.explicit_thickness => t_px * 3.0,
+            _ => t_px,
         };
-        let dec_pad_y = match spec.underline_offset {
-            LengthPercentageOrAuto::Auto => 0.0,
-            LengthPercentageOrAuto::Value(lp) => lp.resolve_px(fs).abs(),
-        } + style_pad;
+        let dec_pad_y = spec.underline_offset_px.abs() + style_pad;
         if dec_pad_y > 0.0 {
             include(Rect::new(
                 rect.x - dec_pad_y,
