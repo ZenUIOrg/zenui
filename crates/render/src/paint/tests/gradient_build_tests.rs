@@ -887,7 +887,7 @@ fn r8_physical_nyquist_no_span_cutoff_scale_plumbing_polar_non_starvation_and_co
         "hint_1pct_oklch_longer",
     );
 
-    // 4. Adversarial conic dead-iteration DoS (Neon #2's exact 33M px, at 100% 49.99%, 1000 stops, 0.0002%):
+    // 4. Adversarial conic dead-iteration DoS (33M px, at 100% 49.99%, 1000 stops, 0.0002%):
     //    must complete almost instantaneously (< 50ms) and return valid bounded BuiltGradient.
     let mut adv_stops = Vec::with_capacity(1000);
     adv_stops.push(solid_stop([255, 0, 0, 255], 0.0));
@@ -1183,7 +1183,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         "thin ellipse minor-axis average at u=0.5 expected ~75% red / 25% blue, got {mid_c:?}"
     );
 
-    // 4. Cluster D.2: 4.1 Ultra Fast #2 #3 `repeating-conic-gradient(from 0deg at 50% 0%, red 0deg, blue 0.72deg)`
+    // 4. `repeating-conic-gradient(from 0deg at 50% 0%, red 0deg, blue 0.72deg)`
     //    on 100x0.1 must stay Gradient (NOT collapse by harmonic-mean period!).
     let uf2_conic = build_conic(
         true,
@@ -1247,7 +1247,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
     assert_eq!(r420_g.stops.first().unwrap().offset, 0.0);
     assert_eq!(r420_g.stops.last().unwrap().offset, 1.0);
 
-    // 6. Cluster D.4 (Neon #1 #2): `repeating-conic-gradient(from 0deg at 0% 50.1%, red 0deg, blue 90deg)`
+    // 6. `repeating-conic-gradient(from 0deg at 0% 50.1%, red 0deg, blue 90deg)`
     //    on 1000x0.1 stays pure blue across u in [0.19, 1.0] (NO 1e-7 sawtooth wrap to red!).
     let neon1_conic = build_conic(
         true,
@@ -1280,7 +1280,7 @@ fn r10_rescaled_large_transforms_lut_trailing_pad_minor_avg_local_nyquist_and_un
         );
     }
 
-    // 7. Cluster D.4 (4.1 Ultra Fast #1 #1): `circle 3px at -28193828px 50%` with lime|blue hard stop at 28203328px
+    // 7. `circle 3px at -28193828px 50%` with lime|blue hard stop at 28203328px
     //    on 19000x0.4 repeat-y preserves sharp lime->blue hard stop at u = 0.5!
     let uf1_rad = build_radial(
         false,
@@ -2259,7 +2259,7 @@ fn r12_unconditional_lut_pad_visible_clip_offcenter_conic_tiny_conic_and_far_rad
         "anisotropic scale(100000, 1) center-corner tiny conic must route to AdaptivePlan::RepeatingConic"
     );
 
-    // 4. Item 6A: Far-center radial tangent linear lowering (Ultra Fast #1 8px + Step 5 #1 sibling 0.6px/3px + repeating 2px).
+    // 4. Far-center radial tangent linear lowering (8px + 0.6px/3px + repeating 2px).
     let uf1_rad = build_radial(
         false,
         RadialShape::Circle,
@@ -2619,7 +2619,7 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
         );
     }
 
-    // 4. Cluster 4.1 (Neon #1 NB): conic-gradient(red 0deg, blue 0deg, green 0.01deg) drops out-of-domain red.
+    // 4. `conic-gradient(red 0deg, blue 0deg, green 0.01deg)` drops out-of-domain red.
     let conic_0deg = build_conic(
         false,
         FixedDeg::ZERO,
@@ -2649,7 +2649,7 @@ fn r13_tile_repeat_lut_conic_45_far_radial_adaptive_and_leading_overlay() {
         "conic-gradient(red 0deg, blue 0deg, green 0.01deg) must start at blue (no out-of-domain red), got {first_c:?}"
     );
 
-    // 5. Cluster 4.2 (Step 5 #2 #1 radial & Step 5 #1 #2 conic): lut[0] leading overlays.
+    // 5. Radial and conic `lut[0]` leading overlays.
     let rad_1px = build_radial(
         false,
         RadialShape::Circle,
@@ -3149,7 +3149,7 @@ fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
 
-    // U1a. Step 5 #1 #1: 2M px multi-tile linear gradient with 0..100px..100% routes to LinearBands.
+    // U1a. 2M px multi-tile linear gradient with 0..100px..100% routes to LinearBands.
     let huge_2m = build_linear(
         false,
         LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
@@ -3176,7 +3176,7 @@ fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
         "2M px multi-tile linear gradient must route to LinearBands (Horizontal)"
     );
 
-    // U1b. Step 5 #2 #1: 256px tile with 0..0.25px ramp disables tile_repeat_gradient (no <= 256px bypass!),
+    // U1b. 256px tile with 0..0.25px ramp disables tile_repeat_gradient (no <= 256px bypass!),
     //      and 0..0.25px..256px routes to LinearBands.
     let sub256_clamped = build_linear(
         false,
@@ -3453,7 +3453,7 @@ fn c19_linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
         BuiltGradient::AdaptiveSubdiv(AdaptivePlan::NonRepeatingConic)
     ));
 
-    // U4: Neon #1 #3 far elliptical wings (rc/dr = 22,223 > 1e4, 0.45px at center, > 4px at top corners)
+    // U4: Far elliptical wings (rc/dr = 22,223 > 1e4, 0.45px at center, > 4px at top corners)
     //     must route to FarRadial, NOT fold to Solid!
     let far_wings = build_radial(
         true,
@@ -4260,4 +4260,180 @@ fn c22_subpixel_anisotropic_radial_ring_collapse_and_conic_seam_sliver() {
             );
         }
     }
+}
+
+#[test]
+fn c23_flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
+    use super::super::gradient_avg::average_radial_tile_2d;
+    use super::super::gradient_bands::average_color_stops;
+    use super::super::gradient_overlay::OverlayPaint;
+    use super::super::gradient_radial::{
+        MAX_RADIAL_RING_BATCHES, RadialRingLeaf, cap_radial_ring_batches,
+        collect_radial_ring_leaves,
+    };
+    use super::super::gradient_stops::resolve_author_entries;
+    use super::super::gradient_subdiv::conic_seam_half_bounds;
+    use vello_gpu::color::DynamicColor;
+    use vello_gpu::peniko::{ColorStop, ColorStops};
+
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+
+    // 1. 扁平椭圆重复径向（200x10px, ellipse 200000px 0.5px, span=0.05 -> k_count=201 <= 256,
+    //    minor_span=5.0 >= 4.0）：必须直接折叠为 1 个 `Solid` 环带，避免 114 层串行 `Compose::Plus`。
+    let flat_vis = KurboRect::new(0.0, 0.0, 200.0, 10.0);
+    let flat_stops = [
+        px_stop([255, 0, 0, 255], 0.0),
+        px_stop([255, 0, 0, 255], 5000.0),
+        px_stop([0, 0, 255, 255], 5000.0),
+        px_stop([0, 0, 255, 255], 10_000.0),
+    ];
+    let flat_entries = resolve_author_entries(&flat_stops, 200_000.0, false, 1.0).expect("flat");
+    let flat_rings = collect_radial_ring_leaves(
+        flat_vis,
+        true,
+        100.0,
+        5.0,
+        200_000.0,
+        0.5,
+        &flat_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        256,
+    );
+    assert_eq!(
+        flat_rings.len(),
+        1,
+        "subpixel flat-ellipse repeating radial must collapse to 1 solid leaf"
+    );
+    let expected_avg = average_radial_tile_2d(
+        &flat_entries,
+        true,
+        flat_vis,
+        100.0,
+        5.0,
+        200_000.0,
+        0.5,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    match &flat_rings[0].paint {
+        OverlayPaint::Solid(c) => {
+            for ch in 0..4 {
+                assert!(
+                    (c.components[ch] - expected_avg.components[ch]).abs() <= 1e-4,
+                    "flat ellipse solid average mismatch at channel {ch}"
+                );
+            }
+        }
+        _ => panic!("expected Solid collapse for subpixel flat ellipse"),
+    }
+
+    // 2. 可分辨短轴条纹（ellipse 200000px 5px, span=0.2 -> 短轴单周期 1.0px >= 0.5px）不得误折叠为纯色。
+    let vis_stops = [
+        px_stop([255, 0, 0, 255], 0.0),
+        px_stop([255, 0, 0, 255], 20_000.0),
+        px_stop([0, 0, 255, 255], 20_000.0),
+        px_stop([0, 0, 255, 255], 40_000.0),
+    ];
+    let vis_entries = resolve_author_entries(&vis_stops, 200_000.0, false, 1.0).expect("vis");
+    let vis_rings = collect_radial_ring_leaves(
+        flat_vis,
+        true,
+        100.0,
+        5.0,
+        200_000.0,
+        5.0,
+        &vis_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        256,
+    );
+    assert!(
+        vis_rings.len() > 1,
+        "resolvable 1px minor-axis stripes must not collapse to a single solid leaf"
+    );
+
+    // 3. 通用 `cap_radial_ring_batches` 预算不变量：80 个密集微环（非重复）合并后批次数 <= MAX_RADIAL_RING_BATCHES，
+    //    同时外侧宏观环带保持原样不被吞并。
+    let mut dense_rings: Vec<RadialRingLeaf> = (0..80)
+        .map(|i| RadialRingLeaf {
+            r_lo: (i as f64) * 0.005,
+            r_hi: ((i + 1) as f64) * 0.005,
+            paint: OverlayPaint::Solid(AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0])),
+        })
+        .collect();
+    dense_rings.push(RadialRingLeaf {
+        r_lo: 0.4,
+        r_hi: 1.0,
+        paint: OverlayPaint::Solid(AlphaColor::<Srgb>::new([0.0, 0.0, 1.0, 1.0])),
+    });
+    let capped = cap_radial_ring_batches(
+        dense_rings,
+        0.5,
+        &flat_entries,
+        false,
+        KurboRect::new(0.0, 0.0, 200.0, 200.0),
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        capped.len() <= MAX_RADIAL_RING_BATCHES,
+        "radial ring batches must stay <= {MAX_RADIAL_RING_BATCHES}, got {}",
+        capped.len()
+    );
+    assert!(
+        capped
+            .iter()
+            .flatten()
+            .any(|r| (r.r_lo - 0.4).abs() < 1e-9 && (r.r_hi - 1.0).abs() < 1e-9),
+        "macroscopic outer ring [0.4, 1.0] must survive dense inner coalescing"
+    );
+
+    // 4. `conic_seam_half_bounds` 在擦过接缝且 `0 <= u_min < u_max <= 1` 时按 `tau_center` 精确区分半侧。
+    assert_eq!(conic_seam_half_bounds(0.01, 0.0, 0.02), (0.02, 1.0));
+    assert_eq!(conic_seam_half_bounds(0.99, 0.98, 1.0), (0.0, 0.98));
+    let (hi_neg, lo_neg) = conic_seam_half_bounds(0.01, -0.05, 0.07);
+    assert!(
+        (hi_neg - 0.07).abs() < 1e-12 && (lo_neg - 0.95).abs() < 1e-12,
+        "expected ~(0.07, 0.95), got ({hi_neg}, {lo_neg})"
+    );
+    let (hi_pos, lo_pos) = conic_seam_half_bounds(0.99, 0.92, 1.04);
+    assert!(
+        (hi_pos - 0.04).abs() < 1e-12 && (lo_pos - 0.92).abs() < 1e-12,
+        "expected ~(0.04, 0.92), got ({hi_pos}, {lo_pos})"
+    );
+
+    // 5. `average_color_stops` 遵循 `(cs, hue)`：`oklch longer hue` 同红端点必须输出彩虹均值而非纯红。
+    let red = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([1.0, 0.0, 0.0, 1.0]));
+    let stops = ColorStops::from(
+        [
+            ColorStop {
+                offset: 0.0,
+                color: red,
+            },
+            ColorStop {
+                offset: 1.0,
+                color: red,
+            },
+        ]
+        .as_slice(),
+    );
+    let rainbow_avg = average_color_stops(&stops, ColorSpaceTag::Oklch, HueDirection::Longer);
+    assert!(
+        rainbow_avg.components[1] > 0.15 && rainbow_avg.components[2] > 0.15,
+        "oklch longer hue same-endpoint average must integrate full hue wheel, got {rainbow_avg:?}"
+    );
 }

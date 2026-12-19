@@ -61,7 +61,9 @@ pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
 pub use style::{PaintTransition, ResolvedStyle, Shadow};
-pub(crate) use style_interp::{effective_decoration_flags, resolve_decoration_thickness};
+pub(crate) use style_interp::{
+    VisualLineIndex, effective_decoration_flags, resolve_decoration_thickness,
+};
 pub use view::{PresentationApply, PresentationView};
 
 pub(crate) use motion::PaintMatrix;

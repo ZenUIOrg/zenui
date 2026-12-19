@@ -1262,10 +1262,16 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
             .ff-sel::selection {
                 text-decoration-line: underline;
                 text-decoration-thickness: from-font;
+                text-underline-offset: 80px;
+            }
+            .auto-sel::selection {
+                text-decoration-line: underline;
+                text-decoration-thickness: auto;
+                text-underline-offset: 80px;
             }
         }
         view! {
-            <view style="width: 400px; height: 320px; display: flex; flex-direction: column; gap: 8px">
+            <view style="width: 400px; height: 420px; display: flex; flex-direction: column; gap: 8px">
                 <text
                     aria:label="DarkCurrentColor"
                     style="font-size: 16px; border: 2px solid currentColor; outline: 2px solid currentColor; box-shadow: 0px 2px 0px currentColor; text-shadow: 0px 2px 0px currentColor; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 50%, #ff0000); background-image: linear-gradient(currentColor, currentColor)"
@@ -1295,7 +1301,13 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
                     aria:label="FromFontSelection"
                     value="AAAA"
                     class="ff-sel"
-                    style="width: 140px; height: 52px; font-size: 36px"
+                    style="width: 140px; height: 52px; flex-grow: 0; font-size: 36px"
+                />
+                <text-input
+                    aria:label="AutoSelection"
+                    value="AAAA"
+                    class="auto-sel"
+                    style="width: 140px; height: 52px; flex-grow: 0; font-size: 36px"
                 />
             </view>
         }
@@ -1304,13 +1316,11 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
     let mut rt = Runtime::new();
     rt.mount(|| view! { <DarkAndFromFontScene /> })
         .expect("mount");
-    let sel_id = rt
-        .presentation()
-        .expect("pre")
-        .find_label("FromFontSelection")
-        .unwrap()
-        .id();
-    rt.select_all_node(sel_id).expect("select all");
+    let pre = rt.presentation().expect("pre");
+    let sel_id = pre.find_label("FromFontSelection").unwrap().id();
+    let auto_sel_id = pre.find_label("AutoSelection").unwrap().id();
+    rt.select_all_node(sel_id).expect("select all ff");
+    rt.select_all_node(auto_sel_id).expect("select all auto");
     let snap = rt.presentation().expect("snap");
 
     // 1. Dark theme foreground `[250, 250, 250, 255]` propagates into border, outline, box-shadow, and text-shadow.
@@ -1320,7 +1330,7 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
     let mut cache = tuffy_cache();
     let scene = Scene::build_cached(
         &snap,
-        vp(400.0, 320.0),
+        vp(400.0, 420.0),
         &dark_env,
         &InteractionPaths::default(),
         &mut cache,
@@ -1339,8 +1349,17 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
         Some(zenui::style::Color::Literal(dark_fg)),
         "dark-theme outline-color: currentColor must use Theme::dark() Foreground"
     );
-    // High-contrast theme foreground syncs identically.
-    let hc_theme = Theme::high_contrast(zenui_render::HighContrastColors {
+    assert_eq!(
+        dark_node
+            .resolved_style()
+            .shadow()
+            .expect("box-shadow")
+            .color(),
+        dark_fg,
+        "dark-theme box-shadow: currentColor must use Theme::dark() Foreground"
+    );
+    // High-contrast theme foreground syncs identically (both Light and Dark appearance, dark & white HC).
+    let hc_dark = Theme::high_contrast(zenui_render::HighContrastColors {
         window: [0, 0, 0, 255],
         window_text: [255, 255, 0, 255],
         button_face: [0, 0, 0, 255],
@@ -1351,8 +1370,8 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
         highlight_text: [0, 0, 0, 255],
         window_frame: [255, 255, 255, 255],
     });
-    let hc_fg = hc_theme.color(ColorToken::Foreground).expect("hc fg");
-    let hc_env = SceneEnv::default().with_theme(hc_theme);
+    let hc_fg = hc_dark.color(ColorToken::Foreground).expect("hc fg");
+    let hc_env = SceneEnv::default().with_theme(hc_dark.clone());
     let hc_scene = Scene::build_cached(
         &snap,
         vp(400.0, 320.0),
@@ -1372,7 +1391,7 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
     );
 
     // 2. `text-decoration-thickness: from-font` on Tuffy at 36px uses Tuffy's real font underline metric
-    //    (strictly different from `auto` `36 * 0.08 = 2.88px`) on base, `::placeholder`, and `::selection`!
+    //    (strictly different from `auto` `36 * 0.08 = 2.88px`) on base and `::placeholder`.
     let auto_id = snap.find_label("AutoThick").unwrap().id();
     let ff_id = snap.find_label("FromFontThick").unwrap().id();
     let ff_ph_id = snap.find_label("FromFontPlaceholder").unwrap().id();
@@ -1402,8 +1421,278 @@ fn c22_dark_theme_current_color_and_from_font_thickness() {
         (ff_ph_h - run_font_ul).abs() < 1e-4,
         "from-font ::placeholder underline must match Tuffy metric ({run_font_ul}), got {ff_ph_h}"
     );
+    // Non-vacuous `::selection { text-decoration-thickness: from-font }` check:
+    // with `text-underline-offset: 80px` (> `font-size: 36px` glyph extent & box height),
+    // `paint_bounds.bottom() - baseline` directly equals `80 + thickness + 1px damage margin`,
+    // so `from-font` matches `run_font_ul` and `auto - from-font` matches `auto_h - run_font_ul`.
+    let ff_sel_node = scene.node(sel_id).unwrap();
+    let auto_sel_node = scene.node(auto_sel_id).unwrap();
+    let ff_overhang = ff_sel_node.paint_bounds().bottom() - ff_sel_node.text()[0].baseline();
+    let auto_overhang = auto_sel_node.paint_bounds().bottom() - auto_sel_node.text()[0].baseline();
+    let expected_diff = auto_h - run_font_ul;
     assert!(
-        (scene.node(sel_id).unwrap().text()[0].underline_thickness() - run_font_ul).abs() < 1e-4,
-        "TextRun on ::selection node must carry exact Tuffy underline_thickness ({run_font_ul})"
+        (ff_overhang - (80.0 + run_font_ul + 1.0)).abs() < 0.05
+            && ((auto_overhang - ff_overhang) - expected_diff).abs() < 0.05,
+        "selection from-font vs auto paint_bounds overhang must match 80+from-font+1 and delta={expected_diff} (auto={auto_overhang}, ff={ff_overhang})"
+    );
+}
+
+#[test]
+fn c23_theme_foreground_appearance_matrix_and_selection_from_font_bounds() {
+    use zenui::style::theme::{Theme, ThemeMode};
+    use zenui::style::token::{ColorToken, TOKENS, TokenId, TokenValue};
+    use zenui_presentation::Appearance;
+
+    #[component]
+    fn MatrixScene() -> MountResult<MountPlan> {
+        css! {
+            .sel-ff::selection {
+                text-decoration-line: underline;
+                text-decoration-thickness: from-font;
+                text-underline-offset: 80px;
+            }
+            .sel-thick::selection {
+                text-decoration-line: underline;
+                text-decoration-thickness: 12px;
+                text-underline-offset: 80px;
+            }
+        }
+        view! {
+            <view style="width: 400px; height: 320px; display: flex; flex-direction: column; gap: 8px">
+                <text
+                    aria:label="RootBorder"
+                    style="width: 140px; height: 24px; border: 2px solid currentColor; outline: 2px solid currentColor; box-shadow: 0 0 0 2px currentColor"
+                >
+                    "Hello"
+                </text>
+                <view
+                    aria:label="DarkSchemeChild"
+                    style="width: 80px; height: 20px; color-scheme: dark; background-color: Canvas; color: CanvasText"
+                />
+                <view
+                    aria:label="LightSchemeChild"
+                    style="width: 80px; height: 20px; color-scheme: light; background-color: Canvas; color: CanvasText"
+                />
+                <text-input
+                    aria:label="SelFromFont"
+                    class="sel-ff"
+                    value="AAAA"
+                    style="width: 160px; height: 48px; flex-grow: 0; font-family: Tuffy; font-size: 36px"
+                />
+                <text-input
+                    aria:label="SelThick12"
+                    class="sel-thick"
+                    value="AAAA"
+                    style="width: 160px; height: 48px; flex-grow: 0; font-family: Tuffy; font-size: 36px"
+                />
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.set_appearance(Appearance::Dark).expect("dark app");
+    rt.mount(|| view! { <MatrixScene /> }).expect("mount");
+    let snap0 = rt.presentation().expect("snap0");
+    let sel_ff_id = snap0.find_label("SelFromFont").unwrap().id();
+    let sel_12_id = snap0.find_label("SelThick12").unwrap().id();
+    rt.select_all_node(sel_ff_id).expect("sel ff");
+    rt.select_all_node(sel_12_id).expect("sel 12");
+    let dark_snap = rt.presentation().expect("dark snap");
+    rt.set_appearance(Appearance::Light).expect("light app");
+    let light_snap = rt.presentation().expect("light snap");
+
+    let root_id = dark_snap.find_label("RootBorder").unwrap().id();
+    let dark_child_id = dark_snap.find_label("DarkSchemeChild").unwrap().id();
+    let light_child_id = dark_snap.find_label("LightSchemeChild").unwrap().id();
+    let mut cache = tuffy_cache();
+
+    // 1. `Appearance::Dark` + High Contrast Dark (`window_text = yellow`):
+    //    `border`, `outline`, `box-shadow` ALL use yellow (NOT white!).
+    let hc_dark = Theme::high_contrast(zenui_render::HighContrastColors {
+        window: [0, 0, 0, 255],
+        window_text: [255, 255, 0, 255],
+        button_face: [0, 0, 0, 255],
+        button_highlight: [255, 255, 255, 255],
+        button_shadow: [128, 128, 128, 255],
+        gray_text: [63, 242, 63, 255],
+        highlight: [26, 235, 255, 255],
+        highlight_text: [0, 0, 0, 255],
+        window_frame: [255, 255, 255, 255],
+    });
+    let sc_hc_dark = Scene::build_cached(
+        &dark_snap,
+        vp(400.0, 320.0),
+        &SceneEnv::default().with_theme(hc_dark),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("hc dark scene");
+    let hc_yellow = zenui::style::Color::Literal([255, 255, 0, 255]);
+    assert_eq!(
+        sc_hc_dark
+            .node(root_id)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        Some(hc_yellow)
+    );
+    assert_eq!(
+        sc_hc_dark
+            .node(root_id)
+            .unwrap()
+            .resolved_style()
+            .outline_color(),
+        Some(hc_yellow)
+    );
+    assert_eq!(
+        sc_hc_dark
+            .node(root_id)
+            .unwrap()
+            .resolved_style()
+            .shadow()
+            .unwrap()
+            .color(),
+        [255, 255, 0, 255]
+    );
+
+    // 2. `Appearance::Dark` + High Contrast White (`window_text = black`):
+    //    ALL `currentColor` consumers stay black (NOT white-on-white!).
+    let hc_white = Theme::high_contrast(zenui_render::HighContrastColors {
+        window: [255, 255, 255, 255],
+        window_text: [0, 0, 0, 255],
+        button_face: [255, 255, 255, 255],
+        button_highlight: [0, 0, 0, 255],
+        button_shadow: [128, 128, 128, 255],
+        gray_text: [96, 96, 96, 255],
+        highlight: [55, 0, 110, 255],
+        highlight_text: [255, 255, 255, 255],
+        window_frame: [0, 0, 0, 255],
+    });
+    let sc_hc_white = Scene::build_cached(
+        &dark_snap,
+        vp(400.0, 320.0),
+        &SceneEnv::default().with_theme(hc_white),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("hc white scene");
+    assert_eq!(
+        sc_hc_white
+            .node(root_id)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        Some(zenui::style::Color::Literal([0, 0, 0, 255]))
+    );
+
+    // 3. `Appearance::Dark` + `Theme::empty()` custom theme (`ThemeMode::Custom`, `Foreground = [10, 200, 30, 255]`):
+    let seed_light = Theme::light();
+    let mut custom_empty = Theme::empty();
+    for descriptor in TOKENS {
+        custom_empty
+            .set(
+                descriptor.id(),
+                seed_light.get(descriptor.id()).expect("light token"),
+            )
+            .expect("seed base token");
+    }
+    custom_empty
+        .set(
+            TokenId::Color(ColorToken::Foreground),
+            TokenValue::Color([10, 200, 30, 255]),
+        )
+        .expect("set fg");
+    assert_eq!(custom_empty.mode(), ThemeMode::Custom);
+    let sc_empty = Scene::build_cached(
+        &dark_snap,
+        vp(400.0, 320.0),
+        &SceneEnv::default().with_theme(custom_empty),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("empty custom scene");
+    assert_eq!(
+        sc_empty
+            .node(root_id)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        Some(zenui::style::Color::Literal([10, 200, 30, 255]))
+    );
+
+    // 4. Custom light theme (`Foreground = [30, 40, 50, 255]`) + child `color-scheme: dark`:
+    //    root uses `[30,40,50,255]`, child switches to dark `Canvas` (`[18,18,18,255]`) & `CanvasText` (white).
+    let mut custom_light = Theme::light();
+    custom_light
+        .set(
+            TokenId::Color(ColorToken::Foreground),
+            TokenValue::Color([30, 40, 50, 255]),
+        )
+        .expect("set light fg");
+    let sc_cl = Scene::build_cached(
+        &light_snap,
+        vp(400.0, 320.0),
+        &SceneEnv::default().with_theme(custom_light),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("custom light scene");
+    assert_eq!(
+        sc_cl.node(root_id).unwrap().resolved_style().border_color(),
+        Some(zenui::style::Color::Literal([30, 40, 50, 255]))
+    );
+    assert_eq!(
+        sc_cl
+            .node(dark_child_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(zenui::style::Color::Literal([18, 18, 18, 255]))
+    );
+    assert_eq!(
+        sc_cl
+            .node(dark_child_id)
+            .unwrap()
+            .resolved_style()
+            .text_color(),
+        Some(zenui::style::Color::Literal([255, 255, 255, 255]))
+    );
+
+    // 5. `Theme::dark()` + child `color-scheme: light`: child switches back to light `Canvas` & `CanvasText`.
+    let sc_dk = Scene::build_cached(
+        &dark_snap,
+        vp(400.0, 320.0),
+        &SceneEnv::default().with_theme(Theme::dark()),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("dark theme scene");
+    assert_eq!(
+        sc_dk
+            .node(light_child_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(zenui::style::Color::Literal([255, 255, 255, 255]))
+    );
+    assert_eq!(
+        sc_dk
+            .node(light_child_id)
+            .unwrap()
+            .resolved_style()
+            .text_color(),
+        Some(zenui::style::Color::Literal([0, 0, 0, 255]))
+    );
+
+    // 6. Non-vacuous `::selection { text-decoration-thickness: from-font }` vs `12px` `paint_bounds` delta:
+    let ff_node = sc_dk.node(sel_ff_id).unwrap();
+    let t12_node = sc_dk.node(sel_12_id).unwrap();
+    let ff_ul = ff_node.text()[0].underline_thickness();
+    let ff_delta = ff_node.paint_bounds().bottom() - ff_node.text()[0].baseline();
+    let t12_delta = t12_node.paint_bounds().bottom() - t12_node.text()[0].baseline();
+    assert!(
+        (ff_delta - (80.0 + ff_ul + 1.0)).abs() < 0.05
+            && ((t12_delta - ff_delta) - (12.0 - ff_ul)).abs() < 0.05,
+        "selection from-font vs 12px paint_bounds overhang must differ by 12 - {ff_ul}, got ff={ff_delta} t12={t12_delta}"
     );
 }

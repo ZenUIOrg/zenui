@@ -50,8 +50,9 @@ use super::gradient_stops::{
 use super::gradient_subdiv::{
     AdaptivePlan, SWEEP_ANGLE_ULP_TURNS, SWEEP_OCTANT_JUMP_RAD, SWEEP_OCTANT_JUMP_TURNS,
     TINY_CONIC_MAX_PHASE_ERR, conic_angle_err_rad, conic_non_rep_angle_ok, conic_rect_angle_range,
-    linearize_non_repeating_conic, linearize_repeating_conic_stops, min_feature_span_in_range,
-    min_repeating_feature_span, rect_crosses_conic_seam, tiny_conic_phase_err,
+    conic_seam_half_bounds, linearize_non_repeating_conic, linearize_repeating_conic_stops,
+    min_feature_span_in_range, min_repeating_feature_span, rect_crosses_conic_seam,
+    tiny_conic_phase_err,
 };
 
 /// 亚像素单轴投影与重复周期 Nyquist 阈值（物理像素）。
@@ -1267,13 +1268,7 @@ fn build_conic(
             conic_rect_angle_range(eval_rect, cx, cy, from_deg)
         {
             if rect_crosses_conic_seam(eval_rect, cx, cy, from_deg) {
-                let (pos_hi, neg_lo) = if u_min < 0.0 {
-                    (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
-                } else if u_max > 1.0 {
-                    ((u_max - 1.0).clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
-                } else {
-                    (u_max.clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
-                };
+                let (pos_hi, neg_lo) = conic_seam_half_bounds(tau_c, u_min, u_max);
                 if (pos_hi > 1e-12 && range_inaccurate(0.0, pos_hi, true).is_some_and(|(_, b)| b))
                     || (neg_lo < 1.0 - 1e-12
                         && range_inaccurate(neg_lo, 1.0, true).is_some_and(|(_, b)| b))

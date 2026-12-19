@@ -8,7 +8,7 @@ use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited};
 use super::facts::{Environment, Facts};
 use super::property::StandardProperty;
-use super::resolve_apply::apply_standard_longhand;
+use super::resolve_apply::{apply_standard_longhand, write_single_color_property};
 use super::resolve_current_color::{CurrentColorTemplate, reparse_property_value};
 use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
@@ -30,21 +30,28 @@ pub(crate) fn reapply_current_color_expr(
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
 ) -> bool {
-    let reparsed;
-    let val = match expr {
-        CurrentColorTemplate::CompiledColor(compiled) => compiled.ast_value(),
-        CurrentColorTemplate::CompoundExpr(raw) => {
-            let Some(v) = reparse_property_value(prop, raw) else {
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
+    let (color_out, css_text_opt) = match expr {
+        CurrentColorTemplate::CompiledColor(compiled) => {
+            let Some(c) = compiled.eval_exact(color_ctx.current_color) else {
                 return false;
             };
-            reparsed = v;
-            &reparsed
+            if !write_single_color_property(prop, c.to_rgba8(), style) {
+                return false;
+            }
+            (Some(c), (!is_current).then(|| c.to_css_string()))
         }
-    };
-    let Ok(Some(outcome)) =
-        apply_standard_longhand(prop, val, style, calc_ctx, color_ctx, facts, inherited, env)
-    else {
-        return false;
+        CurrentColorTemplate::CompoundExpr(raw) => {
+            let Some(val) = reparse_property_value(prop, raw) else {
+                return false;
+            };
+            let Ok(Some(outcome)) = apply_standard_longhand(
+                prop, &val, style, calc_ctx, color_ctx, facts, inherited, env,
+            ) else {
+                return false;
+            };
+            (outcome.color, (!is_current).then_some(outcome.css_text))
+        }
     };
     if expr.as_str() == "currentcolor" {
         current_color_props.insert(prop);
@@ -52,7 +59,7 @@ pub(crate) fn reapply_current_color_expr(
         current_color_props.remove(&prop);
     }
     style.set_current_color_expr(prop, expr.clone());
-    if let Some(c) = outcome.color {
+    if let Some(c) = color_out {
         exact_colors.insert(prop, c);
         if let Some(sys) = c.system_kind() {
             style.set_system_color_prop(prop, sys);
@@ -63,12 +70,11 @@ pub(crate) fn reapply_current_color_expr(
         exact_colors.remove(&prop);
         style.clear_system_color_prop(prop);
     }
-    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
-        if !is_current {
+        if let Some(css_text) = css_text_opt {
             let typed_text = format_computed_property_typed(prop, style, None);
-            if outcome.css_text != typed_text {
-                style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
+            if css_text != typed_text {
+                style.set_text_override(prop, Arc::from(css_text.as_str()));
             } else {
                 style.clear_text_override(prop);
             }

@@ -182,7 +182,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
     assert_eq!(
         10_000 - budget,
         52,
-        "800x800 Step 5 #1 tiny conic must fold sub-Nyquist left cells and split resolvable cells to 52 draws"
+        "800x800 tiny conic must fold sub-Nyquist left cells and split resolvable cells to 52 draws"
     );
 
     // Tight budget cap must never exceed tile_cap and must emit strictly <= 10 draws with zero drops.
@@ -618,7 +618,7 @@ fn c19_linear_bands_emission_and_solid_space_collapse() {
 
     let mut scene = vello_gpu::Scene::new(800, 100);
 
-    // 1. Step 5 #1 #1 (2M px tile at pos 100px 0 on 800x100): clamps per visible tile -> exact 2 leaves!
+    // 1. 2M px tile at pos 100px 0 on 800x100: clamps per visible tile -> exact 2 leaves!
     let huge_2m = BackgroundImageLayer::LinearGradient {
         repeating: false,
         direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),

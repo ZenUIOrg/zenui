@@ -29,7 +29,7 @@ use super::resolve_reset::{
     apply_default_current_color_slots, apply_forced_colors, apply_overflow_normalization,
     canonicalize_sparse_blocks, compute_used_color_scheme, effective_system_colors,
     evaluated_color_from_parts, init_pass2_style_from_primary, initial_style_from_inherited,
-    is_default_root_color_context, parent_evaluated_color,
+    parent_evaluated_color,
 };
 use super::resolve_slot::eval_physical_slot;
 use super::resolve_var::winning_candidate_var_raw;
@@ -37,7 +37,7 @@ use super::sheet::{
     CascadeKey, CascadeSpecificity, OriginLayerTable, RegisteredProperty, StyleLayers,
 };
 use super::shorthand::{ExpandedDecl, expand_to_physical};
-use super::types::{FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
+use super::types::{ColorRgba, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::Decl;
 use super::written::{
     CoreResolveResult, Pass2Context, SlotEvalOutcome, WrittenTracker, inject_legacy_coexistence,
@@ -901,9 +901,11 @@ fn resolve_layers_core(
         parent_eval_color
     };
     let default_color_when_unmatched =
-        if is_default_root_color_context(facts, inherited, parent_style) {
-            style.text.color = effective_palette.canvas_text;
-            EvaluatedColor::from_rgba8(effective_palette.canvas_text)
+        if is_default_root_color_context(facts, inherited, parent_style, env) {
+            let root_c =
+                env.initial_text_color(style.props.color_scheme.as_deref(), effective_palette);
+            style.text.color = root_c;
+            EvaluatedColor::from_rgba8(root_c)
         } else {
             parent_color_for_self_eval
         };
@@ -1098,4 +1100,20 @@ fn resolve_layers_core(
         container_name_explicit,
         read_parent_non_inherited: tracker.read_parent_non_inherited,
     })
+}
+
+/// 判定当前节点是否处于未覆写默认根色的根节点 `color` 上下文（用于根默认 `color` 与 `:root { color-scheme: dark }`）。
+fn is_default_root_color_context(
+    facts: &Facts,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+    env: &Environment,
+) -> bool {
+    facts.is_root()
+        && !inherited.from_parent
+        && parent_style.is_none()
+        && inherited.color == env.default_root_color.unwrap_or(ColorRgba::BLACK)
+        && inherited.color_css.is_none()
+        && inherited.color_system.is_none()
+        && inherited.color_exact.is_none()
 }

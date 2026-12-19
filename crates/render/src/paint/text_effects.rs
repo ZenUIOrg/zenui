@@ -368,113 +368,6 @@ fn seg_collect(
     seg_collect(tree, node * 2 + 2, mid, nr, xs, spans);
 }
 
-/// 去重后的文本视觉行度量（合并同一视觉行上多 `TextRun` 的重复基线，消除二分重复键偏置）。
-#[derive(Clone, Copy, Debug)]
-pub(super) struct VisualLine {
-    pub(super) baseline: f64,
-    pub(super) font_size: f32,
-    pub(super) font_underline_thickness: f32,
-    pub(super) mid_y: f64,
-}
-
-/// 按视觉行去重的 `O(log L)` 行查找索引（同时支持按基线与按行中线无偏查找）。
-pub(super) struct VisualLineIndex {
-    pub(super) lines: Vec<VisualLine>,
-    mid_order: Vec<(f64, usize)>,
-}
-
-impl VisualLineIndex {
-    pub(super) fn build(runs: &[TextRun]) -> Self {
-        if runs.is_empty() {
-            return Self {
-                lines: Vec::new(),
-                mid_order: Vec::new(),
-            };
-        }
-        let mut raw: Vec<(f64, f32, f32)> = runs
-            .iter()
-            .map(|r| {
-                (
-                    f64::from(r.baseline()),
-                    r.font_size(),
-                    r.underline_thickness(),
-                )
-            })
-            .collect();
-        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut lines: Vec<VisualLine> = Vec::with_capacity(raw.len());
-        for (b, fs, ul) in raw {
-            if let Some(prev) = lines.last_mut()
-                && (b - prev.baseline).abs() <= 1e-3
-            {
-                if fs > prev.font_size {
-                    prev.font_size = fs;
-                    prev.mid_y = prev.baseline - 0.35 * f64::from(fs);
-                }
-                if prev.font_underline_thickness <= 0.0 && ul > 0.0 {
-                    prev.font_underline_thickness = ul;
-                }
-            } else {
-                lines.push(VisualLine {
-                    baseline: b,
-                    font_size: fs,
-                    font_underline_thickness: ul,
-                    mid_y: b - 0.35 * f64::from(fs),
-                });
-            }
-        }
-        let mut mid_order: Vec<(f64, usize)> = lines
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| (l.mid_y, idx))
-            .collect();
-        mid_order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Self { lines, mid_order }
-    }
-
-    pub(super) fn nearest_by_baseline(&self, target_y: f64) -> Option<usize> {
-        if self.lines.is_empty() {
-            return None;
-        }
-        let pos = self.lines.partition_point(|l| l.baseline < target_y);
-        match (
-            pos.checked_sub(1).map(|i| (self.lines[i].baseline, i)),
-            self.lines.get(pos).map(|l| (l.baseline, pos)),
-        ) {
-            (Some((yl, il)), Some((yr, ir))) => {
-                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
-                    il
-                } else {
-                    ir
-                })
-            }
-            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
-            (None, None) => None,
-        }
-    }
-
-    pub(super) fn nearest_by_mid_y(&self, target_y: f64) -> Option<usize> {
-        if self.mid_order.is_empty() {
-            return None;
-        }
-        let pos = self.mid_order.partition_point(|&(y, _)| y < target_y);
-        match (
-            pos.checked_sub(1).map(|i| self.mid_order[i]),
-            self.mid_order.get(pos).copied(),
-        ) {
-            (Some((yl, il)), Some((yr, ir))) => {
-                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
-                    il
-                } else {
-                    ir
-                })
-            }
-            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
-            (None, None) => None,
-        }
-    }
-}
-
 /// 返回指定装饰线样式与粗细相对中心矩形 `(x0..x1, y0..y0+h)` 所需的保守外扩 `(pad_x, pad_y)`。
 pub(super) fn decoration_style_extents(
     style: TextDecorationStyleVal,
@@ -483,7 +376,9 @@ pub(super) fn decoration_style_extents(
     let h = thickness.max(0.0);
     match style {
         TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => (0.5, 0.5),
-        TextDecorationStyleVal::Dotted => (h * 0.5 + 0.5, h * 0.5 + 0.5),
+        // `Stroke::new(h).with_caps(Cap::Round)` 沿 `mid_y = y0 + h / 2` 水平描边：
+        // 圆帽仅在水平两端外扩 `±h / 2`，纵向严格落在 `[y0, y0 + h]` 内。
+        TextDecorationStyleVal::Dotted => (h * 0.5 + 0.5, 0.5),
         TextDecorationStyleVal::Double => (0.5, h * 3.0 + 1.0),
         TextDecorationStyleVal::Wavy => (h * 0.5 + 1.0, (h * 1.15).max(1.5) + h * 0.5 + 1.0),
     }
@@ -771,7 +666,7 @@ mod tests {
         let run0 = TextRun::new(font.clone(), 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 0.0);
         let run1 = TextRun::new(font.clone(), 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 1.25);
         let run2 = TextRun::new(font, 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 0.0);
-        let idx = VisualLineIndex::build(&[run0, run1, run2]);
+        let idx = crate::scene::VisualLineIndex::build(&[run0, run1, run2]);
         assert_eq!(idx.lines.len(), 1);
         assert!((idx.lines[0].font_underline_thickness - 1.25).abs() < 1e-6);
         assert_eq!(idx.nearest_by_baseline(19.9), Some(0));
@@ -780,7 +675,10 @@ mod tests {
         assert_eq!(idx.nearest_by_mid_y(idx.lines[0].mid_y - 1.0), Some(0));
         assert_eq!(idx.nearest_by_mid_y(idx.lines[0].mid_y + 1.0), Some(0));
 
-        // 3. A2: 装饰线过滤窗口保留原始未裁切坐标，并保留行盒离开视口但下划线仍可见的选区矩形。
+        // 3. 装饰线过滤窗口保留原始未裁切坐标，并保留行盒离开视口但下划线仍可见的选区矩形；
+        //    同时校验 `Dotted` 水平圆帽外扩 `h / 2 + 0.5` 与纵向零外扩 (`0.5`) 契约一致。
+        let (dot_px, dot_py) = decoration_style_extents(TextDecorationStyleVal::Dotted, 8.0);
+        assert!((dot_px - 4.5).abs() < 1e-9 && (dot_py - 0.5).abs() < 1e-9);
         let vc = KurboRect::new(30.0, 22.0, 130.0, 62.0);
         let above_visible_ul = KurboRect::new(4.0, 0.0, 160.0, 18.0);
         let far_above = KurboRect::new(4.0, -120.0, 160.0, -100.0);

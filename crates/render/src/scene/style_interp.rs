@@ -552,7 +552,8 @@ pub(super) fn expand_for_text_overflow_effects(
          dec_style: zenui_style::cascade::TextDecorationStyleVal| {
             let t_px = match thickness {
                 TextDecorationThicknessVal::Auto => (style.size * 0.08).max(1.0),
-                TextDecorationThicknessVal::FromFont => (style.size * 0.12).max(1.0),
+                // 预塑形阶段尚未获知字体下划线度量，取保守上界 `0.20em` 避免粗体展示字体被提前裁切。
+                TextDecorationThicknessVal::FromFont => (style.size * 0.20).max(1.0),
                 TextDecorationThicknessVal::Value(lp) => lp.resolve_px(style.size).max(0.0),
             };
             if !t_px.is_finite() || t_px <= 0.0 {
@@ -773,25 +774,22 @@ pub(super) fn paint_bounds(
             let sel_offset_spec = sel.text_underline_offset.unwrap_or_else(|| {
                 visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
             });
+            let line_index = VisualLineIndex::build(runs);
             for (kind, sel_rect) in decorations {
                 if *kind != DecorationKind::Selection {
                     continue;
                 }
-                let mid_y = sel_rect.y + sel_rect.height * 0.5;
-                let (baseline, font_size, font_ul) = runs
-                    .iter()
-                    .min_by(|a, b| {
-                        let da = ((a.baseline() - a.font_size() * 0.35) - mid_y).abs();
-                        let db = ((b.baseline() - b.font_size() * 0.35) - mid_y).abs();
-                        da.total_cmp(&db)
-                    })
+                let mid_y = f64::from(sel_rect.y + sel_rect.height * 0.5);
+                let (baseline, font_size, font_ul) = line_index
+                    .nearest_by_mid_y(mid_y)
+                    .and_then(|i| line_index.lines.get(i))
                     .map_or(
                         (
                             sel_rect.bottom() - sel_rect.height * 0.2,
                             sel_rect.height.max(1.0),
                             0.0,
                         ),
-                        |r| (r.baseline(), r.font_size(), r.underline_thickness()),
+                        |l| (l.baseline as f32, l.font_size, l.font_underline_thickness),
                     );
                 let thickness =
                     resolve_decoration_thickness(sel_thickness_spec, font_size, font_ul);
@@ -892,6 +890,113 @@ pub(super) fn paint_bounds(
     (ink, damage)
 }
 
+/// 去重后的文本视觉行度量（合并同一视觉行上多 `TextRun` 的重复基线，消除二分重复键偏置）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VisualLine {
+    pub(crate) baseline: f64,
+    pub(crate) font_size: f32,
+    pub(crate) font_underline_thickness: f32,
+    pub(crate) mid_y: f64,
+}
+
+/// 按视觉行去重的 `O(log L)` 行查找索引（`paint_bounds` 与 `paint` 共用单一真相源）。
+pub(crate) struct VisualLineIndex {
+    pub(crate) lines: Vec<VisualLine>,
+    mid_order: Vec<(f64, usize)>,
+}
+
+impl VisualLineIndex {
+    pub(crate) fn build(runs: &[TextRun]) -> Self {
+        if runs.is_empty() {
+            return Self {
+                lines: Vec::new(),
+                mid_order: Vec::new(),
+            };
+        }
+        let mut raw: Vec<(f64, f32, f32)> = runs
+            .iter()
+            .map(|r| {
+                (
+                    f64::from(r.baseline()),
+                    r.font_size(),
+                    r.underline_thickness(),
+                )
+            })
+            .collect();
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut lines: Vec<VisualLine> = Vec::with_capacity(raw.len());
+        for (b, fs, ul) in raw {
+            if let Some(prev) = lines.last_mut()
+                && (b - prev.baseline).abs() <= 1e-3
+            {
+                if fs > prev.font_size {
+                    prev.font_size = fs;
+                    prev.mid_y = prev.baseline - 0.35 * f64::from(fs);
+                }
+                if prev.font_underline_thickness <= 0.0 && ul > 0.0 {
+                    prev.font_underline_thickness = ul;
+                }
+            } else {
+                lines.push(VisualLine {
+                    baseline: b,
+                    font_size: fs,
+                    font_underline_thickness: ul,
+                    mid_y: b - 0.35 * f64::from(fs),
+                });
+            }
+        }
+        let mut mid_order: Vec<(f64, usize)> = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (l.mid_y, idx))
+            .collect();
+        mid_order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self { lines, mid_order }
+    }
+
+    pub(crate) fn nearest_by_baseline(&self, target_y: f64) -> Option<usize> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let pos = self.lines.partition_point(|l| l.baseline < target_y);
+        match (
+            pos.checked_sub(1).map(|i| (self.lines[i].baseline, i)),
+            self.lines.get(pos).map(|l| (l.baseline, pos)),
+        ) {
+            (Some((yl, il)), Some((yr, ir))) => {
+                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
+                    il
+                } else {
+                    ir
+                })
+            }
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) fn nearest_by_mid_y(&self, target_y: f64) -> Option<usize> {
+        if self.mid_order.is_empty() {
+            return None;
+        }
+        let pos = self.mid_order.partition_point(|&(y, _)| y < target_y);
+        match (
+            pos.checked_sub(1).map(|i| self.mid_order[i]),
+            self.mid_order.get(pos).copied(),
+        ) {
+            (Some((yl, il)), Some((yr, ir))) => {
+                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
+                    il
+                } else {
+                    ir
+                })
+            }
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
+            (None, None) => None,
+        }
+    }
+}
+
 /// 返回文本装饰线按 `TextDecorationStyleVal` 实际绘制时的保守包围盒（与 `paint_text_decoration` 共享公式）。
 pub(crate) fn decoration_paint_extent(
     rect: Rect,
@@ -910,6 +1015,8 @@ pub(crate) fn decoration_paint_extent(
     match style {
         TextDecorationStyleVal::Solid | TextDecorationStyleVal::Dashed => rect,
         TextDecorationStyleVal::Dotted => {
+            // `Stroke::new(h).with_caps(Cap::Round)` 沿 `mid_y = rect.y + h * 0.5` 水平描边，
+            // 圆帽半径 `h / 2` 仅在 X 两端外扩 `±h / 2`，纵向严格落在 `[rect.y, rect.y + h]` 内。
             let cap = h * 0.5;
             Rect::new(rect.x - cap, rect.y, rect.width + cap * 2.0, h)
         }
@@ -1061,4 +1168,69 @@ pub(super) fn content_clip_for_box(pb: Rect, resolved: ResolvedStyle, clip: Rect
         (clip.y, clip.height)
     };
     Rect::new(x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::pseudo::SelectionVisual;
+    use zenui_style::cascade::TextDecorationStyleVal;
+
+    #[test]
+    fn c23_paint_bounds_selection_from_font_multi_run_and_dotted_extent() {
+        // 1. `Dotted` 圆帽仅水平外扩 `h / 2`，纵向严格保持 `[y, y + h]`。
+        let r = Rect::new(10.0, 20.0, 100.0, 8.0);
+        let ext = decoration_paint_extent(r, TextDecorationStyleVal::Dotted);
+        assert!((ext.x - 6.0).abs() < 1e-6);
+        assert!((ext.y - 20.0).abs() < 1e-6);
+        assert!((ext.width - 108.0).abs() < 1e-6);
+        assert!((ext.height - 8.0).abs() < 1e-6);
+
+        // 2. 同一视觉行多 run（首 run `underline_thickness == 0.0`、次 run `== 6.0`）下，
+        //    `paint_bounds` 与 `VisualLineIndex::build` 一致采纳 `6.0px` 字体下划线度量。
+        let font = parley::FontData::new(
+            parley::fontique::Blob::new(std::sync::Arc::new(zenui_test_support::TUFFY)),
+            0,
+        );
+        let run0 = TextRun::new(font.clone(), 20.0, Vec::new(), 40.0, Vec::new(), 0.0, 0.0);
+        let run1 = TextRun::new(font, 20.0, Vec::new(), 40.0, Vec::new(), 0.0, 6.0);
+        let sel_vis = SelectionVisual {
+            background_color: None,
+            color: None,
+            text_shadows_explicit: false,
+            text_shadows: None,
+            text_decoration_line: Some(TextDecorationLineFlags::UNDERLINE),
+            text_decoration_color: super::super::DynamicColorOverride::Inherit,
+            text_decoration_style: None,
+            text_decoration_thickness: Some(TextDecorationThicknessVal::FromFont),
+            text_underline_offset: Some(LengthPercentageOrAuto::Value(
+                zenui_style::cascade::LengthPercentage::Px(
+                    zenui_style::cascade::FixedPx::from_px_i32(10),
+                ),
+            )),
+        };
+        let visuals = super::super::PaintVisuals {
+            selection_visual: Some(sel_vis),
+            ..Default::default()
+        };
+        let box_rect = Rect::new(0.0, 0.0, 120.0, 44.0);
+        let decs = [(DecorationKind::Selection, Rect::new(0.0, 22.0, 100.0, 20.0))];
+        let (ink, _dmg) = paint_bounds(
+            box_rect,
+            &[run0, run1],
+            &decs,
+            None,
+            None,
+            0.0,
+            ResolvedStyle::initial(),
+            Some(&visuals),
+            false,
+        );
+        // baseline(40) + offset(10) + font_underline_thickness(6) = 56.0（若误取 0.0 走 auto=1.6 仅 51.6）。
+        assert!(
+            (ink.bottom() - 56.0).abs() < 1e-4,
+            "multi-run selection from-font paint_bounds must reach 56.0, got {}",
+            ink.bottom()
+        );
+    }
 }

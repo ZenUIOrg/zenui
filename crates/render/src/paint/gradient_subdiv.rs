@@ -171,6 +171,20 @@ pub(super) fn conic_rect_angle_range(
         .then_some((tau_center, u_min, u_max, r_c))
 }
 
+/// 将跨 `0°/360°` 接缝矩形的展开角区间 `[u_min, u_max]` 拆分为 `0⁺` 侧上界 `pos_hi`（区间 `[0, pos_hi]`）
+/// 与 `1⁻` 侧下界 `neg_lo`（区间 `[neg_lo, 1]`）。
+pub(super) fn conic_seam_half_bounds(tau_center: f64, u_min: f64, u_max: f64) -> (f64, f64) {
+    if u_min < 0.0 {
+        (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
+    } else if u_max > 1.0 {
+        ((u_max - 1.0).clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
+    } else if tau_center < 0.5 {
+        (u_max.clamp(0.0, 1.0), 1.0)
+    } else {
+        (0.0, u_min.clamp(0.0, 1.0))
+    }
+}
+
 /// 计算区间 `[dom_lo, dom_hi]` 内非重复作者色标的最小可分辨特征跨度（含过渡提示膝点斜率；纯色返回 `None`，硬切返回 `Some(0.0)`）。
 pub(super) fn min_feature_span_in_range(
     entries: &[ResolvedEntry],
@@ -580,15 +594,7 @@ pub(super) fn collect_repeating_conic_leaves(
                     let corners = rect_corners(sub);
                     let seam_bounds = conic_rect_angle_range(sub, cx, cy, from_deg).map(
                         |(tau_center, u_min, u_max, _)| {
-                            if u_min < 0.0 {
-                                (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
-                            } else if u_max > 1.0 {
-                                ((u_max - 1.0).clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
-                            } else if tau_center < 0.5 {
-                                (u_max.clamp(0.0, 1.0), 1.0)
-                            } else {
-                                (0.0, u_min.clamp(0.0, 1.0))
-                            }
+                            conic_seam_half_bounds(tau_center, u_min, u_max)
                         },
                     );
                     let mut half_leaves: Vec<SubdivLeaf> = Vec::with_capacity(2);
@@ -872,13 +878,7 @@ fn collect_non_repeating_conic_leaves(
                 push_split_y(&mut queue, sub, cy, depth);
                 continue;
             }
-            let (pos_hi, neg_lo) = if u_min < 0.0 {
-                (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
-            } else if u_max > 1.0 {
-                ((u_max - 1.0).clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
-            } else {
-                (u_max.clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
-            };
+            let (pos_hi, neg_lo) = conic_seam_half_bounds(tau_c, u_min, u_max);
             let pos_ok = min_feature_span_in_range(entries, 0.0, pos_hi).is_none_or(|ms| {
                 err_rad.is_some_and(|er| conic_non_rep_angle_ok(er, sub_r_phys, ms))
             });

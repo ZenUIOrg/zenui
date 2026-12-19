@@ -6394,7 +6394,7 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         );
     }
 
-    // 6. Item 6A (Ultra Fast #1 exact repro): FarCenterRadialSmooth8px renders smooth 8px blend (no 5-band f32 quantization).
+    // 6. FarCenterRadialSmooth8px renders smooth 8px blend (no 5-band f32 quantization).
     let fcr8 = sc
         .node(snap.find_label("FarCenterRadialSmooth8px").unwrap().id())
         .unwrap()
@@ -6423,7 +6423,7 @@ fn s03_r12_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
         prev_r = p[2];
     }
 
-    // 7. Item 6A (Step 5 #1 sibling): FarCenterRadial3px preserves crisp 3px transition at r=33.55M (not Solid).
+    // 7. FarCenterRadial3px preserves crisp 3px transition at r=33.55M (not Solid).
     let fcr3 = sc
         .node(snap.find_label("FarCenterRadial3px").unwrap().id())
         .unwrap()
@@ -6647,7 +6647,7 @@ fn s03_r13_root_cause_regressions() {
         "FarRadialRep must render distinct repeating red/blue stripes, got r=[{frr_min_r}..{frr_max_r}] b=[{frr_min_b}..{frr_max_b}]"
     );
 
-    // 4. RadialCore1px (Step 5 #2 #1): center pixel red, 3px out blue.
+    // 4. RadialCore1px: center pixel red, 3px out blue.
     let rcr = sc
         .node(snap.find_label("RadialCore1px").unwrap().id())
         .unwrap()
@@ -6659,7 +6659,7 @@ fn s03_r13_root_cause_regressions() {
         "RadialCore1px center must be red and r=3px blue, got center={p_rc_c:?} out={p_rc_o:?}"
     );
 
-    // 5. ConicWedge024 (Step 5 #1 #2): left of 0deg seam green, 0+ red, mid purple, past 0.024% blue.
+    // 5. ConicWedge024: left of 0deg seam green, 0+ red, mid purple, past 0.024% blue.
     let cwr = sc
         .node(snap.find_label("ConicWedge024").unwrap().id())
         .unwrap()
@@ -6680,7 +6680,7 @@ fn s03_r13_root_cause_regressions() {
         "ConicWedge024 must preserve 0%..0.024% red->blue wedge: l={p_cw_l:?} c0={p_cw_0:?} mid={p_cw_m:?} blue={p_cw_b:?}"
     );
 
-    // 6. TileRepeatLut (Neon #2 #2): x=50 blue, x=150 red, x=250 blue.
+    // 6. TileRepeatLut: x=50 blue, x=150 red, x=250 blue.
     let trl = sc
         .node(snap.find_label("TileRepeatLut").unwrap().id())
         .unwrap()
@@ -8261,5 +8261,169 @@ fn s03_r18_commit22_regressions() {
     assert!(
         found_white_shadow,
         "dark-theme text-shadow: currentColor must render bright foreground shadow"
+    );
+}
+
+#[test]
+fn s03_r19_commit23_regressions() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    use zenui::style::theme::Theme;
+    use zenui_presentation::Appearance;
+
+    // 1. Non-vacuous GPU pixel verification of `::selection { text-decoration-thickness: from-font }` vs `auto`
+    //    AND relative-color math `rgb(from currentColor calc(r * 0.5) g b)` on `::selection`!
+    #[component]
+    fn C23SelGpuScene() -> MountResult<MountPlan> {
+        css! {
+            .sel-auto::selection {
+                background-color: transparent;
+                color: #000000;
+                text-decoration-line: underline;
+                text-decoration-color: #ff0000;
+                text-decoration-thickness: auto;
+                text-underline-offset: 10px;
+            }
+            .sel-ff::selection {
+                background-color: transparent;
+                color: #000000;
+                text-decoration-line: underline;
+                text-decoration-color: #ff0000;
+                text-decoration-thickness: from-font;
+                text-underline-offset: 10px;
+            }
+            .sel-rel::selection {
+                background-color: transparent;
+                color: rgb(200 0 0);
+            }
+        }
+        view! {
+            <view style="width: 320px; height: 260px; background-color: #ffffff; display: flex; flex-direction: column; gap: 12px; padding: 8px">
+                <text-input
+                    aria:label="SelThickAuto"
+                    class="sel-auto"
+                    value="AAAA"
+                    style="width: 240px; height: 64px; font-family: Tuffy; font-size: 36px; border: 0; background-color: #ffffff; color: #000000"
+                />
+                <text-input
+                    aria:label="SelThickFromFont"
+                    class="sel-ff"
+                    value="AAAA"
+                    style="width: 240px; height: 64px; font-family: Tuffy; font-size: 36px; border: 0; background-color: #ffffff; color: #000000"
+                />
+                <text-input
+                    aria:label="SelRelMath"
+                    class="sel-rel"
+                    value="AAAA"
+                    style="width: 240px; height: 64px; font-family: Tuffy; font-size: 28px; border: 0; background-color: #ffffff; color: #0000ff; text-decoration-line: underline; text-decoration-color: rgb(from currentColor calc(r * 0.5) g b); text-decoration-thickness: 4px; text-underline-offset: 8px"
+                />
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <C23SelGpuScene /> })
+        .expect("mount c23 sel");
+    let s0 = rt.presentation().expect("s0");
+    for label in ["SelThickAuto", "SelThickFromFont", "SelRelMath"] {
+        let id = s0.find_label(label).unwrap().id();
+        rt.select_all_node(id).expect(label);
+    }
+    let snap = rt.presentation().expect("snap");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache c23");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(320.0, 260.0, 1.0).expect("vp"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc");
+    let px = render(&context, &sc, format, 320, 260);
+
+    let red_ul_cov = |label: &str| -> u64 {
+        let el = sc.node(snap.find_label(label).unwrap().id()).unwrap();
+        let r = el.rect();
+        let base = el.text()[0].baseline();
+        let mut cov = 0_u64;
+        for y in ((base + 7.0) as u32)..=((base + 17.0) as u32) {
+            for x in ((r.x as u32) + 4)..((r.right() as u32).min(319) - 4) {
+                let p = px.at(x, y);
+                cov += u64::from(p[2].saturating_sub(p[0].max(p[1])));
+            }
+        }
+        cov
+    };
+    let auto_sel_cov = red_ul_cov("SelThickAuto");
+    let ff_sel_cov = red_ul_cov("SelThickFromFont");
+    assert!(
+        ff_sel_cov > 2000 && auto_sel_cov > ff_sel_cov + 2500,
+        "selection from-font underline must render strictly thinner than auto: auto={auto_sel_cov} ff={ff_sel_cov}"
+    );
+
+    // `rgb(from currentColor calc(r * 0.5) g b)` with `::selection { color: rgb(200 0 0) }` -> dark red `(100, 0, 0)` (BGRA `[0, 0, 100, 255]`).
+    let rel_el = sc
+        .node(snap.find_label("SelRelMath").unwrap().id())
+        .unwrap();
+    let rel_base = rel_el.text()[0].baseline();
+    let mut found_half_red = false;
+    for y in ((rel_base + 7.0) as u32)..=((rel_base + 14.0) as u32) {
+        for x in ((rel_el.rect().x as u32) + 8)..((rel_el.rect().x as u32) + 80) {
+            let p = px.at(x, y);
+            if (85..=115).contains(&p[2]) && p[1] < 20 && p[0] < 20 {
+                found_half_red = true;
+            }
+        }
+    }
+    assert!(
+        found_half_red,
+        "selection relative-color calc(r * 0.5) underline must render rgb(100, 0, 0)"
+    );
+
+    // 2. `Appearance::Dark` + HighContrast Dark (`window_text = yellow`): border-color: currentColor renders yellow!
+    #[component]
+    fn C23HcBox() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 160px; height: 80px; background-color: #000000; padding: 12px">
+                <view aria:label="HcBorder" style="width: 120px; height: 40px; border: 4px solid currentColor" />
+            </view>
+        }
+    }
+    let mut hc_rt = Runtime::new();
+    hc_rt.set_appearance(Appearance::Dark).expect("dark app");
+    hc_rt.mount(|| view! { <C23HcBox /> }).expect("mount hc");
+    let hc_snap = hc_rt.presentation().expect("hc snap");
+    let hc_theme = Theme::high_contrast(zenui_render::HighContrastColors {
+        window: [0, 0, 0, 255],
+        window_text: [255, 255, 0, 255],
+        button_face: [0, 0, 0, 255],
+        button_highlight: [255, 255, 255, 255],
+        button_shadow: [128, 128, 128, 255],
+        gray_text: [63, 242, 63, 255],
+        highlight: [26, 235, 255, 255],
+        highlight_text: [0, 0, 0, 255],
+        window_frame: [255, 255, 255, 255],
+    });
+    let hc_sc = Scene::build_cached(
+        &hc_snap,
+        Viewport::new(160.0, 80.0, 1.0).expect("vp hc"),
+        &test_env().with_theme(hc_theme),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("hc sc");
+    let hc_px = render(&context, &hc_sc, format, 160, 80);
+    let b_rect = hc_sc
+        .node(hc_snap.find_label("HcBorder").unwrap().id())
+        .unwrap()
+        .rect();
+    let p_hc = hc_px.at((b_rect.x + 60.0) as u32, (b_rect.y + 2.0) as u32);
+    // Yellow in BGRA is `[0, 255, 255, 255]` (R>240, G>240, B<20).
+    assert!(
+        p_hc[2] > 240 && p_hc[1] > 240 && p_hc[0] < 20,
+        "Appearance::Dark + HighContrast border: currentColor must render yellow, got BGRA {p_hc:?}"
     );
 }

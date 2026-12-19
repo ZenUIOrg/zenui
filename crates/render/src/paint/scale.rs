@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn conic_max_radius_phys_handles_anisotropy_and_skew_exactly() {
-        // R9 4.1 Ultra Fast #2 #2：`scale(100, 1)` 上 `0.2×20` 居中圆锥的精确最大等效半径为 1000.0。
+        // `scale(100, 1)` 上 `0.2×20` 居中圆锥的精确最大等效半径为 1000.0。
         let tile = KurboRect::new(0.0, 0.0, 0.2, 20.0);
         let scale = PaintScale::from_affine(Affine::scale_non_uniform(100.0, 1.0));
         let r_max = scale.conic_max_radius_phys(tile, 0.1, 10.0);
@@ -380,7 +380,7 @@ mod tests {
         );
         assert!((skewed.perp_scale_y() - 1.0).abs() < 1e-12);
 
-        // Cluster F2 (Step 5 #2 #2): extreme anisotropic + skew matrix uses exact `det / tangent_len`.
+        // Extreme anisotropic + skew matrix uses exact `det / tangent_len`.
         let aniso_skew = PaintScale::from_affine(Affine::new([1e-13, 0.0, 1000.0, 1.0, 0.0, 0.0]));
         let period_y = aniso_skew.linear_period_phys(0.0, 1.0, 1.0);
         assert!(
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn c19_radial_max_period_phys_exact_extremes() {
-        // 1. Corner-dominated elliptical wing (Neon #1 #3): center period is 0.45px, top wing corner is ~4.8px.
+        // 1. Corner-dominated elliptical wing: center period is 0.45px, top wing corner is ~4.8px.
         let rect = KurboRect::new(0.0, 0.0, 400.0, 20_000.0);
         let max_wing =
             PaintScale::IDENTITY.radial_max_period_phys(rect, 200.0, -0.5, 3.0, 0.225, 2.0);

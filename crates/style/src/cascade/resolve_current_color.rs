@@ -6,55 +6,628 @@
 //! 渐变色标与 `drop-shadow()`）在计算值层保留符号引用，直至后代元素消费时按其自身 `color` 求值；
 //! 而长度单位（如 `em`）与 `light-dark()` 配色方案分支在声明元素处即已锁定。
 
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{
-    CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
-    Unit,
+    CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
+    ListSeparator, Unit,
 };
 
-use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_calc_number, format_css_number};
-use super::color_eval::{
-    ColorEvalCtx, EvaluatedColor, color_space_css_name, eval_css_color, eval_mix_percentage,
+use super::calc_eval::{
+    CalcContext, EvalQty, eval_calc_expr, eval_css_qty, format_calc_number, format_css_number,
 };
-use super::color_spaces::EvalColorSpace;
+use super::color_eval::{
+    ColorEvalCtx, EvaluatedColor, RelChannelSlot, RelativeColorKind, color_space_css_name,
+    eval_css_color, eval_mix_percentage, eval_rel_channel_static, extract_rel_origin_bindings,
+    finish_relative_color, is_css_math_fn, lookup_rel_channel_slot, mix_evaluated_colors,
+    parse_relative_color_kind, rel_space_spec, split_slash_alpha,
+};
+use super::color_spaces::{ExactColor, sanitize_bounded};
 use super::property::StandardProperty;
 use super::shorthand::serialize_css_value_raw;
-use super::types::{ColorRgba, ColorSchemePref};
+use super::types::{ColorRgba, ColorSchemePref, MathF64};
+
+/// 预编译相对色数学函数实参（零字符串往返、`Eq + Hash`）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RelCalcArg {
+    Expr(RelCalcExpr),
+    Keyword(Box<str>),
+}
+
+/// 预编译相对色通道数学表达式 AST：将通道关键字绑定为强类型槽位，直接实例化为 [`CalcExpr`]
+/// 并交由 [`eval_calc_expr`] 求值，全程零 CSS 序列化与词法/语法重解析。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RelCalcExpr {
+    Number(MathF64),
+    Percentage(MathF64),
+    Dimension {
+        value: MathF64,
+        unit: Unit,
+    },
+    Channel(RelChannelSlot),
+    Neg(Box<Self>),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Mul(Box<Self>, Box<Self>),
+    Div(Box<Self>, Box<Self>),
+    Min(Vec<Self>),
+    Max(Vec<Self>),
+    Clamp(Box<Self>, Box<Self>, Box<Self>),
+    MathFn {
+        name: Box<str>,
+        args: Vec<RelCalcArg>,
+    },
+}
+
+impl RelCalcExpr {
+    fn from_calc_expr(expr: &CalcExpr) -> Option<Self> {
+        Some(match expr {
+            CalcExpr::Number(n) => Self::Number(MathF64::from_f64(*n)),
+            CalcExpr::Const(c) => Self::Number(MathF64::from_f64(c.value())),
+            CalcExpr::Percentage(p) => Self::Percentage(MathF64::from_f64(*p)),
+            CalcExpr::Dimension { value, unit } => Self::Dimension {
+                value: MathF64::from_f64(*value),
+                unit: unit.clone(),
+            },
+            CalcExpr::Neg(a) => Self::Neg(Box::new(Self::from_calc_expr(a)?)),
+            CalcExpr::Add(a, b) => Self::Add(
+                Box::new(Self::from_calc_expr(a)?),
+                Box::new(Self::from_calc_expr(b)?),
+            ),
+            CalcExpr::Sub(a, b) => Self::Sub(
+                Box::new(Self::from_calc_expr(a)?),
+                Box::new(Self::from_calc_expr(b)?),
+            ),
+            CalcExpr::Mul(a, b) => Self::Mul(
+                Box::new(Self::from_calc_expr(a)?),
+                Box::new(Self::from_calc_expr(b)?),
+            ),
+            CalcExpr::Div(a, b) => Self::Div(
+                Box::new(Self::from_calc_expr(a)?),
+                Box::new(Self::from_calc_expr(b)?),
+            ),
+            CalcExpr::Min(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(Self::from_calc_expr(item)?);
+                }
+                Self::Min(out)
+            }
+            CalcExpr::Max(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(Self::from_calc_expr(item)?);
+                }
+                Self::Max(out)
+            }
+            CalcExpr::Clamp(a, b, c) => Self::Clamp(
+                Box::new(Self::from_calc_expr(a)?),
+                Box::new(Self::from_calc_expr(b)?),
+                Box::new(Self::from_calc_expr(c)?),
+            ),
+            CalcExpr::MathFn { name, args } => {
+                let mut out = Vec::with_capacity(args.len());
+                for arg in args {
+                    out.push(match arg {
+                        CalcMathArg::Expr(e) => RelCalcArg::Expr(Self::from_calc_expr(e)?),
+                        CalcMathArg::Keyword(k) => {
+                            RelCalcArg::Keyword(k.to_ascii_lowercase().into_boxed_str())
+                        }
+                    });
+                }
+                Self::MathFn {
+                    name: name.to_ascii_lowercase().into_boxed_str(),
+                    args: out,
+                }
+            }
+            CalcExpr::SizeKeyword | CalcExpr::Var { .. } => return None,
+        })
+    }
+
+    fn freeze_lengths(&self, calc: &CalcContext) -> Self {
+        match self {
+            Self::Dimension { value, unit } => {
+                if let Some(EvalQty::Px(px)) = eval_css_qty(
+                    &CssValue::Dimension {
+                        value: value.to_f64(),
+                        unit: unit.clone(),
+                    },
+                    calc,
+                ) {
+                    Self::Dimension {
+                        value: MathF64::from_f64(px),
+                        unit: Unit::Px,
+                    }
+                } else {
+                    self.clone()
+                }
+            }
+            Self::Neg(a) => Self::Neg(Box::new(a.freeze_lengths(calc))),
+            Self::Add(a, b) => Self::Add(
+                Box::new(a.freeze_lengths(calc)),
+                Box::new(b.freeze_lengths(calc)),
+            ),
+            Self::Sub(a, b) => Self::Sub(
+                Box::new(a.freeze_lengths(calc)),
+                Box::new(b.freeze_lengths(calc)),
+            ),
+            Self::Mul(a, b) => Self::Mul(
+                Box::new(a.freeze_lengths(calc)),
+                Box::new(b.freeze_lengths(calc)),
+            ),
+            Self::Div(a, b) => Self::Div(
+                Box::new(a.freeze_lengths(calc)),
+                Box::new(b.freeze_lengths(calc)),
+            ),
+            Self::Min(items) => Self::Min(items.iter().map(|i| i.freeze_lengths(calc)).collect()),
+            Self::Max(items) => Self::Max(items.iter().map(|i| i.freeze_lengths(calc)).collect()),
+            Self::Clamp(a, b, c) => Self::Clamp(
+                Box::new(a.freeze_lengths(calc)),
+                Box::new(b.freeze_lengths(calc)),
+                Box::new(c.freeze_lengths(calc)),
+            ),
+            Self::MathFn { name, args } => Self::MathFn {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| match arg {
+                        RelCalcArg::Expr(e) => RelCalcArg::Expr(e.freeze_lengths(calc)),
+                        RelCalcArg::Keyword(k) => RelCalcArg::Keyword(k.clone()),
+                    })
+                    .collect(),
+            },
+            Self::Number(_) | Self::Percentage(_) | Self::Channel(_) => self.clone(),
+        }
+    }
+
+    fn instantiate(&self, vals: [Option<f64>; 3], alpha: Option<f64>) -> CalcExpr {
+        match self {
+            Self::Number(n) => CalcExpr::Number(n.to_f64()),
+            Self::Percentage(p) => CalcExpr::Percentage(p.to_f64()),
+            Self::Dimension { value, unit } => CalcExpr::Dimension {
+                value: value.to_f64(),
+                unit: unit.clone(),
+            },
+            Self::Channel(slot) => {
+                // CSS Color 5: 相对色 `calc()` 中的 `none` 缺失通道按 `0` 参与运算。
+                let bound = match slot {
+                    RelChannelSlot::C0 => vals[0],
+                    RelChannelSlot::C1 => vals[1],
+                    RelChannelSlot::C2 => vals[2],
+                    RelChannelSlot::Alpha => alpha,
+                };
+                CalcExpr::Number(bound.unwrap_or(0.0))
+            }
+            Self::Neg(a) => CalcExpr::Neg(Box::new(a.instantiate(vals, alpha))),
+            Self::Add(a, b) => CalcExpr::Add(
+                Box::new(a.instantiate(vals, alpha)),
+                Box::new(b.instantiate(vals, alpha)),
+            ),
+            Self::Sub(a, b) => CalcExpr::Sub(
+                Box::new(a.instantiate(vals, alpha)),
+                Box::new(b.instantiate(vals, alpha)),
+            ),
+            Self::Mul(a, b) => CalcExpr::Mul(
+                Box::new(a.instantiate(vals, alpha)),
+                Box::new(b.instantiate(vals, alpha)),
+            ),
+            Self::Div(a, b) => CalcExpr::Div(
+                Box::new(a.instantiate(vals, alpha)),
+                Box::new(b.instantiate(vals, alpha)),
+            ),
+            Self::Min(items) => {
+                CalcExpr::Min(items.iter().map(|i| i.instantiate(vals, alpha)).collect())
+            }
+            Self::Max(items) => {
+                CalcExpr::Max(items.iter().map(|i| i.instantiate(vals, alpha)).collect())
+            }
+            Self::Clamp(a, b, c) => CalcExpr::Clamp(
+                Box::new(a.instantiate(vals, alpha)),
+                Box::new(b.instantiate(vals, alpha)),
+                Box::new(c.instantiate(vals, alpha)),
+            ),
+            Self::MathFn { name, args } => CalcExpr::MathFn {
+                name: name.to_string(),
+                args: args
+                    .iter()
+                    .map(|arg| match arg {
+                        RelCalcArg::Expr(e) => CalcMathArg::Expr(e.instantiate(vals, alpha)),
+                        RelCalcArg::Keyword(k) => CalcMathArg::Keyword(k.to_string()),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    pub(crate) fn eval_with_bindings(
+        &self,
+        vals: [Option<f64>; 3],
+        alpha: Option<f64>,
+        pct_ref: f64,
+        as_angle: bool,
+        calc: &CalcContext,
+    ) -> Option<f64> {
+        let expr = self.instantiate(vals, alpha);
+        match eval_calc_expr(&expr, calc)? {
+            EvalQty::Number(n) => Some(n),
+            EvalQty::Percent(p) if !as_angle => Some(p * pct_ref / 100.0),
+            EvalQty::Deg(d) if as_angle => Some(d),
+            _ => None,
+        }
+    }
+}
+
+/// 将相对色通道中的 CSS Values 4 数学函数直接构造成 [`RelCalcExpr`]（零字符串格式化与解析）。
+pub(crate) fn parse_rel_math_ast(
+    fn_name: &str,
+    args: &[CssValue],
+    names: [&str; 3],
+    depth: usize,
+) -> Option<RelCalcExpr> {
+    if depth > 64 {
+        return None;
+    }
+    let flat_args = match args {
+        [
+            CssValue::List {
+                separator: ListSeparator::Comma,
+                items,
+            },
+        ] => items.as_slice(),
+        _ => args,
+    };
+    let lower = fn_name.to_ascii_lowercase();
+    match lower.as_str() {
+        "calc" => {
+            if flat_args.len() != 1 {
+                return None;
+            }
+            parse_rel_sum(&flat_args[0], names, depth + 1)
+        }
+        "min" | "max" => {
+            if flat_args.is_empty() || flat_args.len() > 64 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(flat_args.len());
+            for arg in flat_args {
+                out.push(parse_rel_sum(arg, names, depth + 1)?);
+            }
+            Some(if lower == "min" {
+                RelCalcExpr::Min(out)
+            } else {
+                RelCalcExpr::Max(out)
+            })
+        }
+        "clamp" => {
+            if flat_args.len() != 3 {
+                return None;
+            }
+            let is_none =
+                |v: &CssValue| matches!(v, CssValue::Ident(s) if s.eq_ignore_ascii_case("none"));
+            let min_e = if is_none(&flat_args[0]) {
+                None
+            } else {
+                Some(parse_rel_sum(&flat_args[0], names, depth + 1)?)
+            };
+            let val_e = parse_rel_sum(&flat_args[1], names, depth + 1)?;
+            let max_e = if is_none(&flat_args[2]) {
+                None
+            } else {
+                Some(parse_rel_sum(&flat_args[2], names, depth + 1)?)
+            };
+            Some(match (min_e, max_e) {
+                (Some(lo), Some(hi)) => {
+                    RelCalcExpr::Clamp(Box::new(lo), Box::new(val_e), Box::new(hi))
+                }
+                (None, Some(hi)) => RelCalcExpr::Min(vec![val_e, hi]),
+                (Some(lo), None) => RelCalcExpr::Max(vec![lo, val_e]),
+                (None, None) => val_e,
+            })
+        }
+        "round" => {
+            let strategy = |v: &CssValue| -> Option<Box<str>> {
+                let CssValue::Ident(id) = v else {
+                    return None;
+                };
+                let s = id.to_ascii_lowercase();
+                matches!(s.as_str(), "nearest" | "up" | "down" | "to-zero")
+                    .then(|| s.into_boxed_str())
+            };
+            let out_args = match flat_args {
+                [a] => vec![RelCalcArg::Expr(parse_rel_sum(a, names, depth + 1)?)],
+                [a, b] => {
+                    if let Some(kw) = strategy(a) {
+                        vec![
+                            RelCalcArg::Keyword(kw),
+                            RelCalcArg::Expr(parse_rel_sum(b, names, depth + 1)?),
+                        ]
+                    } else {
+                        vec![
+                            RelCalcArg::Expr(parse_rel_sum(a, names, depth + 1)?),
+                            RelCalcArg::Expr(parse_rel_sum(b, names, depth + 1)?),
+                        ]
+                    }
+                }
+                [a, b, c] => vec![
+                    RelCalcArg::Keyword(strategy(a)?),
+                    RelCalcArg::Expr(parse_rel_sum(b, names, depth + 1)?),
+                    RelCalcArg::Expr(parse_rel_sum(c, names, depth + 1)?),
+                ],
+                _ => return None,
+            };
+            Some(RelCalcExpr::MathFn {
+                name: "round".into(),
+                args: out_args,
+            })
+        }
+        "mod" | "rem" | "atan2" | "pow" => {
+            if flat_args.len() != 2 {
+                return None;
+            }
+            Some(RelCalcExpr::MathFn {
+                name: lower.into_boxed_str(),
+                args: vec![
+                    RelCalcArg::Expr(parse_rel_sum(&flat_args[0], names, depth + 1)?),
+                    RelCalcArg::Expr(parse_rel_sum(&flat_args[1], names, depth + 1)?),
+                ],
+            })
+        }
+        "log" => {
+            if !(1..=2).contains(&flat_args.len()) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(flat_args.len());
+            for arg in flat_args {
+                out.push(RelCalcArg::Expr(parse_rel_sum(arg, names, depth + 1)?));
+            }
+            Some(RelCalcExpr::MathFn {
+                name: "log".into(),
+                args: out,
+            })
+        }
+        "hypot" => {
+            if flat_args.is_empty() || flat_args.len() > 64 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(flat_args.len());
+            for arg in flat_args {
+                out.push(RelCalcArg::Expr(parse_rel_sum(arg, names, depth + 1)?));
+            }
+            Some(RelCalcExpr::MathFn {
+                name: "hypot".into(),
+                args: out,
+            })
+        }
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sqrt" | "exp" | "abs" | "sign" => {
+            if flat_args.len() != 1 {
+                return None;
+            }
+            Some(RelCalcExpr::MathFn {
+                name: lower.into_boxed_str(),
+                args: vec![RelCalcArg::Expr(parse_rel_sum(
+                    &flat_args[0],
+                    names,
+                    depth + 1,
+                )?)],
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_rel_sum(val: &CssValue, names: [&str; 3], depth: usize) -> Option<RelCalcExpr> {
+    if depth > 64 {
+        return None;
+    }
+    let items: &[CssValue] = match val {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        _ => std::slice::from_ref(val),
+    };
+    let mut pos = 0usize;
+    let lhs = parse_rel_sum_slice(items, &mut pos, names, depth)?;
+    (pos == items.len()).then_some(lhs)
+}
+
+fn parse_rel_sum_slice(
+    items: &[CssValue],
+    pos: &mut usize,
+    names: [&str; 3],
+    depth: usize,
+) -> Option<RelCalcExpr> {
+    let mut lhs = parse_rel_product_slice(items, pos, names, depth)?;
+    while let Some(CssValue::Delim(op @ ('+' | '-'))) = items.get(*pos) {
+        *pos += 1;
+        let rhs = parse_rel_product_slice(items, pos, names, depth)?;
+        lhs = if *op == '+' {
+            RelCalcExpr::Add(Box::new(lhs), Box::new(rhs))
+        } else {
+            RelCalcExpr::Sub(Box::new(lhs), Box::new(rhs))
+        };
+    }
+    Some(lhs)
+}
+
+fn parse_rel_product_slice(
+    items: &[CssValue],
+    pos: &mut usize,
+    names: [&str; 3],
+    depth: usize,
+) -> Option<RelCalcExpr> {
+    let mut lhs = parse_rel_atom(items.get(*pos)?, names, depth)?;
+    *pos += 1;
+    while let Some(CssValue::Delim(op @ ('*' | '/'))) = items.get(*pos) {
+        *pos += 1;
+        let rhs = parse_rel_atom(items.get(*pos)?, names, depth)?;
+        *pos += 1;
+        lhs = if *op == '*' {
+            RelCalcExpr::Mul(Box::new(lhs), Box::new(rhs))
+        } else {
+            RelCalcExpr::Div(Box::new(lhs), Box::new(rhs))
+        };
+    }
+    Some(lhs)
+}
+
+fn parse_rel_atom(val: &CssValue, names: [&str; 3], depth: usize) -> Option<RelCalcExpr> {
+    match val {
+        CssValue::Number(n) => Some(RelCalcExpr::Number(MathF64::from_f64(*n))),
+        CssValue::Percentage(p) => Some(RelCalcExpr::Percentage(MathF64::from_f64(*p))),
+        CssValue::Dimension { value, unit } => Some(RelCalcExpr::Dimension {
+            value: MathF64::from_f64(*value),
+            unit: unit.clone(),
+        }),
+        CssValue::Ident(id) => {
+            if let Some(slot) = lookup_rel_channel_slot(id, names) {
+                return Some(RelCalcExpr::Channel(slot));
+            }
+            let c = match id.to_ascii_lowercase().as_str() {
+                "pi" => std::f64::consts::PI,
+                "e" => std::f64::consts::E,
+                "infinity" => f64::INFINITY,
+                "-infinity" => f64::NEG_INFINITY,
+                "nan" => f64::NAN,
+                _ => return None,
+            };
+            Some(RelCalcExpr::Number(MathF64::from_f64(c)))
+        }
+        CssValue::ParenBlock(inner) => parse_rel_sum(inner, names, depth + 1),
+        CssValue::Function { name, args } if is_css_math_fn(name) => {
+            parse_rel_math_ast(name, args, names, depth + 1)
+        }
+        CssValue::Calc(expr) => RelCalcExpr::from_calc_expr(expr),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CompiledRelChannel {
+    None,
+    Slot(RelChannelSlot),
+    Literal(MathF64),
+    Math {
+        expr: RelCalcExpr,
+        pct_ref: MathF64,
+        as_angle: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CompiledColorNode {
+    CurrentColor,
+    Literal(ExactColor),
+    ColorMix {
+        space: ColorSpace,
+        hue_method: Option<HueInterpolationMethod>,
+        left: Box<Self>,
+        left_pct: Option<MathF64>,
+        right: Box<Self>,
+        right_pct: Option<MathF64>,
+    },
+    Relative {
+        kind: RelativeColorKind,
+        origin: Box<Self>,
+        channels: [CompiledRelChannel; 3],
+        alpha: Option<CompiledRelChannel>,
+    },
+}
+
+impl CompiledColorNode {
+    fn eval_exact(&self, current_color: EvaluatedColor) -> Option<EvaluatedColor> {
+        match self {
+            Self::CurrentColor => Some(current_color),
+            Self::Literal(exact) => Some(exact.to_evaluated()),
+            Self::ColorMix {
+                space,
+                hue_method,
+                left,
+                left_pct,
+                right,
+                right_pct,
+            } => {
+                let c1 = left.eval_exact(current_color)?;
+                let c2 = right.eval_exact(current_color)?;
+                mix_evaluated_colors(
+                    *space,
+                    *hue_method,
+                    c1,
+                    left_pct.map(MathF64::to_f64),
+                    c2,
+                    right_pct.map(MathF64::to_f64),
+                )
+            }
+            Self::Relative {
+                kind,
+                origin,
+                channels,
+                alpha,
+            } => {
+                let origin_eval = origin.eval_exact(current_color)?;
+                let (vals, oalpha) = extract_rel_origin_bindings(*kind, origin_eval);
+                let dummy_calc = super::decl_validate::dummy_calc_ctx();
+                let eval_ch = |ch: &CompiledRelChannel| -> Option<Option<f64>> {
+                    match ch {
+                        CompiledRelChannel::None => Some(None),
+                        CompiledRelChannel::Slot(slot) => Some(match slot {
+                            RelChannelSlot::C0 => vals[0],
+                            RelChannelSlot::C1 => vals[1],
+                            RelChannelSlot::C2 => vals[2],
+                            RelChannelSlot::Alpha => oalpha,
+                        }),
+                        CompiledRelChannel::Literal(v) => Some(Some(v.to_f64())),
+                        CompiledRelChannel::Math {
+                            expr,
+                            pct_ref,
+                            as_angle,
+                        } => expr
+                            .eval_with_bindings(
+                                vals,
+                                oalpha,
+                                pct_ref.to_f64(),
+                                *as_angle,
+                                &dummy_calc,
+                            )
+                            .map(Some),
+                    }
+                };
+                let raw = [
+                    eval_ch(&channels[0])?,
+                    eval_ch(&channels[1])?,
+                    eval_ch(&channels[2])?,
+                ];
+                let a = match alpha {
+                    None => oalpha,
+                    Some(ch) => eval_ch(ch)?.map(|v| sanitize_bounded(v, 0.0, 1.0)),
+                };
+                Some(finish_relative_color(*kind, raw, a))
+            }
+        }
+    }
+}
 
 /// 预编译的单个 `<color>` 符号 `currentColor` 表达式（在 `Resolve` 阶段冻结 `light-dark()`、系统色与相对长度）。
 ///
-/// 不对外暴露底层 `zenui_css` AST，绘制阶段可直接按目标前景色零解析、零字符串分配求值。
-#[derive(Clone, Debug)]
+/// 采用内部强类型颜色 IR，绘制与继承重求值全程零 CSS 序列化与词法/语法重解析，并无损保留宽色域负通道。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CompiledCurrentColorExpr {
     css_text: Arc<str>,
-    ast: Arc<CssValue>,
-}
-
-impl PartialEq for CompiledCurrentColorExpr {
-    fn eq(&self, other: &Self) -> bool {
-        self.css_text == other.css_text
-    }
-}
-
-impl Eq for CompiledCurrentColorExpr {}
-
-impl Hash for CompiledCurrentColorExpr {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.css_text.hash(state);
-    }
+    node: Arc<CompiledColorNode>,
 }
 
 impl CompiledCurrentColorExpr {
-    /// 构造直接符号 `currentColor` 预编译表达式（零解析、零回退）。
+    /// 构造直接符号 `currentColor` 预编译表达式（复用全局静态节点，零堆分配）。
     #[must_use]
     pub fn direct_current_color() -> Self {
-        Self {
-            css_text: Arc::from("currentcolor"),
-            ast: Arc::new(CssValue::Color(CssColor::CurrentColor(None))),
-        }
+        static DIRECT: OnceLock<CompiledCurrentColorExpr> = OnceLock::new();
+        DIRECT
+            .get_or_init(|| Self {
+                css_text: Arc::from("currentcolor"),
+                node: Arc::new(CompiledColorNode::CurrentColor),
+            })
+            .clone()
     }
 
     /// 返回规范化后的 CSS 模板串。
@@ -63,28 +636,32 @@ impl CompiledCurrentColorExpr {
         &self.css_text
     }
 
-    pub(crate) fn ast_value(&self) -> &CssValue {
-        &self.ast
+    /// 判断是否为裸 `currentColor` 引用（用于 `current_color_props` 标记）。
+    #[must_use]
+    pub(crate) fn is_direct_current_color(&self) -> bool {
+        matches!(self.node.as_ref(), CompiledColorNode::CurrentColor)
     }
 
-    /// 用给定的 `currentColor` RGBA8 值直接求值预编译颜色 AST（零词法/语法解析、零字符串分配）。
+    /// 用给定的全精度 `currentColor` 求值为全精度 [`EvaluatedColor`]（供子元素继承与绘制共用）。
+    pub(crate) fn eval_exact(&self, current_color: EvaluatedColor) -> Option<EvaluatedColor> {
+        self.node.eval_exact(current_color)
+    }
+
+    /// 用给定的 `currentColor` RGBA8 值直接求值预编译颜色 IR（零 CSS 序列化与词法/语法重解析）。
     #[must_use]
     pub fn eval(&self, current_color: ColorRgba) -> Option<ColorRgba> {
-        if self.css_text.as_ref() == "currentcolor" {
+        if self.is_direct_current_color() {
             return Some(current_color);
         }
-        let ctx = ColorEvalCtx {
-            current_color: EvaluatedColor::from_rgba8(current_color),
-            system_colors: super::facts::SystemColorPalette::light(),
-            used_color_scheme: ColorSchemePref::Light,
-            calc: super::decl_validate::dummy_calc_ctx(),
-        };
-        Some(eval_css_color(&self.ast, &ctx)?.to_rgba8())
+        Some(
+            self.eval_exact(EvaluatedColor::from_rgba8(current_color))?
+                .to_rgba8(),
+        )
     }
 }
 
-/// 内部保存的 `currentColor` 模板：单色属性保留预编译 AST，复合属性（阴影/渐变/滚动条色）保留规范串。
-#[derive(Clone, Debug)]
+/// 内部保存的 `currentColor` 模板：单色属性保留预编译颜色 IR，复合属性（阴影/渐变/滚动条色）保留规范串。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CurrentColorTemplate {
     CompiledColor(CompiledCurrentColorExpr),
     CompoundExpr(Arc<str>),
@@ -98,25 +675,11 @@ impl CurrentColorTemplate {
         }
     }
 
-    pub(crate) fn as_compiled_color(&self) -> Option<&CompiledCurrentColorExpr> {
+    pub(crate) fn into_compiled_color(self) -> Option<CompiledCurrentColorExpr> {
         match self {
             Self::CompiledColor(expr) => Some(expr),
             Self::CompoundExpr(_) => None,
         }
-    }
-}
-
-impl PartialEq for CurrentColorTemplate {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Eq for CurrentColorTemplate {}
-
-impl Hash for CurrentColorTemplate {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
     }
 }
 
@@ -619,201 +1182,47 @@ pub(crate) fn reparse_property_value(prop: StandardProperty, expr: &str) -> Opti
     Some(decl.value.clone())
 }
 
-fn chan_val(v: Option<f64>) -> CssValue {
-    match v {
-        Some(n) => CssValue::Number(n),
-        None => CssValue::Ident("none".to_owned()),
+fn compile_rel_channel(
+    val: &CssValue,
+    names: [&str; 3],
+    pct_ref: f64,
+    as_angle: bool,
+    color_ctx: &ColorEvalCtx,
+) -> Option<CompiledRelChannel> {
+    if matches!(val, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some(CompiledRelChannel::None);
     }
-}
-
-fn evaluated_color_to_css_value(c: EvaluatedColor) -> CssValue {
-    match c {
-        EvaluatedColor::System(_, rgba) => CssValue::Color(CssColor::Hex(rgba.0)),
-        EvaluatedColor::Color {
-            space,
-            channels: [c0, c1, c2],
-            alpha,
-        } => match space {
-            EvalColorSpace::LegacySrgb => CssValue::Color(CssColor::Rgb {
-                r: Box::new(chan_val(c0.map(|v| v * 255.0))),
-                g: Box::new(chan_val(c1.map(|v| v * 255.0))),
-                b: Box::new(chan_val(c2.map(|v| v * 255.0))),
-                alpha: Some(Box::new(chan_val(alpha))),
-            }),
-            EvalColorSpace::Hsl => CssValue::Color(CssColor::Hsl {
-                h: Box::new(chan_val(c0)),
-                s: Box::new(chan_val(c1)),
-                l: Box::new(chan_val(c2)),
-                alpha: Some(Box::new(chan_val(alpha))),
-                legacy_comma: false,
-            }),
-            EvalColorSpace::Oklch => CssValue::Color(CssColor::Oklch {
-                l: Box::new(chan_val(c0)),
-                c: Box::new(chan_val(c1)),
-                h: Box::new(chan_val(c2)),
-                alpha: Some(Box::new(chan_val(alpha))),
-            }),
-            EvalColorSpace::Oklab
-            | EvalColorSpace::Lab
-            | EvalColorSpace::Lch
-            | EvalColorSpace::Hwb => {
-                let fn_name = match space {
-                    EvalColorSpace::Oklab => "oklab",
-                    EvalColorSpace::Lab => "lab",
-                    EvalColorSpace::Lch => "lch",
-                    EvalColorSpace::Hwb => "hwb",
-                    _ => unreachable!(),
-                };
-                CssValue::Function {
-                    name: fn_name.to_owned(),
-                    args: vec![CssValue::List {
-                        separator: ListSeparator::Space,
-                        items: vec![
-                            chan_val(c0),
-                            chan_val(c1),
-                            chan_val(c2),
-                            CssValue::Delim('/'),
-                            chan_val(alpha),
-                        ],
-                    }],
-                }
-            }
-            _ => {
-                let sp_name = space.color_fn_name().unwrap_or("srgb");
-                CssValue::Function {
-                    name: "color".to_owned(),
-                    args: vec![CssValue::List {
-                        separator: ListSeparator::Space,
-                        items: vec![
-                            CssValue::Ident(sp_name.to_owned()),
-                            chan_val(c0),
-                            chan_val(c1),
-                            chan_val(c2),
-                            CssValue::Delim('/'),
-                            chan_val(alpha),
-                        ],
-                    }],
-                }
-            }
-        },
-    }
-}
-
-fn freeze_calc_locking_lengths(expr: &CalcExpr, calc: &CalcContext) -> CalcExpr {
-    match expr {
-        CalcExpr::Dimension { value, unit } => {
-            if let Some(EvalQty::Px(px)) = eval_css_qty(
-                &CssValue::Dimension {
-                    value: *value,
-                    unit: unit.clone(),
-                },
-                calc,
-            ) {
-                CalcExpr::Dimension {
-                    value: px,
-                    unit: Unit::Px,
-                }
-            } else {
-                expr.clone()
-            }
-        }
-        CalcExpr::Neg(inner) => CalcExpr::Neg(Box::new(freeze_calc_locking_lengths(inner, calc))),
-        CalcExpr::Add(a, b) => CalcExpr::Add(
-            Box::new(freeze_calc_locking_lengths(a, calc)),
-            Box::new(freeze_calc_locking_lengths(b, calc)),
-        ),
-        CalcExpr::Sub(a, b) => CalcExpr::Sub(
-            Box::new(freeze_calc_locking_lengths(a, calc)),
-            Box::new(freeze_calc_locking_lengths(b, calc)),
-        ),
-        CalcExpr::Mul(a, b) => CalcExpr::Mul(
-            Box::new(freeze_calc_locking_lengths(a, calc)),
-            Box::new(freeze_calc_locking_lengths(b, calc)),
-        ),
-        CalcExpr::Div(a, b) => CalcExpr::Div(
-            Box::new(freeze_calc_locking_lengths(a, calc)),
-            Box::new(freeze_calc_locking_lengths(b, calc)),
-        ),
-        CalcExpr::Min(items) => CalcExpr::Min(
-            items
-                .iter()
-                .map(|i| freeze_calc_locking_lengths(i, calc))
-                .collect(),
-        ),
-        CalcExpr::Max(items) => CalcExpr::Max(
-            items
-                .iter()
-                .map(|i| freeze_calc_locking_lengths(i, calc))
-                .collect(),
-        ),
-        CalcExpr::Clamp(a, b, c) => CalcExpr::Clamp(
-            Box::new(freeze_calc_locking_lengths(a, calc)),
-            Box::new(freeze_calc_locking_lengths(b, calc)),
-            Box::new(freeze_calc_locking_lengths(c, calc)),
-        ),
-        CalcExpr::MathFn { name, args } => CalcExpr::MathFn {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|arg| match arg {
-                    CalcMathArg::Expr(e) => CalcMathArg::Expr(freeze_calc_locking_lengths(e, calc)),
-                    CalcMathArg::Keyword(k) => CalcMathArg::Keyword(k.clone()),
-                })
-                .collect(),
-        },
-        _ => expr.clone(),
-    }
-}
-
-fn freeze_value_locking_lengths(v: &CssValue, calc: &CalcContext) -> CssValue {
-    match v {
-        CssValue::Dimension { value, unit } => {
-            if let Some(EvalQty::Px(px)) = eval_css_qty(v, calc) {
-                CssValue::Dimension {
-                    value: px,
-                    unit: Unit::Px,
-                }
-            } else {
-                CssValue::Dimension {
-                    value: *value,
-                    unit: unit.clone(),
-                }
-            }
-        }
-        CssValue::Calc(expr) => CssValue::Calc(freeze_calc_locking_lengths(expr, calc)),
-        CssValue::List { separator, items } => CssValue::List {
-            separator: *separator,
-            items: items
-                .iter()
-                .map(|i| freeze_value_locking_lengths(i, calc))
-                .collect(),
-        },
-        CssValue::ParenBlock(inner) => {
-            CssValue::ParenBlock(Box::new(freeze_value_locking_lengths(inner, calc)))
-        }
-        CssValue::Function { name, args } => CssValue::Function {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| freeze_value_locking_lengths(a, calc))
-                .collect(),
-        },
-        other => other.clone(),
-    }
-}
-
-fn freeze_current_color_ast(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<CssValue> {
-    if !css_value_contains_current_color(val) {
-        return Some(evaluated_color_to_css_value(eval_css_color(
-            val, color_ctx,
+    if let CssValue::Ident(id) = val {
+        return Some(CompiledRelChannel::Slot(lookup_rel_channel_slot(
+            id, names,
         )?));
     }
+    if let CssValue::Function { name, args } = val
+        && is_css_math_fn(name)
+    {
+        let expr = parse_rel_math_ast(name, args, names, 0)?.freeze_lengths(&color_ctx.calc);
+        return Some(CompiledRelChannel::Math {
+            expr,
+            pct_ref: MathF64::from_f64(pct_ref),
+            as_angle,
+        });
+    }
+    match eval_rel_channel_static(val, pct_ref, as_angle, color_ctx)? {
+        Some(v) => Some(CompiledRelChannel::Literal(MathF64::from_f64(v))),
+        None => Some(CompiledRelChannel::None),
+    }
+}
+
+fn compile_color_node(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<CompiledColorNode> {
+    if !css_value_contains_current_color(val) {
+        return Some(CompiledColorNode::Literal(
+            eval_css_color(val, color_ctx)?.to_exact(),
+        ));
+    }
     match val {
-        CssValue::Color(CssColor::CurrentColor(_)) => {
-            Some(CssValue::Color(CssColor::CurrentColor(None)))
-        }
+        CssValue::Color(CssColor::CurrentColor(_)) => Some(CompiledColorNode::CurrentColor),
         CssValue::Ident(s) if s.eq_ignore_ascii_case("currentcolor") => {
-            Some(CssValue::Color(CssColor::CurrentColor(None)))
+            Some(CompiledColorNode::CurrentColor)
         }
         CssValue::Color(CssColor::ColorMix {
             space,
@@ -821,49 +1230,71 @@ fn freeze_current_color_ast(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<
             left,
             right,
         }) => {
-            let freeze_pct = |pct: &Option<CssValue>| -> Option<Option<CssValue>> {
-                match pct.as_ref() {
-                    None => Some(None),
-                    Some(p) => Some(Some(CssValue::Percentage(eval_mix_percentage(
-                        p, color_ctx,
-                    )?))),
-                }
+            let left_pct = match left.percentage.as_ref() {
+                None => None,
+                Some(p) => Some(MathF64::from_f64(eval_mix_percentage(p, color_ctx)?)),
             };
-            Some(CssValue::Color(CssColor::ColorMix {
+            let right_pct = match right.percentage.as_ref() {
+                None => None,
+                Some(p) => Some(MathF64::from_f64(eval_mix_percentage(p, color_ctx)?)),
+            };
+            Some(CompiledColorNode::ColorMix {
                 space: *space,
                 hue_method: *hue_method,
-                left: Box::new(ColorMixStop {
-                    color: freeze_current_color_ast(&left.color, color_ctx)?,
-                    percentage: freeze_pct(&left.percentage)?,
-                }),
-                right: Box::new(ColorMixStop {
-                    color: freeze_current_color_ast(&right.color, color_ctx)?,
-                    percentage: freeze_pct(&right.percentage)?,
-                }),
-            }))
+                left: Box::new(compile_color_node(&left.color, color_ctx)?),
+                left_pct,
+                right: Box::new(compile_color_node(&right.color, color_ctx)?),
+                right_pct,
+            })
         }
         CssValue::Function { name, args } if args.len() == 1 => {
             let flat = flatten_space_values(args);
-            if flat.len() >= 2
-                && matches!(flat[0], CssValue::Ident(s) if s.eq_ignore_ascii_case("from"))
-            {
-                let mut items = Vec::with_capacity(flat.len());
-                items.push(CssValue::Ident("from".to_owned()));
-                items.push(freeze_current_color_ast(flat[1], color_ctx)?);
-                for item in &flat[2..] {
-                    items.push(freeze_value_locking_lengths(item, &color_ctx.calc));
-                }
-                return Some(CssValue::Function {
-                    name: name.clone(),
-                    args: vec![CssValue::List {
-                        separator: ListSeparator::Space,
-                        items,
-                    }],
-                });
+            if !matches!(flat.first(), Some(CssValue::Ident(s)) if s.eq_ignore_ascii_case("from")) {
+                return None;
             }
-            Some(freeze_value_locking_lengths(val, &color_ctx.calc))
+            let fn_lower = name.to_ascii_lowercase();
+            let (kind, ch_start) = parse_relative_color_kind(&fn_lower, &flat[1..])?;
+            let spec = rel_space_spec(kind);
+            let (ch, alpha_val) = split_slash_alpha(&flat[1 + ch_start..])?;
+            if ch.len() != 3 {
+                return None;
+            }
+            let origin = compile_color_node(flat[1], color_ctx)?;
+            let channels = [
+                compile_rel_channel(
+                    ch[0],
+                    spec.names,
+                    spec.pct_refs[0],
+                    spec.as_angle[0],
+                    color_ctx,
+                )?,
+                compile_rel_channel(
+                    ch[1],
+                    spec.names,
+                    spec.pct_refs[1],
+                    spec.as_angle[1],
+                    color_ctx,
+                )?,
+                compile_rel_channel(
+                    ch[2],
+                    spec.names,
+                    spec.pct_refs[2],
+                    spec.as_angle[2],
+                    color_ctx,
+                )?,
+            ];
+            let alpha = match alpha_val {
+                None => None,
+                Some(v) => Some(compile_rel_channel(v, spec.names, 1.0, false, color_ctx)?),
+            };
+            Some(CompiledColorNode::Relative {
+                kind,
+                origin: Box::new(origin),
+                channels,
+                alpha,
+            })
         }
-        other => Some(freeze_value_locking_lengths(other, &color_ctx.calc)),
+        _ => None,
     }
 }
 
@@ -881,12 +1312,19 @@ pub(crate) fn compile_current_color_template(
     if !css_value_contains_current_color(&collapsed) {
         return None;
     }
+    if matches!(collapsed, CssValue::Color(CssColor::CurrentColor(_)))
+        || matches!(&collapsed, CssValue::Ident(s) if s.eq_ignore_ascii_case("currentcolor"))
+    {
+        return Some(CurrentColorTemplate::CompiledColor(
+            CompiledCurrentColorExpr::direct_current_color(),
+        ));
+    }
     let css_text = format_color_preserving_current_color(&collapsed, color_ctx)?;
-    let ast = freeze_current_color_ast(&collapsed, color_ctx)?;
+    let node = compile_color_node(&collapsed, color_ctx)?;
     Some(CurrentColorTemplate::CompiledColor(
         CompiledCurrentColorExpr {
             css_text: Arc::from(css_text),
-            ast: Arc::new(ast),
+            node: Arc::new(node),
         },
     ))
 }

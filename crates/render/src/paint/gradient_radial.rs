@@ -29,6 +29,9 @@ use super::gradient_subdiv::{
 };
 use super::shape::append_path;
 
+/// 单个居中同心椭圆环带瓦片组允许推送的最大串行 `Compose::Plus` 混合批次上限。
+pub(super) const MAX_RADIAL_RING_BATCHES: usize = 32;
+
 pub(super) fn resolve_radial_geom(
     shape: RadialShape,
     size: RadialSize,
@@ -486,13 +489,19 @@ pub(super) fn collect_radial_ring_leaves(
         let k0 = ((dom_lo - first_t) / span).floor();
         let k1 = (((dom_hi - first_t) / span).ceil() - 1.0).max(k0);
         let k_count = k1 - k0 + 1.0;
-        // 扁平椭圆短轴单周期低于 Nyquist 极限且周期数超出环带/细分预算时，直接以 2D 面积均色折叠，
-        // 避免超限后回退至已知 LUT 不安全的原生 `Extend::Repeat` 或在 BFS 中段耗尽 64 环预算。
+        // 扁平椭圆短轴单周期低于 Nyquist 极限且周期数或估算 `Compose::Plus` 批次数超限时，
+        // 直接以 2D 面积均色折叠，避免耗尽环带预算或产生过深的串行离屏混合层。
         let minor_subpixel =
             !min_r_phys.is_finite() || min_r_phys * span < SUBPIXEL_REPEAT_THRESHOLD;
+        let est_batches = if min_r_phys.is_finite() && min_r_phys > 0.0 && span > 0.0 {
+            ((1.5 / (min_r_phys * span)).ceil() + 1.0).min(k_count)
+        } else {
+            k_count
+        };
         if minor_subpixel
             && (k_count > ring_cap as f64
-                || ((dom_hi - dom_lo) * min_r_phys < 4.0 && k_count > 16.0))
+                || k_count > 16.0
+                || est_batches > MAX_RADIAL_RING_BATCHES as f64)
         {
             return vec![RadialRingLeaf {
                 r_lo: dom_lo,
@@ -710,7 +719,7 @@ pub(super) fn emit_radial_rings(
                         continue;
                     }
                     let (dom_lo, dom_hi) = radial_domain_on_rect(vis, cx, cy, rx, ry);
-                    let mut rings = collect_radial_ring_leaves(
+                    let rings = collect_radial_ring_leaves(
                         vis,
                         repeating,
                         cx,
@@ -728,27 +737,16 @@ pub(super) fn emit_radial_rings(
                     if rings.is_empty() {
                         continue;
                     }
-                    rings.sort_by(|a, b| a.r_lo.total_cmp(&b.r_lo));
                     let min_r_phys = paint_scale.ellipse_min_radius_phys(rx, ry);
                     let dr_sep = if min_r_phys.is_finite() && min_r_phys > 0.0 {
                         1.5 / min_r_phys
                     } else {
                         f64::INFINITY
                     };
-                    let mut batches: Vec<Vec<RadialRingLeaf>> = Vec::new();
-                    let mut last_hi: Vec<f64> = Vec::new();
-                    for ring in rings {
-                        if let Some(b_idx) = last_hi
-                            .iter()
-                            .position(|&prev_hi| ring.r_lo - prev_hi >= dr_sep)
-                        {
-                            last_hi[b_idx] = ring.r_hi;
-                            batches[b_idx].push(ring);
-                        } else {
-                            last_hi.push(ring.r_hi);
-                            batches.push(vec![ring]);
-                        }
-                    }
+                    let batches = cap_radial_ring_batches(
+                        rings, dr_sep, entries, repeating, vis, cx, cy, rx, ry, dom_lo, dom_hi, cs,
+                        hue,
+                    );
                     max_rb = max_rb.max(batches.len());
                     group.push(TileRings {
                         vis,
@@ -841,4 +839,104 @@ pub(super) fn emit_radial_rings(
         target.pop_layer();
     }
     *tile_budget = tile_budget.saturating_sub(emitted);
+}
+
+fn group_radial_ring_batches(rings: &[RadialRingLeaf], dr_sep: f64) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut last_hi: Vec<f64> = Vec::new();
+    for (idx, ring) in rings.iter().enumerate() {
+        if let Some(b_idx) = last_hi
+            .iter()
+            .position(|&prev_hi| ring.r_lo - prev_hi >= dr_sep)
+        {
+            last_hi[b_idx] = ring.r_hi;
+            batches[b_idx].push(idx);
+        } else {
+            last_hi.push(ring.r_hi);
+            batches.push(vec![idx]);
+        }
+    }
+    batches
+}
+
+fn materialize_batches(
+    rings: Vec<RadialRingLeaf>,
+    index_batches: Vec<Vec<usize>>,
+) -> Vec<Vec<RadialRingLeaf>> {
+    let mut slots: Vec<Option<RadialRingLeaf>> = rings.into_iter().map(Some).collect();
+    index_batches
+        .into_iter()
+        .map(|idxs| idxs.into_iter().filter_map(|i| slots[i].take()).collect())
+        .collect()
+}
+
+/// 按物理间距 `dr_sep` 对同心环带分批，并在密集微环超出 [`MAX_RADIAL_RING_BATCHES`] 时
+/// 渐进合并相邻窄环为均色纯色环（保留宏观外环不变），确保单瓦片组混合层数严格有界。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cap_radial_ring_batches(
+    mut rings: Vec<RadialRingLeaf>,
+    dr_sep: f64,
+    entries: &[ResolvedEntry],
+    repeating: bool,
+    vis: KurboRect,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    dom_lo: f64,
+    dom_hi: f64,
+    cs: ColorSpaceTag,
+    hue: HueDirection,
+) -> Vec<Vec<RadialRingLeaf>> {
+    rings.sort_by(|a, b| a.r_lo.total_cmp(&b.r_lo));
+    let mut grouped = group_radial_ring_batches(&rings, dr_sep);
+    if grouped.len() <= MAX_RADIAL_RING_BATCHES {
+        return materialize_batches(rings, grouped);
+    }
+    if dr_sep.is_finite() && dr_sep > 0.0 {
+        let mut merge_dr = dr_sep * 0.125;
+        for _ in 0..4 {
+            let mut merged: Vec<RadialRingLeaf> = Vec::with_capacity(rings.len());
+            let mut iter = rings.into_iter().peekable();
+            while let Some(first) = iter.next() {
+                let mut r_lo = first.r_lo;
+                let mut r_hi = first.r_hi;
+                let mut count = 1usize;
+                while let Some(next) = iter.peek() {
+                    if next.r_hi - r_lo <= merge_dr {
+                        r_hi = r_hi.max(next.r_hi);
+                        r_lo = r_lo.min(next.r_lo);
+                        count += 1;
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                if count == 1 {
+                    merged.push(first);
+                } else {
+                    merged.push(RadialRingLeaf {
+                        r_lo,
+                        r_hi,
+                        paint: OverlayPaint::Solid(average_1d_interval(
+                            entries, repeating, r_lo, r_hi, cs, hue,
+                        )),
+                    });
+                }
+            }
+            rings = merged;
+            grouped = group_radial_ring_batches(&rings, dr_sep);
+            if grouped.len() <= MAX_RADIAL_RING_BATCHES {
+                return materialize_batches(rings, grouped);
+            }
+            merge_dr *= 2.0;
+        }
+    }
+    vec![vec![RadialRingLeaf {
+        r_lo: dom_lo,
+        r_hi: dom_hi,
+        paint: OverlayPaint::Solid(average_radial_tile_2d(
+            entries, repeating, vis, cx, cy, rx, ry, cs, hue,
+        )),
+    }]]
 }

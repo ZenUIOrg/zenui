@@ -690,3 +690,262 @@ fn c22_compiled_current_color_dark_root_scheme_and_from_font_thickness() {
         );
     }
 }
+
+#[test]
+fn c23_compiled_current_color_ir_zero_parse_wide_gamut_mask_and_default_root_color() {
+    let env = Environment::new();
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("x"));
+
+    // 1. 相对色数学通道矩阵 + 声明处 `em` 长度冻结 + 缺失 `none` 通道语义（零字符串重解析）。
+    let math_sheet = CompiledSheet::parse_css(
+        ".x {
+            font-size: 20px;
+            color: #ff0000;
+            background-color: rgb(from currentColor calc(r * 0.5) min(g, 128) clamp(none, b + 20, 255) / calc(alpha * 0.8));
+            outline-color: hsl(from currentColor round(up, h + 10, 30) s l);
+            caret-color: oklch(from currentColor calc(l + 0.1) c calc(h + 90));
+            accent-color: color(from currentColor display-p3 calc(r * 0.5) g b);
+            border-top-color: rgb(from currentColor calc(r + 2em / 1px) g b);
+            border-bottom-color: hsl(from currentColor none calc(h + 50) 50);
+        }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("math sheet");
+    let math_layers = StyleLayers {
+        utilities: &[&math_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let parent = Resolve::resolve_layers(&math_layers, &facts, &Inherited::root(&env), None, &env)
+        .expect("resolve math parent");
+
+    let target_blue = ColorRgba([40, 200, 240, 255]);
+    // 相对色通道公式在编译 IR 与直接级联求值下逐字节完全一致。
+    let direct_blue_sheet = CompiledSheet::parse_css(
+        ".x {
+            font-size: 20px;
+            color: rgb(40 200 240);
+            background-color: rgb(from currentColor calc(r * 0.5) min(g, 128) clamp(none, b + 20, 255) / calc(alpha * 0.8));
+            outline-color: hsl(from currentColor round(up, h + 10, 30) s l);
+            caret-color: oklch(from currentColor calc(l + 0.1) c calc(h + 90));
+            accent-color: color(from currentColor display-p3 calc(r * 0.5) g b);
+            border-top-color: rgb(from currentColor calc(r + 2em / 1px) g b);
+            border-bottom-color: hsl(from currentColor none calc(h + 50) 50);
+        }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("direct blue sheet");
+    let direct_blue = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&direct_blue_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve direct blue");
+
+    assert_eq!(
+        parent
+            .compiled_current_color_expr(StandardProperty::BackgroundColor)
+            .expect("bg ir")
+            .eval(target_blue),
+        Some(direct_blue.paint.background_color)
+    );
+    assert_eq!(
+        parent
+            .compiled_current_color_expr(StandardProperty::OutlineColor)
+            .expect("outline ir")
+            .eval(target_blue),
+        Some(direct_blue.paint.outline_color)
+    );
+    assert_eq!(
+        parent
+            .compiled_current_color_expr(StandardProperty::CaretColor)
+            .expect("caret ir")
+            .eval(target_blue),
+        direct_blue.paint.caret_color
+    );
+    assert_eq!(
+        parent
+            .compiled_current_color_expr(StandardProperty::AccentColor)
+            .expect("accent ir")
+            .eval(target_blue),
+        direct_blue.paint.accent_color
+    );
+    // `2em / 1px` 在父元素 20px 字号处冻结为 40；子元素 100px 字号 + `color: black` 继承后应得 r=40（而非 200）。
+    let child_sheet = CompiledSheet::parse_css(
+        ".c { font-size: 100px; color: #000000; border-top-color: inherit; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("child sheet");
+    let child_facts = Facts::standalone(NodeFacts::new("view").with_class("c"));
+    let child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&parent),
+        Some(&parent),
+        &env,
+    )
+    .expect("resolve child");
+    assert_eq!(child.paint.border_color.top, ColorRgba([40, 0, 0, 255]));
+
+    // 2. 宽色域负通道叶子（`hsl(from red none -100 50)` / `hwb(from red none -100 0)`）在预编译与继承下永不被二次钳制。
+    let wg_sheet = CompiledSheet::parse_css(
+        ".x {
+            color: #0000ff;
+            caret-color: color-mix(in hsl, currentColor 50%, hsl(from red none -100 50));
+            accent-color: color-mix(in hwb, currentColor 50%, hwb(from red none -100 0));
+        }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("wide gamut sheet");
+    let wg_parent = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&wg_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve wg parent");
+    // blue hsl=[240,100,50] 与 [none,-100,50] 50/50 混合 -> s=0, l=50 -> `[128,128,128,255]`。
+    assert_eq!(
+        wg_parent.paint.caret_color,
+        Some(ColorRgba([128, 128, 128, 255]))
+    );
+    assert_eq!(
+        wg_parent
+            .compiled_current_color_expr(StandardProperty::CaretColor)
+            .expect("wg caret ir")
+            .eval(ColorRgba([0, 0, 255, 255])),
+        wg_parent.paint.caret_color
+    );
+    assert_eq!(
+        wg_parent
+            .compiled_current_color_expr(StandardProperty::AccentColor)
+            .expect("wg accent ir")
+            .eval(ColorRgba([0, 0, 255, 255])),
+        wg_parent.paint.accent_color
+    );
+    let wg_child_sheet =
+        CompiledSheet::parse_css(".c { color: #0000ff; }", CapabilityMatrix::CURRENT)
+            .expect("wg child");
+    let wg_child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&wg_child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&wg_parent),
+        Some(&wg_parent),
+        &env,
+    )
+    .expect("resolve wg child");
+    assert_eq!(wg_child.paint.caret_color, wg_parent.paint.caret_color);
+    assert_eq!(wg_child.paint.accent_color, wg_parent.paint.accent_color);
+
+    // 3. `InitialCurrentColorMask` 6 个属性在初始态与显式 `currentColor` 均返回 `Some(expr)`，覆写字面色后返回 `None`。
+    let masked_props = [
+        StandardProperty::BorderTopColor,
+        StandardProperty::BorderRightColor,
+        StandardProperty::BorderBottomColor,
+        StandardProperty::BorderLeftColor,
+        StandardProperty::OutlineColor,
+        StandardProperty::TextDecorationColor,
+    ];
+    let init_st = Resolve::resolve_layers(
+        &StyleLayers::EMPTY,
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("init style");
+    for prop in masked_props {
+        let expr = init_st
+            .compiled_current_color_expr(prop)
+            .unwrap_or_else(|| panic!("initial {prop:?} must expose compiled currentColor"));
+        assert_eq!(expr.eval(target_blue), Some(target_blue));
+    }
+    let lit_sheet = CompiledSheet::parse_css(
+        ".x { border-top-color: #ff0000; outline-color: currentColor; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("lit sheet");
+    let lit_st = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&lit_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("lit style");
+    assert!(
+        lit_st
+            .compiled_current_color_expr(StandardProperty::BorderTopColor)
+            .is_none()
+    );
+    assert_eq!(
+        lit_st
+            .compiled_current_color_expr(StandardProperty::OutlineColor)
+            .expect("explicit outline currentColor")
+            .eval(target_blue),
+        Some(target_blue)
+    );
+
+    // 4. `Environment::default_root_color` 解耦宿主默认前景色与 `system_colors`：
+    //    自定义浅色前景色下子元素 `color-scheme: dark` 仍正确切到深色 `Canvas` / `CanvasText`。
+    let custom_fg = ColorRgba([30, 40, 50, 255]);
+    let mut custom_env = Environment::new();
+    custom_env.default_root_color = Some(custom_fg);
+    let root_facts = Facts::standalone(
+        NodeFacts::new("view")
+            .with_class("r")
+            .with_states(super::PseudoStateFlags::ROOT),
+    );
+    let root_st = Resolve::resolve_layers(
+        &StyleLayers::EMPTY,
+        &root_facts,
+        &Inherited::root(&custom_env),
+        None,
+        &custom_env,
+    )
+    .expect("custom root");
+    assert_eq!(root_st.text.color, custom_fg);
+    assert_eq!(root_st.paint.border_color.top, custom_fg);
+
+    let dark_child_sheet = CompiledSheet::parse_css(
+        ".c { color-scheme: dark; background-color: Canvas; color: CanvasText; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("dark child");
+    let dark_child = Resolve::resolve_layers(
+        &StyleLayers {
+            utilities: &[&dark_child_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &child_facts,
+        &Inherited::from_parent(&root_st),
+        Some(&root_st),
+        &custom_env,
+    )
+    .expect("resolve dark child");
+    assert_eq!(
+        dark_child.paint.background_color,
+        SystemColorPalette::dark().canvas
+    );
+    assert_eq!(
+        dark_child.text.color,
+        SystemColorPalette::dark().canvas_text
+    );
+}

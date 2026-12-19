@@ -28,8 +28,32 @@ use super::resolve_current_color::{
 use super::resolve_format::{format_grid_line_value, format_grid_tracks_value};
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
-    DeferredMathNode, FixedFactor, FixedPx, GapVal, LengthPercentage, MathLengthId,
+    ColorRgba, DeferredMathNode, FixedFactor, FixedPx, GapVal, LengthPercentage, MathLengthId,
 };
+
+/// 将单个 `<color>` 物理长手求值结果直接写入 [`ComputedStyle`]（供级联与预编译 `currentColor` 继承共用）。
+pub(crate) fn write_single_color_property(
+    prop: StandardProperty,
+    rgba: ColorRgba,
+    style: &mut ComputedStyle,
+) -> bool {
+    use StandardProperty as P;
+    match prop {
+        P::BackgroundColor => style.paint.background_color = rgba,
+        P::BorderTopColor => style.paint.border_color.top = rgba,
+        P::BorderRightColor => style.paint.border_color.right = rgba,
+        P::BorderBottomColor => style.paint.border_color.bottom = rgba,
+        P::BorderLeftColor => style.paint.border_color.left = rgba,
+        P::OutlineColor => style.paint.outline_color = rgba,
+        P::TextDecorationColor => style.text.text_decoration_color = rgba,
+        P::AccentColor => style.paint.accent_color = Some(rgba),
+        P::CaretColor => style.paint.caret_color = Some(rgba),
+        P::Fill => style.paint.fill = Some(rgba),
+        P::Stroke => style.paint.stroke = Some(rgba),
+        _ => return false,
+    }
+    true
+}
 
 /// 单条长手属性的应用结果（子分派内部使用）。
 pub(crate) struct AppliedOutcome {

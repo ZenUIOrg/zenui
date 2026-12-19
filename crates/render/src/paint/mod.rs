@@ -46,7 +46,7 @@ use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
     DecorationKind, DynamicColorOverride, PaintElement, PaintVisuals, ResolvedStyle, TextRun,
-    Visual, effective_decoration_flags, resolve_decoration_thickness,
+    Visual, VisualLineIndex, effective_decoration_flags, resolve_decoration_thickness,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
@@ -56,7 +56,7 @@ use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 use self::shape::{CornerRadii, build_rounded_rect_path};
 use self::text_effects::{
-    TextShadowMask, VisualLineIndex, build_cutout_path, build_union_path, decoration_style_extents,
+    TextShadowMask, build_cutout_path, build_union_path, decoration_style_extents,
     filter_selection_rects_for_decorations, paint_text_decoration, paint_text_shadows,
 };
 

@@ -164,7 +164,7 @@ fn linear_2d_repeating_preserves_exact_triangular_and_trapezoidal_pdf_for_all_sp
 
 #[test]
 fn radial_2d_repeating_preserves_exact_disk_area_jacobian_and_far_off_tile_stability() {
-    // 1. Exact Step 5 #1 repro: closest-side circle on 0.4x0.4px square (rx=ry=0.2),
+    // 1. Closest-side circle on 0.4x0.4px square (rx=ry=0.2),
     //    repeating 0%..2.5% red, 2.5%..25% blue (span=0.25).
     //    Notice corners extend to r = sqrt(2) > 1, so we verify against dense 256x256 quadrature AND
     //    explicitly verify exact red fraction differs substantially from unweighted 1D 10%!
@@ -444,7 +444,7 @@ fn line_1d_du_weighted_fallbacks_match_dense_u_integration() {
 
 #[test]
 fn far_center_tiny_tiles_polar_longer_and_missing_hints_average_accurately() {
-    // 1. Step 5 #1 #1 & Neon #2 #3: Far-center tiny conic tile (`at 33554432px 50%`, `1e-6 x 1e-6`)
+    // 1. Far-center tiny conic tile (`at 33554432px 50%`, `1e-6 x 1e-6`)
     //    subtends ~3e-14 turns -> must return opaque ~25% red / 75% blue (NOT transparent!).
     let red_blue = vec![
         ResolvedEntry {
@@ -495,7 +495,7 @@ fn far_center_tiny_tiles_polar_longer_and_missing_hints_average_accurately() {
         far_tiny_rad.components
     );
 
-    // 3. Neon #1 #1 & Neon #2 #1: Equal-endpoint polar `HueDirection::Longer` traverses full 360deg
+    // 3. Equal-endpoint polar `HueDirection::Longer` traverses full 360deg
     //    rainbow (HSL red->red averages neutral gray 0.5, NOT pure red!), while Shorter/Increasing/Decreasing stay red.
     let red_red = vec![
         ResolvedEntry {

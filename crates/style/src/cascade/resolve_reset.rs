@@ -13,7 +13,7 @@ use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::color_spaces::ExactColor;
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited, OverflowVal};
-use super::facts::{Environment, Facts, SystemColorPalette};
+use super::facts::{Environment, SystemColorPalette};
 use super::property::StandardProperty;
 use super::resolve::PropertyTrace;
 use super::types::{
@@ -77,21 +77,6 @@ pub(crate) fn effective_system_colors(
     } else {
         env.system_colors
     }
-}
-
-/// 判定当前节点是否处于未覆写默认黑的根节点 `color` 上下文（用于让 `:root { color-scheme: dark }` 取深色 `CanvasText`）。
-pub(crate) fn is_default_root_color_context(
-    facts: &Facts,
-    inherited: &Inherited,
-    parent_style: Option<&ComputedStyle>,
-) -> bool {
-    facts.is_root()
-        && !inherited.from_parent
-        && parent_style.is_none()
-        && inherited.color == super::types::ColorRgba::BLACK
-        && inherited.color_css.is_none()
-        && inherited.color_system.is_none()
-        && inherited.color_exact.is_none()
 }
 
 /// 从指定颜色信息重建全精度 [`EvaluatedColor`]（优先使用无损 `ExactColor`，其次系统色与非 sRGB 文本）。
@@ -329,8 +314,9 @@ pub(crate) fn reset_property_to_initial(
 
         // --- 文本与字体 ---
         P::Color => {
-            // CSS Color 4：`color` 初始值为 `CanvasText`，按当前元素使用态配色方案解析。
-            let init_color = system_colors.canvas_text;
+            // CSS Color 4：`color` 初始值为 `CanvasText`（未声明 `color-scheme` 时遵循宿主主题默认前景色）。
+            let init_color =
+                env.initial_text_color(style.props.color_scheme.as_deref(), system_colors);
             style.text.color = init_color;
             style.set_color_css(None);
             style.set_color_system(None);

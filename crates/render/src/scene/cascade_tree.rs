@@ -20,7 +20,7 @@ use zenui_style::cascade::{
     PseudoElementMask, PseudoStateFlags, ReducedMotionPref, RelationDeps, SheetRef,
     SystemColorPalette, ThemeVars,
 };
-use zenui_style::theme::{Theme, ThemeMode};
+use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
 use zenui_style::vocabulary::{Intrinsic as VocabIntrinsic, Role};
 use zenui_style::{Cursor, Direction, Layer};
@@ -757,31 +757,19 @@ pub(super) fn build_cascade_environment_with_theme_vars(
     theme_vars: Arc<ThemeVars>,
     registered_fonts: Option<Arc<[String]>>,
 ) -> Environment {
-    let dark_appearance = snapshot.appearance() == Appearance::Dark;
-    let dark_theme = env.theme().mode() == ThemeMode::Dark;
-    let dark = dark_appearance || dark_theme;
+    let dark = snapshot.appearance() == Appearance::Dark || env.theme().mode() == ThemeMode::Dark;
     let color_scheme = if dark {
         ColorSchemePref::Dark
     } else {
         ColorSchemePref::Light
     };
-    let mut system_colors = if dark {
-        SystemColorPalette::dark()
-    } else {
-        SystemColorPalette::light()
-    };
-    // 将深色、高对比度与自定义主题的前景色同步至 `CanvasText`，确保 `border-color`/`box-shadow`/
-    // `text-shadow`/渐变色标等全部 `currentColor` 消费者与绘制前景色严格一致，同时保留默认浅色与
-    // 仅 `Appearance::Dark` 场景的既有规范基线。
-    if let Ok(fg) = env.theme().color(ColorToken::Foreground) {
-        let is_default_light_fg = !dark_theme
-            && Theme::light()
-                .color(ColorToken::Foreground)
-                .is_ok_and(|light_fg| fg == light_fg);
-        if !is_default_light_fg && !(dark_appearance && !dark_theme) {
-            system_colors.canvas_text = ColorRgba(fg);
-        }
-    }
+    // 将宿主主题前景色经独立 `default_root_color` 同步至根默认 `color`，避免篡改 `system_colors`
+    // 从而破坏逐元素 `color-scheme: light | dark` 系统色板切换。
+    let default_root_color = env
+        .theme()
+        .color(ColorToken::Foreground)
+        .ok()
+        .map(ColorRgba);
     let direction = match env.direction() {
         Direction::Ltr => CascadeDirection::Ltr,
         Direction::Rtl => CascadeDirection::Rtl,
@@ -810,7 +798,8 @@ pub(super) fn build_cascade_environment_with_theme_vars(
         reduced_motion,
         contrast,
         forced_colors,
-        system_colors,
+        system_colors: SystemColorPalette::light(),
+        default_root_color,
         theme_vars,
         capability: CapabilityMatrix::CURRENT,
         registered_fonts,

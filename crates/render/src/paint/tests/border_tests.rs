@@ -360,7 +360,7 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
 
 #[test]
 fn r11_closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
-    // 1. Cluster D2 (Step 5 #1 #3): 33,554,432 x 107, 1px dotted (`dash_on=0.01, dash_period=2.01`),
+    // 1. Wide 33,554,432 x 107 1px dotted border (`dash_on=0.01, dash_period=2.01`),
     //    P = 67,109,074 -> phi_end ~ 0.010000007 == dash_on + ULP -> must merge into 3 runs with valid MoveTo!
     let dot_outer = KurboRect::new(0.0, 0.0, 33_554_432.0, 107.0);
     let dot_mid = inset_rect(dot_outer, 0.5, 0.5, 0.5, 0.5);
@@ -394,7 +394,7 @@ fn r11_closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
         other => panic!("corner_dash must start with MoveTo, got {other:?}"),
     }
 
-    // 2. Cluster D1 (Neon #1 #2 & Neon #2 #2): `append_run_tail` on empty dst preserves MoveTo,
+    // 2. `append_run_tail` on empty dst preserves MoveTo,
     //    and tiny phi_end ~ 1e-8 ULP sliver trims Left back into gap without malformed paths.
     let mut dst = BezPath::new();
     let mut src = BezPath::new();
@@ -431,7 +431,7 @@ fn r11_closed_dotted_seam_phase_empty_tail_moveto_and_scale_relative_cutoffs() {
         }
     }
 
-    // 3. Cluster D4 (Step 5 #2 #3): tiny 3e-10 x 3e-10 ring survives scale-relative cutoffs.
+    // 3. Tiny 3e-10 x 3e-10 ring survives scale-relative cutoffs.
     let tiny_outer = KurboRect::new(0.0, 0.0, 3e-10, 3e-10);
     let tiny_mid = inset_rect(tiny_outer, 0.5e-10, 0.5e-10, 0.5e-10, 0.5e-10);
     let tiny_pieces = build_uniform_centerline_pieces(tiny_outer, tiny_mid, CornerRadii::ZERO);

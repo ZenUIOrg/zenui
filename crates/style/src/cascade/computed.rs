@@ -898,9 +898,8 @@ impl ComputedStyle {
         &self,
         prop: StandardProperty,
     ) -> Option<CompiledCurrentColorExpr> {
-        self.current_color_template(prop)
-            .and_then(CurrentColorTemplate::as_compiled_color)
-            .cloned()
+        self.current_color_template_owned(prop)
+            .and_then(CurrentColorTemplate::into_compiled_color)
     }
 
     /// 返回 `prop` 保存的符号 `currentColor` 模板串（若不依赖 `currentColor` 则返回 `None`）。
@@ -1112,7 +1111,7 @@ impl Inherited {
         let paint = PaintStyle::default();
         let props = NodeProps::default();
         Self {
-            color: text.color,
+            color: env.default_root_color.unwrap_or(text.color),
             direction: env.direction,
             font_family: text.font_family,
             font_size: env.scaled_root_font_size(),
