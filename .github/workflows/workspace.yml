@@ -16,7 +16,7 @@ concurrency:
 jobs:
   changes:
     name: changes
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-changes-ubuntu-2604
     timeout-minutes: 5
     outputs:
       code_count: ${{ steps.filter.outputs.code_count }}
@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-4vcpu-ubuntu-2604, blacksmith-6vcpu-macos-15]
+        os: [groundbox-auto-workspace-ubuntu-2604, groundbox-macos]
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -229,7 +229,7 @@ jobs:
     name: linux-headless (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-linux-headless-ubuntu-2604
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
@@ -269,7 +269,7 @@ jobs:
     name: clippy (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-clippy-ubuntu-2604
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -306,7 +306,7 @@ jobs:
     name: docs (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0' || needs.changes.outputs.docs_count != '0'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-docs-ubuntu-2604
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -356,7 +356,7 @@ jobs:
     name: msrv (1.90.0)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-msrv-ubuntu-2604
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
@@ -390,7 +390,7 @@ jobs:
     name: architecture (blacksmith-4vcpu-ubuntu-2604)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-architecture-ubuntu-2604
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -426,7 +426,7 @@ jobs:
     name: supply-chain (${{ matrix.check }})
     needs: changes
     if: needs.changes.outputs.code_count != '0' || needs.changes.outputs.docs_count != '0'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-supply-chain-ubuntu-2604
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -467,7 +467,7 @@ jobs:
     name: windows-lint (blacksmith-4vcpu-windows-2025)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: groundbox-windows-4vcpu
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
@@ -504,14 +504,40 @@ jobs:
   # 宿主 leg：只有 zenui-windows / zenui-render / zenui-conformance 需要真实
   # 窗口、DX12 适配器与 UIA。GPU/UIA 共享显示与合成资源，测试线程固定为 1；
   # 平台无关的测试已在 Linux/macOS 覆盖。
-  windows-host:
-    name: windows-host (windows-latest)
+  #
+  # 串行测试曾在一个 job 里占 14 分钟（其中 zenui-windows 的 lib 单测 7 分钟）。
+  # 现在拆成 4 个并行 shard，每个 shard 是独立 VM、各自串行（--test-threads=1），
+  # 所以同一 VM 内仍不会并发争用显示与合成资源。lib-a 用 --skip 兜底：
+  # lib-b、lib-c 列出的模块之外的所有 lib 测试（含以后新增的）都在 lib-a。
+  # 下面的 windows-host 保持原 job 名，作为 gate。
+  windows-host-shard:
+    name: windows-host-shard (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.code_count != '0'
     # 隐藏 host 请求与窗口 surface 兼容的 DX12 适配器；Blacksmith Windows
     # 上该请求返回 NoAdapter（见 host.rs 与 ADR-0005），所以测试留在这里。
-    runs-on: windows-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-windows-2vcpu' || 'windows-latest' }}
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 按上次实测的单测耗时配平：lib-a ≈ 2.8m、lib-b ≈ 2.5m、lib-c ≈ 2.2m（原 lib 单测共 7.1m）。
+          - shard: lib-a
+            commands: |
+              cargo test -p zenui-windows --lib --locked -- --test-threads=1 --skip host::tests::input:: --skip host::tests::ime:: --skip host::tests::pointer:: --skip host::tests::preferences:: --skip host::tests::lifecycle_window:: --skip host::tests::menu_tray_dialog:: --skip host::tests::motion:: --skip host::tests::node_context_menu:: --skip host::tests::soak::
+          - shard: lib-b
+            commands: |
+              cargo test -p zenui-windows --lib --locked -- --test-threads=1 host::tests::input:: host::tests::ime:: host::tests::pointer::
+          - shard: lib-c
+            commands: |
+              cargo test -p zenui-windows --lib --locked -- --test-threads=1 host::tests::lifecycle_window:: host::tests::menu_tray_dialog:: host::tests::motion:: host::tests::node_context_menu:: host::tests::preferences:: host::tests::soak::
+          - shard: integration
+            commands: |
+              cargo test -p zenui-windows --test '*' --locked -- --test-threads=1
+              cargo test -p zenui-windows --doc --locked -- --test-threads=1
+              cargo test -p zenui-windows --examples --no-run --locked
+              cargo test -p zenui-render -p zenui-conformance -p zenui-platform-tests --locked -- --test-threads=1
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -530,25 +556,38 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # 与 windows-template-test 共用同一份 dev/test 缓存；只有本 job 保存。
+          # 与 windows-template-test 共用同一份 dev/test 缓存；只有 integration
+          # shard（构建的依赖最全）在 main 上保存。
           shared-key: windows-test
           workspaces: "."
           cache-bin: "false"
           cache-on-failure: "true"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'integration' }}
 
       # 隐藏窗口、surface、GPU 与 UIA 用例都在 zenui-windows；hidden smoke 与
       # conformance 的原生场景覆盖相同的宿主生命周期，uia_client 经 UIA 客户端
       # 协议读取已发布根元素，zenui-platform-tests 经公共 facade 打开隐藏窗口。
-      # 串行执行避免多个测试同时持有显示与合成资源。
-      - name: Host tests (serial GPU/UIA)
-        run: cargo test -p zenui-windows -p zenui-render -p zenui-conformance -p zenui-platform-tests --locked -- --test-threads=1
+      # 每个 shard 内串行执行避免多个测试同时持有显示与合成资源。
+      # bash -e：多条命令里任何一条失败都会让 step 失败。
+      - name: Host tests (serial GPU/UIA, ${{ matrix.shard }})
+        shell: bash
+        run: ${{ matrix.commands }}
+
+  # 保持原 job 名 windows-host：gate，所有 shard 成功（或整体跳过）才通过。
+  windows-host:
+    name: windows-host (windows-latest)
+    needs: [changes, windows-host-shard]
+    if: ${{ !cancelled() && needs.changes.outputs.code_count != '0' }}
+    runs-on: groundbox-auto-windows-host-ubuntu-2604
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}" = true
 
   windows-template-lint:
     name: windows-template-lint (blacksmith-4vcpu-windows-2025)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: groundbox-windows-4vcpu
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
@@ -583,7 +622,7 @@ jobs:
     name: windows-template-test (windows-latest)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: windows-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-windows-2vcpu' || 'windows-latest' }}
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
@@ -603,10 +642,14 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows-test
+          # 模板的依赖图与根 workspace 不同，冷编译约 4m48s；之前只读共享的
+          # windows-test 缓存、从不保存模板产物，所以每次都冷编译。改用自己的
+          # 缓存键，只在 main 保存。
+          shared-key: windows-template-test
           workspaces: "."
           cache-bin: "false"
-          save-if: "false"
+          cache-on-failure: "true"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Template test (drift + headless + hidden host)
         run: cargo test --manifest-path templates/minimal-app/Cargo.toml --workspace --locked
@@ -618,7 +661,7 @@ jobs:
     name: windows-template-release (blacksmith-4vcpu-windows-2025)
     needs: changes
     if: needs.changes.outputs.code_count != '0'
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: groundbox-windows-4vcpu
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
@@ -631,6 +674,17 @@ jobs:
         run: |
           cargo --version
           rustc --version --verbose
+
+      # release 依赖产物只有这个 job 用；按模板自己的 Cargo.lock 缓存，
+      # 只在 main 保存。
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-template-release
+          workspaces: "templates/minimal-app -> ../../target"
+          cache-bin: "false"
+          cache-on-failure: "true"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Template release build
         shell: pwsh
@@ -662,7 +716,7 @@ jobs:
     name: workspace (windows-latest)
     needs: [changes, windows-lint, windows-host, windows-template-lint, windows-template-test, windows-template-release]
     if: always()
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: groundbox-auto-windows-ubuntu-2604
     timeout-minutes: 5
     steps:
       - name: Verify the Windows jobs
