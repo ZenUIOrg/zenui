@@ -356,6 +356,14 @@ impl ComputedStyle {
         }
     }
 
+    /// 标记由旧 `StyleList` 通道胜出并仅投影到源元素 `primary` 的可继承属性，
+    /// 使 `::before` / `::after` / `::placeholder` 隐式继承该值而不向普通子元素泄漏。
+    pub fn mark_legacy_projected_inherited(&mut self, prop: StandardProperty) {
+        let mut w = self.written_inherited();
+        w.insert(prop);
+        self.set_written_inherited(w);
+    }
+
     /// 将全默认值的稀疏块（`grid` / `effects` / `cssom`）折叠回 `None`，维持结构 `Eq` 规范态。
     pub fn canonicalize_sparse_blocks(&mut self) {
         super::resolve_reset::canonicalize_sparse_blocks(self);

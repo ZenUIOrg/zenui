@@ -14,7 +14,7 @@ use zenui_style::cascade::{
     TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
     TransformBoxVal,
 };
-use zenui_style::{BorderStyle, Color, Property};
+use zenui_style::{BorderStyle, Color, Property, TextDecoration};
 
 use crate::layout::content_box_rect;
 use crate::layout::geometry::{Point, Rect};
@@ -207,6 +207,9 @@ pub(crate) struct PaintVisuals {
     pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
     /// 扩展文本装饰线位掩码（支持 `underline | overline | line-through` 任意组合）。
     pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
+    /// 元素显式声明 `text-decoration-line: none`（含 `text-decoration: none` 与旧 `no-underline`），
+    /// 阻止祖先流内文本装饰继续画过本元素及其后代。
+    pub(crate) text_decoration_stop: bool,
     /// 文本装饰线颜色（`Inherit` 表示默认 `currentColor` 沿用文本前景色；`Expr` 保留复合 `currentColor` 模板）。
     pub(crate) text_decoration_color: DynamicColorOverride,
     /// 文本装饰线样式（`Solid`/`Double`/`Dotted`/`Dashed`/`Wavy`）。
@@ -252,6 +255,7 @@ impl Default for PaintVisuals {
             bg_clip: BackgroundBoxVal::BorderBox,
             text_shadows: None,
             text_decoration_line: None,
+            text_decoration_stop: false,
             text_decoration_color: DynamicColorOverride::Inherit,
             text_decoration_style: TextDecorationStyleVal::Solid,
             text_decoration_thickness: TextDecorationThicknessVal::Auto,
@@ -286,6 +290,7 @@ impl PaintVisuals {
             && self.bg_clip == BackgroundBoxVal::BorderBox
             && self.text_shadows.is_none()
             && self.text_decoration_line.is_none()
+            && !self.text_decoration_stop
             && self.text_decoration_color == DynamicColorOverride::Inherit
             && self.text_decoration_style == TextDecorationStyleVal::Solid
             && self.text_decoration_thickness == TextDecorationThicknessVal::Auto
@@ -615,6 +620,7 @@ pub(super) fn overlay_borders_and_radii(
 pub(super) fn overlay_remaining_paint_visuals(
     out: &ResolveOutput,
     legacy_winners: LegacyWinners,
+    resolved: &ResolvedStyle,
     vis: &mut PaintVisuals,
 ) {
     use StandardProperty as P;
@@ -695,6 +701,15 @@ pub(super) fn overlay_remaining_paint_visuals(
         if needs_ext {
             vis.text_decoration_line = Some(flags);
         }
+        if flags == TextDecorationLineFlags::NONE
+            && out.written_explicit.contains(P::TextDecorationLine)
+        {
+            vis.text_decoration_stop = true;
+        }
+    } else if legacy_winners.contains(Property::TextDecoration)
+        && resolved.text_decoration() == TextDecoration::None
+    {
+        vis.text_decoration_stop = true;
     }
     if should_apply(out, P::TextDecorationColor, legacy_winners, &[])
         && (out.written_non_default.contains(P::TextDecorationColor)
@@ -1087,7 +1102,12 @@ mod tests {
         );
         let out = Resolve::run_with_extra_inline(input, &decls).expect("resolve forced visuals");
         let mut vis = PaintVisuals::default();
-        overlay_remaining_paint_visuals(&out, LegacyWinners::default(), &mut vis);
+        overlay_remaining_paint_visuals(
+            &out,
+            LegacyWinners::default(),
+            &ResolvedStyle::initial(),
+            &mut vis,
+        );
 
         let expected = Color::Literal(palette.canvas_text.0);
         assert_eq!(
@@ -1202,5 +1222,172 @@ mod tests {
                 && rx.top_right.resolve_px(100.0) > 1.0,
             "legacy rounded-lg top-right corner must stay circular: rx={rx:?} ry={ry:?}"
         );
+    }
+
+    #[test]
+    fn legacy_projection_clears_defeated_companions_and_marks_bucket_c_inherited() {
+        use super::super::cascade_legacy_project::project_legacy_winners_into_computed;
+        use zenui_style::cascade::{
+            BuiltinAnimationVal, CapabilityMatrix, CursorVal, DisplayVal, Environment, Facts,
+            FixedMs, Inherited, InlineDecl, NodeFacts, Resolve, ResolveInput, StandardProperty,
+            StyleSet, ThemeGeneration, TransitionEasing, TransitionPropertyMask, WrittenProperties,
+        };
+        use zenui_style::{Cursor, LoopAnimation, Property};
+
+        // 构造带 `-webkit-box`、具名网格线、复杂 `animation` 与 `transition` 的基线 `ComputedStyle`。
+        let env = Environment::default();
+        let facts = Facts::standalone(NodeFacts::new("view"));
+        let root_inherited = Inherited::root(&env);
+        let decls = InlineDecl::parse_css(
+            "display: -webkit-box; \
+             -webkit-box-orient: vertical; \
+             grid-template-columns: [sidebar] 130px [main] 70px [end]; \
+             grid-auto-columns: 45px; \
+             transition: opacity 300ms linear; \
+             animation: var(--animate-pulse)",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("parse decls");
+        let out = Resolve::run_with_extra_inline(
+            ResolveInput::new(
+                StyleSet::EMPTY,
+                &facts,
+                &root_inherited,
+                &env,
+                ThemeGeneration::new(0),
+            ),
+            &decls,
+        )
+        .expect("resolve components");
+        let (mut primary, mut descendant) = out.into_primary_and_descendant();
+        assert!(
+            primary.display_webkit_box,
+            "precondition: -webkit-box active"
+        );
+        assert!(
+            primary
+                .grid
+                .as_deref()
+                .and_then(|g| g.template_column_names_typed.as_ref())
+                .is_some(),
+            "precondition: named grid lines present"
+        );
+
+        let mut winners = LegacyWinners::default();
+        for p in [
+            Property::Display,
+            Property::GridTemplateColumns,
+            Property::GridAutoColumns,
+            Property::Transition,
+            Property::Animation,
+            Property::Cursor,
+            Property::IconStroke,
+            Property::LetterSpacing,
+        ] {
+            winners.insert(p);
+        }
+        let leg_style = Style {
+            display: taffy::prelude::Display::Flex,
+            grid_template_columns: Vec::new(),
+            grid_auto_columns: vec![taffy::prelude::auto()],
+            ..Style::default()
+        };
+        let mut leg_resolved = ResolvedStyle::initial();
+        leg_resolved.transition = None;
+        leg_resolved.animation = LoopAnimation::Spin;
+        leg_resolved.icon_stroke = 0.0;
+        leg_resolved.text.letter_spacing = zenui_style::LetterSpacing::from_fixed(2);
+        let mut final_resolved = leg_resolved;
+        final_resolved.text.size = 32.0;
+
+        project_legacy_winners_into_computed(
+            WrittenProperties::EMPTY,
+            WrittenProperties::EMPTY,
+            winners,
+            false,
+            &leg_style,
+            &leg_resolved,
+            &final_resolved,
+            Some(Cursor::ResizeHorizontal),
+            &mut primary,
+            &mut descendant,
+        );
+
+        // 1. `display_webkit_box` 清零；`grid` 具名线与隐式轨道规范折叠为 `None`。
+        assert!(!primary.display_webkit_box);
+        assert!(!descendant.display_webkit_box);
+        assert_eq!(primary.layout.display, DisplayVal::Flex);
+        assert!(primary.grid.is_none());
+        assert!(descendant.grid.is_none());
+
+        // 2. `transition-none` 保持 `TransitionPropertyMask::ALL`（仅通过 `0ms` 禁用），且 `animate-spin` 完整同步 8 长手。
+        let eff = primary.effects.as_deref().expect("effects");
+        assert_eq!(eff.transition_duration, FixedMs::ZERO);
+        assert_eq!(eff.transition_property_mask, TransitionPropertyMask::ALL);
+        assert_eq!(eff.builtin_animation, BuiltinAnimationVal::Spin);
+        assert_eq!(eff.animation_name.as_deref(), Some("spin"));
+        assert_eq!(eff.animation_duration, FixedMs::from_f64_ms(1000.0));
+        assert_eq!(eff.animation_easing, Some(TransitionEasing::LINEAR));
+        assert_eq!(eff.animation_timing_function.as_deref(), Some("linear"));
+        assert_eq!(eff.animation_iteration_count.as_deref(), Some("infinite"));
+        assert_eq!(eff.animation_delay, FixedMs::ZERO);
+        assert_eq!(eff.animation_direction, None);
+        assert_eq!(eff.animation_fill_mode, None);
+        assert_eq!(eff.animation_play_state, None);
+
+        // 3. Bucket C 光标严格区分 `ColResize`/`RowResize` 并仅在 `primary` 登记 `written_inherited`（`descendant` 零泄漏）。
+        assert_eq!(primary.props.cursor, CursorVal::ColResize);
+        assert_eq!(descendant.props.cursor, CursorVal::Auto);
+        let p_child_inherited = Inherited::from_parent(&primary);
+        let d_child_inherited = Inherited::from_parent(&descendant);
+        let p_out = Resolve::run_with_written(ResolveInput::new(
+            StyleSet::EMPTY,
+            &facts,
+            &p_child_inherited,
+            &env,
+            ThemeGeneration::new(0),
+        ))
+        .expect("resolve pseudo child from primary");
+        let d_out = Resolve::run_with_written(ResolveInput::new(
+            StyleSet::EMPTY,
+            &facts,
+            &d_child_inherited,
+            &env,
+            ThemeGeneration::new(0),
+        ))
+        .expect("resolve regular child from descendant");
+        for sp in [
+            StandardProperty::Cursor,
+            StandardProperty::StrokeWidth,
+            StandardProperty::LetterSpacing,
+        ] {
+            assert!(
+                p_out.written.contains(sp),
+                "pseudo/child inheriting from primary must receive {sp:?} in written"
+            );
+            assert!(
+                !d_out.written.contains(sp),
+                "regular child inheriting from descendant must isolate {sp:?}"
+            );
+        }
+
+        // 4. `ResizeVertical` 映射为 `RowResize`（防 `ColResize`/`RowResize` 互换）。
+        let mut v_primary = primary.clone();
+        let mut v_descendant = descendant.clone();
+        let mut cur_only = LegacyWinners::default();
+        cur_only.insert(Property::Cursor);
+        project_legacy_winners_into_computed(
+            WrittenProperties::EMPTY,
+            WrittenProperties::EMPTY,
+            cur_only,
+            false,
+            &leg_style,
+            &leg_resolved,
+            &final_resolved,
+            Some(Cursor::ResizeVertical),
+            &mut v_primary,
+            &mut v_descendant,
+        );
+        assert_eq!(v_primary.props.cursor, CursorVal::RowResize);
     }
 }

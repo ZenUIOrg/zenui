@@ -292,7 +292,7 @@ pub(super) fn overlay_computed_style(
     overlay_typography(out, legacy_winners, resolved);
     let cascade_transform =
         overlay_effects_and_misc(out, legacy_winners, resolved, declared_cursor);
-    overlay_remaining_paint_visuals(out, legacy_winners, &mut vis);
+    overlay_remaining_paint_visuals(out, legacy_winners, resolved, &mut vis);
     let paint_visuals = (!vis.is_default()).then(|| Arc::new(vis));
 
     // 显式容器声明同步到 `ResolvedStyle.container`，驱动 `@container` 第二次布局测量。

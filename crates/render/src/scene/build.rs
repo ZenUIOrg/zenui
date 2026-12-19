@@ -281,14 +281,24 @@ pub(super) fn element_layout(
             res.paint_visuals,
             res.order,
         ),
-        None => (
-            None,
-            WrittenProperties::EMPTY,
-            WrittenProperties::EMPTY,
-            None,
-            None,
-            0,
-        ),
+        None => {
+            let stop_vis = (legacy_winners.contains(zenui_style::Property::TextDecoration)
+                && resolved.text_decoration() == zenui_style::TextDecoration::None)
+                .then(|| {
+                    Arc::new(super::paint_visuals::PaintVisuals {
+                        text_decoration_stop: true,
+                        ..super::paint_visuals::PaintVisuals::default()
+                    })
+                });
+            (
+                None,
+                WrittenProperties::EMPTY,
+                WrittenProperties::EMPTY,
+                None,
+                stop_vis,
+                0,
+            )
+        }
     };
     let (pseudo_before, pseudo_after) = if let Some((ref primary, ..)) = cascade_computed
         && let Some(pseudos) = resolve_pseudo_elements(

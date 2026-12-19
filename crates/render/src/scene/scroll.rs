@@ -15,13 +15,16 @@
 use std::collections::HashMap;
 
 use taffy::NodeId as TaffyNodeId;
+use taffy::prelude::Layout as TaffyLayout;
 use zenui_presentation::NodeId;
 use zenui_style::{Direction, Overflow};
 
-use crate::layout::geometry::{Point, Rect, Viewport};
+use crate::layout::geometry::{Point, Rect, Viewport, intersects};
 use crate::paint::Scrollbar;
 use crate::text::TextShaper;
 
+use super::Scene;
+use super::element::SceneElement;
 use super::retained::RetainedLayout;
 use super::stacking::SceneLayer;
 use super::style::Intrinsic;
@@ -635,4 +638,148 @@ pub(super) fn scrollbar_for(
         force,
         clip,
     )
+}
+
+/// 行带所属视口的已解析几何；坐标都是未平移的内容坐标。
+pub(super) struct BandViewport {
+    /// 最近的垂直裁剪祖先元素；`None` 是窗口根。
+    pub(super) container: Option<NodeId>,
+    /// 视口（padding box）顶端在内容坐标中的位置。
+    pub(super) top: f32,
+    /// 视口高度；窗口公式的可见高度。
+    pub(super) height: f32,
+    /// 该容器已应用的垂直偏移；窗口根是整页偏移。
+    pub(super) offset: i32,
+}
+
+/// 从行带顶端 spacer 的实际布局祖先链解析视口。
+///
+/// 第一个在垂直轴上裁剪（`overflow` 非 `visible`）的祖先是视口；没有这样一个
+/// 祖先时是窗口根。`hidden` 容器不消费用户滚动，偏移因此恒为零，但它的
+/// padding box 仍是行带的可见范围。
+pub(super) fn band_viewport(
+    scene: &Scene,
+    element_index: &HashMap<NodeId, usize>,
+    spacer: &SceneElement,
+) -> BandViewport {
+    let mut parent = spacer.parent();
+    while let Some(id) = parent {
+        let Some(&index) = element_index.get(&id) else {
+            break;
+        };
+        let element = &scene.elements[index];
+        if element.resolved_style().effective_overflow_y().clips() {
+            let content = element.content_rect();
+            if let Some(container) = scene.scroll_container(Some(id)) {
+                // padding box 在场景坐标中报告；减掉祖先平移得到内容坐标，
+                // 与行带顶端统一坐标系。可滚动容器的 padding box 可能与边框盒不同。
+                let translation = element.rect().y - content.y;
+                let padding = container.padding_box();
+                return BandViewport {
+                    container: Some(id),
+                    top: padding.y - translation,
+                    height: padding.height,
+                    offset: container.offset().y(),
+                };
+            }
+            return BandViewport {
+                container: Some(id),
+                top: content.y,
+                height: content.height,
+                offset: 0,
+            };
+        }
+        parent = element.parent();
+    }
+    BandViewport {
+        container: None,
+        top: 0.0,
+        height: scene.viewport().height(),
+        offset: scene.scroll_offset(),
+    }
+}
+
+/// 记录一个元素容器的滚动度量与覆盖式滚动条。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_scroll_container(
+    viewport: Viewport,
+    scene: &mut Scene,
+    id: NodeId,
+    rect: Rect,
+    layout: &TaffyLayout,
+    clip: Rect,
+    plan: Option<&ContainerPlan>,
+    direction: Direction,
+    css_visible: bool,
+    layer: SceneLayer,
+) {
+    let Some(plan) = plan else {
+        return;
+    };
+    let padding_box = Rect::new(
+        rect.x + layout.border.left,
+        rect.y + layout.border.top,
+        (rect.width - layout.border.left - layout.border.right).max(0.0),
+        (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+    );
+    scene.scroll_containers.push(ScrollContainer::new(
+        Some(id),
+        rect,
+        padding_box,
+        plan.content_width,
+        plan.content_height,
+        plan.offset,
+        plan.max_offset,
+        plan.overflow_x,
+        plan.overflow_y,
+        plan.scrollbar_width,
+        layer,
+    ));
+    if !css_visible {
+        return;
+    }
+    let viewport_rect = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
+    let x = clip.x.max(viewport_rect.x);
+    let y = clip.y.max(viewport_rect.y);
+    let bar_clip = Rect::new(
+        x,
+        y,
+        (clip.right().min(viewport_rect.right()) - x).max(0.0),
+        (clip.bottom().min(viewport_rect.bottom()) - y).max(0.0),
+    );
+    if !intersects(padding_box, bar_clip) {
+        return;
+    }
+    if plan.overflow_y.is_scrollable()
+        && let Some(bar) = scrollbar_for(
+            padding_box,
+            Some(id),
+            ScrollAxis::Vertical,
+            plan.offset.y(),
+            plan.max_offset.y(),
+            plan.content_height,
+            direction,
+            plan.scrollbar_width,
+            plan.overflow_y == Overflow::Scroll,
+            bar_clip,
+        )
+    {
+        scene.scrollbars.push(bar);
+    }
+    if plan.overflow_x.is_scrollable()
+        && let Some(bar) = scrollbar_for(
+            padding_box,
+            Some(id),
+            ScrollAxis::Horizontal,
+            plan.offset.x(),
+            plan.max_offset.x(),
+            plan.content_width,
+            direction,
+            plan.scrollbar_width,
+            plan.overflow_x == Overflow::Scroll,
+            bar_clip,
+        )
+    {
+        scene.scrollbars.push(bar);
+    }
 }

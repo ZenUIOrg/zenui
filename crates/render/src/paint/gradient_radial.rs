@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 
 use vello_gpu::color::{ColorSpaceTag, HueDirection, Srgb};
 use vello_gpu::kurbo::{Affine, BezPath, Ellipse, Point as KurboPoint, Rect as KurboRect, Shape};
-use vello_gpu::peniko::{BlendMode, ColorStops, Compose, Extend, Fill, Gradient, Mix};
+use vello_gpu::peniko::{
+    BlendMode, ColorStops, Compose, Extend, Fill, Gradient, GradientKind, Mix,
+};
 use zenui_style::cascade::{ObjectPositionVal, RadialExtent, RadialShape, RadialSize};
 
 use super::PaintScale;
@@ -33,6 +35,26 @@ use super::shape::append_path;
 
 /// 单个居中同心椭圆环带瓦片组允许推送的最大串行 `Compose::Plus` 混合批次上限。
 pub(super) const MAX_RADIAL_RING_BATCHES: usize = 32;
+
+/// 单源验证已构造径向渐变在设备像素跨度下是否满足 4096-LUT 精度上限。
+pub(super) fn is_radial_grad_lut_safe(
+    grad: &Gradient,
+    xf: Affine,
+    paint_scale: PaintScale,
+) -> bool {
+    let GradientKind::Radial(pos) = grad.kind else {
+        return true;
+    };
+    let dr_local = (f64::from(pos.end_radius) - f64::from(pos.start_radius)).abs();
+    if !dr_local.is_finite() || dr_local <= 0.0 {
+        return true;
+    }
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    let rx_local = a.hypot(b) * dr_local;
+    let ry_local = c.hypot(d) * dr_local;
+    let span_phys = paint_scale.ellipse_max_radius_phys(rx_local, ry_local);
+    span_phys.is_finite() && is_linear_stops_lut_safe(&grad.stops, grad.interpolation_cs, span_phys)
+}
 
 pub(super) fn resolve_radial_geom(
     shape: RadialShape,
@@ -394,7 +416,9 @@ pub(super) fn collect_far_radial_leaves(
                 }
                 continue;
             }
-            let paint = if let Some((g, xf)) = lin {
+            let paint = if let Some((g, xf)) = lin
+                && is_linear_grad_lut_safe(&g, xf, paint_scale)
+            {
                 LeafPaint::Gradient(g, xf)
             } else {
                 LeafPaint::Solid(average_radial_tile_2d(
@@ -596,9 +620,20 @@ pub(super) fn collect_radial_ring_leaves(
                         continue;
                     }
                 }
-                let paint = if let Some((grad, xf)) =
-                    make_rescaled_radial(cx, cy, rx, ry, r0, r1, stops, Extend::Pad, g_cs, g_hue)
-                {
+                let paint = if split_u.is_none()
+                    && dr_phys.is_finite()
+                    && let Some((grad, xf)) = make_rescaled_radial(
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        r0,
+                        r1,
+                        stops,
+                        Extend::Pad,
+                        g_cs,
+                        g_hue,
+                    ) {
                     OverlayPaint::Gradient(Box::new(grad), xf)
                 } else {
                     OverlayPaint::Solid(average_1d_interval(entries, false, a, b, cs, hue))
@@ -750,8 +785,21 @@ pub(super) fn emit_radial_rings(
                         f64::INFINITY
                     };
                     let batches = cap_radial_ring_batches(
-                        rings, dr_sep, max_r_phys, entries, repeating, vis, cx, cy, rx, ry, dom_lo,
-                        dom_hi, cs, hue,
+                        rings,
+                        dr_sep,
+                        max_r_phys,
+                        paint_scale,
+                        entries,
+                        repeating,
+                        vis,
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        dom_lo,
+                        dom_hi,
+                        cs,
+                        hue,
                     );
                     max_rb = max_rb.max(batches.len());
                     group.push(TileRings {
@@ -884,6 +932,7 @@ pub(super) fn cap_radial_ring_batches(
     mut rings: Vec<RadialRingLeaf>,
     dr_sep: f64,
     max_r_phys: f64,
+    paint_scale: PaintScale,
     entries: &[ResolvedEntry],
     repeating: bool,
     vis: KurboRect,
@@ -896,6 +945,15 @@ pub(super) fn cap_radial_ring_batches(
     cs: ColorSpaceTag,
     hue: HueDirection,
 ) -> Vec<Vec<RadialRingLeaf>> {
+    for ring in &mut rings {
+        if let OverlayPaint::Gradient(grad, xf) = &ring.paint
+            && !is_radial_grad_lut_safe(grad, *xf, paint_scale)
+        {
+            ring.paint = OverlayPaint::Solid(average_1d_interval(
+                entries, repeating, ring.r_lo, ring.r_hi, cs, hue,
+            ));
+        }
+    }
     rings.sort_by(|a, b| a.r_lo.total_cmp(&b.r_lo));
     let mut grouped = group_radial_ring_batches(&rings, dr_sep);
     if grouped.len() <= MAX_RADIAL_RING_BATCHES {

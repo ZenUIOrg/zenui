@@ -4382,6 +4382,7 @@ fn flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
         dense_rings,
         0.5,
         100.0,
+        PaintScale::IDENTITY,
         &flat_entries,
         false,
         KurboRect::new(0.0, 0.0, 200.0, 200.0),
@@ -4485,6 +4486,7 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
         circle_rings,
         1000.0,
         1000.0,
+        PaintScale::IDENTITY,
         &entries,
         false,
         circle_tile,
@@ -4534,6 +4536,7 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
         ellipse_rings,
         1.0,
         1000.0,
+        PaintScale::IDENTITY,
         &entries,
         false,
         ellipse_tile,
@@ -4576,7 +4579,7 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
     }
 
     // 3. 超宽扁长椭圆（33_554_432×2px，rx=16_777_216, ry=1）上 40 条硬边径向环带：
-    //    合并后单环跨度达 838_860px（texel_phys >> 0.5px，LUT 不安全），必须回落为精确 1D 均色
+    //    合并后单环跨度超 1_258_291px（texel_phys >> 0.5px，LUT 不安全），必须回落为精确 1D 均色
     //    且绝不发射违反 LUT 安全不变量的 `OverlayPaint::Gradient`。
     let huge_rx = 16_777_216.0;
     let huge_tile = KurboRect::new(0.0, 0.0, huge_rx * 2.0, 2.0);
@@ -4595,6 +4598,7 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
         huge_rings,
         1.5,
         huge_rx,
+        PaintScale::IDENTITY,
         &entries,
         false,
         huge_tile,
@@ -4629,10 +4633,12 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
             .iter()
             .flatten()
             .all(|r| matches!(r.paint, OverlayPaint::Solid(_))),
-        "huge 838_860px merged hard-stop bands must fall back to Solid rather than LUT-unsafe Gradient"
+        "huge >1.25M px merged hard-stop bands must fall back to Solid rather than LUT-unsafe Gradient"
     );
 
-    // 4. 重复径向在周期数超出环带预算上限时同样必须校验周期 LUT 安全性，绝不发射不安全 `Extend::Repeat`。
+    // 4. 重复径向在非亚像素短轴（ry=100, span=0.1 -> min_r_phys*span=10 >= 0.5，跳过 minor_subpixel）
+    //    且周期数超出 ring_cap 时，LUT 不安全长轴（16_777_216px）必须回落为 Solid，
+    //    而同短轴的 LUT 安全对照组（rx=200px，period_phys=20px）保留 Extend::Repeat 渐变。
     let rep_entries = resolve_author_entries(
         &[
             solid_stop([255, 0, 0, 255], 0.0),
@@ -4641,17 +4647,18 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
             solid_stop([0, 0, 255, 255], 10.0),
         ],
         huge_rx,
-        true,
+        false,
         1.0,
     )
     .expect("repeating hard-stop entries");
+    let non_sub_huge_tile = KurboRect::new(0.0, 0.0, huge_rx * 2.0, 200.0);
     let rep_leaves = collect_radial_ring_leaves(
-        huge_tile,
+        non_sub_huge_tile,
         true,
         huge_rx,
-        1.0,
+        100.0,
         huge_rx,
-        1.0,
+        100.0,
         &rep_entries,
         ColorSpaceTag::Srgb,
         HueDirection::Shorter,
@@ -4661,7 +4668,29 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
     assert_eq!(rep_leaves.len(), 1);
     assert!(
         matches!(rep_leaves[0].paint, OverlayPaint::Solid(_)),
-        "repeating radial fallback exceeding ring_cap with LUT-unsafe period must fall back to Solid"
+        "non-subpixel repeating radial exceeding ring_cap with LUT-unsafe period must fall back to Solid"
+    );
+    let safe_rep_tile = KurboRect::new(0.0, 0.0, 400.0, 200.0);
+    let safe_rep_leaves = collect_radial_ring_leaves(
+        safe_rep_tile,
+        true,
+        200.0,
+        100.0,
+        200.0,
+        100.0,
+        &rep_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        4,
+    );
+    assert_eq!(safe_rep_leaves.len(), 1);
+    assert!(
+        matches!(
+            safe_rep_leaves[0].paint,
+            OverlayPaint::Gradient(ref g, _) if g.extend == Extend::Repeat
+        ),
+        "LUT-safe repeating radial exceeding ring_cap must preserve Extend::Repeat gradient"
     );
 
     // 5. 双轴均亚像素的密集微环（20×2px 上 80 条位于 [0, 0.05] 的微环，单环长轴仅 0.00625px）：
@@ -4678,6 +4707,7 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
         micro_rings,
         1.0,
         10.0,
+        PaintScale::IDENTITY,
         &entries,
         false,
         tiny_tile,
@@ -4701,5 +4731,326 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
             .flatten()
             .all(|r| matches!(r.paint, OverlayPaint::Solid(_))),
         "genuinely subpixel clusters on both axes must collapse to OverlayPaint::Solid"
+    );
+}
+
+#[test]
+fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
+    use super::super::gradient_bands::{
+        collect_linear_band_leaves, collect_stops_1d_leaves, is_linear_grad_lut_safe,
+        is_linear_stops_lut_safe,
+    };
+    use super::super::gradient_build::{AdaptivePlan, BuiltGradient, LinearAxis};
+    use super::super::gradient_overlay::{
+        collect_centered_non_repeating_conic_wedges, make_rescaled_radial,
+    };
+    use super::super::gradient_radial::{
+        RadialRingLeaf, cap_radial_ring_batches, collect_far_radial_leaves,
+        collect_radial_ring_leaves, is_radial_grad_lut_safe,
+    };
+    use super::super::gradient_stops::materialize_stops_for_range;
+    use super::super::gradient_subdiv::{
+        LeafPaint, collect_non_repeating_conic_leaves, collect_repeating_conic_leaves,
+    };
+    use vello_gpu::kurbo::Point as KurboPoint;
+
+    let hard_stops = [
+        solid_stop([255, 0, 0, 255], 0.0),
+        solid_stop([255, 0, 0, 255], 50.0),
+        solid_stop([0, 0, 255, 255], 50.0),
+        solid_stop([0, 0, 255, 255], 100.0),
+    ];
+    let huge_rx = 16_777_216.0;
+    let hard_entries = resolve_author_entries(&hard_stops, huge_rx, false, 1.0).expect("hard");
+
+    // 1. 非重复径向在预算耗尽（tile_cap == 1）与极端深度簇（> 16 层）下绝不发射 LUT 不安全渐变。
+    let tiny_box = KurboRect::new(0.0, 0.0, 2.0, 2.0);
+    let capped_rings = collect_radial_ring_leaves(
+        tiny_box,
+        false,
+        1.0,
+        1.0,
+        huge_rx,
+        1.0,
+        &hard_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        1,
+    );
+    assert_eq!(capped_rings.len(), 1);
+    assert!(
+        matches!(capped_rings[0].paint, OverlayPaint::Solid(_)),
+        "radial ring with tile_cap == 1 and LUT-unsafe hard stop must degrade to Solid"
+    );
+
+    let deep_entries = resolve_author_entries(
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([0, 255, 0, 255], 0.00001),
+            solid_stop([0, 0, 255, 255], 0.00001),
+            solid_stop([255, 255, 0, 255], 100.0),
+        ],
+        huge_rx,
+        false,
+        1.0,
+    )
+    .expect("deep");
+    let deep_rings = collect_radial_ring_leaves(
+        KurboRect::new(0.0, 0.0, huge_rx * 2.0, 200.0),
+        false,
+        huge_rx,
+        100.0,
+        huge_rx,
+        100.0,
+        &deep_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(deep_rings.iter().all(|r| match &r.paint {
+        OverlayPaint::Solid(_) => true,
+        OverlayPaint::Gradient(g, xf) => is_radial_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+    }));
+
+    // 2. `cap_radial_ring_batches` 单元素防御：即使直接传入 LUT 不安全单例环带也必须清洗为 Solid。
+    let (unsafe_stops, u_cs, u_hue) = materialize_stops_for_range(
+        &hard_entries,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    let (unsafe_g, unsafe_xf) = make_rescaled_radial(
+        1.0,
+        1.0,
+        huge_rx,
+        1.0,
+        0.0,
+        1.0,
+        unsafe_stops.clone(),
+        Extend::Pad,
+        u_cs,
+        u_hue,
+    )
+    .expect("unsafe radial");
+    assert!(!is_radial_grad_lut_safe(
+        &unsafe_g,
+        unsafe_xf,
+        PaintScale::IDENTITY
+    ));
+    let sanitized = cap_radial_ring_batches(
+        vec![RadialRingLeaf {
+            r_lo: 0.0,
+            r_hi: 1.0,
+            paint: OverlayPaint::Gradient(Box::new(unsafe_g), unsafe_xf),
+        }],
+        1.5,
+        huge_rx,
+        PaintScale::IDENTITY,
+        &hard_entries,
+        false,
+        tiny_box,
+        1.0,
+        1.0,
+        huge_rx,
+        1.0,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert_eq!(sanitized.len(), 1);
+    assert!(matches!(sanitized[0][0].paint, OverlayPaint::Solid(_)));
+
+    // 3. 线性子带（`collect_linear_band_leaves` & `collect_stops_1d_leaves`）在重复超预算与 `tile_cap == 1` 下均零泄漏。
+    let lin_tile = KurboRect::new(0.0, 0.0, 100_000.0, 20.0);
+    let lin_rep_entries = resolve_author_entries(
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([255, 0, 0, 255], 10.0),
+            solid_stop([0, 0, 255, 255], 10.0),
+            solid_stop([0, 0, 255, 255], 20.0),
+        ],
+        100_000.0,
+        false,
+        1.0,
+    )
+    .expect("lin rep");
+    for repeating in [true, false] {
+        let entries_use = if repeating {
+            &lin_rep_entries
+        } else {
+            &hard_entries
+        };
+        let leaves = collect_linear_band_leaves(
+            lin_tile,
+            lin_tile,
+            repeating,
+            1.0,
+            0.0,
+            100_000.0,
+            entries_use,
+            ColorSpaceTag::Srgb,
+            HueDirection::Shorter,
+            PaintScale::IDENTITY,
+            1,
+        );
+        assert_eq!(leaves.len(), 1);
+        assert!(matches!(leaves[0].paint, LeafPaint::Solid(_)));
+    }
+    for extend in [Extend::Repeat, Extend::Pad] {
+        let leaves = collect_stops_1d_leaves(
+            lin_tile,
+            lin_tile,
+            lin_tile,
+            LinearAxis::Horizontal,
+            KurboPoint::new(0.0, 0.0),
+            KurboPoint::new(20_000.0, 0.0),
+            extend,
+            &unsafe_stops,
+            u_cs,
+            u_hue,
+            PaintScale::IDENTITY,
+            1,
+        );
+        assert_eq!(leaves.len(), 1);
+        assert!(matches!(leaves[0].paint, LeafPaint::Solid(_)));
+    }
+
+    // 4. 远心径向与圆锥（非重复、重复与居中 6 扇区预算）在预算耗尽下均严守 LUT 安全不变量。
+    let far_tile = KurboRect::new(50_000.0, 0.0, 150_000.0, 40.0);
+    let far_leaves = collect_far_radial_leaves(
+        far_tile,
+        false,
+        0.0,
+        20.0,
+        100_000.0,
+        100_000.0,
+        &hard_entries,
+        None,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        1,
+    );
+    assert!(far_leaves.iter().all(|l| match &l.paint {
+        LeafPaint::Solid(_) => true,
+        LeafPaint::Gradient(g, xf) => is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+    }));
+
+    let conic_tile = KurboRect::new(0.0, 0.0, 20_000.0, 20_000.0);
+    let conic_entries = resolve_author_entries(&hard_stops, 1.0, true, 1.0).expect("conic");
+    let wedge_leaves = collect_centered_non_repeating_conic_wedges(
+        conic_tile,
+        conic_tile,
+        10_000.0,
+        10_000.0,
+        0.0,
+        &conic_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        6,
+    );
+    assert!(wedge_leaves.iter().all(|l| match &l.paint {
+        LeafPaint::Solid(_) => true,
+        LeafPaint::Gradient(g, _) => is_linear_stops_lut_safe(
+            &g.stops,
+            g.interpolation_cs,
+            10_000.0 * 2.0 * std::f64::consts::PI / 6.0,
+        ),
+    }));
+
+    let off_conic = KurboRect::new(10_000.0, 0.0, 20_000.0, 2_000.0);
+    let non_rep_conic = collect_non_repeating_conic_leaves(
+        off_conic,
+        off_conic,
+        0.0,
+        0.0,
+        0.0,
+        &conic_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        1,
+    );
+    assert!(non_rep_conic.iter().all(|l| match &l.paint {
+        LeafPaint::Solid(_) => true,
+        LeafPaint::Gradient(g, xf) => is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+    }));
+
+    let rep_conic_entries = resolve_author_entries(
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([255, 0, 0, 255], 0.5),
+            solid_stop([0, 0, 255, 255], 0.5),
+            solid_stop([0, 0, 255, 255], 1.0),
+        ],
+        1.0,
+        true,
+        1.0,
+    )
+    .expect("rep conic");
+    let (rc_stops, rc_cs, rc_hue) = materialize_stops_for_range(
+        &rep_conic_entries,
+        0.0,
+        0.01,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    let rep_conic_leaves = collect_repeating_conic_leaves(
+        KurboRect::new(1_000_000.0, 0.0, 1_000_000.0 + 40_000.0, 2_000.0),
+        0.0,
+        0.0,
+        0.0,
+        &rep_conic_entries,
+        0.0,
+        0.01,
+        false,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        &rc_stops,
+        rc_cs,
+        rc_hue,
+        PaintScale::IDENTITY,
+        1,
+    );
+    assert!(rep_conic_leaves.iter().all(|l| match &l.paint {
+        LeafPaint::Solid(_) => true,
+        LeafPaint::Gradient(g, xf) => is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+    }));
+
+    // 5. 居中重复圆锥 >64 周期（100 周期，单周期 3.6°）且单周期 LUT 不安全时必须路由到
+    //    `AdaptivePlan::RepeatingConic`，绝不进入 `RepeatingConicSweepFan`。
+    let huge_conic_tile = KurboRect::new(0.0, 0.0, 2_000_000.0, 2_000_000.0);
+    let built = build_conic(
+        true,
+        FixedDeg::ZERO,
+        ObjectPositionVal::CENTER,
+        GradientColorInterpolation::default(),
+        &[
+            angle_stop([255, 0, 0, 255], 0.0),
+            angle_stop([255, 0, 0, 255], 1.8),
+            angle_stop([0, 0, 255, 255], 1.8),
+            angle_stop([0, 0, 255, 255], 3.6),
+        ],
+        huge_conic_tile,
+        zenui_style::cascade::BackgroundRepeatLayer::default(),
+        1.0,
+        PaintScale::IDENTITY,
+        None,
+    );
+    assert!(
+        matches!(
+            built,
+            Some(BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic))
+        ),
+        ">64-period LUT-unsafe centered repeating conic must route to AdaptivePlan::RepeatingConic, not SweepFan"
     );
 }

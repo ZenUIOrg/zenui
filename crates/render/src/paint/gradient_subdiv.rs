@@ -16,7 +16,7 @@ use zenui_style::cascade::BackgroundImageLayer;
 
 use super::PaintScale;
 use super::gradient::MAX_LAYER_BG_TILES;
-use super::gradient_avg::average_conic_tile_2d;
+use super::gradient_avg::{average_1d_interval, average_conic_tile_2d};
 use super::gradient_bands::{
     collect_linear_band_leaves, is_linear_grad_lut_safe, unwrap_repeating_conic_entries,
 };
@@ -684,7 +684,7 @@ pub(super) fn collect_repeating_conic_leaves(
                             });
                         }
                     }
-                    if !half_leaves.is_empty() && (all_lut_safe || !can_2) {
+                    if !half_leaves.is_empty() && all_lut_safe {
                         leaves.extend(half_leaves);
                         continue;
                     }
@@ -754,11 +754,21 @@ pub(super) fn collect_repeating_conic_leaves(
                 lut_ok = is_linear_grad_lut_safe(&grad, xf, paint_scale);
                 LeafPaint::Gradient(grad, xf)
             };
-            if lut_ok || !can_2 {
+            if lut_ok {
                 leaves.push(SubdivLeaf {
                     shape: LeafShape::Rect(sub),
                     bbox: sub,
                     paint,
+                });
+                continue;
+            }
+            if !can_2 {
+                leaves.push(SubdivLeaf {
+                    shape: LeafShape::Rect(sub),
+                    bbox: sub,
+                    paint: LeafPaint::Solid(average_conic_tile_2d(
+                        entries, true, sub, cx, cy, from_deg, cs, hue,
+                    )),
                 });
                 continue;
             }
@@ -791,10 +801,17 @@ pub(super) fn collect_repeating_conic_leaves(
                 sc,
                 0,
             );
+            let paint = if is_linear_grad_lut_safe(&grad, xf, paint_scale) {
+                LeafPaint::Gradient(grad, xf)
+            } else {
+                LeafPaint::Solid(average_conic_tile_2d(
+                    entries, true, sub, cx, cy, from_deg, cs, hue,
+                ))
+            };
             leaves.push(SubdivLeaf {
                 shape: LeafShape::Rect(sub),
                 bbox: sub,
-                paint: LeafPaint::Gradient(grad, xf),
+                paint,
             });
         } else {
             leaves.push(SubdivLeaf {
@@ -810,7 +827,7 @@ pub(super) fn collect_repeating_conic_leaves(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_non_repeating_conic_leaves(
+pub(super) fn collect_non_repeating_conic_leaves(
     tile: KurboRect,
     vis: KurboRect,
     cx: f64,
@@ -920,11 +937,16 @@ fn collect_non_repeating_conic_leaves(
                                 entries, centroid, cx, cy, lo_s, hi_s, tau_p, r_p, cs, hue,
                             ) {
                                 Ok((g, xf)) => {
-                                    if can_2 && !is_linear_grad_lut_safe(&g, xf, paint_scale) {
+                                    if is_linear_grad_lut_safe(&g, xf, paint_scale) {
+                                        LeafPaint::Gradient(g, xf)
+                                    } else if can_2 {
                                         lut_unsafe = true;
                                         break;
+                                    } else {
+                                        LeafPaint::Solid(average_1d_interval(
+                                            entries, false, lo_s, hi_s, cs, hue,
+                                        ))
                                     }
-                                    LeafPaint::Gradient(g, xf)
                                 }
                                 Err(c) => LeafPaint::Solid(c),
                             }
@@ -989,11 +1011,11 @@ fn collect_non_repeating_conic_leaves(
                     cs,
                     hue,
                 );
-                let accept = match &linearized {
-                    Ok((g, xf)) => !can_2 || is_linear_grad_lut_safe(g, *xf, paint_scale),
+                let safe = match &linearized {
+                    Ok((g, xf)) => is_linear_grad_lut_safe(g, *xf, paint_scale),
                     Err(_) => true,
                 };
-                if accept {
+                if safe {
                     let paint = match linearized {
                         Ok((g, xf)) => LeafPaint::Gradient(g, xf),
                         Err(c) => LeafPaint::Solid(c),
@@ -1002,6 +1024,16 @@ fn collect_non_repeating_conic_leaves(
                         shape: LeafShape::Rect(sub),
                         bbox: sub,
                         paint,
+                    });
+                    continue;
+                }
+                if !can_2 {
+                    leaves.push(SubdivLeaf {
+                        shape: LeafShape::Rect(sub),
+                        bbox: sub,
+                        paint: LeafPaint::Solid(average_conic_tile_2d(
+                            entries, false, sub, cx, cy, from_deg, cs, hue,
+                        )),
                     });
                     continue;
                 }

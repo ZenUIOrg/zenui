@@ -13,7 +13,9 @@ use zenui_style::cascade::LengthPercentage;
 
 use super::PaintScale;
 use super::gradient_avg::{average_1d_interval, average_conic_tile_2d};
-use super::gradient_bands::{find_lut_split_offset, is_linear_stops_lut_safe};
+use super::gradient_bands::{
+    find_lut_split_offset, is_linear_grad_lut_safe, is_linear_stops_lut_safe,
+};
 use super::gradient_build::BuiltGradient;
 use super::gradient_stops::{
     ResolvedEntry, eval_entries_at, materialize_stops_for_range, resolve_edge_pad_color,
@@ -1008,22 +1010,44 @@ pub(super) fn emit_repeating_conic_fan_tiles(
                     let phase_m = ((tau_m - first_t) / span).rem_euclid(1.0);
                     let t0 = (0.25 - phase_m * span_eff).rem_euclid(span_eff);
                     let t1 = t0 + span_eff;
-                    let mut sector_xf = Affine::translate((cx, cy))
-                        * Affine::rotate(base_rad + tau_m * 2.0 * PI - FRAC_PI_2);
-                    if (s_conic - 1.0).abs() > 1e-12 {
-                        sector_xf *= Affine::scale(s_conic);
-                    }
-                    let grad = Gradient {
-                        kind: GradientKind::Sweep(SweepGradientPosition::new(
-                            KurboPoint::ZERO,
-                            (t0 * 2.0 * PI) as f32,
-                            (t1 * 2.0 * PI) as f32,
-                        )),
-                        extend: Extend::Repeat,
-                        interpolation_cs: g_cs,
-                        hue_direction: g_hue,
-                        stops: norm_stops.clone(),
-                        ..Default::default()
+                    let r_sector_phys = poly
+                        .iter()
+                        .map(|&(px, py)| (px - cx).hypot(py - cy))
+                        .fold(0.0_f64, f64::max)
+                        * sigma_max;
+                    let period_arc_phys = r_sector_phys * 2.0 * PI * span_eff;
+                    let paint = if period_arc_phys.is_finite()
+                        && is_linear_stops_lut_safe(norm_stops, g_cs, period_arc_phys)
+                    {
+                        let mut sector_xf = Affine::translate((cx, cy))
+                            * Affine::rotate(base_rad + tau_m * 2.0 * PI - FRAC_PI_2);
+                        if (s_conic - 1.0).abs() > 1e-12 {
+                            sector_xf *= Affine::scale(s_conic);
+                        }
+                        let grad = Gradient {
+                            kind: GradientKind::Sweep(SweepGradientPosition::new(
+                                KurboPoint::ZERO,
+                                (t0 * 2.0 * PI) as f32,
+                                (t1 * 2.0 * PI) as f32,
+                            )),
+                            extend: Extend::Repeat,
+                            interpolation_cs: g_cs,
+                            hue_direction: g_hue,
+                            stops: norm_stops.clone(),
+                            ..Default::default()
+                        };
+                        LeafPaint::Gradient(grad, sector_xf)
+                    } else {
+                        LeafPaint::Solid(average_conic_tile_2d(
+                            entries,
+                            true,
+                            poly_bbox(&poly),
+                            cx,
+                            cy,
+                            from_deg,
+                            cs,
+                            hue,
+                        ))
                     };
                     let g_idx = if s_fan > k / 2 {
                         idx
@@ -1032,8 +1056,7 @@ pub(super) fn emit_repeating_conic_fan_tiles(
                     } else {
                         s_fan + (idx - q * s_fan)
                     };
-                    wedge_groups[g_idx]
-                        .push((poly_to_bezpath(&poly), LeafPaint::Gradient(grad, sector_xf)));
+                    wedge_groups[g_idx].push((poly_to_bezpath(&poly), paint));
                     emitted += 1;
                 }
                 if use_center_poly {
@@ -1231,7 +1254,12 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                                 match super::gradient_subdiv::linearize_non_repeating_conic(
                                     entries, anchor, cx, cy, a, b, tau_m, r_mid, cs, hue,
                                 ) {
-                                    Ok((g, xf)) => LeafPaint::Gradient(g, xf),
+                                    Ok((g, xf)) if is_linear_grad_lut_safe(&g, xf, paint_scale) => {
+                                        LeafPaint::Gradient(g, xf)
+                                    }
+                                    Ok(_) => LeafPaint::Solid(average_1d_interval(
+                                        entries, false, a, b, cs, hue,
+                                    )),
                                     Err(c) => LeafPaint::Solid(c),
                                 }
                             } else {
@@ -1286,7 +1314,14 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                                     match super::gradient_subdiv::linearize_non_repeating_conic(
                                         entries, anchor, cx, cy, a, b, tau_m, r_mid, cs, hue,
                                     ) {
-                                        Ok((g, xf)) => LeafPaint::Gradient(g, xf),
+                                        Ok((g, xf))
+                                            if is_linear_grad_lut_safe(&g, xf, paint_scale) =>
+                                        {
+                                            LeafPaint::Gradient(g, xf)
+                                        }
+                                        Ok(_) => LeafPaint::Solid(average_1d_interval(
+                                            entries, false, a, b, cs, hue,
+                                        )),
                                         Err(c) => LeafPaint::Solid(c),
                                     }
                                 };
@@ -1311,23 +1346,32 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
                     continue;
                 }
 
-                let mut sector_xf = Affine::translate((cx, cy))
-                    * Affine::rotate(base_rad + tau_m * 2.0 * PI - FRAC_PI_2);
-                if (s_conic - 1.0).abs() > 1e-12 {
-                    sector_xf *= Affine::scale(s_conic);
-                }
-                let grad = Gradient {
-                    kind: GradientKind::Sweep(SweepGradientPosition::new(KurboPoint::ZERO, sa, ea)),
-                    extend: Extend::Pad,
-                    interpolation_cs: g_cs,
-                    hue_direction: g_hue,
-                    stops,
-                    ..Default::default()
+                let paint = if lut_split.is_none() && arc_phys.is_finite() {
+                    let mut sector_xf = Affine::translate((cx, cy))
+                        * Affine::rotate(base_rad + tau_m * 2.0 * PI - FRAC_PI_2);
+                    if (s_conic - 1.0).abs() > 1e-12 {
+                        sector_xf *= Affine::scale(s_conic);
+                    }
+                    let grad = Gradient {
+                        kind: GradientKind::Sweep(SweepGradientPosition::new(
+                            KurboPoint::ZERO,
+                            sa,
+                            ea,
+                        )),
+                        extend: Extend::Pad,
+                        interpolation_cs: g_cs,
+                        hue_direction: g_hue,
+                        stops,
+                        ..Default::default()
+                    };
+                    LeafPaint::Gradient(grad, sector_xf)
+                } else {
+                    LeafPaint::Solid(average_1d_interval(entries, false, a, b, cs, hue))
                 };
                 leaves.push(SubdivLeaf {
                     shape: LeafShape::Poly(poly_to_bezpath(&poly)),
                     bbox,
-                    paint: LeafPaint::Gradient(grad, sector_xf),
+                    paint,
                 });
             }
         }

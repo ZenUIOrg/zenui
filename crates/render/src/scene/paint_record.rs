@@ -14,6 +14,7 @@ use super::motion::PaintMatrix;
 use super::paint_visuals::PaintVisuals;
 use super::pseudo::PaintKey;
 use super::style::ResolvedStyle;
+use super::text_decoration::PropagatedDecorationDraw;
 
 /// 后端为该元素绘制哪一种内建视觉。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +228,8 @@ pub(crate) struct PaintElement {
     pub(crate) is_placeholder_text: bool,
     /// selection 与 preedit 下划线，按绘制顺序；内容坐标。
     pub(crate) decorations: Vec<(DecorationKind, Rect)>,
+    /// 由祖先元素沿流内后代传播并按本节点行几何物化的文本装饰（保留声明祖先颜色与样式）。
+    pub(crate) propagated_decorations: Vec<PropagatedDecorationDraw>,
     /// 该元素盒内的字形 run；内容坐标。
     pub(crate) text: Vec<TextRun>,
     /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，内容坐标。

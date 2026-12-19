@@ -1957,21 +1957,19 @@ fn legacy_projection_cursor_post_overlay_overflow_scrollbar_and_defeated_compani
     )
     .expect("scene with cursor-col-resize / transition-property inherit must build cleanly under CURRENT");
 
-    // 1. `cursor-col-resize` / `cursor-row-resize` 投影到 `ColResize`/`RowResize`，`::before { cursor: inherit }` 不触发能力门禁错误。
-    assert!(
-        sc.pseudo_element(
-            snap.find_label("ColCursorReal").unwrap().id(),
-            PseudoSlot::Before
-        )
-        .is_some()
+    // 1. `cursor-col-resize` / `cursor-row-resize` 投影到 `ColResize`/`RowResize`，不仅通过能力门禁且宿主光标互不混淆。
+    let col_id = snap.find_label("ColCursorReal").unwrap().id();
+    let row_id = snap.find_label("RowCursorReal").unwrap().id();
+    assert_eq!(
+        sc.node(col_id).unwrap().cursor(),
+        zenui::style::Cursor::ResizeHorizontal
     );
-    assert!(
-        sc.pseudo_element(
-            snap.find_label("RowCursorReal").unwrap().id(),
-            PseudoSlot::Before
-        )
-        .is_some()
+    assert_eq!(
+        sc.node(row_id).unwrap().cursor(),
+        zenui::style::Cursor::ResizeVertical
     );
+    assert!(sc.pseudo_element(col_id, PseudoSlot::Before).is_some());
+    assert!(sc.pseudo_element(row_id, PseudoSlot::Before).is_some());
 
     // 2. 叠加后 `font-size: 32px` 与 `direction: rtl` 参与旧 `tracking-wide` 与 `object-start` 投影。
     let track_before = sc
@@ -2023,20 +2021,35 @@ fn legacy_projection_cursor_post_overlay_overflow_scrollbar_and_defeated_compani
         .unwrap();
     assert_eq!(sh_child.resolved_style().shadow(), None);
 
-    // 6. `transition-none` 清空落败组件层过渡，且 `transition-fast` 允许子元素 `transition-property: inherit`。
+    // 6. `transition-none` 清空落败组件层过渡，且 `transition-fast` 与宿主拥有完全一致的过渡时长与属性掩码。
     let tr_none_child = sc
         .node(snap.find_label("TrNoneChild").unwrap().id())
         .unwrap();
     assert_eq!(tr_none_child.resolved_style().transition(), None);
+    let tr_fast_host = sc
+        .node(snap.find_label("TrFastHost").unwrap().id())
+        .unwrap()
+        .resolved_style()
+        .transition()
+        .expect("TrFastHost active transition");
     let tr_fast_child = sc
         .node(snap.find_label("TrFastChild").unwrap().id())
-        .unwrap();
-    assert!(
-        tr_fast_child
-            .resolved_style()
-            .transition()
-            .is_some_and(|t| t.duration_millis() > 0),
-        "child inheriting legacy transition-fast must receive active transition"
+        .unwrap()
+        .resolved_style()
+        .transition()
+        .expect("TrFastChild inherited transition");
+    assert_eq!(
+        (
+            tr_fast_child.duration_millis(),
+            tr_fast_child.easing(),
+            tr_fast_child.properties(),
+        ),
+        (
+            tr_fast_host.duration_millis(),
+            tr_fast_host.easing(),
+            tr_fast_host.properties(),
+        ),
+        "child inheriting legacy transition-fast must match host transition duration, easing, and mask"
     );
 
     // 7. `animate-none` / `animate-spin` 完整重置/同步落败组件层 `pulse` 的动画名称、周期与缓动。
@@ -2107,4 +2120,502 @@ fn legacy_projection_cursor_post_overlay_overflow_scrollbar_and_defeated_compani
         ((grid_item_a.x - grid_parent_x) - 20.0).abs() < 1.0,
         "defeated [sidebar] 130px [main] named line and 45px auto-columns must not leak to child inherit: parent_x={grid_parent_x} item_a={grid_item_a:?}"
     );
+}
+
+#[test]
+fn transition_coexistence_bucket_c_implicit_pseudo_placeholder_metrics_and_text_decoration_propagation()
+ {
+    use zenui::style::theme::Theme;
+    use zenui::style::{TextDecoration, parse_class_literal};
+    use zenui::view::ClassList;
+
+    fn legacy_cls(s: &'static str) -> ClassList {
+        ClassList::from_vec(parse_class_literal(s).expect(s))
+    }
+
+    // 1. `class="transition-none" style="transition-duration: 200ms"` 与不完整主题 `Theme::empty()` 下
+    //    `class="transition-fast" style="transition-duration: 200ms; transition-timing-function: linear"`：
+    //    宿主与继承子元素均得到活跃 `200ms` 过渡（不因旧投影误写 `NONE` 而分歧）。
+    #[component]
+    fn TransitionCoexistScene() -> MountResult<MountPlan> {
+        let tr_none = legacy_cls("transition-none");
+        view! {
+            <view aria:label="TrNoneDurHost" class={tr_none} style="transition-duration: 200ms">
+                <view
+                    aria:label="TrNoneDurChild"
+                    style="transition-duration: inherit; transition-property: inherit; transition-timing-function: inherit; width: 10px; height: 10px"
+                />
+            </view>
+        }
+    }
+    #[component]
+    fn SupersededMissingMotionScene() -> MountResult<MountPlan> {
+        let tr_fast = legacy_cls("transition-fast");
+        view! {
+            <view
+                aria:label="TrMissingHost"
+                class={tr_fast}
+                style="transition-duration: 200ms; transition-timing-function: linear"
+            >
+                <view
+                    aria:label="TrMissingChild"
+                    style="transition-duration: inherit; transition-property: inherit; transition-timing-function: inherit; width: 10px; height: 10px"
+                />
+            </view>
+        }
+    }
+    {
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <TransitionCoexistScene /> })
+            .expect("mount tr coexist");
+        let snap = rt.presentation().expect("snap");
+        let sc_light = Scene::build_cached(
+            &snap,
+            vp(240.0, 120.0),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut SceneCache::new(),
+        )
+        .expect("light scene");
+        let host_tr = sc_light
+            .node(snap.find_label("TrNoneDurHost").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .transition()
+            .expect("host transition-none + 200ms must be active");
+        let child_tr = sc_light
+            .node(snap.find_label("TrNoneDurChild").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .transition()
+            .expect("child inheriting transition-none + 200ms must match host");
+        assert_eq!(host_tr.duration_millis(), 200);
+        assert_eq!(child_tr, host_tr);
+
+        let mut rt_missing = Runtime::new();
+        rt_missing
+            .mount(|| view! { <SupersededMissingMotionScene /> })
+            .expect("mount superseded missing motion");
+        let snap_missing = rt_missing.presentation().expect("snap missing");
+        let mut no_motion_theme = Theme::empty();
+        for descriptor in zenui::style::token::ColorToken::tokens() {
+            no_motion_theme
+                .set(
+                    descriptor.id(),
+                    zenui::style::token::TokenValue::Color([1, 2, 3, 255]),
+                )
+                .expect("set color token");
+        }
+        let sc_empty = Scene::build_cached(
+            &snap_missing,
+            vp(240.0, 120.0),
+            &SceneEnv::default().with_theme(no_motion_theme),
+            &InteractionPaths::default(),
+            &mut SceneCache::new(),
+        )
+        .expect("empty-motion theme scene with superseded transition-fast");
+        let m_host = sc_empty
+            .node(snap_missing.find_label("TrMissingHost").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .transition()
+            .expect("superseded transition-fast host must be active");
+        let m_child = sc_empty
+            .node(snap_missing.find_label("TrMissingChild").unwrap().id())
+            .unwrap()
+            .resolved_style()
+            .transition()
+            .expect("superseded transition-fast child must match host");
+        assert_eq!(m_host.duration_millis(), 200);
+        assert_eq!(m_child, m_host);
+    }
+
+    // 2. Bucket C 隐式继承（无显式 `inherit`）+ `::placeholder` 改字号保留绝对度量 & RTL + 祖先装饰线传播与停止屏障。
+    #[component]
+    fn PseudoAndDecPropScene() -> MountResult<MountPlan> {
+        css! {
+            text[data-case="imp-track"]::before {
+                content: "T";
+                font-size: 16px;
+            }
+            view[data-case="imp-sw"]::before {
+                content: "S";
+            }
+            text-input[data-case="ph-metrics"]::placeholder {
+                font-size: 16px;
+            }
+            text-input[data-case="ph-rtl"]::placeholder {
+                direction: rtl;
+            }
+            view[data-case="dec-host"]::before {
+                content: "B";
+            }
+            view[data-case="dec-stop-before"]::before {
+                content: "N";
+                text-decoration-line: none;
+            }
+            text-input[data-case="dec-ph-stop"]::placeholder {
+                text-decoration-line: none;
+            }
+            view[data-case="grid-cols2"] {
+                grid-template-columns: [sidebar] 130px [main] 70px [end];
+            }
+        }
+        let track_cls = legacy_cls("tracking-wide");
+        let sw0_cls = legacy_cls("stroke-0");
+        let no_ul_cls = legacy_cls("no-underline");
+        let grid2_cls = legacy_cls("grid grid-cols-2");
+        view! {
+            <view style="display: flex; flex-direction: column; width: 380px; gap: 6px">
+                <text aria:label="ImpTrackHost" data:case="imp-track" class={track_cls} style="font-size: 32px">
+                    "Host"
+                </text>
+                <view aria:label="ImpSwHost" data:case="imp-sw" class={sw0_cls}>
+                    <text aria:label="ImpSwPlainChild">"Plain"</text>
+                </view>
+                <text-input
+                    aria:label="PhMetricsInput"
+                    data:case="ph-metrics"
+                    multiline={true}
+                    placeholder="AA\nBB"
+                    style="font-size: 32px; line-height: 48px; letter-spacing: 2px; width: 220px; height: 120px"
+                />
+                <text-input
+                    aria:label="PhMetricsRef"
+                    multiline={true}
+                    placeholder="AA\nBB"
+                    style="font-size: 16px; line-height: 48px; letter-spacing: 2px; width: 220px; height: 120px"
+                />
+                <text-input
+                    aria:label="PhRtlInput"
+                    data:case="ph-rtl"
+                    placeholder="Rtl"
+                    style="text-align: start; width: 220px"
+                />
+                <view
+                    aria:label="DecOuter"
+                    data:case="dec-host"
+                    style="color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 4px; text-underline-offset: 28px"
+                >
+                    <text aria:label="DecChild" style="color: #000000; font-size: 16px">"Child"</text>
+                    <view style="text-decoration-line: overline">
+                        <text aria:label="DecStackChild" style="text-decoration-line: line-through; color: #000000">"Stack"</text>
+                    </view>
+                    <view style="text-decoration-line: none">
+                        <text aria:label="DecStoppedCss" style="color: #000000">"StoppedCss"</text>
+                    </view>
+                    <text aria:label="DecStoppedLegacy" class={no_ul_cls} style="color: #000000">"StoppedLeg"</text>
+                    <view style="position: absolute; top: 0px; left: 0px">
+                        <text aria:label="DecOutOfFlowAbs" style="color: #000000">"Abs"</text>
+                    </view>
+                    <view style="position: fixed; top: 0px; left: 0px">
+                        <text aria:label="DecOutOfFlowFix" style="color: #000000">"Fix"</text>
+                    </view>
+                    <text-input aria:label="DecPhProp" placeholder="PropPh" style="width: 120px" />
+                    <text-input aria:label="DecPhStop" data:case="dec-ph-stop" placeholder="StopPh" style="width: 120px" />
+                </view>
+                <view
+                    aria:label="DecStopBeforeHost"
+                    data:case="dec-stop-before"
+                    style="text-decoration-line: underline; text-decoration-thickness: 4px; text-underline-offset: 28px"
+                />
+                <view aria:label="GridCols2Host" data:case="grid-cols2" class={grid2_cls} style="width: 200px">
+                    <view aria:label="GridCols2Child" style="display: grid; grid-template-columns: inherit; width: 200px">
+                        <view aria:label="Gc2Item" style="grid-column: main / end; width: 30px; height: 12px" />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+    {
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <PseudoAndDecPropScene /> })
+            .expect("mount pseudo dec prop");
+        let snap = rt.presentation().expect("snap");
+        let mut cache = tuffy_cache();
+        let sc = Scene::build_cached(
+            &snap,
+            vp(420.0, 900.0),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+
+        // 2a. Bucket C 隐式继承：`::before` 改字号 16px 后仍保持宿主 32px 计算的 `1.0px` 字距（非 0.5px）。
+        let imp_track_before = sc
+            .pseudo_element(
+                snap.find_label("ImpTrackHost").unwrap().id(),
+                PseudoSlot::Before,
+            )
+            .expect("ImpTrackHost ::before");
+        assert!(
+            (imp_track_before.resolved_style().letter_spacing() - 1.0).abs() < 0.05,
+            "implicit Bucket C letter-spacing across font-size change must stay ~1.0px, got {}",
+            imp_track_before.resolved_style().letter_spacing()
+        );
+        // 2b. `stroke-0` 隐式继承给 `::before`（0.0），同时普通子元素保持默认 `2.0`。
+        let imp_sw_before = sc
+            .pseudo_element(
+                snap.find_label("ImpSwHost").unwrap().id(),
+                PseudoSlot::Before,
+            )
+            .expect("ImpSwHost ::before");
+        assert!(
+            imp_sw_before.resolved_style().icon_stroke().abs() < 1e-4,
+            "implicit Bucket C stroke-0 must reach ::before as 0.0, got {}",
+            imp_sw_before.resolved_style().icon_stroke()
+        );
+        let imp_sw_plain = sc
+            .node(snap.find_label("ImpSwPlainChild").unwrap().id())
+            .unwrap();
+        assert!(
+            (imp_sw_plain.resolved_style().icon_stroke() - 2.0).abs() < 1e-4,
+            "plain child must stay isolated from parent legacy stroke-0"
+        );
+
+        // 2c. `::placeholder { font-size: 16px }` 保留继承的绝对 `line-height: 48px`（两行基线间距 48px，非 24px）
+        //     与 `letter-spacing: 2px`（字形步进与显式 16px/48px/2px 对照组一致，非 1px）。
+        let ph_el = sc
+            .node(snap.find_label("PhMetricsInput").unwrap().id())
+            .unwrap();
+        let ph_ref = sc
+            .node(snap.find_label("PhMetricsRef").unwrap().id())
+            .unwrap();
+        assert_eq!(ph_el.text().len(), 2, "two-line placeholder expected");
+        assert!((ph_el.text()[0].font_size() - 16.0).abs() < 0.05);
+        let ph_line_gap = ph_el.text()[1].baseline() - ph_el.text()[0].baseline();
+        assert!(
+            (ph_line_gap - 48.0).abs() < 0.5,
+            "placeholder must preserve inherited 48px line-height across font-size change, got {ph_line_gap}"
+        );
+        let ph_dx = ph_el.text()[0].glyphs()[1].x - ph_el.text()[0].glyphs()[0].x;
+        let ref_dx = ph_ref.text()[0].glyphs()[1].x - ph_ref.text()[0].glyphs()[0].x;
+        assert!(
+            (ph_dx - ref_dx).abs() < 0.15,
+            "placeholder must preserve inherited 2px letter-spacing (dx={ph_dx} vs ref={ref_dx})"
+        );
+
+        // 2d. `::placeholder { direction: rtl }` 将继承的逻辑 `text-align: start` 物理化为右对齐（字形落在输入框右侧）。
+        let ph_rtl_el = sc
+            .node(snap.find_label("PhRtlInput").unwrap().id())
+            .unwrap();
+        let rtl_glyph_x = ph_rtl_el.text()[0].glyphs()[0].x;
+        assert!(
+            rtl_glyph_x > ph_rtl_el.rect().x + 120.0,
+            "RTL placeholder inheriting text-align: start must align right: glyph_x={rtl_glyph_x} rect={:?}",
+            ph_rtl_el.rect()
+        );
+
+        // 2e. 祖先文本装饰传播：后代 `resolved_style().text_decoration()` 仍为 `None`（非继承），
+        //     但 `scene.decorations()` 收到祖先 4px/28px 下划线并扩入 `paint_bounds`。
+        let dec_child_id = snap.find_label("DecChild").unwrap().id();
+        let dec_child = sc.node(dec_child_id).unwrap();
+        assert_eq!(
+            dec_child.resolved_style().text_decoration(),
+            TextDecoration::None
+        );
+        let child_uls: Vec<_> = sc
+            .decorations()
+            .iter()
+            .filter(|d| d.node() == dec_child_id && d.kind() == DecorationKind::Underline)
+            .collect();
+        assert_eq!(
+            child_uls.len(),
+            1,
+            "DecChild must receive ancestor underline"
+        );
+        assert!(
+            (child_uls[0].rect().height - 4.0).abs() < 0.1,
+            "propagated underline must preserve ancestor 4px thickness, got {}",
+            child_uls[0].rect().height
+        );
+        assert!(
+            dec_child.paint_bounds().bottom() >= child_uls[0].rect().bottom() - 0.5,
+            "DecChild paint_bounds must cover offset propagated underline"
+        );
+
+        // 多层叠加：外层 underline + 中层 overline + 自身 line-through -> 3 种装饰线全部存在。
+        let stack_id = snap.find_label("DecStackChild").unwrap().id();
+        let stack_kinds: Vec<DecorationKind> = sc
+            .decorations()
+            .iter()
+            .filter(|d| d.node() == stack_id)
+            .map(|d| d.kind())
+            .collect();
+        assert!(stack_kinds.contains(&DecorationKind::Underline));
+        assert!(stack_kinds.contains(&DecorationKind::Overline));
+        assert!(stack_kinds.contains(&DecorationKind::Strikethrough));
+
+        // 停止屏障：CSS `text-decoration-line: none`、旧 `no-underline`、绝对/固定定位、与 `::placeholder { text-decoration-line: none }`。
+        for stopped_label in [
+            "DecStoppedCss",
+            "DecStoppedLegacy",
+            "DecOutOfFlowAbs",
+            "DecOutOfFlowFix",
+            "DecPhStop",
+        ] {
+            let sid = snap.find_label(stopped_label).unwrap().id();
+            assert!(
+                !sc.decorations()
+                    .iter()
+                    .any(|d| d.node() == sid && d.kind() == DecorationKind::Underline),
+                "{stopped_label} must NOT receive propagated underline"
+            );
+        }
+        let ph_prop_id = snap.find_label("DecPhProp").unwrap().id();
+        assert!(
+            sc.decorations()
+                .iter()
+                .any(|d| d.node() == ph_prop_id && d.kind() == DecorationKind::Underline),
+            "placeholder without explicit none must receive ancestor underline"
+        );
+
+        // `::before` 默认接收祖先大偏移装饰（`paint_bounds` 越过字形保守底框继续下扩），
+        // `::before { text-decoration-line: none }` 停止传播（仅留字形保守底框）。
+        let dec_outer_id = snap.find_label("DecOuter").unwrap().id();
+        let dec_outer_before = sc
+            .pseudo_element(dec_outer_id, PseudoSlot::Before)
+            .expect("DecOuter ::before");
+        let dec_outer_ext =
+            dec_outer_before.paint_bounds().bottom() - dec_outer_before.rect().bottom();
+        let dec_stop_before_id = snap.find_label("DecStopBeforeHost").unwrap().id();
+        let dec_stop_before = sc
+            .pseudo_element(dec_stop_before_id, PseudoSlot::Before)
+            .expect("DecStopBeforeHost ::before");
+        let dec_stop_ext =
+            dec_stop_before.paint_bounds().bottom() - dec_stop_before.rect().bottom();
+        assert!(
+            dec_outer_ext >= 20.0,
+            "in-flow ::before must expand paint_bounds for propagated 28px-offset underline: ext={dec_outer_ext} pb={:?} rect={:?}",
+            dec_outer_before.paint_bounds(),
+            dec_outer_before.rect()
+        );
+        assert!(
+            dec_stop_ext <= 11.0 && dec_outer_ext > dec_stop_ext + 10.0,
+            "::before with text-decoration-line: none must stop propagated underline: stop_ext={dec_stop_ext} outer_ext={dec_outer_ext} pb={:?} rect={:?}",
+            dec_stop_before.paint_bounds(),
+            dec_stop_before.rect()
+        );
+
+        // 2f. `grid-cols-2` 击败 `[sidebar] 130px [main] 70px [end]` 后清空具名线：`main / end` 不再匹配，
+        //     落入 `30px` 隐式第 3 列，两列 `1fr` 平分剩余 `170px`（各 `85px`），条目落点 `x = 170px`
+        //     （若旧具名线泄漏则落入第 2 列 `x = 100px`，若 CSS 未被击败则落于 `x = 130px`）。
+        let gc2_parent_x = sc
+            .node(snap.find_label("GridCols2Child").unwrap().id())
+            .unwrap()
+            .rect()
+            .x;
+        let gc2_item = sc
+            .node(snap.find_label("Gc2Item").unwrap().id())
+            .unwrap()
+            .rect();
+        assert!(
+            ((gc2_item.x - gc2_parent_x) - 170.0).abs() < 1.0,
+            "defeated [main] named line must be cleared under grid-cols-2 (expected x=170, leaked name gives x=100, undefeated CSS gives x=130): got {}",
+            gc2_item.x - gc2_parent_x
+        );
+    }
+
+    // 3. 增量 `SceneCache` + `PaintCache` damage 对等验证：祖先 `hover:underline` 切换仅重算 1 个节点、
+    //    零全量重建，产出与全新 `Scene::build` 逐位一致且 `Damage` 覆盖后代文本下划线。
+    #[component]
+    fn HoverDecPropScene() -> MountResult<MountPlan> {
+        view! {
+            <view aria:label="HoverWrap" class="hover:underline" style="width: 240px; padding: 8px">
+                <text aria:label="HoverLeaf" style="font-size: 16px">"HoverUnderline"</text>
+            </view>
+        }
+    }
+    {
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <HoverDecPropScene /> })
+            .expect("mount hover dec");
+        let snap = rt.presentation().expect("snap");
+        let wrap_id = snap.find_label("HoverWrap").unwrap().id();
+        let leaf_id = snap.find_label("HoverLeaf").unwrap().id();
+        let mut sc_cache = tuffy_cache();
+        let mut p_cache = PaintCache::new();
+        let env_idle = SceneEnv::default();
+
+        let idle_paths = InteractionPaths::default();
+        let sc0 = Scene::build_cached(
+            &snap,
+            vp(300.0, 120.0),
+            &env_idle,
+            &idle_paths,
+            &mut sc_cache,
+        )
+        .expect("sc0");
+        let _ = p_cache.prepare(&sc0);
+        p_cache.commit();
+        assert!(
+            !sc0.decorations()
+                .iter()
+                .any(|d| d.node() == leaf_id && d.kind() == DecorationKind::Underline)
+        );
+
+        let env_hover = SceneEnv::default().with_hovered(Some(wrap_id));
+        let hover_paths = InteractionPaths::new(vec![wrap_id], Vec::new(), Vec::new(), 1);
+        let sc1 = Scene::build_cached(
+            &snap,
+            vp(300.0, 120.0),
+            &env_hover,
+            &hover_paths,
+            &mut sc_cache,
+        )
+        .expect("sc1");
+        assert_eq!(sc1.layout_stats().full_rebuilds(), 0);
+        assert_eq!(sc1.layout_stats().nodes_recomputed(), 0);
+        assert_eq!(sc1.layout_stats().styles_resolved(), 1);
+        let fresh1 = Scene::build_cached(
+            &snap,
+            vp(300.0, 120.0),
+            &env_hover,
+            &hover_paths,
+            &mut tuffy_cache(),
+        )
+        .expect("fresh1");
+        assert_eq!(sc1.decorations(), fresh1.decorations());
+        assert_eq!(
+            sc1.node(leaf_id).unwrap().paint_bounds(),
+            fresh1.node(leaf_id).unwrap().paint_bounds()
+        );
+        let ul1 = sc1
+            .decorations()
+            .iter()
+            .find(|d| d.node() == leaf_id && d.kind() == DecorationKind::Underline)
+            .expect("hover enter must propagate underline to descendant");
+        let stats1 = p_cache.prepare(&sc1);
+        assert!(!stats1.full_rebuild());
+        assert!(
+            stats1.damage().intersects(ul1.rect()),
+            "hover enter ancestor underline must emit damage covering descendant underline"
+        );
+        p_cache.commit();
+
+        let unhover_paths = InteractionPaths::new(Vec::new(), Vec::new(), Vec::new(), 2);
+        let sc2 = Scene::build_cached(
+            &snap,
+            vp(300.0, 120.0),
+            &env_idle,
+            &unhover_paths,
+            &mut sc_cache,
+        )
+        .expect("sc2");
+        assert_eq!(sc2.layout_stats().full_rebuilds(), 0);
+        assert_eq!(sc2.layout_stats().styles_resolved(), 1);
+        assert!(
+            !sc2.decorations()
+                .iter()
+                .any(|d| d.node() == leaf_id && d.kind() == DecorationKind::Underline)
+        );
+        let stats2 = p_cache.prepare(&sc2);
+        assert!(!stats2.full_rebuild());
+        assert!(
+            stats2.damage().intersects(ul1.rect()),
+            "hover exit ancestor underline must emit damage covering previous descendant underline"
+        );
+        p_cache.commit();
+    }
 }

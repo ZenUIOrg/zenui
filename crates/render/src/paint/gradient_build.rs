@@ -1227,7 +1227,8 @@ fn build_conic(
                     ));
                 }
             }
-            if sweep_rejected_or_ulp
+            if !rep_lut_safe
+                || sweep_rejected_or_ulp
                 || tiny_conic_phase_err(eval_rect, cx, cy, span).is_some_and(|e| e <= 40.0)
             {
                 return Some(BuiltGradient::AdaptiveSubdiv(AdaptivePlan::RepeatingConic));

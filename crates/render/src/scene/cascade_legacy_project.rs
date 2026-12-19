@@ -1014,9 +1014,11 @@ pub(super) fn project_legacy_winners_into_computed(
                     });
                 }
                 if tp_won {
+                    // 旧 `Property::Transition` 仅编码 `(duration, easing)`（`transition-none` 经由 `0ms` 禁用），
+                    // 隐含目标属性掩码恒为 `ALL`（与 `overlay_effects_and_misc` 单源对齐，避免与内联 `transition-duration` 分歧）。
                     let mask = leg_resolved
                         .transition
-                        .map_or(TransitionPropertyMask::NONE, |tr| tr.properties());
+                        .map_or(TransitionPropertyMask::ALL, |tr| tr.properties());
                     eff.transition_property_mask = mask;
                     eff.transition_property = Some(legacy_transition_property_str(mask));
                 }
@@ -1108,12 +1110,13 @@ pub(super) fn project_legacy_winners_into_computed(
     }
     targets.finish_b();
 
-    // --- Bucket C: 继承属性（仅写入 `primary`，绝不泄漏给普通后代） ---
+    // --- Bucket C: 继承属性（仅写入 `primary`，绝不泄漏给普通后代；登记 `written_inherited` 供伪元素隐式继承） ---
     if legacy_won(P::FontWeight, &[Property::FontWeight]) {
         let fw = leg_resolved.text.weight;
         targets.write_c(|t| {
             t.text.font_weight = fw;
             t.clear_legacy_projected_slot(P::FontWeight);
+            t.mark_legacy_projected_inherited(P::FontWeight);
         });
     }
     if legacy_won(P::TextAlign, &[Property::TextAlign]) {
@@ -1127,6 +1130,7 @@ pub(super) fn project_legacy_winners_into_computed(
         targets.write_c(|t| {
             t.text.text_align = ta;
             t.clear_legacy_projected_slot(P::TextAlign);
+            t.mark_legacy_projected_inherited(P::TextAlign);
         });
     }
     if legacy_won(P::LetterSpacing, &[Property::LetterSpacing]) {
@@ -1144,6 +1148,7 @@ pub(super) fn project_legacy_winners_into_computed(
         targets.write_c(|t| {
             t.text.letter_spacing = sp;
             t.clear_legacy_projected_slot(P::LetterSpacing);
+            t.mark_legacy_projected_inherited(P::LetterSpacing);
         });
     }
     if legacy_won(P::WordBreak, &[Property::WordBreak]) {
@@ -1155,6 +1160,7 @@ pub(super) fn project_legacy_winners_into_computed(
         targets.write_c(|t| {
             t.text.word_break = wb;
             t.clear_legacy_projected_slot(P::WordBreak);
+            t.mark_legacy_projected_inherited(P::WordBreak);
         });
     }
     if legacy_won(P::TextWrapMode, &[Property::TextWrap]) {
@@ -1165,6 +1171,7 @@ pub(super) fn project_legacy_winners_into_computed(
         targets.write_c(|t| {
             t.text.text_wrap_mode = tw;
             t.clear_legacy_projected_slot(P::TextWrapMode);
+            t.mark_legacy_projected_inherited(P::TextWrapMode);
         });
     }
     if legacy_won(P::OverflowWrap, &[Property::OverflowWrap]) {
@@ -1176,6 +1183,7 @@ pub(super) fn project_legacy_winners_into_computed(
         targets.write_c(|t| {
             t.text.overflow_wrap = ow;
             t.clear_legacy_projected_slot(P::OverflowWrap);
+            t.mark_legacy_projected_inherited(P::OverflowWrap);
         });
     }
     if legacy_won(P::Cursor, &[Property::Cursor]) {
@@ -1183,6 +1191,7 @@ pub(super) fn project_legacy_winners_into_computed(
         targets.write_c(|t| {
             t.props.cursor = cur;
             t.clear_legacy_projected_slot(P::Cursor);
+            t.mark_legacy_projected_inherited(P::Cursor);
         });
     }
     if legacy_won(P::StrokeWidth, &[Property::IconStroke]) {
@@ -1192,6 +1201,7 @@ pub(super) fn project_legacy_winners_into_computed(
         targets.write_c(|t| {
             t.paint.stroke_width = sw;
             t.clear_legacy_projected_slot(P::StrokeWidth);
+            t.mark_legacy_projected_inherited(P::StrokeWidth);
         });
     }
     targets.finish_c();

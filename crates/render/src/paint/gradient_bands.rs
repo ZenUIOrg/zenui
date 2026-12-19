@@ -606,22 +606,30 @@ pub(super) fn collect_linear_band_leaves(
             }
             let (stops, g_cs, g_hue) =
                 materialize_stops_for_range(entries, first_t, last_t, cs, hue, false, false);
-            let (p0, p1) = anchor_repeating_linear_segment(
-                tile,
-                cx,
-                cy,
-                dx,
-                dy,
-                axis_len,
-                first_t,
-                axis_len * span,
-                Some(vis),
-            );
-            let (grad, xf) = make_rescaled_linear(p0, p1, stops, Extend::Repeat, g_cs, g_hue);
+            let period_phys = px_per_t * span;
+            let paint = if period_phys.is_finite()
+                && is_linear_stops_lut_safe(&stops, g_cs, period_phys)
+            {
+                let (p0, p1) = anchor_repeating_linear_segment(
+                    tile,
+                    cx,
+                    cy,
+                    dx,
+                    dy,
+                    axis_len,
+                    first_t,
+                    axis_len * span,
+                    Some(vis),
+                );
+                let (grad, xf) = make_rescaled_linear(p0, p1, stops, Extend::Repeat, g_cs, g_hue);
+                LeafPaint::Gradient(grad, xf)
+            } else {
+                LeafPaint::Solid(average_1d_interval(entries, true, dom_lo, dom_hi, cs, hue))
+            };
             return vec![SubdivLeaf {
                 shape: LeafShape::Rect(vis),
                 bbox: vis,
-                paint: LeafPaint::Gradient(grad, xf),
+                paint,
             }];
         }
         for k in (k0 as i64)..=(k1 as i64) {
@@ -667,18 +675,19 @@ pub(super) fn collect_linear_band_leaves(
                         continue;
                     }
                 }
-                let t0 = lo + shift;
-                let t1 = hi + shift;
-                let p0 =
-                    KurboPoint::new(base_sx + dx * axis_len * t0, base_sy + dy * axis_len * t0);
-                let p1 =
-                    KurboPoint::new(base_sx + dx * axis_len * t1, base_sy + dy * axis_len * t1);
-                let (grad, xf) = make_rescaled_linear(p0, p1, stops, Extend::Pad, g_cs, g_hue);
-                leaves.push(SubdivLeaf {
-                    shape,
-                    bbox,
-                    paint: LeafPaint::Gradient(grad, xf),
-                });
+                let paint = if split_u.is_none() && seg_phys.is_finite() {
+                    let t0 = lo + shift;
+                    let t1 = hi + shift;
+                    let p0 =
+                        KurboPoint::new(base_sx + dx * axis_len * t0, base_sy + dy * axis_len * t0);
+                    let p1 =
+                        KurboPoint::new(base_sx + dx * axis_len * t1, base_sy + dy * axis_len * t1);
+                    let (grad, xf) = make_rescaled_linear(p0, p1, stops, Extend::Pad, g_cs, g_hue);
+                    LeafPaint::Gradient(grad, xf)
+                } else {
+                    LeafPaint::Solid(average_1d_interval(entries, false, a, b, cs, hue))
+                };
+                leaves.push(SubdivLeaf { shape, bbox, paint });
             }
         }
     }
@@ -1061,17 +1070,23 @@ pub(super) fn collect_stops_1d_leaves(
                     paint: LeafPaint::Solid(average_color_stops(stops, cs, hue)),
                 }];
             }
-            let k_anchor = (0.5 * (dom_lo + dom_hi)).floor();
-            let (ap0, ap1) = if k_anchor.is_finite() && k_anchor.abs() <= 9e15 {
-                (pt_at(k_anchor), pt_at(k_anchor + 1.0))
+            let paint = if px_per_u.is_finite() && is_linear_stops_lut_safe(stops, cs, px_per_u) {
+                let k_anchor = (0.5 * (dom_lo + dom_hi)).floor();
+                let (ap0, ap1) = if k_anchor.is_finite() && k_anchor.abs() <= 9e15 {
+                    (pt_at(k_anchor), pt_at(k_anchor + 1.0))
+                } else {
+                    (sp0, sp1)
+                };
+                let (grad, xf) =
+                    make_rescaled_linear(ap0, ap1, stops.clone(), Extend::Repeat, cs, hue);
+                LeafPaint::Gradient(grad, xf)
             } else {
-                (sp0, sp1)
+                LeafPaint::Solid(average_color_stops(stops, cs, hue))
             };
-            let (grad, xf) = make_rescaled_linear(ap0, ap1, stops.clone(), Extend::Repeat, cs, hue);
             return vec![SubdivLeaf {
                 shape: LeafShape::Rect(vis),
                 bbox: vis,
-                paint: LeafPaint::Gradient(grad, xf),
+                paint,
             }];
         }
         for k in (k0 as i64)..=(k1 as i64) {
@@ -1111,7 +1126,8 @@ pub(super) fn collect_stops_1d_leaves(
             }),
             Ok(sub_stops) => {
                 let seg_phys = (hi - lo) * px_per_u;
-                if let Some((u_split, _)) = find_lut_split_offset(&sub_stops, cs, seg_phys)
+                let split_u = find_lut_split_offset(&sub_stops, cs, seg_phys);
+                if let Some((u_split, _)) = split_u
                     && depth < 16
                     && leaves.len() + queue.len() + 2 <= tile_cap
                 {
@@ -1133,18 +1149,23 @@ pub(super) fn collect_stops_1d_leaves(
                         continue;
                     }
                 }
-                let (grad, xf) = make_rescaled_linear(
-                    pt_at(lo + shift),
-                    pt_at(hi + shift),
-                    sub_stops,
-                    Extend::Pad,
-                    cs,
-                    hue,
-                );
+                let paint = if split_u.is_none() && seg_phys.is_finite() {
+                    let (grad, xf) = make_rescaled_linear(
+                        pt_at(lo + shift),
+                        pt_at(hi + shift),
+                        sub_stops,
+                        Extend::Pad,
+                        cs,
+                        hue,
+                    );
+                    LeafPaint::Gradient(grad, xf)
+                } else {
+                    LeafPaint::Solid(average_color_stops(&sub_stops, cs, hue))
+                };
                 leaves.push(SubdivLeaf {
                     shape: LeafShape::Rect(rect),
                     bbox: rect,
-                    paint: LeafPaint::Gradient(grad, xf),
+                    paint,
                 });
             }
         }

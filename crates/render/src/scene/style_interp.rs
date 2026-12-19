@@ -481,6 +481,7 @@ pub(super) fn translated_rect(rect: Rect, translation: Point) -> Rect {
 pub(super) fn expand_for_text_overflow_effects(
     rect: Rect,
     visuals: Option<&super::PaintVisuals>,
+    propagated: &[super::text_decoration::PropagatedDecorationSpec],
     style: TextStyle,
     is_placeholder_text: bool,
 ) -> Rect {
@@ -494,6 +495,7 @@ pub(super) fn expand_for_text_overflow_effects(
         right = right.max(r.right());
         bottom = bottom.max(r.bottom());
     };
+    super::text_decoration::include_propagated_overflow_pads(rect, propagated, &mut include);
     let skew_pad_x = match style.font_style {
         FontStyleVal::Normal => 0.0,
         FontStyleVal::Italic => style.size * 0.35,
@@ -597,7 +599,9 @@ pub(super) fn expand_for_text_overflow_effects(
         .and_then(|p| p.text_decoration_style)
         .unwrap_or(vis.text_decoration_style);
     include_dec_pad(underline_offset, decoration_thickness, decoration_style);
-    if let Some(sel) = sel.filter(|s| s.has_decoration_override()) {
+    if let Some(sel) = sel.filter(|s| s.has_decoration_override())
+        && sel.text_decoration_line != Some(TextDecorationLineFlags::NONE)
+    {
         include_dec_pad(
             sel.text_underline_offset
                 .unwrap_or(vis.text_underline_offset),
@@ -651,6 +655,7 @@ pub(super) fn paint_bounds(
     rect: Rect,
     runs: &[TextRun],
     decorations: &[(DecorationKind, Rect)],
+    propagated_decorations: &[super::text_decoration::PropagatedDecorationDraw],
     caret: Option<Rect>,
     icon: Option<&IconElement>,
     outline_extent: f32,
@@ -759,87 +764,18 @@ pub(super) fn paint_bounds(
         };
         include(expanded);
     }
+    for draw in propagated_decorations {
+        include(decoration_paint_extent(draw.rect, draw.style));
+    }
     if has_selection && let Some(sel) = active_sel.filter(|s| s.has_decoration_override()) {
-        let sel_flags = effective_decoration_flags(
-            resolved.text_decoration(),
+        super::text_decoration::include_selection_decoration_bounds(
+            runs,
+            decorations,
+            resolved,
             visuals,
-            sel.text_decoration_line,
+            sel,
+            &mut include,
         );
-        if sel_flags != TextDecorationLineFlags::NONE {
-            let sel_style = sel.text_decoration_style.unwrap_or_else(|| {
-                visuals.map_or(zenui_style::cascade::TextDecorationStyleVal::Solid, |v| {
-                    v.text_decoration_style
-                })
-            });
-            let sel_thickness_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
-                visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
-                    v.text_decoration_thickness
-                })
-            });
-            let sel_offset_spec = sel.text_underline_offset.unwrap_or_else(|| {
-                visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
-            });
-            let line_index = VisualLineIndex::build(runs);
-            for (kind, sel_rect) in decorations {
-                if *kind != DecorationKind::Selection {
-                    continue;
-                }
-                let mid_y = f64::from(sel_rect.y + sel_rect.height * 0.5);
-                let (baseline, font_size, font_ul) = line_index
-                    .nearest_by_mid_y(mid_y)
-                    .and_then(|i| line_index.lines.get(i))
-                    .map_or(
-                        (
-                            sel_rect.bottom() - sel_rect.height * 0.2,
-                            sel_rect.height.max(1.0),
-                            0.0,
-                        ),
-                        |l| (l.baseline as f32, l.font_size, l.font_underline_thickness),
-                    );
-                let thickness =
-                    resolve_decoration_thickness(sel_thickness_spec, font_size, font_ul);
-                if !thickness.is_finite() || thickness <= 0.0 {
-                    continue;
-                }
-                let underline_offset = match sel_offset_spec {
-                    LengthPercentageOrAuto::Auto => (font_size * 0.1).max(1.0),
-                    LengthPercentageOrAuto::Value(lp) => lp.resolve_px(font_size),
-                };
-                if sel_flags.contains(TextDecorationLineFlags::UNDERLINE) {
-                    include(decoration_paint_extent(
-                        Rect::new(
-                            sel_rect.x,
-                            baseline + underline_offset,
-                            sel_rect.width,
-                            thickness,
-                        ),
-                        sel_style,
-                    ));
-                }
-                if sel_flags.contains(TextDecorationLineFlags::OVERLINE) {
-                    include(decoration_paint_extent(
-                        Rect::new(
-                            sel_rect.x,
-                            baseline - font_size * 0.85,
-                            sel_rect.width,
-                            thickness,
-                        ),
-                        sel_style,
-                    ));
-                }
-                if sel_flags.contains(TextDecorationLineFlags::LINE_THROUGH) {
-                    include(decoration_paint_extent(
-                        Rect::new(
-                            sel_rect.x,
-                            baseline - font_size * 0.3,
-                            sel_rect.width,
-                            thickness,
-                        ),
-                        sel_style,
-                    ));
-                }
-            }
-        }
     }
     if let Some(caret) = caret {
         include(caret);
@@ -1224,6 +1160,7 @@ mod tests {
             box_rect,
             &[run0, run1],
             &decs,
+            &[],
             None,
             None,
             0.0,

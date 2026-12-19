@@ -16,12 +16,12 @@ use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
-    CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment, Inherited,
-    LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask, Resolve,
-    ResolveInput, ResolveOutput, StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal,
-    TextDecorationThicknessVal, TextShadowLayer, ThemeGeneration,
+    CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
+    Inherited, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask,
+    Resolve, ResolveInput, ResolveOutput, StandardProperty, TextDecorationLineFlags,
+    TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer, ThemeGeneration,
 };
-use zenui_style::{Color, TextAlign, TextDecoration, TextOverflow};
+use zenui_style::{Color, Direction, TextAlign, TextDecoration, TextOverflow};
 
 use crate::SceneError;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
@@ -200,8 +200,11 @@ pub(crate) struct SelectionVisual {
 
 impl SelectionVisual {
     pub(crate) fn has_decoration_override(&self) -> bool {
-        self.text_decoration_line.is_some()
-            || self.text_decoration_color != DynamicColorOverride::Inherit
+        self.text_decoration_line.is_some() || self.has_non_line_decoration_override()
+    }
+
+    pub(crate) fn has_non_line_decoration_override(&self) -> bool {
+        self.text_decoration_color != DynamicColorOverride::Inherit
             || self.text_decoration_style.is_some()
             || self.text_decoration_thickness.is_some()
             || self.text_underline_offset.is_some()
@@ -315,6 +318,7 @@ pub(super) fn resolve_pseudo_elements(
                 &inherited,
                 primary_computed,
                 owner_resolved,
+                owner_logical_align,
                 ancestor_utils,
                 cascade_env,
                 dep_recorder.as_deref_mut(),
@@ -473,6 +477,7 @@ fn resolve_placeholder_visual(
     inherited: &Inherited,
     primary_computed: &ComputedStyle,
     owner_resolved: ResolvedStyle,
+    owner_logical_align: TextAlign,
     ancestor_utils: &[zenui_style::cascade::SheetRef],
     cascade_env: &Environment,
     dep_recorder: Option<&mut MatchDepRecorder>,
@@ -492,12 +497,19 @@ fn resolve_placeholder_visual(
     }
     let exp = out.written_explicit;
     let mut ph_resolved = owner_resolved;
-    // 只叠加 `::placeholder` 显式写入的排版属性，保留源控件上旧类或级联确立的字号/字重等基线。
-    let mut explicit_out = out.clone();
-    explicit_out.written = exp;
-    overlay_typography(&explicit_out, LegacyWinners::default(), &mut ph_resolved);
-    ph_resolved.text.align =
-        physical_text_align(ph_resolved.text.align, owner_resolved.direction());
+    ph_resolved.text.align = owner_logical_align;
+    // 直接传入完整 `&out`：保留 `::placeholder` 从 `primary` 继承的绝对 `line-height` / `letter-spacing`
+    // 等排版度量，避免 `::placeholder { font-size }` 覆写字号时二次按比例缩放，同时不触碰未声明的非继承属性。
+    overlay_typography(&out, LegacyWinners::default(), &mut ph_resolved);
+    let ph_dir = if exp.contains(StandardProperty::Direction) {
+        match out.style.props.direction {
+            CascadeDirection::Ltr => Direction::Ltr,
+            CascadeDirection::Rtl => Direction::Rtl,
+        }
+    } else {
+        owner_resolved.direction()
+    };
+    ph_resolved.text.align = physical_text_align(ph_resolved.text.align, ph_dir);
 
     let color = exp
         .contains(StandardProperty::Color)
@@ -1037,6 +1049,7 @@ pub(super) fn emit_pseudo_node(
     inherited_disabled: bool,
     ancestor: PaintMatrix,
     enter_opacity: f32,
+    propagated_decorations: &[super::text_decoration::PropagatedDecorationSpec],
     shaper: &mut TextShaper,
     scene: &mut Scene,
     layer: SceneLayer,
@@ -1107,8 +1120,24 @@ pub(super) fn emit_pseudo_node(
     };
 
     let css_visible = resolved.is_css_visible();
+    let out_of_flow = meta.style.as_ref().is_some_and(|s| {
+        matches!(
+            s.position,
+            taffy::prelude::Position::Absolute | taffy::prelude::Position::Fixed
+        )
+    });
+    let active_propagated = if out_of_flow
+        || paint_visuals
+            .as_deref()
+            .is_some_and(|v| v.text_decoration_stop)
+    {
+        &[][..]
+    } else {
+        propagated_decorations
+    };
     let mut content_runs: Vec<TextRun> = Vec::new();
     let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
+    let mut content_propagated = Vec::new();
     let mut text_content = String::new();
     let children = layout_state.tree.children(node).map_err(layout_error)?;
     for child in &children {
@@ -1138,12 +1167,14 @@ pub(super) fn emit_pseudo_node(
         let child_vis_rect = expand_for_text_overflow_effects(
             child_rect,
             paint_visuals.as_deref(),
+            active_propagated,
             context.style,
             false,
         );
         let child_vis_content = expand_for_text_overflow_effects(
             child_content,
             paint_visuals.as_deref(),
+            active_propagated,
             context.style,
             false,
         );
@@ -1165,6 +1196,12 @@ pub(super) fn emit_pseudo_node(
             &shaped,
             text_origin,
         ));
+        content_propagated.extend(super::text_decoration::materialize_propagated_decorations(
+            active_propagated,
+            context.style.size,
+            &shaped,
+            text_origin,
+        ));
     }
 
     let outline_extent = if resolved.outline_width() > 0.0 {
@@ -1176,6 +1213,7 @@ pub(super) fn emit_pseudo_node(
         content_rect,
         &content_runs,
         &content_decorations,
+        &content_propagated,
         None,
         None,
         outline_extent,
@@ -1231,6 +1269,7 @@ pub(super) fn emit_pseudo_node(
                 pointer_pressed: false,
                 is_placeholder_text: false,
                 decorations: content_decorations,
+                propagated_decorations: content_propagated,
                 text: content_runs,
                 caret: None,
                 icon: None,

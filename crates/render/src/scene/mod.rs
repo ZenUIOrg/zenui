@@ -40,6 +40,7 @@ mod scroll;
 mod stacking;
 mod style;
 mod style_interp;
+mod text_decoration;
 mod view;
 
 pub use caret::CaretMotion;
@@ -57,13 +58,16 @@ pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Vis
 pub(crate) use paint_record::{PaintElement, PaintEntry};
 pub(crate) use paint_visuals::{DynamicColorOverride, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
-pub(crate) use pseudo::PaintKey;
+pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
 pub use style::{PaintTransition, ResolvedStyle, Shadow};
 pub(crate) use style_interp::{
     VisualLineIndex, effective_decoration_flags, resolve_decoration_thickness,
+};
+pub(crate) use text_decoration::{
+    SelectionDecorationPlan, decoration_kind_flag, resolve_selection_decoration_plan,
 };
 pub use view::{PresentationApply, PresentationView};
 

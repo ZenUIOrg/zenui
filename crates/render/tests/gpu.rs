@@ -7962,8 +7962,8 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
     #[component]
     fn AnisotropicRingLightScene() -> MountResult<MountPlan> {
         css! {
-            .sel-none::selection {
-                text-decoration-line: none;
+            .sel-blue::selection {
+                text-decoration-color: #0000ff;
                 background-color: #ffffff;
                 color: #000000;
             }
@@ -7988,7 +7988,7 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
                     <text-input
                         aria:label="MultiRunCutout"
                         value="AA \u{05D0}\u{05D1}"
-                        class="sel-none"
+                        class="sel-blue"
                         style="width: 160px; height: 40px; border: none; padding: 4px; font-size: 16px; background-color: #ffffff; color: #000000; text-decoration: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 4px"
                     />
                     <view aria:label="ClipLargeOffset" style="width: 140px; height: 40px; overflow: hidden; background-color: #ffffff">
@@ -8074,8 +8074,8 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
     .expect("sc aniso light");
     let px = render(&context, &sc, format, 560, 420);
 
-    // 1. MultiRunCutout: bidi line produces >= 2 runs on the same baseline; `::selection { text-decoration-line: none }`
-    //     cuts out the ENTIRE base red underline with ZERO red bleed!
+    // 1. MultiRunCutout: bidi line produces >= 2 runs on the same baseline; `::selection { text-decoration-color: rgb(0, 0, 255) }`
+    //    cuts out the entire base red underline with zero red bleed and repaints a clean blue underline.
     let mr_el = sc.node(mr_id).unwrap();
     assert!(
         mr_el.text().len() >= 2,
@@ -8084,6 +8084,7 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
     );
     let mr_r = mr_el.rect();
     let mr_base = mr_el.text()[0].baseline();
+    let mut mr_blue = 0_u32;
     for y in ((mr_base + 3.0) as u32)..=((mr_base + 9.0) as u32) {
         for x in ((mr_r.x as u32) + 2)..((mr_r.right() as u32).saturating_sub(2)) {
             let p = px.at(x, y);
@@ -8091,8 +8092,15 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
                 !(p[2] > 160 && p[1] < 100 && p[0] < 100),
                 "MultiRunCutout leaked uncut base red underline at ({x},{y}): {p:?}"
             );
+            if p[0] > 180 && p[2] < 80 && p[1] < 80 {
+                mr_blue += 1;
+            }
         }
     }
+    assert!(
+        mr_blue >= 20,
+        "MultiRunCutout must repaint blue selection underline across bidi runs, got {mr_blue}"
+    );
 
     // 2. LargeOffsetInput: line box is above clip y0, underline at baseline+20 is inside clip ->
     //     base blue underline is cut out and `::selection` red underline paints cleanly!
@@ -8617,5 +8625,221 @@ fn s03_compound_current_color_elongated_radial_and_legacy_pseudo_inherit() {
     assert!(
         red_ul_pixels >= 30,
         "legacy underline projected to ::before must paint red underline pixels under generated text, got {red_ul_pixels}"
+    );
+}
+
+#[test]
+fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhaustion_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn DecSelCaretScene() -> MountResult<MountPlan> {
+        css! {
+            .sel-keep-none::selection {
+                text-decoration-line: none;
+                background-color: #ffffff;
+                color: #000000;
+            }
+            .sel-keep-short::selection {
+                text-decoration: none;
+                background-color: #ffffff;
+                color: #000000;
+            }
+            .sel-add-over::selection {
+                text-decoration-line: overline;
+                text-decoration-color: #00ff00;
+                text-decoration-thickness: 3px;
+                background-color: #ffffff;
+                color: #000000;
+            }
+        }
+        view! {
+            <view style="width: 520px; height: 340px; background-color: #ffffff; display: flex; flex-direction: column; gap: 14px; padding: 12px">
+                <view
+                    style="position: relative; display: flex; flex-direction: row; gap: 20px; color: #ff0000; text-decoration-line: underline; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                >
+                    <text aria:label="PropHit" style="font-size: 20px; color: #000000">"AAAA"</text>
+                    <text aria:label="PropStop" style="font-size: 20px; color: #000000; text-decoration-line: none">"BBBB"</text>
+                    <view style="position: absolute; left: 260px; top: 0px">
+                        <text aria:label="PropAbs" style="font-size: 20px; color: #000000">"CCCC"</text>
+                    </view>
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 12px">
+                    <text-input
+                        aria:label="SelNoneKeep"
+                        class="sel-keep-none"
+                        value="AAAA"
+                        style="width: 140px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                    />
+                    <text-input
+                        aria:label="SelShortKeep"
+                        class="sel-keep-short"
+                        value="AAAA"
+                        style="width: 140px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-style: wavy; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                    />
+                    <text-input
+                        aria:label="SelAddOver"
+                        class="sel-add-over"
+                        value="AAAA"
+                        style="width: 140px; height: 48px; border: none; padding: 8px 4px; font-size: 20px; background-color: #ffffff; color: #000000; text-decoration-line: underline; text-decoration-color: #ff0000; text-decoration-thickness: 3px; text-underline-offset: 5px"
+                    />
+                </view>
+                <text-input
+                    aria:label="CaretCurrentColor"
+                    value=""
+                    style="width: 140px; height: 36px; border: none; padding: 4px; font-size: 18px; background-color: #ffffff; color: #00ff00"
+                />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <DecSelCaretScene /> })
+        .expect("mount dec sel caret");
+    let pre = app.presentation().expect("pre");
+    let sn_id = pre.find_label("SelNoneKeep").unwrap().id();
+    let ss_id = pre.find_label("SelShortKeep").unwrap().id();
+    let so_id = pre.find_label("SelAddOver").unwrap().id();
+    let cc_id = pre.find_label("CaretCurrentColor").unwrap().id();
+    app.select_all_node(sn_id).expect("sel none");
+    app.select_all_node(ss_id).expect("sel short");
+    app.select_all_node(so_id).expect("sel over");
+    app.focus_node(cc_id).expect("focus caret");
+    let snap = app.presentation().expect("snap");
+
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(520.0, 340.0, 1.0).expect("vp"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+    let px = render(&context, &sc, format, 520, 340);
+
+    let count_red = |r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
+        let mut n = 0_u32;
+        for y in y0..=y1 {
+            for x in (r.x as u32)..(r.right() as u32) {
+                let p = px.at(x, y);
+                if p[2] > 180 && p[1] < 80 && p[0] < 80 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let count_green = |r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
+        let mut n = 0_u32;
+        for y in y0..=y1 {
+            for x in (r.x as u32)..(r.right() as u32) {
+                let p = px.at(x, y);
+                if p[1] > 180 && p[0] < 80 && p[2] < 80 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    // 1. 祖先红色下划线穿过 PropHit（子元素黑色文本不受影响），并在 PropStop 与绝对定位 PropAbs 处停止。
+    let hit_el = sc.node(snap.find_label("PropHit").unwrap().id()).unwrap();
+    let hit_base = hit_el.text()[0].baseline();
+    assert!(
+        count_red(
+            hit_el.rect(),
+            (hit_base + 4.0) as u32,
+            (hit_base + 9.0) as u32
+        ) >= 40,
+        "ancestor red underline must paint under child text"
+    );
+    for label in ["PropStop", "PropAbs"] {
+        let el = sc.node(snap.find_label(label).unwrap().id()).unwrap();
+        let base = el.text()[0].baseline();
+        assert_eq!(
+            count_red(el.rect(), (base + 4.0) as u32, (base + 9.0) as u32),
+            0,
+            "{label} must have zero ancestor red underline pixels"
+        );
+    }
+
+    // 2. `::selection { text-decoration-line: none }` 与简写 `text-decoration: none` 均不抑制基线红色下划线。
+    for id in [sn_id, ss_id] {
+        let el = sc.node(id).unwrap();
+        let base = el.text()[0].baseline();
+        assert!(
+            count_red(el.rect(), (base + 3.0) as u32, (base + 11.0) as u32) >= 30,
+            "selection none must not suppress base red underline"
+        );
+    }
+
+    // 3. `::selection { text-decoration-line: overline; text-decoration-color: #00ff00 }` 保留基线红色下划线并叠加绿色上划线。
+    let so_el = sc.node(so_id).unwrap();
+    let so_base = so_el.text()[0].baseline();
+    assert!(
+        count_red(so_el.rect(), (so_base + 4.0) as u32, (so_base + 9.0) as u32) >= 30,
+        "selection overline must keep base red underline intact"
+    );
+    assert!(
+        count_green(
+            so_el.rect(),
+            (so_base - 19.0).max(0.0) as u32,
+            (so_base - 12.0).max(0.0) as u32
+        ) >= 30,
+        "selection overline must paint green overline above baseline"
+    );
+
+    // 4. `caret-color: auto` 在元素显式声明 `color: #00ff00` 时绘制绿色光标。
+    let cc_el = sc.node(cc_id).unwrap();
+    let cc_r = cc_el.rect();
+    assert!(
+        count_green(cc_r, cc_r.y as u32, cc_r.bottom() as u32) >= 8,
+        "caret-color: auto must follow explicit color: #00ff00"
+    );
+
+    // 5. 预算耗尽公开 CSS 回归：4 个 128×128 瓦片填充器耗尽 `MAX_FRAME_BG_TILES` 后，
+    //    `2×2` 超扁硬边径向渐变节点仍正常渲染且像素保持红蓝均值混合（不触发 LUT 错位）。
+    #[component]
+    fn BudgetExhaustionRadialScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 300px; height: 300px; background-color: #ffffff; display: flex; flex-wrap: wrap">
+                <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
+                <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
+                <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
+                <view style="width: 128px; height: 128px; background-image: linear-gradient(45deg, #ff0000, #0000ff); background-size: 1px 1px" />
+                <view
+                    aria:label="ExhaustedRadial"
+                    style="width: 2px; height: 2px; background-image: radial-gradient(ellipse 16777216px 1px, #ff0000 0%, #ff0000 50%, #0000ff 50%, #0000ff 100%)"
+                />
+            </view>
+        }
+    }
+    let mut b_app = Runtime::new();
+    b_app
+        .mount(|| view! { <BudgetExhaustionRadialScene /> })
+        .expect("mount budget exhaustion");
+    let b_snap = b_app.presentation().expect("b snap");
+    let b_sc = Scene::build_cached(
+        &b_snap,
+        Viewport::new(300.0, 300.0, 1.0).expect("vp"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut SceneCache::new(),
+    )
+    .expect("b sc");
+    let b_px = render(&context, &b_sc, format, 300, 300);
+    let er = b_sc
+        .node(b_snap.find_label("ExhaustedRadial").unwrap().id())
+        .unwrap()
+        .rect();
+    let center_p = b_px.at(er.x as u32, er.y as u32);
+    assert!(
+        center_p[2] > 80 && center_p[0] > 80,
+        "budget-exhausted 2x2 ultra-flat radial must degrade to safe red/blue solid average, got {center_p:?}"
     );
 }
