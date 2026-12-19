@@ -828,7 +828,7 @@ impl ComputedStyle {
         prop: StandardProperty,
         expr: CurrentColorTemplate,
     ) {
-        if expr.as_str() == "currentcolor" && InitialCurrentColorMask::bit(prop).is_some() {
+        if expr.is_direct_current_color() && InitialCurrentColorMask::bit(prop).is_some() {
             self.initial_current_color_mask.insert(prop);
             self.remove_current_color_map_entry(prop);
             return;

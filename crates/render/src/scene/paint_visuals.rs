@@ -1048,7 +1048,7 @@ mod tests {
 
     #[test]
     fn forced_colors_paint_visuals_and_legacy_projection_guard() {
-        use super::super::cascade_bridge_conv::project_legacy_winners_into_computed;
+        use super::super::cascade_legacy_project::project_legacy_winners_into_computed;
         use zenui::style::parse_class_literal;
         use zenui::view::ClassList;
         use zenui_style::TextDecoration;
@@ -1121,6 +1121,7 @@ mod tests {
             legacy_winners,
             true,
             &Style::default(),
+            &resolved,
             &resolved,
             None,
             &mut primary,

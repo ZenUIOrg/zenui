@@ -15,7 +15,9 @@ use zenui_style::cascade::{ObjectPositionVal, RadialExtent, RadialShape, RadialS
 use super::PaintScale;
 use super::gradient::MAX_LAYER_BG_TILES;
 use super::gradient_avg::{average_1d_interval, average_radial_tile_2d};
-use super::gradient_bands::{find_lut_split_offset, is_linear_grad_lut_safe};
+use super::gradient_bands::{
+    find_lut_split_offset, is_linear_grad_lut_safe, is_linear_stops_lut_safe,
+};
 use super::gradient_build::{
     ClampedStops, SUBPIXEL_REPEAT_THRESHOLD, clamp_and_materialize_non_repeating,
     make_rescaled_linear,
@@ -520,18 +522,21 @@ pub(super) fn collect_radial_ring_leaves(
             let lo = first_t.rem_euclid(span);
             let (stops, g_cs, g_hue) =
                 materialize_stops_for_range(entries, first_t, last_t, cs, hue, false, false);
-            let paint = if let Some((grad, xf)) = make_rescaled_radial(
-                cx,
-                cy,
-                rx,
-                ry,
-                lo,
-                lo + span,
-                stops,
-                Extend::Repeat,
-                g_cs,
-                g_hue,
-            ) {
+            let period_phys = span * px_per_r;
+            let paint = if period_phys.is_finite()
+                && is_linear_stops_lut_safe(&stops, g_cs, period_phys)
+                && let Some((grad, xf)) = make_rescaled_radial(
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    lo,
+                    lo + span,
+                    stops,
+                    Extend::Repeat,
+                    g_cs,
+                    g_hue,
+                ) {
                 OverlayPaint::Gradient(Box::new(grad), xf)
             } else {
                 OverlayPaint::Solid(average_radial_tile_2d(
@@ -928,18 +933,23 @@ pub(super) fn cap_radial_ring_batches(
                         ) {
                             ClampedStops::Solid(c) => OverlayPaint::Solid(c),
                             ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
-                                if let Some((grad, xf)) = make_rescaled_radial(
-                                    cx,
-                                    cy,
-                                    rx,
-                                    ry,
-                                    lo.max(0.0),
-                                    hi,
-                                    stops,
-                                    Extend::Pad,
-                                    g_cs,
-                                    g_hue,
-                                ) {
+                                let r0 = lo.max(0.0);
+                                let span_phys = (hi - r0).max(0.0) * max_r_phys;
+                                if span_phys.is_finite()
+                                    && is_linear_stops_lut_safe(&stops, g_cs, span_phys)
+                                    && let Some((grad, xf)) = make_rescaled_radial(
+                                        cx,
+                                        cy,
+                                        rx,
+                                        ry,
+                                        r0,
+                                        hi,
+                                        stops,
+                                        Extend::Pad,
+                                        g_cs,
+                                        g_hue,
+                                    )
+                                {
                                     OverlayPaint::Gradient(Box::new(grad), xf)
                                 } else {
                                     OverlayPaint::Solid(average_1d_interval(

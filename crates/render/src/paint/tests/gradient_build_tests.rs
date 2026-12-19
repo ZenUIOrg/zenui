@@ -4445,6 +4445,7 @@ fn flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
 
 #[test]
 fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_bands() {
+    use super::super::gradient_bands::is_linear_stops_lut_safe;
     use super::super::gradient_radial::{
         MAX_RADIAL_RING_BATCHES, RadialRingLeaf, cap_radial_ring_batches,
         collect_radial_ring_leaves,
@@ -4561,8 +4562,109 @@ fn radial_ring_batch_cap_preserves_macroscopic_circle_and_elongated_ellipse_band
         macro_grad_count > 0,
         "elongated ellipse macroscopic merged intervals must preserve OverlayPaint::Gradient rather than collapsing to a single solid blob"
     );
+    for ring in ellipse_batches.iter().flatten() {
+        if let OverlayPaint::Gradient(ref g, _) = ring.paint {
+            assert!(
+                is_linear_stops_lut_safe(
+                    &g.stops,
+                    g.interpolation_cs,
+                    (ring.r_hi - ring.r_lo) * 1000.0,
+                ),
+                "every emitted elongated-ellipse gradient ring must satisfy LUT safety"
+            );
+        }
+    }
 
-    // 3. 双轴均亚像素的密集微环（20×2px 上 80 条位于 [0, 0.05] 的微环，单环长轴仅 0.00625px）：
+    // 3. 超宽扁长椭圆（33_554_432×2px，rx=16_777_216, ry=1）上 40 条硬边径向环带：
+    //    合并后单环跨度达 838_860px（texel_phys >> 0.5px，LUT 不安全），必须回落为精确 1D 均色
+    //    且绝不发射违反 LUT 安全不变量的 `OverlayPaint::Gradient`。
+    let huge_rx = 16_777_216.0;
+    let huge_tile = KurboRect::new(0.0, 0.0, huge_rx * 2.0, 2.0);
+    let huge_rings: Vec<RadialRingLeaf> = (0..40)
+        .map(|i| RadialRingLeaf {
+            r_lo: (i as f64) * 0.025,
+            r_hi: ((i + 1) as f64) * 0.025,
+            paint: OverlayPaint::Solid(AlphaColor::<Srgb>::new(if i % 2 == 0 {
+                [1.0, 0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            })),
+        })
+        .collect();
+    let huge_batches = cap_radial_ring_batches(
+        huge_rings,
+        1.5,
+        huge_rx,
+        &entries,
+        false,
+        huge_tile,
+        huge_rx,
+        1.0,
+        huge_rx,
+        1.0,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    );
+    assert!(
+        huge_batches.len() <= MAX_RADIAL_RING_BATCHES,
+        "huge flat-ellipse batches must stay <= {MAX_RADIAL_RING_BATCHES}, got {}",
+        huge_batches.len()
+    );
+    for ring in huge_batches.iter().flatten() {
+        if let OverlayPaint::Gradient(ref g, _) = ring.paint {
+            assert!(
+                is_linear_stops_lut_safe(
+                    &g.stops,
+                    g.interpolation_cs,
+                    (ring.r_hi - ring.r_lo) * huge_rx,
+                ),
+                "huge flat-ellipse coalescing must never emit a LUT-unsafe gradient"
+            );
+        }
+    }
+    assert!(
+        huge_batches
+            .iter()
+            .flatten()
+            .all(|r| matches!(r.paint, OverlayPaint::Solid(_))),
+        "huge 838_860px merged hard-stop bands must fall back to Solid rather than LUT-unsafe Gradient"
+    );
+
+    // 4. 重复径向在周期数超出环带预算上限时同样必须校验周期 LUT 安全性，绝不发射不安全 `Extend::Repeat`。
+    let rep_entries = resolve_author_entries(
+        &[
+            solid_stop([255, 0, 0, 255], 0.0),
+            solid_stop([255, 0, 0, 255], 5.0),
+            solid_stop([0, 0, 255, 255], 5.0),
+            solid_stop([0, 0, 255, 255], 10.0),
+        ],
+        huge_rx,
+        true,
+        1.0,
+    )
+    .expect("repeating hard-stop entries");
+    let rep_leaves = collect_radial_ring_leaves(
+        huge_tile,
+        true,
+        huge_rx,
+        1.0,
+        huge_rx,
+        1.0,
+        &rep_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        4,
+    );
+    assert_eq!(rep_leaves.len(), 1);
+    assert!(
+        matches!(rep_leaves[0].paint, OverlayPaint::Solid(_)),
+        "repeating radial fallback exceeding ring_cap with LUT-unsafe period must fall back to Solid"
+    );
+
+    // 5. 双轴均亚像素的密集微环（20×2px 上 80 条位于 [0, 0.05] 的微环，单环长轴仅 0.00625px）：
     //    批次数仍 <= MAX_RADIAL_RING_BATCHES，且双轴亚像素簇正常坍缩为 `OverlayPaint::Solid`。
     let tiny_tile = KurboRect::new(0.0, 0.0, 20.0, 2.0);
     let micro_rings: Vec<RadialRingLeaf> = (0..80)

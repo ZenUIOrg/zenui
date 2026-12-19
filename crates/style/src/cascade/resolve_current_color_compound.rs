@@ -2,8 +2,8 @@
 //! 零解析预编译模板。
 //!
 //! 本模块在声明求值阶段将所有几何量、静态无损色（含负通道 `hsl`/`hwb`、`none` 与系统色）与
-//! `currentColor` 颜色表达式树预编译为强类型 IR，子元素/伪元素继承与重求值全程零 CSS 序列化与
-//! `parse_inline_style` 重解析。
+//! `currentColor` 颜色表达式树预编译为强类型 IR，子元素/伪元素继承与重求值全程零
+//! `parse_inline_style` 重解析（仅在 CSSOM 字符串回读时惰性构造模板串）。
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -447,6 +447,11 @@ impl CompiledCompoundTemplate {
         self.template_css
             .0
             .get_or_init(|| self.kind.format_template_css().into_boxed_str())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_template_text_materialized(&self) -> bool {
+        self.template_css.0.get().is_some()
     }
 
     /// 使用当前元素的全精度 `currentColor` 直接求值并写入 `style`，

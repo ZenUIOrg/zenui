@@ -336,6 +336,31 @@ impl ComputedStyle {
         self.clear_system_color_prop(prop);
     }
 
+    /// 清除指定非颜色物理属性上落败组件/基础层残留的 CSSOM 文本覆写与精确值伴随缓存。
+    ///
+    /// `self.cssom` 为 `None` 时直接零分配返回。
+    pub fn clear_legacy_projected_slot(&mut self, prop: StandardProperty) {
+        if self.cssom.is_none() {
+            return;
+        }
+        self.clear_text_override(prop);
+        if let Some(cssom) = self.cssom.as_deref_mut() {
+            match prop {
+                StandardProperty::FontWeight => cssom.font_weight_exact = None,
+                StandardProperty::AnimationDuration => {
+                    cssom.animation_duration_explicit = false;
+                    cssom.animation_duration_unresolved = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 将全默认值的稀疏块（`grid` / `effects` / `cssom`）折叠回 `None`，维持结构 `Eq` 规范态。
+    pub fn canonicalize_sparse_blocks(&mut self) {
+        super::resolve_reset::canonicalize_sparse_blocks(self);
+    }
+
     /// 将指定圆角槽位的垂直椭圆半径同步为水平圆角（当旧 `StyleList` 等圆角在该角胜出时
     /// 消除残留级联垂直半径，同时保留其他由更高优先级内联声明控制的椭圆角）。
     pub fn sync_border_radius_y_corner(

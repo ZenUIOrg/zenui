@@ -1377,3 +1377,73 @@ fn compound_current_color_zero_parse_lossless_channels_and_all_properties() {
         "inherited content gradient must re-evaluate with child green, got {content_txt}"
     );
 }
+
+#[test]
+fn compound_current_color_lazy_template_text_is_deferred_and_legacy_scrollbar_auto_lowers_to_auto()
+{
+    use super::resolve_current_color::CurrentColorTemplate;
+    use zenui_css::value::CssValue;
+
+    // 1. 复合 `currentColor` 模板在 `CURRENT` 热路径 resolve 后保持惰性未物化，仅在显式调用 CSSOM
+    //    `current_color_expr(prop)` 时才构造模板字符串。
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("lazy"));
+    let style = resolve_current(
+        ".lazy {
+            color: #ff0000;
+            box-shadow: 0 2px 4px currentColor;
+            text-shadow: 1px 1px currentColor;
+            background-image: linear-gradient(currentColor, #0000ff);
+        }",
+        &facts,
+        None,
+    );
+    for (prop, expected_substr) in [
+        (StandardProperty::BoxShadow, "currentcolor 0px 2px 4px 0px"),
+        (StandardProperty::TextShadow, "currentcolor 1px 1px 0px"),
+        (
+            StandardProperty::BackgroundImage,
+            "linear-gradient(currentcolor, rgb(0, 0, 255))",
+        ),
+    ] {
+        let tmpl = style
+            .current_color_template(prop)
+            .unwrap_or_else(|| panic!("expected compound template on {prop:?}"));
+        let CurrentColorTemplate::Compound(compound) = tmpl else {
+            panic!("expected Compound template on {prop:?}");
+        };
+        assert!(
+            !compound.is_template_text_materialized(),
+            "LazyTemplateText on {prop:?} must remain unmaterialized after CURRENT resolve"
+        );
+        let css = style
+            .current_color_expr(prop)
+            .unwrap_or_else(|| panic!("expected CSSOM expr on {prop:?}"));
+        assert!(
+            css.contains(expected_substr),
+            "CSSOM template on {prop:?} must contain `{expected_substr}`, got `{css}`"
+        );
+        assert!(
+            compound.is_template_text_materialized(),
+            "LazyTemplateText on {prop:?} should materialize on CSSOM read"
+        );
+    }
+
+    // 2. 旧通道 `ScrollbarWidth` 降级：0pt -> `none`，4pt（`thin`）-> `thin`，8pt（`default` / `auto`）-> `auto`。
+    use crate::cascade::legacy_inline::lower_typed_inline_to_decls;
+    use crate::{Property, StyleValue};
+    for (pts, expected) in [(0, "none"), (4, "thin"), (8, "auto")] {
+        let decls =
+            lower_typed_inline_to_decls(Property::ScrollbarWidth, StyleValue::Points(pts), false)
+                .expect("lower scrollbar-width");
+        assert_eq!(decls.len(), 1);
+        assert_eq!(
+            decls[0].property,
+            PropertyId::Standard(StandardProperty::ScrollbarWidth)
+        );
+        assert_eq!(
+            decls[0].value.to_css_value(),
+            CssValue::Ident(expected.to_owned()),
+            "legacy ScrollbarWidth({pts}pt) must lower to `{expected}`"
+        );
+    }
+}

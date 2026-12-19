@@ -1810,3 +1810,301 @@ fn legacy_class_list_projection_for_pseudo_elements_and_child_inherit() {
         "explicit background-color: inherit must read parent legacy ClassList bg-danger"
     );
 }
+
+#[test]
+fn legacy_projection_cursor_post_overlay_overflow_scrollbar_and_defeated_companions() {
+    use zenui::style::{ImageAlignX, LoopAnimation, Overflow, parse_class_literal};
+    use zenui::view::ClassList;
+
+    fn legacy_cls(s: &'static str) -> ClassList {
+        ClassList::from_vec(parse_class_literal(s).expect(s))
+    }
+
+    #[component]
+    fn LegacyEdgeCasesScene() -> MountResult<MountPlan> {
+        css! {
+            view[data-case="cur"]::before {
+                content: "C";
+                cursor: inherit;
+            }
+            text[data-case="track"]::before {
+                content: "T";
+                letter-spacing: inherit;
+            }
+            view[data-case="obj"]::before {
+                content: "O";
+                object-position: inherit;
+            }
+            view[data-case="sb"] {
+                scrollbar-width: thin;
+            }
+            view[data-case="ov"] {
+                overflow-x: hidden;
+            }
+            view[data-case="webkit"] {
+                display: -webkit-box;
+                -webkit-box-orient: vertical;
+                -webkit-line-clamp: 2;
+            }
+            view[data-case="shadow"] {
+                box-shadow: 0px 4px 8px #ff0000;
+            }
+            view[data-case="tr"] {
+                transition: opacity 300ms linear;
+            }
+            view[data-case="anim"] {
+                animation: var(--animate-pulse);
+            }
+            view[data-case="grid"] {
+                grid-template-columns: [sidebar] 130px [main] 70px [end];
+                grid-auto-columns: 45px;
+            }
+            view[data-case="fw"] {
+                font-weight: 400.5;
+            }
+            view[data-case="fw"]::before {
+                content: "B";
+                font-weight: bolder;
+            }
+        }
+        let col_cur = legacy_cls("cursor-col-resize");
+        let row_cur = legacy_cls("cursor-row-resize");
+        let track_cls = legacy_cls("tracking-wide");
+        let obj_cls = legacy_cls("object-start");
+        let sb_auto = legacy_cls("scrollbar-auto");
+        let ov_x_hidden = legacy_cls("overflow-x-hidden");
+        let ov_x_visible = legacy_cls("overflow-x-visible");
+        let flex_cls = legacy_cls("flex");
+        let shadow_none = legacy_cls("shadow-none");
+        let tr_none = legacy_cls("transition-none");
+        let tr_fast = legacy_cls("transition-fast");
+        let anim_none = legacy_cls("animate-none");
+        let anim_spin = legacy_cls("animate-spin");
+        let grid_clear = legacy_cls("grid grid-cols-none auto-cols-auto");
+        let fw_bold = legacy_cls("font-bold");
+        view! {
+            <view style="display: flex; flex-direction: column; width: 360px; gap: 4px">
+                <view aria:label="ColCursorReal" data:case="cur" class={col_cur} />
+                <view aria:label="RowCursorReal" data:case="cur" class={row_cur} />
+                <text aria:label="TrackHost" data:case="track" class={track_cls} style="font-size: 32px">"Host"</text>
+                <view aria:label="ObjHost" data:case="obj" class={obj_cls} style="direction: rtl" />
+                <view aria:label="SbHost" data:case="sb" class={sb_auto}>
+                    <view aria:label="SbChild" style="scrollbar-width: inherit; width: 20px; height: 20px" />
+                </view>
+                <view aria:label="OvHiddenHost" class={ov_x_hidden}>
+                    <view aria:label="OvHiddenChild" style="overflow-x: inherit; overflow-y: inherit; width: 20px; height: 20px" />
+                </view>
+                <view aria:label="OvVisibleHost" data:case="ov" class={ov_x_visible}>
+                    <view aria:label="OvVisibleChild" style="overflow-x: inherit; overflow-y: inherit; width: 20px; height: 20px" />
+                </view>
+                <view aria:label="WebkitDefeatHost" data:case="webkit" class={flex_cls}>
+                    <view aria:label="WebkitDefeatChild" style="display: inherit; width: 120px">
+                        <view aria:label="WfA" style="width: 30px; height: 20px" />
+                        <view aria:label="WfB" style="width: 30px; height: 20px" />
+                    </view>
+                </view>
+                <view aria:label="ShadowNoneHost" data:case="shadow" class={shadow_none}>
+                    <view aria:label="ShadowNoneChild" style="box-shadow: inherit; width: 20px; height: 20px" />
+                </view>
+                <view aria:label="TrNoneHost" data:case="tr" class={tr_none}>
+                    <view
+                        aria:label="TrNoneChild"
+                        style="transition-duration: inherit; transition-property: inherit; transition-timing-function: inherit; width: 20px; height: 20px"
+                    />
+                </view>
+                <view aria:label="TrFastHost" class={tr_fast}>
+                    <view
+                        aria:label="TrFastChild"
+                        style="transition-duration: inherit; transition-property: inherit; transition-timing-function: inherit; width: 20px; height: 20px"
+                    />
+                </view>
+                <view aria:label="AnimNoneHost" data:case="anim" class={anim_none}>
+                    <view aria:label="AnimNoneChild" style="animation: inherit; width: 20px; height: 20px" />
+                </view>
+                <view aria:label="AnimSpinHost" data:case="anim" class={anim_spin}>
+                    <view
+                        aria:label="AnimSpinChild"
+                        style="animation: inherit; width: 20px; height: 20px"
+                    />
+                </view>
+                <view aria:label="GridClearHost" data:case="grid" class={grid_clear}>
+                    <view
+                        aria:label="GridClearChild"
+                        style="display: grid; width: fit-content; grid-template-columns: inherit; grid-auto-columns: inherit"
+                    >
+                        <view aria:label="GridItemA" style="grid-column: main / end; width: 30px; height: 12px" />
+                        <view aria:label="GridItemB" style="width: 20px; height: 12px" />
+                    </view>
+                </view>
+                <view aria:label="FwHost" data:case="fw" class={fw_bold}>
+                    <text aria:label="FwPlainChild">"Plain"</text>
+                </view>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <LegacyEdgeCasesScene /> })
+        .expect("mount legacy edge cases");
+    let snap = rt.presentation().expect("snap");
+    let mut cache = SceneCache::new();
+    let sc = Scene::build_cached(
+        &snap,
+        vp(420.0, 600.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene with cursor-col-resize / transition-property inherit must build cleanly under CURRENT");
+
+    // 1. `cursor-col-resize` / `cursor-row-resize` 投影到 `ColResize`/`RowResize`，`::before { cursor: inherit }` 不触发能力门禁错误。
+    assert!(
+        sc.pseudo_element(
+            snap.find_label("ColCursorReal").unwrap().id(),
+            PseudoSlot::Before
+        )
+        .is_some()
+    );
+    assert!(
+        sc.pseudo_element(
+            snap.find_label("RowCursorReal").unwrap().id(),
+            PseudoSlot::Before
+        )
+        .is_some()
+    );
+
+    // 2. 叠加后 `font-size: 32px` 与 `direction: rtl` 参与旧 `tracking-wide` 与 `object-start` 投影。
+    let track_before = sc
+        .pseudo_element(
+            snap.find_label("TrackHost").unwrap().id(),
+            PseudoSlot::Before,
+        )
+        .expect("TrackHost ::before");
+    assert!(
+        (track_before.resolved_style().letter_spacing() - 1.0).abs() < 0.05,
+        "tracking-wide (2/64 em) at inline font-size 32px must inherit ~1.0px, got {}",
+        track_before.resolved_style().letter_spacing()
+    );
+    let obj_before = sc
+        .pseudo_element(snap.find_label("ObjHost").unwrap().id(), PseudoSlot::Before)
+        .expect("ObjHost ::before");
+    assert_eq!(
+        obj_before.resolved_style().image_align_x(),
+        ImageAlignX::Right,
+        "object-start under inline direction: rtl must project 100% (Right)"
+    );
+
+    // 3. `scrollbar-auto`（8pt）投影为 `Auto`（渲染 `None` -> 默认 8pt），而非 `Thin`（6pt）。
+    let sb_child = sc.node(snap.find_label("SbChild").unwrap().id()).unwrap();
+    assert_eq!(
+        sb_child.resolved_style().scrollbar_width(),
+        None,
+        "legacy scrollbar-auto must project as Auto (None), not Thin (Some(6.0))"
+    );
+
+    // 4. CSS Overflow 3 配对投影：单轴 `overflow-x-hidden` 配对 `(Hidden, Auto)`；
+    //    `overflow-x-visible` 击败组件层 `overflow-x: hidden` 后无幽灵 `Auto`。
+    let ov_h = sc
+        .node(snap.find_label("OvHiddenChild").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(ov_h.overflow_x(), Overflow::Hidden);
+    assert_eq!(ov_h.overflow_y(), Overflow::Auto);
+    let ov_v = sc
+        .node(snap.find_label("OvVisibleChild").unwrap().id())
+        .unwrap()
+        .resolved_style();
+    assert_eq!(ov_v.overflow_x(), Overflow::Visible);
+    assert_eq!(ov_v.overflow_y(), Overflow::Visible);
+
+    // 5. `shadow-none` 击败组件层阴影后投影为 `None`，而非 0px 幽灵层。
+    let sh_child = sc
+        .node(snap.find_label("ShadowNoneChild").unwrap().id())
+        .unwrap();
+    assert_eq!(sh_child.resolved_style().shadow(), None);
+
+    // 6. `transition-none` 清空落败组件层过渡，且 `transition-fast` 允许子元素 `transition-property: inherit`。
+    let tr_none_child = sc
+        .node(snap.find_label("TrNoneChild").unwrap().id())
+        .unwrap();
+    assert_eq!(tr_none_child.resolved_style().transition(), None);
+    let tr_fast_child = sc
+        .node(snap.find_label("TrFastChild").unwrap().id())
+        .unwrap();
+    assert!(
+        tr_fast_child
+            .resolved_style()
+            .transition()
+            .is_some_and(|t| t.duration_millis() > 0),
+        "child inheriting legacy transition-fast must receive active transition"
+    );
+
+    // 7. `animate-none` / `animate-spin` 完整重置/同步落败组件层 `pulse` 的动画名称、周期与缓动。
+    let anim_none_child = sc
+        .node(snap.find_label("AnimNoneChild").unwrap().id())
+        .unwrap();
+    assert_eq!(
+        anim_none_child.resolved_style().animation(),
+        LoopAnimation::None
+    );
+    let anim_spin_child = sc
+        .node(snap.find_label("AnimSpinChild").unwrap().id())
+        .unwrap();
+    assert_eq!(
+        anim_spin_child.resolved_style().animation(),
+        LoopAnimation::Spin
+    );
+
+    // 8. `font-bold`（700）击败组件层分数 `font-weight: 400.5` 后清空 `font_weight_exact`：
+    //    `::before { font-weight: bolder; }` 由 700 升至 900（而非由 400.5 升至 700），
+    //    同时普通子元素保持 S01 隔离（不隐式继承旧 `font-bold`）。
+    let fw_host_id = snap.find_label("FwHost").unwrap().id();
+    let fw_before = sc
+        .pseudo_element(fw_host_id, PseudoSlot::Before)
+        .expect("FwHost ::before");
+    assert_eq!(
+        fw_before.resolved_style().font_weight(),
+        900,
+        "::before bolder on legacy font-bold (700) defeating 400.5 must resolve to 900"
+    );
+    let fw_plain = sc
+        .node(snap.find_label("FwPlainChild").unwrap().id())
+        .unwrap();
+    assert_ne!(
+        fw_plain.resolved_style().font_weight(),
+        700,
+        "plain child must stay isolated from parent legacy font-bold"
+    );
+
+    // 9. `flex` 击败组件层 `display: -webkit-box` 后清空 `display_webkit_box`，子元素 `display: inherit`
+    //    按水平 flex 排列（`WfB` 在 `WfA` 右侧同排）。
+    let wf_a = sc
+        .node(snap.find_label("WfA").unwrap().id())
+        .unwrap()
+        .rect();
+    let wf_b = sc
+        .node(snap.find_label("WfB").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (wf_a.y - wf_b.y).abs() < 0.5 && wf_b.x >= wf_a.right() - 0.5,
+        "child inheriting legacy flex defeating -webkit-box must lay out horizontally: a={wf_a:?} b={wf_b:?}"
+    );
+
+    // 10. `grid-cols-none auto-cols-auto` 击败组件层具名线 `[sidebar] 130px [main] 70px [end]` 与
+    //     `grid-auto-columns: 45px` 后清空具名线与隐式轨道缓存：子元素 `GridItemB`（20px）占隐式第 1 列
+    //     （宽 20px 而非 45px/130px），未知具名线 `GridItemA`（`main / end`）落到紧随其后的隐式第 2 列 `x = 20px`。
+    let grid_parent_x = sc
+        .node(snap.find_label("GridClearChild").unwrap().id())
+        .unwrap()
+        .rect()
+        .x;
+    let grid_item_a = sc
+        .node(snap.find_label("GridItemA").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        ((grid_item_a.x - grid_parent_x) - 20.0).abs() < 1.0,
+        "defeated [sidebar] 130px [main] named line and 45px auto-columns must not leak to child inherit: parent_x={grid_parent_x} item_a={grid_item_a:?}"
+    );
+}

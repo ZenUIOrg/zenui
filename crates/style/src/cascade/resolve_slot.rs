@@ -356,7 +356,7 @@ pub(super) fn eval_physical_slot(
                         current_color_props.remove(&prop);
                     }
                 } else if let Some(tmpl) = outcome.current_color_template {
-                    if tmpl.as_str() == "currentcolor" {
+                    if tmpl.is_direct_current_color() {
                         current_color_props.insert(prop);
                     } else {
                         current_color_props.remove(&prop);

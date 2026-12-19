@@ -18,6 +18,7 @@ mod cascade_bands;
 mod cascade_bridge;
 mod cascade_bridge_conv;
 mod cascade_invalidation;
+mod cascade_legacy_project;
 mod cascade_tree;
 mod conditions;
 mod damage;

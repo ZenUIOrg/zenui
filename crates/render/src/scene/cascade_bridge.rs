@@ -41,8 +41,9 @@ use super::cascade_bridge_conv::{
     grid_line_names_to_taffy, grid_line_to_taffy, grid_track_size_to_taffy,
     justify_content_to_taffy, justify_items_to_taffy, justify_self_to_taffy,
     legacy_property_superseded_by_cascade, lp_to_taffy, lpa_to_taffy, overflow_to_zenui,
-    project_legacy_winners_into_computed, size_to_lpa, size_to_taffy, try_pack_legacy_transform,
+    size_to_lpa, size_to_taffy, try_pack_legacy_transform,
 };
+use super::cascade_legacy_project::project_legacy_winners_into_computed;
 
 use super::cascade_tree::RetainedCascadeTree;
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
@@ -188,6 +189,7 @@ pub(super) fn apply_cascade_overlay(
             forced_auto,
             leg_style,
             leg_resolved,
+            resolved,
             leg_cursor,
             &mut primary,
             &mut descendant,

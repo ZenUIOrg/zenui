@@ -577,7 +577,7 @@ fn lower_legacy_pair(
             P::ScrollbarWidth,
             if p <= 0 {
                 "none"
-            } else if p <= 8 {
+            } else if p < 8 {
                 "thin"
             } else {
                 "auto"
