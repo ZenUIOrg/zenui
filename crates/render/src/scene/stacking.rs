@@ -421,9 +421,10 @@ pub(super) fn paint_children(
         .enumerate()
         .filter_map(|(index, child)| {
             let meta = layout.meta.get(child)?;
-            let Kind::Element(_) = meta.kind else {
-                return None;
-            };
+            match meta.kind {
+                Kind::Element(_) | Kind::Pseudo(_, _) => {}
+                Kind::Text => return None,
+            }
             if meta
                 .style
                 .as_ref()

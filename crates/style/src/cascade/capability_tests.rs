@@ -74,7 +74,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         );
     }
 
-    // 合法阶跃缓动、`white-space: pre` 与 `-webkit-line-clamp` 返回明确步骤的 Deferred。
+    // 合法阶跃缓动与 `white-space: pre` 返回明确步骤的 Deferred；`-webkit-line-clamp: 2` 在 S03 放行。
     assert!(matches!(
         check_decl("transition-timing-function: steps(4, end)")
             .unwrap_err()
@@ -89,12 +89,9 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     ));
     assert!(matches!(
         check_decl("white-space: pre").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
+        CapabilityStatus::Deferred { step: "S08", .. }
     ));
-    assert!(matches!(
-        check_decl("-webkit-line-clamp: 2").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("-webkit-line-clamp: 2").is_ok());
 
     // 不变量 8：`container-type` / `container` 不可在条件选择器或动态 `@media`/`@container` 下声明。
     for conditional_ct in [
@@ -234,11 +231,8 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     ));
     assert!(check_decl("container: card / inline-size").is_ok());
 
-    // `display: -webkit-box` 对齐 S03（`line-clamp-*`）。
-    assert!(matches!(
-        check_decl("display: -webkit-box").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    // `display: -webkit-box` 在 S03 随 `line-clamp-*` 放行。
+    assert!(check_decl("display: -webkit-box").is_ok());
 
     // `transition-property` 拒绝列表内 `none`/CSS-wide/非标识符，无单位 `0` 与不连续阴影长度被拒。
     for bad_decl in [
@@ -253,7 +247,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         "transform: rotate(1)",
         "transform: rotate(calc(0))",
         "box-shadow: 2px red 4px",
-        "box-shadow: 2px 4px red var(--extra)",
+        "box-shadow: inset 2px 4px red inset",
     ] {
         assert!(
             matches!(
@@ -276,10 +270,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     assert!(check_decl("transition-duration: 0ms").is_ok());
     assert!(check_decl("rotate: 0deg").is_ok());
     assert!(check_decl("transform: rotate(0)").is_ok());
-    assert!(matches!(
-        check_decl("transform: skew(0)").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("transform: skew(0)").is_ok());
     assert!(check_decl("box-shadow: red 2px 4px").is_ok());
     assert!(check_decl("box-shadow: 2px 4px red").is_ok());
 
@@ -354,12 +345,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
             .status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(matches!(
-        check_decl("text-decoration-line: underline overline")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("text-decoration-line: underline overline").is_ok());
     assert!(matches!(
         check_decl("outline-style: solid solid").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
@@ -400,10 +386,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
             .status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(matches!(
-        check_decl("text-decoration: none red").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("text-decoration: none red").is_ok());
     assert!(check_decl("padding: calc(-1px)").is_ok());
     assert!(check_decl("transition-duration: calc(-1s)").is_ok());
 
@@ -432,7 +415,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         CapabilityStatus::Deferred { step: "S06", .. }
     ));
 
-    for deferred_outline in [
+    for ok_outline in [
         "outline-style: auto",
         "outline: auto",
         "outline: auto 1px",
@@ -441,11 +424,9 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         "outline: auto red",
     ] {
         assert!(
-            matches!(
-                check_decl(deferred_outline).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S03", .. }
-            ),
-            "`{deferred_outline}` should be Deferred(S03)"
+            check_decl(ok_outline).is_ok(),
+            "`{ok_outline}` should pass CURRENT in S03, got {:?}",
+            check_decl(ok_outline)
         );
     }
     for bad_outline in [
@@ -463,7 +444,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         );
     }
 
-    for deferred_td in [
+    for ok_td in [
         "text-decoration: red",
         "text-decoration: dashed",
         "text-decoration: wavy",
@@ -473,11 +454,9 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         "text-decoration: underline wavy red 2px",
     ] {
         assert!(
-            matches!(
-                check_decl(deferred_td).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S03", .. }
-            ),
-            "`{deferred_td}` should be Deferred(S03)"
+            check_decl(ok_td).is_ok(),
+            "`{ok_td}` should pass CURRENT in S03, got {:?}",
+            check_decl(ok_td)
         );
     }
     for bad_td in [
@@ -648,30 +627,20 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
             "`{bad_transform}` must be Unsupported"
         );
     }
-    assert!(matches!(
-        check_decl("transform: skew(10deg) translateX(4px)")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("transform: skew(10deg) translateX(4px)").is_ok());
 
-    // 3. `box-shadow` 拒绝 `inset 2px 4px red var(--extra)`，保留负 spread-radius 放行。
+    // 3. `box-shadow` 拒绝重复 `inset`，放行负 spread-radius 与 S03 `inset` + `var()`。
     assert!(matches!(
-        check_decl("box-shadow: inset 2px 4px red var(--extra)")
+        check_decl("box-shadow: inset 2px 4px red inset")
             .unwrap_err()
             .status,
         CapabilityStatus::Unsupported { .. }
     ));
     assert!(check_decl("box-shadow: 0 0 0 -1px red").is_ok());
-    assert!(matches!(
-        check_decl("box-shadow: 2px 4px inset var(--color)")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("box-shadow: 2px 4px inset var(--color)").is_ok());
 
-    // 4. `text-decoration` 要求 line 关键字连续；`border-radius: 0 / 0` 为 Deferred(S03)；
-    // `transition` 第 2 个 `<time>`（delay）允许负值；`aspect-ratio: auto <ratio>` 为 Deferred(S02)。
+    // 4. `text-decoration` 要求 line 关键字连续；`border-radius: 0 / 0` 在 S03 放行；
+    // `transition` 第 2 个 `<time>`（delay）允许负值；`aspect-ratio: auto <ratio>` 在 S02 放行。
     for split_td in [
         "text-decoration: underline red overline",
         "text-decoration: underline solid overline",
@@ -685,16 +654,8 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
             "`{split_td}` must be Unsupported"
         );
     }
-    assert!(matches!(
-        check_decl("text-decoration: underline overline red")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
-    assert!(matches!(
-        check_decl("border-radius: 0 / 0").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("text-decoration: underline overline red").is_ok());
+    assert!(check_decl("border-radius: 0 / 0").is_ok());
     assert!(matches!(
         check_decl("border-radius: 1 / 2").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
@@ -797,13 +758,12 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         );
     }
 
-    // 2. `box-shadow` 自动机拒绝不可满足的 `var()` 布局，放行所有可满足排列。
+    // 2. `box-shadow` 自动机拒绝不可满足的 `var()` 布局，放行所有可满足排列（含 S03 `inset`/多层）。
     for bad_shadow in [
         "box-shadow: var(--x) red 2px",
         "box-shadow: inset var(--x) red 2px",
         "box-shadow: 2px red var(--x)",
-        "box-shadow: 2px 4px red var(--extra)",
-        "box-shadow: inset 2px 4px red var(--extra)",
+        "box-shadow: inset 2px 4px red inset",
         "box-shadow: 0 2px -4px #000",
     ] {
         assert!(
@@ -821,6 +781,8 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "box-shadow: var(--x) red 2px 4px",
         "box-shadow: red var(--a)",
         "box-shadow: 0 0 0 -1px red",
+        "box-shadow: 2px 4px red var(--extra)",
+        "box-shadow: inset 2px 4px red var(--extra)",
     ] {
         assert!(
             check_decl(ok_shadow).is_ok(),
@@ -1003,18 +965,27 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             "`{bad_bg}` must be Unsupported"
         );
     }
-    for deferred_bg in [
-        "background: url(https://example.test/a/*b*/c.png) center / cover no-repeat, linear-gradient(red, blue) #fff",
+    for ok_bg in [
+        "background: linear-gradient(red, blue) center / cover no-repeat, linear-gradient(green, yellow) #fff",
         "background: center / var(--sz) no-repeat",
         "background: var(--pos) / cover",
+    ] {
+        assert!(
+            check_decl(ok_bg).is_ok(),
+            "`{ok_bg}` should pass CURRENT in S03, got {:?}",
+            check_decl(ok_bg)
+        );
+    }
+    for unsupported_url_bg in [
+        "background: url(https://example.test/a/*b*/c.png) center / cover no-repeat, linear-gradient(red, blue) #fff",
         "background-image: url()",
     ] {
         assert!(
             matches!(
-                check_decl(deferred_bg).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S03", .. }
+                check_decl(unsupported_url_bg).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
             ),
-            "`{deferred_bg}` should be Deferred(S03)"
+            "`{unsupported_url_bg}` must be Unsupported (url() is out of scope)"
         );
     }
     for bad_tr in [
@@ -1113,10 +1084,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             "`{ok_calc_expr}` should pass CURRENT"
         );
     }
-    assert!(matches!(
-        check_decl("background: 0 / 0").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(check_decl("background: 0 / 0").is_ok());
     for def_s06 in [
         "transition-timing-function: steps(calc(2.0))",
         "transition-timing-function: steps(calc(2), jump-none)",
@@ -1260,23 +1228,27 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         );
     }
 
-    for def_s03_bg in [
-        "background: url(a.png) left 10px top 20px / 50% auto",
-        "background: url(a.png) left 10px top",
-        "background: url(a.png) center 10px",
-        "background: url(a.png) 10px center",
-        "background: url(a.png) left top 10px",
-        "background: url(a.png) text border-box",
-        "background: url(a.png) border-box text",
+    for ok_s03_bg in [
+        "background: linear-gradient(red, blue) left 10px top 20px / 50% auto",
+        "background: linear-gradient(red, blue) left 10px top",
+        "background: linear-gradient(red, blue) center 10px",
+        "background: linear-gradient(red, blue) 10px center",
+        "background: linear-gradient(red, blue) left top 10px",
+        "background: linear-gradient(red, blue) text border-box",
+        "background: linear-gradient(red, blue) border-box text",
     ] {
         assert!(
-            matches!(
-                check_decl(def_s03_bg).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S03", .. }
-            ),
-            "`{def_s03_bg}` should be Deferred(S03)"
+            check_decl(ok_s03_bg).is_ok(),
+            "`{ok_s03_bg}` should pass CURRENT in S03, got {:?}",
+            check_decl(ok_s03_bg)
         );
     }
+    assert!(matches!(
+        check_decl("background: url(a.png) left 10px top 20px / 50% auto")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
 
     for def_s06_motion in [
         "transition-property: red",
@@ -1410,15 +1382,14 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             "FULL_CASCADE must accept valid CSS `{prop_3d}`"
         );
     }
-    let err_skew = CapabilityMatrix::CURRENT
-        .check_stylesheet_css(
-            "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: skew(10deg); } .a { transform: var(--t); }",
-        )
-        .expect_err("skew @property transform must be deferred to S03 in CURRENT");
-    assert!(matches!(
-        err_skew.status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(
+                "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: skew(10deg); } .a { transform: var(--t); }",
+            )
+            .is_ok(),
+        "skew @property transform should pass CURRENT in S03"
+    );
     let err_skew_bogus = CapabilityMatrix::CURRENT
         .check_stylesheet_css(
             "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: skew(10deg) bogus; }",
@@ -1455,19 +1426,17 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             .is_ok()
     );
 
-    // CSS Images 4 单色标渐变（参考 Chrome 158 `CSS.supports === true`）归类为 Deferred(S03)，非 Unsupported。
+    // CSS Images 4 单色标渐变（参考 Chrome 158 `CSS.supports === true`）在 S03 CURRENT 放行。
     for single_stop in [
         ".a { background-image: linear-gradient(red); }",
         ".a { background-image: radial-gradient(red); }",
         ".a { background-image: conic-gradient(red); }",
     ] {
-        let err = CapabilityMatrix::CURRENT
-            .check_stylesheet_css(single_stop)
-            .expect_err("single-stop gradient must be deferred to S03 in CURRENT");
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step: "S03", .. }),
-            "`{single_stop}` expected Deferred(S03), got {:?}",
-            err.status
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(single_stop)
+                .is_ok(),
+            "`{single_stop}` should pass CURRENT in S03"
         );
     }
 }

@@ -21,8 +21,9 @@ use zenui::presentation::{
 use zenui::style::theme::Theme;
 use zenui::style::{Color, Direction};
 use zenui_render::{
-    Decoration, FontData, IconRegistry, IconShape, InteractionPaths, Rect, ResolvedStyle, Scene,
-    SceneCache, SceneElement, SceneEnv, SceneLayer, TextRun, Viewport,
+    Decoration, FontData, IconRegistry, IconShape, InteractionPaths, PseudoSceneElement,
+    PseudoSlot, Rect, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneLayer,
+    TextRun, Viewport,
 };
 
 use crate::assets::{HIGH_CONTRAST, gallery_images, text_assets};
@@ -742,6 +743,9 @@ fn project(
     for element in scene.visible_elements() {
         write_element(&mut out, element, &index, scale);
     }
+    for pseudo in scene.pseudo_elements() {
+        write_pseudo(&mut out, pseudo, &index, scale);
+    }
     for decoration in scene.decorations() {
         let _ = writeln!(
             out,
@@ -847,6 +851,39 @@ fn write_element(out: &mut String, element: &SceneElement, index: &SnapshotIndex
             image.align_x(),
             image.align_y(),
         );
+    }
+}
+
+fn write_pseudo(
+    out: &mut String,
+    pseudo: &PseudoSceneElement,
+    index: &SnapshotIndex<'_>,
+    scale: f32,
+) {
+    let slot = match pseudo.slot() {
+        PseudoSlot::Before => "before",
+        PseudoSlot::After => "after",
+    };
+    let text = if pseudo.text_content().is_empty() {
+        String::from("-")
+    } else {
+        escape(pseudo.text_content())
+    };
+    let _ = writeln!(
+        out,
+        "pseudo owner={} slot={} layer={} rect={} clip={} content={} paint={} text={}",
+        index.path(pseudo.owner()),
+        slot,
+        layer_name(pseudo.layer()),
+        rect(pseudo.rect(), scale),
+        rect(pseudo.clip(), scale),
+        rect(pseudo.content_rect(), scale),
+        rect(pseudo.paint_bounds(), scale),
+        text,
+    );
+    write_style(out, pseudo.resolved_style(), scale);
+    for run in pseudo.text() {
+        write_text_run(out, run, scale);
     }
 }
 
@@ -1007,6 +1044,7 @@ fn decoration_name(decoration: Decoration) -> &'static str {
         zenui_render::DecorationKind::PreeditUnderline => "preedit-underline",
         zenui_render::DecorationKind::AccessKey => "access-key",
         zenui_render::DecorationKind::Underline => "underline",
+        zenui_render::DecorationKind::Overline => "overline",
         zenui_render::DecorationKind::Strikethrough => "strikethrough",
     }
 }

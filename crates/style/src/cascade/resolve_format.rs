@@ -13,14 +13,16 @@ use super::calc_eval::{
 };
 use super::color_eval::EvaluatedColor;
 use super::computed::{
-    AspectRatioVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle, FontVariantNumericFlags,
-    LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
+    AspectRatioVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle, FontStyleVal,
+    FontVariantNumericFlags, LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags,
+    TextShadowLayer, ZIndexVal,
 };
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{eval_integer, format_lp_text, format_value_with_lengths};
 use super::shorthand::{canonical_physical_prop, serialize_css_value_raw};
 use super::types::{
     CascadeDirection, ForcedColorAdjust, GapVal, LengthPercentageOrAuto, SizeValue,
+    TextDecorationThicknessVal,
 };
 
 /// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串（优先返回无损稀疏覆盖）。
@@ -197,7 +199,14 @@ pub(crate) fn format_computed_property_typed(
             || style.text.font_weight.to_string(),
             |w| format_css_number(w.to_f64()),
         ),
-        P::FontStyle => style.text.font_style.as_css_str().to_owned(),
+        P::FontStyle => {
+            let cdeg = style.font_oblique_angle_cdeg();
+            if style.text.font_style == FontStyleVal::Oblique && cdeg != 0 {
+                format!("oblique {}deg", format_css_number(f64::from(cdeg) / 100.0))
+            } else {
+                style.text.font_style.as_css_str().to_owned()
+            }
+        }
         P::FontStretch => format!(
             "{}%",
             format_css_number(style.text.font_stretch.to_f64_percent())
@@ -239,7 +248,11 @@ pub(crate) fn format_computed_property_typed(
             .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.text.text_decoration_color))
             .to_css_string(),
         P::TextDecorationStyle => style.text.text_decoration_style.as_css_str().to_owned(),
-        P::TextDecorationThickness => fmt_lp_auto(style.text.text_decoration_thickness),
+        P::TextDecorationThickness => match style.text.text_decoration_thickness {
+            TextDecorationThicknessVal::Auto => "auto".to_owned(),
+            TextDecorationThicknessVal::FromFont => "from-font".to_owned(),
+            TextDecorationThicknessVal::Value(lp) => format_length_percentage(lp),
+        },
         P::TextUnderlineOffset => fmt_lp_auto(style.text.text_underline_offset),
         P::TextWrapMode => style.text.text_wrap_mode.as_css_str().to_owned(),
         P::TextWrapStyle => style.text.text_wrap_style.as_css_str().to_owned(),
@@ -622,7 +635,14 @@ pub(crate) fn format_computed_property_typed(
         P::Perspective => "none".to_owned(),
         P::PerspectiveOrigin => "50% 50%".to_owned(),
         P::TransformStyle => "flat".to_owned(),
-        P::TransformBox => "view-box".to_owned(),
+        P::TransformBox => style
+            .effects
+            .as_deref()
+            .map_or(super::computed::TransformBoxVal::ViewBox, |e| {
+                e.transform_box
+            })
+            .as_css_str()
+            .to_owned(),
         P::BackfaceVisibility => "visible".to_owned(),
         P::MaskImage => "none".to_owned(),
         P::MaskComposite => "add".to_owned(),
@@ -633,7 +653,7 @@ pub(crate) fn format_computed_property_typed(
         P::MaskPosition => "0% 0%".to_owned(),
         P::MaskRepeat => "repeat".to_owned(),
         P::VerticalAlign => "baseline".to_owned(),
-        P::WebkitBoxOrient => "horizontal".to_owned(),
+        P::WebkitBoxOrient => style.webkit_box_orient.as_css_str().to_owned(),
         P::TransitionBehavior => "normal".to_owned(),
         P::Contain => "none".to_owned(),
 

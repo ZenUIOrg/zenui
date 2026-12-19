@@ -1,5 +1,0 @@
-error: invalid `css!` block: `::after` is not yet supported in this step (planned for S03): pseudo-element boxes and painting are scheduled for step S03 (hint: render an explicit child element until S03 lands)
- --> tests/compile_fail/css_deferred_pseudo_element.rs:5:5
-  |
-5 |     css! {
-  |     ^^^

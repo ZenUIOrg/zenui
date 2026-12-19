@@ -12,19 +12,27 @@ pub(crate) use super::computed_ancestors::{
     AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, PropagationCarrier,
     ResolvedContainerEntry,
 };
+pub use super::computed_bg::{
+    BackgroundImageLayer, BackgroundLayers, BackgroundRepeatAxis, BackgroundRepeatLayer,
+    BackgroundSizeLayer, GradientColorInterpolation, GradientColorSpace, GradientHueDirection,
+    GradientStopColor, GradientStopItem, GradientStopPos, LinearGradientDirection, RadialExtent,
+    RadialShape, RadialSize,
+};
 pub use super::computed_enums::*;
 pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};
 pub use super::computed_typed::{
-    BuiltinAnimationVal, GridLineNameList, GridLineNames, GridLinePlacement, GridRepeatCount,
-    GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize,
-    ObjectPositionVal, Transform2dOp, TransitionEasing, TransitionPropertyMask,
+    BuiltinAnimationVal, ContentVal, GridLineNameList, GridLineNames, GridLinePlacement,
+    GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry,
+    GridTrackSize, ObjectPositionVal, Transform2dOp, TransformBoxVal, TransitionEasing,
+    TransitionPropertyMask, WebkitBoxOrientVal,
 };
 use super::facts::Environment;
 use super::property::{CustomPropId, StandardProperty};
+use super::resolve_current_color::{CompiledCurrentColorExpr, CurrentColorTemplate};
 use super::types::{
     BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedDeg, FixedFactor, FixedMs,
     FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, GapVal, LengthPercentage,
-    LengthPercentageOrAuto, MathF64, SizeValue,
+    LengthPercentageOrAuto, MathF64, SizeValue, TextDecorationThicknessVal,
 };
 use super::value::CascadeSystemColor;
 use super::written::{CompactInheritedWritten, WrittenProperties};
@@ -197,7 +205,7 @@ pub struct TextStyle {
     /// `text-decoration-style`
     pub text_decoration_style: TextDecorationStyleVal,
     /// `text-decoration-thickness`
-    pub text_decoration_thickness: LengthPercentageOrAuto,
+    pub text_decoration_thickness: TextDecorationThicknessVal,
     /// `text-underline-offset`
     pub text_underline_offset: LengthPercentageOrAuto,
     /// `text-wrap-mode`
@@ -241,7 +249,7 @@ impl Default for TextStyle {
             text_decoration_line: TextDecorationLineFlags::NONE,
             text_decoration_color: ColorRgba::BLACK,
             text_decoration_style: TextDecorationStyleVal::Solid,
-            text_decoration_thickness: LengthPercentageOrAuto::Auto,
+            text_decoration_thickness: TextDecorationThicknessVal::Auto,
             text_underline_offset: LengthPercentageOrAuto::Auto,
             text_wrap_mode: TextWrapModeVal::Wrap,
             text_wrap_style: TextWrapStyleVal::Auto,
@@ -317,6 +325,8 @@ pub struct PaintStyle {
     pub object_position: Option<Arc<str>>,
     /// `object-position` 的类型化二维偏移（默认 `50% 50%`，供渲染器直接读取，零字符串解析）。
     pub object_position_val: ObjectPositionVal,
+    /// 稀疏多图层背景渲染规格（渐变图层、非默认 `background-size` 或多图层背景属性）。
+    pub(crate) bg_layers: Option<Arc<BackgroundLayers>>,
 }
 
 impl Default for PaintStyle {
@@ -351,6 +361,7 @@ impl Default for PaintStyle {
             object_fit: ObjectFitVal::Fill,
             object_position: None,
             object_position_val: ObjectPositionVal::CENTER,
+            bg_layers: None,
         }
     }
 }
@@ -409,6 +420,8 @@ pub struct Effects {
     pub transform_ops: Option<Arc<[Transform2dOp]>>,
     /// `transform-origin`
     pub transform_origin: Option<(LengthPercentage, LengthPercentage)>,
+    /// `transform-box`（CSS 初始值 `view-box`）
+    pub transform_box: TransformBoxVal,
     /// `translate`（独立个体变换）
     pub translate: Option<(LengthPercentage, LengthPercentage)>,
     /// `scale`（独立个体缩放）
@@ -502,6 +515,8 @@ pub struct NodeProps {
     pub list_style_position: ListStylePositionVal,
     /// `content`（供伪元素使用）
     pub content: Option<Arc<str>>,
+    /// `content` 的类型化值（已解引号与转义，零渲染期字符串解析）
+    pub content_val: ContentVal,
     /// `forced-color-adjust`（继承）
     pub forced_color_adjust: ForcedColorAdjust,
     /// `color-scheme`（继承）
@@ -538,6 +553,7 @@ impl Default for NodeProps {
             list_style_type: None,
             list_style_position: ListStylePositionVal::Outside,
             content: None,
+            content_val: ContentVal::Normal,
             forced_color_adjust: ForcedColorAdjust::Auto,
             color_scheme: None,
             image_rendering: ImageRenderingVal::Auto,
@@ -574,6 +590,10 @@ pub struct ComputedStyle {
     pub(crate) cssom: Option<Box<CssomExtras>>,
     /// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
     pub(crate) initial_current_color_mask: InitialCurrentColorMask,
+    /// `display: -webkit-box` 标志（与 `initial_current_color_mask` 共用对齐填充字节，零尺寸增长）。
+    pub display_webkit_box: bool,
+    /// `-webkit-box-orient` 计算关键字（与 `initial_current_color_mask` 共用对齐填充字节）。
+    pub webkit_box_orient: WebkitBoxOrientVal,
     /// 本节点及祖先已写入的继承标准属性 8 B 紧凑位掩码（内联零堆分配，不参与本元素 `Eq`）。
     pub(crate) written_inherited: PropagationCarrier<CompactInheritedWritten>,
     /// 仅供 `Inherited::from_parent` 沿树传播的容器/宿主/祖先元数据装箱块（不参与本元素 `Eq`）。
@@ -803,8 +823,12 @@ impl ComputedStyle {
             .and_then(|m| m.get(&prop).copied())
     }
 
-    pub(crate) fn set_current_color_expr(&mut self, prop: StandardProperty, expr: Arc<str>) {
-        if expr.as_ref() == "currentcolor" && InitialCurrentColorMask::bit(prop).is_some() {
+    pub(crate) fn set_current_color_expr(
+        &mut self,
+        prop: StandardProperty,
+        expr: CurrentColorTemplate,
+    ) {
+        if expr.is_direct_current_color() && InitialCurrentColorMask::bit(prop).is_some() {
             self.initial_current_color_mask.insert(prop);
             self.remove_current_color_map_entry(prop);
             return;
@@ -844,18 +868,66 @@ impl ComputedStyle {
         }
     }
 
-    pub(crate) fn current_color_expr(&self, prop: StandardProperty) -> Option<&str> {
-        if let Some(expr) = self
-            .cssom()
+    pub(crate) fn current_color_template(
+        &self,
+        prop: StandardProperty,
+    ) -> Option<&CurrentColorTemplate> {
+        self.cssom()
             .and_then(|c| c.current_color_exprs.as_ref())
             .and_then(|m| m.get(&prop))
-        {
-            return Some(expr.as_ref());
+    }
+
+    pub(crate) fn current_color_template_owned(
+        &self,
+        prop: StandardProperty,
+    ) -> Option<CurrentColorTemplate> {
+        if let Some(t) = self.current_color_template(prop) {
+            return Some(t.clone());
+        }
+        if self.initial_current_color_mask.contains(prop) {
+            return Some(CurrentColorTemplate::CompiledColor(
+                CompiledCurrentColorExpr::direct_current_color(),
+            ));
+        }
+        None
+    }
+
+    /// 返回单色属性 `prop` 保存的预编译 `currentColor` 表达式（绘制路径可零解析动态求值）。
+    #[must_use]
+    pub fn compiled_current_color_expr(
+        &self,
+        prop: StandardProperty,
+    ) -> Option<CompiledCurrentColorExpr> {
+        self.current_color_template_owned(prop)
+            .and_then(CurrentColorTemplate::into_compiled_color)
+    }
+
+    /// 返回 `prop` 保存的符号 `currentColor` 模板串（若不依赖 `currentColor` 则返回 `None`）。
+    #[must_use]
+    pub fn current_color_expr(&self, prop: StandardProperty) -> Option<&str> {
+        if let Some(expr) = self.current_color_template(prop) {
+            return Some(expr.as_str());
         }
         if self.initial_current_color_mask.contains(prop) {
             return Some("currentcolor");
         }
         None
+    }
+
+    /// 返回 `prop` 的计算值是否为直接符号 `currentColor`（不含 `color-mix()` 等复合表达式）。
+    #[must_use]
+    pub fn is_direct_current_color(&self, prop: StandardProperty) -> bool {
+        self.current_color_template(prop).map_or_else(
+            || self.initial_current_color_mask.contains(prop),
+            CurrentColorTemplate::is_direct_current_color,
+        )
+    }
+
+    /// 返回 `prop` 的计算值是否包含符号 `currentColor` 引用（含省略阴影色与 `color-mix()`）。
+    #[must_use]
+    pub fn has_current_color_expr(&self, prop: StandardProperty) -> bool {
+        self.current_color_template(prop).is_some()
+            || self.initial_current_color_mask.contains(prop)
     }
 }
 
@@ -874,6 +946,8 @@ pub struct Inherited {
     pub font_weight: u16,
     /// `font-style`
     pub font_style: FontStyleVal,
+    /// `font-style: oblique <angle>` 显式倾角（百分之一度，0 表示未指定角度）
+    pub font_oblique_angle_cdeg: i16,
     /// `font-stretch`
     pub font_stretch: FixedPercent,
     /// `font-variant-caps`
@@ -971,7 +1045,8 @@ pub struct Inherited {
     /// 父级可继承非 `color` 颜色属性（`fill`/`stroke`/`caret-color`/`accent-color`）保留的系统色身份。
     pub(crate) inherited_system_colors: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
     /// 父级可继承属性保留的符号 `currentColor` 表达式模板（仅含 `StandardProperty::is_inherited()` 属性）。
-    pub(crate) inherited_current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    pub(crate) inherited_current_color_exprs:
+        Option<Arc<BTreeMap<StandardProperty, CurrentColorTemplate>>>,
     /// 祖先容器（含自身为容器的父级）的字体度量链（从最近祖先向外迭代，供 `@container` 内 `em`/`lh` 求值）。
     pub(crate) container_fonts: AncestorChain<ContainerFontMetrics>,
     /// 直接父级作为尺寸容器或隐式样式容器时的实际无损 `(font_size, line_height_px)` 覆盖
@@ -1040,12 +1115,13 @@ impl Inherited {
         let paint = PaintStyle::default();
         let props = NodeProps::default();
         Self {
-            color: text.color,
+            color: env.default_root_color.unwrap_or(text.color),
             direction: env.direction,
             font_family: text.font_family,
             font_size: env.scaled_root_font_size(),
             font_weight: text.font_weight,
             font_style: text.font_style,
+            font_oblique_angle_cdeg: 0,
             font_stretch: text.font_stretch,
             font_variant_caps: text.font_variant_caps,
             font_variant_numeric: text.font_variant_numeric,
@@ -1187,10 +1263,10 @@ impl Inherited {
                 if map.keys().all(|prop| prop.is_inherited()) {
                     return (!map.is_empty()).then(|| Arc::clone(map));
                 }
-                let kept: BTreeMap<StandardProperty, Arc<str>> = map
+                let kept: BTreeMap<StandardProperty, CurrentColorTemplate> = map
                     .iter()
                     .filter(|(prop, _)| prop.is_inherited())
-                    .map(|(&prop, v)| (prop, Arc::clone(v)))
+                    .map(|(&prop, v)| (prop, v.clone()))
                     .collect();
                 (!kept.is_empty()).then(|| Arc::new(kept))
             });
@@ -1340,6 +1416,7 @@ impl Inherited {
             font_size: parent.text.font_size,
             font_weight: parent.text.font_weight,
             font_style: parent.text.font_style,
+            font_oblique_angle_cdeg: parent.font_oblique_angle_cdeg(),
             font_stretch: parent.text.font_stretch,
             font_variant_caps: parent.text.font_variant_caps,
             font_variant_numeric: parent.text.font_variant_numeric,

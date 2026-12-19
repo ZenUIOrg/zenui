@@ -533,26 +533,30 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S02 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S03–S09），在 FULL_CASCADE 中放行。
+    // S03 绘制原语与伪元素相关声明在 CURRENT 中放行。
+    let s03_ok_decls = parse_inline_style(
+        "border-start-start-radius: 8px; border-style: dashed; border: 2px dashed red; \
+         outline-style: dotted; outline: 1px dashed #000; border-top-left-radius: 4px; \
+         border-top-color: red; box-shadow: 0 1px 2px #000, 0 2px 4px #111; \
+         background-image: linear-gradient(red, blue); background: linear-gradient(red, blue); \
+         transform-origin: center; transform: skewX(10deg); text-decoration-line: overline; \
+         forced-color-adjust: none; fill: currentColor; image-rendering: pixelated; \
+         border-radius: 4px 8px 12px 16px; border-radius: 8px / 16px; border-color: red blue; \
+         border-style: solid none; text-decoration: underline wavy red 2px; \
+         text-decoration: underline dashed red; text-decoration: underline line-through; \
+         box-shadow: inset 0 2px 4px #000; background: red no-repeat center / cover; \
+         background: linear-gradient(red, blue), green;",
+    )
+    .unwrap();
+    for decl in &s03_ok_decls {
+        CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .unwrap_or_else(|err| panic!("unexpected S03 rejection for {}: {err}", decl.property));
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S04–S09），在 FULL_CASCADE 中放行。
     let deferred_cases = [
-        ("border-start-start-radius: 8px;", "S03"),
         ("pointer-events: none;", "S04"),
-        ("border-style: dashed;", "S03"),
-        ("border: 2px dashed red;", "S03"),
-        ("outline-style: dotted;", "S03"),
-        ("outline: 1px dashed #000;", "S03"),
-        ("border-top-left-radius: 4px;", "S03"),
-        ("border-top-color: red;", "S03"),
-        ("box-shadow: 0 1px 2px #000, 0 2px 4px #111;", "S03"),
-        ("background-image: linear-gradient(red, blue);", "S03"),
-        ("background: linear-gradient(red, blue);", "S03"),
-        ("background: url(https://example.com/a.png);", "S03"),
-        ("transform-origin: center;", "S03"),
-        ("transform: skewX(10deg);", "S03"),
-        ("text-decoration-line: overline;", "S03"),
-        ("forced-color-adjust: none;", "S03"),
-        ("fill: currentColor;", "S03"),
-        ("image-rendering: pixelated;", "S03"),
         ("isolation: isolate;", "S04"),
         ("clip-path: inset(0);", "S04"),
         ("filter: blur(4px);", "S05"),
@@ -568,16 +572,6 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("contain: layout;", "S07"),
         ("text-wrap: balance;", "S08"),
         ("text-wrap-style: pretty;", "S08"),
-        ("border-radius: 4px 8px 12px 16px;", "S03"),
-        ("border-radius: 8px / 16px;", "S03"),
-        ("border-color: red blue;", "S03"),
-        ("border-style: solid none;", "S03"),
-        ("text-decoration: underline wavy red 2px;", "S03"),
-        ("text-decoration: underline dashed red;", "S03"),
-        ("text-decoration: underline line-through;", "S03"),
-        ("box-shadow: inset 0 2px 4px #000;", "S03"),
-        ("background: red no-repeat center / cover;", "S03"),
-        ("background: linear-gradient(red, blue), green;", "S03"),
         ("transition: 150ms ease;", "S06"),
         ("transition: opacity 1s, color 2s;", "S06"),
         ("text-wrap: wrap balance;", "S08"),
@@ -617,6 +611,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("cursor: move;", true),
         ("cursor: auto;", true),
         ("background: red fixed;", true),
+        ("background: url(https://example.com/a.png);", true),
         ("background: bogus;", false),
         ("flex: bogus;", false),
         ("text-decoration: foo bar;", false),
@@ -688,19 +683,15 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         );
     }
 
-    // 伪元素 `::before` 延后到 S03，CURRENT 拒绝、FULL_CASCADE 放行。
+    // 伪元素 `::before` 在 S03 放行（CURRENT 与 FULL_CASCADE 均通过）。
     let pseudo_sheet = parse_stylesheet(
         ".badge::before { content: \"\"; }",
         SelectorProfile::FullCascade,
     )
     .unwrap();
-    let err = CapabilityMatrix::CURRENT
+    CapabilityMatrix::CURRENT
         .check_sheet(&pseudo_sheet)
-        .expect_err("expected ::before to be deferred in S01");
-    assert!(matches!(
-        err.status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+        .expect("::before should pass CURRENT in S03");
     CapabilityMatrix::FULL_CASCADE
         .check_sheet(&pseudo_sheet)
         .unwrap();
@@ -868,7 +859,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
 
     assert!(matches!(
         CapabilityMatrix::CURRENT.pseudo_element_name_status("before"),
-        CapabilityStatus::Deferred { step: "S03", .. }
+        CapabilityStatus::Supported
     ));
     assert!(matches!(
         CapabilityMatrix::CURRENT.pseudo_element_name_status("::marker"),
@@ -1371,7 +1362,7 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         );
     }
 
-    // `background` 简写复用渐变/image-set/cross-fade 文法校验：非法渐变报 Unsupported，合法或含 `var()` 渐变报 Deferred(S03)。
+    // `background` 简写复用渐变/image-set/cross-fade 文法校验：非法渐变与非桌面图像源报 Unsupported，合法渐变在 S03 放行。
     for bad_bg in [
         "linear-gradient(bogus)",
         "linear-gradient(bogus, var(--x))",
@@ -1445,7 +1436,7 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
             err.status
         );
     }
-    for deferred_bg in [
+    for ok_gradient_bg in [
         "linear-gradient(red, blue)",
         "linear-gradient(var(--tw-gradient-stops))",
         "linear-gradient(to top, red, 50%, var(--x))",
@@ -1462,6 +1453,14 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "conic-gradient(from 0deg var(--x) 90deg, red, blue)",
         "conic-gradient(from var(--ang) at 50% 50%, red, blue)",
         "conic-gradient(from 0deg at right 10px var(--y), red, blue)",
+    ] {
+        CapabilityMatrix::CURRENT
+            .check_declaration_css("background", ok_gradient_bg)
+            .unwrap_or_else(|e| {
+                panic!("valid gradient `{ok_gradient_bg}` must pass CURRENT in S03: {e:?}")
+            });
+    }
+    for unsupported_image_bg in [
         "image-set(url(a.png) var(--res))",
         "image-set(var(--src) 2x type(\"image/webp\"))",
         "image-set(linear-gradient(to var(--dir), red, blue) 2x)",
@@ -1472,11 +1471,11 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "cross-fade(url(a.png) 50%, image-set(url(b.png) 1x))",
     ] {
         let err = CapabilityMatrix::CURRENT
-            .check_declaration_css("background", deferred_bg)
-            .expect_err("gradient background must be deferred in S01");
+            .check_declaration_css("background", unsupported_image_bg)
+            .expect_err("image-set/cross-fade must be Unsupported in CURRENT");
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step: "S03", .. }),
-            "valid gradient `{deferred_bg}` must be Deferred(S03), got {:?}",
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{unsupported_image_bg}` must be Unsupported in CURRENT, got {:?}",
             err.status
         );
     }

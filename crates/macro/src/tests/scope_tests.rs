@@ -1155,11 +1155,24 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
         "{deferred}"
     );
 
+    // S03 起 `::after` 伪元素在 `css!` 中合法通过，延后至 S05 的 `filter` 仍诚实拒绝。
+    let pseudo_ok = expand_component(
+        quote! {},
+        quote! {
+            fn ProbeOk() -> MountResult<MountPlan> {
+                css! { .card::after { content: ""; color: red; } }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .expect("::after should pass css! in S03");
+    assert!(pseudo_ok.to_string().contains("::after"), "{pseudo_ok}");
+
     let deferred_css = expand_component(
         quote! {},
         quote! {
             fn Probe() -> MountResult<MountPlan> {
-                css! { .card::after { color: red; } }
+                css! { .card { filter: blur(4px); } }
                 view! { <view class="card" /> }
             }
         },
@@ -1167,7 +1180,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .unwrap_err();
     assert!(
         deferred_css.to_string().contains("invalid `css!` block")
-            && deferred_css.to_string().contains("S03"),
+            && deferred_css.to_string().contains("S05"),
         "{deferred_css}"
     );
 }

@@ -203,6 +203,7 @@ impl StyleTrack {
         &self,
         now_ms: u64,
         rect: Rect,
+        transform_ref_box: Rect,
     ) -> (ResolvedStyle, Option<CascadeTransform>) {
         if !self.is_running(now_ms) {
             return (self.to, self.to_transform.clone());
@@ -228,7 +229,7 @@ impl StyleTrack {
                     self.from.transform(),
                     self.to_transform.as_ref(),
                     self.to.transform(),
-                    rect,
+                    transform_ref_box,
                     eased,
                 );
                 Some(CascadeTransform::from_matrix(local))
@@ -558,6 +559,7 @@ impl Motion {
         &mut self,
         id: NodeId,
         rect: Rect,
+        transform_ref_box: Rect,
         target: ResolvedStyle,
         target_transform: Option<CascadeTransform>,
         env: &SceneEnv,
@@ -585,7 +587,7 @@ impl Motion {
             Some(track) if track.to == target && track.to_transform == target_transform => {
                 return track.sample(now);
             }
-            Some(track) => track.snapshot_current(now, rect),
+            Some(track) => track.snapshot_current(now, rect, transform_ref_box),
         };
         let Some(transition) = transition else {
             self.tracks.remove(&id);
@@ -772,10 +774,10 @@ impl Motion {
             for entry in scene
                 .paint_elements()
                 .iter()
-                .filter(|entry| is_within(scene, entry.id(), *root))
+                .filter(|entry| is_within(scene, entry.owner_id(), *root))
             {
                 entries.push(entry.clone());
-                slides.push(slide_offset(scene, &self.slide_offsets, entry.id()));
+                slides.push(slide_offset(scene, &self.slide_offsets, entry.owner_id()));
             }
             let slide = slides
                 .iter()

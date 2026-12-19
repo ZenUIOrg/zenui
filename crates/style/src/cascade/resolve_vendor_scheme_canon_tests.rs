@@ -556,11 +556,11 @@ fn subgrid_auto_fill_cap_canonical_serializations_display_and_text_decoration_ma
             matches!(
                 CapabilityMatrix::CURRENT.check_inline_style_css(cur_td),
                 Err(CapabilityError {
-                    status: CapabilityStatus::Deferred { step: "S03", .. },
+                    status: CapabilityStatus::Unsupported { .. },
                     ..
                 })
             ),
-            "CURRENT must defer `{cur_td}` to S03"
+            "CURRENT must reject `{cur_td}` as Unsupported"
         );
     }
 }

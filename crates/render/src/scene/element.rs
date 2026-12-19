@@ -1,0 +1,344 @@
+//! 场景元素几何载荷、缓存键与命中路径类型。
+
+use zenui_presentation::NodeId;
+use zenui_style::Cursor;
+
+use crate::icon::IconElement;
+use crate::image::ImageElement;
+use crate::layout::geometry::{Point, Rect};
+
+use super::intersect_rect;
+use super::overlay::ResolvedPlacement;
+use super::paint_record::{TextRun, Visual};
+use super::stacking::SceneLayer;
+use super::style::ResolvedStyle;
+#[allow(unused_imports)]
+use super::{Scene, SceneRowBand};
+
+/// 场景缓存键：快照 revision、宿主环境代际与交互路径代际。
+///
+/// 三者独立：外观走快照 revision，系统偏好/DPI/滚动/焦点 modality 走环境
+/// 代际，hover/press/focus 路径走交互代际。快照未变时环境变化仍必须重建
+/// 场景与无障碍几何。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SceneKey {
+    snapshot_revision: u64,
+    env_generation: u64,
+    interaction_generation: u64,
+}
+
+impl SceneKey {
+    /// 由构建本次场景的三个代际组成。
+    pub const fn new(
+        snapshot_revision: u64,
+        env_generation: u64,
+        interaction_generation: u64,
+    ) -> Self {
+        Self {
+            snapshot_revision,
+            env_generation,
+            interaction_generation,
+        }
+    }
+
+    /// 构建本次场景的已发布快照 revision。
+    pub const fn snapshot_revision(self) -> u64 {
+        self.snapshot_revision
+    }
+
+    /// 构建本次场景时的宿主环境代际。
+    pub const fn env_generation(self) -> u64 {
+        self.env_generation
+    }
+
+    /// 构建本次场景时的交互路径代际。
+    pub const fn interaction_generation(self) -> u64 {
+        self.interaction_generation
+    }
+}
+
+/// 一个已提交元素的绝对逻辑几何与内建视觉。
+#[derive(Clone, Debug)]
+pub struct SceneElement {
+    pub(super) id: NodeId,
+    pub(super) parent: Option<NodeId>,
+    pub(super) tag: &'static str,
+    pub(super) rect: Rect,
+    /// 该元素实际生效的裁剪（场景坐标）：视口、祖先滚动容器 padding box 与
+    /// intrinsic overlay 最终矩形的交集；自身 overflow 只裁剪其内容。
+    pub(super) clip: Rect,
+    /// 未平移的内容坐标边框盒；绘制记录与行带几何使用。
+    pub(super) content_rect: Rect,
+    pub(super) visual: Visual,
+    pub(super) resolved: ResolvedStyle,
+    pub(super) layer: SceneLayer,
+    pub(super) disabled: bool,
+    pub(super) hovered: bool,
+    pub(super) pointer_pressed: bool,
+    pub(super) focused: bool,
+    /// 已解析的光标：声明值、角色/固有默认、祖先继承与禁用覆盖的结果。
+    pub(super) cursor: Cursor,
+    pub(super) text: Vec<TextRun>,
+    pub(super) caret_stops: Option<Vec<CaretStop>>,
+    /// 显示映射下的词区间（值字符偏移，半开、按逻辑顺序）。空白与硬换行
+    /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
+    pub(super) word_ranges: Option<Box<[(usize, usize)]>>,
+    pub(super) placement: Option<ResolvedPlacement>,
+    /// 元素矩形不参与指针命中；子元素仍然正常命中。
+    pub(super) hit_transparent: bool,
+    pub(super) icon: Option<IconElement>,
+    pub(super) image: Option<ImageElement>,
+    /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
+    ///
+    /// 只服务 damage 与诊断：命中、辅助功能边界与滚动始终读取 [`Self::rect`]
+    /// 与 [`Self::clip`]。
+    pub(super) paint_bounds: Rect,
+}
+
+/// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CaretStop {
+    pub(super) value_index: usize,
+    pub(super) caret: Rect,
+}
+
+impl SceneElement {
+    /// 稳定的 Node ID；重新挂载才产生新身份。
+    pub const fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// 父元素身份；根元素的父级是结构节点而不是元素，因此为 `None`。
+    pub const fn parent(&self) -> Option<NodeId> {
+        self.parent
+    }
+
+    /// 已提交的 intrinsic 名称。
+    pub const fn tag(&self) -> &'static str {
+        self.tag
+    }
+
+    /// 绝对逻辑矩形，包含边框盒；未被自身裁剪。
+    pub const fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// 该元素实际生效的裁剪（场景坐标）。
+    ///
+    /// 窗口根的裁剪是视口；嵌套滚动容器把它的 padding box 并入后代裁剪，
+    /// intrinsic overlay 把最终矩形并入自己的子树。命中、UIA 边界与脏矩形
+    /// 都读取这份裁剪。
+    pub const fn clip(&self) -> Rect {
+        self.clip
+    }
+
+    /// 与裁剪相交后的可见矩形；完全被裁掉时面积为 0。
+    pub fn clipped_rect(&self) -> Rect {
+        intersect_rect(self.rect, self.clip)
+    }
+
+    /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
+    ///
+    /// damage 使用它覆盖旋转、缩放、平移与阴影越出边框盒的像素；命中、
+    /// 焦点显露、滚动与辅助功能边界仍读取 [`Self::rect`] 与 [`Self::clip`]。
+    pub const fn paint_bounds(&self) -> Rect {
+        self.paint_bounds
+    }
+
+    /// 未平移的内容坐标边框盒；滚动不改变它。
+    ///
+    /// 与 [`SceneRowBand::top`] 使用同一坐标系，宿主用它把元素对应到行带的
+    /// 行号，而不叠加窗口根的整页偏移。
+    pub const fn content_rect(&self) -> Rect {
+        self.content_rect
+    }
+
+    /// 后端应绘制的内建视觉。
+    pub const fn visual(&self) -> Visual {
+        self.visual
+    }
+
+    /// class 声明解析后的绘制值。
+    pub const fn resolved_style(&self) -> ResolvedStyle {
+        self.resolved
+    }
+
+    /// 元素最终进入的窗口层；overlay 根的整棵子树都是 [`SceneLayer::Overlay`]。
+    pub const fn layer(&self) -> SceneLayer {
+        self.layer
+    }
+
+    /// overlay 根的解析放置；其他元素为 `None`。
+    ///
+    /// 矩形与 [`SceneElement::rect`] 一致；本值补充放置边、对齐、锚点矩形、
+    /// 可用尺寸与 transform origin，供样式、动画与行为层读取。
+    pub const fn placement(&self) -> Option<ResolvedPlacement> {
+        self.placement
+    }
+
+    pub(super) const fn set_placement(&mut self, placement: ResolvedPlacement) {
+        self.placement = Some(placement);
+    }
+
+    /// 元素是否只让子树参与指针命中；`hit-transparent` 的已提交结果。
+    ///
+    /// 为 `true` 时元素自身的矩形不是命中目标，指针继续查找更早绘制的
+    /// 内容；子元素仍然正常命中。绘制、层叠与辅助功能边界不受影响。
+    pub const fn hit_transparent(&self) -> bool {
+        self.hit_transparent
+    }
+
+    /// 该元素在快照中是否 disabled。
+    pub const fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// 该元素是否持有快照焦点。
+    pub const fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// 该元素是否是 `SceneEnv` 里当前悬停的节点。
+    pub const fn hovered(&self) -> bool {
+        self.hovered
+    }
+
+    /// 该元素是否是 `SceneEnv` 里当前按住的节点。
+    pub const fn pointer_pressed(&self) -> bool {
+        self.pointer_pressed
+    }
+
+    /// 指针悬停在该元素上时应显示的语义光标。
+    ///
+    /// 这是已提交状态的解析结果：显式 `cursor-*` class 优先于角色/固有默认；
+    /// 没有自身声明时沿用最近祖先的解析值。禁用控件及其子树解析为
+    /// [`Cursor::NotAllowed`]；`Grab` 是否显示为 `Grabbing` 由指针按键瞬态
+    /// 的投影决定，见 [`Scene::cursor_at`]。
+    pub const fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// 绘制在该元素盒内的文本 run，包含按钮标题等裸文本子节点。
+    ///
+    /// 元素完全在 viewport 外时为空；几何和样式仍可查询。
+    pub fn text(&self) -> &[TextRun] {
+        &self.text
+    }
+
+    /// 图标叶节点的字形与放置；其他元素返回 `None`。
+    ///
+    /// `icon().rect()` 是去掉边框与内边距后的内容盒，坐标系与
+    /// [`SceneElement::rect`] 相同（已按滚动偏移平移）。
+    pub fn icon(&self) -> Option<&IconElement> {
+        self.icon.as_ref()
+    }
+
+    /// 图像叶节点的内容盒、目标矩形与适配/对齐；其他元素返回 `None`。
+    ///
+    /// `image().content_rect()` 是去掉边框与内边距后的内容盒，绘制裁剪到它；
+    /// `image().rect()` 是按 fit 缩放后的目标矩形，`cover` 与 `none` 时可能
+    /// 超出内容盒。坐标系与 [`SceneElement::rect`] 相同（已按滚动偏移平移）。
+    pub fn image(&self) -> Option<&ImageElement> {
+        self.image.as_ref()
+    }
+
+    /// 文本输入内离 `point` 最近的字符边界；其他元素返回 `None`。
+    ///
+    /// 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
+    pub fn caret_index(&self, point: Point) -> Option<usize> {
+        let stops = self.caret_stops.as_ref()?;
+        stops
+            .iter()
+            .min_by(|left, right| {
+                caret_distance(left.caret, point).total_cmp(&caret_distance(right.caret, point))
+            })
+            .map(|stop| stop.value_index)
+    }
+
+    /// 值偏移处的 caret 几何；组合窗口用它对齐 preedit 起点。
+    pub fn caret_at_value(&self, value_index: usize) -> Option<Rect> {
+        self.caret_stops
+            .as_ref()?
+            .iter()
+            .filter(|stop| stop.value_index == value_index)
+            .map(|stop| stop.caret)
+            .min_by(|left, right| left.x.total_cmp(&right.x))
+    }
+}
+
+fn caret_distance(caret: Rect, point: Point) -> f32 {
+    let dx = point.x - caret.x;
+    let dy = if point.y < caret.y {
+        caret.y - point.y
+    } else if point.y > caret.bottom() {
+        point.y - caret.bottom()
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+/// 一次命中的元素层级；路径按“最深命中 → 根”排列。
+///
+/// `rect` 是已平移到场景坐标的边框盒；`clip` 是这一级实际生效的裁剪
+/// （视口、祖先滚动容器 padding box 与 intrinsic overlay 最终矩形的交集）；
+/// `scroll_offset` 与 `scroll_x` 是这一级内容已经应用的垂直/水平滚动偏移。
+/// 宿主把它换算成 `zenui_view::HitPath` 交给 runtime，场景本身不保留指针状态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitChainLevel {
+    pub(super) node: NodeId,
+    pub(super) rect: Rect,
+    pub(super) clip: Option<Rect>,
+    pub(super) scroll_offset: i32,
+    pub(super) scroll_x: i32,
+}
+
+impl HitChainLevel {
+    /// 这一级的元素身份。
+    pub const fn node(self) -> NodeId {
+        self.node
+    }
+
+    /// 这一级的已提交窗口逻辑矩形。
+    pub const fn rect(self) -> Rect {
+        self.rect
+    }
+
+    /// 这一级实际生效的裁剪矩形。
+    pub const fn clip(self) -> Option<Rect> {
+        self.clip
+    }
+
+    /// 这一级边框盒已经应用的垂直滚动偏移（逻辑像素）。
+    pub const fn scroll_offset(self) -> i32 {
+        self.scroll_offset
+    }
+
+    /// 这一级边框盒已经应用的水平滚动偏移（逻辑像素）。
+    pub const fn scroll_x_offset(self) -> i32 {
+        self.scroll_x
+    }
+}
+
+/// 一次命中的完整路径；最深命中在前。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HitChain {
+    pub(super) levels: Vec<HitChainLevel>,
+}
+
+impl HitChain {
+    /// 全部层级，最深命中在前。
+    pub fn levels(&self) -> &[HitChainLevel] {
+        &self.levels
+    }
+
+    /// 最深命中元素。
+    pub fn target(&self) -> Option<NodeId> {
+        self.levels.first().map(|level| level.node)
+    }
+
+    /// 路径是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty()
+    }
+}

@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use taffy::NodeId as TaffyNodeId;
 use taffy::Size as TaffySize;
 use taffy::prelude::AvailableSpace;
-use taffy::prelude::Layout as TaffyLayout;
 use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 use zenui_style::Cursor;
@@ -37,16 +36,25 @@ use super::motion::{Motion, PaintMatrix};
 use super::overlay::{
     AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
 };
+use super::pseudo::{effective_input_text_style, emit_pseudo_node};
 use super::retained::{RetainedLayout, count_nodes};
 use super::scroll::{
-    ContainerPlan, DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan,
+    DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan, band_viewport,
+    emit_scroll_container,
 };
 use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
-use super::style::{Intrinsic, ResolvedStyle, visual};
-use super::style_interp::taffy_direction;
-use super::style_interp::{paint_bounds, text_decorations, translated_rect, translated_runs};
+use super::style::{Intrinsic, visual};
+use super::style_interp::{
+    content_clip, content_clip_for_box, expand_for_text_overflow_effects, paint_bounds,
+    placeholder_text_decorations, taffy_direction, text_decorations, translated_rect,
+    translated_runs,
+};
+use super::text_decoration::{
+    PropagatedDecorationDraw, PropagatedDecorationSpec, add_edit_decorations,
+    materialize_propagated_decorations, spec_for_element,
+};
 use super::{
-    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, Scene,
+    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, PaintKey, Scene,
     SceneCache, SceneElement, SceneKey, SceneRowBand, TextRun, display_text, next_scene_id,
     value_index,
 };
@@ -172,6 +180,7 @@ fn emit(
         scroll_containers: Vec::new(),
         scrollbars: Vec::new(),
         elements: Vec::new(),
+        pseudo_elements: Vec::new(),
         visible: Vec::new(),
         paint: Vec::new(),
         row_bands: Vec::new(),
@@ -248,6 +257,7 @@ fn emit(
         PaintMatrix::IDENTITY,
         1.0,
         None,
+        &[],
         shaper,
         &mut scene,
         SceneLayer::Content,
@@ -314,65 +324,6 @@ fn emit(
     Ok(scene)
 }
 
-/// 行带所属视口的已解析几何；坐标都是未平移的内容坐标。
-struct BandViewport {
-    /// 最近的垂直裁剪祖先元素；`None` 是窗口根。
-    container: Option<NodeId>,
-    /// 视口（padding box）顶端在内容坐标中的位置。
-    top: f32,
-    /// 视口高度；窗口公式的可见高度。
-    height: f32,
-    /// 该容器已应用的垂直偏移；窗口根是整页偏移。
-    offset: i32,
-}
-
-/// 从行带顶端 spacer 的实际布局祖先链解析视口。
-///
-/// 第一个在垂直轴上裁剪（`overflow` 非 `visible`）的祖先是视口；没有这样一个
-/// 祖先时是窗口根。`hidden` 容器不消费用户滚动，偏移因此恒为零，但它的
-/// padding box 仍是行带的可见范围。
-fn band_viewport(
-    scene: &Scene,
-    element_index: &HashMap<NodeId, usize>,
-    spacer: &SceneElement,
-) -> BandViewport {
-    let mut parent = spacer.parent();
-    while let Some(id) = parent {
-        let Some(&index) = element_index.get(&id) else {
-            break;
-        };
-        let element = &scene.elements[index];
-        if element.resolved_style().effective_overflow_y().clips() {
-            let content = element.content_rect();
-            if let Some(container) = scene.scroll_container(Some(id)) {
-                // padding box 在场景坐标中报告；减掉祖先平移得到内容坐标，
-                // 与行带顶端统一坐标系。可滚动容器的 padding box 可能与边框盒不同。
-                let translation = element.rect().y - content.y;
-                let padding = container.padding_box();
-                return BandViewport {
-                    container: Some(id),
-                    top: padding.y - translation,
-                    height: padding.height,
-                    offset: container.offset().y(),
-                };
-            }
-            return BandViewport {
-                container: Some(id),
-                top: content.y,
-                height: content.height,
-                offset: 0,
-            };
-        }
-        parent = element.parent();
-    }
-    BandViewport {
-        container: None,
-        top: 0.0,
-        height: scene.viewport().height(),
-        offset: scene.scroll_offset(),
-    }
-}
-
 impl Emitter<'_> {
     /// 发射一个节点；`origin` 是场景坐标原点（含祖先滚动平移），
     /// `content_origin` 是同一节点的未平移内容坐标原点，`clip` 是这一级
@@ -394,6 +345,7 @@ impl Emitter<'_> {
         ancestor: PaintMatrix,
         enter_opacity: f32,
         transform_origin: Option<Point>,
+        propagated_decorations: &[PropagatedDecorationSpec],
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -434,6 +386,7 @@ impl Emitter<'_> {
                     inherited_disabled,
                     ancestor,
                     enter_opacity,
+                    propagated_decorations,
                     shaper,
                     scene,
                     layer,
@@ -448,8 +401,31 @@ impl Emitter<'_> {
             .ok_or_else(|| SceneError::Layout {
                 message: String::from("a laid-out node has no retained metadata"),
             })?;
-        let Kind::Element(id) = meta.kind else {
-            return Ok(());
+        let id = match meta.kind {
+            Kind::Element(id) => id,
+            Kind::Pseudo(owner_id, slot) => {
+                return emit_pseudo_node(
+                    self.layout,
+                    self.motion,
+                    self.env,
+                    self.viewport,
+                    node,
+                    owner_id,
+                    slot,
+                    origin,
+                    content_origin,
+                    clip,
+                    paint_clip,
+                    inherited_disabled,
+                    ancestor,
+                    enter_opacity,
+                    propagated_decorations,
+                    shaper,
+                    scene,
+                    layer,
+                );
+            }
+            Kind::Text => return Ok(()),
         };
         // `display: none` 节点不参与布局、绘制、命中与辅助功能树，整棵子树直接跳过。
         if meta
@@ -474,11 +450,19 @@ impl Emitter<'_> {
         let cursor_control = meta.cursor_control;
         let slide = meta.slide;
         let cascade_transform = meta.cascade_transform.clone();
+        let paint_visuals = meta.paint_visuals.clone();
+        let transform_ref_box =
+            super::paint_visuals::transform_reference_box(rect, layout, paint_visuals.as_deref());
         // 中间帧只替换绘制值；`meta.resolved` 保留目标值，下一次构建继续与
         // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
-        let (mut resolved, sampled_transform) =
-            self.motion
-                .style(id, rect, target_style, cascade_transform, self.env);
+        let (mut resolved, sampled_transform) = self.motion.style(
+            id,
+            rect,
+            transform_ref_box,
+            target_style,
+            cascade_transform,
+            self.env,
+        );
         if enter_opacity < 1.0 {
             resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
         }
@@ -499,9 +483,13 @@ impl Emitter<'_> {
             .insert(node, (content_scene_origin, content_border_origin));
         let content_clip = content_clip(rect, layout, resolved, clip);
         // 先于文本与 `TextInput` 整形求值本节点的世界绘制变换，使被平移入视口的元素不因原布局盒离屏而漏整形。
-        let transform_origin = transform_origin
-            .unwrap_or_else(|| Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
-        let mut own = sampled_transform.to_matrix(rect, transform_origin);
+        let transform_origin = transform_origin.unwrap_or_else(|| {
+            super::paint_visuals::compute_transform_origin(
+                transform_ref_box,
+                paint_visuals.as_deref(),
+            )
+        });
+        let mut own = sampled_transform.to_matrix(transform_ref_box, transform_origin);
         // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
         // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
         // 矩形、裁剪、命中与辅助功能边界读取稳定几何。
@@ -539,14 +527,30 @@ impl Emitter<'_> {
         } else if paint_clip == clip {
             content_clip
         } else {
-            self::content_clip(rect, layout, resolved, paint_clip)
+            super::style_interp::content_clip(rect, layout, resolved, paint_clip)
         };
         let css_visible = resolved.is_css_visible();
+        let out_of_flow = meta.style.as_ref().is_some_and(|s| {
+            matches!(
+                s.position,
+                taffy::prelude::Position::Absolute | taffy::prelude::Position::Fixed
+            )
+        });
+        let active_propagated = if out_of_flow
+            || paint_visuals
+                .as_deref()
+                .is_some_and(|v| v.text_decoration_stop)
+        {
+            &[][..]
+        } else {
+            propagated_decorations
+        };
         let children = self.layout.tree.children(node).map_err(layout_error)?;
         // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
         // `visibility: hidden | collapse` 不绘制自身文本，跳过冗余整形。
         let mut content_runs: Vec<TextRun> = Vec::new();
         let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
+        let mut content_propagated: Vec<PropagatedDecorationDraw> = Vec::new();
         // Alt 助记符只画元素自己直接文本里的第一次命中；嵌套元素的文本由
         // 它自己的发射循环负责。char 范围来自与字形相同的整形结果。
         let access_key = self
@@ -573,24 +577,49 @@ impl Emitter<'_> {
                     child_layout.size.width,
                     child_layout.size.height,
                 );
-                let child_visible = if has_transform || content_paint_clip != content_clip {
-                    intersects(child_rect, content_clip)
-                        || intersects(world.map_rect(child_content), content_paint_clip)
-                } else {
-                    intersects(child_rect, content_clip)
-                };
-                if !child_visible {
-                    continue;
-                }
                 let context = self.layout.tree.get_node_context(*child).ok_or_else(|| {
                     SceneError::Layout {
                         message: String::from("a text leaf has no content"),
                     }
                 })?;
+                let child_vis_rect = expand_for_text_overflow_effects(
+                    child_rect,
+                    paint_visuals.as_deref(),
+                    active_propagated,
+                    context.style,
+                    false,
+                );
+                let child_vis_content = expand_for_text_overflow_effects(
+                    child_content,
+                    paint_visuals.as_deref(),
+                    active_propagated,
+                    context.style,
+                    false,
+                );
+                let child_visible = if has_transform || content_paint_clip != content_clip {
+                    intersects(child_vis_rect, content_clip)
+                        || intersects(world.map_rect(child_vis_content), content_paint_clip)
+                } else {
+                    intersects(child_vis_rect, content_clip)
+                };
+                if !child_visible {
+                    continue;
+                }
                 let shaped = shaper.shape(&context.text, child_content.width, context.style);
                 let origin = Point::new(child_content.x, child_content.y);
                 content_runs.extend(crate::text::runs(&shaped, origin));
-                content_decorations.extend(text_decorations(context.style, &shaped, origin));
+                content_decorations.extend(text_decorations(
+                    context.style,
+                    paint_visuals.as_deref(),
+                    &shaped,
+                    origin,
+                ));
+                content_propagated.extend(materialize_propagated_decorations(
+                    active_propagated,
+                    context.style.size,
+                    &shaped,
+                    origin,
+                ));
                 if !access_key_underlined
                     && let Some(declared) = access_key
                     && let Some(index) = context
@@ -619,71 +648,123 @@ impl Emitter<'_> {
         let mut caret = None;
         let mut caret_stops = None;
         let mut word_ranges = None;
-        let input_visible = css_visible
-            && if has_transform || paint_clip != clip {
-                intersects(rect, clip) || intersects(world.map_rect(content_rect), paint_clip)
-            } else {
-                intersects(rect, clip)
-            };
-        if intrinsic == Intrinsic::TextInput && input_visible {
-            let (content, width) = content_box(content_rect, layout);
-            // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
-            // 与 caret stops 在内容坐标里先平移，再随场景统一平移；元素背景
-            // 与边框留在原处，裁剪是它自己的 padding box。
-            let text_origin = Point::new(
-                content.x - own_offset.x() as f32,
-                content.y - own_offset.y() as f32,
-            );
+        let mut is_placeholder_text = false;
+        if intrinsic == Intrinsic::TextInput && css_visible {
             let display = display_text(element);
-            let shaped = shaper.shape(&display.text, width, resolved.text_style());
-            let view = EditView {
-                element,
-                preedit: display.preedit,
-                composition: display.composition,
-                placeholder: display.placeholder,
-                shaped,
-                origin: text_origin,
+            let input_text_style =
+                effective_input_text_style(display.placeholder, resolved, paint_visuals.as_deref());
+            let ph_override = display
+                .placeholder
+                .then(|| {
+                    paint_visuals
+                        .as_deref()
+                        .and_then(|v| v.placeholder_visual.as_ref())
+                })
+                .flatten();
+            let input_propagated = if ph_override.is_some_and(|ph| {
+                ph.text_decoration_line == Some(zenui_style::cascade::TextDecorationLineFlags::NONE)
+            }) {
+                &[][..]
+            } else {
+                active_propagated
             };
-            content_runs.extend(crate::text::runs(&view.shaped, view.origin));
-            content_decorations.extend(text_decorations(
-                resolved.text_style(),
-                &view.shaped,
-                view.origin,
-            ));
-            add_edit_decorations(&view, focused, &mut content_decorations, &mut caret);
-            caret_stops = Some(
-                view.shaped
-                    .caret_stops(view.origin)
-                    .into_iter()
-                    .map(|(display_index, stop)| CaretStop {
-                        value_index: if view.placeholder {
-                            0
-                        } else {
-                            value_index(display_index, view.preedit, view.composition)
-                        },
-                        caret: stop,
-                    })
-                    .collect(),
+            let input_vis_rect = expand_for_text_overflow_effects(
+                rect,
+                paint_visuals.as_deref(),
+                input_propagated,
+                input_text_style,
+                display.placeholder,
             );
-            if !view.placeholder {
-                // 词区间使用与整形相同的显示文本：preedit 偏移按同一映射
-                // 折回值空间，密码掩码保持逐字符对应。
-                let value_chars = element.text_value().unwrap_or_default().chars().count();
-                let mut ranges: Vec<(usize, usize)> = view
-                    .shaped
-                    .word_ranges()
-                    .into_iter()
-                    .map(|(start, end)| {
-                        (
-                            value_index(start, view.preedit, view.composition).min(value_chars),
-                            value_index(end, view.preedit, view.composition).min(value_chars),
-                        )
-                    })
-                    .filter(|(start, end)| start < end)
-                    .collect();
-                ranges.sort_unstable();
-                ranges.dedup();
-                word_ranges = Some(ranges.into_boxed_slice());
+            let input_vis_content = expand_for_text_overflow_effects(
+                content_rect,
+                paint_visuals.as_deref(),
+                input_propagated,
+                input_text_style,
+                display.placeholder,
+            );
+            let input_visible = if has_transform || paint_clip != clip {
+                intersects(input_vis_rect, clip)
+                    || intersects(world.map_rect(input_vis_content), paint_clip)
+            } else {
+                intersects(input_vis_rect, clip)
+            };
+            if input_visible {
+                let (content, width) = content_box(content_rect, layout);
+                // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
+                // 与 caret stops 在内容坐标里先平移，再随场景统一平移；元素背景
+                // 与边框留在原处，裁剪是它自己的 padding box。
+                let text_origin = Point::new(
+                    content.x - own_offset.x() as f32,
+                    content.y - own_offset.y() as f32,
+                );
+                is_placeholder_text = display.placeholder;
+                let shaped = shaper.shape(&display.text, width, input_text_style);
+                let view = EditView {
+                    element,
+                    preedit: display.preedit,
+                    composition: display.composition,
+                    placeholder: display.placeholder,
+                    shaped,
+                    origin: text_origin,
+                };
+                content_runs.extend(crate::text::runs(&view.shaped, view.origin));
+                content_decorations.extend(placeholder_text_decorations(
+                    input_text_style,
+                    paint_visuals.as_deref(),
+                    ph_override,
+                    &view.shaped,
+                    view.origin,
+                ));
+                content_propagated.extend(materialize_propagated_decorations(
+                    input_propagated,
+                    input_text_style.size,
+                    &view.shaped,
+                    view.origin,
+                ));
+                add_edit_decorations(
+                    view.element,
+                    view.preedit,
+                    view.placeholder,
+                    &view.shaped,
+                    view.origin,
+                    focused,
+                    &mut content_decorations,
+                    &mut caret,
+                );
+                caret_stops = Some(
+                    view.shaped
+                        .caret_stops(view.origin)
+                        .into_iter()
+                        .map(|(display_index, stop)| CaretStop {
+                            value_index: if view.placeholder {
+                                0
+                            } else {
+                                value_index(display_index, view.preedit, view.composition)
+                            },
+                            caret: stop,
+                        })
+                        .collect(),
+                );
+                if !view.placeholder {
+                    // 词区间使用与整形相同的显示文本：preedit 偏移按同一映射
+                    // 折回值空间，密码掩码保持逐字符对应。
+                    let value_chars = element.text_value().unwrap_or_default().chars().count();
+                    let mut ranges: Vec<(usize, usize)> = view
+                        .shaped
+                        .word_ranges()
+                        .into_iter()
+                        .map(|(start, end)| {
+                            (
+                                value_index(start, view.preedit, view.composition).min(value_chars),
+                                value_index(end, view.preedit, view.composition).min(value_chars),
+                            )
+                        })
+                        .filter(|(start, end)| start < end)
+                        .collect();
+                    ranges.sort_unstable();
+                    ranges.dedup();
+                    word_ranges = Some(ranges.into_boxed_slice());
+                }
             }
         }
 
@@ -735,6 +816,14 @@ impl Emitter<'_> {
                 })
                 .collect()
         });
+        // 按实际绘制顺序发射：祖先传播装饰先于元素自身装饰，保持与 `paint_text_decorations_and_selection` 同序。
+        for draw in &content_propagated {
+            scene.decorations.push(Decoration {
+                node: id,
+                kind: draw.kind,
+                rect: translated_rect(draw.rect, translation),
+            });
+        }
         for (kind, decoration) in &content_decorations {
             scene.decorations.push(Decoration {
                 node: id,
@@ -753,30 +842,52 @@ impl Emitter<'_> {
         // 外轮廓画在边框盒外；绘制记录的保守范围必须覆盖它，否则
         // 焦点环出现/消失时 damage 会漏掉环带所在的旧像素。
         let outline_extent = if resolved.outline_width() > 0.0 {
-            resolved.outline_offset() + resolved.outline_width()
+            (resolved.outline_offset() + resolved.outline_width()).max(0.0)
         } else {
             0.0
         };
-        let local_bounds = paint_bounds(
+        let (local_ink_bounds, local_bounds) = paint_bounds(
             content_rect,
             &content_runs,
             &content_decorations,
+            &content_propagated,
             caret,
             content_icon.as_ref(),
             outline_extent,
-            resolved.shadow(),
+            resolved,
+            paint_visuals.as_deref(),
+            is_placeholder_text,
         );
         let paint_bounds = world.map_rect(local_bounds);
+        let ink_world = world.map_rect(local_ink_bounds);
+        // `visibility: hidden` 仅隐藏祖先自身绘制，不阻断装饰线向 `visibility: visible` 后代传播。
+        let own_prop_spec = spec_for_element(
+            resolved,
+            paint_visuals.as_deref(),
+            element.disabled(),
+            matches!(visual, super::Visual::Button { pressed: true }),
+            shaper,
+        );
         let paint = PaintElement {
+            paint_key: PaintKey::Node(id),
             id,
             rect: content_rect,
             bounds: local_bounds,
             visual,
             resolved,
+            paint_visuals,
+            padding: [
+                layout.padding.top,
+                layout.padding.right,
+                layout.padding.bottom,
+                layout.padding.left,
+            ],
             disabled: element.disabled(),
             hovered,
             pointer_pressed,
+            is_placeholder_text,
             decorations: content_decorations,
+            propagated_decorations: content_propagated,
             text: content_runs,
             caret,
             icon: content_icon,
@@ -807,10 +918,10 @@ impl Emitter<'_> {
             image: scene_image,
             paint_bounds,
         });
-        // 无变换元素严格按布局边框盒 `rect` 判定可见性；带变换元素额外纳入精确变换后的边框盒
-        // `world.map_rect(content_rect)`（不含 1px AA damage 边距）；`visibility: hidden | collapse`
-        // 跳过自身绘制与命中索引，同时继续递归子节点以支持后代 `visibility: visible` 恢复呈现。
-        let visible = css_visible
+        // 命中可见集合 `scene.visible` 严格按边框盒判定（保持 `visible_elements()` 与命中测试精确）；
+        // 绘制列表 `scene.paint` 额外纳入精确墨迹范围 `ink_world`（不含 1px 抗锯齿余量），
+        // 确保边框盒离屏但外阴影/外轮廓/文本阴影落入视口的元素不会被错误剔除。
+        let hit_visible = css_visible
             && if has_transform || paint_clip != clip {
                 let transformed_rect = world.map_rect(content_rect);
                 (viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip))
@@ -819,15 +930,22 @@ impl Emitter<'_> {
             } else {
                 viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip)
             };
-        if visible {
+        let paint_visible = hit_visible
+            || (css_visible
+                && viewport_intersects(ink_world, self.viewport)
+                && overlaps_clip(ink_world, paint_clip));
+        if paint_visible {
             scene.paint.push(PaintEntry {
                 element: paint,
                 transform: world,
                 clip: paint_clip,
             });
+        }
+        if hit_visible {
             scene.visible.push((scene.elements.len() - 1) as u32);
         }
-        self.emit_scroll_container(
+        emit_scroll_container(
+            self.viewport,
             scene,
             id,
             rect,
@@ -840,7 +958,36 @@ impl Emitter<'_> {
         );
 
         let child_ancestor = ancestor.then(own);
+        let mut child_prop_buf = Vec::new();
+        let child_propagated = if let Some(spec) = own_prop_spec {
+            child_prop_buf.reserve(active_propagated.len() + 1);
+            child_prop_buf.extend_from_slice(active_propagated);
+            child_prop_buf.push(spec);
+            &child_prop_buf[..]
+        } else {
+            active_propagated
+        };
+        // 仅在块级容器（`block`/`flow-root`）下，`float` 使子项与合成伪元素脱离文档流并阻断祖先装饰传播；
+        // Flex/Grid 容器中 `float` 不生效，子项保持在流内继续接收装饰。
+        let parent_is_block = meta.style.as_ref().is_some_and(|s| {
+            matches!(
+                s.display,
+                taffy::prelude::Display::Block | taffy::prelude::Display::FlowRoot
+            )
+        });
         for child in paint_children(self.layout, node)? {
+            let child_floated = parent_is_block
+                && self
+                    .layout
+                    .meta
+                    .get(&child)
+                    .and_then(|m| m.style.as_ref())
+                    .is_some_and(|s| s.float != taffy::Float::None);
+            let child_prop = if child_floated {
+                &[][..]
+            } else {
+                child_propagated
+            };
             self.emit_child(
                 child,
                 content_scene_origin,
@@ -852,92 +999,13 @@ impl Emitter<'_> {
                 effective_disabled,
                 child_ancestor,
                 enter_opacity,
+                child_prop,
                 shaper,
                 scene,
                 layer,
             )?;
         }
         Ok(())
-    }
-
-    /// 记录一个元素容器的滚动度量与覆盖式滚动条。
-    #[allow(clippy::too_many_arguments)]
-    fn emit_scroll_container(
-        &self,
-        scene: &mut Scene,
-        id: NodeId,
-        rect: Rect,
-        layout: &TaffyLayout,
-        clip: Rect,
-        plan: Option<&ContainerPlan>,
-        direction: zenui_style::Direction,
-        css_visible: bool,
-        layer: SceneLayer,
-    ) {
-        let Some(plan) = plan else {
-            return;
-        };
-        // padding box 是容器自身的边框盒减去边框宽度；它不随容器自己的
-        // 滚动偏移移动。
-        let padding_box = Rect::new(
-            rect.x + layout.border.left,
-            rect.y + layout.border.top,
-            (rect.width - layout.border.left - layout.border.right).max(0.0),
-            (rect.height - layout.border.top - layout.border.bottom).max(0.0),
-        );
-        scene.scroll_containers.push(ScrollContainer::new(
-            Some(id),
-            rect,
-            padding_box,
-            plan.content_width,
-            plan.content_height,
-            plan.offset,
-            plan.max_offset,
-            plan.overflow_x,
-            plan.overflow_y,
-            plan.scrollbar_width,
-            layer,
-        ));
-        if !css_visible {
-            return;
-        }
-        let viewport_rect = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
-        let bar_clip = intersect_rect(clip, viewport_rect);
-        if !intersects(padding_box, bar_clip) {
-            return;
-        }
-        if plan.overflow_y.is_scrollable()
-            && let Some(bar) = super::scroll::scrollbar_for(
-                padding_box,
-                Some(id),
-                ScrollAxis::Vertical,
-                plan.offset.y(),
-                plan.max_offset.y(),
-                plan.content_height,
-                direction,
-                plan.scrollbar_width,
-                plan.overflow_y == zenui_style::Overflow::Scroll,
-                bar_clip,
-            )
-        {
-            scene.scrollbars.push(bar);
-        }
-        if plan.overflow_x.is_scrollable()
-            && let Some(bar) = super::scroll::scrollbar_for(
-                padding_box,
-                Some(id),
-                ScrollAxis::Horizontal,
-                plan.offset.x(),
-                plan.max_offset.x(),
-                plan.content_width,
-                direction,
-                plan.scrollbar_width,
-                plan.overflow_x == zenui_style::Overflow::Scroll,
-                bar_clip,
-            )
-        {
-            scene.scrollbars.push(bar);
-        }
     }
 
     /// 发射一个子节点；页面内容层里的 overlay 根被推迟到 overlay 层。
@@ -954,6 +1022,7 @@ impl Emitter<'_> {
         inherited_disabled: bool,
         ancestor: PaintMatrix,
         enter_opacity: f32,
+        propagated_decorations: &[PropagatedDecorationSpec],
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -993,6 +1062,7 @@ impl Emitter<'_> {
             ancestor,
             enter_opacity,
             None,
+            propagated_decorations,
             shaper,
             scene,
             layer,
@@ -1130,6 +1200,7 @@ impl Emitter<'_> {
                 ancestor,
                 enter_opacity,
                 Some(transform_origin),
+                &[],
                 shaper,
                 scene,
                 SceneLayer::Overlay,
@@ -1145,7 +1216,7 @@ impl Emitter<'_> {
                 && let Some(entry) = scene
                     .paint
                     .iter_mut()
-                    .find(|entry| entry.element.id == unit.id)
+                    .find(|entry| entry.key() == PaintKey::Node(unit.id))
             {
                 entry.element.window_frame_overlay = true;
             }
@@ -1165,6 +1236,7 @@ impl Emitter<'_> {
                 deferred.ancestor,
                 1.0,
                 None,
+                &[],
                 shaper,
                 scene,
                 SceneLayer::Overlay,
@@ -1321,35 +1393,6 @@ impl Emitter<'_> {
     }
 }
 
-/// 后代实际生效的裁剪：祖先裁剪与自身 padding box 在裁剪轴上的交集。
-///
-/// 只裁剪声明了非 `visible` 的轴；另一个轴保持祖先裁剪。裁剪不改变布局，
-/// 也不改变元素自身的可命中区域。
-fn content_clip(rect: Rect, layout: &TaffyLayout, resolved: ResolvedStyle, clip: Rect) -> Rect {
-    let padding_box = Rect::new(
-        rect.x + layout.border.left,
-        rect.y + layout.border.top,
-        (rect.width - layout.border.left - layout.border.right).max(0.0),
-        (rect.height - layout.border.top - layout.border.bottom).max(0.0),
-    );
-    content_clip_for_box(padding_box, resolved, clip)
-}
-
-fn content_clip_for_box(padding_box: Rect, resolved: ResolvedStyle, clip: Rect) -> Rect {
-    let mut clip = clip;
-    if resolved.effective_overflow_x().clips() {
-        let x = clip.x.max(padding_box.x);
-        let right = clip.right().min(padding_box.right());
-        clip = Rect::new(x, clip.y, (right - x).max(0.0), clip.height);
-    }
-    if resolved.effective_overflow_y().clips() {
-        let y = clip.y.max(padding_box.y);
-        let bottom = clip.bottom().min(padding_box.bottom());
-        clip = Rect::new(clip.x, y, clip.width, (bottom - y).max(0.0));
-    }
-    clip
-}
-
 /// 元素是否可能落在裁剪内；零面积元素仍保留，和视口剔除的谓词一致。
 ///
 /// 退化元素可能携带溢出的 glyph run，因此不能仅因自身面积为零就丢弃。
@@ -1376,42 +1419,5 @@ fn cap_max_size(value: LengthPercentageAuto, cap: f32) -> LengthPercentageAuto {
     match value.expand() {
         ExpandedLengthPercentageAuto::Length(length) if length <= cap => value,
         _ => LengthPercentageAuto::length(cap),
-    }
-}
-
-fn add_edit_decorations(
-    view: &EditView<'_>,
-    focused: bool,
-    out: &mut Vec<(DecorationKind, Rect)>,
-    caret: &mut Option<Rect>,
-) {
-    // 占位符没有 selection、组合或可编辑位置：caret 只可能停在值 0。
-    if view.placeholder {
-        if focused {
-            *caret = Some(view.shaped.caret(view.origin, 0));
-        }
-        return;
-    }
-    let Some(edit) = view.element.edit() else {
-        return;
-    };
-    if let Some(selection) = edit.selection() {
-        for rect in view
-            .shaped
-            .selection(view.origin, CharRange::new(selection.0, selection.1))
-        {
-            out.push((DecorationKind::Selection, rect));
-        }
-    }
-    if let Some(preedit) = view.preedit {
-        for rect in view.shaped.selection(view.origin, preedit) {
-            out.push((
-                DecorationKind::PreeditUnderline,
-                Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
-            ));
-        }
-    }
-    if focused {
-        *caret = Some(view.shaped.caret(view.origin, edit.caret()));
     }
 }

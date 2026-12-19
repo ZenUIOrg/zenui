@@ -12,23 +12,23 @@ use std::sync::Arc;
 
 use taffy::prelude::{
     Display as TaffyDisplay, FlexDirection, FlexWrap, GridAutoFlow as TaffyGridAutoFlow,
-    LengthPercentage as TaffyLP, Position as TaffyPosition, Style,
+    Position as TaffyPosition, Style,
 };
 use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
     AspectRatioVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
     ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
-    GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence, LengthPercentage,
+    FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
     MatchDepRecorder, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError,
     ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
     TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
-    TransitionEasing, TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
+    TransitionEasing, TransitionPropertyMask, WebkitBoxOrientVal, WordBreakVal, WrittenProperties,
+    ZIndexVal,
 };
 use zenui_style::{
-    BorderStyle, Color, ContainerType, Cursor, Direction, LetterSpacing, LoopAnimation, ObjectFit,
-    OverflowWrap, PaintTransform, Property, TextAlign, TextDecoration, TextOverflow, TextWrapMode,
-    WordBreak,
+    Color, ContainerType, Cursor, Direction, LetterSpacing, LoopAnimation, ObjectFit, OverflowWrap,
+    PaintTransform, Property, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 use crate::SceneError;
@@ -43,10 +43,14 @@ use super::cascade_bridge_conv::{
     legacy_property_superseded_by_cascade, lp_to_taffy, lpa_to_taffy, overflow_to_zenui,
     size_to_lpa, size_to_taffy, try_pack_legacy_transform,
 };
+use super::cascade_legacy_project::project_legacy_winners_into_computed;
 
 use super::cascade_tree::RetainedCascadeTree;
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::motion::CascadeTransform;
+use super::paint_visuals::{
+    PaintVisuals, overlay_borders_and_radii, overlay_remaining_paint_visuals,
+};
 use super::style::{LegacyWinners, PaintTransition, ResolvedStyle, Shadow};
 
 /// 一次级联求值并叠加到 `(Style, ResolvedStyle, Cursor)` 的输出。
@@ -63,6 +67,8 @@ pub(super) struct CascadeOverlayResult {
     pub(super) reverted_utilities_or_above: WrittenProperties,
     /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
+    /// 稀疏 S03 扩展绘制属性块（常态全默认时为 `None`）。
+    pub(super) paint_visuals: Option<Arc<PaintVisuals>>,
     /// 本元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
     pub(super) order: i32,
 }
@@ -128,27 +134,7 @@ pub(super) fn apply_cascade_overlay(
         element.inline_decls(),
         dep_recorder,
     )
-    .map_err(|err| match err {
-        ResolveError::MissingThemeToken { ref name } => {
-            if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
-                SceneError::MissingStyleToken {
-                    node: element.id(),
-                    token: zenui_style::token::TokenId::Color(token),
-                }
-            } else {
-                SceneError::Layout {
-                    message: format!("style cascade failed for node {:?}: {err}", element.id()),
-                }
-            }
-        }
-        ResolveError::UnknownFontFamily { family } => SceneError::UnknownFontFamily {
-            node: element.id(),
-            family,
-        },
-        other => SceneError::Layout {
-            message: format!("style cascade failed for node {:?}: {other}", element.id()),
-        },
-    })?;
+    .map_err(|err| map_resolve_error(element.id(), err))?;
 
     // 若高优先级级联声明（`utilities` / `inline` / `!important`）或 `revert`/`revert-layer`
     // 覆盖了某旧属性对应的全部物理长手，则落败旧声明的缺失主题令牌错误不再触发；否则原样报错。
@@ -159,10 +145,17 @@ pub(super) fn apply_cascade_overlay(
     }
 
     let mut cascade_transform = None;
+    let mut paint_visuals = None;
     let mut order = 0;
     let parent_dir = parent_computed.map_or(cascade_env.direction, |p| p.props.direction);
-    if !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty() {
-        let (tr, ord) = overlay_computed_style(
+    let will_overlay = !out.written.is_empty() || !out.reverted_utilities_or_above.is_empty();
+    // 叠加级联前保留未受污染的旧 `ClassList` 求值结果（例如非均匀圆角或复合变换在
+    // `overlay_computed_style` 中会清零 `resolved.radius` / `resolved.transform`，
+    // 投影回 `ComputedStyle` 时必须读取叠加前各胜出槽位的原始旧值）。
+    let legacy_snapshot = (will_overlay && !legacy_winners.is_empty())
+        .then(|| (style.clone(), *resolved, *declared_cursor));
+    if will_overlay {
+        let (tr, pv, ord) = overlay_computed_style(
             &out,
             parent_dir,
             has_intrinsic_border,
@@ -174,12 +167,34 @@ pub(super) fn apply_cascade_overlay(
             declared_cursor,
         );
         cascade_transform = tr;
+        paint_visuals = pv;
         order = ord;
     }
     let written = out.written;
+    let written_utilities_or_above = out.written_utilities_or_above;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
     let read_parent_non_inherited = out.read_parent_non_inherited;
-    let (primary, descendant) = out.into_primary_and_descendant();
+    let forced_auto = cascade_env.forced_colors == zenui_style::cascade::ForcedColorsPref::Active
+        && out.style.props.forced_color_adjust == zenui_style::cascade::ForcedColorAdjust::Auto;
+    let (mut primary, mut descendant) = out.into_primary_and_descendant();
+    if !legacy_winners.is_empty() {
+        let (leg_style, leg_resolved, leg_cursor) = match legacy_snapshot.as_ref() {
+            Some((s, r, c)) => (s, r, *c),
+            None => (&*style, &*resolved, *declared_cursor),
+        };
+        project_legacy_winners_into_computed(
+            written_utilities_or_above,
+            reverted_utilities_or_above,
+            legacy_winners,
+            forced_auto,
+            leg_style,
+            leg_resolved,
+            resolved,
+            leg_cursor,
+            &mut primary,
+            &mut descendant,
+        );
+    }
     Ok(Some(CascadeOverlayResult {
         primary,
         descendant,
@@ -187,6 +202,7 @@ pub(super) fn apply_cascade_overlay(
         written,
         reverted_utilities_or_above,
         cascade_transform,
+        paint_visuals,
         order,
     }))
 }
@@ -195,7 +211,7 @@ pub(super) fn apply_cascade_overlay(
 /// - 旧 `StyleList` 未在冲突集合中胜出时，只要级联写入（含继承）即生效；
 /// - 旧 `StyleList` 逻辑上属于 `utilities` 原点：当其胜出时，仅级联 `utilities`、`inline` 或 `!important`
 ///   （`written_utilities_or_above`）可覆盖旧声明，避免 `css!`（`components`）或纯祖先继承反压旧工具类。
-fn should_apply(
+pub(super) fn should_apply(
     out: &ResolveOutput,
     prop: StandardProperty,
     legacy_winners: LegacyWinners,
@@ -217,8 +233,32 @@ fn should_apply(
     out.written_utilities_or_above.contains(prop)
 }
 
+/// 将级联 [`ResolveError`] 统一映射为场景构建期 [`SceneError`]（源元素与伪元素共用）。
+pub(super) fn map_resolve_error(node: zenui_presentation::NodeId, err: ResolveError) -> SceneError {
+    match err {
+        ResolveError::MissingThemeToken { ref name } => {
+            if let Some(token) = zenui_style::theme::color_token_from_css_var(name) {
+                SceneError::MissingStyleToken {
+                    node,
+                    token: zenui_style::token::TokenId::Color(token),
+                }
+            } else {
+                SceneError::Layout {
+                    message: format!("style cascade failed for node {node:?}: {err}"),
+                }
+            }
+        }
+        ResolveError::UnknownFontFamily { family } => {
+            SceneError::UnknownFontFamily { node, family }
+        }
+        other => SceneError::Layout {
+            message: format!("style cascade failed for node {node:?}: {other}"),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn overlay_computed_style(
+pub(super) fn overlay_computed_style(
     out: &ResolveOutput,
     parent_dir: CascadeDirection,
     has_intrinsic_border: bool,
@@ -228,7 +268,7 @@ fn overlay_computed_style(
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     declared_cursor: &mut Option<Cursor>,
-) -> (Option<CascadeTransform>, i32) {
+) -> (Option<CascadeTransform>, Option<Arc<PaintVisuals>>, i32) {
     let computed = &out.style;
 
     let order = overlay_layout(
@@ -240,10 +280,20 @@ fn overlay_computed_style(
         style,
         resolved,
     );
-    overlay_borders_and_paint(out, has_intrinsic_border, legacy_winners, style, resolved);
+    let mut vis = PaintVisuals::default();
+    overlay_borders_and_paint(
+        out,
+        has_intrinsic_border,
+        legacy_winners,
+        style,
+        resolved,
+        &mut vis,
+    );
     overlay_typography(out, legacy_winners, resolved);
     let cascade_transform =
         overlay_effects_and_misc(out, legacy_winners, resolved, declared_cursor);
+    overlay_remaining_paint_visuals(out, legacy_winners, resolved, &mut vis);
+    let paint_visuals = (!vis.is_default()).then(|| Arc::new(vis));
 
     // 显式容器声明同步到 `ResolvedStyle.container`，驱动 `@container` 第二次布局测量。
     if should_apply(
@@ -258,7 +308,41 @@ fn overlay_computed_style(
             ContainerTypeVal::Size => Some(ContainerType::Size),
         };
     }
-    (cascade_transform, order)
+    (cascade_transform, paint_visuals, order)
+}
+
+/// 判定 `display: -webkit-box` 是否在 ADR-0074 共存裁决中胜出（避免败给旧 `ClassList` `display` 时越权覆写排布或清除 `line-clamp`）。
+fn webkit_box_active(out: &ResolveOutput, legacy_winners: LegacyWinners) -> bool {
+    out.style.display_webkit_box
+        && out.style.layout.display == DisplayVal::FlowRoot
+        && should_apply(
+            out,
+            StandardProperty::Display,
+            legacy_winners,
+            &[Property::Display],
+        )
+}
+
+/// 判定 `-webkit-box` / `-webkit-box-orient` 是否允许覆盖旧 `ClassList` 上对应的冲突属性（`FlexDirection` 或 `LineClamp`）。
+fn webkit_box_overrides_legacy(
+    out: &ResolveOutput,
+    legacy_winners: LegacyWinners,
+    legacy_conflict: Property,
+) -> bool {
+    if !legacy_winners.contains(legacy_conflict) {
+        return true;
+    }
+    out.written_utilities_or_above
+        .contains(StandardProperty::Display)
+        || out
+            .reverted_utilities_or_above
+            .contains(StandardProperty::Display)
+        || out
+            .written_utilities_or_above
+            .contains(StandardProperty::WebkitBoxOrient)
+        || out
+            .reverted_utilities_or_above
+            .contains(StandardProperty::WebkitBoxOrient)
 }
 
 fn overlay_layout(
@@ -291,24 +375,43 @@ fn overlay_layout(
     if should_apply(out, StandardProperty::Visibility, legacy_winners, &[]) {
         resolved.visibility = l.visibility;
     }
-    if should_apply(
+    let display_applies = should_apply(
         out,
         StandardProperty::Display,
         legacy_winners,
         &[Property::Display],
-    ) {
-        style.display = match l.display {
-            DisplayVal::None => TaffyDisplay::None,
-            DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
-            DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
-            DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
-            _ => TaffyDisplay::Block,
-        };
-        if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
-            && !out.written.contains(StandardProperty::FlexDirection)
-            && !legacy_winners.contains(Property::FlexDirection)
-        {
-            style.flex_direction = FlexDirection::Row;
+    );
+    let webkit_box =
+        display_applies && out.style.display_webkit_box && l.display == DisplayVal::FlowRoot;
+    let webkit_box_orient_applies =
+        webkit_box && webkit_box_overrides_legacy(out, legacy_winners, Property::FlexDirection);
+    if display_applies {
+        if webkit_box {
+            match out.style.webkit_box_orient {
+                WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis => {
+                    style.display = TaffyDisplay::Flex;
+                    if webkit_box_orient_applies {
+                        style.flex_direction = FlexDirection::Row;
+                    }
+                }
+                WebkitBoxOrientVal::Vertical | WebkitBoxOrientVal::BlockAxis => {
+                    style.display = TaffyDisplay::FlowRoot;
+                }
+            }
+        } else {
+            style.display = match l.display {
+                DisplayVal::None => TaffyDisplay::None,
+                DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
+                DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
+                DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
+                _ => TaffyDisplay::Block,
+            };
+            if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
+                && !out.written.contains(StandardProperty::FlexDirection)
+                && !legacy_winners.contains(Property::FlexDirection)
+            {
+                style.flex_direction = FlexDirection::Row;
+            }
         }
     }
     if should_apply(
@@ -472,12 +575,14 @@ fn overlay_layout(
     if should_apply(out, StandardProperty::MarginLeft, legacy_winners, &[]) {
         style.margin.left = lpa_to_taffy(l.margin.left, calcs);
     }
-    if should_apply(
-        out,
-        StandardProperty::FlexDirection,
-        legacy_winners,
-        &[Property::FlexDirection],
-    ) {
+    if !webkit_box_orient_applies
+        && should_apply(
+            out,
+            StandardProperty::FlexDirection,
+            legacy_winners,
+            &[Property::FlexDirection],
+        )
+    {
         style.flex_direction = match l.flex_direction {
             FlexDirectionVal::Row => FlexDirection::Row,
             FlexDirectionVal::RowReverse => FlexDirection::RowReverse,
@@ -721,6 +826,7 @@ fn overlay_borders_and_paint(
     legacy_winners: LegacyWinners,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
+    vis: &mut PaintVisuals,
 ) {
     let l = &out.style.layout;
     let p = &out.style.paint;
@@ -743,223 +849,15 @@ fn overlay_borders_and_paint(
         resolved.text_color = Some(Color::Literal(out.style.text.color.0));
     }
 
-    let bt_w = should_apply(
+    overlay_borders_and_radii(
         out,
-        StandardProperty::BorderTopWidth,
+        has_intrinsic_border,
         legacy_winners,
-        &[Property::BorderWidth, Property::BorderTop],
+        color_applies,
+        style,
+        resolved,
+        vis,
     );
-    let bt_s = should_apply(
-        out,
-        StandardProperty::BorderTopStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderTop,
-        ],
-    );
-    let br_w = should_apply(
-        out,
-        StandardProperty::BorderRightWidth,
-        legacy_winners,
-        &[Property::BorderWidth, Property::BorderRight],
-    );
-    let br_s = should_apply(
-        out,
-        StandardProperty::BorderRightStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderRight,
-        ],
-    );
-    let bb_w = should_apply(
-        out,
-        StandardProperty::BorderBottomWidth,
-        legacy_winners,
-        &[Property::BorderWidth, Property::BorderBottom],
-    );
-    let bb_s = should_apply(
-        out,
-        StandardProperty::BorderBottomStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderBottom,
-        ],
-    );
-    let bl_w = should_apply(
-        out,
-        StandardProperty::BorderLeftWidth,
-        legacy_winners,
-        &[Property::BorderWidth, Property::BorderLeft],
-    );
-    let bl_s = should_apply(
-        out,
-        StandardProperty::BorderLeftStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderLeft,
-        ],
-    );
-    let any_border_style = bt_s || br_s || bb_s || bl_s;
-    let any_legacy_border_w = legacy_winners.contains(Property::BorderWidth)
-        || legacy_winners.contains(Property::BorderTop)
-        || legacy_winners.contains(Property::BorderRight)
-        || legacy_winners.contains(Property::BorderBottom)
-        || legacy_winners.contains(Property::BorderLeft);
-    let apply_side_width =
-        |w_ok: bool, s_ok: bool, side_style: BorderStyleVal, legacy_side: Property| -> bool {
-            let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
-            let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
-                || legacy_winners.contains(legacy_side);
-            w_ok || (s_ok && (suppressed || (!legacy_has_w && !any_legacy_border_w)))
-        };
-    if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
-        let v = l.border_width.top.to_f32_px().max(0.0);
-        style.border.top = TaffyLP::length(v);
-        resolved.border_widths[0] = Some(v);
-    }
-    if apply_side_width(br_w, br_s, p.border_style.right, Property::BorderRight) {
-        let v = l.border_width.right.to_f32_px().max(0.0);
-        style.border.right = TaffyLP::length(v);
-        resolved.border_widths[1] = Some(v);
-    }
-    if apply_side_width(bb_w, bb_s, p.border_style.bottom, Property::BorderBottom) {
-        let v = l.border_width.bottom.to_f32_px().max(0.0);
-        style.border.bottom = TaffyLP::length(v);
-        resolved.border_widths[2] = Some(v);
-    }
-    if apply_side_width(bl_w, bl_s, p.border_style.left, Property::BorderLeft) {
-        let v = l.border_width.left.to_f32_px().max(0.0);
-        style.border.left = TaffyLP::length(v);
-        resolved.border_widths[3] = Some(v);
-    }
-    if any_border_style {
-        let visible = [
-            p.border_style.top,
-            p.border_style.right,
-            p.border_style.bottom,
-            p.border_style.left,
-        ]
-        .into_iter()
-        .any(|bs| !matches!(bs, BorderStyleVal::None | BorderStyleVal::Hidden));
-        resolved.border_style = if visible {
-            BorderStyle::Solid
-        } else {
-            BorderStyle::None
-        };
-    }
-
-    let mut border_color_applied = false;
-    if should_apply(
-        out,
-        StandardProperty::BorderTopColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    ) {
-        resolved.border_color = Some(Color::Literal(p.border_color.top.0));
-        border_color_applied = true;
-    } else if should_apply(
-        out,
-        StandardProperty::BorderRightColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    ) {
-        resolved.border_color = Some(Color::Literal(p.border_color.right.0));
-        border_color_applied = true;
-    } else if should_apply(
-        out,
-        StandardProperty::BorderBottomColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    ) {
-        resolved.border_color = Some(Color::Literal(p.border_color.bottom.0));
-        border_color_applied = true;
-    } else if should_apply(
-        out,
-        StandardProperty::BorderLeftColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    ) {
-        resolved.border_color = Some(Color::Literal(p.border_color.left.0));
-        border_color_applied = true;
-    }
-    // CSS 初始 `border-color` 为 `currentColor`：级联驱动了可见边框或前景 `color` 且未声明
-    // 显式边框色（旧类亦无显式 `BorderColor`）时，将计算出的 `currentColor` 落入 `border_color`，
-    // 同时按 `paint_border` 规则计入内建控件默认 1px 边框，防止绘制层回落到旧默认 `palette.border`。
-    let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
-    let any_author_border = [
-        (bt_w, StandardProperty::BorderTopWidth),
-        (br_w, StandardProperty::BorderRightWidth),
-        (bb_w, StandardProperty::BorderBottomWidth),
-        (bl_w, StandardProperty::BorderLeftWidth),
-        (bt_s, StandardProperty::BorderTopStyle),
-        (br_s, StandardProperty::BorderRightStyle),
-        (bb_s, StandardProperty::BorderBottomStyle),
-        (bl_s, StandardProperty::BorderLeftStyle),
-    ]
-    .into_iter()
-    .any(|(applied, prop)| applied && out.written_non_default.contains(prop));
-    if !border_color_applied
-        && !legacy_winners.contains(Property::BorderColor)
-        && resolved.border_style != BorderStyle::None
-        && resolved
-            .border_widths
-            .iter()
-            .any(|w| w.unwrap_or(default_border_w) > 0.0)
-        && (any_author_border || color_applies)
-    {
-        resolved.border_color = Some(Color::Literal(p.border_color.top.0));
-    }
-
-    if should_apply(
-        out,
-        StandardProperty::BorderTopLeftRadius,
-        legacy_winners,
-        &[Property::Radius],
-    ) || should_apply(
-        out,
-        StandardProperty::BorderTopRightRadius,
-        legacy_winners,
-        &[Property::Radius],
-    ) || should_apply(
-        out,
-        StandardProperty::BorderBottomRightRadius,
-        legacy_winners,
-        &[Property::Radius],
-    ) || should_apply(
-        out,
-        StandardProperty::BorderBottomLeftRadius,
-        legacy_winners,
-        &[Property::Radius],
-    ) {
-        // `CapabilityMatrix::CURRENT` 仅接受统一圆角，直接按 `top_left` 保留定长、胶囊或百分比/`calc()`。
-        match p.border_radius.top_left {
-            LengthPercentage::Px(px) => {
-                let v = px.to_f32_px().max(0.0);
-                if v >= 9999.0 {
-                    resolved.radius_full = true;
-                    resolved.radius = 0.0;
-                    resolved.radius_lp = None;
-                } else {
-                    resolved.radius_full = false;
-                    resolved.radius = v;
-                    resolved.radius_lp = None;
-                }
-            }
-            other => {
-                resolved.radius_full = false;
-                resolved.radius = 0.0;
-                resolved.radius_lp = Some(other);
-            }
-        }
-    }
 
     // CSS `outline-style: none|hidden` 抑制轮廓绘制，即使 `outline-width` 非零；
     // 仅声明可见 `outline-style: solid` 而未写 `outline-width` 时不得用 CSS 初始 `3px` 覆写旧 `outline-*` 宽度。
@@ -1071,15 +969,18 @@ fn overlay_borders_and_paint(
         &[Property::Shadow],
     ) {
         resolved.shadow = p.box_shadow.as_deref().and_then(|layers| {
-            layers.iter().find(|layer| !layer.inset).map(|layer| {
-                Shadow::new(
-                    layer.offset_x.to_f32_px(),
-                    layer.offset_y.to_f32_px(),
-                    layer.blur_radius.to_f32_px().max(0.0),
-                    layer.spread_radius.to_f32_px(),
-                    layer.color.0,
-                )
-            })
+            layers
+                .iter()
+                .find(|layer| !layer.inset && layer.color.0[3] > 0)
+                .map(|layer| {
+                    Shadow::new(
+                        layer.offset_x.to_f32_px(),
+                        layer.offset_y.to_f32_px(),
+                        layer.blur_radius.to_f32_px().max(0.0),
+                        layer.spread_radius.to_f32_px(),
+                        layer.color.0,
+                    )
+                })
         });
     }
     if should_apply(
@@ -1116,7 +1017,7 @@ fn overlay_borders_and_paint(
     }
 }
 
-fn overlay_typography(
+pub(super) fn overlay_typography(
     out: &ResolveOutput,
     legacy_winners: LegacyWinners,
     resolved: &mut ResolvedStyle,
@@ -1141,6 +1042,42 @@ fn overlay_typography(
         &[Property::FontWeight],
     ) {
         resolved.text.weight = t.font_weight;
+    }
+    if should_apply(out, StandardProperty::FontStyle, legacy_winners, &[]) {
+        resolved.text.font_style = t.font_style;
+        resolved.text.font_oblique_angle_cdeg = if t.font_style == FontStyleVal::Oblique {
+            out.style.font_oblique_angle_cdeg()
+        } else {
+            0
+        };
+    }
+    if should_apply(out, StandardProperty::FontStretch, legacy_winners, &[]) {
+        resolved.text.font_stretch = t.font_stretch;
+    }
+    if should_apply(
+        out,
+        StandardProperty::FontVariantNumeric,
+        legacy_winners,
+        &[],
+    ) {
+        resolved.text.font_variant_numeric = t.font_variant_numeric;
+    }
+    if should_apply(
+        out,
+        StandardProperty::WebkitLineClamp,
+        legacy_winners,
+        &[Property::LineClamp],
+    ) {
+        resolved.text.line_clamp = (t.line_clamp > 0).then_some(t.line_clamp);
+    }
+    if webkit_box_active(out, legacy_winners)
+        && webkit_box_overrides_legacy(out, legacy_winners, Property::LineClamp)
+        && matches!(
+            out.style.webkit_box_orient,
+            WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis
+        )
+    {
+        resolved.text.line_clamp = None;
     }
     if should_apply(
         out,

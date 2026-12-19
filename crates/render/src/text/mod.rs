@@ -18,7 +18,10 @@ use parley::{
 };
 use taffy::prelude::{AvailableSpace, Size as TaffySize};
 
-use zenui_style::cascade::{FontFamilyId, FontFamilyItem, GenericFontFamily};
+use zenui_style::cascade::{
+    FixedPercent, FontFamilyId, FontFamilyItem, FontStyleVal, FontVariantNumericFlags,
+    GenericFontFamily,
+};
 use zenui_style::{
     LetterSpacing as StyleLetterSpacing, OverflowWrap, TextAlign, TextDecoration, TextOverflow,
     TextWrapMode, WordBreak,
@@ -63,6 +66,14 @@ pub(crate) struct TextStyle {
     pub(crate) text_overflow: TextOverflow,
     /// 驻留字体族回退链句柄（`FontFamilyId::DEFAULT_SANS` 表示沿用默认/资产主家族）。
     pub(crate) font_family: FontFamilyId,
+    /// `font-style`（正常 / 斜体 / 倾斜）。
+    pub(crate) font_style: FontStyleVal,
+    /// `font-style: oblique <angle>` 显式倾角（百分之一度，0 表示未指定角度）。
+    pub(crate) font_oblique_angle_cdeg: i16,
+    /// `font-stretch`（默认 `100%`）。
+    pub(crate) font_stretch: FixedPercent,
+    /// `font-variant-numeric` OpenType 数字特性位掩码。
+    pub(crate) font_variant_numeric: FontVariantNumericFlags,
 }
 
 impl TextStyle {
@@ -79,6 +90,10 @@ impl TextStyle {
         line_clamp: None,
         text_overflow: TextOverflow::Clip,
         font_family: FontFamilyId::DEFAULT_SANS,
+        font_style: FontStyleVal::Normal,
+        font_oblique_angle_cdeg: 0,
+        font_stretch: FixedPercent::HUNDRED,
+        font_variant_numeric: FontVariantNumericFlags::NORMAL,
     };
 
     /// 生效的行数上限：显式 `line-clamp`，或 `truncate` 的“不换行 + 省略号”。
@@ -242,6 +257,10 @@ struct TextKey {
     text_overflow: TextOverflow,
     line_clamp: Option<u16>,
     font_family: FontFamilyId,
+    font_style: FontStyleVal,
+    font_oblique_angle_cdeg: i16,
+    font_stretch: FixedPercent,
+    font_variant_numeric: FontVariantNumericFlags,
 }
 
 impl TextKey {
@@ -260,6 +279,10 @@ impl TextKey {
             text_overflow: style.text_overflow,
             line_clamp: style.line_clamp,
             font_family: style.font_family,
+            font_style: style.font_style,
+            font_oblique_angle_cdeg: style.font_oblique_angle_cdeg,
+            font_stretch: style.font_stretch,
+            font_variant_numeric: style.font_variant_numeric,
         }
     }
 }
@@ -469,6 +492,8 @@ pub(crate) struct LineGeometry {
     pub(crate) left: f32,
     /// 行内字形的最大右缘（含原点）。
     pub(crate) right: f32,
+    /// 字体度量表声明的下划线粗细（逻辑像素；无效或缺失时为 `0.0`）。
+    pub(crate) underline_thickness: f32,
 }
 
 /// 每一非空文本行的视觉范围；装饰线按这些范围发射。
@@ -478,11 +503,18 @@ pub(crate) fn line_geometry(layout: &Layout<()>, origin: Point) -> Vec<LineGeome
         let mut baseline = None;
         let mut left = f32::MAX;
         let mut right = f32::MIN;
+        let mut underline_thickness = 0.0_f32;
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
             baseline.get_or_insert(origin.y + glyph_run.baseline());
+            if underline_thickness <= 0.0 {
+                let u = glyph_run.run().font_metrics().underline_size;
+                if u.is_finite() && u > 0.0 {
+                    underline_thickness = u;
+                }
+            }
             for glyph in glyph_run.positioned_glyphs() {
                 left = left.min(origin.x + glyph.x);
                 right = right.max(origin.x + glyph.x + glyph.advance);
@@ -495,6 +527,7 @@ pub(crate) fn line_geometry(layout: &Layout<()>, origin: Point) -> Vec<LineGeome
                 baseline,
                 left,
                 right,
+                underline_thickness,
             });
         }
     }
@@ -525,6 +558,30 @@ impl TextShaper {
     /// 返回通过 `TextAssets` 注册的字体族白名单（未配置资产时为 `None`）。
     pub(crate) fn registered_fonts(&self) -> Option<Arc<[String]>> {
         self.registered_fonts.as_ref().map(Arc::clone)
+    }
+
+    /// 查询声明样式首可用字体的下划线粗细（逻辑像素；缺失或无效时返回 `0.0`）。
+    ///
+    /// 供祖先 `text-decoration-thickness: from-font` 传播规格在声明元素自身字体上下文中解析，
+    /// 不随后代字体族或字号漂移；复用 `shaped` 缓存，单字探针近似零开销。
+    pub(crate) fn font_underline_thickness(&mut self, style: TextStyle) -> f32 {
+        let probe_style = TextStyle {
+            line_height: 1.2,
+            align: TextAlign::Start,
+            decoration: TextDecoration::None,
+            letter_spacing: StyleLetterSpacing::from_fixed(0),
+            word_break: WordBreak::Normal,
+            text_wrap: TextWrapMode::NoWrap,
+            overflow_wrap: OverflowWrap::Normal,
+            text_overflow: TextOverflow::Clip,
+            line_clamp: None,
+            ..style
+        };
+        let width = (style.size * 4.0).max(64.0);
+        let shaped = self.shape("x", width, probe_style);
+        line_geometry(shaped.layout(), Point::ZERO)
+            .first()
+            .map_or(0.0, |line| line.underline_thickness)
     }
 
     fn from_fonts(
@@ -576,6 +633,54 @@ impl TextShaper {
         builder.push_default(StyleProperty::FontWeight(parley::FontWeight::new(
             f32::from(style.weight),
         )));
+        if style.font_style != FontStyleVal::Normal {
+            builder.push_default(StyleProperty::FontStyle(match style.font_style {
+                FontStyleVal::Normal => parley::FontStyle::Normal,
+                FontStyleVal::Italic => parley::FontStyle::Italic,
+                FontStyleVal::Oblique => parley::FontStyle::Oblique(
+                    (style.font_oblique_angle_cdeg != 0)
+                        .then(|| f32::from(style.font_oblique_angle_cdeg) / 100.0),
+                ),
+            }));
+        }
+        if style.font_stretch != FixedPercent::HUNDRED {
+            builder.push_default(StyleProperty::FontWidth(parley::FontWidth::from_ratio(
+                style.font_stretch.to_f32_ratio(),
+            )));
+        }
+        if style.font_variant_numeric != FontVariantNumericFlags::NORMAL {
+            let mut tags: Vec<&'static str> = Vec::new();
+            let f = style.font_variant_numeric;
+            if f.contains(FontVariantNumericFlags::ORDINAL) {
+                tags.push("\"ordn\"");
+            }
+            if f.contains(FontVariantNumericFlags::SLASHED_ZERO) {
+                tags.push("\"zero\"");
+            }
+            if f.contains(FontVariantNumericFlags::LINING_NUMS) {
+                tags.push("\"lnum\"");
+            }
+            if f.contains(FontVariantNumericFlags::OLDSTYLE_NUMS) {
+                tags.push("\"onum\"");
+            }
+            if f.contains(FontVariantNumericFlags::PROPORTIONAL_NUMS) {
+                tags.push("\"pnum\"");
+            }
+            if f.contains(FontVariantNumericFlags::TABULAR_NUMS) {
+                tags.push("\"tnum\"");
+            }
+            if f.contains(FontVariantNumericFlags::DIAGONAL_FRACTIONS) {
+                tags.push("\"frac\"");
+            }
+            if f.contains(FontVariantNumericFlags::STACKED_FRACTIONS) {
+                tags.push("\"afrc\"");
+            }
+            if !tags.is_empty() {
+                builder.push_default(StyleProperty::FontFeatures(parley::FontFeatures::Source(
+                    Cow::Owned(tags.join(", ")),
+                )));
+            }
+        }
         builder.push_default(parley::LineHeight::FontSizeRelative(style.line_height));
         builder.push_default(StyleProperty::LetterSpacing(
             style.letter_spacing.resolve(style.size),
@@ -743,6 +848,9 @@ impl TextShaper {
 
 /// 断行结果的容差：Parley 的 advance 是 `f32`，同一行可能在末位抖动。
 const WIDTH_EPSILON: f32 = 0.01;
+/// 合成斜体/倾斜倾角上限（度）：`±90°` 在 `f32` 下 `tan(90°)` 溢出为负值且斜切矩阵奇异，
+/// 在整形产出、包围盒外扩与字形绘制三处共享同一有限上界以保证一致且无奇异变换。
+pub(crate) const MAX_SYNTHETIC_OBLIQUE_DEG: f32 = 85.0;
 
 fn fits(layout: &Layout<()>, width: f32, max_lines: usize) -> bool {
     layout.len() <= max_lines && layout.width() <= width + WIDTH_EPSILON
@@ -757,6 +865,12 @@ pub(crate) fn runs(shaped: &ShapedText, origin: Point) -> Vec<TextRun> {
                 continue;
             };
             let run = glyph_run.run();
+            let raw_skew = run.synthesis().skew().unwrap_or(0.0);
+            let skew_degrees = if raw_skew.is_finite() {
+                raw_skew.clamp(-MAX_SYNTHETIC_OBLIQUE_DEG, MAX_SYNTHETIC_OBLIQUE_DEG)
+            } else {
+                0.0
+            };
             runs.push(TextRun::new(
                 run.font().clone(),
                 run.font_size(),
@@ -774,6 +888,8 @@ pub(crate) fn runs(shaped: &ShapedText, origin: Point) -> Vec<TextRun> {
                         advance: glyph.advance,
                     })
                     .collect(),
+                skew_degrees,
+                run.font_metrics().underline_size,
             ));
         }
     }

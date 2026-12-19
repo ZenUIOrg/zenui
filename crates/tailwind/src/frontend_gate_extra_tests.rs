@@ -397,12 +397,10 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
     );
 
     // 转义或注释拼写不能绕过 `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时合法转义标准属性放行。
-    for escaped_deferred in [
-        r"[--tw-border-\73tyle:dashed]",
-        r"[--tw-border-\000073tyle:dashed]",
-        r"[--tw-border-\style:dashed]",
-        "[--tw-border-style/**/:dashed]",
-        "[--tw-shadow/**/:0_0_#000]",
+    for (escaped_deferred, step) in [
+        (r"[--tw-bl\75r:blur(4px)]", "S05"),
+        ("[--tw-saturate/**/:saturate(50%)]", "S05"),
+        ("[--tw-backdrop-blur/**/:blur(4px)]", "S09"),
     ] {
         let err = ds
             .compile_checked(escaped_deferred, CapabilityMatrix::CURRENT)
@@ -410,15 +408,39 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
                 "escaped/commented `{escaped_deferred}` must not bypass --tw-* gate"
             ));
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step: "S03", .. }),
-            "`{escaped_deferred}` expected Deferred(S03), got {err:?}"
+            matches!(err.status, CapabilityStatus::Deferred { step: got, .. } if got == step),
+            "`{escaped_deferred}` expected Deferred({step}), got {err:?}"
         );
     }
-    assert!(
-        ds.compile_checked(r"[--tw-border-\73tyle:solid]", CapabilityMatrix::CURRENT)
-            .expect("valid S01 value on escaped --tw-border-style must pass")
-            .is_some()
-    );
+    for escaped_bad in [
+        r"[--tw-border-\73tyle:bogus]",
+        r"[--tw-border-\000073tyle:bogus]",
+        r"[--tw-border-\style:bogus]",
+        "[--tw-border-style/**/:bogus]",
+        "[--tw-shadow/**/:2px_red_4px]",
+    ] {
+        let err = ds
+            .compile_checked(escaped_bad, CapabilityMatrix::CURRENT)
+            .expect_err(&format!(
+                "escaped/commented `{escaped_bad}` must not bypass --tw-* gate"
+            ));
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{escaped_bad}` expected Unsupported, got {err:?}"
+        );
+    }
+    for escaped_ok in [
+        r"[--tw-border-\73tyle:solid]",
+        r"[--tw-border-\73tyle:dashed]",
+        "[--tw-shadow/**/:0_0_#000]",
+    ] {
+        assert!(
+            ds.compile_checked(escaped_ok, CapabilityMatrix::CURRENT)
+                .expect("valid S03 value on escaped --tw-* slot must pass")
+                .is_some(),
+            "`{escaped_ok}` must pass CURRENT in S03"
+        );
+    }
     assert!(
         ds.compile_checked(
             r"hover:[c\6fntainer-type:inline-size]",
@@ -758,11 +780,16 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             "`{rejected}` must be rejected when `before` is a breakpoint"
         );
     }
-    assert!(matches!(
+    assert!(
         ds.compile_checked("before:p-4", CapabilityMatrix::CURRENT)
+            .expect("before:p-4 should pass CURRENT in S03")
+            .is_some()
+    );
+    assert!(matches!(
+        ds.compile_checked("marker:p-4", CapabilityMatrix::CURRENT)
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
 
     // 8. `ResolvedVariantThresholds::collect_from` 长度失配时闭默认返回空快照（不依赖 debug_assert）。
@@ -942,13 +969,10 @@ fn breakpoint_override_registration_precedence_and_order_parity() {
         AstNode::Declaration { property, value: Some(v), .. }
             if property == "content" && v == "var(--tw-content)"
     )));
-    assert!(matches!(
-        mixed
-            .check_capability(CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(
+        mixed.check_capability(CapabilityMatrix::CURRENT).is_ok(),
+        "after(breakpoint):before:p-4 should pass CURRENT in S03"
+    );
 
     let mut hover_bp_ds = DesignSystem::with_theme_overrides(&[("--breakpoint-hover", "40rem")]);
     for ok_hover in ["hover:p-4", "not-hover:p-4", "not-not-hover:p-4"] {
@@ -1114,13 +1138,12 @@ fn theme_initial_and_wildcard_removal_parity() {
         AstNode::Declaration { property, value: Some(v), .. }
             if property == "content" && v == "var(--tw-content)"
     )));
-    assert!(matches!(
+    assert!(
         init_before
             .compile_checked("before:p-4", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+            .expect("before:p-4 should pass CURRENT in S03")
+            .is_some()
+    );
 
     // 2. 单键 `initial` 删除在 overrides / inline_overrides / with_theme 均生效；大小写精确区分。
     let mut removed = DesignSystem::with_theme_overrides(&[
@@ -1307,11 +1330,8 @@ fn legacy_single_colon_variants_and_paint_sizing_utilities_match_tailwind_4_3_5(
         .compile_checked("fill-[url(#g)_red]", CapabilityMatrix::CURRENT)
         .unwrap_err();
     assert!(
-        matches!(
-            paint_err.status,
-            CapabilityStatus::Deferred { step: "S03", .. }
-        ),
-        "expected S03 deferred for fill-[url(#g)_red], got {paint_err:?}"
+        matches!(paint_err.status, CapabilityStatus::Unsupported { .. }),
+        "expected Unsupported for fill-[url(#g)_red], got {paint_err:?}"
     );
 }
 

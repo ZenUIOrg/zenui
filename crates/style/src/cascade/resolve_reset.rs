@@ -13,7 +13,7 @@ use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::color_spaces::ExactColor;
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited, OverflowVal};
-use super::facts::{Environment, Facts, SystemColorPalette};
+use super::facts::{Environment, SystemColorPalette};
 use super::property::StandardProperty;
 use super::resolve::PropertyTrace;
 use super::types::{
@@ -77,21 +77,6 @@ pub(crate) fn effective_system_colors(
     } else {
         env.system_colors
     }
-}
-
-/// 判定当前节点是否处于未覆写默认黑的根节点 `color` 上下文（用于让 `:root { color-scheme: dark }` 取深色 `CanvasText`）。
-pub(crate) fn is_default_root_color_context(
-    facts: &Facts,
-    inherited: &Inherited,
-    parent_style: Option<&ComputedStyle>,
-) -> bool {
-    facts.is_root()
-        && !inherited.from_parent
-        && parent_style.is_none()
-        && inherited.color == super::types::ColorRgba::BLACK
-        && inherited.color_css.is_none()
-        && inherited.color_system.is_none()
-        && inherited.color_exact.is_none()
 }
 
 /// 从指定颜色信息重建全精度 [`EvaluatedColor`]（优先使用无损 `ExactColor`，其次系统色与非 sRGB 文本）。
@@ -197,13 +182,17 @@ pub(crate) fn reset_property_to_initial(
         P::Direction => style.props.direction = CascadeDirection::Ltr,
 
         // --- 布局 ---
-        P::Display => style.layout.display = init.layout.display,
+        P::Display => {
+            style.layout.display = init.layout.display;
+            style.display_webkit_box = false;
+        }
         P::Position => style.layout.position = init.layout.position,
         P::BoxSizing => style.layout.box_sizing = init.layout.box_sizing,
         P::Visibility => style.layout.visibility = init.layout.visibility,
         P::Isolation => style.layout.isolation = init.layout.isolation,
         P::ZIndex => style.layout.z_index = init.layout.z_index,
         P::Order => style.layout.order = init.layout.order,
+        P::WebkitBoxOrient => style.webkit_box_orient = init.webkit_box_orient,
         P::Float => style.layout.float = init.layout.float,
         P::Clear => style.layout.clear = init.layout.clear,
         P::Top => style.layout.insets.top = init.layout.insets.top,
@@ -325,8 +314,9 @@ pub(crate) fn reset_property_to_initial(
 
         // --- 文本与字体 ---
         P::Color => {
-            // CSS Color 4：`color` 初始值为 `CanvasText`，按当前元素使用态配色方案解析。
-            let init_color = system_colors.canvas_text;
+            // CSS Color 4：`color` 初始值为 `CanvasText`（未声明 `color-scheme` 时遵循宿主主题默认前景色）。
+            let init_color =
+                env.initial_text_color(style.props.color_scheme.as_deref(), system_colors);
             style.text.color = init_color;
             style.set_color_css(None);
             style.set_color_system(None);
@@ -339,7 +329,10 @@ pub(crate) fn reset_property_to_initial(
             style.text.font_weight = init.text.font_weight;
             style.set_font_weight_exact(None);
         }
-        P::FontStyle => style.text.font_style = init.text.font_style,
+        P::FontStyle => {
+            style.text.font_style = init.text.font_style;
+            style.set_font_oblique_angle_cdeg(0);
+        }
         P::FontStretch => style.text.font_stretch = init.text.font_stretch,
         P::FontVariantCaps => style.text.font_variant_caps = init.text.font_variant_caps,
         P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
@@ -387,17 +380,13 @@ pub(crate) fn reset_property_to_initial(
 
         // --- 绘制 ---
         P::BackgroundColor => style.paint.background_color = init.paint.background_color,
-        P::BackgroundImage => style.paint.background_image = None,
-        P::BackgroundSize => style.paint.background_size = None,
-        P::BackgroundPositionX => {
-            style.paint.background_position_x = init.paint.background_position_x
-        }
-        P::BackgroundPositionY => {
-            style.paint.background_position_y = init.paint.background_position_y
-        }
-        P::BackgroundRepeat => style.paint.background_repeat = init.paint.background_repeat,
-        P::BackgroundOrigin => style.paint.background_origin = init.paint.background_origin,
-        P::BackgroundClip => style.paint.background_clip = init.paint.background_clip,
+        P::BackgroundImage
+        | P::BackgroundSize
+        | P::BackgroundPositionX
+        | P::BackgroundPositionY
+        | P::BackgroundRepeat
+        | P::BackgroundOrigin
+        | P::BackgroundClip => super::computed_bg::reset_background_layer_prop(prop, style, &init),
         P::BackgroundAttachment => {
             style.paint.background_attachment = init.paint.background_attachment
         }
@@ -527,6 +516,11 @@ pub(crate) fn reset_property_to_initial(
         P::TransformOrigin => {
             if let Some(ref mut e) = style.effects {
                 Arc::make_mut(e).transform_origin = None;
+            }
+        }
+        P::TransformBox => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transform_box = Default::default();
             }
         }
         P::Translate => {
@@ -662,7 +656,10 @@ pub(crate) fn reset_property_to_initial(
         P::ScrollSnapAlign => style.props.scroll_snap_align = None,
         P::ListStyleType => style.props.list_style_type = None,
         P::ListStylePosition => style.props.list_style_position = init.props.list_style_position,
-        P::Content => style.props.content = None,
+        P::Content => {
+            style.props.content = None;
+            style.props.content_val = super::computed::ContentVal::Normal;
+        }
         P::ForcedColorAdjust => style.props.forced_color_adjust = init.props.forced_color_adjust,
         P::ColorScheme => style.props.color_scheme = None,
         P::ImageRendering => style.props.image_rendering = init.props.image_rendering,
@@ -797,7 +794,6 @@ pub(crate) fn reset_property_to_initial(
         | P::Perspective
         | P::PerspectiveOrigin
         | P::TransformStyle
-        | P::TransformBox
         | P::BackfaceVisibility
         | P::BackgroundPosition
         | P::MaskImage
@@ -821,7 +817,6 @@ pub(crate) fn reset_property_to_initial(
         | P::TextWrap
         | P::WhiteSpace
         | P::TextDecoration
-        | P::WebkitBoxOrient
         | P::Outline
         | P::Transition
         | P::TransitionBehavior
@@ -1014,17 +1009,21 @@ pub(crate) fn apply_forced_colors(
         ];
         for (prop, field) in border_slots {
             let is_current_color = current_color_props.contains(&prop);
-            match exact_colors.get(&prop).copied() {
-                Some(eval) if !is_current_color && (eval.is_system() || has_saved_sys(prop)) => {}
-                _ => {
-                    *field = final_fg_rgba;
-                    cleared_overrides.push(prop);
-                    sys_updates.push((prop, Some(fg_sys)));
-                    exact_colors.insert(prop, final_fg_eval);
-                    if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
-                        tr.value = final_fg_eval.to_css_string();
-                    }
-                }
+            if !is_current_color
+                && (exact_colors
+                    .get(&prop)
+                    .copied()
+                    .is_some_and(EvaluatedColor::is_system)
+                    || has_saved_sys(prop))
+            {
+                continue;
+            }
+            *field = final_fg_rgba;
+            cleared_overrides.push(prop);
+            sys_updates.push((prop, Some(fg_sys)));
+            exact_colors.insert(prop, final_fg_eval);
+            if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                tr.value = final_fg_eval.to_css_string();
             }
         }
     }
@@ -1064,6 +1063,11 @@ pub(crate) fn apply_forced_colors(
     }
     for prop in cleared_overrides {
         style.clear_text_override(prop);
+        // 保留直接 `currentColor`（含 `InitialCurrentColorMask` 与显式 `fill: currentColor`），
+        // 仅清除已被强制配色取代的复合表达式（如 `color-mix` / 相对颜色），避免渲染层或后代继承复原被压制的作者色。
+        if !style.is_direct_current_color(prop) {
+            style.clear_current_color_expr(prop);
+        }
     }
     for (prop, sys_opt) in sys_updates {
         if let Some(sys) = sys_opt {
@@ -1115,6 +1119,7 @@ pub(crate) fn apply_forced_colors(
         });
         if !has_url {
             style.paint.background_image = None;
+            style.paint.set_bg_layer(None, |b, v| b.images = v);
             style.clear_text_override(StandardProperty::BackgroundImage);
             style.clear_current_color_expr(StandardProperty::BackgroundImage);
             if record_trace && let Some(tr) = traces.get_mut("background-image") {
@@ -1267,6 +1272,7 @@ pub(crate) fn apply_content_normalization(
     if is_generated_pseudo {
         if style.props.content.is_none() {
             style.props.content = Some(Arc::from("none"));
+            style.props.content_val = super::computed::ContentVal::None;
             style.clear_text_override(StandardProperty::Content);
             if record_trace && let Some(tr) = traces.get_mut("content") {
                 tr.value = "none".to_owned();
@@ -1274,6 +1280,7 @@ pub(crate) fn apply_content_normalization(
         }
     } else if style.props.content.as_deref() == Some("none") {
         style.props.content = None;
+        style.props.content_val = super::computed::ContentVal::Normal;
         style.clear_text_override(StandardProperty::Content);
         if record_trace && let Some(tr) = traces.get_mut("content") {
             tr.value = "normal".to_owned();
@@ -1362,6 +1369,7 @@ fn apply_inherited_fields(
     style.text.font_weight = inherited.font_weight;
     style.set_font_weight_exact(inherited.font_weight_exact);
     style.text.font_style = inherited.font_style;
+    style.set_font_oblique_angle_cdeg(inherited.font_oblique_angle_cdeg);
     style.text.font_stretch = inherited.font_stretch;
     style.text.font_variant_caps = inherited.font_variant_caps;
     style.text.font_variant_numeric = inherited.font_variant_numeric;

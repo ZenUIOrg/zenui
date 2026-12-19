@@ -97,6 +97,7 @@ fn report(snapshot: &PresentationSnapshot, scene: &Scene, label: &str) {
         let kind = match decoration.kind() {
             DecorationKind::AccessKey => "access-key",
             DecorationKind::Underline => "underline",
+            DecorationKind::Overline => "overline",
             DecorationKind::Strikethrough => "strikethrough",
             DecorationKind::Caret => "caret",
             DecorationKind::Selection => "selection",

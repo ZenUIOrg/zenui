@@ -1368,21 +1368,26 @@ impl MathLengthId {
         table.nodes.iter().any(|existing| existing.as_ref() == node)
     }
 
-    /// 按给定的百分比参照基数（像素）求值该数学表达式（按 CSS Values 4 将非有限结果钳制至有限像素范围）。
-    pub fn resolve_px(self, percent_basis_px: f32) -> f32 {
+    /// 按给定的百分比参照基数（像素）以全 `f64` 精度求值该数学表达式（按 CSS Values 4 将非有限结果钳制至有限像素范围）。
+    pub fn resolve_px_f64(self, percent_basis_px: f64) -> f64 {
         let node = {
             let table = math_length_table();
             table.nodes.get(self.0 as usize).cloned()
         };
         node.map_or(0.0, |n| {
-            let raw = n.evaluate_px(f64::from(percent_basis_px));
+            let raw = n.evaluate_px(percent_basis_px);
             if raw.is_nan() {
                 0.0
             } else {
                 let max = f64::from(MAX_CSS_PX_VALUE);
-                raw.clamp(-max, max) as f32
+                raw.clamp(-max, max)
             }
         })
+    }
+
+    /// 按给定的百分比参照基数（像素）求值该数学表达式（按 CSS Values 4 将非有限结果钳制至有限像素范围）。
+    pub fn resolve_px(self, percent_basis_px: f32) -> f32 {
+        self.resolve_px_f64(f64::from(percent_basis_px)) as f32
     }
 
     pub(crate) fn clone_node(self) -> Option<DeferredMathNode> {

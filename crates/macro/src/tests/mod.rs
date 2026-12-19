@@ -493,11 +493,12 @@ fn text_layout_classes_lower_to_typed_declarations() {
 
 #[test]
 fn bad_line_clamps_report_their_diagnostic() {
-    // `line-clamp-0` 落入 Tailwind 4.3.5 路径，由 CapabilityMatrix::CURRENT 按 S03 延后明确报错；
+    // `line-clamp-0` 落入 Tailwind 4.3.5 路径，由 CapabilityMatrix::CURRENT 校验 `-webkit-line-clamp` 须为正整数；
     // 非数字后缀 `line-clamp-many` 报告未知 class token。
     let error = expand(quote! { <text class="line-clamp-0" /> }).unwrap_err();
     assert!(
-        error.to_string().contains("not supported in S01") && error.to_string().contains("S03"),
+        error.to_string().contains("not supported in S01")
+            && error.to_string().contains("positive integer"),
         "{error}"
     );
     let error = expand(quote! { <text class="line-clamp-many" /> }).unwrap_err();

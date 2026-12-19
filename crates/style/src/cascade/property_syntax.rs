@@ -257,6 +257,9 @@ pub(crate) fn is_s01_2d_transform_fn(v: &CssValue) -> bool {
         "scale" => (1..=2).contains(&args.len()) && args.iter().all(is_number_or_percentage),
         "scalex" | "scaley" => args.len() == 1 && is_number_or_percentage(&args[0]),
         "rotate" | "rotatez" => args.len() == 1 && is_transform_angle_arg(&args[0]),
+        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle_arg),
+        "skewx" | "skewy" => args.len() == 1 && is_transform_angle_arg(&args[0]),
+        "matrix" => args.len() == 6 && args.iter().all(is_finite_number),
         _ => false,
     }
 }
@@ -291,20 +294,8 @@ pub(crate) fn is_3d_transform_fn(v: &CssValue) -> bool {
     }
 }
 
-pub(crate) fn is_s03_2d_transform_fn(v: &CssValue) -> bool {
-    let CssValue::Function { name, args } = v else {
-        return false;
-    };
-    match name.to_ascii_lowercase().as_str() {
-        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle_arg),
-        "skewx" | "skewy" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "matrix" => args.len() == 6 && args.iter().all(is_finite_number),
-        _ => false,
-    }
-}
-
 pub(crate) fn is_any_2d_transform_fn(v: &CssValue) -> bool {
-    is_s01_2d_transform_fn(v) || is_s03_2d_transform_fn(v)
+    is_s01_2d_transform_fn(v)
 }
 
 pub(crate) fn is_any_transform_fn(v: &CssValue) -> bool {
@@ -952,21 +943,6 @@ fn check_parsed_syntax_initial_value(
                         CapabilityStatus::Unsupported {
                             reason: "3D transforms are outside ZenUI's 2D paint transform model",
                             suggestion: "use 2D `translate`, `scale`, or `rotate`",
-                        },
-                    ));
-                }
-                let matches_2d_transform = components.iter().any(|comp| {
-                    matches_transform_component_with(comp, &parsed_val, is_any_2d_transform_fn)
-                });
-                if matches_2d_transform
-                    && value_contains_transform_kind(&parsed_val, is_s03_2d_transform_fn)
-                {
-                    return Err(CapabilityError::new(
-                        format!("{target} (syntax: {syntax_desc}, initial-value: {raw_init})"),
-                        CapabilityStatus::Deferred {
-                            step: "S03",
-                            reason: "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                            suggestion: Some("use 2D `translate`, `scale`, or `rotate` in S01"),
                         },
                     ));
                 }

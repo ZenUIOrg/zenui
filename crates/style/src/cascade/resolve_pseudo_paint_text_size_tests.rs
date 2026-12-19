@@ -435,7 +435,7 @@ fn animation_range_scroll_text_overflow_string_text_indent_flags_and_stretch_mat
     assert!(matches!(
         CapabilityMatrix::CURRENT.check_inline_style_css("text-overflow: \"...\""),
         Err(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S03", .. },
+            status: CapabilityStatus::Deferred { step: "S08", .. },
             ..
         })
     ));
@@ -779,4 +779,181 @@ fn content_normalizes_per_element_and_pseudo_element_target_and_preserves_eq() {
         .unwrap();
         assert_eq!(pe_tr.computed_value("content"), "none");
     }
+}
+
+#[test]
+fn resolve_current_gates_content_targets_and_pseudo_inline_layers() {
+    use super::{Decl, InlineDecl, Parse, ParseInput, ResolveError};
+
+    let env_current = Environment::new();
+    let env_full = Environment::full_cascade();
+    let view_facts = Facts::standalone(NodeFacts::new("view").with_class("box"));
+    let root_cur = Inherited::root(&env_current);
+    let root_full = Inherited::root(&env_full);
+
+    // 1. `FULL_CASCADE` 编译的样式表在 `Environment::new()` (`CURRENT`) 下求值时，
+    //    非纯 `::before`/`::after` 规则上的 `content` 一律返回 `CapabilityError`。
+    for css in [
+        r#".box { content: "x"; }"#,
+        ".box { content: none; }",
+        ".box { content: var(--c); }",
+        r#".box::placeholder { content: "x"; }"#,
+        r#".box::selection { content: "x"; }"#,
+        r#".box::before, .other { content: "x"; }"#,
+        ".box { content: inherit; }",
+    ] {
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+        let layers = StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        };
+        let err = Resolve::resolve_layers(&layers, &view_facts, &root_cur, None, &env_current)
+            .expect_err(&format!("CURRENT resolve must reject `{css}`"));
+        assert!(
+            matches!(err, ResolveError::Capability(_)),
+            "expected Capability error for `{css}`, got {err:?}"
+        );
+    }
+
+    // 2. 纯 `::before`/`::after` 规则（含 `var()` 与 `@supports` 守卫）在 `CURRENT` 下正常通过并解析。
+    let allowed_sheet = CompiledSheet::parse_css(
+        r#"
+            .box { --c: "ok"; }
+            .box::before { content: "pre"; }
+            .box::after { content: var(--c); }
+            @supports (display: grid) {
+                .box::before, .box::after { color: rgb(1, 2, 3); }
+            }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let allowed_layers = StyleLayers {
+        utilities: &[&allowed_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let host_style =
+        Resolve::resolve_layers(&allowed_layers, &view_facts, &root_cur, None, &env_current)
+            .expect("host resolves cleanly under CURRENT");
+    let host_inherited = Inherited::from_parent(&host_style);
+    let before_tr = Resolve::resolve_layers_with_trace(
+        &allowed_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("box"))
+            .with_pseudo_element(Some(CascadePseudoElement::Before)),
+        &host_inherited,
+        Some(&host_style),
+        &env_current,
+    )
+    .expect("::before content resolves under CURRENT");
+    assert_eq!(before_tr.computed_value("content"), "\"pre\"");
+    let after_tr = Resolve::resolve_layers_with_trace(
+        &allowed_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("box"))
+            .with_pseudo_element(Some(CascadePseudoElement::After)),
+        &host_inherited,
+        Some(&host_style),
+        &env_current,
+    )
+    .expect("::after var() content resolves under CURRENT");
+    assert_eq!(after_tr.computed_value("content"), "\"ok\"");
+
+    // 3. `ParseInput::StyleText` 经 `FULL_CASCADE` 编译后在 `CURRENT` 下求值同样拒绝 `content`。
+    for style_text in [r#"content: "x""#, "content: none !important"] {
+        let sheet = Parse::run(
+            ParseInput::StyleText(style_text),
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .unwrap();
+        let layers = StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        };
+        let err = Resolve::resolve_layers(&layers, &view_facts, &root_cur, None, &env_current)
+            .expect_err(&format!(
+                "CURRENT resolve must reject StyleText `{style_text}`"
+            ));
+        assert!(
+            matches!(err, ResolveError::Capability(_)),
+            "expected Capability error for StyleText `{style_text}`, got {err:?}"
+        );
+    }
+
+    // 4. `layers.inline`（无论来自 `Decl::parse_inline` 还是 `InlineDecl::parse_css(..., FULL_CASCADE)`）
+    //    在普通元素与伪元素两条路径下均受 `CURRENT` 严格拦截。
+    let raw_decl = Decl::parse_inline(r#"content: "x""#).unwrap().remove(0);
+    let inline_from_decl = [InlineDecl::from_decl(raw_decl)];
+    let inline_full =
+        InlineDecl::parse_css(r#"content: "x""#, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let inline_backdrop =
+        InlineDecl::parse_css("backdrop-filter: blur(4px)", CapabilityMatrix::FULL_CASCADE)
+            .unwrap();
+    for inline_slice in [
+        &inline_from_decl[..],
+        &inline_full[..],
+        &inline_backdrop[..],
+    ] {
+        let layers = StyleLayers {
+            inline: inline_slice,
+            ..StyleLayers::EMPTY
+        };
+        assert!(matches!(
+            Resolve::resolve_layers(&layers, &view_facts, &root_cur, None, &env_current),
+            Err(ResolveError::Capability(_))
+        ));
+        let before_facts = Facts::standalone(NodeFacts::new("view").with_class("box"))
+            .with_pseudo_element(Some(CascadePseudoElement::Before));
+        assert!(matches!(
+            Resolve::resolve_layers(&layers, &before_facts, &root_cur, None, &env_current),
+            Err(ResolveError::Capability(_))
+        ));
+    }
+
+    // 5. 对照组：`FULL_CASCADE` 环境下普通元素 `content`、`StyleText` 与内联声明仍正常允许。
+    let plain_sheet =
+        CompiledSheet::parse_css(r#".box { content: "x"; }"#, CapabilityMatrix::FULL_CASCADE)
+            .unwrap();
+    assert!(
+        Resolve::resolve_layers(
+            &StyleLayers {
+                utilities: &[&plain_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &view_facts,
+            &root_full,
+            None,
+            &env_full,
+        )
+        .is_ok()
+    );
+    let style_text_sheet = Parse::run(
+        ParseInput::StyleText(r#"content: "x""#),
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    assert!(
+        Resolve::resolve_layers(
+            &StyleLayers {
+                utilities: &[&style_text_sheet],
+                ..StyleLayers::EMPTY
+            },
+            &view_facts,
+            &root_full,
+            None,
+            &env_full,
+        )
+        .is_ok()
+    );
+    assert!(
+        Resolve::resolve_layers(
+            &StyleLayers {
+                inline: &inline_full,
+                ..StyleLayers::EMPTY
+            },
+            &view_facts,
+            &root_full,
+            None,
+            &env_full,
+        )
+        .is_ok()
+    );
 }

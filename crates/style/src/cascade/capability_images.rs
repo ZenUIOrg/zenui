@@ -1,7 +1,8 @@
 //! S01 能力矩阵的 CSS Images 4 图像函数校验（`url()`、渐变、`image-set()` 与 `cross-fade()`）。
 //!
 //! 静态图像入口 [`is_image_value`] 服务 `@property <image>` 等编译期完整图像文法；
-//! 延后入口 [`is_deferred_bg_image_value`] 服务 `background` 简写的 S03 延后分流，
+//! 校验 CSS 背景渐变图像函数（`linear-gradient`/`radial-gradient`/`conic-gradient` 及其
+//! `repeating-*` 变体），拒绝 `url()`、`image-set()`、`cross-fade()` 等非桌面图像源。
 //! 在复用静态文法的基础上对含顶层 `var()` 的动态渐变使用精确位掩码 NFA 追踪跨 `var()`
 //! 前奏相位与色标状态，并在任意嵌套深度禁止 `image-set()` 嵌套自身。
 
@@ -1126,9 +1127,23 @@ fn is_deferred_bg_image_value_inner(v: &CssValue, in_image_set: bool) -> bool {
     }
 }
 
-/// 校验延后至 S03 的 `background` 图像函数：静态形式完全复用 [`is_image_value`]，
-/// 动态渐变、`image-set()`（含内嵌动态渐变或 `cross-fade()` 源且禁止任意深度嵌套自身）
-/// 与 `cross-fade()` 均经结构化校验后放行。
-pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
-    is_deferred_bg_image_value_inner(v, false)
+/// 校验 S03 生产档位允许的 CSS 渐变图像函数（`linear`/`radial`/`conic` 及其 `repeating-*` 变体，
+/// 含顶层 `var()` 展开场景），拒绝 `url()`、`image-set()` 与 `cross-fade()`。
+pub(super) fn is_supported_gradient_image_value(v: &CssValue) -> bool {
+    let CssValue::Function { name, .. } = v else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "linear-gradient"
+            | "repeating-linear-gradient"
+            | "radial-gradient"
+            | "repeating-radial-gradient"
+            | "conic-gradient"
+            | "repeating-conic-gradient"
+    ) {
+        return false;
+    }
+    is_gradient_image_value_with(v, false) || is_deferred_bg_image_value_inner(v, false)
 }

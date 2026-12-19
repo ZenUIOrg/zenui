@@ -4,8 +4,7 @@
 //! 本模块负责把 `zenui_css` 颜色 AST / 函数求值为全精度 [`EvaluatedColor`]。
 
 use zenui_css::value::{
-    CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
-    ListSeparator, Unit,
+    ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator, Unit,
 };
 
 use super::calc_eval::{CalcContext, EvalQty, eval_calc_expr, eval_css_qty};
@@ -15,6 +14,7 @@ use super::color_spaces::{
     sanitize_bounded, sanitize_nan, sanitize_non_neg, to_space_components,
 };
 use super::facts::SystemColorPalette;
+use super::resolve_current_color::parse_rel_math_ast;
 use super::types::{ColorRgba, ColorSchemePref};
 use super::value::CascadeSystemColor;
 
@@ -148,15 +148,13 @@ fn eval_color_function(
     let is_relative =
         matches!(flat.first(), Some(CssValue::Ident(s)) if s.eq_ignore_ascii_case("from"));
 
-    match name.to_ascii_lowercase().as_str() {
-        "rgb" | "rgba" if is_relative => eval_relative_rgb(&flat[1..], ctx),
-        "hsl" | "hsla" if is_relative => eval_relative_hsl(&flat[1..], ctx),
-        "hwb" if is_relative => eval_relative_hwb(&flat[1..], ctx),
-        "oklab" if is_relative => eval_relative_oklab(&flat[1..], ctx),
-        "oklch" if is_relative => eval_relative_oklch(&flat[1..], ctx),
-        "lab" if is_relative => eval_relative_lab(&flat[1..], ctx),
-        "lch" if is_relative => eval_relative_lch(&flat[1..], ctx),
-        "color" if is_relative => eval_relative_color_fn(&flat[1..], ctx),
+    let fn_lower = name.to_ascii_lowercase();
+    if is_relative && let Some((kind, ch_start)) = parse_relative_color_kind(&fn_lower, &flat[1..])
+    {
+        return eval_relative_color(kind, &flat[1..], ch_start, ctx);
+    }
+
+    match fn_lower.as_str() {
         "oklab" => {
             let (ch, alpha_val) = split_slash_alpha(&flat)?;
             if ch.len() != 3 {
@@ -297,6 +295,190 @@ fn eval_light_dark(args: &[CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedCol
     })
 }
 
+/// 相对色原点通道槽位（含 `alpha`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RelChannelSlot {
+    C0,
+    C1,
+    C2,
+    Alpha,
+}
+
+/// 相对色目标函数与色彩空间分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RelativeColorKind {
+    Rgb,
+    Hsl,
+    Hwb,
+    Oklab,
+    Oklch,
+    Lab,
+    Lch,
+    ColorFn(ColorSpace),
+}
+
+/// 相对色各通道的原点空间、通道名、百分比参考值与角度标记。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RelSpaceSpec {
+    pub(crate) origin_space: ColorSpace,
+    pub(crate) names: [&'static str; 3],
+    pub(crate) pct_refs: [f64; 3],
+    pub(crate) as_angle: [bool; 3],
+    pub(crate) scale_origin_255: bool,
+}
+
+pub(crate) fn rel_space_spec(kind: RelativeColorKind) -> RelSpaceSpec {
+    match kind {
+        RelativeColorKind::Rgb => RelSpaceSpec {
+            origin_space: ColorSpace::Srgb,
+            names: ["r", "g", "b"],
+            pct_refs: [255.0, 255.0, 255.0],
+            as_angle: [false, false, false],
+            scale_origin_255: true,
+        },
+        RelativeColorKind::Hsl => RelSpaceSpec {
+            origin_space: ColorSpace::Hsl,
+            names: ["h", "s", "l"],
+            pct_refs: [360.0, 100.0, 100.0],
+            as_angle: [true, false, false],
+            scale_origin_255: false,
+        },
+        RelativeColorKind::Hwb => RelSpaceSpec {
+            origin_space: ColorSpace::Hwb,
+            names: ["h", "w", "b"],
+            pct_refs: [360.0, 100.0, 100.0],
+            as_angle: [true, false, false],
+            scale_origin_255: false,
+        },
+        RelativeColorKind::Oklab => RelSpaceSpec {
+            origin_space: ColorSpace::Oklab,
+            names: ["l", "a", "b"],
+            pct_refs: [1.0, 0.4, 0.4],
+            as_angle: [false, false, false],
+            scale_origin_255: false,
+        },
+        RelativeColorKind::Oklch => RelSpaceSpec {
+            origin_space: ColorSpace::Oklch,
+            names: ["l", "c", "h"],
+            pct_refs: [1.0, 0.4, 360.0],
+            as_angle: [false, false, true],
+            scale_origin_255: false,
+        },
+        RelativeColorKind::Lab => RelSpaceSpec {
+            origin_space: ColorSpace::Lab,
+            names: ["l", "a", "b"],
+            pct_refs: [100.0, 125.0, 125.0],
+            as_angle: [false, false, false],
+            scale_origin_255: false,
+        },
+        RelativeColorKind::Lch => RelSpaceSpec {
+            origin_space: ColorSpace::Lch,
+            names: ["l", "c", "h"],
+            pct_refs: [100.0, 150.0, 360.0],
+            as_angle: [false, false, true],
+            scale_origin_255: false,
+        },
+        RelativeColorKind::ColorFn(space) => {
+            let names = match space {
+                ColorSpace::Xyz | ColorSpace::XyzD50 | ColorSpace::XyzD65 => ["x", "y", "z"],
+                _ => ["r", "g", "b"],
+            };
+            RelSpaceSpec {
+                origin_space: space,
+                names,
+                pct_refs: [1.0, 1.0, 1.0],
+                as_angle: [false, false, false],
+                scale_origin_255: false,
+            }
+        }
+    }
+}
+
+/// 解析相对色函数名与 `from <origin> [<space>]` 参数，返回目标分类及通道实参起始偏移。
+pub(crate) fn parse_relative_color_kind(
+    fn_lower: &str,
+    rest: &[&CssValue],
+) -> Option<(RelativeColorKind, usize)> {
+    match fn_lower {
+        "rgb" | "rgba" if rest.len() >= 4 => Some((RelativeColorKind::Rgb, 1)),
+        "hsl" | "hsla" if rest.len() >= 4 => Some((RelativeColorKind::Hsl, 1)),
+        "hwb" if rest.len() >= 4 => Some((RelativeColorKind::Hwb, 1)),
+        "oklab" if rest.len() >= 4 => Some((RelativeColorKind::Oklab, 1)),
+        "oklch" if rest.len() >= 4 => Some((RelativeColorKind::Oklch, 1)),
+        "lab" if rest.len() >= 4 => Some((RelativeColorKind::Lab, 1)),
+        "lch" if rest.len() >= 4 => Some((RelativeColorKind::Lch, 1)),
+        "color" if rest.len() >= 5 => {
+            let CssValue::Ident(space_name) = rest[1] else {
+                return None;
+            };
+            Some((
+                RelativeColorKind::ColorFn(parse_color_fn_space(space_name)?),
+                2,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// 将原点颜色提取为相对色通道绑定值与 alpha（统一处理 `rgb()` 的 `0..255` 尺度）。
+pub(crate) fn extract_rel_origin_bindings(
+    kind: RelativeColorKind,
+    origin: EvaluatedColor,
+) -> ([Option<f64>; 3], Option<f64>) {
+    let spec = rel_space_spec(kind);
+    let (comps, oalpha) = to_space_components(origin, spec.origin_space);
+    let vals = if spec.scale_origin_255 {
+        [
+            comps[0].map(|v| v * 255.0),
+            comps[1].map(|v| v * 255.0),
+            comps[2].map(|v| v * 255.0),
+        ]
+    } else {
+        comps
+    };
+    (vals, oalpha)
+}
+
+/// 查找相对色通道标识符对应的槽位（支持 `alpha` 与目标空间三通道名）。
+pub(crate) fn lookup_rel_channel_slot(ident: &str, names: [&str; 3]) -> Option<RelChannelSlot> {
+    if ident.eq_ignore_ascii_case("alpha") {
+        return Some(RelChannelSlot::Alpha);
+    }
+    if ident.eq_ignore_ascii_case(names[0]) {
+        return Some(RelChannelSlot::C0);
+    }
+    if ident.eq_ignore_ascii_case(names[1]) {
+        return Some(RelChannelSlot::C1);
+    }
+    if ident.eq_ignore_ascii_case(names[2]) {
+        return Some(RelChannelSlot::C2);
+    }
+    None
+}
+
+/// 求值不含通道关键字的相对色静态通道表达式（供级联与预编译共享）。
+pub(crate) fn eval_rel_channel_static(
+    val: &CssValue,
+    pct_ref: f64,
+    as_angle: bool,
+    ctx: &ColorEvalCtx,
+) -> Option<Option<f64>> {
+    if let CssValue::Calc(expr) = val {
+        let qty = eval_calc_expr(expr, &ctx.calc)?;
+        return match qty {
+            EvalQty::Number(n) => Some(Some(n)),
+            EvalQty::Percent(p) if !as_angle => Some(Some(p * pct_ref / 100.0)),
+            EvalQty::Deg(d) if as_angle => Some(Some(d)),
+            _ => None,
+        };
+    }
+    if as_angle {
+        eval_angle_deg(val, ctx)
+    } else {
+        eval_percent_or_number(val, pct_ref, ctx)
+    }
+}
+
 /// 相对色通道环境（用于解析通道标识符与 `calc(h + 120)` 等含通道变量的算式）。
 struct RelBindings<'a> {
     names: [&'a str; 3],
@@ -306,15 +488,13 @@ struct RelBindings<'a> {
 
 impl RelBindings<'_> {
     fn lookup_ident(&self, ident: &str) -> Option<Option<f64>> {
-        if ident.eq_ignore_ascii_case("alpha") {
-            return Some(self.alpha);
-        }
-        for (i, n) in self.names.iter().enumerate() {
-            if ident.eq_ignore_ascii_case(n) {
-                return Some(self.vals[i]);
-            }
-        }
-        None
+        let slot = lookup_rel_channel_slot(ident, self.names)?;
+        Some(match slot {
+            RelChannelSlot::C0 => self.vals[0],
+            RelChannelSlot::C1 => self.vals[1],
+            RelChannelSlot::C2 => self.vals[2],
+            RelChannelSlot::Alpha => self.alpha,
+        })
     }
 
     fn eval_channel(
@@ -333,24 +513,11 @@ impl RelBindings<'_> {
         if let CssValue::Function { name, args } = val
             && is_css_math_fn(name)
         {
-            return self
-                .eval_math_with_bindings(name, args, pct_ref, as_angle, ctx)
+            return parse_rel_math_ast(name, args, self.names, 0)?
+                .eval_with_bindings(self.vals, self.alpha, pct_ref, as_angle, &ctx.calc)
                 .map(Some);
         }
-        if let CssValue::Calc(expr) = val {
-            let qty = eval_calc_expr(expr, &ctx.calc)?;
-            return match qty {
-                EvalQty::Number(n) => Some(Some(n)),
-                EvalQty::Percent(p) if !as_angle => Some(Some(p * pct_ref / 100.0)),
-                EvalQty::Deg(d) if as_angle => Some(Some(d)),
-                _ => None,
-            };
-        }
-        if as_angle {
-            eval_angle_deg(val, ctx)
-        } else {
-            eval_percent_or_number(val, pct_ref, ctx)
-        }
+        eval_rel_channel_static(val, pct_ref, as_angle, ctx)
     }
 
     fn eval_alpha(&self, alpha_val: Option<&CssValue>, ctx: &ColorEvalCtx) -> Option<Option<f64>> {
@@ -368,113 +535,9 @@ impl RelBindings<'_> {
         self.eval_channel(v, 1.0, false, ctx)
             .map(|o| o.map(|a| sanitize_bounded(a, 0.0, 1.0)))
     }
-
-    /// 针对相对色中的 `calc(...)`/`min(...)`/`max(...)`/`clamp(...)` 等数学函数，
-    /// 将通道标识符替换为原点颜色数值后再交由 `eval_calc_expr` 严格求值。
-    fn eval_math_with_bindings(
-        &self,
-        fn_name: &str,
-        args: &[CssValue],
-        pct_ref: f64,
-        as_angle: bool,
-        ctx: &ColorEvalCtx,
-    ) -> Option<f64> {
-        let mut src = format!("{}(", fn_name.to_ascii_lowercase());
-        for (i, arg) in args.iter().enumerate() {
-            if i > 0 {
-                src.push_str(", ");
-            }
-            self.serialize_value_with_bindings(arg, &mut src)?;
-        }
-        src.push(')');
-        let v = zenui_css::value::parse_value(&src).ok()?;
-        match &v {
-            CssValue::Calc(expr) => match eval_calc_expr(expr, &ctx.calc)? {
-                EvalQty::Number(n) => Some(n),
-                EvalQty::Percent(p) if !as_angle => Some(p * pct_ref / 100.0),
-                EvalQty::Deg(d) if as_angle => Some(d),
-                _ => None,
-            },
-            CssValue::Number(n) => Some(*n),
-            CssValue::Percentage(p) if !as_angle => Some(*p * pct_ref / 100.0),
-            _ => None,
-        }
-    }
-
-    fn serialize_value_with_bindings(&self, v: &CssValue, out: &mut String) -> Option<()> {
-        match v {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => {
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(' ');
-                    }
-                    self.serialize_value_with_bindings(item, out)?;
-                }
-            }
-            CssValue::List {
-                separator: ListSeparator::Comma,
-                items,
-            } => {
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    self.serialize_value_with_bindings(item, out)?;
-                }
-            }
-            CssValue::Ident(ident) => {
-                if let Some(bound) = self.lookup_ident(ident) {
-                    let val = bound.unwrap_or(0.0);
-                    if val.is_nan() {
-                        out.push_str("NaN");
-                    } else if val.is_infinite() {
-                        out.push_str(if val.is_sign_negative() {
-                            "-infinity"
-                        } else {
-                            "infinity"
-                        });
-                    } else {
-                        out.push_str(&format!("{val}"));
-                    }
-                } else {
-                    out.push_str(ident);
-                }
-            }
-            CssValue::Number(n) => out.push_str(&format!("{n}")),
-            CssValue::Percentage(p) => out.push_str(&format!("{p}%")),
-            CssValue::Dimension { value, unit } => {
-                out.push_str(&format!("{value}{}", unit_css_suffix(unit)));
-            }
-            CssValue::Delim(ch) => out.push(*ch),
-            CssValue::ParenBlock(inner) => {
-                out.push('(');
-                self.serialize_value_with_bindings(inner, out)?;
-                out.push(')');
-            }
-            CssValue::Function { name, args } => {
-                out.push_str(&name.to_ascii_lowercase());
-                out.push('(');
-                for (i, arg) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    self.serialize_value_with_bindings(arg, out)?;
-                }
-                out.push(')');
-            }
-            CssValue::Calc(expr) => {
-                out.push_str(&format_calc_inline(expr));
-            }
-            _ => return None,
-        }
-        Some(())
-    }
 }
 
-fn is_css_math_fn(name: &str) -> bool {
+pub(crate) fn is_css_math_fn(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "calc"
@@ -501,411 +564,142 @@ fn is_css_math_fn(name: &str) -> bool {
     )
 }
 
-fn unit_css_suffix(unit: &Unit) -> &str {
-    match unit {
-        Unit::Px => "px",
-        Unit::Pt => "pt",
-        Unit::Rem => "rem",
-        Unit::Em => "em",
-        Unit::Vw => "vw",
-        Unit::Vh => "vh",
-        Unit::Dvw => "dvw",
-        Unit::Dvh => "dvh",
-        Unit::Svw => "svw",
-        Unit::Svh => "svh",
-        Unit::Lvw => "lvw",
-        Unit::Lvh => "lvh",
-        Unit::Ch => "ch",
-        Unit::Ex => "ex",
-        Unit::Cap => "cap",
-        Unit::Ic => "ic",
-        Unit::Lh => "lh",
-        Unit::Rlh => "rlh",
-        Unit::Cqw => "cqw",
-        Unit::Cqh => "cqh",
-        Unit::Cqi => "cqi",
-        Unit::Cqb => "cqb",
-        Unit::Cqmin => "cqmin",
-        Unit::Cqmax => "cqmax",
-        Unit::Fr => "fr",
-        Unit::Deg => "deg",
-        Unit::Rad => "rad",
-        Unit::Grad => "grad",
-        Unit::Turn => "turn",
-        Unit::Ms => "ms",
-        Unit::S => "s",
-        Unit::Other(s) => s.as_str(),
-    }
-}
-
-fn format_calc_f64(n: f64) -> String {
-    if n.is_nan() {
-        "NaN".to_owned()
-    } else if n.is_infinite() {
-        if n.is_sign_positive() {
-            "infinity".to_owned()
-        } else {
-            "-infinity".to_owned()
-        }
-    } else {
-        format!("{n}")
-    }
-}
-
-fn format_calc_inline(expr: &CalcExpr) -> String {
-    match expr {
-        CalcExpr::Number(n) => format_calc_f64(*n),
-        CalcExpr::Const(c) => format_calc_f64(c.value()),
-        CalcExpr::Percentage(p) => {
-            if p.is_finite() {
-                format!("{p}%")
-            } else {
-                format!("({} * 1%)", format_calc_f64(*p))
+/// 将已求值的相对色三通道与 alpha 组装为目标 [`EvaluatedColor`]（级联与预编译共用单一真相源）。
+pub(crate) fn finish_relative_color(
+    kind: RelativeColorKind,
+    raw: [Option<f64>; 3],
+    alpha: Option<f64>,
+) -> EvaluatedColor {
+    match kind {
+        // CSS Color 5: 相对 `rgb()` 允许超 sRGB 色域浮点通道，不钳制到 `[0, 1]`（仅将 `NaN` 归一为 `0`）。
+        RelativeColorKind::Rgb => EvaluatedColor::Color {
+            space: EvalColorSpace::Srgb,
+            channels: [
+                raw[0].map(|v| sanitize_nan(v) / 255.0),
+                raw[1].map(|v| sanitize_nan(v) / 255.0),
+                raw[2].map(|v| sanitize_nan(v) / 255.0),
+            ],
+            alpha,
+        },
+        // CSS Color 5: 相对 `hsl()` 保留超 sRGB 宽色域通道（不钳制 `s`/`l` 到 `[0, 100]`，仅将 `NaN` 归一为 `0`）。
+        RelativeColorKind::Hsl => {
+            let h = raw[0].map(normalize_hue);
+            let s = raw[1].map(sanitize_nan);
+            let l = raw[2].map(sanitize_nan);
+            if h.is_none() || s.is_none() || l.is_none() || alpha.is_none() {
+                return EvaluatedColor::Color {
+                    space: EvalColorSpace::Hsl,
+                    channels: [h, s, l],
+                    alpha,
+                };
+            }
+            let (r, g, b) = hsl_to_srgb(
+                h.unwrap_or(0.0),
+                s.unwrap_or(0.0) / 100.0,
+                l.unwrap_or(0.0) / 100.0,
+            );
+            EvaluatedColor::Color {
+                space: EvalColorSpace::Srgb,
+                channels: [Some(r), Some(g), Some(b)],
+                alpha,
             }
         }
-        CalcExpr::Dimension { value, unit } => {
-            let suffix = unit_css_suffix(unit);
-            if value.is_finite() {
-                format!("{value}{suffix}")
-            } else {
-                format!("({} * 1{suffix})", format_calc_f64(*value))
+        // CSS Color 5: 相对 `hwb()` 保留超 sRGB 宽色域通道（不钳制 `w`/`b` 到 `[0, 100]`，仅将 `NaN` 归一为 `0`）。
+        RelativeColorKind::Hwb => {
+            let h = raw[0].map(normalize_hue);
+            let w = raw[1].map(sanitize_nan);
+            let bk = raw[2].map(sanitize_nan);
+            if h.is_none() || w.is_none() || bk.is_none() || alpha.is_none() {
+                return EvaluatedColor::Color {
+                    space: EvalColorSpace::Hwb,
+                    channels: [h, w, bk],
+                    alpha,
+                };
+            }
+            let (r, g, b) = hwb_to_srgb(
+                h.unwrap_or(0.0),
+                w.unwrap_or(0.0) / 100.0,
+                bk.unwrap_or(0.0) / 100.0,
+            );
+            EvaluatedColor::Color {
+                space: EvalColorSpace::Srgb,
+                channels: [Some(r), Some(g), Some(b)],
+                alpha,
             }
         }
-        CalcExpr::Neg(inner) => format!("(-1 * ({}))", format_calc_inline(inner)),
-        CalcExpr::Add(a, b) => format!("({} + {})", format_calc_inline(a), format_calc_inline(b)),
-        CalcExpr::Sub(a, b) => format!("({} - {})", format_calc_inline(a), format_calc_inline(b)),
-        CalcExpr::Mul(a, b) => format!("({} * {})", format_calc_inline(a), format_calc_inline(b)),
-        CalcExpr::Div(a, b) => format!("({} / {})", format_calc_inline(a), format_calc_inline(b)),
-        CalcExpr::Min(items) => format!(
-            "min({})",
-            items
-                .iter()
-                .map(format_calc_inline)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        CalcExpr::Max(items) => format!(
-            "max({})",
-            items
-                .iter()
-                .map(format_calc_inline)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        CalcExpr::Clamp(a, b, c) => format!(
-            "clamp({}, {}, {})",
-            format_calc_inline(a),
-            format_calc_inline(b),
-            format_calc_inline(c)
-        ),
-        CalcExpr::MathFn { name, args } => {
-            let parts: Vec<String> = args
-                .iter()
-                .map(|a| match a {
-                    CalcMathArg::Expr(e) => format_calc_inline(e),
-                    CalcMathArg::Keyword(k) => k.clone(),
-                })
-                .collect();
-            format!("{name}({})", parts.join(", "))
-        }
-        CalcExpr::SizeKeyword => "size".to_owned(),
-        CalcExpr::Var { .. } => String::new(),
-    }
-}
-
-fn eval_relative_rgb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 4 {
-        return None;
-    }
-    let origin = eval_css_color(rest[0], ctx)?;
-    let (comps, oalpha) = to_space_components(origin, ColorSpace::Srgb);
-    let bindings = RelBindings {
-        names: ["r", "g", "b"],
-        vals: [
-            comps[0].map(|v| v * 255.0),
-            comps[1].map(|v| v * 255.0),
-            comps[2].map(|v| v * 255.0),
-        ],
-        alpha: oalpha,
-    };
-    let (ch, alpha_val) = split_slash_alpha(&rest[1..])?;
-    if ch.len() != 3 {
-        return None;
-    }
-    // CSS Color 5: 相对 `rgb()` 允许超 sRGB 色域浮点通道，不钳制到 `[0, 1]`（仅将 `NaN` 归一为 `0`）。
-    let r = bindings
-        .eval_channel(ch[0], 255.0, false, ctx)?
-        .map(|v| sanitize_nan(v) / 255.0);
-    let g = bindings
-        .eval_channel(ch[1], 255.0, false, ctx)?
-        .map(|v| sanitize_nan(v) / 255.0);
-    let b = bindings
-        .eval_channel(ch[2], 255.0, false, ctx)?
-        .map(|v| sanitize_nan(v) / 255.0);
-    let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::Srgb,
-        channels: [r, g, b],
-        alpha,
-    })
-}
-
-fn eval_relative_hsl(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 4 {
-        return None;
-    }
-    let origin = eval_css_color(rest[0], ctx)?;
-    let (comps, oalpha) = to_space_components(origin, ColorSpace::Hsl);
-    let bindings = RelBindings {
-        names: ["h", "s", "l"],
-        vals: comps,
-        alpha: oalpha,
-    };
-    let (ch, alpha_val) = split_slash_alpha(&rest[1..])?;
-    if ch.len() != 3 {
-        return None;
-    }
-    // CSS Color 5: 相对 `hsl()` 保留超 sRGB 宽色域通道（不钳制 `s`/`l` 到 `[0, 100]`，仅将 `NaN` 归一为 `0`）。
-    let h = bindings
-        .eval_channel(ch[0], 360.0, true, ctx)?
-        .map(normalize_hue);
-    let s = bindings
-        .eval_channel(ch[1], 100.0, false, ctx)?
-        .map(sanitize_nan);
-    let l = bindings
-        .eval_channel(ch[2], 100.0, false, ctx)?
-        .map(sanitize_nan);
-    let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    if h.is_none() || s.is_none() || l.is_none() || alpha.is_none() {
-        return Some(EvaluatedColor::Color {
-            space: EvalColorSpace::Hsl,
-            channels: [h, s, l],
+        RelativeColorKind::Oklab => EvaluatedColor::Color {
+            space: EvalColorSpace::Oklab,
+            channels: [
+                raw[0].map(|v| sanitize_bounded(v, 0.0, 1.0)),
+                raw[1].map(sanitize_nan),
+                raw[2].map(sanitize_nan),
+            ],
             alpha,
-        });
-    }
-    let (r, g, b) = hsl_to_srgb(
-        h.unwrap_or(0.0),
-        s.unwrap_or(0.0) / 100.0,
-        l.unwrap_or(0.0) / 100.0,
-    );
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::Srgb,
-        channels: [Some(r), Some(g), Some(b)],
-        alpha,
-    })
-}
-
-fn eval_relative_hwb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 4 {
-        return None;
-    }
-    let origin = eval_css_color(rest[0], ctx)?;
-    let (comps, oalpha) = to_space_components(origin, ColorSpace::Hwb);
-    let bindings = RelBindings {
-        names: ["h", "w", "b"],
-        vals: comps,
-        alpha: oalpha,
-    };
-    let (ch, alpha_val) = split_slash_alpha(&rest[1..])?;
-    if ch.len() != 3 {
-        return None;
-    }
-    // CSS Color 5: 相对 `hwb()` 保留超 sRGB 宽色域通道（不钳制 `w`/`b` 到 `[0, 100]`，仅将 `NaN` 归一为 `0`）。
-    let h = bindings
-        .eval_channel(ch[0], 360.0, true, ctx)?
-        .map(normalize_hue);
-    let w = bindings
-        .eval_channel(ch[1], 100.0, false, ctx)?
-        .map(sanitize_nan);
-    let bk = bindings
-        .eval_channel(ch[2], 100.0, false, ctx)?
-        .map(sanitize_nan);
-    let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    if h.is_none() || w.is_none() || bk.is_none() || alpha.is_none() {
-        return Some(EvaluatedColor::Color {
-            space: EvalColorSpace::Hwb,
-            channels: [h, w, bk],
+        },
+        RelativeColorKind::Oklch => EvaluatedColor::Color {
+            space: EvalColorSpace::Oklch,
+            channels: [
+                raw[0].map(|v| sanitize_bounded(v, 0.0, 1.0)),
+                raw[1].map(sanitize_non_neg),
+                raw[2].map(normalize_hue),
+            ],
             alpha,
-        });
+        },
+        RelativeColorKind::Lab => EvaluatedColor::Color {
+            space: EvalColorSpace::Lab,
+            channels: [
+                raw[0].map(|v| sanitize_bounded(v, 0.0, 100.0)),
+                raw[1].map(sanitize_nan),
+                raw[2].map(sanitize_nan),
+            ],
+            alpha,
+        },
+        RelativeColorKind::Lch => EvaluatedColor::Color {
+            space: EvalColorSpace::Lch,
+            channels: [
+                raw[0].map(|v| sanitize_bounded(v, 0.0, 100.0)),
+                raw[1].map(sanitize_non_neg),
+                raw[2].map(normalize_hue),
+            ],
+            alpha,
+        },
+        RelativeColorKind::ColorFn(space) => EvaluatedColor::Color {
+            space: EvalColorSpace::from_css_space(space),
+            channels: [
+                raw[0].map(sanitize_nan),
+                raw[1].map(sanitize_nan),
+                raw[2].map(sanitize_nan),
+            ],
+            alpha,
+        },
     }
-    let (r, g, b) = hwb_to_srgb(
-        h.unwrap_or(0.0),
-        w.unwrap_or(0.0) / 100.0,
-        bk.unwrap_or(0.0) / 100.0,
-    );
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::Srgb,
-        channels: [Some(r), Some(g), Some(b)],
-        alpha,
-    })
 }
 
-fn eval_relative_oklab(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 4 {
-        return None;
-    }
+fn eval_relative_color(
+    kind: RelativeColorKind,
+    rest: &[&CssValue],
+    ch_start: usize,
+    ctx: &ColorEvalCtx,
+) -> Option<EvaluatedColor> {
     let origin = eval_css_color(rest[0], ctx)?;
-    let (comps, oalpha) = to_space_components(origin, ColorSpace::Oklab);
+    let spec = rel_space_spec(kind);
+    let (vals, oalpha) = extract_rel_origin_bindings(kind, origin);
     let bindings = RelBindings {
-        names: ["l", "a", "b"],
-        vals: comps,
+        names: spec.names,
+        vals,
         alpha: oalpha,
     };
-    let (ch, alpha_val) = split_slash_alpha(&rest[1..])?;
+    let (ch, alpha_val) = split_slash_alpha(&rest[ch_start..])?;
     if ch.len() != 3 {
         return None;
     }
-    let l = bindings
-        .eval_channel(ch[0], 1.0, false, ctx)?
-        .map(|v| sanitize_bounded(v, 0.0, 1.0));
-    let a = bindings
-        .eval_channel(ch[1], 0.4, false, ctx)?
-        .map(sanitize_nan);
-    let b = bindings
-        .eval_channel(ch[2], 0.4, false, ctx)?
-        .map(sanitize_nan);
+    let raw = [
+        bindings.eval_channel(ch[0], spec.pct_refs[0], spec.as_angle[0], ctx)?,
+        bindings.eval_channel(ch[1], spec.pct_refs[1], spec.as_angle[1], ctx)?,
+        bindings.eval_channel(ch[2], spec.pct_refs[2], spec.as_angle[2], ctx)?,
+    ];
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::Oklab,
-        channels: [l, a, b],
-        alpha,
-    })
-}
-
-fn eval_relative_oklch(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 4 {
-        return None;
-    }
-    let origin = eval_css_color(rest[0], ctx)?;
-    let (comps, oalpha) = to_space_components(origin, ColorSpace::Oklch);
-    let bindings = RelBindings {
-        names: ["l", "c", "h"],
-        vals: comps,
-        alpha: oalpha,
-    };
-    let (ch, alpha_val) = split_slash_alpha(&rest[1..])?;
-    if ch.len() != 3 {
-        return None;
-    }
-    let l = bindings
-        .eval_channel(ch[0], 1.0, false, ctx)?
-        .map(|v| sanitize_bounded(v, 0.0, 1.0));
-    let c = bindings
-        .eval_channel(ch[1], 0.4, false, ctx)?
-        .map(sanitize_non_neg);
-    let h = bindings
-        .eval_channel(ch[2], 360.0, true, ctx)?
-        .map(normalize_hue);
-    let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::Oklch,
-        channels: [l, c, h],
-        alpha,
-    })
-}
-
-fn eval_relative_lab(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 4 {
-        return None;
-    }
-    let origin = eval_css_color(rest[0], ctx)?;
-    let (comps, oalpha) = to_space_components(origin, ColorSpace::Lab);
-    let bindings = RelBindings {
-        names: ["l", "a", "b"],
-        vals: comps,
-        alpha: oalpha,
-    };
-    let (ch, alpha_val) = split_slash_alpha(&rest[1..])?;
-    if ch.len() != 3 {
-        return None;
-    }
-    let l = bindings
-        .eval_channel(ch[0], 100.0, false, ctx)?
-        .map(|v| sanitize_bounded(v, 0.0, 100.0));
-    let a = bindings
-        .eval_channel(ch[1], 125.0, false, ctx)?
-        .map(sanitize_nan);
-    let b = bindings
-        .eval_channel(ch[2], 125.0, false, ctx)?
-        .map(sanitize_nan);
-    let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::Lab,
-        channels: [l, a, b],
-        alpha,
-    })
-}
-
-fn eval_relative_lch(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 4 {
-        return None;
-    }
-    let origin = eval_css_color(rest[0], ctx)?;
-    let (comps, oalpha) = to_space_components(origin, ColorSpace::Lch);
-    let bindings = RelBindings {
-        names: ["l", "c", "h"],
-        vals: comps,
-        alpha: oalpha,
-    };
-    let (ch, alpha_val) = split_slash_alpha(&rest[1..])?;
-    if ch.len() != 3 {
-        return None;
-    }
-    let l = bindings
-        .eval_channel(ch[0], 100.0, false, ctx)?
-        .map(|v| sanitize_bounded(v, 0.0, 100.0));
-    let c = bindings
-        .eval_channel(ch[1], 150.0, false, ctx)?
-        .map(sanitize_non_neg);
-    let h = bindings
-        .eval_channel(ch[2], 360.0, true, ctx)?
-        .map(normalize_hue);
-    let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::Lch,
-        channels: [l, c, h],
-        alpha,
-    })
-}
-
-fn eval_relative_color_fn(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
-    if rest.len() < 5 {
-        return None;
-    }
-    let origin = eval_css_color(rest[0], ctx)?;
-    let CssValue::Ident(space_name) = rest[1] else {
-        return None;
-    };
-    let space = parse_color_fn_space(space_name)?;
-    let (comps, oalpha) = to_space_components(origin, space);
-    let names = match space {
-        ColorSpace::Xyz | ColorSpace::XyzD50 | ColorSpace::XyzD65 => ["x", "y", "z"],
-        _ => ["r", "g", "b"],
-    };
-    let bindings = RelBindings {
-        names,
-        vals: comps,
-        alpha: oalpha,
-    };
-    let (ch, alpha_val) = split_slash_alpha(&rest[2..])?;
-    if ch.len() != 3 {
-        return None;
-    }
-    let c0 = bindings
-        .eval_channel(ch[0], 1.0, false, ctx)?
-        .map(sanitize_nan);
-    let c1 = bindings
-        .eval_channel(ch[1], 1.0, false, ctx)?
-        .map(sanitize_nan);
-    let c2 = bindings
-        .eval_channel(ch[2], 1.0, false, ctx)?
-        .map(sanitize_nan);
-    let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    Some(EvaluatedColor::Color {
-        space: EvalColorSpace::from_css_space(space),
-        channels: [c0, c1, c2],
-        alpha,
-    })
+    Some(finish_relative_color(kind, raw, alpha))
 }
 
 /// CSS Color 5 `color-mix()` 求值（预乘 alpha、alpha 倍率、全分量及 alpha 缺失继承与极坐标色相插值）。
@@ -926,6 +720,18 @@ fn eval_color_mix(
         Some(v) => Some(eval_mix_percentage(v, ctx)?),
         None => None,
     };
+    mix_evaluated_colors(space, hue_method, c1, p1_raw, c2, p2_raw)
+}
+
+/// 两个已求值颜色的 CSS Color 5 `color-mix()` 混合（级联与预编译共用单一真相源）。
+pub(crate) fn mix_evaluated_colors(
+    space: ColorSpace,
+    hue_method: Option<HueInterpolationMethod>,
+    c1: EvaluatedColor,
+    p1_raw: Option<f64>,
+    c2: EvaluatedColor,
+    p2_raw: Option<f64>,
+) -> Option<EvaluatedColor> {
     let (p1, p2) = match (p1_raw, p2_raw) {
         (None, None) => (50.0, 50.0),
         (Some(a), None) => (a, 100.0 - a),
@@ -1016,7 +822,7 @@ fn eval_color_mix(
     Some(from_space_components(space, out, final_alpha))
 }
 
-fn eval_mix_percentage(val: &CssValue, ctx: &ColorEvalCtx) -> Option<f64> {
+pub(crate) fn eval_mix_percentage(val: &CssValue, ctx: &ColorEvalCtx) -> Option<f64> {
     match val {
         CssValue::Percentage(p) => (p.is_finite() && (0.0..=100.0).contains(p)).then_some(*p),
         CssValue::Calc(_) => match eval_css_qty(val, &ctx.calc)? {
@@ -1133,7 +939,7 @@ fn flatten_space_args(args: &[CssValue]) -> Vec<&CssValue> {
     out
 }
 
-fn split_slash_alpha<'a>(
+pub(crate) fn split_slash_alpha<'a>(
     items: &[&'a CssValue],
 ) -> Option<(Vec<&'a CssValue>, Option<&'a CssValue>)> {
     if let Some(pos) = items.iter().position(|v| matches!(v, CssValue::Delim('/'))) {

@@ -75,6 +75,23 @@ impl PaintMatrix {
         }
     }
 
+    /// 双轴错切矩阵（CSS `skew(ax, ay)`：`x' = x + tan(ax)·y`，`y' = tan(ay)·x + y`）。
+    fn skew_origin(tan_x: f32, tan_y: f32) -> Self {
+        Self {
+            a: 1.0,
+            b: tan_y,
+            c: tan_x,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// 通用 2D 仿射矩阵（CSS `matrix(a, b, c, d, e, f)`）。
+    const fn affine(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32) -> Self {
+        Self { a, b, c, d, tx, ty }
+    }
+
     /// X 轴错切矩阵（供 2D 仿射分解插值重组合）。
     fn skew_x_origin(skew_x: f32) -> Self {
         Self {
@@ -87,14 +104,22 @@ impl PaintMatrix {
         }
     }
 
-    /// 将局部矩阵围绕 `origin` 包裹为 `T(origin) * local * T(-origin)`。
+    /// 将局部矩阵围绕 `origin` 包裹为 `T(origin) * local * T(-origin)`；非有限结果安全坍缩为零缩放。
     fn around_origin(local: Self, origin: Point) -> Self {
+        if !is_finite_matrix(local) {
+            return Self::scale_origin(0.0, 0.0);
+        }
         if local.is_identity() {
             return Self::IDENTITY;
         }
-        Self::translate(origin.x, origin.y)
+        let out = Self::translate(origin.x, origin.y)
             .then(local)
-            .then(Self::translate(-origin.x, -origin.y))
+            .then(Self::translate(-origin.x, -origin.y));
+        if is_finite_matrix(out) {
+            out
+        } else {
+            Self::scale_origin(0.0, 0.0)
+        }
     }
 
     /// 以 `origin` 为原点缩放；`sx`/`sy` 是倍数。
@@ -122,15 +147,20 @@ impl PaintMatrix {
         }
     }
 
-    /// 先应用 `other`，再应用 `self`。
+    /// 先应用 `other`，再应用 `self`（任何非有限分量安全坍缩为零缩放矩阵）。
     pub(crate) fn then(self, other: Self) -> Self {
-        Self {
+        let out = Self {
             a: self.a * other.a + self.c * other.b,
             b: self.b * other.a + self.d * other.b,
             c: self.a * other.c + self.c * other.d,
             d: self.b * other.c + self.d * other.d,
             tx: self.a * other.tx + self.c * other.ty + self.tx,
             ty: self.b * other.tx + self.d * other.ty + self.ty,
+        };
+        if is_finite_matrix(out) {
+            out
+        } else {
+            Self::scale_origin(0.0, 0.0)
         }
     }
 
@@ -139,7 +169,7 @@ impl PaintMatrix {
         if transform.is_identity() {
             return Self::IDENTITY;
         }
-        Self::translate(transform.translate_x(), transform.translate_y())
+        let out = Self::translate(transform.translate_x(), transform.translate_y())
             .then(Self::rotate_at(
                 origin,
                 transform.rotate_degrees().to_radians(),
@@ -148,7 +178,12 @@ impl PaintMatrix {
                 origin,
                 transform.scale_x(),
                 transform.scale_y(),
-            ))
+            ));
+        if is_finite_matrix(out) {
+            out
+        } else {
+            Self::scale_origin(0.0, 0.0)
+        }
     }
 
     /// overlay 进入中间帧：从略小的尺寸落到最终尺寸。
@@ -184,7 +219,13 @@ impl PaintMatrix {
             right = right.max(point.x);
             bottom = bottom.max(point.y);
         }
-        Rect::new(left, top, right - left, bottom - top)
+        let width = right - left;
+        let height = bottom - top;
+        if left.is_finite() && top.is_finite() && width.is_finite() && height.is_finite() {
+            Rect::new(left, top, width, height)
+        } else {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        }
     }
 
     fn map_point(self, point: Point) -> Point {
@@ -266,19 +307,40 @@ impl CascadeTransform {
                         Transform2dOp::Scale(sx, sy) => {
                             PaintMatrix::scale_origin(sx.to_f32(), sy.to_f32())
                         }
+                        Transform2dOp::Skew(dx, dy) => {
+                            safe_skew_matrix(dx.to_f64_deg(), dy.to_f64_deg())
+                        }
+                        Transform2dOp::Matrix { a, b, c, d, e, f } => PaintMatrix::affine(
+                            a.to_f32(),
+                            b.to_f32(),
+                            c.to_f32(),
+                            d.to_f32(),
+                            e.to_f32_px(),
+                            f.to_f32_px(),
+                        ),
                     };
                     local = local.then(step);
+                    if !is_finite_matrix(local) {
+                        return PaintMatrix::scale_origin(0.0, 0.0);
+                    }
                 }
                 local
             }
-            Self::Matrix(bits) => PaintMatrix {
-                a: f32::from_bits(bits[0]),
-                b: f32::from_bits(bits[1]),
-                c: f32::from_bits(bits[2]),
-                d: f32::from_bits(bits[3]),
-                tx: f32::from_bits(bits[4]),
-                ty: f32::from_bits(bits[5]),
-            },
+            Self::Matrix(bits) => {
+                let m = PaintMatrix {
+                    a: f32::from_bits(bits[0]),
+                    b: f32::from_bits(bits[1]),
+                    c: f32::from_bits(bits[2]),
+                    d: f32::from_bits(bits[3]),
+                    tx: f32::from_bits(bits[4]),
+                    ty: f32::from_bits(bits[5]),
+                };
+                if is_finite_matrix(m) {
+                    m
+                } else {
+                    PaintMatrix::scale_origin(0.0, 0.0)
+                }
+            }
         }
     }
 }
@@ -370,6 +432,7 @@ fn ops_match_variants(a: &[Transform2dOp], b: &[Transform2dOp]) -> bool {
                 (Transform2dOp::Translate(..), Transform2dOp::Translate(..))
                     | (Transform2dOp::Rotate(..), Transform2dOp::Rotate(..))
                     | (Transform2dOp::Scale(..), Transform2dOp::Scale(..))
+                    | (Transform2dOp::Skew(..), Transform2dOp::Skew(..))
             )
         })
 }
@@ -401,11 +464,40 @@ fn eval_interpolated_matching_ops(
                 let sy = fsy.to_f32() + (tsy.to_f32() - fsy.to_f32()) * progress;
                 PaintMatrix::scale_origin(sx, sy)
             }
+            (Transform2dOp::Skew(fx, fy), Transform2dOp::Skew(tx, ty)) => {
+                let dx =
+                    fx.to_f64_deg() + (tx.to_f64_deg() - fx.to_f64_deg()) * f64::from(progress);
+                let dy =
+                    fy.to_f64_deg() + (ty.to_f64_deg() - fy.to_f64_deg()) * f64::from(progress);
+                safe_skew_matrix(dx, dy)
+            }
             _ => PaintMatrix::IDENTITY,
         };
         local = local.then(step);
+        if !is_finite_matrix(local) {
+            return PaintMatrix::scale_origin(0.0, 0.0);
+        }
     }
     local
+}
+
+fn is_finite_matrix(m: PaintMatrix) -> bool {
+    m.components().iter().all(|v| v.is_finite())
+}
+
+/// 统一静态与插值路径的 `skew()` 奇异角防护（`±90deg mod 180deg` 或非有限正切安全坍缩为零缩放）。
+fn safe_skew_matrix(dx_deg: f64, dy_deg: f64) -> PaintMatrix {
+    let safe_tan = |d: f64| -> Option<f32> {
+        if !d.is_finite() || (d.rem_euclid(180.0) - 90.0).abs() < 1e-5 {
+            return None;
+        }
+        let t = d.to_radians().tan() as f32;
+        t.is_finite().then_some(t)
+    };
+    match (safe_tan(dx_deg), safe_tan(dy_deg)) {
+        (Some(tx), Some(ty)) => PaintMatrix::skew_origin(tx, ty),
+        _ => PaintMatrix::scale_origin(0.0, 0.0),
+    }
 }
 
 fn identity_op_for(op: Transform2dOp) -> Transform2dOp {
@@ -416,6 +508,15 @@ fn identity_op_for(op: Transform2dOp) -> Transform2dOp {
         ),
         Transform2dOp::Rotate(..) => Transform2dOp::Rotate(FixedDeg::ZERO),
         Transform2dOp::Scale(..) => Transform2dOp::Scale(FixedFactor::ONE, FixedFactor::ONE),
+        Transform2dOp::Skew(..) => Transform2dOp::Skew(FixedDeg::ZERO, FixedDeg::ZERO),
+        Transform2dOp::Matrix { .. } => Transform2dOp::Matrix {
+            a: FixedFactor::ONE,
+            b: FixedFactor::ZERO,
+            c: FixedFactor::ZERO,
+            d: FixedFactor::ONE,
+            e: FixedPx::ZERO,
+            f: FixedPx::ZERO,
+        },
     }
 }
 
@@ -462,6 +563,13 @@ pub(super) fn interpolate_transform_local(
     rect: Rect,
     progress: f32,
 ) -> PaintMatrix {
+    // 严格保留端点精确矩阵（同时不对 `< 0` / `> 1` 越界回弹截断）。
+    if progress == 0.0 {
+        return local_matrix_of(from, from_legacy, rect);
+    }
+    if progress == 1.0 {
+        return local_matrix_of(to, to_legacy, rect);
+    }
     match (
         from.and_then(CascadeTransform::ops),
         to.and_then(CascadeTransform::ops),
@@ -469,11 +577,13 @@ pub(super) fn interpolate_transform_local(
         (Some(f), Some(t)) if ops_match_variants(f, t) => {
             return eval_interpolated_matching_ops(f, t, rect, progress);
         }
-        (None, Some(t)) if from.is_none() && from_legacy.is_identity() => {
+        (None, Some(t))
+            if from.is_none() && from_legacy.is_identity() && ops_match_variants(t, t) =>
+        {
             let zeros: Vec<Transform2dOp> = t.iter().copied().map(identity_op_for).collect();
             return eval_interpolated_matching_ops(&zeros, t, rect, progress);
         }
-        (Some(f), None) if to.is_none() && to_legacy.is_identity() => {
+        (Some(f), None) if to.is_none() && to_legacy.is_identity() && ops_match_variants(f, f) => {
             let zeros: Vec<Transform2dOp> = f.iter().copied().map(identity_op_for).collect();
             return eval_interpolated_matching_ops(f, &zeros, rect, progress);
         }
@@ -481,13 +591,6 @@ pub(super) fn interpolate_transform_local(
     }
     let m0 = local_matrix_of(from, from_legacy, rect);
     let m1 = local_matrix_of(to, to_legacy, rect);
-    // 严格保留端点精确矩阵（同时不对 `< 0` / `> 1` 越界回弹截断）。
-    if progress == 0.0 {
-        return m0;
-    }
-    if progress == 1.0 {
-        return m1;
-    }
     // CSS Transforms 1：任一端矩阵不可逆（奇异）时回退离散插值，避免 QR 分解丢失零空间或翻转方向。
     if is_singular_linear(m0) || is_singular_linear(m1) {
         return if progress < 0.5 { m0 } else { m1 };
@@ -580,6 +683,16 @@ pub(super) fn flatten_matching_cascade_blend(
                 out.push(Transform2dOp::Scale(
                     FixedFactor::from_f64(sx),
                     FixedFactor::from_f64(sy),
+                ));
+            }
+            (Transform2dOp::Skew(fx, fy), Transform2dOp::Skew(tx, ty)) => {
+                let dx =
+                    fx.to_f64_deg() + (tx.to_f64_deg() - fx.to_f64_deg()) * f64::from(progress);
+                let dy =
+                    fy.to_f64_deg() + (ty.to_f64_deg() - fy.to_f64_deg()) * f64::from(progress);
+                out.push(Transform2dOp::Skew(
+                    FixedDeg::from_f64_deg(dx),
+                    FixedDeg::from_f64_deg(dy),
                 ));
             }
             _ => return None,

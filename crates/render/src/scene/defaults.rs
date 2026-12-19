@@ -14,7 +14,7 @@ use zenui_style::cascade::{CapabilityMatrix, CompiledSheet};
 /// - 块级容器默认 `display: block`；`image` 默认 `display: block; max-width: 100%`
 /// - `button` 与 `text-input` 继承排版属性、默认圆角 `0`
 const PREFLIGHT_BASE_CSS: &str = "\
-* {\
+*, ::before, ::after {\
   box-sizing: border-box;\
   margin: 0;\
   padding: 0;\

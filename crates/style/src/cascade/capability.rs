@@ -7,6 +7,7 @@
 //! [`CapabilityError`]（含步骤编号与替代建议），绝不在布局或绘制期 `unimplemented!()`。
 
 use std::fmt;
+use std::sync::Arc;
 
 use zenui_css::at_rule::{
     SupportsCondition, parse_container_query_list, parse_media_query_list,
@@ -202,11 +203,7 @@ impl CapabilityMatrix {
             PseudoElement::Before
             | PseudoElement::After
             | PseudoElement::Placeholder
-            | PseudoElement::Selection => CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "pseudo-element boxes and painting are scheduled for step S03",
-                suggestion: Some("render an explicit child element until S03 lands"),
-            },
+            | PseudoElement::Selection => CapabilityStatus::Supported,
             PseudoElement::Other(_) | PseudoElement::Slotted(_) | PseudoElement::Chained(_, _) => {
                 CapabilityStatus::Unsupported {
                     reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
@@ -386,6 +383,20 @@ impl CapabilityMatrix {
         self.check_declaration(&parsed[0])
     }
 
+    /// 校验内联 `style="..."` 中的单条声明（在 `CURRENT` 下额外拒绝仅限 `::before`/`::after` 的 `content`）。
+    pub(crate) fn check_inline_declaration(
+        self,
+        decl: &ParsedDeclaration,
+    ) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::Current)
+            && let Some(std_prop) =
+                StandardProperty::from_css_name(&decl.property.to_ascii_lowercase())
+        {
+            check_target_property_constraints(std_prop, RuleTargetContext::INLINE)?;
+        }
+        self.check_declaration(decl)
+    }
+
     /// 按当前能力矩阵解析并校验内联 CSS 声明串（支持多条声明与 `!important`）。
     ///
     /// # Errors
@@ -406,7 +417,7 @@ impl CapabilityMatrix {
             )
         })?;
         for decl in &decls {
-            self.check_declaration(decl)?;
+            self.check_inline_declaration(decl)?;
         }
         Ok(())
     }
@@ -724,7 +735,7 @@ impl CapabilityMatrix {
             ));
         }
         for sel in &list.selectors {
-            self.check_complex_selector(sel, mode, false, false)?;
+            self.check_complex_selector(sel, mode, false, false, true)?;
         }
         Ok(())
     }
@@ -735,10 +746,25 @@ impl CapabilityMatrix {
         mode: SelectorCheckMode,
         in_has: bool,
         in_not: bool,
+        allow_subject_pe: bool,
     ) -> Result<(), CapabilityError> {
-        self.check_compound_selector(&sel.head, mode, in_has, in_not)?;
-        for (_, compound) in &sel.tail {
-            self.check_compound_selector(compound, mode, in_has, in_not)?;
+        let head_is_subject = sel.tail.is_empty();
+        self.check_compound_selector(
+            &sel.head,
+            mode,
+            in_has,
+            in_not,
+            allow_subject_pe && head_is_subject,
+        )?;
+        let last_idx = sel.tail.len().saturating_sub(1);
+        for (idx, (_, compound)) in sel.tail.iter().enumerate() {
+            self.check_compound_selector(
+                compound,
+                mode,
+                in_has,
+                in_not,
+                allow_subject_pe && idx == last_idx,
+            )?;
         }
         Ok(())
     }
@@ -749,6 +775,7 @@ impl CapabilityMatrix {
         mode: SelectorCheckMode,
         in_has: bool,
         in_not: bool,
+        allow_pseudo_element: bool,
     ) -> Result<(), CapabilityError> {
         if let Some(el) = &compound.element {
             match el {
@@ -779,18 +806,27 @@ impl CapabilityMatrix {
             }
         }
         if let Some(pe) = &compound.pseudo_element {
+            let name = match pe {
+                PseudoElement::Before => "::before".to_owned(),
+                PseudoElement::After => "::after".to_owned(),
+                PseudoElement::Placeholder => "::placeholder".to_owned(),
+                PseudoElement::Selection => "::selection".to_owned(),
+                PseudoElement::Other(other) => format!("::{other}"),
+                PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
+                PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
+            };
             let status = self.pseudo_element_status(pe);
             if !status.is_supported() {
-                let name = match pe {
-                    PseudoElement::Before => "::before".to_owned(),
-                    PseudoElement::After => "::after".to_owned(),
-                    PseudoElement::Placeholder => "::placeholder".to_owned(),
-                    PseudoElement::Selection => "::selection".to_owned(),
-                    PseudoElement::Other(other) => format!("::{other}"),
-                    PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
-                    PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
-                };
                 return Err(CapabilityError::new(name, status));
+            }
+            if !allow_pseudo_element {
+                return Err(CapabilityError::new(
+                    name,
+                    CapabilityStatus::Unsupported {
+                        reason: "pseudo-elements are only allowed on the rightmost top-level subject compound (not inside `:is()`/`:where()`/`:not()`/`:has()` or non-subject compounds)",
+                        suggestion: "place `::before`, `::after`, `::placeholder`, or `::selection` on the final selector subject",
+                    },
+                ));
             }
         }
         for simple in &compound.simples {
@@ -847,7 +883,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(inner, mode, in_has, true)?;
+                            self.check_complex_selector(inner, mode, in_has, true, false)?;
                         }
                     }
                     PseudoClass::Is(list) | PseudoClass::Where(list) => {
@@ -881,7 +917,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(inner, mode, in_has, in_not)?;
+                            self.check_complex_selector(inner, mode, in_has, in_not, false)?;
                         }
                     }
                     PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
@@ -933,7 +969,7 @@ impl CapabilityMatrix {
                                     },
                                 ));
                             }
-                            self.check_complex_selector(&rel.selector, mode, true, in_not)?;
+                            self.check_complex_selector(&rel.selector, mode, true, in_not, false)?;
                         }
                     }
                     PseudoClass::Visited
@@ -1098,34 +1134,18 @@ impl CapabilityMatrix {
                 layer,
             } => {
                 if layer.is_some() {
-                    return Err(CapabilityError::new(
-                        "@layer",
-                        CapabilityStatus::Unsupported {
-                            reason: "`@layer` cascade layers require the full cascade profile",
-                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
-                        },
-                    ));
+                    return Err(layer_unsupported_error());
                 }
                 for cond in conditions.iter() {
                     check_rule_condition(cond.as_ref())?;
                 }
                 self.check_selector_list_with_mode(selector, selector_mode)?;
-                let has_dynamic_condition = conditions
-                    .iter()
-                    .any(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
-                    || selector_has_dynamic_condition(selector);
+                let target_ctx = RuleTargetContext::from_rule(conditions, selector, false);
                 for decl in declarations {
-                    if has_dynamic_condition
-                        && (decl.property.eq_ignore_ascii_case("container-type")
-                            || decl.property.eq_ignore_ascii_case("container"))
+                    if let Some(std_prop) =
+                        StandardProperty::from_css_name(&decl.property.to_ascii_lowercase())
                     {
-                        return Err(CapabilityError::new(
-                            decl.property.clone(),
-                            CapabilityStatus::Unsupported {
-                                reason: "`container-type` cannot be declared conditionally because container queries require a static containment graph",
-                                suggestion: "declare `container-type` unconditionally on the element; only `container-name` or descendant styles may vary under conditions",
-                            },
-                        ));
+                        check_target_property_constraints(std_prop, target_ctx)?;
                     }
                     self.check_declaration(decl)?;
                 }
@@ -1138,14 +1158,7 @@ impl CapabilityMatrix {
                 for cond in conditions.iter() {
                     check_rule_condition(cond.as_ref())?;
                 }
-                Err(CapabilityError::new(
-                    format!("@keyframes {}", kf.name),
-                    CapabilityStatus::Deferred {
-                        step: "S06",
-                        reason: "custom `@keyframes` animations land in step S06",
-                        suggestion: Some("use built-in `animate-spin` or `animate-pulse` in S01"),
-                    },
-                ))
+                Err(keyframes_deferred_error(&kf.name))
             }
             ParsedRule::Property {
                 rule,
@@ -1153,13 +1166,7 @@ impl CapabilityMatrix {
                 layer,
             } => {
                 if layer.is_some() {
-                    return Err(CapabilityError::new(
-                        "@layer",
-                        CapabilityStatus::Unsupported {
-                            reason: "`@layer` cascade layers require the full cascade profile",
-                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
-                        },
-                    ));
+                    return Err(layer_unsupported_error());
                 }
                 for cond in conditions.iter() {
                     check_rule_condition(cond)?;
@@ -1218,13 +1225,7 @@ impl CapabilityMatrix {
         selector_mode: SelectorCheckMode,
     ) -> Result<(), CapabilityError> {
         if !sheet.layer_decls.is_empty() || !sheet.layer_order.is_empty() {
-            return Err(CapabilityError::new(
-                "@layer",
-                CapabilityStatus::Unsupported {
-                    reason: "`@layer` cascade layers require the full cascade profile",
-                    suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
-                },
-            ));
+            return Err(layer_unsupported_error());
         }
         for rule in &sheet.rules {
             if !self.rule_supports_active(rule) {
@@ -1264,6 +1265,109 @@ impl CapabilityMatrix {
         }
         Ok(())
     }
+}
+
+/// 规则或内联声明的目标上下文，供编译期与解析期 `CapabilityMatrix::CURRENT` 单源复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RuleTargetContext {
+    pub(super) has_dynamic_condition: bool,
+    pub(super) targets_generated_pseudo: bool,
+}
+
+impl RuleTargetContext {
+    pub(super) const INLINE: Self = Self {
+        has_dynamic_condition: false,
+        targets_generated_pseudo: false,
+    };
+
+    pub(super) fn from_rule(
+        conditions: &[Arc<RuleCondition>],
+        selector: &SelectorList,
+        match_subject_directly: bool,
+    ) -> Self {
+        let has_dynamic_condition = conditions
+            .iter()
+            .any(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
+            || (!match_subject_directly && selector_has_dynamic_condition(selector));
+        let targets_generated_pseudo =
+            !match_subject_directly && selector_targets_generated_pseudo(selector);
+        Self {
+            has_dynamic_condition,
+            targets_generated_pseudo,
+        }
+    }
+}
+
+pub(super) fn layer_unsupported_error() -> CapabilityError {
+    CapabilityError::new(
+        "@layer",
+        CapabilityStatus::Unsupported {
+            reason: "`@layer` cascade layers require the full cascade profile",
+            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+        },
+    )
+}
+
+pub(super) fn keyframes_deferred_error(name: &str) -> CapabilityError {
+    CapabilityError::new(
+        format!("@keyframes {name}"),
+        CapabilityStatus::Deferred {
+            step: "S06",
+            reason: "custom `@keyframes` animations land in step S06",
+            suggestion: Some("use built-in `animate-spin` or `animate-pulse` in S01"),
+        },
+    )
+}
+
+pub(super) fn dynamic_container_type_error(prop: StandardProperty) -> CapabilityError {
+    CapabilityError::new(
+        prop.css_name(),
+        CapabilityStatus::Unsupported {
+            reason: "`container-type` cannot be declared conditionally because container queries require a static containment graph",
+            suggestion: "declare `container-type` unconditionally on the element; only `container-name` or descendant styles may vary under conditions",
+        },
+    )
+}
+
+pub(super) fn content_requires_generated_pseudo_error() -> CapabilityError {
+    CapabilityError::new(
+        "content",
+        CapabilityStatus::Unsupported {
+            reason: "`content` is only supported on `::before` and `::after` generated pseudo-elements under `CapabilityMatrix::CURRENT`",
+            suggestion: "declare `content` inside a `::before` or `::after` rule (or use Tailwind `before:content-[...]` / `after:content-[...]`)",
+        },
+    )
+}
+
+/// 判断选择器列表中每个分支的主体复合选择器是否均命中 `::before` 或 `::after` 生成伪元素。
+pub(super) fn selector_targets_generated_pseudo(selector: &SelectorList) -> bool {
+    !selector.selectors.is_empty()
+        && selector.selectors.iter().all(|sel| {
+            matches!(
+                sel.tail.last().map_or(&sel.head, |(_, c)| c).pseudo_element,
+                Some(PseudoElement::Before | PseudoElement::After)
+            )
+        })
+}
+
+/// 单源校验 `CURRENT` 下依赖声明目标上下文的标准属性约束（动态 `container-type`/`container` 与
+/// 仅限 `::before`/`::after` 的 `content`），避免编译期、解析期与内联入口分叉。
+pub(super) fn check_target_property_constraints(
+    std_prop: StandardProperty,
+    ctx: RuleTargetContext,
+) -> Result<(), CapabilityError> {
+    if ctx.has_dynamic_condition
+        && matches!(
+            std_prop,
+            StandardProperty::ContainerType | StandardProperty::Container
+        )
+    {
+        return Err(dynamic_container_type_error(std_prop));
+    }
+    if !ctx.targets_generated_pseudo && std_prop == StandardProperty::Content {
+        return Err(content_requires_generated_pseudo_error());
+    }
+    Ok(())
 }
 
 /// 判断选择器列表中是否包含动态条件（非 `:scope` 伪类、属性选择器或伪元素）。

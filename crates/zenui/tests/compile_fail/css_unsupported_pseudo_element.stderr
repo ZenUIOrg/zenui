@@ -1,0 +1,5 @@
+error: invalid `css!` block: unsupported pseudo-element `::first-line` (hint: v1 pseudo-elements are `::before`, `::after`, `::placeholder`, and `::selection`)
+ --> tests/compile_fail/css_unsupported_pseudo_element.rs:5:5
+  |
+5 |     css! {
+  |     ^^^

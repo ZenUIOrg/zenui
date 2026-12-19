@@ -11,8 +11,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vello_gpu::{
-    ClearSettings, RenderOptions, RenderSize, RenderTarget,
-    RenderTargetConfig as VelloTargetConfig, TargetInit, TextureBindings, TextureId,
+    ClearSettings, MemorySettings, RenderOptions, RenderSettings, RenderSize, RenderTarget,
+    RenderTargetConfig as VelloTargetConfig, SizeU16, TargetInit, TextureBindings, TextureId,
 };
 use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
 use zenui_style::Color;
@@ -320,7 +320,13 @@ impl GpuRenderer {
 
     /// 用已有的 device/queue 创建渲染器；surface 宿主可复用它的适配器。
     pub fn from_parts(device: &Device, queue: &Queue, config: RenderTargetConfig) -> Self {
-        let (renderer, resources) = vello_gpu::Renderer::new(device, queue, &config.vello());
+        let max_layer_dim =
+            u16::try_from(device.limits().max_texture_dimension_2d).unwrap_or(u16::MAX);
+        let mut memory = MemorySettings::default();
+        memory.layers_config.max_texture_size = SizeU16::new(max_layer_dim);
+        let settings = RenderSettings::default().with_memory_settings(memory);
+        let (renderer, resources) =
+            vello_gpu::Renderer::new_with(device, queue, &config.vello(), settings);
         let depth = renderer.create_depth_texture_view(&RenderSize {
             width: config.width,
             height: config.height,
@@ -386,10 +392,32 @@ impl GpuRenderer {
         // 绑定只包含本帧实际绘制的图像；占位与不可见元素不上传纹理。
         let bindings = self.sync_image_textures(frame)?;
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+        let device_max = self
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(u32::from(u16::MAX));
+        // 窗口尺寸之外预留 512px 滤镜外扩余量（仍受设备 `max_texture_dimension_2d` 约束），
+        // 使 4K/5K 满宽元素的小/中模糊阴影无需退化，同时限制超大 blur 膨胀中间纹理。
+        let max_filter_w = 4096_u32
+            .max(
+                u32::from(self.config.width)
+                    .next_multiple_of(4)
+                    .saturating_add(512),
+            )
+            .min(device_max);
+        let max_filter_h = 4096_u32
+            .max(
+                u32::from(self.config.height)
+                    .next_multiple_of(4)
+                    .saturating_add(512),
+            )
+            .min(device_max);
         let glyph_fallbacks = crate::paint::encode(
             frame,
             scene.viewport().scale(),
             palette,
+            (max_filter_w, max_filter_h),
             &mut vello_scene,
             &mut self.resources,
         )?;

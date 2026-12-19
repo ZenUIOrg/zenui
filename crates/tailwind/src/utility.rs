@@ -1145,7 +1145,7 @@ impl DesignSystem {
     ///
     /// # Errors
     ///
-    /// 候选编译成功但活动分支违反能力矩阵（例如 `inline-flex`、`m-4`、`before:content-['']`）时
+    /// 候选编译成功但活动分支违反能力矩阵（例如 `inline-flex`、`backdrop-blur-sm`）时
     /// 返回 [`CapabilityError`]；未知类名（如非 Tailwind class hook）返回 `Ok(None)`。
     pub fn compile_checked(
         &mut self,

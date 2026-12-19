@@ -150,7 +150,7 @@ pub enum GridLinePlacement {
     NamedSpan(Arc<str>, u16),
 }
 
-/// 单步 2D `transform` 操作（保持作者声明顺序，支持含百分比的平移）。
+/// 单步 2D `transform` 操作（保持作者声明顺序，支持含百分比的平移、错切与 2D 仿射矩阵）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Transform2dOp {
     /// `translate(x, y)` / `translateX(x)` / `translateY(y)`
@@ -159,6 +159,78 @@ pub enum Transform2dOp {
     Scale(FixedFactor, FixedFactor),
     /// `rotate(deg)` / `rotateZ(deg)`
     Rotate(FixedDeg),
+    /// `skew(ax, ay)` / `skewX(ax)` / `skewY(ay)`
+    Skew(FixedDeg, FixedDeg),
+    /// `matrix(a, b, c, d, e, f)`（前 4 项为线性系数，后 2 项为像素平移）
+    Matrix {
+        /// 水平缩放/旋转分量 `a`。
+        a: FixedFactor,
+        /// 垂直错切/旋转分量 `b`。
+        b: FixedFactor,
+        /// 水平错切/旋转分量 `c`。
+        c: FixedFactor,
+        /// 垂直缩放/旋转分量 `d`。
+        d: FixedFactor,
+        /// 水平平移 `e`（像素）。
+        e: FixedPx,
+        /// 垂直平移 `f`（像素）。
+        f: FixedPx,
+    },
+}
+
+/// `transform-box` 计算值（CSS Transforms 1）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TransformBoxVal {
+    /// `content-box`
+    ContentBox,
+    /// `border-box`
+    BorderBox,
+    /// `fill-box`
+    FillBox,
+    /// `stroke-box`
+    StrokeBox,
+    /// `view-box`（CSS 初始值）
+    #[default]
+    ViewBox,
+}
+
+impl TransformBoxVal {
+    /// 返回标准 CSS 关键字文本。
+    #[must_use]
+    pub const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::ContentBox => "content-box",
+            Self::BorderBox => "border-box",
+            Self::FillBox => "fill-box",
+            Self::StrokeBox => "stroke-box",
+            Self::ViewBox => "view-box",
+        }
+    }
+
+    /// 从 CSS 关键字解析（ASCII 大小写无关）。
+    #[must_use]
+    pub fn from_css(kw: &str) -> Option<Self> {
+        match kw.to_ascii_lowercase().as_str() {
+            "content-box" => Some(Self::ContentBox),
+            "border-box" => Some(Self::BorderBox),
+            "fill-box" => Some(Self::FillBox),
+            "stroke-box" => Some(Self::StrokeBox),
+            "view-box" => Some(Self::ViewBox),
+            _ => None,
+        }
+    }
+}
+
+/// `content` 属性的渲染器消费类型化值（帧路径零 CSS 字符串转义解码）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContentVal {
+    /// `normal`（普通元素初始值；在 `::before`/`::after` 上规范化为 `None`）。
+    #[default]
+    Normal,
+    /// `none`（不生成伪元素盒）。
+    None,
+    /// 纯文本生成内容（已解引号与转义，空串 `""` 表示生成空装饰盒）。
+    Text(Arc<str>),
 }
 
 /// `transition-timing-function` 的三次贝塞尔控制点（定点因子）。
@@ -307,7 +379,7 @@ pub enum BuiltinAnimationVal {
 
 /// 面向渲染器类型化字段的 `<length-percentage>` 求值：线性 `PxPercent` 始终落为内联 `Calc`，
 /// 绝不因超大百分比向全局 `MATH_LENGTHS` 驻留精确文本节点；仅真正的非线性延迟数学节点入池。
-fn eval_typed_lp(
+pub(crate) fn eval_typed_lp(
     value: &CssValue,
     ctx: &CalcContext,
     non_negative: bool,
@@ -782,6 +854,61 @@ pub(crate) fn eval_transform_2d_ops(
                 let deg = eval_angle_deg_f64(a, ctx, true)?;
                 ops.push(Transform2dOp::Rotate(FixedDeg::from_f64_deg(deg)));
             }
+            "skew" => match args.as_slice() {
+                [ax] => {
+                    let dx = eval_angle_deg_f64(ax, ctx, true)?;
+                    ops.push(Transform2dOp::Skew(
+                        FixedDeg::from_f64_deg(dx),
+                        FixedDeg::ZERO,
+                    ));
+                }
+                [ax, ay] => {
+                    let dx = eval_angle_deg_f64(ax, ctx, true)?;
+                    let dy = eval_angle_deg_f64(ay, ctx, true)?;
+                    ops.push(Transform2dOp::Skew(
+                        FixedDeg::from_f64_deg(dx),
+                        FixedDeg::from_f64_deg(dy),
+                    ));
+                }
+                _ => return None,
+            },
+            "skewx" => {
+                let [ax] = args.as_slice() else {
+                    return None;
+                };
+                let dx = eval_angle_deg_f64(ax, ctx, true)?;
+                ops.push(Transform2dOp::Skew(
+                    FixedDeg::from_f64_deg(dx),
+                    FixedDeg::ZERO,
+                ));
+            }
+            "skewy" => {
+                let [ay] = args.as_slice() else {
+                    return None;
+                };
+                let dy = eval_angle_deg_f64(ay, ctx, true)?;
+                ops.push(Transform2dOp::Skew(
+                    FixedDeg::ZERO,
+                    FixedDeg::from_f64_deg(dy),
+                ));
+            }
+            "matrix" => {
+                let [a, b, c, d, e, f] = args.as_slice() else {
+                    return None;
+                };
+                let num = |v: &CssValue| -> Option<f64> {
+                    let n = eval_css_qty(v, ctx)?.to_number()?;
+                    n.is_finite().then_some(n)
+                };
+                ops.push(Transform2dOp::Matrix {
+                    a: FixedFactor::from_f64(num(a)?),
+                    b: FixedFactor::from_f64(num(b)?),
+                    c: FixedFactor::from_f64(num(c)?),
+                    d: FixedFactor::from_f64(num(d)?),
+                    e: FixedPx::from_f64_px(num(e)?),
+                    f: FixedPx::from_f64_px(num(f)?),
+                });
+            }
             _ => return None,
         }
     }
@@ -871,4 +998,31 @@ pub(crate) fn eval_builtin_animation_name(value: &CssValue) -> BuiltinAnimationV
 #[allow(dead_code)]
 pub(crate) fn eval_px_opt(value: &CssValue, ctx: &CalcContext) -> Option<FixedPx> {
     eval_length_px(value, ctx).map(FixedPx::from_f64_px)
+}
+
+/// `-webkit-box-orient` 计算值枚举，决定旧式 `display: -webkit-box` 的排列轴向与截断生效条件。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WebkitBoxOrientVal {
+    /// 水平排列子盒（默认值）。
+    #[default]
+    Horizontal,
+    /// 垂直堆叠子盒（与 `-webkit-line-clamp` 配合激活多行截断）。
+    Vertical,
+    /// 沿行内轴排列（当前写入模式下等价于水平）。
+    InlineAxis,
+    /// 沿块轴排列（当前写入模式下等价于垂直）。
+    BlockAxis,
+}
+
+impl WebkitBoxOrientVal {
+    /// 返回规范 CSS 序列化关键字。
+    #[must_use]
+    pub const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+            Self::InlineAxis => "inline-axis",
+            Self::BlockAxis => "block-axis",
+        }
+    }
 }

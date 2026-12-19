@@ -388,11 +388,45 @@ fn prune_complex_for_need(
     out
 }
 
-/// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、按分支剪枝视图与后代 `@container` 合取标记。
-pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDeps, bool, bool) {
+/// 样式表构建完成后的汇总元信息（单源产出，供 `SheetBuilder` 与 `LoweredStaged` 共用）。
+pub(crate) struct FinalizedSheetMeta {
+    pub(crate) deps: RelationDeps,
+    pub(crate) targets_descendants: bool,
+    pub(crate) descendant_has_container_queries: bool,
+    pub(crate) pseudo_element_mask: super::types::PseudoElementMask,
+    pub(crate) descendant_pseudo_element_mask: super::types::PseudoElementMask,
+}
+
+fn selector_list_pseudo_mask(list: &SelectorList) -> super::types::PseudoElementMask {
+    use super::types::{CascadePseudoElement, PseudoElementMask};
+    use zenui_css::selector::PseudoElement;
+    let mut mask = PseudoElementMask::NONE;
+    for complex in &list.selectors {
+        if let Some(pe) = complex.subject().pseudo_element.as_ref() {
+            let mapped = match pe {
+                PseudoElement::Before => Some(CascadePseudoElement::Before),
+                PseudoElement::After => Some(CascadePseudoElement::After),
+                PseudoElement::Placeholder => Some(CascadePseudoElement::Placeholder),
+                PseudoElement::Selection => Some(CascadePseudoElement::Selection),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                mask = mask.union(PseudoElementMask::from_pseudo(m));
+            }
+        }
+    }
+    mask
+}
+
+/// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、按分支剪枝视图、
+/// 后代 `@container` 合取标记与伪元素 4 位掩码。
+pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> FinalizedSheetMeta {
+    use super::types::PseudoElementMask;
     let mut deps = RelationDeps::default();
     let mut targets_descendants = false;
     let mut descendant_has_container_queries = false;
+    let mut pseudo_element_mask = PseudoElementMask::NONE;
+    let mut descendant_pseudo_element_mask = PseudoElementMask::NONE;
     for (dense_idx, rule) in rules.iter_mut().enumerate() {
         rule.rule_order = dense_idx as u32;
         deps.union_with(&rule.plan.deps);
@@ -401,6 +435,7 @@ pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDe
             rule.descendant_filter = None;
             continue;
         }
+        pseudo_element_mask = pseudo_element_mask.union(selector_list_pseudo_mask(&rule.selector));
         let label = rule.label.as_deref();
         let mut any_desc = false;
         let mut all_pure_desc = !rule.selector.selectors.is_empty();
@@ -453,7 +488,46 @@ pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> (RelationDe
             if rule.plan.deps.has_container_queries {
                 descendant_has_container_queries = true;
             }
+            let desc_sel = rule
+                .descendant_filter
+                .as_deref()
+                .map_or(&rule.selector, |f| &f.selector);
+            descendant_pseudo_element_mask =
+                descendant_pseudo_element_mask.union(selector_list_pseudo_mask(desc_sel));
         }
     }
-    (deps, targets_descendants, descendant_has_container_queries)
+    FinalizedSheetMeta {
+        deps,
+        targets_descendants,
+        descendant_has_container_queries,
+        pseudo_element_mask,
+        descendant_pseudo_element_mask,
+    }
+}
+
+impl super::StyleSet {
+    /// 样式集全部样式表涉及的伪元素 4 位掩码（懒编译失败时保守返回 [`super::PseudoElementMask::ALL`]）。
+    #[must_use]
+    pub fn pseudo_element_mask(self) -> super::types::PseudoElementMask {
+        use super::types::PseudoElementMask;
+        if self.is_empty() {
+            return PseudoElementMask::NONE;
+        }
+        self.with_parts(|parts| {
+            let mut mask = PseudoElementMask::NONE;
+            for sheet in parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+            {
+                match sheet.sheet().try_compiled_ref() {
+                    Ok(Some(compiled)) => mask = mask.union(compiled.pseudo_element_mask()),
+                    Ok(None) => {}
+                    Err(_) => return PseudoElementMask::ALL,
+                }
+            }
+            mask
+        })
+    }
 }
