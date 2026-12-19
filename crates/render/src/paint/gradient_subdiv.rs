@@ -366,11 +366,18 @@ pub(super) fn linearize_non_repeating_conic(
     cs: ColorSpaceTag,
     hue: HueDirection,
 ) -> Result<(Gradient, Affine), AlphaColor<Srgb>> {
-    let (stops, lo, hi, g_cs, g_hue) =
-        match clamp_and_materialize_non_repeating(entries, u_min, u_max, cs, hue, true, 0.0) {
-            ClampedStops::Solid(c) => return Err(c),
-            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => (stops, lo, hi, g_cs, g_hue),
-        };
+    let (stops, lo, hi, g_cs, g_hue) = match clamp_and_materialize_non_repeating(
+        entries,
+        u_min,
+        u_max,
+        cs,
+        hue,
+        f64::NEG_INFINITY,
+        0.0,
+    ) {
+        ClampedStops::Solid(c) => return Err(c),
+        ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => (stops, lo, hi, g_cs, g_hue),
+    };
     let ux = (anchor.x - cx) / r_c;
     let uy = (anchor.y - cy) / r_c;
     let nx = -uy;
@@ -508,7 +515,7 @@ pub(super) fn push_split_quad(queue: &mut VecDeque<(KurboRect, u8)>, sub: KurboR
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_repeating_conic_leaves(
+pub(super) fn collect_repeating_conic_leaves(
     vis: KurboRect,
     cx: f64,
     cy: f64,
@@ -571,6 +578,17 @@ fn collect_repeating_conic_leaves(
             if phase_err.is_some_and(|e| e <= TINY_CONIC_MAX_PHASE_ERR) {
                 if leaves.len() + queue.len() + 2 <= tile_cap {
                     let corners = rect_corners(sub);
+                    let seam_bounds = conic_rect_angle_range(sub, cx, cy, from_deg).map(
+                        |(_, u_min, u_max, _)| {
+                            if u_min < 0.0 {
+                                (u_max.clamp(0.0, 1.0), (1.0 + u_min).clamp(0.0, 1.0))
+                            } else if u_max > 1.0 {
+                                ((u_max - 1.0).clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
+                            } else {
+                                (u_max.clamp(0.0, 1.0), u_min.clamp(0.0, 1.0))
+                            }
+                        },
+                    );
                     let mut half_leaves: Vec<SubdivLeaf> = Vec::with_capacity(2);
                     let mut all_lut_safe = true;
                     for (keep_pos, side) in [(true, 1_i8), (false, -1_i8)] {
@@ -591,13 +609,57 @@ fn collect_repeating_conic_leaves(
                                 centroid,
                                 side,
                             );
-                            if !is_linear_grad_lut_safe(&grad, xf, paint_scale) {
+                            let mut leaf_paint = LeafPaint::Gradient(grad, xf);
+                            let mut leaf_safe = match &leaf_paint {
+                                LeafPaint::Gradient(g, g_xf) => {
+                                    is_linear_grad_lut_safe(g, *g_xf, paint_scale)
+                                }
+                                LeafPaint::Solid(_) => true,
+                            };
+                            if !leaf_safe && let Some((pos_hi, neg_lo)) = seam_bounds {
+                                let (lo_s, hi_s) = if keep_pos {
+                                    (0.0, pos_hi)
+                                } else {
+                                    (neg_lo, 1.0)
+                                };
+                                if let Some(unrolled) =
+                                    unwrap_repeating_conic_entries(entries, lo_s, hi_s, 2)
+                                {
+                                    let dx_p = centroid.x - cx;
+                                    let dy_p = centroid.y - cy;
+                                    let r_p = dx_p.hypot(dy_p);
+                                    let mut tau_p = (dx_p.atan2(-dy_p).to_degrees() - from_deg)
+                                        .rem_euclid(360.0)
+                                        / 360.0;
+                                    if keep_pos && tau_p > 0.5 {
+                                        tau_p = 0.0;
+                                    } else if !keep_pos && tau_p < 0.5 {
+                                        tau_p = 1.0;
+                                    }
+                                    match linearize_non_repeating_conic(
+                                        &unrolled, centroid, cx, cy, lo_s, hi_s, tau_p, r_p, cs,
+                                        hue,
+                                    ) {
+                                        Err(c) => {
+                                            leaf_paint = LeafPaint::Solid(c);
+                                            leaf_safe = true;
+                                        }
+                                        Ok((ug, uxf)) => {
+                                            if is_linear_grad_lut_safe(&ug, uxf, paint_scale) {
+                                                leaf_paint = LeafPaint::Gradient(ug, uxf);
+                                                leaf_safe = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !leaf_safe {
                                 all_lut_safe = false;
                             }
                             half_leaves.push(SubdivLeaf {
                                 shape: LeafShape::Poly(poly_to_bezpath(&poly)),
                                 bbox: sub,
-                                paint: LeafPaint::Gradient(grad, xf),
+                                paint: leaf_paint,
                             });
                         }
                     }
@@ -630,7 +692,13 @@ fn collect_repeating_conic_leaves(
             let mut lut_ok = false;
             if let Some((tau_c, u_min, u_max, r_c)) = conic_rect_angle_range(sub, cx, cy, from_deg)
             {
-                let (lo_u, hi_u) = (u_min.clamp(0.0, 1.0), u_max.clamp(0.0, 1.0));
+                // 整周期（`!has_seam_disc`）跨越 `0/1` 时沿实数角域连续，保留未夹紧 `[u_min, u_max]` 展开回绕侧；
+                // 非整周期仅在未跨缝时进入此处，夹紧 `[0, 1]` 避免 1-ULP 边界触碰引入无效 `k = -1` 周期。
+                let (lo_u, hi_u) = if has_seam_disc {
+                    (u_min.clamp(0.0, 1.0), u_max.clamp(0.0, 1.0))
+                } else {
+                    (u_min, u_max)
+                };
                 if let Some(unrolled) = unwrap_repeating_conic_entries(entries, lo_u, hi_u, 2) {
                     match linearize_non_repeating_conic(
                         &unrolled, sc, cx, cy, lo_u, hi_u, tau_c, r_c, cs, hue,
@@ -941,6 +1009,7 @@ pub(super) fn emit_adaptive_tiles(
     target: &mut vello_gpu::Scene,
     plan: AdaptivePlan,
     image: &BackgroundImageLayer,
+    primary_tile: KurboRect,
     opacity: f32,
     paint_scale: PaintScale,
     strides: (usize, usize),
@@ -964,17 +1033,12 @@ pub(super) fn emit_adaptive_tiles(
         },
     ) = (plan, image)
     {
-        let (Some(&(tx, tw)), Some(&(ty, th))) = (xs.first(), ys.first()) else {
+        if xs.is_empty() || ys.is_empty() {
             return;
-        };
+        }
         let cs = map_color_space(interpolation.color_space);
         let hue = map_hue_direction(interpolation.hue_direction);
-        let (_, _, rx, ry) = resolve_radial_geom(
-            *shape,
-            *size,
-            *center,
-            KurboRect::new(tx, ty, tx + tw, ty + th),
-        );
+        let (_, _, rx, ry) = resolve_radial_geom(*shape, *size, *center, primary_tile);
         if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
             return;
         }
@@ -1229,8 +1293,7 @@ pub(super) fn emit_adaptive_tiles(
         ) => {
             let cs = map_color_space(interpolation.color_space);
             let hue = map_hue_direction(interpolation.hue_direction);
-            let (base_tile, _) = vis_tiles[0];
-            let (_, _, rx, ry) = resolve_radial_geom(*shape, *size, *center, base_tile);
+            let (_, _, rx, ry) = resolve_radial_geom(*shape, *size, *center, primary_tile);
             if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
                 return;
             }
@@ -1287,9 +1350,9 @@ pub(super) fn emit_adaptive_tiles(
         ) => {
             let cs = map_color_space(interpolation.color_space);
             let hue = map_hue_direction(interpolation.hue_direction);
-            let (base_tile, _) = vis_tiles[0];
-            let (dx, dy) = resolve_linear_dir(*direction, base_tile.width(), base_tile.height());
-            let axis_len = (base_tile.width() * dx).abs() + (base_tile.height() * dy).abs();
+            let (dx, dy) =
+                resolve_linear_dir(*direction, primary_tile.width(), primary_tile.height());
+            let axis_len = (primary_tile.width() * dx).abs() + (primary_tile.height() * dy).abs();
             if !axis_len.is_finite() || axis_len <= 0.0 {
                 return;
             }

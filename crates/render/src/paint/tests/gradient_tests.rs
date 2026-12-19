@@ -168,6 +168,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &mut scene,
         AdaptivePlan::RepeatingConic,
         &image,
+        KurboRect::new(0.0, 0.0, 1600.0, 1600.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -190,6 +191,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &mut scene,
         AdaptivePlan::RepeatingConic,
         &image,
+        KurboRect::new(0.0, 0.0, 1600.0, 1600.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -210,6 +212,7 @@ fn r12_emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant(
         &mut scene,
         AdaptivePlan::RepeatingConic,
         &image,
+        KurboRect::new(0.0, 0.0, 800.0, 800.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -342,6 +345,7 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
             &mut scene,
             AdaptivePlan::FarRadial,
             img,
+            KurboRect::new(0.0, 0.0, *w, *h),
             1.0,
             PaintScale::IDENTITY,
             (1, 1),
@@ -381,6 +385,7 @@ fn r13_far_radial_tangential_splits_and_conic_seam_leaves() {
             &mut scene,
             AdaptivePlan::RepeatingConic,
             &img,
+            KurboRect::new(0.0, 0.0, w, h),
             1.0,
             PaintScale::IDENTITY,
             (1, 1),
@@ -462,6 +467,7 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         &mut scene,
         AdaptivePlan::RepeatingConicSweepFan { sectors: 32 },
         &fan_img,
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -496,6 +502,7 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         &mut scene,
         AdaptivePlan::NonRepeatingConic,
         &wide_img,
+        KurboRect::new(0.0, 0.0, 2400.0, 2400.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -529,6 +536,7 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         &mut scene,
         AdaptivePlan::NonRepeatingConic,
         &seam_img,
+        KurboRect::new(0.0, 0.0, 100.0, 100.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -566,6 +574,7 @@ fn c18_cost_budget_fan_wide_seam_and_skew_subdiv() {
         &mut scene,
         AdaptivePlan::NonRepeatingConic,
         &skew_img,
+        KurboRect::new(0.0, 0.0, 10.0, 1.0),
         1.0,
         skew_scale,
         (1, 1),
@@ -628,6 +637,7 @@ fn c19_linear_bands_emission_and_solid_space_collapse() {
             axis: Some(LinearAxis::Horizontal),
         },
         &huge_2m,
+        KurboRect::new(-1_999_900.0, 0.0, 100.0, 100.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -661,6 +671,7 @@ fn c19_linear_bands_emission_and_solid_space_collapse() {
             axis: Some(LinearAxis::Horizontal),
         },
         &single_8k,
+        KurboRect::new(0.0, 0.0, 8000.0, 100.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -739,6 +750,7 @@ fn c19_linear_bands_emission_and_solid_space_collapse() {
         &mut scene,
         AdaptivePlan::NonRepeatingConic,
         &centered_135,
+        KurboRect::new(0.0, 0.0, 4000.0, 4000.0),
         1.0,
         PaintScale::IDENTITY,
         (1, 1),
@@ -940,6 +952,7 @@ fn c20_singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
             interpolation: GradientColorInterpolation::default(),
             stops: tiny_span_stops.to_vec().into(),
         },
+        KurboRect::new(0.0, 0.0, 10.0, 10.0),
         1.0,
         PaintScale::IDENTITY,
         (2, 1),
@@ -955,19 +968,37 @@ fn c20_singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
     );
 
     // 4. `AdaptivePlan::LinearBands` on `0.2px x 100px` repeat tile folds to 1 solid draw via `try_fold_subpixel_linear_axis`.
+    let fold_img = BackgroundImageLayer::LinearGradient {
+        repeating: true,
+        direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 1.0),
+            px_stop([0, 0, 255, 255], 10_000.0),
+        ]
+        .into(),
+    };
+    let built_fold = super::super::gradient_build::build_gradient_paint(
+        &fold_img,
+        KurboRect::new(0.0, 0.0, 0.2, 100.0),
+        BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat),
+        1.0,
+        PaintScale::IDENTITY,
+        Some(KurboRect::new(0.0, 0.0, 100.0, 100.0)),
+    );
+    assert!(
+        matches!(
+            built_fold,
+            Some(BuiltGradient::AdaptiveSubdiv(AdaptivePlan::LinearBands {
+                axis: Some(LinearAxis::Horizontal),
+            }))
+        ),
+        "repeating 0..1..10000px linear gradient on 0.2x100px tile must route to AdaptivePlan::LinearBands(Horizontal)"
+    );
     let vis_fold = PaintVisuals {
         bg_layers: Some(Arc::new(BackgroundLayers {
-            images: Some(Arc::from([BackgroundImageLayer::LinearGradient {
-                repeating: false,
-                direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(90.0)),
-                interpolation: GradientColorInterpolation::default(),
-                stops: vec![
-                    px_stop([255, 0, 0, 255], 0.0),
-                    px_stop([0, 0, 255, 255], 0.05),
-                    px_stop([0, 0, 255, 255], 0.2),
-                ]
-                .into(),
-            }])),
+            images: Some(Arc::from([fold_img])),
             sizes: Some(Arc::from([BackgroundSizeLayer::Explicit(
                 LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_f64_px(0.2))),
                 LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_f64_px(100.0))),
@@ -1036,5 +1067,293 @@ fn c20_singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
         h_stops.len() <= 3_000,
         "500 extreme-hinted segments must stay bounded <= 3000 stops, got {}",
         h_stops.len()
+    );
+}
+
+#[test]
+fn c21_projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
+    use super::super::gradient_build::{BuiltGradient, LinearAxis, build_gradient_paint};
+    use super::super::gradient_radial::{collect_far_radial_leaves, collect_radial_ring_leaves};
+    use super::super::gradient_stops::{materialize_stops_for_range, resolve_author_entries};
+    use super::super::gradient_subdiv::{
+        AdaptivePlan, LeafPaint, collect_repeating_conic_leaves, emit_adaptive_tiles,
+    };
+    use vello_gpu::color::{ColorSpaceTag, HueDirection};
+    use vello_gpu::peniko::GradientKind;
+    use zenui_style::cascade::{
+        ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
+        GradientStopItem, GradientStopPos, LinearGradientDirection,
+    };
+
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let deg_stop = |rgba: [u8; 4], deg: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
+    };
+    let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
+
+    // 1. F1: `ProjectedLinear1D` (repeating `60deg` on `3000x0.2px` AND multi-tile non-repeating `45deg` on `200_000x0.2px`)
+    //    must route to `ProjectedLinear1D(Horizontal)` and emit leaves using `primary_tile` (NOT collapsed `200x100`!).
+    let cull = KurboRect::new(0.0, 0.0, 200.0, 100.0);
+    let rep_proj = BackgroundImageLayer::LinearGradient {
+        repeating: true,
+        direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(60.0)),
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([255, 0, 0, 255], 100.0),
+            px_stop([0, 0, 255, 255], 100.0),
+            px_stop([0, 0, 255, 255], 3000.0),
+        ]
+        .into(),
+    };
+    let nonrep_proj = BackgroundImageLayer::LinearGradient {
+        repeating: false,
+        direction: LinearGradientDirection::Angle(FixedDeg::from_f64_deg(45.0)),
+        interpolation: GradientColorInterpolation::default(),
+        stops: vec![
+            px_stop([255, 0, 0, 255], 0.0),
+            px_stop([0, 0, 255, 255], 100.0),
+            px_stop([0, 0, 255, 255], 200_000.0),
+        ]
+        .into(),
+    };
+    for (label, img, primary_tile, xs_tiles) in [
+        (
+            "repeating 60deg 3000x0.2px",
+            rep_proj,
+            KurboRect::new(0.0, 0.0, 3000.0, 0.2),
+            vec![(0.0, 3000.0)],
+        ),
+        (
+            "multi-tile non-repeating 45deg 200_000x0.2px",
+            nonrep_proj,
+            KurboRect::new(20.0, 0.0, 200_020.0, 0.2),
+            vec![(-199_980.0, 200_000.0), (20.0, 200_000.0)],
+        ),
+    ] {
+        let built = build_gradient_paint(
+            &img,
+            primary_tile,
+            repeat_both,
+            1.0,
+            PaintScale::IDENTITY,
+            Some(cull),
+        );
+        assert!(
+            matches!(
+                built,
+                Some(BuiltGradient::AdaptiveSubdiv(
+                    AdaptivePlan::ProjectedLinear1D {
+                        axis: LinearAxis::Horizontal
+                    }
+                ))
+            ),
+            "{label} must route to ProjectedLinear1D(Horizontal)"
+        );
+        let mut scene = vello_gpu::Scene::new(200, 100);
+        let mut budget = 1000usize;
+        emit_adaptive_tiles(
+            &mut scene,
+            AdaptivePlan::ProjectedLinear1D {
+                axis: LinearAxis::Horizontal,
+            },
+            &img,
+            primary_tile,
+            1.0,
+            PaintScale::IDENTITY,
+            (1, 1),
+            cull,
+            &xs_tiles,
+            &[(0.0, 100.0)],
+            &mut budget,
+        );
+        let used = 1000 - budget;
+        assert!(
+            (1..=6).contains(&used),
+            "ProjectedLinear1D ({label}) on [0, 200] must emit 1..=6 LUT-safe bands, got {used}"
+        );
+    }
+
+    // 2. F2 + S2a: `collect_far_radial_leaves` at `k0 = 50` with repeating hard stop & negative-stop entries
+    //    must pass period-local bounds to `far_radial_sagitta_ok` and subdivide curved hard stops (`leaves.len() > 1`).
+    let far_hard_stops = [
+        px_stop([255, 0, 0, 255], 0.0),
+        px_stop([255, 0, 0, 255], 50.0),
+        px_stop([0, 0, 255, 255], 50.0),
+        px_stop([0, 0, 255, 255], 100.0),
+    ];
+    let far_hard_entries =
+        resolve_author_entries(&far_hard_stops, 100.0, false, 1.0).expect("far_hard");
+    let (fh_st, fh_cs, fh_hue) = materialize_stops_for_range(
+        &far_hard_entries,
+        0.0,
+        1.0,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    let fh_rep = (fh_st, 0.0, 1.0, fh_cs, fh_hue);
+    let far_hard_leaves = collect_far_radial_leaves(
+        KurboRect::new(0.0, 0.0, 80.0, 600.0),
+        true,
+        -5000.0,
+        300.0,
+        100.0,
+        100.0,
+        &far_hard_entries,
+        Some(&fh_rep),
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        far_hard_leaves.len() > 1,
+        "curved far repeating radial hard stop at k0=50 (sagitta ~9px) must subdivide, got {}",
+        far_hard_leaves.len()
+    );
+
+    // S2a: Negative-stop repeating radial (`-20px .. 80px`, `first_t = -0.2`) at `k0 = 50` (`FarRadial`)
+    //      and `k = 1` (`RadialRings`) must never clamp `lo` to `0.0` or collapse.
+    let neg_rep_stops = [
+        px_stop([255, 0, 0, 255], -20.0),
+        px_stop([255, 0, 0, 255], 30.0),
+        px_stop([0, 0, 255, 255], 30.0),
+        px_stop([0, 0, 255, 255], 80.0),
+    ];
+    let neg_entries = resolve_author_entries(&neg_rep_stops, 100.0, false, 1.0).expect("neg_rep");
+    let (nr_st, nr_cs, nr_hue) = materialize_stops_for_range(
+        &neg_entries,
+        -0.2,
+        0.8,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    let nr_rep = (nr_st, 0.8, 1.8, nr_cs, nr_hue);
+    let neg_far = collect_far_radial_leaves(
+        KurboRect::new(0.0, 0.0, 80.0, 600.0),
+        true,
+        -5000.0,
+        300.0,
+        100.0,
+        100.0,
+        &neg_entries,
+        Some(&nr_rep),
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        neg_far.len() > 1,
+        "negative-stop far repeating radial at k0=50 must subdivide cleanly, got {}",
+        neg_far.len()
+    );
+
+    let neg_ring_stops = [
+        px_stop([255, 0, 0, 255], -100.0),
+        px_stop([0, 0, 255, 255], 50.0),
+        px_stop([0, 0, 255, 255], 100_000.0),
+    ];
+    let neg_ring_entries =
+        resolve_author_entries(&neg_ring_stops, 100.0, false, 1.0).expect("neg_ring");
+    let neg_rings = collect_radial_ring_leaves(
+        KurboRect::new(0.0, 0.0, 300.0, 300.0),
+        true,
+        150.0,
+        150.0,
+        100.0,
+        100.0,
+        &neg_ring_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        !neg_rings.is_empty()
+            && neg_rings
+                .iter()
+                .all(|leaf| leaf.r_lo >= 0.0 && leaf.r_hi > leaf.r_lo),
+        "negative-stop RadialRings must keep strictly positive non-empty radii"
+    );
+
+    // 3. F3: Integer-cycle repeating conic (`span = 0.5`, `has_seam_disc == false`) straddling `from_deg = 0deg`
+    //    must keep unwrapped `[u_min, u_max]` across `1.0` so pixels clockwise of `0deg` render red (NOT clamped green!).
+    let wrap_stops = [
+        deg_stop([255, 0, 0, 255], 0.0),
+        deg_stop([0, 0, 255, 255], 90.0),
+        deg_stop([0, 255, 0, 255], 180.0),
+    ];
+    let wrap_entries = resolve_author_entries(&wrap_stops, 360.0, true, 1.0).expect("wrap_entries");
+    let (w_norm, w_cs, w_hue) = materialize_stops_for_range(
+        &wrap_entries,
+        0.0,
+        0.5,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        false,
+        false,
+    );
+    let wrap_leaves = collect_repeating_conic_leaves(
+        KurboRect::new(0.0, 0.0, 300.0, 300.0),
+        240.0,
+        1800.0,
+        0.0,
+        &wrap_entries,
+        0.0,
+        0.5,
+        false,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        &w_norm,
+        w_cs,
+        w_hue,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        !wrap_leaves.is_empty(),
+        "integer-cycle repeating conic across from_deg must emit leaves"
+    );
+    let mut covered_right_of_seam = false;
+    for leaf in &wrap_leaves {
+        if leaf.bbox.x0 <= 270.0
+            && leaf.bbox.x1 >= 270.0
+            && leaf.bbox.y0 <= 150.0
+            && leaf.bbox.y1 >= 150.0
+            && let LeafPaint::Gradient(g, xf) = &leaf.paint
+            && let GradientKind::Linear(pos) = g.kind
+        {
+            let p0 = *xf * pos.start;
+            let p1 = *xf * pos.end;
+            let vx = p1.x - p0.x;
+            let vy = p1.y - p0.y;
+            let t_270 = ((270.0 - p0.x) * vx + (150.0 - p0.y) * vy) / (vx * vx + vy * vy);
+            assert!(
+                t_270 < 1.0 && t_270 > 0.0,
+                "unwrapped conic leaf must span past x=270 (right of 0deg seam), got t={t_270}"
+            );
+            let last_c = g.stops.last().unwrap().color.to_alpha_color::<Srgb>();
+            assert!(
+                last_c.components[0] > 0.85 && last_c.components[1] < 0.1,
+                "clockwise side of 0deg seam must unroll into red k=2 period, got last_stop={:?}",
+                last_c.components
+            );
+            covered_right_of_seam = true;
+        }
+    }
+    assert!(
+        covered_right_of_seam,
+        "point (270, 150) clockwise of 0deg seam must be covered by an unwrapped gradient leaf"
     );
 }

@@ -9,9 +9,10 @@ use std::sync::Arc;
 use taffy::prelude::{Layout as TaffyLayout, LengthPercentage as TaffyLP, Style};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
-    BoxShadowLayer, FixedPercent, FixedPx, ImageRenderingVal, LengthPercentage,
-    LengthPercentageOrAuto, ResolveOutput, StandardProperty, TextDecorationLineFlags,
-    TextDecorationStyleVal, TextShadowLayer, TransformBoxVal,
+    BoxShadowLayer, ColorRgba, ComputedStyle, FixedPercent, FixedPx, ImageRenderingVal,
+    LengthPercentage, LengthPercentageOrAuto, ResolveOutput, StandardProperty,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextShadowLayer, TransformBoxVal,
+    eval_current_color_expr,
 };
 use zenui_style::{BorderStyle, Color, Property};
 
@@ -21,28 +22,122 @@ use crate::layout::geometry::{Point, Rect};
 use super::cascade_bridge::should_apply;
 use super::style::{LegacyWinners, ResolvedStyle};
 
-/// 矢量图标 `fill` / `stroke` 的三态绘制覆写（区分未声明、显式 `none` 与显式颜色）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// 复合 `currentColor` 颜色表达式模板（如 `color-mix(in srgb, currentColor 50%, white)`），
+/// 在绘制期当前文本前景色不同于级联基线 `base_cc` 时按需重算。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CurrentColorExpr {
+    pub(crate) expr: Arc<str>,
+    pub(crate) base_cc: [u8; 4],
+    pub(crate) evaluated: Color,
+}
+
+impl CurrentColorExpr {
+    pub(crate) fn resolve(
+        &self,
+        current_color: [u8; 4],
+        resolve_color: impl Fn(Color) -> [u8; 4],
+    ) -> [u8; 4] {
+        if current_color == self.base_cc {
+            resolve_color(self.evaluated)
+        } else {
+            eval_current_color_expr(&self.expr, ColorRgba(current_color))
+                .map_or_else(|| resolve_color(self.evaluated), |c| c.0)
+        }
+    }
+}
+
+/// 矢量图标 `fill` / `stroke` 的绘制覆写（区分未声明/直接 `currentColor`、显式 `none`、字面色与复合 `currentColor`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum IconPaint {
-    /// 未声明：沿用文本前景色 / 调色板默认。
+    /// 未声明或直接 `currentColor`：沿用文本前景色 / 调色板默认。
     #[default]
     InheritText,
     /// 显式声明 `fill: none` 或 `stroke: none`：抑制对应路径填充或描边。
     None,
-    /// 显式颜色（含祖先继承色）。
+    /// 显式字面颜色（含祖先继承色）。
     Color(Color),
+    /// 复合 `currentColor` 表达式（绘制时随动态文本色重算）。
+    Expr(Box<CurrentColorExpr>),
 }
 
-/// 可动态追踪 `currentColor` 的三态颜色覆写（供 `caret-color`、`accent-color` 与伪元素装饰线共用）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+impl IconPaint {
+    pub(crate) fn resolve_with_current(
+        &self,
+        current_color: [u8; 4],
+        resolve_color: impl Fn(Color) -> [u8; 4],
+    ) -> Option<[u8; 4]> {
+        match self {
+            Self::InheritText => Some(current_color),
+            Self::None => None,
+            Self::Color(c) => Some(resolve_color(*c)),
+            Self::Expr(e) => Some(e.resolve(current_color, resolve_color)),
+        }
+    }
+}
+
+/// 可动态追踪 `currentColor` 与复合 `color-mix(..., currentColor)` 表达式的颜色覆写。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum DynamicColorOverride {
     /// 未覆写：沿用宿主基线或调色板默认色。
     #[default]
     Inherit,
     /// 显式解析为符号 `currentColor`：绘制时动态取当前文本前景色。
     CurrentColor,
-    /// 显式字面颜色（含 `color-mix()` 等复合求值结果）。
+    /// 显式字面颜色（不依赖 `currentColor`）。
     Literal(Color),
+    /// 复合 `currentColor` 表达式（绘制时若文本色变化则重新求值）。
+    Expr(Box<CurrentColorExpr>),
+}
+
+impl DynamicColorOverride {
+    pub(crate) fn resolve_with_current(
+        &self,
+        current_color: [u8; 4],
+        inherit_fallback: [u8; 4],
+        resolve_color: impl Fn(Color) -> [u8; 4],
+    ) -> [u8; 4] {
+        match self {
+            Self::Inherit => inherit_fallback,
+            Self::CurrentColor => current_color,
+            Self::Literal(c) => resolve_color(*c),
+            Self::Expr(e) => e.resolve(current_color, resolve_color),
+        }
+    }
+}
+
+pub(super) fn dynamic_color_from_computed(
+    style: &ComputedStyle,
+    prop: StandardProperty,
+    evaluated: ColorRgba,
+) -> DynamicColorOverride {
+    match style.current_color_expr(prop) {
+        Some("currentcolor") => DynamicColorOverride::CurrentColor,
+        Some(expr) => DynamicColorOverride::Expr(Box::new(CurrentColorExpr {
+            expr: Arc::from(expr),
+            base_cc: style.text.color.0,
+            evaluated: Color::Literal(evaluated.0),
+        })),
+        None => DynamicColorOverride::Literal(Color::Literal(evaluated.0)),
+    }
+}
+
+fn icon_paint_from_computed(
+    style: &ComputedStyle,
+    prop: StandardProperty,
+    evaluated: Option<ColorRgba>,
+) -> IconPaint {
+    let Some(c) = evaluated else {
+        return IconPaint::None;
+    };
+    match style.current_color_expr(prop) {
+        Some("currentcolor") => IconPaint::InheritText,
+        Some(expr) => IconPaint::Expr(Box::new(CurrentColorExpr {
+            expr: Arc::from(expr),
+            base_cc: style.text.color.0,
+            evaluated: Color::Literal(c.0),
+        })),
+        None => IconPaint::Color(Color::Literal(c.0)),
+    }
 }
 
 fn resolved_radius_lp(resolved: &ResolvedStyle) -> LengthPercentage {
@@ -107,8 +202,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
     /// 扩展文本装饰线位掩码（支持 `underline | overline | line-through` 任意组合）。
     pub(crate) text_decoration_line: Option<TextDecorationLineFlags>,
-    /// 显式文本装饰线颜色（`None` 时沿用文本前景色）。
-    pub(crate) text_decoration_color: Option<Color>,
+    /// 文本装饰线颜色（`Inherit` 表示默认 `currentColor` 沿用文本前景色；`Expr` 保留复合 `currentColor` 模板）。
+    pub(crate) text_decoration_color: DynamicColorOverride,
     /// 文本装饰线样式（`Solid`/`Double`/`Dotted`/`Dashed`/`Wavy`）。
     pub(crate) text_decoration_style: TextDecorationStyleVal,
     /// 文本装饰线粗细（`Auto` 按字号 8% 计算）。
@@ -152,7 +247,7 @@ impl Default for PaintVisuals {
             bg_clip: BackgroundBoxVal::BorderBox,
             text_shadows: None,
             text_decoration_line: None,
-            text_decoration_color: None,
+            text_decoration_color: DynamicColorOverride::Inherit,
             text_decoration_style: TextDecorationStyleVal::Solid,
             text_decoration_thickness: LengthPercentageOrAuto::Auto,
             text_underline_offset: LengthPercentageOrAuto::Auto,
@@ -186,7 +281,7 @@ impl PaintVisuals {
             && self.bg_clip == BackgroundBoxVal::BorderBox
             && self.text_shadows.is_none()
             && self.text_decoration_line.is_none()
-            && self.text_decoration_color.is_none()
+            && self.text_decoration_color == DynamicColorOverride::Inherit
             && self.text_decoration_style == TextDecorationStyleVal::Solid
             && self.text_decoration_thickness == LengthPercentageOrAuto::Auto
             && self.text_underline_offset == LengthPercentageOrAuto::Auto
@@ -597,10 +692,15 @@ pub(super) fn overlay_remaining_paint_visuals(
         }
     }
     if should_apply(out, P::TextDecorationColor, legacy_winners, &[])
-        && out.written_non_default.contains(P::TextDecorationColor)
+        && (out.written_non_default.contains(P::TextDecorationColor)
+            || out.style.has_current_color_expr(P::TextDecorationColor))
         && !out.style.is_direct_current_color(P::TextDecorationColor)
     {
-        vis.text_decoration_color = Some(Color::Literal(t.text_decoration_color.0));
+        vis.text_decoration_color = dynamic_color_from_computed(
+            &out.style,
+            P::TextDecorationColor,
+            t.text_decoration_color,
+        );
     }
     if should_apply(out, P::TextDecorationStyle, legacy_winners, &[]) {
         vis.text_decoration_style = t.text_decoration_style;
@@ -613,48 +713,24 @@ pub(super) fn overlay_remaining_paint_visuals(
     }
 
     // 8. 控件色、矢量图标色与采样策略（`fill`/`stroke` 为可继承属性，直接用 `should_apply`
-    //    保留祖先继承色，并以三态 [`IconPaint`] 区分未声明与显式 `none`）。
+    //    保留祖先继承色，并完整保留直接与复合 `currentColor` 模板）。
     if should_apply(out, P::CaretColor, legacy_winners, &[]) {
-        vis.caret_color = if p.caret_color.is_none() {
-            DynamicColorOverride::Inherit
-        } else if out.style.is_direct_current_color(P::CaretColor) {
-            DynamicColorOverride::CurrentColor
-        } else if let Some(c) = p.caret_color {
-            DynamicColorOverride::Literal(Color::Literal(c.0))
-        } else {
-            DynamicColorOverride::Inherit
+        vis.caret_color = match p.caret_color {
+            Some(c) => dynamic_color_from_computed(&out.style, P::CaretColor, c),
+            None => DynamicColorOverride::Inherit,
         };
     }
     if should_apply(out, P::AccentColor, legacy_winners, &[]) {
-        vis.accent_color = if p.accent_color.is_none() {
-            DynamicColorOverride::Inherit
-        } else if out.style.is_direct_current_color(P::AccentColor) {
-            DynamicColorOverride::CurrentColor
-        } else if let Some(c) = p.accent_color {
-            DynamicColorOverride::Literal(Color::Literal(c.0))
-        } else {
-            DynamicColorOverride::Inherit
+        vis.accent_color = match p.accent_color {
+            Some(c) => dynamic_color_from_computed(&out.style, P::AccentColor, c),
+            None => DynamicColorOverride::Inherit,
         };
     }
     if should_apply(out, P::Fill, legacy_winners, &[]) {
-        vis.fill = if out.style.is_direct_current_color(P::Fill) {
-            IconPaint::InheritText
-        } else {
-            match p.fill {
-                Some(c) => IconPaint::Color(Color::Literal(c.0)),
-                None => IconPaint::None,
-            }
-        };
+        vis.fill = icon_paint_from_computed(&out.style, P::Fill, p.fill);
     }
     if should_apply(out, P::Stroke, legacy_winners, &[]) {
-        vis.stroke = if out.style.is_direct_current_color(P::Stroke) {
-            IconPaint::InheritText
-        } else {
-            match p.stroke {
-                Some(c) => IconPaint::Color(Color::Literal(c.0)),
-                None => IconPaint::None,
-            }
-        };
+        vis.stroke = icon_paint_from_computed(&out.style, P::Stroke, p.stroke);
     }
     if should_apply(out, P::ImageRendering, legacy_winners, &[]) {
         vis.image_rendering = props.image_rendering;
@@ -806,9 +882,10 @@ mod tests {
             "plain text-decoration: underline must not allocate PaintVisuals or bake currentColor"
         );
         let dec_short_off = visuals_of("DecShortOffset");
-        assert!(
-            dec_short_off.text_decoration_color.is_none(),
-            "text-decoration: underline with offset must keep text_decoration_color == None"
+        assert_eq!(
+            dec_short_off.text_decoration_color,
+            DynamicColorOverride::Inherit,
+            "text-decoration: underline with offset must keep text_decoration_color == Inherit"
         );
 
         // 2. `::selection { text-decoration: underline }` -> `CurrentColor`; `caret-color: currentColor` -> `CurrentColor`.
@@ -860,6 +937,107 @@ mod tests {
                 |v| v.fill == IconPaint::InheritText && v.stroke == IconPaint::InheritText
             ),
             "fill/stroke: currentColor must resolve to IconPaint::InheritText (not baked BLACK)"
+        );
+    }
+
+    #[test]
+    fn c21_composite_current_color_expr_preserved_on_text_decoration_caret_accent_and_icon() {
+        #[component]
+        fn CompositeCcScene() -> MountResult<MountPlan> {
+            css! {
+                .ph-mix::placeholder {
+                    color: #ff0000;
+                    text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff);
+                }
+                .sel-mix::selection {
+                    color: #00ff00;
+                    text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff);
+                }
+            }
+            view! {
+                <view style="width: 300px; height: 200px">
+                    <text-input
+                        aria:label="MixInput"
+                        value="AAAA"
+                        class="ph-mix sel-mix"
+                        style="width: 120px; height: 32px; color: #0000ff; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff); caret-color: color-mix(in srgb, currentColor 50%, #ffffff); accent-color: color-mix(in srgb, currentColor 50%, #ffffff)"
+                    />
+                    <icon
+                        aria:label="MixIcon"
+                        name="check"
+                        style="width: 16px; height: 16px; fill: color-mix(in srgb, currentColor 50%, #000000); stroke: color-mix(in srgb, currentColor 50%, #ffffff)"
+                    />
+                </view>
+            }
+        }
+
+        let mut rt = Runtime::new();
+        rt.mount(|| view! { <CompositeCcScene /> }).expect("mount");
+        let snap = rt.presentation().expect("snap");
+        let mut cache = SceneCache::new();
+        let scene = Scene::build_cached(
+            &snap,
+            Viewport::new(300.0, 200.0, 1.0).expect("vp"),
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+
+        let visuals_of = |label: &str| -> &PaintVisuals {
+            let id = snap.find_label(label).unwrap().id();
+            scene
+                .paint_elements()
+                .iter()
+                .find(|entry| entry.element.id == id)
+                .and_then(|entry| entry.element.paint_visuals.as_deref())
+                .unwrap_or_else(|| panic!("{label} visuals"))
+        };
+
+        let mix_in = visuals_of("MixInput");
+        assert!(matches!(
+            mix_in.text_decoration_color,
+            DynamicColorOverride::Expr(_)
+        ));
+        assert!(matches!(mix_in.caret_color, DynamicColorOverride::Expr(_)));
+        assert!(matches!(mix_in.accent_color, DynamicColorOverride::Expr(_)));
+        let resolve_rgba = |c: Color| match c {
+            Color::Literal(rgba) => rgba,
+            _ => [0, 0, 0, 255],
+        };
+        assert_eq!(
+            mix_in.text_decoration_color.resolve_with_current(
+                [255, 0, 0, 255],
+                [0, 0, 0, 255],
+                resolve_rgba,
+            ),
+            [255, 128, 128, 255]
+        );
+        let ph = mix_in.placeholder_visual.as_ref().expect("placeholder");
+        assert!(matches!(
+            ph.text_decoration_color,
+            DynamicColorOverride::Expr(_)
+        ));
+        let sel = mix_in.selection_visual.as_ref().expect("selection");
+        assert!(matches!(
+            sel.text_decoration_color,
+            DynamicColorOverride::Expr(_)
+        ));
+
+        let mix_ic = visuals_of("MixIcon");
+        assert!(matches!(mix_ic.fill, IconPaint::Expr(_)));
+        assert!(matches!(mix_ic.stroke, IconPaint::Expr(_)));
+        assert_eq!(
+            mix_ic
+                .fill
+                .resolve_with_current([0, 255, 0, 255], resolve_rgba),
+            Some([0, 128, 0, 255])
+        );
+        assert_eq!(
+            mix_ic
+                .stroke
+                .resolve_with_current([0, 0, 255, 255], resolve_rgba),
+            Some([128, 128, 255, 255])
         );
     }
 }

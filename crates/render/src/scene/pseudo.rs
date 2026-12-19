@@ -37,7 +37,8 @@ use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::interaction::SceneEnv;
 use super::motion::{CascadeTransform, Motion, PaintMatrix, SampledTransform};
 use super::paint_visuals::{
-    DynamicColorOverride, PaintVisuals, compute_transform_origin, transform_reference_box,
+    DynamicColorOverride, PaintVisuals, compute_transform_origin, dynamic_color_from_computed,
+    transform_reference_box,
 };
 use super::retained::{NodeMeta, RetainedLayout, invalidate};
 use super::stacking::SceneLayer;
@@ -526,14 +527,11 @@ fn resolve_placeholder_visual(
         .contains(StandardProperty::TextDecorationLine)
         .then_some(out.style.text.text_decoration_line);
     let text_decoration_color = if exp.contains(StandardProperty::TextDecorationColor) {
-        if out
-            .style
-            .is_direct_current_color(StandardProperty::TextDecorationColor)
-        {
-            DynamicColorOverride::CurrentColor
-        } else {
-            DynamicColorOverride::Literal(Color::Literal(out.style.text.text_decoration_color.0))
-        }
+        dynamic_color_from_computed(
+            &out.style,
+            StandardProperty::TextDecorationColor,
+            out.style.text.text_decoration_color,
+        )
     } else {
         DynamicColorOverride::Inherit
     };
@@ -623,14 +621,11 @@ fn resolve_selection_visual(
         .contains(StandardProperty::TextDecorationLine)
         .then_some(out.style.text.text_decoration_line);
     let text_decoration_color = if exp.contains(StandardProperty::TextDecorationColor) {
-        if out
-            .style
-            .is_direct_current_color(StandardProperty::TextDecorationColor)
-        {
-            DynamicColorOverride::CurrentColor
-        } else {
-            DynamicColorOverride::Literal(Color::Literal(out.style.text.text_decoration_color.0))
-        }
+        dynamic_color_from_computed(
+            &out.style,
+            StandardProperty::TextDecorationColor,
+            out.style.text.text_decoration_color,
+        )
     } else {
         DynamicColorOverride::Inherit
     };

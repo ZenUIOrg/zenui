@@ -1138,7 +1138,13 @@ pub(super) fn collect_centered_non_repeating_conic_wedges(
         let eps = ((b - a) * 1e-9).max(1e-15);
 
         match super::gradient_build::clamp_and_materialize_non_repeating(
-            entries, a, b, cs, hue, true, 0.0,
+            entries,
+            a,
+            b,
+            cs,
+            hue,
+            f64::NEG_INFINITY,
+            0.0,
         ) {
             super::gradient_build::ClampedStops::Solid(c) => {
                 leaves.push(SubdivLeaf {

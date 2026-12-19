@@ -145,7 +145,7 @@ pub(super) fn clamp_and_materialize_non_repeating(
     dom_hi: f64,
     cs: ColorSpaceTag,
     hue: HueDirection,
-    allow_below_zero: bool,
+    min_lo: f64,
     min_span: f64,
 ) -> ClampedStops {
     let first_t = entries[0].pos;
@@ -178,11 +178,7 @@ pub(super) fn clamp_and_materialize_non_repeating(
         } else if preserve_left && !preserve_right {
             let lo = (lo_raw - step).min(dom_hi - step).max(dom_lo);
             let lo = if dom_hi - lo < step {
-                if allow_below_zero {
-                    dom_hi - step
-                } else {
-                    (dom_hi - step).max(0.0)
-                }
+                (dom_hi - step).max(min_lo)
             } else {
                 lo
             };
@@ -194,17 +190,13 @@ pub(super) fn clamp_and_materialize_non_repeating(
                 if dom_span >= min_span {
                     (dom_lo, dom_hi)
                 } else {
-                    let lo_c = if allow_below_zero {
-                        mid - 0.5 * min_span
-                    } else {
-                        (mid - 0.5 * min_span).max(0.0)
-                    };
+                    let lo_c = (mid - 0.5 * min_span).max(min_lo);
                     (lo_c, lo_c + min_span)
                 }
             } else {
                 let lo_c = mid - half;
-                if !allow_below_zero && lo_c < 0.0 {
-                    (0.0, (2.0 * mid).max(min_span))
+                if lo_c < min_lo {
+                    (min_lo, (2.0 * mid - min_lo).max(min_lo + min_span))
                 } else {
                     (lo_c, mid + half)
                 }
@@ -220,8 +212,7 @@ pub(super) fn clamp_and_materialize_non_repeating(
             255.0
         };
         let lo = if preserve_left {
-            let l = lo_raw - span / pad_denom;
-            if allow_below_zero { l } else { l.max(0.0) }
+            (lo_raw - span / pad_denom).max(min_lo)
         } else {
             lo_raw
         };
@@ -526,11 +517,18 @@ fn project_diagonal_linear(
     let et0 = 0.5 + (eval_m0 - center_major) * s;
     let et1 = 0.5 + (eval_m1 - center_major) * s;
     let (dom_lo, dom_hi) = if et0 <= et1 { (et0, et1) } else { (et1, et0) };
-    let (norm_stops, lo, hi, g_cs, g_hue) =
-        match clamp_and_materialize_non_repeating(entries, dom_lo, dom_hi, cs, hue, true, 0.0) {
-            ClampedStops::Solid(c) => return BuiltGradient::Solid(c),
-            ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => (stops, lo, hi, g_cs, g_hue),
-        };
+    let (norm_stops, lo, hi, g_cs, g_hue) = match clamp_and_materialize_non_repeating(
+        entries,
+        dom_lo,
+        dom_hi,
+        cs,
+        hue,
+        f64::NEG_INFINITY,
+        0.0,
+    ) {
+        ClampedStops::Solid(c) => return BuiltGradient::Solid(c),
+        ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => (stops, lo, hi, g_cs, g_hue),
+    };
     let seg_phys = ((hi - lo) / s.abs()) * major_scale;
     if !is_linear_stops_lut_safe(&norm_stops, g_cs, seg_phys) {
         return BuiltGradient::AdaptiveSubdiv(AdaptivePlan::ProjectedLinear1D { axis });
@@ -673,7 +671,15 @@ fn build_linear(
         ];
         let dom_lo = ts.into_iter().fold(f64::INFINITY, f64::min);
         let dom_hi = ts.into_iter().fold(f64::NEG_INFINITY, f64::max);
-        match clamp_and_materialize_non_repeating(&entries, dom_lo, dom_hi, cs, hue, true, 0.0) {
+        match clamp_and_materialize_non_repeating(
+            &entries,
+            dom_lo,
+            dom_hi,
+            cs,
+            hue,
+            f64::NEG_INFINITY,
+            0.0,
+        ) {
             ClampedStops::Solid(c) => return Some(BuiltGradient::Solid(c)),
             ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
                 (stops, lo, hi, Extend::Pad, g_cs, g_hue)
@@ -900,7 +906,7 @@ fn build_radial(
             dom_hi_eval,
             cs,
             hue,
-            false,
+            0.0,
             0.0,
         ) {
             ClampedStops::Solid(c) => return Some(BuiltGradient::Solid(c)),
@@ -1344,7 +1350,15 @@ fn build_conic(
                 if first_t <= 1e-12 {
                     let paint_transform = conic_sweep_xf(tile, cx, cy, from_deg, paint_scale);
                     if let ClampedStops::Range(_, lo, hi, _, _) =
-                        clamp_and_materialize_non_repeating(&entries, 0.0, 1.0, cs, hue, true, 1e-4)
+                        clamp_and_materialize_non_repeating(
+                            &entries,
+                            0.0,
+                            1.0,
+                            cs,
+                            hue,
+                            f64::NEG_INFINITY,
+                            1e-4,
+                        )
                         && lo <= 1e-12
                         && let Some((base_paint, overlay)) = try_build_conic_leading_overlay(
                             &entries,
@@ -1373,8 +1387,15 @@ fn build_conic(
         }
         let (dom_lo, dom_hi, min_span) = clamped_domain;
         dom_hi_non_rep = dom_hi;
-        match clamp_and_materialize_non_repeating(&entries, dom_lo, dom_hi, cs, hue, true, min_span)
-        {
+        match clamp_and_materialize_non_repeating(
+            &entries,
+            dom_lo,
+            dom_hi,
+            cs,
+            hue,
+            f64::NEG_INFINITY,
+            min_span,
+        ) {
             ClampedStops::Solid(c) => return Some(BuiltGradient::Solid(c)),
             ClampedStops::Range(stops, lo, hi, g_cs, g_hue) => {
                 (stops, lo, hi, Extend::Pad, g_cs, g_hue)

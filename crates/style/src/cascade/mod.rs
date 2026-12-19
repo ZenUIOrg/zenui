@@ -127,6 +127,7 @@ pub use relation::{
 pub use resolve::{
     LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
 };
+pub use resolve_current_color::eval_current_color_expr;
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
     LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,

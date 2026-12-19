@@ -3901,3 +3901,252 @@ fn c20_lut_safety_domain_clamping_radial_rings_and_conic_unrolling() {
         }
     }
 }
+
+#[test]
+fn c21_balanced_lut_split_narrow_slice_precision_and_anisotropic_ring_cap() {
+    use super::super::gradient_bands::{
+        collect_linear_band_leaves, collect_stops_1d_leaves, find_lut_split_offset,
+        is_linear_grad_lut_safe, is_linear_stops_lut_safe, slice_color_stops,
+    };
+    use super::super::gradient_overlay::OverlayPaint;
+    use super::super::gradient_radial::collect_radial_ring_leaves;
+    use super::super::gradient_stops::resolve_author_entries;
+    use super::super::gradient_subdiv::LeafPaint;
+
+    let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
+        color: GradientStopColor::srgb(ColorRgba(rgba)),
+        position: Some(GradientStopPos::Length(LengthPercentage::Px(
+            FixedPx::from_f64_px(px),
+        ))),
+    };
+    let make_cs = |u: f32, rgba: [f32; 4]| ColorStop {
+        offset: u,
+        color: DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new(rgba)),
+    };
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+
+    // 1. F4a: 20 narrow alternating bands clustered in `0..0.2%` + flat tail `[0.2%, 100%]`:
+    //    `find_lut_split_offset` isolates the entire cluster in 1 cut (`0.002`), and all 3 band engines
+    //    emit 100% LUT-safe leaves with zero depth-16 fallback!
+    let mut cluster_raw = Vec::new();
+    let mut cluster_cs = Vec::new();
+    for i in 0..20 {
+        let a = i as f64;
+        let b = (i + 1) as f64;
+        let rgba_u8 = if i % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        let rgba_f = if i % 2 == 0 { red } else { blue };
+        cluster_raw.push(px_stop(rgba_u8, a));
+        cluster_raw.push(px_stop(rgba_u8, b));
+        cluster_cs.push(make_cs((a / 10_000.0) as f32, rgba_f));
+        cluster_cs.push(make_cs((b / 10_000.0) as f32, rgba_f));
+    }
+    cluster_raw.push(px_stop([0, 0, 255, 255], 10_000.0));
+    cluster_cs.push(make_cs(1.0, blue));
+    let cluster_stops = ColorStops::from(cluster_cs.as_slice());
+    let (u_cluster, _) = find_lut_split_offset(&cluster_stops, ColorSpaceTag::Srgb, 10_000.0)
+        .expect("clustered 20 bands must trigger LUT split");
+    assert!(
+        (u_cluster - 0.002).abs() < 1e-4,
+        "find_lut_split_offset must isolate clustered 0..0.2% bands at u=0.002 in 1 cut, got {u_cluster}"
+    );
+
+    let cluster_entries =
+        resolve_author_entries(&cluster_raw, 10_000.0, false, 1.0).expect("cluster_entries");
+    let lin_leaves = collect_linear_band_leaves(
+        KurboRect::new(0.0, 0.0, 10_000.0, 40.0),
+        KurboRect::new(0.0, 0.0, 10_000.0, 40.0),
+        false,
+        1.0,
+        0.0,
+        10_000.0,
+        &cluster_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        lin_leaves.len() <= 8,
+        "expected <= 8 linear leaves, got {}",
+        lin_leaves.len()
+    );
+    for leaf in &lin_leaves {
+        if let LeafPaint::Gradient(g, xf) = &leaf.paint {
+            assert!(
+                is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+                "linear cluster leaf must be LUT-safe"
+            );
+        }
+    }
+
+    let rad_leaves = collect_radial_ring_leaves(
+        KurboRect::new(0.0, 0.0, 20_000.0, 20_000.0),
+        false,
+        10_000.0,
+        10_000.0,
+        10_000.0,
+        10_000.0,
+        &cluster_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        rad_leaves.len() <= 8,
+        "expected <= 8 radial leaves, got {}",
+        rad_leaves.len()
+    );
+    for leaf in &rad_leaves {
+        if let OverlayPaint::Gradient(g, _) = &leaf.paint
+            && let GradientKind::Radial(rp) = g.kind
+        {
+            let span_phys = f64::from((rp.end_radius - rp.start_radius).abs());
+            assert!(
+                is_linear_stops_lut_safe(&g.stops, g.interpolation_cs, span_phys),
+                "radial cluster leaf must be LUT-safe (span_phys={span_phys})"
+            );
+        }
+    }
+
+    let stops1d_leaves = collect_stops_1d_leaves(
+        KurboRect::new(0.0, 0.0, 10_000.0, 40.0),
+        KurboRect::new(0.0, 0.0, 10_000.0, 40.0),
+        KurboRect::new(0.0, 0.0, 10_000.0, 40.0),
+        LinearAxis::Horizontal,
+        KurboPoint::new(0.0, 0.0),
+        KurboPoint::new(10_000.0, 0.0),
+        Extend::Pad,
+        &cluster_stops,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        stops1d_leaves.len() <= 8,
+        "expected <= 8 Bands1D cluster leaves, got {}",
+        stops1d_leaves.len()
+    );
+    for leaf in &stops1d_leaves {
+        if let LeafPaint::Gradient(g, xf) = &leaf.paint {
+            assert!(
+                is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+                "Bands1D cluster leaf must be LUT-safe"
+            );
+        }
+    }
+
+    // 2. F4b: 40 evenly spaced hard stops on `200_000px` must converge via balanced median cuts in O(log K) depth
+    //    with 100% LUT-safe leaves (previously linear depth-16 starvation!).
+    let mut dense40 = Vec::new();
+    for i in 0..40 {
+        let x0 = (i as f64) * 5_000.0;
+        let x1 = ((i + 1) as f64) * 5_000.0;
+        let rgba = if i % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        dense40.push(px_stop(rgba, x0));
+        dense40.push(px_stop(rgba, x1));
+    }
+    let dense40_entries =
+        resolve_author_entries(&dense40, 200_000.0, false, 1.0).expect("dense40_entries");
+    let dense40_leaves = collect_linear_band_leaves(
+        KurboRect::new(0.0, 0.0, 200_000.0, 40.0),
+        KurboRect::new(0.0, 0.0, 200_000.0, 40.0),
+        false,
+        1.0,
+        0.0,
+        200_000.0,
+        &dense40_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        64,
+    );
+    assert!(
+        dense40_leaves.len() <= 64 && !dense40_leaves.is_empty(),
+        "40 hard stops must fit cleanly within 64 leaves, got {}",
+        dense40_leaves.len()
+    );
+    for leaf in &dense40_leaves {
+        if let LeafPaint::Gradient(g, xf) = &leaf.paint {
+            assert!(
+                is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY),
+                "every leaf of 40 evenly spaced hard stops must be LUT-safe (no depth-16 starvation)"
+            );
+        }
+    }
+
+    // 3. F4c: Sub-`1e-6` segment `[0, 1e-7]` on `10_000_000px` must return `Some(1e-7)` (not `None`).
+    let tiny_seg =
+        ColorStops::from([make_cs(0.0, red), make_cs(1e-7, blue), make_cs(1.0, blue)].as_slice());
+    let (u_tiny, _) = find_lut_split_offset(&tiny_seg, ColorSpaceTag::Srgb, 10_000_000.0)
+        .expect("1e-7 segment on 10M px must trigger LUT split");
+    assert!(
+        (u_tiny - 1e-7).abs() < 1e-8,
+        "expected split at 1e-7, got {u_tiny}"
+    );
+
+    // 4. NB4a: `slice_color_stops` on a `5e-8`-wide red->blue ramp preserves red->blue orientation (never inverted!).
+    let narrow_ramp =
+        ColorStops::from([make_cs(0.0, red), make_cs(5e-8, blue), make_cs(1.0, blue)].as_slice());
+    let sliced = slice_color_stops(
+        &narrow_ramp,
+        0.0,
+        5e-8,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+    )
+    .expect("narrow ramp slice must stay a gradient");
+    let c_start = sliced[0].color.to_alpha_color::<Srgb>().components;
+    let c_end = sliced[sliced.len() - 1]
+        .color
+        .to_alpha_color::<Srgb>()
+        .components;
+    assert!(
+        c_start[0] > 0.99 && c_start[2] < 0.01 && c_end[2] > 0.99 && c_end[0] < 0.01,
+        "5e-8 ramp slice must preserve red->blue orientation, got start={c_start:?} end={c_end:?}"
+    );
+
+    // 5. NB4c: Extreme anisotropic ellipse (`rx=100_000, ry=0.5`, 200 alternating stops) caps ring leaves <= 64.
+    let mut aniso_stops = Vec::new();
+    for i in 0..200 {
+        let r0 = (i as f64) * 500.0;
+        let r1 = ((i + 1) as f64) * 500.0;
+        let rgba = if i % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        aniso_stops.push(px_stop(rgba, r0));
+        aniso_stops.push(px_stop(rgba, r1));
+    }
+    let aniso_entries =
+        resolve_author_entries(&aniso_stops, 100_000.0, false, 1.0).expect("aniso_entries");
+    let aniso_rings = collect_radial_ring_leaves(
+        KurboRect::new(0.0, 0.0, 200_000.0, 1.0),
+        false,
+        100_000.0,
+        0.5,
+        100_000.0,
+        0.5,
+        &aniso_entries,
+        ColorSpaceTag::Srgb,
+        HueDirection::Shorter,
+        PaintScale::IDENTITY,
+        256,
+    );
+    assert!(
+        !aniso_rings.is_empty() && aniso_rings.len() <= 64,
+        "extreme anisotropic ellipse (minor span < 4px) must cap ring leaves <= 64, got {}",
+        aniso_rings.len()
+    );
+}

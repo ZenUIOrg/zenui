@@ -7510,26 +7510,30 @@ fn s03_r15_commit19_regressions() {
 
 #[test]
 fn s03_r16_commit20_regressions() {
-    let context = GpuContext::new().expect("gpu context");
+    let Some(context) = context() else {
+        return;
+    };
     let format = wgpu::TextureFormat::Bgra8Unorm;
 
     #[component]
     fn C20Scene() -> MountResult<MountPlan> {
         view! {
             <view style="width: 560px; height: 420px; background-color: #000000; display: flex; flex-direction: column; gap: 8px; padding: 8px">
-                <view style="display: flex; flex-direction: row; gap: 8px; align-items: center">
+                <view style="position: relative; display: flex; flex-direction: row; gap: 8px; align-items: center">
                     <view
                         aria:label="SmoothRamp200k"
-                        style="width: 120px; height: 24px; background-image: linear-gradient(90deg, #ff0000 0px, #0000ff 100px, #0000ff 200000px); background-size: 200000px 24px; background-repeat: no-repeat"
+                        style="width: 140px; height: 24px; background-image: linear-gradient(90deg, #ff0000 0px, #0000ff 100px, #0000ff 200000px); background-size: 200000px 24px; background-position: 20px 0px; background-repeat: repeat"
                     />
-                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
-                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
-                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
-                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
-                    <view style="width: 10px; height: 10px; transform: scaleX(0); background-image: linear-gradient(90deg, #ff0000 0, #0000ff 1px, #0000ff 10000px); background-size: 10000px 10px" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; transform: scaleX(0); background-size: 2px 2px; background-repeat: repeat; background-image: conic-gradient(#ff0000, #0000ff)" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; transform: scaleX(0); background-size: 2px 2px; background-repeat: repeat; background-image: conic-gradient(#ff0000, #0000ff)" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; transform: scaleX(0); background-size: 2px 2px; background-repeat: repeat; background-image: conic-gradient(#ff0000, #0000ff)" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; transform: scaleX(0); background-size: 2px 2px; background-repeat: repeat; background-image: conic-gradient(#ff0000, #0000ff)" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; transform: scaleX(0); background-size: 2px 2px; background-repeat: repeat; background-image: conic-gradient(#ff0000, #0000ff)" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; transform: scaleX(0); background-size: 2px 2px; background-repeat: repeat; background-image: conic-gradient(#ff0000, #0000ff)" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; transform: scaleX(0); background-size: 2px 2px; background-repeat: repeat; background-image: conic-gradient(#ff0000, #0000ff)" />
                     <view
                         aria:label="VisibleAfterSingular"
-                        style="width: 120px; height: 24px; background-image: linear-gradient(90deg, #ff0000 0, #0000ff 100px, #0000ff 100%); background-size: 2000000px 24px; background-repeat: no-repeat"
+                        style="width: 140px; height: 24px; background-image: linear-gradient(90deg, #ff0000 0, #0000ff 100px, #0000ff 100%); background-size: 2000000px 24px; background-position: 20px 0px; background-repeat: repeat"
                     />
                 </view>
                 <view style="display: flex; flex-direction: row; gap: 12px; align-items: flex-start">
@@ -7589,33 +7593,42 @@ fn s03_r16_commit20_regressions() {
     .expect("sc c20");
     let px = render(&context, &sc, format, 560, 420);
 
-    // 1. SmoothRamp200k: true smooth ramp at x=25, x=50, x=75 (zero 2-texel nearest-neighbor flat bar!).
+    // 1. SmoothRamp200k: multi-tile (`background-position: 20px 0; repeat`) forces `AdaptivePlan::LinearBands`:
+    //    Tile -1 `[0, 20]` is pure blue, Tile 0 `[20, 120]` is a true smooth ramp at x=45, 70, 95 (zero 2-texel banding).
     let r1 = sc
         .node(snap.find_label("SmoothRamp200k").unwrap().id())
         .unwrap()
         .rect();
-    let p25 = px.at((r1.x + 25.0) as u32, (r1.y + 12.0) as u32);
-    let p50 = px.at((r1.x + 50.0) as u32, (r1.y + 12.0) as u32);
-    let p75 = px.at((r1.x + 75.0) as u32, (r1.y + 12.0) as u32);
+    let p10 = px.at((r1.x + 10.0) as u32, (r1.y + 12.0) as u32);
+    let p45 = px.at((r1.x + 45.0) as u32, (r1.y + 12.0) as u32);
+    let p70 = px.at((r1.x + 70.0) as u32, (r1.y + 12.0) as u32);
+    let p95 = px.at((r1.x + 95.0) as u32, (r1.y + 12.0) as u32);
     assert!(
-        (178..=204).contains(&p25[2])
-            && (50..=78).contains(&p25[0])
-            && (114..=142).contains(&p50[2])
-            && (114..=142).contains(&p50[0])
-            && (50..=78).contains(&p75[2])
-            && (178..=204).contains(&p75[0]),
-        "SmoothRamp200k must render smooth ramp (not 2-texel banded bars): p25={p25:?} p50={p50:?} p75={p75:?}"
+        p10[0] > 245
+            && p10[2] < 10
+            && (178..=204).contains(&p45[2])
+            && (50..=78).contains(&p45[0])
+            && (114..=142).contains(&p70[2])
+            && (114..=142).contains(&p70[0])
+            && (50..=78).contains(&p95[2])
+            && (178..=204).contains(&p95[0]),
+        "SmoothRamp200k must render Tile-1 blue + smooth Tile-0 ramp via LinearBands: p10={p10:?} p45={p45:?} p70={p70:?} p95={p95:?}"
     );
 
-    // 2. VisibleAfterSingular: 5 preceding scaleX(0) nodes drain 0 tile_budget so visible ramp stays purple at midpoint.
+    // 2. VisibleAfterSingular: 7 preceding `scaleX(0)` siblings (unguarded 70,000 > MAX_FRAME_BG_TILES=65,536)
+    //    drain 0 tile_budget so multi-tile `VisibleAfterSingular` keeps Tile -1 blue AND Tile 0 purple midpoint.
     let r2 = sc
         .node(snap.find_label("VisibleAfterSingular").unwrap().id())
         .unwrap()
         .rect();
-    let p_vis = px.at((r2.x + 50.0) as u32, (r2.y + 12.0) as u32);
+    let p_vis_t0 = px.at((r2.x + 10.0) as u32, (r2.y + 12.0) as u32);
+    let p_vis_mid = px.at((r2.x + 70.0) as u32, (r2.y + 12.0) as u32);
     assert!(
-        (110..=146).contains(&p_vis[2]) && (110..=146).contains(&p_vis[0]),
-        "VisibleAfterSingular must not lose tile_budget to scaleX(0) siblings, got {p_vis:?}"
+        p_vis_t0[0] > 245
+            && p_vis_t0[2] < 10
+            && (110..=146).contains(&p_vis_mid[2])
+            && (110..=146).contains(&p_vis_mid[0]),
+        "VisibleAfterSingular must not lose tile_budget to scaleX(0) siblings: t0={p_vis_t0:?} mid={p_vis_mid:?}"
     );
 
     // 3. RepRadial2M & RepConic100k: single-period clamped radial & unrolled conic preserve smooth ramps!
@@ -7731,4 +7744,195 @@ fn s03_r16_commit20_regressions() {
         found_blue_in_overlap,
         "SelOverlapLineHeight must paint blue selected glyphs inside overlapping band y={overlap_y0}..{overlap_y1} (sel={o_sel_rects:?})"
     );
+}
+
+#[test]
+fn s03_r17_commit21_regressions() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn C21Scene() -> MountResult<MountPlan> {
+        css! {
+            .c21-ph::placeholder {
+                color: #ff0000;
+            }
+            .c21-sel::selection {
+                color: #ff0000;
+                background-color: #000000;
+            }
+        }
+        view! {
+            <view style="width: 660px; height: 480px; background-color: #000000; display: flex; flex-direction: column; gap: 10px; padding: 10px">
+                <view style="display: flex; flex-direction: row; gap: 10px; align-items: flex-start">
+                    <view
+                        aria:label="ProjLin200k"
+                        style="width: 180px; height: 80px; background-size: 3000px 0.2px; background-repeat: repeat; background-image: repeating-linear-gradient(60deg, #ff0000 0px, #ff0000 100px, #0000ff 100px, #0000ff 3000px)"
+                    />
+                    <view
+                        aria:label="FarRadialK1Curved"
+                        style="width: 80px; height: 220px; background-repeat: no-repeat; background-image: repeating-radial-gradient(circle 1000px at -1000px 110px, #ff0000 0px, #ff0000 40px, #0000ff 40px, #0000ff 1000px)"
+                    />
+                    <view
+                        aria:label="RepConicWrap0Deg"
+                        style="width: 200px; height: 200px; background-repeat: no-repeat; background-image: repeating-conic-gradient(from 0deg at 40% 300%, #ff0000 0deg, #0000ff 90deg, #00ff00 180deg)"
+                    />
+                    <view
+                        aria:label="RadRings20Cluster"
+                        style="width: 100px; height: 100px; background-repeat: no-repeat; background-image: radial-gradient(circle 10000px at 50% 50%, #ff0000 0px, #ff0000 2px, #0000ff 2px, #0000ff 4px, #ff0000 4px, #ff0000 6px, #0000ff 6px, #0000ff 8px, #ff0000 8px, #ff0000 10px, #0000ff 10px, #0000ff 12px, #ff0000 12px, #ff0000 14px, #0000ff 14px, #0000ff 16px, #ff0000 16px, #ff0000 18px, #0000ff 18px, #0000ff 20px, #ff0000 20px, #ff0000 22px, #0000ff 22px, #0000ff 24px, #ff0000 24px, #ff0000 26px, #0000ff 26px, #0000ff 28px, #ff0000 28px, #ff0000 30px, #0000ff 30px, #0000ff 32px, #ff0000 32px, #ff0000 34px, #0000ff 34px, #0000ff 36px, #ff0000 36px, #ff0000 38px, #0000ff 38px, #0000ff 40px, #0000ff 10000px)"
+                    />
+                </view>
+                <view style="display: flex; flex-direction: row; gap: 14px; align-items: flex-start">
+                    <view
+                        aria:label="ScaledConicWrap"
+                        style="width: 200px; height: 200px; overflow: hidden; background-color: #000000"
+                    >
+                        <view
+                            style="width: 10px; height: 10px; transform: scale(20); transform-origin: 0px 0px; background-repeat: no-repeat; background-image: conic-gradient(from 0deg at 50% 50%, #ff0000 0deg, #ff0000 44deg, #0000ff 46deg, #0000ff 360deg)"
+                        />
+                    </view>
+                    <view style="display: flex; flex-direction: column; gap: 12px">
+                        <text-input
+                            aria:label="CompositeCcPlaceholder"
+                            value=""
+                            placeholder="AAAA"
+                            class="c21-ph"
+                            style="width: 140px; height: 42px; font-size: 18px; background-color: #000000; color: #0000ff; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff); text-underline-offset: 6px; text-decoration-thickness: 3px"
+                        />
+                        <text-input
+                            aria:label="CompositeCcSelection"
+                            value="AAAA"
+                            class="c21-sel"
+                            style="width: 140px; height: 42px; font-size: 18px; background-color: #000000; color: #0000ff; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff); text-underline-offset: 6px; text-decoration-thickness: 3px"
+                        />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <C21Scene /> }).expect("mount c21");
+    let pre = app.presentation().expect("pre c21");
+    let ph_id = pre.find_label("CompositeCcPlaceholder").unwrap().id();
+    let sel_id = pre.find_label("CompositeCcSelection").unwrap().id();
+    app.select_all_node(sel_id).expect("select c21");
+    let snap = app.presentation().expect("c21 snap");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache c21");
+    let sc = Scene::build_cached(
+        &snap,
+        Viewport::new(660.0, 480.0, 1.0).expect("vp c21"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc c21");
+    let px = render(&context, &sc, format, 660, 480);
+
+    // G1. ProjLin200k: repeating 60deg on `primary_tile` 3000x0.2px places 100px hard stop at x=115.4px
+    //     so x=100 is pure red & x=130 is pure blue (broken cull_rect shifted hard stop to x=92.4px -> blue at x=100!).
+    let g1 = sc
+        .node(snap.find_label("ProjLin200k").unwrap().id())
+        .unwrap()
+        .rect();
+    let g1_red = px.at((g1.x + 100.0) as u32, (g1.y + 40.0) as u32);
+    let g1_blue = px.at((g1.x + 130.0) as u32, (g1.y + 40.0) as u32);
+    assert!(
+        g1_red[2] > 240 && g1_red[0] < 15 && g1_blue[0] > 240 && g1_blue[2] < 15,
+        "ProjLin200k must use primary_tile geometry (hard stop at x=115.4px, not cull_rect-shifted 92.4px): red100={g1_red:?} blue130={g1_blue:?}"
+    );
+
+    // G2. FarRadialK1Curved: midline (38, 110) has r=1038 (< 1040 -> red) while top (38, 5) has r=1043.3 (> 1040 -> blue).
+    let g2 = sc
+        .node(snap.find_label("FarRadialK1Curved").unwrap().id())
+        .unwrap()
+        .rect();
+    let g2_mid = px.at((g2.x + 38.0) as u32, (g2.y + 110.0) as u32);
+    let g2_top = px.at((g2.x + 38.0) as u32, (g2.y + 5.0) as u32);
+    assert!(
+        g2_mid[2] > 240 && g2_mid[0] < 15 && g2_top[0] > 240 && g2_top[2] < 15,
+        "FarRadialK1Curved must curve hard stop at k0=1 (mid red, top blue): mid={g2_mid:?} top={g2_top:?}"
+    );
+
+    // G3. RepConicWrap0Deg: integer-cycle repeating conic straddling 0deg ray (x=80) paints green left & red right!
+    let g3 = sc
+        .node(snap.find_label("RepConicWrap0Deg").unwrap().id())
+        .unwrap()
+        .rect();
+    let g3_left = px.at((g3.x + 70.0) as u32, (g3.y + 50.0) as u32);
+    let g3_right = px.at((g3.x + 90.0) as u32, (g3.y + 50.0) as u32);
+    assert!(
+        g3_left[1] > 235 && g3_left[2] < 20 && g3_right[2] > 235 && g3_right[1] < 20,
+        "RepConicWrap0Deg must unwrap across 0deg ray (left green, right red): left={g3_left:?} right={g3_right:?}"
+    );
+
+    // G4. RadRings20Cluster: 20 alternating 2px bands in 0..0.4% keep crisp red/blue at bands 0, 1, 18, 19.
+    let g4 = sc
+        .node(snap.find_label("RadRings20Cluster").unwrap().id())
+        .unwrap()
+        .rect();
+    let g4_b0 = px.at((g4.x + 51.0) as u32, (g4.y + 50.0) as u32);
+    let g4_b1 = px.at((g4.x + 53.0) as u32, (g4.y + 50.0) as u32);
+    let g4_b18 = px.at((g4.x + 87.0) as u32, (g4.y + 50.0) as u32);
+    let g4_b19 = px.at((g4.x + 89.0) as u32, (g4.y + 50.0) as u32);
+    assert!(
+        g4_b0[2] > 235
+            && g4_b0[0] < 20
+            && g4_b1[0] > 235
+            && g4_b1[2] < 20
+            && g4_b18[2] > 235
+            && g4_b18[0] < 20
+            && g4_b19[0] > 235
+            && g4_b19[2] < 20,
+        "RadRings20Cluster must resolve all 20 clustered rings without depth-16 fallback: b0={g4_b0:?} b1={g4_b1:?} b18={g4_b18:?} b19={g4_b19:?}"
+    );
+
+    // G5. ScaledConicWrap: `scale(20)` 10x10 conic keeps sharp red (< 44deg), purple (exact 45deg at pixel center (160.5, 39.5)), blue (> 46deg).
+    let g5 = sc
+        .node(snap.find_label("ScaledConicWrap").unwrap().id())
+        .unwrap()
+        .rect();
+    let g5_r = px.at((g5.x + 145.0) as u32, (g5.y + 30.0) as u32);
+    let g5_m = px.at((g5.x + 160.0) as u32, (g5.y + 39.0) as u32);
+    let g5_b = px.at((g5.x + 170.0) as u32, (g5.y + 55.0) as u32);
+    assert!(
+        g5_r[2] > 240
+            && g5_r[0] < 15
+            && (90..=165).contains(&g5_m[2])
+            && (90..=165).contains(&g5_m[0])
+            && g5_b[0] > 240
+            && g5_b[2] < 15,
+        "ScaledConicWrap under scale(20) must preserve exact 44..46deg ramp: r={g5_r:?} m={g5_m:?} b={g5_b:?}"
+    );
+
+    // G6. Composite `color-mix(in srgb, currentColor 50%, #ffffff)` on both `::placeholder` and `::selection`
+    //     re-evaluates against red pseudo foreground -> pink `[128, 128, 255, 255]` (BGRA), NOT light-blue `[255, 128, 128, 255]`!
+    for (id, label) in [
+        (ph_id, "CompositeCcPlaceholder"),
+        (sel_id, "CompositeCcSelection"),
+    ] {
+        let el = sc.node(id).unwrap();
+        let r = el.rect();
+        let base = el.text()[0].baseline();
+        let mut found_pink = false;
+        let mut found_light_blue = false;
+        for y in ((base + 5.0) as u32)..=((base + 11.0) as u32) {
+            for x in ((r.x as u32) + 4)..((r.right() as u32).saturating_sub(4)) {
+                let p = px.at(x, y);
+                if p[2] > 230 && (105..=150).contains(&p[1]) && (105..=150).contains(&p[0]) {
+                    found_pink = true;
+                }
+                if p[0] > 230 && (105..=150).contains(&p[1]) && (105..=150).contains(&p[2]) {
+                    found_light_blue = true;
+                }
+            }
+        }
+        assert!(
+            found_pink && !found_light_blue,
+            "{label} must re-evaluate composite color-mix(currentColor) to pink underline (found_pink={found_pink}, found_light_blue={found_light_blue})"
+        );
+    }
 }

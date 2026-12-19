@@ -283,6 +283,18 @@ pub(super) fn overlay_computed_style(
     (cascade_transform, paint_visuals, order)
 }
 
+/// 判定 `display: -webkit-box` 是否在 ADR-0074 共存裁决中胜出（避免败给旧 `ClassList` `display` 时越权覆写排布或清除 `line-clamp`）。
+fn webkit_box_active(out: &ResolveOutput, legacy_winners: LegacyWinners) -> bool {
+    out.style.display_webkit_box
+        && out.style.layout.display == DisplayVal::FlowRoot
+        && should_apply(
+            out,
+            StandardProperty::Display,
+            legacy_winners,
+            &[Property::Display],
+        )
+}
+
 fn overlay_layout(
     out: &ResolveOutput,
     parent_dir: CascadeDirection,
@@ -313,15 +325,16 @@ fn overlay_layout(
     if should_apply(out, StandardProperty::Visibility, legacy_winners, &[]) {
         resolved.visibility = l.visibility;
     }
-    if should_apply(
+    let display_applies = should_apply(
         out,
         StandardProperty::Display,
         legacy_winners,
         &[Property::Display],
-    ) || (out.style.display_webkit_box
-        && should_apply(out, StandardProperty::WebkitBoxOrient, legacy_winners, &[]))
-    {
-        if l.display == DisplayVal::FlowRoot && out.style.display_webkit_box {
+    );
+    let webkit_box =
+        display_applies && out.style.display_webkit_box && l.display == DisplayVal::FlowRoot;
+    if display_applies {
+        if webkit_box {
             match out.style.webkit_box_orient {
                 WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis => {
                     style.display = TaffyDisplay::Flex;
@@ -508,7 +521,7 @@ fn overlay_layout(
     if should_apply(out, StandardProperty::MarginLeft, legacy_winners, &[]) {
         style.margin.left = lpa_to_taffy(l.margin.left, calcs);
     }
-    if !out.style.display_webkit_box
+    if !webkit_box
         && should_apply(
             out,
             StandardProperty::FlexDirection,
@@ -1003,7 +1016,7 @@ pub(super) fn overlay_typography(
     ) {
         resolved.text.line_clamp = (t.line_clamp > 0).then_some(t.line_clamp);
     }
-    if out.style.display_webkit_box
+    if webkit_box_active(out, legacy_winners)
         && matches!(
             out.style.webkit_box_orient,
             WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis

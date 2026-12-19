@@ -506,3 +506,60 @@ fn c20_webkit_box_orient_and_current_color_helpers() {
     assert!(icon_cc.is_direct_current_color(StandardProperty::CaretColor));
     assert!(icon_cc.has_current_color_expr(StandardProperty::TextShadow));
 }
+
+#[test]
+fn c21_eval_current_color_expr_and_composite_re_evaluation() {
+    let facts = Facts::standalone(NodeFacts::new("view").with_class("cc"));
+
+    // 1. `color-mix` 与相对颜色 `rgb(from currentColor ...)` 在 `ComputedStyle::current_color_expr` 中完整保留，
+    //    并通过 `eval_current_color_expr` 随任意目标前景色重新求值。
+    let mix_st = resolve_current(
+        ".cc { color: #0000ff; text-decoration-color: color-mix(in srgb, currentColor 50%, #ffffff); caret-color: rgb(from currentColor r g b / 0.5); accent-color: color-mix(in srgb, currentColor 50%, light-dark(#ffffff, #000000)); fill: color-mix(in srgb, currentColor 50%, #000000); stroke: currentColor; }",
+        &facts,
+        None,
+    );
+
+    let dec_expr = mix_st
+        .current_color_expr(StandardProperty::TextDecorationColor)
+        .expect("color-mix text-decoration-color must preserve currentColor expr");
+    assert_eq!(
+        eval_current_color_expr(dec_expr, ColorRgba([255, 0, 0, 255])),
+        Some(ColorRgba([255, 128, 128, 255]))
+    );
+    assert_eq!(
+        eval_current_color_expr(dec_expr, ColorRgba([0, 255, 0, 255])),
+        Some(ColorRgba([128, 255, 128, 255]))
+    );
+
+    let caret_expr = mix_st
+        .current_color_expr(StandardProperty::CaretColor)
+        .expect("relative color caret-color must preserve currentColor expr");
+    let caret_red = eval_current_color_expr(caret_expr, ColorRgba([255, 0, 0, 255]))
+        .expect("eval relative color");
+    assert!(
+        caret_red.0[0] == 255
+            && caret_red.0[1] == 0
+            && caret_red.0[2] == 0
+            && caret_red.0[3].abs_diff(128) <= 1,
+        "expected red at 50% alpha, got {caret_red:?}"
+    );
+
+    // 2. `light-dark()` 在声明处已按当前主题冻结，重求值仅替换 `currentColor`。
+    let accent_expr = mix_st
+        .current_color_expr(StandardProperty::AccentColor)
+        .expect("light-dark + currentColor must preserve expr");
+    assert_eq!(
+        eval_current_color_expr(accent_expr, ColorRgba([255, 0, 0, 255])),
+        Some(ColorRgba([255, 128, 128, 255]))
+    );
+
+    // 3. 默认黑色上下文下的 `color-mix(in srgb, currentColor 50%, black)` 仍保留表达式供伪元素/图标重求值。
+    let fill_expr = mix_st
+        .current_color_expr(StandardProperty::Fill)
+        .expect("fill color-mix must preserve expr");
+    assert_eq!(
+        eval_current_color_expr(fill_expr, ColorRgba([0, 255, 0, 255])),
+        Some(ColorRgba([0, 128, 0, 255]))
+    );
+    assert!(mix_st.is_direct_current_color(StandardProperty::Stroke));
+}

@@ -248,13 +248,15 @@ pub(super) fn collect_far_radial_leaves(
             let k1 = (((sub_hi - first_t) / span).ceil() - 1.0).max(k0);
             if k0 == k1 && k0.is_finite() && k0.abs() <= 9e15 {
                 let shift = k0 * span;
+                let local_lo = sub_lo - shift;
+                let local_hi = sub_hi - shift;
                 match clamp_and_materialize_non_repeating(
                     entries,
-                    sub_lo - shift,
-                    sub_hi - shift,
+                    local_lo,
+                    local_hi,
                     cs,
                     hue,
-                    false,
+                    f64::NEG_INFINITY,
                     0.0,
                 ) {
                     ClampedStops::Solid(c) => {
@@ -267,13 +269,13 @@ pub(super) fn collect_far_radial_leaves(
                     }
                     ClampedStops::Range(st, s_lo, s_hi, s_cs, s_hue) => (
                         st,
-                        (s_lo + shift).max(0.0),
+                        s_lo + shift,
                         s_hi + shift,
                         Extend::Pad,
                         s_cs,
                         s_hue,
-                        sub_lo,
-                        sub_hi,
+                        local_lo,
+                        local_hi,
                         false,
                     ),
                 }
@@ -294,8 +296,15 @@ pub(super) fn collect_far_radial_leaves(
                 )
             }
         } else {
-            match clamp_and_materialize_non_repeating(entries, sub_lo, sub_hi, cs, hue, false, 0.0)
-            {
+            match clamp_and_materialize_non_repeating(
+                entries,
+                sub_lo,
+                sub_hi,
+                cs,
+                hue,
+                f64::NEG_INFINITY,
+                0.0,
+            ) {
                 ClampedStops::Solid(c) => {
                     leaves.push(SubdivLeaf {
                         shape: LeafShape::Rect(sub),
@@ -437,12 +446,22 @@ pub(super) fn collect_radial_ring_leaves(
     }
     let (dom_lo, dom_hi) = radial_domain_on_rect(vis, cx, cy, rx, ry);
     if !dom_lo.is_finite() || !dom_hi.is_finite() || dom_hi <= dom_lo {
+        let eval_t = if repeating && entries.len() >= 2 {
+            let first_t = entries[0].pos;
+            let span = entries[entries.len() - 1].pos - first_t;
+            if span.is_finite() && span > 0.0 {
+                first_t + (dom_lo.clamp(0.0, 1e15) - first_t).rem_euclid(span)
+            } else {
+                dom_lo.clamp(0.0, 1e15)
+            }
+        } else {
+            dom_lo.clamp(0.0, 1e15)
+        };
         return vec![RadialRingLeaf {
             r_lo: 0.0,
             r_hi: dom_hi.max(1.0),
             paint: OverlayPaint::Solid(
-                eval_entries_at(entries, dom_lo.clamp(0.0, 1e15), cs, hue, true)
-                    .to_alpha_color::<Srgb>(),
+                eval_entries_at(entries, eval_t, cs, hue, true).to_alpha_color::<Srgb>(),
             ),
         }];
     }
@@ -450,6 +469,14 @@ pub(super) fn collect_radial_ring_leaves(
     if !px_per_r.is_finite() || px_per_r <= 0.0 {
         return Vec::new();
     }
+    let min_r_phys = paint_scale.ellipse_min_radius_phys(rx, ry);
+    // 极端扁平椭圆（短轴总跨度 < 4px）收紧单瓦片环带上限，避免串行 `Compose::Plus` 混合层数膨胀。
+    let ring_cap =
+        if min_r_phys.is_finite() && min_r_phys > 0.0 && (dom_hi - dom_lo) * min_r_phys < 4.0 {
+            tile_cap.min(64)
+        } else {
+            tile_cap.min(256)
+        };
 
     let mut queue: VecDeque<(f64, f64, f64, u8)> = VecDeque::new();
     if repeating {
@@ -461,7 +488,7 @@ pub(super) fn collect_radial_ring_leaves(
         let k_count = k1 - k0 + 1.0;
         if !k_count.is_finite()
             || k_count < 1.0
-            || k_count > tile_cap as f64
+            || k_count > ring_cap as f64
             || k0.abs() > 9e15
             || k1.abs() > 9e15
         {
@@ -508,7 +535,7 @@ pub(super) fn collect_radial_ring_leaves(
     while let Some((a, b, shift, depth)) = queue.pop_front() {
         let r_lo = (a + shift).max(0.0);
         let r_hi = (b + shift).max(r_lo);
-        match clamp_and_materialize_non_repeating(entries, a, b, cs, hue, false, 0.0) {
+        match clamp_and_materialize_non_repeating(entries, a, b, cs, hue, -shift, 0.0) {
             ClampedStops::Solid(c) => leaves.push(RadialRingLeaf {
                 r_lo,
                 r_hi,
@@ -522,7 +549,7 @@ pub(super) fn collect_radial_ring_leaves(
                 let split_u = find_lut_split_offset(&stops, g_cs, dr_phys);
                 if (split_u.is_some() || (f32_bad && dr_phys > 0.25))
                     && depth < 16
-                    && leaves.len() + queue.len() + 2 <= tile_cap
+                    && leaves.len() + queue.len() + 2 <= ring_cap
                 {
                     let eps = ((b - a) * 1e-9).max(1e-15);
                     let mut t_s = if let Some((u_s, _)) = split_u {

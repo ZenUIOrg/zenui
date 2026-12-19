@@ -16,7 +16,7 @@ use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_calc_number, f
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, color_space_css_name, eval_css_color};
 use super::property::StandardProperty;
 use super::shorthand::serialize_css_value_raw;
-use super::types::ColorSchemePref;
+use super::types::{ColorRgba, ColorSchemePref};
 
 /// 检查 CSS 值 AST 中是否引用了 `currentColor`。
 pub(crate) fn css_value_contains_current_color(val: &CssValue) -> bool {
@@ -515,4 +515,22 @@ pub(crate) fn reparse_property_value(prop: StandardProperty, expr: &str) -> Opti
         return None;
     };
     Some(decl.value.clone())
+}
+
+/// 用给定的 `currentColor` RGBA 值重新求值 [`super::ComputedStyle::current_color_expr`] 保存的单个颜色模板。
+///
+/// 模板在声明元素处已完成 `light-dark()`、系统色与相对长度折叠，`currentcolor` 是唯一自由变量。
+#[must_use]
+pub fn eval_current_color_expr(expr: &str, current_color: ColorRgba) -> Option<ColorRgba> {
+    if expr == "currentcolor" {
+        return Some(current_color);
+    }
+    let val = reparse_property_value(StandardProperty::TextDecorationColor, expr)?;
+    let ctx = ColorEvalCtx {
+        current_color: EvaluatedColor::from_rgba8(current_color),
+        system_colors: super::facts::SystemColorPalette::light(),
+        used_color_scheme: ColorSchemePref::Light,
+        calc: super::decl_validate::dummy_calc_ctx(),
+    };
+    Some(eval_css_color(&val, &ctx)?.to_rgba8())
 }

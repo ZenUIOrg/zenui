@@ -44,8 +44,8 @@ use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
-    DecorationKind, DynamicColorOverride, IconPaint, PaintElement, PaintVisuals, ResolvedStyle,
-    TextRun, Visual, effective_decoration_flags,
+    DecorationKind, DynamicColorOverride, PaintElement, PaintVisuals, ResolvedStyle, TextRun,
+    Visual, effective_decoration_flags,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
@@ -347,12 +347,13 @@ pub(crate) fn encode(
             let el_border_widths = border::effective_border_widths(el.visual, el_style, el_visuals);
             let self_clipped =
                 push_self_overflow_clip(target, el_rect, el_border_widths, el_corners, el_style);
-            let caret_rgba =
-                match el_visuals.map_or(DynamicColorOverride::Inherit, |v| v.caret_color) {
-                    DynamicColorOverride::Inherit => palette.caret,
-                    DynamicColorOverride::CurrentColor => text_paint(el, el_style, palette),
-                    DynamicColorOverride::Literal(c) => resolve_color(c),
-                };
+            let caret_rgba = el_visuals.map_or(palette.caret, |v| {
+                v.caret_color.resolve_with_current(
+                    text_paint(el, el_style, palette),
+                    palette.caret,
+                    resolve_color,
+                )
+            });
             let mut c = color(caret_rgba);
             c.components[3] *= el_opacity;
             target.set_paint(c);
@@ -510,11 +511,13 @@ fn paint_item(
 
     // 4. Checkbox 勾选块（遵循显式 `accent-color` 或主题 `palette.accent`）
     if let Visual::Checkbox { checked: true } = element.visual {
-        let accent = match visuals.map_or(DynamicColorOverride::Inherit, |v| v.accent_color) {
-            DynamicColorOverride::Inherit => palette.accent,
-            DynamicColorOverride::CurrentColor => text_paint(element, style, palette),
-            DynamicColorOverride::Literal(c) => resolve_color(c),
-        };
+        let accent = visuals.map_or(palette.accent, |v| {
+            v.accent_color.resolve_with_current(
+                text_paint(element, style, palette),
+                palette.accent,
+                resolve_color,
+            )
+        });
         let inset = 4.0;
         fill(
             target,
@@ -582,15 +585,22 @@ fn paint_item(
     let text_rgba = placeholder_override
         .and_then(|ph| ph.color)
         .map_or(base_text_rgba, resolve_color);
-    let dec_color = match placeholder_override
-        .map_or(DynamicColorOverride::Inherit, |ph| ph.text_decoration_color)
-    {
-        DynamicColorOverride::Literal(c) => resolve_color(c),
-        DynamicColorOverride::CurrentColor => text_rgba,
-        DynamicColorOverride::Inherit => visuals
-            .and_then(|v| v.text_decoration_color)
-            .map_or(text_rgba, resolve_color),
+    let resolve_primary_dec_color = |cur_text: [u8; 4]| -> [u8; 4] {
+        visuals.map_or(cur_text, |v| {
+            v.text_decoration_color
+                .resolve_with_current(cur_text, cur_text, resolve_color)
+        })
     };
+    let dec_color = placeholder_override.map_or_else(
+        || resolve_primary_dec_color(text_rgba),
+        |ph| {
+            ph.text_decoration_color.resolve_with_current(
+                text_rgba,
+                resolve_primary_dec_color(text_rgba),
+                resolve_color,
+            )
+        },
+    );
     let dec_style = placeholder_override
         .and_then(|ph| ph.text_decoration_style)
         .unwrap_or_else(|| {
@@ -613,35 +623,76 @@ fn paint_item(
             _ => {}
         }
     }
+    let visible_sel_clip = visible_local_clip.map(|vc| vc.inflate(2.0, 2.0));
+    let visible_selection_rects: Vec<KurboRect> = match visible_sel_clip {
+        Some(vc) => selection_rects
+            .iter()
+            .filter_map(|&r| {
+                let inter = r.intersect(vc);
+                (inter.width() > 0.0 && inter.height() > 0.0).then_some(inter)
+            })
+            .collect(),
+        None => selection_rects.clone(),
+    };
     if selection_bg[3] > 0
-        && let Some(sel_bg_union) = build_union_path(&selection_rects)
+        && let Some(sel_bg_union) = build_union_path(&visible_selection_rects)
     {
         target.set_paint(color(selection_bg));
         target.fill_path(&sel_bg_union);
     }
     let active_sel = active_sel.filter(|_| !selection_rects.is_empty());
+    let primary_dec_tracks_cc = visuals
+        .is_none_or(|v| !matches!(v.text_decoration_color, DynamicColorOverride::Literal(_)));
     let sel_has_dec = active_sel.is_some_and(|s| {
-        s.has_decoration_override()
-            || (s.color.is_some() && visuals.is_none_or(|v| v.text_decoration_color.is_none()))
+        s.has_decoration_override() || (s.color.is_some() && primary_dec_tracks_cc)
     });
-    let match_sel_run = |r: KurboRect| -> Option<usize> {
-        let mid_y = r.center().y;
-        element
-            .text
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let da = (f64::from(a.baseline() - a.font_size() * 0.35) - mid_y).abs();
-                let db = (f64::from(b.baseline() - b.font_size() * 0.35) - mid_y).abs();
-                da.total_cmp(&db)
-            })
-            .map(|(i, _)| i)
+    let mut run_mid_ys: Vec<(f64, usize)> = Vec::new();
+    let mut run_base_ys: Vec<(f64, usize)> = Vec::new();
+    if sel_has_dec && !element.text.is_empty() {
+        run_mid_ys.reserve(element.text.len());
+        run_base_ys.reserve(element.text.len());
+        for (i, r) in element.text.iter().enumerate() {
+            run_mid_ys.push((f64::from(r.baseline() - r.font_size() * 0.35), i));
+            run_base_ys.push((f64::from(r.baseline()), i));
+        }
+        run_mid_ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        run_base_ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let nearest_run = |sorted: &[(f64, usize)], target_y: f64| -> Option<usize> {
+        if sorted.is_empty() {
+            return None;
+        }
+        let pos = sorted.partition_point(|&(y, _)| y < target_y);
+        match (
+            pos.checked_sub(1).map(|i| sorted[i]),
+            sorted.get(pos).copied(),
+        ) {
+            (Some((yl, il)), Some((yr, ir))) => {
+                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
+                    il
+                } else {
+                    ir
+                })
+            }
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
+            (None, None) => None,
+        }
     };
-    let sel_run_indices: Vec<Option<usize>> = if sel_has_dec {
-        selection_rects.iter().map(|&r| match_sel_run(r)).collect()
-    } else {
-        Vec::new()
-    };
+    let mut sel_run_indices: Vec<Option<usize>> = Vec::new();
+    let mut sel_by_run: Vec<Vec<KurboRect>> = Vec::new();
+    if sel_has_dec && !visible_selection_rects.is_empty() {
+        sel_run_indices.reserve(visible_selection_rects.len());
+        if !element.text.is_empty() {
+            sel_by_run.resize_with(element.text.len(), Vec::new);
+        }
+        for &r in &visible_selection_rects {
+            let ri = nearest_run(&run_mid_ys, r.center().y);
+            sel_run_indices.push(ri);
+            if let Some(i) = ri {
+                sel_by_run[i].push(r);
+            }
+        }
+    }
     let dec_underline_offset = f64::from(
         match placeholder_override
             .and_then(|ph| ph.text_underline_offset)
@@ -686,38 +737,37 @@ fn paint_item(
                 DecorationKind::Underline
                 | DecorationKind::Overline
                 | DecorationKind::Strikethrough => {
-                    let cutout = if sel_has_dec {
+                    let pad = dec_rect.height().max(1.0) * 4.0 + 4.0;
+                    if let Some(vc) = visible_local_clip
+                        && (dec_rect.y1 + pad < vc.y0 || dec_rect.y0 - pad > vc.y1)
+                    {
+                        continue;
+                    }
+                    let cutout = if sel_has_dec && !visible_selection_rects.is_empty() {
                         let fs = f64::from(style.font_size());
                         let est_base = match kind {
                             DecorationKind::Underline => dec_rect.y0 - dec_underline_offset,
                             DecorationKind::Overline => dec_rect.y0 + fs * 0.85,
                             _ => dec_rect.y0 + fs * 0.3,
                         };
-                        let line_idx = element
-                            .text
-                            .iter()
-                            .enumerate()
-                            .min_by(|(_, a), (_, b)| {
-                                let da = (f64::from(a.baseline()) - est_base).abs();
-                                let db = (f64::from(b.baseline()) - est_base).abs();
-                                da.total_cmp(&db)
-                            })
-                            .map(|(i, _)| i);
-                        let pad = dec_rect.height().max(1.0) * 4.0 + 4.0;
-                        let mut holes: Vec<KurboRect> = Vec::new();
-                        for (sr, &ri) in selection_rects.iter().zip(&sel_run_indices) {
-                            if line_idx.is_none() || ri == line_idx {
-                                holes.push(KurboRect::new(
-                                    sr.x0,
-                                    dec_rect.y0 - pad,
-                                    sr.x1,
-                                    dec_rect.y1 + pad,
-                                ));
-                            }
-                        }
-                        if holes.is_empty() {
+                        let matching: &[KurboRect] = match nearest_run(&run_base_ys, est_base) {
+                            Some(idx) => &sel_by_run[idx],
+                            None => &visible_selection_rects,
+                        };
+                        if matching.is_empty() {
                             None
                         } else {
+                            let holes: Vec<KurboRect> = matching
+                                .iter()
+                                .map(|sr| {
+                                    KurboRect::new(
+                                        sr.x0,
+                                        dec_rect.y0 - pad,
+                                        sr.x1,
+                                        dec_rect.y1 + pad,
+                                    )
+                                })
+                                .collect();
                             let outer = KurboRect::new(
                                 dec_rect.x0 - pad,
                                 dec_rect.y0 - pad,
@@ -757,15 +807,13 @@ fn paint_item(
                 visuals,
                 sel.text_decoration_line,
             );
-            if sel_flags != TextDecorationLineFlags::NONE {
+            if sel_flags != TextDecorationLineFlags::NONE && !visible_selection_rects.is_empty() {
                 let sel_text_rgba = sel.color.map_or(text_rgba, resolve_color);
-                let sel_dec_color = match sel.text_decoration_color {
-                    DynamicColorOverride::Literal(c) => resolve_color(c),
-                    DynamicColorOverride::CurrentColor => sel_text_rgba,
-                    DynamicColorOverride::Inherit => visuals
-                        .and_then(|v| v.text_decoration_color)
-                        .map_or(sel_text_rgba, resolve_color),
-                };
+                let sel_dec_color = sel.text_decoration_color.resolve_with_current(
+                    sel_text_rgba,
+                    resolve_primary_dec_color(sel_text_rgba),
+                    resolve_color,
+                );
                 let sel_dec_style = sel.text_decoration_style.unwrap_or(dec_style);
                 let sel_thick_spec = sel.text_decoration_thickness.unwrap_or_else(|| {
                     visuals.map_or(LengthPercentageOrAuto::Auto, |v| {
@@ -775,7 +823,7 @@ fn paint_item(
                 let sel_off_spec = sel.text_underline_offset.unwrap_or_else(|| {
                     visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
                 });
-                for (&sel_rect, &ri) in selection_rects.iter().zip(&sel_run_indices) {
+                for (&sel_rect, &ri) in visible_selection_rects.iter().zip(&sel_run_indices) {
                     let (baseline, fs) = ri.and_then(|i| element.text.get(i)).map_or(
                         (
                             sel_rect.y1 - f64::from(style.font_size()) * 0.2,
@@ -836,6 +884,7 @@ fn paint_item(
                 &element.text,
                 active_shadows,
                 base_shadow_mask,
+                visible_local_clip,
                 blur_ctx,
                 &clips,
                 glyph_fallbacks,
@@ -851,6 +900,7 @@ fn paint_item(
                     &element.text,
                     Some(sel_shadows),
                     TextShadowMask::Include(&selection_rects),
+                    visible_local_clip,
                     blur_ctx,
                     &clips,
                     glyph_fallbacks,
@@ -860,7 +910,7 @@ fn paint_item(
             let selection_fg = active_sel.and_then(|s| s.color);
             let sel_cutout = selection_fg.and_then(|_| {
                 // `Fill::EvenOdd` 镂空不相交分解后的选区矩形，避免正常字形留下抗锯齿暗边或重叠区奇偶回翻。
-                build_cutout_path(logical_rect(element.bounds), &selection_rects)
+                build_cutout_path(logical_rect(element.bounds), &visible_selection_rects)
             });
             if let Some(inverse) = &sel_cutout {
                 target.set_fill_rule(Fill::EvenOdd);
@@ -885,7 +935,7 @@ fn paint_item(
                 target.pop_clip();
             }
             if let Some(sel_fg) = selection_fg
-                && let Some(sel_union) = build_union_path(&selection_rects)
+                && let Some(sel_union) = build_union_path(&visible_selection_rects)
             {
                 let sel_rgba = resolve_color(sel_fg);
                 if sel_rgba[3] > 0 {
@@ -1065,16 +1115,12 @@ fn paint_icon(
         palette.text
     };
     let base_color = style.text_color().map_or(intrinsic, resolve_color);
-    let fill_paint = match visuals.map_or(IconPaint::InheritText, |v| v.fill) {
-        IconPaint::InheritText => Some(base_color),
-        IconPaint::None => None,
-        IconPaint::Color(c) => Some(resolve_color(c)),
-    };
-    let stroke_paint = match visuals.map_or(IconPaint::InheritText, |v| v.stroke) {
-        IconPaint::InheritText => Some(base_color),
-        IconPaint::None => None,
-        IconPaint::Color(c) => Some(resolve_color(c)),
-    };
+    let fill_paint = visuals.map_or(Some(base_color), |v| {
+        v.fill.resolve_with_current(base_color, resolve_color)
+    });
+    let stroke_paint = visuals.map_or(Some(base_color), |v| {
+        v.stroke.resolve_with_current(base_color, resolve_color)
+    });
     let stroke_width = icon.stroke_width();
     let stroke = f64::from(stroke_width);
     let device = |point: crate::icon::IconPoint| {

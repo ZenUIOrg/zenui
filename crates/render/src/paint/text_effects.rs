@@ -160,6 +160,7 @@ pub(super) fn paint_text_shadows(
     runs: &[TextRun],
     shadows: Option<&[zenui_style::cascade::TextShadowLayer]>,
     mask: TextShadowMask<'_>,
+    visible_local_clip: Option<KurboRect>,
     blur_ctx: FilterBlurCtx,
     clips: &ActiveClips,
     glyph_fallbacks: &mut u64,
@@ -221,6 +222,25 @@ pub(super) fn paint_text_shadows(
         };
         let shift_r =
             |r: KurboRect| KurboRect::new(r.x0 + ox64, r.y0 + oy64, r.x1 + ox64, r.y1 + oy64);
+        let shadow_cull = visible_local_clip.map(|vc| {
+            let pad = f64::from(safe_sigma) * 3.0 + 4.0;
+            vc.inflate(pad, pad)
+        });
+        let collect_shifted = |rects: &[KurboRect]| -> Vec<KurboRect> {
+            rects
+                .iter()
+                .filter_map(|&r| {
+                    let sr = shift_r(r);
+                    match shadow_cull {
+                        Some(sc) => {
+                            let inter = sr.intersect(sc);
+                            (inter.width() > 0.0 && inter.height() > 0.0).then_some(inter)
+                        }
+                        None => Some(sr),
+                    }
+                })
+                .collect()
+        };
         let mut draw_masked = |scene: &mut vello_gpu::Scene| {
             scene.set_paint(color(rgba));
             match mask {
@@ -231,7 +251,7 @@ pub(super) fn paint_text_shadows(
                 }
                 TextShadowMask::Exclude(rects, bounds) => {
                     let outer = shift_r(bounds.union(text_bounds).inflate(4.0, 4.0));
-                    let shifted: Vec<KurboRect> = rects.iter().map(|&r| shift_r(r)).collect();
+                    let shifted = collect_shifted(rects);
                     let cutout = build_cutout_path(outer, &shifted);
                     if let Some(inv) = &cutout {
                         scene.set_fill_rule(Fill::EvenOdd);
@@ -246,7 +266,7 @@ pub(super) fn paint_text_shadows(
                     }
                 }
                 TextShadowMask::Include(rects) => {
-                    let shifted: Vec<KurboRect> = rects.iter().map(|&r| shift_r(r)).collect();
+                    let shifted = collect_shifted(rects);
                     if let Some(union) = build_union_path(&shifted) {
                         scene.push_clip_path(&union);
                         for run in runs {
@@ -276,8 +296,83 @@ pub(super) fn paint_text_shadows(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SegNode {
+    cover: u32,
+    any: bool,
+    all: bool,
+}
+
+fn seg_update(
+    tree: &mut [SegNode],
+    node: usize,
+    nl: usize,
+    nr: usize,
+    ql: usize,
+    qr: usize,
+    delta: i32,
+) {
+    if qr <= nl || nr <= ql {
+        return;
+    }
+    if ql <= nl && nr <= qr {
+        if delta > 0 {
+            tree[node].cover = tree[node].cover.saturating_add(1);
+        } else {
+            tree[node].cover = tree[node].cover.saturating_sub(1);
+        }
+    } else {
+        let mid = nl + (nr - nl) / 2;
+        seg_update(tree, node * 2 + 1, nl, mid, ql, qr, delta);
+        seg_update(tree, node * 2 + 2, mid, nr, ql, qr, delta);
+    }
+    if tree[node].cover > 0 {
+        tree[node].any = true;
+        tree[node].all = true;
+    } else if nl + 1 == nr {
+        tree[node].any = false;
+        tree[node].all = false;
+    } else {
+        let l = tree[node * 2 + 1];
+        let r = tree[node * 2 + 2];
+        tree[node].any = l.any || r.any;
+        tree[node].all = l.all && r.all;
+    }
+}
+
+fn seg_collect(
+    tree: &[SegNode],
+    node: usize,
+    nl: usize,
+    nr: usize,
+    xs: &[f64],
+    spans: &mut Vec<(f64, f64)>,
+) {
+    let cur = tree[node];
+    if !cur.any {
+        return;
+    }
+    if cur.all {
+        let (a, b) = (xs[nl], xs[nr]);
+        if let Some(last) = spans.last_mut()
+            && last.1 == a
+        {
+            last.1 = b;
+        } else {
+            spans.push((a, b));
+        }
+        return;
+    }
+    let mid = nl + (nr - nl) / 2;
+    seg_collect(tree, node * 2 + 1, nl, mid, xs, spans);
+    seg_collect(tree, node * 2 + 2, mid, nr, xs, spans);
+}
+
 /// 将任意一组可能垂直重叠（如 `line-height < 1.0`）或乱序的矩形分解为严格内点不相交、
 /// 面积并集完全相等的水平带状矩形集合，避免 `EvenOdd` 奇偶翻转与半透明重绘叠色。
+///
+/// 对常规单调无重叠多行/双向选区走 `O(N)` 零排序快路径；存在重叠时走坐标压缩 + 覆盖计数线段树
+/// Y 扫描线（`O((N + M) log N)`）并合并纵向连续同宽行带，消除大行数选区 `O(N²)` 退化。
 pub(super) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
     let valid: Vec<KurboRect> = rects
         .iter()
@@ -294,40 +389,94 @@ pub(super) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
     if valid.len() <= 1 {
         return valid;
     }
-    let mut ys: Vec<f64> = Vec::with_capacity(valid.len() * 2);
-    for r in &valid {
-        ys.push(r.y0);
-        ys.push(r.y1);
+
+    // `O(N)` 快路径：检测常规按行递增（允许同行从左到右不重叠片段）的严格不相交选区。
+    let mut prev_band_max_y1 = f64::NEG_INFINITY;
+    let mut row_y1 = valid[0].y1;
+    let mut row_max_x1 = valid[0].x1;
+    let mut already_disjoint = true;
+    for r in &valid[1..] {
+        if r.y0 >= row_y1 {
+            prev_band_max_y1 = row_y1;
+            row_y1 = r.y1;
+            row_max_x1 = r.x1;
+        } else if r.y0 >= prev_band_max_y1 && r.x0 >= row_max_x1 {
+            row_y1 = row_y1.max(r.y1);
+            row_max_x1 = r.x1;
+        } else {
+            already_disjoint = false;
+            break;
+        }
     }
-    ys.sort_by(f64::total_cmp);
-    ys.dedup();
-    let mut out = Vec::with_capacity(valid.len());
-    let mut xs: Vec<(f64, f64)> = Vec::new();
-    for w in ys.windows(2) {
-        let (ya, yb) = (w[0], w[1]);
+    if already_disjoint {
+        return valid;
+    }
+
+    // `O((N + M) log N)` 线段树 Y 扫描线并集分解。
+    let mut xs: Vec<f64> = Vec::with_capacity(valid.len() * 2);
+    for r in &valid {
+        xs.push(r.x0);
+        xs.push(r.x1);
+    }
+    xs.sort_by(f64::total_cmp);
+    xs.dedup();
+    let m = xs.len().saturating_sub(1);
+    if m == 0 {
+        return Vec::new();
+    }
+    let mut events: Vec<(f64, i32, usize, usize)> = Vec::with_capacity(valid.len() * 2);
+    for r in &valid {
+        let lx = xs.binary_search_by(|v| v.total_cmp(&r.x0)).unwrap();
+        let rx = xs.binary_search_by(|v| v.total_cmp(&r.x1)).unwrap();
+        if lx < rx {
+            events.push((r.y0, 1, lx, rx));
+            events.push((r.y1, -1, lx, rx));
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut tree = vec![SegNode::default(); (m * 4).max(4)];
+    let mut out: Vec<KurboRect> = Vec::with_capacity(valid.len());
+    let mut row_spans: Vec<(f64, f64)> = Vec::new();
+    let mut prev_row: Vec<(f64, f64)> = Vec::new();
+    let mut prev_yb: Option<f64> = None;
+    let mut prev_start = 0usize;
+
+    let mut idx = 0usize;
+    while idx < events.len() {
+        let ya = events[idx].0;
+        while idx < events.len() && events[idx].0 == ya {
+            let (_, delta, lx, rx) = events[idx];
+            seg_update(&mut tree, 0, 0, m, lx, rx, delta);
+            idx += 1;
+        }
+        if idx >= events.len() {
+            break;
+        }
+        let yb = events[idx].0;
         if yb <= ya {
             continue;
         }
-        xs.clear();
-        for r in &valid {
-            if r.y0 <= ya && r.y1 >= yb {
-                xs.push((r.x0, r.x1));
-            }
-        }
-        if xs.is_empty() {
+        row_spans.clear();
+        seg_collect(&tree, 0, 0, m, &xs, &mut row_spans);
+        if row_spans.is_empty() {
+            prev_yb = None;
             continue;
         }
-        xs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        let mut cur = xs[0];
-        for &(x0, x1) in &xs[1..] {
-            if x0 <= cur.1 {
-                cur.1 = cur.1.max(x1);
-            } else {
-                out.push(KurboRect::new(cur.0, ya, cur.1, yb));
-                cur = (x0, x1);
+        if prev_yb == Some(ya) && row_spans == prev_row {
+            for r in &mut out[prev_start..] {
+                r.y1 = yb;
             }
+            prev_yb = Some(yb);
+        } else {
+            prev_start = out.len();
+            for &(x0, x1) in &row_spans {
+                out.push(KurboRect::new(x0, ya, x1, yb));
+            }
+            prev_row.clear();
+            prev_row.extend_from_slice(&row_spans);
+            prev_yb = Some(yb);
         }
-        out.push(KurboRect::new(cur.0, ya, cur.1, yb));
     }
     out
 }
@@ -408,5 +557,53 @@ mod tests {
         let union_bb = union_path.bounding_box();
         assert!((union_bb.x0 - 10.0).abs() < 1e-6 && (union_bb.x1 - 95.0).abs() < 1e-6);
         assert!((union_bb.y0 - 0.0).abs() < 1e-6 && (union_bb.y1 - 35.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn disjoint_rect_union_linear_fast_path_large_overlap_and_vertical_coalescing() {
+        // 1. 20,000 non-overlapping multiline + bidi rects hit the O(N) fast path cleanly.
+        let mut non_overlap = Vec::with_capacity(20_000);
+        for row in 0..10_000 {
+            let y0 = (row as f64) * 20.0;
+            non_overlap.push(KurboRect::new(0.0, y0, 40.0, y0 + 18.0));
+            non_overlap.push(KurboRect::new(50.0, y0, 90.0, y0 + 18.0));
+        }
+        let fast = disjoint_rect_union(&non_overlap);
+        assert_eq!(fast.len(), 20_000);
+        assert_eq!(fast[0], non_overlap[0]);
+        assert_eq!(fast[19_999], non_overlap[19_999]);
+
+        // 2. 5,000 overlapping `line-height: 0.5` rects with varying widths decompose in O((N+M) log N)
+        //    with exact union area and strict pairwise disjointness across adjacent bands.
+        let mut overlap = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            let y0 = (i as f64) * 10.0;
+            let x1 = if i % 2 == 0 { 100.0 } else { 80.0 };
+            overlap.push(KurboRect::new(0.0, y0, x1, y0 + 20.0));
+        }
+        let decomposed = disjoint_rect_union(&overlap);
+        assert!(!decomposed.is_empty());
+        // Row 0 [0,10]: width 100 (1000); rows 1..4999 [10, 50000]: every y has at least one even row (width 100);
+        // last tail [50000, 50010]: odd row 4999 only (width 80, area 800). Total = 5000*10*100 + 800 = 5_000_800.
+        let total_area: f64 = decomposed.iter().map(KurboRect::area).sum();
+        assert!(
+            (total_area - 5_000_800.0).abs() < 1e-6,
+            "5000 overlapping rows union area mismatch: got {total_area}"
+        );
+        // Vertical coalescing merges the entire [0, 50000] constant-width band into 1 rect + tail [50000, 50010] -> 2 rects!
+        assert_eq!(
+            decomposed.len(),
+            2,
+            "vertical coalescing must collapse constant-span overlapping bands to 2 rects, got {}",
+            decomposed.len()
+        );
+        assert!(decomposed[0].intersect(decomposed[1]).area() <= 1e-12);
+
+        // 3. 2,000 stacked overlapping rects with identical horizontal span coalesce to 1 rect.
+        let stacked: Vec<KurboRect> = (0..2_000)
+            .map(|i| KurboRect::new(12.0, i as f64, 112.0, (i as f64) + 5.0))
+            .collect();
+        let merged = disjoint_rect_union(&stacked);
+        assert_eq!(merged, vec![KurboRect::new(12.0, 0.0, 112.0, 2004.0)]);
     }
 }

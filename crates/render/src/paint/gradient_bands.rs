@@ -86,8 +86,8 @@ fn seg_color_delta(c0: DynamicColor, c1: DynamicColor, cs: ColorSpaceTag) -> f64
 }
 
 /// 精确匹配 `vello_common 0.4.0` `determine_lut_size` 与 `vello_gpu_shaders` 最近邻 `textureLoad` 截断规则：
-/// 若色标列表在物理跨度 `span_phys` 下会被原生 LUT 压垮、产生可见最近邻色带或引发 > 0.5px 硬切偏移，
-/// 返回首个待切分归一化位置 `u ∈ (0, 1)`。`span_phys <= 0` 或 `NaN`（奇异变换）直接返回 `None` 避免零进展切分。
+/// 一次线性扫描收集全部 LUT 不安全切点，优先隔离单侧集中簇（<= 2 刀缩放 500x+）并在宽域上按不安全切点中位数
+/// 平衡二分，保证任意 `K` 个密集窄段或硬切均在 `O(log K)` 深度内收敛。`span_phys <= 0` 或 `NaN` 直接返回 `None`。
 pub(super) fn find_lut_split_offset(
     stops: &ColorStops,
     cs: ColorSpaceTag,
@@ -98,11 +98,13 @@ pub(super) fn find_lut_split_offset(
     }
     let lut_size = estimate_vello_lut_size(stops);
     let texel_phys = span_phys / (lut_size - 1.0);
-    let pos_ranges = stops
-        .windows(2)
-        .filter(|w| w[1].offset > w[0].offset)
-        .count();
-    let mut hard_stop_u: Option<f64> = None;
+    let mut unsafe_cuts: Vec<f64> = Vec::new();
+    let mut has_any_unsafe = false;
+    let mut push_cut = |u: f64| {
+        if u > 1e-9 && u < 1.0 - 1e-9 && unsafe_cuts.last().is_none_or(|&prev| u - prev > 1e-9) {
+            unsafe_cuts.push(u);
+        }
+    };
 
     let mut idx = 0usize;
     while idx + 1 < stops.len() {
@@ -114,13 +116,9 @@ pub(super) fn find_lut_split_offset(
         let mut dx = u1 - u0;
         idx += 1;
         if dx <= 0.0 {
-            if delta_c > MAX_LUT_COLOR_STEP
-                && u0 > 1e-6
-                && u0 < 1.0 - 1e-6
-                && texel_phys > 0.5
-                && hard_stop_u.is_none()
-            {
-                hard_stop_u = Some(u0);
+            if delta_c > MAX_LUT_COLOR_STEP && u0 > 1e-9 && u0 < 1.0 - 1e-9 && texel_phys > 0.5 {
+                has_any_unsafe = true;
+                push_cut(u0);
             }
             continue;
         }
@@ -153,30 +151,33 @@ pub(super) fn find_lut_split_offset(
             && texel_phys > 0.5
             && n_texels < 16.0;
         if sub_two_texels || banding_or_near_hard || non_srgb_coarse {
-            if pos_ranges > 12
-                && dx >= 0.25 / (pos_ranges as f64)
-                && let Some(u_mid) = stops
-                    .iter()
-                    .map(|s| f64::from(s.offset))
-                    .filter(|&u| u > 0.25 && u < 0.75)
-                    .min_by(|a, b| (a - 0.5).abs().total_cmp(&(b - 0.5).abs()))
-            {
-                return Some((u_mid, lut_size));
-            }
-            let u_split = if u0 > 1e-6 {
-                u0
-            } else if u1 < 1.0 - 1e-6 {
-                u1
-            } else {
-                0.5
-            };
-            return Some((u_split, lut_size));
+            has_any_unsafe = true;
+            push_cut(u0);
+            push_cut(u1);
         }
     }
-    if let Some(u_h) = hard_stop_u {
-        return Some((u_h, lut_size));
+    if !has_any_unsafe {
+        return None;
     }
-    None
+    if unsafe_cuts.is_empty() {
+        return Some((0.5, lut_size));
+    }
+    let lo_cut = unsafe_cuts[0];
+    let hi_cut = *unsafe_cuts.last().unwrap();
+    let u_split = if hi_cut < 0.25 {
+        hi_cut
+    } else if lo_cut > 0.75 {
+        lo_cut
+    } else if hi_cut - lo_cut < 0.25 {
+        if lo_cut >= 1.0 - hi_cut {
+            lo_cut
+        } else {
+            hi_cut
+        }
+    } else {
+        unsafe_cuts[unsafe_cuts.len() / 2]
+    };
+    Some((u_split, lut_size))
 }
 
 pub(super) fn is_linear_stops_lut_safe(
@@ -520,12 +521,22 @@ pub(super) fn collect_linear_band_leaves(
     let dom_lo = ts.into_iter().fold(f64::INFINITY, f64::min);
     let dom_hi = ts.into_iter().fold(f64::NEG_INFINITY, f64::max);
     if !dom_lo.is_finite() || !dom_hi.is_finite() || dom_hi <= dom_lo {
+        let eval_t = if repeating && entries.len() >= 2 {
+            let first_t = entries[0].pos;
+            let span = entries[entries.len() - 1].pos - first_t;
+            if span.is_finite() && span > 0.0 {
+                first_t + (dom_lo.clamp(-1e15, 1e15) - first_t).rem_euclid(span)
+            } else {
+                dom_lo.clamp(-1e15, 1e15)
+            }
+        } else {
+            dom_lo.clamp(-1e15, 1e15)
+        };
         return vec![SubdivLeaf {
             shape: LeafShape::Rect(vis),
             bbox: vis,
             paint: LeafPaint::Solid(
-                eval_entries_at(entries, dom_lo.clamp(-1e15, 1e15), cs, hue, true)
-                    .to_alpha_color::<Srgb>(),
+                eval_entries_at(entries, eval_t, cs, hue, true).to_alpha_color::<Srgb>(),
             ),
         }];
     }
@@ -620,7 +631,7 @@ pub(super) fn collect_linear_band_leaves(
         let Some((shape, bbox)) = make_slab(a + shift, b + shift) else {
             continue;
         };
-        match clamp_and_materialize_non_repeating(entries, a, b, cs, hue, true, 0.0) {
+        match clamp_and_materialize_non_repeating(entries, a, b, cs, hue, f64::NEG_INFINITY, 0.0) {
             ClampedStops::Solid(c) => {
                 leaves.push(SubdivLeaf {
                     shape,
@@ -861,11 +872,11 @@ fn eval_color_stops_at(
     cs: ColorSpaceTag,
     hue: HueDirection,
     right_limit: bool,
+    eps: f64,
 ) -> DynamicColor {
     if stops.is_empty() {
         return DynamicColor::from_alpha_color(AlphaColor::<Srgb>::TRANSPARENT);
     }
-    let eps = 1e-7_f64;
     let first_u = f64::from(stops[0].offset);
     if u < first_u - eps {
         return stops[0].color;
@@ -902,7 +913,7 @@ fn eval_color_stops_at(
     stops[stops.len() - 1].color
 }
 
-fn slice_color_stops(
+pub(super) fn slice_color_stops(
     stops: &ColorStops,
     a: f64,
     b: f64,
@@ -911,11 +922,11 @@ fn slice_color_stops(
 ) -> Result<ColorStops, AlphaColor<Srgb>> {
     let span = b - a;
     if stops.is_empty() || !span.is_finite() || span <= 1e-15 {
-        return Err(eval_color_stops_at(stops, a, cs, hue, true).to_alpha_color::<Srgb>());
+        return Err(eval_color_stops_at(stops, a, cs, hue, true, 1e-9).to_alpha_color::<Srgb>());
     }
     let eps = (span * 1e-9).max(1e-12);
-    let c_a = eval_color_stops_at(stops, a, cs, hue, true);
-    let c_b = eval_color_stops_at(stops, b, cs, hue, false);
+    let c_a = eval_color_stops_at(stops, a, cs, hue, true, eps);
+    let c_b = eval_color_stops_at(stops, b, cs, hue, false, eps);
     let mut out = Vec::with_capacity(stops.len() + 2);
     out.push(ColorStop {
         offset: 0.0,
@@ -1014,7 +1025,13 @@ pub(super) fn collect_stops_1d_leaves(
             || k0.abs() > 9e15
             || k1.abs() > 9e15
         {
-            let (grad, xf) = make_rescaled_linear(sp0, sp1, stops.clone(), Extend::Repeat, cs, hue);
+            let k_anchor = (0.5 * (dom_lo + dom_hi)).floor();
+            let (ap0, ap1) = if k_anchor.is_finite() && k_anchor.abs() <= 9e15 {
+                (pt_at(k_anchor), pt_at(k_anchor + 1.0))
+            } else {
+                (sp0, sp1)
+            };
+            let (grad, xf) = make_rescaled_linear(ap0, ap1, stops.clone(), Extend::Repeat, cs, hue);
             return vec![SubdivLeaf {
                 shape: LeafShape::Rect(vis),
                 bbox: vis,
@@ -1041,7 +1058,7 @@ pub(super) fn collect_stops_1d_leaves(
         let lo = a.max(0.0);
         let hi = b.min(1.0);
         if hi <= lo + 1e-15 {
-            let c = eval_color_stops_at(stops, a.clamp(0.0, 1.0), cs, hue, true)
+            let c = eval_color_stops_at(stops, a.clamp(0.0, 1.0), cs, hue, true, 1e-9)
                 .to_alpha_color::<Srgb>();
             leaves.push(SubdivLeaf {
                 shape: LeafShape::Rect(rect),
@@ -1063,7 +1080,14 @@ pub(super) fn collect_stops_1d_leaves(
                     && leaves.len() + queue.len() + 2 <= tile_cap
                 {
                     let eps = ((b - a) * 1e-9).max(1e-15);
-                    let mut t_s = lo + u_split * (hi - lo);
+                    let raw_t = lo + u_split * (hi - lo);
+                    let snap_tol = (hi - lo) * 1e-6;
+                    let mut t_s = stops
+                        .iter()
+                        .map(|s| f64::from(s.offset))
+                        .filter(|&u| (u - raw_t).abs() <= snap_tol)
+                        .min_by(|u_a, u_b| (u_a - raw_t).abs().total_cmp(&(u_b - raw_t).abs()))
+                        .unwrap_or(raw_t);
                     if t_s <= a + eps || t_s >= b - eps {
                         t_s = 0.5 * (a + b);
                     }

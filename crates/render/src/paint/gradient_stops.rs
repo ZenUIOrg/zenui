@@ -607,7 +607,7 @@ pub(super) fn materialize_stops_for_range(
         xs.push(x_a);
         if let Some(h) = h_norm.filter(|&h| (h - 0.5).abs() > 1e-3) {
             // 沿输出插值进度 `u = k / steps` 反求 `x = u^(ln(h) / ln(0.5))`（中点精确命中 `x = h`）；
-            // 陡峭提示在预算内加密至 64 步并补充尾部分位与粗网格点，使全区间 `[1e-6, 1 - 1e-6]` 误差 <= 1.7/255。
+            // <= 16 段陡峭提示按 64 步+尾分位加密（全区间误差 <= 1.7/255），超量提示在 1024 总步预算内平滑退化至 >= 4 步。
             let extreme = !(0.35..=0.65).contains(&h);
             let steps: u32 = if extreme {
                 per_hint_steps

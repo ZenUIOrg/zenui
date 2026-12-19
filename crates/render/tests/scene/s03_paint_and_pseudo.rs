@@ -1058,3 +1058,128 @@ fn c20_selection_zero_thickness_bounds_and_webkit_box_orient_layout() {
         twn.text().len()
     );
 }
+
+#[test]
+fn c21_webkit_box_adr0074_coexistence() {
+    #[component]
+    fn CoexistScene() -> MountResult<MountPlan> {
+        css! {
+            .wb-horiz {
+                display: -webkit-box;
+                -webkit-box-orient: horizontal;
+            }
+            .wb-vert {
+                display: -webkit-box;
+                -webkit-box-orient: vertical;
+            }
+        }
+        view! {
+            <view style="width: 300px; height: 300px; display: flex; flex-direction: column; gap: 8px">
+                // 1. Legacy Tailwind `flex flex-col` (utilities) MUST beat component `.wb-horiz`
+                //    so children stack vertically rather than horizontally!
+                <view aria:label="LegacyFlexCol" class="wb-horiz flex flex-col" style="width: 160px">
+                    <view aria:label="FC0" style="width: 40px; height: 20px" />
+                    <view aria:label="FC1" style="width: 40px; height: 20px" />
+                </view>
+                // 2. Legacy Tailwind `grid grid-cols-2` MUST NOT be clobbered to `Display::Flex` by `.wb-horiz`.
+                <view aria:label="LegacyGrid" class="wb-horiz grid grid-cols-2" style="width: 120px">
+                    <view aria:label="G0" style="height: 20px" />
+                    <view aria:label="G1" style="height: 20px" />
+                    <view aria:label="G2" style="height: 20px" />
+                </view>
+                // 3. Inline `style="flex-direction: column-reverse"` on a legacy `flex` box MUST NOT be clobbered
+                //    by component `.wb-horiz`.
+                <view
+                    aria:label="InlineColRev"
+                    class="wb-horiz flex"
+                    style="width: 160px; flex-direction: column-reverse"
+                >
+                    <view aria:label="CR0" style="width: 40px; height: 20px" />
+                    <view aria:label="CR1" style="width: 40px; height: 20px" />
+                </view>
+                // 4. Legacy Tailwind `line-clamp-2` sets `display: -webkit-box; -webkit-box-orient: vertical`
+                //    at utilities layer, beating component `.wb-horiz` so clamping stays active at 2 lines!
+                <text
+                    aria:label="LegacyClamp2"
+                    class="wb-horiz line-clamp-2"
+                    style="width: 60px; font-size: 14px"
+                >
+                    "one two three four five six seven eight"
+                </text>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <CoexistScene /> }).expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached(
+        &snap,
+        vp(300.0, 300.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    // 1. LegacyFlexCol: FC1 sits BELOW FC0 (vertical), not to the right!
+    let fc0 = scene
+        .node(snap.find_label("FC0").unwrap().id())
+        .unwrap()
+        .rect();
+    let fc1 = scene
+        .node(snap.find_label("FC1").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (fc1.x - fc0.x).abs() < 0.1 && (fc1.y - fc0.bottom()).abs() < 0.1,
+        "legacy `flex flex-col` must beat component `.wb-horiz`: fc0={fc0:?} fc1={fc1:?}"
+    );
+
+    // 2. LegacyGrid: G0 & G1 share row 0 (each ~60px wide), G2 wraps to row 1 below G0!
+    let g0 = scene
+        .node(snap.find_label("G0").unwrap().id())
+        .unwrap()
+        .rect();
+    let g1 = scene
+        .node(snap.find_label("G1").unwrap().id())
+        .unwrap()
+        .rect();
+    let g2 = scene
+        .node(snap.find_label("G2").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (g0.width - 60.0).abs() < 0.5
+            && (g1.x - g0.right()).abs() < 0.5
+            && (g2.y - g0.bottom()).abs() < 0.5
+            && (g2.x - g0.x).abs() < 0.5,
+        "legacy `grid grid-cols-2` must not be overridden by component `.wb-horiz`: g0={g0:?} g1={g1:?} g2={g2:?}"
+    );
+
+    // 3. InlineColRev: CR0 sits BELOW CR1 (column-reverse)!
+    let cr0 = scene
+        .node(snap.find_label("CR0").unwrap().id())
+        .unwrap()
+        .rect();
+    let cr1 = scene
+        .node(snap.find_label("CR1").unwrap().id())
+        .unwrap()
+        .rect();
+    assert!(
+        (cr0.x - cr1.x).abs() < 0.1 && (cr0.y - cr1.bottom()).abs() < 0.1,
+        "inline `flex-direction: column-reverse` must beat component `.wb-horiz`: cr0={cr0:?} cr1={cr1:?}"
+    );
+
+    // 4. LegacyClamp2: stays clamped to 2 lines despite component `.wb-horiz`!
+    let lc2 = scene
+        .node(snap.find_label("LegacyClamp2").unwrap().id())
+        .unwrap();
+    assert_eq!(
+        lc2.text().len(),
+        2,
+        "legacy `line-clamp-2` must stay clamped to 2 lines over component `.wb-horiz`, got {}",
+        lc2.text().len()
+    );
+}

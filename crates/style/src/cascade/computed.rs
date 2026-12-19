@@ -863,7 +863,9 @@ impl ComputedStyle {
         }
     }
 
-    pub(crate) fn current_color_expr(&self, prop: StandardProperty) -> Option<&str> {
+    /// 返回 `prop` 保存的符号 `currentColor` 模板串（若不依赖 `currentColor` 则返回 `None`）。
+    #[must_use]
+    pub fn current_color_expr(&self, prop: StandardProperty) -> Option<&str> {
         if let Some(expr) = self
             .cssom()
             .and_then(|c| c.current_color_exprs.as_ref())
