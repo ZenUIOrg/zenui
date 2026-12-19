@@ -17,7 +17,10 @@ use zenui_presentation::{
     NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
 use zenui_style::ContainerType;
-use zenui_style::cascade::{CompiledSheet, ComputedStyle, Environment, MatchDepRecorder};
+use zenui_style::cascade::{
+    CascadePseudoElement, CompiledSheet, ComputedStyle, Environment, MatchDepRecorder,
+    PseudoElementMask,
+};
 
 use crate::SceneError;
 use crate::layout::geometry::Viewport;
@@ -26,6 +29,7 @@ use crate::text::TextShaper;
 
 use super::build::{Kind, element_layout, is_overlay_element};
 use super::interaction::{InteractionPaths, SceneEnv};
+use super::pseudo::PseudoSlot;
 use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, compute_layout};
 use super::style::{ResolvedStyle, SizeContext};
 
@@ -105,7 +109,7 @@ pub(super) fn size_context(
 fn element_id(meta: &NodeMeta) -> Option<NodeId> {
     match meta.kind {
         Kind::Element(id) => Some(id),
-        Kind::Text => None,
+        Kind::Pseudo(_, _) | Kind::Text => None,
     }
 }
 
@@ -138,18 +142,46 @@ impl RetainedLayout {
         let Some(facts) = self.cascade.facts_for(element.key()) else {
             return own_has_cq;
         };
-        (own_has_cq
-            && element
-                .style_set()
-                .matches_container_query(&facts, cascade_env))
-            || (ancestor_has_cq
-                && utils.iter().any(|s| {
-                    s.sheet()
-                        .try_compiled_ref()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|c| c.matches_descendant_container_query(&facts, cascade_env))
-                }))
+        let matches_for = |target: &zenui_style::cascade::Facts| {
+            (own_has_cq
+                && element
+                    .style_set()
+                    .matches_container_query(target, cascade_env))
+                || (ancestor_has_cq
+                    && utils.iter().any(|s| {
+                        s.sheet()
+                            .try_compiled_ref()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| {
+                                c.matches_descendant_container_query(target, cascade_env)
+                            })
+                    }))
+        };
+        if matches_for(&facts) {
+            return true;
+        }
+        let mask = self.cascade.pseudo_mask(element.key());
+        if mask.is_empty() {
+            return false;
+        }
+        for (flag, pe) in [
+            (PseudoElementMask::BEFORE, CascadePseudoElement::Before),
+            (PseudoElementMask::AFTER, CascadePseudoElement::After),
+            (
+                PseudoElementMask::PLACEHOLDER,
+                CascadePseudoElement::Placeholder,
+            ),
+            (
+                PseudoElementMask::SELECTION,
+                CascadePseudoElement::Selection,
+            ),
+        ] {
+            if mask.contains(flag) && matches_for(&facts.clone().with_pseudo_element(Some(pe))) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 元素自身声明或经祖先工具类传播是否受 container 尺寸条件影响。
@@ -378,7 +410,10 @@ impl RetainedLayout {
             && meta.order == fresh.order
             && meta.resolved == Some(fresh.resolved)
             && meta.cascade_transform == fresh.cascade_transform
+            && meta.paint_visuals == fresh.paint_visuals
             && meta.cursor == fresh.cursor
+            && self.pseudo_box_matches(node, PseudoSlot::Before, fresh.pseudo_before.as_ref())
+            && self.pseudo_box_matches(node, PseudoSlot::After, fresh.pseudo_after.as_ref())
             && (!self.cascade.is_active()
                 || match (
                     self.cascade.cached(element.key()),

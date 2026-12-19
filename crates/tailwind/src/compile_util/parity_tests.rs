@@ -626,7 +626,8 @@ fn custom_prop_fallbacks_filter_namespaces_and_n_helper_precedence_match_tailwin
     );
     assert!(
         def.compile_checked("border-bs-2", CapabilityMatrix::CURRENT)
-            .is_err()
+            .unwrap()
+            .is_some()
     );
     assert_eq!(
         decls(&mut def, "-translate-full", "--tw-translate-x"),

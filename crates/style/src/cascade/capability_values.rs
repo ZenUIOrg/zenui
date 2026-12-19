@@ -25,6 +25,14 @@ use super::capability_paint::{
     check_s01_grid_tracks, check_s01_rotate, check_s01_scale, check_s01_stroke_shorthand,
     check_s01_stroke_style_only, check_s01_transform, check_s01_translate,
 };
+use super::capability_s03::{
+    check_s03_background_box, check_s03_background_image, check_s03_background_position,
+    check_s03_background_position_axis, check_s03_background_repeat, check_s03_background_size,
+    check_s03_border_color_list, check_s03_border_corner_radius, check_s03_content,
+    check_s03_font_stretch, check_s03_font_style, check_s03_font_variant_numeric,
+    check_s03_line_clamp, check_s03_optional_color, check_s03_text_decoration_thickness,
+    check_s03_text_shadow, check_s03_text_underline_offset, check_s03_transform_origin,
+};
 use super::capability_values_sizing::{
     SizeKind, check_s01_aspect_ratio, check_s01_flex, check_s01_font_weight, check_s01_gap,
     check_s01_line_height, check_s01_size, check_s02_color_scheme, check_s02_font_family,
@@ -302,9 +310,9 @@ pub(super) fn check_property_value(
                 return Err(deferred(
                     prop_name,
                     raw_value,
-                    "S03",
-                    "custom `text-overflow` string rendering lands in step S03",
-                    Some("use `clip` or `ellipsis` in S01"),
+                    "S08",
+                    "custom `text-overflow` string rendering lands in step S08",
+                    Some("use `clip` or `ellipsis` until S08"),
                 ));
             }
             check_keyword_allowlist(
@@ -643,11 +651,130 @@ pub(super) fn check_property_value(
             }
         }
         P::BorderColor => check_s01_border_color(value, raw_value),
-        P::BorderRadius => check_s01_border_radius(value, raw_value),
-        P::BorderStyle | P::OutlineStyle => {
-            check_s01_stroke_style_only(prop_name, value, raw_value)
+        P::BorderInlineColor | P::BorderBlockColor => {
+            check_s03_border_color_list(prop_name, value, raw_value, 2)
         }
-        P::Border | P::Outline => check_s01_stroke_shorthand(prop_name, value, raw_value),
+        P::BorderInlineStartColor
+        | P::BorderInlineEndColor
+        | P::BorderBlockStartColor
+        | P::BorderBlockEndColor
+        | P::BorderTopColor
+        | P::BorderRightColor
+        | P::BorderBottomColor
+        | P::BorderLeftColor
+        | P::TextDecorationColor => check_s03_border_color_list(prop_name, value, raw_value, 1),
+        P::BorderRadius => check_s01_border_radius(value, raw_value),
+        P::BorderStartStartRadius
+        | P::BorderStartEndRadius
+        | P::BorderEndEndRadius
+        | P::BorderEndStartRadius
+        | P::BorderTopLeftRadius
+        | P::BorderTopRightRadius
+        | P::BorderBottomRightRadius
+        | P::BorderBottomLeftRadius => check_s03_border_corner_radius(prop_name, value, raw_value),
+        P::BorderStyle => check_s01_stroke_style_only(prop_name, value, raw_value, 4),
+        P::BorderInlineStyle | P::BorderBlockStyle => {
+            check_s01_stroke_style_only(prop_name, value, raw_value, 2)
+        }
+        P::BorderInlineStartStyle
+        | P::BorderInlineEndStyle
+        | P::BorderBlockStartStyle
+        | P::BorderBlockEndStyle
+        | P::BorderTopStyle
+        | P::BorderRightStyle
+        | P::BorderBottomStyle
+        | P::BorderLeftStyle
+        | P::OutlineStyle => check_s01_stroke_style_only(prop_name, value, raw_value, 1),
+        P::Border
+        | P::BorderInline
+        | P::BorderBlock
+        | P::BorderInlineStart
+        | P::BorderInlineEnd
+        | P::BorderBlockStart
+        | P::BorderBlockEnd
+        | P::BorderTop
+        | P::BorderRight
+        | P::BorderBottom
+        | P::BorderLeft
+        | P::Outline => check_s01_stroke_shorthand(prop_name, value, raw_value),
+        P::Content => check_s03_content(value, raw_value),
+        P::BackgroundImage => check_s03_background_image(value, raw_value),
+        P::BackgroundSize => check_s03_background_size(value, raw_value),
+        P::BackgroundPosition => check_s03_background_position(value, raw_value),
+        P::BackgroundPositionX => {
+            check_s03_background_position_axis(prop_name, value, raw_value, true)
+        }
+        P::BackgroundPositionY => {
+            check_s03_background_position_axis(prop_name, value, raw_value, false)
+        }
+        P::BackgroundRepeat => check_s03_background_repeat(value, raw_value),
+        P::BackgroundOrigin => check_s03_background_box(prop_name, value, raw_value, false),
+        P::BackgroundClip => check_s03_background_box(prop_name, value, raw_value, true),
+        P::TransformOrigin => check_s03_transform_origin(value, raw_value),
+        P::TransformBox => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &[
+                "content-box",
+                "border-box",
+                "fill-box",
+                "stroke-box",
+                "view-box",
+            ],
+            "unsupported `transform-box` value",
+            "use `content-box`, `border-box`, `fill-box`, `stroke-box`, or `view-box`",
+        ),
+        P::Fill | P::Stroke => check_s03_optional_color(prop_name, value, raw_value, "none"),
+        P::CaretColor | P::AccentColor => {
+            check_s03_optional_color(prop_name, value, raw_value, "auto")
+        }
+        P::ImageRendering => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &[
+                "auto",
+                "smooth",
+                "high-quality",
+                "crisp-edges",
+                "pixelated",
+                "-webkit-optimize-contrast",
+            ],
+            "unsupported `image-rendering` value",
+            "use `auto`, `smooth`, `high-quality`, `crisp-edges`, or `pixelated`",
+        ),
+        P::ForcedColorAdjust => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &["auto", "none", "preserve-parent-color"],
+            "unsupported `forced-color-adjust` value",
+            "use `auto`, `none`, or `preserve-parent-color`",
+        ),
+        P::FontStyle => check_s03_font_style(value, raw_value),
+        P::FontStretch => check_s03_font_stretch(value, raw_value),
+        P::FontVariantNumeric => check_s03_font_variant_numeric(value, raw_value),
+        P::TextShadow => check_s03_text_shadow(value, raw_value),
+        P::TextDecorationStyle => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &["solid", "double", "dotted", "dashed", "wavy"],
+            "unsupported `text-decoration-style` value",
+            "use `solid`, `double`, `dotted`, `dashed`, or `wavy`",
+        ),
+        P::TextDecorationThickness => check_s03_text_decoration_thickness(value, raw_value),
+        P::TextUnderlineOffset => check_s03_text_underline_offset(value, raw_value),
+        P::WebkitLineClamp => check_s03_line_clamp(value, raw_value),
+        P::WebkitBoxOrient => check_keyword_allowlist(
+            prop_name,
+            value,
+            raw_value,
+            &["horizontal", "vertical", "inline-axis", "block-axis"],
+            "unsupported `-webkit-box-orient` value",
+            "use `horizontal`, `vertical`, `inline-axis`, or `block-axis`",
+        ),
         P::BorderWidth => check_s01_border_width_list(prop_name, value, raw_value, 4),
         P::BorderInlineWidth | P::BorderBlockWidth => {
             check_s01_border_width_list(prop_name, value, raw_value, 2)
@@ -761,18 +888,9 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
     if let Some(kw) = as_ident_lower(value) {
         if matches!(
             kw.as_str(),
-            "block" | "flow" | "flow-root" | "flex" | "grid" | "none"
+            "block" | "flow" | "flow-root" | "flex" | "grid" | "none" | "-webkit-box"
         ) {
             return Ok(());
-        }
-        if kw == "-webkit-box" {
-            return Err(deferred(
-                "display",
-                raw_value,
-                "S03",
-                "`display: -webkit-box` line clamping (`line-clamp-*`) lands with extended typography in step S03",
-                Some("use `truncate` or `display: flex` until S03"),
-            ));
         }
         if kw == "inline-flex" {
             return Err(unsupported(
@@ -1028,19 +1146,18 @@ fn check_s01_text_decoration(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "none" | "underline" | "line-through") {
-            return Ok(());
-        }
         if matches!(
             kw.as_str(),
-            "overline" | "blink" | "spelling-error" | "grammar-error"
+            "none" | "underline" | "overline" | "line-through"
         ) {
-            return Err(deferred(
+            return Ok(());
+        }
+        if matches!(kw.as_str(), "blink" | "spelling-error" | "grammar-error") {
+            return Err(unsupported(
                 prop_name,
                 raw_value,
-                "S03",
-                "`overline`, `blink`, `spelling-error`, and `grammar-error` text decorations land in step S03 (S01 supports `none`, `underline`, and `line-through`)",
-                Some("use `underline`, `line-through`, or `none` in S01"),
+                "`blink`, `spelling-error`, and `grammar-error` text decorations are outside ZenUI's paint model",
+                "use `none`, `underline`, `overline`, or `line-through`",
             ));
         }
     }
@@ -1048,13 +1165,13 @@ fn check_s01_text_decoration(
         return Err(unsupported(
             prop_name,
             raw_value,
-            "unsupported `text-decoration` value in S01",
-            "use `none`, `underline`, or `line-through`",
+            "unsupported `text-decoration` value",
+            "use `none`, `underline`, `overline`, `line-through`, and optional style/color/thickness",
         ));
     };
     if prop_name == "text-decoration-line" {
         if items.len() > 1 {
-            let mut seen = [false; 4];
+            let mut seen = [false; 3];
             let valid_lines = items.iter().all(|it| {
                 if matches!(it, CssValue::Var { .. }) {
                     return true;
@@ -1063,7 +1180,6 @@ fn check_s01_text_decoration(
                     Some("underline") => 0,
                     Some("overline") => 1,
                     Some("line-through") => 2,
-                    Some("blink") => 3,
                     _ => return false,
                 };
                 let dup = seen[idx];
@@ -1071,20 +1187,14 @@ fn check_s01_text_decoration(
                 !dup
             });
             if valid_lines {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S03",
-                    "multi-line `text-decoration-line` combinations land in step S03 (S01 supports single `none`, `underline`, or `line-through`)",
-                    Some("use a single `underline`, `line-through`, or `none` value in S01"),
-                ));
+                return Ok(());
             }
         }
         return Err(unsupported(
             prop_name,
             raw_value,
             "invalid `text-decoration-line` value",
-            "use `none`, `underline`, or `line-through`",
+            "use `none` or a combination of `underline`, `overline`, and `line-through`",
         ));
     }
 
@@ -1096,7 +1206,7 @@ fn check_s01_text_decoration(
         Active,
         Ended,
     }
-    let mut seen_lines = [false; 4];
+    let mut seen_lines = [false; 3];
     let mut line_run = LineRun::NotStarted;
     let mut saw_none = false;
     let mut saw_style = false;
@@ -1108,19 +1218,27 @@ fn check_s01_text_decoration(
         }
         if let Some(kw) = as_ident_lower(it) {
             match kw.as_str() {
-                "none" | "spelling-error" | "grammar-error" => {
+                "blink" | "spelling-error" | "grammar-error" => {
+                    return Err(unsupported(
+                        prop_name,
+                        raw_value,
+                        "`blink`, `spelling-error`, and `grammar-error` text decorations are outside ZenUI's paint model",
+                        "use `none`, `underline`, `overline`, or `line-through`",
+                    ));
+                }
+                "none" => {
                     if saw_none || seen_lines.iter().any(|&b| b) {
                         return Err(unsupported(
                             prop_name,
                             raw_value,
-                            "`none`, `spelling-error`, and `grammar-error` cannot combine with other line keywords in `text-decoration`",
-                            "use `none`, `underline`, or `line-through`",
+                            "`none` cannot combine with other line keywords in `text-decoration`",
+                            "use `none` alone or combine `underline`, `overline`, `line-through`",
                         ));
                     }
                     saw_none = true;
                     continue;
                 }
-                "underline" | "overline" | "line-through" | "blink" => {
+                "underline" | "overline" | "line-through" => {
                     if line_run == LineRun::Ended {
                         return Err(unsupported(
                             prop_name,
@@ -1133,7 +1251,6 @@ fn check_s01_text_decoration(
                         "underline" => 0,
                         "overline" => 1,
                         "line-through" => 2,
-                        "blink" => 3,
                         _ => unreachable!(),
                     };
                     if saw_none || seen_lines[idx] {
@@ -1141,7 +1258,7 @@ fn check_s01_text_decoration(
                             prop_name,
                             raw_value,
                             "duplicate or conflicting line keyword in `text-decoration`",
-                            "use `none`, `underline`, or `line-through`",
+                            "use `none`, `underline`, `overline`, or `line-through`",
                         ));
                     }
                     seen_lines[idx] = true;
@@ -1198,17 +1315,11 @@ fn check_s01_text_decoration(
         return Err(unsupported(
             prop_name,
             raw_value,
-            "unsupported `text-decoration` value in S01",
-            "use `none`, `underline`, or `line-through`",
+            "unsupported `text-decoration` value",
+            "use `none`, `underline`, `overline`, `line-through`, and optional style/color/thickness",
         ));
     }
-    Err(deferred(
-        prop_name,
-        raw_value,
-        "S03",
-        "multi-line and styled/colored/thick `text-decoration` shorthands land in step S03 (S01 supports single `none`, `underline`, or `line-through`)",
-        Some("use a single `underline`, `line-through`, or `none` value in S01"),
-    ))
+    Ok(())
 }
 
 fn check_s01_overflow(
@@ -1294,9 +1405,9 @@ fn check_s01_white_space(value: &CssValue, raw_value: &str) -> Result<(), Capabi
             return Err(deferred(
                 "white-space",
                 raw_value,
-                "S03",
-                "whitespace-preserving modes (`pre`, `pre-line`, `pre-wrap`, `break-spaces`) land in step S03 (S01 supports `normal` and `nowrap`)",
-                Some("use `white-space: normal` or `white-space: nowrap` in S01"),
+                "S08",
+                "whitespace-preserving modes (`pre`, `pre-line`, `pre-wrap`, `break-spaces`) land in step S08",
+                Some("use `white-space: normal` or `white-space: nowrap` until S08"),
             ));
         }
     }

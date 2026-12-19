@@ -14,6 +14,7 @@ use std::sync::Arc;
 use zenui_css::lexer::{CssToken, tokenize};
 
 use super::computed::ComputedStyle;
+use super::computed_bg::{BackgroundRepeatLayer, BackgroundSizeLayer};
 use super::facts::ResolveError;
 use super::property::StandardProperty;
 use super::resolve::{MAX_ELEMENT_CUSTOM_PROP_BYTES, PropertyTrace};
@@ -173,6 +174,69 @@ fn normalize_layer_group(
     Ok(())
 }
 
+/// 按最终图层数 `layer_count` 截断并规范化类型化 `BackgroundLayers` 稀疏块：
+/// - 长度截断至 `min(len, layer_count)`，保证多跳 `inherit` 的有效前缀语义；
+/// - 若有效前缀所有项均相同且与标量字段一致，则折叠为 `None`（保持全等列表的结构 `Eq` 与常态零堆分配）；
+/// - 对无标量表示的 `sizes` 或双轴 `repeats`，全等时折叠为单元素切片。
+pub(crate) fn normalize_typed_bg_layers(style: &mut ComputedStyle, layer_count: usize) {
+    let n = layer_count.max(1);
+    let Some(layers_arc) = style.paint.bg_layers.as_mut() else {
+        return;
+    };
+    let layers = Arc::make_mut(layers_arc);
+
+    fn normalize_slice_to_scalar<T: Copy + PartialEq>(
+        slot: &mut Option<Arc<[T]>>,
+        n: usize,
+        scalar: Option<T>,
+    ) {
+        let Some(slice) = slot.as_deref() else {
+            return;
+        };
+        let k = slice.len().min(n);
+        if k == 0 {
+            *slot = None;
+            return;
+        }
+        let kept = &slice[..k];
+        let all_same = kept.iter().all(|v| *v == kept[0]);
+        if all_same {
+            if scalar == Some(kept[0]) {
+                *slot = None;
+            } else if slice.len() > 1 {
+                *slot = Some(Arc::from([kept[0]]));
+            }
+        } else if k < slice.len() {
+            *slot = Some(Arc::from(kept));
+        }
+    }
+
+    normalize_slice_to_scalar(&mut layers.sizes, n, Some(BackgroundSizeLayer::default()));
+    normalize_slice_to_scalar(
+        &mut layers.positions_x,
+        n,
+        Some(style.paint.background_position_x),
+    );
+    normalize_slice_to_scalar(
+        &mut layers.positions_y,
+        n,
+        Some(style.paint.background_position_y),
+    );
+    normalize_slice_to_scalar(
+        &mut layers.repeats,
+        n,
+        Some(BackgroundRepeatLayer::from_scalar(
+            style.paint.background_repeat,
+        )),
+    );
+    normalize_slice_to_scalar(&mut layers.origins, n, Some(style.paint.background_origin));
+    normalize_slice_to_scalar(&mut layers.clips, n, Some(style.paint.background_clip));
+
+    if layers.is_empty() {
+        style.paint.bg_layers = None;
+    }
+}
+
 /// 按最终 `background-image` / `mask-image` 图层数规范化所有多图层背景与遮罩子属性。
 pub(crate) fn apply_layer_list_normalization(
     style: &mut ComputedStyle,
@@ -192,6 +256,9 @@ pub(crate) fn apply_layer_list_normalization(
         .map_or(1, count_top_level_layers);
     if bg_layers > 1 || has_text_ov || style.paint.background_size.is_some() || has_seeds {
         normalize_layer_group(style, &BG_LAYER_PROPS, bg_layers, traces, record_trace)?;
+    }
+    if style.paint.bg_layers.is_some() {
+        normalize_typed_bg_layers(style, bg_layers);
     }
 
     let mask_layers = style

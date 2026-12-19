@@ -14,7 +14,7 @@ use super::computed::{
     ImageRenderingVal, Inherited, ListStylePositionVal, ObjectFitVal, OverflowWrapVal,
     PointerEventsVal, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal,
     TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
-    UserSelectVal, WhiteSpaceCollapseVal, WordBreakVal,
+    UserSelectVal, WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal,
 };
 use super::decl_validate_fn::{eval_color_scheme, is_valid_timing_fn};
 use super::facts::{Environment, Facts, ResolveError};
@@ -25,22 +25,23 @@ use super::resolve_apply_bg::{
     eval_non_neg_len_or_auto, eval_zoom,
 };
 use super::resolve_apply_eval::{
-    eval_animation_iteration_count, eval_background_attachment_list, eval_background_box_list,
-    eval_background_image, eval_background_repeat_list, eval_bg_position_axis,
-    eval_blend_mode_list, eval_border_style, eval_border_width, eval_content_value, eval_font_size,
-    eval_font_style, eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height,
-    eval_lp, eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale,
-    eval_scroll_snap_type, eval_single_image_fn, eval_text_decoration_line, eval_time_seconds,
-    eval_transform_origin, eval_transform_text, eval_translate, format_animation_name,
-    format_font_family, format_transition_property, format_value_with_lengths, format_will_change,
-    set_eff_opt, set_eff_str, set_eff_val,
+    eval_animation_iteration_count, eval_background_attachment_list, eval_background_image,
+    eval_background_repeat_list, eval_blend_mode_list, eval_border_style, eval_border_width,
+    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
+    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
+    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
+    eval_single_image_fn, eval_text_decoration_line, eval_time_seconds, eval_transform_origin,
+    eval_transform_text, eval_translate, format_animation_name, format_font_family,
+    format_transition_property, format_value_with_lengths, format_will_change, set_eff_opt,
+    set_eff_str, set_eff_val,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
     eval_scroll_snap_align, eval_scrollbar_gutter, eval_text_indent, eval_text_shadow,
     eval_touch_action, extract_font_family_name, is_predefined_list_style_keyword,
 };
-use super::resolve_current_color::scrollbar_color_template;
+use super::resolve_current_color::CurrentColorTemplate;
+use super::resolve_current_color_compound::CompiledCompoundTemplate;
 use super::resolve_format::format_timing_fn;
 use super::resolve_format_fx::{
     eval_perspective_value, format_animation_range, format_animation_timeline, format_clip_path,
@@ -49,7 +50,7 @@ use super::resolve_format_fx::{
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
     CascadeDirection, FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
-    GenericFontFamily, LengthPercentage, LengthPercentageOrAuto, MathF64, OwnedFontFamilyItem,
+    GenericFontFamily, LengthPercentage, MathF64, OwnedFontFamilyItem, TextDecorationThicknessVal,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -62,7 +63,7 @@ pub(crate) fn apply_typography_and_effects(
     facts: &Facts,
     inherited: &Inherited,
     env: &Environment,
-    current_color_template: &mut Option<String>,
+    current_color_template: &mut Option<CurrentColorTemplate>,
 ) -> Result<Option<AppliedOutcome>, ResolveError> {
     use StandardProperty as P;
     let out = match prop {
@@ -128,10 +129,11 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::FontStyle => {
-            let Some((fs, txt)) = eval_font_style(value, calc_ctx) else {
+            let Some((fs, cdeg, txt)) = eval_font_style(value, calc_ctx) else {
                 return Ok(None);
             };
             style.text.font_style = fs;
+            style.set_font_oblique_angle_cdeg(cdeg);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -370,22 +372,29 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
-        P::TextDecorationThickness | P::TextUnderlineOffset => {
-            let (v, txt) = if prop == P::TextDecorationThickness
-                && matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font"))
-            {
-                (LengthPercentageOrAuto::Auto, "from-font".to_owned())
-            } else {
-                let Some(pair) = eval_lp_or_auto(value, calc_ctx, false) else {
-                    return Ok(None);
-                };
-                pair
+        P::TextDecorationThickness => {
+            let (v, txt) = match value {
+                CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font") => {
+                    (TextDecorationThicknessVal::FromFont, "from-font".to_owned())
+                }
+                _ => {
+                    let Some((lp, t)) = eval_lp_or_auto(value, calc_ctx, false) else {
+                        return Ok(None);
+                    };
+                    (TextDecorationThicknessVal::from_lp_or_auto(lp), t)
+                }
             };
-            if prop == P::TextDecorationThickness {
-                style.text.text_decoration_thickness = v;
-            } else {
-                style.text.text_underline_offset = v;
+            style.text.text_decoration_thickness = v;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
             }
+        }
+        P::TextUnderlineOffset => {
+            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, false) else {
+                return Ok(None);
+            };
+            style.text.text_underline_offset = v;
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -632,52 +641,23 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
-        P::BackgroundImage => {
-            let Some((img, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
+        P::BackgroundImage
+        | P::BackgroundPositionX
+        | P::BackgroundPositionY
+        | P::BackgroundRepeat
+        | P::BackgroundOrigin
+        | P::BackgroundClip
+        | P::BackgroundSize => {
+            let Some(txt) = super::computed_bg::apply_background_layer_prop(
+                prop,
+                value,
+                style,
+                calc_ctx,
+                color_ctx,
+                current_color_template,
+            ) else {
                 return Ok(None);
             };
-            *current_color_template = tmpl;
-            style.paint.background_image = img;
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundPositionX | P::BackgroundPositionY => {
-            let Some((lp, txt)) =
-                eval_bg_position_axis(value, calc_ctx, prop == P::BackgroundPositionX)
-            else {
-                return Ok(None);
-            };
-            if prop == P::BackgroundPositionX {
-                style.paint.background_position_x = lp;
-            } else {
-                style.paint.background_position_y = lp;
-            }
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundRepeat => {
-            let Some((rep, txt)) = eval_background_repeat_list(value) else {
-                return Ok(None);
-            };
-            style.paint.background_repeat = rep;
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundOrigin | P::BackgroundClip => {
-            let Some((v, txt)) = eval_background_box_list(value, prop == P::BackgroundClip) else {
-                return Ok(None);
-            };
-            if prop == P::BackgroundOrigin {
-                style.paint.background_origin = v;
-            } else {
-                style.paint.background_clip = v;
-            }
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -703,16 +683,6 @@ pub(crate) fn apply_typography_and_effects(
             } else {
                 set_eff_val(style, v, |e, x| e.mix_blend_mode = x);
             }
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::BackgroundSize => {
-            let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
-                return Ok(None);
-            };
-            style.paint.background_size = (txt != "auto").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -771,6 +741,19 @@ pub(crate) fn apply_typography_and_effects(
             AppliedOutcome {
                 color: None,
                 css_text: txt,
+            }
+        }
+        P::TransformBox => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let Some(tb) = super::computed::TransformBoxVal::from_css(s) else {
+                return Ok(None);
+            };
+            set_eff_val(style, tb, |e, x| e.transform_box = x);
+            AppliedOutcome {
+                color: None,
+                css_text: tb.as_css_str().to_owned(),
             }
         }
         P::Filter | P::BackdropFilter => {
@@ -1113,11 +1096,12 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Content => {
-            let Some((txt, tmpl)) = eval_content_value(value, calc_ctx, color_ctx) else {
+            let Some((txt, typed, tmpl)) = eval_content_value(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
             *current_color_template = tmpl;
             style.props.content = (txt != "normal").then(|| Arc::from(txt.as_str()));
+            style.props.content_val = typed;
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1166,8 +1150,9 @@ pub(crate) fn apply_typography_and_effects(
                     eval_css_color(&items[1], color_ctx),
                 )
             {
-                *current_color_template =
-                    scrollbar_color_template(&items[0], &items[1], thumb, track, color_ctx);
+                *current_color_template = CompiledCompoundTemplate::from_scrollbar_color(
+                    &items[0], &items[1], thumb, track, color_ctx,
+                );
                 style.props.scrollbar_color = Some((thumb.to_rgba8(), track.to_rgba8()));
                 AppliedOutcome {
                     color: None,
@@ -1318,7 +1303,7 @@ pub(crate) fn apply_typography_and_effects(
                 let Some((img, tmpl)) = eval_single_image_fn(value, calc_ctx, color_ctx) else {
                     return Ok(None);
                 };
-                *current_color_template = tmpl;
+                *current_color_template = CompiledCompoundTemplate::from_single_image(tmpl);
                 img
             };
             AppliedOutcome {
@@ -1330,7 +1315,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some((_, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
-            *current_color_template = tmpl;
+            *current_color_template = CompiledCompoundTemplate::from_image_list(tmpl);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1473,16 +1458,31 @@ pub(crate) fn apply_typography_and_effects(
         | P::ScrollBehavior
         | P::ScrollSnapStop
         | P::TableLayout
-        | P::TransformBox
         | P::TransformStyle
-        | P::TransitionBehavior
-        | P::WebkitBoxOrient => {
+        | P::TransitionBehavior => {
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
                 return Ok(None);
             }
             AppliedOutcome {
                 color: None,
                 css_text: format_keyword_value(value),
+            }
+        }
+        P::WebkitBoxOrient => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let orient = match s.to_ascii_lowercase().as_str() {
+                "horizontal" => WebkitBoxOrientVal::Horizontal,
+                "vertical" => WebkitBoxOrientVal::Vertical,
+                "inline-axis" => WebkitBoxOrientVal::InlineAxis,
+                "block-axis" => WebkitBoxOrientVal::BlockAxis,
+                _ => return Ok(None),
+            };
+            style.webkit_box_orient = orient;
+            AppliedOutcome {
+                color: None,
+                css_text: orient.as_css_str().to_owned(),
             }
         }
         _ => {

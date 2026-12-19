@@ -34,6 +34,7 @@ use super::build::{Builder, Kind, OverlayRoot, element_layout, is_overlay_elemen
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::conditions::{ContainerMeasure, has_container_conditions};
 use super::interaction::{InteractionPaths, SceneEnv};
+use super::pseudo::{PseudoNodeEntry, PseudoSlot};
 use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 
 /// 一个保留节点的布局输入与上次解析结果。
@@ -55,6 +56,8 @@ pub(super) struct NodeMeta {
     pub(super) resolved: Option<ResolvedStyle>,
     /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<crate::scene::motion::CascadeTransform>,
+    /// 稀疏 S03 扩展绘制属性块（常态全默认时为 `None`）。
+    pub(super) paint_visuals: Option<Arc<super::PaintVisuals>>,
     /// 快照逻辑父键（跨脱离 Taffy 流的 `<overlay>` 边界保留真实逻辑祖先链）。
     pub(super) logical_parent: Option<PresentationKey>,
     /// 本节点在快照父节点子节点序列（或 `snapshot.roots()`）中的下标，支持 O(depth) 快照定位。
@@ -97,6 +100,7 @@ impl NodeMeta {
             text: None,
             resolved: None,
             cascade_transform: None,
+            paint_visuals: None,
             logical_parent,
             child_index,
             icon: None,
@@ -124,6 +128,7 @@ impl NodeMeta {
             text: Some(context),
             resolved: None,
             cascade_transform: None,
+            paint_visuals: None,
             logical_parent,
             child_index,
             icon: None,
@@ -187,6 +192,8 @@ pub(super) struct RetainedLayout {
     pub(super) meta: HashMap<TaffyNodeId, NodeMeta>,
     /// 与页面根断开的 overlay 子树根；成员资格供层叠与发射查询。
     pub(super) overlays: Vec<OverlayRoot>,
+    /// 挂接在源元素 Taffy 节点下的 `::before` / `::after` 合成节点记录。
+    pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
 }
 
 /// 快照的 key 索引；保留构建按 key 定位节点与父节点。
@@ -279,6 +286,7 @@ impl RetainedLayout {
             nodes: builder.nodes,
             meta: builder.meta,
             overlays,
+            pseudo_nodes: builder.pseudo_nodes,
         };
         Ok((state, nodes_recomputed, styles_resolved))
     }
@@ -585,6 +593,7 @@ impl RetainedLayout {
                     invalidated.insert(ancestor);
                     parent = self.tree.parent(ancestor);
                 }
+                self.remove_pseudo_nodes_for(node, &mut removed_nodes)?;
                 removed_nodes.insert(node);
                 self.meta.remove(&node);
                 self.tree.remove(node).map_err(layout_error)?;
@@ -910,8 +919,8 @@ impl RetainedLayout {
             layout_changed = true;
         }
         let text_changed = match (&meta.text, &fresh.display_text) {
-            (Some(current), Some(display)) => {
-                current.text != *display || current.style != fresh.resolved.text_style()
+            (Some(current), Some(desired)) => {
+                current.text != desired.text || current.style != desired.style
             }
             (None, None) => false,
             _ => return Ok(None),
@@ -924,6 +933,7 @@ impl RetainedLayout {
         meta.order = fresh.order;
         meta.resolved = Some(fresh.resolved);
         meta.cascade_transform = fresh.cascade_transform;
+        meta.paint_visuals = fresh.paint_visuals;
         meta.logical_parent = index.parent(key);
         meta.icon = fresh.icon;
         meta.image = fresh.image;
@@ -932,8 +942,8 @@ impl RetainedLayout {
         meta.slide = fresh.slide;
         meta.hit_transparent = fresh.hit_transparent;
         meta.size_context = size;
-        if let Some(display) = fresh.display_text {
-            meta.text = Some(TextContext::new(display, fresh.resolved.text_style()));
+        if let Some(desired) = fresh.display_text {
+            meta.text = Some(desired);
         }
         Ok(Some(layout_changed))
     }
@@ -995,7 +1005,10 @@ impl RetainedLayout {
             self.refresh_text_children(element, resolved, invalidated)?;
             resolved.text_style()
         };
-        let mut children = Vec::with_capacity(element.child_count());
+        let mut children = Vec::with_capacity(element.child_count() + 2);
+        if let Some(before_node) = self.pseudo_box_node(tnode, PseudoSlot::Before) {
+            children.push(before_node);
+        }
         for (idx, child) in element.children().enumerate() {
             let child_key = child.key();
             let child_node = match self.nodes.get(&child_key) {
@@ -1025,6 +1038,9 @@ impl RetainedLayout {
                 continue;
             }
             children.push(child_node);
+        }
+        if let Some(after_node) = self.pseudo_box_node(tnode, PseudoSlot::After) {
+            children.push(after_node);
         }
         let current = self.tree.children(tnode).map_err(layout_error)?;
         if current != children {
@@ -1100,7 +1116,8 @@ impl RetainedLayout {
                             intrinsic,
                             Style::DEFAULT,
                             TextStyle::DEFAULT,
-                            (intrinsic == Intrinsic::TextInput).then(String::new),
+                            (intrinsic == Intrinsic::TextInput)
+                                .then(|| TextContext::new(String::new(), TextStyle::DEFAULT)),
                             None,
                             viewport_size,
                         )
@@ -1137,8 +1154,8 @@ impl RetainedLayout {
                     };
                 let made = match intrinsic {
                     Intrinsic::TextInput => {
-                        let context =
-                            TextContext::new(display_text.unwrap_or_default(), child_text_style);
+                        let context = display_text
+                            .unwrap_or_else(|| TextContext::new(String::new(), child_text_style));
                         self.tree
                             .new_leaf_with_context(style, context)
                             .map_err(layout_error)?
@@ -1191,9 +1208,7 @@ impl RetainedLayout {
                                 .set_order(made, layout.order)
                                 .map_err(layout_error)?;
                         }
-                        let text = layout
-                            .display_text
-                            .map(|display| TextContext::new(display, layout.resolved.text_style()));
+                        let text = layout.display_text;
                         NodeMeta {
                             kind: Kind::Element(element.id()),
                             intrinsic: Some(layout.intrinsic),
@@ -1202,6 +1217,7 @@ impl RetainedLayout {
                             text,
                             resolved: Some(layout.resolved),
                             cascade_transform: layout.cascade_transform,
+                            paint_visuals: layout.paint_visuals,
                             logical_parent: index.parent(key),
                             child_index,
                             icon: layout.icon,

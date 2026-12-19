@@ -562,6 +562,18 @@ impl LengthPercentage {
             Self::Math(id) => id.resolve_px(percent_basis_px),
         }
     }
+
+    /// 按给定百分比基数（像素）以全 `f64` 精度求值为像素值，避免 `2^25 px` 量级色标/圆心/背景定位经 `f32` 截断。
+    pub fn resolve_px_f64(self, percent_basis_px: f64) -> f64 {
+        match self {
+            Self::Px(px) => px.to_f64_px(),
+            Self::Percent(pct) => percent_basis_px * (pct.to_f64_percent() / 100.0),
+            Self::Calc { percent, px } => {
+                percent_basis_px * (percent.to_f64_percent() / 100.0) + px.to_f64_px()
+            }
+            Self::Math(id) => id.resolve_px_f64(percent_basis_px),
+        }
+    }
 }
 
 impl Default for LengthPercentage {
@@ -694,6 +706,54 @@ pub enum CascadePseudoElement {
     Selection,
 }
 
+/// 样式表或样式集涉及的伪元素 4 位掩码（用于 O(1) 跳过无伪元素规则的节点）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PseudoElementMask(u8);
+
+impl PseudoElementMask {
+    /// 不含任何伪元素规则。
+    pub const NONE: Self = Self(0);
+    /// 包含 `::before` 规则。
+    pub const BEFORE: Self = Self(1 << 0);
+    /// 包含 `::after` 规则。
+    pub const AFTER: Self = Self(1 << 1);
+    /// 包含 `::placeholder` 规则。
+    pub const PLACEHOLDER: Self = Self(1 << 2);
+    /// 包含 `::selection` 规则。
+    pub const SELECTION: Self = Self(1 << 3);
+    /// 包含全部 4 个 ZenUI 伪元素位。
+    pub const ALL: Self = Self(0b1111);
+
+    /// 将单个 [`CascadePseudoElement`] 转换为对应位。
+    #[must_use]
+    pub const fn from_pseudo(pe: CascadePseudoElement) -> Self {
+        match pe {
+            CascadePseudoElement::Before => Self::BEFORE,
+            CascadePseudoElement::After => Self::AFTER,
+            CascadePseudoElement::Placeholder => Self::PLACEHOLDER,
+            CascadePseudoElement::Selection => Self::SELECTION,
+        }
+    }
+
+    /// 按位合并两个掩码。
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// 是否包含指定位。
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0 && other.0 != 0
+    }
+
+    /// 是否为空掩码。
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// 系统配色方案偏好（`prefers-color-scheme`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ColorSchemePref {
@@ -771,3 +831,33 @@ pub enum ForcedColorAdjust {
     /// 继承父级 `color`（仍允许其它属性受强制配色调整）。
     PreserveParentColor,
 }
+
+/// `text-decoration-thickness` 的计算值（区分 `auto`、`from-font` 与显式长度/百分比）。
+///
+/// 利用 [`LengthPercentage`] 判别式 niche，体积与 [`LengthPercentageOrAuto`] 完全相等（12 字节）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecorationThicknessVal {
+    /// 由渲染器按字号启发式决定粗细。
+    #[default]
+    Auto,
+    /// 使用字体度量表中的下划线粗细（字体缺失有效度量时回落至 `Auto`）。
+    FromFont,
+    /// 显式长度或相对字号的百分比。
+    Value(LengthPercentage),
+}
+
+impl TextDecorationThicknessVal {
+    /// 将 [`LengthPercentageOrAuto`] 转为 [`TextDecorationThicknessVal`]。
+    #[must_use]
+    pub const fn from_lp_or_auto(v: LengthPercentageOrAuto) -> Self {
+        match v {
+            LengthPercentageOrAuto::Auto => Self::Auto,
+            LengthPercentageOrAuto::Value(lp) => Self::Value(lp),
+        }
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<TextDecorationThicknessVal>()
+        == std::mem::size_of::<LengthPercentageOrAuto>()
+);

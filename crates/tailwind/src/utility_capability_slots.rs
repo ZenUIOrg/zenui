@@ -44,94 +44,76 @@ pub(crate) fn check_tailwind_internal_prop(
             check_tw_slot_as_property(property, target, val, matrix)?;
             Ok(true)
         }
-        "--tw-space-x-reverse" | "--tw-space-y-reverse" => {
+        "--tw-space-x-reverse"
+        | "--tw-space-y-reverse"
+        | "--tw-divide-x-reverse"
+        | "--tw-divide-y-reverse" => {
             check_tw_slot_as_property(property, "flex-grow", val, matrix)?;
             Ok(true)
         }
-        "--tw-skew-x" | "--tw-skew-y" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "skew transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                suggestion: Some("use 2D `translate-*`, `scale-*`, or `rotate-*` in S01"),
-            },
-        )),
+        "--tw-skew-x" | "--tw-skew-y" => {
+            check_tw_slot_as_property(property, "transform", val, matrix)?;
+            Ok(true)
+        }
         "--tw-gradient-from"
         | "--tw-gradient-via"
         | "--tw-gradient-to"
-        | "--tw-gradient-stops"
-        | "--tw-gradient-via-stops"
-        | "--tw-gradient-position"
-        | "--tw-gradient-from-position"
-        | "--tw-gradient-via-position"
-        | "--tw-gradient-to-position" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "gradient stops and paint layers land in step S03",
-                suggestion: None,
-            },
-        )),
-        "--tw-shadow"
         | "--tw-shadow-color"
-        | "--tw-shadow-alpha"
-        | "--tw-inset-shadow"
         | "--tw-inset-shadow-color"
-        | "--tw-inset-shadow-alpha"
         | "--tw-text-shadow-color"
-        | "--tw-text-shadow-alpha" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "Tailwind multi-layer, colored, inset, and text shadow tokens land in step S03",
-                suggestion: Some(
-                    "use `[box-shadow:0_2px_4px_#000]` for a single outer shadow in S01",
-                ),
-            },
-        )),
-        "--tw-ring-inset"
-        | "--tw-ring-offset-width"
-        | "--tw-ring-offset-color"
-        | "--tw-ring-offset-shadow"
         | "--tw-ring-color"
-        | "--tw-ring-shadow"
         | "--tw-inset-ring-color"
-        | "--tw-inset-ring-shadow" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "ring box-shadow composition lands in step S03",
-                suggestion: Some("use `outline-*` or `border-*` in S01"),
-            },
-        )),
-        "--tw-divide-x-reverse" | "--tw-divide-y-reverse" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "per-side divider borders land in step S03",
-                suggestion: None,
-            },
-        )),
-        "--tw-content" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "generated content (`content` / `::before` / `::after`) lands in step S03",
-                suggestion: Some("render an explicit child element in S01"),
-            },
-        )),
+        | "--tw-ring-offset-color" => {
+            check_tw_slot_as_property(property, "color", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-gradient-from-position"
+        | "--tw-gradient-via-position"
+        | "--tw-gradient-to-position" => {
+            check_single_axis_tw_value(property, "translate", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-gradient-position" => {
+            check_tw_gradient_slot(property, val, true, matrix)?;
+            Ok(true)
+        }
+        "--tw-gradient-stops" | "--tw-gradient-via-stops" => {
+            check_tw_gradient_slot(property, val, false, matrix)?;
+            Ok(true)
+        }
+        "--tw-shadow"
+        | "--tw-inset-shadow"
+        | "--tw-ring-shadow"
+        | "--tw-inset-ring-shadow"
+        | "--tw-ring-offset-shadow" => {
+            check_tw_slot_as_property(property, "box-shadow", val, matrix)?;
+            check_tw_shadow_color_fallbacks(property, val, matrix)?;
+            Ok(true)
+        }
+        "--tw-shadow-alpha" | "--tw-inset-shadow-alpha" | "--tw-text-shadow-alpha" => {
+            check_tw_slot_as_property(property, "opacity", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-ring-offset-width" => {
+            check_tw_slot_as_property(property, "border-top-width", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-ring-inset" => {
+            check_tw_ring_inset(property, val)?;
+            Ok(true)
+        }
+        "--tw-content" => {
+            check_tw_slot_as_property(property, "content", val, matrix)?;
+            Ok(true)
+        }
         "--tw-ordinal"
         | "--tw-slashed-zero"
         | "--tw-numeric-figure"
         | "--tw-numeric-spacing"
-        | "--tw-numeric-fraction" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S03",
-                reason: "`font-variant-numeric` typographic features land in step S03",
-                suggestion: None,
-            },
-        )),
+        | "--tw-numeric-fraction" => {
+            check_tw_slot_as_property(property, "font-variant-numeric", val, matrix)?;
+            Ok(true)
+        }
         "--tw-blur"
         | "--tw-brightness"
         | "--tw-contrast"
@@ -275,6 +257,7 @@ fn tw_slot_target_property(property: &str) -> Option<&'static str> {
     match property {
         "--tw-translate-x" | "--tw-translate-y" => Some("translate"),
         "--tw-scale-x" | "--tw-scale-y" | "--tw-scale-z" => Some("scale"),
+        "--tw-skew-x" | "--tw-skew-y" => Some("rotate"),
         "--tw-border-style" => Some("border-style"),
         "--tw-outline-style" => Some("outline-style"),
         "--tw-ease" => Some("transition-timing-function"),
@@ -282,7 +265,349 @@ fn tw_slot_target_property(property: &str) -> Option<&'static str> {
         "--tw-font-weight" => Some("font-weight"),
         "--tw-leading" => Some("line-height"),
         "--tw-tracking" => Some("letter-spacing"),
+        "--tw-gradient-from"
+        | "--tw-gradient-via"
+        | "--tw-gradient-to"
+        | "--tw-shadow-color"
+        | "--tw-inset-shadow-color"
+        | "--tw-text-shadow-color"
+        | "--tw-ring-color"
+        | "--tw-inset-ring-color"
+        | "--tw-ring-offset-color" => Some("color"),
+        "--tw-gradient-from-position"
+        | "--tw-gradient-via-position"
+        | "--tw-gradient-to-position" => Some("translate"),
+        "--tw-shadow"
+        | "--tw-inset-shadow"
+        | "--tw-ring-shadow"
+        | "--tw-inset-ring-shadow"
+        | "--tw-ring-offset-shadow" => Some("box-shadow"),
+        "--tw-shadow-alpha" | "--tw-inset-shadow-alpha" | "--tw-text-shadow-alpha" => {
+            Some("opacity")
+        }
+        "--tw-ring-offset-width" => Some("border-width"),
+        "--tw-content" => Some("content"),
         _ => None,
+    }
+}
+
+fn check_tw_ring_inset(tw_prop: &str, val: &str) -> Result<(), CapabilityError> {
+    if value_has_top_level_semicolon(val) {
+        return Err(CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "Tailwind internal slot value cannot contain a top-level `;`",
+                suggestion: "use `ring-inset` or omit `--tw-ring-inset`",
+            },
+        ));
+    }
+    let parsed = parse_value(val).map_err(|_| {
+        CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "invalid `--tw-ring-inset` value",
+                suggestion: "use `inset`, `initial`, or a `var(--...)` reference",
+            },
+        )
+    })?;
+    let ok = matches!(
+        &parsed,
+        zenui_css::value::CssValue::Wide(_) | zenui_css::value::CssValue::Var { .. }
+    ) || matches!(
+        &parsed,
+        zenui_css::value::CssValue::Ident(kw) if kw.eq_ignore_ascii_case("inset")
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "`--tw-ring-inset` only accepts `inset`, CSS-wide keywords, or `var(...)`",
+                suggestion: "use `ring-inset`",
+            },
+        ))
+    }
+}
+
+fn check_tw_gradient_slot(
+    tw_prop: &str,
+    val: &str,
+    allow_prelude: bool,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    if value_has_top_level_semicolon(val) {
+        return Err(CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "Tailwind internal slot value cannot contain a top-level `;`",
+                suggestion: "provide a valid CSS gradient value without `;`",
+            },
+        ));
+    }
+    let trimmed = trim_js(val);
+    if trimmed.eq_ignore_ascii_case("initial") {
+        return Ok(());
+    }
+    let reject = || {
+        CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "invalid or unsupported gradient expression in Tailwind gradient slot",
+                suggestion: "use a valid CSS gradient direction, angle, shape/position, color space, or stop list",
+            },
+        )
+    };
+    let probe_gradient_expr = |expr: &str, prelude_ok: bool| -> bool {
+        let e = trim_js(expr);
+        if e.is_empty() {
+            return false;
+        }
+        let mut probes = Vec::with_capacity(if prelude_ok { 6 } else { 3 });
+        if prelude_ok {
+            probes.push(format!("linear-gradient({e}, red, blue)"));
+            probes.push(format!("radial-gradient({e}, red, blue)"));
+            probes.push(format!("conic-gradient({e}, red, blue)"));
+        }
+        probes.push(format!("linear-gradient({e})"));
+        probes.push(format!("radial-gradient({e})"));
+        probes.push(format!("conic-gradient({e})"));
+        probes
+            .iter()
+            .any(|p| matrix.check_declaration_css("background-image", p).is_ok())
+    };
+    // 闭默认穷举递归扫描全部 `CssValue` / `CalcExpr` / `CssColor` 子树：禁止任意位置出现
+    // `RawTokens`、`url()` / `image-set()` / `cross-fade()` / `element()` / `paint()`，并校验所有嵌套回退。
+    let parsed = parse_value(trimmed).map_err(|_| reject())?;
+    walk_css_value_exhaustive(
+        &parsed,
+        &mut |node| match node {
+            zenui_css::value::CssValue::RawTokens(_) => Err(reject()),
+            zenui_css::value::CssValue::Function { name, .. }
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "url" | "image-set" | "-webkit-image-set" | "cross-fade" | "element" | "paint"
+                ) =>
+            {
+                Err(reject())
+            }
+            _ => Ok(()),
+        },
+        &mut |name, fallback_raw| {
+            if matches!(
+                name,
+                "--tw-gradient-position" | "--tw-gradient-stops" | "--tw-gradient-via-stops"
+            ) && let Some(fb) = fallback_raw
+            {
+                let fb_trimmed = trim_js(fb);
+                if !fb_trimmed.is_empty()
+                    && !fb_trimmed.eq_ignore_ascii_case("initial")
+                    && !probe_gradient_expr(fb_trimmed, name == "--tw-gradient-position")
+                {
+                    return Err(reject());
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if probe_gradient_expr(trimmed, allow_prelude) {
+        Ok(())
+    } else {
+        Err(reject())
+    }
+}
+
+pub(super) fn check_tw_shadow_color_fallbacks(
+    tw_prop: &str,
+    val: &str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let reject = || {
+        CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "malformed or unsupported shadow value in Tailwind slot",
+                suggestion: "use a valid CSS shadow color or `var(...)` expression",
+            },
+        )
+    };
+    let parsed = parse_value(val).map_err(|_| reject())?;
+    walk_css_value_exhaustive(
+        &parsed,
+        &mut |node| {
+            if matches!(node, zenui_css::value::CssValue::RawTokens(_)) {
+                return Err(reject());
+            }
+            Ok(())
+        },
+        &mut |name, fallback_raw| {
+            if matches!(
+                name,
+                "--tw-shadow-color"
+                    | "--tw-inset-shadow-color"
+                    | "--tw-text-shadow-color"
+                    | "--tw-ring-color"
+                    | "--tw-inset-ring-color"
+                    | "--tw-ring-offset-color"
+            ) && let Some(fb) = fallback_raw
+            {
+                let trimmed = trim_js(fb);
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("initial") {
+                    check_tw_slot_as_property(tw_prop, "color", trimmed, matrix)?;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// 穷举遍历 `CssValue` / `CssColor` / `CalcExpr` 全部变体（无通配符兜底），防止嵌套在
+/// `calc()` 或 `color-mix()`/`rgb()`/`hsl()`/`oklch()` 内的 `var()` 回退绕过能力门禁。
+fn walk_css_value_exhaustive<E>(
+    node: &zenui_css::value::CssValue,
+    on_value: &mut impl FnMut(&zenui_css::value::CssValue) -> Result<(), E>,
+    on_var: &mut impl FnMut(&str, Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    use zenui_css::value::CssValue;
+    on_value(node)?;
+    match node {
+        CssValue::Empty
+        | CssValue::Wide(_)
+        | CssValue::Ident(_)
+        | CssValue::String(_)
+        | CssValue::Number(_)
+        | CssValue::Percentage(_)
+        | CssValue::Dimension { .. }
+        | CssValue::Ratio { .. }
+        | CssValue::Delim(_)
+        | CssValue::Hash(_)
+        | CssValue::RawTokens(_) => Ok(()),
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            walk_css_value_exhaustive(inner, on_value, on_var)
+        }
+        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+            for child in args {
+                walk_css_value_exhaustive(child, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssValue::Var {
+            name,
+            fallback,
+            fallback_raw,
+        } => {
+            on_var(name.as_str(), fallback_raw.as_deref())?;
+            if let Some(fb) = fallback.as_deref() {
+                walk_css_value_exhaustive(fb, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssValue::Calc(expr) => walk_calc_expr_exhaustive(expr, on_value, on_var),
+        CssValue::Color(color) => walk_css_color_exhaustive(color, on_value, on_var),
+    }
+}
+
+fn walk_css_color_exhaustive<E>(
+    color: &zenui_css::value::CssColor,
+    on_value: &mut impl FnMut(&zenui_css::value::CssValue) -> Result<(), E>,
+    on_var: &mut impl FnMut(&str, Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    use zenui_css::value::CssColor;
+    match color {
+        CssColor::Hex(_)
+        | CssColor::Named { .. }
+        | CssColor::CurrentColor(_)
+        | CssColor::System { .. }
+        | CssColor::WebkitLink { .. } => Ok(()),
+        CssColor::Rgb { r, g, b, alpha } => {
+            walk_css_value_exhaustive(r, on_value, on_var)?;
+            walk_css_value_exhaustive(g, on_value, on_var)?;
+            walk_css_value_exhaustive(b, on_value, on_var)?;
+            if let Some(a) = alpha.as_deref() {
+                walk_css_value_exhaustive(a, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssColor::Hsl { h, s, l, alpha, .. } => {
+            walk_css_value_exhaustive(h, on_value, on_var)?;
+            walk_css_value_exhaustive(s, on_value, on_var)?;
+            walk_css_value_exhaustive(l, on_value, on_var)?;
+            if let Some(a) = alpha.as_deref() {
+                walk_css_value_exhaustive(a, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssColor::Oklch { l, c, h, alpha } => {
+            walk_css_value_exhaustive(l, on_value, on_var)?;
+            walk_css_value_exhaustive(c, on_value, on_var)?;
+            walk_css_value_exhaustive(h, on_value, on_var)?;
+            if let Some(a) = alpha.as_deref() {
+                walk_css_value_exhaustive(a, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CssColor::ColorMix { left, right, .. } => {
+            walk_css_value_exhaustive(&left.color, on_value, on_var)?;
+            if let Some(pct) = left.percentage.as_ref() {
+                walk_css_value_exhaustive(pct, on_value, on_var)?;
+            }
+            walk_css_value_exhaustive(&right.color, on_value, on_var)?;
+            if let Some(pct) = right.percentage.as_ref() {
+                walk_css_value_exhaustive(pct, on_value, on_var)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_calc_expr_exhaustive<E>(
+    expr: &zenui_css::value::CalcExpr,
+    on_value: &mut impl FnMut(&zenui_css::value::CssValue) -> Result<(), E>,
+    on_var: &mut impl FnMut(&str, Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    use zenui_css::value::{CalcExpr, CalcMathArg};
+    match expr {
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Percentage(_)
+        | CalcExpr::Dimension { .. }
+        | CalcExpr::SizeKeyword => Ok(()),
+        CalcExpr::Var {
+            name,
+            fallback,
+            fallback_raw,
+        } => {
+            on_var(name.as_str(), fallback_raw.as_deref())?;
+            if let Some(fb) = fallback.as_deref() {
+                walk_css_value_exhaustive(fb, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CalcExpr::Neg(inner) => walk_calc_expr_exhaustive(inner, on_value, on_var),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            walk_calc_expr_exhaustive(a, on_value, on_var)?;
+            walk_calc_expr_exhaustive(b, on_value, on_var)
+        }
+        CalcExpr::Min(args) | CalcExpr::Max(args) => {
+            for arg in args {
+                walk_calc_expr_exhaustive(arg, on_value, on_var)?;
+            }
+            Ok(())
+        }
+        CalcExpr::Clamp(a, b, c) => {
+            walk_calc_expr_exhaustive(a, on_value, on_var)?;
+            walk_calc_expr_exhaustive(b, on_value, on_var)?;
+            walk_calc_expr_exhaustive(c, on_value, on_var)
+        }
+        CalcExpr::MathFn { args, .. } => {
+            for arg in args {
+                match arg {
+                    CalcMathArg::Keyword(_) => {}
+                    CalcMathArg::Expr(inner) => walk_calc_expr_exhaustive(inner, on_value, on_var)?,
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -572,6 +897,10 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "fill"
         | "stroke"
         | "text-decoration-color" => data_type == "color",
+        "font-stretch" => data_type == "percentage",
+        "transform-origin" | "background-position-x" | "background-position-y" => {
+            matches!(data_type, "position" | "length" | "percentage")
+        }
         "background-image" => matches!(data_type, "image" | "url" | "gradient"),
         "box-shadow" | "text-shadow" => data_type == "shadow",
         "object-position" => data_type == "position",
@@ -1073,299 +1402,5 @@ pub(crate) fn has_forbidden_prelude_tokens(tokens: &[SpannedToken]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        format_arbitrary_at_rule_qe, format_data_or_aria_attr_selector,
-        normalize_supports_condition_operators, quote_attr_value, split_at_rule_qe,
-        toggle_not_at_rule_prelude,
-    };
-    use crate::order::{VariantValue, VariantValueKind};
-
-    #[test]
-    fn quotes_data_and_aria_attribute_selectors_matching_tailwind_qi() {
-        assert_eq!(quote_attr_value("open"), "open");
-        assert_eq!(quote_attr_value("step=1"), r#"step="1""#);
-        assert_eq!(
-            quote_attr_value("state=hello world"),
-            r#"state="hello world""#
-        );
-        assert_eq!(quote_attr_value("foo=123 i"), r#"foo="123" i"#);
-        assert_eq!(quote_attr_value("foo=123 S"), r#"foo="123" S"#);
-        assert_eq!(quote_attr_value("foo=bar x"), r#"foo="bar x""#);
-        assert_eq!(quote_attr_value("foo=bar=baz"), r#"foo="bar=baz""#);
-        assert_eq!(quote_attr_value("foo="), r#"foo="""#);
-        assert_eq!(quote_attr_value("foo~=bar baz"), r#"foo~="bar baz""#);
-        assert_eq!(quote_attr_value(r#"foo="bar" i"#), r#"foo="bar" i"#);
-
-        assert_eq!(
-            format_data_or_aria_attr_selector(
-                "aria",
-                &VariantValue {
-                    value: "checked".to_owned(),
-                    kind: VariantValueKind::Named,
-                },
-            ),
-            r#"[aria-checked="true"]"#
-        );
-        assert_eq!(
-            format_data_or_aria_attr_selector(
-                "aria",
-                &VariantValue {
-                    value: "checked".to_owned(),
-                    kind: VariantValueKind::Arbitrary,
-                },
-            ),
-            "[aria-checked]"
-        );
-        assert_eq!(
-            format_data_or_aria_attr_selector(
-                "aria",
-                &VariantValue {
-                    value: "valuenow=50".to_owned(),
-                    kind: VariantValueKind::Arbitrary,
-                },
-            ),
-            r#"[aria-valuenow="50"]"#
-        );
-    }
-
-    /// 以下用例直接作用于候选解码后的原始 `supports-[...]` 文本（其中 `\_` 已解码为字面 `_`）。
-    #[test]
-    fn normalizes_supports_operators_without_breaking_escapes_quotes_or_semicolons() {
-        assert_eq!(
-            normalize_supports_condition_operators(r"selector(.a\()and(display:flex)"),
-            r"selector(.a\() and (display:flex)"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators(r"(--x:foo\ and(1))"),
-            r"(--x:foo\ and(1))"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators(r"(--x:foo\(and(1))"),
-            r"(--x:foo\(and(1))"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators(r"(--x:foo\ selector(and(1)))"),
-            r"(--x:foo\ selector( and (1)))"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("(--x:foo_selector(and(1)))"),
-            "(--x:foo_selector( and (1)))"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("(--x:a;and(1))"),
-            "(--x:a;and(1))"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators(r#"(--x:""and(1))"#),
-            r#"(--x:""and(1))"#
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("(--x:/*and(1)*/1)"),
-            "(--x:/*and(1)*/1)"
-        );
-        // 裸 `\r` 不是 `Y()` 分隔符；`/* selector(*/...` 在 `Y()` 中形成被跳过的 `selector` 子树。
-        assert_eq!(
-            normalize_supports_condition_operators("(display:flex)\rand(color:red)"),
-            "(display:flex)\rand(color:red)"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("(display:flex)\ror(color:red)"),
-            "(display:flex)\ror(color:red)"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("(\rnot(display:flex))"),
-            "(\rnot(display:flex))"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators(
-                "((display:flex) /* selector(*/and(color:red)/*)*/)"
-            ),
-            "((display:flex) /* selector(*/and(color:red)/*)*/)"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("((display:flex) /* and(color:red) */)"),
-            "((display:flex) /*  and (color:red) */)"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("(display:flex)\r\nand(color:red)"),
-            "(display:flex)\n and (color:red)"
-        );
-        assert_eq!(
-            normalize_supports_condition_operators("not(not(display:flex))"),
-            " not ( not (display:flex))"
-        );
-    }
-
-    #[test]
-    fn splits_and_formats_arbitrary_at_rules_matching_tailwind_qe() {
-        assert_eq!(
-            format_arbitrary_at_rule_qe("@media\u{00A0}(width>=1px)").as_deref(),
-            Some("@media (width>=1px)")
-        );
-        assert_eq!(
-            format_arbitrary_at_rule_qe("@media \u{FEFF}(width>=1px)").as_deref(),
-            Some("@media (width>=1px)")
-        );
-        assert_eq!(
-            format_arbitrary_at_rule_qe("@media\u{0085}(width>=1px)").as_deref(),
-            Some("@media\u{0085} (width>=1px)")
-        );
-        assert_eq!(
-            format_arbitrary_at_rule_qe("@starting-style\u{00A0}").as_deref(),
-            Some("@starting-style")
-        );
-        assert_eq!(
-            format_arbitrary_at_rule_qe("@supports/*x*/(display:flex)").as_deref(),
-            Some("@supports/*x*/ (display:flex)")
-        );
-        // 非 ASCII 字符在 UTF-16 偏移 5 之前时仍按码元数推进，避免 UTF-8 字节误切。
-        assert_eq!(
-            split_at_rule_qe("@éé(x)"),
-            Some(("@éé(x)", "", "@éé(x)".len()))
-        );
-        assert_eq!(
-            split_at_rule_qe("@éééé(x)"),
-            Some(("@éééé", "(x)", "@éééé".len()))
-        );
-    }
-
-    #[test]
-    fn toggles_not_at_rule_preludes_with_js_trim_and_value_ast() {
-        assert_eq!(
-            toggle_not_at_rule_prelude("media", "\u{00A0}not (width>=1px)", 1),
-            "(width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("media", "\u{FEFF}not (width>=1px)", 1),
-            "(width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("media", "\u{0085}not (width>=1px)", 1),
-            "not \u{0085}not (width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("supports", "\u{FEFF}not (display:flex)", 1),
-            "(display:flex)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "\u{00A0}not (width>=1px)", 1),
-            "(width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "\u{FEFF}not (width>=1px)", 1),
-            "(width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "\u{0085}(width>=1px)", 1),
-            "not \u{0085}(width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "card\x0C(width>=1px)", 1),
-            "not card\x0C(width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "card\t(width>=1px)", 1),
-            "card not\t(width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "card not (width>=1px)", 1),
-            "card (width>=1px)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "card (width>=1px)", 1),
-            "card not (width>=1px)"
-        );
-        // 分支 1/5 保留原始前导非 ASCII 空白，与 Tailwind `not ${m}` 对齐。
-        assert_eq!(
-            toggle_not_at_rule_prelude(
-                "container",
-                "\u{00A0}--theme(--missing) (width >= 28rem)",
-                1
-            ),
-            "not \u{00A0}--theme(--missing) (width >= 28rem)"
-        );
-        assert_eq!(
-            toggle_not_at_rule_prelude("container", "\u{00A0}card/*x*/ (width >= 28rem)", 1),
-            "not \u{00A0}card/*x*/ (width >= 28rem)"
-        );
-    }
-
-    #[test]
-    fn lowers_variant_at_rules_in_tailwind_not_before_theme_order() {
-        use std::sync::Arc;
-
-        use super::{AtRuleVariantSource, lower_variant_at_rule};
-        use crate::compile_util::ThemeLookup;
-        use crate::order::{Variant, VariantModifier, VariantRegistry};
-        use crate::utility_capability::VariantThresholdLookup;
-
-        let reg = VariantRegistry::new();
-        let theme = ThemeLookup::from_default_with_overrides(&[
-            ("--mq", "(width >= 1px)"),
-            ("--name", "card"),
-        ]);
-        let lookup = VariantThresholdLookup::Registry(&reg);
-
-        // 1. 字节 0 非 `@` 的任意变体不作为 at-rule 下沉。
-        let non_at = Variant::Arbitrary {
-            selector: " @media (width>=1px) /*&*/".to_owned(),
-            relative: false,
-        };
-        assert_eq!(
-            lower_variant_at_rule(&non_at, lookup, Some(&theme)),
-            Ok(None)
-        );
-
-        // 2. `Qe()` 裁剪 `\u{00A0}` 后执行 `Me()` 展开。
-        let nbsp_mq = Variant::Arbitrary {
-            selector: "@media \u{00A0}--theme(--mq)".to_owned(),
-            relative: false,
-        };
-        let lowered_mq = lower_variant_at_rule(&nbsp_mq, lookup, Some(&theme))
-            .unwrap()
-            .unwrap();
-        assert_eq!(lowered_mq.source, AtRuleVariantSource::Arbitrary);
-        assert_eq!(lowered_mq.params, "(width >= 1px)");
-
-        // 3. `not` 先于 `Me()` 执行：`not-supports-[--theme(--missing, not (display:flex))]` -> `not not (display:flex)`。
-        let not_sup = Variant::Compound {
-            root: "not".to_owned(),
-            modifier: None,
-            variant: Arc::new(Variant::Functional {
-                root: "supports".to_owned(),
-                value: Some(VariantValue {
-                    kind: VariantValueKind::Arbitrary,
-                    value: "--theme(--missing, not (display:flex))".to_owned(),
-                }),
-                modifier: None,
-            }),
-        };
-        let lowered_sup = lower_variant_at_rule(&not_sup, lookup, Some(&theme))
-            .unwrap()
-            .unwrap();
-        assert_eq!(lowered_sup.params, "not not (display:flex)");
-
-        // 4. `not-@md/[--theme(--name)]` 先取反为 `not --theme(--name) (width >= 28rem)`，再展开为 `not card (width >= 28rem)`。
-        let not_container = Variant::Compound {
-            root: "not".to_owned(),
-            modifier: None,
-            variant: Arc::new(Variant::Functional {
-                root: "@".to_owned(),
-                value: Some(VariantValue {
-                    kind: VariantValueKind::Named,
-                    value: "md".to_owned(),
-                }),
-                modifier: Some(VariantModifier {
-                    value: "--theme(--name)".to_owned(),
-                    arbitrary: true,
-                }),
-            }),
-        };
-        let lowered_cq = lower_variant_at_rule(&not_container, lookup, Some(&theme))
-            .unwrap()
-            .unwrap();
-        assert_eq!(lowered_cq.source, AtRuleVariantSource::ContainerFunctional);
-        assert_eq!(lowered_cq.params, "not card (width >= 28rem)");
-    }
-}
+#[path = "utility_capability_slots_tests.rs"]
+mod tests;

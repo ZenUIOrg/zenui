@@ -97,10 +97,16 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // 4. 被 S01 工具通过 `var()` 消费的 `--tw-*` 槽位在直接写入时按目标属性门禁校验。
+    // 4. `--tw-*` 内部槽位在直接写入时按目标属性门禁校验（S03 边框/轮廓线型放行，S05/S06 延后，非法值拒绝）。
+    for ok_s03_slot in ["[--tw-border-style:dashed]", "[--tw-outline-style:dashed]"] {
+        assert!(
+            ds.compile_checked(ok_s03_slot, CapabilityMatrix::CURRENT)
+                .expect("S03 --tw-* slot should pass CURRENT")
+                .is_some()
+        );
+    }
     for (slot_cls, expected_step) in [
-        ("[--tw-border-style:dashed]", "S03"),
-        ("[--tw-outline-style:dashed]", "S03"),
+        ("[--tw-blur:blur(4px)]", "S05"),
         ("[--tw-ease:steps(4,end)]", "S06"),
     ] {
         let err = ds
@@ -375,18 +381,16 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             .status,
         CapabilityStatus::Deferred { step: "S09", .. }
     ));
-    assert!(matches!(
+    assert!(
         ds.compile_checked("[--tw-content:'x']", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
-    assert!(matches!(
+            .expect("--tw-content string should pass CURRENT in S03")
+            .is_some()
+    );
+    assert!(
         ds.compile_checked("[--tw-ordinal:ordinal]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+            .expect("--tw-ordinal should pass CURRENT in S03")
+            .is_some()
+    );
     for unsupported_tw_slot in [
         "[--tw-translate-z:4px]",
         "[--tw-rotate-x:45deg]",

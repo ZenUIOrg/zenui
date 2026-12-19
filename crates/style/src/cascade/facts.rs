@@ -1173,6 +1173,10 @@ pub struct Environment {
     pub any_hover: HoverPref,
     /// 系统色调色板（用于系统色关键字与 `forced-colors: active`）。
     pub system_colors: SystemColorPalette,
+    /// 可选宿主主题默认根前景色（如深色、高对比度或自定义主题的 `ColorToken::Foreground`）：
+    /// 在元素未声明 CSS `color-scheme` 且未开启 `forced-colors` 时作为根默认 `color` 与 `color: initial`
+    /// 基线，不篡改 `system_colors`，从而保持逐元素 `color-scheme: light | dark` 系统色板切换独立。
+    pub default_root_color: Option<ColorRgba>,
     /// 根主题自定义属性表。
     pub theme_vars: Arc<ThemeVars>,
     /// `@supports` 求值使用的能力矩阵档位。
@@ -1206,6 +1210,7 @@ impl Default for Environment {
             hover: HoverPref::Hover,
             any_hover: HoverPref::Hover,
             system_colors: SystemColorPalette::light(),
+            default_root_color: None,
             theme_vars: Arc::new(ThemeVars::new()),
             capability: CapabilityMatrix::CURRENT,
             strict_theme_tokens: false,
@@ -1236,6 +1241,21 @@ impl Environment {
     /// 判断未定义自定义属性 `name` 在无回退消费时是否应触发 [`ResolveError::MissingThemeToken`]。
     pub(crate) fn is_strict_missing_var(&self, name: &str) -> bool {
         self.strict_theme_tokens || self.theme_vars.is_missing_required(name)
+    }
+
+    /// 返回当前元素无 `color` 声明或 `color: initial` 时的初始文本色：
+    /// 未显式声明 `color-scheme` 且未开启 `forced-colors` 时优先采用宿主主题默认前景色。
+    pub(crate) fn initial_text_color(
+        &self,
+        declared_color_scheme: Option<&str>,
+        effective_palette: SystemColorPalette,
+    ) -> ColorRgba {
+        if declared_color_scheme.is_none() && self.forced_colors != ForcedColorsPref::Active {
+            self.default_root_color
+                .unwrap_or(effective_palette.canvas_text)
+        } else {
+            effective_palette.canvas_text
+        }
     }
 }
 

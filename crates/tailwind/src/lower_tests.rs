@@ -138,9 +138,19 @@ fn checked_lowering_enforces_current_capability_matrix_and_prunes_dead_supports(
     assert!(pruned.unknown.is_empty());
     assert_eq!(pruned.sheet.rule_count(), 0);
 
-    let err = ds
+    let pseudo_ok = ds
         .lower_candidates_checked(&["before:block"], CapabilityMatrix::CURRENT)
-        .expect_err("before: must be rejected under CURRENT");
+        .expect("before: should pass CURRENT in S03");
+    assert!(
+        pseudo_ok
+            .sheet
+            .pseudo_element_mask()
+            .contains(zenui_style::cascade::PseudoElementMask::BEFORE)
+    );
+
+    let err = ds
+        .lower_candidates_checked(&["blur-md"], CapabilityMatrix::CURRENT)
+        .expect_err("blur-md must be rejected under CURRENT");
     assert!(matches!(err, LowerError::Capability(_)));
 }
 

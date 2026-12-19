@@ -9,7 +9,8 @@ use taffy::style::{
 };
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    FixedFactor, LengthPercentage, TransitionEasing, TransitionPropertyMask,
+    FixedFactor, FontStyleVal, LengthPercentage, LengthPercentageOrAuto, TextDecorationLineFlags,
+    TextDecorationThicknessVal, TransitionEasing, TransitionPropertyMask,
 };
 use zenui_style::token::{CubicBezier, LineHeight};
 use zenui_style::{
@@ -18,9 +19,9 @@ use zenui_style::{
 
 use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect};
-use crate::text::{ShapedText, TextStyle, line_geometry};
+use crate::text::{MAX_SYNTHETIC_OBLIQUE_DEG, ShapedText, TextStyle, line_geometry};
 
-use super::style::Intrinsic;
+use super::style::{Intrinsic, ResolvedStyle};
 use super::{DecorationKind, PositionedGlyph, TextRun, Visual};
 
 /// 非线性圆角过渡（`full` 或 `Math`）的端点快照，绘制时按边框盒宽高求值后插值。
@@ -309,6 +310,11 @@ impl LegacyWinners {
     pub(crate) const fn contains(self, property: Property) -> bool {
         (self.0 & (1u128 << (property as usize))) != 0
     }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 pub(super) fn lerp(from: f32, to: f32, progress: f32) -> f32 {
@@ -454,6 +460,8 @@ pub(super) fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextR
                         advance: glyph.advance,
                     })
                     .collect(),
+                run.skew_degrees(),
+                run.underline_thickness(),
             )
         })
         .collect()
@@ -468,16 +476,142 @@ pub(super) fn translated_rect(rect: Rect, translation: Point) -> Rect {
     )
 }
 
-/// 一个元素可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。
+/// 将离屏文本盒矩形按有效 `text-shadow`（含 `::placeholder` 覆写）、非默认装饰偏移/粗细与
+/// 斜体/合成倾斜外探量外扩，使边框盒离屏但文本特效落入视口的文本仍被整形。
+pub(super) fn expand_for_text_overflow_effects(
+    rect: Rect,
+    visuals: Option<&super::PaintVisuals>,
+    propagated: &[super::text_decoration::PropagatedDecorationSpec],
+    style: TextStyle,
+    is_placeholder_text: bool,
+) -> Rect {
+    let mut left = rect.x;
+    let mut top = rect.y;
+    let mut right = rect.right();
+    let mut bottom = rect.bottom();
+    let mut include = |r: Rect| {
+        left = left.min(r.x);
+        top = top.min(r.y);
+        right = right.max(r.right());
+        bottom = bottom.max(r.bottom());
+    };
+    super::text_decoration::include_all_pre_shaping_decoration_pads(
+        rect,
+        style,
+        visuals,
+        propagated,
+        is_placeholder_text,
+        &mut include,
+    );
+    let skew_pad_x = match style.font_style {
+        FontStyleVal::Normal => 0.0,
+        FontStyleVal::Italic => style.size * 0.35,
+        FontStyleVal::Oblique => {
+            let deg = if style.font_oblique_angle_cdeg == 0 {
+                14.0
+            } else {
+                (f32::from(style.font_oblique_angle_cdeg) / 100.0)
+                    .abs()
+                    .clamp(0.0, MAX_SYNTHETIC_OBLIQUE_DEG)
+            };
+            style.size * deg.to_radians().tan()
+        }
+    };
+    if skew_pad_x > 0.0 {
+        include(Rect::new(
+            rect.x - skew_pad_x,
+            rect.y,
+            rect.width + skew_pad_x * 2.0,
+            rect.height,
+        ));
+    }
+    let Some(vis) = visuals else {
+        return Rect::new(left, top, right - left, bottom - top);
+    };
+    let ph = is_placeholder_text
+        .then_some(vis.placeholder_visual.as_ref())
+        .flatten();
+    let active_shadows = if let Some(ph) = ph
+        && ph.text_shadows_explicit
+    {
+        ph.text_shadows.as_deref()
+    } else {
+        vis.text_shadows.as_deref()
+    };
+    let mut include_shadow_extents = |shadows: &[zenui_style::cascade::TextShadowLayer]| {
+        for ts in shadows {
+            let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
+            let ox = ts.offset_x.to_f32_px();
+            let oy = ts.offset_y.to_f32_px();
+            include(Rect::new(
+                rect.x - skew_pad_x + ox - blur,
+                rect.y + oy - blur,
+                rect.width + (skew_pad_x + blur) * 2.0,
+                rect.height + blur * 2.0,
+            ));
+        }
+    };
+    if let Some(shadows) = active_shadows {
+        include_shadow_extents(shadows);
+    }
+    let sel = (!is_placeholder_text)
+        .then_some(vis.selection_visual.as_ref())
+        .flatten();
+    if let Some(sel_shadows) = sel.and_then(|s| s.text_shadows.as_deref()) {
+        include_shadow_extents(sel_shadows);
+    }
+    Rect::new(left, top, right - left, bottom - top)
+}
+
+/// 单源解析有效文本装饰线粗细（`Auto` 按字号 8%，`FromFont` 取字体下划线度量，缺度量时回退 `Auto`）。
+pub(crate) fn resolve_decoration_thickness(
+    spec: TextDecorationThicknessVal,
+    font_size: f32,
+    font_underline_size: f32,
+) -> f32 {
+    match spec {
+        TextDecorationThicknessVal::Auto => (font_size * 0.08).max(1.0),
+        TextDecorationThicknessVal::FromFont => {
+            if font_underline_size.is_finite() && font_underline_size > 0.0 {
+                font_underline_size
+            } else {
+                (font_size * 0.08).max(1.0)
+            }
+        }
+        TextDecorationThicknessVal::Value(lp) => lp.resolve_px(font_size).max(0.0),
+    }
+}
+
+/// 单源解析有效文本装饰线位掩码（供 `text_decorations_with_overrides`、`paint_bounds` 与 `paint_item` 共用）。
+pub(crate) fn effective_decoration_flags(
+    base: TextDecoration,
+    visuals: Option<&super::PaintVisuals>,
+    override_line: Option<TextDecorationLineFlags>,
+) -> TextDecorationLineFlags {
+    override_line
+        .or_else(|| visuals.and_then(|v| v.text_decoration_line))
+        .unwrap_or(match base {
+            TextDecoration::None => TextDecorationLineFlags::NONE,
+            TextDecoration::Underline => TextDecorationLineFlags::UNDERLINE,
+            TextDecoration::LineThrough => TextDecorationLineFlags::LINE_THROUGH,
+        })
+}
+
+/// 返回 `(local_ink_bounds, local_damage_bounds)`：前者为不含 1px 抗锯齿余量的精确墨迹范围
+/// （供绘制可见性判定），后者额外加 1px 抗锯齿余量供 `PaintElement.bounds` 与增量 damage 使用。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_bounds(
     rect: Rect,
     runs: &[TextRun],
     decorations: &[(DecorationKind, Rect)],
+    propagated_decorations: &[super::text_decoration::PropagatedDecorationDraw],
     caret: Option<Rect>,
     icon: Option<&IconElement>,
     outline_extent: f32,
-    shadow: Option<Shadow>,
-) -> Rect {
+    resolved: ResolvedStyle,
+    visuals: Option<&super::PaintVisuals>,
+    is_placeholder_text: bool,
+) -> (Rect, Rect) {
     let mut left = rect.x;
     let mut top = rect.y;
     let mut right = rect.right();
@@ -488,73 +622,467 @@ pub(super) fn paint_bounds(
         right = right.max(candidate.right());
         bottom = bottom.max(candidate.bottom());
     };
+    let mut text_left = f32::MAX;
+    let mut text_top = f32::MAX;
+    let mut text_right = f32::MIN;
+    let mut text_bottom = f32::MIN;
     for run in runs {
         let size = run.font_size();
-        include(Rect::new(
-            run.glyphs()
-                .iter()
-                .map(|glyph| glyph.x)
-                .fold(f32::MAX, f32::min),
-            run.baseline() - size,
-            0.0,
-            size * 2.0,
-        ));
+        let skew_pad = if run.skew_degrees().is_finite() && run.skew_degrees() != 0.0 {
+            let deg = run
+                .skew_degrees()
+                .abs()
+                .clamp(0.0, MAX_SYNTHETIC_OBLIQUE_DEG);
+            (size * deg.to_radians().tan()).max(0.0)
+        } else {
+            0.0
+        };
         for glyph in run.glyphs() {
-            include(Rect::new(
-                glyph.x.min(glyph.x + glyph.advance),
-                run.baseline() - size,
-                glyph.advance.abs(),
-                size * 2.0,
-            ));
+            let g_left = glyph.x.min(glyph.x + glyph.advance) - skew_pad;
+            let g_width = glyph.advance.abs() + skew_pad * 2.0;
+            let g = Rect::new(g_left, run.baseline() - size, g_width, size * 2.0);
+            include(g);
+            text_left = text_left.min(g.x);
+            text_top = text_top.min(g.y);
+            text_right = text_right.max(g.right());
+            text_bottom = text_bottom.max(g.bottom());
         }
     }
-    for (_, decoration) in decorations {
-        include(*decoration);
+    let active_text_shadows = visuals.and_then(|v| {
+        if is_placeholder_text
+            && let Some(ph) = v.placeholder_visual.as_ref()
+            && ph.text_shadows_explicit
+        {
+            ph.text_shadows.as_deref()
+        } else {
+            v.text_shadows.as_deref()
+        }
+    });
+    let mut include_text_shadows = |shadows: &[zenui_style::cascade::TextShadowLayer]| {
+        for ts in shadows {
+            let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
+            let ox = ts.offset_x.to_f32_px();
+            let oy = ts.offset_y.to_f32_px();
+            include(Rect::new(
+                text_left + ox - blur,
+                text_top + oy - blur,
+                (text_right - text_left) + blur * 2.0,
+                (text_bottom - text_top) + blur * 2.0,
+            ));
+        }
+    };
+    if text_left < text_right
+        && let Some(text_shadows) = active_text_shadows
+    {
+        include_text_shadows(text_shadows);
+    }
+    let active_sel = (!is_placeholder_text)
+        .then(|| visuals.and_then(|v| v.selection_visual.as_ref()))
+        .flatten();
+    let has_selection = decorations
+        .iter()
+        .any(|(kind, _)| *kind == DecorationKind::Selection);
+    if has_selection
+        && text_left < text_right
+        && let Some(sel_shadows) = active_sel.and_then(|s| s.text_shadows.as_deref())
+    {
+        include_text_shadows(sel_shadows);
+    }
+    let active_dec_style = if is_placeholder_text
+        && let Some(ph_style) = visuals
+            .and_then(|v| v.placeholder_visual.as_ref())
+            .and_then(|ph| ph.text_decoration_style)
+    {
+        ph_style
+    } else {
+        visuals.map_or(zenui_style::cascade::TextDecorationStyleVal::Solid, |v| {
+            v.text_decoration_style
+        })
+    };
+    for (kind, decoration) in decorations {
+        let expanded = match kind {
+            DecorationKind::Underline
+            | DecorationKind::Overline
+            | DecorationKind::Strikethrough => {
+                super::text_decoration::decoration_paint_extent(*decoration, active_dec_style)
+            }
+            DecorationKind::Selection
+            | DecorationKind::PreeditUnderline
+            | DecorationKind::AccessKey
+            | DecorationKind::Caret => *decoration,
+        };
+        include(expanded);
+    }
+    for draw in propagated_decorations {
+        include(super::text_decoration::decoration_paint_extent(
+            draw.rect, draw.style,
+        ));
+    }
+    if has_selection && let Some(sel) = active_sel {
+        super::text_decoration::include_selection_decoration_bounds(
+            runs,
+            decorations,
+            propagated_decorations,
+            resolved,
+            visuals,
+            sel,
+            &mut include,
+        );
     }
     if let Some(caret) = caret {
         include(caret);
     }
-    if let Some(shadow) = shadow {
-        let reach = shadow.blur().max(0.0) * 2.0 + shadow.spread();
+    let mut include_outer_shadow = |ox: f32, oy: f32, blur: f32, spread: f32| {
+        let sw = rect.width + spread * 2.0;
+        let sh = rect.height + spread * 2.0;
+        if sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        let blur_pad = blur.max(0.0) * 2.0;
         include(Rect::new(
-            rect.x + shadow.offset_x() - reach,
-            rect.y + shadow.offset_y() - reach,
-            rect.width + reach * 2.0,
-            rect.height + reach * 2.0,
+            rect.x + ox - spread - blur_pad,
+            rect.y + oy - spread - blur_pad,
+            sw + blur_pad * 2.0,
+            sh + blur_pad * 2.0,
         ));
+    };
+    if let Some(layers) = visuals.and_then(|v| v.box_shadows.as_deref()) {
+        for layer in layers {
+            if layer.inset || layer.color.0[3] == 0 {
+                continue;
+            }
+            include_outer_shadow(
+                layer.offset_x.to_f32_px(),
+                layer.offset_y.to_f32_px(),
+                layer.blur_radius.to_f32_px(),
+                layer.spread_radius.to_f32_px(),
+            );
+        }
+    } else if let Some(shadow) = resolved.shadow() {
+        include_outer_shadow(
+            shadow.offset_x(),
+            shadow.offset_y(),
+            shadow.blur(),
+            shadow.spread(),
+        );
     }
-    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0 + outline_extent;
-    Rect::new(
-        left - margin,
-        top - margin,
-        right - left + margin * 2.0,
-        bottom - top + margin * 2.0,
-    )
+    let ink_margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + outline_extent.max(0.0);
+    let damage_margin = ink_margin + 1.0;
+    let ink = Rect::new(
+        left - ink_margin,
+        top - ink_margin,
+        right - left + ink_margin * 2.0,
+        bottom - top + ink_margin * 2.0,
+    );
+    let damage = Rect::new(
+        left - damage_margin,
+        top - damage_margin,
+        right - left + damage_margin * 2.0,
+        bottom - top + damage_margin * 2.0,
+    );
+    (ink, damage)
 }
 
-/// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局。
+/// 去重后的文本视觉行度量（合并同一视觉行上多 `TextRun` 的重复基线，消除二分重复键偏置）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VisualLine {
+    pub(crate) baseline: f64,
+    pub(crate) font_size: f32,
+    pub(crate) font_underline_thickness: f32,
+    pub(crate) mid_y: f64,
+}
+
+/// 按视觉行去重的 `O(log L)` 行查找索引（`paint_bounds` 与 `paint` 共用单一真相源）。
+pub(crate) struct VisualLineIndex {
+    pub(crate) lines: Vec<VisualLine>,
+    mid_order: Vec<(f64, usize)>,
+}
+
+impl VisualLineIndex {
+    pub(crate) fn build(runs: &[TextRun]) -> Self {
+        if runs.is_empty() {
+            return Self {
+                lines: Vec::new(),
+                mid_order: Vec::new(),
+            };
+        }
+        let mut raw: Vec<(f64, f32, f32)> = runs
+            .iter()
+            .map(|r| {
+                (
+                    f64::from(r.baseline()),
+                    r.font_size(),
+                    r.underline_thickness(),
+                )
+            })
+            .collect();
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut lines: Vec<VisualLine> = Vec::with_capacity(raw.len());
+        for (b, fs, ul) in raw {
+            if let Some(prev) = lines.last_mut()
+                && (b - prev.baseline).abs() <= 1e-3
+            {
+                if fs > prev.font_size {
+                    prev.font_size = fs;
+                    prev.mid_y = prev.baseline - 0.35 * f64::from(fs);
+                }
+                if prev.font_underline_thickness <= 0.0 && ul > 0.0 {
+                    prev.font_underline_thickness = ul;
+                }
+            } else {
+                lines.push(VisualLine {
+                    baseline: b,
+                    font_size: fs,
+                    font_underline_thickness: ul,
+                    mid_y: b - 0.35 * f64::from(fs),
+                });
+            }
+        }
+        let mut mid_order: Vec<(f64, usize)> = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (l.mid_y, idx))
+            .collect();
+        mid_order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self { lines, mid_order }
+    }
+
+    pub(crate) fn nearest_by_baseline(&self, target_y: f64) -> Option<usize> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let pos = self.lines.partition_point(|l| l.baseline < target_y);
+        match (
+            pos.checked_sub(1).map(|i| (self.lines[i].baseline, i)),
+            self.lines.get(pos).map(|l| (l.baseline, pos)),
+        ) {
+            (Some((yl, il)), Some((yr, ir))) => {
+                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
+                    il
+                } else {
+                    ir
+                })
+            }
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) fn nearest_by_mid_y(&self, target_y: f64) -> Option<usize> {
+        if self.mid_order.is_empty() {
+            return None;
+        }
+        let pos = self.mid_order.partition_point(|&(y, _)| y < target_y);
+        match (
+            pos.checked_sub(1).map(|i| self.mid_order[i]),
+            self.mid_order.get(pos).copied(),
+        ) {
+            (Some((yl, il)), Some((yr, ir))) => {
+                Some(if (yl - target_y).abs() <= (yr - target_y).abs() {
+                    il
+                } else {
+                    ir
+                })
+            }
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
+            (None, None) => None,
+        }
+    }
+}
+
+/// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局（支持下划线/上划线/删除线组合及粗细偏移）。
 pub(super) fn text_decorations(
     style: TextStyle,
+    visuals: Option<&super::PaintVisuals>,
     shaped: &ShapedText,
     origin: Point,
 ) -> Vec<(DecorationKind, Rect)> {
-    let kind = match style.decoration {
-        TextDecoration::None => return Vec::new(),
-        TextDecoration::Underline => DecorationKind::Underline,
-        TextDecoration::LineThrough => DecorationKind::Strikethrough,
+    text_decorations_with_overrides(style, visuals, None, shaped, origin)
+}
+
+/// 占位符文本装饰线（优先应用 `::placeholder` 显式声明的装饰线掩码、粗细与下划线偏移）。
+pub(super) fn placeholder_text_decorations(
+    style: TextStyle,
+    visuals: Option<&super::PaintVisuals>,
+    placeholder: Option<&super::pseudo::PlaceholderVisual>,
+    shaped: &ShapedText,
+    origin: Point,
+) -> Vec<(DecorationKind, Rect)> {
+    text_decorations_with_overrides(style, visuals, placeholder, shaped, origin)
+}
+
+fn text_decorations_with_overrides(
+    style: TextStyle,
+    visuals: Option<&super::PaintVisuals>,
+    placeholder: Option<&super::pseudo::PlaceholderVisual>,
+    shaped: &ShapedText,
+    origin: Point,
+) -> Vec<(DecorationKind, Rect)> {
+    let flags = effective_decoration_flags(
+        style.decoration,
+        visuals,
+        placeholder.and_then(|ph| ph.text_decoration_line),
+    );
+    if flags == TextDecorationLineFlags::NONE {
+        return Vec::new();
+    }
+    let thickness_spec = placeholder
+        .and_then(|ph| ph.text_decoration_thickness)
+        .unwrap_or_else(|| {
+            visuals.map_or(TextDecorationThicknessVal::Auto, |v| {
+                v.text_decoration_thickness
+            })
+        });
+    let underline_offset = super::text_decoration::resolve_underline_offset_px(
+        placeholder
+            .and_then(|ph| ph.text_underline_offset)
+            .unwrap_or_else(|| {
+                visuals.map_or(LengthPercentageOrAuto::Auto, |v| v.text_underline_offset)
+            }),
+        style.size,
+    );
+    let mut out = Vec::new();
+    for line in line_geometry(shaped.layout(), origin) {
+        let thickness =
+            resolve_decoration_thickness(thickness_spec, style.size, line.underline_thickness);
+        if !thickness.is_finite() || thickness <= 0.0 {
+            continue;
+        }
+        let width = line.right - line.left;
+        if flags.contains(TextDecorationLineFlags::UNDERLINE) {
+            out.push((
+                DecorationKind::Underline,
+                Rect::new(
+                    line.left,
+                    line.baseline + underline_offset,
+                    width,
+                    thickness,
+                ),
+            ));
+        }
+        if flags.contains(TextDecorationLineFlags::OVERLINE) {
+            out.push((
+                DecorationKind::Overline,
+                Rect::new(
+                    line.left,
+                    line.baseline - style.size * 0.85,
+                    width,
+                    thickness,
+                ),
+            ));
+        }
+        if flags.contains(TextDecorationLineFlags::LINE_THROUGH) {
+            out.push((
+                DecorationKind::Strikethrough,
+                Rect::new(
+                    line.left,
+                    line.baseline - style.size * 0.3,
+                    width,
+                    thickness,
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// 后代生效裁剪：祖先裁剪与自身 padding box 在非 `visible` 轴上的交集。
+pub(super) fn content_clip(
+    rect: Rect,
+    layout: &taffy::Layout,
+    resolved: ResolvedStyle,
+    clip: Rect,
+) -> Rect {
+    let pb = Rect::new(
+        rect.x + layout.border.left,
+        rect.y + layout.border.top,
+        (rect.width - layout.border.left - layout.border.right).max(0.0),
+        (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+    );
+    content_clip_for_box(pb, resolved, clip)
+}
+
+pub(super) fn content_clip_for_box(pb: Rect, resolved: ResolvedStyle, clip: Rect) -> Rect {
+    let (x, w) = if resolved.effective_overflow_x().clips() {
+        let x = clip.x.max(pb.x);
+        (x, (clip.right().min(pb.right()) - x).max(0.0))
+    } else {
+        (clip.x, clip.width)
     };
-    let thickness = (style.size * 0.08).max(1.0);
-    line_geometry(shaped.layout(), origin)
-        .into_iter()
-        .map(|line| {
-            let y = match kind {
-                DecorationKind::Underline => line.baseline + (style.size * 0.1).max(1.0),
-                _ => line.baseline - style.size * 0.3,
-            };
-            (
-                kind,
-                Rect::new(line.left, y, line.right - line.left, thickness),
-            )
-        })
-        .collect()
+    let (y, h) = if resolved.effective_overflow_y().clips() {
+        let y = clip.y.max(pb.y);
+        (y, (clip.bottom().min(pb.bottom()) - y).max(0.0))
+    } else {
+        (clip.y, clip.height)
+    };
+    Rect::new(x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::pseudo::SelectionVisual;
+    use zenui_style::cascade::TextDecorationStyleVal;
+
+    #[test]
+    fn paint_bounds_selection_from_font_multi_run_and_dotted_extent() {
+        // 1. `Dotted` 圆帽仅水平外扩 `h / 2`，纵向严格保持 `[y, y + h]`。
+        let r = Rect::new(10.0, 20.0, 100.0, 8.0);
+        let ext = super::super::text_decoration::decoration_paint_extent(
+            r,
+            TextDecorationStyleVal::Dotted,
+        );
+        assert!((ext.x - 6.0).abs() < 1e-6);
+        assert!((ext.y - 20.0).abs() < 1e-6);
+        assert!((ext.width - 108.0).abs() < 1e-6);
+        assert!((ext.height - 8.0).abs() < 1e-6);
+
+        // 2. 同一视觉行多 run（首 run `underline_thickness == 0.0`、次 run `== 6.0`）下，
+        //    `paint_bounds` 与 `VisualLineIndex::build` 一致采纳 `6.0px` 字体下划线度量。
+        let font = parley::FontData::new(
+            parley::fontique::Blob::new(std::sync::Arc::new(zenui_test_support::TUFFY)),
+            0,
+        );
+        let run0 = TextRun::new(font.clone(), 20.0, Vec::new(), 40.0, Vec::new(), 0.0, 0.0);
+        let run1 = TextRun::new(font, 20.0, Vec::new(), 40.0, Vec::new(), 0.0, 6.0);
+        let sel_vis = SelectionVisual {
+            background_color: None,
+            color: None,
+            text_shadows_explicit: false,
+            text_shadows: None,
+            text_decoration_line: Some(TextDecorationLineFlags::UNDERLINE),
+            text_decoration_color: super::super::DynamicColorOverride::Inherit,
+            text_decoration_style: None,
+            text_decoration_thickness: Some(TextDecorationThicknessVal::FromFont),
+            text_underline_offset: Some(LengthPercentageOrAuto::Value(
+                zenui_style::cascade::LengthPercentage::Px(
+                    zenui_style::cascade::FixedPx::from_px_i32(10),
+                ),
+            )),
+        };
+        let visuals = super::super::PaintVisuals {
+            selection_visual: Some(sel_vis),
+            ..Default::default()
+        };
+        let box_rect = Rect::new(0.0, 0.0, 120.0, 44.0);
+        let decs = [(DecorationKind::Selection, Rect::new(0.0, 22.0, 100.0, 20.0))];
+        let (ink, _dmg) = paint_bounds(
+            box_rect,
+            &[run0, run1],
+            &decs,
+            &[],
+            None,
+            None,
+            0.0,
+            ResolvedStyle::initial(),
+            Some(&visuals),
+            false,
+        );
+        // baseline(40) + offset(10) + font_underline_thickness(6) = 56.0（若误取 0.0 走 auto=1.6 仅 51.6）。
+        assert!(
+            (ink.bottom() - 56.0).abs() < 1e-4,
+            "multi-run selection from-font paint_bounds must reach 56.0, got {}",
+            ink.bottom()
+        );
+    }
 }

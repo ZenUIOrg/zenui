@@ -19,11 +19,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zenui_presentation::NodeId;
-
 use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Rect, Viewport};
-use crate::scene::{Damage, PaintElement, PaintEntry, PaintMatrix, Scene};
+use crate::scene::{Damage, PaintElement, PaintEntry, PaintKey, PaintMatrix, Scene};
 
 use super::Scrollbar;
 
@@ -45,8 +43,8 @@ impl PaintItem {
         }
     }
 
-    fn id(&self) -> NodeId {
-        self.element.id
+    fn key(&self) -> PaintKey {
+        self.element.paint_key
     }
 
     /// 条目的场景坐标绘制范围：内容 bounds 经绘制变换后的包围盒与裁剪相交。
@@ -122,8 +120,8 @@ impl PaintStats {
 /// 上次成功呈现的绘制记录与呈现环境。
 struct Applied {
     items: Vec<PaintItem>,
-    by_id: HashMap<NodeId, PaintItem>,
-    order: Vec<NodeId>,
+    by_key: HashMap<PaintKey, PaintItem>,
+    order: Vec<PaintKey>,
     /// 记录所属的窗口根滚动偏移。
     offset: i32,
     viewport: Viewport,
@@ -198,15 +196,15 @@ impl PaintCache {
         let Some(frame) = self.frame.take() else {
             return;
         };
-        let by_id = frame
+        let by_key = frame
             .items
             .iter()
-            .map(|item| (item.id(), clone_item(item)))
+            .map(|item| (item.key(), clone_item(item)))
             .collect();
-        let order = frame.items.iter().map(PaintItem::id).collect();
+        let order = frame.items.iter().map(PaintItem::key).collect();
         self.applied = Some(Applied {
             items: frame.items,
-            by_id,
+            by_key,
             order,
             offset: frame.offset,
             viewport: frame.viewport,
@@ -248,7 +246,7 @@ impl PaintCache {
         let mut full = self.applied.is_none()
             || scene.layout_stats().full_rebuilds() > 0
             || entries.len() < scene.visible_count()
-            || duplicate_ids(entries);
+            || duplicate_keys(entries);
         if let Some(applied) = &self.applied {
             full |= applied.viewport != viewport
                 || applied.palette != palette
@@ -307,11 +305,11 @@ impl PaintCache {
         }
         let mut items = Vec::with_capacity(entries.len());
         let mut rebuilt = 0_u64;
-        let mut current: HashSet<NodeId> = HashSet::with_capacity(entries.len());
+        let mut current: HashSet<PaintKey> = HashSet::with_capacity(entries.len());
         for entry in entries {
-            let id = entry.id();
-            current.insert(id);
-            let previous = applied.by_id.get(&id);
+            let key = entry.key();
+            current.insert(key);
+            let previous = applied.by_key.get(&key);
             let (element, content_changed) = match previous {
                 Some(previous) if *previous.element == entry.element => {
                     (Arc::clone(&previous.element), false)
@@ -337,18 +335,18 @@ impl PaintCache {
             }
             items.push(item);
         }
-        // 消失的元素留下需要清除的旧像素。
-        for id in &applied.order {
-            if !current.contains(id)
-                && let Some(previous) = applied.by_id.get(id)
+        // 消失的元素或伪元素留下需要清除的旧像素。
+        for key in &applied.order {
+            if !current.contains(key)
+                && let Some(previous) = applied.by_key.get(key)
             {
                 damage.push(&previous.damage_rect(), viewport);
             }
         }
         // 绘制顺序变化可能改变重叠元素的覆盖关系；逐位比较键序列。
         for (index, previous) in applied.order.iter().enumerate() {
-            if items.get(index).map(PaintItem::id) != Some(*previous) {
-                if let Some(previous) = applied.by_id.get(previous) {
+            if items.get(index).map(PaintItem::key) != Some(*previous) {
+                if let Some(previous) = applied.by_key.get(previous) {
                     damage.push(&previous.damage_rect(), viewport);
                 }
                 if let Some(next) = items.get(index) {
@@ -414,9 +412,9 @@ fn caret_rects(items: &[PaintItem], visible: bool) -> Vec<Rect> {
         .collect()
 }
 
-fn duplicate_ids(entries: &[PaintEntry]) -> bool {
+fn duplicate_keys(entries: &[PaintEntry]) -> bool {
     let mut seen = HashSet::with_capacity(entries.len());
-    !entries.iter().all(|entry| seen.insert(entry.id()))
+    !entries.iter().all(|entry| seen.insert(entry.key()))
 }
 
 fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {

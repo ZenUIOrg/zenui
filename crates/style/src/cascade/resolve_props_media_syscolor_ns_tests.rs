@@ -251,7 +251,7 @@ fn transform_3d_properties_and_webkit_box_decoration_break() {
         "clone"
     );
 
-    // Per ADR-0086, 3D transform properties are permanently Unsupported in CURRENT while 2D `transform-box` is Deferred(S03).
+    // Per ADR-0086, 3D transform properties are permanently Unsupported in CURRENT while 2D `transform-box` is Supported in S03.
     for (prop, val) in [
         ("perspective", "500px"),
         ("perspective-origin", "top"),
@@ -267,13 +267,12 @@ fn transform_3d_properties_and_webkit_box_decoration_break() {
             err.status
         );
     }
-    let box_err = CapabilityMatrix::CURRENT
-        .check_declaration_css("transform-box", "border-box")
-        .expect_err("transform-box should be deferred to S03");
-    assert!(matches!(
-        box_err.status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_declaration_css("transform-box", "border-box")
+            .is_ok(),
+        "transform-box should pass CURRENT in S03"
+    );
     let vendor_err = CapabilityMatrix::CURRENT
         .check_declaration_css("-webkit-box-decoration-break", "clone")
         .expect_err("vendor box-decoration-break should be unsupported in S01");
@@ -552,7 +551,7 @@ fn namespace_selectors_element_and_attribute_matching_and_specificity() {
     }
 
     // Restricted profile rejects all namespace prefixes and FullCascade-only selectors even with `allow_nesting_selector: true`,
-    // while still routing deferred S03 pseudo-elements like `&::before` to `Deferred(S03)`.
+    // while accepting supported S03 pseudo-elements like `&::before`.
     for restricted_bad in [
         "*|view",
         "*|*",
@@ -580,13 +579,18 @@ fn namespace_selectors_element_and_attribute_matching_and_specificity() {
             "`{restricted_bad}` must be rejected by CURRENT even with nesting allowed"
         );
     }
-    let before_err = CapabilityMatrix::CURRENT
-        .check_selector_css("&::before", true)
-        .expect_err("&::before should defer to S03");
-    assert!(matches!(
-        before_err.status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_selector_css("&::before", true)
+            .is_ok(),
+        "&::before should pass CURRENT in S03"
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_selector_css("&:is(::before)", true)
+            .is_err(),
+        "pseudo-element inside :is() must stay rejected in CURRENT"
+    );
 
     // End-to-end matching + `@supports selector(...)` + `[lang|=en]` non-regression.
     let env = Environment::full_cascade();

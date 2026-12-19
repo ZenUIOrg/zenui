@@ -8,43 +8,51 @@ use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited};
 use super::facts::{Environment, Facts};
 use super::property::StandardProperty;
-use super::resolve_apply::apply_standard_longhand;
-use super::resolve_current_color::reparse_property_value;
+use super::resolve_apply::write_single_color_property;
+use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
     evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
 };
 use super::types::{ForcedColorAdjust, ForcedColorsPref};
 
-/// 按当前元素的 `color` 重新求值从父级继承的符号 `currentColor` 模板，并保持模板向后代继续传播。
+/// 按当前元素的 `color` 重新求值从父级继承的符号 `currentColor` 模板（全程零字符串解析），并保持模板向后代继续传播。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reapply_current_color_expr(
     prop: StandardProperty,
-    expr: &str,
+    expr: &CurrentColorTemplate,
     style: &mut ComputedStyle,
-    calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-    facts: &Facts,
-    inherited: &Inherited,
     env: &Environment,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
 ) -> bool {
-    let Some(val) = reparse_property_value(prop, expr) else {
-        return false;
+    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
+    let (color_out, css_text_opt) = match expr {
+        CurrentColorTemplate::CompiledColor(compiled) => {
+            let Some(c) = compiled.eval_exact(color_ctx.current_color) else {
+                return false;
+            };
+            if !write_single_color_property(prop, c.to_rgba8(), style) {
+                return false;
+            }
+            (Some(c), (!is_current).then(|| c.to_css_string()))
+        }
+        CurrentColorTemplate::Compound(compound) => {
+            let Some(css_opt) = compound.apply(prop, color_ctx.current_color, style, is_current)
+            else {
+                return false;
+            };
+            (None, css_opt)
+        }
     };
-    let Ok(Some(outcome)) = apply_standard_longhand(
-        prop, &val, style, calc_ctx, color_ctx, facts, inherited, env,
-    ) else {
-        return false;
-    };
-    if expr == "currentcolor" {
+    if expr.is_direct_current_color() {
         current_color_props.insert(prop);
     } else {
         current_color_props.remove(&prop);
     }
-    style.set_current_color_expr(prop, Arc::from(expr));
-    if let Some(c) = outcome.color {
+    style.set_current_color_expr(prop, expr.clone());
+    if let Some(c) = color_out {
         exact_colors.insert(prop, c);
         if let Some(sys) = c.system_kind() {
             style.set_system_color_prop(prop, sys);
@@ -55,12 +63,11 @@ pub(crate) fn reapply_current_color_expr(
         exact_colors.remove(&prop);
         style.clear_system_color_prop(prop);
     }
-    let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
-        if !is_current {
+        if let Some(css_text) = css_text_opt {
             let typed_text = format_computed_property_typed(prop, style, None);
-            if outcome.css_text != typed_text {
-                style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
+            if css_text != typed_text {
+                style.set_text_override(prop, Arc::from(css_text.as_str()));
             } else {
                 style.clear_text_override(prop);
             }
@@ -79,9 +86,9 @@ pub(crate) fn copy_property_from_parent(
     style: &mut ComputedStyle,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
-    calc_ctx: &CalcContext,
+    _calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-    facts: &Facts,
+    _facts: &Facts,
     env: &Environment,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
@@ -96,19 +103,16 @@ pub(crate) fn copy_property_from_parent(
             inherited
                 .inherited_current_color_exprs
                 .as_ref()
-                .and_then(|m| m.get(&prop).map(Arc::as_ref))
+                .and_then(|m| m.get(&prop).cloned())
         } else {
-            parent_style.and_then(|p| p.current_color_expr(prop))
+            parent_style.and_then(|p| p.current_color_template_owned(prop))
         };
-        if let Some(expr) = parent_cc
+        if let Some(ref expr) = parent_cc
             && reapply_current_color_expr(
                 prop,
                 expr,
                 style,
-                calc_ctx,
                 color_ctx,
-                facts,
-                inherited,
                 env,
                 exact_colors,
                 current_color_props,
@@ -216,6 +220,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::FontStyle => {
             style.text.font_style = inherited.font_style;
+            style.set_font_oblique_angle_cdeg(inherited.font_oblique_angle_cdeg);
             return;
         }
         P::FontStretch => {
@@ -449,12 +454,16 @@ pub(crate) fn copy_property_from_parent(
 
     match prop {
         // --- 布局 ---
-        P::Display => style.layout.display = parent.layout.display,
+        P::Display => {
+            style.layout.display = parent.layout.display;
+            style.display_webkit_box = parent.display_webkit_box;
+        }
         P::Position => style.layout.position = parent.layout.position,
         P::BoxSizing => style.layout.box_sizing = parent.layout.box_sizing,
         P::Isolation => style.layout.isolation = parent.layout.isolation,
         P::ZIndex => style.layout.z_index = parent.layout.z_index,
         P::Order => style.layout.order = parent.layout.order,
+        P::WebkitBoxOrient => style.webkit_box_orient = parent.webkit_box_orient,
         P::Float => style.layout.float = parent.layout.float,
         P::Clear => style.layout.clear = parent.layout.clear,
         P::Top => style.layout.insets.top = parent.layout.insets.top,
@@ -722,22 +731,72 @@ pub(crate) fn copy_property_from_parent(
                 ),
             );
         }
-        P::BackgroundImage => style.paint.background_image = parent.paint.background_image.clone(),
+        P::BackgroundImage => {
+            style.paint.background_image = parent.paint.background_image.clone();
+            let imgs = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.images.clone());
+            style.paint.set_bg_layer(imgs, |b, v| b.images = v);
+        }
         P::BackgroundSize => {
             style.paint.background_size = parent
                 .layer_inherit_seed(P::BackgroundSize)
                 .map(|seed| (seed.as_ref() != "auto").then(|| Arc::clone(seed)))
                 .unwrap_or_else(|| parent.paint.background_size.clone());
+            let sizes = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.sizes.clone());
+            style.paint.set_bg_layer(sizes, |b, v| b.sizes = v);
         }
         P::BackgroundPositionX => {
-            style.paint.background_position_x = parent.paint.background_position_x
+            style.paint.background_position_x = parent.paint.background_position_x;
+            let xs = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.positions_x.clone());
+            style.paint.set_bg_layer(xs, |b, v| b.positions_x = v);
         }
         P::BackgroundPositionY => {
-            style.paint.background_position_y = parent.paint.background_position_y
+            style.paint.background_position_y = parent.paint.background_position_y;
+            let ys = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.positions_y.clone());
+            style.paint.set_bg_layer(ys, |b, v| b.positions_y = v);
         }
-        P::BackgroundRepeat => style.paint.background_repeat = parent.paint.background_repeat,
-        P::BackgroundOrigin => style.paint.background_origin = parent.paint.background_origin,
-        P::BackgroundClip => style.paint.background_clip = parent.paint.background_clip,
+        P::BackgroundRepeat => {
+            style.paint.background_repeat = parent.paint.background_repeat;
+            let reps = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.repeats.clone());
+            style.paint.set_bg_layer(reps, |b, v| b.repeats = v);
+        }
+        P::BackgroundOrigin => {
+            style.paint.background_origin = parent.paint.background_origin;
+            let orig = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.origins.clone());
+            style.paint.set_bg_layer(orig, |b, v| b.origins = v);
+        }
+        P::BackgroundClip => {
+            style.paint.background_clip = parent.paint.background_clip;
+            let clips = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.clips.clone());
+            style.paint.set_bg_layer(clips, |b, v| b.clips = v);
+        }
         P::BackgroundAttachment => {
             style.paint.background_attachment = parent.paint.background_attachment
         }
@@ -935,6 +994,12 @@ pub(crate) fn copy_property_from_parent(
             |e| e.transform_origin,
             |e, v| e.transform_origin = v,
         ),
+        P::TransformBox => copy_eff_val(
+            style,
+            parent,
+            |e| e.transform_box,
+            |e, v| e.transform_box = v,
+        ),
         P::Translate => copy_eff_opt(style, parent, |e| e.translate, |e, v| e.translate = v),
         P::Scale => copy_eff_opt(style, parent, |e| e.scale, |e, v| e.scale = v),
         P::Rotate => copy_eff_opt(style, parent, |e| e.rotate, |e, v| e.rotate = v),
@@ -1116,7 +1181,10 @@ pub(crate) fn copy_property_from_parent(
         P::ScrollSnapAlign => {
             style.props.scroll_snap_align = parent.props.scroll_snap_align.clone()
         }
-        P::Content => style.props.content = parent.props.content.clone(),
+        P::Content => {
+            style.props.content = parent.props.content.clone();
+            style.props.content_val = parent.props.content_val.clone();
+        }
         P::ScrollbarWidth => style.props.scrollbar_width = parent.props.scrollbar_width,
         P::ContainerType => style.props.container_type = parent.props.container_type,
         P::ContainerName => style.props.container_name = parent.props.container_name.clone(),
@@ -1291,7 +1359,6 @@ pub(crate) fn copy_property_from_parent(
         | P::Perspective
         | P::PerspectiveOrigin
         | P::TransformStyle
-        | P::TransformBox
         | P::BackfaceVisibility
         | P::BackgroundPosition
         | P::MaskImage
@@ -1315,7 +1382,6 @@ pub(crate) fn copy_property_from_parent(
         | P::TextWrap
         | P::WhiteSpace
         | P::TextDecoration
-        | P::WebkitBoxOrient
         | P::Outline
         | P::Transition
         | P::TransitionBehavior

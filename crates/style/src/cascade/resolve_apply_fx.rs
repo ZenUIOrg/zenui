@@ -12,13 +12,25 @@ use super::calc_eval::{
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{BoxShadowLayer, TextShadowLayer};
 use super::resolve_apply_eval::{eval_integer, eval_lp};
-use super::resolve_current_color::single_color_current_color_template;
+use super::resolve_current_color::CurrentColorTemplate;
+use super::resolve_current_color_compound::{
+    CompiledBoxShadowLayer, CompiledColorSlot, CompiledCompoundKind, CompiledCompoundTemplate,
+    CompiledFilterItem, CompiledTextShadowLayer,
+};
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{FixedPx, LengthPercentage};
 
-pub(crate) type EvaluatedBoxShadow = (Option<Arc<[BoxShadowLayer]>>, String, Option<String>);
-pub(crate) type EvaluatedTextShadow = (Option<Arc<[TextShadowLayer]>>, String, Option<String>);
+pub(crate) type EvaluatedBoxShadow = (
+    Option<Arc<[BoxShadowLayer]>>,
+    String,
+    Option<CurrentColorTemplate>,
+);
+pub(crate) type EvaluatedTextShadow = (
+    Option<Arc<[TextShadowLayer]>>,
+    String,
+    Option<CurrentColorTemplate>,
+);
 
 pub(crate) fn eval_box_shadow(
     value: &CssValue,
@@ -37,7 +49,7 @@ pub(crate) fn eval_box_shadow(
     };
     let mut layers = Vec::with_capacity(raw_layers.len());
     let mut texts = Vec::with_capacity(raw_layers.len());
-    let mut tmpl_texts = Vec::with_capacity(raw_layers.len());
+    let mut tmpl_layers = Vec::with_capacity(raw_layers.len());
     let mut has_cc = false;
     for layer in raw_layers {
         let tokens = match layer {
@@ -90,25 +102,29 @@ pub(crate) fn eval_box_shadow(
         }
         let blur = blur_raw.max(0.0);
         let resolved_color = color.unwrap_or(color_ctx.current_color);
-        let color_tmpl = match color_tok {
+        let color_slot = match color_tok {
             None => {
                 has_cc = true;
-                Some("currentcolor".to_owned())
+                CompiledColorSlot::direct_current_color()
             }
             Some(tok) => {
-                let t = single_color_current_color_template(tok, color_ctx);
-                if t.is_some() {
+                let (slot, dyn_cc) = CompiledColorSlot::compile(tok, resolved_color, color_ctx);
+                if dyn_cc {
                     has_cc = true;
                 }
-                t
+                slot
             }
         };
+        let offset_x = FixedPx::from_f64_px(ox);
+        let offset_y = FixedPx::from_f64_px(oy);
+        let blur_radius = FixedPx::from_f64_px(blur);
+        let spread_radius = FixedPx::from_f64_px(spread);
         layers.push(BoxShadowLayer {
             inset,
-            offset_x: FixedPx::from_f64_px(ox),
-            offset_y: FixedPx::from_f64_px(oy),
-            blur_radius: FixedPx::from_f64_px(blur),
-            spread_radius: FixedPx::from_f64_px(spread),
+            offset_x,
+            offset_y,
+            blur_radius,
+            spread_radius,
             color: resolved_color.to_rgba8(),
         });
         let geom = format!(
@@ -119,12 +135,22 @@ pub(crate) fn eval_box_shadow(
             format_css_px(spread),
             if inset { " inset" } else { "" }
         );
-        let resolved_str = resolved_color.to_css_string();
-        texts.push(format!("{resolved_str} {geom}"));
-        let tmpl_col = color_tmpl.unwrap_or(resolved_str);
-        tmpl_texts.push(format!("{tmpl_col} {geom}"));
+        texts.push(format!("{} {geom}", resolved_color.to_css_string()));
+        tmpl_layers.push(CompiledBoxShadowLayer {
+            color: color_slot,
+            inset,
+            offset_x,
+            offset_y,
+            blur_radius,
+            spread_radius,
+            geom_css: geom.into_boxed_str(),
+        });
     }
-    let tmpl = has_cc.then(|| tmpl_texts.join(", "));
+    let tmpl = has_cc.then(|| {
+        CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
+            CompiledCompoundKind::BoxShadow(tmpl_layers.into_boxed_slice()),
+        ))
+    });
     Some((Some(Arc::from(layers)), texts.join(", "), tmpl))
 }
 
@@ -145,7 +171,7 @@ pub(crate) fn eval_text_shadow(
     };
     let mut layers = Vec::with_capacity(raw_layers.len());
     let mut texts = Vec::with_capacity(raw_layers.len());
-    let mut tmpl_texts = Vec::with_capacity(raw_layers.len());
+    let mut tmpl_layers = Vec::with_capacity(raw_layers.len());
     let mut has_cc = false;
     for layer in raw_layers {
         let tokens = match layer {
@@ -188,23 +214,26 @@ pub(crate) fn eval_text_shadow(
         }
         let blur = blur_raw.max(0.0);
         let resolved_color = color.unwrap_or(color_ctx.current_color);
-        let color_tmpl = match color_tok {
+        let color_slot = match color_tok {
             None => {
                 has_cc = true;
-                Some("currentcolor".to_owned())
+                CompiledColorSlot::direct_current_color()
             }
             Some(tok) => {
-                let t = single_color_current_color_template(tok, color_ctx);
-                if t.is_some() {
+                let (slot, dyn_cc) = CompiledColorSlot::compile(tok, resolved_color, color_ctx);
+                if dyn_cc {
                     has_cc = true;
                 }
-                t
+                slot
             }
         };
+        let offset_x = FixedPx::from_f64_px(ox);
+        let offset_y = FixedPx::from_f64_px(oy);
+        let blur_radius = FixedPx::from_f64_px(blur);
         layers.push(TextShadowLayer {
-            offset_x: FixedPx::from_f64_px(ox),
-            offset_y: FixedPx::from_f64_px(oy),
-            blur_radius: FixedPx::from_f64_px(blur),
+            offset_x,
+            offset_y,
+            blur_radius,
             color: resolved_color.to_rgba8(),
         });
         let geom = format!(
@@ -213,12 +242,20 @@ pub(crate) fn eval_text_shadow(
             format_css_px(oy),
             format_css_px(blur)
         );
-        let resolved_str = resolved_color.to_css_string();
-        texts.push(format!("{resolved_str} {geom}"));
-        let tmpl_col = color_tmpl.unwrap_or(resolved_str);
-        tmpl_texts.push(format!("{tmpl_col} {geom}"));
+        texts.push(format!("{} {geom}", resolved_color.to_css_string()));
+        tmpl_layers.push(CompiledTextShadowLayer {
+            color: color_slot,
+            offset_x,
+            offset_y,
+            blur_radius,
+            geom_css: geom.into_boxed_str(),
+        });
     }
-    let tmpl = has_cc.then(|| tmpl_texts.join(", "));
+    let tmpl = has_cc.then(|| {
+        CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
+            CompiledCompoundKind::TextShadow(tmpl_layers.into_boxed_slice()),
+        ))
+    });
     Some((Some(Arc::from(layers)), texts.join(", "), tmpl))
 }
 
@@ -226,7 +263,7 @@ pub(crate) fn eval_filter_list(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, Option<CurrentColorTemplate>)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
         return Some(("none".to_owned(), None));
     }
@@ -238,7 +275,7 @@ pub(crate) fn eval_filter_list(
         other => std::slice::from_ref(other),
     };
     let mut out = Vec::new();
-    let mut tmpl_out = Vec::new();
+    let mut tmpl_out: Vec<CompiledFilterItem> = Vec::new();
     let mut has_cc = false;
     for item in items {
         let CssValue::Function { name, args } = item else {
@@ -261,7 +298,8 @@ pub(crate) fn eval_filter_list(
                 } else {
                     return None;
                 };
-                (s.clone(), s)
+                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
+                (s, t)
             }
             "brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate"
             | "sepia" => {
@@ -290,7 +328,8 @@ pub(crate) fn eval_filter_list(
                 } else {
                     return None;
                 };
-                (s.clone(), s)
+                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
+                (s, t)
             }
             "hue-rotate" => {
                 let s = if empty_args {
@@ -302,7 +341,8 @@ pub(crate) fn eval_filter_list(
                 } else {
                     return None;
                 };
-                (s.clone(), s)
+                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
+                (s, t)
             }
             "drop-shadow" => {
                 if args.len() != 1 {
@@ -341,17 +381,17 @@ pub(crate) fn eval_filter_list(
                     return None;
                 }
                 let col = color.unwrap_or(color_ctx.current_color);
-                let color_tmpl = match color_tok {
+                let color_slot = match color_tok {
                     None => {
                         has_cc = true;
-                        Some("currentcolor".to_owned())
+                        CompiledColorSlot::direct_current_color()
                     }
                     Some(tok) => {
-                        let t = single_color_current_color_template(tok, color_ctx);
-                        if t.is_some() {
+                        let (slot, dyn_cc) = CompiledColorSlot::compile(tok, col, color_ctx);
+                        if dyn_cc {
                             has_cc = true;
                         }
-                        t
+                        slot
                     }
                 };
                 let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
@@ -364,16 +404,17 @@ pub(crate) fn eval_filter_list(
                     format_css_px(lengths[1].0),
                     format_css_px(blur_raw.max(0.0))
                 );
-                let resolved_col = col.to_css_string();
-                let tmpl_col = color_tmpl.unwrap_or_else(|| resolved_col.clone());
-                (
-                    format!("drop-shadow({resolved_col} {geom})"),
-                    format!("drop-shadow({tmpl_col} {geom})"),
-                )
+                let formatted = format!("drop-shadow({} {geom})", col.to_css_string());
+                let tmpl = CompiledFilterItem::DropShadow {
+                    color: color_slot,
+                    geom_css: geom.into_boxed_str(),
+                };
+                (formatted, tmpl)
             }
             "url" if args.len() == 1 => {
                 let s = serialize_css_value_raw(item);
-                (s.clone(), s)
+                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
+                (s, t)
             }
             _ => return None,
         };
@@ -383,7 +424,14 @@ pub(crate) fn eval_filter_list(
     if out.is_empty() {
         Some(("none".to_owned(), None))
     } else {
-        Some((out.join(" "), has_cc.then(|| tmpl_out.join(" "))))
+        Some((
+            out.join(" "),
+            has_cc.then(|| {
+                CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
+                    CompiledCompoundKind::FilterList(tmpl_out.into_boxed_slice()),
+                ))
+            }),
+        ))
     }
 }
 

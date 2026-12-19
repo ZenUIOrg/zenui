@@ -19,6 +19,7 @@ use super::computed_ancestors::{
 };
 use super::facts::NodeId;
 use super::property::{CustomPropId, StandardProperty};
+use super::resolve_current_color::CurrentColorTemplate;
 use super::types::{BoxEdges, FixedPx, MathF64};
 use super::value::CascadeSystemColor;
 use super::written::{CompactInheritedWritten, WrittenProperties};
@@ -107,6 +108,8 @@ pub(crate) struct CssomExtras {
     pub(crate) unforced_color: Option<UnforcedColorSnapshot>,
     /// 非整数 `font-weight`（如 `402.5`、`1.25`）的无损精确值。
     pub(crate) font_weight_exact: Option<MathF64>,
+    /// `font-style: oblique <angle>` 显式倾角（百分之一度，0 表示未指定角度）。
+    pub(crate) font_oblique_angle_cdeg: i16,
     /// 超出定点范围的无单位/百分比 `line-height` 精确保真值。
     pub(crate) line_height_exact: Option<LineHeightExact>,
     /// 强类型字段无法无损重建规范 CSS 串时的稀疏文本覆盖表。
@@ -114,7 +117,7 @@ pub(crate) struct CssomExtras {
     /// 非 `color` 颜色属性保留的 CSS Color 4 系统色身份。
     pub(crate) system_color_props: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
     /// 非 `color` 颜色属性保留的符号 `currentColor` 表达式模板。
-    pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, CurrentColorTemplate>>>,
     /// 携带 `attr()` 污点的自定义属性集合。
     pub(crate) attr_tainted_custom: Option<Arc<BTreeSet<CustomPropId>>>,
     /// 记录与自定义属性关联的缺失主题令牌根因（完整主题为 `None`，热路径零开销）。
@@ -140,6 +143,7 @@ impl CssomExtras {
             && self.font_size_custom_unscaled.is_none()
             && self.unforced_color.is_none()
             && self.font_weight_exact.is_none()
+            && self.font_oblique_angle_cdeg == 0
             && self.line_height_exact.is_none()
             && self.computed_text_overrides.is_none()
             && self.system_color_props.is_none()
@@ -240,6 +244,11 @@ impl ComputedStyle {
         self.cssom().and_then(|c| c.font_weight_exact)
     }
 
+    /// 返回 `font-style: oblique <angle>` 的显式倾角（百分之一度，0 表示未指定角度或非 oblique）。
+    pub fn font_oblique_angle_cdeg(&self) -> i16 {
+        self.cssom().map_or(0, |c| c.font_oblique_angle_cdeg)
+    }
+
     pub(crate) fn line_height_exact(&self) -> Option<LineHeightExact> {
         self.cssom().and_then(|c| c.line_height_exact)
     }
@@ -272,6 +281,12 @@ impl ComputedStyle {
     pub(crate) fn set_font_weight_exact(&mut self, val: Option<MathF64>) {
         if val.is_some() || self.cssom.is_some() {
             self.cssom_mut().font_weight_exact = val;
+        }
+    }
+
+    pub(crate) fn set_font_oblique_angle_cdeg(&mut self, val: i16) {
+        if val != 0 || self.cssom.is_some() {
+            self.cssom_mut().font_oblique_angle_cdeg = val;
         }
     }
 
@@ -309,6 +324,70 @@ impl ComputedStyle {
 
     pub(crate) fn set_written_inherited(&mut self, written: WrittenProperties) {
         self.written_inherited.0 = CompactInheritedWritten::from_written(written);
+    }
+
+    /// 清除指定物理属性上的 `currentColor` 模板、默认 `currentColor` 掩码、系统色标记与 CSSOM 文本覆写。
+    ///
+    /// 供宿主机将胜出的旧 `StyleList` 实色投影回 [`ComputedStyle`] 时调用，确保伪元素或子元素
+    /// 显式 `inherit` 读到旧通道的最终实色，而非陈旧的 `InitialCurrentColorMask` 或落败组件层表达式。
+    pub fn clear_legacy_projected_color_slot(&mut self, prop: StandardProperty) {
+        self.clear_current_color_expr(prop);
+        self.clear_text_override(prop);
+        self.clear_system_color_prop(prop);
+    }
+
+    /// 清除指定非颜色物理属性上落败组件/基础层残留的 CSSOM 文本覆写与精确值伴随缓存。
+    ///
+    /// `self.cssom` 为 `None` 时直接零分配返回。
+    pub fn clear_legacy_projected_slot(&mut self, prop: StandardProperty) {
+        if self.cssom.is_none() {
+            return;
+        }
+        self.clear_text_override(prop);
+        if let Some(cssom) = self.cssom.as_deref_mut() {
+            match prop {
+                StandardProperty::FontWeight => cssom.font_weight_exact = None,
+                StandardProperty::AnimationDuration => {
+                    cssom.animation_duration_explicit = false;
+                    cssom.animation_duration_unresolved = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 标记由旧 `StyleList` 通道胜出并仅投影到源元素 `primary` 的可继承属性，
+    /// 使 `::before` / `::after` / `::placeholder` 隐式继承该值而不向普通子元素泄漏。
+    pub fn mark_legacy_projected_inherited(&mut self, prop: StandardProperty) {
+        let mut w = self.written_inherited();
+        w.insert(prop);
+        self.set_written_inherited(w);
+    }
+
+    /// 将全默认值的稀疏块（`grid` / `effects` / `cssom`）折叠回 `None`，维持结构 `Eq` 规范态。
+    pub fn canonicalize_sparse_blocks(&mut self) {
+        super::resolve_reset::canonicalize_sparse_blocks(self);
+    }
+
+    /// 将指定圆角槽位的垂直椭圆半径同步为水平圆角（当旧 `StyleList` 等圆角在该角胜出时
+    /// 消除残留级联垂直半径，同时保留其他由更高优先级内联声明控制的椭圆角）。
+    pub fn sync_border_radius_y_corner(
+        &mut self,
+        prop: StandardProperty,
+        val: super::types::LengthPercentage,
+    ) {
+        if let Some(ref mut ry) = self.paint.border_radius_y {
+            match prop {
+                StandardProperty::BorderTopLeftRadius => ry.top_left = val,
+                StandardProperty::BorderTopRightRadius => ry.top_right = val,
+                StandardProperty::BorderBottomRightRadius => ry.bottom_right = val,
+                StandardProperty::BorderBottomLeftRadius => ry.bottom_left = val,
+                _ => return,
+            }
+            if **ry == self.paint.border_radius {
+                self.paint.border_radius_y = None;
+            }
+        }
     }
 
     pub(crate) fn collapse_default_cssom(&mut self) {

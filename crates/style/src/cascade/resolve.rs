@@ -23,13 +23,13 @@ use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_custom::{CustomResolver, resolve_direction};
 use super::resolve_format::format_computed_property_default;
 use super::resolve_inherit::reapply_current_color_expr;
-use super::resolve_layers::apply_layer_list_normalization;
+use super::resolve_layers::{apply_layer_list_normalization, normalize_typed_bg_layers};
 use super::resolve_reset::{
     apply_animation_duration_resolution, apply_border_style_width_zeroing,
     apply_default_current_color_slots, apply_forced_colors, apply_overflow_normalization,
     canonicalize_sparse_blocks, compute_used_color_scheme, effective_system_colors,
     evaluated_color_from_parts, init_pass2_style_from_primary, initial_style_from_inherited,
-    is_default_root_color_context, parent_evaluated_color,
+    parent_evaluated_color,
 };
 use super::resolve_slot::eval_physical_slot;
 use super::resolve_var::winning_candidate_var_raw;
@@ -37,7 +37,7 @@ use super::sheet::{
     CascadeKey, CascadeSpecificity, OriginLayerTable, RegisteredProperty, StyleLayers,
 };
 use super::shorthand::{ExpandedDecl, expand_to_physical};
-use super::types::{FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
+use super::types::{ColorRgba, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::Decl;
 use super::written::{
     CoreResolveResult, Pass2Context, SlotEvalOutcome, WrittenTracker, inject_legacy_coexistence,
@@ -310,16 +310,22 @@ fn resolve_layers_core(
         );
     }
 
-    // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
-    let inline_ll = layer_table.inline_logical_layer();
-    super::legacy_inline::collect_inline_candidates(
-        layers.inline,
-        env.theme_vars.as_ref(),
-        is_current,
-        inline_ll,
-        &mut raw_custom,
-        &mut raw_standard,
-    )?;
+    // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）。
+    // CSS Style Attributes：元素内联 `style="..."` 仅作用于元素本体，绝不直接作用于
+    // `::before`/`::after`/`::placeholder`/`::selection` 等伪元素（可继承属性经 `Inherited` 传递）。
+    if facts.pseudo_element.is_none() {
+        let inline_ll = layer_table.inline_logical_layer();
+        super::legacy_inline::collect_inline_candidates(
+            layers.inline,
+            env.theme_vars.as_ref(),
+            is_current,
+            inline_ll,
+            &mut raw_custom,
+            &mut raw_standard,
+        )?;
+    } else if is_current && !layers.inline.is_empty() {
+        super::legacy_inline::validate_inline_for_current(layers.inline, env.theme_vars.as_ref())?;
+    }
 
     // 阶段 2：求值自定义属性（确定性活跃依赖图 + Tarjan SCC 循环检测 + 记号级 `var()`/`attr()` 代换）。
     let mut sheet_theme_defaults: BTreeMap<CustomPropId, &str> = BTreeMap::new();
@@ -897,9 +903,11 @@ fn resolve_layers_core(
         parent_eval_color
     };
     let default_color_when_unmatched =
-        if is_default_root_color_context(facts, inherited, parent_style) {
-            style.text.color = effective_palette.canvas_text;
-            EvaluatedColor::from_rgba8(effective_palette.canvas_text)
+        if is_default_root_color_context(facts, inherited, parent_style, env) {
+            let root_c =
+                env.initial_text_color(style.props.color_scheme.as_deref(), effective_palette);
+            style.text.color = root_c;
+            EvaluatedColor::from_rgba8(root_c)
         } else {
             parent_color_for_self_eval
         };
@@ -969,10 +977,7 @@ fn resolve_layers_core(
                 prop,
                 expr,
                 &mut style,
-                &elem_calc_ctx,
                 &color_ctx,
-                facts,
-                inherited,
                 env,
                 &mut exact_colors,
                 &mut current_color_props,
@@ -1038,8 +1043,18 @@ fn resolve_layers_core(
         record_trace,
         is_pass2,
     );
-    if !is_pass2 && !is_current {
-        apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
+    if !is_pass2 {
+        if !is_current {
+            apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
+        } else if style.paint.bg_layers.is_some() {
+            let bg_count = style
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.images.as_deref())
+                .map_or(1, |imgs| imgs.len().max(1));
+            normalize_typed_bg_layers(&mut style, bg_count);
+        }
     }
     canonicalize_sparse_blocks(&mut style);
 
@@ -1084,4 +1099,20 @@ fn resolve_layers_core(
         container_name_explicit,
         read_parent_non_inherited: tracker.read_parent_non_inherited,
     })
+}
+
+/// 判定当前节点是否处于未覆写默认根色的根节点 `color` 上下文（用于根默认 `color` 与 `:root { color-scheme: dark }`）。
+fn is_default_root_color_context(
+    facts: &Facts,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+    env: &Environment,
+) -> bool {
+    facts.is_root()
+        && !inherited.from_parent
+        && parent_style.is_none()
+        && inherited.color == env.default_root_color.unwrap_or(ColorRgba::BLACK)
+        && inherited.color_css.is_none()
+        && inherited.color_system.is_none()
+        && inherited.color_exact.is_none()
 }

@@ -106,21 +106,30 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         );
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S03–S09），在 FULL_CASCADE 中放行。
+    for ok_s03 in [
+        "shadow-sm",
+        "before:content-['x']",
+        "placeholder-red-500",
+        "[&::before]:p-4",
+        "skew-x-6",
+        "skew-y-12",
+        "overline",
+        "[background:red_no-repeat]",
+        "[border-radius:4px_8px]",
+        "[text-decoration:underline_dashed_red]",
+        "[box-shadow:inset_0_2px_4px_#000]",
+        "[forced-color-adjust:none]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s03, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("S03 utility `{ok_s03}` rejected: {err}"))
+                .is_some(),
+            "`{ok_s03}` should compile in S03"
+        );
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S04–S09），在 FULL_CASCADE 中放行。
     let deferred = [
-        ("shadow-sm", "S03"),
-        ("before:content-['x']", "S03"),
-        ("placeholder-red-500", "S03"),
-        ("[&::before]:p-4", "S03"),
-        ("skew-x-6", "S03"),
-        ("skew-y-12", "S03"),
-        ("overline", "S03"),
-        ("[background:url(https://example.com/a_b.png)]", "S03"),
-        ("[background:red_no-repeat]", "S03"),
-        ("[border-radius:4px_8px]", "S03"),
-        ("[text-decoration:underline_dashed_red]", "S03"),
-        ("[box-shadow:inset_0_2px_4px_#000]", "S03"),
-        ("[forced-color-adjust:none]", "S03"),
         ("blur-sm", "S05"),
         ("starting:opacity-0", "S06"),
         ("[@starting-style]:opacity-0", "S06"),
@@ -153,6 +162,7 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
     // 永久不支持或畸形输入必须闭默认拒绝（fail-closed）并给出建议。
     let unsupported = [
         "inline-flex",
+        "[background:url(https://example.com/a_b.png)]",
         "cursor-wait",
         "cursor-move",
         "cursor-auto",

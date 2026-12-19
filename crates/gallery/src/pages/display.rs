@@ -62,6 +62,11 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                     <text class="text-sm font-semibold">"Full radius"</text>
                     <text class="text-xs text-muted">"shadow-lg rounded-full"</text>
                 </view>
+                <view
+                    class="flex flex-row items-center gap-[4px] p-[12px] w-[200px] bg-linear-to-r from-[#2563eb] to-[#7c3aed] rounded-tl-[16px] rounded-br-[16px] border-[2px] border-dashed border-t-[#ef4444] border-b-[#22c55e] shadow-[inset_0_2px_4px_rgba(0,0,0,0.25),0_4px_8px_rgba(37,99,235,0.35)] skew-x-3 before:content-['*'] before:text-[#facc15] after:content-['S03'] after:text-[#e0f2fe]"
+                >
+                    <text class="text-xs text-[#ffffff]">"Gradient & pseudo"</text>
+                </view>
             </view>
             <view class="flex flex-col gap-2">
                 <text class="text-xs text-muted">"Vector icons"</text>
@@ -148,6 +153,11 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                 </view>
                 <view class="p-3 bg-accent text-inverse rounded-md opacity-75" style:width={once(px(160.0))}>
                     <text class="text-sm">"75% opacity"</text>
+                </view>
+                <view
+                    class="p-[12px] w-[160px] bg-[#ffffff] rounded-[8px] border-[3px] border-double border-[#2563eb] outline-[2px] outline-dashed outline-[#ef4444] outline-offset-[2px]"
+                >
+                    <text class="text-sm">"Double + dashed"</text>
                 </view>
             </view>
             <view class="flex flex-row gap-6 items-center" style:height={once(px(120.0))}>

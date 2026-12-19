@@ -20,7 +20,10 @@ use super::computed::{
     FontStyleVal,
 };
 use super::resolve_apply_eval::{eval_lp, format_lp_text};
-use super::resolve_current_color::single_color_current_color_template;
+use super::resolve_current_color_compound::{
+    CompiledColorSlot, CompiledGradientLayer, CompiledGradientStop, CompiledImageLayer,
+    CompiledImageSetOption,
+};
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_strict;
@@ -30,7 +33,7 @@ pub(crate) fn eval_single_image_fn(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, Option<CompiledImageLayer>)> {
     let CssValue::Function { name, args } = value else {
         return None;
     };
@@ -41,21 +44,18 @@ pub(crate) fn eval_single_image_fn(
     if lower == "image-set" {
         return eval_image_set_inner(args, ctx, color_ctx, true);
     }
-    let is_linear = matches!(
-        lower.as_str(),
-        "linear-gradient" | "repeating-linear-gradient"
-    );
-    let is_radial = matches!(
-        lower.as_str(),
-        "radial-gradient" | "repeating-radial-gradient"
-    );
-    let is_conic = matches!(
-        lower.as_str(),
-        "conic-gradient" | "repeating-conic-gradient"
-    );
-    if !is_linear && !is_radial && !is_conic {
-        return None;
-    }
+    let canon_fn: &'static str = match lower.as_str() {
+        "linear-gradient" => "linear-gradient",
+        "repeating-linear-gradient" => "repeating-linear-gradient",
+        "radial-gradient" => "radial-gradient",
+        "repeating-radial-gradient" => "repeating-radial-gradient",
+        "conic-gradient" => "conic-gradient",
+        "repeating-conic-gradient" => "repeating-conic-gradient",
+        _ => return None,
+    };
+    let is_linear = matches!(canon_fn, "linear-gradient" | "repeating-linear-gradient");
+    let is_radial = matches!(canon_fn, "radial-gradient" | "repeating-radial-gradient");
+    let is_conic = matches!(canon_fn, "conic-gradient" | "repeating-conic-gradient");
     if args.is_empty() {
         return None;
     }
@@ -69,64 +69,71 @@ pub(crate) fn eval_single_image_fn(
         return None;
     }
     let mut stop_parts = Vec::with_capacity(stop_args.len());
-    let mut tmpl_stop_parts = Vec::with_capacity(stop_args.len());
+    let mut tmpl_stops = Vec::with_capacity(stop_args.len());
     let mut all_legacy_stops = true;
     let mut has_cc_stop = false;
     let mut prev_was_hint = false;
     for (rel_idx, arg) in stop_args.iter().enumerate() {
         let can_be_hint = rel_idx > 0 && rel_idx + 1 < stop_args.len() && !prev_was_hint;
-        if let Some((stop_txts, tmpl_opt, is_legacy)) =
+        if let Some((stop_txts, compiled_stops, is_legacy, stop_has_cc)) =
             format_gradient_stop(arg, ctx, color_ctx, is_conic)
         {
             if !is_legacy {
                 all_legacy_stops = false;
             }
-            if let Some(t) = tmpl_opt {
+            if stop_has_cc {
                 has_cc_stop = true;
-                tmpl_stop_parts.extend(t);
-            } else {
-                tmpl_stop_parts.extend(stop_txts.iter().cloned());
             }
+            tmpl_stops.extend(compiled_stops);
             stop_parts.extend(stop_txts);
             prev_was_hint = false;
         } else if can_be_hint && let Some(hint_txt) = format_gradient_hint(arg, ctx, is_conic) {
-            tmpl_stop_parts.push(hint_txt.clone());
+            tmpl_stops.push(CompiledGradientStop::Hint(
+                hint_txt.clone().into_boxed_str(),
+            ));
             stop_parts.push(hint_txt);
             prev_was_hint = true;
         } else {
             return None;
         }
     }
-    let mut parts = Vec::with_capacity(stop_parts.len() + usize::from(has_prelude));
-    if has_prelude {
-        let pre_txt = format_gradient_prelude(
-            &args[0],
-            ctx,
-            is_linear,
-            is_radial,
-            is_conic,
-            Some(all_legacy_stops),
-        );
-        if !pre_txt.is_empty() {
-            parts.push(pre_txt);
-        }
-    }
-    parts.extend(stop_parts);
-    let resolved = format!("{lower}({})", parts.join(", "));
-    let tmpl = if has_cc_stop {
-        let mut tparts = Vec::with_capacity(tmpl_stop_parts.len() + usize::from(has_prelude));
-        if has_prelude {
-            let pre_txt =
-                format_gradient_prelude(&args[0], ctx, is_linear, is_radial, is_conic, None);
-            if !pre_txt.is_empty() {
-                tparts.push(pre_txt);
+    let (geom_prelude, explicit_interp) = if has_prelude {
+        split_gradient_prelude(&args[0], ctx, is_linear, is_radial, is_conic)
+    } else {
+        (String::new(), None)
+    };
+    let mut resolved_prelude = geom_prelude.clone();
+    if let Some((ref space, ref hue_method)) = explicit_interp {
+        let default_space = if all_legacy_stops { "srgb" } else { "oklab" };
+        if space != default_space || hue_method.is_some() {
+            if !resolved_prelude.is_empty() {
+                resolved_prelude.push(' ');
+            }
+            resolved_prelude.push_str("in ");
+            resolved_prelude.push_str(space);
+            if let Some(m) = hue_method {
+                resolved_prelude.push(' ');
+                resolved_prelude.push_str(m);
+                resolved_prelude.push_str(" hue");
             }
         }
-        tparts.extend(tmpl_stop_parts);
-        Some(format!("{lower}({})", tparts.join(", ")))
-    } else {
-        None
-    };
+    }
+    let mut parts =
+        Vec::with_capacity(stop_parts.len() + usize::from(!resolved_prelude.is_empty()));
+    if !resolved_prelude.is_empty() {
+        parts.push(resolved_prelude);
+    }
+    parts.extend(stop_parts);
+    let resolved = format!("{canon_fn}({})", parts.join(", "));
+    let tmpl = has_cc_stop.then(|| {
+        CompiledImageLayer::Gradient(Box::new(CompiledGradientLayer {
+            fn_name: canon_fn,
+            geom_prelude: geom_prelude.into_boxed_str(),
+            explicit_interp_css: explicit_interp
+                .map(|(sp, hue)| (sp.into_boxed_str(), hue.map(String::into_boxed_str))),
+            stops: tmpl_stops.into_boxed_slice(),
+        }))
+    });
     Some((resolved, tmpl))
 }
 
@@ -135,12 +142,12 @@ fn eval_image_set_inner(
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     allow_gradients: bool,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, Option<CompiledImageLayer>)> {
     if args.is_empty() {
         return None;
     }
     let mut rendered = Vec::with_capacity(args.len());
-    let mut tmpl_rendered = Vec::with_capacity(args.len());
+    let mut tmpl_opts = Vec::with_capacity(args.len());
     let mut has_cc = false;
     for opt in args {
         let items = space_items(opt)?;
@@ -196,12 +203,16 @@ fn eval_image_set_inner(
             res
         };
         rendered.push(format!("{src_txt} {suffix}"));
-        let t_src = src_tmpl.unwrap_or(src_txt);
-        tmpl_rendered.push(format!("{t_src} {suffix}"));
+        let t_src =
+            src_tmpl.unwrap_or_else(|| CompiledImageLayer::Static(src_txt.into_boxed_str()));
+        tmpl_opts.push(CompiledImageSetOption {
+            src: t_src,
+            suffix_css: suffix.into_boxed_str(),
+        });
     }
     Some((
         format!("image-set({})", rendered.join(", ")),
-        has_cc.then(|| format!("image-set({})", tmpl_rendered.join(", "))),
+        has_cc.then(|| CompiledImageLayer::ImageSet(tmpl_opts.into_boxed_slice())),
     ))
 }
 
@@ -209,18 +220,21 @@ fn eval_single_background_image(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, Option<CompiledImageLayer>)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
         return Some(("none".to_owned(), None));
     }
     eval_single_image_fn(value, ctx, color_ctx)
 }
 
+pub(crate) type EvaluatedBackgroundImage =
+    (Option<Arc<str>>, String, Option<Box<[CompiledImageLayer]>>);
+
 pub(crate) fn eval_background_image(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(Option<Arc<str>>, String, Option<String>)> {
+) -> Option<EvaluatedBackgroundImage> {
     let layers: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Comma,
@@ -232,15 +246,17 @@ pub(crate) fn eval_background_image(
         return None;
     }
     let mut rendered = Vec::with_capacity(layers.len());
-    let mut tmpl_rendered = Vec::with_capacity(layers.len());
+    let mut tmpl_layers = Vec::with_capacity(layers.len());
     let mut has_cc = false;
     for layer in layers {
         let (r, t) = eval_single_background_image(layer, ctx, color_ctx)?;
         if let Some(ts) = t {
             has_cc = true;
-            tmpl_rendered.push(ts);
+            tmpl_layers.push(ts);
+        } else if r == "none" {
+            tmpl_layers.push(CompiledImageLayer::NoneKeyword);
         } else {
-            tmpl_rendered.push(r.clone());
+            tmpl_layers.push(CompiledImageLayer::Static(r.clone().into_boxed_str()));
         }
         rendered.push(r);
     }
@@ -248,7 +264,7 @@ pub(crate) fn eval_background_image(
         return Some((None, "none".to_owned(), None));
     }
     let txt = rendered.join(", ");
-    let tmpl = has_cc.then(|| tmpl_rendered.join(", "));
+    let tmpl = has_cc.then(|| tmpl_layers.into_boxed_slice());
     Some((Some(Arc::from(txt.as_str())), txt, tmpl))
 }
 
@@ -306,14 +322,13 @@ fn extract_gradient_interp_clause(
     (items, None)
 }
 
-fn format_gradient_prelude(
+fn split_gradient_prelude(
     arg: &CssValue,
     ctx: &CalcContext,
     is_linear: bool,
     is_radial: bool,
     is_conic: bool,
-    elide_default_for_legacy: Option<bool>,
-) -> String {
+) -> (String, Option<(String, Option<String>)>) {
     let items = match arg {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -452,25 +467,7 @@ fn format_gradient_prelude(
             out.push(yt);
         }
     }
-    if let Some((space, hue_method)) = interp {
-        let should_emit = match elide_default_for_legacy {
-            Some(all_legacy) => {
-                let default_space = if all_legacy { "srgb" } else { "oklab" };
-                space != default_space || hue_method.is_some()
-            }
-            // 继承模板无条件保留显式 `in <color-space>`，避免父/子在传统 sRGB 与非传统色（如 `oklch()`）间切换时静默丢弃插值空间。
-            None => true,
-        };
-        if should_emit {
-            out.push("in".to_owned());
-            out.push(space);
-            if let Some(m) = hue_method {
-                out.push(m);
-                out.push("hue".to_owned());
-            }
-        }
-    }
-    out.join(" ")
+    (out.join(" "), interp)
 }
 
 fn format_gradient_stop_pos(pos: &CssValue, ctx: &CalcContext, is_conic: bool) -> Option<String> {
@@ -497,7 +494,7 @@ fn format_gradient_stop(
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     is_conic: bool,
-) -> Option<(Vec<String>, Option<Vec<String>>, bool)> {
+) -> Option<(Vec<String>, Vec<CompiledGradientStop>, bool, bool)> {
     let items = match arg {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -510,7 +507,7 @@ fn format_gradient_stop(
     }
     let color_val = items.first()?;
     let color = eval_css_color(color_val, color_ctx)?;
-    let color_tmpl = single_color_current_color_template(color_val, color_ctx);
+    let (color_slot, has_cc) = CompiledColorSlot::compile(color_val, color, color_ctx);
     let is_legacy = color.is_legacy_srgb_serialization();
     let color_css = color.to_css_string();
     // CSS Images 4：双位置色标（`color pos1 pos2`）计算值展开为相邻同色双色标（`color pos1, color pos2`）。
@@ -518,8 +515,17 @@ fn format_gradient_stop(
         let p1 = format_gradient_stop_pos(&items[1], ctx, is_conic)?;
         let p2 = format_gradient_stop_pos(&items[2], ctx, is_conic)?;
         let out = vec![format!("{color_css} {p1}"), format!("{color_css} {p2}")];
-        let tmpl = color_tmpl.map(|ct| vec![format!("{ct} {p1}"), format!("{ct} {p2}")]);
-        return Some((out, tmpl, is_legacy));
+        let tmpl = vec![
+            CompiledGradientStop::Color {
+                color: color_slot.clone(),
+                pos_suffix: format!(" {p1}").into_boxed_str(),
+            },
+            CompiledGradientStop::Color {
+                color: color_slot,
+                pos_suffix: format!(" {p2}").into_boxed_str(),
+            },
+        ];
+        return Some((out, tmpl, is_legacy, has_cc));
     }
     let mut pos_suffix = String::new();
     if let Some(pos) = items.get(1) {
@@ -528,8 +534,11 @@ fn format_gradient_stop(
         pos_suffix.push_str(&ptxt);
     }
     let out = vec![format!("{color_css}{pos_suffix}")];
-    let tmpl = color_tmpl.map(|ct| vec![format!("{ct}{pos_suffix}")]);
-    Some((out, tmpl, is_legacy))
+    let tmpl = vec![CompiledGradientStop::Color {
+        color: color_slot,
+        pos_suffix: pos_suffix.into_boxed_str(),
+    }];
+    Some((out, tmpl, is_legacy, has_cc))
 }
 
 /// 零驻留格式化单轴 `<position>` 分量（供渐变 `at`、`object-position`、`mask-position` 与 `clip-path` 复用）。
@@ -939,7 +948,7 @@ pub(crate) fn eval_blend_mode_list(
 pub(crate) fn eval_font_style(
     value: &CssValue,
     calc_ctx: &CalcContext,
-) -> Option<(FontStyleVal, String)> {
+) -> Option<(FontStyleVal, i16, String)> {
     match value {
         CssValue::Ident(s) => {
             let lower = s.to_ascii_lowercase();
@@ -949,7 +958,7 @@ pub(crate) fn eval_font_style(
                 "oblique" => FontStyleVal::Oblique,
                 _ => return None,
             };
-            Some((val, lower))
+            Some((val, 0, lower))
         }
         CssValue::List {
             separator: ListSeparator::Space,
@@ -970,10 +979,17 @@ pub(crate) fn eval_font_style(
             }
             let deg = css_clamp_f64(raw_deg, -90.0, 90.0);
             if deg.abs() < 1e-9 {
-                return Some((FontStyleVal::Normal, "normal".to_owned()));
+                return Some((FontStyleVal::Normal, 0, "normal".to_owned()));
             }
+            let rounded = (deg * 100.0).round() as i16;
+            let cdeg = if rounded == 0 {
+                if deg > 0.0 { 1 } else { -1 }
+            } else {
+                rounded
+            };
             Some((
                 FontStyleVal::Oblique,
+                cdeg,
                 format!("oblique {}deg", format_css_number(deg)),
             ))
         }

@@ -14,11 +14,14 @@ use zenui_presentation::{
     SnapshotNode, SnapshotState, SnapshotValue,
 };
 use zenui_style::cascade::{
-    CapabilityMatrix, CascadeDirection, ColorSchemePref, ComputedStyle, ContainerTypeFact,
-    ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts, FixedFactor, FixedPx,
-    ForcedColorsPref, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoStateFlags,
-    ReducedMotionPref, RelationDeps, SheetRef, SystemColorPalette, ThemeVars,
+    CapabilityMatrix, CascadeDirection, ColorRgba, ColorSchemePref, ComputedStyle,
+    ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
+    FixedFactor, FixedPx, ForcedColorsPref, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId,
+    PseudoElementMask, PseudoStateFlags, ReducedMotionPref, RelationDeps, SheetRef,
+    SystemColorPalette, ThemeVars,
 };
+use zenui_style::theme::ThemeMode;
+use zenui_style::token::ColorToken;
 use zenui_style::vocabulary::{Intrinsic as VocabIntrinsic, Role};
 use zenui_style::{Cursor, Direction, Layer};
 
@@ -65,6 +68,10 @@ pub(super) struct RetainedCascadeTree {
     node_own_desc_utils: Vec<Vec<SheetRef>>,
     /// 每节点从严格祖先继承的后代/子元素工具类表（常规节点为空，零堆分配）。
     node_ancestor_utils: Vec<Vec<SheetRef>>,
+    /// 每节点自身样式集涉及的伪元素 4 位掩码。
+    node_own_pseudo_mask: Vec<PseudoElementMask>,
+    /// 每节点自身与祖先传播工具类表合并后的有效伪元素 4 位掩码（供 O(1) 短路跳过）。
+    node_pseudo_mask: Vec<PseudoElementMask>,
     /// 当前快照是否存在至少一个走新级联引擎的元素。
     any_cascade: bool,
     /// 已解析的级联计算样式双 `Arc` 缓存（按 `PresentationKey` 索引）。
@@ -94,6 +101,8 @@ impl RetainedCascadeTree {
             budget_fallback_nodes: BTreeSet::new(),
             node_own_desc_utils: Vec::new(),
             node_ancestor_utils: Vec::new(),
+            node_own_pseudo_mask: Vec::new(),
+            node_pseudo_mask: Vec::new(),
             any_cascade: false,
             computed: HashMap::new(),
             last_hover_members: Vec::new(),
@@ -153,6 +162,8 @@ impl RetainedCascadeTree {
         let len = tree.len();
         let mut node_own_desc_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
         let mut node_ancestor_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
+        let mut node_own_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
+        let mut node_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
         for (i, element) in elements_by_node.iter().enumerate() {
             let nid = key_to_node[&node_to_key[i]];
             let own = element.style_set().descendant_utility_sheets();
@@ -163,8 +174,12 @@ impl RetainedCascadeTree {
                 ),
                 None => Vec::new(),
             };
+            let own_mask = element.style_set().pseudo_element_mask();
+            let effective_mask = combine_pseudo_mask(own_mask, &ancestor_utils);
             node_own_desc_utils.push(own);
             node_ancestor_utils.push(ancestor_utils);
+            node_own_pseudo_mask.push(own_mask);
+            node_pseudo_mask.push(effective_mask);
         }
         let mut node_deps: Vec<RelationDeps> = Vec::with_capacity(len);
         let mut node_self_states: Vec<PseudoStateFlags> = Vec::with_capacity(len);
@@ -203,6 +218,8 @@ impl RetainedCascadeTree {
             budget_fallback_nodes: BTreeSet::new(),
             node_own_desc_utils,
             node_ancestor_utils,
+            node_own_pseudo_mask,
+            node_pseudo_mask,
             any_cascade: true,
             computed: HashMap::new(),
             last_hover_members,
@@ -225,6 +242,15 @@ impl RetainedCascadeTree {
             .get(&key)
             .and_then(|nid| self.node_ancestor_utils.get(nid.index()))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// 返回指定元素有效伪元素 4 位掩码（自身表 ∪ 祖先传播工具类表；无伪元素规则时为空）。
+    pub(super) fn pseudo_mask(&self, key: PresentationKey) -> PseudoElementMask {
+        self.key_to_node
+            .get(&key)
+            .and_then(|nid| self.node_pseudo_mask.get(nid.index()))
+            .copied()
+            .unwrap_or(PseudoElementMask::NONE)
     }
 
     /// 构造指定元素的树内 [`Facts`]（主体派生容器类型/名称由本次 `Resolve` 单源产出）。
@@ -576,6 +602,10 @@ impl RetainedCascadeTree {
                 self.enqueue_subtree(node_id, dirty);
             }
         }
+        let new_own_mask = element.style_set().pseudo_element_mask();
+        self.node_own_pseudo_mask[node_id.index()] = new_own_mask;
+        self.node_pseudo_mask[node_id.index()] =
+            combine_pseudo_mask(new_own_mask, &self.node_ancestor_utils[node_id.index()]);
         let new_own_desc = element.style_set().descendant_utility_sheets();
         let desc_utils_changed = self.node_own_desc_utils[node_id.index()] != new_own_desc;
         if desc_utils_changed {
@@ -589,6 +619,10 @@ impl RetainedCascadeTree {
                 self.node_ancestor_utils[child_id.index()] = merge_sheet_refs(
                     &self.node_ancestor_utils[parent_id.index()],
                     &self.node_own_desc_utils[parent_id.index()],
+                );
+                self.node_pseudo_mask[child_id.index()] = combine_pseudo_mask(
+                    self.node_own_pseudo_mask[child_id.index()],
+                    &self.node_ancestor_utils[child_id.index()],
                 );
                 dirty.insert(child_id);
                 stack.extend_from_slice(self.tree.children(child_id));
@@ -723,17 +757,19 @@ pub(super) fn build_cascade_environment_with_theme_vars(
     theme_vars: Arc<ThemeVars>,
     registered_fonts: Option<Arc<[String]>>,
 ) -> Environment {
-    let dark = snapshot.appearance() == Appearance::Dark;
+    let dark = snapshot.appearance() == Appearance::Dark || env.theme().mode() == ThemeMode::Dark;
     let color_scheme = if dark {
         ColorSchemePref::Dark
     } else {
         ColorSchemePref::Light
     };
-    let system_colors = if dark {
-        SystemColorPalette::dark()
-    } else {
-        SystemColorPalette::light()
-    };
+    // 将宿主主题前景色经独立 `default_root_color` 同步至根默认 `color`，避免篡改 `system_colors`
+    // 从而破坏逐元素 `color-scheme: light | dark` 系统色板切换。
+    let default_root_color = env
+        .theme()
+        .color(ColorToken::Foreground)
+        .ok()
+        .map(ColorRgba);
     let direction = match env.direction() {
         Direction::Ltr => CascadeDirection::Ltr,
         Direction::Rtl => CascadeDirection::Rtl,
@@ -762,12 +798,28 @@ pub(super) fn build_cascade_environment_with_theme_vars(
         reduced_motion,
         contrast,
         forced_colors,
-        system_colors,
+        system_colors: SystemColorPalette::light(),
+        default_root_color,
         theme_vars,
         capability: CapabilityMatrix::CURRENT,
         registered_fonts,
         ..Environment::default()
     }
+}
+
+fn combine_pseudo_mask(
+    own_mask: PseudoElementMask,
+    ancestor_utils: &[SheetRef],
+) -> PseudoElementMask {
+    let mut mask = own_mask;
+    for sheet in ancestor_utils {
+        match sheet.sheet().try_compiled_ref() {
+            Ok(Some(compiled)) => mask = mask.union(compiled.descendant_pseudo_element_mask()),
+            Ok(None) => {}
+            Err(_) => return PseudoElementMask::ALL,
+        }
+    }
+    mask
 }
 
 fn merge_sheet_refs(a: &[SheetRef], b: &[SheetRef]) -> Vec<SheetRef> {

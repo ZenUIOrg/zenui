@@ -581,12 +581,11 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
             .status,
         zenui_style::cascade::CapabilityStatus::Unsupported { .. }
     ));
-    assert!(matches!(
+    assert!(
         ds.compile_checked("bg-[10px_var(--y)]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        zenui_style::cascade::CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+            .expect("bg-position passes CURRENT in S03")
+            .is_some()
+    );
 
     // 3. 主题命名空间 `--background-image-*` 与 `--aspect-*`。
     let mut themed = DesignSystem::with_theme_overrides(&[
@@ -859,6 +858,9 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
         "text-[LARGE]",
         "border-[THIN]",
         "border-[10PX]",
+        "decoration-[0]",
+        "ring-[0]",
+        "ring-offset-[0]",
     ] {
         assert!(
             matches!(
@@ -870,23 +872,7 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
             "`{invalid_color_fallback}` must be Unsupported in CURRENT"
         );
     }
-    for s03_deferred in [
-        "decoration-[0]",
-        "ring-[0]",
-        "ring-offset-[0]",
-        "border-t-[0]",
-    ] {
-        assert!(
-            matches!(
-                ds.compile_checked(s03_deferred, CapabilityMatrix::CURRENT)
-                    .unwrap_err()
-                    .status,
-                zenui_style::cascade::CapabilityStatus::Deferred { step: "S03", .. }
-            ),
-            "`{s03_deferred}` must be Deferred(S03) in CURRENT"
-        );
-    }
-    for valid_zero_width in ["border-[0]", "outline-[0]", "stroke-[0]"] {
+    for valid_zero_width in ["border-[0]", "outline-[0]", "stroke-[0]", "border-t-[0]"] {
         assert!(
             ds.compile_checked(valid_zero_width, CapabilityMatrix::CURRENT)
                 .unwrap()
@@ -1413,12 +1399,12 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
     };
     let mut ds = DesignSystem::new();
     let pv = |ds: &mut DesignSystem, s: &str| ds.parse_variant(s).unwrap().clone();
-    let (starting, sup_table, sup_flex, hover, before) = (
+    let (starting, sup_table, sup_flex, hover, marker) = (
         pv(&mut ds, "[@starting-style]"),
         pv(&mut ds, "supports-[display:table]"),
         pv(&mut ds, "supports-[display:flex]"),
         pv(&mut ds, "hover"),
-        pv(&mut ds, "before"),
+        pv(&mut ds, "marker"),
     );
     let bad_sup = Variant::Functional {
         root: "supports".into(),
@@ -1468,10 +1454,10 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
     let mut c = ds.compile_candidate("md:hover:p-4").unwrap();
     c.candidate.variants.swap(0, 1);
     assert!(c.check_capability(cur).is_ok());
-    c.candidate.variants.insert(0, before);
+    c.candidate.variants.insert(0, marker);
     assert!(c.check_capability(cur).is_err());
     let mut c = ds
-        .compile_candidate("supports-[display:table]:before:p-4")
+        .compile_candidate("supports-[display:table]:marker:p-4")
         .unwrap();
     c.candidate.variants.remove(0);
     assert!(c.check_capability(cur).is_err());

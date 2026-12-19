@@ -22,12 +22,39 @@ use super::resolve_apply_eval::{
     eval_lp, eval_lp_or_auto, eval_size,
 };
 use super::resolve_apply_text_fx::apply_typography_and_effects;
-use super::resolve_current_color::single_color_current_color_template;
+use super::resolve_current_color::{CurrentColorTemplate, compile_current_color_template};
+use super::resolve_current_color_compound::{
+    CompiledColorSlot, CompiledCompoundKind, CompiledCompoundTemplate,
+};
 use super::resolve_format::{format_grid_line_value, format_grid_tracks_value};
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
-    DeferredMathNode, FixedFactor, FixedPx, GapVal, LengthPercentage, MathLengthId,
+    ColorRgba, DeferredMathNode, FixedFactor, FixedPx, GapVal, LengthPercentage, MathLengthId,
 };
+
+/// 将单个 `<color>` 物理长手求值结果直接写入 [`ComputedStyle`]（供级联与预编译 `currentColor` 继承共用）。
+pub(crate) fn write_single_color_property(
+    prop: StandardProperty,
+    rgba: ColorRgba,
+    style: &mut ComputedStyle,
+) -> bool {
+    use StandardProperty as P;
+    match prop {
+        P::BackgroundColor => style.paint.background_color = rgba,
+        P::BorderTopColor => style.paint.border_color.top = rgba,
+        P::BorderRightColor => style.paint.border_color.right = rgba,
+        P::BorderBottomColor => style.paint.border_color.bottom = rgba,
+        P::BorderLeftColor => style.paint.border_color.left = rgba,
+        P::OutlineColor => style.paint.outline_color = rgba,
+        P::TextDecorationColor => style.text.text_decoration_color = rgba,
+        P::AccentColor => style.paint.accent_color = Some(rgba),
+        P::CaretColor => style.paint.caret_color = Some(rgba),
+        P::Fill => style.paint.fill = Some(rgba),
+        P::Stroke => style.paint.stroke = Some(rgba),
+        _ => return false,
+    }
+    true
+}
 
 /// 单条长手属性的应用结果（子分派内部使用）。
 pub(crate) struct AppliedOutcome {
@@ -44,7 +71,7 @@ pub(crate) struct AppliedLonghand {
     /// 该属性的规范计算值字符串（供 `ResolveTrace` 核对）。
     pub(crate) css_text: String,
     /// 若属性在非 `color` 槽位上依赖 `currentColor`，保留冻结长度/`light-dark()` 后的符号模板。
-    pub(crate) current_color_template: Option<String>,
+    pub(crate) current_color_template: Option<CurrentColorTemplate>,
 }
 
 /// 将已代换 `var()` 的标准长手值求值并写入 `style`；返回 `Ok(None)` 表示值对该属性语法非法（IACVT）。
@@ -60,7 +87,7 @@ pub(crate) fn apply_standard_longhand(
     env: &Environment,
 ) -> Result<Option<AppliedLonghand>, ResolveError> {
     use StandardProperty as P;
-    let mut current_color_template: Option<String> = None;
+    let mut current_color_template: Option<CurrentColorTemplate> = None;
     let out = match prop {
         // --- 布局与盒模型 ---
         P::Display => {
@@ -68,6 +95,8 @@ pub(crate) fn apply_standard_longhand(
                 return Ok(None);
             };
             style.layout.display = val;
+            style.display_webkit_box =
+                matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("-webkit-box"));
             AppliedOutcome {
                 color: None,
                 css_text: css_text.to_owned(),
@@ -709,7 +738,7 @@ pub(crate) fn apply_standard_longhand(
             let Some(c) = eval_css_color(value, color_ctx) else {
                 return Ok(None);
             };
-            current_color_template = single_color_current_color_template(value, color_ctx);
+            current_color_template = compile_current_color_template(value, color_ctx);
             style.paint.background_color = c.to_rgba8();
             AppliedOutcome {
                 color: Some(c),
@@ -720,7 +749,7 @@ pub(crate) fn apply_standard_longhand(
             let Some(c) = eval_css_color(value, color_ctx) else {
                 return Ok(None);
             };
-            current_color_template = single_color_current_color_template(value, color_ctx);
+            current_color_template = compile_current_color_template(value, color_ctx);
             let rgba = c.to_rgba8();
             match prop {
                 P::BorderTopColor => style.paint.border_color.top = rgba,
@@ -738,7 +767,7 @@ pub(crate) fn apply_standard_longhand(
             let Some(c) = eval_css_color(value, color_ctx) else {
                 return Ok(None);
             };
-            current_color_template = single_color_current_color_template(value, color_ctx);
+            current_color_template = compile_current_color_template(value, color_ctx);
             style.paint.outline_color = c.to_rgba8();
             AppliedOutcome {
                 color: Some(c),
@@ -749,7 +778,7 @@ pub(crate) fn apply_standard_longhand(
             let Some(c) = eval_css_color(value, color_ctx) else {
                 return Ok(None);
             };
-            current_color_template = single_color_current_color_template(value, color_ctx);
+            current_color_template = compile_current_color_template(value, color_ctx);
             style.text.text_decoration_color = c.to_rgba8();
             AppliedOutcome {
                 color: Some(c),
@@ -764,7 +793,7 @@ pub(crate) fn apply_standard_longhand(
                     css_text: "auto".to_owned(),
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
-                current_color_template = single_color_current_color_template(value, color_ctx);
+                current_color_template = compile_current_color_template(value, color_ctx);
                 style.paint.accent_color = Some(c.to_rgba8());
                 AppliedOutcome {
                     color: Some(c),
@@ -786,7 +815,7 @@ pub(crate) fn apply_standard_longhand(
                     ),
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
-                current_color_template = single_color_current_color_template(value, color_ctx);
+                current_color_template = compile_current_color_template(value, color_ctx);
                 style.paint.caret_color = Some(c.to_rgba8());
                 AppliedOutcome {
                     color: Some(c),
@@ -838,8 +867,14 @@ pub(crate) fn apply_standard_longhand(
                         css_text: format!("{url_txt} none"),
                     }
                 } else if let Some(c) = eval_css_color(fb, color_ctx) {
-                    if let Some(color_tmpl) = single_color_current_color_template(fb, color_ctx) {
-                        current_color_template = Some(format!("{url_txt} {color_tmpl}"));
+                    let (fallback, has_cc) = CompiledColorSlot::compile(fb, c, color_ctx);
+                    if has_cc {
+                        current_color_template = Some(CurrentColorTemplate::Compound(
+                            CompiledCompoundTemplate::new(CompiledCompoundKind::UrlPaintFallback {
+                                url_text: url_txt.clone().into_boxed_str(),
+                                fallback,
+                            }),
+                        ));
                     }
                     AppliedOutcome {
                         color: None,
@@ -849,7 +884,7 @@ pub(crate) fn apply_standard_longhand(
                     return Ok(None);
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
-                current_color_template = single_color_current_color_template(value, color_ctx);
+                current_color_template = compile_current_color_template(value, color_ctx);
                 if prop == P::Fill {
                     style.paint.fill = Some(c.to_rgba8());
                 } else {

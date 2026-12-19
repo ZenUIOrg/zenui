@@ -15,7 +15,8 @@ use zenui_css::parser::RuleCondition;
 use zenui_css::value::CssWideKeyword;
 
 use super::capability::{
-    CapabilityError, CapabilityMatrix, CapabilityStatus, selector_has_dynamic_condition,
+    CapabilityError, CapabilityMatrix, CapabilityStatus, RuleTargetContext,
+    check_target_property_constraints, keyframes_deferred_error, layer_unsupported_error,
 };
 use super::capability_motion::check_substituted_s01_animation;
 use super::capability_props::standard_property_status;
@@ -26,37 +27,6 @@ use super::property_syntax::check_registered_property_for_current;
 use super::sheet::{CompiledSheet, StyleLayers};
 use super::shorthand::serialize_css_value_raw;
 use super::value::Decl;
-
-fn layer_unsupported_error() -> CapabilityError {
-    CapabilityError::new(
-        "@layer",
-        CapabilityStatus::Unsupported {
-            reason: "`@layer` cascade layers require the full cascade profile",
-            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
-        },
-    )
-}
-
-fn keyframes_deferred_error(name: &str) -> CapabilityError {
-    CapabilityError::new(
-        format!("@keyframes {name}"),
-        CapabilityStatus::Deferred {
-            step: "S06",
-            reason: "custom `@keyframes` animations land in step S06",
-            suggestion: Some("use built-in `animate-spin` or `animate-pulse` in S01"),
-        },
-    )
-}
-
-fn dynamic_container_type_error(prop: StandardProperty) -> CapabilityError {
-    CapabilityError::new(
-        prop.css_name(),
-        CapabilityStatus::Unsupported {
-            reason: "`container-type` cannot be declared conditionally because container queries require a static containment graph",
-            suggestion: "declare `container-type` unconditionally on the element; only `container-name` or descendant styles may vary under conditions",
-        },
-    )
-}
 
 fn check_supports_syntax_and_active(
     conditions: &[Arc<RuleCondition>],
@@ -139,20 +109,13 @@ pub(super) fn check_compiled_sheet_for_current(
         if !rule.match_subject_directly {
             CapabilityMatrix::CURRENT.check_selector_list(&rule.selector)?;
         }
-        let has_dynamic = rule
-            .conditions
-            .iter()
-            .any(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
-            || (!rule.match_subject_directly && selector_has_dynamic_condition(&rule.selector));
+        let target_ctx = RuleTargetContext::from_rule(
+            &rule.conditions,
+            &rule.selector,
+            rule.match_subject_directly,
+        );
         for &decl in rule.decls.iter() {
-            if has_dynamic
-                && let PropertyId::Standard(
-                    std_prop @ (StandardProperty::ContainerType | StandardProperty::Container),
-                ) = decl.property
-            {
-                return Err(dynamic_container_type_error(std_prop));
-            }
-            check_compiled_decl_for_current(decl, false)?;
+            check_compiled_decl_for_current(decl, false, target_ctx)?;
         }
     }
     Ok(())
@@ -181,6 +144,7 @@ pub(super) fn allows_inline_decl_in_full_cascade(decl: Decl) -> bool {
 pub(super) fn check_compiled_decl_for_current(
     decl: Decl,
     from_legacy_inline: bool,
+    target_ctx: RuleTargetContext,
 ) -> Result<(), CapabilityError> {
     match decl.property {
         PropertyId::Custom(id) => {
@@ -204,6 +168,7 @@ pub(super) fn check_compiled_decl_for_current(
             if !status.is_supported() {
                 return Err(CapabilityError::new(std_prop.css_name(), status));
             }
+            check_target_property_constraints(std_prop, target_ctx)?;
             let css_val = decl.value.to_css_value();
             let raw = decl
                 .value

@@ -143,7 +143,7 @@ impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
     /// 未声明同级绘制顺序，文本使用 16 点、400 字重、1.5 倍行高与方向
     /// 相关起始对齐。
-    pub(super) const fn initial() -> Self {
+    pub(crate) const fn initial() -> Self {
         Self {
             background: None,
             text_color: None,
@@ -268,11 +268,6 @@ impl ResolvedStyle {
         self.radius_blend
     }
 
-    /// 是否使用需按边框盒宽高求值的动态圆角（百分比、`calc()`、`Math` 或混合过渡）。
-    pub(crate) const fn has_dynamic_radius(self) -> bool {
-        self.radius_lp.is_some() || self.radius_blend.is_some()
-    }
-
     /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）。
     pub(crate) const fn loop_period_ms(self) -> Option<u32> {
         self.loop_period_ms
@@ -342,8 +337,11 @@ impl ResolvedStyle {
             let r = self.radius.max(0.0);
             (r, r)
         };
-        let scale_x = if rx > 0.0 { width / (2.0 * rx) } else { 1.0 };
-        let scale_y = if ry > 0.0 { height / (2.0 * ry) } else { 1.0 };
+        if rx <= 0.0 || ry <= 0.0 || !rx.is_finite() || !ry.is_finite() {
+            return (0.0, 0.0);
+        }
+        let scale_x = width / (2.0 * rx);
+        let scale_y = height / (2.0 * ry);
         let f = 1.0_f32.min(scale_x).min(scale_y);
         (rx * f, ry * f)
     }
