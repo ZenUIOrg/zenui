@@ -402,6 +402,13 @@ impl RetainedLayout {
             {
                 invalidate(&self.tree, self.root, parent, invalidated);
             }
+            if self
+                .tree
+                .set_establishes_fixed_cb(tnode, fresh.resolved.has_declared_transform())
+                .map_err(layout_error)?
+            {
+                invalidate(&self.tree, self.root, tnode, invalidated);
+            }
             if let Some(desired) = fresh.display_text {
                 let current = self.tree.get_node_context(tnode);
                 let equal = current.is_some_and(|context| {
@@ -593,6 +600,13 @@ impl RetainedLayout {
             && let Some(parent) = self.tree.parent(node)
         {
             invalidate(&self.tree, self.root, parent, invalidated);
+        }
+        if self
+            .tree
+            .set_establishes_fixed_cb(node, fresh.resolved.has_declared_transform())
+            .map_err(layout_error)?
+        {
+            invalidate(&self.tree, self.root, node, invalidated);
         }
         if let Some(desired) = fresh.display_text {
             let current = self.tree.get_node_context(node);

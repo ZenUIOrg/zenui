@@ -988,6 +988,13 @@ impl RetainedLayout {
             {
                 invalidate(&self.tree, self.root, parent, invalidated);
             }
+            if self
+                .tree
+                .set_establishes_fixed_cb(tnode, resolved.has_declared_transform())
+                .map_err(layout_error)?
+            {
+                invalidate(&self.tree, self.root, tnode, invalidated);
+            }
             let current = self.tree.get_node_context(tnode);
             let context_changed = match (&current, &desired_text) {
                 (Some(current), Some(desired)) => {
@@ -1206,6 +1213,11 @@ impl RetainedLayout {
                         if layout.order != 0 {
                             self.tree
                                 .set_order(made, layout.order)
+                                .map_err(layout_error)?;
+                        }
+                        if layout.resolved.has_declared_transform() {
+                            self.tree
+                                .set_establishes_fixed_cb(made, true)
                                 .map_err(layout_error)?;
                         }
                         let text = layout.display_text;

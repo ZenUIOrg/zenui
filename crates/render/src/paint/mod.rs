@@ -6,6 +6,7 @@
 //! 多层/内阴影及背景渐变原语分别位于 [`shape`]、[`border`]、[`shadow`] 与 [`gradient`]。
 
 mod border;
+mod clip_stack;
 mod gradient;
 mod gradient_avg;
 mod gradient_bands;
@@ -48,7 +49,7 @@ pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
-use self::shape::{CornerRadii, build_rounded_rect_path};
+pub(crate) use self::shape::{CornerRadii, build_rounded_rect_path};
 use self::text_effects::{
     TextShadowMask, build_cutout_path, build_union_path, paint_text_decorations_and_selection,
     paint_text_shadows,

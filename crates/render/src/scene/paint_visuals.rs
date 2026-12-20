@@ -9,10 +9,10 @@ use std::sync::Arc;
 use taffy::prelude::{Layout as TaffyLayout, LengthPercentage as TaffyLP, Style};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
-    BoxShadowLayer, ColorRgba, CompiledCurrentColorExpr, ComputedStyle, FixedPercent, FixedPx,
-    ImageRenderingVal, LengthPercentage, LengthPercentageOrAuto, ResolveOutput, StandardProperty,
-    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
-    TransformBoxVal,
+    BoxShadowLayer, ClipPathVal, ColorRgba, CompiledCurrentColorExpr, ComputedStyle, FixedPercent,
+    FixedPx, ImageRenderingVal, LengthPercentage, LengthPercentageOrAuto, ResolveOutput,
+    StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal,
+    TextShadowLayer, TransformBoxVal,
 };
 use zenui_style::{BorderStyle, Color, Property, TextDecoration};
 
@@ -232,6 +232,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) transform_origin: Option<(LengthPercentage, LengthPercentage)>,
     /// 变换参考盒（默认 `ViewBox`，对常规盒等同 `BorderBox`）。
     pub(crate) transform_box: TransformBoxVal,
+    /// 类型化 `clip-path`（非 `none` 时创建层叠上下文与裁剪组）。
+    pub(crate) clip_path: Option<Arc<ClipPathVal>>,
     /// `::placeholder` 伪元素在 `<text-input>` 占位态下的文本绘制覆写。
     pub(crate) placeholder_visual: Option<super::pseudo::PlaceholderVisual>,
     /// `::selection` 伪元素在文本选区上的绘制覆写（背景色、前景色、文本阴影与装饰线）。
@@ -267,6 +269,7 @@ impl Default for PaintVisuals {
             image_rendering: ImageRenderingVal::Auto,
             transform_origin: None,
             transform_box: TransformBoxVal::ViewBox,
+            clip_path: None,
             placeholder_visual: None,
             selection_visual: None,
         }
@@ -305,6 +308,7 @@ impl PaintVisuals {
                 self.transform_box,
                 TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
             )
+            && self.clip_path.is_none()
             && self.placeholder_visual.is_none()
             && self.selection_visual.is_none()
     }
@@ -773,6 +777,9 @@ pub(super) fn overlay_remaining_paint_visuals(
             )
         {
             vis.transform_box = fx.transform_box;
+        }
+        if should_apply(out, P::ClipPath, legacy_winners, &[]) {
+            vis.clip_path = fx.clip_path_val.clone();
         }
     }
 }

@@ -730,6 +730,10 @@ pub(super) fn create_pseudo_taffy_node(
     if spec.order != 0 {
         tree.set_order(box_node, spec.order).map_err(layout_error)?;
     }
+    if spec.resolved.has_declared_transform() {
+        tree.set_establishes_fixed_cb(box_node, true)
+            .map_err(layout_error)?;
+    }
     meta.insert(
         box_node,
         NodeMeta {
@@ -918,6 +922,13 @@ impl RetainedLayout {
                         .map_err(layout_error)?
                 {
                     invalidate(&self.tree, self.root, owner_node, invalidated);
+                }
+                if self
+                    .tree
+                    .set_establishes_fixed_cb(box_node, spec.resolved.has_declared_transform())
+                    .map_err(layout_error)?
+                {
+                    invalidate(&self.tree, self.root, box_node, invalidated);
                 }
                 // 同步内部文本叶节点
                 let next_text_node = match (entry.text_node, spec.text.is_empty()) {

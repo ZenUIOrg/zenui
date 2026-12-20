@@ -228,16 +228,103 @@ impl PaintMatrix {
         }
     }
 
-    fn map_point(self, point: Point) -> Point {
+    /// 从与 `kurbo::Affine` 相同顺序的 6 分量构造仿射矩阵。
+    #[allow(dead_code)]
+    pub(crate) const fn from_components(c: [f32; 6]) -> Self {
+        Self {
+            a: c[0],
+            b: c[1],
+            c: c[2],
+            d: c[3],
+            tx: c[4],
+            ty: c[5],
+        }
+    }
+
+    /// 映射单个 2D 点。
+    pub(crate) fn map_point(self, point: Point) -> Point {
         Point::new(
             self.a * point.x + self.c * point.y + self.tx,
             self.b * point.x + self.d * point.y + self.ty,
         )
     }
 
+    /// 2D 仿射求逆（以 `f64` 求行列式；奇异矩阵或非有限结果返回 `None`）。
+    pub(crate) fn inverse(self) -> Option<Self> {
+        let a = f64::from(self.a);
+        let b = f64::from(self.b);
+        let c = f64::from(self.c);
+        let d = f64::from(self.d);
+        let tx = f64::from(self.tx);
+        let ty = f64::from(self.ty);
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let ia = (d * inv_det) as f32;
+        let ib = (-b * inv_det) as f32;
+        let ic = (-c * inv_det) as f32;
+        let id = (a * inv_det) as f32;
+        let itx = ((c * ty - d * tx) * inv_det) as f32;
+        let ity = ((b * tx - a * ty) * inv_det) as f32;
+        let inv = Self {
+            a: ia,
+            b: ib,
+            c: ic,
+            d: id,
+            tx: itx,
+            ty: ity,
+        };
+        is_finite_matrix(inv).then_some(inv)
+    }
+
     /// 与 kurbo 的 `Affine::new` 相同的分量顺序；绘制按窗口 scale 缩放一次。
     pub(crate) const fn components(self) -> [f32; 6] {
         [self.a, self.b, self.c, self.d, self.tx, self.ty]
+    }
+
+    /// 转为 `kurbo::Affine`（逻辑坐标系）。
+    pub(crate) fn to_kurbo(self) -> vello_gpu::kurbo::Affine {
+        vello_gpu::kurbo::Affine::new([
+            f64::from(self.a),
+            f64::from(self.b),
+            f64::from(self.c),
+            f64::from(self.d),
+            f64::from(self.tx),
+            f64::from(self.ty),
+        ])
+    }
+
+    /// 所有 6 个分量均为有限实数。
+    #[allow(dead_code)]
+    pub(crate) fn is_finite(self) -> bool {
+        is_finite_matrix(self)
+    }
+
+    /// 是否不含旋转与错切（仅平移/缩放/轴对齐镜像）。
+    #[allow(dead_code)]
+    pub(crate) fn is_axis_aligned(self) -> bool {
+        self.b == 0.0 && self.c == 0.0
+    }
+
+    /// 是否为纯平移（无缩放/旋转/错切）。
+    #[allow(dead_code)]
+    pub(crate) fn is_pure_translation(self) -> bool {
+        self.a == 1.0 && self.b == 0.0 && self.c == 0.0 && self.d == 1.0
+    }
+
+    /// 旋转、错切、非单位缩放或亚像素平移所需的世界空间抗锯齿保守外扩（逻辑像素）。
+    ///
+    /// 整数平移与恒等变换返回 `0.0`，保持轴对齐矩形 damage 紧凑；任意旋转/错切/缩放/亚像素
+    /// 变换返回 `1.0`（在 100%–200%+ DPI 下恒覆盖至少 1 物理像素的抗锯齿采样边缘）。
+    #[allow(dead_code)]
+    pub(crate) fn world_aa_margin(self) -> f32 {
+        if self.is_pure_translation() && self.tx.fract() == 0.0 && self.ty.fract() == 0.0 {
+            0.0
+        } else {
+            1.0
+        }
     }
 
     /// 是否是恒等变换；编码可以跳过设置变换。

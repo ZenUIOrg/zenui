@@ -20,6 +20,7 @@ mod cascade_bridge_conv;
 mod cascade_invalidation;
 mod cascade_legacy_project;
 mod cascade_tree;
+mod clip_path;
 mod conditions;
 mod damage;
 mod defaults;
@@ -34,6 +35,7 @@ mod overlay;
 mod paint_record;
 mod paint_visuals;
 mod placement;
+mod property_tree;
 mod pseudo;
 mod retained;
 mod scroll;
@@ -58,6 +60,11 @@ pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Vis
 pub(crate) use paint_record::{PaintElement, PaintEntry};
 pub(crate) use paint_visuals::{DynamicColorOverride, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
+#[allow(unused_imports)]
+pub(crate) use property_tree::{
+    ClipId, ClipNode, ClipShape, ClipTree, EffectId, EffectNode, EffectTree, PropertyTrees,
+    TransformId, TransformNode, TransformTree,
+};
 pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
