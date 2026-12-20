@@ -535,6 +535,7 @@ fn s06_keyframes_multi_stop_vars_pseudo_easing_play_state_and_tailwind_builtins(
     let kf_id = snap0.find_label("KfBox").unwrap().id();
     let step_id = snap0.find_label("KfStep").unwrap().id();
     let pseudo_id = snap0.find_label("KfPseudo").unwrap().id();
+    let spin_id = snap0.find_label("TwSpin").unwrap().id();
     let ping_id = snap0.find_label("TwPing").unwrap().id();
     let pulse_id = snap0.find_label("TwPulse").unwrap().id();
     let bounce_id = snap0.find_label("TwBounce").unwrap().id();
@@ -544,13 +545,18 @@ fn s06_keyframes_multi_stop_vars_pseudo_easing_play_state_and_tailwind_builtins(
     assert_eq!(s0.node(step_id).unwrap().rect().width, 20.0);
 
     // t=100ms（50%）：var(--peak)=0.6，translateX=40px；steps(4, end) 在 0.5 跳至第 2 阶（20 + 80*0.5 = 60px）；
-    // ::after 伪元素 opacity = 0.5；Tailwind animate-pulse / animate-ping / animate-bounce 全部运动中。
+    // ::after 伪元素 opacity = 0.5；Tailwind animate-spin 实际旋转偏离单位矩阵。
     cache.advance(Duration::from_millis(100));
     let s100 =
         Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s100");
     assert!((s100.node(kf_id).unwrap().resolved_style().opacity() - 0.6).abs() < 0.02);
     assert!((s100.node(kf_id).unwrap().visual_bounds().x - 40.0).abs() < 1.0);
     assert!((s100.node(step_id).unwrap().rect().width - 60.0).abs() < 0.5);
+    let spin_m = s100.node(spin_id).unwrap().world_transform_components();
+    assert!(
+        spin_m[1].abs() > 0.2 && spin_m[2].abs() > 0.2,
+        "animate-spin must rotate transform at t=100ms (36deg), got matrix {spin_m:?}"
+    );
     let after_el = s100
         .pseudo_elements()
         .iter()
@@ -1013,4 +1019,656 @@ fn s06_reduced_motion_high_contrast_and_deterministic_clock_reproducibility() {
             b.node(finite_id).unwrap().resolved_style()
         );
     }
+}
+
+#[test]
+fn s06_display_none_subtree_stops_restarts_and_preserves_starting_style() {
+    #[component]
+    fn DisplayNoneApp() -> MountResult<MountPlan> {
+        let ancestor_shown = signal(false);
+        let box_hidden = signal(false);
+        css! {
+            .ancestor-box {
+                display: none;
+                width: 200px;
+                height: 100px;
+            }
+            .ancestor-box[data-shown="true"] {
+                display: flex;
+            }
+            .plain-box {
+                display: flex;
+                width: 40px;
+                height: 40px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .plain-box[data-hidden="true"] {
+                display: none;
+                opacity: 0;
+            }
+        }
+        view! {
+            <view style="width: 300px; height: 200px">
+                <button aria:label="ShowAncestor" on:click={move || ancestor_shown.set(!ancestor_shown.get())}>"A"</button>
+                <button aria:label="HideBox" on:click={move || box_hidden.set(!box_hidden.get())}>"B"</button>
+                <view aria:label="SelfHiddenSpin" style="display: none" class="w-8 h-8 animate-spin" />
+                <view aria:label="HiddenAncestor" class="ancestor-box" data:shown={move || ancestor_shown.get().to_string()}>
+                    <view aria:label="ChildSpin" class="w-8 h-8 animate-spin" />
+                    <view aria:label="ChildStart" class="w-8 h-8 opacity-100 starting:opacity-0 transition-opacity duration-200 ease-linear" />
+                </view>
+                <view aria:label="PlainBox" class="plain-box" data:hidden={move || box_hidden.get().to_string()} />
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <DisplayNoneApp /> })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    // 1. 初始帧：`SelfHiddenSpin` 与 `HiddenAncestor` 及其后代 `ChildSpin`/`ChildStart` 均隐藏，
+    //    `is_animating()` 必须为 false，且不得提前消费 `ChildStart` 的 `@starting-style`。
+    let snap0 = runtime.presentation().expect("snap0");
+    let child_start_id = snap0.find_label("ChildStart").unwrap().id();
+    let child_spin_id = snap0.find_label("ChildSpin").unwrap().id();
+    let plain_id = snap0.find_label("PlainBox").unwrap().id();
+    let s0 = Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s0");
+    assert!(
+        !s0.is_animating(),
+        "display: none elements and subtrees must not keep animating"
+    );
+
+    // 2. PlainBox 切到 `display: none; opacity: 0`（无 `allow-discrete`）：立刻取消过渡，不空转调度帧；
+    //    再切回 `display: flex; opacity: 1`（无 `@starting-style`）：直接稳态 1.0，不伪造从隐藏态出发的过渡。
+    runtime.click_label("HideBox").expect("hide");
+    let snap_hide = runtime.presentation().expect("snap_hide");
+    let s_hide =
+        Scene::build_cached(&snap_hide, vp(300.0, 200.0), &env, &paths, &mut cache).expect("hide");
+    assert!(
+        !s_hide.is_animating(),
+        "display: none without allow-discrete must cancel opacity transition immediately"
+    );
+    runtime.click_label("HideBox").expect("unhide");
+    let snap_unhide = runtime.presentation().expect("snap_unhide");
+    let s_unhide = Scene::build_cached(&snap_unhide, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("unhide");
+    assert!(
+        !s_unhide.is_animating(),
+        "returning from display: none without @starting-style must not start a spurious transition"
+    );
+    assert!((s_unhide.node(plain_id).unwrap().resolved_style().opacity() - 1.0).abs() < 1e-3);
+
+    // 3. 展开 `HiddenAncestor`：`ChildStart` 首次获得盒时原子触发 `@starting-style` (opacity ~0 -> 1)，
+    //    `ChildSpin` 重新开始旋转；再次隐藏祖先时立即停止所有后代动画。
+    runtime.click_label("ShowAncestor").expect("show ancestor");
+    let snap_show = runtime.presentation().expect("snap_show");
+    let s_show0 =
+        Scene::build_cached(&snap_show, vp(300.0, 200.0), &env, &paths, &mut cache).expect("show0");
+    assert!(s_show0.is_animating());
+    assert!(
+        s_show0
+            .node(child_start_id)
+            .unwrap()
+            .resolved_style()
+            .opacity()
+            < 0.05,
+        "ChildStart must still trigger @starting-style when hidden ancestor becomes visible"
+    );
+    cache.advance(Duration::from_millis(100));
+    let s_show100 = Scene::build_cached(&snap_show, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("show100");
+    assert!(
+        (s_show100
+            .node(child_start_id)
+            .unwrap()
+            .resolved_style()
+            .opacity()
+            - 0.5)
+            .abs()
+            < 0.08
+    );
+    let spin_m = s_show100
+        .node(child_spin_id)
+        .unwrap()
+        .world_transform_components();
+    assert!(spin_m[1].abs() > 0.2, "ChildSpin must run once visible");
+
+    runtime
+        .click_label("ShowAncestor")
+        .expect("rehide ancestor");
+    let snap_rehide = runtime.presentation().expect("snap_rehide");
+    let s_rehide = Scene::build_cached(&snap_rehide, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("rehide");
+    assert!(
+        !s_rehide.is_animating(),
+        "re-hiding ancestor must cancel descendant animate-spin immediately"
+    );
+}
+
+#[test]
+fn s06_paint_visuals_reset_duration_zero_delay_reversal_and_keyframe_precedence() {
+    #[component]
+    fn EdgeApp() -> MountResult<MountPlan> {
+        let phase = signal(0u32);
+        let delay_on = signal(false);
+        css! {
+            @keyframes spin {
+                from { opacity: 0.2; }
+                to { opacity: 0.8; }
+            }
+            @keyframes media-kf {
+                from { opacity: 0.2; }
+                to { opacity: 0.2; }
+            }
+            @media (min-width: 500px) {
+                @keyframes media-kf {
+                    from { opacity: 0.9; }
+                    to { opacity: 0.9; }
+                }
+            }
+            .reset-box {
+                width: 60px;
+                height: 60px;
+                background-color: rgb(30, 80, 200);
+                border-radius: 16px;
+                box-shadow: 0px 8px 16px rgb(0, 0, 0);
+                filter: blur(4px);
+                transition: border-radius 200ms linear, box-shadow 200ms linear, filter 200ms linear;
+                @starting-style {
+                    border-radius: 0px;
+                    box-shadow: none;
+                    filter: none;
+                }
+            }
+            .dur-box {
+                width: 40px;
+                height: 40px;
+                opacity: 0.2;
+                transition: opacity 200ms linear;
+            }
+            .dur-box[data-phase="1"] {
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .dur-box[data-phase="2"] {
+                opacity: 1;
+                transition: opacity 0ms linear;
+            }
+            .dur-box[data-phase="3"] {
+                opacity: 1;
+                transition-property: none;
+            }
+            .delay-box {
+                width: 40px;
+                height: 40px;
+                opacity: 0.2;
+                transition: opacity 200ms linear 500ms;
+            }
+            .delay-box[data-on="true"] {
+                opacity: 1;
+            }
+            .media-box {
+                width: 40px;
+                height: 40px;
+                animation: media-kf 400ms linear infinite;
+            }
+        }
+        view! {
+            <view style="width: 300px; height: 200px">
+                <button aria:label="NextPhase" on:click={move || phase.set(phase.get() + 1)}>"P"</button>
+                <button aria:label="ToggleDelay" on:click={move || delay_on.set(!delay_on.get())}>"D"</button>
+                <view aria:label="ResetBox" class="reset-box" />
+                <view aria:label="DurBox" class="dur-box" data:phase={move || phase.get().to_string()} />
+                <view aria:label="DelayBox" class="delay-box" data:on={move || delay_on.get().to_string()} />
+                <view aria:label="CustomSpin" class="w-10 h-10 animate-spin" />
+                <view aria:label="MediaBox" class="media-box" />
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime.mount(|| view! { <EdgeApp /> }).expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let snap0 = runtime.presentation().expect("snap0");
+    let reset_id = snap0.find_label("ResetBox").unwrap().id();
+    let dur_id = snap0.find_label("DurBox").unwrap().id();
+    let delay_id = snap0.find_label("DelayBox").unwrap().id();
+    let custom_spin_id = snap0.find_label("CustomSpin").unwrap().id();
+    let media_id = snap0.find_label("MediaBox").unwrap().id();
+
+    // 1. `@starting-style` 将阴影/圆角/滤镜归零，首帧不得泄露目标态 `PaintVisuals`（仅允许 ±1px 抗锯齿边界，不得被阴影/滤镜撑大，圆角=0）。
+    let s0 = Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s0");
+    let reset_el0 = s0.node(reset_id).unwrap();
+    assert_eq!(reset_el0.resolved_style().radius(), 0.0);
+    assert!(
+        (reset_el0.paint_bounds().width - reset_el0.rect().width).abs() <= 2.5
+            && (reset_el0.paint_bounds().height - reset_el0.rect().height).abs() <= 2.5,
+        "starting-style `box-shadow: none; filter: none` must not leak target paint_bounds at t=0: rect={:?}, paint_bounds={:?}",
+        reset_el0.rect(),
+        reset_el0.paint_bounds()
+    );
+
+    // 2. 组件显式 `@keyframes spin`（opacity 0.2->0.8）必须高于 Tailwind 内置旋转定义！
+    assert!(
+        (s0.node(custom_spin_id).unwrap().resolved_style().opacity() - 0.2).abs() < 0.05,
+        "component @keyframes spin must override Tailwind built-in spin"
+    );
+
+    // 3. `@media (min-width: 500px)` 切换 `@keyframes media-kf`：300px 时 0.2，拓宽到 600px 时立即切到 0.9（无缓存失真）。
+    assert!((s0.node(media_id).unwrap().resolved_style().opacity() - 0.2).abs() < 0.03);
+    let s_wide =
+        Scene::build_cached(&snap0, vp(600.0, 200.0), &env, &paths, &mut cache).expect("wide");
+    assert!(
+        (s_wide.node(media_id).unwrap().resolved_style().opacity() - 0.9).abs() < 0.03,
+        "viewport @media swap must invalidate compiled keyframe cache immediately"
+    );
+
+    // 4. 运行中仅把 `transition-duration` 改为 `0ms` 不取消运行中的过渡；改 `transition-property: none` 才取消！
+    cache.advance(Duration::from_millis(250));
+    let s_settled =
+        Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("settle");
+    let reset_el_end = s_settled.node(reset_id).unwrap();
+    assert!(
+        reset_el_end.paint_bounds().width >= reset_el_end.rect().width + 20.0,
+        "settled target box-shadow + filter blur must expand paint_bounds: rect={:?}, paint_bounds={:?}",
+        reset_el_end.rect(),
+        reset_el_end.paint_bounds()
+    );
+    runtime.click_label("NextPhase").expect("phase 1");
+    let snap_p1 = runtime.presentation().expect("p1");
+    let _ = Scene::build_cached(&snap_p1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("p1s");
+    cache.advance(Duration::from_millis(100));
+    // Phase 2: opacity 目标仍为 1，仅将 transition-duration 改为 0ms -> 原过渡须保持在 ~0.6 继续推进。
+    runtime.click_label("NextPhase").expect("phase 2");
+    let snap_p2 = runtime.presentation().expect("p2");
+    let s_p2 =
+        Scene::build_cached(&snap_p2, vp(300.0, 200.0), &env, &paths, &mut cache).expect("p2s");
+    let op_p2 = s_p2.node(dur_id).unwrap().resolved_style().opacity();
+    assert!(
+        (op_p2 - 0.6).abs() < 0.08,
+        "changing transition-duration to 0ms must preserve running same-target transition, got {op_p2}"
+    );
+    // Phase 3: `transition-property: none` -> 立即取消并直达 1.0。
+    runtime.click_label("NextPhase").expect("phase 3");
+    let snap_p3 = runtime.presentation().expect("p3");
+    let s_p3 =
+        Scene::build_cached(&snap_p3, vp(300.0, 200.0), &env, &paths, &mut cache).expect("p3s");
+    assert!(
+        (s_p3.node(dur_id).unwrap().resolved_style().opacity() - 1.0).abs() < 1e-3,
+        "transition-property: none must cancel running transition"
+    );
+
+    // 5. 正 `transition-delay`（500ms）期间反向退回原值：立即取消，不制造 `A -> A` 幽灵轨道。
+    runtime.click_label("ToggleDelay").expect("delay on");
+    let snap_d1 = runtime.presentation().expect("d1");
+    let _ = Scene::build_cached(&snap_d1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("d1s");
+    cache.advance(Duration::from_millis(100));
+    runtime.click_label("ToggleDelay").expect("delay off");
+    let snap_d0 = runtime.presentation().expect("d0");
+    let s_d0 =
+        Scene::build_cached(&snap_d0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("d0s");
+    assert!((s_d0.node(delay_id).unwrap().resolved_style().opacity() - 0.2).abs() < 1e-3);
+    // 再推进 300ms（仍在原 500ms delay 内）：DelayBox 保持稳态 0.2，无反弹变化。
+    cache.advance(Duration::from_millis(300));
+    let s_d0_later =
+        Scene::build_cached(&snap_d0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("d0l");
+    assert!(
+        (s_d0_later
+            .node(delay_id)
+            .unwrap()
+            .resolved_style()
+            .opacity()
+            - 0.2)
+            .abs()
+            < 1e-3
+    );
+}
+
+#[test]
+fn s06_presence_nested_ghosts_inheritance_single_sided_overlay_reentry_and_entering_transition() {
+    #[component]
+    fn PresenceEdgeApp() -> MountResult<MountPlan> {
+        let nested_open = signal(true);
+        let enter_only_open = signal(true);
+        let exit_only_open = signal(true);
+        let reentry_open = signal(true);
+        let entering_only_open = signal(true);
+        css! {
+            .parent-theme {
+                color: rgb(12, 180, 90);
+                font-size: 20px;
+            }
+            .outer-exit {
+                width: 120px;
+                height: 60px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .outer-exit[data-ending-style] {
+                opacity: 0;
+            }
+            .inner-exit {
+                width: 60px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 150ms linear;
+            }
+            .inner-exit[data-ending-style] {
+                opacity: 0;
+            }
+            .enter-only {
+                width: 80px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .enter-only[data-starting-style] {
+                opacity: 0;
+            }
+            .exit-only {
+                width: 80px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .exit-only[data-ending-style] {
+                opacity: 0;
+            }
+            .reentry-ov {
+                width: 80px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .reentry-ov[data-starting-style],
+            .reentry-ov[data-ending-style] {
+                opacity: 0;
+            }
+            .entering-trans {
+                width: 80px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .entering-trans[data-entering] {
+                opacity: 0;
+            }
+        }
+        view! {
+            <view style="width: 300px; height: 300px" class="parent-theme">
+                <button aria:label="CloseNested" on:click={move || nested_open.set(false)}>"N"</button>
+                <button aria:label="CloseSingle" on:click={move || {
+                    enter_only_open.set(false);
+                    exit_only_open.set(false);
+                }}>"S"</button>
+                <button aria:label="ToggleReentry" on:click={move || reentry_open.set(!reentry_open.get())}>"R"</button>
+                <Show when={move || nested_open.get()}>
+                    <view aria:label="OuterExit" class="outer-exit">
+                        <view aria:label="InnerExit" class="inner-exit">
+                            <text>"GhostText"</text>
+                        </view>
+                    </view>
+                </Show>
+                <overlay aria:label="EnterOnlyOv" open={enter_only_open} class="enter-only" />
+                <overlay aria:label="ExitOnlyOv" open={exit_only_open} class="exit-only" />
+                <overlay aria:label="ReentryOv" open={reentry_open} class="reentry-ov" />
+                <Show when={move || entering_only_open.get()}>
+                    <view aria:label="EnteringTrans" class="entering-trans" />
+                </Show>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <PresenceEdgeApp /> })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let snap0 = runtime.presentation().expect("snap0");
+    let outer_id = snap0.find_label("OuterExit").unwrap().id();
+    let inner_id = snap0.find_label("InnerExit").unwrap().id();
+    let enter_only_id = snap0.find_label("EnterOnlyOv").unwrap().id();
+    let exit_only_id = snap0.find_label("ExitOnlyOv").unwrap().id();
+    let reentry_id = snap0.find_label("ReentryOv").unwrap().id();
+    let entering_trans_id = snap0.find_label("EnteringTrans").unwrap().id();
+
+    // 1. 首帧：
+    //    - 仅退场单侧 `ExitOnlyOv` 立刻报告 `entered_overlay_roots`；
+    //    - 纯过渡 `[data-entering] { opacity: 0 }` 在 t=0 从 0 开始过渡。
+    let s0 = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s0");
+    assert!(
+        s0.entered_overlay_roots().contains(&exit_only_id),
+        "exit-only Presence overlay must report enterfinished on open"
+    );
+    assert!(
+        s0.node(entering_trans_id)
+            .unwrap()
+            .resolved_style()
+            .opacity()
+            < 0.05,
+        "transition-only `[data-entering]` must start at opacity 0 on mount frame"
+    );
+
+    // t=200ms：入场全部完成，`EnterOnlyOv`/`ReentryOv`/`EnteringTrans` 报告 `entered`。
+    cache.advance(Duration::from_millis(200));
+    let s_entered =
+        Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("entered");
+    assert!(s_entered.entered_overlay_roots().contains(&enter_only_id));
+    assert!(s_entered.entered_overlay_roots().contains(&reentry_id));
+    assert!(
+        s_entered
+            .entered_overlay_roots()
+            .contains(&entering_trans_id)
+    );
+    assert!(
+        (s_entered
+            .node(entering_trans_id)
+            .unwrap()
+            .resolved_style()
+            .opacity()
+            - 1.0)
+            .abs()
+            < 1e-3
+    );
+
+    // 2. 嵌套 Presence 卸载：只创建一个合并幽灵（OuterExit），绝不为 InnerExit 创建重复子幽灵，
+    //    且主场景与 UIA 中均不可见（inert）。
+    runtime.click_label("CloseNested").expect("close nested");
+    let snap_n = runtime.presentation().expect("snap_n");
+    let s_n0 =
+        Scene::build_cached(&snap_n, vp(300.0, 300.0), &env, &paths, &mut cache).expect("n0");
+    assert!(s_n0.exiting_overlay_roots().contains(&outer_id));
+    assert!(
+        !s_n0.exiting_overlay_roots().contains(&inner_id),
+        "nested exiting descendant must merge into outer ghost instead of spawning duplicate ghost"
+    );
+    assert!(s_n0.node(outer_id).is_none());
+    assert!(s_n0.node(inner_id).is_none());
+
+    // 3. 单侧入场 `EnterOnlyOv` 关闭时立刻报告 `exited`；单侧退场 `ExitOnlyOv` 跑完 200ms 后报告 `exited`。
+    runtime.click_label("CloseSingle").expect("close single");
+    let snap_s = runtime.presentation().expect("snap_s");
+    let s_s0 =
+        Scene::build_cached(&snap_s, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s0");
+    assert!(
+        s_s0.exited_overlay_roots().contains(&enter_only_id),
+        "enter-only Presence overlay must report exitfinished on close"
+    );
+    assert!(s_s0.exiting_overlay_roots().contains(&exit_only_id));
+    cache.advance(Duration::from_millis(220));
+    let s_s_done =
+        Scene::build_cached(&snap_s, vp(300.0, 300.0), &env, &paths, &mut cache).expect("sdone");
+    assert!(s_s_done.exited_overlay_roots().contains(&exit_only_id));
+    assert!(s_s_done.exited_overlay_roots().contains(&outer_id));
+
+    // 4. 退出中途重开 `ReentryOv`：从 ~0.5 平滑反转回 1.0（不闪回 `@starting-style` 0.0），反转完成后交付 `entered`！
+    runtime.click_label("ToggleReentry").expect("close reentry");
+    let snap_r_off = runtime.presentation().expect("r_off");
+    let _ = Scene::build_cached(&snap_r_off, vp(300.0, 300.0), &env, &paths, &mut cache)
+        .expect("r_off_0");
+    cache.advance(Duration::from_millis(100));
+    let _ = Scene::build_cached(&snap_r_off, vp(300.0, 300.0), &env, &paths, &mut cache)
+        .expect("r_off_100");
+    runtime
+        .click_label("ToggleReentry")
+        .expect("reopen reentry");
+    let snap_r_on = runtime.presentation().expect("r_on");
+    let s_reopen = Scene::build_cached(&snap_r_on, vp(300.0, 300.0), &env, &paths, &mut cache)
+        .expect("reopen");
+    let op_reopen = s_reopen
+        .node(reentry_id)
+        .unwrap()
+        .resolved_style()
+        .opacity();
+    assert!(
+        op_reopen > 0.3 && op_reopen < 0.7,
+        "mid-exit reopen must smoothly reverse from ~0.5 instead of snapping to starting-style 0, got {op_reopen}"
+    );
+    cache.advance(Duration::from_millis(220));
+    let s_reopen_done = Scene::build_cached(&snap_r_on, vp(300.0, 300.0), &env, &paths, &mut cache)
+        .expect("reopen_done");
+    assert!(
+        s_reopen_done.entered_overlay_roots().contains(&reentry_id),
+        "rescued mid-exit reopen must emit enterfinished when reversal completes"
+    );
+
+    // 5. `reduced_motion = true` 绕过 `[data-entering]` 直达稳态并立即交付 `entered`。
+    let mut rm_cache = SceneCache::new();
+    let rm_env = SceneEnv::default().with_reduced_motion(true);
+    let s_rm =
+        Scene::build_cached(&snap0, vp(300.0, 300.0), &rm_env, &paths, &mut rm_cache).expect("rm");
+    assert!(
+        (s_rm
+            .node(entering_trans_id)
+            .unwrap()
+            .resolved_style()
+            .opacity()
+            - 1.0)
+            .abs()
+            < 1e-3,
+        "reduced_motion must bypass `[data-entering]` and snap to base target"
+    );
+    assert!(s_rm.entered_overlay_roots().contains(&entering_trans_id));
+}
+
+#[test]
+fn s06_l2_target_layout_font_size_text_reveal_and_dynamic_pseudo_dirtying() {
+    #[component]
+    fn TargetLayoutEdgeApp() -> MountResult<MountPlan> {
+        let big = signal(false);
+        let with_before = signal(false);
+        css! {
+            .scroller {
+                width: 200px;
+                height: 100px;
+                overflow-y: auto;
+                display: flex;
+                flex-direction: column;
+            }
+            .expanding {
+                width: 180px;
+                height: 20px;
+                flex-shrink: 0;
+                transition: height 200ms linear;
+            }
+            .expanding[data-big="true"] {
+                height: 160px;
+            }
+            .font-parent {
+                font-size: 16px;
+                transition: font-size 200ms linear;
+            }
+            .font-parent[data-big="true"] {
+                font-size: 40px;
+            }
+            .pseudo-host {
+                display: flex;
+                flex-direction: column;
+            }
+            .pseudo-host[data-before="true"]::before {
+                content: "H";
+                display: block;
+                height: 50px;
+            }
+        }
+        view! {
+            <view style="width: 300px; height: 300px">
+                <button aria:label="GoBig" on:click={move || big.set(true)}>"Big"</button>
+                <button aria:label="AddBefore" on:click={move || with_before.set(true)}>"Before"</button>
+                <view aria:label="Scroller" class="scroller">
+                    <view aria:label="Expanding" class="expanding" data:big={move || big.get().to_string()} />
+                </view>
+                <view aria:label="FontParent" class="font-parent" data:big={move || big.get().to_string()}>
+                    "Hello"
+                </view>
+                <view aria:label="PseudoHost" class="pseudo-host" data:before={move || with_before.get().to_string()}>
+                    <view aria:label="AfterPseudo" style="width: 40px; height: 20px" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <TargetLayoutEdgeApp /> })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let snap0 = runtime.presentation().expect("snap0");
+    let scroller_id = snap0.find_label("Scroller").unwrap().id();
+    let expanding_id = snap0.find_label("Expanding").unwrap().id();
+    let font_parent_id = snap0.find_label("FontParent").unwrap().id();
+    let after_pseudo_id = snap0.find_label("AfterPseudo").unwrap().id();
+    let s0 = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s0");
+    let h_small = s0.node(font_parent_id).unwrap().rect().height;
+    let y_after0 = s0.node(after_pseudo_id).unwrap().target_visual_bounds().y;
+
+    // 1. 触发展开 + 字号放大：
+    //    - `scroll_offsets_to_reveal(expanding_id)` 须按目标局部高度 160px（而非当前 20px）计算出 >= 55px 滚动；
+    //    - `FontParent` 的 `target_visual_bounds().height` 须反映 40px 目标文本高度（严格大于初始 16px 高度）。
+    runtime.click_label("GoBig").expect("go big");
+    let snap1 = runtime.presentation().expect("snap1");
+    let s1 = Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s1");
+    let reveal = s1.scroll_offsets_to_reveal(expanding_id);
+    let scroll_y = reveal
+        .iter()
+        .find(|(id, _)| *id == Some(scroller_id))
+        .map(|(_, o)| o.y())
+        .unwrap_or(0);
+    assert!(
+        scroll_y >= 55,
+        "scroll_offsets_to_reveal on expanding element must use target_local_size (160 > 100), got {scroll_y}"
+    );
+    let h_target = s1
+        .node(font_parent_id)
+        .unwrap()
+        .target_visual_bounds()
+        .height;
+    assert!(
+        h_target > h_small * 1.8,
+        "L2 target layout must refresh direct text child target_text (small={h_small}, target={h_target})"
+    );
+
+    // 2. 动画运行中途动态新增 `::before`（高度 50px）：必须标脏并刷新 L2 目标布局缓存。
+    cache.advance(Duration::from_millis(50));
+    runtime.click_label("AddBefore").expect("add before");
+    let snap2 = runtime.presentation().expect("snap2");
+    let s2 = Scene::build_cached(&snap2, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s2");
+    let y_after2 = s2.node(after_pseudo_id).unwrap().target_visual_bounds().y;
+    assert!(
+        y_after2 >= y_after0 + 49.0,
+        "creating ::before during active layout animation must dirty L2 target cache (y0={y_after0}, y2={y_after2})"
+    );
 }

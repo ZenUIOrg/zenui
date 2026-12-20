@@ -20,7 +20,7 @@ use zenui_style::cascade::animate::{
     AnimCategoryFlags, AnimatableProp, all_animatable_standard_props, property_differs,
 };
 use zenui_style::cascade::{
-    ComputedStyle, Environment, KeyframesDef, StandardProperty, WrittenProperties,
+    ComputedStyle, DisplayVal, Environment, KeyframesDef, StandardProperty, WrittenProperties,
 };
 
 use crate::SceneError;
@@ -39,7 +39,7 @@ use super::motion_legacy::{
 };
 use super::paint_visuals::PaintVisuals;
 use super::pseudo::{PseudoSlot, effective_input_text_style};
-use super::retained::{RetainedLayout, compute_layout, invalidate};
+use super::retained::{RetainedLayout, TargetLayoutBox, compute_layout, invalidate};
 use super::style::{Intrinsic, ResolvedStyle};
 use super::style_interp::physical_text_align;
 
@@ -157,6 +157,7 @@ fn run_motion_pass_core(
     let mut animated_by_key: HashMap<PresentationKey, (Arc<ComputedStyle>, Arc<ComputedStyle>)> =
         HashMap::new();
     let mut updates: Vec<PendingNodeUpdate> = Vec::new();
+    let mut pseudo_text_updates: Vec<(TaffyNodeId, TextContext)> = Vec::new();
     let mut text_refresh_elements: Vec<(TaffyNodeId, ResolvedStyle, PresentationKey)> = Vec::new();
     let mut any_layout_animated = false;
     let empty_kf: BTreeMap<String, KeyframesDef> = BTreeMap::new();
@@ -172,14 +173,6 @@ fn run_motion_pass_core(
     }
 
     while let Some((el, parent_key)) = stack.pop() {
-        let children: Vec<&SnapshotNode> = el.children().collect();
-        for child in children.into_iter().rev() {
-            if let SnapshotNode::Element(ce) = child
-                && !is_closed_overlay(ce)
-            {
-                stack.push((ce, Some(el.key())));
-            }
-        }
         let Some(&tnode) = layout.nodes.get(&el.key()) else {
             continue;
         };
@@ -229,6 +222,7 @@ fn run_motion_pass_core(
         };
 
         let key = MotionKey::Element(el.id());
+        let mut descend_children = target_style.display != taffy::prelude::Display::None;
 
         if layout.cascade.is_active()
             && let Some(cached) = layout.cascade.cached(el.key())
@@ -239,28 +233,63 @@ fn run_motion_pass_core(
             let parent_delta = parent_pair.map(|(pt, pa)| (pt.as_ref(), pa.as_ref()));
             let parent_dir = parent_target_ref.map_or(cascade_env.direction, |p| p.props.direction);
 
-            // O(1) 门控原子入场（`@starting-style` / `[data-starting-style]` / `[data-entering]`）。
+            // O(1) 门控原子入场（`@starting-style` / `[data-starting-style]` / `[data-entering]`），
+            // 同时处理系统关闭动效直达稳态、退出中途重入平滑反转与单侧 Presence `<overlay>` 入场交付。
             let has_enter_presence =
                 presence.is_some() && layout.cascade.has_enter_presence(el.key());
             let has_entering_dep =
                 has_enter_presence && layout.cascade.has_entering_attr_dep(el.key());
+            let rescued = presence
+                .as_deref_mut()
+                .is_some_and(|p| p.take_rescued_reentry(el.id()));
+            let is_presence_overlay_newly_open = el.tag() == "overlay"
+                && base_target.layout.display != DisplayVal::None
+                && presence
+                    .as_deref()
+                    .is_some_and(|p| !p.was_live_presence_overlay(el.id()))
+                && (has_enter_presence || layout.cascade.has_exit_presence(el.key()));
             let newly =
                 has_enter_presence && engine.is_newly_styleable(key, base_target.layout.display);
             let was_entering = presence.as_deref().is_some_and(|p| p.is_entering(el.id()));
 
             let mut starting_before: Option<Arc<ComputedStyle>> = None;
             let mut eval_target = Arc::clone(&base_target);
+            let mut entering_uses_keyframes = false;
 
-            if newly {
-                starting_before = layout.cascade.resolve_with_presence_override(
-                    el.key(),
-                    el,
-                    parent_target_ref,
-                    cascade_env,
-                    true,
-                    &[("data-starting-style", ""), ("data-entering", "")],
-                );
-                if has_entering_dep
+            if animations_enabled {
+                if newly && !rescued {
+                    starting_before = layout.cascade.resolve_with_presence_override(
+                        el.key(),
+                        el,
+                        parent_target_ref,
+                        cascade_env,
+                        true,
+                        &[("data-starting-style", ""), ("data-entering", "")],
+                    );
+                    if has_entering_dep
+                        && let Some(entering_style) = layout.cascade.resolve_with_presence_override(
+                            el.key(),
+                            el,
+                            parent_target_ref,
+                            cascade_env,
+                            false,
+                            &[("data-entering", "")],
+                        )
+                    {
+                        let has_kf = entering_style
+                            .effects
+                            .as_deref()
+                            .and_then(|e| e.motion.as_deref())
+                            .is_some_and(|m| m.has_any_animation());
+                        if has_kf {
+                            eval_target = entering_style;
+                            entering_uses_keyframes = true;
+                        } else if starting_before.is_none() {
+                            starting_before = Some(entering_style);
+                        }
+                    }
+                } else if was_entering
+                    && has_entering_dep
                     && let Some(entering_style) = layout.cascade.resolve_with_presence_override(
                         el.key(),
                         el,
@@ -270,20 +299,16 @@ fn run_motion_pass_core(
                         &[("data-entering", "")],
                     )
                 {
-                    eval_target = entering_style;
+                    let has_kf = entering_style
+                        .effects
+                        .as_deref()
+                        .and_then(|e| e.motion.as_deref())
+                        .is_some_and(|m| m.has_any_animation());
+                    if has_kf {
+                        eval_target = entering_style;
+                        entering_uses_keyframes = true;
+                    }
                 }
-            } else if was_entering
-                && has_entering_dep
-                && let Some(entering_style) = layout.cascade.resolve_with_presence_override(
-                    el.key(),
-                    el,
-                    parent_target_ref,
-                    cascade_env,
-                    false,
-                    &[("data-entering", "")],
-                )
-            {
-                eval_target = entering_style;
             }
 
             let needs_kf = eval_target
@@ -310,9 +335,13 @@ fn run_motion_pass_core(
             });
 
             if let Some(pres) = presence.as_deref_mut()
-                && has_enter_presence
+                && (has_enter_presence || rescued || is_presence_overlay_newly_open)
             {
-                if newly {
+                if !animations_enabled {
+                    if newly || rescued || was_entering || is_presence_overlay_newly_open {
+                        pres.push_entered_immediate(el.id());
+                    }
+                } else if newly || rescued {
                     if outcome.has_running_finite {
                         pres.mark_entering(el.id());
                     } else {
@@ -320,19 +349,31 @@ fn run_motion_pass_core(
                     }
                 } else if was_entering && !outcome.has_running_finite {
                     pres.complete_entering(el.id());
-                    if has_entering_dep && eval_target != base_target {
+                    if entering_uses_keyframes && eval_target != base_target {
+                        let base_needs_kf = base_target
+                            .effects
+                            .as_deref()
+                            .and_then(|e| e.motion.as_deref())
+                            .is_some_and(|m| m.has_any_animation());
+                        let base_kf = if base_needs_kf && !needs_kf {
+                            layout.cascade.collect_active_keyframes(el, cascade_env)
+                        } else {
+                            kf_map
+                        };
                         outcome = engine.evaluate_node(NodeMotionInput {
                             key,
                             target: &base_target,
                             starting_before: None,
                             parent_delta,
                             written_explicit,
-                            keyframes: if needs_kf { &kf_map } else { &empty_kf },
+                            keyframes: if base_needs_kf { &base_kf } else { &empty_kf },
                             env: cascade_env,
                             now_ms,
                             animations_enabled,
                         });
                     }
+                } else if is_presence_overlay_newly_open {
+                    pres.push_entered_immediate(el.id());
                 }
             }
 
@@ -342,6 +383,7 @@ fn run_motion_pass_core(
                 outcome.finite_deadline_ms,
             );
             let anim_computed = Arc::clone(&outcome.animated);
+            descend_children = anim_computed.layout.display != DisplayVal::None;
             animated_by_key.insert(
                 el.key(),
                 (Arc::clone(&base_target), Arc::clone(&anim_computed)),
@@ -463,149 +505,145 @@ fn run_motion_pass_core(
                 });
             }
 
-            // 同步评估 `::before` / `::after` 合成伪元素盒动效（`MotionKey::Pseudo`）。
-            for slot in [PseudoSlot::Before, PseudoSlot::After] {
-                let Some(entry) = layout.pseudo_nodes.get(&(tnode, slot)).cloned() else {
-                    continue;
-                };
-                let pnode = entry.box_node;
-                let Some(p_info) = layout.meta.get(&pnode).and_then(|pm| {
-                    Some((
-                        pm.target_computed.clone()?,
-                        pm.target_style.clone()?,
-                        pm.target_order,
-                        pm.target_resolved?,
-                        pm.target_cascade_transform.clone(),
-                        pm.target_paint_visuals.clone(),
-                        pm.written_explicit,
-                        pm.owner_logical_align,
-                        pm.style.clone(),
-                        pm.order,
-                        pm.resolved,
-                        pm.cascade_transform.clone(),
-                        pm.paint_visuals.clone(),
-                    ))
-                }) else {
-                    continue;
-                };
-                let (
-                    p_target_c,
-                    p_target_st,
-                    p_target_ord,
-                    p_target_res,
-                    p_target_tr,
-                    p_target_pv,
-                    p_written_exp,
-                    p_align,
-                    p_cur_st,
-                    p_cur_ord,
-                    p_cur_res,
-                    p_cur_tr,
-                    p_cur_pv,
-                ) = p_info;
-                let p_needs_kf = p_target_c
-                    .effects
-                    .as_deref()
-                    .and_then(|e| e.motion.as_deref())
-                    .is_some_and(|m| m.has_any_animation());
-                let p_kf_map = if p_needs_kf {
-                    layout.cascade.collect_active_keyframes(el, cascade_env)
-                } else {
-                    BTreeMap::new()
-                };
-                let p_out = engine.evaluate_node(NodeMotionInput {
-                    key: MotionKey::Pseudo(el.id(), slot),
-                    target: &p_target_c,
-                    starting_before: None,
-                    parent_delta: Some((base_target.as_ref(), anim_computed.as_ref())),
-                    written_explicit: p_written_exp,
-                    keyframes: if p_needs_kf { &p_kf_map } else { &empty_kf },
-                    env: cascade_env,
-                    now_ms,
-                    animations_enabled,
-                });
-                summary.merge(
-                    p_out.has_running_finite,
-                    p_out.has_running_infinite,
-                    p_out.finite_deadline_ms,
-                );
-                let p_diff = p_out.animated != p_target_c;
-                let (p_st, p_ord, p_res, p_tr, p_pv, p_layout_diff) = if !p_diff {
-                    (
-                        p_target_st.clone(),
+            // 仅当源元素当前未处于 `display: none` 时同步评估 `::before` / `::after` 合成伪元素盒动效。
+            if descend_children {
+                for slot in [PseudoSlot::Before, PseudoSlot::After] {
+                    let Some(entry) = layout.pseudo_nodes.get(&(tnode, slot)).cloned() else {
+                        continue;
+                    };
+                    let pnode = entry.box_node;
+                    let Some(p_info) = layout.meta.get(&pnode).and_then(|pm| {
+                        Some((
+                            pm.target_computed.clone()?,
+                            pm.target_style.clone()?,
+                            pm.target_order,
+                            pm.target_resolved?,
+                            pm.target_cascade_transform.clone(),
+                            pm.target_paint_visuals.clone(),
+                            pm.written_explicit,
+                            pm.owner_logical_align,
+                            pm.style.clone(),
+                            pm.order,
+                            pm.resolved,
+                            pm.cascade_transform.clone(),
+                            pm.paint_visuals.clone(),
+                        ))
+                    }) else {
+                        continue;
+                    };
+                    let (
+                        p_target_c,
+                        p_target_st,
                         p_target_ord,
                         p_target_res,
-                        p_target_tr.clone(),
-                        p_target_pv.clone(),
-                        false,
-                    )
-                } else {
-                    let dw = compute_diff_written(&p_target_c, &p_out.animated);
-                    let mut st = p_target_st.clone();
-                    let mut res = p_target_res;
-                    let mut cur = None;
-                    let (tr, pv, ord) = overlay_animated_computed_style(
-                        &p_out.animated,
-                        dw,
-                        base_target.props.direction,
-                        false,
-                        None,
-                        p_target_pv.as_deref(),
-                        p_target_tr.as_ref(),
-                        p_target_ord,
-                        layout.tree.calcs_mut(),
-                        &mut st,
-                        &mut res,
-                        &mut cur,
-                    );
-                    if !dw.contains(StandardProperty::TextAlign) {
-                        res.text.align = physical_text_align(p_align, res.direction());
+                        p_target_tr,
+                        p_target_pv,
+                        p_written_exp,
+                        p_align,
+                        p_cur_st,
+                        p_cur_ord,
+                        p_cur_res,
+                        p_cur_tr,
+                        p_cur_pv,
+                    ) = p_info;
+                    let p_needs_kf = p_target_c
+                        .effects
+                        .as_deref()
+                        .and_then(|e| e.motion.as_deref())
+                        .is_some_and(|m| m.has_any_animation());
+                    let p_kf_map = if p_needs_kf {
+                        layout.cascade.collect_active_keyframes(el, cascade_env)
                     } else {
-                        res.text.align = physical_text_align(res.text.align, res.direction());
-                    }
-                    st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
-                    st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
-                    st.scrollbar_width = 0.0;
-                    let ld = st != p_target_st
-                        || ord != p_target_ord
-                        || res.text_style() != p_target_res.text_style();
-                    (st, ord, res, tr, pv, ld)
-                };
-                if p_layout_diff {
-                    any_layout_animated = true;
-                }
-                if p_cur_st.as_ref() != Some(&p_st)
-                    || p_cur_ord != p_ord
-                    || p_cur_res != Some(p_res)
-                    || p_cur_tr != p_tr
-                    || p_cur_pv != p_pv
-                {
-                    if let Some(text_node) = entry.text_node
-                        && p_cur_res.map(ResolvedStyle::text_style) != Some(p_res.text_style())
-                    {
-                        let new_ctx =
-                            TextContext::new(entry.text_content.clone(), p_res.text_style());
-                        let _ = layout
-                            .tree
-                            .set_node_context(text_node, Some(new_ctx.clone()));
-                        if let Some(tm) = layout.meta.get_mut(&text_node) {
-                            tm.text = Some(new_ctx);
-                        }
-                        let mut dummy_inv = HashSet::new();
-                        invalidate(&layout.tree, layout.root, text_node, &mut dummy_inv);
-                    }
-                    updates.push(PendingNodeUpdate {
-                        tnode: pnode,
-                        element_id: el.id(),
-                        style: p_st,
-                        order: p_ord,
-                        resolved: p_res,
-                        cascade_transform: p_tr,
-                        paint_visuals: p_pv,
-                        text_ctx: None,
-                        establishes_fixed_cb: p_res.establishes_fixed_cb(),
-                        layout_differs_from_target: p_layout_diff,
+                        BTreeMap::new()
+                    };
+                    let p_out = engine.evaluate_node(NodeMotionInput {
+                        key: MotionKey::Pseudo(el.id(), slot),
+                        target: &p_target_c,
+                        starting_before: None,
+                        parent_delta: Some((base_target.as_ref(), anim_computed.as_ref())),
+                        written_explicit: p_written_exp,
+                        keyframes: if p_needs_kf { &p_kf_map } else { &empty_kf },
+                        env: cascade_env,
+                        now_ms,
+                        animations_enabled,
                     });
+                    summary.merge(
+                        p_out.has_running_finite,
+                        p_out.has_running_infinite,
+                        p_out.finite_deadline_ms,
+                    );
+                    let p_diff = p_out.animated != p_target_c;
+                    let (p_st, p_ord, p_res, p_tr, p_pv, p_layout_diff) = if !p_diff {
+                        (
+                            p_target_st.clone(),
+                            p_target_ord,
+                            p_target_res,
+                            p_target_tr.clone(),
+                            p_target_pv.clone(),
+                            false,
+                        )
+                    } else {
+                        let dw = compute_diff_written(&p_target_c, &p_out.animated);
+                        let mut st = p_target_st.clone();
+                        let mut res = p_target_res;
+                        let mut cur = None;
+                        let (tr, pv, ord) = overlay_animated_computed_style(
+                            &p_out.animated,
+                            dw,
+                            base_target.props.direction,
+                            false,
+                            None,
+                            p_target_pv.as_deref(),
+                            p_target_tr.as_ref(),
+                            p_target_ord,
+                            layout.tree.calcs_mut(),
+                            &mut st,
+                            &mut res,
+                            &mut cur,
+                        );
+                        if !dw.contains(StandardProperty::TextAlign) {
+                            res.text.align = physical_text_align(p_align, res.direction());
+                        } else {
+                            res.text.align = physical_text_align(res.text.align, res.direction());
+                        }
+                        st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
+                        st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
+                        st.scrollbar_width = 0.0;
+                        let ld = st != p_target_st
+                            || ord != p_target_ord
+                            || res.text_style() != p_target_res.text_style();
+                        (st, ord, res, tr, pv, ld)
+                    };
+                    if p_layout_diff {
+                        any_layout_animated = true;
+                    }
+                    if p_cur_st.as_ref() != Some(&p_st)
+                        || p_cur_ord != p_ord
+                        || p_cur_res != Some(p_res)
+                        || p_cur_tr != p_tr
+                        || p_cur_pv != p_pv
+                    {
+                        if let Some(text_node) = entry.text_node
+                            && p_cur_res.map(ResolvedStyle::text_style) != Some(p_res.text_style())
+                        {
+                            pseudo_text_updates.push((
+                                text_node,
+                                TextContext::new(entry.text_content.clone(), p_res.text_style()),
+                            ));
+                        }
+                        updates.push(PendingNodeUpdate {
+                            tnode: pnode,
+                            element_id: el.id(),
+                            style: p_st,
+                            order: p_ord,
+                            resolved: p_res,
+                            cascade_transform: p_tr,
+                            paint_visuals: p_pv,
+                            text_ctx: None,
+                            establishes_fixed_cb: p_res.establishes_fixed_cb(),
+                            layout_differs_from_target: p_layout_diff,
+                        });
+                    }
                 }
             }
         } else if legacy_needs_motion(target_resolved) || engine.contains_key(key) {
@@ -655,6 +693,17 @@ fn run_motion_pass_core(
                 });
             }
         }
+        // `display: none` 子树（非 `allow-discrete` 过渡保活）跳过后代评估，由 `finish_frame` 裁剪隐藏轨道并避免提前消费 `@starting-style`。
+        if descend_children {
+            let children: Vec<&SnapshotNode> = el.children().collect();
+            for child in children.into_iter().rev() {
+                if let SnapshotNode::Element(ce) = child
+                    && !is_closed_overlay(ce)
+                {
+                    stack.push((ce, Some(el.key())));
+                }
+            }
+        }
     }
 
     // Scheme L2 目标布局缓存：仅当存在活动布局/文本动画且目标几何未缓存或已变脏时求解目标 Taffy 布局一次。
@@ -662,7 +711,7 @@ fn run_motion_pass_core(
     let mut restored_for_target: HashSet<TaffyNodeId> = HashSet::new();
     if any_layout_animated {
         if layout.target_layout_dirty || layout.target_layout_rects.is_empty() {
-            // 先确保 Taffy 持有目标样式，求解一次后缓存全部节点的 `(location, size)`。
+            // 先确保 Taffy 持有目标样式（含 `establishes_fixed_cb`），求解一次后缓存全部节点的几何与边框/内边距。
             let mut target_inv = HashSet::new();
             for (&tnode, meta) in &layout.meta {
                 if let Some(ref ts) = meta.target_style
@@ -695,6 +744,15 @@ fn run_motion_pass_core(
                     invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
                     restored_for_target.insert(tnode);
                 }
+                if let Some(tr) = meta.target_resolved
+                    && layout
+                        .tree
+                        .set_establishes_fixed_cb(tnode, tr.establishes_fixed_cb())
+                        .map_err(layout_error)?
+                {
+                    invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
+                    restored_for_target.insert(tnode);
+                }
             }
             if !target_inv.is_empty() {
                 compute_layout(&mut layout.tree, layout.root, viewport, shaper)?;
@@ -704,7 +762,16 @@ fn run_motion_pass_core(
                 if let Ok(l) = layout.tree.layout(tnode) {
                     layout.target_layout_rects.insert(
                         tnode,
-                        Rect::new(l.location.x, l.location.y, l.size.width, l.size.height),
+                        TargetLayoutBox {
+                            rect: Rect::new(
+                                l.location.x,
+                                l.location.y,
+                                l.size.width,
+                                l.size.height,
+                            ),
+                            border: l.border,
+                            padding: l.padding,
+                        },
                     );
                 }
             }
@@ -770,9 +837,21 @@ fn run_motion_pass_core(
         meta.paint_visuals = upd.paint_visuals;
     }
 
+    for (text_node, new_ctx) in pseudo_text_updates {
+        updated_nodes.insert(text_node);
+        layout
+            .tree
+            .set_node_context(text_node, Some(new_ctx.clone()))
+            .map_err(layout_error)?;
+        if let Some(tm) = layout.meta.get_mut(&text_node) {
+            tm.text = Some(new_ctx);
+        }
+        invalidate(&layout.tree, layout.root, text_node, &mut invalidated);
+    }
+
     for (_, new_resolved, el_key) in text_refresh_elements {
         if let Some(el) = layout.lookup_snapshot_element(snapshot, el_key) {
-            layout.refresh_text_children(el, new_resolved, &mut invalidated)?;
+            layout.refresh_text_children(el, new_resolved, false, &mut invalidated)?;
         }
     }
 
@@ -799,12 +878,26 @@ fn run_motion_pass_core(
         {
             invalidate(&layout.tree, layout.root, parent, &mut invalidated);
         }
-        if let Some(ref cur_text) = meta.text {
-            layout
+        if let Some(cur_resolved) = meta.resolved
+            && layout
                 .tree
-                .set_node_context(tnode, Some(cur_text.clone()))
-                .map_err(layout_error)?;
+                .set_establishes_fixed_cb(tnode, cur_resolved.establishes_fixed_cb())
+                .map_err(layout_error)?
+        {
             invalidate(&layout.tree, layout.root, tnode, &mut invalidated);
+        }
+        if let Some(ref cur_text) = meta.text {
+            let equal = layout
+                .tree
+                .get_node_context(tnode)
+                .is_some_and(|c| c.text == cur_text.text && c.style == cur_text.style);
+            if !equal {
+                layout
+                    .tree
+                    .set_node_context(tnode, Some(cur_text.clone()))
+                    .map_err(layout_error)?;
+                invalidate(&layout.tree, layout.root, tnode, &mut invalidated);
+            }
         }
     }
 

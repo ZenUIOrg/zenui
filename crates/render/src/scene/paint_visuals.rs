@@ -16,7 +16,6 @@ use zenui_style::cascade::{
 };
 use zenui_style::{BorderStyle, Color, Property, TextDecoration};
 
-use crate::layout::content_box_rect;
 use crate::layout::geometry::{Point, Rect};
 
 use super::cascade_bridge::should_apply;
@@ -476,6 +475,8 @@ pub(super) fn overlay_borders_and_radii(
         };
         if !all_solid && !all_hidden {
             vis.border_styles = Some(styles);
+        } else {
+            vis.border_styles = None;
         }
     }
 
@@ -543,6 +544,7 @@ pub(super) fn overlay_borders_and_radii(
         let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
         if all_same {
             resolved.border_color = colors[0];
+            vis.border_colors = None;
         } else {
             vis.border_colors = Some(colors);
         }
@@ -617,6 +619,8 @@ pub(super) fn overlay_borders_and_radii(
             && x_radii.bottom_right == x_radii.bottom_left;
         if uniform {
             write_uniform_radius(resolved, x_radii.top_left);
+            vis.corner_radii_x = None;
+            vis.corner_radii_y = None;
         } else {
             vis.corner_radii_x = Some(x_radii);
             vis.corner_radii_y = y_radii;
@@ -647,23 +651,25 @@ pub(super) fn overlay_remaining_paint_visuals(
         P::OutlineStyle,
         legacy_winners,
         &[Property::OutlineWidth],
-    ) && !matches!(
-        p.outline_style,
-        BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
     ) {
-        vis.outline_style = p.outline_style;
+        vis.outline_style = if matches!(
+            p.outline_style,
+            BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
+        ) {
+            BorderStyleVal::Solid
+        } else {
+            p.outline_style
+        };
     }
 
     // 5. 多层与内阴影 `box-shadow`（忽略 Tailwind 未启用槽位产出的全透明占位层，
     //    让单层可见外阴影留在 `ResolvedStyle.shadow` 零分配且可插值快路径上）。
-    if should_apply(out, P::BoxShadow, legacy_winners, &[Property::Shadow])
-        && let Some(layers) = p.box_shadow.as_ref()
-    {
-        let visible_count = layers.iter().filter(|l| l.color.0[3] > 0).count();
-        let has_visible_inset = layers.iter().any(|l| l.inset && l.color.0[3] > 0);
-        if visible_count > 1 || has_visible_inset {
-            vis.box_shadows = Some(Arc::clone(layers));
-        }
+    if should_apply(out, P::BoxShadow, legacy_winners, &[Property::Shadow]) {
+        vis.box_shadows = p.box_shadow.as_ref().and_then(|layers| {
+            let visible_count = layers.iter().filter(|l| l.color.0[3] > 0).count();
+            let has_visible_inset = layers.iter().any(|l| l.inset && l.color.0[3] > 0);
+            (visible_count > 1 || has_visible_inset).then(|| Arc::clone(layers))
+        });
     }
 
     // 6. 渐变与多图层背景
@@ -698,11 +704,12 @@ pub(super) fn overlay_remaining_paint_visuals(
     }
 
     // 7. 文本阴影与扩展文本装饰线
-    if should_apply(out, P::TextShadow, legacy_winners, &[])
-        && let Some(shadows) = p.text_shadow.as_ref()
-        && !shadows.is_empty()
-    {
-        vis.text_shadows = Some(Arc::clone(shadows));
+    if should_apply(out, P::TextShadow, legacy_winners, &[]) {
+        vis.text_shadows = p
+            .text_shadow
+            .as_ref()
+            .filter(|shadows| !shadows.is_empty())
+            .map(Arc::clone);
     }
     if should_apply(
         out,
@@ -714,29 +721,23 @@ pub(super) fn overlay_remaining_paint_visuals(
         let needs_ext = flags.contains(TextDecorationLineFlags::OVERLINE)
             || (flags.contains(TextDecorationLineFlags::UNDERLINE)
                 && flags.contains(TextDecorationLineFlags::LINE_THROUGH));
-        if needs_ext {
-            vis.text_decoration_line = Some(flags);
-        }
-        if flags == TextDecorationLineFlags::NONE
-            && out.written_explicit.contains(P::TextDecorationLine)
-        {
-            vis.text_decoration_stop = true;
-        }
+        vis.text_decoration_line = needs_ext.then_some(flags);
+        vis.text_decoration_stop = flags == TextDecorationLineFlags::NONE
+            && out.written_explicit.contains(P::TextDecorationLine);
     } else if legacy_winners.contains(Property::TextDecoration)
         && resolved.text_decoration() == TextDecoration::None
     {
         vis.text_decoration_stop = true;
     }
-    if should_apply(out, P::TextDecorationColor, legacy_winners, &[])
-        && (out.written_non_default.contains(P::TextDecorationColor)
+    if should_apply(out, P::TextDecorationColor, legacy_winners, &[]) {
+        vis.text_decoration_color = if (out.written_non_default.contains(P::TextDecorationColor)
             || out.style.has_current_color_expr(P::TextDecorationColor))
-        && !out.style.is_direct_current_color(P::TextDecorationColor)
-    {
-        vis.text_decoration_color = dynamic_color_from_computed(
-            &out.style,
-            P::TextDecorationColor,
-            t.text_decoration_color,
-        );
+            && !out.style.is_direct_current_color(P::TextDecorationColor)
+        {
+            dynamic_color_from_computed(&out.style, P::TextDecorationColor, t.text_decoration_color)
+        } else {
+            DynamicColorOverride::Inherit
+        };
     }
     if should_apply(out, P::TextDecorationStyle, legacy_winners, &[]) {
         vis.text_decoration_style = t.text_decoration_style;
@@ -772,29 +773,46 @@ pub(super) fn overlay_remaining_paint_visuals(
         vis.image_rendering = props.image_rendering;
     }
 
-    // 9. `transform-origin` 与 `transform-box`
-    if let Some(fx) = fx {
-        if should_apply(out, P::TransformOrigin, legacy_winners, &[])
-            && let Some((ox, oy)) = fx.transform_origin
-        {
-            let half = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
-            if ox != half || oy != half {
-                vis.transform_origin = Some((ox, oy));
-            }
-        }
-        if should_apply(out, P::TransformBox, legacy_winners, &[])
-            && !matches!(
-                fx.transform_box,
-                TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
-            )
-        {
-            vis.transform_box = fx.transform_box;
-        }
-        if should_apply(out, P::ClipPath, legacy_winners, &[]) {
-            vis.clip_path = fx.clip_path_val.clone();
-        }
-        if should_apply(out, P::Filter, legacy_winners, &[]) {
-            vis.filter_ops = fx.filter_ops.clone().filter(|ops| !ops.is_empty());
+    // 9. `transform-origin`、`transform-box`、`clip-path` 与 `filter`（`fx == None` 时同步复位，防止动画帧残留目标态）
+    if should_apply(out, P::TransformOrigin, legacy_winners, &[]) {
+        let half = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
+        vis.transform_origin = fx
+            .and_then(|e| e.transform_origin)
+            .filter(|&(ox, oy)| ox != half || oy != half);
+    }
+    if should_apply(out, P::TransformBox, legacy_winners, &[]) {
+        vis.transform_box = fx
+            .map(|e| e.transform_box)
+            .filter(|tb| !matches!(tb, TransformBoxVal::ViewBox | TransformBoxVal::BorderBox))
+            .unwrap_or(TransformBoxVal::ViewBox);
+    }
+    if should_apply(out, P::ClipPath, legacy_winners, &[]) {
+        vis.clip_path = fx.and_then(|e| e.clip_path_val.clone());
+    }
+    if should_apply(out, P::Filter, legacy_winners, &[]) {
+        vis.filter_ops = fx
+            .and_then(|e| e.filter_ops.clone())
+            .filter(|ops| !ops.is_empty());
+    }
+}
+
+/// 按显式边框/内边距与 `transform-box` 解析变换参考盒（供当前帧与 L2 目标布局共用）。
+pub(crate) fn transform_reference_box_with_insets(
+    border_box: Rect,
+    border: taffy::Rect<f32>,
+    padding: taffy::Rect<f32>,
+    visuals: Option<&PaintVisuals>,
+) -> Rect {
+    match visuals.map_or(TransformBoxVal::ViewBox, |v| v.transform_box) {
+        TransformBoxVal::ContentBox | TransformBoxVal::FillBox => Rect::new(
+            border_box.x + border.left + padding.left,
+            border_box.y + border.top + padding.top,
+            (border_box.width - border.left - border.right - padding.left - padding.right).max(0.0),
+            (border_box.height - border.top - border.bottom - padding.top - padding.bottom)
+                .max(0.0),
+        ),
+        TransformBoxVal::BorderBox | TransformBoxVal::StrokeBox | TransformBoxVal::ViewBox => {
+            border_box
         }
     }
 }
@@ -805,14 +823,7 @@ pub(crate) fn transform_reference_box(
     layout: &TaffyLayout,
     visuals: Option<&PaintVisuals>,
 ) -> Rect {
-    match visuals.map_or(TransformBoxVal::ViewBox, |v| v.transform_box) {
-        TransformBoxVal::ContentBox | TransformBoxVal::FillBox => {
-            content_box_rect(border_box, layout)
-        }
-        TransformBoxVal::BorderBox | TransformBoxVal::StrokeBox | TransformBoxVal::ViewBox => {
-            border_box
-        }
-    }
+    transform_reference_box_with_insets(border_box, layout.border, layout.padding, visuals)
 }
 
 /// 按参考盒与 `transform-origin` 计算变换枢轴点（默认参考盒中心 `50% 50%`）。

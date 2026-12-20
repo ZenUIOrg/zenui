@@ -76,20 +76,25 @@ pub(super) struct NodeMeta {
     pub(super) size_context: SizeContext,
 }
 
+/// L2 目标布局缓存条目：保存目标态几何与边框/内边距，供焦点显露、滚动与 `transform-box` 使用。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TargetLayoutBox {
+    pub(super) rect: Rect,
+    pub(super) border: taffy::Rect<f32>,
+    pub(super) padding: taffy::Rect<f32>,
+}
+
 impl NodeMeta {
-    fn element_skeleton(
-        id: NodeId,
-        snapshot_key: PresentationKey,
-        intrinsic: Intrinsic,
+    fn empty(
+        kind: Kind,
         logical_parent: Option<PresentationKey>,
         child_index: usize,
-        child_keys: Vec<PresentationKey>,
         size_context: SizeContext,
     ) -> Self {
         Self {
-            kind: Kind::Element(id),
-            snapshot_key: Some(snapshot_key),
-            intrinsic: Some(intrinsic),
+            kind,
+            snapshot_key: None,
+            intrinsic: None,
             style: None,
             order: 0,
             text: None,
@@ -114,8 +119,25 @@ impl NodeMeta {
             cursor_control: false,
             slide: None,
             hit_transparent: false,
-            child_keys,
+            child_keys: Vec::new(),
             size_context,
+        }
+    }
+
+    fn element_skeleton(
+        id: NodeId,
+        snapshot_key: PresentationKey,
+        intrinsic: Intrinsic,
+        logical_parent: Option<PresentationKey>,
+        child_index: usize,
+        child_keys: Vec<PresentationKey>,
+        size_context: SizeContext,
+    ) -> Self {
+        Self {
+            snapshot_key: Some(snapshot_key),
+            intrinsic: Some(intrinsic),
+            child_keys,
+            ..Self::empty(Kind::Element(id), logical_parent, child_index, size_context)
         }
     }
 
@@ -126,35 +148,9 @@ impl NodeMeta {
         size_context: SizeContext,
     ) -> Self {
         Self {
-            kind: Kind::Text,
-            snapshot_key: None,
-            intrinsic: None,
-            style: None,
-            order: 0,
             text: Some(context.clone()),
-            resolved: None,
-            cascade_transform: None,
-            paint_visuals: None,
-            target_computed: None,
-            target_style: None,
-            target_order: 0,
             target_text: Some(context),
-            target_resolved: None,
-            target_cascade_transform: None,
-            target_paint_visuals: None,
-            written_explicit: WrittenProperties::EMPTY,
-            intrinsic_aspect_ratio: None,
-            owner_logical_align: zenui_style::TextAlign::Start,
-            logical_parent,
-            child_index,
-            icon: None,
-            image: None,
-            cursor: None,
-            cursor_control: false,
-            slide: None,
-            hit_transparent: false,
-            child_keys: Vec::new(),
-            size_context,
+            ..Self::empty(Kind::Text, logical_parent, child_index, size_context)
         }
     }
 }
@@ -210,8 +206,8 @@ pub(super) struct RetainedLayout {
     pub(super) overlays: Vec<OverlayRoot>,
     /// 挂接在源元素 Taffy 节点下的 `::before` / `::after` 合成节点记录。
     pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
-    /// L2 目标布局缓存：仅在存在活动布局/文本动画时缓存一次目标态的 `(location, size)`。
-    pub(super) target_layout_rects: HashMap<TaffyNodeId, Rect>,
+    /// L2 目标布局缓存：仅在存在活动布局/文本动画时缓存一次目标态的几何与边框/内边距。
+    pub(super) target_layout_rects: HashMap<TaffyNodeId, TargetLayoutBox>,
     pub(super) target_layout_dirty: bool,
     pub(super) has_active_layout_animation: bool,
 }
@@ -266,8 +262,24 @@ impl RetainedLayout {
         motion: &Motion,
         shaper: &mut TextShaper,
     ) -> Result<(Self, u64, u64), SceneError> {
+        Self::full_with_root_context(snapshot, viewport, env, paths, motion, shaper, None, &[])
+    }
+
+    /// 同 [`Self::full`]，额外支持为独立退出幽灵微场景注入卸载前父级计算样式与祖先工具表。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn full_with_root_context(
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        motion: &Motion,
+        shaper: &mut TextShaper,
+        ghost_parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+        ghost_ancestor_utilities: &[zenui_style::cascade::SheetRef],
+    ) -> Result<(Self, u64, u64), SceneError> {
         let registered_fonts = shaper.registered_fonts();
-        let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone());
+        let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone())
+            .with_ghost_root_context(ghost_parent_computed, ghost_ancestor_utilities);
         let root = builder.build_roots()?;
         let _ = motion;
         compute_layout(&mut builder.tree, root, viewport, shaper)?;
@@ -1068,7 +1080,7 @@ impl RetainedLayout {
                     .map_err(layout_error)?;
                 invalidate(&self.tree, self.root, tnode, invalidated);
             }
-            self.refresh_text_children(element, resolved, invalidated)?;
+            self.refresh_text_children(element, resolved, true, invalidated)?;
             resolved.text_style()
         };
         let mut children = Vec::with_capacity(element.child_count() + 2);
@@ -1356,61 +1368,6 @@ impl RetainedLayout {
 impl RetainedLayout {
     pub(super) fn element_node(&self, id: NodeId) -> Option<TaffyNodeId> {
         self.nodes.get(&id.presentation_key()).copied()
-    }
-
-    /// 检查给定 Taffy 节点是否声明了 `display: none`。
-    pub(super) fn is_node_display_none(&self, node: TaffyNodeId) -> bool {
-        self.meta.get(&node).is_some_and(|meta| {
-            meta.style
-                .as_ref()
-                .is_some_and(|s| s.display == taffy::prelude::Display::None)
-        })
-    }
-
-    /// 检查给定 Taffy 节点自身或其任意逻辑祖先（跨越脱离 Taffy 流的 `<overlay>` 根）是否声明了 `display: none`。
-    pub(super) fn is_node_in_display_none_subtree(&self, mut node: TaffyNodeId) -> bool {
-        loop {
-            if node == self.root {
-                return false;
-            }
-            if self.is_node_display_none(node) {
-                return true;
-            }
-            let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) else {
-                return false;
-            };
-            let Some(&parent_node) = self.nodes.get(&parent_key) else {
-                return false;
-            };
-            node = parent_node;
-        }
-    }
-
-    /// 检查给定元素自身或其任意逻辑祖先是否声明了 `display: none`。
-    pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
-        self.element_node(id)
-            .is_some_and(|node| self.is_node_in_display_none_subtree(node))
-    }
-
-    /// 返回给定元素沿逻辑父链向上的全部祖先元素 ID（不含自身）。
-    pub(super) fn logical_ancestors(&self, id: NodeId) -> Vec<NodeId> {
-        let mut ancestors = Vec::new();
-        let Some(mut node) = self.element_node(id) else {
-            return ancestors;
-        };
-        while let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) {
-            let Some(&parent_node) = self.nodes.get(&parent_key) else {
-                break;
-            };
-            if parent_node == self.root {
-                break;
-            }
-            if let Some(Kind::Element(parent_id)) = self.meta.get(&parent_node).map(|m| m.kind) {
-                ancestors.push(parent_id);
-            }
-            node = parent_node;
-        }
-        ancestors
     }
 
     /// 判断保留布局树中的 `CalcArena` 是否已超出有界复用阈值，需要回退全量重建以清空历史槽位。

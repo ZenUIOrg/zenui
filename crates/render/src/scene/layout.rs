@@ -538,12 +538,14 @@ impl Emitter<'_> {
         });
         let mut own_local = SampledTransform::from_pair(resolved.transform(), cascade_transform)
             .to_matrix(local_ref_box, local_origin);
-        let target_rect = self.layout.target_layout_rects.get(&node).copied();
+        let target_box = self.layout.target_layout_rects.get(&node).copied();
+        let target_rect = target_box.map(|tb| tb.rect);
         let target_local_rect =
             target_rect.map_or(local_rect, |r| Rect::new(0.0, 0.0, r.width, r.height));
-        let target_ref_box = super::paint_visuals::transform_reference_box(
+        let target_ref_box = super::paint_visuals::transform_reference_box_with_insets(
             target_local_rect,
-            layout,
+            target_box.map_or(layout.border, |tb| tb.border),
+            target_box.map_or(layout.padding, |tb| tb.padding),
             target_paint_visuals.as_deref(),
         );
         let target_local_origin = transform_origin.unwrap_or_else(|| {
@@ -1146,6 +1148,7 @@ impl Emitter<'_> {
             visual_bounds,
             uia_bounds,
             target_visual_bounds,
+            target_local_size: (target_local_rect.width, target_local_rect.height),
         });
         emit_scroll_container(
             self.viewport,

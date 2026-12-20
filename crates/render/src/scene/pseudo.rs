@@ -457,7 +457,7 @@ fn resolve_generated_box(
 
     Ok(Some(ResolvedPseudoBox {
         computed: Arc::new(out.style),
-        written_explicit: out.written_explicit,
+        written_explicit: out.written_explicit.without(out.inherited_forwarded),
         owner_logical_align: pseudo_logical_align,
         style,
         order,
@@ -886,12 +886,14 @@ impl RetainedLayout {
                 )?;
                 let box_node = entry.box_node;
                 self.pseudo_nodes.insert(key, entry);
+                self.target_layout_dirty = true;
                 Ok(Some(box_node))
             }
             (Some(_), None) => {
                 if let Some(removed) = self.pseudo_nodes.remove(&key) {
                     to_remove.push(removed);
                 }
+                self.target_layout_dirty = true;
                 Ok(None)
             }
             (Some(mut entry), Some(spec)) => {
@@ -937,6 +939,7 @@ impl RetainedLayout {
                             .set_children(box_node, &[leaf])
                             .map_err(layout_error)?;
                         invalidate(&self.tree, self.root, box_node, invalidated);
+                        self.target_layout_dirty = true;
                         Some(leaf)
                     }
                     (Some(leaf), true) => {
@@ -946,6 +949,7 @@ impl RetainedLayout {
                         self.meta.remove(&leaf);
                         self.tree.remove(leaf).map_err(layout_error)?;
                         invalidate(&self.tree, self.root, box_node, invalidated);
+                        self.target_layout_dirty = true;
                         None
                     }
                     (Some(leaf), false) => {
@@ -961,6 +965,9 @@ impl RetainedLayout {
                             invalidate(&self.tree, self.root, leaf, invalidated);
                         }
                         if let Some(m) = self.meta.get_mut(&leaf) {
+                            if m.target_text.as_ref() != Some(&desired) {
+                                self.target_layout_dirty = true;
+                            }
                             m.text = Some(desired.clone());
                             m.target_text = Some(desired);
                         }
@@ -968,7 +975,10 @@ impl RetainedLayout {
                     }
                 };
                 if let Some(m) = self.meta.get_mut(&box_node) {
-                    if m.target_style.as_ref() != Some(&spec.style) || m.target_order != spec.order
+                    if m.target_style.as_ref() != Some(&spec.style)
+                        || m.target_order != spec.order
+                        || m.target_resolved.map(ResolvedStyle::establishes_fixed_cb)
+                            != Some(spec.resolved.establishes_fixed_cb())
                     {
                         self.target_layout_dirty = true;
                     }
@@ -1089,11 +1099,16 @@ pub(super) fn emit_pseudo_node(
     let local_origin = compute_transform_origin(local_ref_box, paint_visuals.as_deref());
     let own_local = SampledTransform::from_pair(resolved.transform(), cascade_transform)
         .to_matrix(local_ref_box, local_origin);
-    let target_rect = layout_state.target_layout_rects.get(&node).copied();
+    let target_box = layout_state.target_layout_rects.get(&node).copied();
+    let target_rect = target_box.map(|tb| tb.rect);
     let target_local_rect =
         target_rect.map_or(local_rect, |r| Rect::new(0.0, 0.0, r.width, r.height));
-    let target_ref_box =
-        transform_reference_box(target_local_rect, layout, target_paint_visuals.as_deref());
+    let target_ref_box = super::paint_visuals::transform_reference_box_with_insets(
+        target_local_rect,
+        target_box.map_or(layout.border, |tb| tb.border),
+        target_box.map_or(layout.padding, |tb| tb.padding),
+        target_paint_visuals.as_deref(),
+    );
     let target_local_origin =
         compute_transform_origin(target_ref_box, target_paint_visuals.as_deref());
     let target_own_local =

@@ -246,6 +246,37 @@ impl RetainedCascadeTree {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// 标记当前级联树为脱离原父节点的独立幽灵子树，禁止幽灵根误匹配 `:root`。
+    pub(super) fn mark_detached_subtree(&mut self) {
+        if self.any_cascade {
+            Arc::make_mut(&mut self.tree).set_detached_subtree(true);
+        }
+    }
+
+    /// 将退出幽灵卸载前捕获的祖先工具类表前置注入到独立幽灵子树的所有节点。
+    pub(super) fn prepend_ancestor_utilities(&mut self, sheets: &[SheetRef]) {
+        if sheets.is_empty() {
+            return;
+        }
+        let mut extra_pseudo = PseudoElementMask::NONE;
+        for sr in sheets {
+            if let Ok(Some(c)) = sr.sheet().try_compiled_ref() {
+                extra_pseudo = extra_pseudo.union(c.descendant_pseudo_element_mask());
+            }
+        }
+        for utils in &mut self.node_ancestor_utils {
+            let mut merged = Vec::with_capacity(sheets.len() + utils.len());
+            merged.extend_from_slice(sheets);
+            merged.extend_from_slice(utils);
+            *utils = merged;
+        }
+        if !extra_pseudo.is_empty() {
+            for mask in &mut self.node_pseudo_mask {
+                *mask = mask.union(extra_pseudo);
+            }
+        }
+    }
+
     /// 返回指定元素有效伪元素 4 位掩码（自身表 ∪ 祖先传播工具类表；无伪元素规则时为空）。
     pub(super) fn pseudo_mask(&self, key: PresentationKey) -> PseudoElementMask {
         self.key_to_node
@@ -317,16 +348,33 @@ impl RetainedCascadeTree {
                     utilities.push(s);
                 }
             }
-            let layers = StyleLayers {
+            // Tailwind 内置 `@keyframes`（`spin`/`ping`/`pulse`/`bounce`）语义上属于 theme 层兜底，
+            // 不得覆写组件 `css!`（`Origin::Components`）中声明的同名自定义 `@keyframes`。
+            let lower_layers = StyleLayers {
                 base: &base,
                 components: &components,
+                utilities: &[],
+                inline: &[],
+            };
+            let mut out: BTreeMap<String, KeyframesDef> =
+                collect_active_keyframes(&lower_layers, env)
+                    .into_iter()
+                    .map(|(name, def)| (name, def.clone()))
+                    .collect();
+            let util_layers = StyleLayers {
+                base: &[],
+                components: &[],
                 utilities: &utilities,
                 inline: &[],
             };
-            collect_active_keyframes(&layers, env)
-                .into_iter()
-                .map(|(name, def)| (name, def.clone()))
-                .collect()
+            for (name, def) in collect_active_keyframes(&util_layers, env) {
+                let is_tw_builtin = super::motion_engine::is_builtin_tailwind_keyframe(def);
+                if is_tw_builtin && out.contains_key(&name) {
+                    continue;
+                }
+                out.insert(name, def.clone());
+            }
+            out
         })
     }
 

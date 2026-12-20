@@ -155,16 +155,23 @@ struct HoverOscillationLock {
     locked_hover: Option<NodeId>,
 }
 
+/// 跨帧静止指针振荡检测滑动窗口上限（足以识别 2/3 周期重复循环）。
+const STATIONARY_FLIP_WINDOW_CAP: usize = 8;
+/// 连续静止帧命中保持稳定达到该阈值后衰减清空翻转历史，防止很久之前的单次暂态变化污染后续帧。
+const STATIONARY_SETTLE_FRAMES: u8 = 120;
+
 /// 宿主无关的悬停布局两遍收敛与静止振荡锁定器。
 ///
 /// 同时覆盖单帧两遍振荡（瞬时 `:hover` 改尺寸）与跨动画帧静止指针振荡
-/// （`:hover` 驱动布局过渡使元素在静止指针下反复进出）。
+/// （`:hover` 驱动布局过渡使元素在静止指针下形成重复周期循环，如 `A -> None -> A -> None`）；
+/// 单次有限路过/返回（`A -> None -> A`）不会误锁。
 #[derive(Clone, Debug, Default)]
 pub struct HoverConvergence {
     last_committed_hover: Option<NodeId>,
     lock: Option<HoverOscillationLock>,
     stationary_key: Option<HoverConvergenceKey>,
-    stationary_history: Vec<Option<NodeId>>,
+    stationary_flips: Vec<Option<NodeId>>,
+    stationary_stable_frames: u8,
 }
 
 impl HoverConvergence {
@@ -174,7 +181,8 @@ impl HoverConvergence {
             last_committed_hover: None,
             lock: None,
             stationary_key: None,
-            stationary_history: Vec::new(),
+            stationary_flips: Vec::new(),
+            stationary_stable_frames: 0,
         }
     }
 
@@ -183,14 +191,16 @@ impl HoverConvergence {
         self.last_committed_hover = None;
         self.lock = None;
         self.stationary_key = None;
-        self.stationary_history.clear();
+        self.stationary_flips.clear();
+        self.stationary_stable_frames = 0;
     }
 
     /// 仅解除当前静止指针振荡锁，保留最近一次已提交的悬停记录。
     pub fn clear_lock(&mut self) {
         self.lock = None;
         self.stationary_key = None;
-        self.stationary_history.clear();
+        self.stationary_flips.clear();
+        self.stationary_stable_frames = 0;
     }
 
     /// 当当前收敛键与已锁定键不同时立即解除振荡锁。
@@ -203,7 +213,8 @@ impl HoverConvergence {
         }
         if self.stationary_key.is_some_and(|sk| sk != key) {
             self.stationary_key = None;
-            self.stationary_history.clear();
+            self.stationary_flips.clear();
+            self.stationary_stable_frames = 0;
         }
     }
 
@@ -222,7 +233,8 @@ impl HoverConvergence {
             .is_some_and(|sk| sk.point_x_bits != px || sk.point_y_bits != py)
         {
             self.stationary_key = None;
-            self.stationary_history.clear();
+            self.stationary_flips.clear();
+            self.stationary_stable_frames = 0;
         }
     }
 
@@ -251,6 +263,41 @@ impl HoverConvergence {
         if self.stationary_key.is_some() {
             self.stationary_key = Some(key);
         }
+    }
+
+    /// 记录同一静止键下的单帧已收敛命中，仅在翻转序列尾部形成重复交替周期（如 `A -> B -> A -> B`
+    /// 或 3 周期循环）时返回 `true`；单次有限返回（`A -> B -> A`）不触发锁定，定常帧达到阈值后自动衰减历史。
+    fn record_stationary_hit(&mut self, same_stationary: bool, hit: Option<NodeId>) -> bool {
+        if !same_stationary || self.stationary_flips.is_empty() {
+            self.stationary_flips.clear();
+            self.stationary_flips.push(hit);
+            self.stationary_stable_frames = 0;
+            return false;
+        }
+        if self.stationary_flips.last().copied() == Some(hit) {
+            self.stationary_stable_frames = self.stationary_stable_frames.saturating_add(1);
+            if self.stationary_stable_frames >= STATIONARY_SETTLE_FRAMES {
+                self.stationary_flips.clear();
+                self.stationary_flips.push(hit);
+                self.stationary_stable_frames = 0;
+            }
+            return false;
+        }
+        self.stationary_stable_frames = 0;
+        self.stationary_flips.push(hit);
+        if self.stationary_flips.len() > STATIONARY_FLIP_WINDOW_CAP {
+            self.stationary_flips.remove(0);
+        }
+        let len = self.stationary_flips.len();
+        for period in 2..=3 {
+            if len >= period * 2
+                && self.stationary_flips[len - period..len]
+                    == self.stationary_flips[len - 2 * period..len - period]
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// 以有界 1–2 遍构建求解悬停与布局的固定点，并在静止指针振荡时锁定。
@@ -304,18 +351,24 @@ impl HoverConvergence {
         let same_stationary = self.stationary_key == Some(key);
         if !same_stationary {
             self.stationary_key = Some(key);
-            self.stationary_history.clear();
+            self.stationary_flips.clear();
+            self.stationary_stable_frames = 0;
         }
-        let prev_committed = self.last_committed_hover;
 
         let scene1 = build(initial_candidate, true)?;
         let hit1 = hit_test(&scene1);
         if hit1 == initial_candidate {
-            if same_stationary && hit1 != prev_committed && self.stationary_history.contains(&hit1)
-            {
-                let locked_hover = prev_committed.filter(|&id| is_valid_hover(&scene1, id));
-                let settled = build(locked_hover, false)?;
+            if self.record_stationary_hit(same_stationary, hit1) {
+                let (final_scene, locked_hover, passes) =
+                    if hit1.is_none_or(|id| is_valid_hover(&scene1, id)) {
+                        (scene1, hit1, 1u8)
+                    } else {
+                        let settled = build(None, false)?;
+                        (settled, None, 2u8)
+                    };
                 self.lock = Some(HoverOscillationLock { key, locked_hover });
+                self.stationary_flips.clear();
+                self.stationary_stable_frames = 0;
                 self.last_committed_hover = locked_hover;
                 let diag = HoverOscillationDiagnostic {
                     point_x_bits: key.point_x_bits,
@@ -326,14 +379,11 @@ impl HoverConvergence {
                     locked_hover,
                 };
                 return Ok(HoverConvergenceOutcome {
-                    scene: settled,
+                    scene: final_scene,
                     hovered: locked_hover,
-                    passes: 2,
+                    passes,
                     oscillation: Some(diag),
                 });
-            }
-            if !self.stationary_history.contains(&hit1) {
-                self.stationary_history.push(hit1);
             }
             self.last_committed_hover = hit1;
             return Ok(HoverConvergenceOutcome {
@@ -347,11 +397,17 @@ impl HoverConvergence {
         let scene2 = build(hit1, false)?;
         let hit2 = hit_test(&scene2);
         if hit2 == hit1 {
-            if same_stationary && hit1 != prev_committed && self.stationary_history.contains(&hit1)
-            {
-                let locked_hover = prev_committed.filter(|&id| is_valid_hover(&scene2, id));
-                let settled = build(locked_hover, false)?;
+            if self.record_stationary_hit(same_stationary, hit1) {
+                let (final_scene, locked_hover, passes) =
+                    if hit1.is_none_or(|id| is_valid_hover(&scene2, id)) {
+                        (scene2, hit1, 2u8)
+                    } else {
+                        let settled = build(None, false)?;
+                        (settled, None, 3u8)
+                    };
                 self.lock = Some(HoverOscillationLock { key, locked_hover });
+                self.stationary_flips.clear();
+                self.stationary_stable_frames = 0;
                 self.last_committed_hover = locked_hover;
                 let diag = HoverOscillationDiagnostic {
                     point_x_bits: key.point_x_bits,
@@ -362,14 +418,11 @@ impl HoverConvergence {
                     locked_hover,
                 };
                 return Ok(HoverConvergenceOutcome {
-                    scene: settled,
+                    scene: final_scene,
                     hovered: locked_hover,
-                    passes: 3,
+                    passes,
                     oscillation: Some(diag),
                 });
-            }
-            if !self.stationary_history.contains(&hit1) {
-                self.stationary_history.push(hit1);
             }
             self.last_committed_hover = hit1;
             return Ok(HoverConvergenceOutcome {
@@ -392,6 +445,8 @@ impl HoverConvergence {
             };
 
         self.lock = Some(HoverOscillationLock { key, locked_hover });
+        self.stationary_flips.clear();
+        self.stationary_stable_frames = 0;
         self.last_committed_hover = locked_hover;
         let diag = HoverOscillationDiagnostic {
             point_x_bits: key.point_x_bits,

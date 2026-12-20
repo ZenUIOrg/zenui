@@ -163,14 +163,14 @@ fn s06_stationary_pointer_animated_hover_layout_oscillation_converges_and_locks(
         let _ = root.scene().expect("hover start");
     }
 
-    // 2. 保持指针完全静止，连续推进 12 帧（每帧 40ms，共 480ms）：
-    //    元素从 100 缩到 <70 触发离开，再反弹回 >70 试图重入时必须被跨帧振荡锁精准拦截，
-    //    产出恰好 1 条 `HoverOscillationDiagnostic` 并锁定稳定，绝不无限往返翻转！
+    // 2. 保持指针完全静止，连续推进 20 帧（每帧 40ms，共 800ms）：
+    //    元素从 100 缩到 <70 触发离开，再反弹回 >70，再次缩到 <70 形成重复周期（A -> None -> A -> None）时
+    //    必须被跨帧振荡锁精准拦截，产出恰好 1 条 `HoverOscillationDiagnostic` 并锁定稳定，绝不无限往返翻转！
     let hover_red = Some(zenui::style::Color::Literal([220, 40, 40, 255]));
     let mut all_diags = Vec::new();
     let mut hover_flips = 0u32;
     let mut prev_hovered = true;
-    for _ in 0..12 {
+    for _ in 0..20 {
         let hovered = {
             let mut root = app.root();
             let scene = root
@@ -195,8 +195,8 @@ fn s06_stationary_pointer_animated_hover_layout_oscillation_converges_and_locks(
         "animated stationary hover oscillation must emit exactly one diagnostic and lock: {all_diags:?}"
     );
     assert!(
-        hover_flips <= 2,
-        "locked stationary hover must stop oscillating cleanly, observed {hover_flips} flips"
+        hover_flips <= 3,
+        "locked stationary hover must stop oscillating cleanly after one repeated cycle, observed {hover_flips} flips"
     );
 
     // 3. 移动指针到安全区域 (20, 20) 立即解锁并正常悬停。
@@ -216,5 +216,91 @@ fn s06_stationary_pointer_animated_hover_layout_oscillation_converges_and_locks(
     assert!(
         hovered_safe,
         "moving pointer unlocks oscillation lock and hovers normally"
+    );
+}
+
+#[test]
+fn s06_stationary_pointer_single_finite_pass_by_does_not_false_lock() {
+    #[component]
+    fn FinitePassBy() -> MountResult<MountPlan> {
+        css! {
+            @keyframes pass-by {
+                0% { left: 0px; }
+                50% { left: 150px; }
+                100% { left: 0px; }
+            }
+            .card {
+                position: absolute;
+                top: 0px;
+                left: 0px;
+                width: 100px;
+                height: 40px;
+                background-color: rgb(40, 90, 200);
+                animation: pass-by 240ms linear 1 forwards;
+            }
+            .card:hover {
+                background-color: rgb(220, 40, 40);
+            }
+        }
+        view! {
+            <view style="position: relative; width: 300px; height: 200px">
+                <button aria:label="PassCard" class="card">"C"</button>
+            </view>
+        }
+    }
+
+    let mut app = TestApp::new();
+    app.mount_headless(|| view! { <FinitePassBy /> })
+        .expect("mount");
+    app.root().pointer_move(50.0, 20.0).expect("move to 50,20");
+    let card_id = app
+        .root()
+        .snapshot()
+        .expect("snap")
+        .find_label("PassCard")
+        .expect("card")
+        .id();
+    let hover_red = Some(zenui::style::Color::Literal([220, 40, 40, 255]));
+
+    // t=0: 命中卡片（A）。
+    let h0 = app
+        .root()
+        .scene()
+        .expect("s0")
+        .node(card_id)
+        .unwrap()
+        .resolved_style()
+        .background()
+        == hover_red;
+    assert!(h0, "card must start hovered at t=0");
+
+    // t=120ms: 卡片滑离指针（None）。
+    let h120 = app
+        .advance_motion(Duration::from_millis(120))
+        .expect("s120")
+        .node(card_id)
+        .unwrap()
+        .resolved_style()
+        .background()
+        == hover_red;
+    assert!(!h120, "card must unhover while slid away at t=120ms");
+
+    // t=240ms: 卡片单次返回原位（A -> None -> A），不得触发振荡误锁！
+    let h240 = app
+        .advance_motion(Duration::from_millis(120))
+        .expect("s240")
+        .node(card_id)
+        .unwrap()
+        .resolved_style()
+        .background()
+        == hover_red;
+    assert!(
+        h240,
+        "single finite A -> None -> A pass-by must resume hover without false lock"
+    );
+    let diags = app.root().take_hover_oscillation_diagnostics();
+    assert!(
+        diags.is_empty(),
+        "single finite A -> None -> A pass-by must emit zero oscillation diagnostics: {diags:?}"
     );
 }

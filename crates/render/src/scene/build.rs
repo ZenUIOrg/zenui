@@ -562,6 +562,8 @@ pub(super) struct Builder<'a> {
     pub(super) overlays: Vec<OverlayRoot>,
     /// 挂接在源元素 Taffy 节点下的 `::before` / `::after` 合成节点记录。
     pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
+    /// 退出幽灵微场景根部继承的卸载前父节点计算样式（常规主场景为 `None`）。
+    root_parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
 }
 
 /// 元素是否是 overlay intrinsic；调用方据此把子树从页面流中摘出。
@@ -613,7 +615,22 @@ impl<'a> Builder<'a> {
             meta: HashMap::new(),
             overlays: Vec::new(),
             pseudo_nodes: HashMap::new(),
+            root_parent_computed: None,
         }
+    }
+
+    /// 为独立退出幽灵微场景注入卸载前保留的父节点计算样式与祖先工具类表。
+    pub(super) fn with_ghost_root_context(
+        mut self,
+        parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+        ancestor_utilities: &[zenui_style::cascade::SheetRef],
+    ) -> Self {
+        if parent_computed.is_some() {
+            self.cascade.mark_detached_subtree();
+        }
+        self.root_parent_computed = parent_computed;
+        self.cascade.prepend_ancestor_utilities(ancestor_utilities);
+        self
     }
 
     /// 构建合成根及其顶层元素，返回合成根节点。
@@ -649,7 +666,9 @@ impl<'a> Builder<'a> {
         // 第一次布局只有视口尺寸；container 条件在测量后由场景的第二次
         // 布局解析，因此这里不激活任何容器条件。
         let size = SizeContext::viewport(self.viewport.width(), self.viewport.height());
-        let parent_computed = parent_key.and_then(|pk| self.cascade.computed(pk));
+        let parent_computed = parent_key
+            .and_then(|pk| self.cascade.computed(pk))
+            .or(self.root_parent_computed.as_deref());
         let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
         let layout = element_layout(
             self.snapshot,

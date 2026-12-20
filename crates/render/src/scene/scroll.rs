@@ -404,7 +404,7 @@ pub(super) fn plan(
         let t_root_h = layout
             .target_layout_rects
             .get(&layout.root)
-            .map_or(root_layout.size.height, |r| r.height);
+            .map_or(root_layout.size.height, |tb| tb.rect.height);
         let t_bottom = t_extents
             .get(&layout.root)
             .map_or(f32::NEG_INFINITY, |ext| ext.transformed_bottom);
@@ -484,14 +484,22 @@ pub(super) fn hoisted_bases(
 
 /// 读取节点的布局矩形（`use_target` 为真且存在 L2 目标缓存时优先读取目标布局）。
 fn node_layout_rect(layout: &RetainedLayout, node: TaffyNodeId, use_target: bool) -> Rect {
-    if use_target && let Some(&tr) = layout.target_layout_rects.get(&node) {
-        return tr;
+    if use_target && let Some(&tb) = layout.target_layout_rects.get(&node) {
+        return tb.rect;
     }
     layout
         .tree
         .layout(node)
         .map(|l| Rect::new(l.location.x, l.location.y, l.size.width, l.size.height))
         .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+}
+
+fn is_hidden_for_scroll(layout: &RetainedLayout, node: TaffyNodeId, use_target: bool) -> bool {
+    if use_target {
+        layout.is_node_target_display_none(node)
+    } else {
+        layout.is_node_display_none(node)
+    }
 }
 
 /// 每个节点的未平移边框盒原点；绝对定位节点取包含块原点。
@@ -503,7 +511,7 @@ fn assign_origins(
     use_target: bool,
     origins: &mut HashMap<TaffyNodeId, Point>,
 ) {
-    if layout.is_node_display_none(node) {
+    if is_hidden_for_scroll(layout, node, use_target) {
         return;
     }
     origins.insert(node, origin);
@@ -556,26 +564,52 @@ impl Extent {
     }
 }
 
-/// 解析节点的目标声明局部变换矩阵（不含动画时钟，供滚动范围确定性测量）。
+/// 解析节点的声明局部变换矩阵（`use_target == true` 时读取 L2 目标样式、目标几何与目标内边距）。
 fn declared_local_transform(
     layout: &RetainedLayout,
     node: TaffyNodeId,
     node_layout: &TaffyLayout,
+    use_target: bool,
 ) -> Option<super::motion::PaintMatrix> {
     let meta = layout.meta.get(&node)?;
-    let resolved = meta.resolved?;
-    if !resolved.has_declared_transform() {
-        return None;
-    }
-    let local_rect = Rect::new(0.0, 0.0, node_layout.size.width, node_layout.size.height);
-    let visuals = meta.paint_visuals.as_deref();
-    let ref_box = super::paint_visuals::transform_reference_box(local_rect, node_layout, visuals);
+    let (resolved, cascade_transform, visuals, local_rect, border, padding) = if use_target {
+        let resolved = meta.target_resolved.or(meta.resolved)?;
+        if !resolved.has_declared_transform() {
+            return None;
+        }
+        let tb = layout.target_layout_rects.get(&node).copied();
+        let local_rect = tb.map_or_else(
+            || Rect::new(0.0, 0.0, node_layout.size.width, node_layout.size.height),
+            |b| Rect::new(0.0, 0.0, b.rect.width, b.rect.height),
+        );
+        (
+            resolved,
+            meta.target_cascade_transform.clone(),
+            meta.target_paint_visuals.as_deref(),
+            local_rect,
+            tb.map_or(node_layout.border, |b| b.border),
+            tb.map_or(node_layout.padding, |b| b.padding),
+        )
+    } else {
+        let resolved = meta.resolved?;
+        if !resolved.has_declared_transform() {
+            return None;
+        }
+        (
+            resolved,
+            meta.cascade_transform.clone(),
+            meta.paint_visuals.as_deref(),
+            Rect::new(0.0, 0.0, node_layout.size.width, node_layout.size.height),
+            node_layout.border,
+            node_layout.padding,
+        )
+    };
+    let ref_box = super::paint_visuals::transform_reference_box_with_insets(
+        local_rect, border, padding, visuals,
+    );
     let origin = super::paint_visuals::compute_transform_origin(ref_box, visuals);
-    let mat = super::motion::SampledTransform::from_pair(
-        resolved.transform(),
-        meta.cascade_transform.clone(),
-    )
-    .to_matrix(ref_box, origin);
+    let mat = super::motion::SampledTransform::from_pair(resolved.transform(), cascade_transform)
+        .to_matrix(ref_box, origin);
     (!mat.is_identity()).then_some(mat)
 }
 
@@ -607,7 +641,7 @@ fn measure(
     extents: &mut HashMap<TaffyNodeId, Extent>,
 ) -> Extent {
     let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
-    if layout.is_node_display_none(node) {
+    if is_hidden_for_scroll(layout, node, use_target) {
         return Extent {
             left: origin.x,
             top: origin.y,
@@ -623,7 +657,7 @@ fn measure(
     let rect = node_layout_rect(layout, node, use_target);
     let own_box = Rect::new(origin.x, origin.y, rect.width, rect.height);
     let own_extent = Extent::from_rect(own_box);
-    let overflow = resolved_overflow(layout, node);
+    let overflow = resolved_overflow(layout, node, use_target);
     let mut combined = own_extent;
     let children: Vec<TaffyNodeId> = layout
         .tree
@@ -631,7 +665,7 @@ fn measure(
         .map(|children| children.to_vec())
         .unwrap_or_default();
     for child in children {
-        if layout.is_node_display_none(child) {
+        if is_hidden_for_scroll(layout, child, use_target) {
             continue;
         }
         let child_extent = measure(layout, child, icb_root, bases, origins, use_target, extents);
@@ -648,7 +682,7 @@ fn measure(
     // 使非裁剪变换包裹层内正向溢出的托管后代能继续撑开外层滚动容器。
     if let Ok(hoisted) = layout.tree.hoisted_children(node) {
         for &child in hoisted {
-            if layout.is_node_display_none(child)
+            if is_hidden_for_scroll(layout, child, use_target)
                 || is_viewport_fixed(layout, child, icb_root, bases)
             {
                 continue;
@@ -685,7 +719,8 @@ fn measure(
             combined.transformed_bottom
         },
     };
-    let extent = if let Some(mat) = declared_local_transform(layout, node, node_layout) {
+    let extent = if let Some(mat) = declared_local_transform(layout, node, node_layout, use_target)
+    {
         let local = Rect::new(
             pre_transform.left - origin.x,
             pre_transform.top - origin.y,
@@ -720,16 +755,25 @@ fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId) -> bool {
 }
 
 /// 节点的有效 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
-fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, Overflow) {
+fn resolved_overflow(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    use_target: bool,
+) -> (Overflow, Overflow) {
     match layout.meta.get(&node) {
-        Some(meta) => meta
-            .resolved
-            .map_or((Overflow::Visible, Overflow::Visible), |resolved| {
+        Some(meta) => {
+            let resolved = if use_target {
+                meta.target_resolved.or(meta.resolved)
+            } else {
+                meta.resolved
+            };
+            resolved.map_or((Overflow::Visible, Overflow::Visible), |resolved| {
                 (
                     resolved.effective_overflow_x(),
                     resolved.effective_overflow_y(),
                 )
-            }),
+            })
+        }
         None => (Overflow::Visible, Overflow::Visible),
     }
 }
@@ -877,7 +921,7 @@ fn collect_target_reveal(
     shaper: &mut TextShaper,
     containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
 ) {
-    if layout.is_node_display_none(node) {
+    if layout.is_node_target_display_none(node) {
         return;
     }
     if let Some(plan) = containers.get_mut(&node)
@@ -885,8 +929,20 @@ fn collect_target_reveal(
     {
         let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
         let node_layout = layout.tree.layout(node).expect("a planned node has layout");
-        let rect = node_layout_rect(layout, node, true);
-        let border = node_layout.border;
+        let target_box = layout.target_layout_rects.get(&node).copied();
+        let rect = target_box.map_or_else(
+            || {
+                Rect::new(
+                    node_layout.location.x,
+                    node_layout.location.y,
+                    node_layout.size.width,
+                    node_layout.size.height,
+                )
+            },
+            |tb| tb.rect,
+        );
+        let border = target_box.map_or(node_layout.border, |tb| tb.border);
+        let padding = target_box.map_or(node_layout.padding, |tb| tb.padding);
         let border_box = Rect::new(origin.x, origin.y, rect.width, rect.height);
         let padding_box = Rect::new(
             border_box.x + border.left,
@@ -923,10 +979,18 @@ fn collect_target_reveal(
             }
         }
         if meta.intrinsic == Some(Intrinsic::TextInput)
-            && let Some(context) = layout.tree.get_node_context(node)
+            && let Some(context) = meta
+                .target_text
+                .as_ref()
+                .or_else(|| layout.tree.get_node_context(node))
         {
-            let (content_origin, content_width) =
-                crate::layout::content_box(border_box, node_layout);
+            let content_origin = Point::new(
+                border_box.x + border.left + padding.left,
+                border_box.y + border.top + padding.top,
+            );
+            let content_width =
+                (border_box.width - border.left - border.right - padding.left - padding.right)
+                    .max(0.0);
             let shaped = shaper.shape(&context.text, content_width, context.style);
             child_right = child_right.max(content_origin.x + shaped.layout().width());
             child_bottom = child_bottom.max(content_origin.y + shaped.layout().height());

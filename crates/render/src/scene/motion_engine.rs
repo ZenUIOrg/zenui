@@ -103,9 +103,10 @@ struct ActiveKeyframeInstance {
     start_ms: f64,
     /// `animation-play-state: paused` 时冻结的累计已流逝毫秒数。
     paused_elapsed_ms: Option<f64>,
-    /// 缓存预编译时间线及其对应的 `base_style` 与关键帧源引用。
+    /// 缓存预编译时间线及其对应的 `base_style`、关键帧值定义与环境快照（无裸指针 ABA）。
     cached_base: Arc<ComputedStyle>,
-    cached_kf_ptr: usize,
+    cached_kf: KeyframesDef,
+    cached_env: Environment,
     cached_timeline: Arc<CompiledKeyframeTimeline>,
 }
 
@@ -257,10 +258,11 @@ impl MotionEngine {
         else {
             return false;
         };
+        let dir = exit_target.props.direction;
         if motion.has_any_transition() {
             for prop in collect_diff_props(from_style, exit_target) {
-                if let Some(layer) = lookup_transition_layer(motion, prop)
-                    && layer.duration_ms + layer.delay_ms > 0
+                if let Some(layer) = lookup_transition_layer(motion, prop, dir)
+                    && f64::from(layer.duration_ms.max(0)) + f64::from(layer.delay_ms) > 0.0
                 {
                     let allow_discrete = layer.behavior == TransitionBehaviorVal::AllowDiscrete;
                     if allow_discrete || can_interpolate_continuously(from_style, exit_target, prop)
@@ -272,13 +274,15 @@ impl MotionEngine {
         }
         if motion.has_any_animation() {
             for layer in motion.resolved_animations() {
-                if matches!(
-                    layer.iteration_count,
-                    AnimationIterationCountVal::Finite(n) if n.to_f64() > 0.0
-                ) && layer.duration_ms + layer.delay_ms > 0
-                    && lookup_keyframe_with_builtins(&layer.name, keyframes).is_some()
-                {
-                    return true;
+                if let AnimationIterationCountVal::Finite(n) = layer.iteration_count {
+                    let count = n.to_f64();
+                    if count > 0.0
+                        && f64::from(layer.duration_ms.max(0)) * count + f64::from(layer.delay_ms)
+                            > 0.0
+                        && lookup_keyframe_with_builtins(&layer.name, keyframes).is_some()
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -350,7 +354,8 @@ impl MotionEngine {
         if !input.animations_enabled {
             let mut out = working_base.unwrap_or_else(|| (**target).clone());
             let mut snapped_cats = inherited_cats;
-            if let Some(motion) = motion_opt
+            if !target_display_none
+                && let Some(motion) = motion_opt
                 && motion.has_any_animation()
             {
                 for layer in motion.resolved_animations() {
@@ -404,16 +409,18 @@ impl MotionEngine {
 
         // 4. 取或建本节点状态，同步过渡轨道与关键帧实例。
         let now_ms = input.now_ms;
+        let dir = target.props.direction;
         let state = match self.nodes.get_mut(&key) {
             Some(existing) => {
-                // 如果节点刚从 `display: none` 切出且提供 `@starting-style` 起点，按原子入场对待。
-                if existing.last_display_none
-                    && !target_display_none
-                    && let Some(before) = input.starting_before
-                {
-                    existing.last_target = Arc::clone(before);
-                    existing.last_animated = Arc::clone(before);
+                // 节点刚从 `display: none` 恢复呈现：有 `@starting-style` 时按原子入场对待；
+                // 无 `@starting-style` 时按 CSS Transitions 1/2 清除旧不可见态，不从 `display: none` 伪造过渡，
+                // 并重置 `@keyframes` 实例以便按 CSS Animations 1 从头启动。
+                if existing.last_display_none && !target_display_none {
+                    let reset_ref = input.starting_before.unwrap_or(target);
+                    existing.last_target = Arc::clone(reset_ref);
+                    existing.last_animated = Arc::clone(reset_ref);
                     existing.transitions.clear();
+                    existing.animations.clear();
                 }
                 existing
             }
@@ -424,6 +431,7 @@ impl MotionEngine {
                 let initial_ref = match (input.starting_before, prev_seen) {
                     (Some(before), None) => before,
                     (Some(before), Some(_)) if prev_was_display_none => before,
+                    (None, Some(_)) if prev_was_display_none => target,
                     (_, Some(prev)) => prev,
                     (None, None) => target,
                 };
@@ -453,6 +461,18 @@ impl MotionEngine {
             }
             let current_snapshot = Arc::new(current_snapshot);
 
+            // CSS Transitions 1：对目标值未变的运行中过渡，仅当 `transition-property` 不再包含该属性时才取消；
+            // 仅修改 `transition-duration` / `transition-delay` / `transition-timing-function` 不影响已在运行的过渡。
+            state.transitions.retain(|&prop, old| {
+                if !old.is_running(now_ms) {
+                    return false;
+                }
+                if !property_differs(&old.to_style, target, prop) {
+                    return motion_opt.is_none_or(|m| matches_transition_property(m, prop, dir));
+                }
+                true
+            });
+
             if let Some(motion) = motion_opt
                 && motion.has_any_transition()
             {
@@ -465,11 +485,24 @@ impl MotionEngine {
                     }
                 }
                 for prop in diff_props {
-                    let Some(layer) = lookup_transition_layer(motion, prop) else {
+                    // 若目标值未变且存在运行中轨道，保留原轨道继续推进（不受 duration/delay 变更影响）。
+                    if let Some(old) = state.transitions.get(&prop)
+                        && old.is_running(now_ms)
+                        && !property_differs(&old.to_style, target, prop)
+                    {
+                        continue;
+                    }
+                    // 若当前采样值已等于新目标（例如在正 `transition-delay` 期间退回原值），
+                    // 按 CSS Transitions 1 取消旧轨道且绝不启动零变化的幽灵过渡。
+                    if !property_differs(&current_snapshot, target, prop) {
+                        state.transitions.remove(&prop);
+                        continue;
+                    }
+                    let Some(layer) = lookup_transition_layer(motion, prop, dir) else {
                         state.transitions.remove(&prop);
                         continue;
                     };
-                    let combined = f64::from(layer.duration_ms) + f64::from(layer.delay_ms);
+                    let combined = f64::from(layer.duration_ms.max(0)) + f64::from(layer.delay_ms);
                     if combined <= 0.0 {
                         state.transitions.remove(&prop);
                         continue;
@@ -489,10 +522,6 @@ impl MotionEngine {
                     if let Some(old) = state.transitions.get(&prop)
                         && old.is_running(now_ms)
                     {
-                        // 目标值未变则保持原轨道继续推进。
-                        if !property_differs(&old.to_style, target, prop) {
-                            continue;
-                        }
                         // CSS Transitions 1 精确反向缩短因子。
                         if !property_differs(&old.reversing_adjusted_start, target, prop) {
                             let (y, _) = old.eased_progress(now_ms);
@@ -525,13 +554,42 @@ impl MotionEngine {
                     );
                 }
             } else {
-                state.transitions.clear();
+                // 没有可启动的新过渡时，清理所有目标值已变化的旧轨道（保留目标未变且 `transition-property` 仍匹配的轨道）。
+                state
+                    .transitions
+                    .retain(|&prop, old| !property_differs(&old.to_style, target, prop));
             }
             state.last_target = Arc::clone(target);
         }
 
         // 清理已过期的过渡轨道。
         state.transitions.retain(|_, tr| tr.is_running(now_ms));
+
+        // 若目标为 `display: none` 且不存在维持非 `none` 盒的活跃 `allow-discrete` `Display` 过渡，
+        // 按 CSS Transitions 1 & CSS Animations 1 立即终止本节点全部过渡与关键帧动画，不空转调度帧。
+        let kept_visible_by_display_transition = target_display_none
+            && state
+                .transitions
+                .get(&AnimatableProp::Standard(StandardProperty::Display))
+                .is_some_and(|tr| {
+                    let mut probe = (**target).clone();
+                    tr.sample_into(now_ms, &mut probe);
+                    probe.layout.display != DisplayVal::None
+                });
+        if target_display_none && !kept_visible_by_display_transition {
+            state.transitions.clear();
+            state.animations.clear();
+            state.last_display_none = true;
+            state.last_animated = Arc::clone(target);
+            self.last_seen.insert(key, Arc::clone(target));
+            return NodeMotionOutcome {
+                animated: Arc::clone(target),
+                categories: AnimCategoryFlags::NONE,
+                has_running_finite: false,
+                has_running_infinite: false,
+                finite_deadline_ms: None,
+            };
+        }
 
         // 4b. 同步 `@keyframes` 动画实例列表（按 `(name, layer_idx)` 保持运行连续性，支持 pause/resume）。
         let desired_anims = motion_opt
@@ -546,7 +604,6 @@ impl MotionEngine {
             let Some(kf) = lookup_keyframe_with_builtins(&layer.name, input.keyframes) else {
                 continue;
             };
-            let kf_ptr = kf as *const KeyframesDef as usize;
             let prev = state
                 .animations
                 .iter()
@@ -554,9 +611,13 @@ impl MotionEngine {
             let mut inst = match prev {
                 Some(existing) => {
                     let mut cloned = existing.clone();
-                    if cloned.cached_base != *target || cloned.cached_kf_ptr != kf_ptr {
+                    if cloned.cached_base != *target
+                        || cloned.cached_kf != *kf
+                        || cloned.cached_env != *input.env
+                    {
                         cloned.cached_base = Arc::clone(target);
-                        cloned.cached_kf_ptr = kf_ptr;
+                        cloned.cached_kf = kf.clone();
+                        cloned.cached_env = input.env.clone();
                         cloned.cached_timeline =
                             Arc::new(CompiledKeyframeTimeline::compile(kf, target, input.env));
                     }
@@ -569,7 +630,8 @@ impl MotionEngine {
                     paused_elapsed_ms: (layer.play_state == AnimationPlayStateVal::Paused)
                         .then_some(0.0),
                     cached_base: Arc::clone(target),
-                    cached_kf_ptr: kf_ptr,
+                    cached_kf: kf.clone(),
+                    cached_env: input.env.clone(),
                     cached_timeline: Arc::new(CompiledKeyframeTimeline::compile(
                         kf, target, input.env,
                     )),
@@ -644,7 +706,9 @@ impl MotionEngine {
                 cats = cats.union(res.affected_categories);
                 explicit_anim_written = explicit_anim_written.union(res.written);
             }
-            if res.active {
+            let timeline_non_empty = !inst.cached_timeline.animated_standard.is_empty()
+                || !inst.cached_timeline.animated_custom.is_empty();
+            if res.active && timeline_non_empty {
                 match layer.iteration_count {
                     AnimationIterationCountVal::Infinite => {
                         has_running_infinite = true;
@@ -737,11 +801,30 @@ fn collect_diff_props(a: &ComputedStyle, b: &ComputedStyle) -> Vec<AnimatablePro
 fn lookup_transition_layer(
     motion: &MotionStyle,
     prop: AnimatableProp,
+    dir: zenui_style::cascade::CascadeDirection,
 ) -> Option<zenui_style::cascade::motion_ir::ResolvedTransitionLayer> {
     match prop {
-        AnimatableProp::Standard(sp) => motion.transition_for_standard(sp),
+        AnimatableProp::Standard(sp) => motion.transition_for_standard_in(sp, dir),
         AnimatableProp::Custom(cid) => motion.transition_for_custom(cid),
     }
+}
+
+fn matches_transition_property(
+    motion: &MotionStyle,
+    prop: AnimatableProp,
+    dir: zenui_style::cascade::CascadeDirection,
+) -> bool {
+    match prop {
+        AnimatableProp::Standard(sp) => motion.matches_transition_property_standard(sp, dir),
+        AnimatableProp::Custom(cid) => motion.matches_transition_property_custom(cid),
+    }
+}
+
+/// 判定给定关键帧定义是否为 Tailwind 内置主题默认 `@keyframes`（`spin`/`ping`/`pulse`/`bounce`）。
+pub(super) fn is_builtin_tailwind_keyframe(def: &KeyframesDef) -> bool {
+    builtin_fallback_keyframes()
+        .get(&def.name)
+        .is_some_and(|builtin| builtin == def)
 }
 
 /// 优先查找当前元素可见样式层解析出的 `@keyframes`，缺失时为旧通道 `spin`/`pulse` 提供内建回退。

@@ -173,7 +173,7 @@ pub(super) fn apply_cascade_overlay(
         order = ord;
     }
     let written = out.written;
-    let written_explicit = out.written_explicit;
+    let written_explicit = out.written_explicit.without(out.inherited_forwarded);
     let written_utilities_or_above = out.written_utilities_or_above;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
     let read_parent_non_inherited = out.read_parent_non_inherited;

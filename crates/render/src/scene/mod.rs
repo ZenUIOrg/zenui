@@ -842,7 +842,7 @@ impl Scene {
             };
         }
         (
-            Rect::new(0.0, 0.0, element.rect.width, element.rect.height),
+            element.target_local_rect(),
             element.target_world_transform,
             false,
         )
