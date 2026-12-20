@@ -340,6 +340,7 @@ impl PaintCache {
             items.push(DisplayItem {
                 key: next.key,
                 owner_id: next.owner_id,
+                scene_element_idx: next.scene_element_idx,
                 transform_id: next.transform_id,
                 clip_id: next.clip_id,
                 effect_id: next.effect_id,
@@ -488,14 +489,15 @@ fn effect_chain_eq(
         }
         let pn = prev_pt.effects.get(prev_id);
         let nn = next_pt.effects.get(next_id);
-        if pn.opacity != nn.opacity
+        if pn.group_key != nn.group_key
+            || pn.opacity != nn.opacity
             || pn.isolation != nn.isolation
             || pn.needs_gpu_layer() != nn.needs_gpu_layer()
             || pn.clip_path != nn.clip_path
         {
             return false;
         }
-        if pn.clip_path.is_some() {
+        if pn.clip_path.is_some() || pn.needs_gpu_layer() {
             let pw = prev_pt
                 .transforms
                 .world_with_offset(pn.transform_id, pn.local_offset);
@@ -561,14 +563,46 @@ fn duplicate_keys(items: &[DisplayItem]) -> bool {
     !items.iter().all(|item| seen.insert(item.key))
 }
 
+fn rect_is_finite(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+}
+
 fn has_non_finite_geometry(items: &[DisplayItem], pt: &PropertyTrees) -> bool {
     items.iter().any(|item| {
-        let b = item.world_paint_bounds;
-        !(b.x.is_finite()
-            && b.y.is_finite()
-            && b.width.is_finite()
-            && b.height.is_finite()
+        if !(rect_is_finite(item.world_paint_bounds)
+            && item.local_offset.x.is_finite()
+            && item.local_offset.y.is_finite()
             && pt.transforms.get(item.transform_id).world.is_finite())
+        {
+            return true;
+        }
+        let mut cid = Some(item.clip_id);
+        while let Some(id) = cid {
+            let cn = pt.clips.get(id);
+            if !(rect_is_finite(cn.world_aabb)
+                && rect_is_finite(cn.shape.local_bounds())
+                && cn.local_offset.x.is_finite()
+                && cn.local_offset.y.is_finite()
+                && pt.transforms.get(cn.transform_id).world.is_finite())
+            {
+                return true;
+            }
+            cid = cn.parent;
+        }
+        let mut eid = Some(item.effect_id);
+        while let Some(id) = eid {
+            let en = pt.effects.get(id);
+            if !(en.opacity.is_finite()
+                && rect_is_finite(en.subtree_world_bounds)
+                && en.local_offset.x.is_finite()
+                && en.local_offset.y.is_finite()
+                && pt.transforms.get(en.transform_id).world.is_finite())
+            {
+                return true;
+            }
+            eid = en.parent;
+        }
+        false
     })
 }
 

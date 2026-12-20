@@ -95,9 +95,12 @@ pub struct SceneElement {
     pub(super) paint_bounds: Rect,
     /// 属性树句柄与单源变换/裁剪派生几何（ADR-0077 / ADR-0079）。
     pub(super) clip_id: ClipId,
+    /// 元素内容区裁剪句柄（在 `clip_id` 基础上追加元素自身 `overflow` 裁剪，供 caret 可见性与前景命中复用）。
+    pub(super) content_clip_id: ClipId,
     pub(super) effect_id: EffectId,
     pub(super) world_transform: PaintMatrix,
     pub(super) inv_world_transform: Option<PaintMatrix>,
+    pub(super) target_world_transform: PaintMatrix,
     /// 当前帧经变换后的边框盒场景 AABB（未裁剪）。
     pub(super) visual_bounds: Rect,
     /// 当前帧 `visual_bounds ∩ ancestor_overflow_clip`（不含 `clip-path`，保持 `sr-only` UIA 非空）。
@@ -191,24 +194,26 @@ impl SceneElement {
         self.resolved.user_select()
     }
 
-    /// 该元素实际生效的裁剪（场景坐标）。
+    /// 该元素在未变换布局空间下的传统轴对齐裁剪矩形（场景坐标）。
     ///
     /// 窗口根的裁剪是视口；嵌套滚动容器把它的 padding box 并入后代裁剪，
-    /// intrinsic overlay 把最终矩形并入自己的子树。命中、UIA 边界与脏矩形
-    /// 都读取这份裁剪。
+    /// intrinsic overlay 把最终矩形并入自己的子树。旋转/圆角 `overflow` 与 `clip-path` 的
+    /// 精确命中由场景 `ClipTree` 承担，UIA 边界见 [`Self::uia_bounds`]。
     pub const fn clip(&self) -> Rect {
         self.clip
     }
 
-    /// 与裁剪相交后的可见矩形；完全被裁掉时面积为 0。
+    /// 未变换布局边框盒 [`Self::rect`] 与传统裁剪 [`Self::clip`] 相交后的矩形；完全被裁掉时面积为 0。
+    ///
+    /// 变换感知的可见边界与 UIA 边界请使用 [`Self::visual_bounds`] 与 [`Self::uia_bounds`]。
     pub fn clipped_rect(&self) -> Rect {
         intersect_rect(self.rect, self.clip)
     }
 
     /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
     ///
-    /// damage 使用它覆盖旋转、缩放、平移与阴影越出边框盒的像素；命中、
-    /// 焦点显露、滚动与辅助功能边界仍读取 [`Self::rect`] 与 [`Self::clip`]。
+    /// 覆盖旋转、缩放、平移与阴影/外轮廓越出边框盒的像素；布局几何仍由 [`Self::rect`] 提供，
+    /// 命中、焦点显露、caret 与辅助功能边界遵循 ADR-0077 / ADR-0079 的变换感知几何。
     pub const fn paint_bounds(&self) -> Rect {
         self.paint_bounds
     }

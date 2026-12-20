@@ -18,6 +18,7 @@ use crate::paint::CornerRadii;
 use super::clip_path::{ResolvedClipPath, rect_contains, rounded_rect_contains};
 use super::intersect_rect;
 use super::motion::PaintMatrix;
+use super::pseudo::PaintKey;
 
 /// [`TransformTree`] 节点句柄（`0` 恒为场景根恒等变换）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -60,6 +61,8 @@ pub(crate) struct TransformNode {
     pub(crate) has_declared_transform: bool,
     /// 是否为滚动容器平移节点。
     pub(crate) is_scroll_node: bool,
+    /// 是否为带 `slide-from` 标记的真实元素主变换节点（退出动画仅对该节点叠加滑出平移，不作用于伪元素）。
+    pub(crate) is_slide_target: bool,
 }
 
 /// 扁平化变换树（按拓扑序追加，父节点下标恒小于子节点）。
@@ -80,6 +83,7 @@ impl TransformTree {
                 target_world: PaintMatrix::IDENTITY,
                 has_declared_transform: false,
                 is_scroll_node: false,
+                is_slide_target: false,
             }],
         }
     }
@@ -93,6 +97,7 @@ impl TransformTree {
         target_local: PaintMatrix,
         has_declared_transform: bool,
         is_scroll_node: bool,
+        is_slide_target: bool,
     ) -> TransformId {
         let p = &self.nodes[parent.0 as usize];
         let world = p.world.then(local);
@@ -108,6 +113,7 @@ impl TransformTree {
             target_world,
             has_declared_transform,
             is_scroll_node,
+            is_slide_target,
         });
         id
     }
@@ -366,12 +372,23 @@ impl ClipTree {
     }
 }
 
+/// 效果组的稳定归属身份（供增量 damage 识别条目切换至参数相同但归属不同的效果组）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EffectGroupKey {
+    /// 场景根无效果组。
+    Root,
+    /// 真实元素或 `::before`/`::after` 合成伪元素建立的效果组。
+    Element(PaintKey),
+    /// 正在退出的 overlay 根包裹组。
+    ExitOverlay(NodeId),
+}
+
 /// 绘制效果组节点（与 CSS 层叠上下文一一对应，保证在展示列表中形成连续非交错区间）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EffectNode {
     pub(crate) parent: Option<EffectId>,
     pub(crate) depth: u16,
-    pub(crate) owner: Option<NodeId>,
+    pub(crate) group_key: EffectGroupKey,
     pub(crate) transform_id: TransformId,
     pub(crate) local_offset: Point,
     /// 效果组外部生效的祖先裁剪（不含本节点自身的 `clip_path`）。
@@ -434,7 +451,7 @@ impl EffectTree {
             nodes: vec![EffectNode {
                 parent: None,
                 depth: 0,
-                owner: None,
+                group_key: EffectGroupKey::Root,
                 transform_id: TransformId::ROOT,
                 local_offset: Point::ZERO,
                 clip_id: ClipId::ROOT,
@@ -455,7 +472,7 @@ impl EffectTree {
     pub(crate) fn push(
         &mut self,
         parent: EffectId,
-        owner: Option<NodeId>,
+        group_key: EffectGroupKey,
         transform_id: TransformId,
         local_offset: Point,
         clip_id: ClipId,
@@ -471,7 +488,7 @@ impl EffectTree {
         self.nodes.push(EffectNode {
             parent: Some(parent),
             depth: p_depth.saturating_add(1),
-            owner,
+            group_key,
             transform_id,
             local_offset,
             clip_id,
@@ -631,7 +648,7 @@ mod tests {
         ));
         let eff = pt.effects.push(
             EffectId::ROOT,
-            None,
+            EffectGroupKey::Root,
             TransformId::ROOT,
             Point::new(10.0, 20.0),
             overflow_clip,
@@ -668,7 +685,7 @@ mod tests {
             PaintMatrix::from_transform(PaintTransform::rotate(45.0), Point::new(100.0, 100.0));
         let t_rot = pt
             .transforms
-            .push(TransformId::ROOT, None, rot, rot, true, false);
+            .push(TransformId::ROOT, None, rot, rot, true, false, false);
         let clip_rot = pt.clips.push(
             &pt.transforms,
             ClipId::ROOT,
@@ -695,9 +712,15 @@ mod tests {
         // Singular `scale(0)` transform returns `None` on inverse map and rejects hit-test.
         let singular =
             PaintMatrix::from_transform(PaintTransform::scale(0.0), Point::new(0.0, 0.0));
-        let t_zero = pt
-            .transforms
-            .push(TransformId::ROOT, None, singular, singular, true, false);
+        let t_zero = pt.transforms.push(
+            TransformId::ROOT,
+            None,
+            singular,
+            singular,
+            true,
+            false,
+            false,
+        );
         assert!(pt.transforms.get(t_zero).inv_world.is_none());
         assert!(
             pt.transforms
@@ -711,7 +734,7 @@ mod tests {
         let mut pt = PropertyTrees::new(Viewport::new(400.0, 400.0, 1.0).unwrap());
         let iso = pt.effects.push(
             EffectId::ROOT,
-            None,
+            EffectGroupKey::Root,
             TransformId::ROOT,
             Point::ZERO,
             ClipId::ROOT,
@@ -739,7 +762,7 @@ mod tests {
         ));
         let cp_eff = pt.effects.push(
             iso,
-            None,
+            EffectGroupKey::Root,
             TransformId::ROOT,
             Point::ZERO,
             ClipId::ROOT,

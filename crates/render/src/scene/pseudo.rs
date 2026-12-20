@@ -42,7 +42,7 @@ use super::paint_visuals::{
     DynamicColorOverride, PaintVisuals, compute_transform_origin, dynamic_color_from_computed,
     transform_reference_box,
 };
-use super::property_tree::{ClipId, ClipShape, EffectId, TransformId};
+use super::property_tree::{ClipId, ClipShape, EffectGroupKey, EffectId, TransformId};
 use super::retained::{NodeMeta, RetainedLayout, invalidate};
 use super::stacking::{CollectedNode, CollectedTree, SceneLayer, element_has_filter_op};
 use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
@@ -1119,6 +1119,7 @@ pub(super) fn emit_pseudo_node(
                 shift.then(target_own_local),
                 has_declared_transform,
                 false,
+                false,
             );
             (tid, Point::ZERO)
         } else {
@@ -1142,7 +1143,7 @@ pub(super) fn emit_pseudo_node(
     let self_effect_id = if owns_effect {
         scene.property_trees.effects.push(
             parent_effect_id,
-            Some(owner_id),
+            EffectGroupKey::Element(PaintKey::Pseudo(owner_id, slot)),
             self_tid,
             self_local_offset,
             parent_clip_id,
@@ -1319,6 +1320,7 @@ pub(super) fn emit_pseudo_node(
             caret: None,
             icon: None,
             image: None,
+            foreground_hit_rects: Vec::new(),
             window_frame_overlay: false,
         })
     });

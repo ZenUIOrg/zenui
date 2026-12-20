@@ -35,7 +35,9 @@ use super::clip_path::{
 };
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
 use super::motion::{Motion, PaintMatrix, SampledTransform};
-use super::property_tree::{ClipId, ClipShape, EffectId, PropertyTrees, TransformId};
+use super::property_tree::{
+    ClipId, ClipShape, EffectGroupKey, EffectId, PropertyTrees, TransformId,
+};
 use super::pseudo::{effective_input_text_style, emit_pseudo_node};
 use super::retained::RetainedLayout;
 use super::scroll::{
@@ -136,8 +138,14 @@ impl SceneCache {
         // 布局；没有 container 条件时这一步是空操作。若条件重算在中途失败，
         // 部分节点已写入新样式但尚未完成二次 `compute_layout`，必须保持
         // `self.layout = None` 丢弃半更新缓存。
-        let (conditional_nodes, conditional_styles) =
-            layout.resolve_size_conditions(snapshot, viewport, env, paths, &mut self.shaper)?;
+        let (conditional_nodes, conditional_styles) = layout.resolve_size_conditions(
+            snapshot,
+            viewport,
+            env,
+            paths,
+            &self.motion,
+            &mut self.shaper,
+        )?;
         let result = emit(
             &mut layout,
             &mut self.motion,
@@ -196,6 +204,7 @@ fn emit(
         visible: Vec::new(),
         property_trees: PropertyTrees::new(viewport),
         display_list: DisplayList::default(),
+        live_display_item_count: 0,
         row_bands: Vec::new(),
         decorations: Vec::new(),
         caret_visible: true,
@@ -253,6 +262,7 @@ fn emit(
             PaintMatrix::translate(0.0, -(scroll_offset as f32)),
             false,
             true,
+            false,
         )
     } else {
         TransformId::ROOT
@@ -331,6 +341,7 @@ fn emit(
         &mut scene.elements,
         &mut scene.visible,
     );
+    scene.live_display_item_count = scene.display_list.items.len();
     // 关闭的 overlay 子树没有发射；保留它们的身份，供锚点事实区分隐藏与
     // 不存在。它们不进入元素、命中或辅助功能树。
     scene.hidden_overlay_nodes = emitter.stacking.take_hidden();
@@ -580,6 +591,7 @@ impl Emitter<'_> {
                 shift.then(target_own_local),
                 has_declared_transform,
                 false,
+                slide.is_some(),
             );
             (tid, Point::ZERO)
         } else {
@@ -604,7 +616,7 @@ impl Emitter<'_> {
         let self_effect_id = if owns_effect {
             scene.property_trees.effects.push(
                 parent_effect_id,
-                Some(id),
+                EffectGroupKey::Element(PaintKey::Node(id)),
                 self_tid,
                 self_local_offset,
                 parent_clip_id,
@@ -663,11 +675,15 @@ impl Emitter<'_> {
                 self_local_offset.x - own_offset.x() as f32,
                 self_local_offset.y - own_offset.y() as f32,
             );
-            let scroll_tid =
-                scene
-                    .property_trees
-                    .transforms
-                    .push(self_tid, Some(id), shift, shift, false, true);
+            let scroll_tid = scene.property_trees.transforms.push(
+                self_tid,
+                Some(id),
+                shift,
+                shift,
+                false,
+                true,
+                false,
+            );
             (scroll_tid, Point::ZERO)
         } else {
             (self_tid, self_local_offset)
@@ -731,6 +747,7 @@ impl Emitter<'_> {
         let mut local_runs: Vec<TextRun> = Vec::new();
         let mut local_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
         let mut local_propagated: Vec<PropagatedDecorationDraw> = Vec::new();
+        let mut local_foreground_hit_rects: Vec<Rect> = Vec::new();
         let access_key = self
             .env
             .access_keys_visible()
@@ -764,6 +781,7 @@ impl Emitter<'_> {
                 if !intersects(world_transform.map_rect(child_vis_local), child_clip_aabb) {
                     continue;
                 }
+                local_foreground_hit_rects.push(child_local);
                 let shaped = shaper.shape(&context.text, child_local.width, context.style);
                 let text_origin = Point::new(child_local.x, child_local.y);
                 local_runs.extend(crate::text::runs(&shaped, text_origin));
@@ -835,6 +853,7 @@ impl Emitter<'_> {
                 display.placeholder,
             );
             if intersects(world_transform.map_rect(input_vis_local), clip_aabb) {
+                local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
                 let (local_content, width) = content_box(local_rect, layout);
                 let text_origin = Point::new(
                     local_content.x - own_offset.x() as f32,
@@ -937,6 +956,11 @@ impl Emitter<'_> {
         let scene_image = local_image
             .as_ref()
             .map(|image| image.clone().translated(border_origin));
+        if local_icon.is_some() || local_image.is_some() {
+            local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
+        } else if matches!(visual, super::Visual::Checkbox { checked: true }) {
+            local_foreground_hit_rects.push(local_rect);
+        }
         let hovered = hovered_self(self.env, self.paths, id);
         let pointer_pressed = pressed_self(self.env, self.paths, id);
         let effective_disabled = inherited_disabled || element.disabled();
@@ -1028,6 +1052,7 @@ impl Emitter<'_> {
                 caret,
                 icon: local_icon,
                 image: local_image,
+                foreground_hit_rects: local_foreground_hit_rects,
                 window_frame_overlay: false,
             })
         });
@@ -1058,9 +1083,11 @@ impl Emitter<'_> {
             image: scene_image,
             paint_bounds: paint_bounds_world,
             clip_id: self_clip_id,
+            content_clip_id: child_content_clip,
             effect_id: self_effect_id,
             world_transform,
             inv_world_transform,
+            target_world_transform: target_world,
             visual_bounds,
             uia_bounds,
             target_visual_bounds,

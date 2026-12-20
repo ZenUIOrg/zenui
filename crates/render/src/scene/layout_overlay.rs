@@ -95,6 +95,7 @@ impl Emitter<'_> {
                             PaintMatrix::IDENTITY,
                             false,
                             false,
+                            false,
                         )
                     };
                     (tid, enter.opacity)

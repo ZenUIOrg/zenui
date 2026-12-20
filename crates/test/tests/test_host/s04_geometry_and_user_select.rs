@@ -257,7 +257,7 @@ fn s04_user_select_none_all_and_text_override_in_test_host() {
         no_sel_edit.selection()
     );
 
-    // 2. `user-select: all`：单击文本输入立即全选 `(0, 9)`。
+    // 2. `user-select: all`：单击与连续双击文本输入均保持全选 `(0, 9)`，不会收缩为单词选区。
     let (ax, ay) = {
         let snap = win.snapshot().expect("snap");
         let id = snap.find_label("AllSelect").unwrap().id();
@@ -280,6 +280,18 @@ fn s04_user_select_none_all_and_text_override_in_test_host() {
         all_sel_edit.selection(),
         Some((0, 9)),
         "user-select: all selects full value on single primary click"
+    );
+    win.click_at(ax, ay).expect("double click AllSelect");
+    let dbl_sel_snap = win.snapshot().expect("snap");
+    let dbl_sel_edit = dbl_sel_snap
+        .find_label("AllSelect")
+        .unwrap()
+        .edit()
+        .expect("edit");
+    assert_eq!(
+        dbl_sel_edit.selection(),
+        Some((0, 9)),
+        "rapid second click on user-select: all must keep full selection"
     );
 
     // 3. 祖先 `user-select: none` 被后代 `user-select: text` 覆写后恢复正常 Shift+Arrow 选择。

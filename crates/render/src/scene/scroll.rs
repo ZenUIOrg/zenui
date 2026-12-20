@@ -25,6 +25,7 @@ use crate::text::TextShaper;
 
 use super::Scene;
 use super::element::SceneElement;
+use super::motion::PaintMatrix;
 use super::retained::RetainedLayout;
 use super::stacking::SceneLayer;
 use super::style::Intrinsic;
@@ -295,13 +296,6 @@ pub(super) fn plan(
     shaper: &mut TextShaper,
 ) -> ScrollPlan {
     let requested = env.scroll_offset_map();
-    let root_layout = layout
-        .tree
-        .layout(layout.root)
-        .expect("a built layout has root geometry");
-    let root_content_height = root_layout.size.height.max(viewport.height());
-    let root_max = (root_content_height - viewport.height()).max(0.0) as i32;
-    let root_offset = env.scroll_offset().clamp(0, root_max);
     let mut origins = HashMap::new();
     assign_origins(
         layout,
@@ -319,6 +313,22 @@ pub(super) fn plan(
         &origins,
         &mut extents,
     );
+    let root_layout = layout
+        .tree
+        .layout(layout.root)
+        .expect("a built layout has root geometry");
+    // 窗口根高度由 Taffy 布局根高决定，使窗口化 `For` 的声明范围不随挂载行内部溢出抖动（ADR-0011）；
+    // 仅并入经非裁剪祖先传播至根的正向变换视觉底边，使页面底部的变换元素可通过显露滚动触达。
+    let transformed_bottom = extents
+        .get(&layout.root)
+        .map_or(f32::NEG_INFINITY, |ext| ext.transformed_bottom);
+    let root_content_height = root_layout
+        .size
+        .height
+        .max(transformed_bottom)
+        .max(viewport.height());
+    let root_max = (root_content_height - viewport.height()).max(0.0) as i32;
+    let root_offset = env.scroll_offset().clamp(0, root_max);
     let mut containers = HashMap::new();
     collect_containers(
         layout,
@@ -422,6 +432,8 @@ struct Extent {
     top: f32,
     right: f32,
     bottom: f32,
+    /// 子树内经声明 2D 变换产生且未被裁剪吸收的最大底边（无变换时为 `-inf`）。
+    transformed_bottom: f32,
 }
 
 impl Extent {
@@ -431,6 +443,7 @@ impl Extent {
             top: r.y,
             right: r.right(),
             bottom: r.bottom(),
+            transformed_bottom: f32::NEG_INFINITY,
         }
     }
 
@@ -440,6 +453,7 @@ impl Extent {
             top: self.top.min(other.top),
             right: self.right.max(other.right),
             bottom: self.bottom.max(other.bottom),
+            transformed_bottom: self.transformed_bottom.max(other.transformed_bottom),
         }
     }
 }
@@ -497,6 +511,7 @@ fn measure(
             top: origin.y,
             right: origin.x,
             bottom: origin.y,
+            transformed_bottom: f32::NEG_INFINITY,
         };
     }
     let node_layout = layout
@@ -531,6 +546,20 @@ fn measure(
         }
         combined = combined.union(child_extent);
     }
+    // 同时纳入以本节点为包含块的托管绝对定位或变换内 `position: fixed` 后代（排除视口固定节点），
+    // 使非裁剪变换包裹层内正向溢出的托管后代能继续撑开外层滚动容器。
+    if let Ok(hoisted) = layout.tree.hoisted_children(node) {
+        for &child in hoisted {
+            if layout.is_node_display_none(child)
+                || is_viewport_fixed(layout, child, icb_root, bases)
+            {
+                continue;
+            }
+            if let Some(&child_extent) = extents.get(&child) {
+                combined = combined.union(child_extent);
+            }
+        }
+    }
     let pre_transform = Extent {
         left: if overflow.0.clips() {
             own_extent.left
@@ -552,6 +581,11 @@ fn measure(
         } else {
             combined.bottom
         },
+        transformed_bottom: if overflow.1.clips() {
+            f32::NEG_INFINITY
+        } else {
+            combined.transformed_bottom
+        },
     };
     let extent = if let Some(mat) = declared_local_transform(layout, node, node_layout) {
         let local = Rect::new(
@@ -561,12 +595,16 @@ fn measure(
             (pre_transform.bottom - pre_transform.top).max(0.0),
         );
         let mapped = mat.map_rect(local);
-        Extent::from_rect(Rect::new(
+        let mapped_rect = Rect::new(
             origin.x + mapped.x,
             origin.y + mapped.y,
             mapped.width,
             mapped.height,
-        ))
+        );
+        Extent {
+            transformed_bottom: mapped_rect.bottom(),
+            ..Extent::from_rect(mapped_rect)
+        }
     } else {
         pre_transform
     };
@@ -948,4 +986,113 @@ pub(super) fn local_scrollbars_for(
         out.push(bar);
     }
     out
+}
+
+/// 在单个元素滚动容器的本地坐标系下计算显露偏移，并返回滚动后更新的目标场景变换矩阵。
+///
+/// 先经 `container_world^-1 * target_world` 将目标本地盒直接映入容器本地坐标（避免旋转容器
+/// 产生二次 AABB 膨胀），再对照容器本地 padding box 逐轴求最小滚动增量，最后沿
+/// `container_world` 线性部分把本地滚动位移 `(-dx, -dy)` 映回场景空间继续供外层求值。
+pub(super) fn reveal_in_element_container(
+    container: &ScrollContainer,
+    container_world: PaintMatrix,
+    target_local_rect: Rect,
+    target_world: PaintMatrix,
+) -> (ScrollOffset, PaintMatrix) {
+    let Some(inv) = container_world.inverse() else {
+        return (container.offset(), target_world);
+    };
+    let rel = inv.then(target_world);
+    let local_rect = rel.map_rect(target_local_rect);
+    let border = container.border_box();
+    let pad = container.padding_box();
+    let local_pad = Rect::new(pad.x - border.x, pad.y - border.y, pad.width, pad.height);
+    let next_offset = reveal_offset_against_box(container, local_pad, local_rect);
+    if next_offset == container.offset() {
+        return (next_offset, target_world);
+    }
+    let dx = -(next_offset.x() - container.offset().x()) as f32;
+    let dy = -(next_offset.y() - container.offset().y()) as f32;
+    let [a, b, c, d, _, _] = container_world.components();
+    let scene_dx = a * dx + c * dy;
+    let scene_dy = b * dx + d * dy;
+    let shifted_world = PaintMatrix::translate(scene_dx, scene_dy).then(target_world);
+    (next_offset, shifted_world)
+}
+
+/// 对齐容器指定可视盒（元素容器为本地 padding box，窗口根为视口矩形）计算最小显露偏移。
+pub(super) fn reveal_offset_against_box(
+    container: &ScrollContainer,
+    box_rect: Rect,
+    rect: Rect,
+) -> ScrollOffset {
+    let mut offset = container.offset();
+    if container.accepts_vertical() {
+        offset = ScrollOffset::new(
+            offset.x(),
+            reveal_axis(
+                offset.y(),
+                container.max_offset().y(),
+                box_rect.y,
+                box_rect.bottom(),
+                rect.y,
+                rect.bottom(),
+            ),
+        );
+    }
+    if container.accepts_horizontal() {
+        offset = ScrollOffset::new(
+            reveal_axis(
+                offset.x(),
+                container.max_offset().x(),
+                box_rect.x,
+                box_rect.right(),
+                rect.x,
+                rect.right(),
+            ),
+            offset.y(),
+        );
+    }
+    offset
+}
+
+/// 单轴显露：目标在起点之前时对齐顶端（顶部优先），越过终点时对齐末端，
+/// 分数几何向视口外取整，结果夹到 `[0, max]`。
+fn reveal_axis(offset: i32, max: i32, start: f32, end: f32, rect_start: f32, rect_end: f32) -> i32 {
+    let delta = if rect_start < start {
+        rect_start.floor() as i32 - start.floor() as i32
+    } else if rect_end > end {
+        (rect_end - end).ceil() as i32
+    } else {
+        0
+    };
+    offset.saturating_add(delta).clamp(0, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reveal_axis;
+
+    #[test]
+    fn reveal_offsets_are_minimal_axis_moves() {
+        // Above the viewport: align the (floored) top.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, -30.0), 50);
+        // Below: add the ceiling of the overflow.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 690.0, 710.0), 110);
+        // Fully visible: no movement.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 10.0, 30.0), 100);
+        // Taller than the viewport: the top edge wins.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, 850.0), 50);
+        // Clamped at both ends.
+        assert_eq!(reveal_axis(10, 1000, 0.0, 700.0, -50.0, -30.0), 0);
+        assert_eq!(reveal_axis(0, 1000, 0.0, 700.0, -50.0, -30.0), 0);
+        assert_eq!(reveal_axis(1000, 1000, 0.0, 700.0, 690.0, 710.0), 1000);
+        // Fractional geometry rounds away from the viewport edge.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -49.5, -29.5), 50);
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 699.5, 700.5), 101);
+        // The same rule applies to a horizontally scrolled container.
+        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 20.0, 100.0), 0);
+        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 200.0, 300.0), 180);
+        assert_eq!(reveal_axis(200, 400, 20.0, 120.0, 0.0, 60.0), 180);
+    }
 }

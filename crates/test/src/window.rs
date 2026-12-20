@@ -164,14 +164,15 @@ impl<'a> TestWindow<'a> {
                 let element = scene.node(node)?;
                 let user_select = element.user_select();
                 let caret = element.caret_index(point);
-                let (word, line) = if user_select == UserSelectVal::None {
-                    (None, None)
-                } else {
-                    (
-                        caret.and_then(|caret| scene.word_range(node, caret)),
-                        caret.and_then(|caret| scene.line_range(node, caret)),
-                    )
-                };
+                let (word, line) =
+                    if matches!(user_select, UserSelectVal::None | UserSelectVal::All) {
+                        (None, None)
+                    } else {
+                        (
+                            caret.and_then(|caret| scene.word_range(node, caret)),
+                            caret.and_then(|caret| scene.line_range(node, caret)),
+                        )
+                    };
                 Some((
                     node,
                     element.visual(),

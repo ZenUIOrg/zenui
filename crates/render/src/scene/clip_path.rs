@@ -561,11 +561,21 @@ pub(crate) fn resolve_clip_path(
                         sub_open = true;
                     }
                     ClipPathSegment::LineTo { x, y } => {
+                        if !sub_open {
+                            path.move_to(cur);
+                            sub_start = cur;
+                            sub_open = true;
+                        }
                         let pt = KurboPoint::new(ref_x + x.to_f64(), ref_y + y.to_f64());
                         path.line_to(pt);
                         cur = pt;
                     }
                     ClipPathSegment::QuadTo { cx, cy, x, y } => {
+                        if !sub_open {
+                            path.move_to(cur);
+                            sub_start = cur;
+                            sub_open = true;
+                        }
                         let cp = KurboPoint::new(ref_x + cx.to_f64(), ref_y + cy.to_f64());
                         let pt = KurboPoint::new(ref_x + x.to_f64(), ref_y + y.to_f64());
                         path.quad_to(cp, pt);
@@ -579,6 +589,11 @@ pub(crate) fn resolve_clip_path(
                         x,
                         y,
                     } => {
+                        if !sub_open {
+                            path.move_to(cur);
+                            sub_start = cur;
+                            sub_open = true;
+                        }
                         let c1 = KurboPoint::new(ref_x + c1x.to_f64(), ref_y + c1y.to_f64());
                         let c2 = KurboPoint::new(ref_x + c2x.to_f64(), ref_y + c2y.to_f64());
                         let pt = KurboPoint::new(ref_x + x.to_f64(), ref_y + y.to_f64());
@@ -598,6 +613,11 @@ pub(crate) fn resolve_clip_path(
                         let rx_v = rx.to_f64().abs();
                         let ry_v = ry.to_f64().abs();
                         if (to - cur).hypot2() > 0.0 {
+                            if !sub_open {
+                                path.move_to(cur);
+                                sub_start = cur;
+                                sub_open = true;
+                            }
                             if rx_v == 0.0 || ry_v == 0.0 {
                                 path.line_to(to);
                             } else {
@@ -618,9 +638,11 @@ pub(crate) fn resolve_clip_path(
                         cur = to;
                     }
                     ClipPathSegment::Close => {
-                        path.close_path();
+                        if sub_open {
+                            path.close_path();
+                            sub_open = false;
+                        }
                         cur = sub_start;
-                        sub_open = false;
                     }
                 }
             }
@@ -1001,5 +1023,101 @@ mod tests {
         assert_eq!(rect_shape.bounds, Rect::new(20.0, 10.0, 80.0, 70.0));
         assert!(rect_shape.contains_local(Point::new(25.0, 15.0)));
         assert!(!rect_shape.contains_local(Point::new(15.0, 15.0)));
+    }
+
+    #[test]
+    fn path_drawing_commands_after_close_reopen_and_close_implicit_subpath() {
+        let c = |v: f64| ClipCoord::from_f64(v).unwrap();
+        // M 0 0 L 10 0 L 10 10 Z L 0 100 L 100 100 -> second subpath is lower-left triangle (0,0)-(0,100)-(100,100).
+        let lower_left = resolve_clip_path(
+            &ClipPathVal {
+                reference_box: ClipGeometryBox::BorderBox,
+                shape: Some(ClipBasicShape::Path {
+                    fill_rule: ClipFillRule::NonZero,
+                    segments: Arc::from([
+                        ClipPathSegment::MoveTo {
+                            x: c(0.0),
+                            y: c(0.0),
+                        },
+                        ClipPathSegment::LineTo {
+                            x: c(10.0),
+                            y: c(0.0),
+                        },
+                        ClipPathSegment::LineTo {
+                            x: c(10.0),
+                            y: c(10.0),
+                        },
+                        ClipPathSegment::Close,
+                        ClipPathSegment::LineTo {
+                            x: c(0.0),
+                            y: c(100.0),
+                        },
+                        ClipPathSegment::LineTo {
+                            x: c(100.0),
+                            y: c(100.0),
+                        },
+                    ]),
+                }),
+            },
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            CornerRadii::ZERO,
+        );
+        assert!(
+            lower_left.contains_local(Point::new(20.0, 50.0)),
+            "interior of implicit post-Z subpath must hit"
+        );
+        assert!(
+            !lower_left.contains_local(Point::new(80.0, 50.0)),
+            "exterior outside closing edge of implicit post-Z subpath must miss"
+        );
+
+        // M 0 0 L 10 0 L 10 10 Z L 100 0 L 100 100 -> upper-right triangle (0,0)-(100,0)-(100,100).
+        let upper_right = resolve_clip_path(
+            &ClipPathVal {
+                reference_box: ClipGeometryBox::BorderBox,
+                shape: Some(ClipBasicShape::Path {
+                    fill_rule: ClipFillRule::NonZero,
+                    segments: Arc::from([
+                        ClipPathSegment::MoveTo {
+                            x: c(0.0),
+                            y: c(0.0),
+                        },
+                        ClipPathSegment::LineTo {
+                            x: c(10.0),
+                            y: c(0.0),
+                        },
+                        ClipPathSegment::LineTo {
+                            x: c(10.0),
+                            y: c(10.0),
+                        },
+                        ClipPathSegment::Close,
+                        ClipPathSegment::LineTo {
+                            x: c(100.0),
+                            y: c(0.0),
+                        },
+                        ClipPathSegment::LineTo {
+                            x: c(100.0),
+                            y: c(100.0),
+                        },
+                    ]),
+                }),
+            },
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            CornerRadii::ZERO,
+        );
+        assert!(
+            upper_right.contains_local(Point::new(80.0, 50.0)),
+            "interior of upper-right post-Z triangle must hit"
+        );
+        assert!(
+            !upper_right.contains_local(Point::new(20.0, 50.0)),
+            "exterior of upper-right post-Z triangle must miss"
+        );
     }
 }

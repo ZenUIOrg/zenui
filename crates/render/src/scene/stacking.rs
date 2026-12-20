@@ -28,7 +28,7 @@ use super::interaction::SceneEnv;
 use super::overlay::OverlaySpec;
 use super::paint_record::{
     DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PaintChunk,
-    PaintElement,
+    PaintElement, Visual,
 };
 use super::property_tree::{ClipId, EffectId, PropertyTrees, TransformId, union_non_empty};
 use super::pseudo::PaintKey;
@@ -633,6 +633,7 @@ impl<'a> DisplayListBuilder<'a> {
         self.push_item(DisplayItem {
             key: DisplayItemKey::Element(node.paint_key, part),
             owner_id: Some(node.owner_id),
+            scene_element_idx: node.scene_element_idx.map(|idx| idx as u32),
             transform_id: node.transform_id,
             clip_id: node.self_clip_id,
             effect_id: node.effect_id,
@@ -651,6 +652,7 @@ impl<'a> DisplayListBuilder<'a> {
             self.push_item(DisplayItem {
                 key: DisplayItemKey::Scrollbar(bar.scrollbar.container(), bar.scrollbar.axis()),
                 owner_id: bar.scrollbar.container(),
+                scene_element_idx: None,
                 transform_id: bar.transform_id,
                 clip_id: bar.clip_id,
                 effect_id: bar.effect_id,
@@ -712,6 +714,17 @@ fn has_foreground_filter_op(el: &PaintElement) -> bool {
 
 pub(super) fn element_has_filter_op(el: &PaintElement) -> bool {
     has_backdrop_filter_op(el) || has_foreground_filter_op(el)
+}
+
+fn has_foreground_content(el: &PaintElement) -> bool {
+    matches!(el.visual, Visual::Checkbox { checked: true })
+        || el.icon.is_some()
+        || el.image.is_some()
+        || !el.text.is_empty()
+        || !el.decorations.is_empty()
+        || !el.propagated_decorations.is_empty()
+        || el.caret.is_some()
+        || el.resolved.outline_width() > 0.0
 }
 
 fn collect_buckets_from_slice(
@@ -780,14 +793,11 @@ fn flush_expired_scrollbars(
     tree: &CollectedTree,
     out: &mut DisplayListBuilder<'_>,
 ) {
-    let mut expired = Vec::new();
+    // `pending` 按由外到内维护嵌套祖先栈；从栈顶逐个弹出自然产生“内层先绘、外层在上”的顺序。
     while pending.last().is_some_and(|&(end, _)| end < next_order) {
         if let Some((_, idx)) = pending.pop() {
-            expired.push(idx);
+            out.push_scrollbars(&tree.nodes[idx as usize].scrollbars);
         }
-    }
-    for idx in expired.into_iter().rev() {
-        out.push_scrollbars(&tree.nodes[idx as usize].scrollbars);
     }
 }
 
@@ -824,7 +834,7 @@ fn emit_bucket5_with_scrollbars(
         pending.push((bar_end, bar_node));
         bar_idx += 1;
     }
-    for (_, idx) in pending {
+    for (_, idx) in pending.into_iter().rev() {
         out.push_scrollbars(&tree.nodes[idx as usize].scrollbars);
     }
 }
@@ -889,9 +899,17 @@ fn emit_stacking_context(
     pos_scs.sort_by_key(|&(z, order, _)| (z, order));
     non_sc_scrollbars.sort_by_key(|&(order, _, _)| order);
 
-    let split_root = !neg_scs.is_empty() && node.paint_element.is_some();
+    let has_in_flow = node.children.iter().any(|&c| {
+        let ch = &tree.nodes[c as usize];
+        !ch.creates_stacking_context && !ch.is_positioned
+    });
+    let split_root = node
+        .paint_element
+        .as_deref()
+        .is_some_and(has_foreground_content)
+        && (!neg_scs.is_empty() || has_in_flow);
 
-    // 桶 1：层叠上下文根背景/外阴影/内阴影/边框（无负 z 后代时一次性完整发射）。
+    // 桶 1：层叠上下文根背景/外阴影/内阴影/边框（无前景或无交叠后代桶时一次性完整发射）。
     if split_root {
         out.push_element(node, ElementPart::BackdropOnly);
     } else {
@@ -907,7 +925,7 @@ fn emit_stacking_context(
     emit_in_flow_slice(tree, &node.children, false, out);
     emit_in_flow_slice(tree, &node.children, true, out);
 
-    // 桶 4：若存在负 `z-index` 子项，在此补发层叠上下文根前景（文本、装饰、caret、图标、图像、外轮廓）。
+    // 桶 4：若根被拆分，在此补发层叠上下文根前景（文本、装饰、caret、图标、图像、外轮廓）。
     if split_root {
         out.push_element(node, ElementPart::ForegroundOnly);
     }
@@ -986,14 +1004,17 @@ pub(super) fn assemble_display_list(
         emit_stacking_context(tree, &subtree_ends, root_idx, &mut out);
     }
 
-    let (display_list, element_order) = out.finish();
+    let (mut display_list, element_order) = out.finish();
 
-    // 将 `scene.elements` 与 `scene.visible` 重排为最终 CSS 2.2 Appendix E 绘制顺序（零重复、零丢失）。
+    // 将 `scene.elements` 与 `scene.visible` 重排为最终 CSS 2.2 Appendix E 绘制顺序（零重复、零丢失），
+    // 并同步重映射展示列表项的 O(1) 元素下标。
+    let mut old_to_new: Vec<Option<u32>> = vec![None; elements.len()];
     let mut slots: Vec<Option<SceneElement>> = elements.drain(..).map(Some).collect();
     visible.clear();
     for (old_idx, hit_vis) in element_order {
         if let Some(el) = slots.get_mut(old_idx).and_then(Option::take) {
             let new_idx = elements.len() as u32;
+            old_to_new[old_idx] = Some(new_idx);
             elements.push(el);
             if hit_vis {
                 visible.push(new_idx);
@@ -1001,8 +1022,17 @@ pub(super) fn assemble_display_list(
         }
     }
     // 兜底保留任何未挂入收集树的异常元素，避免静默丢失。
-    for leftover in slots.into_iter().flatten() {
-        elements.push(leftover);
+    for (old_idx, leftover) in slots.into_iter().enumerate() {
+        if let Some(el) = leftover {
+            let new_idx = elements.len() as u32;
+            old_to_new[old_idx] = Some(new_idx);
+            elements.push(el);
+        }
+    }
+    for item in &mut display_list.items {
+        if let Some(old_idx) = item.scene_element_idx {
+            item.scene_element_idx = old_to_new.get(old_idx as usize).copied().flatten();
+        }
     }
 
     display_list

@@ -7,7 +7,7 @@
 //! 只有声明了 `transition-*` 的元素产生中间帧；overlay 的进出场沿用 overlay
 //! 根自己的过渡声明。没有声明、时长为零、系统减少动态或高对比度时直接使用
 //! 最终值。中间帧只改变绘制属性（颜色、不透明度、圆角、阴影与绘制变换）：
-//! 元素矩形、裁剪、命中路径、滚动容器与辅助功能边界始终读取稳定几何。
+//! 元素布局矩形保持稳定几何，命中、caret 与 UIA 跟随当前帧变换，焦点显露与锚点放置使用目标帧变换（ADR-0077 / ADR-0079）。
 //!
 //! overlay 退出时子树已经不在新快照里，场景把上一帧的绘制记录保留到退出
 //! 完成再丢弃；这些记录只参与绘制与 damage，不进入元素列表，因此退出阶段
@@ -24,15 +24,15 @@ use zenui_style::{Direction, LoopAnimation, PaintTransform};
 
 use crate::layout::geometry::{Point, Rect};
 
-use super::clip_path::ResolvedClipPath;
+use super::clip_path::{ResolvedClipPath, compute_world_paint_bounds};
 use super::interaction::SceneEnv;
 use super::motion_transform::{flatten_matching_cascade_blend, interpolate_transform_local};
-use super::property_tree::union_non_empty;
+use super::property_tree::{EffectGroupKey, union_non_empty};
 use super::retained::RetainedLayout;
 use super::style::{PaintTransition, ResolvedStyle, sample_cubic_bezier_f64};
 use super::{
     ClipId, ClipShape, DisplayItem, DisplayItemKey, DisplayPayload, EffectId, EffectSpan,
-    PaintChunk, Scene, TransformId, intersect_rect,
+    PaintChunk, Scene, TransformId,
 };
 
 pub(crate) use super::motion_transform::{CascadeTransform, PaintMatrix, SampledTransform};
@@ -332,6 +332,7 @@ struct RetainedTransform {
     local: PaintMatrix,
     has_declared_transform: bool,
     is_scroll_node: bool,
+    is_slide_target: bool,
 }
 
 struct RetainedClip {
@@ -345,7 +346,7 @@ struct RetainedClip {
 
 struct RetainedEffect {
     parent: u32,
-    owner: Option<NodeId>,
+    group_key: EffectGroupKey,
     transform_idx: u32,
     local_offset: Point,
     clip_idx: u32,
@@ -603,6 +604,66 @@ impl Motion {
             }
         });
         self.entered.extend(finished_enters);
+    }
+
+    /// 当前是否存在任何已登记的 paint 过渡轨迹（用于布局包含块同步快路径判断）。
+    pub(super) fn has_tracks(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
+    /// 迭代当前已登记 paint 过渡轨迹的节点身份。
+    pub(super) fn track_node_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.tracks.keys().copied()
+    }
+
+    /// 预判指定元素在本帧采样后是否因进行中的变换过渡仍需维持 `has_declared_transform`
+    /// （从而保持层叠上下文与 `position: fixed` 包含块直至过渡落稳）。
+    pub(super) fn has_active_transform_transition(
+        &self,
+        id: NodeId,
+        target: ResolvedStyle,
+        target_transform: Option<&CascadeTransform>,
+        env: &SceneEnv,
+    ) -> bool {
+        let Some(track) = self.tracks.get(&id) else {
+            return false;
+        };
+        let now = self.ticker.now_millis();
+        if track.to == target && track.to_transform.as_ref() == target_transform {
+            return track.is_running(now)
+                && track.properties.contains(TransitionPropertyMask::TRANSFORM)
+                && (track.from.has_declared_transform() || track.to.has_declared_transform());
+        }
+        let Some(transition) = target.transition().filter(|transition| {
+            animations_allowed(env)
+                && transition.duration_millis() > 0
+                && transition
+                    .properties()
+                    .contains(TransitionPropertyMask::TRANSFORM)
+        }) else {
+            return false;
+        };
+        let current_has_transform = if track.is_running(now)
+            && track.properties.contains(TransitionPropertyMask::TRANSFORM)
+        {
+            track.from.has_declared_transform() || track.to.has_declared_transform()
+        } else {
+            track.to.has_declared_transform()
+        };
+        if !(current_has_transform || target.has_declared_transform()) {
+            return false;
+        }
+        if track.is_running(now) {
+            true
+        } else {
+            paint_differs_in_mask(
+                track.to,
+                target,
+                track.to_transform.as_ref(),
+                target_transform,
+                transition.properties(),
+            )
+        }
     }
 
     /// 解析一个元素本帧的绘制样式；目标变化时按新样式的过渡声明开始或跳变。
@@ -945,6 +1006,7 @@ fn extract_overlay_subtree(
             local: node.local,
             has_declared_transform: node.has_declared_transform,
             is_scroll_node: node.is_scroll_node,
+            is_slide_target: node.is_slide_target,
         });
         t_map.insert(old, idx);
         idx
@@ -970,7 +1032,7 @@ fn extract_overlay_subtree(
         let idx = (e_out.len() + 1) as u32;
         e_out.push(RetainedEffect {
             parent,
-            owner: node.owner,
+            group_key: node.group_key,
             transform_idx,
             local_offset: node.local_offset,
             clip_idx: 0,
@@ -1101,11 +1163,12 @@ fn graft_exit_subtree(
             exit_matrix,
             false,
             false,
+            false,
         )
     };
     let exit_eid = pt.effects.push(
         EffectId::ROOT,
-        Some(root),
+        EffectGroupKey::ExitOverlay(root),
         exit_tid,
         Point::ZERO,
         ClipId::ROOT,
@@ -1118,8 +1181,8 @@ fn graft_exit_subtree(
     t_remap.push(exit_tid);
     for t in &subtree.transforms {
         let parent = t_remap[t.parent as usize];
-        // 带 `slide-from` 的变换节点退出时沿声明边平移，使其裁剪与全部后代整体刚性滑出。
-        let local = if !t.is_scroll_node
+        // 仅对带 `slide-from` 标记的真实元素主变换节点叠加滑出平移，避免伪元素二次平移。
+        let local = if t.is_slide_target
             && let Some(owner) = t.owner
             && let Some(&offset) = subtree.slides.get(&owner)
         {
@@ -1134,6 +1197,7 @@ fn graft_exit_subtree(
             local,
             t.has_declared_transform,
             t.is_scroll_node,
+            t.is_slide_target,
         );
         t_remap.push(id);
     }
@@ -1147,7 +1211,7 @@ fn graft_exit_subtree(
         let tid = t_remap[e.transform_idx as usize];
         let id = pt.effects.push(
             parent,
-            e.owner,
+            e.group_key,
             tid,
             e.local_offset,
             ClipId::ROOT,
@@ -1249,22 +1313,14 @@ fn graft_exit_subtree(
             DisplayPayload::Element { element, .. } => element.bounds,
             DisplayPayload::Scrollbar(bar) => bar.track(),
         };
-        let world_mat = pt
-            .transforms
-            .world_with_offset(mapped_tid, item.local_offset);
-        let mapped = world_mat.map_rect(local_bounds);
-        let aa = world_mat.world_aa_margin();
-        let inflated = if aa > 0.0 && mapped.width > 0.0 && mapped.height > 0.0 {
-            Rect::new(
-                mapped.x - aa,
-                mapped.y - aa,
-                mapped.width + 2.0 * aa,
-                mapped.height + 2.0 * aa,
-            )
-        } else {
-            mapped
-        };
-        let world_paint_bounds = intersect_rect(inflated, pt.clips.get(mapped_cid).world_aabb);
+        let world_paint_bounds = compute_world_paint_bounds(
+            &pt.transforms,
+            &pt.clips,
+            mapped_tid,
+            item.local_offset,
+            mapped_cid,
+            local_bounds,
+        );
         if item.has_filter_op {
             pt.effects.mark_has_filter(mapped_eid);
         }
@@ -1274,6 +1330,7 @@ fn graft_exit_subtree(
         dl.items.push(DisplayItem {
             key: item.key,
             owner_id: item.owner_id,
+            scene_element_idx: None,
             transform_id: mapped_tid,
             clip_id: mapped_cid,
             effect_id: mapped_eid,

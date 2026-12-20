@@ -368,7 +368,7 @@ impl ResolvedStyle {
         self.shadow
     }
 
-    /// 绘制变换；只影响绘制与 damage，不改变布局、命中或辅助功能几何。
+    /// 绘制变换；进入正交属性树并统一作用于绘制、damage、命中、caret、UIA 与焦点显露（ADR-0077）。
     pub const fn transform(self) -> PaintTransform {
         self.transform
     }
@@ -438,6 +438,10 @@ impl ResolvedStyle {
         }
         if mask.contains(TransitionPropertyMask::OPACITY) {
             result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
+        }
+        if mask.contains(TransitionPropertyMask::TRANSFORM) {
+            result.has_declared_transform =
+                self.has_declared_transform || target.has_declared_transform;
         }
         if mask.contains(TransitionPropertyMask::BORDER_RADIUS) {
             let split_linear = |st: Self| -> Option<(f64, f64)> {

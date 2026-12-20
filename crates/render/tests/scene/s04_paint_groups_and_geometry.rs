@@ -6,7 +6,8 @@ use zenui::prelude::*;
 use zenui::presentation::NodeId;
 use zenui_render::{
     AnchorVisibility, FontAsset, InteractionPaths, PaintCache, Point, PointerEventsVal, Rect,
-    Scene, SceneCache, SceneEnv, ScrollAxis, TextAssets, UserSelectVal, Viewport, accessibility,
+    Scene, SceneCache, SceneEnv, ScrollAxis, ScrollOffset, TextAssets, UserSelectVal, Viewport,
+    accessibility,
 };
 
 const TUFFY: &[u8] = zenui_test_support::TUFFY;
@@ -596,11 +597,11 @@ fn s04_paint_cache_damage_tracks_group_opacity_clip_path_z_reorder_and_caret() {
 
     let mut cache = tuffy_cache();
     let mut paint_cache = PaintCache::new();
-    let build = |rt: &Runtime, cache: &mut SceneCache| {
-        let snap = rt.presentation().expect("snap");
+    let build = |rt: &mut Runtime, cache: &mut SceneCache| {
+        let update = rt.presentation_update().expect("presentation_update");
         Scene::build_cached_with_delta(
-            &snap,
-            None,
+            update.snapshot(),
+            update.delta(),
             vp(320.0, 180.0),
             &SceneEnv::default(),
             &InteractionPaths::default(),
@@ -609,12 +610,13 @@ fn s04_paint_cache_damage_tracks_group_opacity_clip_path_z_reorder_and_caret() {
         .expect("scene")
     };
 
-    let s0 = build(&rt, &mut cache);
+    let s0 = build(&mut rt, &mut cache);
     paint_cache.prepare(&s0);
     paint_cache.commit();
 
     // 无变更重建必须零 damage。
-    let s0_again = build(&rt, &mut cache);
+    let s0_again = build(&mut rt, &mut cache);
+    assert_eq!(s0_again.layout_stats().full_rebuilds(), 0);
     let stats_noop = paint_cache.prepare(&s0_again);
     assert!(
         stats_noop.damage().is_empty(),
@@ -622,43 +624,864 @@ fn s04_paint_cache_damage_tracks_group_opacity_clip_path_z_reorder_and_caret() {
     );
     paint_cache.commit();
 
-    // 1. 组 `opacity: 1 -> 0.5` 必须标脏组区域。
+    let group_bounds = s0
+        .node(rt.presentation().unwrap().find_label("Group").unwrap().id())
+        .expect("Group")
+        .visual_bounds();
+    let box_a_bounds = s0
+        .node(rt.presentation().unwrap().find_label("BoxA").unwrap().id())
+        .expect("BoxA")
+        .visual_bounds();
+    let box_b_bounds = s0
+        .node(rt.presentation().unwrap().find_label("BoxB").unwrap().id())
+        .expect("BoxB")
+        .visual_bounds();
+    let overlap_ab = Rect::new(
+        box_a_bounds.x.max(box_b_bounds.x),
+        box_a_bounds.y.max(box_b_bounds.y),
+        box_a_bounds.right().min(box_b_bounds.right()) - box_a_bounds.x.max(box_b_bounds.x),
+        box_a_bounds.bottom().min(box_b_bounds.bottom()) - box_a_bounds.y.max(box_b_bounds.y),
+    );
+    assert!(overlap_ab.width > 0.0 && overlap_ab.height > 0.0);
+
+    // 1. 组 `opacity: 1 -> 0.5` 必须产生局部增量 damage 并覆盖组区域。
     rt.activate_node(step_id).expect("step 1");
-    let s1 = build(&rt, &mut cache);
+    let s1 = build(&mut rt, &mut cache);
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
     let d1 = paint_cache.prepare(&s1);
+    assert!(!d1.damage().is_full(), "must be incremental partial damage");
     assert!(
-        !d1.damage().is_empty(),
-        "group opacity 1.0 -> 0.5 must produce damage"
+        d1.damage().intersects(group_bounds),
+        "group opacity 1.0 -> 0.5 must damage group bounds: {:?} vs {:?}",
+        d1.damage(),
+        group_bounds
     );
     paint_cache.commit();
 
-    // 2. 组 `opacity: 0.5 -> 0` 必须标脏旧可见区域。
+    // 2. 组 `opacity: 0.5 -> 0` 必须产生局部增量 damage 并覆盖旧可见区域。
     rt.activate_node(step_id).expect("step 2");
-    let s2 = build(&rt, &mut cache);
+    let s2 = build(&mut rt, &mut cache);
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
     let d2 = paint_cache.prepare(&s2);
+    assert!(!d2.damage().is_full(), "must be incremental partial damage");
     assert!(
-        !d2.damage().is_empty(),
-        "group opacity 0.5 -> 0.0 must produce damage"
+        d2.damage().intersects(group_bounds),
+        "group opacity 0.5 -> 0.0 must damage old visible group bounds"
     );
     paint_cache.commit();
 
-    // 3. 恢复可见并加 `clip-path` 必须标脏。
+    // 3. 恢复可见并加 `clip-path` 必须产生局部增量 damage 并覆盖组区域。
     rt.activate_node(step_id).expect("step 3");
-    let s3 = build(&rt, &mut cache);
+    let s3 = build(&mut rt, &mut cache);
+    assert_eq!(s3.layout_stats().full_rebuilds(), 0);
     let d3 = paint_cache.prepare(&s3);
+    assert!(!d3.damage().is_full(), "must be incremental partial damage");
     assert!(
-        !d3.damage().is_empty(),
-        "adding clip-path and restoring opacity must produce damage"
+        d3.damage().intersects(group_bounds),
+        "adding clip-path and restoring opacity must damage group bounds"
     );
     paint_cache.commit();
 
-    // 4. `z-index` 重排（BoxA 从 z=1 升至 z=5 越过 BoxB z=3）必须标脏重叠区。
+    // 4. `z-index` 重排（BoxA 从 z=1 升至 z=5 越过 BoxB z=3）必须产生局部增量 damage 并覆盖重叠区。
     rt.activate_node(step_id).expect("step 4");
-    let s4 = build(&rt, &mut cache);
+    let s4 = build(&mut rt, &mut cache);
+    assert_eq!(s4.layout_stats().full_rebuilds(), 0);
     let d4 = paint_cache.prepare(&s4);
+    assert!(!d4.damage().is_full(), "must be incremental partial damage");
     assert!(
-        !d4.damage().is_empty(),
-        "z-index reorder across overlapping sibling must produce damage"
+        d4.damage().intersects(overlap_ab),
+        "z-index reorder across overlapping sibling must damage overlap rect"
     );
     paint_cache.commit();
+}
+
+#[test]
+fn s04_focus_reveal_maps_transformed_and_rotated_scroll_containers_locally() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="width: 400px; height: 400px; position: relative">
+                <view
+                    aria:label="TranslatedScroller"
+                    style="position: absolute; left: 0; top: 0; width: 200px; height: 100px; overflow-y: auto; transform: translateY(150px)"
+                >
+                    <view aria:label="AlreadyVisibleTop" style="width: 100px; height: 30px" />
+                    <view style="width: 100px; height: 300px" />
+                </view>
+                <view
+                    aria:label="RotatedScroller"
+                    style="position: absolute; left: 100px; top: 100px; width: 100px; height: 100px; overflow-y: auto; transform: rotate(90deg)"
+                >
+                    <view style="width: 20px; height: 120px" />
+                    <view aria:label="DeepRotatedChild" style="width: 20px; height: 20px" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let top_id = snap.find_label("AlreadyVisibleTop").unwrap().id();
+    let rot_s_id = snap.find_label("RotatedScroller").unwrap().id();
+    let deep_id = snap.find_label("DeepRotatedChild").unwrap().id();
+
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(400.0, 400.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    assert!(
+        scene.scroll_offsets_to_reveal(top_id).is_empty(),
+        "already visible child inside translateY(150px) scroller must not spuriously scroll: {:?}",
+        scene.scroll_offsets_to_reveal(top_id)
+    );
+    assert_eq!(
+        scene.scroll_offsets_to_reveal(deep_id),
+        vec![(Some(rot_s_id), ScrollOffset::new(0, 40))],
+        "child at local y=120..140 inside 100x100 rotate(90deg) scroller requires local scroll y=40"
+    );
+}
+
+#[test]
+fn s04_scrollbar_hit_policy_pseudo_foreground_opacity_pointer_events_and_exits() {
+    #[component]
+    fn ScrollbarPolicyApp() -> MountResult<MountPlan> {
+        let open = signal(true);
+        css! {
+            .pseudo-scroller::after {
+                content: "";
+                position: absolute;
+                left: 0;
+                top: 0;
+                width: 10px;
+                height: 10px;
+                z-index: 10;
+            }
+            .exit-ov {
+                transition-property: opacity, transform;
+                transition-duration: 100ms;
+            }
+        }
+        view! {
+            <view style="width: 400px; height: 320px; position: relative">
+                <button
+                    aria:label="CloseOverlay"
+                    style="position: absolute; left: 260px; top: 240px; width: 80px; height: 28px"
+                    on:click={move || open.set(false)}
+                >"Close"</button>
+                // 1. 非 SC 滚动容器带 `z-index: 10` 的 `::after` 伪元素：伪元素不得遮挡自身滚动条。
+                <view
+                    aria:label="PseudoScroller"
+                    class="pseudo-scroller"
+                    style="position: absolute; left: 0; top: 0; width: 100px; height: 100px; overflow-y: auto"
+                >
+                    <view style="height: 300px" />
+                </view>
+                // 2. 层叠上下文父级含 `z-index: -1` 滚动子容器：父级不得误遮挡负 z 子容器滚动条。
+                <view style="position: absolute; left: 110px; top: 0; width: 120px; height: 100px; isolation: isolate">
+                    "lbl"
+                    <view
+                        aria:label="NegScroller"
+                        style="position: absolute; left: 0; top: 0; width: 100px; height: 100px; z-index: -1; overflow-y: auto"
+                    >
+                        <view style="height: 300px" />
+                    </view>
+                </view>
+                // 3. `opacity: 0` 滚动容器的滚动条保持可命中（ADR-0077）。
+                <view
+                    aria:label="ZeroOpacityScroller"
+                    style="position: absolute; left: 0; top: 110px; width: 100px; height: 100px; opacity: 0; overflow-y: auto"
+                >
+                    <view style="height: 300px" />
+                </view>
+                // 4. `pointer-events: none` 滚动容器的滚动条不可命中。
+                <view
+                    aria:label="NoPointerScroller"
+                    style="position: absolute; left: 110px; top: 110px; width: 100px; height: 100px; pointer-events: none; overflow-y: auto"
+                >
+                    <view style="height: 300px" />
+                </view>
+                // 5. 关闭进入退出动画的 overlay 内滚动容器不得继续命中（放在右侧，不遮挡左侧容器）。
+                <overlay
+                    aria:label="ExitOverlay"
+                    open={open}
+                    frame="window"
+                    class="exit-ov"
+                    style="pointer-events: none"
+                >
+                    <view
+                        aria:label="ExitScroller"
+                        style="position: absolute; left: 260px; top: 0; width: 100px; height: 100px; pointer-events: auto; overflow-y: auto"
+                    >
+                        <view style="height: 300px" />
+                    </view>
+                </overlay>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <ScrollbarPolicyApp /> })
+        .expect("mount");
+    let snap0 = rt.presentation().expect("snap0");
+    let pseudo_s = snap0.find_label("PseudoScroller").unwrap().id();
+    let neg_s = snap0.find_label("NegScroller").unwrap().id();
+    let zero_op_s = snap0.find_label("ZeroOpacityScroller").unwrap().id();
+    let no_ptr_s = snap0.find_label("NoPointerScroller").unwrap().id();
+    let exit_s = snap0.find_label("ExitScroller").unwrap().id();
+    let close_btn = snap0.find_label("CloseOverlay").unwrap().id();
+
+    let mut cache = tuffy_cache();
+    let scene0 = Scene::build_cached_with_delta(
+        &snap0,
+        None,
+        vp(400.0, 320.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene0");
+
+    let hit_bar = |scene: &Scene, id: NodeId| {
+        let el = scene.node(id).expect("el");
+        let bar = scene
+            .local_scrollbar(Some(id), ScrollAxis::Vertical)
+            .expect("local scrollbar");
+        let tr = bar.track();
+        let pt = el.local_to_scene(Point::new(tr.x + tr.width * 0.5, tr.y + tr.height * 0.5));
+        (pt, scene.scrollbar_at(pt))
+    };
+
+    assert_eq!(
+        hit_bar(&scene0, pseudo_s).1.and_then(|b| b.container()),
+        Some(pseudo_s),
+        "::after pseudo-element must never occlude its scroll container scrollbar"
+    );
+    assert_eq!(
+        hit_bar(&scene0, neg_s).1.and_then(|b| b.container()),
+        Some(neg_s),
+        "split SC root empty area must not occlude negative-z descendant scrollbar"
+    );
+    assert_eq!(
+        hit_bar(&scene0, zero_op_s).1.and_then(|b| b.container()),
+        Some(zero_op_s),
+        "opacity: 0 scrollbar must stay hittable"
+    );
+    assert!(
+        hit_bar(&scene0, no_ptr_s).1.is_none(),
+        "pointer-events: none scrollbar must not be hittable"
+    );
+    let (exit_pt, exit_hit_open) = hit_bar(&scene0, exit_s);
+    assert_eq!(
+        exit_hit_open.and_then(|b| b.container()),
+        Some(exit_s),
+        "open overlay scrollbar must be hittable before closing"
+    );
+
+    // 关闭 overlay 并推进到退出动画中段：退出保留滚动条不得再命中或经 `local_scrollbar` 返回。
+    rt.activate_node(close_btn).expect("close overlay");
+    cache.advance(std::time::Duration::from_millis(30));
+    let snap1 = rt.presentation().expect("snap1");
+    let scene1 = Scene::build_cached_with_delta(
+        &snap1,
+        None,
+        vp(400.0, 320.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene1");
+    assert!(
+        !scene1.exiting_overlay_roots().is_empty(),
+        "overlay must be mid-exit"
+    );
+    assert!(
+        scene1.scrollbar_at(exit_pt).is_none(),
+        "exiting overlay scrollbar must not remain hittable"
+    );
+    assert!(
+        scene1
+            .local_scrollbar(Some(exit_s), ScrollAxis::Vertical)
+            .is_none(),
+        "local_scrollbar must not return exiting overlay scrollbars"
+    );
+}
+
+#[test]
+fn s04_stacking_root_foreground_hit_and_inflow_paint_order() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="width: 300px; height: 220px; position: relative">
+                <view
+                    aria:label="ScWithNeg"
+                    style="position: relative; z-index: 0; width: 200px; height: 100px"
+                >
+                    "ForegroundText"
+                    <view
+                        aria:label="NegOverlay"
+                        style="position: absolute; left: 0; top: 0; width: 200px; height: 100px; z-index: -1"
+                    />
+                </view>
+                <view
+                    aria:label="ScWithInFlow"
+                    style="position: relative; z-index: 0; width: 200px; height: 100px"
+                >
+                    "RootInlineText"
+                    <view
+                        aria:label="OverlapBlock"
+                        style="margin-top: -24px; width: 200px; height: 40px; background-color: #ff0000"
+                    />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let sc_neg = snap.find_label("ScWithNeg").unwrap().id();
+    let neg_child = snap.find_label("NegOverlay").unwrap().id();
+    let sc_flow = snap.find_label("ScWithInFlow").unwrap().id();
+    let overlap_block = snap.find_label("OverlapBlock").unwrap().id();
+
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 220.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    // 点击落在 `ScWithNeg` 前景文本上命中 `ScWithNeg`，落在下方空白区则命中 `NegOverlay`。
+    let sc_neg_rect = scene.node(sc_neg).unwrap().visual_bounds();
+    assert_eq!(
+        scene.hit_test(Point::new(sc_neg_rect.x + 12.0, sc_neg_rect.y + 8.0)),
+        Some(sc_neg),
+        "foreground text of stacking root must hit above z-index: -1 child"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(sc_neg_rect.x + 170.0, sc_neg_rect.y + 80.0)),
+        Some(neg_child),
+        "empty backdrop area of stacking root must still let z-index: -1 child hit"
+    );
+
+    // 无负 z 子项但存在重叠流内块时，根前景文本依然在桶 4 位于流内块之上。
+    let sc_flow_rect = scene.node(sc_flow).unwrap().visual_bounds();
+    let block_rect = scene.node(overlap_block).unwrap().visual_bounds();
+    assert_eq!(
+        scene.hit_test(Point::new(sc_flow_rect.x + 12.0, sc_flow_rect.y + 8.0)),
+        Some(sc_flow),
+        "root inline text must paint and hit above overlapping in-flow block"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(block_rect.x + 170.0, block_rect.bottom() - 4.0)),
+        Some(overlap_block),
+        "non-text portion of overlapping in-flow block must still hit the block"
+    );
+}
+
+#[test]
+fn s04_caret_visual_bounds_respects_self_overflow_clip() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="width: 300px; height: 100px; padding: 16px">
+                <text-input
+                    aria:label="ScrollInput"
+                    value="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                    style="width: 80px; height: 28px; overflow-x: auto; padding: 4px"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let input_id = rt
+        .presentation()
+        .unwrap()
+        .find_label("ScrollInput")
+        .unwrap()
+        .id();
+    rt.focus_node(input_id).expect("focus input");
+    rt.set_selection_node(input_id, 0, 0).expect("caret at 0");
+    let snap = rt.presentation().expect("snap");
+
+    let mut cache = tuffy_cache();
+    let scene_unscrolled = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 100.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("unscrolled");
+    assert!(
+        scene_unscrolled.caret_visual_bounds(input_id).is_some(),
+        "caret at index 0 must be visible before scrolling"
+    );
+    assert!(
+        scene_unscrolled
+            .caret_visual_bounds_at(input_id, 0)
+            .is_some(),
+        "caret_visual_bounds_at(0) must be visible before scrolling"
+    );
+
+    let env_scrolled =
+        SceneEnv::default().with_scroll_offsets([(input_id, ScrollOffset::new(120, 0))]);
+    let scene_scrolled = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 100.0),
+        &env_scrolled,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scrolled");
+    assert!(
+        scene_scrolled.caret_visual_bounds(input_id).is_none(),
+        "caret scrolled left outside input's own overflow box must return None"
+    );
+    assert!(
+        scene_scrolled.caret_visual_bounds_at(input_id, 0).is_none(),
+        "caret_visual_bounds_at(0) scrolled outside own overflow box must return None"
+    );
+}
+
+#[test]
+fn s04_window_root_scroll_extent_includes_positive_transformed_overflow() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="width: 400px">
+                <view style="height: 220px" />
+                <view aria:label="ShiftedBottom" style="height: 50px; transform: translateY(100px)" />
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let shifted_id = snap.find_label("ShiftedBottom").unwrap().id();
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(400.0, 200.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    assert!(
+        scene.content_extent().height >= 370.0,
+        "root content_extent must include positive translateY overflow, got {}",
+        scene.content_extent().height
+    );
+    assert!(
+        scene.max_scroll_offset() >= 170,
+        "root max_scroll_offset must reach transformed bottom, got {}",
+        scene.max_scroll_offset()
+    );
+    assert_eq!(
+        scene.scroll_offsets_to_reveal(shifted_id),
+        vec![(None, ScrollOffset::new(0, 170))],
+        "focus reveal at window root must reach transformed bottom child"
+    );
+}
+
+#[test]
+fn s04_nested_non_sc_scrollbars_outer_wins_shared_edge() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view aria:label="OuterNonSc" style="width: 200px; height: 100px; overflow-y: auto">
+                <view aria:label="InnerNonSc" style="width: 200px; height: 200px; overflow-y: auto">
+                    <view style="height: 400px" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let outer_id = snap.find_label("OuterNonSc").unwrap().id();
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(300.0, 200.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    let outer_bar = scene
+        .local_scrollbar(Some(outer_id), ScrollAxis::Vertical)
+        .expect("outer scrollbar");
+    let tr = outer_bar.track();
+    let shared_edge_pt = Point::new(tr.x + tr.width * 0.5, tr.y + tr.height * 0.5);
+    assert_eq!(
+        scene
+            .scrollbar_at(shared_edge_pt)
+            .and_then(|b| b.container()),
+        Some(outer_id),
+        "outer nested non-SC container scrollbar must paint and hit above inner scrollbar"
+    );
+}
+
+#[test]
+fn s04_exiting_slide_overlay_does_not_double_slide_transformed_pseudo() {
+    #[component]
+    fn SlidePseudoApp() -> MountResult<MountPlan> {
+        let open = signal(true);
+        css! {
+            .slide-ov {
+                transition-property: opacity, transform;
+                transition-duration: 100ms;
+            }
+            .slide-panel::before {
+                content: "";
+                position: absolute;
+                left: 80px;
+                top: 0;
+                width: 20px;
+                height: 20px;
+                transform: translateX(0px);
+                background-color: #ff0000;
+            }
+        }
+        view! {
+            <view style="width: 450px; height: 180px">
+                <button aria:label="CloseSlide" on:click={move || open.set(false)}>"Close"</button>
+                <overlay
+                    open={open}
+                    frame="window"
+                    class="slide-ov"
+                    style="visibility: hidden"
+                >
+                    <view
+                        slide-from="right"
+                        class="slide-panel"
+                        style="visibility: visible; position: absolute; left: 100px; top: 20px; width: 100px; height: 80px; background-color: #0000ff"
+                    />
+                </overlay>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <SlidePseudoApp /> }).expect("mount");
+    let close_id = rt
+        .presentation()
+        .unwrap()
+        .find_label("CloseSlide")
+        .unwrap()
+        .id();
+    let mut cache = tuffy_cache();
+    let mut paint_cache = PaintCache::new();
+
+    let s0 = Scene::build_cached_with_delta(
+        &rt.presentation().unwrap(),
+        None,
+        vp(450.0, 180.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    paint_cache.prepare(&s0);
+    paint_cache.commit();
+
+    rt.activate_node(close_id).expect("close");
+    let snap_closed = rt.presentation().expect("snap_closed");
+    cache.advance(std::time::Duration::from_millis(20));
+    let s1 = Scene::build_cached_with_delta(
+        &snap_closed,
+        None,
+        vp(450.0, 180.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s1");
+    assert!(!s1.exiting_overlay_roots().is_empty());
+    paint_cache.prepare(&s1);
+    paint_cache.commit();
+
+    // 同快照推进时钟（增量刷新，`full_rebuilds == 0`），直接检验退出动画中 `::before` 的精确增量 damage 范围。
+    cache.advance(std::time::Duration::from_millis(30));
+    let s2 = Scene::build_cached_with_delta(
+        &snap_closed,
+        None,
+        vp(450.0, 180.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s2");
+    assert!(!s2.exiting_overlay_roots().is_empty());
+    let stats = paint_cache.prepare(&s2);
+    assert!(
+        !stats.damage().is_full(),
+        "mid-exit incremental tick must not fall back to full damage"
+    );
+    // 单次向右滑出 100px 时面板右边缘与 `::before` 最多到达 x=300；若伪元素被二次叠加则会越过 x=320。
+    assert!(
+        stats
+            .damage()
+            .intersects(Rect::new(210.0, 20.0, 90.0, 40.0)),
+        "exiting slide-from panel must slide rightward into x=210..300: {:?}",
+        stats.damage()
+    );
+    assert!(
+        !stats
+            .damage()
+            .intersects(Rect::new(320.0, 20.0, 80.0, 40.0)),
+        "transformed ::before must not receive double slide-from translation past x=320: {:?}",
+        stats.damage()
+    );
+}
+
+#[test]
+fn s04_damage_detects_lookalike_effect_group_reassignment() {
+    #[component]
+    fn LookalikeGroupApp() -> MountResult<MountPlan> {
+        let merged = signal(false);
+        css! {
+            .half { opacity: 0.5; }
+            .full { opacity: 1; }
+        }
+        let p_cls = memo(move || {
+            if merged.get() {
+                "half".to_owned()
+            } else {
+                "full".to_owned()
+            }
+        });
+        let g_cls = memo(move || {
+            if merged.get() {
+                "full".to_owned()
+            } else {
+                "half".to_owned()
+            }
+        });
+        view! {
+            <view style="width: 200px; height: 140px; position: relative">
+                <button aria:label="ToggleMerge" on:click={move || merged.set(!merged.get())}>"Toggle"</button>
+                <view class={p_cls} style="visibility: hidden; position: absolute; left: 0; top: 0; width: 120px; height: 120px">
+                    <view class={g_cls} style="visibility: hidden; position: absolute; left: 0; top: 0; width: 120px; height: 120px">
+                        <view aria:label="ItemA" style="visibility: visible; position: absolute; left: 10px; top: 10px; width: 80px; height: 80px; background-color: #ff0000" />
+                    </view>
+                    <view class={g_cls} style="visibility: hidden; position: absolute; left: 0; top: 0; width: 120px; height: 120px">
+                        <view aria:label="ItemB" style="visibility: visible; position: absolute; left: 10px; top: 10px; width: 80px; height: 80px; background-color: #0000ff" />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <LookalikeGroupApp /> }).expect("mount");
+    let u0 = rt.presentation_update().expect("u0");
+    let toggle_id = u0.snapshot().find_label("ToggleMerge").unwrap().id();
+    let mut cache = tuffy_cache();
+    let mut paint_cache = PaintCache::new();
+
+    let s0 = Scene::build_cached_with_delta(
+        u0.snapshot(),
+        u0.delta(),
+        vp(200.0, 140.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    paint_cache.prepare(&s0);
+    paint_cache.commit();
+
+    rt.activate_node(toggle_id).expect("toggle merge");
+    let u1 = rt.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(200.0, 140.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s1");
+    assert_eq!(
+        s1.layout_stats().full_rebuilds(),
+        0,
+        "lookalike group toggle must stay on incremental layout path"
+    );
+    let stats = paint_cache.prepare(&s1);
+    assert!(
+        !stats.damage().is_full(),
+        "lookalike group toggle must emit partial incremental damage, not full fallback"
+    );
+    assert!(
+        stats.damage().intersects(Rect::new(10.0, 10.0, 80.0, 80.0)),
+        "moving items between lookalike opacity=0.5 groups must damage their overlap: {:?}",
+        stats.damage()
+    );
+    assert!(
+        !stats
+            .damage()
+            .intersects(Rect::new(140.0, 100.0, 50.0, 30.0)),
+        "untouched corner must stay clean outside damaged overlap"
+    );
+}
+
+#[test]
+fn s04_transform_transition_to_none_retains_stacking_and_fixed_cb_until_settled() {
+    #[component]
+    fn TransformToNoneApp() -> MountResult<MountPlan> {
+        let rotated = signal(true);
+        css! {
+            .host {
+                position: absolute;
+                left: 80px;
+                top: 60px;
+                width: 120px;
+                height: 100px;
+                transition-property: transform;
+                transition-duration: 200ms;
+            }
+            .rot { transform: rotate(10deg); }
+            .flat { transform: none; }
+        }
+        let host_cls = memo(move || {
+            if rotated.get() {
+                "host rot".to_owned()
+            } else {
+                "host flat".to_owned()
+            }
+        });
+        view! {
+            <view style="width: 320px; height: 240px; position: relative">
+                <button aria:label="Flatten" on:click={move || rotated.set(false)}>"Flatten"</button>
+                <view aria:label="TransHost" class={host_cls}>
+                    <view
+                        aria:label="FixedInside"
+                        style="position: fixed; left: 10px; top: 10px; width: 30px; height: 20px"
+                    />
+                    <view
+                        aria:label="NegInside"
+                        style="position: absolute; left: 0; top: 0; width: 20px; height: 20px; z-index: -1"
+                    />
+                </view>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <TransformToNoneApp /> })
+        .expect("mount");
+    let u0 = rt.presentation_update().expect("u0");
+    let flatten_id = u0.snapshot().find_label("Flatten").unwrap().id();
+    let host_id = u0.snapshot().find_label("TransHost").unwrap().id();
+    let fixed_id = u0.snapshot().find_label("FixedInside").unwrap().id();
+    let neg_id = u0.snapshot().find_label("NegInside").unwrap().id();
+    let mut cache = tuffy_cache();
+
+    let s0 = Scene::build_cached_with_delta(
+        u0.snapshot(),
+        u0.delta(),
+        vp(320.0, 240.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    assert_eq!(s0.node(fixed_id).unwrap().rect().x, 90.0);
+    assert_eq!(s0.node(fixed_id).unwrap().rect().y, 70.0);
+    assert_eq!(paint_order(&s0, &[host_id, neg_id]), vec![host_id, neg_id]);
+
+    // 切到 `transform: none`：增量路径上过渡进行中（0ms 与 100ms）必须保持包含块与层叠上下文。
+    rt.activate_node(flatten_id).expect("flatten");
+    let u1 = rt.presentation_update().expect("u1");
+    let s_start = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(320.0, 240.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s_start");
+    assert_eq!(s_start.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s_start.is_animating(),
+        "transform transition must be running"
+    );
+    assert_eq!(
+        s_start.node(fixed_id).unwrap().rect().x,
+        90.0,
+        "fixed child must remain anchored to transitioning host at t=0ms"
+    );
+    assert_eq!(
+        paint_order(&s_start, &[host_id, neg_id]),
+        vec![host_id, neg_id],
+        "host must keep stacking context while transform transition is running"
+    );
+
+    cache.advance(std::time::Duration::from_millis(100));
+    let s_mid = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        None,
+        vp(320.0, 240.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s_mid");
+    assert_eq!(s_mid.layout_stats().full_rebuilds(), 0);
+    assert!(s_mid.is_animating(), "still animating at 100ms");
+    assert_eq!(
+        s_mid.node(fixed_id).unwrap().rect().x,
+        90.0,
+        "fixed child must remain anchored to host mid-transition"
+    );
+    assert_eq!(
+        paint_order(&s_mid, &[host_id, neg_id]),
+        vec![host_id, neg_id]
+    );
+
+    // 推进至落稳（250ms）：增量刷新在过渡结束后释放 `position: fixed` 包含块与层叠上下文。
+    cache.advance(std::time::Duration::from_millis(150));
+    let s_done = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        None,
+        vp(320.0, 240.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s_done");
+    assert_eq!(s_done.layout_stats().full_rebuilds(), 0);
+    assert!(!s_done.is_animating(), "transition must settle by 250ms");
+    assert_eq!(
+        s_done.node(fixed_id).unwrap().rect().x,
+        10.0,
+        "fixed child must return to viewport ICB after transition settles"
+    );
+    assert_eq!(s_done.node(fixed_id).unwrap().rect().y, 10.0);
+    assert_eq!(
+        paint_order(&s_done, &[host_id, neg_id]),
+        vec![neg_id, host_id],
+        "negative-z child escapes host once transform settles to none"
+    );
 }

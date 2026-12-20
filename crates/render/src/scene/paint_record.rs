@@ -236,15 +236,21 @@ pub(crate) struct PaintElement {
     pub(crate) icon: Option<IconElement>,
     /// 图像内容与放置；元素本地坐标。
     pub(crate) image: Option<ImageElement>,
+    /// 元素前景内容（直接文本叶盒、输入内容盒、图标/图像内容盒）的本地命中区域。
+    ///
+    /// 当层叠上下文根拆分为桶 1 [`ElementPart::BackdropOnly`] 与桶 4 [`ElementPart::ForegroundOnly`] 时，
+    /// 桶 4 仅在此区域内参与前景命中与滚动条遮挡，确保负 `z-index` 子项在根空白背景区仍可命中。
+    pub(crate) foreground_hit_rects: Vec<Rect>,
     /// `frame="window"` 的 overlay 根：铺满客户区的定位层。
     pub(crate) window_frame_overlay: bool,
 }
 
 /// 元素在 CSS 2.2 Appendix E 层叠发射中的分段角色。
 ///
-/// 绝大多数层叠上下文不含负 `z-index` 子项，以 [`Self::Full`] 单条发射（零拆分开销）；
-/// 仅当层叠上下文根存在负 `z-index` 后代时，根拆分为桶 1 [`Self::BackdropOnly`]（外阴影、
-/// 背景、内阴影、边框）与桶 4 [`Self::ForegroundOnly`]（文本、装饰、caret、图标、图像、外轮廓）。
+/// 不含前景内容或无后续交叠桶时以 [`Self::Full`] 单条发射（零拆分开销）；
+/// 当层叠上下文根拥有前景内容（文本、装饰、caret、图标、图像、外轮廓）且存在负 `z-index` 或
+/// 流内后代时，根拆分为桶 1 [`Self::BackdropOnly`]（外阴影、背景、内阴影、边框）与桶 4
+/// [`Self::ForegroundOnly`]（文本、装饰、caret、图标、图像、外轮廓）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ElementPart {
     /// 完整绘制全部视觉层（正常路径）。
@@ -281,6 +287,8 @@ pub(crate) enum DisplayPayload {
 pub(crate) struct DisplayItem {
     pub(crate) key: DisplayItemKey,
     pub(crate) owner_id: Option<NodeId>,
+    /// 指向 `Scene::elements` 中活跃真实元素的 O(1) 下标；伪元素、滚动条与退出 overlay 条目为 `None`。
+    pub(crate) scene_element_idx: Option<u32>,
     pub(crate) transform_id: TransformId,
     pub(crate) clip_id: ClipId,
     pub(crate) effect_id: EffectId,

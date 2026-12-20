@@ -92,6 +92,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
+use zenui_style::cascade::PointerEventsVal;
 use zenui_style::{Cursor, Direction};
 
 use crate::assets::{TextAssetError, TextAssets};
@@ -215,8 +216,8 @@ impl SceneCache {
 
     /// 推进动画时钟；宿主在两次场景构建之间调用。
     ///
-    /// 时钟只影响动画中间帧：布局、命中、滚动与辅助功能几何不读取它。
-    /// 空闲时调用不产生任何变化，下一次构建报告 [`Scene::is_animating`] 为假。
+    /// 时钟只驱动动画中间帧（布局几何保持稳定，命中/caret/UIA 随当前帧变换，焦点显露与
+    /// 锚点放置读取目标帧变换）。空闲时调用不产生任何变化，下一次构建报告 [`Scene::is_animating`] 为假。
     pub fn advance(&mut self, delta: Duration) {
         self.motion.advance(delta);
     }
@@ -337,8 +338,10 @@ pub struct Scene {
     /// 本帧场景的三棵正交属性树（变换、裁剪、效果组）。
     property_trees: PropertyTrees,
     /// 按最终 CSS 2.2 Appendix E 绘制顺序排列的分块展示列表（含元素、合成伪元素、
-    /// 拆分前景与内联滚动条）。
+    /// 拆分前景、内联滚动条与末尾嫁接的退出 overlay 绘制条目）。
     display_list: DisplayList,
+    /// `display_list.items` 中活跃场景条目数量；该下标之后的退出 overlay 保留条目绝不参与命中或滚动条查询。
+    live_display_item_count: usize,
     /// 窗口化 `For` 的行带几何，保持挂载顺序。
     row_bands: Vec<SceneRowBand>,
     decorations: Vec<Decoration>,
@@ -555,18 +558,89 @@ impl Scene {
         &self.scrollbars
     }
 
-    /// 指针下的滚动条；按展示列表绘制顺序反向命中，支持容器变换、裁剪树与上层元素遮挡。
+    /// 仅包含本帧活跃场景条目的展示列表前缀（排除末尾嫁接的退出 overlay 保留项）。
+    fn live_display_items(&self) -> &[DisplayItem] {
+        let len = self
+            .live_display_item_count
+            .min(self.display_list.items.len());
+        &self.display_list.items[..len]
+    }
+
+    /// 按与绘制一致的 CSS 2.2 Appendix E 规则校验单条元素展示项是否在 `point` 命中。
+    ///
+    /// 伪元素与退出保留项的 `scene_element_idx` 恒为 `None`；拆分根的桶 4 [`ElementPart::ForegroundOnly`]
+    /// 仅在自身前景内容盒（直接文本/输入/图标/图像）与内容区裁剪内命中，不遮挡下层负 `z-index` 子项。
+    fn element_item_hits_point(
+        &self,
+        item: &DisplayItem,
+        pe: &PaintElement,
+        part: ElementPart,
+        point: Point,
+    ) -> Option<&SceneElement> {
+        let idx = item.scene_element_idx? as usize;
+        let element = self.elements.get(idx)?;
+        if element.hit_transparent {
+            return None;
+        }
+        let check_bounds = if part == ElementPart::ForegroundOnly {
+            element.paint_bounds
+        } else {
+            element.visual_bounds
+        };
+        if point.x < check_bounds.x - 1e-3
+            || point.x > check_bounds.right() + 1e-3
+            || point.y < check_bounds.y - 1e-3
+            || point.y > check_bounds.bottom() + 1e-3
+        {
+            return None;
+        }
+        let local_pt = element.scene_to_local(point)?;
+        let (in_shape, clip_id) = match part {
+            ElementPart::Full | ElementPart::BackdropOnly => {
+                let local_box = Rect::new(0.0, 0.0, element.rect.width, element.rect.height);
+                (local_box.contains(local_pt), element.clip_id)
+            }
+            ElementPart::ForegroundOnly => (
+                pe.foreground_hit_rects
+                    .iter()
+                    .any(|rect| rect.contains(local_pt)),
+                element.content_clip_id,
+            ),
+        };
+        if !in_shape {
+            return None;
+        }
+        self.property_trees
+            .clips
+            .contains_point(&self.property_trees.transforms, clip_id, point)
+            .then_some(element)
+    }
+
+    /// 指针下的滚动条；按活跃展示列表绘制顺序反向命中，支持容器变换、裁剪树与上层元素遮挡。
+    ///
+    /// 命中遵循 ADR-0077：`opacity: 0` 滚动条保持可命中，而 `visibility: hidden`、`pointer-events: none`、
+    /// 空裁剪区与正在退出的 overlay 保留项均不可命中；伪元素绝不遮挡滚动条。返回对应容器的
+    /// [`Scrollbar`] 记录（拖动时宿主经 [`Self::local_scrollbar`] 与 [`Self::scrollbar_local_point`]
+    /// 在容器本地坐标系换算 thumb 位移）。
     pub fn scrollbar_at(&self, point: Point) -> Option<Scrollbar> {
         let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         if !viewport.contains(point) {
             return None;
         }
         let pt = &self.property_trees;
-        for item in self.display_list.items.iter().rev() {
-            match item.payload {
+        for item in self.live_display_items().iter().rev() {
+            match &item.payload {
                 DisplayPayload::Scrollbar(local_bar) => {
-                    if pt.effects.is_effectively_invisible(item.effect_id) {
-                        continue;
+                    if let Some(owner) = local_bar.container() {
+                        let Some(element) = self.node(owner) else {
+                            continue;
+                        };
+                        if !element.resolved_style().is_css_visible()
+                            || element.hit_transparent
+                            || element.pointer_events() == PointerEventsVal::None
+                        {
+                            continue;
+                        }
                     }
                     if !pt.clips.contains_point(&pt.transforms, item.clip_id, point) {
                         continue;
@@ -586,37 +660,15 @@ impl Scene {
                                 bar.container() == local_bar.container()
                                     && bar.axis() == local_bar.axis()
                             })
-                            .or(Some(local_bar));
+                            .or(Some(*local_bar));
                     }
                 }
-                DisplayPayload::Element { .. } => {
-                    let Some(owner) = item.owner_id else {
-                        continue;
-                    };
-                    let Some(element) = self.node(owner) else {
-                        continue;
-                    };
-                    if element.hit_transparent {
-                        continue;
-                    }
-                    let vb = element.visual_bounds;
-                    if point.x < vb.x - 1e-3
-                        || point.x > vb.right() + 1e-3
-                        || point.y < vb.y - 1e-3
-                        || point.y > vb.bottom() + 1e-3
+                DisplayPayload::Element { element: pe, part } => {
+                    if self
+                        .element_item_hits_point(item, pe, *part, point)
+                        .is_some()
                     {
-                        continue;
-                    }
-                    let Some(local_pt) = element.scene_to_local(point) else {
-                        continue;
-                    };
-                    let local_box = Rect::new(0.0, 0.0, element.rect.width, element.rect.height);
-                    if local_box.contains(local_pt)
-                        && pt
-                            .clips
-                            .contains_point(&pt.transforms, element.clip_id, point)
-                    {
-                        // 上层可命中元素（如覆盖在页面之上的模态背板或更高 z-index 兄弟）遮挡了下方滚动条。
+                        // 上层可命中元素（如模态背板、更高 z-index 兄弟或覆盖在滚动条之上的前景文本）遮挡下方滚动条。
                         return None;
                     }
                 }
@@ -625,17 +677,16 @@ impl Scene {
         None
     }
 
-    /// 查找指定容器与轴向在元素本地边框盒坐标系下的内联滚动条几何（窗口根位于视口坐标系）。
+    /// 查找指定容器与轴向在元素本地边框盒坐标系下的活跃内联滚动条几何（窗口根位于视口坐标系）。
     ///
     /// 宿主滚动条拖动结合 [`Scene::scrollbar_local_point`] 使用，使旋转/缩放容器内的
-    /// 滚动条 thumb 拖动与视觉位置保持几何一致。
+    /// 滚动条 thumb 拖动与视觉位置保持几何一致；退出中的 overlay 保留项不会返回。
     pub fn local_scrollbar(
         &self,
         container: Option<NodeId>,
         axis: ScrollAxis,
     ) -> Option<Scrollbar> {
-        self.display_list
-            .items
+        self.live_display_items()
             .iter()
             .find_map(|item| match item.payload {
                 DisplayPayload::Scrollbar(bar)
@@ -738,6 +789,60 @@ impl Scene {
         self.scroll_offsets_to_reveal_within(node, None)
     }
 
+    /// 提取显露目标的 `(本地矩形, 对应世界变换, 是否编辑位置)`，供逐层容器本地坐标系显露计算复用。
+    fn reveal_local_geometry(
+        &self,
+        node: NodeId,
+        element: &SceneElement,
+    ) -> (Rect, PaintMatrix, bool) {
+        for item in self.live_display_items() {
+            if item.owner_id != Some(node) {
+                continue;
+            }
+            if let DisplayPayload::Element { element: pe, part } = &item.payload
+                && *part != ElementPart::BackdropOnly
+            {
+                if let Some(caret) = pe.caret {
+                    return (caret, element.world_transform, true);
+                }
+                let mut sel: Option<Rect> = None;
+                for &(kind, rect) in &pe.decorations {
+                    if kind == DecorationKind::Selection {
+                        sel = Some(sel.map_or(rect, |acc| union_rect(acc, rect)));
+                    }
+                }
+                if let Some(sel_rect) = sel {
+                    return (sel_rect, element.world_transform, true);
+                }
+                break;
+            }
+        }
+        if let Some(world_caret) = self.caret(node) {
+            return match element.inv_world_transform {
+                Some(inv) => (inv.map_rect(world_caret), element.world_transform, true),
+                None => (world_caret, PaintMatrix::IDENTITY, true),
+            };
+        }
+        let mut world_sel: Option<Rect> = None;
+        for decoration in self.decorations.iter().filter(|decoration| {
+            decoration.node == node && decoration.kind == DecorationKind::Selection
+        }) {
+            world_sel =
+                Some(world_sel.map_or(decoration.rect, |rect| union_rect(rect, decoration.rect)));
+        }
+        if let Some(sel_rect) = world_sel {
+            return match element.inv_world_transform {
+                Some(inv) => (inv.map_rect(sel_rect), element.world_transform, true),
+                None => (sel_rect, PaintMatrix::IDENTITY, true),
+            };
+        }
+        (
+            Rect::new(0.0, 0.0, element.rect.width, element.rect.height),
+            element.target_world_transform,
+            false,
+        )
+    }
+
     /// 与 [`Scene::scroll_offsets_to_reveal`] 相同，但容器链停在 `boundary`。
     ///
     /// 目标是 `boundary` 自身或其后代时，显露只滚动它内部的可滚动容器，
@@ -752,28 +857,24 @@ impl Scene {
         let Some(element) = self.node(node) else {
             return Vec::new();
         };
-        let mut rect = self
-            .reveal_rect_for(node)
-            .unwrap_or_else(|| element.target_visual_bounds());
+        let (target_local_rect, mut target_world, is_edit) =
+            self.reveal_local_geometry(node, element);
         let overlay = element.layer() == SceneLayer::Overlay;
         let mut changes = Vec::new();
         // 文本输入的文本是它自己的滚动内容：caret/selection 先在输入自己的
         // 容器里显露，再沿祖先链继续。普通元素不把自身边框盒当作自己的滚动
         // 目标，只有编辑位置才算。
-        if self.is_edit_reveal_target(node)
-            && let Some(container) = self.scroll_container(Some(node))
-        {
-            let next = reveal_container(container, rect);
-            if next.offset() != container.offset() {
-                let delta_x = next.offset().x() - container.offset().x();
-                let delta_y = next.offset().y() - container.offset().y();
-                changes.push((Some(node), next.offset()));
-                rect = Rect::new(
-                    rect.x - delta_x as f32,
-                    rect.y - delta_y as f32,
-                    rect.width,
-                    rect.height,
-                );
+        if is_edit && let Some(container) = self.scroll_container(Some(node)) {
+            let container_world = element.world_transform;
+            let (next_offset, shifted_world) = scroll::reveal_in_element_container(
+                container,
+                container_world,
+                target_local_rect,
+                target_world,
+            );
+            if next_offset != container.offset() {
+                changes.push((Some(node), next_offset));
+                target_world = shifted_world;
             }
         }
         let mut current = element.parent();
@@ -786,17 +887,20 @@ impl Scene {
                 break;
             }
             if let Some(container) = self.scroll_container(Some(id)) {
-                let next = reveal_container(container, rect);
-                if next.offset() != container.offset() {
-                    let delta_x = next.offset().x() - container.offset().x();
-                    let delta_y = next.offset().y() - container.offset().y();
-                    changes.push((Some(id), next.offset()));
-                    rect = Rect::new(
-                        rect.x - delta_x as f32,
-                        rect.y - delta_y as f32,
-                        rect.width,
-                        rect.height,
-                    );
+                let container_world = if is_edit {
+                    parent.world_transform
+                } else {
+                    parent.target_world_transform
+                };
+                let (next_offset, shifted_world) = scroll::reveal_in_element_container(
+                    container,
+                    container_world,
+                    target_local_rect,
+                    target_world,
+                );
+                if next_offset != container.offset() {
+                    changes.push((Some(id), next_offset));
+                    target_world = shifted_world;
                 }
             }
             if boundary == Some(id) {
@@ -810,22 +914,14 @@ impl Scene {
             return Vec::new();
         }
         if !overlay && let Some(container) = self.scroll_container(None) {
-            let next = reveal_container(container, rect);
-            if next.offset() != container.offset() {
-                changes.push((None, next.offset()));
+            let scene_rect = target_world.map_rect(target_local_rect);
+            let next_offset =
+                scroll::reveal_offset_against_box(container, container.padding_box(), scene_rect);
+            if next_offset != container.offset() {
+                changes.push((None, next_offset));
             }
         }
         changes
-    }
-
-    /// 节点的显露目标是编辑位置（caret 或非折叠 selection）。
-    ///
-    /// 只有编辑位置允许滚动元素自己的内部容器；元素边框盒显露仍只看祖先。
-    fn is_edit_reveal_target(&self, node: NodeId) -> bool {
-        self.caret(node).is_some()
-            || self.decorations.iter().any(|decoration| {
-                decoration.node == node && decoration.kind == DecorationKind::Selection
-            })
     }
 
     /// 是否绘制 caret；几何在 `decorations` 中保留，供 IME 定位使用。
@@ -852,10 +948,10 @@ impl Scene {
         &self.elements
     }
 
-    /// 场景中已生成的 `::before` 与 `::after` 伪元素盒，按绘制顺序排列。
+    /// 场景中已生成的 `::before` 与 `::after` 伪元素盒（按发射遍历顺序，保留布局空间诊断几何）。
     ///
-    /// 伪元素盒参与布局、绘制与增量 damage，但绝不进入 [`Scene::elements`]、
-    /// [`Scene::hit_test`] 或 UIA 辅助功能树。
+    /// 伪元素盒参与布局、按 CSS 2.2 Appendix E 顺序进入 `DisplayList` 绘制与增量 damage，
+    /// 但绝不进入 [`Scene::elements`]、[`Scene::hit_test`] 或 UIA 辅助功能树。
     pub fn pseudo_elements(&self) -> &[PseudoSceneElement] {
         &self.pseudo_elements
     }
@@ -979,47 +1075,25 @@ impl Scene {
         row_window_for(band)
     }
 
-    /// 最上层命中：窗口 overlay 层先于页面内容层，层内按 CSS 2.2 Appendix E 绘制顺序反向命中。
+    /// 最上层命中：窗口 overlay 层先于页面内容层，层内按活跃展示列表的 CSS 2.2 Appendix E 绘制顺序反向命中。
     ///
-    /// 命中沿 [`Scene::visible_elements`] 的反向进行：先将 `point` 通过元素累计世界变换的
-    /// 逆矩阵映回本地边框盒坐标，再沿 `ClipTree` 校验所有祖先 `overflow`（含圆角与旋转）
-    /// 与 `clip-path`。奇异变换（如 `scale(0)`）、`visibility: hidden`、`pointer-events: none`
-    /// 与 `::before`/`::after` 伪元素不可命中；`opacity: 0` 仍保持可命中。
+    /// 先将 `point` 通过元素累计世界变换的逆矩阵映回本地边框盒（拆分根的桶 4 前景项仅匹配自身前景内容盒），
+    /// 再沿 `ClipTree` 校验所有祖先 `overflow`（含圆角与旋转）与 `clip-path`。奇异变换（如 `scale(0)`）、
+    /// `visibility: hidden`、`pointer-events: none`、退出中的 overlay 与 `::before`/`::after` 伪元素不可命中；
+    /// `opacity: 0` 仍保持可命中。
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {
         let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         if !viewport.contains(point) {
             return None;
         }
-        self.visible
-            .iter()
-            .rev()
-            .map(|index| &self.elements[*index as usize])
-            .find(|element| {
-                if element.hit_transparent {
-                    return false;
-                }
-                let vb = element.visual_bounds;
-                if point.x < vb.x - 1e-3
-                    || point.x > vb.right() + 1e-3
-                    || point.y < vb.y - 1e-3
-                    || point.y > vb.bottom() + 1e-3
-                {
-                    return false;
-                }
-                let Some(local_pt) = element.scene_to_local(point) else {
-                    return false;
-                };
-                let local_box = Rect::new(0.0, 0.0, element.rect.width, element.rect.height);
-                if !local_box.contains(local_pt) {
-                    return false;
-                }
-                self.property_trees.clips.contains_point(
-                    &self.property_trees.transforms,
-                    element.clip_id,
-                    point,
-                )
-            })
-            .map(SceneElement::id)
+        for item in self.live_display_items().iter().rev() {
+            if let DisplayPayload::Element { element: pe, part } = &item.payload
+                && let Some(element) = self.element_item_hits_point(item, pe, *part, point)
+            {
+                return Some(element.id());
+            }
+        }
+        None
     }
 
     /// 命中点下的元素链：最深命中 → 根；没有命中时返回 `None`。
@@ -1100,7 +1174,7 @@ impl Scene {
             .map(|decoration| decoration.rect)
     }
 
-    /// 聚焦文本输入当前可见的 caret 世界边界（经元素世界变换并与有效裁剪 AABB 求交；
+    /// 聚焦文本输入当前可见的 caret 世界边界（经元素世界变换并与含自身 `overflow` 的有效裁剪 AABB 求交；
     /// 处于不可见效果组或完全被裁剪时返回 `None`，供 IME 候选窗定位与测试复用）。
     pub fn caret_visual_bounds(&self, node: NodeId) -> Option<Rect> {
         let element = self.node(node)?;
@@ -1112,12 +1186,15 @@ impl Scene {
             return None;
         }
         let caret = self.caret(node)?;
-        let clip_aabb = self.property_trees.clips.get(element.clip_id).world_aabb;
-        let clipped = intersect_rect(caret, clip_aabb);
+        let clip_node = self.property_trees.clips.get(element.content_clip_id);
+        if clip_node.is_empty {
+            return None;
+        }
+        let clipped = intersect_rect(caret, clip_node.world_aabb);
         (clipped.width > 0.0 && clipped.height > 0.0).then_some(clipped)
     }
 
-    /// 指定字符值偏移处可见的 caret 世界边界（经元素世界变换并与有效裁剪 AABB 求交；
+    /// 指定字符值偏移处可见的 caret 世界边界（经元素世界变换并与含自身 `overflow` 的有效裁剪 AABB 求交；
     /// 处于不可见效果组或完全被裁剪时返回 `None`，供 IME 组合起点候选窗定位）。
     pub fn caret_visual_bounds_at(&self, node: NodeId, value_index: usize) -> Option<Rect> {
         let element = self.node(node)?;
@@ -1129,8 +1206,11 @@ impl Scene {
             return None;
         }
         let caret = element.caret_at_value(value_index)?;
-        let clip_aabb = self.property_trees.clips.get(element.clip_id).world_aabb;
-        let clipped = intersect_rect(caret, clip_aabb);
+        let clip_node = self.property_trees.clips.get(element.content_clip_id);
+        if clip_node.is_empty {
+            return None;
+        }
+        let clipped = intersect_rect(caret, clip_node.world_aabb);
         (clipped.width > 0.0 && clipped.height > 0.0).then_some(clipped)
     }
 }
@@ -1154,64 +1234,6 @@ fn union_rect(left: Rect, right: Rect) -> Rect {
         left.right().max(right.right()) - x,
         left.bottom().max(right.bottom()) - y,
     )
-}
-
-/// 一个容器对目标矩形的显露落点：逐轴最小移动并夹到内容范围。
-fn reveal_container(container: &ScrollContainer, rect: Rect) -> ScrollContainer {
-    let padding = container.padding_box();
-    let mut offset = container.offset();
-    if container.accepts_vertical() {
-        offset = ScrollOffset::new(
-            offset.x(),
-            reveal_axis(
-                offset.y(),
-                container.max_offset().y(),
-                padding.y,
-                padding.bottom(),
-                rect.y,
-                rect.bottom(),
-            ),
-        );
-    }
-    if container.accepts_horizontal() {
-        offset = ScrollOffset::new(
-            reveal_axis(
-                offset.x(),
-                container.max_offset().x(),
-                padding.x,
-                padding.right(),
-                rect.x,
-                rect.right(),
-            ),
-            offset.y(),
-        );
-    }
-    ScrollContainer::new(
-        container.node(),
-        container.border_box(),
-        container.padding_box(),
-        container.content_width(),
-        container.content_height(),
-        offset,
-        container.max_offset(),
-        container.overflow_x(),
-        container.overflow_y(),
-        container.scrollbar_width(),
-        container.layer(),
-    )
-}
-
-/// 单轴显露：目标在起点之前时对齐顶端（顶部优先），越过终点时对齐末端，
-/// 分数几何向视口外取整，结果夹到 `[0, max]`。
-fn reveal_axis(offset: i32, max: i32, start: f32, end: f32, rect_start: f32, rect_end: f32) -> i32 {
-    let delta = if rect_start < start {
-        rect_start.floor() as i32 - start.floor() as i32
-    } else if rect_end > end {
-        (rect_end - end).ceil() as i32
-    } else {
-        0
-    };
-    offset.saturating_add(delta).clamp(0, max)
 }
 
 /// ADR-0011 的行窗口公式：所属容器视口顶端所在行与视口内完整/部分行数。
@@ -1357,7 +1379,7 @@ fn byte_at(value: &str, char_offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{SceneRowBand, reveal_axis, row_window_for};
+    use super::{SceneRowBand, row_window_for};
 
     fn make_band(top: f32, row_height: f32, total_rows: usize) -> SceneRowBand {
         SceneRowBand {
@@ -1463,28 +1485,5 @@ mod tests {
         // 同一行带的偏移是容器自己的偏移，不再是整页偏移。
         assert_eq!(band.top(), 1000.0);
         assert_eq!(band.viewport_height(), 200.0);
-    }
-
-    #[test]
-    fn reveal_offsets_are_minimal_axis_moves() {
-        // Above the viewport: align the (floored) top.
-        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, -30.0), 50);
-        // Below: add the ceiling of the overflow.
-        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 690.0, 710.0), 110);
-        // Fully visible: no movement.
-        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 10.0, 30.0), 100);
-        // Taller than the viewport: the top edge wins.
-        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, 850.0), 50);
-        // Clamped at both ends.
-        assert_eq!(reveal_axis(10, 1000, 0.0, 700.0, -50.0, -30.0), 0);
-        assert_eq!(reveal_axis(0, 1000, 0.0, 700.0, -50.0, -30.0), 0);
-        assert_eq!(reveal_axis(1000, 1000, 0.0, 700.0, 690.0, 710.0), 1000);
-        // Fractional geometry rounds away from the viewport edge.
-        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -49.5, -29.5), 50);
-        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 699.5, 700.5), 101);
-        // The same rule applies to a horizontally scrolled container.
-        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 20.0, 100.0), 0);
-        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 200.0, 300.0), 180);
-        assert_eq!(reveal_axis(200, 400, 20.0, 120.0, 0.0, 60.0), 180);
     }
 }

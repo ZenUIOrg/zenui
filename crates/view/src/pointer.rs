@@ -237,9 +237,9 @@ impl HitLevel {
         let [a, b, c, d, tx, ty] = self.inv_world_transform?;
         let x = f64::from(scene_point.x());
         let y = f64::from(scene_point.y());
-        let lx = f64::from(a) * x + f64::from(c) * y + f64::from(tx);
-        let ly = f64::from(b) * x + f64::from(d) * y + f64::from(ty);
-        (lx.is_finite() && ly.is_finite()).then_some(Point::new(lx as f32, ly as f32))
+        let lx = (f64::from(a) * x + f64::from(c) * y + f64::from(tx)) as f32;
+        let ly = (f64::from(b) * x + f64::from(d) * y + f64::from(ty)) as f32;
+        (lx.is_finite() && ly.is_finite()).then_some(Point::new(lx, ly))
     }
 
     /// 这一级实际生效的裁剪矩形；没有额外裁剪时为 `None`。

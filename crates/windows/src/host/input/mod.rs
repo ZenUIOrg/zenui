@@ -158,7 +158,7 @@ impl Host {
             let element = scene.node(node)?;
             let user_select = element.user_select();
             let caret = element.caret_index(point);
-            let (word, line) = if user_select == UserSelectVal::None {
+            let (word, line) = if matches!(user_select, UserSelectVal::None | UserSelectVal::All) {
                 (None, None)
             } else {
                 (
@@ -1361,7 +1361,9 @@ impl Host {
         let Some(scene) = window.scene.as_ref() else {
             return false;
         };
-        let hit = (!scene.scrollbar().is_some_and(|bar| bar.hit(point)))
+        let hit = scene
+            .scrollbar_at(point)
+            .is_none()
             .then(|| scene.hit_test(point))
             .flatten();
         let enabled = hit.filter(|node| {
@@ -1380,7 +1382,9 @@ impl Host {
 
     /// 按窗口宿主的禁用与覆盖层滚动条优先语义计算指定坐标的悬停命中目标。
     pub(super) fn hover_hit_at(&self, scene: &Scene, point: Point) -> Option<NodeId> {
-        let hit = (!scene.scrollbar().is_some_and(|bar| bar.hit(point)))
+        let hit = scene
+            .scrollbar_at(point)
+            .is_none()
             .then(|| scene.hit_test(point))
             .flatten();
         hit.filter(|node| self.is_valid_hover_target(scene, *node))
@@ -1400,7 +1404,9 @@ impl Host {
         point: Point,
         clear_press: bool,
     ) -> bool {
-        let hit = (!scene.scrollbar().is_some_and(|bar| bar.hit(point)))
+        let hit = scene
+            .scrollbar_at(point)
+            .is_none()
             .then(|| scene.hit_test(point))
             .flatten();
         let press_stale = window.pressed.is_some_and(|pressed| {
@@ -1591,7 +1597,7 @@ pub(crate) fn post_drop_drain(hwnd: HWND) -> bool {
 
 /// 指针下的悬停目标；覆盖层滚动条优先，落在它上面时没有元素 hover。
 pub(super) fn hover_at(scene: &Scene, point: Point) -> Option<NodeId> {
-    if scene.scrollbar().is_some_and(|bar| bar.hit(point)) {
+    if scene.scrollbar_at(point).is_some() {
         return None;
     }
     let node = scene.hit_test(point)?;

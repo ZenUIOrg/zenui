@@ -484,3 +484,36 @@ fn s04_inherit_and_reset_keep_clip_path_val_and_props_in_sync() {
             .is_none()
     );
 }
+
+#[test]
+fn s04_svg_path_accepts_whitespace_after_close_and_multi_subpaths() {
+    for css in [
+        r#".x { clip-path: path("M 0 0 L 10 0 L 10 10 Z "); }"#,
+        ".x { clip-path: path(\"M 0 0 L 10 0 L 10 10 Z\\A\"); }",
+        r#".x { clip-path: path("M 0 0 L 10 0 L 10 10 Z M 20 0 L 30 0 L 30 10 Z"); }"#,
+        r#".x { clip-path: path("M 0 0 L 10 0 L 10 10 Z L 0 100 L 100 100"); }"#,
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT.check_stylesheet_css(css).is_ok(),
+            "valid SVG path data must pass CURRENT gate: {css}"
+        );
+        let style = resolve_cur(css);
+        assert!(
+            matches!(
+                style
+                    .effects
+                    .as_deref()
+                    .and_then(|e| e.clip_path_val.as_deref())
+                    .and_then(|cp| cp.shape.as_ref()),
+                Some(ClipBasicShape::Path { segments, .. }) if !segments.is_empty()
+            ),
+            "valid SVG path must materialize typed ClipBasicShape::Path: {css}"
+        );
+    }
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(r#".x { clip-path: path("M 0 0 Z, M 20 0 L 30 0 Z"); }"#)
+            .is_err(),
+        "stray comma immediately after Z must still be rejected"
+    );
+}

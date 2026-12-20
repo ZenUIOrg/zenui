@@ -27,6 +27,7 @@ use crate::text::{TextContext, TextStyle};
 
 use super::build::{Kind, element_layout};
 use super::interaction::{InteractionPaths, SceneEnv};
+use super::motion::{CascadeTransform, Motion};
 use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, invalidate};
 use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 
@@ -148,6 +149,7 @@ impl RetainedLayout {
         viewport: Viewport,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        motion: &Motion,
         cascade_env: &Environment,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<u64, SceneError> {
@@ -162,6 +164,7 @@ impl RetainedLayout {
             viewport,
             env,
             paths,
+            motion,
             cascade_env,
             dirty,
             invalidated,
@@ -180,6 +183,7 @@ impl RetainedLayout {
         viewport: Viewport,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        motion: &Motion,
         cascade_env: &Environment,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<Option<u64>, SceneError> {
@@ -287,6 +291,7 @@ impl RetainedLayout {
             viewport,
             env,
             paths,
+            motion,
             cascade_env,
             dirty,
             invalidated,
@@ -303,6 +308,7 @@ impl RetainedLayout {
         viewport: Viewport,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        motion: &Motion,
         cascade_env: &Environment,
         mut dirty: BTreeSet<CascadeNodeId>,
         invalidated: &mut HashSet<TaffyNodeId>,
@@ -402,13 +408,15 @@ impl RetainedLayout {
             {
                 invalidate(&self.tree, self.root, parent, invalidated);
             }
-            if self
-                .tree
-                .set_establishes_fixed_cb(tnode, fresh.resolved.has_declared_transform())
-                .map_err(layout_error)?
-            {
-                invalidate(&self.tree, self.root, tnode, invalidated);
-            }
+            self.sync_element_fixed_cb(
+                tnode,
+                element.id(),
+                fresh.resolved,
+                fresh.cascade_transform.as_ref(),
+                motion,
+                env,
+                invalidated,
+            )?;
             if let Some(desired) = fresh.display_text {
                 let current = self.tree.get_node_context(tnode);
                 let equal = current.is_some_and(|context| {
@@ -461,6 +469,7 @@ impl RetainedLayout {
         viewport: Viewport,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        motion: &Motion,
         index: &SnapshotIndex<'_>,
         cascade_env: &Environment,
         invalidated: &mut HashSet<TaffyNodeId>,
@@ -473,6 +482,7 @@ impl RetainedLayout {
             viewport: Viewport,
             env: &SceneEnv,
             paths: &InteractionPaths,
+            motion: &Motion,
             index: &SnapshotIndex<'_>,
             cascade_env: &Environment,
             invalidated: &mut HashSet<TaffyNodeId>,
@@ -488,6 +498,7 @@ impl RetainedLayout {
                 size,
                 env,
                 paths,
+                motion,
                 index,
                 cascade_env,
                 invalidated,
@@ -501,6 +512,7 @@ impl RetainedLayout {
                     viewport,
                     env,
                     paths,
+                    motion,
                     index,
                     cascade_env,
                     invalidated,
@@ -519,6 +531,7 @@ impl RetainedLayout {
                 viewport,
                 env,
                 paths,
+                motion,
                 index,
                 cascade_env,
                 invalidated,
@@ -537,6 +550,7 @@ impl RetainedLayout {
         size: SizeContext,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        motion: &Motion,
         index: &SnapshotIndex<'_>,
         cascade_env: &Environment,
         invalidated: &mut HashSet<TaffyNodeId>,
@@ -601,13 +615,15 @@ impl RetainedLayout {
         {
             invalidate(&self.tree, self.root, parent, invalidated);
         }
-        if self
-            .tree
-            .set_establishes_fixed_cb(node, fresh.resolved.has_declared_transform())
-            .map_err(layout_error)?
-        {
-            invalidate(&self.tree, self.root, node, invalidated);
-        }
+        self.sync_element_fixed_cb(
+            node,
+            element.id(),
+            fresh.resolved,
+            fresh.cascade_transform.as_ref(),
+            motion,
+            env,
+            invalidated,
+        )?;
         if let Some(desired) = fresh.display_text {
             let current = self.tree.get_node_context(node);
             let equal = current.is_some_and(|context| {
@@ -683,5 +699,153 @@ impl RetainedLayout {
             }
         }
         Ok(())
+    }
+
+    /// 单源同步元素的 `position: fixed` 包含块标记：综合静态声明变换与运行中的变换过渡。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_element_fixed_cb(
+        &mut self,
+        tnode: TaffyNodeId,
+        id: NodeId,
+        resolved: ResolvedStyle,
+        cascade_transform: Option<&CascadeTransform>,
+        motion: &Motion,
+        env: &SceneEnv,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        let from_motion = !resolved.has_declared_transform()
+            && motion.has_active_transform_transition(id, resolved, cascade_transform, env);
+        let desired = resolved.has_declared_transform() || from_motion;
+        if from_motion {
+            self.motion_fixed_cbs.insert(tnode);
+        } else {
+            self.motion_fixed_cbs.remove(&tnode);
+        }
+        if self
+            .tree
+            .set_establishes_fixed_cb(tnode, desired)
+            .map_err(layout_error)?
+        {
+            invalidate(&self.tree, self.root, tnode, invalidated);
+        }
+        Ok(())
+    }
+
+    /// 在样式未变化或仅时钟推进帧同步受变换过渡维持的 `position: fixed` 包含块；
+    /// 过渡落稳后自动释放包含块并仅对该子树触发一次重排。
+    pub(super) fn sync_motion_fixed_cbs(
+        &mut self,
+        motion: &Motion,
+        env: &SceneEnv,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        if self.motion_fixed_cbs.is_empty() && !motion.has_tracks() {
+            return Ok(());
+        }
+        let mut candidates: Vec<TaffyNodeId> = self.motion_fixed_cbs.iter().copied().collect();
+        for id in motion.track_node_ids() {
+            if let Some(tnode) = self.element_node(id)
+                && !self.motion_fixed_cbs.contains(&tnode)
+            {
+                candidates.push(tnode);
+            }
+        }
+        for tnode in candidates {
+            let Some(meta) = self.meta.get(&tnode) else {
+                self.motion_fixed_cbs.remove(&tnode);
+                continue;
+            };
+            let (Kind::Element(id), Some(resolved)) = (meta.kind, meta.resolved) else {
+                self.motion_fixed_cbs.remove(&tnode);
+                continue;
+            };
+            let cascade_transform = meta.cascade_transform.clone();
+            self.sync_element_fixed_cb(
+                tnode,
+                id,
+                resolved,
+                cascade_transform.as_ref(),
+                motion,
+                env,
+                invalidated,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl super::SceneCache {
+    /// 选择全量或保留路径，返回本次构建的布局计数。
+    pub(super) fn build_layout(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        delta: Option<&PresentationDelta>,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+    ) -> Result<super::LayoutStats, SceneError> {
+        if let Some(state) = self.layout.as_mut()
+            && state.viewport == viewport
+            && state.text_scale == env.text_scale_percent()
+            && state.direction == env.direction()
+        {
+            if state.snapshot.revision() == snapshot.revision() {
+                if state.snapshot == *snapshot && !state.calc_arena_oversized() {
+                    return match state.refresh(
+                        snapshot,
+                        viewport,
+                        env,
+                        paths,
+                        &self.motion,
+                        &mut self.shaper,
+                    ) {
+                        Ok((nodes, styles)) => Ok(super::LayoutStats::incremental(nodes, styles)),
+                        Err(err) => {
+                            self.layout = None;
+                            Err(err)
+                        }
+                    };
+                }
+                self.layout = None;
+            } else if let Some(delta) = delta {
+                match state.try_apply(
+                    snapshot,
+                    delta,
+                    viewport,
+                    env,
+                    paths,
+                    &self.motion,
+                    &mut self.shaper,
+                ) {
+                    Ok(Some((nodes, styles))) => {
+                        return Ok(super::LayoutStats::incremental(nodes, styles));
+                    }
+                    Ok(None) => {
+                        self.layout = None;
+                    }
+                    Err(err) => {
+                        self.layout = None;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let (state, nodes, styles) = RetainedLayout::full(
+            snapshot,
+            viewport,
+            env,
+            paths,
+            &self.motion,
+            &mut self.shaper,
+        )?;
+        self.layout = Some(state);
+        Ok(super::LayoutStats::full(nodes, styles))
+    }
+
+    #[cfg(test)]
+    pub(super) fn cascade_tree_arc(
+        &self,
+    ) -> Option<std::sync::Arc<zenui_style::cascade::ElementTree>> {
+        self.layout.as_ref().map(|state| state.cascade.tree_arc())
     }
 }
