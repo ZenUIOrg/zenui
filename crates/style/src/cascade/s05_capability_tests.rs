@@ -368,3 +368,122 @@ fn s05_inherit_reset_and_current_color_forced_colors_keep_ir_in_sync() {
         "forced-colors must re-evaluate currentColor inside typed FilterOp::DropShadow"
     );
 }
+
+#[test]
+fn s05_background_shorthand_resets_background_blend_mode_per_w3c() {
+    // 1. 同规则中 `background` 简写位于 `background-blend-mode` 之后 -> 重置标量与多层列表为 `normal`。
+    let reset_single =
+        resolve_cur(".x { background-blend-mode: multiply; background: rgb(255, 0, 0); }");
+    assert_eq!(
+        reset_single.paint.background_blend_mode,
+        BlendModeVal::Normal
+    );
+    assert_eq!(
+        reset_single.paint.background_blend_modes_typed(),
+        &[BlendModeVal::Normal]
+    );
+
+    let reset_multi =
+        resolve_cur(".x { background-blend-mode: screen, multiply; background: rgb(255, 0, 0); }");
+    assert_eq!(
+        reset_multi.paint.background_blend_mode,
+        BlendModeVal::Normal
+    );
+    assert_eq!(
+        reset_multi.paint.background_blend_modes_typed(),
+        &[BlendModeVal::Normal]
+    );
+    assert!(
+        reset_multi
+            .paint
+            .bg_layers
+            .as_deref()
+            .and_then(|l| l.blend_modes.as_deref())
+            .is_none(),
+        "background shorthand must clear multi-layer bg_layers.blend_modes"
+    );
+
+    // 2. `background-blend-mode` 声明在 2 层 `background` 简写之后 -> 保留全部 2 层声明值。
+    let kept = resolve_cur(
+        ".x { background: linear-gradient(rgb(255, 0, 0), rgb(255, 0, 0)), \
+         linear-gradient(rgb(0, 0, 255), rgb(0, 0, 255)); \
+         background-blend-mode: screen, multiply; }",
+    );
+    assert_eq!(
+        kept.paint.background_blend_modes_typed(),
+        &[BlendModeVal::Screen, BlendModeVal::Multiply]
+    );
+
+    // 3. 跨规则与长手共存：同优先级后出现的 `background` 重置；长手 `background-color` 不重置 `background-blend-mode`。
+    let cross_rule =
+        resolve_cur(".x { background-blend-mode: difference; } .x { background: rgb(0, 255, 0); }");
+    assert_eq!(cross_rule.paint.background_blend_mode, BlendModeVal::Normal);
+    let longhand_kept = resolve_cur(
+        ".x { background-blend-mode: screen; background-color: rgb(255, 0, 0); \
+         background-image: linear-gradient(rgb(0, 255, 0), rgb(0, 255, 0)); }",
+    );
+    assert_eq!(
+        longhand_kept.paint.background_blend_mode,
+        BlendModeVal::Screen
+    );
+
+    // 4. `background: var(--bg)` 代换与 `background: initial` / `inherit` 均须按简写子属性同步处理 `background-blend-mode`。
+    let var_reset = resolve_cur(
+        ".x { --bg: rgb(10, 20, 30); background-blend-mode: overlay; background: var(--bg); }",
+    );
+    assert_eq!(var_reset.paint.background_blend_mode, BlendModeVal::Normal);
+
+    let sheet = CompiledSheet::parse_css(
+        ".parent { background-image: linear-gradient(rgb(255, 0, 0), rgb(255, 0, 0)), \
+         linear-gradient(rgb(0, 0, 255), rgb(0, 0, 255)); background-blend-mode: screen, multiply; } \
+         .child-inherited { background: inherit; } \
+         .child-init { background-blend-mode: difference; background: initial; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse inherit/initial sheet");
+    let env = Environment::new();
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class("parent")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve parent");
+    let inherited = Inherited::from_parent(&p_tr.style);
+    let c_inherited = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class("child-inherited")),
+        &inherited,
+        Some(&p_tr.style),
+        &env,
+    )
+    .expect("resolve child-inherited");
+    assert_eq!(
+        c_inherited.style.paint.background_blend_modes_typed(),
+        &[BlendModeVal::Screen, BlendModeVal::Multiply],
+        "background: inherit must propagate background-blend-mode as a shorthand target"
+    );
+    let c_init = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class("child-init")),
+        &inherited,
+        Some(&p_tr.style),
+        &env,
+    )
+    .expect("resolve child-init");
+    assert_eq!(
+        c_init.style.paint.background_blend_modes_typed(),
+        &[BlendModeVal::Normal],
+        "background: initial must reset background-blend-mode to normal"
+    );
+}

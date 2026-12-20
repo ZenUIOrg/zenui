@@ -500,7 +500,7 @@ fn effective_paint_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
             rect.height + 2.0 * aa,
         );
     }
-    pt.propagate_rect_through_effects(rect, item.clip_id, item.effect_id, true)
+    pt.propagate_rect_through_effects(rect, item.clip_id, item.effect_id, true, true)
 }
 
 fn effect_chain_eq(
@@ -588,7 +588,13 @@ fn caret_rects(items: &[DisplayItem], pt: &PropertyTrees, visible: bool) -> Vec<
             } else {
                 mapped
             };
-            Some(pt.propagate_rect_through_effects(inflated, item.clip_id, item.effect_id, true))
+            Some(pt.propagate_rect_through_effects(
+                inflated,
+                item.clip_id,
+                item.effect_id,
+                true,
+                true,
+            ))
         })
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
         .collect()

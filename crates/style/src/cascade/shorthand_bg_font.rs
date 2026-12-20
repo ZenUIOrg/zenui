@@ -279,6 +279,8 @@ pub(crate) fn expand_background_shorthand(
         }
     }
 
+    // CSS Compositing and Blending 1：reset-only 长手 `background-blend-mode`
+    // 在 `background` 简写出现时总是重置为初始值 `normal`，不参与简写语法解析。
     Some(vec![
         (P::BackgroundColor, final_color?),
         (P::BackgroundImage, wrap_comma_layers(images)),
@@ -289,6 +291,7 @@ pub(crate) fn expand_background_shorthand(
         (P::BackgroundOrigin, wrap_comma_layers(origins)),
         (P::BackgroundClip, wrap_comma_layers(clips)),
         (P::BackgroundAttachment, wrap_comma_layers(attachments)),
+        (P::BackgroundBlendMode, CssValue::Ident("normal".to_owned())),
     ])
 }
 

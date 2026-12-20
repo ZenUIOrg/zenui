@@ -358,7 +358,7 @@ fn s05_gpu_large_blur_pyramid_tiny_slot_rotated_and_mirrored_shadows() {
         view! {
             <view style="position: relative; width: 420px; height: 220px">
                 <view style="position: absolute; left: 50px; top: 60px; width: 40px; height: 40px; background: rgb(255, 0, 0); filter: blur(24px)" />
-                <view style="position: absolute; left: 160px; top: 80px; width: 2px; height: 2px; background: rgb(0, 0, 255); filter: blur(5px); clip-path: inset(0)" />
+                <view style="position: absolute; left: 160px; top: 80px; width: 4px; height: 4px; background: rgb(0, 0, 255); filter: blur(13px); clip-path: inset(0)" />
                 <view style="position: absolute; left: 220px; top: 50px; width: 40px; height: 40px; background: rgb(0, 0, 255); transform: rotate(90deg); filter: drop-shadow(24px 0px 0px rgb(255, 0, 0))" />
                 <view style="position: absolute; left: 340px; top: 50px; width: 40px; height: 40px; background: rgb(0, 0, 255); transform: scaleX(-1); filter: drop-shadow(20px 0px 0px rgb(0, 255, 0))" />
             </view>
@@ -381,10 +381,10 @@ fn s05_gpu_large_blur_pyramid_tiny_slot_rotated_and_mirrored_shadows() {
         far_halo[0] > 15 && far_halo[0] < center[0],
         "blur(24px) pyramid should produce smooth wide halo at +18px, got {far_halo:?}"
     );
-    let tiny = px.rgba(161, 81);
+    let tiny = px.rgba(162, 82);
     assert!(
         tiny[2] >= 2 && tiny[0] <= 1 && tiny[1] <= 1,
-        "<=4x4 tiny-slot blur fallback must retain non-zero blue energy, got {tiny:?}"
+        "small-slot blur(13px) pyramid path must retain non-zero blue energy, got {tiny:?}"
     );
 
     assert_rgb_near(px.rgba(240, 70), [0, 0, 255], 4, "rotated box interior");
@@ -933,5 +933,56 @@ fn s05_gpu_clip_filter_order_nested_offscreen_multi_op_and_s03_shadow_isolation(
     assert!(
         yellow_glyph_pixels >= 20,
         "background-clip: text + background-blend-mode: screen must render yellow glyph, found {yellow_glyph_pixels} pixels"
+    );
+}
+
+#[test]
+fn s05_gpu_blurred_drop_shadow_preserves_opposite_side_halo_unclipped_and_clipped() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="position: relative; width: 320px; height: 180px">
+                // 1. 非零大偏移模糊 `drop-shadow(80px 0px 10px green)`：阴影核在 `x=180..200`，
+                //    反侧左侧光晕 `x=150..178` 须从 `ScratchC` 未偏移坐标 `x=70..98` 完整采样，不可在 `x=179` 截断。
+                <view style="position: absolute; left: 100px; top: 30px; width: 20px; height: 20px; background: rgb(255, 0, 0); filter: drop-shadow(80px 0px 10px rgb(0, 255, 0))" />
+                // 2. 祖先 `overflow: hidden` 裁切下的模糊 `drop-shadow(30px 0px 10px green)`：
+                //    可见裁剪左缘 `x=60..75` 仍须保留未偏移模糊左尾（不可掉成 0）。
+                <view style="position: absolute; left: 60px; top: 100px; width: 80px; height: 50px; overflow: hidden; background: transparent">
+                    <view style="position: absolute; left: -15px; top: 15px; width: 15px; height: 20px; background: rgb(255, 0, 0); filter: drop-shadow(30px 0px 10px rgb(0, 255, 0))" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let env = SceneEnv::default().with_theme(black_canvas_theme());
+    let scene = build_scene(&snap, 320, 180, &env);
+    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 320, 180);
+
+    let shadow_core = px.rgba(190, 40);
+    let left_halo_near = px.rgba(172, 40);
+    let left_halo_far = px.rgba(162, 40);
+    assert!(
+        shadow_core[1] > 100,
+        "blurred drop-shadow core must be bright green, got {shadow_core:?}"
+    );
+    assert!(
+        left_halo_near[1] >= 25 && left_halo_near[1] < shadow_core[1],
+        "opposite-side left blur halo at x=172 must not be truncated by slot left edge, got {left_halo_near:?}"
+    );
+    assert!(
+        left_halo_far[1] >= 4 && left_halo_far[1] < left_halo_near[1],
+        "far opposite-side blur tail at x=162 must decay smoothly, got {left_halo_far:?}"
+    );
+
+    let clipped_halo = px.rgba(66, 125);
+    assert!(
+        clipped_halo[1] >= 20,
+        "ancestor overflow-clipped blurred drop-shadow must preserve left blur halo at x=66, got {clipped_halo:?}"
     );
 }

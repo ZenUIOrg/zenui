@@ -384,12 +384,15 @@ impl ClipTree {
     ///
     /// 先取 `lca(from_clip, stop_clip)` 作为停点，避免 `position: fixed` 跳出祖先 `overflow`
     /// 裁剪链时越界；跳过 `ClipId::ROOT` 与归属于 `skip_owner_effect` 的自身 `clip-path`。
+    /// 当 `inflate_aa_clips` 为 `true`（供 damage 保守计算使用）时，对圆角、`clip-path` 与非平移变换裁剪按 ±1px 扩边。
     pub(crate) fn intersect_range(
         &self,
+        transforms: &TransformTree,
         mut rect: Rect,
         from_clip: ClipId,
         stop_clip: ClipId,
         skip_owner_effect: Option<EffectId>,
+        inflate_aa_clips: bool,
     ) -> Rect {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return Rect::new(0.0, 0.0, 0.0, 0.0);
@@ -402,7 +405,16 @@ impl ClipTree {
                 if node.shape_empty {
                     return Rect::new(0.0, 0.0, 0.0, 0.0);
                 }
-                rect = intersect_rect(rect, node.own_world_aabb);
+                let mut clip_box = node.own_world_aabb;
+                if inflate_aa_clips && clip_node_has_aa_edge(node, transforms) {
+                    clip_box = Rect::new(
+                        clip_box.x - 1.0,
+                        clip_box.y - 1.0,
+                        clip_box.width + 2.0,
+                        clip_box.height + 2.0,
+                    );
+                }
+                rect = intersect_rect(rect, clip_box);
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     return Rect::new(0.0, 0.0, 0.0, 0.0);
                 }
@@ -779,21 +791,35 @@ impl PropertyTrees {
         start_clip_id: ClipId,
         start_effect_id: EffectId,
         apply_viewport_clip: bool,
+        inflate_aa_clips: bool,
     ) -> Rect {
         if world_r.width <= 0.0 || world_r.height <= 0.0 {
             return Rect::new(0.0, 0.0, 0.0, 0.0);
         }
         if !self.effects.has_ancestor_filter_outset(start_effect_id) {
-            if apply_viewport_clip {
+            if apply_viewport_clip && !inflate_aa_clips {
                 let c = self.clips.get(start_clip_id);
                 if c.is_empty {
                     return Rect::new(0.0, 0.0, 0.0, 0.0);
                 }
                 return intersect_rect(world_r, c.world_aabb);
             }
-            return self
-                .clips
-                .intersect_range(world_r, start_clip_id, ClipId::ROOT, None);
+            let r = self.clips.intersect_range(
+                &self.transforms,
+                world_r,
+                start_clip_id,
+                ClipId::ROOT,
+                None,
+                inflate_aa_clips,
+            );
+            if !apply_viewport_clip || r.width <= 0.0 || r.height <= 0.0 {
+                return r;
+            }
+            let vp = self.clips.get(ClipId::ROOT);
+            if vp.shape_empty {
+                return Rect::new(0.0, 0.0, 0.0, 0.0);
+            }
+            return intersect_rect(r, vp.own_world_aabb);
         }
 
         let mut rect = world_r;
@@ -803,9 +829,14 @@ impl PropertyTrees {
             let eff = self.effects.get(cur_eid);
             if eff.has_active_filter() {
                 // 1. 仅施加本滤镜内部前置裁剪（跳过本组后置 `clip-path` 与全部祖先裁剪）。
-                rect = self
-                    .clips
-                    .intersect_range(rect, cur_clip, eff.clip_id, Some(cur_eid));
+                rect = self.clips.intersect_range(
+                    &self.transforms,
+                    rect,
+                    cur_clip,
+                    eff.clip_id,
+                    Some(cur_eid),
+                    inflate_aa_clips,
+                );
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     return Rect::new(0.0, 0.0, 0.0, 0.0);
                 }
@@ -824,10 +855,18 @@ impl PropertyTrees {
                     if cp.is_empty {
                         return Rect::new(0.0, 0.0, 0.0, 0.0);
                     }
-                    let cp_world = self
+                    let mut cp_world = self
                         .transforms
                         .world_with_offset(eff.transform_id, eff.local_offset)
                         .map_rect(cp.bounds);
+                    if inflate_aa_clips && cp_world.width > 0.0 && cp_world.height > 0.0 {
+                        cp_world = Rect::new(
+                            cp_world.x - 1.0,
+                            cp_world.y - 1.0,
+                            cp_world.width + 2.0,
+                            cp_world.height + 2.0,
+                        );
+                    }
                     rect = intersect_rect(rect, cp_world);
                     if rect.width <= 0.0 || rect.height <= 0.0 {
                         return Rect::new(0.0, 0.0, 0.0, 0.0);
@@ -841,9 +880,14 @@ impl PropertyTrees {
             }
         }
         // 4. 施加最外层滤镜之上的全部非视口祖先裁剪，最后按需与视口求交。
-        rect = self
-            .clips
-            .intersect_range(rect, cur_clip, ClipId::ROOT, None);
+        rect = self.clips.intersect_range(
+            &self.transforms,
+            rect,
+            cur_clip,
+            ClipId::ROOT,
+            None,
+            inflate_aa_clips,
+        );
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return Rect::new(0.0, 0.0, 0.0, 0.0);
         }
@@ -864,10 +908,21 @@ impl PropertyTrees {
         start_clip_id: ClipId,
         start_effect_id: EffectId,
     ) -> bool {
-        let out =
-            self.propagate_rect_through_effects(world_r, start_clip_id, start_effect_id, true);
+        let out = self.propagate_rect_through_effects(
+            world_r,
+            start_clip_id,
+            start_effect_id,
+            true,
+            false,
+        );
         out.width > 0.0 && out.height > 0.0
     }
+}
+
+fn clip_node_has_aa_edge(node: &ClipNode, transforms: &TransformTree) -> bool {
+    matches!(node.shape, ClipShape::RoundedRect { radii, .. } if !radii.is_zero())
+        || matches!(node.shape, ClipShape::ClipPath(_))
+        || transforms.get(node.transform_id).world.world_aa_margin() > 0.0
 }
 
 pub(crate) fn union_non_empty(a: Rect, b: Rect) -> Rect {
@@ -1192,6 +1247,7 @@ mod tests {
             own_ovf,
             f_eff,
             true,
+            false,
         );
         assert_eq!(propagated, Rect::new(50.0, 70.0, 30.0, 20.0));
         assert!(pt.rect_paint_visible(Rect::new(20.0, 70.0, 20.0, 20.0), own_ovf, f_eff));

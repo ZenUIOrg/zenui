@@ -1158,7 +1158,7 @@ impl Emitter<'_> {
             css_visible,
             layer,
         );
-        let collected_scrollbars: Vec<CollectedScrollbar> = if !clip_empty {
+        let collected_scrollbars: Vec<CollectedScrollbar> = if !paint_clip_empty {
             local_scrollbars_for(
                 id,
                 local_rect,
@@ -1177,7 +1177,14 @@ impl Emitter<'_> {
                     self_clip_id,
                     bar.track(),
                 );
-                (bar_wb.width > 0.0 && bar_wb.height > 0.0).then_some(CollectedScrollbar {
+                let visible = (bar_wb.width > 0.0 && bar_wb.height > 0.0)
+                    || (has_filter_outset
+                        && scene.property_trees.rect_paint_visible(
+                            world_transform.map_rect(bar.track()),
+                            self_clip_id,
+                            self_effect_id,
+                        ));
+                visible.then_some(CollectedScrollbar {
                     scrollbar: bar,
                     transform_id: self_tid,
                     local_offset: self_local_offset,

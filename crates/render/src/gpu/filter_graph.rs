@@ -252,6 +252,9 @@ pub(super) fn execute_filter_graph(
     }
 
     if by_depth.iter().all(Vec::is_empty) {
+        if let Some(pipes) = pipelines.as_mut() {
+            pipes.note_idle_frame();
+        }
         return Ok(HashMap::new());
     }
 
@@ -510,9 +513,14 @@ fn plan_filter_task(
     let mut prev_eid: Option<EffectId> = None;
     for &eid in filter_chain.iter().rev() {
         let node = pt.effects.get(eid);
-        visible_world = pt
-            .clips
-            .intersect_range(visible_world, node.clip_id, prev_clip, prev_eid);
+        visible_world = pt.clips.intersect_range(
+            &pt.transforms,
+            visible_world,
+            node.clip_id,
+            prev_clip,
+            prev_eid,
+            false,
+        );
         if let Some(cp) = &node.clip_path {
             if cp.is_empty {
                 return None;
@@ -660,7 +668,7 @@ fn compute_chain_slot_bounds(
     forward.push(sub_f);
     for &op in ops {
         let prev = *forward.last().expect("forward non-empty");
-        forward.push(expand_single_op_forward(prev, op, sx, sy, sign_x, sign_y));
+        forward.push(expand_single_op(prev, op, sx, sy, sign_x, sign_y, 1.0));
     }
     let needed_out = forward[ops.len()].intersect(vis_f);
     if needed_out.width() <= 0.0 || needed_out.height() <= 0.0 {
@@ -669,7 +677,37 @@ fn compute_chain_slot_bounds(
     let mut need = needed_out;
     let mut combined = needed_out;
     for (k, &op) in ops.iter().enumerate().rev() {
-        need = expand_single_op_reverse(need, op, sx, sy, sign_x, sign_y);
+        // 模糊 `drop-shadow` 先在未偏移坐标下把原图模糊写入 `ScratchC`，再由着色器按 `frag_pos - (dx, dy)` 采样，
+        // 统一 slot 须同时覆盖未偏移模糊中间域 `(need - (dx, dy)) ∩ (F_k ± (rx, ry))`，避免阴影反侧光晕被槽边截断。
+        if let FilterOp::DropShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        } = op
+            && color.alpha() > 0
+        {
+            let r = blur_radius.to_f32_px().max(0.0);
+            if r > 0.0 {
+                let dx = f64::from(offset_x.to_f32_px() * sx * sign_x);
+                let dy = f64::from(offset_y.to_f32_px() * sy * sign_y);
+                let rx = f64::from(3.0 * r * sx);
+                let ry = f64::from(3.0 * r * sy);
+                let unshifted_need =
+                    KurboRect::new(need.x0 - dx, need.y0 - dy, need.x1 - dx, need.y1 - dy);
+                let blur_support = KurboRect::new(
+                    forward[k].x0 - rx,
+                    forward[k].y0 - ry,
+                    forward[k].x1 + rx,
+                    forward[k].y1 + ry,
+                );
+                let blur_stage_req = unshifted_need.intersect(blur_support);
+                if blur_stage_req.width() > 0.0 && blur_stage_req.height() > 0.0 {
+                    combined = combined.union(blur_stage_req);
+                }
+            }
+        }
+        need = expand_single_op(need, op, sx, sy, sign_x, sign_y, -1.0);
         let stage_req = need.intersect(forward[k]);
         if stage_req.width() > 0.0 && stage_req.height() > 0.0 {
             combined = combined.union(stage_req);
@@ -678,13 +716,15 @@ fn compute_chain_slot_bounds(
     Some(combined)
 }
 
-fn expand_single_op_forward(
+/// 单步前向（`dir_sign = 1.0`）或反向（`dir_sign = -1.0`）支撑域展开。
+fn expand_single_op(
     rect: KurboRect,
     op: FilterOp,
     sx: f32,
     sy: f32,
     sign_x: f32,
     sign_y: f32,
+    dir_sign: f64,
 ) -> KurboRect {
     match op {
         FilterOp::Blur(px) => {
@@ -702,59 +742,18 @@ fn expand_single_op_forward(
             if color.alpha() == 0 {
                 return rect;
             }
-            let dx = f64::from(offset_x.to_f32_px() * sx * sign_x);
-            let dy = f64::from(offset_y.to_f32_px() * sy * sign_y);
+            let dx = dir_sign * f64::from(offset_x.to_f32_px() * sx * sign_x);
+            let dy = dir_sign * f64::from(offset_y.to_f32_px() * sy * sign_y);
             let rx = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sx);
             let ry = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sy);
-            let shadow = KurboRect::new(
+            rect.union(KurboRect::new(
                 rect.x0 + dx - rx,
                 rect.y0 + dy - ry,
                 rect.x1 + dx + rx,
                 rect.y1 + dy + ry,
-            );
-            rect.union(shadow)
+            ))
         }
         _ => rect,
-    }
-}
-
-fn expand_single_op_reverse(
-    need: KurboRect,
-    op: FilterOp,
-    sx: f32,
-    sy: f32,
-    sign_x: f32,
-    sign_y: f32,
-) -> KurboRect {
-    match op {
-        FilterOp::Blur(px) => {
-            let r = px.to_f32_px().max(0.0);
-            let rx = f64::from(3.0 * r * sx);
-            let ry = f64::from(3.0 * r * sy);
-            KurboRect::new(need.x0 - rx, need.y0 - ry, need.x1 + rx, need.y1 + ry)
-        }
-        FilterOp::DropShadow {
-            offset_x,
-            offset_y,
-            blur_radius,
-            color,
-        } => {
-            if color.alpha() == 0 {
-                return need;
-            }
-            let dx = f64::from(offset_x.to_f32_px() * sx * sign_x);
-            let dy = f64::from(offset_y.to_f32_px() * sy * sign_y);
-            let rx = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sx);
-            let ry = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sy);
-            let shifted = KurboRect::new(
-                need.x0 - dx - rx,
-                need.y0 - dy - ry,
-                need.x1 - dx + rx,
-                need.y1 - dy + ry,
-            );
-            need.union(shifted)
-        }
-        _ => need,
     }
 }
 
@@ -1260,79 +1259,33 @@ fn schedule_direct_separable_blur(
     staging: &mut UniformStaging,
     out: &mut Vec<ScheduledPass>,
 ) {
-    let do_x = sigma_x > 1e-4;
-    let do_y = sigma_y > 1e-4;
+    let mut push_axis = |in_role: TexRole, out_role: TexRole, dir: (f32, f32), sigma: f32| {
+        let radius = (3.0 * sigma).ceil().clamp(1.0, 48.0) as i32;
+        let u = staging.push_blur(
+            slot,
+            tex_size_of(out_role, sizes),
+            slot,
+            dir,
+            sigma,
+            radius,
+            edge,
+        );
+        out.push(ScheduledPass {
+            kind: FilterPassKind::Blur,
+            src0: in_role,
+            src1: None,
+            dst: out_role,
+            uniform_offset: u,
+        });
+    };
+    let (do_x, do_y) = (sigma_x > 1e-4, sigma_y > 1e-4);
     if do_x && do_y {
-        let rx = (3.0 * sigma_x).ceil().clamp(1.0, 48.0) as i32;
-        let ry = (3.0 * sigma_y).ceil().clamp(1.0, 48.0) as i32;
-        let u_h = staging.push_blur(
-            slot,
-            tex_size_of(temp, sizes),
-            slot,
-            (1.0, 0.0),
-            sigma_x,
-            rx,
-            edge,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Blur,
-            src0: src,
-            src1: None,
-            dst: temp,
-            uniform_offset: u_h,
-        });
-        let u_v = staging.push_blur(
-            slot,
-            tex_size_of(dst, sizes),
-            slot,
-            (0.0, 1.0),
-            sigma_y,
-            ry,
-            edge,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Blur,
-            src0: temp,
-            src1: None,
-            dst,
-            uniform_offset: u_v,
-        });
+        push_axis(src, temp, (1.0, 0.0), sigma_x);
+        push_axis(temp, dst, (0.0, 1.0), sigma_y);
     } else if do_x {
-        let rx = (3.0 * sigma_x).ceil().clamp(1.0, 48.0) as i32;
-        let u_h = staging.push_blur(
-            slot,
-            tex_size_of(dst, sizes),
-            slot,
-            (1.0, 0.0),
-            sigma_x,
-            rx,
-            edge,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Blur,
-            src0: src,
-            src1: None,
-            dst,
-            uniform_offset: u_h,
-        });
+        push_axis(src, dst, (1.0, 0.0), sigma_x);
     } else if do_y {
-        let ry = (3.0 * sigma_y).ceil().clamp(1.0, 48.0) as i32;
-        let u_v = staging.push_blur(
-            slot,
-            tex_size_of(dst, sizes),
-            slot,
-            (0.0, 1.0),
-            sigma_y,
-            ry,
-            edge,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Blur,
-            src0: src,
-            src1: None,
-            dst,
-            uniform_offset: u_v,
-        });
+        push_axis(src, dst, (0.0, 1.0), sigma_y);
     }
 }
 
@@ -1379,92 +1332,5 @@ fn intersect_rect(a: Rect, b: Rect) -> Rect {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use zenui_style::cascade::{ColorRgba, FixedPx};
-
-    fn dummy_task(span_idx: u32, slot_w: u32, slot_h: u32) -> FilterTask {
-        FilterTask {
-            span_idx,
-            depth: 0,
-            slot_base_transform: Affine::IDENTITY,
-            composite_transform: Affine::IDENTITY,
-            slot_w,
-            slot_h,
-            scale_x: 1.0,
-            scale_y: 1.0,
-            offset_sign_x: 1.0,
-            offset_sign_y: 1.0,
-            quality: ImageQuality::Low,
-            ops: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn shelf_pack_pages_never_exceeds_max_dim_after_row_wrap() {
-        for (max_dim, dims) in [
-            (8192_u32, vec![(5000, 4095), (5000, 4095), (5000, 100)]),
-            (4096_u32, vec![(4000, 2000), (4000, 2093), (1000, 100)]),
-        ] {
-            let tasks: Vec<FilterTask> = dims
-                .iter()
-                .enumerate()
-                .map(|(i, &(w, h))| dummy_task(i as u32, w, h))
-                .collect();
-            let pages = shelf_pack_pages(tasks, max_dim);
-            assert_eq!(
-                pages.len(),
-                2,
-                "must split into 2 pages for max_dim={max_dim}"
-            );
-            let mut total_slots = 0usize;
-            for (pw, ph, packed) in &pages {
-                assert!(
-                    *pw >= 1 && *pw <= max_dim,
-                    "page_w={pw} exceeded max_dim={max_dim}"
-                );
-                assert!(
-                    *ph >= 1 && *ph <= max_dim,
-                    "page_h={ph} exceeded max_dim={max_dim}"
-                );
-                for (i, a) in packed.iter().enumerate() {
-                    assert!(a.slot.x1() <= *pw && a.slot.y1() <= *ph);
-                    for b in &packed[(i + 1)..] {
-                        let sep_x = a.slot.x1().saturating_add(ATLAS_SLOT_GUTTER) <= b.slot.x0
-                            || b.slot.x1().saturating_add(ATLAS_SLOT_GUTTER) <= a.slot.x0;
-                        let sep_y = a.slot.y1().saturating_add(ATLAS_SLOT_GUTTER) <= b.slot.y0
-                            || b.slot.y1().saturating_add(ATLAS_SLOT_GUTTER) <= a.slot.y0;
-                        assert!(
-                            sep_x || sep_y,
-                            "slots on same page must keep gutter separation"
-                        );
-                    }
-                }
-                total_slots += packed.len();
-            }
-            assert_eq!(total_slots, dims.len());
-        }
-    }
-
-    #[test]
-    fn compute_chain_slot_bounds_preserves_intermediate_offscreen_shadow_for_downstream_blur() {
-        let ops = vec![
-            FilterOp::DropShadow {
-                offset_x: FixedPx::from_px_i32(-30),
-                offset_y: FixedPx::from_px_i32(0),
-                blur_radius: FixedPx::from_px_i32(0),
-                color: ColorRgba::new(255, 0, 0, 255),
-            },
-            FilterOp::Blur(FixedPx::from_px_i32(10)),
-        ];
-        let sub_f = KurboRect::new(10.0, 20.0, 30.0, 60.0);
-        let vis_f = KurboRect::new(0.0, 0.0, 200.0, 100.0);
-        let combined =
-            compute_chain_slot_bounds(sub_f, vis_f, &ops, 1.0, 1.0, 1.0, 1.0).expect("slot bounds");
-        assert!(
-            combined.x0 <= -20.0 + 1e-6,
-            "slot must cover offscreen drop-shadow at x=-20..0 before blur(10px), got {combined:?}"
-        );
-        assert!(combined.x1 >= 60.0 - 1e-6);
-    }
-}
+#[path = "filter_graph_tests.rs"]
+mod tests;
