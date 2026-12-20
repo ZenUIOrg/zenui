@@ -297,19 +297,11 @@ impl PaintMatrix {
     }
 
     /// 所有 6 个分量均为有限实数。
-    #[allow(dead_code)]
     pub(crate) fn is_finite(self) -> bool {
         is_finite_matrix(self)
     }
 
-    /// 是否不含旋转与错切（仅平移/缩放/轴对齐镜像）。
-    #[allow(dead_code)]
-    pub(crate) fn is_axis_aligned(self) -> bool {
-        self.b == 0.0 && self.c == 0.0
-    }
-
     /// 是否为纯平移（无缩放/旋转/错切）。
-    #[allow(dead_code)]
     pub(crate) fn is_pure_translation(self) -> bool {
         self.a == 1.0 && self.b == 0.0 && self.c == 0.0 && self.d == 1.0
     }
@@ -318,7 +310,6 @@ impl PaintMatrix {
     ///
     /// 整数平移与恒等变换返回 `0.0`，保持轴对齐矩形 damage 紧凑；任意旋转/错切/缩放/亚像素
     /// 变换返回 `1.0`（在 100%–200%+ DPI 下恒覆盖至少 1 物理像素的抗锯齿采样边缘）。
-    #[allow(dead_code)]
     pub(crate) fn world_aa_margin(self) -> f32 {
         if self.is_pure_translation() && self.tx.fract() == 0.0 && self.ty.fract() == 0.0 {
             0.0

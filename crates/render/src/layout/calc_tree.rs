@@ -431,7 +431,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(reordered)
     }
 
-    /// 标记节点是否作为 `position: fixed` / `position: absolute` 的变换包含块（CSS Transforms 1 §2）。
+    /// 标记节点是否作为 `position: fixed` / `position: absolute` 的变换包含块（CSS Transforms 1）。
     ///
     /// 仅当状态变化时标脏当前节点与祖先链并返回 `Ok(true)`。
     pub(crate) fn set_establishes_fixed_cb(

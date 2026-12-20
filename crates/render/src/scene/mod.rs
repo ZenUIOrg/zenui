@@ -29,6 +29,7 @@ mod error;
 mod hover_stability;
 mod interaction;
 mod layout;
+mod layout_overlay;
 mod motion;
 mod motion_transform;
 mod overlay;
@@ -57,13 +58,14 @@ pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Visual};
-pub(crate) use paint_record::{PaintElement, PaintEntry};
+pub(crate) use paint_record::{
+    DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PaintChunk,
+    PaintElement,
+};
 pub(crate) use paint_visuals::{DynamicColorOverride, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
-#[allow(unused_imports)]
 pub(crate) use property_tree::{
-    ClipId, ClipNode, ClipShape, ClipTree, EffectId, EffectNode, EffectTree, PropertyTrees,
-    TransformId, TransformNode, TransformTree,
+    ClipId, ClipShape, ClipTree, EffectId, PropertyTrees, TransformId, TransformTree,
 };
 pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
@@ -327,17 +329,16 @@ pub struct Scene {
     elements: Vec<SceneElement>,
     /// 仅参与布局与绘制的合成伪元素盒（`::before` / `::after`），不进入 `elements`、命中或 UIA。
     pseudo_elements: Vec<PseudoSceneElement>,
-    /// 与视口相交的元素在 `elements` 中的下标，按绘制顺序。
+    /// 与视口相交且未被裁剪为空的元素在 `elements` 中的下标，按 CSS 2.2 Appendix E 绘制顺序。
     ///
-    /// 绘制与命中只遍历这份索引；`elements` 仍保留全部已提交元素，供
-    /// Node 查询与未来的辅助功能树使用。
+    /// 命中与可见枚举只遍历这份索引；`elements` 仍保留全部已提交元素，供
+    /// Node 查询与辅助功能树使用。
     visible: Vec<u32>,
-    /// 可见元素的绘制记录载荷，按绘制顺序排列（含 `::before`/`::after` 合成伪元素盒及
-    /// 边框盒离屏但外阴影/外轮廓/文本特效落入视口的墨迹可见元素）；内容坐标加这一帧的平移与裁剪。
-    ///
-    /// 每条记录以 [`PaintKey`] 唯一标识。宿主把它们与上次成功呈现的记录比较，产出 damage
-    /// 并复用未变化的记录。
-    paint: Vec<PaintEntry>,
+    /// 本帧场景的三棵正交属性树（变换、裁剪、效果组）。
+    property_trees: PropertyTrees,
+    /// 按最终 CSS 2.2 Appendix E 绘制顺序排列的分块展示列表（含元素、合成伪元素、
+    /// 拆分前景与内联滚动条）。
+    display_list: DisplayList,
     /// 窗口化 `For` 的行带几何，保持挂载顺序。
     row_bands: Vec<SceneRowBand>,
     decorations: Vec<Decoration>,
@@ -854,12 +855,17 @@ impl Scene {
         self.id
     }
 
-    /// 当前帧需绘制的元素与合成伪元素盒记录（以 [`PaintKey`] 标识，按绘制顺序排列）。
-    pub(crate) fn paint_elements(&self) -> &[PaintEntry] {
-        &self.paint
+    /// 本帧场景的正交属性树集合（变换树、裁剪树、效果树）。
+    pub(crate) fn property_trees(&self) -> &PropertyTrees {
+        &self.property_trees
     }
 
-    /// 边框盒与视口相交的真实元素数（供命中与可见枚举使用；`paint_elements()` 另含伪元素盒与墨迹可见元素）。
+    /// 本帧按 CSS 2.2 Appendix E 最终顺序排列的分块展示列表。
+    pub(crate) fn display_list(&self) -> &DisplayList {
+        &self.display_list
+    }
+
+    /// 边框盒与视口相交的真实元素数（供命中与可见枚举使用；`display_list()` 另含伪元素盒、墨迹可见元素与滚动条）。
     pub(crate) fn visible_count(&self) -> usize {
         self.visible.len()
     }
@@ -880,13 +886,12 @@ impl Scene {
         row_window_for(band)
     }
 
-    /// 最上层命中：窗口 overlay 层先于页面内容层，层内后绘制的元素优先。
+    /// 最上层命中：窗口 overlay 层先于页面内容层，层内按 CSS 2.2 Appendix E 绘制顺序反向命中。
     ///
-    /// 命中沿 [`Scene::visible_elements`] 的反向进行，与绘制共用同一顺序和
-    /// 半开区间。`point` 是场景坐标；视口外的点始终返回 `None`，即使平移后
-    /// 的内容几何覆盖该点。视口内的点只可能落在与视口相交的元素上，因此
-    /// 只扫描可见索引，结果与全量反向扫描一致。intrinsic overlay 子树的
-    /// 命中同时受父 overlay 最终矩形限制，超出限制的溢出内容不可命中。
+    /// 命中沿 [`Scene::visible_elements`] 的反向进行：先将 `point` 通过元素累计世界变换的
+    /// 逆矩阵映回本地边框盒坐标，再沿 [`ClipTree`] 校验所有祖先 `overflow`（含圆角与旋转）
+    /// 与 `clip-path`。奇异变换（如 `scale(0)`）、`visibility: hidden`、`pointer-events: none`
+    /// 与 `::before`/`::after` 伪元素不可命中；`opacity: 0` 仍保持可命中。
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {
         let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         if !viewport.contains(point) {
@@ -897,17 +902,37 @@ impl Scene {
             .rev()
             .map(|index| &self.elements[*index as usize])
             .find(|element| {
-                !element.hit_transparent
-                    && element.rect.contains(point)
-                    && element.clip.contains(point)
+                if element.hit_transparent {
+                    return false;
+                }
+                let vb = element.visual_bounds;
+                if point.x < vb.x - 1e-3
+                    || point.x > vb.right() + 1e-3
+                    || point.y < vb.y - 1e-3
+                    || point.y > vb.bottom() + 1e-3
+                {
+                    return false;
+                }
+                let Some(local_pt) = element.scene_to_local(point) else {
+                    return false;
+                };
+                let local_box = Rect::new(0.0, 0.0, element.rect.width, element.rect.height);
+                if !local_box.contains(local_pt) {
+                    return false;
+                }
+                self.property_trees.clips.contains_point(
+                    &self.property_trees.transforms,
+                    element.clip_id,
+                    point,
+                )
             })
             .map(SceneElement::id)
     }
 
     /// 命中点下的元素链：最深命中 → 根；没有命中时返回 `None`。
     ///
-    /// 每级携带平移后的窗口逻辑矩形、实际裁剪与已应用的滚动偏移；这是
-    /// 宿主构造指针载荷的瞬时几何，不是第二棵保留树。
+    /// 每级携带当前帧可视化边界、本地盒尺寸、场景→本地逆仿射矩阵、裁剪与累计滚动偏移；
+    /// 这是宿主构造指针载荷的瞬时几何，不是第二棵保留树。
     pub fn hit_chain(&self, point: Point) -> Option<HitChain> {
         let target = self.hit_test(point)?;
         let mut levels = Vec::new();
@@ -920,8 +945,10 @@ impl Scene {
             let y = element.content_rect.y - element.rect.y;
             levels.push(HitChainLevel {
                 node,
-                rect: element.rect,
-                clip: Some(element.clip),
+                rect: element.visual_bounds,
+                local_size: (element.rect.width, element.rect.height),
+                inv_world_transform: element.inv_world_transform_components(),
+                clip: Some(self.property_trees.clips.get(element.clip_id).world_aabb),
                 scroll_offset: y.round() as i32,
                 scroll_x: x.round() as i32,
             });

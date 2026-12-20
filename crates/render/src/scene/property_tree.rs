@@ -8,8 +8,6 @@
 //!   经单遍 O(effects) 自底向上 `finalize()` 派生 `subtree_has_filter`、`subtree_has_blend` 与
 //!   `subtree_world_bounds`。
 
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use zenui_presentation::NodeId;
@@ -118,10 +116,6 @@ impl TransformTree {
         &self.nodes[id.0 as usize]
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
     /// 计算绑定到 `(transform_id, local_offset)` 的元素完整世界矩阵（`world * translate(local_offset)`）。
     pub(crate) fn world_with_offset(&self, id: TransformId, local_offset: Point) -> PaintMatrix {
         let base = self.nodes[id.0 as usize].world;
@@ -160,20 +154,6 @@ impl TransformTree {
         (lx.is_finite() && ly.is_finite()).then_some(Point::new(lx, ly))
     }
 
-    /// 将本地坐标点前向映射到场景坐标系。
-    pub(crate) fn local_to_scene(
-        &self,
-        id: TransformId,
-        local_offset: Point,
-        local_point: Point,
-    ) -> Point {
-        let shifted = Point::new(
-            local_point.x + local_offset.x,
-            local_point.y + local_offset.y,
-        );
-        self.nodes[id.0 as usize].world.map_point(shifted)
-    }
-
     /// 将本地矩形映射为当前帧场景 AABB。
     pub(crate) fn map_local_rect(&self, id: TransformId, local_offset: Point, rect: Rect) -> Rect {
         let shifted = Rect::new(
@@ -183,22 +163,6 @@ impl TransformTree {
             rect.height,
         );
         self.nodes[id.0 as usize].world.map_rect(shifted)
-    }
-
-    /// 将本地矩形映射为目标帧场景 AABB。
-    pub(crate) fn map_target_local_rect(
-        &self,
-        id: TransformId,
-        local_offset: Point,
-        rect: Rect,
-    ) -> Rect {
-        let shifted = Rect::new(
-            rect.x + local_offset.x,
-            rect.y + local_offset.y,
-            rect.width,
-            rect.height,
-        );
-        self.nodes[id.0 as usize].target_world.map_rect(shifted)
     }
 }
 
@@ -335,10 +299,6 @@ impl ClipTree {
 
     pub(crate) fn get(&self, id: ClipId) -> &ClipNode {
         &self.nodes[id.0 as usize]
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
     }
 
     /// 校验场景坐标点是否同时通过 `clip_id` 及其全部祖先裁剪节点（含旋转/圆角 `overflow` 与 `clip-path`）。
@@ -536,10 +496,6 @@ impl EffectTree {
         &mut self.nodes[id.0 as usize]
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
     /// 标记某个效果节点直接包含滤镜绘制项（如模糊 `box-shadow` / `text-shadow`）。
     pub(crate) fn mark_has_filter(&mut self, id: EffectId) {
         self.nodes[id.0 as usize].subtree_has_filter = true;
@@ -582,19 +538,6 @@ impl EffectTree {
                 if bounds.width > 0.0 && bounds.height > 0.0 {
                     p.subtree_world_bounds = union_non_empty(p.subtree_world_bounds, bounds);
                 }
-            }
-        }
-    }
-
-    /// 累计该效果节点及其全部祖先的最终不透明度（用于判断逻辑上是否处于 `opacity == 0` 不可见子树）。
-    pub(crate) fn effective_opacity(&self, mut id: EffectId) -> f32 {
-        let mut acc = 1.0_f32;
-        loop {
-            let node = &self.nodes[id.0 as usize];
-            acc *= node.opacity;
-            match node.parent {
-                Some(p) => id = p,
-                None => return acc,
             }
         }
     }

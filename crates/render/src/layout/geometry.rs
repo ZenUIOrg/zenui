@@ -128,15 +128,3 @@ pub(crate) fn intersects(rect: Rect, clip: Rect) -> bool {
         && rect.y < clip.bottom()
         && rect.bottom() > clip.y
 }
-
-/// 元素是否可能影响视口内的像素；与 GPU 绘制使用的剔除谓词一致。
-///
-/// 零面积元素也保留在索引里，避免丢掉带 glyph run 的退化元素。
-pub(crate) fn viewport_intersects(rect: Rect, viewport: Viewport) -> bool {
-    viewport.width() > 0.0
-        && viewport.height() > 0.0
-        && rect.right() > 0.0
-        && rect.x < viewport.width()
-        && rect.bottom() > 0.0
-        && rect.y < viewport.height()
-}

@@ -1,7 +1,7 @@
 //! 文本装饰线与文本阴影绘制原语（含 `::selection` 选区阴影掩码与亚像素粗细缩放）。
 
 use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
-use vello_gpu::kurbo::{BezPath, Cap, Rect as KurboRect, Shape, Stroke};
+use vello_gpu::kurbo::{Affine, BezPath, Cap, Rect as KurboRect, Shape, Stroke};
 use vello_gpu::peniko::Fill;
 use zenui_style::cascade::{
     LengthPercentageOrAuto, TextDecorationLineFlags, TextDecorationStyleVal,
@@ -19,11 +19,12 @@ use crate::scene::{
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
+use super::clip_stack::ActiveClipStack;
 use super::scale::PaintScale;
 use super::shape::append_path;
 use super::{
-    ActiveClips, FilterBlurCtx, border, clamp_filter_blur_sigma, color, fill, glyphs_offset,
-    gradient_build, logical_rect, with_clipped_filter_layer, with_opacity,
+    FilterBlurCtx, border, clamp_filter_blur_sigma, color, fill, glyphs_offset, gradient_build,
+    logical_rect, with_opacity,
 };
 
 #[derive(Clone, Copy)]
@@ -159,7 +160,7 @@ pub(super) fn paint_text_decoration(
 }
 
 /// 按 CSS 逆序绘制全部 `text-shadow` 图层（含模糊时使用单原语 `GaussianBlur` 滤镜层，
-/// 经 [`with_clipped_filter_layer`] 保证模糊前源字形不被裁剪且模糊后严格受 `item.clip`/`overflow` 裁剪；
+/// 经 [`ActiveClipStack::with_filter_layer`] 保证模糊前源字形不被裁剪且模糊后严格受全部祖先与自身裁剪；
 /// 选区掩码在模糊前作用于平移后的源字形，使偏移与模糊晕影自由伸出选区边界）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_text_shadows(
@@ -170,7 +171,8 @@ pub(super) fn paint_text_shadows(
     mask: TextShadowMask<'_>,
     visible_local_clip: Option<KurboRect>,
     blur_ctx: FilterBlurCtx,
-    clips: &ActiveClips,
+    clip_stack: &ActiveClipStack,
+    item_transform: Affine,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
 ) {
@@ -296,7 +298,16 @@ pub(super) fn paint_text_shadows(
         if safe_sigma > 0.0 {
             let filter =
                 Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
-            with_clipped_filter_layer(target, clips, None, filter, draw_masked);
+            let _ = clip_stack.with_filter_layer(
+                target,
+                item_transform,
+                filter,
+                None,
+                |scene| -> Result<(), ()> {
+                    draw_masked(scene);
+                    Ok(())
+                },
+            );
         } else if blur <= 0.0 || !blur_ctx.is_degenerate() {
             // 无模糊，或滤镜纹理预算耗尽且变换未退化：回退为清晰无模糊文本阴影，不静默丢弃。
             draw_masked(target);

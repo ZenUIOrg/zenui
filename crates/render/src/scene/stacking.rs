@@ -12,6 +12,7 @@
 //! 都读取这一份最终顺序；辅助功能树仍按快照逻辑顺序发布。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotNode};
@@ -19,11 +20,18 @@ use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotNode};
 use crate::SceneError;
 use crate::layout::geometry::{Point, Rect};
 use crate::layout::layout_error;
+use crate::paint::Scrollbar;
 
 use super::build::Kind;
+use super::element::SceneElement;
 use super::interaction::SceneEnv;
-use super::motion::PaintMatrix;
 use super::overlay::OverlaySpec;
+use super::paint_record::{
+    DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PaintChunk,
+    PaintElement,
+};
+use super::property_tree::{ClipId, EffectId, PropertyTrees, TransformId, union_non_empty};
+use super::pseudo::PaintKey;
 use super::retained::RetainedLayout;
 
 /// 一个元素最终进入的窗口层。
@@ -43,12 +51,15 @@ pub(super) struct PendingOverlay {
     pub(super) content_origin: Point,
     /// overlay 层是独立的命中根；单元之间不再穿透到页面祖先。
     pub(super) parent: Option<NodeId>,
-    /// 提升前实际生效的祖先裁剪；环境标记的 overlay 根保持页面裁剪。
+    /// 提升前所在的变换帧（保留祖先变换/滚动，仅推迟发射层）。
+    pub(super) transform_id: TransformId,
+    pub(super) local_offset: Point,
+    /// 提升前实际生效的祖先裁剪（环境标记的 overlay 根保持页面裁剪）。
+    pub(super) clip_id: ClipId,
+    /// 提升前对 `position: fixed` 后代仍生效的 `clip-path` 链。
+    pub(super) clip_for_fixed: ClipId,
+    /// 提升前在视口坐标系下已解析的祖先滚动/布局裁剪矩形（供旧诊断字段填充）。
     pub(super) clip: Rect,
-    /// 提升前在世界绘制坐标系下实际生效的祖先裁剪（无变换祖先时与 `clip` 相同）。
-    pub(super) paint_clip: Rect,
-    /// 提升前已合成的祖先绘制变换；提升只改变发射顺序，不丢弃绘制效果。
-    pub(super) ancestor: PaintMatrix,
 }
 
 /// overlay 层里的一个发射单元；嵌套单元在父单元之后发射。
@@ -147,9 +158,11 @@ impl Stacking {
         origin: Point,
         content_origin: Point,
         id: NodeId,
+        transform_id: TransformId,
+        local_offset: Point,
+        clip_id: ClipId,
+        clip_for_fixed: ClipId,
         clip: Rect,
-        paint_clip: Rect,
-        ancestor: PaintMatrix,
     ) {
         self.pending.push(PendingOverlay {
             id,
@@ -157,9 +170,11 @@ impl Stacking {
             origin,
             content_origin,
             parent: None,
+            transform_id,
+            local_offset,
+            clip_id,
+            clip_for_fixed,
             clip,
-            paint_clip,
-            ancestor,
         });
     }
 
@@ -407,38 +422,6 @@ fn sort_units(
     });
 }
 
-/// 一个节点的同级绘制顺序：只含元素子节点，z-index 升序，同值保持声明顺序。
-///
-/// 文本子节点随父元素一起绘制，不单独排序。排序只改变发射顺序，不改变
-/// Taffy 的布局输入或子节点顺序。
-pub(super) fn paint_children(
-    layout: &RetainedLayout,
-    node: TaffyNodeId,
-) -> Result<Vec<TaffyNodeId>, SceneError> {
-    let children = layout.tree.layout_children(node).map_err(layout_error)?;
-    let mut elements: Vec<(i32, usize, TaffyNodeId)> = children
-        .iter()
-        .enumerate()
-        .filter_map(|(index, child)| {
-            let meta = layout.meta.get(child)?;
-            match meta.kind {
-                Kind::Element(_) | Kind::Pseudo(_, _) => {}
-                Kind::Text => return None,
-            }
-            if meta
-                .style
-                .as_ref()
-                .is_some_and(|s| s.display == taffy::prelude::Display::None)
-            {
-                return None;
-            }
-            Some((z_index_of(layout, *child), index, *child))
-        })
-        .collect();
-    elements.sort_by_key(|(z_index, index, _)| (*z_index, *index));
-    Ok(elements.into_iter().map(|(_, _, child)| child).collect())
-}
-
 /// 一个元素的显式 z-index；未声明按 0 参与同级排序。
 pub(super) fn z_index_of(layout: &RetainedLayout, node: TaffyNodeId) -> i32 {
     layout
@@ -447,4 +430,484 @@ pub(super) fn z_index_of(layout: &RetainedLayout, node: TaffyNodeId) -> i32 {
         .and_then(|meta| meta.resolved)
         .and_then(|resolved| resolved.z_index())
         .unwrap_or(0)
+}
+
+/// 一个按顺序排列的直接元素/伪元素子节点（Phase 1 DOM 遍历顺序；`order` 已由 `layout_children` 排好）。
+pub(super) fn dom_children(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+) -> Result<Vec<TaffyNodeId>, SceneError> {
+    let children = layout.tree.layout_children(node).map_err(layout_error)?;
+    Ok(children
+        .iter()
+        .copied()
+        .filter(|child| {
+            let Some(meta) = layout.meta.get(child) else {
+                return false;
+            };
+            matches!(meta.kind, Kind::Element(_) | Kind::Pseudo(_, _))
+                && !meta
+                    .style
+                    .as_ref()
+                    .is_some_and(|s| s.display == taffy::prelude::Display::None)
+        })
+        .collect())
+}
+
+/// Phase 1 收集的内联覆盖式滚动条（随所属滚动容器的变换、裁剪与效果组一并发射）。
+pub(super) struct CollectedScrollbar {
+    pub(super) scrollbar: Scrollbar,
+    pub(super) transform_id: TransformId,
+    pub(super) local_offset: Point,
+    pub(super) clip_id: ClipId,
+    pub(super) effect_id: EffectId,
+    pub(super) world_paint_bounds: Rect,
+}
+
+/// Phase 1 (DOM 遍历) 收集的单个节点记录（真实元素或 `::before`/`::after` 合成盒）。
+pub(super) struct CollectedNode {
+    pub(super) paint_key: PaintKey,
+    pub(super) owner_id: NodeId,
+    /// `Scene::elements` 中的原始下标（伪元素为 `None`）。
+    pub(super) scene_element_idx: Option<usize>,
+    /// 元素边框盒是否与当前视口和有效裁剪相交（驱动 `Scene::visible`）。
+    pub(super) hit_visible: bool,
+    /// 元素本地坐标绘制载荷（`visibility: hidden` 或离屏剔除时为 `None`）。
+    pub(super) paint_element: Option<Arc<PaintElement>>,
+    /// 是否包含需要 `vello_gpu` 滤镜层的绘制原语（模糊外/内阴影、模糊文本阴影）。
+    pub(super) has_filter_op: bool,
+    pub(super) transform_id: TransformId,
+    pub(super) local_offset: Point,
+    pub(super) self_clip_id: ClipId,
+    pub(super) effect_id: EffectId,
+    /// 本节点是否新建了 `EffectNode`（保证与 CSS 层叠上下文一一对应且区间连续）。
+    pub(super) owns_effect: bool,
+    /// 是否建立 CSS 层叠上下文（8 大触发器任一成立）。
+    pub(super) creates_stacking_context: bool,
+    /// 是否为定位元素（`relative | absolute | fixed | sticky`）。
+    pub(super) is_positioned: bool,
+    /// 是否为块级容器内的浮动元素（`float != none`）。
+    pub(super) is_floated: bool,
+    pub(super) z_index: Option<i32>,
+    pub(super) tree_order: u32,
+    pub(super) scrollbars: Vec<CollectedScrollbar>,
+    pub(super) children: Vec<u32>,
+    pub(super) world_paint_bounds: Rect,
+}
+
+/// Phase 1 收集完毕的整帧 DOM 结构，供 Phase 2 按 CSS 2.2 Appendix E 组装 [`DisplayList`]。
+#[derive(Default)]
+pub(super) struct CollectedTree {
+    pub(super) nodes: Vec<CollectedNode>,
+    pub(super) content_roots: Vec<u32>,
+    pub(super) root_scrollbars: Vec<CollectedScrollbar>,
+    pub(super) overlay_roots: Vec<u32>,
+    next_order: u32,
+}
+
+impl CollectedTree {
+    pub(super) fn alloc_order(&mut self) -> u32 {
+        let ord = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        ord
+    }
+
+    pub(super) fn push_node(&mut self, node: CollectedNode) -> u32 {
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(node);
+        idx
+    }
+}
+
+struct DisplayListBuilder<'a> {
+    pt: &'a mut PropertyTrees,
+    items: Vec<DisplayItem>,
+    chunks: Vec<PaintChunk>,
+    effect_spans: Vec<EffectSpan>,
+    active_span_stack: Vec<u32>,
+    force_new_chunk: bool,
+    element_order: Vec<(usize, bool)>,
+    recorded_elements: HashSet<usize>,
+}
+
+impl<'a> DisplayListBuilder<'a> {
+    fn new(pt: &'a mut PropertyTrees, elem_cap: usize) -> Self {
+        let mut builder = Self {
+            pt,
+            items: Vec::with_capacity(elem_cap),
+            chunks: Vec::new(),
+            effect_spans: Vec::new(),
+            active_span_stack: Vec::new(),
+            force_new_chunk: true,
+            element_order: Vec::with_capacity(elem_cap),
+            recorded_elements: HashSet::with_capacity(elem_cap),
+        };
+        builder.begin_effect_span(EffectId::ROOT);
+        builder
+    }
+
+    fn begin_effect_span(&mut self, effect_id: EffectId) -> u32 {
+        let span_idx = self.effect_spans.len() as u32;
+        let parent_span = self.active_span_stack.last().copied();
+        self.effect_spans.push(EffectSpan {
+            effect_id,
+            parent_span,
+            item_start: self.items.len() as u32,
+            item_end: self.items.len() as u32,
+            chunk_start: self.chunks.len() as u32,
+            chunk_end: self.chunks.len() as u32,
+            world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+        });
+        self.active_span_stack.push(span_idx);
+        self.force_new_chunk = true;
+        span_idx
+    }
+
+    fn end_effect_span(&mut self, span_idx: u32) {
+        let popped = self.active_span_stack.pop();
+        debug_assert_eq!(popped, Some(span_idx));
+        let span = &mut self.effect_spans[span_idx as usize];
+        span.item_end = self.items.len() as u32;
+        span.chunk_end = self.chunks.len() as u32;
+        self.force_new_chunk = true;
+    }
+
+    fn record_scene_element(&mut self, node: &CollectedNode) {
+        if let Some(idx) = node.scene_element_idx
+            && self.recorded_elements.insert(idx)
+        {
+            self.element_order.push((idx, node.hit_visible));
+        }
+    }
+
+    fn push_item(&mut self, item: DisplayItem) {
+        if item.has_filter_op {
+            self.pt.effects.mark_has_filter(item.effect_id);
+        }
+        self.pt
+            .effects
+            .include_bounds(item.effect_id, item.world_paint_bounds);
+        let item_idx = self.items.len() as u32;
+        let eff = item.effect_id;
+        let wb = item.world_paint_bounds;
+        self.items.push(item);
+
+        // 保持每个 `PaintChunk` 严格同构（共享同一个 `EffectId` 且不跨 `EffectSpan` 边界）。
+        let cur_span_chunk_start = self
+            .active_span_stack
+            .last()
+            .map_or(0, |&s| self.effect_spans[s as usize].chunk_start);
+        let can_extend = !self.force_new_chunk
+            && (self.chunks.len() as u32) > cur_span_chunk_start
+            && self
+                .chunks
+                .last()
+                .is_some_and(|c| c.effect_id == eff && c.item_end == item_idx);
+        self.force_new_chunk = false;
+        if can_extend {
+            let chunk = self.chunks.last_mut().expect("chunk exists");
+            chunk.item_end = item_idx + 1;
+            chunk.world_bounds = union_non_empty(chunk.world_bounds, wb);
+        } else {
+            self.chunks.push(PaintChunk {
+                effect_id: eff,
+                item_start: item_idx,
+                item_end: item_idx + 1,
+                world_bounds: wb,
+            });
+        }
+    }
+
+    fn push_element(&mut self, node: &CollectedNode, part: ElementPart) {
+        if part != ElementPart::ForegroundOnly {
+            self.record_scene_element(node);
+        }
+        let Some(el) = &node.paint_element else {
+            return;
+        };
+        let has_filter_op = match part {
+            ElementPart::Full => node.has_filter_op,
+            ElementPart::BackdropOnly => has_backdrop_filter_op(el),
+            ElementPart::ForegroundOnly => has_foreground_filter_op(el),
+        };
+        self.push_item(DisplayItem {
+            key: DisplayItemKey::Element(node.paint_key, part),
+            owner_id: Some(node.owner_id),
+            transform_id: node.transform_id,
+            clip_id: node.self_clip_id,
+            effect_id: node.effect_id,
+            local_offset: node.local_offset,
+            world_paint_bounds: node.world_paint_bounds,
+            has_filter_op,
+            payload: DisplayPayload::Element {
+                element: Arc::clone(el),
+                part,
+            },
+        });
+    }
+
+    fn push_scrollbars(&mut self, scrollbars: &[CollectedScrollbar]) {
+        for bar in scrollbars {
+            self.push_item(DisplayItem {
+                key: DisplayItemKey::Scrollbar(bar.scrollbar.container(), bar.scrollbar.axis()),
+                owner_id: bar.scrollbar.container(),
+                transform_id: bar.transform_id,
+                clip_id: bar.clip_id,
+                effect_id: bar.effect_id,
+                local_offset: bar.local_offset,
+                world_paint_bounds: bar.world_paint_bounds,
+                has_filter_op: false,
+                payload: DisplayPayload::Scrollbar(bar.scrollbar),
+            });
+        }
+    }
+
+    fn finish(mut self) -> (DisplayList, Vec<(usize, bool)>) {
+        self.end_effect_span(0);
+        self.pt.effects.finalize();
+        for span in &mut self.effect_spans {
+            span.world_bounds = self.pt.effects.get(span.effect_id).subtree_world_bounds;
+        }
+        (
+            DisplayList {
+                items: self.items,
+                chunks: self.chunks,
+                effect_spans: self.effect_spans,
+            },
+            self.element_order,
+        )
+    }
+}
+
+fn has_backdrop_filter_op(el: &PaintElement) -> bool {
+    if el.resolved.shadow().is_some_and(|s| s.blur() > 0.0) {
+        return true;
+    }
+    el.paint_visuals
+        .as_deref()
+        .and_then(|v| v.box_shadows.as_deref())
+        .is_some_and(|list| list.iter().any(|s| s.blur_radius.to_f32_px() > 0.0))
+}
+
+fn has_foreground_filter_op(el: &PaintElement) -> bool {
+    let Some(v) = el.paint_visuals.as_deref() else {
+        return false;
+    };
+    let own_ts = v
+        .text_shadows
+        .as_deref()
+        .is_some_and(|list| list.iter().any(|s| s.blur_radius.to_f32_px() > 0.0));
+    let sel_ts = v
+        .selection_visual
+        .as_ref()
+        .and_then(|s| s.text_shadows.as_deref())
+        .is_some_and(|list| list.iter().any(|s| s.blur_radius.to_f32_px() > 0.0));
+    let ph_ts = v
+        .placeholder_visual
+        .as_ref()
+        .and_then(|p| p.text_shadows.as_deref())
+        .is_some_and(|list| list.iter().any(|s| s.blur_radius.to_f32_px() > 0.0));
+    own_ts || sel_ts || ph_ts
+}
+
+pub(super) fn element_has_filter_op(el: &PaintElement) -> bool {
+    has_backdrop_filter_op(el) || has_foreground_filter_op(el)
+}
+
+fn collect_buckets_from_slice(
+    tree: &CollectedTree,
+    children: &[u32],
+    neg_scs: &mut Vec<(i32, u32, u32)>,
+    zero_and_pos_auto: &mut Vec<(u32, u32)>,
+    pos_scs: &mut Vec<(i32, u32, u32)>,
+) {
+    for &child_idx in children {
+        let child = &tree.nodes[child_idx as usize];
+        if child.creates_stacking_context {
+            match child.z_index {
+                Some(z) if z < 0 => neg_scs.push((z, child.tree_order, child_idx)),
+                Some(z) if z > 0 => pos_scs.push((z, child.tree_order, child_idx)),
+                _ => zero_and_pos_auto.push((child.tree_order, child_idx)),
+            }
+        } else {
+            if child.is_positioned {
+                zero_and_pos_auto.push((child.tree_order, child_idx));
+            }
+            collect_buckets_from_slice(tree, &child.children, neg_scs, zero_and_pos_auto, pos_scs);
+        }
+    }
+}
+
+fn emit_in_flow_slice(
+    tree: &CollectedTree,
+    children: &[u32],
+    floats_only: bool,
+    out: &mut DisplayListBuilder<'_>,
+) {
+    for &child_idx in children {
+        let child = &tree.nodes[child_idx as usize];
+        if child.creates_stacking_context || child.is_positioned {
+            continue;
+        }
+        if !floats_only {
+            if child.is_floated {
+                continue;
+            }
+            out.push_element(child, ElementPart::Full);
+            emit_in_flow_slice(tree, &child.children, false, out);
+            if !child.scrollbars.is_empty() {
+                // 非 SC 滚动容器同时建立 BFC，浮动后代收拢于容器滚动条之下。
+                emit_in_flow_slice(tree, &child.children, true, out);
+                out.push_scrollbars(&child.scrollbars);
+            }
+        } else if child.is_floated {
+            out.push_element(child, ElementPart::Full);
+            emit_in_flow_slice(tree, &child.children, false, out);
+            emit_in_flow_slice(tree, &child.children, true, out);
+            out.push_scrollbars(&child.scrollbars);
+        } else if child.scrollbars.is_empty() {
+            emit_in_flow_slice(tree, &child.children, true, out);
+        }
+    }
+}
+
+fn emit_stacking_context(tree: &CollectedTree, sc_idx: u32, out: &mut DisplayListBuilder<'_>) {
+    let node = &tree.nodes[sc_idx as usize];
+    let span_idx = node
+        .owns_effect
+        .then(|| out.begin_effect_span(node.effect_id));
+
+    let mut neg_scs = Vec::new();
+    let mut zero_and_pos_auto = Vec::new();
+    let mut pos_scs = Vec::new();
+    collect_buckets_from_slice(
+        tree,
+        &node.children,
+        &mut neg_scs,
+        &mut zero_and_pos_auto,
+        &mut pos_scs,
+    );
+    neg_scs.sort_by_key(|&(z, order, _)| (z, order));
+    zero_and_pos_auto.sort_by_key(|&(order, _)| order);
+    pos_scs.sort_by_key(|&(z, order, _)| (z, order));
+
+    let split_root = !neg_scs.is_empty() && node.paint_element.is_some();
+
+    // 桶 1：层叠上下文根背景/外阴影/内阴影/边框（无负 z 后代时一次性完整发射）。
+    if split_root {
+        out.push_element(node, ElementPart::BackdropOnly);
+    } else {
+        out.push_element(node, ElementPart::Full);
+    }
+
+    // 桶 2：负 `z-index` 子层叠上下文（按 `(z_index, 文档序)` 升序）。
+    for &(_, _, child_sc) in &neg_scs {
+        emit_stacking_context(tree, child_sc, out);
+    }
+
+    // 桶 3：流内非定位块级后代，随后为同层浮动后代（CSS 2.2 Appendix E 第 4–5 步）。
+    emit_in_flow_slice(tree, &node.children, false, out);
+    emit_in_flow_slice(tree, &node.children, true, out);
+
+    // 桶 4：若存在负 `z-index` 子项，在此补发层叠上下文根前景（文本、装饰、caret、图标、图像、外轮廓）。
+    if split_root {
+        out.push_element(node, ElementPart::ForegroundOnly);
+    }
+
+    // 桶 5：非 SC 的定位 `z-index: auto` 后代与 `z-index: auto | 0` 子层叠上下文（按文档序）。
+    for &(_, idx) in &zero_and_pos_auto {
+        let child = &tree.nodes[idx as usize];
+        if child.creates_stacking_context {
+            emit_stacking_context(tree, idx, out);
+        } else {
+            out.push_element(child, ElementPart::Full);
+            emit_in_flow_slice(tree, &child.children, false, out);
+            emit_in_flow_slice(tree, &child.children, true, out);
+            out.push_scrollbars(&child.scrollbars);
+        }
+    }
+
+    // 桶 6：正 `z-index` 子层叠上下文（按 `(z_index, 文档序)` 升序）。
+    for &(_, _, child_sc) in &pos_scs {
+        emit_stacking_context(tree, child_sc, out);
+    }
+
+    // 桶 7：本层叠上下文容器自身的覆盖式滚动条。
+    out.push_scrollbars(&node.scrollbars);
+
+    if let Some(si) = span_idx {
+        out.end_effect_span(si);
+    }
+}
+
+/// 按 CSS 2.2 Appendix E 组装整帧 [`DisplayList`]，并将 `elements` 与 `visible` 重排为一致的绘制顺序。
+pub(super) fn assemble_display_list(
+    tree: &CollectedTree,
+    pt: &mut PropertyTrees,
+    elements: &mut Vec<SceneElement>,
+    visible: &mut Vec<u32>,
+) -> DisplayList {
+    let mut out = DisplayListBuilder::new(pt, elements.len());
+
+    // 1. 页面内容层（合成视口根层叠上下文，含 `content_roots` 与窗口根滚动条）。
+    let mut neg_scs = Vec::new();
+    let mut zero_and_pos_auto = Vec::new();
+    let mut pos_scs = Vec::new();
+    collect_buckets_from_slice(
+        tree,
+        &tree.content_roots,
+        &mut neg_scs,
+        &mut zero_and_pos_auto,
+        &mut pos_scs,
+    );
+    neg_scs.sort_by_key(|&(z, order, _)| (z, order));
+    zero_and_pos_auto.sort_by_key(|&(order, _)| order);
+    pos_scs.sort_by_key(|&(z, order, _)| (z, order));
+
+    for &(_, _, child_sc) in &neg_scs {
+        emit_stacking_context(tree, child_sc, &mut out);
+    }
+    emit_in_flow_slice(tree, &tree.content_roots, false, &mut out);
+    emit_in_flow_slice(tree, &tree.content_roots, true, &mut out);
+    for &(_, idx) in &zero_and_pos_auto {
+        let child = &tree.nodes[idx as usize];
+        if child.creates_stacking_context {
+            emit_stacking_context(tree, idx, &mut out);
+        } else {
+            out.push_element(child, ElementPart::Full);
+            emit_in_flow_slice(tree, &child.children, false, &mut out);
+            emit_in_flow_slice(tree, &child.children, true, &mut out);
+            out.push_scrollbars(&child.scrollbars);
+        }
+    }
+    for &(_, _, child_sc) in &pos_scs {
+        emit_stacking_context(tree, child_sc, &mut out);
+    }
+    out.push_scrollbars(&tree.root_scrollbars);
+
+    // 2. 窗口 overlay 顶层：每个提升单元都是独立的顶层层叠上下文。
+    for &root_idx in &tree.overlay_roots {
+        emit_stacking_context(tree, root_idx, &mut out);
+    }
+
+    let (display_list, element_order) = out.finish();
+
+    // 将 `scene.elements` 与 `scene.visible` 重排为最终 CSS 2.2 Appendix E 绘制顺序（零重复、零丢失）。
+    let mut slots: Vec<Option<SceneElement>> = elements.drain(..).map(Some).collect();
+    visible.clear();
+    for (old_idx, hit_vis) in element_order {
+        if let Some(el) = slots.get_mut(old_idx).and_then(Option::take) {
+            let new_idx = elements.len() as u32;
+            elements.push(el);
+            if hit_vis {
+                visible.push(new_idx);
+            }
+        }
+    }
+    // 兜底保留任何未挂入收集树的异常元素，避免静默丢失。
+    for leftover in slots.into_iter().flatten() {
+        elements.push(leftover);
+    }
+
+    display_list
 }

@@ -467,8 +467,11 @@ impl GpuRenderer {
     fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<TextureBindings, RenderError> {
         let mut bindings = TextureBindings::new();
         let mut seen: Vec<u64> = Vec::new();
-        for item in &frame.items {
-            let Some(image) = &item.element.image else {
+        for item in &frame.display_list.items {
+            let crate::scene::DisplayPayload::Element { element, .. } = &item.payload else {
+                continue;
+            };
+            let Some(image) = &element.image else {
                 continue;
             };
             if image.is_placeholder() {

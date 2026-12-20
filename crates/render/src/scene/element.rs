@@ -2,14 +2,17 @@
 
 use zenui_presentation::NodeId;
 use zenui_style::Cursor;
+use zenui_style::cascade::{PointerEventsVal, UserSelectVal};
 
 use crate::icon::IconElement;
 use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect};
 
 use super::intersect_rect;
+use super::motion::PaintMatrix;
 use super::overlay::ResolvedPlacement;
 use super::paint_record::{TextRun, Visual};
+use super::property_tree::{ClipId, EffectId};
 use super::stacking::SceneLayer;
 use super::style::ResolvedStyle;
 #[allow(unused_imports)]
@@ -89,10 +92,19 @@ pub struct SceneElement {
     pub(super) icon: Option<IconElement>,
     pub(super) image: Option<ImageElement>,
     /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
-    ///
-    /// 只服务 damage 与诊断：命中、辅助功能边界与滚动始终读取 [`Self::rect`]
-    /// 与 [`Self::clip`]。
     pub(super) paint_bounds: Rect,
+    /// 属性树句柄与单源变换/裁剪派生几何（ADR-0077 / ADR-0079）。
+    pub(super) clip_id: ClipId,
+    #[allow(dead_code)]
+    pub(super) effect_id: EffectId,
+    pub(super) world_transform: PaintMatrix,
+    pub(super) inv_world_transform: Option<PaintMatrix>,
+    /// 当前帧经变换后的边框盒场景 AABB（未裁剪）。
+    pub(super) visual_bounds: Rect,
+    /// 当前帧 `visual_bounds ∩ ancestor_overflow_clip`（不含 `clip-path`，保持 `sr-only` UIA 非空）。
+    pub(super) uia_bounds: Rect,
+    /// 目标帧经变换后的边框盒场景 AABB（供焦点显露与 overlay 锚点放置，无动效时等同 `visual_bounds`）。
+    pub(super) target_visual_bounds: Rect,
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
@@ -118,9 +130,66 @@ impl SceneElement {
         self.tag
     }
 
-    /// 绝对逻辑矩形，包含边框盒；未被自身裁剪。
+    /// 绝对逻辑布局边框盒（含滚动偏移，未应用 CSS 变换与裁剪）。
     pub const fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// 显式语义别名：绝对逻辑布局边框盒（等同 [`Self::rect`]，不含变换与裁剪）。
+    pub const fn layout_rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// 元素本地坐标系下的边框盒尺寸 `(width, height)`。
+    pub const fn local_size(&self) -> (f32, f32) {
+        (self.rect.width, self.rect.height)
+    }
+
+    /// 当前帧经过变换后的边框盒场景 AABB（未裁剪）。
+    pub const fn visual_bounds(&self) -> Rect {
+        self.visual_bounds
+    }
+
+    /// 当前帧辅助功能（UIA）边界：`visual_bounds ∩ overflow_clip`（排除 `clip-path`，保证 `sr-only` 非空）。
+    pub const fn uia_bounds(&self) -> Rect {
+        self.uia_bounds
+    }
+
+    /// 目标帧经过变换后的边框盒场景 AABB（供焦点显露与 overlay 锚点放置，ADR-0079）。
+    pub const fn target_visual_bounds(&self) -> Rect {
+        self.target_visual_bounds
+    }
+
+    /// 元素本地坐标 → 场景坐标的完整 2D 仿射矩阵分量 `[a, b, c, d, tx, ty]`。
+    pub const fn world_transform_components(&self) -> [f32; 6] {
+        self.world_transform.components()
+    }
+
+    /// 场景坐标 → 元素本地坐标的逆 2D 仿射矩阵分量（奇异变换如 `scale(0)` 时返回 `None`）。
+    pub fn inv_world_transform_components(&self) -> Option<[f32; 6]> {
+        self.inv_world_transform.map(PaintMatrix::components)
+    }
+
+    /// 将场景坐标点逆映射到元素本地坐标系（边框盒左上角为 `(0, 0)`）；奇异变换返回 `None`。
+    pub fn scene_to_local(&self, scene_point: Point) -> Option<Point> {
+        let inv = self.inv_world_transform?;
+        let p = inv.map_point(scene_point);
+        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+    }
+
+    /// 将元素本地坐标点映射到场景坐标系。
+    pub fn local_to_scene(&self, local_point: Point) -> Point {
+        self.world_transform.map_point(local_point)
+    }
+
+    /// CSS `pointer-events` 继承计算值。
+    pub const fn pointer_events(&self) -> PointerEventsVal {
+        self.resolved.pointer_events()
+    }
+
+    /// CSS `user-select` / `-webkit-user-select` 继承计算值。
+    pub const fn user_select(&self) -> UserSelectVal {
+        self.resolved.user_select()
     }
 
     /// 该元素实际生效的裁剪（场景坐标）。
@@ -242,27 +311,35 @@ impl SceneElement {
         self.image.as_ref()
     }
 
-    /// 文本输入内离 `point` 最近的字符边界；其他元素返回 `None`。
+    /// 文本输入内离场景坐标 `point` 最近的字符边界；其他元素或奇异变换返回 `None`。
     ///
     /// 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
     pub fn caret_index(&self, point: Point) -> Option<usize> {
+        let local_point = self.scene_to_local(point)?;
         let stops = self.caret_stops.as_ref()?;
         stops
             .iter()
             .min_by(|left, right| {
-                caret_distance(left.caret, point).total_cmp(&caret_distance(right.caret, point))
+                caret_distance(left.caret, local_point)
+                    .total_cmp(&caret_distance(right.caret, local_point))
             })
             .map(|stop| stop.value_index)
     }
 
-    /// 值偏移处的 caret 几何；组合窗口用它对齐 preedit 起点。
-    pub fn caret_at_value(&self, value_index: usize) -> Option<Rect> {
+    /// 值偏移处在元素本地坐标系下的 caret 几何（供多行视觉行导航 [`Scene::caret_motion`] 使用）。
+    pub(super) fn local_caret_at_value(&self, value_index: usize) -> Option<Rect> {
         self.caret_stops
             .as_ref()?
             .iter()
             .filter(|stop| stop.value_index == value_index)
             .map(|stop| stop.caret)
             .min_by(|left, right| left.x.total_cmp(&right.x))
+    }
+
+    /// 值偏移处经过变换后的场景坐标 caret 几何；IME 组合窗口用它对齐 preedit 起点。
+    pub fn caret_at_value(&self, value_index: usize) -> Option<Rect> {
+        let local = self.local_caret_at_value(value_index)?;
+        Some(self.world_transform.map_rect(local))
     }
 }
 
@@ -291,6 +368,8 @@ pub struct HitChainLevel {
     pub(super) clip: Option<Rect>,
     pub(super) scroll_offset: i32,
     pub(super) scroll_x: i32,
+    pub(super) local_size: (f32, f32),
+    pub(super) inv_world_transform: Option<[f32; 6]>,
 }
 
 impl HitChainLevel {
@@ -299,7 +378,7 @@ impl HitChainLevel {
         self.node
     }
 
-    /// 这一级的已提交窗口逻辑矩形。
+    /// 这一级的已提交窗口逻辑矩形（当前帧可视 AABB）。
     pub const fn rect(self) -> Rect {
         self.rect
     }
@@ -317,6 +396,16 @@ impl HitChainLevel {
     /// 这一级边框盒已经应用的水平滚动偏移（逻辑像素）。
     pub const fn scroll_x_offset(self) -> i32 {
         self.scroll_x
+    }
+
+    /// 这一级元素本地坐标系下的边框盒尺寸 `(width, height)`。
+    pub const fn local_size(self) -> (f32, f32) {
+        self.local_size
+    }
+
+    /// 场景坐标 → 本级本地坐标的逆 2D 仿射矩阵分量 `[a, b, c, d, tx, ty]`。
+    pub const fn inv_world_transform(self) -> Option<[f32; 6]> {
+        self.inv_world_transform
     }
 }
 

@@ -783,3 +783,57 @@ pub(super) fn emit_scroll_container(
         scene.scrollbars.push(bar);
     }
 }
+
+/// 为滚动容器构造元素本地边框盒坐标系下的内联覆盖式滚动条（供 `DisplayList` 随容器变换与效果组绘制）。
+pub(super) fn local_scrollbars_for(
+    id: NodeId,
+    local_rect: Rect,
+    layout: &TaffyLayout,
+    plan: Option<&ContainerPlan>,
+    direction: Direction,
+    css_visible: bool,
+) -> Vec<Scrollbar> {
+    let (Some(plan), true) = (plan, css_visible) else {
+        return Vec::new();
+    };
+    let local_pad = Rect::new(
+        local_rect.x + layout.border.left,
+        local_rect.y + layout.border.top,
+        (local_rect.width - layout.border.left - layout.border.right).max(0.0),
+        (local_rect.height - layout.border.top - layout.border.bottom).max(0.0),
+    );
+    let mut out = Vec::new();
+    if plan.overflow_y.is_scrollable()
+        && let Some(bar) = scrollbar_for(
+            local_pad,
+            Some(id),
+            ScrollAxis::Vertical,
+            plan.offset.y(),
+            plan.max_offset.y(),
+            plan.content_height,
+            direction,
+            plan.scrollbar_width,
+            plan.overflow_y == Overflow::Scroll,
+            local_pad,
+        )
+    {
+        out.push(bar);
+    }
+    if plan.overflow_x.is_scrollable()
+        && let Some(bar) = scrollbar_for(
+            local_pad,
+            Some(id),
+            ScrollAxis::Horizontal,
+            plan.offset.x(),
+            plan.max_offset.x(),
+            plan.content_width,
+            direction,
+            plan.scrollbar_width,
+            plan.overflow_x == Overflow::Scroll,
+            local_pad,
+        )
+    {
+        out.push(bar);
+    }
+    out
+}

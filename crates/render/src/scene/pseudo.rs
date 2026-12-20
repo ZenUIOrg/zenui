@@ -17,15 +17,16 @@ use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
     CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
-    Inherited, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask,
-    Resolve, ResolveInput, ResolveOutput, StandardProperty, TextDecorationLineFlags,
-    TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer, ThemeGeneration,
+    Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder,
+    PseudoElementMask, Resolve, ResolveInput, ResolveOutput, StandardProperty,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
+    ThemeGeneration,
 };
 use zenui_style::{Color, Direction, TextAlign, TextDecoration, TextOverflow};
 
 use crate::SceneError;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
-use crate::layout::geometry::{Point, Rect, Viewport, intersects, viewport_intersects};
+use crate::layout::geometry::{Point, Rect, intersects};
 use crate::layout::{container_style, layout_error, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
@@ -33,6 +34,7 @@ use super::build::Kind;
 use super::cascade_bridge::{map_resolve_error, overlay_computed_style, overlay_typography};
 use super::cascade_bridge_conv::overflow_to_taffy;
 use super::cascade_tree::RetainedCascadeTree;
+use super::clip_path::{compute_world_paint_bounds, resolve_element_clip_path};
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
 use super::interaction::SceneEnv;
 use super::motion::{CascadeTransform, Motion, PaintMatrix, SampledTransform};
@@ -40,14 +42,15 @@ use super::paint_visuals::{
     DynamicColorOverride, PaintVisuals, compute_transform_origin, dynamic_color_from_computed,
     transform_reference_box,
 };
+use super::property_tree::{ClipId, ClipShape, EffectId, TransformId};
 use super::retained::{NodeMeta, RetainedLayout, invalidate};
-use super::stacking::SceneLayer;
+use super::stacking::{CollectedNode, CollectedTree, SceneLayer, element_has_filter_op};
 use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
 use super::style_interp::{
-    content_clip, content_clip_for_box, expand_for_text_overflow_effects, paint_bounds,
-    physical_text_align, taffy_direction, text_decorations, translated_runs,
+    expand_for_text_overflow_effects, paint_bounds, physical_text_align, taffy_direction,
+    text_decorations, translated_runs,
 };
-use super::{DecorationKind, PaintElement, PaintEntry, Scene, TextRun, Visual};
+use super::{DecorationKind, PaintElement, Scene, TextRun, Visual};
 
 /// 生成盒伪元素槽位（`::before` / `::after`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,15 +78,6 @@ pub(crate) enum PaintKey {
     Node(NodeId),
     /// 归属于指定源元素的 `::before` 或 `::after` 合成伪元素盒。
     Pseudo(NodeId, PseudoSlot),
-}
-
-impl PaintKey {
-    /// 返回该绘制条目归属的真实元素 `NodeId`（供退出 overlay 子树判定等复用）。
-    pub(crate) const fn owner_id(self) -> NodeId {
-        match self {
-            Self::Node(id) | Self::Pseudo(id, _) => id,
-        }
-    }
 }
 
 /// 场景中的只读伪元素盒快照（`::before` / `::after`）。
@@ -1037,30 +1031,34 @@ impl RetainedLayout {
     }
 }
 
-/// 发射单个 `::before` 或 `::after` 合成盒到 [`Scene::pseudo_elements`] 与 [`Scene::paint`]。
+/// 发射单个 `::before` 或 `::after` 合成盒到 [`Scene::pseudo_elements`] 与 [`CollectedTree`]。
 ///
-/// 伪元素绝不进入 [`Scene::elements`] 或 [`Scene::visible`]，从而结构性保证零命中与零 UIA 暴露。
+/// 伪元素绝不进入 [`Scene::elements`] 或 [`Scene::visible`]，从而结构性保证零命中与零 UIA 暴露；
+/// 但通过属性树与 [`CollectedNode`] 完整参与 CSS 2.2 Appendix E 层叠、组不透明度与 `clip-path`。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_pseudo_node(
     layout_state: &RetainedLayout,
     motion: &mut Motion,
     env: &SceneEnv,
-    viewport: Viewport,
     node: TaffyNodeId,
     owner_id: NodeId,
     slot: PseudoSlot,
     origin: Point,
     content_origin: Point,
     clip: Rect,
-    paint_clip: Rect,
+    parent_tid: TransformId,
+    parent_local_offset: Point,
+    parent_clip_id: ClipId,
+    parent_effect_id: EffectId,
+    parent_is_flex_or_grid: bool,
+    is_floated: bool,
     inherited_disabled: bool,
-    ancestor: PaintMatrix,
-    enter_opacity: f32,
     propagated_decorations: &[super::text_decoration::PropagatedDecorationSpec],
     shaper: &mut TextShaper,
     scene: &mut Scene,
+    collected: &mut CollectedTree,
     layer: SceneLayer,
-) -> Result<(), SceneError> {
+) -> Result<Option<u32>, SceneError> {
     let layout = layout_state.tree.layout(node).map_err(layout_error)?;
     let rect = Rect::new(
         origin.x + layout.location.x,
@@ -1074,6 +1072,7 @@ pub(super) fn emit_pseudo_node(
         layout.size.width,
         layout.size.height,
     );
+    let local_rect = Rect::new(0.0, 0.0, layout.size.width, layout.size.height);
     let meta = layout_state
         .meta
         .get(&node)
@@ -1085,46 +1084,96 @@ pub(super) fn emit_pseudo_node(
         .as_ref()
         .is_some_and(|s| s.display == taffy::prelude::Display::None)
     {
-        return Ok(());
+        return Ok(None);
     }
     let mut resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
         message: String::from("a laid-out pseudo-element has no resolved style"),
     })?;
-    if enter_opacity < 1.0 {
-        resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
-    }
     let cascade_transform = meta.cascade_transform.clone();
     let paint_visuals = meta.paint_visuals.clone();
 
-    let transform_ref_box = transform_reference_box(rect, layout, paint_visuals.as_deref());
-    let transform_origin = compute_transform_origin(transform_ref_box, paint_visuals.as_deref());
+    let local_ref_box = transform_reference_box(local_rect, layout, paint_visuals.as_deref());
+    let local_origin = compute_transform_origin(local_ref_box, paint_visuals.as_deref());
     let sampled_transform = SampledTransform::from_pair(resolved.transform(), cascade_transform);
-    let mut own = sampled_transform.to_matrix(transform_ref_box, transform_origin);
+    let target_own_local = sampled_transform.to_matrix(local_ref_box, local_origin);
+    let mut own_local = target_own_local;
     if let Some(frame) = motion.loop_frame(resolved, env) {
         if let Some(rotation) = frame.rotation {
-            own = own.then(PaintMatrix::from_transform(rotation, transform_origin));
+            own_local = own_local.then(PaintMatrix::from_transform(rotation, local_origin));
         }
         resolved = resolved.with_opacity(resolved.opacity() * frame.opacity);
     }
-    let translation = Point::new(rect.x - content_rect.x, rect.y - content_rect.y);
-    let has_transform = !ancestor.is_identity() || !own.is_identity();
-    let world = ancestor
-        .then(own)
-        .then(PaintMatrix::translate(translation.x, translation.y));
-    let own_content_clip = content_clip(rect, layout, resolved, clip);
-    let own_content_paint_clip = if has_transform {
-        let content_padding_box = Rect::new(
-            content_rect.x + layout.border.left,
-            content_rect.y + layout.border.top,
-            (content_rect.width - layout.border.left - layout.border.right).max(0.0),
-            (content_rect.height - layout.border.top - layout.border.bottom).max(0.0),
-        );
-        content_clip_for_box(world.map_rect(content_padding_box), resolved, paint_clip)
-    } else if paint_clip == clip {
-        own_content_clip
+    let has_declared_transform = resolved.has_declared_transform();
+
+    let pos_in_parent = Point::new(
+        parent_local_offset.x + layout.location.x,
+        parent_local_offset.y + layout.location.y,
+    );
+    let (self_tid, self_local_offset) =
+        if !own_local.is_identity() || !target_own_local.is_identity() || has_declared_transform {
+            let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
+            let tid = scene.property_trees.transforms.push(
+                parent_tid,
+                Some(owner_id),
+                shift.then(own_local),
+                shift.then(target_own_local),
+                has_declared_transform,
+                false,
+            );
+            (tid, Point::ZERO)
+        } else {
+            (parent_tid, pos_in_parent)
+        };
+
+    let own_clip_path =
+        resolve_element_clip_path(local_rect, layout, resolved, paint_visuals.as_deref());
+    let isolation = resolved.isolation() == IsolationVal::Isolate;
+    let own_opacity = resolved.opacity().clamp(0.0, 1.0);
+    let is_positioned = meta
+        .style
+        .as_ref()
+        .is_some_and(|s| s.position != taffy::prelude::Position::Static);
+    let z_index = resolved.z_index();
+    let owns_effect = own_opacity < 1.0 || own_clip_path.is_some() || isolation;
+    let creates_stacking_context = owns_effect
+        || has_declared_transform
+        || (z_index.is_some() && (is_positioned || parent_is_flex_or_grid))
+        || resolved.container().is_some();
+    let self_effect_id = if owns_effect {
+        scene.property_trees.effects.push(
+            parent_effect_id,
+            Some(owner_id),
+            self_tid,
+            self_local_offset,
+            parent_clip_id,
+            own_opacity,
+            own_clip_path.clone(),
+            isolation,
+        )
     } else {
-        content_clip(rect, layout, resolved, paint_clip)
+        parent_effect_id
     };
+    let self_clip_id = if let Some(cp) = own_clip_path {
+        scene.property_trees.clips.push(
+            &scene.property_trees.transforms,
+            parent_clip_id,
+            self_tid,
+            self_local_offset,
+            ClipShape::ClipPath(cp),
+            true,
+            Some(self_effect_id),
+        )
+    } else {
+        parent_clip_id
+    };
+
+    let world_mat = scene
+        .property_trees
+        .transforms
+        .world_with_offset(self_tid, self_local_offset);
+    let clip_node = scene.property_trees.clips.get(self_clip_id);
+    let clip_aabb = clip_node.world_aabb;
+    let clip_empty = clip_node.is_empty;
 
     let css_visible = resolved.is_css_visible();
     let out_of_flow = meta.style.as_ref().is_some_and(|s| {
@@ -1142,9 +1191,9 @@ pub(super) fn emit_pseudo_node(
     } else {
         propagated_decorations
     };
-    let mut content_runs: Vec<TextRun> = Vec::new();
-    let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
-    let mut content_propagated = Vec::new();
+    let mut local_runs: Vec<TextRun> = Vec::new();
+    let mut local_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
+    let mut local_propagated = Vec::new();
     let mut text_content = String::new();
     let children = layout_state.tree.children(node).map_err(layout_error)?;
     for child in &children {
@@ -1155,55 +1204,36 @@ pub(super) fn emit_pseudo_node(
             continue;
         };
         text_content.push_str(&context.text);
-        if !css_visible {
+        if !css_visible || clip_empty {
             continue;
         }
         let child_layout = layout_state.tree.layout(*child).map_err(layout_error)?;
-        let child_rect = Rect::new(
-            rect.x + child_layout.location.x,
-            rect.y + child_layout.location.y,
+        let child_local = Rect::new(
+            child_layout.location.x,
+            child_layout.location.y,
             child_layout.size.width,
             child_layout.size.height,
         );
-        let child_content = Rect::new(
-            content_rect.x + child_layout.location.x,
-            content_rect.y + child_layout.location.y,
-            child_layout.size.width,
-            child_layout.size.height,
-        );
-        let child_vis_rect = expand_for_text_overflow_effects(
-            child_rect,
+        let child_vis_local = expand_for_text_overflow_effects(
+            child_local,
             paint_visuals.as_deref(),
             active_propagated,
             context.style,
             false,
         );
-        let child_vis_content = expand_for_text_overflow_effects(
-            child_content,
-            paint_visuals.as_deref(),
-            active_propagated,
-            context.style,
-            false,
-        );
-        let child_visible = if has_transform || own_content_paint_clip != own_content_clip {
-            intersects(child_vis_rect, own_content_clip)
-                || intersects(world.map_rect(child_vis_content), own_content_paint_clip)
-        } else {
-            intersects(child_vis_rect, own_content_clip)
-        };
-        if !child_visible {
+        if !intersects(world_mat.map_rect(child_vis_local), clip_aabb) {
             continue;
         }
-        let shaped = shaper.shape(&context.text, child_content.width, context.style);
-        let text_origin = Point::new(child_content.x, child_content.y);
-        content_runs.extend(crate::text::runs(&shaped, text_origin));
-        content_decorations.extend(text_decorations(
+        let shaped = shaper.shape(&context.text, child_local.width, context.style);
+        let text_origin = Point::new(child_local.x, child_local.y);
+        local_runs.extend(crate::text::runs(&shaped, text_origin));
+        local_decorations.extend(text_decorations(
             context.style,
             paint_visuals.as_deref(),
             &shaped,
             text_origin,
         ));
-        content_propagated.extend(super::text_decoration::materialize_propagated_decorations(
+        local_propagated.extend(super::text_decoration::materialize_propagated_decorations(
             active_propagated,
             context.style.size,
             &shaped,
@@ -1217,10 +1247,10 @@ pub(super) fn emit_pseudo_node(
         0.0
     };
     let (local_ink_bounds, local_bounds) = paint_bounds(
-        content_rect,
-        &content_runs,
-        &content_decorations,
-        &content_propagated,
+        local_rect,
+        &local_runs,
+        &local_decorations,
+        &local_propagated,
         None,
         None,
         outline_extent,
@@ -1228,16 +1258,25 @@ pub(super) fn emit_pseudo_node(
         paint_visuals.as_deref(),
         false,
     );
-    let paint_bounds = world.map_rect(local_bounds);
-    let ink_world = world.map_rect(local_ink_bounds);
-    let scene_runs = translated_runs(&content_runs, translation);
+    let paint_bounds_world = world_mat.map_rect(local_bounds);
+    let ink_world = world_mat.map_rect(local_ink_bounds);
+    let visual_bounds = world_mat.map_rect(local_rect);
+    let world_paint_bounds = compute_world_paint_bounds(
+        &scene.property_trees.transforms,
+        &scene.property_trees.clips,
+        self_tid,
+        self_local_offset,
+        self_clip_id,
+        local_bounds,
+    );
+    let scene_runs = translated_runs(&local_runs, Point::new(rect.x, rect.y));
     scene.pseudo_elements.push(PseudoSceneElement {
         owner: owner_id,
         slot,
         rect,
         clip,
         content_rect,
-        paint_bounds,
+        paint_bounds: paint_bounds_world,
         resolved,
         layer,
         text: scene_runs,
@@ -1253,39 +1292,58 @@ pub(super) fn emit_pseudo_node(
             && r.bottom() > c.y
     };
     let visible = css_visible
-        && ((viewport_intersects(rect, viewport) && overlaps_clip(rect, clip))
-            || (viewport_intersects(ink_world, viewport) && overlaps_clip(ink_world, paint_clip)));
-    if visible {
-        scene.paint.push(PaintEntry {
-            element: PaintElement {
-                paint_key: PaintKey::Pseudo(owner_id, slot),
-                id: owner_id,
-                rect: content_rect,
-                bounds: local_bounds,
-                visual: Visual::Text,
-                resolved,
-                paint_visuals,
-                padding: [
-                    layout.padding.top,
-                    layout.padding.right,
-                    layout.padding.bottom,
-                    layout.padding.left,
-                ],
-                disabled: inherited_disabled,
-                hovered: false,
-                pointer_pressed: false,
-                is_placeholder_text: false,
-                decorations: content_decorations,
-                propagated_decorations: content_propagated,
-                text: content_runs,
-                caret: None,
-                icon: None,
-                image: None,
-                window_frame_overlay: false,
-            },
-            transform: world,
-            clip: paint_clip,
-        });
-    }
-    Ok(())
+        && !clip_empty
+        && (overlaps_clip(visual_bounds, clip_aabb) || overlaps_clip(ink_world, clip_aabb));
+    let paint_element = visible.then(|| {
+        Arc::new(PaintElement {
+            paint_key: PaintKey::Pseudo(owner_id, slot),
+            id: owner_id,
+            rect: local_rect,
+            bounds: local_bounds,
+            visual: Visual::Text,
+            resolved,
+            paint_visuals,
+            padding: [
+                layout.padding.top,
+                layout.padding.right,
+                layout.padding.bottom,
+                layout.padding.left,
+            ],
+            disabled: inherited_disabled,
+            hovered: false,
+            pointer_pressed: false,
+            is_placeholder_text: false,
+            decorations: local_decorations,
+            propagated_decorations: local_propagated,
+            text: local_runs,
+            caret: None,
+            icon: None,
+            image: None,
+            window_frame_overlay: false,
+        })
+    });
+    let has_filter_op = paint_element.as_deref().is_some_and(element_has_filter_op);
+    let tree_order = collected.alloc_order();
+    let idx = collected.push_node(CollectedNode {
+        paint_key: PaintKey::Pseudo(owner_id, slot),
+        owner_id,
+        scene_element_idx: None,
+        hit_visible: false,
+        paint_element,
+        has_filter_op,
+        transform_id: self_tid,
+        local_offset: self_local_offset,
+        self_clip_id,
+        effect_id: self_effect_id,
+        owns_effect,
+        creates_stacking_context,
+        is_positioned,
+        is_floated,
+        z_index,
+        tree_order,
+        scrollbars: Vec::new(),
+        children: Vec::new(),
+        world_paint_bounds,
+    });
+    Ok(Some(idx))
 }

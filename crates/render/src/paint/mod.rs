@@ -23,13 +23,10 @@ mod shadow;
 mod shape;
 mod text_effects;
 
-use std::borrow::Cow;
-
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 
 use vello_gpu::color::{AlphaColor, Srgb};
-use vello_gpu::filter_effects::Filter;
 use vello_gpu::kurbo::{
     Affine, BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
@@ -42,11 +39,14 @@ use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
-use crate::scene::{DecorationKind, PaintElement, PaintVisuals, ResolvedStyle, TextRun, Visual};
+use crate::scene::{
+    DecorationKind, DisplayItem, DisplayPayload, ElementPart, PaintElement, PaintMatrix,
+    PaintVisuals, ResolvedStyle, TextRun, Visual,
+};
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
+use self::clip_stack::{ActiveClipStack, RawClipKind};
 pub(crate) use self::records::PaintFrame;
-use self::records::PaintItem;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 pub(crate) use self::shape::{CornerRadii, build_rounded_rect_path};
@@ -72,14 +72,14 @@ pub(super) struct FilterBlurCtx {
 }
 
 impl FilterBlurCtx {
-    fn from_item(
-        item: &PaintItem,
+    fn from_world(
+        world: PaintMatrix,
         window_scale: f32,
         scene_w: u32,
         scene_h: u32,
         max_filter_dims: (u32, u32),
     ) -> Self {
-        let [a, b, c, d, _, _] = item.transform.components();
+        let [a, b, c, d, _, _] = world.components();
         Self {
             max_filter_w: max_filter_dims.0,
             max_filter_h: max_filter_dims.1,
@@ -149,122 +149,6 @@ pub(super) fn clamp_filter_blur_sigma(
     requested_sigma.min(max_x).min(max_y).max(0.0)
 }
 
-/// 元素自身已压入 `vello_gpu::Scene` 裁剪栈的 `overflow` 裁剪几何（逻辑坐标，位于 `item_transform` 下）。
-#[derive(Clone)]
-pub(super) enum SelfOverflowClip {
-    Rect(KurboRect),
-    Path(BezPath),
-}
-
-impl SelfOverflowClip {
-    fn to_path(&self) -> BezPath {
-        match self {
-            Self::Rect(r) => r.to_path(0.1),
-            Self::Path(p) => p.clone(),
-        }
-    }
-
-    fn push_to(&self, target: &mut vello_gpu::Scene) {
-        match self {
-            Self::Rect(r) => target.push_clip_rect(r),
-            Self::Path(p) => target.push_clip_path(p),
-        }
-    }
-}
-
-/// 当前绘制条目在 `vello_gpu::Scene` 上激活的非隔离裁剪栈状态，供滤镜层协调后置裁剪。
-#[derive(Clone)]
-pub(super) struct ActiveClips {
-    /// 物理坐标下的条目视口/滚动裁剪（若激活，则以 `Affine::IDENTITY` 压在 `raw_clips` 栈底）。
-    pub(super) item_clip: Option<KurboRect>,
-    /// 逻辑坐标下的元素自身 `overflow` 裁剪（若激活，则以 `item_transform` 压在 `item_clip` 之上）。
-    pub(super) self_clip: Option<SelfOverflowClip>,
-    /// 当前条目的完整物理仿射变换（`item.transform * window_scale`）。
-    pub(super) item_transform: Affine,
-}
-
-/// 在 `vello_gpu 0.4.0` 中以严格“未裁源输入 → 高斯模糊 → 后置裁剪输出”语义执行滤镜层。
-///
-/// `vello_gpu::Scene::push_clip_path`/`push_clip_rect` 是非隔离源裁剪，且会被 `push_filter_layer`
-/// 在模糊前重放到滤镜视口、合成时不再裁剪输出；同时 `push_layer(Some(clip), ..., Some(filter))` 在
-/// `raw_clips` 非空时存在上游平移坐标系错位。本协调器根据 `(item_clip, local_clip)` 组合临时清空
-/// `raw_clips`、用 `push_clip_layer` 将后置裁剪烘焙到隔离图层后再压入滤镜层，结束时精确还原裁剪栈。
-pub(super) fn with_clipped_filter_layer(
-    target: &mut vello_gpu::Scene,
-    clips: &ActiveClips,
-    inner_clip: Option<(&BezPath, Fill)>,
-    filter: Filter,
-    draw_fn: impl FnOnce(&mut vello_gpu::Scene),
-) {
-    // 1. 临时弹出 `self_clip`，使 `raw_clips` 至多只剩 `item_clip`。
-    debug_assert!(
-        inner_clip.is_none() || clips.self_clip.is_none(),
-        "inner_clip must not silently override an active self_overflow_clip"
-    );
-    if clips.self_clip.is_some() {
-        target.pop_clip();
-    }
-
-    let local_clip: Option<(Cow<'_, BezPath>, Fill)> = if let Some((path, rule)) = inner_clip {
-        Some((Cow::Borrowed(path), rule))
-    } else {
-        clips
-            .self_clip
-            .as_ref()
-            .map(|sc| (Cow::Owned(sc.to_path()), Fill::NonZero))
-    };
-
-    match (clips.item_clip, local_clip) {
-        (None, None) => {
-            target.push_filter_layer(filter);
-            draw_fn(target);
-            target.pop_layer();
-        }
-        (None, Some((path, rule))) => {
-            // `raw_clips` 为空：单层 `push_layer(Some(path), ..., Some(filter))` 零错位且零额外包裹层。
-            target.set_fill_rule(rule);
-            target.push_layer(Some(path.as_ref()), None, None, None, Some(filter));
-            target.set_fill_rule(Fill::NonZero);
-            draw_fn(target);
-            target.pop_layer();
-        }
-        (Some(ic), None) => {
-            target.pop_clip();
-            target.reset_transform();
-            target.set_fill_rule(Fill::NonZero);
-            target.push_clip_layer(&ic.to_path(0.1));
-            target.set_transform(clips.item_transform);
-            target.push_filter_layer(filter);
-            draw_fn(target);
-            target.pop_layer();
-            target.pop_layer();
-            target.reset_transform();
-            target.push_clip_rect(&ic);
-            target.set_transform(clips.item_transform);
-        }
-        (Some(ic), Some((path, rule))) => {
-            // `push_clip_layer` 不调用 `push_root_viewport`，在 `item_transform` 下将 `path ∩ ic`
-            // 烘焙到 `L0.props.clip_path`；随后弹出 `ic` 使 `L1` 滤镜层输入完全无裁剪。
-            target.set_fill_rule(rule);
-            target.push_clip_layer(path.as_ref());
-            target.set_fill_rule(Fill::NonZero);
-            target.pop_clip();
-            target.push_filter_layer(filter);
-            draw_fn(target);
-            target.pop_layer();
-            target.pop_layer();
-            target.reset_transform();
-            target.push_clip_rect(&ic);
-            target.set_transform(clips.item_transform);
-        }
-    }
-
-    // 2. 精确还原 `self_clip`。
-    if let Some(sc) = &clips.self_clip {
-        sc.push_to(target);
-    }
-}
-
 pub(crate) fn encode(
     frame: &PaintFrame,
     scale: f32,
@@ -273,126 +157,230 @@ pub(crate) fn encode(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
 ) -> Result<u64, RenderError> {
-    // 目标尺寸已经是物理像素；`physical_rect` 才把逻辑坐标乘以 scale。
+    let dl = &frame.display_list;
+    if dl.effect_spans.is_empty() {
+        return Ok(0);
+    }
     let scene_w = u32::from(target.width());
     let scene_h = u32::from(target.height());
-    let viewport_clip = KurboRect::new(0.0, 0.0, f64::from(scene_w), f64::from(scene_h));
     let mut glyph_fallbacks = 0;
     let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
-    for item in &frame.items {
-        let item_opacity = item.element.resolved.opacity().clamp(0.0, 1.0);
-        if item_opacity <= 0.0 {
-            continue;
-        }
-        let has_opacity_layer = item_opacity < 1.0;
-        if has_opacity_layer {
-            target.push_opacity_layer(item_opacity);
-        }
-        // 裁剪在场景坐标中保持稳定；绘制变换只作用于内容本身。
-        let clip = physical_rect(item.clip, scale);
-        let clipped = clip != viewport_clip;
-        if clipped {
-            target.push_clip_rect(&clip);
-        }
-        let item_transform = item_physical_transform(item, scale);
-        set_item_transform(target, item, scale);
-        let blur_ctx = FilterBlurCtx::from_item(item, scale, scene_w, scene_h, max_filter_dims);
-        let active_clips = ActiveClips {
-            item_clip: clipped.then_some(clip),
-            self_clip: None,
-            item_transform,
-        };
-        paint_item(
-            target,
-            item,
-            palette,
-            resources,
-            &mut glyph_fallbacks,
-            glyph_scale(item, scale),
-            blur_ctx,
-            active_clips,
-            &mut tile_budget,
-        )?;
-        target.reset_transform();
-        if clipped {
-            target.pop_clip();
-        }
-        if has_opacity_layer {
-            target.pop_layer();
+    let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
+    for (idx, span) in dl.effect_spans.iter().enumerate() {
+        if let Some(parent) = span.parent_span {
+            child_spans[parent as usize].push(idx as u32);
         }
     }
-    if frame.caret_visible {
-        for item in &frame.items {
-            let Some(caret) = item.element.caret else {
-                continue;
-            };
-            let el_opacity = item.element.resolved.opacity().clamp(0.0, 1.0);
-            if el_opacity <= 0.0 {
-                continue;
-            }
-            let clip = physical_rect(item.clip, scale);
-            let clipped = clip != viewport_clip;
-            if clipped {
-                target.push_clip_rect(&clip);
-            }
-            set_item_transform(target, item, scale);
-            let el = &item.element;
-            let el_rect = logical_rect(el.rect);
-            let el_style = el.resolved;
-            let el_visuals = el.paint_visuals.as_deref();
-            let el_corners = CornerRadii::resolve(el_style, el_visuals, el_rect);
-            let el_border_widths = border::effective_border_widths(el.visual, el_style, el_visuals);
-            let self_clipped =
-                push_self_overflow_clip(target, el_rect, el_border_widths, el_corners, el_style);
-            // `caret-color: auto` 在元素显式/继承前景色时跟随 `currentColor`（即使处于占位符态也不退化为 `text_muted`），
-            // 未声明前景色时沿用主题 `palette.caret`。
-            let caret_current = el_style
-                .text_color()
-                .map(resolve_color)
-                .unwrap_or(palette.caret);
-            let caret_rgba = el_visuals.map_or(caret_current, |v| {
-                v.caret_color
-                    .resolve_with_current(caret_current, || caret_current, resolve_color)
-            });
-            let mut c = color(caret_rgba);
-            c.components[3] *= el_opacity;
-            target.set_paint(c);
-            target.fill_rect(&logical_rect(caret));
-            if self_clipped.is_some() {
-                target.pop_clip();
-            }
-            target.reset_transform();
-            if clipped {
-                target.pop_clip();
-            }
-        }
-    }
-    for bar in &frame.scrollbars {
-        target.push_clip_rect(&physical_rect(bar.clip(), scale));
-        paint_scrollbar(target, *bar, scale, palette);
-        target.pop_clip();
-    }
+    let mut clip_stack = ActiveClipStack::new();
+    encode_span(
+        0,
+        frame,
+        &child_spans,
+        scale,
+        palette,
+        scene_w,
+        scene_h,
+        max_filter_dims,
+        &mut clip_stack,
+        target,
+        resources,
+        &mut glyph_fallbacks,
+        &mut tile_budget,
+    )?;
+    clip_stack.clear(target);
+    target.reset_transform();
+    target.set_fill_rule(Fill::NonZero);
     Ok(glyph_fallbacks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_span(
+    span_idx: u32,
+    frame: &PaintFrame,
+    child_spans: &[Vec<u32>],
+    scale: f32,
+    palette: RenderPalette,
+    scene_w: u32,
+    scene_h: u32,
+    max_filter_dims: (u32, u32),
+    clip_stack: &mut ActiveClipStack,
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    glyph_fallbacks: &mut u64,
+    tile_budget: &mut usize,
+) -> Result<(), RenderError> {
+    let dl = &frame.display_list;
+    let span = dl.effect_spans[span_idx as usize];
+    let eff = frame.property_trees.effects.get(span.effect_id);
+    if eff.is_invisible() || span.item_start >= span.item_end {
+        return Ok(());
+    }
+    let pushed_layer = eff.needs_gpu_layer();
+    let baked_clip = eff.clip_path_baked_by_layer();
+    if pushed_layer {
+        // 进入隔离图层前清空全部 `raw_clips`，防止祖先 `overflow` 误裁组内 `position: fixed` 后代。
+        clip_stack.clear(target);
+        if let Some(cp) = &eff.clip_path {
+            let world = frame
+                .property_trees
+                .transforms
+                .world_with_offset(eff.transform_id, eff.local_offset);
+            let phys = Affine::scale(f64::from(scale)) * world.to_kurbo();
+            target.set_transform(phys);
+            target.set_fill_rule(cp.fill_rule);
+            let alpha = (eff.opacity < 1.0).then_some(eff.opacity);
+            target.push_layer(Some(&cp.path), None, alpha, None, None);
+            target.reset_transform();
+            target.set_fill_rule(Fill::NonZero);
+        } else {
+            target.push_opacity_layer(eff.opacity);
+        }
+        if baked_clip {
+            clip_stack.push_baked_effect(span.effect_id);
+        }
+    }
+
+    let mut cursor = span.item_start;
+    for &child_idx in &child_spans[span_idx as usize] {
+        let child = dl.effect_spans[child_idx as usize];
+        while cursor < child.item_start {
+            encode_item(
+                &dl.items[cursor as usize],
+                frame,
+                scale,
+                palette,
+                scene_w,
+                scene_h,
+                max_filter_dims,
+                clip_stack,
+                target,
+                resources,
+                glyph_fallbacks,
+                tile_budget,
+            )?;
+            cursor += 1;
+        }
+        encode_span(
+            child_idx,
+            frame,
+            child_spans,
+            scale,
+            palette,
+            scene_w,
+            scene_h,
+            max_filter_dims,
+            clip_stack,
+            target,
+            resources,
+            glyph_fallbacks,
+            tile_budget,
+        )?;
+        cursor = child.item_end;
+    }
+    while cursor < span.item_end {
+        encode_item(
+            &dl.items[cursor as usize],
+            frame,
+            scale,
+            palette,
+            scene_w,
+            scene_h,
+            max_filter_dims,
+            clip_stack,
+            target,
+            resources,
+            glyph_fallbacks,
+            tile_budget,
+        )?;
+        cursor += 1;
+    }
+
+    if pushed_layer {
+        clip_stack.clear(target);
+        target.pop_layer();
+        if baked_clip {
+            clip_stack.pop_baked_effect(span.effect_id);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_item(
+    item: &DisplayItem,
+    frame: &PaintFrame,
+    scale: f32,
+    palette: RenderPalette,
+    scene_w: u32,
+    scene_h: u32,
+    max_filter_dims: (u32, u32),
+    clip_stack: &mut ActiveClipStack,
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    glyph_fallbacks: &mut u64,
+    tile_budget: &mut usize,
+) -> Result<(), RenderError> {
+    let pt = &frame.property_trees;
+    let clip_node = pt.clips.get(item.clip_id);
+    if clip_node.is_empty {
+        return Ok(());
+    }
+    clip_stack.sync_to(target, &pt.clips, &pt.transforms, scale, item.clip_id);
+    let world = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset);
+    let item_transform = world_physical_transform(world, scale);
+    if item_transform == Affine::IDENTITY {
+        target.reset_transform();
+    } else {
+        target.set_transform(item_transform);
+    }
+    match &item.payload {
+        DisplayPayload::Element { element, part } => {
+            let blur_ctx =
+                FilterBlurCtx::from_world(world, scale, scene_w, scene_h, max_filter_dims);
+            let visible_local_clip =
+                local_visible_clip_from_components(world.components(), clip_node.world_aabb);
+            paint_item(
+                target,
+                element,
+                *part,
+                frame.caret_visible,
+                palette,
+                resources,
+                glyph_fallbacks,
+                glyph_scale(world, scale),
+                blur_ctx,
+                clip_stack,
+                item_transform,
+                visible_local_clip,
+                tile_budget,
+            )?;
+        }
+        DisplayPayload::Scrollbar(bar) => {
+            paint_scrollbar_local(target, *bar, palette);
+        }
+    }
+    target.reset_transform();
+    Ok(())
 }
 
 /// glifo 会把无斜切的等比正缩放吸收进字号；彩色字形的能力判断使用同一
 /// 个有效字号，图集上限与位图选择才不会在 DPI 缩放下错位。
-fn glyph_scale(item: &PaintItem, window_scale: f32) -> f32 {
-    let [a, b, c, d, _, _] = item.transform.components();
+fn glyph_scale(world: PaintMatrix, window_scale: f32) -> f32 {
+    let [a, b, c, d, _, _] = world.components();
     let uniform =
         a > 0.0 && (a - d).abs() < f32::EPSILON && b.abs() < f32::EPSILON && c.abs() < f32::EPSILON;
     if uniform { a * window_scale } else { 1.0 }
 }
 
-/// 若元素自身声明了非 `visible` 的 `overflow-x` / `overflow-y`，将其内容裁剪至内边距盒（供文本、
-/// `background-clip: text`、装饰线与独立 caret 通道共享同一份裁剪几何），并返回已压入的裁剪描述。
-pub(super) fn push_self_overflow_clip(
-    target: &mut vello_gpu::Scene,
+/// 计算元素自身非 `visible` 的 `overflow-x`/`overflow-y` 内边距盒裁剪几何。
+fn self_overflow_clip_kind(
     rect: KurboRect,
     border_widths: [f32; 4],
     corners: CornerRadii,
     style: ResolvedStyle,
-) -> Option<SelfOverflowClip> {
+) -> Option<RawClipKind> {
     let clip_x = style.effective_overflow_x().clips();
     let clip_y = style.effective_overflow_y().clips();
     if !clip_x && !clip_y {
@@ -405,7 +393,7 @@ pub(super) fn push_self_overflow_clip(
         f64::from(border_widths[2]),
         f64::from(border_widths[3]),
     );
-    let clip = if clip_x && clip_y {
+    Some(if clip_x && clip_y {
         let pad_corners = corners
             .inset(
                 f64::from(border_widths[0]),
@@ -415,101 +403,148 @@ pub(super) fn push_self_overflow_clip(
             )
             .clamp_overlap(pad_box.width(), pad_box.height());
         if pad_corners.is_zero() {
-            SelfOverflowClip::Rect(pad_box)
+            RawClipKind::Rect(pad_box)
         } else {
-            SelfOverflowClip::Path(shape::build_rounded_rect_path(pad_box, pad_corners))
+            RawClipKind::Path(shape::build_rounded_rect_path(pad_box, pad_corners))
         }
     } else if clip_x {
-        SelfOverflowClip::Rect(KurboRect::new(
+        RawClipKind::Rect(KurboRect::new(
             pad_box.x0,
             pad_box.y0 - 1e6,
             pad_box.x1,
             pad_box.y1 + 1e6,
         ))
     } else {
-        SelfOverflowClip::Rect(KurboRect::new(
+        RawClipKind::Rect(KurboRect::new(
             pad_box.x0 - 1e6,
             pad_box.y0,
             pad_box.x1 + 1e6,
             pad_box.y1,
         ))
-    };
-    clip.push_to(target);
-    Some(clip)
+    })
+}
+
+/// 供 `gradient.rs`（`background-clip: text`）直接压入元素自身内边距盒裁剪。
+pub(super) fn push_self_overflow_clip(
+    target: &mut vello_gpu::Scene,
+    rect: KurboRect,
+    border_widths: [f32; 4],
+    corners: CornerRadii,
+    style: ResolvedStyle,
+) -> Option<RawClipKind> {
+    let kind = self_overflow_clip_kind(rect, border_widths, corners, style)?;
+    match &kind {
+        RawClipKind::Rect(r) => target.push_clip_rect(r),
+        RawClipKind::Path(p) => target.push_clip_path(p),
+    }
+    Some(kind)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_item(
     target: &mut vello_gpu::Scene,
-    item: &PaintItem,
+    element: &PaintElement,
+    part: ElementPart,
+    caret_visible: bool,
     palette: RenderPalette,
     resources: &mut vello_gpu::Resources,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
     blur_ctx: FilterBlurCtx,
-    mut clips: ActiveClips,
+    clip_stack: &mut ActiveClipStack,
+    item_transform: Affine,
+    visible_local_clip: Option<KurboRect>,
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
-    let element = &item.element;
     let rect = logical_rect(element.rect);
     let style = element.resolved;
     let visuals = element.paint_visuals.as_deref();
     let corners = CornerRadii::resolve(style, visuals, rect);
     let border_widths = border::effective_border_widths(element.visual, style, visuals);
+    let paint_scale = PaintScale::from_affine(item_transform);
 
-    // 1. 外阴影（位于背景之下，边框盒内挖空）
-    shadow::paint_outer_shadows(target, rect, corners, style, visuals, blur_ctx, &clips);
+    let draw_backdrop = matches!(part, ElementPart::Full | ElementPart::BackdropOnly);
+    let draw_foreground = matches!(part, ElementPart::Full | ElementPart::ForegroundOnly);
 
-    // 2. 背景底色与多图层渐变（单相按 CSS 声明逆序绘制全部盒裁剪与 `background-clip: text` 图层，
-    //    `text` 图层经 `vello_gpu` 隔离 `SrcIn` 字形蒙版合成，保持严格层序与 O(glyphs) 单次字形提交）。
-    let bg_color = resolve_background_color(element, style, palette);
-    let visible_local_clip = local_visible_clip(item);
-    let paint_scale = PaintScale::from_affine(clips.item_transform);
-    let text_mask_bounds = logical_rect(element.bounds);
-    gradient::paint_background_layers(
-        target,
-        rect,
-        border_widths,
-        element.padding,
-        corners,
-        bg_color,
-        style,
-        visuals,
-        visible_local_clip,
-        paint_scale,
-        clips.item_transform,
-        !element.text.is_empty(),
-        text_mask_bounds,
-        tile_budget,
-        |mask_scene| {
-            mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
-            for run in &element.text {
-                glyphs_offset(
-                    mask_scene,
-                    resources,
-                    run,
-                    0.0,
-                    0.0,
-                    glyph_fallbacks,
-                    glyph_scale,
-                );
-            }
-        },
-    );
+    if draw_backdrop {
+        // 1. 外阴影（位于背景之下，边框盒内挖空）
+        shadow::paint_outer_shadows(
+            target,
+            rect,
+            corners,
+            style,
+            visuals,
+            blur_ctx,
+            clip_stack,
+            item_transform,
+        );
 
-    // 3. `inset` 内阴影（位于背景之上、边框之下，裁剪至 padding box）
-    shadow::paint_inset_shadows(
-        target,
-        rect,
-        border_widths,
-        corners,
-        style,
-        visuals,
-        blur_ctx,
-        &clips,
-    );
+        // 2. 背景底色与多图层渐变
+        let bg_color = resolve_background_color(element, style, palette);
+        let text_mask_bounds = logical_rect(element.bounds);
+        gradient::paint_background_layers(
+            target,
+            rect,
+            border_widths,
+            element.padding,
+            corners,
+            bg_color,
+            style,
+            visuals,
+            visible_local_clip,
+            paint_scale,
+            item_transform,
+            !element.text.is_empty(),
+            text_mask_bounds,
+            tile_budget,
+            |mask_scene| {
+                mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
+                for run in &element.text {
+                    glyphs_offset(
+                        mask_scene,
+                        resources,
+                        run,
+                        0.0,
+                        0.0,
+                        glyph_fallbacks,
+                        glyph_scale,
+                    );
+                }
+            },
+        );
 
-    // 4. Checkbox 勾选块（遵循显式 `accent-color` 或主题 `palette.accent`）
+        // 3. `inset` 内阴影（位于背景之上、边框之下，裁剪至 padding box）
+        shadow::paint_inset_shadows(
+            target,
+            rect,
+            border_widths,
+            corners,
+            style,
+            visuals,
+            blur_ctx,
+            clip_stack,
+            item_transform,
+        );
+
+        // 4. CSS 标准内缩边框
+        border::paint_border(
+            target,
+            rect,
+            element.visual,
+            corners,
+            style,
+            visuals,
+            visible_local_clip,
+            paint_scale,
+            palette,
+        );
+    }
+
+    if !draw_foreground {
+        return Ok(());
+    }
+
+    // 5. Checkbox 勾选块（遵循显式 `accent-color` 或主题 `palette.accent`）
     if let Visual::Checkbox { checked: true } = element.visual {
         let accent = visuals.map_or(palette.accent, |v| {
             v.accent_color.resolve_with_current(
@@ -531,29 +566,6 @@ fn paint_item(
         );
     }
 
-    // 5. CSS 标准内缩边框与外轮廓
-    border::paint_border(
-        target,
-        rect,
-        element.visual,
-        corners,
-        style,
-        visuals,
-        visible_local_clip,
-        paint_scale,
-        palette,
-    );
-    border::paint_outline(
-        target,
-        rect,
-        corners,
-        style,
-        visuals,
-        visible_local_clip,
-        paint_scale,
-        palette,
-    );
-
     // 6. 图标与图像叶节点
     if let Some(icon) = &element.icon {
         paint_icon(target, icon, element, style, visuals, palette);
@@ -562,9 +574,7 @@ fn paint_item(
         paint_image(target, image, style, visuals, palette);
     }
 
-    // 7. 文本背景选区、下划线/上划线/删除线、preedit 与助记符装饰；若元素自身声明 `overflow` 裁剪
-    //    （如 `::before`/`::after` 或 `<text>` 的 `overflow: hidden`），在此将内容裁剪至内边距盒，
-    //    而不裁切元素自身的外阴影、边框与外轮廓。
+    // 7. 文本背景选区、装饰线、阴影、字形与内联 caret（在元素自身内边距盒裁剪下绘制）。
     let placeholder_override = element
         .is_placeholder_text
         .then(|| visuals.and_then(|v| v.placeholder_visual.as_ref()))
@@ -577,14 +587,19 @@ fn paint_item(
     let placeholder_bg = placeholder_override
         .and_then(|ph| ph.background_color.as_ref())
         .map(|bg| bg.resolve_with_current(text_rgba, || text_rgba, resolve_color));
-    clips.self_clip = if !element.decorations.is_empty()
+    let active_caret = caret_visible.then_some(element.caret).flatten();
+    let pushed_self_clip = if (!element.decorations.is_empty()
         || !element.propagated_decorations.is_empty()
         || !element.text.is_empty()
         || placeholder_bg.is_some()
+        || active_caret.is_some())
+        && let Some(kind) = self_overflow_clip_kind(rect, border_widths, corners, style)
     {
-        push_self_overflow_clip(target, rect, border_widths, corners, style)
+        clip_stack.push_ephemeral(target, item_transform, kind, Fill::NonZero);
+        target.set_transform(item_transform);
+        true
     } else {
-        None
+        false
     };
     let resolve_primary_dec_color = |cur_text: [u8; 4]| -> [u8; 4] {
         visuals.map_or(cur_text, |v| {
@@ -712,7 +727,8 @@ fn paint_item(
                 base_shadow_mask,
                 visible_local_clip,
                 blur_ctx,
-                &clips,
+                clip_stack,
+                item_transform,
                 glyph_fallbacks,
                 glyph_scale,
             );
@@ -728,7 +744,8 @@ fn paint_item(
                     TextShadowMask::Include(&selection_rects),
                     visible_local_clip,
                     blur_ctx,
-                    &clips,
+                    clip_stack,
+                    item_transform,
                     glyph_fallbacks,
                     glyph_scale,
                 );
@@ -786,15 +803,35 @@ fn paint_item(
             target.pop_layer();
         }
     }
-    if clips.self_clip.is_some() {
-        target.pop_clip();
+    // 内联 caret：位于自身 `overflow` 裁剪与所属 `EffectNode` 组内，随变换与层叠顺序自然参与合成。
+    if let Some(caret) = active_caret {
+        let caret_current = style
+            .text_color()
+            .map(resolve_color)
+            .unwrap_or(palette.caret);
+        let caret_rgba = visuals.map_or(caret_current, |v| {
+            v.caret_color
+                .resolve_with_current(caret_current, || caret_current, resolve_color)
+        });
+        target.set_paint(color(caret_rgba));
+        target.fill_rect(&logical_rect(caret));
     }
-    Ok(())
-}
+    if pushed_self_clip {
+        clip_stack.pop_ephemeral(target);
+    }
 
-/// 将场景坐标下的 `item.clip` 在可逆仿射变换下反映射为局部包围盒，供平铺背景裁剪使用。
-fn local_visible_clip(item: &PaintItem) -> Option<KurboRect> {
-    local_visible_clip_from_components(item.transform.components(), item.clip)
+    // 8. 外轮廓（CSS 2.2 Appendix E 末步，不受自身内边距盒 `overflow` 裁剪）。
+    border::paint_outline(
+        target,
+        rect,
+        corners,
+        style,
+        visuals,
+        visible_local_clip,
+        paint_scale,
+        palette,
+    );
+    Ok(())
 }
 
 fn local_visible_clip_from_components(
@@ -841,12 +878,12 @@ fn local_visible_clip_from_components(
     }
 }
 
-/// 计算条目内容坐标到物理像素的完整仿射变换。
-fn item_physical_transform(item: &PaintItem, scale: f32) -> Affine {
-    if item.transform.is_identity() && (scale - 1.0).abs() < f32::EPSILON {
+/// 计算条目本地坐标到物理像素的完整仿射变换。
+fn world_physical_transform(world: PaintMatrix, scale: f32) -> Affine {
+    if world.is_identity() && (scale - 1.0).abs() < f32::EPSILON {
         return Affine::IDENTITY;
     }
-    let [a, b, c, d, tx, ty] = item.transform.components();
+    let [a, b, c, d, tx, ty] = world.components();
     Affine::new([
         f64::from(a) * f64::from(scale),
         f64::from(b) * f64::from(scale),
@@ -857,29 +894,14 @@ fn item_physical_transform(item: &PaintItem, scale: f32) -> Affine {
     ])
 }
 
-/// 把条目的内容坐标变换编码成 vello 变换（逻辑坐标乘窗口 scale）。
-fn set_item_transform(target: &mut vello_gpu::Scene, item: &PaintItem, scale: f32) {
-    let affine = item_physical_transform(item, scale);
-    if affine == Affine::IDENTITY {
-        target.reset_transform();
-    } else {
-        target.set_transform(affine);
-    }
-}
-
-/// 滚动条覆盖层画在内容与 caret 之上，轨道与 thumb 消费场景推导出的同一份几何。
-fn paint_scrollbar(
-    target: &mut vello_gpu::Scene,
-    bar: Scrollbar,
-    scale: f32,
-    palette: RenderPalette,
-) {
-    let track = physical_rect(bar.track(), scale);
+/// 内联覆盖式滚动条（坐标位于所属容器本地边框盒或视口，已挂入容器变换、裁剪与效果组）。
+fn paint_scrollbar_local(target: &mut vello_gpu::Scene, bar: Scrollbar, palette: RenderPalette) {
+    let track = logical_rect(bar.track());
     target.set_paint(color(palette.scrollbar_track));
-    target.fill_path(&rounded_path(track, RADIUS * scale));
-    let thumb = physical_rect(bar.thumb(), scale);
+    target.fill_path(&rounded_path(track, RADIUS));
+    let thumb = logical_rect(bar.thumb());
     target.set_paint(color(palette.scrollbar_thumb));
-    target.fill_path(&rounded_path(thumb, RADIUS * scale));
+    target.fill_path(&rounded_path(thumb, RADIUS));
 }
 
 /// 文本、文本装饰线与图标共用的绘制颜色：显式文本色优先，否则按 intrinsic
@@ -1202,16 +1224,6 @@ fn rounded_path(rect: KurboRect, radius: f32) -> BezPath {
 pub(super) fn with_opacity(paint: [u8; 4], opacity: f32) -> [u8; 4] {
     let alpha = (f32::from(paint[3]) * opacity).clamp(0.0, 255.0).round() as u8;
     [paint[0], paint[1], paint[2], alpha]
-}
-
-fn physical_rect(rect: Rect, scale: f32) -> KurboRect {
-    let scale = f64::from(scale);
-    KurboRect::new(
-        f64::from(rect.x) * scale,
-        f64::from(rect.y) * scale,
-        f64::from(rect.right()) * scale,
-        f64::from(rect.bottom()) * scale,
-    )
 }
 
 pub(super) fn logical_rect(rect: Rect) -> KurboRect {

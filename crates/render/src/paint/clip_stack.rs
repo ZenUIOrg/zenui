@@ -10,8 +10,6 @@
 //!    （及可选局部附加裁剪 `extra_clip`，如外阴影 `EvenOdd` 挖空路径）烘焙进**单个**非滤镜 `Regular`
 //!    `push_clip_layer`，清空 `raw_clips` 后再压入滤镜层；退出滤镜层后依次弹出并原样恢复 `raw_clips`。
 
-#![allow(dead_code)]
-
 use vello_gpu::filter_effects::Filter;
 use vello_gpu::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
 use vello_gpu::peniko::Fill;
@@ -191,6 +189,7 @@ impl ActiveClipStack {
     pub(crate) fn with_filter_layer<E>(
         &self,
         target: &mut vello_gpu::Scene,
+        item_transform: Affine,
         filter: Filter,
         extra: Option<ExtraClip<'_>>,
         draw_inside_filter: impl FnOnce(&mut vello_gpu::Scene) -> Result<(), E>,
@@ -223,7 +222,9 @@ impl ActiveClipStack {
             }
         }
 
-        target.reset_transform();
+        // `vello_gpu` 在 `push_filter_layer` 时按当前 `effective_path_transform` 换算滤镜物理缩放，
+        // 因此必须在压入滤镜层之前设置 `item_transform`。
+        target.set_transform(item_transform);
         target.set_fill_rule(Fill::NonZero);
         target.push_filter_layer(filter);
         let result = draw_inside_filter(target);
@@ -232,11 +233,11 @@ impl ActiveClipStack {
         if has_clip_layer {
             target.pop_layer();
         }
-        // 原样恢复全部 `N` 层 `raw_clips`（外层先压，内层后压）。
+        // 原样恢复全部 `N` 层 `raw_clips`（外层先压，内层后压），再恢复 `item_transform`。
         for clip in &self.pushed {
             push_raw_clip(target, clip.transform, &clip.shape, clip.fill_rule);
         }
-        target.reset_transform();
+        target.set_transform(item_transform);
         target.set_fill_rule(Fill::NonZero);
         result
     }
@@ -320,10 +321,16 @@ mod tests {
                 vello_gpu::filter_effects::EdgeMode::None,
             ));
         stack
-            .with_filter_layer(&mut target, blur.clone(), None, |s| -> Result<(), ()> {
-                s.fill_rect(&KurboRect::new(30.0, 30.0, 80.0, 80.0));
-                Ok(())
-            })
+            .with_filter_layer(
+                &mut target,
+                Affine::IDENTITY,
+                blur.clone(),
+                None,
+                |s| -> Result<(), ()> {
+                    s.fill_rect(&KurboRect::new(30.0, 30.0, 80.0, 80.0));
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(stack.pushed.len(), 2);
 
@@ -331,6 +338,7 @@ mod tests {
         stack
             .with_filter_layer(
                 &mut target,
+                Affine::IDENTITY,
                 blur,
                 Some(ExtraClip {
                     transform: Affine::IDENTITY,

@@ -5,7 +5,7 @@
 //! `kurbo::BezPath`、环绕规则、本地包围盒与零面积判定，并向 `ClipTree` 命中测试提供
 //! 解析/精确环绕点内判定。
 
-#![allow(dead_code)]
+use std::sync::Arc;
 
 use vello_gpu::kurbo::{
     BezPath, Circle as KurboCircle, Ellipse as KurboEllipse, Point as KurboPoint,
@@ -19,6 +19,11 @@ use zenui_style::cascade::{
 
 use crate::layout::geometry::{Point, Rect};
 use crate::paint::{CornerRadii, build_rounded_rect_path};
+
+use super::intersect_rect;
+use super::paint_visuals::PaintVisuals;
+use super::property_tree::{ClipId, ClipShape, ClipTree, TransformId, TransformTree};
+use super::style::ResolvedStyle;
 
 /// 精确本地点内判定快路径（与 `path` 同源，避免常见几何形状在命中热路径上做路径求交）。
 #[derive(Clone, Debug, PartialEq)]
@@ -646,6 +651,185 @@ fn kurbo_arc_to_path(svg_arc: &SvgArc, path: &mut BezPath) -> bool {
         path.curve_to(p1, p2, p3);
     });
     true
+}
+
+/// 按元素本地边框盒、布局边厚与圆角解析 `clip-path`（未声明时返回 `None`）。
+pub(super) fn resolve_element_clip_path(
+    local_rect: Rect,
+    layout: &taffy::Layout,
+    resolved: ResolvedStyle,
+    paint_visuals: Option<&PaintVisuals>,
+) -> Option<Arc<ResolvedClipPath>> {
+    let cp_val = paint_visuals.and_then(|v| v.clip_path.as_deref())?;
+    let kr = KurboRect::new(
+        f64::from(local_rect.x),
+        f64::from(local_rect.y),
+        f64::from(local_rect.right()),
+        f64::from(local_rect.bottom()),
+    );
+    let border_radii = CornerRadii::resolve(resolved, paint_visuals, kr);
+    let border = [
+        layout.border.top,
+        layout.border.right,
+        layout.border.bottom,
+        layout.border.left,
+    ];
+    let padding = [
+        layout.padding.top,
+        layout.padding.right,
+        layout.padding.bottom,
+        layout.padding.left,
+    ];
+    let margin = [
+        layout.margin.top,
+        layout.margin.right,
+        layout.margin.bottom,
+        layout.margin.left,
+    ];
+    Some(Arc::new(resolve_clip_path(
+        cp_val,
+        local_rect,
+        border,
+        padding,
+        margin,
+        border_radii,
+    )))
+}
+
+/// 按元素本地边框盒与 `overflow-x`/`overflow-y` 构造供 `ClipTree` 使用的裁剪形状。
+///
+/// 双轴均裁剪且内边距盒存在圆角时生成 [`ClipShape::RoundedRect`]（内缩边框厚并做叠角缩减）；
+/// 单轴裁剪沿非裁剪轴展开 `±1e6`（后续在 `ClipTree` 内与祖先视口 AABB 求交，不膨胀包围盒）。
+pub(super) fn overflow_clip_shape(
+    local_rect: Rect,
+    layout: &taffy::Layout,
+    resolved: ResolvedStyle,
+    paint_visuals: Option<&PaintVisuals>,
+) -> Option<ClipShape> {
+    let clip_x = resolved.effective_overflow_x().clips();
+    let clip_y = resolved.effective_overflow_y().clips();
+    if !clip_x && !clip_y {
+        return None;
+    }
+    let b_top = layout.border.top;
+    let b_right = layout.border.right;
+    let b_bottom = layout.border.bottom;
+    let b_left = layout.border.left;
+    let pad_box = Rect::new(
+        local_rect.x + b_left,
+        local_rect.y + b_top,
+        (local_rect.width - b_left - b_right).max(0.0),
+        (local_rect.height - b_top - b_bottom).max(0.0),
+    );
+    if clip_x && clip_y {
+        let kr = KurboRect::new(
+            f64::from(local_rect.x),
+            f64::from(local_rect.y),
+            f64::from(local_rect.right()),
+            f64::from(local_rect.bottom()),
+        );
+        let corners = CornerRadii::resolve(resolved, paint_visuals, kr);
+        let pad_corners = corners
+            .inset(
+                f64::from(b_top),
+                f64::from(b_right),
+                f64::from(b_bottom),
+                f64::from(b_left),
+            )
+            .clamp_overlap(f64::from(pad_box.width), f64::from(pad_box.height));
+        if pad_corners.is_zero() {
+            Some(ClipShape::Rect(pad_box))
+        } else {
+            Some(ClipShape::RoundedRect {
+                rect: pad_box,
+                radii: pad_corners,
+            })
+        }
+    } else if clip_x {
+        Some(ClipShape::Rect(Rect::new(
+            pad_box.x,
+            pad_box.y - 1e6,
+            pad_box.width,
+            pad_box.height + 2e6,
+        )))
+    } else {
+        Some(ClipShape::Rect(Rect::new(
+            pad_box.x - 1e6,
+            pad_box.y,
+            pad_box.width + 2e6,
+            pad_box.height,
+        )))
+    }
+}
+
+fn clip_chain_has_aa_edge(clips: &ClipTree, transforms: &TransformTree, mut id: ClipId) -> bool {
+    while id != ClipId::ROOT {
+        let node = clips.get(id);
+        match node.shape {
+            ClipShape::RoundedRect { .. } | ClipShape::ClipPath(_) => return true,
+            ClipShape::Rect(_) => {
+                if !transforms
+                    .get(node.transform_id)
+                    .world
+                    .is_pure_translation()
+                {
+                    return true;
+                }
+            }
+        }
+        match node.parent {
+            Some(p) => id = p,
+            None => break,
+        }
+    }
+    false
+}
+
+/// 将元素本地保守墨迹范围映射到世界空间，并叠加非轴对齐/曲面裁剪抗锯齿余量与裁剪 AABB 交集。
+pub(super) fn compute_world_paint_bounds(
+    transforms: &TransformTree,
+    clips: &ClipTree,
+    tid: TransformId,
+    local_offset: Point,
+    clip_id: ClipId,
+    local_bounds: Rect,
+) -> Rect {
+    let world_mat = transforms.world_with_offset(tid, local_offset);
+    let mapped = world_mat.map_rect(local_bounds);
+    let aa = world_mat.world_aa_margin();
+    let inflated = if aa > 0.0 && mapped.width > 0.0 && mapped.height > 0.0 {
+        Rect::new(
+            mapped.x - aa,
+            mapped.y - aa,
+            mapped.width + 2.0 * aa,
+            mapped.height + 2.0 * aa,
+        )
+    } else {
+        mapped
+    };
+    let clip_node = clips.get(clip_id);
+    if clip_node.is_empty {
+        return Rect::new(0.0, 0.0, 0.0, 0.0);
+    }
+    let clip_aabb = clip_node.world_aabb;
+    let eff_clip = if clip_chain_has_aa_edge(clips, transforms, clip_id)
+        && clip_aabb.width > 0.0
+        && clip_aabb.height > 0.0
+    {
+        let vp = clips.get(ClipId::ROOT).world_aabb;
+        intersect_rect(
+            Rect::new(
+                clip_aabb.x - 1.0,
+                clip_aabb.y - 1.0,
+                clip_aabb.width + 2.0,
+                clip_aabb.height + 2.0,
+            ),
+            vp,
+        )
+    } else {
+        clip_aabb
+    };
+    intersect_rect(inflated, eff_clip)
 }
 
 #[cfg(test)]
