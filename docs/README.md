@@ -74,7 +74,7 @@
 - [基础表格](reference/表格组件.md)：`Table` 的行 Store、列宽与对齐、选择与键盘、窗口化行、吸顶表头、空/加载状态、UIA Table/Grid 与 RTL。
 - [数据网格组件](reference/数据网格组件.md)：`DataGrid` 的排序与比较器、列宽/列序调整、固定列与水平列窗口、二维导航、单元格编辑、UIA ItemStatus 与 UIA 行列计数。
 - [树组件](reference/树组件.md)：`Tree` 的前序可见行、展开/选择/勾选所有权、单选/多选与可勾选三态、延迟子节点、键盘与 typeahead、滚动显露、辅助功能映射与规模/拖拽边界。
-- [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、paint 过渡、overlay 进出场、阴影、绘制变换与 reduced motion。
+- [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、四域计算值过渡与 Oklab 插值、`@keyframes`、`@starting-style`、统一 Presence、阴影、滤镜混合、绘制变换与 reduced motion。
 - [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion`、`Collapsible`、`SegmentedControl`、`Toolbar`、`Pagination` 与 `Breadcrumb` 的属性、键盘与焦点、受控值收敛、UIA 与溢出/边界。
 - [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`Tooltip`/`HoverCard`/`ToastHost` 的触发器与 dismiss 矩阵、悬停延迟与锚定投影、受控打开、焦点、toast lane、runtime 计时、实时区域与已知边界。
 - [对话框组件](reference/对话框组件.md)：`Dialog`/`AlertDialog` 的窗口框架、打开与受控收敛、焦点与 dismiss 矩阵、UIA 映射与已知边界。
@@ -113,7 +113,7 @@
 
 ## 决策与设计
 
-- [ADR 索引](adr/README.md)：84 篇决策记录，含状态、日期与取代关系。
+- [ADR 索引](adr/README.md)：85 篇决策记录，含状态、日期与取代关系。
 - [设计索引](design/README.md)：目标模型、设计草案与历史设计。
 
 ## 验收
