@@ -851,16 +851,17 @@ fn current_rejects_out_of_range_grid_integers_and_custom_transition_targets_and_
         )
         .is_err()
     );
+    // S06 已放行全部自定义属性过渡目标（含已注册 `@property` 动画）。
     assert!(
         CompiledSheet::parse_css(
             ".t { transition-property: --fg; }",
             CapabilityMatrix::CURRENT
         )
-        .is_err()
+        .is_ok()
     );
     assert!(
         CompiledSheet::parse_css(".t { transition: --fg 150ms; }", CapabilityMatrix::CURRENT)
-            .is_err()
+            .is_ok()
     );
     for sel in [".p:default", ".p:user-valid", ".p:user-invalid", ".p:inert"] {
         let css = format!("{sel} {{ color: red; }}");
@@ -1054,13 +1055,12 @@ fn compiled_class_sheet_interner_isolates_distinct_sheets_and_lowered_tailwind_p
 #[test]
 fn current_rejects_standalone_svg_or_decoration_transition_targets_while_allowing_tailwind_colors()
 {
+    // S06 已放行独立 `fill`/`stroke`/`text-decoration-color` 过渡目标。
     for prop in ["fill", "stroke", "text-decoration-color"] {
         let css = format!(".t {{ transition-property: {prop}; }}");
-        let err = CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT)
-            .expect_err("standalone deferred target must fail in CURRENT");
         assert!(
-            err.to_string().contains("S06"),
-            "expected S06 deferred diagnostic for `{prop}`, got {err}"
+            CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).is_ok(),
+            "S06 must accept `{prop}` as a standalone transition-property target"
         );
     }
     let tw_colors = ".t { transition-property: color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to; }";
@@ -1225,13 +1225,14 @@ fn components_and_base_important_revert_layer_sets_reverted_utilities_or_above_e
 #[test]
 fn current_transition_property_gradient_custom_props_are_case_sensitive_and_supports_typed_inline_matches_lowering()
  {
+    // S06 已放行任意合法 CSS `<custom-ident>` 自定义属性过渡目标（保留大小写敏感语义）。
     assert!(
         CompiledSheet::parse_css(
             ".t { transition-property: color, --TW-GRADIENT-FROM; }",
             CapabilityMatrix::CURRENT,
         )
-        .is_err(),
-        "custom property names are case-sensitive in CSS so uppercase --TW-GRADIENT-FROM must be rejected"
+        .is_ok(),
+        "S06 accepts custom property names in transition-property"
     );
     assert!(
         CompiledSheet::parse_css(

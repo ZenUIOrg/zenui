@@ -22,18 +22,30 @@ use crate::order::AstNode;
 use crate::utility_capability::{check_extracted_at_rule_prelude, decode_single_property_ident};
 use crate::utility_capability_slots::has_unbalanced_or_top_level_semi;
 
-/// 待提交到 [`SheetBuilder::push_lowered_property`] 的提升 `@property` 记录。
+/// 待提交到 [`SheetBuilder`] 的提升 `@property` 或 `@keyframes` 记录。
 pub(crate) type HoistedProperty = (String, Vec<(String, String)>);
 
-/// 收集 `AstNode::AtRoot` 内的 `@property` 定义至暂存列表，待候选确认未被变体阶段拒绝后再写入样式表。
+/// 收集 `AstNode::AtRoot` 内的 `@property` 定义至暂存列表（测试辅助入口）。
+#[cfg(test)]
 pub(crate) fn collect_hoisted_at_root(
     node: &AstNode,
     out: &mut Vec<HoistedProperty>,
     depth: usize,
 ) -> Result<(), SheetParseError> {
+    let mut ignored_kf = Vec::new();
+    collect_hoisted_at_root_with_keyframes(node, out, &mut ignored_kf, depth)
+}
+
+/// 收集 `AstNode::AtRoot` 内的 `@property` 与 `@keyframes` 定义至暂存列表。
+pub(crate) fn collect_hoisted_at_root_with_keyframes(
+    node: &AstNode,
+    out_props: &mut Vec<HoistedProperty>,
+    out_keyframes: &mut Vec<OwnedLoweredKeyframes>,
+    depth: usize,
+) -> Result<(), SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
-            "hoisted `@property` AST exceeds maximum nesting depth ({MAX_LOWER_AST_DEPTH})"
+            "hoisted `@property`/`@keyframes` AST exceeds maximum nesting depth ({MAX_LOWER_AST_DEPTH})"
         )));
     }
     match node {
@@ -54,16 +66,120 @@ pub(crate) fn collect_hoisted_at_root(
                     descriptors.push((property.clone(), val.clone()));
                 }
             }
-            out.push((prop_name, descriptors));
+            out_props.push((prop_name, descriptors));
+        }
+        AstNode::AtRule {
+            name,
+            params,
+            nodes,
+        } if name.eq_ignore_ascii_case("@keyframes") => {
+            if let Some(kf) = parse_at_keyframes_ast_node(params, nodes) {
+                out_keyframes.push(kf);
+            }
         }
         AstNode::AtRoot { nodes } => {
             for child in nodes {
-                collect_hoisted_at_root(child, out, depth + 1)?;
+                collect_hoisted_at_root_with_keyframes(child, out_props, out_keyframes, depth + 1)?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn serialize_at_keyframes_ast(params: &str, nodes: &[AstNode]) -> Result<String, CapabilityError> {
+    let params_trimmed = trim_css_ascii_ws(params);
+    let target = format!("@keyframes {params_trimmed}");
+    let mut body = String::new();
+    for stop in nodes {
+        let AstNode::Rule {
+            selector,
+            nodes: decls,
+        } = stop
+        else {
+            return Err(CapabilityError::new(
+                target,
+                CapabilityStatus::Unsupported {
+                    reason: "`@keyframes` rule may only contain keyframe stop blocks",
+                    suggestion: "write `from`/`to` or percentage stops containing declarations",
+                },
+            ));
+        };
+        body.push_str(selector);
+        body.push_str(" { ");
+        for decl in decls {
+            let AstNode::Declaration {
+                property,
+                value: Some(val),
+                important,
+            } = decl
+            else {
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "`@keyframes` stop may only contain property declarations",
+                        suggestion: "place standard CSS declarations inside each keyframe stop",
+                    },
+                ));
+            };
+            if *important {
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "`!important` is ignored inside `@keyframes` declarations",
+                        suggestion: "omit `!important` inside `@keyframes`",
+                    },
+                ));
+            }
+            body.push_str(property);
+            body.push_str(": ");
+            body.push_str(val);
+            body.push_str("; ");
+        }
+        body.push_str("} ");
+    }
+    Ok(format!("@keyframes {params_trimmed} {{ {body}}}"))
+}
+
+fn parse_at_keyframes_ast_node(params: &str, nodes: &[AstNode]) -> Option<OwnedLoweredKeyframes> {
+    let css = serialize_at_keyframes_ast(params, nodes).ok()?;
+    let parsed = zenui_css::parser::parse_stylesheet(&css, SelectorProfile::FullCascade).ok()?;
+    for rule in parsed.rules {
+        if let zenui_css::parser::ParsedRule::Keyframes { rule: kf, .. } = rule {
+            let stops = kf
+                .stops
+                .into_iter()
+                .map(|s| OwnedLoweredKeyframeStop {
+                    offsets_bp: s
+                        .offsets
+                        .into_iter()
+                        .map(|p| (p * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32)
+                        .collect(),
+                    decls: s
+                        .declarations
+                        .into_iter()
+                        .map(|(p, raw, _)| (p, raw))
+                        .collect(),
+                })
+                .collect();
+            return Some(OwnedLoweredKeyframes {
+                name: kf.name,
+                stops,
+            });
+        }
+    }
+    None
+}
+
+/// 在 `CURRENT` 下校验单条 `@keyframes` AST 节点（单源委托 `matrix.check_stylesheet_css`）。
+pub(crate) fn check_at_keyframes_ast_node(
+    _name: &str,
+    params: &str,
+    nodes: &[AstNode],
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let css = serialize_at_keyframes_ast(params, nodes)?;
+    matrix.check_stylesheet_css(&css)
 }
 
 pub(crate) fn has_layer_at_rule(at_rules: &[(String, String)]) -> bool {
@@ -277,6 +393,30 @@ impl LowerSink {
             }
             Self::Check { checker } => {
                 checker.check_lowered_property(name, descriptors)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_keyframes(
+        &mut self,
+        kf: OwnedLoweredKeyframes,
+    ) -> Result<(), SheetParseError> {
+        if let Self::Build {
+            builder, recorded, ..
+        } = self
+        {
+            let stops: Vec<LoweredKeyframeStop<'_>> = kf
+                .stops
+                .iter()
+                .map(|s| LoweredKeyframeStop {
+                    offsets_bp: &s.offsets_bp,
+                    decls: &s.decls,
+                })
+                .collect();
+            builder.push_lowered_keyframes(&kf.name, &stops)?;
+            if let Some(rec) = recorded {
+                rec.keyframes.push(kf);
             }
         }
         Ok(())
@@ -653,6 +793,7 @@ pub(crate) fn convert_ast_nodes(
     nodes: &[AstNode],
     strip_injected_content: &mut bool,
     pending_props: &mut Vec<HoistedProperty>,
+    pending_keyframes: &mut Vec<OwnedLoweredKeyframes>,
     prune_inactive_supports: Option<CapabilityMatrix>,
     depth: usize,
     allow_bare_property: bool,
@@ -690,7 +831,12 @@ pub(crate) fn convert_ast_nodes(
             AstNode::Declaration { value: None, .. } => {}
             AstNode::AtRoot { nodes: root_nodes } => {
                 for rn in root_nodes {
-                    collect_hoisted_at_root(rn, pending_props, depth + 1)?;
+                    collect_hoisted_at_root_with_keyframes(
+                        rn,
+                        pending_props,
+                        pending_keyframes,
+                        depth + 1,
+                    )?;
                 }
             }
             AstNode::Rule {
@@ -701,6 +847,7 @@ pub(crate) fn convert_ast_nodes(
                     nested_nodes,
                     strip_injected_content,
                     pending_props,
+                    pending_keyframes,
                     prune_inactive_supports,
                     depth + 1,
                     false,
@@ -715,9 +862,15 @@ pub(crate) fn convert_ast_nodes(
                 params,
                 nodes: nested_nodes,
             } => {
-                if name.eq_ignore_ascii_case("@property") {
+                if name.eq_ignore_ascii_case("@property") || name.eq_ignore_ascii_case("@keyframes")
+                {
                     if allow_bare_property {
-                        collect_hoisted_at_root(node, pending_props, depth)?;
+                        collect_hoisted_at_root_with_keyframes(
+                            node,
+                            pending_props,
+                            pending_keyframes,
+                            depth,
+                        )?;
                     }
                     continue;
                 }
@@ -733,6 +886,7 @@ pub(crate) fn convert_ast_nodes(
                     nested_nodes,
                     strip_injected_content,
                     pending_props,
+                    pending_keyframes,
                     prune_inactive_supports,
                     depth + 1,
                     false,
@@ -858,8 +1012,8 @@ pub(crate) fn check_at_property_ast_node(
     matrix.check_stylesheet_css(&css)
 }
 
-/// 在 `CURRENT` 下严格校验 `AstNode::AtRoot` 子节点：仅允许提升 `@property` 规则与非空嵌套 `AtRoot`，
-/// 对 `@keyframes` 保留 `S06` 延后诊断，拒绝其余会在下沉阶段被丢弃的规则/声明/条件块。
+/// 在 `CURRENT` 下严格校验 `AstNode::AtRoot` 子节点：允许提升 `@property` / `@keyframes` 规则与非空嵌套 `AtRoot`，
+/// 拒绝其余会在下沉阶段被丢弃的规则/声明/条件块。
 pub(crate) fn check_at_root_nodes_capability(
     nodes: &[AstNode],
     matrix: CapabilityMatrix,
@@ -868,8 +1022,8 @@ pub(crate) fn check_at_root_nodes_capability(
         return Err(CapabilityError::new(
             "@root",
             CapabilityStatus::Unsupported {
-                reason: "`AstNode::AtRoot` must contain at least one `@property` rule under `CapabilityMatrix::CURRENT`",
-                suggestion: "remove empty `AstNode::AtRoot` containers or emit `@property` rules inside them",
+                reason: "`AstNode::AtRoot` must contain at least one `@property` or `@keyframes` rule under `CapabilityMatrix::CURRENT`",
+                suggestion: "remove empty `AstNode::AtRoot` containers or emit `@property`/`@keyframes` rules inside them",
             },
         ));
     }
@@ -882,17 +1036,12 @@ pub(crate) fn check_at_root_nodes_capability(
             } if name.eq_ignore_ascii_case("@property") => {
                 check_at_property_ast_node(name, params, nodes, matrix)?;
             }
-            AstNode::AtRule { name, .. } if name.eq_ignore_ascii_case("@keyframes") => {
-                return Err(CapabilityError::new(
-                    "@keyframes",
-                    CapabilityStatus::Deferred {
-                        step: "S06",
-                        reason: "`@keyframes` animations land in step S06",
-                        suggestion: Some(
-                            "use `animate-none`, `animate-spin`, or `animate-pulse` in S01",
-                        ),
-                    },
-                ));
+            AstNode::AtRule {
+                name,
+                params,
+                nodes,
+            } if name.eq_ignore_ascii_case("@keyframes") => {
+                check_at_keyframes_ast_node(name, params, nodes, matrix)?;
             }
             AstNode::AtRoot { nodes: inner } => {
                 check_at_root_nodes_capability(inner, matrix)?;
@@ -901,7 +1050,7 @@ pub(crate) fn check_at_root_nodes_capability(
                 return Err(CapabilityError::new(
                     "@root",
                     CapabilityStatus::Unsupported {
-                        reason: "`AstNode::AtRoot` only supports hoisted `@property` rules under `CapabilityMatrix::CURRENT`",
+                        reason: "`AstNode::AtRoot` only supports hoisted `@property` or `@keyframes` rules under `CapabilityMatrix::CURRENT`",
                         suggestion: "place style rules, declarations, and conditional at-rules outside `AstNode::AtRoot`",
                     },
                 ));

@@ -306,10 +306,12 @@ impl DesignSystem {
                 .unwrap_or(false);
             let mut strip_once = injected_content;
             let mut pending_props: Vec<HoistedProperty> = Vec::new();
+            let mut pending_keyframes = Vec::new();
             let base_nodes = convert_ast_nodes(
                 &emission.nodes,
                 &mut strip_once,
                 &mut pending_props,
+                &mut pending_keyframes,
                 None,
                 0,
                 emission.variants.is_empty(),
@@ -423,10 +425,12 @@ fn process_emission_into_sink(
 ) -> Result<(), LowerError> {
     let mut strip_once = input.injected_content;
     let mut pending_props: Vec<HoistedProperty> = Vec::new();
+    let mut pending_keyframes = Vec::new();
     let base_nodes = convert_ast_nodes(
         input.nodes,
         &mut strip_once,
         &mut pending_props,
+        &mut pending_keyframes,
         ctx.prune_inactive_supports,
         0,
         input.variants.is_empty(),
@@ -453,6 +457,9 @@ fn process_emission_into_sink(
     // 语义提交该候选依赖的 `@property` 定义（非法重复定义绝不擦除已注册项）。
     for (prop_name, descriptors) in pending_props {
         sink.push_property(&prop_name, &descriptors)?;
+    }
+    for kf in pending_keyframes {
+        sink.push_keyframes(kf)?;
     }
 
     for item in items {

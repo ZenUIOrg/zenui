@@ -850,11 +850,7 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         ("font: var(--f, 12px sans-serif)", Some("S08")),
         ("text-indent: var(--i, 10px)", Some("S08")),
         ("backdrop-filter: var(--fl, blur(4px))", Some("S09")),
-        (
-            "animation: var(--evil, spin 1s linear infinite)",
-            Some("S06"),
-        ),
-        ("animation: spin 1s linear infinite", Some("S06")),
+        ("scroll-margin-top: var(--sm, 8px)", Some("S06")),
         ("width: attr(data-w type(<length>), 20px)", None),
         ("width: attr(data-w px)", None),
     ] {
@@ -941,10 +937,9 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         }
     }
 
-    // 2. Sheet-level FULL_CASCADE constructs (layers, conditions, selectors, keyframes, @property) fail closed.
+    // 2. Sheet-level FULL_CASCADE constructs (layers, conditions, selectors, invalid @keyframes, @property) fail closed.
     for (css, expected_step) in [
         ("@layer a { view { color: red; } }", None),
-        ("@starting-style { view { opacity: 0.5; } }", Some("S06")),
         ("@media print { view { color: red; } }", None),
         (
             "@media (display-mode: browser) { view { color: red; } }",
@@ -962,8 +957,8 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         ("*|view:lang(en) { color: red; }", None),
         ("view:hover { container-type: inline-size; }", None),
         (
-            "@keyframes pulse { from { opacity: 0; } to { opacity: 1; } }",
-            Some("S06"),
+            "@keyframes bad_s09 { from { backdrop-filter: blur(4px); } to { backdrop-filter: none; } }",
+            Some("S09"),
         ),
         (
             "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: rotateX(45deg); }",
@@ -1421,17 +1416,18 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
     .expect("dead @supports @keyframes must be skipped in CURRENT resolve");
     assert_eq!(dead_kf_tr.computed_value("color"), "rgb(1, 2, 3)");
 
-    let dead_then_live_kf = CompiledSheet::parse_css(
+    // S06 已在 CURRENT 下放行合法 `@keyframes`，同时对 `@keyframes` 内嵌的未落地/不支持属性闭默认拦截。
+    let valid_live_kf = CompiledSheet::parse_css(
         r#"
-            @supports (display: inline-flex) { @keyframes dead { from { opacity: 0; } } }
+            @supports (display: inline-flex) { @keyframes dead { from { backdrop-filter: blur(4px); } } }
             @keyframes live { from { opacity: 0; } to { opacity: 1; } }
         "#,
         CapabilityMatrix::FULL_CASCADE,
     )
-    .expect("dead then live kf");
-    let live_err = Resolve::resolve_layers_with_trace(
+    .expect("dead then valid live kf");
+    Resolve::resolve_layers_with_trace(
         &StyleLayers {
-            utilities: &[&dead_then_live_kf],
+            utilities: &[&valid_live_kf],
             ..StyleLayers::EMPTY
         },
         &facts,
@@ -1439,13 +1435,33 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
         None,
         &cur_env,
     )
-    .expect_err("live @keyframes after dead @supports must still fail");
+    .expect("valid live @keyframes after dead @supports must pass CURRENT in S06");
+
+    let dead_then_deferred_kf = CompiledSheet::parse_css(
+        r#"
+            @supports (display: inline-flex) { @keyframes dead { from { backdrop-filter: blur(4px); } } }
+            @keyframes live_s09 { from { backdrop-filter: blur(4px); } to { backdrop-filter: none; } }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("dead then deferred kf");
+    let live_err = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&dead_then_deferred_kf],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&cur_env),
+        None,
+        &cur_env,
+    )
+    .expect_err("live @keyframes with S09 property after dead @supports must still fail");
     assert!(matches!(
         live_err,
         ResolveError::Capability(CapabilityError {
-            ref target,
-            status: CapabilityStatus::Deferred { step: "S06", .. },
-        }) if target == "@keyframes live"
+            status: CapabilityStatus::Deferred { step: "S09", .. },
+            ..
+        })
     ));
 
     for bad_kf_cond in [

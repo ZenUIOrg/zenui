@@ -15,10 +15,7 @@ pub(super) use super::capability_calc::{
     is_non_negative_length_value, is_number_or_percentage, is_time_unit, space_items,
     top_level_numbers_are_integers,
 };
-use super::capability_motion::{
-    check_s01_animation, check_s01_transition_duration, check_s01_transition_property,
-    check_s01_transition_shorthand, check_s01_transition_timing,
-};
+use super::capability_motion::check_s06_motion_property;
 use super::capability_paint::{
     check_s01_background, check_s01_border_color, check_s01_border_radius,
     check_s01_border_width_list, check_s01_box_shadow, check_s01_grid_placement,
@@ -139,20 +136,16 @@ fn check_length_list(
     Ok(())
 }
 
-/// 对全部 S01 `Supported` 标准属性执行闭默认（fail-closed）值级与简写分量准入检查。
+/// 对全部 `Supported` 标准属性执行闭默认（fail-closed）值级与简写分量准入检查。
 pub(super) fn check_property_value(
     prop: StandardProperty,
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let prop_name = prop.css_name();
-    // `animation` 对 `var(...)` 只放行 `--animate-spin` 与 `--animate-pulse`，因此先处理。
-    if matches!(prop, StandardProperty::Animation) {
-        return check_s01_animation(value, raw_value);
-    }
     // 若 CSS 初始值本身被门禁排除（`Unsupported` 或 `Deferred`），在解析期阻断静态必落入初始值的
-    // CSS-wide 关键字（`initial`，以及非继承属性 `display`/`transition*` 上的 `unset`/`revert`）；
-    // 上下文相关的 `revert-layer`、`inherit` 与继承属性 `cursor` 的 `unset`/`revert` 在 resolve 期落定后复核。
+    // CSS-wide 关键字；上下文相关的 `revert-layer`、`inherit` 与继承属性 `cursor` 的 `unset`/`revert`
+    // 在 resolve 期落定后复核。
     if let CssValue::Wide(kw) = value {
         let resets_to_initial = matches!(
             kw,
@@ -173,19 +166,6 @@ pub(super) fn check_property_value(
                     raw_value,
                     "CSS initial `cursor` is `auto`, which is outside ZenUI's closed `Cursor` vocabulary",
                     "use `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`, or `inherit`",
-                ));
-            }
-            StandardProperty::TransitionProperty | StandardProperty::Transition
-                if resets_to_initial =>
-            {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S06",
-                    "resetting `transition-property` to CSS initial `all` lands in step S06",
-                    Some(
-                        "use `transition-property: none`, explicit supported paint properties, `revert-layer`, or `inherit`",
-                    ),
                 ));
             }
             _ => return Ok(()),
@@ -823,10 +803,21 @@ pub(super) fn check_property_value(
         P::Translate => check_s01_translate(value, raw_value),
         P::Scale => check_s01_scale(value, raw_value),
         P::Rotate => check_s01_rotate(value, raw_value),
-        P::TransitionProperty => check_s01_transition_property(value, raw_value),
-        P::TransitionDuration => check_s01_transition_duration(value, raw_value),
-        P::TransitionTimingFunction => check_s01_transition_timing(value, raw_value),
-        P::Transition => check_s01_transition_shorthand(value, raw_value),
+        P::TransitionProperty
+        | P::TransitionDuration
+        | P::TransitionDelay
+        | P::TransitionBehavior
+        | P::TransitionTimingFunction
+        | P::Transition
+        | P::Animation
+        | P::AnimationName
+        | P::AnimationDuration
+        | P::AnimationDelay
+        | P::AnimationTimingFunction
+        | P::AnimationIterationCount
+        | P::AnimationDirection
+        | P::AnimationFillMode
+        | P::AnimationPlayState => check_s06_motion_property(prop, value, raw_value),
         P::FlexFlow => check_s01_flex_flow(value, raw_value),
         P::GridArea => check_s01_grid_placement(prop_name, value, raw_value, 3),
         P::GridColumn | P::GridRow => check_s01_grid_placement(prop_name, value, raw_value, 1),

@@ -1125,8 +1125,6 @@ fn post_split_arbitrary_property_balance_crlf_decoding_and_not_container_ast_par
 
 #[test]
 fn arbitrary_at_rule_qe_trim_not_supports_order_supports_ast_and_named_var_thresholds() {
-    use zenui_style::cascade::CapabilityStatus;
-
     let mut ds = DesignSystem::new();
 
     // 1. 任意 at-rule 在 `not_depth == 0` 与关键字紧贴 ECMA-262 空白时与 Tailwind `Qe()` 保持一致。
@@ -1175,12 +1173,11 @@ fn arbitrary_at_rule_qe_trim_not_supports_order_supports_ast_and_named_var_thres
         "[@starting-style_\u{00A0}]:p-4",
         "[@starting-style\u{00A0}]:p-4",
     ] {
-        let err = ds
-            .compile_checked(starting, CapabilityMatrix::CURRENT)
-            .expect_err("`@starting-style` must remain deferred S06 in CURRENT");
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step: "S06", .. }),
-            "`{starting:?}` expected Deferred(S06), got {err:?}"
+            ds.compile_checked(starting, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`@starting-style` `{starting:?}` failed CURRENT: {e}"))
+                .is_some(),
+            "`{starting:?}` should pass CURRENT in S06"
         );
     }
     for rejected in [

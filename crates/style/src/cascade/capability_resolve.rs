@@ -16,9 +16,8 @@ use zenui_css::value::CssWideKeyword;
 
 use super::capability::{
     CapabilityError, CapabilityMatrix, CapabilityStatus, RuleTargetContext,
-    check_target_property_constraints, keyframes_deferred_error, layer_unsupported_error,
+    check_target_property_constraints, layer_unsupported_error,
 };
-use super::capability_motion::check_substituted_s01_animation;
 use super::capability_props::standard_property_status;
 use super::capability_values::check_property_value;
 use super::computed::{ComputedStyle, CursorVal, DisplayVal, Inherited};
@@ -77,10 +76,23 @@ pub(super) fn check_compiled_sheet_for_current(
         if !check_supports_syntax_and_active(conds)? {
             continue;
         }
+        if sheet
+            .data
+            .keyframe_layers
+            .get(idx)
+            .and_then(|l| l.as_ref())
+            .is_some()
+        {
+            return Err(layer_unsupported_error());
+        }
         for cond in conds {
             CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
         }
-        return Err(keyframes_deferred_error(&kf.name));
+        for stop in kf.stops.iter() {
+            for &decl in stop.decls.iter() {
+                check_compiled_decl_for_current(decl, false, RuleTargetContext::INLINE)?;
+            }
+        }
     }
 
     for prop_rule in &sheet.data.properties {
@@ -174,9 +186,7 @@ pub(super) fn check_compiled_decl_for_current(
                 .value
                 .raw_var_text()
                 .unwrap_or_else(|| serialize_css_value_raw(&css_val));
-            if from_legacy_inline && std_prop == StandardProperty::Animation {
-                return check_substituted_s01_animation(&css_val, &raw);
-            }
+            let _ = from_legacy_inline;
             check_property_value(std_prop, &css_val, &raw)
         }
     }
@@ -257,32 +267,6 @@ pub(super) fn check_resolved_s01_wide_outcome(
                     CapabilityStatus::Unsupported {
                         reason: "CSS-wide keyword resolved `cursor` to `auto` or a non-supported cursor outside ZenUI's closed `Cursor` vocabulary",
                         suggestion: "inherit from an ancestor with a supported cursor or declare one of `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`",
-                    },
-                ))
-            }
-        }
-        StandardProperty::TransitionProperty => {
-            let valid = !has_text_override(style, StandardProperty::TransitionProperty)
-                && style
-                    .effects
-                    .as_deref()
-                    .and_then(|e| e.transition_property.as_deref())
-                    .is_some_and(|tp| {
-                        CapabilityMatrix::CURRENT
-                            .check_declaration_css("transition-property", tp)
-                            .is_ok()
-                    });
-            if valid {
-                Ok(())
-            } else {
-                Err(CapabilityError::new(
-                    format!("transition-property: {kw_text}"),
-                    CapabilityStatus::Deferred {
-                        step: "S06",
-                        reason: "CSS-wide keyword resolved `transition-property` to `all` or a non-S01 property list, which lands in step S06",
-                        suggestion: Some(
-                            "provide a lower-layer or parent S01 `transition-property`, or declare `none` / explicit paint properties",
-                        ),
                     },
                 ))
             }

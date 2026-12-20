@@ -748,13 +748,11 @@ pub(super) fn function_first_arg_numbers_are_integers(raw_value: &str, fn_name: 
     true
 }
 
-/// 缓动函数在 S01 能力矩阵中的分类。
+/// 缓动函数在能力矩阵中的分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TimingStatus {
-    /// S01 支持的连续缓动曲线（关键字、`cubic-bezier(...)` 或 `var(...)`）。
+    /// 语法合法且受支持的缓动函数（关键字、`cubic-bezier(...)`、`steps(...)`、`linear(...)` 或 `var(...)`）。
     Supported,
-    /// 语法合法的阶跃缓动（`step-start`、`step-end`、`steps(...)`），延后至 S06。
-    DeferredSteps,
     /// 非法缓动语法或越界参数。
     Unsupported,
 }
@@ -763,8 +761,8 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
     match v {
         CssValue::Var { .. } => TimingStatus::Supported,
         CssValue::Ident(kw) => match kw.to_ascii_lowercase().as_str() {
-            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" => TimingStatus::Supported,
-            "step-start" | "step-end" => TimingStatus::DeferredSteps,
+            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start"
+            | "step-end" => TimingStatus::Supported,
             _ => TimingStatus::Unsupported,
         },
         CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
@@ -820,7 +818,7 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                     }
                 });
                 if valid {
-                    TimingStatus::DeferredSteps
+                    TimingStatus::Supported
                 } else {
                     TimingStatus::Unsupported
                 }
@@ -853,7 +851,7 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                 if !count_ok {
                     return TimingStatus::Unsupported;
                 }
-                TimingStatus::DeferredSteps
+                TimingStatus::Supported
             }
             _ => TimingStatus::Unsupported,
         },

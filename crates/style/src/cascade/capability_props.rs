@@ -496,17 +496,9 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         // S05：滤镜与混合模式
         | P::Filter
         | P::MixBlendMode
-        | P::BackgroundBlendMode => CapabilityStatus::Supported,
-
-        P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
-            CapabilityStatus::Unsupported {
-                reason: "3D transforms and perspective are outside ZenUI's 2D desktop rendering model",
-                suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead",
-            }
-        }
-
-        // S06：计算值动效、`@keyframes` 与滚动扩展
-        P::TransitionBehavior
+        | P::BackgroundBlendMode
+        // S06：计算值动效与 `@keyframes`
+        | P::TransitionBehavior
         | P::TransitionDelay
         | P::AnimationName
         | P::AnimationDuration
@@ -515,8 +507,17 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::AnimationIterationCount
         | P::AnimationDirection
         | P::AnimationFillMode
-        | P::AnimationPlayState
-        | P::ScrollSnapType
+        | P::AnimationPlayState => CapabilityStatus::Supported,
+
+        P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
+            CapabilityStatus::Unsupported {
+                reason: "3D transforms and perspective are outside ZenUI's 2D desktop rendering model",
+                suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead",
+            }
+        }
+
+        // 滚动吸附、滚动边距与滚动条配色扩展（非动效范围，保持延后）
+        P::ScrollSnapType
         | P::ScrollSnapAlign
         | P::ScrollSnapStop
         | P::ScrollMargin
@@ -550,7 +551,7 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::OverscrollBehaviorY
         | P::ScrollBehavior => CapabilityStatus::Deferred {
             step: "S06",
-            reason: "extended animations and scroll behaviors land in step S06",
+            reason: "scroll behaviors and snap/scrollbar controls are not yet implemented",
             suggestion: None,
         },
 
