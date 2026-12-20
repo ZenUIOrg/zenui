@@ -876,6 +876,7 @@ impl Scene {
                 container_world,
                 target_local_rect,
                 target_world,
+                false,
             );
             if next_offset != container.offset() {
                 changes.push((Some(node), next_offset));
@@ -902,6 +903,7 @@ impl Scene {
                     container_world,
                     target_local_rect,
                     target_world,
+                    !is_edit,
                 );
                 if next_offset != container.offset() {
                     changes.push((Some(id), next_offset));
@@ -920,8 +922,12 @@ impl Scene {
         }
         if !overlay && let Some(container) = self.scroll_container(None) {
             let scene_rect = target_world.map_rect(target_local_rect);
-            let next_offset =
-                scroll::reveal_offset_against_box(container, container.padding_box(), scene_rect);
+            let next_offset = scroll::reveal_offset_against_box(
+                container,
+                container.padding_box(),
+                scene_rect,
+                !is_edit,
+            );
             if next_offset != container.offset() {
                 changes.push((None, next_offset));
             }

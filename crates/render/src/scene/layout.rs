@@ -227,19 +227,22 @@ fn emit(
     };
     // 窗口根本身是一个隐式垂直滚动容器：padding box 是视口，水平轴裁剪
     // 但不可滚动（整页水平滚动不在当前契约内）。
-    scene.scroll_containers.push(ScrollContainer::new(
-        None,
-        viewport_rect,
-        viewport_rect,
-        viewport.width(),
-        plan.root_content_height,
-        ScrollOffset::new(0, scroll_offset),
-        ScrollOffset::new(0, max_scroll_offset),
-        zenui_style::Overflow::Hidden,
-        zenui_style::Overflow::Auto,
-        DEFAULT_SCROLLBAR_WIDTH,
-        SceneLayer::Content,
-    ));
+    scene.scroll_containers.push(
+        ScrollContainer::new(
+            None,
+            viewport_rect,
+            viewport_rect,
+            viewport.width(),
+            plan.root_content_height,
+            ScrollOffset::new(0, scroll_offset),
+            ScrollOffset::new(0, max_scroll_offset),
+            zenui_style::Overflow::Hidden,
+            zenui_style::Overflow::Auto,
+            DEFAULT_SCROLLBAR_WIDTH,
+            SceneLayer::Content,
+        )
+        .with_target_reveal(viewport_rect, ScrollOffset::new(0, plan.root_target_max)),
+    );
     let mut collected = CollectedTree::default();
     if let Some(bar) = super::scroll::scrollbar_for(
         viewport_rect,
