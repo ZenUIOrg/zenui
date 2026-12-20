@@ -555,7 +555,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::ClipPath => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).clip_path = None;
+                let e = Arc::make_mut(e);
+                e.clip_path = None;
+                e.clip_path_val = None;
             }
         }
         P::WillChange => {

@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use super::clip_path_ir::*;
 use super::color_spaces::ExactColor;
 pub(crate) use super::computed_ancestors::{
     AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, PropagationCarrier,
@@ -19,6 +20,7 @@ pub use super::computed_bg::{
     RadialShape, RadialSize,
 };
 pub use super::computed_enums::*;
+pub use super::computed_extras::Effects;
 pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};
 pub use super::computed_typed::{
     BuiltinAnimationVal, ContentVal, GridLineNameList, GridLineNames, GridLinePlacement,
@@ -30,9 +32,9 @@ use super::facts::Environment;
 use super::property::{CustomPropId, StandardProperty};
 use super::resolve_current_color::{CompiledCurrentColorExpr, CurrentColorTemplate};
 use super::types::{
-    BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedDeg, FixedFactor, FixedMs,
-    FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, GapVal, LengthPercentage,
-    LengthPercentageOrAuto, MathF64, SizeValue, TextDecorationThicknessVal,
+    BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedFactor, FixedPercent, FixedPx,
+    FontFamilyId, ForcedColorAdjust, GapVal, LengthPercentage, LengthPercentageOrAuto, MathF64,
+    SizeValue, TextDecorationThicknessVal,
 };
 use super::value::CascadeSystemColor;
 use super::written::{CompactInheritedWritten, WrittenProperties};
@@ -409,67 +411,6 @@ pub struct GridTracks {
     pub row_end: Option<Arc<str>>,
     /// `grid-row-end` 的类型化网格线定位。
     pub row_end_typed: GridLinePlacement,
-}
-
-/// 变换、滤镜、混合、裁剪与过渡/动画稀疏效果块。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Effects {
-    /// `transform`
-    pub transform: Option<Arc<str>>,
-    /// 2D `transform` 的类型化操作列表（保持声明顺序，供渲染器直接求值）。
-    pub transform_ops: Option<Arc<[Transform2dOp]>>,
-    /// `transform-origin`
-    pub transform_origin: Option<(LengthPercentage, LengthPercentage)>,
-    /// `transform-box`（CSS 初始值 `view-box`）
-    pub transform_box: TransformBoxVal,
-    /// `translate`（独立个体变换）
-    pub translate: Option<(LengthPercentage, LengthPercentage)>,
-    /// `scale`（独立个体缩放）
-    pub scale: Option<(FixedFactor, FixedFactor)>,
-    /// `rotate`（独立个体旋转）
-    pub rotate: Option<FixedDeg>,
-    /// `filter`
-    pub filter: Option<Arc<str>>,
-    /// `backdrop-filter`
-    pub backdrop_filter: Option<Arc<str>>,
-    /// `mix-blend-mode`
-    pub mix_blend_mode: BlendModeVal,
-    /// `clip-path`
-    pub clip_path: Option<Arc<str>>,
-    /// `will-change`
-    pub will_change: Option<Arc<str>>,
-    /// `transition-property`
-    pub transition_property: Option<Arc<str>>,
-    /// S01 绘制过渡目标位掩码（默认 [`TransitionPropertyMask::ALL`]）。
-    pub transition_property_mask: TransitionPropertyMask,
-    /// `transition-duration`
-    pub transition_duration: FixedMs,
-    /// `transition-timing-function`
-    pub transition_timing_function: Option<Arc<str>>,
-    /// 类型化三次贝塞尔缓动控制点（`None` 表示默认 `ease`）。
-    pub transition_easing: Option<TransitionEasing>,
-    /// `transition-delay`
-    pub transition_delay: FixedMs,
-    /// `animation-name`
-    pub animation_name: Option<Arc<str>>,
-    /// S01 内置循环动画类型（`None` / `Spin` / `Pulse`）。
-    pub builtin_animation: BuiltinAnimationVal,
-    /// `animation-duration`
-    pub animation_duration: FixedMs,
-    /// `animation-timing-function`
-    pub animation_timing_function: Option<Arc<str>>,
-    /// 类型化动画缓动控制点（`None` 表示默认 `ease`）。
-    pub animation_easing: Option<TransitionEasing>,
-    /// `animation-delay`
-    pub animation_delay: FixedMs,
-    /// `animation-iteration-count`
-    pub animation_iteration_count: Option<Arc<str>>,
-    /// `animation-direction`
-    pub animation_direction: Option<Arc<str>>,
-    /// `animation-fill-mode`
-    pub animation_fill_mode: Option<Arc<str>>,
-    /// `animation-play-state`
-    pub animation_play_state: Option<Arc<str>>,
 }
 
 /// 已通过 `@property` 注册的自定义属性槽位表（确定性 `BTreeMap`）。

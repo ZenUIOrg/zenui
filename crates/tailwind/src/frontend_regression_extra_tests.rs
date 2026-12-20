@@ -95,8 +95,40 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
             "`{ok_s03}` should pass CURRENT in S03"
         );
     }
+    for ok_s04 in [
+        "isolate",
+        "isolation-auto",
+        "pointer-events-none",
+        "pointer-events-auto",
+        "select-none",
+        "select-text",
+        "select-all",
+        "select-auto",
+        "sr-only",
+        "not-sr-only",
+        "[clip-path:circle(50%)]",
+        "[clip-path:inset(10px_round_8px)]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s04, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_s04}` should pass CURRENT in S04: {e}"))
+                .is_some(),
+            "`{ok_s04}` should pass CURRENT in S04"
+        );
+    }
+    for bad_s04 in [
+        "[pointer-events:visiblePainted]",
+        "[clip-path:url(#clip)]",
+        "[clip-path:fill-box]",
+        "[user-select:contain]",
+    ] {
+        assert!(
+            ds.compile_checked(bad_s04, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{bad_s04}` must fail closed under CURRENT in S04"
+        );
+    }
     for (cls, expected_step) in [
-        ("pointer-events-none", "S04"),
         ("blur-[4px]", "S05"),
         ("brightness-[150%]", "S05"),
         ("contrast-[125%]", "S05"),

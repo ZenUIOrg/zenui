@@ -30,8 +30,10 @@ mod capability_paint;
 mod capability_props;
 mod capability_resolve;
 mod capability_s03;
+mod capability_s04;
 mod capability_values;
 mod capability_values_sizing;
+mod clip_path_ir;
 mod color_eval;
 mod color_spaces;
 pub mod computed;
@@ -95,21 +97,22 @@ pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundImageLayer,
     BackgroundLayers, BackgroundRepeatAxis, BackgroundRepeatLayer, BackgroundRepeatVal,
     BackgroundSizeLayer, BlendModeVal, BorderStyleVal, BoxShadowLayer, BoxSizingVal,
-    BuiltinAnimationVal, ClearVal, ComputedLineHeight, ComputedStyle, ContainerTypeVal, ContentVal,
-    CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects, FlexDirectionVal, FlexWrapVal,
-    FloatVal, FontSmoothingVal, FontStyleVal, FontVariantCapsVal, FontVariantNumericFlags,
-    GradientColorInterpolation, GradientColorSpace, GradientHueDirection, GradientStopColor,
-    GradientStopItem, GradientStopPos, GridAutoFlowVal, GridLineNameList, GridLineNames,
-    GridLinePlacement, GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal,
-    GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal, ImageRenderingVal,
-    Inherited, IsolationVal, LayoutStyle, LinearGradientDirection, ListStylePositionVal, NodeProps,
-    ObjectFitVal, ObjectPositionVal, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle,
-    PointerEventsVal, PositionVal, RadialExtent, RadialShape, RadialSize, RegisteredProps,
-    ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationLineFlags,
-    TextDecorationStyleVal, TextOverflowVal, TextShadowLayer, TextStyle, TextTransformVal,
-    TextWrapModeVal, TextWrapStyleVal, Transform2dOp, TransformBoxVal, TransitionEasing,
-    TransitionPropertyMask, UserSelectVal, VisibilityVal, WebkitBoxOrientVal,
-    WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal,
+    BuiltinAnimationVal, ClearVal, ClipBasicShape, ClipCoord, ClipFillRule, ClipGeometryBox,
+    ClipPathSegment, ClipPathVal, ClipRoundRadii, ClipShapeRadius, ComputedLineHeight,
+    ComputedStyle, ContainerTypeVal, ContentVal, CursorVal, CustomPropValue, CustomProps,
+    DisplayVal, Effects, FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal,
+    FontVariantCapsVal, FontVariantNumericFlags, GradientColorInterpolation, GradientColorSpace,
+    GradientHueDirection, GradientStopColor, GradientStopItem, GradientStopPos, GridAutoFlowVal,
+    GridLineNameList, GridLineNames, GridLinePlacement, GridRepeatCount, GridTemplateAreaRect,
+    GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal,
+    ImageRenderingVal, Inherited, IsolationVal, LayoutStyle, LinearGradientDirection,
+    ListStylePositionVal, NodeProps, ObjectFitVal, ObjectPositionVal, OverflowVal, OverflowWrapVal,
+    OverscrollVal, PaintStyle, PointerEventsVal, PositionVal, RadialExtent, RadialShape,
+    RadialSize, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal,
+    TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal,
+    TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, Transform2dOp,
+    TransformBoxVal, TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal,
+    WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal,
 };
 pub use deps::{MatchDepRecorder, RelationDeps};
 pub use facts::{
@@ -1478,6 +1481,8 @@ mod resolve_vendor_scheme_canon_tests;
 mod s02_vocabulary_tests;
 #[cfg(test)]
 mod s03_paint_ir_tests;
+#[cfg(test)]
+mod s04_capability_tests;
 #[cfg(test)]
 mod sheet_descendant_tests;
 #[cfg(test)]

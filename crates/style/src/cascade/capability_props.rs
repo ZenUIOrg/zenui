@@ -486,7 +486,13 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::WebkitBoxOrient
         | P::CaretColor
         | P::AccentColor
-        | P::ForcedColorAdjust => CapabilityStatus::Supported,
+        | P::ForcedColorAdjust
+        // S04：绘制组、层叠上下文、clip-path 与逐节点命中/选中交互
+        | P::Isolation
+        | P::ClipPath
+        | P::PointerEvents
+        | P::UserSelect
+        | P::WebkitUserSelect => CapabilityStatus::Supported,
 
         P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
             CapabilityStatus::Unsupported {
@@ -494,23 +500,6 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
                 suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead",
             }
         }
-
-        // S04：绘制组、层叠上下文、clip-path 与逐节点命中/选中交互
-        P::Isolation | P::ClipPath => CapabilityStatus::Deferred {
-            step: "S04",
-            reason: "paint groups, stacking isolation, and `clip-path` land in step S04",
-            suggestion: Some("use `overflow: hidden` with `border-radius` in S01"),
-        },
-        P::PointerEvents => CapabilityStatus::Deferred {
-            step: "S04",
-            reason: "per-element inherited `pointer-events` hit-testing lands in step S04",
-            suggestion: None,
-        },
-        P::UserSelect | P::WebkitUserSelect => CapabilityStatus::Deferred {
-            step: "S04",
-            reason: "selection interaction policy (`user-select`) lands with hit-testing in step S04",
-            suggestion: None,
-        },
 
         // S05：滤镜与混合模式
         P::Filter | P::MixBlendMode | P::BackgroundBlendMode => CapabilityStatus::Deferred {

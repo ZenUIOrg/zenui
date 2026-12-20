@@ -33,6 +33,9 @@ use super::capability_s03::{
     check_s03_line_clamp, check_s03_optional_color, check_s03_text_decoration_thickness,
     check_s03_text_shadow, check_s03_text_underline_offset, check_s03_transform_origin,
 };
+use super::capability_s04::{
+    check_s04_clip_path, check_s04_isolation, check_s04_pointer_events, check_s04_user_select,
+};
 use super::capability_values_sizing::{
     SizeKind, check_s01_aspect_ratio, check_s01_flex, check_s01_font_weight, check_s01_gap,
     check_s01_line_height, check_s01_size, check_s02_color_scheme, check_s02_font_family,
@@ -775,6 +778,10 @@ pub(super) fn check_property_value(
             "unsupported `-webkit-box-orient` value",
             "use `horizontal`, `vertical`, `inline-axis`, or `block-axis`",
         ),
+        P::Isolation => check_s04_isolation(value, raw_value),
+        P::PointerEvents => check_s04_pointer_events(value, raw_value),
+        P::UserSelect | P::WebkitUserSelect => check_s04_user_select(prop_name, value, raw_value),
+        P::ClipPath => check_s04_clip_path(value, raw_value),
         P::BorderWidth => check_s01_border_width_list(prop_name, value, raw_value, 4),
         P::BorderInlineWidth | P::BorderBlockWidth => {
             check_s01_border_width_list(prop_name, value, raw_value, 2)

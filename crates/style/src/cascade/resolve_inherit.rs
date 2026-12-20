@@ -1025,12 +1025,20 @@ pub(crate) fn copy_property_from_parent(
                 .mix_blend_mode = val;
             }
         }
-        P::ClipPath => copy_eff_opt(
-            style,
-            parent,
-            |e| e.clip_path.clone(),
-            |e, v| e.clip_path = v,
-        ),
+        P::ClipPath => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.clip_path.clone(),
+                |e, v| e.clip_path = v,
+            );
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.clip_path_val.clone(),
+                |e, v| e.clip_path_val = v,
+            );
+        }
         P::WillChange => copy_eff_opt(
             style,
             parent,

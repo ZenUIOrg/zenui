@@ -1081,8 +1081,26 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
     .expect("S02 direction: var(--d) resolves cleanly");
     assert_eq!(dir_tr.computed_value("direction"), "rtl");
 
+    let iso_sheet = CompiledSheet::parse_css(
+        ".box { --i: isolate; isolation: var(--i); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let iso_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&iso_sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class("box")),
+        &Inherited::root(&env_cur),
+        None,
+        &env_cur,
+    )
+    .expect("S04 isolation: var(--i) resolves cleanly");
+    assert_eq!(iso_tr.computed_value("isolation"), "isolate");
+
     let sheet = CompiledSheet::parse_css(
-        ".box { --i: revert-layer; isolation: var(--i); }",
+        ".box { --f: revert-layer; filter: var(--f); }",
         CapabilityMatrix::FULL_CASCADE,
     )
     .unwrap();
@@ -1098,17 +1116,17 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
         &env_cur,
     )
     .expect_err(
-        "unchecked FULL_CASCADE sheet with Deferred(S04) `isolation` must fail CURRENT resolve",
+        "unchecked FULL_CASCADE sheet with Deferred(S05) `filter` must fail CURRENT resolve",
     );
     assert!(
         matches!(
             err,
             ResolveError::Capability(CapabilityError {
-                status: CapabilityStatus::Deferred { step: "S04", .. },
+                status: CapabilityStatus::Deferred { step: "S05", .. },
                 ..
             })
         ),
-        "expected Deferred(S04) CapabilityError for `isolation`, got {err:?}"
+        "expected Deferred(S05) CapabilityError for `filter`, got {err:?}"
     );
 }
 
