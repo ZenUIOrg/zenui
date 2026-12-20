@@ -1692,8 +1692,8 @@ fn s02_r2_order_pins_oof_slots_and_avoids_spurious_layout_dirtying() {
         .collect();
     assert_eq!(
         painted,
-        vec![flow_b, abs1, flow_a, abs2],
-        "in-flow slots swap [FlowB, FlowA] while OOF slots [Abs1, Abs2] stay pinned at original DOM slots"
+        vec![flow_b, flow_a, abs1, abs2],
+        "CSS 2.2 Appendix E paints in-flow flex items ordered by CSS `order` ([FlowB, FlowA]) before positioned OOF items ([Abs1, Abs2])"
     );
 
     // 2. Incremental `order` updates on non-Flex/Grid block parent, OOF child, and monotonic flex child

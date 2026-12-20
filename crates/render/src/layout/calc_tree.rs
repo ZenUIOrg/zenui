@@ -125,7 +125,7 @@ struct NodeSlot<NodeContext> {
     live: bool,
     style: Style,
     order: i32,
-    /// 元素声明了非 `none` 变换时，按 CSS Transforms 1 §2 同时成为 `position: absolute` 与 `position: fixed` 的包含块。
+    /// 元素声明了非 `none` 变换时，按 CSS Transforms 1 规范同时成为 `position: absolute` 与 `position: fixed` 的包含块。
     establishes_fixed_cb: bool,
     children: Vec<NodeId>,
     /// Flex/Grid 容器在存在需要重排的流内 `order` 子项时的稳定重排视图；为空时直接借用 `children`（零分配）。

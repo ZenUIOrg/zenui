@@ -602,7 +602,15 @@ fn a_window_frame_fills_the_viewport_and_centers_its_content() {
                     Vec::new(),
                     Vec::new(),
                 ),
-                panel(4, 120.0, 80.0),
+                element(
+                    4,
+                    "view",
+                    "panel",
+                    "relative",
+                    vec![width(120.0), height(80.0)],
+                    Vec::new(),
+                    Vec::new(),
+                ),
             ],
         )],
     )]);

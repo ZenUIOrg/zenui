@@ -982,7 +982,7 @@ impl Scene {
     /// 最上层命中：窗口 overlay 层先于页面内容层，层内按 CSS 2.2 Appendix E 绘制顺序反向命中。
     ///
     /// 命中沿 [`Scene::visible_elements`] 的反向进行：先将 `point` 通过元素累计世界变换的
-    /// 逆矩阵映回本地边框盒坐标，再沿 [`ClipTree`] 校验所有祖先 `overflow`（含圆角与旋转）
+    /// 逆矩阵映回本地边框盒坐标，再沿 `ClipTree` 校验所有祖先 `overflow`（含圆角与旋转）
     /// 与 `clip-path`。奇异变换（如 `scale(0)`）、`visibility: hidden`、`pointer-events: none`
     /// 与 `::before`/`::after` 伪元素不可命中；`opacity: 0` 仍保持可命中。
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {

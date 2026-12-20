@@ -403,7 +403,7 @@ fn s04_typed_clip_path_ir_covers_all_desktop_shapes_and_svg_path_expansion() {
 fn s04_inherit_and_reset_keep_clip_path_val_and_props_in_sync() {
     let sheet = CompiledSheet::parse_css(
         ".parent { isolation: isolate; pointer-events: none; user-select: none; clip-path: inset(10px); } \
-         .child-inh { clip-path: inherit; isolation: inherit; } \
+         .child-inherited { clip-path: inherit; isolation: inherit; } \
          .child-reset { clip-path: initial; pointer-events: auto; -webkit-user-select: all; }",
         CapabilityMatrix::CURRENT,
     )
@@ -431,23 +431,26 @@ fn s04_inherit_and_reset_keep_clip_path_val_and_props_in_sync() {
             .is_some()
     );
 
-    let inh = Inherited::from_parent(&p_tr.style);
-    let c_inh = Resolve::resolve_layers_with_trace(
+    let inherited = Inherited::from_parent(&p_tr.style);
+    let c_inherited = Resolve::resolve_layers_with_trace(
         &StyleLayers {
             utilities: &[&sheet],
             ..StyleLayers::EMPTY
         },
-        &Facts::standalone(NodeFacts::new("view").with_class("child-inh")),
-        &inh,
+        &Facts::standalone(NodeFacts::new("view").with_class("child-inherited")),
+        &inherited,
         Some(&p_tr.style),
         &env,
     )
-    .expect("resolve child-inh");
-    assert_eq!(c_inh.style.layout.isolation, IsolationVal::Isolate);
-    assert_eq!(c_inh.style.props.pointer_events, PointerEventsVal::None);
-    assert_eq!(c_inh.style.props.user_select, UserSelectVal::None);
+    .expect("resolve child-inherited");
+    assert_eq!(c_inherited.style.layout.isolation, IsolationVal::Isolate);
     assert_eq!(
-        c_inh
+        c_inherited.style.props.pointer_events,
+        PointerEventsVal::None
+    );
+    assert_eq!(c_inherited.style.props.user_select, UserSelectVal::None);
+    assert_eq!(
+        c_inherited
             .style
             .effects
             .as_deref()
@@ -464,7 +467,7 @@ fn s04_inherit_and_reset_keep_clip_path_val_and_props_in_sync() {
             ..StyleLayers::EMPTY
         },
         &Facts::standalone(NodeFacts::new("view").with_class("child-reset")),
-        &inh,
+        &inherited,
         Some(&p_tr.style),
         &env,
     )

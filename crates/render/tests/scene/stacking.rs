@@ -300,7 +300,7 @@ fn negative_z_index_sorts_first_but_stays_after_its_parent() {
             box_at(3, "negative", "absolute top-0 left-0 z-raised"),
         ])],
     );
-    let scene = build_env(&snapshot, env);
+    let scene = build_env(&snapshot, env.clone());
     assert_eq!(
         scene
             .node(node(3))
@@ -309,14 +309,38 @@ fn negative_z_index_sorts_first_but_stays_after_its_parent() {
             .z_index(),
         Some(-5)
     );
-    // 负值先于同级 0 层，但仍晚于父元素自身。
+    // CSS 2.2 Appendix E：非 SC 定位父容器（仅 `relative`、无 `z-index`）不拦截负 `z-index`
+    // 后代，负 z 子项排在父容器与同级 0 层之前；当父容器建立层叠上下文（如 `relative z-base`）
+    // 时，负 z 后代被限制在父容器背景之后、同级 0 层之前。
     assert_eq!(among(&scene, &[2, 3]), vec![3, 2]);
     let order = paint_slots(&scene);
     assert!(
-        order.iter().position(|slot| *slot == 1) < order.iter().position(|slot| *slot == 3),
-        "the negative child never paints behind its parent"
+        order.iter().position(|slot| *slot == 3) < order.iter().position(|slot| *slot == 1),
+        "a negative z-index child escapes a non-stacking-context positioned parent"
     );
     assert_eq!(hit_slot(&scene, overlap()), Some(2));
+
+    let sc_snapshot = scene_snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "relative z-base",
+            vec![width(200.0), height(200.0)],
+            vec![
+                box_at(2, "base", "absolute top-0 left-0 z-base"),
+                box_at(3, "negative", "absolute top-0 left-0 z-raised"),
+            ],
+        )],
+    );
+    let sc_scene = build_env(&sc_snapshot, env);
+    assert_eq!(among(&sc_scene, &[2, 3]), vec![3, 2]);
+    let sc_order = paint_slots(&sc_scene);
+    assert!(
+        sc_order.iter().position(|slot| *slot == 1) < sc_order.iter().position(|slot| *slot == 3),
+        "a stacking-context parent traps its negative z-index child after its backdrop"
+    );
+    assert_eq!(hit_slot(&sc_scene, overlap()), Some(2));
 }
 
 #[test]

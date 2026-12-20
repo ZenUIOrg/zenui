@@ -402,15 +402,20 @@ fn overlays_enter_with_a_transition_and_keep_stable_geometry() {
     assert_eq!(opacity(&middle, 3), easing().sample(0.5));
     assert_eq!(middle.node(node(3)).expect("overlay").rect(), rect);
     let tree = accessibility::build(&open, &middle, "window", true);
+    let mid_el = middle.node(node(3)).expect("overlay");
     assert_eq!(
         tree.node(node(3)).expect("accessible overlay").rect(),
-        rect,
-        "enter never moves accessibility bounds"
+        mid_el.uia_bounds(),
+        "UIA bounds follow the current-frame transformed visual bounds (ADR-0077)"
+    );
+    assert!(
+        mid_el.uia_bounds().width < rect.width && mid_el.uia_bounds().height < rect.height,
+        "mid-enter scale shrinks transformed UIA bounds inside final rect"
     );
     assert_ne!(
-        middle.node(node(3)).expect("overlay").paint_bounds(),
+        mid_el.paint_bounds(),
         final_bounds,
-        "the enter transform changes pixels, not geometry"
+        "the enter transform changes painted bounds"
     );
 
     cache.advance(Duration::from_millis(60));
@@ -419,6 +424,12 @@ fn overlays_enter_with_a_transition_and_keep_stable_geometry() {
     assert!(!done.is_animating());
     assert_eq!(done.frame_delay(), None);
     assert_eq!(done.node(node(3)).expect("overlay").rect(), rect);
+    let done_tree = accessibility::build(&open, &done, "window", true);
+    assert_eq!(
+        done_tree.node(node(3)).expect("accessible overlay").rect(),
+        rect,
+        "settled overlay UIA bounds converge to final rect"
+    );
     assert_eq!(
         done.entered_overlay_roots(),
         [node(3)],
@@ -692,18 +703,25 @@ fn paint_transforms_move_pixels_but_not_geometry_or_hit() {
         "paint bounds follow the transform: {:?}",
         element.paint_bounds()
     );
-    assert_eq!(
-        scene.hit_test(Point::new(baseline.x + 10.0, baseline.y + 10.0)),
-        Some(node(2)),
-        "hit testing uses the stable rect"
-    );
+    // ADR-0077：布局 `rect()` 不变，命中与 UIA 边界同步跟随 `translate-y-2`（+8px）变换。
     assert_ne!(
+        scene.hit_test(Point::new(baseline.x + 10.0, baseline.y + 2.0)),
+        Some(node(2)),
+        "the vacated top strip is not hittable after translate-y-2"
+    );
+    assert_eq!(
         scene.hit_test(Point::new(baseline.x + 10.0, baseline.bottom() + 4.0)),
         Some(node(2)),
-        "the translated pixels are not a second hit target"
+        "hit testing follows the translated pixels"
     );
     let tree = accessibility::build(&translated, &scene, "window", true);
-    assert_eq!(tree.node(node(2)).expect("accessible").rect(), baseline);
+    let expected_uia = Rect::new(
+        baseline.x,
+        baseline.y + 8.0,
+        baseline.width,
+        baseline.height,
+    );
+    assert_eq!(tree.node(node(2)).expect("accessible").rect(), expected_uia);
 }
 
 #[test]
@@ -1064,9 +1082,15 @@ fn slide_from_translates_the_marked_panel_only_during_the_overlay_enter() {
         (panel.paint_bounds().width - (rect.width + 2.0)).abs() < 0.5,
         "the slide is a translation, not a resize"
     );
+    // ADR-0077：进场淡入落在 overlay 根的单一组级 `EffectNode` 上，不再把透明度逐个乘到子节点。
+    let frame = entering.node(node(3)).expect("the entering overlay root");
     assert!(
-        panel.resolved_style().opacity() < 0.001,
-        "the whole frame fades in while the panel slides"
+        frame.resolved_style().opacity() < 0.001,
+        "the overlay root fades in as a single group opacity layer"
+    );
+    assert!(
+        (panel.resolved_style().opacity() - 1.0).abs() < 0.001,
+        "child panel keeps its own opacity=1.0 inside the root opacity group"
     );
     let backdrop = entering.node(node(5)).expect("the backdrop");
     let backdrop_bounds = backdrop.paint_bounds();
@@ -1078,8 +1102,8 @@ fn slide_from_translates_the_marked_panel_only_during_the_overlay_enter() {
         "the backdrop does not slide: {backdrop_bounds:?}"
     );
     assert!(
-        backdrop.resolved_style().opacity() < 0.001,
-        "the backdrop fades instead of moving"
+        (backdrop.resolved_style().opacity() - 1.0).abs() < 0.001,
+        "child backdrop keeps its own opacity=1.0 inside the root opacity group"
     );
 
     cache.advance(Duration::from_millis(50));

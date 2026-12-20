@@ -16,6 +16,7 @@ mod overlay_facts;
 mod pointer;
 mod popover_toast;
 mod primitives;
+mod s04_geometry_and_user_select;
 mod scene;
 mod scroll_view;
 mod select_listbox;

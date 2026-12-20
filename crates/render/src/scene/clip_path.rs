@@ -330,7 +330,7 @@ pub(crate) fn resolve_clip_path(
         border_radii,
     );
     let Some(shape) = &val.shape else {
-        // CSS Masking 1 §7.1：仅声明 `<geometry-box>` 时按参考盒轮廓（含对应圆角）裁剪。
+        // CSS Masking 1：仅声明 `<geometry-box>` 时按参考盒轮廓（含对应圆角）裁剪。
         return resolved_rect_or_rrect(ref_box, ref_radii);
     };
 
@@ -354,7 +354,7 @@ pub(crate) fn resolve_clip_path(
             if !t.is_finite() || !r.is_finite() || !b.is_finite() || !l.is_finite() {
                 return ResolvedClipPath::empty(Fill::NonZero);
             }
-            // CSS Shapes 1 §2.2：对向内缩之和超过参考盒尺寸时等比缩放，面积坍缩为 0（如 `inset(50%)`）。
+            // CSS Shapes 1：对向内缩之和超过参考盒尺寸时等比缩放，面积坍缩为 0（如 `inset(50%)`）。
             let h_sum = l + r;
             if h_sum > ref_w && h_sum > 0.0 {
                 let s = ref_w / h_sum;
@@ -436,7 +436,7 @@ pub(crate) fn resolve_clip_path(
                 ClipShapeRadius::ClosestSide => dx_min.min(dy_min),
                 ClipShapeRadius::FarthestSide => dx_max.max(dy_max),
                 ClipShapeRadius::Length(lp) => {
-                    // CSS Shapes 1 §2.2：`circle()` 百分比半径相对 `sqrt(w² + h²) / sqrt(2)` 求值。
+                    // CSS Shapes 1：`circle()` 百分比半径相对 `sqrt(w² + h²) / sqrt(2)` 求值。
                     let diag =
                         (ref_w * ref_w + ref_h * ref_h).sqrt() * std::f64::consts::FRAC_1_SQRT_2;
                     lp.resolve_px_f64(diag).max(0.0)
