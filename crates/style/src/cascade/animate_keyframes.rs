@@ -11,7 +11,7 @@ use zenui_css::value::{CssValue, CssWideKeyword};
 
 use super::animate::{
     AnimCategoryFlags, AnimatableProp, anim_category, calc_context_for_style, copy_property_value,
-    interpolate_property_into, resync_animated_current_color,
+    interpolate_property_into, resync_animated_border_widths, resync_animated_current_color,
 };
 use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
@@ -449,6 +449,7 @@ impl CompiledKeyframeTimeline {
                     written.insert(*prop);
                 }
             }
+            resync_animated_border_widths(&mut stop_style, base_style, written);
 
             // 5. 写入已注册 `@property` 自定义属性停点值。
             for (cid, val_text) in resolved_custom {
@@ -679,6 +680,7 @@ pub fn evaluate_keyframe_timeline(
     if written.contains(StandardProperty::Color) {
         resync_animated_current_color(dst, env, written);
     }
+    resync_animated_border_widths(dst, base_style, written);
 
     KeyframeEvalResult {
         active,

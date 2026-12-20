@@ -296,13 +296,12 @@ impl MotionPresence {
             let Some(record) = self.live_exit_records.remove(&id) else {
                 continue;
             };
-            // 若任一祖先已为本次/既有退出生成了包含本节点的幽灵，将本节点登记到祖先幽灵的
-            // `covered_departed`，既避免双重绘制与 `MotionKey` 冲突，又保证退场/中止/重入事件不丢失。
-            if let Some(owner) = self
-                .exiting_ghosts
-                .iter_mut()
-                .find(|g| record.ancestors.contains(&g.root_id))
-            {
+            // 仅当祖先幽灵实际拥有本节点的动效键时才合并登记到 `covered_departed`；
+            // 后代 `<overlay>` 与其子树均属独立顶层单元，不并入外层幽灵。
+            if let Some(owner) = self.exiting_ghosts.iter_mut().find(|g| {
+                record.ancestors.contains(&g.root_id)
+                    && g.subtree_keys.contains(&MotionKey::Element(id))
+            }) {
                 if !owner.covered_departed.contains(&id) {
                     owner.covered_departed.push(id);
                 }
@@ -527,6 +526,7 @@ impl MotionPresence {
                 &empty_paths,
                 shaper,
                 palette,
+                ghost.root_id,
                 ghost.is_overlay,
             )?;
 
@@ -571,11 +571,39 @@ fn inject_exit_attrs_recursive(
     root_id: NodeId,
     departed_exit_ids: &HashSet<NodeId>,
 ) -> SnapshotElement {
-    let should_inject = element.id() == root_id || departed_exit_ids.contains(&element.id());
-    if !should_inject && is_closed_overlay(element) {
-        return element.clone();
-    }
     let is_overlay = element.tag() == "overlay";
+    // 后代 `<overlay>` 是独立顶层 Presence 单元：在祖先幽灵快照内折叠为浅关闭桩节点，
+    // 既保持同级兄弟 DOM 序号（`:nth-child` / 相邻兄弟选择器），又彻底隔离其子树与动效键。
+    if element.id() != root_id && is_overlay {
+        let mut stub_attrs: Vec<SnapshotAttr> = element
+            .attrs()
+            .iter()
+            .filter(|a| {
+                !matches!(
+                    a.name(),
+                    "open"
+                        | "data-starting-style"
+                        | "data-entering"
+                        | "data-exiting"
+                        | "data-ending-style"
+                )
+            })
+            .cloned()
+            .collect();
+        stub_attrs.push(SnapshotAttr::new("open", SnapshotValue::Bool(false)));
+        return SnapshotElement::new(
+            element.id(),
+            element.tag(),
+            stub_attrs,
+            zenui_style::StyleList::Shared(Arc::from(element.styles())),
+            None,
+            element.semantics(),
+            Vec::new(),
+        )
+        .with_style_set(element.style_set())
+        .with_inline_decls(element.inline_decls().to_vec());
+    }
+    let should_inject = element.id() == root_id || departed_exit_ids.contains(&element.id());
     let attrs: Vec<SnapshotAttr> = if should_inject {
         let mut filtered: Vec<SnapshotAttr> = element
             .attrs()
@@ -743,523 +771,5 @@ fn dry_run_ghost_has_finite_exit(
 }
 
 #[cfg(test)]
-#[allow(unused_braces)]
-mod tests {
-    use super::super::{DisplayPayload, SceneCache};
-    use super::*;
-    use zenui::prelude::*;
-    use zenui_style::Color;
-
-    #[test]
-    fn detached_ghost_inherits_parent_color_font_and_starting_style_clears_paint_visuals() {
-        #[component]
-        fn GhostInheritAndResetApp() -> MountResult<MountPlan> {
-            let open = signal(true);
-            css! {
-                .parent-theme {
-                    color: rgb(12, 180, 90);
-                    font-size: 20px;
-                }
-                .outer-exit {
-                    width: 120px;
-                    height: 60px;
-                    opacity: 1;
-                    box-shadow: 0px 8px 16px rgb(0, 0, 0);
-                    filter: blur(4px);
-                    transition: opacity 200ms linear, box-shadow 200ms linear, filter 200ms linear;
-                    @starting-style {
-                        box-shadow: none;
-                        filter: none;
-                    }
-                }
-                .outer-exit[data-ending-style] {
-                    opacity: 0;
-                }
-                .inner-exit {
-                    width: 60px;
-                    height: 30px;
-                    opacity: 1;
-                    transition: opacity 150ms linear;
-                }
-                .inner-exit[data-ending-style] {
-                    opacity: 0;
-                }
-            }
-            view! {
-                <view style="width: 300px; height: 200px" class="parent-theme">
-                    <button aria:label="Close" on:click={move || open.set(false)}>"C"</button>
-                    <Show when={move || open.get()}>
-                        <view aria:label="Outer" class="outer-exit">
-                            <view aria:label="Inner" class="inner-exit">
-                                <text>"GhostText"</text>
-                            </view>
-                        </view>
-                    </Show>
-                </view>
-            }
-        }
-
-        let mut runtime = Runtime::with_clock(FakeClock::new());
-        runtime
-            .mount(|| view! { <GhostInheritAndResetApp /> })
-            .expect("mount");
-        let mut cache = SceneCache::new();
-        let env = SceneEnv::default();
-        let paths = InteractionPaths::default();
-        let vp = Viewport::new(300.0, 200.0, 1.0).expect("vp");
-
-        let snap0 = runtime.presentation().expect("snap0");
-        let outer_id = snap0.find_label("Outer").unwrap().id();
-        let inner_id = snap0.find_label("Inner").unwrap().id();
-
-        // 1. 首帧 `@starting-style` 必须清空目标态 `PaintVisuals` 的 `box_shadows` 与 `filter_ops`。
-        let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
-        let outer_paint = s0
-            .display_list()
-            .items
-            .iter()
-            .find_map(|item| match &item.payload {
-                DisplayPayload::Element { element, .. } if element.id == outer_id => Some(element),
-                _ => None,
-            })
-            .expect("outer paint element");
-        assert!(
-            outer_paint
-                .paint_visuals
-                .as_deref()
-                .and_then(|v| v.box_shadows.as_deref())
-                .is_none_or(<[_]>::is_empty),
-            "starting-style box-shadow: none must clear PaintVisuals::box_shadows at t=0"
-        );
-        assert!(
-            outer_paint
-                .paint_visuals
-                .as_deref()
-                .and_then(|v| v.filter_ops.as_deref())
-                .is_none_or(<[_]>::is_empty),
-            "starting-style filter: none must clear PaintVisuals::filter_ops at t=0"
-        );
-
-        // 2. 卸载合并幽灵必须保留卸载前父级 `color` 与 `font-size`，且 `Inner` 在展示列表中仅出现一次（无重复幽灵）。
-        cache.advance(std::time::Duration::from_millis(220));
-        let _ = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("settled");
-        runtime.click_label("Close").expect("close");
-        let snap1 = runtime.presentation().expect("snap1");
-        let s1 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("exit0");
-        let inner_ghosts: Vec<_> = s1
-            .display_list()
-            .items
-            .iter()
-            .filter_map(|item| match &item.payload {
-                DisplayPayload::Element { element, .. } if element.id == inner_id => Some(element),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            inner_ghosts.len(),
-            1,
-            "merged nested exiting ghost must emit inner element exactly once"
-        );
-        assert_eq!(
-            inner_ghosts[0].resolved.text_color(),
-            Some(Color::Literal([12, 180, 90, 255])),
-            "detached exiting ghost must inherit parent text color"
-        );
-        assert!(
-            (inner_ghosts[0].resolved.text_style().size - 20.0).abs() < 0.1,
-            "detached exiting ghost must inherit parent font-size"
-        );
-    }
-
-    #[test]
-    fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_child() {
-        use std::time::Duration;
-        use zenui_style::cascade::BorderStyleVal;
-
-        use super::super::paint_visuals::{DynamicColorOverride, IconPaint};
-
-        #[component]
-        fn PaintAndGhostApp() -> MountResult<MountPlan> {
-            let active = signal(false);
-            let show_mid = signal(true);
-            css! {
-                @keyframes deco-kf {
-                    from { text-decoration-color: rgb(255, 0, 0); }
-                    to { text-decoration-color: rgb(0, 255, 0); }
-                }
-                .cc-link {
-                    color: rgb(0, 0, 255);
-                    text-decoration-line: underline;
-                    text-decoration-color: currentColor;
-                    caret-color: currentColor;
-                    accent-color: currentColor;
-                    fill: currentColor;
-                    stroke: color-mix(in srgb, currentColor 50%, rgb(255, 255, 255));
-                    transition: text-decoration-color 200ms linear 50ms,
-                                caret-color 200ms linear 50ms,
-                                accent-color 200ms linear 50ms,
-                                fill 200ms linear 50ms,
-                                stroke 200ms linear 50ms;
-                    @starting-style {
-                        text-decoration-color: rgb(255, 0, 0);
-                        caret-color: rgb(255, 0, 0);
-                        accent-color: rgb(255, 0, 0);
-                        fill: rgb(255, 0, 0);
-                        stroke: rgb(255, 0, 0);
-                    }
-                }
-                .kf-deco {
-                    color: rgb(0, 0, 255);
-                    text-decoration-line: underline;
-                    animation: deco-kf 200ms linear;
-                }
-                .grad-cc {
-                    width: 60px;
-                    height: 30px;
-                    color: rgb(255, 0, 0);
-                    background-image: linear-gradient(currentColor, rgb(255, 255, 255));
-                    transition: color 200ms linear;
-                }
-                .grad-cc[data-active="true"] {
-                    color: rgb(0, 0, 255);
-                }
-                .partial-style {
-                    width: 60px;
-                    height: 30px;
-                    border-width: 2px;
-                    border-style: dashed;
-                    border-top-style: solid;
-                    transition: border-top-style 200ms linear allow-discrete;
-                }
-                .partial-style[data-active="true"] {
-                    border-top-style: dotted;
-                }
-                .btn-all-color {
-                    border-width: 2px;
-                    border-color: rgb(0, 255, 0);
-                    border-top-color: rgb(255, 0, 0);
-                    transition: border-top-color 200ms linear;
-                }
-                .btn-all-color[data-active="true"] {
-                    border-top-color: rgb(0, 0, 255);
-                }
-                .btn-top-only {
-                    border-top-color: rgb(255, 0, 0);
-                    transition: border-top-color 200ms linear;
-                }
-                .btn-top-only[data-active="true"] {
-                    border-top-color: rgb(0, 0, 255);
-                }
-                .inherit-input {
-                    width: 140px;
-                    height: 32px;
-                    color: rgb(255, 0, 0);
-                    font-size: 16px;
-                    transition: color 200ms linear, font-size 200ms linear;
-                }
-                .inherit-input[data-active="true"] {
-                    color: rgb(0, 0, 255);
-                    font-size: 32px;
-                }
-                .inherit-input::placeholder {
-                    color: inherit;
-                    opacity: 0.8;
-                }
-                .inherit-input::selection {
-                    color: inherit;
-                    background-color: rgb(17, 34, 51);
-                }
-                .ph-italic-input {
-                    width: 140px;
-                    height: 36px;
-                    font-size: 16px;
-                    transition: font-size 200ms linear;
-                }
-                .ph-italic-input[data-active="true"] {
-                    font-size: 32px;
-                }
-                .ph-italic-input::placeholder {
-                    font-style: italic;
-                    font-weight: 700;
-                }
-                .sel-bg-inherit {
-                    width: 140px;
-                    height: 32px;
-                    background-color: rgb(255, 0, 0);
-                }
-                .sel-bg-inherit::selection {
-                    background-color: inherit;
-                }
-                .ghost-row {
-                    width: 60px;
-                    height: 20px;
-                    opacity: 1;
-                    background-color: rgb(100, 100, 100);
-                    transition: opacity 200ms linear;
-                }
-                .ghost-row:first-child { background-color: rgb(255, 0, 0); }
-                .ghost-row:last-child { background-color: rgb(0, 255, 0); }
-                .ghost-row:only-child { opacity: 0.1; }
-                .ghost-row:nth-child(2n) { background-color: rgb(0, 0, 255); }
-                .ghost-row[data-ending-style] { opacity: 0; }
-            }
-            view! {
-                <view style="width: 400px; height: 400px">
-                    <button aria:label="Act" on:click={move || active.set(true)}>"A"</button>
-                    <button aria:label="DropMid" on:click={move || show_mid.set(false)}>"D"</button>
-                    <view aria:label="CcLink" class="cc-link" />
-                    <view aria:label="KfDeco" class="kf-deco" />
-                    <view aria:label="GradCc" class="grad-cc" data:active={move || active.get().to_string()} />
-                    <view aria:label="PartialStyle" class="partial-style" data:active={move || active.get().to_string()} />
-                    <button aria:label="BtnAll" class="btn-all-color" data:active={move || active.get().to_string()}>"B1"</button>
-                    <button aria:label="BtnTop" class="btn-top-only" data:active={move || active.get().to_string()}>"B2"</button>
-                    <text-input aria:label="InheritInput" class="inherit-input" data:active={move || active.get().to_string()} placeholder="ph" value="" />
-                    <text-input aria:label="PhItalicInput" class="ph-italic-input" data:active={move || active.get().to_string()} placeholder="ph" value="" />
-                    <text-input aria:label="SelBgInherit" class="sel-bg-inherit" value="hello" />
-                    <view>
-                        <view aria:label="Item1" class="ghost-row" />
-                        <Show when={move || show_mid.get()}>
-                            <view aria:label="Item2" class="ghost-row" />
-                        </Show>
-                        <view aria:label="Item3" class="ghost-row" />
-                    </view>
-                </view>
-            }
-        }
-
-        fn find_paint(scene: &Scene, id: NodeId) -> &super::super::PaintElement {
-            scene
-                .display_list()
-                .items
-                .iter()
-                .find_map(|item| match &item.payload {
-                    DisplayPayload::Element { element, .. } if element.id == id => {
-                        Some(element.as_ref())
-                    }
-                    _ => None,
-                })
-                .expect("paint element")
-        }
-
-        let mut runtime = Runtime::with_clock(FakeClock::new());
-        runtime
-            .mount(|| view! { <PaintAndGhostApp /> })
-            .expect("mount");
-        let mut cache = SceneCache::new();
-        let env = SceneEnv::default();
-        let paths = InteractionPaths::default();
-        let vp = Viewport::new(400.0, 400.0, 1.0).expect("vp");
-
-        let snap0 = runtime.presentation().expect("snap0");
-        let cc_id = snap0.find_label("CcLink").unwrap().id();
-        let kf_id = snap0.find_label("KfDeco").unwrap().id();
-        let grad_id = snap0.find_label("GradCc").unwrap().id();
-        let pstyle_id = snap0.find_label("PartialStyle").unwrap().id();
-        let btn_all_id = snap0.find_label("BtnAll").unwrap().id();
-        let btn_top_id = snap0.find_label("BtnTop").unwrap().id();
-        let inherit_in_id = snap0.find_label("InheritInput").unwrap().id();
-        let ph_italic_id = snap0.find_label("PhItalicInput").unwrap().id();
-        let sel_bg_id = snap0.find_label("SelBgInherit").unwrap().id();
-        let item2_id = snap0.find_label("Item2").unwrap().id();
-
-        // t=0ms (50ms delay 期)：`CcLink` 全部 5 项须为具体红字面色；`KfDeco` 须为具体红而非 Inherit/CurrentColor。
-        let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
-        let cc0 = find_paint(&s0, cc_id)
-            .paint_visuals
-            .as_deref()
-            .expect("cc0 pv");
-        let red = Color::Literal([255, 0, 0, 255]);
-        assert_eq!(
-            cc0.text_decoration_color,
-            DynamicColorOverride::Literal(red)
-        );
-        assert_eq!(cc0.caret_color, DynamicColorOverride::Literal(red));
-        assert_eq!(cc0.accent_color, DynamicColorOverride::Literal(red));
-        assert_eq!(cc0.fill, IconPaint::Color(red));
-        assert_eq!(cc0.stroke, IconPaint::Color(red));
-        let kf0 = find_paint(&s0, kf_id)
-            .paint_visuals
-            .as_deref()
-            .expect("kf0 pv");
-        assert_eq!(
-            kf0.text_decoration_color,
-            DynamicColorOverride::Literal(red)
-        );
-
-        // t=150ms（delay 后 50% 插值中点）：仍须保持具体插值字面色（非 CurrentColor / Inherit / Expr）。
-        cache.advance(Duration::from_millis(150));
-        let s150 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s150");
-        let cc150 = find_paint(&s150, cc_id)
-            .paint_visuals
-            .as_deref()
-            .expect("cc150 pv");
-        assert!(matches!(
-            cc150.text_decoration_color,
-            DynamicColorOverride::Literal(Color::Literal([r, _, b, 255])) if r > 40 && r < 220 && b > 40 && b < 220
-        ));
-        assert!(matches!(
-            cc150.caret_color,
-            DynamicColorOverride::Literal(_)
-        ));
-        assert!(matches!(
-            cc150.accent_color,
-            DynamicColorOverride::Literal(_)
-        ));
-        assert!(matches!(cc150.fill, IconPaint::Color(_)));
-        assert!(matches!(cc150.stroke, IconPaint::Color(_)));
-
-        // t=300ms（稳态）：恢复符号化 `CurrentColor` / `InheritText` / `Expr`。
-        cache.advance(Duration::from_millis(150));
-        let s300 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s300");
-        let cc300 = find_paint(&s300, cc_id)
-            .paint_visuals
-            .as_deref()
-            .expect("cc300 pv");
-        assert!(matches!(
-            cc300.text_decoration_color,
-            DynamicColorOverride::Inherit | DynamicColorOverride::CurrentColor
-        ));
-        assert_eq!(cc300.caret_color, DynamicColorOverride::CurrentColor);
-        assert_eq!(cc300.accent_color, DynamicColorOverride::CurrentColor);
-        assert_eq!(cc300.fill, IconPaint::InheritText);
-        assert!(matches!(cc300.stroke, IconPaint::Expr(_)));
-
-        // 触发 active 动画并在 50ms（25%，离散属性保持 `from`）与 100ms（50%）及 250ms（终态）核对真实插值与覆写。
-        let grad_before = find_paint(&s300, grad_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.bg_layers.clone())
-            .expect("grad before");
-        runtime.click_label("Act").expect("act");
-        let snap1 = runtime.presentation().expect("snap1");
-        let _ = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("a0");
-        cache.advance(Duration::from_millis(50));
-        let s_qtr = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("a50");
-
-        // 单边 `border-top-style` 在 t=0.25（仍持 `from: solid`）时绝不得覆写其余三边的 `Dashed`。
-        let ps_50 = find_paint(&s_qtr, pstyle_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.border_styles)
-            .expect("partial border_styles at 25%");
-        assert_eq!(ps_50[0], BorderStyleVal::Solid);
-        assert_eq!(ps_50[1], BorderStyleVal::Dashed);
-        assert_eq!(ps_50[2], BorderStyleVal::Dashed);
-        assert_eq!(ps_50[3], BorderStyleVal::Dashed);
-
-        cache.advance(Duration::from_millis(50));
-        let s_mid = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("amid");
-
-        // `background-image: linear-gradient(currentColor, ...)` 在 50% 时须既不同于起点红也不同于终态蓝。
-        let grad_mid = find_paint(&s_mid, grad_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.bg_layers.clone())
-            .expect("grad mid");
-
-        // `<button>` 单边 `border-top-color` 动画保留其余三边显式绿；未设三边时保持 `None`（调色板边框）。
-        let btn_all_mid = find_paint(&s_mid, btn_all_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.border_colors)
-            .expect("btn all border_colors");
-        let green = Some(Color::Literal([0, 255, 0, 255]));
-        assert_eq!(btn_all_mid[1], green);
-        assert_eq!(btn_all_mid[2], green);
-        assert_eq!(btn_all_mid[3], green);
-        let bt_mid = find_paint(&s_mid, btn_top_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.border_colors)
-            .expect("btn top border_colors");
-        assert!(matches!(
-            bt_mid[0],
-            Some(Color::Literal([r, _, b, 255])) if r > 40 && r < 220 && b > 40 && b < 220
-        ));
-        assert_eq!(bt_mid[1], None);
-        assert_eq!(bt_mid[2], None);
-        assert_eq!(bt_mid[3], None);
-
-        // `::placeholder`/`::selection` `color: inherit` 保持 `None` 随动画动态跟随；
-        // 部分排版覆写（`font-style: italic; font-weight: 700`）不得冻结源控件动画中的 `font-size`。
-        let inherit_pv = find_paint(&s_mid, inherit_in_id)
-            .paint_visuals
-            .as_deref()
-            .expect("inherit pv");
-        let ph = inherit_pv.placeholder_visual.as_ref().expect("ph visual");
-        assert_eq!(
-            ph.color, None,
-            "::placeholder color: inherit must stay None"
-        );
-        assert_eq!(
-            ph.typography_override, None,
-            "::placeholder without typography overrides must stay None to follow animated font-size"
-        );
-        let ph_italic_el = find_paint(&s_mid, ph_italic_id);
-        let ph_italic_ts = super::super::pseudo::effective_input_text_style(
-            true,
-            ph_italic_el.resolved,
-            ph_italic_el.paint_visuals.as_deref(),
-        );
-        assert_eq!(ph_italic_ts.weight, 700);
-        assert_eq!(
-            ph_italic_ts.font_style,
-            zenui_style::cascade::FontStyleVal::Italic
-        );
-        assert!(
-            (ph_italic_ts.size - 24.0).abs() < 1.5,
-            "::placeholder partial font-style/weight override must inherit animated owner font-size (~24px), got {}",
-            ph_italic_ts.size
-        );
-        let sel = inherit_pv.selection_visual.as_ref().expect("sel visual");
-        assert_eq!(sel.color, None, "::selection color: inherit must stay None");
-        assert_eq!(
-            sel.background_color,
-            Some(DynamicColorOverride::Literal(Color::Literal([
-                17, 34, 51, 255
-            ])))
-        );
-        let sel_bg = find_paint(&s_mid, sel_bg_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.selection_visual.as_ref())
-            .expect("sel bg inherit");
-        assert_eq!(
-            sel_bg.background_color,
-            Some(DynamicColorOverride::Literal(red)),
-            "::selection background-color: inherit must keep owner's red background"
-        );
-
-        // 推进至稳态并验证 `grad_mid` 确实位于起点红与终态蓝之间（排除目标态短路重言式断言）。
-        cache.advance(Duration::from_millis(150));
-        let s_end = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("aend");
-        let grad_target = find_paint(&s_end, grad_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.bg_layers.clone())
-            .expect("grad target");
-        assert_ne!(grad_mid, grad_before);
-        assert_ne!(
-            grad_mid, grad_target,
-            "midpoint currentColor gradient must differ from settled target gradient"
-        );
-
-        // 卸载列表第 2 项时，脱离幽灵保留卸载前 `:nth-child(2n)`（蓝），不误匹配 `:first-child`/`:last-child`/`:only-child`。
-        runtime.click_label("DropMid").expect("drop mid");
-        let snap2 = runtime.presentation().expect("snap2");
-        let _ = Scene::build_cached(&snap2, vp, &env, &paths, &mut cache).expect("drop0");
-        cache.advance(Duration::from_millis(50));
-        let s_ghost = Scene::build_cached(&snap2, vp, &env, &paths, &mut cache).expect("drop50");
-        let ghost2 = find_paint(&s_ghost, item2_id);
-        assert_eq!(
-            ghost2.resolved.background(),
-            Some(Color::Literal([0, 0, 255, 255])),
-            "exiting item #2 ghost must keep :nth-child(2n) blue and never match :first-child/:last-child"
-        );
-        assert!(
-            ghost2.resolved.opacity() > 0.5,
-            "exiting item #2 ghost must not jump to :only-child opacity 0.1, got {}",
-            ghost2.resolved.opacity()
-        );
-    }
-}
+#[path = "motion_presence_tests.rs"]
+mod tests;

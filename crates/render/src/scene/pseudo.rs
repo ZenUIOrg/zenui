@@ -16,11 +16,11 @@ use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
-    CascadeDirection, CascadePseudoElement, ComputedLineHeight, ComputedStyle, ContentVal,
-    DisplayVal, Environment, Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto,
-    MatchDepRecorder, PseudoElementMask, Resolve, ResolveInput, ResolveOutput, SpacingVal,
-    StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal,
-    TextShadowLayer, ThemeGeneration, WrittenProperties,
+    CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
+    Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder,
+    PseudoElementMask, Resolve, ResolveInput, ResolveOutput, StandardProperty,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
+    ThemeGeneration, WrittenProperties,
 };
 use zenui_style::{Color, Direction, TextAlign, TextDecoration, TextOverflow};
 
@@ -150,16 +150,6 @@ impl PseudoSceneElement {
     }
 }
 
-/// `::placeholder` 显式声明（排除 `inherit` 转发）的逐字段排版覆写载体，
-/// 复用 `overlay_typography` 单源转换实时叠加到源控件当前动画态 `ResolvedStyle`。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PlaceholderTypographyOverride {
-    pub(crate) style: Arc<ComputedStyle>,
-    pub(crate) written: WrittenProperties,
-    pub(crate) direction: Option<Direction>,
-    pub(crate) owner_logical_align: TextAlign,
-}
-
 /// `::placeholder` 伪元素在 `<text-input>` 显示占位符时的完整文本绘制覆写。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlaceholderVisual {
@@ -169,8 +159,8 @@ pub(crate) struct PlaceholderVisual {
     pub(crate) background_color: Option<DynamicColorOverride>,
     /// `::placeholder { opacity }`（默认 `1.0`，绘制时在外层元素不透明度隔离组内单独成组）。
     pub(crate) opacity: f32,
-    /// `::placeholder` 显式排版覆写（`None` 时全部排版属性实时跟随源控件动画态）。
-    pub(crate) typography_override: Option<PlaceholderTypographyOverride>,
+    /// `::placeholder` 显式排版覆写合成后的 [`TextStyle`]（`None` 时零开销直接沿用源控件实时样式）。
+    pub(crate) text_style: Option<TextStyle>,
     /// `::placeholder` 是否显式声明了 `text-shadow`。
     pub(crate) text_shadows_explicit: bool,
     /// `::placeholder` 显式声明的 `text-shadow` 列表。
@@ -241,30 +231,161 @@ pub(super) struct ResolvedPseudos {
     pub(super) selection: Option<SelectionVisual>,
 }
 
-/// 计算 `<text-input>` 当前显示文本应使用的 [`TextStyle`]（占位符激活时逐字段叠加 `::placeholder` 显式排版覆写）。
+/// 计算 `<text-input>` 当前显示文本应使用的 [`TextStyle`]（占位符激活时直接复用已合成的 `::placeholder` 排版覆写）。
 pub(super) fn effective_input_text_style(
     is_placeholder: bool,
     resolved: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
 ) -> TextStyle {
     if is_placeholder
-        && let Some(ov) = visuals
+        && let Some(ts) = visuals
             .and_then(|v| v.placeholder_visual.as_ref())
-            .and_then(|ph| ph.typography_override.as_ref())
+            .and_then(|ph| ph.text_style)
     {
-        let mut r = resolved;
-        let fake_out = ResolveOutput::for_animation_overlay((*ov.style).clone(), ov.written);
-        overlay_typography(&fake_out, LegacyWinners::default(), &mut r);
-        if ov.written.contains(StandardProperty::TextAlign) || ov.direction.is_some() {
-            if !ov.written.contains(StandardProperty::TextAlign) {
-                r.text.align = ov.owner_logical_align;
-            }
-            let dir = ov.direction.unwrap_or_else(|| resolved.direction());
-            r.text.align = physical_text_align(r.text.align, dir);
-        }
-        return r.text_style();
+        return ts;
     }
     resolved.text_style()
+}
+
+/// 源元素在动效帧偏离目标态时，按当前帧 `anim_computed` 实时重算内联伪元素（`::placeholder` / `::selection`）。
+///
+/// 无匹配伪元素掩码或本帧未触及任何可被内联伪元素继承/引用的属性时 O(1) 零分配短路。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refresh_animated_inline_pseudos(
+    cascade: &RetainedCascadeTree,
+    cascade_env: &Environment,
+    element: &SnapshotElement,
+    intrinsic: Intrinsic,
+    anim_computed: &ComputedStyle,
+    diff_written: WrittenProperties,
+    slots_changed: bool,
+    owner_resolved: ResolvedStyle,
+    owner_logical_align: TextAlign,
+    paint_visuals: &mut Option<Arc<PaintVisuals>>,
+) -> Result<(), SceneError> {
+    let mask = cascade.pseudo_mask(element.key());
+    let has_ph = intrinsic == Intrinsic::TextInput && mask.contains(PseudoElementMask::PLACEHOLDER);
+    let has_sel = mask.contains(PseudoElementMask::SELECTION);
+    if (!has_ph && !has_sel) || (!slots_changed && !touches_inline_pseudo_deps(diff_written)) {
+        return Ok(());
+    }
+    let Some(base_facts) = cascade.facts_for(element.key()) else {
+        return Ok(());
+    };
+    let inherited = Inherited::from_animated_parent(anim_computed, diff_written);
+    let ctx = PseudoResolveCtx {
+        element,
+        base_facts: &base_facts,
+        inherited: &inherited,
+        primary_computed: anim_computed,
+        ancestor_utils: cascade.ancestor_utilities(element.key()),
+        cascade_env,
+    };
+
+    if has_ph {
+        let fresh_ph = resolve_placeholder_visual(&ctx, owner_resolved, owner_logical_align, None)?;
+        if paint_visuals
+            .as_deref()
+            .and_then(|v| v.placeholder_visual.as_ref())
+            != fresh_ph.as_ref()
+        {
+            let pv = paint_visuals.get_or_insert_with(|| Arc::new(PaintVisuals::default()));
+            Arc::make_mut(pv).placeholder_visual = fresh_ph;
+        }
+    }
+    if has_sel {
+        let fresh_sel = resolve_selection_visual(&ctx, None)?;
+        if paint_visuals
+            .as_deref()
+            .and_then(|v| v.selection_visual.as_ref())
+            != fresh_sel.as_ref()
+        {
+            let pv = paint_visuals.get_or_insert_with(|| Arc::new(PaintVisuals::default()));
+            Arc::make_mut(pv).selection_visual = fresh_sel;
+        }
+    }
+    if paint_visuals
+        .as_deref()
+        .is_some_and(PaintVisuals::is_default)
+    {
+        *paint_visuals = None;
+    }
+    Ok(())
+}
+
+struct PseudoResolveCtx<'a> {
+    element: &'a SnapshotElement,
+    base_facts: &'a zenui_style::cascade::Facts,
+    inherited: &'a Inherited,
+    primary_computed: &'a ComputedStyle,
+    ancestor_utils: &'a [zenui_style::cascade::SheetRef],
+    cascade_env: &'a Environment,
+}
+
+impl PseudoResolveCtx<'_> {
+    fn run(
+        &self,
+        pseudo: CascadePseudoElement,
+        dep_recorder: Option<&mut MatchDepRecorder>,
+    ) -> Result<ResolveOutput, SceneError> {
+        let facts = self.base_facts.clone().with_pseudo_element(Some(pseudo));
+        let input = ResolveInput::new(
+            self.element.style_set(),
+            &facts,
+            self.inherited,
+            self.cascade_env,
+            ThemeGeneration::new(0),
+        )
+        .with_default_sheets(
+            Some(preflight_base_sheet()),
+            Some(intrinsic_components_sheet()),
+        )
+        .with_ancestor_utilities(self.ancestor_utils)
+        .with_parent_style(self.primary_computed);
+        // CSS 内联 `style="..."` 永不作用于伪元素，因此传入空内联声明切片。
+        Resolve::run_with_coexistence_and_deps(input, LegacyCoexistence::EMPTY, &[], dep_recorder)
+            .map_err(|err| map_resolve_error(self.element.id(), err))
+    }
+}
+
+const INLINE_PSEUDO_TYPO_PROPS: &[StandardProperty] = {
+    use StandardProperty as P;
+    &[
+        P::FontFamily,
+        P::FontSize,
+        P::FontWeight,
+        P::FontStyle,
+        P::FontStretch,
+        P::FontVariantNumeric,
+        P::WebkitLineClamp,
+        P::LineHeight,
+        P::LetterSpacing,
+        P::TextAlign,
+        P::TextDecorationLine,
+        P::TextOverflow,
+        P::TextWrapMode,
+        P::WordBreak,
+        P::OverflowWrap,
+        P::Direction,
+    ]
+};
+
+fn touches_inline_pseudo_deps(diff_written: WrittenProperties) -> bool {
+    use StandardProperty as P;
+    const EXTRA: &[StandardProperty] = &[
+        P::TextDecorationColor,
+        P::TextDecorationStyle,
+        P::TextDecorationThickness,
+        P::TextUnderlineOffset,
+        P::Color,
+        P::BackgroundColor,
+        P::Opacity,
+        P::TextShadow,
+    ];
+    INLINE_PSEUDO_TYPO_PROPS
+        .iter()
+        .chain(EXTRA.iter())
+        .any(|&p| diff_written.contains(p))
 }
 
 /// 按元素有效 [`PseudoElementMask`] 解析 `::before`/`::after`/`::placeholder`/`::selection`。
@@ -290,20 +411,22 @@ pub(super) fn resolve_pseudo_elements(
         return Ok(None);
     };
     let inherited = Inherited::from_parent(primary_computed);
-    let ancestor_utils = cascade.ancestor_utilities(element.key());
+    let ctx = PseudoResolveCtx {
+        element,
+        base_facts: &base_facts,
+        inherited: &inherited,
+        primary_computed,
+        ancestor_utils: cascade.ancestor_utilities(element.key()),
+        cascade_env,
+    };
 
     let allow_boxes = !intrinsic.is_leaf();
     let before = if allow_boxes && mask.contains(PseudoElementMask::BEFORE) {
         resolve_generated_box(
-            element,
+            &ctx,
             PseudoSlot::Before,
-            &base_facts,
-            &inherited,
-            primary_computed,
             owner_resolved,
             owner_logical_align,
-            ancestor_utils,
-            cascade_env,
             calcs,
             dep_recorder.as_deref_mut(),
         )?
@@ -312,15 +435,10 @@ pub(super) fn resolve_pseudo_elements(
     };
     let after = if allow_boxes && mask.contains(PseudoElementMask::AFTER) {
         resolve_generated_box(
-            element,
+            &ctx,
             PseudoSlot::After,
-            &base_facts,
-            &inherited,
-            primary_computed,
             owner_resolved,
             owner_logical_align,
-            ancestor_utils,
-            cascade_env,
             calcs,
             dep_recorder.as_deref_mut(),
         )?
@@ -330,29 +448,16 @@ pub(super) fn resolve_pseudo_elements(
     let placeholder =
         if intrinsic == Intrinsic::TextInput && mask.contains(PseudoElementMask::PLACEHOLDER) {
             resolve_placeholder_visual(
-                element,
-                &base_facts,
-                &inherited,
-                primary_computed,
+                &ctx,
                 owner_resolved,
                 owner_logical_align,
-                ancestor_utils,
-                cascade_env,
                 dep_recorder.as_deref_mut(),
             )?
         } else {
             None
         };
     let selection = if mask.contains(PseudoElementMask::SELECTION) {
-        resolve_selection_visual(
-            element,
-            &base_facts,
-            &inherited,
-            primary_computed,
-            ancestor_utils,
-            cascade_env,
-            dep_recorder,
-        )?
+        resolve_selection_visual(&ctx, dep_recorder)?
     } else {
         None
     };
@@ -383,60 +488,15 @@ pub(super) fn merge_pseudo_paint_visuals(
     inner.selection_visual = selection;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_pseudo_resolve(
-    element: &SnapshotElement,
-    pseudo: CascadePseudoElement,
-    base_facts: &zenui_style::cascade::Facts,
-    inherited: &Inherited,
-    primary_computed: &ComputedStyle,
-    ancestor_utils: &[zenui_style::cascade::SheetRef],
-    cascade_env: &Environment,
-    dep_recorder: Option<&mut MatchDepRecorder>,
-) -> Result<ResolveOutput, SceneError> {
-    let facts = base_facts.clone().with_pseudo_element(Some(pseudo));
-    let input = ResolveInput::new(
-        element.style_set(),
-        &facts,
-        inherited,
-        cascade_env,
-        ThemeGeneration::new(0),
-    )
-    .with_default_sheets(
-        Some(preflight_base_sheet()),
-        Some(intrinsic_components_sheet()),
-    )
-    .with_ancestor_utilities(ancestor_utils)
-    .with_parent_style(primary_computed);
-    // CSS 内联 `style="..."` 永不作用于伪元素，因此传入空内联声明切片。
-    Resolve::run_with_coexistence_and_deps(input, LegacyCoexistence::EMPTY, &[], dep_recorder)
-        .map_err(|err| map_resolve_error(element.id(), err))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn resolve_generated_box(
-    element: &SnapshotElement,
+    ctx: &PseudoResolveCtx<'_>,
     slot: PseudoSlot,
-    base_facts: &zenui_style::cascade::Facts,
-    inherited: &Inherited,
-    primary_computed: &ComputedStyle,
     owner_resolved: ResolvedStyle,
     owner_logical_align: TextAlign,
-    ancestor_utils: &[zenui_style::cascade::SheetRef],
-    cascade_env: &Environment,
     calcs: &mut CalcArena,
     dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<ResolvedPseudoBox>, SceneError> {
-    let out = run_pseudo_resolve(
-        element,
-        slot.to_cascade(),
-        base_facts,
-        inherited,
-        primary_computed,
-        ancestor_utils,
-        cascade_env,
-        dep_recorder,
-    )?;
+    let out = ctx.run(slot.to_cascade(), dep_recorder)?;
     // CSS Generated Content：仅当 `content` 为文本值（含空串 `""`）且 `display != none` 时生成盒。
     let ContentVal::Text(content_text) = &out.style.props.content_val else {
         return Ok(None);
@@ -463,7 +523,7 @@ fn resolve_generated_box(
 
     let (cascade_transform, paint_visuals, order) = overlay_computed_style(
         &out,
-        primary_computed.props.direction,
+        ctx.primary_computed.props.direction,
         false,
         None,
         LegacyWinners::default(),
@@ -492,256 +552,166 @@ fn resolve_generated_box(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct InlinePseudoVisualFields {
+    color: Option<Color>,
+    background_color: Option<DynamicColorOverride>,
+    text_shadows_explicit: bool,
+    text_shadows: Option<Arc<[TextShadowLayer]>>,
+    text_decoration_line: Option<TextDecorationLineFlags>,
+    text_decoration_color: DynamicColorOverride,
+    text_decoration_style: Option<TextDecorationStyleVal>,
+    text_decoration_thickness: Option<TextDecorationThicknessVal>,
+    text_underline_offset: Option<LengthPercentageOrAuto>,
+}
+
+impl InlinePseudoVisualFields {
+    fn extract(
+        out: &ResolveOutput,
+        raw_exp: WrittenProperties,
+        exp: WrittenProperties,
+        primary_computed: &ComputedStyle,
+    ) -> Self {
+        let color = exp
+            .contains(StandardProperty::Color)
+            .then_some(Color::Literal(out.style.text.color.0));
+        let background_color = raw_exp
+            .contains(StandardProperty::BackgroundColor)
+            .then(|| {
+                dynamic_color_from_computed(
+                    &out.style,
+                    StandardProperty::BackgroundColor,
+                    out.style.paint.background_color,
+                )
+            });
+        let text_shadows_explicit = exp.contains(StandardProperty::TextShadow)
+            || (exp.contains(StandardProperty::Color)
+                && primary_computed.has_current_color_expr(StandardProperty::TextShadow));
+        let text_shadows = if text_shadows_explicit {
+            out.style
+                .paint
+                .text_shadow
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+        } else {
+            None
+        };
+        let text_decoration_color = if exp.contains(StandardProperty::TextDecorationColor) {
+            dynamic_color_from_computed(
+                &out.style,
+                StandardProperty::TextDecorationColor,
+                out.style.text.text_decoration_color,
+            )
+        } else {
+            DynamicColorOverride::Inherit
+        };
+        Self {
+            color,
+            background_color,
+            text_shadows_explicit,
+            text_shadows,
+            text_decoration_line: exp
+                .contains(StandardProperty::TextDecorationLine)
+                .then_some(out.style.text.text_decoration_line),
+            text_decoration_color,
+            text_decoration_style: exp
+                .contains(StandardProperty::TextDecorationStyle)
+                .then_some(out.style.text.text_decoration_style),
+            text_decoration_thickness: exp
+                .contains(StandardProperty::TextDecorationThickness)
+                .then_some(out.style.text.text_decoration_thickness),
+            text_underline_offset: exp
+                .contains(StandardProperty::TextUnderlineOffset)
+                .then_some(out.style.text.text_underline_offset),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.color.is_none()
+            && self.background_color.is_none()
+            && !self.text_shadows_explicit
+            && self.text_decoration_line.is_none()
+            && self.text_decoration_color == DynamicColorOverride::Inherit
+            && self.text_decoration_style.is_none()
+            && self.text_decoration_thickness.is_none()
+            && self.text_underline_offset.is_none()
+    }
+}
+
 fn resolve_placeholder_visual(
-    element: &SnapshotElement,
-    base_facts: &zenui_style::cascade::Facts,
-    inherited: &Inherited,
-    primary_computed: &ComputedStyle,
-    _owner_resolved: ResolvedStyle,
+    ctx: &PseudoResolveCtx<'_>,
+    owner_resolved: ResolvedStyle,
     owner_logical_align: TextAlign,
-    ancestor_utils: &[zenui_style::cascade::SheetRef],
-    cascade_env: &Environment,
     dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<PlaceholderVisual>, SceneError> {
-    let out = run_pseudo_resolve(
-        element,
-        CascadePseudoElement::Placeholder,
-        base_facts,
-        inherited,
-        primary_computed,
-        ancestor_utils,
-        cascade_env,
-        dep_recorder,
-    )?;
+    let out = ctx.run(CascadePseudoElement::Placeholder, dep_recorder)?;
     let raw_exp = out.written_explicit;
     if raw_exp.is_empty() {
         return Ok(None);
     }
     let exp = raw_exp.without(out.inherited_forwarded);
-    let mut typo_written = WrittenProperties::EMPTY;
-    for prop in [
-        StandardProperty::FontFamily,
-        StandardProperty::FontSize,
-        StandardProperty::FontWeight,
-        StandardProperty::FontStyle,
-        StandardProperty::FontStretch,
-        StandardProperty::FontVariantNumeric,
-        StandardProperty::WebkitLineClamp,
-        StandardProperty::LineHeight,
-        StandardProperty::LetterSpacing,
-        StandardProperty::TextAlign,
-        StandardProperty::TextDecorationLine,
-        StandardProperty::TextOverflow,
-        StandardProperty::TextWrapMode,
-        StandardProperty::WordBreak,
-        StandardProperty::OverflowWrap,
-    ] {
-        if exp.contains(prop) {
-            typo_written.insert(prop);
-        }
-    }
-    // `::placeholder` 显式覆写字号时，继承自源控件的固定像素 `line-height` / `letter-spacing`
-    // 需按占位符字号重新换算比例，避免二次缩放。
-    if typo_written.contains(StandardProperty::FontSize) {
-        if matches!(out.style.text.line_height, ComputedLineHeight::Px(_)) {
-            typo_written.insert(StandardProperty::LineHeight);
-        }
-        if matches!(
-            out.style.text.letter_spacing,
-            SpacingVal::Px(_) | SpacingVal::Calc(_)
-        ) {
-            typo_written.insert(StandardProperty::LetterSpacing);
-        }
-    }
-    let ph_dir_override =
-        exp.contains(StandardProperty::Direction)
-            .then_some(match out.style.props.direction {
+    let has_typo_override = INLINE_PSEUDO_TYPO_PROPS.iter().any(|&p| exp.contains(p));
+    let text_style = has_typo_override.then(|| {
+        let mut r = owner_resolved;
+        r.text.align = owner_logical_align;
+        overlay_typography(&out, LegacyWinners::default(), &mut r);
+        if exp.contains(StandardProperty::Direction) {
+            r.direction = match out.style.props.direction {
                 CascadeDirection::Ltr => Direction::Ltr,
                 CascadeDirection::Rtl => Direction::Rtl,
-            });
-    let typography_override = (!typo_written.is_empty() || ph_dir_override.is_some()).then(|| {
-        PlaceholderTypographyOverride {
-            style: Arc::new(out.style.clone()),
-            written: typo_written,
-            direction: ph_dir_override,
-            owner_logical_align,
+            };
         }
+        r.text.align = physical_text_align(r.text.align, r.direction());
+        r.text_style()
     });
-
-    let color = exp
-        .contains(StandardProperty::Color)
-        .then_some(Color::Literal(out.style.text.color.0));
-    let background_color = raw_exp
-        .contains(StandardProperty::BackgroundColor)
-        .then(|| {
-            dynamic_color_from_computed(
-                &out.style,
-                StandardProperty::BackgroundColor,
-                out.style.paint.background_color,
-            )
-        });
     let opacity = if raw_exp.contains(StandardProperty::Opacity) {
         out.style.paint.opacity.to_f32().clamp(0.0, 1.0)
     } else {
         1.0
     };
-    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow)
-        || (exp.contains(StandardProperty::Color)
-            && primary_computed.has_current_color_expr(StandardProperty::TextShadow));
-    let text_shadows = if text_shadows_explicit {
-        out.style
-            .paint
-            .text_shadow
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .cloned()
-    } else {
-        None
-    };
-    let text_decoration_line = exp
-        .contains(StandardProperty::TextDecorationLine)
-        .then_some(out.style.text.text_decoration_line);
-    let text_decoration_color = if exp.contains(StandardProperty::TextDecorationColor) {
-        dynamic_color_from_computed(
-            &out.style,
-            StandardProperty::TextDecorationColor,
-            out.style.text.text_decoration_color,
-        )
-    } else {
-        DynamicColorOverride::Inherit
-    };
-    let text_decoration_style = exp
-        .contains(StandardProperty::TextDecorationStyle)
-        .then_some(out.style.text.text_decoration_style);
-    let text_decoration_thickness = exp
-        .contains(StandardProperty::TextDecorationThickness)
-        .then_some(out.style.text.text_decoration_thickness);
-    let text_underline_offset = exp
-        .contains(StandardProperty::TextUnderlineOffset)
-        .then_some(out.style.text.text_underline_offset);
-
-    if color.is_none()
-        && background_color.is_none()
-        && (opacity - 1.0).abs() < f32::EPSILON
-        && typography_override.is_none()
-        && !text_shadows_explicit
-        && text_decoration_line.is_none()
-        && text_decoration_color == DynamicColorOverride::Inherit
-        && text_decoration_style.is_none()
-        && text_decoration_thickness.is_none()
-        && text_underline_offset.is_none()
-    {
+    let f = InlinePseudoVisualFields::extract(&out, raw_exp, exp, ctx.primary_computed);
+    if f.is_empty() && (opacity - 1.0).abs() < f32::EPSILON && text_style.is_none() {
         return Ok(None);
     }
-
     Ok(Some(PlaceholderVisual {
-        color,
-        background_color,
+        color: f.color,
+        background_color: f.background_color,
         opacity,
-        typography_override,
-        text_shadows_explicit,
-        text_shadows,
-        text_decoration_line,
-        text_decoration_color,
-        text_decoration_style,
-        text_decoration_thickness,
-        text_underline_offset,
+        text_style,
+        text_shadows_explicit: f.text_shadows_explicit,
+        text_shadows: f.text_shadows,
+        text_decoration_line: f.text_decoration_line,
+        text_decoration_color: f.text_decoration_color,
+        text_decoration_style: f.text_decoration_style,
+        text_decoration_thickness: f.text_decoration_thickness,
+        text_underline_offset: f.text_underline_offset,
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_selection_visual(
-    element: &SnapshotElement,
-    base_facts: &zenui_style::cascade::Facts,
-    inherited: &Inherited,
-    primary_computed: &ComputedStyle,
-    ancestor_utils: &[zenui_style::cascade::SheetRef],
-    cascade_env: &Environment,
+    ctx: &PseudoResolveCtx<'_>,
     dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<SelectionVisual>, SceneError> {
-    let out = run_pseudo_resolve(
-        element,
-        CascadePseudoElement::Selection,
-        base_facts,
-        inherited,
-        primary_computed,
-        ancestor_utils,
-        cascade_env,
-        dep_recorder,
-    )?;
+    let out = ctx.run(CascadePseudoElement::Selection, dep_recorder)?;
     let raw_exp = out.written_explicit;
     if raw_exp.is_empty() {
         return Ok(None);
     }
     let exp = raw_exp.without(out.inherited_forwarded);
-    let background_color = raw_exp
-        .contains(StandardProperty::BackgroundColor)
-        .then(|| {
-            dynamic_color_from_computed(
-                &out.style,
-                StandardProperty::BackgroundColor,
-                out.style.paint.background_color,
-            )
-        });
-    let color = exp
-        .contains(StandardProperty::Color)
-        .then_some(Color::Literal(out.style.text.color.0));
-    let text_shadows_explicit = exp.contains(StandardProperty::TextShadow)
-        || (exp.contains(StandardProperty::Color)
-            && primary_computed.has_current_color_expr(StandardProperty::TextShadow));
-    let text_shadows = if text_shadows_explicit {
-        out.style
-            .paint
-            .text_shadow
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .cloned()
-    } else {
-        None
-    };
-    let text_decoration_line = exp
-        .contains(StandardProperty::TextDecorationLine)
-        .then_some(out.style.text.text_decoration_line);
-    let text_decoration_color = if exp.contains(StandardProperty::TextDecorationColor) {
-        dynamic_color_from_computed(
-            &out.style,
-            StandardProperty::TextDecorationColor,
-            out.style.text.text_decoration_color,
-        )
-    } else {
-        DynamicColorOverride::Inherit
-    };
-    let text_decoration_style = exp
-        .contains(StandardProperty::TextDecorationStyle)
-        .then_some(out.style.text.text_decoration_style);
-    let text_decoration_thickness = exp
-        .contains(StandardProperty::TextDecorationThickness)
-        .then_some(out.style.text.text_decoration_thickness);
-    let text_underline_offset = exp
-        .contains(StandardProperty::TextUnderlineOffset)
-        .then_some(out.style.text.text_underline_offset);
-    if background_color.is_none()
-        && color.is_none()
-        && !text_shadows_explicit
-        && text_decoration_line.is_none()
-        && text_decoration_color == DynamicColorOverride::Inherit
-        && text_decoration_style.is_none()
-        && text_decoration_thickness.is_none()
-        && text_underline_offset.is_none()
-    {
+    let f = InlinePseudoVisualFields::extract(&out, raw_exp, exp, ctx.primary_computed);
+    if f.is_empty() {
         return Ok(None);
     }
     Ok(Some(SelectionVisual {
-        background_color,
-        color,
-        text_shadows_explicit,
-        text_shadows,
-        text_decoration_line,
-        text_decoration_color,
-        text_decoration_style,
-        text_decoration_thickness,
-        text_underline_offset,
+        background_color: f.background_color,
+        color: f.color,
+        text_shadows_explicit: f.text_shadows_explicit,
+        text_shadows: f.text_shadows,
+        text_decoration_line: f.text_decoration_line,
+        text_decoration_color: f.text_decoration_color,
+        text_decoration_style: f.text_decoration_style,
+        text_decoration_thickness: f.text_decoration_thickness,
+        text_underline_offset: f.text_underline_offset,
     }))
 }
 

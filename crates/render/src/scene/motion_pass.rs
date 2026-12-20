@@ -38,7 +38,7 @@ use super::motion_legacy::{
     apply_legacy_animated_computed, legacy_needs_motion, legacy_resolved_to_computed,
 };
 use super::paint_visuals::PaintVisuals;
-use super::pseudo::{PseudoSlot, effective_input_text_style};
+use super::pseudo::{PseudoSlot, effective_input_text_style, refresh_animated_inline_pseudos};
 use super::retained::{RetainedLayout, TargetLayoutBox, compute_layout, invalidate};
 use super::style::{Intrinsic, ResolvedStyle};
 use super::style_interp::physical_text_align;
@@ -417,7 +417,7 @@ fn run_motion_pass_core(
                     intrinsic_opt,
                     Some(Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput)
                 );
-                let (tr, pv, ord) = overlay_animated_computed_style(
+                let (tr, mut pv, ord) = overlay_animated_computed_style(
                     &anim_computed,
                     diff_written,
                     parent_dir,
@@ -431,10 +431,25 @@ fn run_motion_pass_core(
                     &mut res,
                     &mut cur,
                 );
-                if !diff_written.contains(StandardProperty::TextAlign) {
-                    res.text.align = physical_text_align(owner_logical_align, res.direction());
+                let live_logical_align = if diff_written.contains(StandardProperty::TextAlign) {
+                    res.text.align
                 } else {
-                    res.text.align = physical_text_align(res.text.align, res.direction());
+                    owner_logical_align
+                };
+                res.text.align = physical_text_align(live_logical_align, res.direction());
+                if let Some(intrinsic) = intrinsic_opt {
+                    refresh_animated_inline_pseudos(
+                        &layout.cascade,
+                        cascade_env,
+                        el,
+                        intrinsic,
+                        &anim_computed,
+                        diff_written,
+                        base_target.slots != anim_computed.slots,
+                        res,
+                        live_logical_align,
+                        &mut pv,
+                    )?;
                 }
                 st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
                 st.overflow.y = overflow_to_taffy(res.effective_overflow_y());

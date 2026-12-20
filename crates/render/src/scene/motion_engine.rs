@@ -360,6 +360,7 @@ impl MotionEngine {
         if !input.animations_enabled {
             let mut out = working_base.unwrap_or_else(|| (**target).clone());
             let mut snapped_cats = inherited_cats;
+            let mut snapped_written = WrittenProperties::EMPTY;
             if !target_display_none
                 && let Some(motion) = motion_opt
                 && motion.has_any_animation()
@@ -384,9 +385,16 @@ impl MotionEngine {
                         );
                         if res.applied {
                             snapped_cats = snapped_cats.union(res.affected_categories);
+                            snapped_written = snapped_written.union(res.written);
                         }
                     }
                 }
+            }
+            if !snapped_cats.is_empty() {
+                if out.text.color != target.text.color {
+                    resync_animated_current_color(&mut out, input.env, snapped_written);
+                }
+                resync_animated_border_widths(&mut out, target, snapped_written);
             }
             let animated = if snapped_cats.is_empty() {
                 Arc::clone(target)
@@ -460,10 +468,24 @@ impl MotionEngine {
             let prev_target = Arc::clone(&state.last_target);
             // 先在 `now_ms` 采样当前正在运行中的过渡快照，作为中途改目标的真实起点。
             let mut current_snapshot = (*prev_target).clone();
+            let mut sampled_written = WrittenProperties::EMPTY;
             for track in state.transitions.values() {
                 if track.is_running(now_ms) {
                     track.sample_into(now_ms, &mut current_snapshot);
+                    if let AnimatableProp::Standard(sp) = track.prop {
+                        sampled_written.insert(sp);
+                    }
                 }
+            }
+            if !sampled_written.is_empty() {
+                if current_snapshot.text.color != prev_target.text.color {
+                    resync_animated_current_color(
+                        &mut current_snapshot,
+                        input.env,
+                        sampled_written,
+                    );
+                }
+                resync_animated_border_widths(&mut current_snapshot, &prev_target, sampled_written);
             }
             let current_snapshot = Arc::new(current_snapshot);
 
@@ -754,9 +776,7 @@ impl MotionEngine {
         if color_transitioned || out.text.color != target.text.color {
             resync_animated_current_color(&mut out, input.env, explicit_anim_written);
         }
-        if out.paint.border_style != target.paint.border_style {
-            resync_animated_border_widths(&mut out, target, explicit_anim_written);
-        }
+        resync_animated_border_widths(&mut out, target, explicit_anim_written);
 
         let animated = if cats.is_empty() {
             Arc::clone(target)

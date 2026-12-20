@@ -19,6 +19,7 @@ use zenui_style::{BorderStyle, Color, Property, TextDecoration};
 use crate::layout::geometry::{Point, Rect};
 
 use super::cascade_bridge::should_apply;
+use super::cascade_bridge_conv::{border_sides_visible, overlay_border_colors};
 use super::style::{LegacyWinners, ResolvedStyle};
 
 /// 预编译的复合 `currentColor` 颜色表达式（如 `color-mix(in srgb, currentColor 50%, white)`），
@@ -338,6 +339,8 @@ pub(super) fn overlay_borders_and_radii(
     use StandardProperty as P;
     let l = &out.style.layout;
     let p = &out.style.paint;
+    let prev_visible =
+        is_animation_overlay.then(|| border_sides_visible(*resolved, vis, has_intrinsic_border));
 
     // 1. 逐边边框宽度与样式（统一冲突列表：旧 `BorderWidth` / `Border{Side}` 位于 utilities 级）。
     let bt_w = should_apply(
@@ -484,30 +487,6 @@ pub(super) fn overlay_borders_and_radii(
     }
 
     // 2. 逐边边框颜色与 CSS 初始 `currentColor` 回落（与上方 `bt_w..bl_s` 共享同一批胜出判定）。
-    let c_t = should_apply(
-        out,
-        P::BorderTopColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_r = should_apply(
-        out,
-        P::BorderRightColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_b = should_apply(
-        out,
-        P::BorderBottomColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_l = should_apply(
-        out,
-        P::BorderLeftColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
     let any_author_border = [
         (bt_w, P::BorderTopWidth),
         (br_w, P::BorderRightWidth),
@@ -520,58 +499,17 @@ pub(super) fn overlay_borders_and_radii(
     ]
     .into_iter()
     .any(|(applied, prop)| applied && out.written_non_default.contains(prop));
-    if c_t || c_r || c_b || c_l {
-        let legacy_color = legacy_winners
-            .contains(Property::BorderColor)
-            .then_some(resolved.border_color)
-            .flatten();
-        let prev_colors =
-            is_animation_overlay.then(|| vis.border_colors.unwrap_or([resolved.border_color; 4]));
-        let cascade_default_for_unwritten =
-            any_author_border || color_applies || !has_intrinsic_border;
-        let pick_c = |applied: bool, prop: P, rgba: [u8; 4], side: usize| {
-            if let Some(prev) = prev_colors {
-                if !applied || (prev[side].is_none() && out.style.is_direct_current_color(prop)) {
-                    return prev[side];
-                }
-                return Some(Color::Literal(rgba));
-            }
-            if applied {
-                Some(Color::Literal(rgba))
-            } else if let Some(lc) = legacy_color {
-                Some(lc)
-            } else if cascade_default_for_unwritten {
-                Some(Color::Literal(rgba))
-            } else {
-                None
-            }
-        };
-        let colors = [
-            pick_c(c_t, P::BorderTopColor, p.border_color.top.0, 0),
-            pick_c(c_r, P::BorderRightColor, p.border_color.right.0, 1),
-            pick_c(c_b, P::BorderBottomColor, p.border_color.bottom.0, 2),
-            pick_c(c_l, P::BorderLeftColor, p.border_color.left.0, 3),
-        ];
-        let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
-        if all_same {
-            resolved.border_color = colors[0];
-            vis.border_colors = None;
-        } else {
-            vis.border_colors = Some(colors);
-        }
-    } else if !is_animation_overlay {
-        let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
-        if !legacy_winners.contains(Property::BorderColor)
-            && resolved.border_style != BorderStyle::None
-            && resolved
-                .border_widths
-                .iter()
-                .any(|w| w.unwrap_or(default_border_w) > 0.0)
-            && (any_author_border || color_applies)
-        {
-            resolved.border_color = Some(Color::Literal(p.border_color.top.0));
-        }
-    }
+    overlay_border_colors(
+        out,
+        has_intrinsic_border,
+        legacy_winners,
+        is_animation_overlay,
+        color_applies,
+        any_author_border,
+        prev_visible,
+        resolved,
+        vis,
+    );
 
     // 3. 逐角与椭圆圆角（合并旧 `Property::Radius` 到未覆写角，同时作用于 X 与 Y 轴半径）。
     let r_tl = should_apply(

@@ -13,9 +13,9 @@ use taffy::prelude::{
 use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    AspectRatioVal, BlendModeVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection,
-    ComputedLineHeight, ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal,
-    FlexWrapVal, FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
+    AspectRatioVal, BlendModeVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
+    ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
+    FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
     MatchDepRecorder, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError,
     ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
     TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
@@ -37,7 +37,7 @@ use super::cascade_bridge_conv::{
     grid_line_names_to_taffy, grid_line_to_taffy, grid_track_size_to_taffy,
     justify_content_to_taffy, justify_items_to_taffy, justify_self_to_taffy,
     legacy_property_superseded_by_cascade, lp_to_taffy, lpa_to_taffy, overflow_to_zenui,
-    size_to_lpa, size_to_taffy, try_pack_legacy_transform,
+    overlay_outline, size_to_lpa, size_to_taffy, try_pack_legacy_transform,
 };
 use super::cascade_legacy_project::project_legacy_winners_into_computed;
 
@@ -958,64 +958,13 @@ fn overlay_borders_and_paint(
         vis,
     );
 
-    // CSS `outline-style: none|hidden` 抑制轮廓绘制，即使 `outline-width` 非零；
-    // 仅声明可见 `outline-style: solid` 而未写 `outline-width` 时不得用 CSS 初始 `3px` 覆写旧 `outline-*` 宽度。
-    let outline_s = should_apply(
+    overlay_outline(
         out,
-        StandardProperty::OutlineStyle,
         legacy_winners,
-        &[Property::OutlineWidth],
+        is_animation_overlay,
+        color_applies,
+        resolved,
     );
-    let outline_w = should_apply(
-        out,
-        StandardProperty::OutlineWidth,
-        legacy_winners,
-        &[Property::OutlineWidth],
-    );
-    if outline_s || outline_w {
-        let suppressed = matches!(
-            p.outline_style,
-            BorderStyleVal::None | BorderStyleVal::Hidden
-        );
-        if suppressed && outline_s {
-            resolved.outline_width = 0.0;
-        } else if outline_w {
-            let active =
-                !suppressed || (legacy_winners.contains(Property::OutlineWidth) && !outline_s);
-            resolved.outline_width = if active {
-                p.outline_width.to_f32_px().max(0.0)
-            } else {
-                0.0
-            };
-        } else if !legacy_winners.contains(Property::OutlineWidth)
-            && (!is_animation_overlay || resolved.outline_width == 0.0)
-        {
-            resolved.outline_width = p.outline_width.to_f32_px().max(0.0);
-        }
-    }
-    let outline_c = should_apply(
-        out,
-        StandardProperty::OutlineColor,
-        legacy_winners,
-        &[Property::OutlineColor],
-    );
-    if outline_c {
-        if !(is_animation_overlay
-            && resolved.outline_color.is_none()
-            && out
-                .style
-                .is_direct_current_color(StandardProperty::OutlineColor))
-        {
-            resolved.outline_color = Some(Color::Literal(p.outline_color.0));
-        }
-    } else if !is_animation_overlay
-        && !legacy_winners.contains(Property::OutlineColor)
-        && resolved.outline_width > 0.0
-        && (outline_s || outline_w || color_applies)
-    {
-        // CSS 初始 `outline-color` 为 `currentColor`：级联驱动可见轮廓或前景色时防止绘制层回落 `palette.ring`。
-        resolved.outline_color = Some(Color::Literal(p.outline_color.0));
-    }
     if should_apply(
         out,
         StandardProperty::OutlineOffset,

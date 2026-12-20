@@ -357,6 +357,9 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
         | P::JustifyItems
         | P::JustifySelf
         | P::GridAutoFlow => F::LAYOUT.union(F::DISCRETE),
+        P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => {
+            F::PAINT.union(F::LAYOUT).union(F::DISCRETE)
+        }
         P::FontStyle
         | P::TextAlign
         | P::TextTransform
@@ -845,9 +848,8 @@ pub fn resync_animated_current_color(
     }
 }
 
-/// 按 CSS Backgrounds 3 used-value 规则同步动效采样后的 `border-*-width` 与 `border-*-style`：
-/// 任一侧样式为 `none`/`hidden` 时宽度归零；若某侧由目标态 `none`/`hidden` 恢复为可见样式且宽度未独立动画，
-/// 则从目标态归零前快照恢复声明宽度。
+/// 按 CSS Backgrounds 3 计算值不变量同步动效采样后的 `border-*-width` 与 `border-*-style`：
+/// 任一侧当前样式为 `none`/`hidden` 时宽度归零；可见侧若宽度未独立动画，则按目标态归零前宽度恢复。
 pub fn resync_animated_border_widths(
     style: &mut ComputedStyle,
     target: &ComputedStyle,
@@ -857,35 +859,28 @@ pub fn resync_animated_border_widths(
         (
             StandardProperty::BorderTopWidth,
             style.paint.border_style.top,
-            target.paint.border_style.top,
             &mut style.layout.border_width.top,
         ),
         (
             StandardProperty::BorderRightWidth,
             style.paint.border_style.right,
-            target.paint.border_style.right,
             &mut style.layout.border_width.right,
         ),
         (
             StandardProperty::BorderBottomWidth,
             style.paint.border_style.bottom,
-            target.paint.border_style.bottom,
             &mut style.layout.border_width.bottom,
         ),
         (
             StandardProperty::BorderLeftWidth,
             style.paint.border_style.left,
-            target.paint.border_style.left,
             &mut style.layout.border_width.left,
         ),
     ];
-    for (w_prop, cur_style, tgt_style, width_slot) in sides {
+    for (w_prop, cur_style, width_slot) in sides {
         if cur_style.suppresses_border_width() {
             *width_slot = FixedPx::ZERO;
-        } else if tgt_style.suppresses_border_width()
-            && !explicitly_animated.contains(w_prop)
-            && *width_slot == FixedPx::ZERO
-        {
+        } else if !explicitly_animated.contains(w_prop) {
             *width_slot = target.unzeroed_border_width_side(w_prop);
         }
     }
@@ -1017,9 +1012,7 @@ impl super::Animate {
         if animated.contains(StandardProperty::Color) {
             resync_animated_current_color(&mut out, env, animated);
         }
-        if out.paint.border_style != to.paint.border_style {
-            resync_animated_border_widths(&mut out, to, animated);
-        }
+        resync_animated_border_widths(&mut out, to, animated);
         out
     }
 }

@@ -875,3 +875,140 @@ fn current_color_marker_sync_in_keyframes_and_child_color_override_isolation() {
         "inherited text-shadow switching currentColor templates must evaluate against child's own yellow color"
     );
 }
+
+#[test]
+fn border_style_width_zeroing_across_interpolate_and_keyframes() {
+    use super::super::animate_keyframes::{CompiledKeyframeTimeline, evaluate_keyframe_timeline};
+    use super::super::motion_ir::{
+        AnimationDirectionVal, AnimationFillModeVal, AnimationIterationCountVal,
+        AnimationPlayStateVal, EasingFunction, MotionFloat, ResolvedAnimationLayer,
+    };
+    use super::super::sheet::CompiledSheet;
+    use super::super::{
+        BorderStyleVal, CapabilityMatrix, Facts, Inherited, NodeFacts, Resolve, StyleLayers,
+    };
+
+    let env = Environment::default();
+    let sheet = CompiledSheet::parse_css(
+        ".solid4 { border-style: none; border-top-width: 4px; border-top-style: solid; } \
+         .none4 { border-style: none; border-top-width: 4px; border-top-style: none; } \
+         .none6 { border-style: none; border-top-width: 6px; border-top-style: none; } \
+         @keyframes stop-zero { from { border-top-style: none; border-top-width: 8px; } to { border-top-style: none; border-top-width: 8px; } } \
+         @keyframes show-border { from { border-top-style: none; } to { border-top-style: solid; } } \
+         @keyframes grow-under-none { from { border-top-width: 2px; } to { border-top-width: 10px; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse border sheet");
+    let layers = StyleLayers {
+        components: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let resolve_cls = |cls: &str| {
+        Resolve::resolve_layers(
+            &layers,
+            &Facts::standalone(NodeFacts::new("view").with_class(cls)),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect(cls)
+    };
+    let solid4 = resolve_cls("solid4");
+    let none4 = resolve_cls("none4");
+    let none6 = resolve_cls("none6");
+
+    // 1. `Animate::interpolate_styles` (`solid, 4px -> none, 0px`, `allow_discrete = true`):
+    //    t=0.25 仍为 solid 且连续插值为 3px；t=0.75 翻转为 none，必须强制归零为 0px（不得残留 1px）。
+    let mid25 = Animate::interpolate_styles(&solid4, &none4, 0.25, true, &env);
+    assert_eq!(mid25.paint.border_style.top, BorderStyleVal::Solid);
+    assert!((mid25.layout.border_width.top.to_f64_px() - 3.0).abs() < 0.05);
+    let mid75 = Animate::interpolate_styles(&solid4, &none4, 0.75, true, &env);
+    assert_eq!(mid75.paint.border_style.top, BorderStyleVal::None);
+    assert_eq!(
+        mid75.layout.border_width.top,
+        FixedPx::ZERO,
+        "interpolate_styles at t=0.75 with border-top-style: none must zero width"
+    );
+
+    let layer_for = |name: &str| ResolvedAnimationLayer {
+        name: Arc::from(name),
+        duration_ms: 200,
+        delay_ms: 0,
+        easing: EasingFunction::LINEAR,
+        iteration_count: AnimationIterationCountVal::Finite(MotionFloat::from_f64(1.0)),
+        direction: AnimationDirectionVal::Normal,
+        fill_mode: AnimationFillModeVal::Forwards,
+        play_state: AnimationPlayStateVal::Running,
+    };
+    let find_kf = |name: &str| {
+        sheet
+            .keyframes()
+            .iter()
+            .find(|k| k.name == name)
+            .expect(name)
+    };
+
+    // 2. `@keyframes` 停点同时写 `border-top-style: none; border-top-width: 8px;` 编译态与求值态均须为 0px。
+    let kf_zero = find_kf("stop-zero");
+    let tl_zero = CompiledKeyframeTimeline::compile(kf_zero, &solid4, &env);
+    assert!(
+        tl_zero
+            .stops
+            .iter()
+            .all(|s| s.style.layout.border_width.top == FixedPx::ZERO),
+        "compiled keyframe stops with border-top-style: none must zero border-top-width"
+    );
+    let mut dst_zero = solid4.clone();
+    let _ = evaluate_keyframe_timeline(
+        &tl_zero,
+        &solid4,
+        &layer_for("stop-zero"),
+        100.0,
+        &env,
+        &mut dst_zero,
+    );
+    assert_eq!(dst_zero.layout.border_width.top, FixedPx::ZERO);
+
+    // 3. 基线 `border-top-style: none; border-top-width: 6px;` 上关键帧切换为 `solid`，
+    //    `to` 停点编译与 t=75% 求值必须恢复 6px，t=25% 保持 0px。
+    let kf_show = find_kf("show-border");
+    let tl_show = CompiledKeyframeTimeline::compile(kf_show, &none6, &env);
+    assert_eq!(
+        tl_show.stops.last().unwrap().style.layout.border_width.top,
+        FixedPx::from_px_i32(6)
+    );
+    let mut dst_show25 = none6.clone();
+    let _ = evaluate_keyframe_timeline(
+        &tl_show,
+        &none6,
+        &layer_for("show-border"),
+        50.0,
+        &env,
+        &mut dst_show25,
+    );
+    assert_eq!(dst_show25.layout.border_width.top, FixedPx::ZERO);
+    let mut dst_show75 = none6.clone();
+    let _ = evaluate_keyframe_timeline(
+        &tl_show,
+        &none6,
+        &layer_for("show-border"),
+        150.0,
+        &env,
+        &mut dst_show75,
+    );
+    assert_eq!(dst_show75.layout.border_width.top, FixedPx::from_px_i32(6));
+
+    // 4. 基线 `border-top-style: none` 上关键帧动画 `border-top-width: 2px -> 10px`，求值仍须归零。
+    let kf_grow = find_kf("grow-under-none");
+    let tl_grow = CompiledKeyframeTimeline::compile(kf_grow, &none4, &env);
+    let mut dst_grow = none4.clone();
+    let _ = evaluate_keyframe_timeline(
+        &tl_grow,
+        &none4,
+        &layer_for("grow-under-none"),
+        100.0,
+        &env,
+        &mut dst_grow,
+    );
+    assert_eq!(dst_grow.layout.border_width.top, FixedPx::ZERO);
+}

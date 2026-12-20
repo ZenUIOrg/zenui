@@ -2585,12 +2585,286 @@ fn s06_overlay_placement_key_closed_nested_ghost_legacy_color_and_border_style_z
         s_outer_done.exiting_overlay_roots().contains(&inner_id),
         "independent 300ms inner overlay ghost must remain active after outer ghost finishes"
     );
-    // 再推进 180ms（总 t=340ms）：内层自然完成退场并交付一次 `exited`。
-    cache.advance(Duration::from_millis(180));
+    // 推进至 t=200ms（严格位于外层退场 160ms 与内层自然截止 300ms 之间），确认内层轨道未被外层清理。
+    cache.advance(Duration::from_millis(40));
+    let s_inner_mid =
+        Scene::build_cached(&snap_co, vp(300.0, 300.0), &env, &paths, &mut cache).expect("co150");
+    assert!(
+        s_inner_mid.exiting_overlay_roots().contains(&inner_id),
+        "inner 300ms ghost must stay active at t=200ms after outer retirement"
+    );
+    assert!(
+        !s_inner_mid.exited_overlay_roots().contains(&inner_id),
+        "inner 300ms ghost must not deliver early exited at t=200ms"
+    );
+    // 再推进 140ms（总 t=340ms）：内层自然完成退场并交付一次 `exited`。
+    cache.advance(Duration::from_millis(140));
     let s_inner_done =
         Scene::build_cached(&snap_co, vp(300.0, 300.0), &env, &paths, &mut cache).expect("co290");
     assert!(
         s_inner_done.exited_overlay_roots().contains(&inner_id),
         "inner overlay ghost must deliver exited upon its own 300ms completion"
+    );
+}
+
+#[test]
+fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs() {
+    #[component]
+    fn BorderAndPlaceholderApp() -> MountResult<MountPlan> {
+        let off = signal(false);
+        css! {
+            .all-disc {
+                width: 80px; height: 24px; color: rgb(255, 0, 0);
+                border-style: none; border-top-width: 4px; border-top-style: solid;
+                outline-width: 4px; outline-style: solid;
+                transition: all 200ms linear allow-discrete;
+            }
+            .all-disc[data-off="true"] { border-top-style: none; outline-style: none; }
+            .w-only-off {
+                width: 80px; height: 24px; border-style: none; border-top-width: 4px;
+                border-top-style: solid; transition: border-top-width 200ms linear;
+            }
+            .w-only-off[data-off="true"] { border-top-style: none; }
+            .w-only-on {
+                width: 80px; height: 24px; border-style: none; border-top-width: 4px;
+                border-top-style: none; transition: border-top-width 200ms linear;
+            }
+            .w-only-on[data-off="true"] { border-top-style: solid; }
+            @keyframes hold-none {
+                from { border-top-style: none; }
+                to { border-top-style: none; }
+            }
+            .stack-ov {
+                width: 80px; height: 24px; border-style: none; border-top-width: 4px;
+                border-top-style: none; transition: border-top-style 200ms linear allow-discrete;
+            }
+            .stack-ov[data-off="true"] {
+                border-top-style: solid; animation: hold-none 200ms linear forwards;
+            }
+            .parent-col { color: rgb(255, 0, 0); transition: color 200ms linear; }
+            .parent-col[data-off="true"] { color: rgb(0, 0, 255); }
+            .btn-fade { opacity: 1; transition: opacity 200ms linear; }
+            .btn-fade[data-off="true"] { opacity: 0.4; }
+            .ph-rel-live {
+                width: 160px; height: 40px; font-size: 16px; transition: font-size 200ms linear;
+            }
+            .ph-rel-live[data-off="true"] { font-size: 32px; }
+            .ph-rel-live::placeholder { font-size: 120%; }
+        }
+        view! {
+            <view style="width: 300px; height: 300px">
+                <button aria:label="Flip" on:click={move || off.set(!off.get())}>"f"</button>
+                <view aria:label="AllDisc" class="all-disc" data:off={move || off.get().to_string()}>
+                    <view aria:label="AllDiscChild" style="width: 10px; height: 4px" />
+                </view>
+                <view aria:label="WOnlyOff" class="w-only-off" data:off={move || off.get().to_string()}>
+                    <view aria:label="WOnlyOffChild" style="width: 10px; height: 4px" />
+                </view>
+                <view aria:label="WOnlyOn" class="w-only-on" data:off={move || off.get().to_string()}>
+                    <view aria:label="WOnlyOnChild" style="width: 10px; height: 4px" />
+                </view>
+                <view aria:label="StackOv" class="stack-ov" data:off={move || off.get().to_string()}>
+                    <view aria:label="StackOvChild" style="width: 10px; height: 4px" />
+                </view>
+                <view class="parent-col" data:off={move || off.get().to_string()}>
+                    <button aria:label="ThemeBtn">"btn"</button>
+                </view>
+                <button aria:label="PlainThemeBtn" class="btn-fade" data:off={move || off.get().to_string()}>"pbtn"</button>
+                <text-input aria:label="PhRelLive" class="ph-rel-live" data:off={move || off.get().to_string()} placeholder="hello" value="" />
+            </view>
+        }
+    }
+
+    #[component]
+    fn ReducedMotionBorderApp() -> MountResult<MountPlan> {
+        css! {
+            @keyframes rm-hide-b {
+                from { border-top-style: solid; border-top-width: 4px; }
+                to { border-top-style: none; border-top-width: 4px; }
+            }
+            @keyframes rm-show-b {
+                from { border-top-style: none; }
+                to { border-top-style: solid; }
+            }
+            .rm-hide {
+                width: 80px; height: 24px; border-style: none; border-top-width: 4px;
+                border-top-style: solid; animation: rm-hide-b 200ms linear forwards;
+            }
+            .rm-show {
+                width: 80px; height: 24px; border-style: none; border-top-width: 6px;
+                border-top-style: none; animation: rm-show-b 200ms linear forwards;
+            }
+        }
+        view! {
+            <view style="width: 200px; height: 100px">
+                <view aria:label="RmHide" class="rm-hide">
+                    <view aria:label="RmHideChild" style="width: 10px; height: 4px" />
+                </view>
+                <view aria:label="RmShow" class="rm-show">
+                    <view aria:label="RmShowChild" style="width: 10px; height: 4px" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <BorderAndPlaceholderApp /> })
+        .expect("mount");
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let snap0 = runtime.presentation().expect("snap0");
+    let all_id = snap0.find_label("AllDisc").unwrap().id();
+    let all_ch = snap0.find_label("AllDiscChild").unwrap().id();
+    let woff_id = snap0.find_label("WOnlyOff").unwrap().id();
+    let woff_ch = snap0.find_label("WOnlyOffChild").unwrap().id();
+    let won_id = snap0.find_label("WOnlyOn").unwrap().id();
+    let won_ch = snap0.find_label("WOnlyOnChild").unwrap().id();
+    let stk_id = snap0.find_label("StackOv").unwrap().id();
+    let stk_ch = snap0.find_label("StackOvChild").unwrap().id();
+    let btn_id = snap0.find_label("ThemeBtn").unwrap().id();
+    let plain_btn_id = snap0.find_label("PlainThemeBtn").unwrap().id();
+    let ph_id = snap0.find_label("PhRelLive").unwrap().id();
+    let _ = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("b0");
+
+    runtime.click_label("Flip").expect("flip on");
+    let snap1 = runtime.presentation().expect("snap1");
+    let _ = Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("t0");
+
+    // t=25% (50ms):
+    cache.advance(Duration::from_millis(50));
+    let s25 = Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("t25");
+    let red = zenui_style::Color::Literal([255, 0, 0, 255]);
+    let all25 = s25.node(all_id).unwrap();
+    let all_inset25 = s25.node(all_ch).unwrap().rect().y - all25.rect().y;
+    assert_eq!(
+        all25.resolved_style().border_style(),
+        zenui_style::BorderStyle::Solid
+    );
+    assert!(
+        (all_inset25 - 3.0).abs() < 0.4,
+        "transition: all allow-discrete solid->none at t=25% must interpolate width to 3px, got {all_inset25}"
+    );
+    assert_eq!(
+        all25.resolved_style().border_color(),
+        Some(red),
+        "default currentColor border_color must not flash None at t=25%"
+    );
+    assert!((all25.resolved_style().outline_width() - 4.0).abs() < 0.1);
+    assert_eq!(
+        all25.resolved_style().outline_color(),
+        Some(red),
+        "default currentColor outline_color must not flash None at t=25%"
+    );
+    let woff_inset25 = s25.node(woff_ch).unwrap().rect().y - s25.node(woff_id).unwrap().rect().y;
+    assert!(
+        woff_inset25.abs() < 0.1,
+        "width-only solid->none transition must keep 0px Taffy inset under none style, got {woff_inset25}"
+    );
+    let theme_btn25 = s25.node(btn_id).unwrap().resolved_style();
+    assert_eq!(
+        theme_btn25.border_color(),
+        theme_btn25.text_color(),
+        "button inheriting animated author color must keep border_color synced with live currentColor"
+    );
+    assert_eq!(
+        s25.node(plain_btn_id)
+            .unwrap()
+            .resolved_style()
+            .border_color(),
+        None,
+        "intrinsic button without author color/border-color must keep theme palette.border (None)"
+    );
+
+    // t=50% (100ms):
+    cache.advance(Duration::from_millis(50));
+    let s50 = Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("t50");
+    let won_inset50 = s50.node(won_ch).unwrap().rect().y - s50.node(won_id).unwrap().rect().y;
+    assert!(
+        (won_inset50 - 2.0).abs() < 0.4,
+        "width-only none->solid transition must grow Taffy inset to ~2px at t=50%, got {won_inset50}"
+    );
+    let ph_run_fs = s50.node(ph_id).unwrap().text()[0].font_size();
+    assert!(
+        (ph_run_fs - 28.8).abs() < 1.0,
+        "emitted placeholder TextRun must track live 120% font-size (~28.8px), got {ph_run_fs}"
+    );
+
+    // t=75% (150ms):
+    cache.advance(Duration::from_millis(50));
+    let s75 = Scene::build_cached(&snap1, vp(300.0, 300.0), &env, &paths, &mut cache).expect("t75");
+    let all75 = s75.node(all_id).unwrap();
+    let all_inset75 = s75.node(all_ch).unwrap().rect().y - all75.rect().y;
+    assert_eq!(
+        all75.resolved_style().border_style(),
+        zenui_style::BorderStyle::None
+    );
+    assert!(
+        all_inset75.abs() < 0.1,
+        "transition: all allow-discrete solid->none at t=75% must collapse Taffy inset to 0px (not 1px), got {all_inset75}"
+    );
+    assert!(all75.resolved_style().outline_width().abs() < 0.1);
+    // 高优先级 transition（t=75% 已翻至 solid）覆盖低优先级 `@keyframes`（hold-none），宽度须恢复 4px。
+    let stk_inset75 = s75.node(stk_ch).unwrap().rect().y - s75.node(stk_id).unwrap().rect().y;
+    assert!(
+        (stk_inset75 - 4.0).abs() < 0.4,
+        "transition overriding @keyframes none back to solid must restore 4px Taffy inset, got {stk_inset75}"
+    );
+
+    // t=75% 中途反向切回 solid：起点快照必须按 0px 起步，保持 0px 直到翻回 solid 后恢复 4px。
+    runtime.click_label("Flip").expect("flip back");
+    let snap2 = runtime.presentation().expect("snap2");
+    let s_rev0 =
+        Scene::build_cached(&snap2, vp(300.0, 300.0), &env, &paths, &mut cache).expect("rev0");
+    let rev_inset0 = s_rev0.node(all_ch).unwrap().rect().y - s_rev0.node(all_id).unwrap().rect().y;
+    assert!(
+        rev_inset0.abs() < 0.1,
+        "mid-transition reversal from none at t=75% must start at 0px inset, got {rev_inset0}"
+    );
+    cache.advance(Duration::from_millis(250));
+    let s_rev_end =
+        Scene::build_cached(&snap2, vp(300.0, 300.0), &env, &paths, &mut cache).expect("rev_end");
+    let rev_inset_end =
+        s_rev_end.node(all_ch).unwrap().rect().y - s_rev_end.node(all_id).unwrap().rect().y;
+    assert!((rev_inset_end - 4.0).abs() < 0.2);
+
+    // reduced_motion=true 下有限 `forwards` `@keyframes` 终态定格同样遵守 border-style 宽度归零/恢复。
+    let mut rm_runtime = Runtime::with_clock(FakeClock::new());
+    rm_runtime
+        .mount(|| view! { <ReducedMotionBorderApp /> })
+        .expect("mount rm");
+    let rm_snap = rm_runtime.presentation().expect("rm_snap");
+    let rm_env = SceneEnv::default().with_reduced_motion(true);
+    let mut rm_cache = SceneCache::new();
+    let s_rm = Scene::build_cached(&rm_snap, vp(200.0, 100.0), &rm_env, &paths, &mut rm_cache)
+        .expect("rm");
+    let rm_hide_inset = s_rm
+        .node(rm_snap.find_label("RmHideChild").unwrap().id())
+        .unwrap()
+        .rect()
+        .y
+        - s_rm
+            .node(rm_snap.find_label("RmHide").unwrap().id())
+            .unwrap()
+            .rect()
+            .y;
+    let rm_show_inset = s_rm
+        .node(rm_snap.find_label("RmShowChild").unwrap().id())
+        .unwrap()
+        .rect()
+        .y
+        - s_rm
+            .node(rm_snap.find_label("RmShow").unwrap().id())
+            .unwrap()
+            .rect()
+            .y;
+    assert!(
+        rm_hide_inset.abs() < 0.1,
+        "reduced-motion forwards @keyframes to none must zero Taffy inset, got {rm_hide_inset}"
+    );
+    assert!(
+        (rm_show_inset - 6.0).abs() < 0.2,
+        "reduced-motion forwards @keyframes to solid must restore 6px Taffy inset, got {rm_show_inset}"
     );
 }

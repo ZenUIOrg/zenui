@@ -625,11 +625,10 @@ pub(super) fn emit_ghost_scene(
     paths: &InteractionPaths,
     shaper: &mut TextShaper,
     palette: crate::gpu::RenderPalette,
+    root_id: NodeId,
     is_overlay: bool,
 ) -> Result<Scene, SceneError> {
-    let overlay_root = is_overlay
-        .then(|| layout.overlays.first().map(|ov| ov.node))
-        .flatten();
+    let overlay_root = is_overlay.then(|| layout.element_node(root_id)).flatten();
     if let Some(ov_node) = overlay_root {
         compute_layout(&mut layout.tree, ov_node, viewport, shaper)?;
     }
@@ -690,6 +689,7 @@ pub(super) fn emit_ghost_scene(
     };
     if let Some(ov_node) = overlay_root {
         emitter.refresh_bases_subtree(ov_node)?;
+        emitter.refresh_scroll_plan(ov_node, shaper);
         if let Some(idx) = emitter.emit_node(
             ov_node,
             Point::ZERO,
