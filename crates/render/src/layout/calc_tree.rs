@@ -750,8 +750,8 @@ where
                         view.clear_hoisted_children(node_id);
                         if !output.oof_candidates.is_empty() {
                             // 声明了非 `none` 变换的容器（含独立测量的变换 `<overlay>` 根）按
-                            // CSS Transforms 1 同时作为 `absolute` 与 `fixed` 后代的包含块；循环
-                            // 清扫确保 `absolute` 子树中浮出的 `fixed` 后代同样落到本容器，不外泄至视口 ICB。
+                            // CSS Transforms 1 同时作为 `absolute` 与 `fixed` 后代的包含块；
+                            // 防御性循环至不再认领新候选，确保浮出的 `fixed` 后代不外泄至视口 ICB。
                             let direction = view.tree.slots[view.slot_idx(node_id)].style.direction;
                             let mut candidates = output.oof_candidates.take();
                             while !candidates.is_empty() {
@@ -836,6 +836,10 @@ where
                             },
                         );
                         view.add_hoisted_children(node_id, &abs_res.hoisted);
+                        if fixed_res.hoisted.is_empty() && abs_res.hoisted.is_empty() {
+                            output.oof_candidates = abs_res.unclaimed;
+                            break;
+                        }
                         candidates = abs_res.unclaimed;
                     }
                 }

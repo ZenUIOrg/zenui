@@ -1432,7 +1432,9 @@ fn apply_declaration(
         }
         (Property::Transform, StyleValue::Transform(transform)) => {
             resolved.transform = transform;
-            resolved.has_declared_transform = !transform.is_identity();
+            // 旧封闭词表的 `Property::Transform` 均为非 `none` 变换（含恒等 `scale-100`），按
+            // CSS Transforms 1 始终建立层叠上下文与 `position: fixed` 包含块。
+            resolved.has_declared_transform = true;
         }
         (Property::Transition, StyleValue::Transition(transition)) => {
             let duration = theme

@@ -1265,8 +1265,12 @@ fn overlay_effects_and_misc(
                 ops.extend_from_slice(list);
             }
         }
-        if !apply_tr && !resolved.transform.is_identity() {
-            append_legacy_transform_ops(resolved.transform, &mut ops);
+        if !apply_tr && (resolved.has_declared_transform || !resolved.transform.is_identity()) {
+            append_legacy_transform_ops(
+                resolved.transform,
+                resolved.has_declared_transform,
+                &mut ops,
+            );
         }
         if ops.is_empty() {
             resolved.transform = PaintTransform::IDENTITY;
@@ -1277,7 +1281,7 @@ fn overlay_effects_and_misc(
             resolved.has_declared_transform = true;
             cascade_transform = Some(CascadeTransform::new(Arc::from(ops.into_boxed_slice())));
         }
-    } else if !resolved.transform.is_identity() {
+    } else if resolved.has_declared_transform || !resolved.transform.is_identity() {
         resolved.has_declared_transform = true;
     }
     let apply_dur = should_apply(

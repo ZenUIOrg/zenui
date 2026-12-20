@@ -653,20 +653,43 @@ impl Emitter<'_> {
         } else {
             (parent_clip_id, parent_clip_for_fixed, false)
         };
-        let child_content_clip = if let Some(shape) =
-            overflow_clip_shape(local_rect, layout, resolved, paint_visuals.as_deref())
-        {
-            scene.property_trees.clips.push(
-                &scene.property_trees.transforms,
-                self_clip_id,
-                self_tid,
-                self_local_offset,
-                shape,
-                false,
-                None,
-            )
-        } else {
-            self_clip_id
+        let child_content_clip = {
+            let mut cid = self_clip_id;
+            let both_axes_clipped =
+                resolved.effective_overflow_x().clips() && resolved.effective_overflow_y().clips();
+            // intrinsic `<overlay>` 根自身的祖先裁剪是视口（`ClipId::ROOT`），避免预变换矩形截断
+            // 变换后的浮层本体、阴影或滚动条；其子树仍在本浮层的变换坐标系下按自身边界裁剪。
+            if is_layer_root && meta.intrinsic == Some(Intrinsic::Overlay) && !both_axes_clipped {
+                let is_identity_viewport = self_tid == TransformId::ROOT
+                    && self_local_offset == Point::ZERO
+                    && local_rect
+                        == Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+                if !is_identity_viewport {
+                    cid = scene.property_trees.clips.push(
+                        &scene.property_trees.transforms,
+                        cid,
+                        self_tid,
+                        self_local_offset,
+                        ClipShape::Rect(local_rect),
+                        false,
+                        None,
+                    );
+                }
+            }
+            if let Some(shape) =
+                overflow_clip_shape(local_rect, layout, resolved, paint_visuals.as_deref())
+            {
+                cid = scene.property_trees.clips.push(
+                    &scene.property_trees.transforms,
+                    cid,
+                    self_tid,
+                    self_local_offset,
+                    shape,
+                    false,
+                    None,
+                );
+            }
+            cid
         };
         let container = self.plan.container(node);
         let own_offset = container.map_or(ScrollOffset::ZERO, |plan| plan.offset);

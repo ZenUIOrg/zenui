@@ -439,3 +439,97 @@ fn transformed_static_ancestor_claims_fixed_and_absolute_and_releases_on_clear()
     assert!(tree.hoisted_children(transformed).unwrap().is_empty());
     assert_eq!(tree.hoisted_children(root).unwrap(), &[fixed]);
 }
+
+#[test]
+fn fixed_inside_absolute_under_transformed_ancestor_claims_and_releases_on_clear() {
+    use taffy::prelude::{Position, length};
+    let mut tree: CalcTaffyTree<()> = CalcTaffyTree::new();
+    let fixed = tree
+        .new_leaf(Style {
+            position: Position::Fixed,
+            size: Size {
+                width: length(20.0),
+                height: length(10.0),
+            },
+            inset: taffy::Rect {
+                right: length(5.0),
+                bottom: length(5.0),
+                left: taffy::prelude::auto(),
+                top: taffy::prelude::auto(),
+            },
+            ..Style::default()
+        })
+        .unwrap();
+    let abs = tree
+        .new_with_children(
+            Style {
+                position: Position::Absolute,
+                size: Size {
+                    width: length(60.0),
+                    height: length(40.0),
+                },
+                inset: taffy::Rect {
+                    left: length(0.0),
+                    top: length(0.0),
+                    right: taffy::prelude::auto(),
+                    bottom: taffy::prelude::auto(),
+                },
+                ..Style::default()
+            },
+            &[fixed],
+        )
+        .unwrap();
+    let transformed = tree
+        .new_with_children(
+            Style {
+                display: Display::Block,
+                size: Size {
+                    width: length(100.0),
+                    height: length(80.0),
+                },
+                ..Style::default()
+            },
+            &[abs],
+        )
+        .unwrap();
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::Block,
+                size: Size {
+                    width: length(400.0),
+                    height: length(300.0),
+                },
+                ..Style::default()
+            },
+            &[transformed],
+        )
+        .unwrap();
+    let avail = Size {
+        width: AvailableSpace::Definite(400.0),
+        height: AvailableSpace::Definite(300.0),
+    };
+    let icb = Size {
+        width: 400.0,
+        height: 300.0,
+    };
+    let measure = |_: LayoutInput, _: NodeId, _: Option<&mut ()>, _: &Style, _: &CalcArena| {
+        LayoutOutput::HIDDEN
+    };
+
+    assert!(tree.set_establishes_fixed_cb(transformed, true).unwrap());
+    tree.compute_layout_with_viewport(root, avail, icb, TaffyDirection::Ltr, measure)
+        .unwrap();
+    assert_eq!(tree.hoisted_children(transformed).unwrap(), &[abs, fixed]);
+    assert!(tree.hoisted_children(root).unwrap().is_empty());
+    let fixed_under_tx = tree.layout(fixed).unwrap().location;
+    assert_eq!((fixed_under_tx.x, fixed_under_tx.y), (75.0, 65.0));
+
+    assert!(tree.set_establishes_fixed_cb(transformed, false).unwrap());
+    tree.compute_layout_with_viewport(root, avail, icb, TaffyDirection::Ltr, measure)
+        .unwrap();
+    assert!(tree.hoisted_children(transformed).unwrap().is_empty());
+    assert_eq!(tree.hoisted_children(root).unwrap(), &[abs, fixed]);
+    let fixed_under_icb = tree.layout(fixed).unwrap().location;
+    assert_eq!((fixed_under_icb.x, fixed_under_icb.y), (375.0, 285.0));
+}

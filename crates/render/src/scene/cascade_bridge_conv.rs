@@ -22,7 +22,15 @@ use zenui_style::{Cursor, ImageAlignX, ImageAlignY, Overflow, PaintTransform, Pr
 use crate::layout::calc_tree::{CalcArena, CalcEntry};
 
 /// 按 `PaintMatrix::from_transform`（`T * R * S`）顺序把旧 [`PaintTransform`] 展开为级联变换操作。
-pub(super) fn append_legacy_transform_ops(tf: PaintTransform, ops: &mut Vec<Transform2dOp>) {
+///
+/// 若 `has_declared` 为真且变换求值为恒等（如 `scale-100`），仍写入 `scale(1, 1)` 以保留
+/// CSS Transforms 1 的层叠上下文与 `position: fixed` 包含块语义。
+pub(super) fn append_legacy_transform_ops(
+    tf: PaintTransform,
+    has_declared: bool,
+    ops: &mut Vec<Transform2dOp>,
+) {
+    let start = ops.len();
     let tx = tf.translate_x();
     let ty = tf.translate_y();
     if tx != 0.0 || ty != 0.0 {
@@ -43,6 +51,12 @@ pub(super) fn append_legacy_transform_ops(tf: PaintTransform, ops: &mut Vec<Tran
         ops.push(Transform2dOp::Scale(
             FixedFactor::from_f64(f64::from(sx)),
             FixedFactor::from_f64(f64::from(sy)),
+        ));
+    }
+    if has_declared && ops.len() == start {
+        ops.push(Transform2dOp::Scale(
+            FixedFactor::from_f64(1.0),
+            FixedFactor::from_f64(1.0),
         ));
     }
 }

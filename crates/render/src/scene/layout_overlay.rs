@@ -21,7 +21,7 @@ use super::motion::PaintMatrix;
 use super::overlay::{
     AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
 };
-use super::property_tree::{ClipId, ClipShape, EffectId, TransformId};
+use super::property_tree::{ClipId, EffectId, TransformId};
 use super::retained::count_nodes;
 use super::stacking::{CollectedTree, LiftedRoot, PendingOverlay, SceneLayer};
 use super::style_interp::taffy_direction;
@@ -65,19 +65,6 @@ impl Emitter<'_> {
             let content_origin = Point::new(origin.x + scroll, origin.y + scroll);
             let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
             let clip = intersect_rect(viewport, rect);
-            let overlay_clip_id = if clip == viewport {
-                ClipId::ROOT
-            } else {
-                scene.property_trees.clips.push(
-                    &scene.property_trees.transforms,
-                    ClipId::ROOT,
-                    TransformId::ROOT,
-                    Point::ZERO,
-                    ClipShape::Rect(clip),
-                    false,
-                    None,
-                )
-            };
             let local_origin = placement.transform_origin();
             let scene_origin = Point::new(rect.x + local_origin.x, rect.y + local_origin.y);
             let enter = self.motion.enter(
@@ -112,7 +99,7 @@ impl Emitter<'_> {
                 clip,
                 enter_tid,
                 origin,
-                overlay_clip_id,
+                ClipId::ROOT,
                 ClipId::ROOT,
                 EffectId::ROOT,
                 false,

@@ -553,7 +553,8 @@ impl Scene {
             .find(|container| container.node() == node)
     }
 
-    /// 覆盖式滚动条的绘制顺序（根在前，内层/后发射的容器在后）。
+    /// 覆盖式滚动条列表（按发射顺序：窗口根在前，元素容器在后；实际绘制与遮挡顺序以
+    /// `DisplayList` 与 [`Self::scrollbar_at`] 为准）。
     pub fn scrollbars(&self) -> &[Scrollbar] {
         &self.scrollbars
     }

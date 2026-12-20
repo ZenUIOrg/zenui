@@ -1586,6 +1586,16 @@ fn s04_transformed_overlay_establishes_fixed_cb_and_scroll_extent() {
     let ov_rect = tx_ov.rect();
     assert_eq!(ov_rect.width, 200.0);
     assert_eq!(ov_rect.height, 150.0);
+    assert_eq!(
+        tx_ov.uia_bounds(),
+        Rect::new(ov_rect.x + 30.0, ov_rect.y, 200.0, 150.0),
+        "transformed overlay itself must not be truncated by its pre-transform placement rect"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(ov_rect.x + 210.0, ov_rect.y + 40.0)),
+        Some(tx_ov_id),
+        "transformed overlay right edge past pre-transform rect must remain hittable"
+    );
 
     let corner = scene.node(tx_corner_id).unwrap();
     assert_eq!(
@@ -1598,12 +1608,32 @@ fn s04_transformed_overlay_establishes_fixed_cb_and_scroll_extent() {
         Rect::new(ov_rect.x + 180.0, ov_rect.y + 120.0, 40.0, 20.0),
         "position: fixed inside transformed overlay must inherit overlay transform"
     );
+    assert_eq!(
+        corner.uia_bounds(),
+        Rect::new(ov_rect.x + 180.0, ov_rect.y + 120.0, 40.0, 20.0),
+        "fixed-CB child inside transformed overlay must keep full UIA width"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(ov_rect.x + 210.0, ov_rect.y + 125.0)),
+        Some(tx_corner_id),
+        "right half of fixed-CB child past pre-transform overlay rect must remain hittable"
+    );
 
     let nested = scene.node(tx_nested_id).unwrap();
     assert_eq!(
         nested.rect(),
         Rect::new(ov_rect.x + 175.0, ov_rect.y + 135.0, 20.0, 10.0),
         "position: fixed inside position: absolute inside transformed overlay must not leak to viewport ICB"
+    );
+    assert_eq!(
+        nested.uia_bounds(),
+        Rect::new(ov_rect.x + 205.0, ov_rect.y + 135.0, 20.0, 10.0),
+        "nested fixed-in-absolute child past pre-transform overlay rect must not be culled from UIA"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(ov_rect.x + 210.0, ov_rect.y + 142.0)),
+        Some(tx_nested_id),
+        "nested fixed-in-absolute child past pre-transform overlay rect must remain hittable"
     );
 
     let tx_scroll = scene
@@ -1614,6 +1644,18 @@ fn s04_transformed_overlay_establishes_fixed_cb_and_scroll_extent() {
         "transformed overlay scroll extent must include its fixed-CB children: content_h={}, max_y={}",
         tx_scroll.content_height(),
         tx_scroll.max_offset().y()
+    );
+    let tx_bar = scene
+        .local_scrollbar(Some(tx_ov_id), ScrollAxis::Vertical)
+        .expect("transformed overlay inline scrollbar must not be culled by pre-transform clip");
+    let tx_bar_pt = Point::new(
+        ov_rect.x + 30.0 + tx_bar.track().x + tx_bar.track().width * 0.5,
+        ov_rect.y + 40.0,
+    );
+    assert_eq!(
+        scene.scrollbar_at(tx_bar_pt).and_then(|b| b.container()),
+        Some(tx_ov_id),
+        "transformed overlay inline scrollbar must be hittable at its transformed scene coordinates"
     );
 
     let plain_fixed = scene.node(plain_fixed_id).unwrap();
@@ -1682,4 +1724,96 @@ fn s04_promoted_overlay_preserves_ancestor_clip_path_for_abs_descendant() {
         Some(clipped_id),
         "intermediate DOM ancestor clip-path must still clip absolute descendant inside promoted overlay"
     );
+}
+
+#[test]
+fn s04_identity_transforms_legacy_and_css_establish_stacking_and_fixed_cb() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="width: 360px; height: 240px; padding: 16px">
+                <view aria:label="LegacyIdentityHost" class="scale-100 p-2">
+                    <view
+                        aria:label="LegacyIdentityFixed"
+                        style="position: fixed; left: 10px; top: 10px; width: 20px; height: 20px"
+                    />
+                    <view
+                        aria:label="LegacyIdentityNeg"
+                        style="position: relative; z-index: -1; width: 20px; height: 20px"
+                    />
+                </view>
+                <view
+                    aria:label="MixedIdentityHost"
+                    class="scale-100"
+                    style="translate: none; margin-top: 12px; width: 100px; height: 40px"
+                >
+                    <view
+                        aria:label="MixedIdentityFixed"
+                        style="position: fixed; left: 10px; top: 10px; width: 20px; height: 20px"
+                    />
+                    <view
+                        aria:label="MixedIdentityNeg"
+                        style="position: relative; z-index: -1; width: 20px; height: 20px"
+                    />
+                </view>
+                <view
+                    aria:label="CssIdentityHost"
+                    style="transform: scale(1); margin-top: 12px; width: 100px; height: 40px"
+                >
+                    <view
+                        aria:label="CssIdentityFixed"
+                        style="position: fixed; left: 10px; top: 10px; width: 20px; height: 20px"
+                    />
+                    <view
+                        aria:label="CssIdentityNeg"
+                        style="position: relative; z-index: -1; width: 20px; height: 20px"
+                    />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(360.0, 240.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    for (host_label, fixed_label, neg_label) in [
+        (
+            "LegacyIdentityHost",
+            "LegacyIdentityFixed",
+            "LegacyIdentityNeg",
+        ),
+        (
+            "MixedIdentityHost",
+            "MixedIdentityFixed",
+            "MixedIdentityNeg",
+        ),
+        ("CssIdentityHost", "CssIdentityFixed", "CssIdentityNeg"),
+    ] {
+        let host_id = snap.find_label(host_label).unwrap().id();
+        let fixed_id = snap.find_label(fixed_label).unwrap().id();
+        let neg_id = snap.find_label(neg_label).unwrap().id();
+
+        let host_rect = scene.node(host_id).unwrap().rect();
+        let fixed_rect = scene.node(fixed_id).unwrap().rect();
+        assert_eq!(
+            (fixed_rect.x, fixed_rect.y),
+            (host_rect.x + 10.0, host_rect.y + 10.0),
+            "{host_label} identity transform must still establish position: fixed containing block"
+        );
+        assert_eq!(
+            paint_order(&scene, &[host_id, neg_id]),
+            vec![host_id, neg_id],
+            "{host_label} identity transform must trap negative z-index child in its stacking context"
+        );
+    }
 }
