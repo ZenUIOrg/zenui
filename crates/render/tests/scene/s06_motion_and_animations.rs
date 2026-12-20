@@ -2645,6 +2645,39 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
             .parent-col[data-off="true"] { color: rgb(0, 0, 255); }
             .btn-fade { opacity: 1; transition: opacity 200ms linear; }
             .btn-fade[data-off="true"] { opacity: 0.4; }
+            @keyframes widen-bw {
+                from { border-top-width: 12px; }
+                to { border-top-width: 20px; }
+            }
+            @keyframes fade-op {
+                from { opacity: 0.2; }
+                to { opacity: 1; }
+            }
+            @keyframes show-solid {
+                from { border-top-style: solid; }
+                to { border-top-style: solid; }
+            }
+            .multi-kf {
+                width: 80px; height: 32px; border-style: none; border-top-style: solid;
+                border-top-width: 4px;
+            }
+            .multi-kf[data-off="true"] {
+                animation: widen-bw 200ms linear forwards, fade-op 200ms linear forwards;
+            }
+            .multi-kf-cross {
+                width: 80px; height: 32px; border-style: none; border-top-style: none;
+                border-top-width: 4px;
+            }
+            .multi-kf-cross[data-off="true"] {
+                animation: widen-bw 200ms linear forwards, show-solid 200ms linear forwards;
+            }
+            @keyframes btn-col-pulse {
+                from { color: rgb(255, 0, 0); }
+                to { color: rgb(0, 0, 255); }
+            }
+            .btn-kf-col[data-off="true"] {
+                animation: btn-col-pulse 200ms linear forwards;
+            }
             .ph-rel-live {
                 width: 160px; height: 40px; font-size: 16px; transition: font-size 200ms linear;
             }
@@ -2670,6 +2703,13 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
                     <button aria:label="ThemeBtn">"btn"</button>
                 </view>
                 <button aria:label="PlainThemeBtn" class="btn-fade" data:off={move || off.get().to_string()}>"pbtn"</button>
+                <button aria:label="KfColBtn" class="btn-kf-col" data:off={move || off.get().to_string()}>"kbtn"</button>
+                <view aria:label="MultiKf" class="multi-kf" data:off={move || off.get().to_string()}>
+                    <view aria:label="MultiKfChild" style="width: 10px; height: 4px" />
+                </view>
+                <view aria:label="MultiKfCross" class="multi-kf-cross" data:off={move || off.get().to_string()}>
+                    <view aria:label="MultiKfCrossChild" style="width: 10px; height: 4px" />
+                </view>
                 <text-input aria:label="PhRelLive" class="ph-rel-live" data:off={move || off.get().to_string()} placeholder="hello" value="" />
             </view>
         }
@@ -2686,6 +2726,14 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
                 from { border-top-style: none; }
                 to { border-top-style: solid; }
             }
+            @keyframes rm-widen {
+                from { border-top-width: 12px; }
+                to { border-top-width: 20px; }
+            }
+            @keyframes rm-fade {
+                from { opacity: 0.2; }
+                to { opacity: 1; }
+            }
             .rm-hide {
                 width: 80px; height: 24px; border-style: none; border-top-width: 4px;
                 border-top-style: solid; animation: rm-hide-b 200ms linear forwards;
@@ -2694,14 +2742,22 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
                 width: 80px; height: 24px; border-style: none; border-top-width: 6px;
                 border-top-style: none; animation: rm-show-b 200ms linear forwards;
             }
+            .rm-multi {
+                width: 80px; height: 32px; border-style: none; border-top-width: 4px;
+                border-top-style: solid;
+                animation: rm-widen 200ms linear forwards, rm-fade 200ms linear forwards;
+            }
         }
         view! {
-            <view style="width: 200px; height: 100px">
+            <view style="width: 200px; height: 140px">
                 <view aria:label="RmHide" class="rm-hide">
                     <view aria:label="RmHideChild" style="width: 10px; height: 4px" />
                 </view>
                 <view aria:label="RmShow" class="rm-show">
                     <view aria:label="RmShowChild" style="width: 10px; height: 4px" />
+                </view>
+                <view aria:label="RmMulti" class="rm-multi">
+                    <view aria:label="RmMultiChild" style="width: 10px; height: 4px" />
                 </view>
             </view>
         }
@@ -2725,6 +2781,11 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
     let stk_ch = snap0.find_label("StackOvChild").unwrap().id();
     let btn_id = snap0.find_label("ThemeBtn").unwrap().id();
     let plain_btn_id = snap0.find_label("PlainThemeBtn").unwrap().id();
+    let kf_btn_id = snap0.find_label("KfColBtn").unwrap().id();
+    let multi_kf_id = snap0.find_label("MultiKf").unwrap().id();
+    let multi_kf_ch = snap0.find_label("MultiKfChild").unwrap().id();
+    let multi_cross_id = snap0.find_label("MultiKfCross").unwrap().id();
+    let multi_cross_ch = snap0.find_label("MultiKfCrossChild").unwrap().id();
     let ph_id = snap0.find_label("PhRelLive").unwrap().id();
     let _ = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("b0");
 
@@ -2790,6 +2851,25 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
         (ph_run_fs - 28.8).abs() < 1.0,
         "emitted placeholder TextRun must track live 120% font-size (~28.8px), got {ph_run_fs}"
     );
+    let multi_inset50 =
+        s50.node(multi_kf_ch).unwrap().rect().y - s50.node(multi_kf_id).unwrap().rect().y;
+    assert!(
+        (multi_inset50 - 16.0).abs() < 0.5,
+        "trailing opacity @keyframes layer must not erase earlier border-top-width 16px inset, got {multi_inset50}"
+    );
+    let multi_cross_inset50 =
+        s50.node(multi_cross_ch).unwrap().rect().y - s50.node(multi_cross_id).unwrap().rect().y;
+    assert!(
+        (multi_cross_inset50 - 16.0).abs() < 0.5,
+        "cross-layer solid @keyframes must reveal earlier width-only 16px inset, got {multi_cross_inset50}"
+    );
+    let kf_btn50 = s50.node(kf_btn_id).unwrap().resolved_style();
+    assert!(
+        kf_btn50.text_color().is_some() && kf_btn50.border_color() == kf_btn50.text_color(),
+        "intrinsic button with keyframe-only color animation must sync border_color to live currentColor (text={:?}, border={:?})",
+        kf_btn50.text_color(),
+        kf_btn50.border_color()
+    );
 
     // t=75% (150ms):
     cache.advance(Duration::from_millis(50));
@@ -2812,7 +2892,8 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
         "transition overriding @keyframes none back to solid must restore 4px Taffy inset, got {stk_inset75}"
     );
 
-    // t=75% 中途反向切回 solid：起点快照必须按 0px 起步，保持 0px 直到翻回 solid 后恢复 4px。
+    // t=75% 中途反向切回 solid（rsf=0.75，反向总时长 150ms）：
+    // 起点快照必须按 0px 起步，t_rev=50%（+75ms，样式刚翻回 solid）时宽度须精确为 0->4px 中点 2.0px（非残留 1->4px 的 2.5px）。
     runtime.click_label("Flip").expect("flip back");
     let snap2 = runtime.presentation().expect("snap2");
     let s_rev0 =
@@ -2822,7 +2903,20 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
         rev_inset0.abs() < 0.1,
         "mid-transition reversal from none at t=75% must start at 0px inset, got {rev_inset0}"
     );
-    cache.advance(Duration::from_millis(250));
+    cache.advance(Duration::from_millis(75));
+    let s_rev_mid =
+        Scene::build_cached(&snap2, vp(300.0, 300.0), &env, &paths, &mut cache).expect("rev_mid");
+    let rev_mid_node = s_rev_mid.node(all_id).unwrap();
+    let rev_inset_mid = s_rev_mid.node(all_ch).unwrap().rect().y - rev_mid_node.rect().y;
+    assert_eq!(
+        rev_mid_node.resolved_style().border_style(),
+        zenui_style::BorderStyle::Solid
+    );
+    assert!(
+        (rev_inset_mid - 2.0).abs() < 0.15,
+        "mid-transition reversal at t_rev=50% must interpolate 0->4px = 2.0px (not un-resynced 2.5px), got {rev_inset_mid}"
+    );
+    cache.advance(Duration::from_millis(175));
     let s_rev_end =
         Scene::build_cached(&snap2, vp(300.0, 300.0), &env, &paths, &mut cache).expect("rev_end");
     let rev_inset_end =
@@ -2837,7 +2931,7 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
     let rm_snap = rm_runtime.presentation().expect("rm_snap");
     let rm_env = SceneEnv::default().with_reduced_motion(true);
     let mut rm_cache = SceneCache::new();
-    let s_rm = Scene::build_cached(&rm_snap, vp(200.0, 100.0), &rm_env, &paths, &mut rm_cache)
+    let s_rm = Scene::build_cached(&rm_snap, vp(200.0, 140.0), &rm_env, &paths, &mut rm_cache)
         .expect("rm");
     let rm_hide_inset = s_rm
         .node(rm_snap.find_label("RmHideChild").unwrap().id())
@@ -2859,6 +2953,16 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
             .unwrap()
             .rect()
             .y;
+    let rm_multi_inset = s_rm
+        .node(rm_snap.find_label("RmMultiChild").unwrap().id())
+        .unwrap()
+        .rect()
+        .y
+        - s_rm
+            .node(rm_snap.find_label("RmMulti").unwrap().id())
+            .unwrap()
+            .rect()
+            .y;
     assert!(
         rm_hide_inset.abs() < 0.1,
         "reduced-motion forwards @keyframes to none must zero Taffy inset, got {rm_hide_inset}"
@@ -2866,5 +2970,9 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
     assert!(
         (rm_show_inset - 6.0).abs() < 0.2,
         "reduced-motion forwards @keyframes to solid must restore 6px Taffy inset, got {rm_show_inset}"
+    );
+    assert!(
+        (rm_multi_inset - 20.0).abs() < 0.2,
+        "reduced-motion stacked @keyframes must preserve 20px width from earlier layer, got {rm_multi_inset}"
     );
 }

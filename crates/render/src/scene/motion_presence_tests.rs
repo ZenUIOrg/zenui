@@ -539,10 +539,19 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
     fn NestedAndPseudoApp() -> MountResult<MountPlan> {
         let outer_open = signal(true);
         let inner_open = signal(true);
+        let dlg_open = signal(true);
+        let auto_pop_open = signal(true);
         let show_view = signal(true);
         let on = signal(false);
         let inner_anchor = element_ref();
         css! {
+            .dlg-ov {
+                display: flex; align-items: center; justify-content: center;
+                opacity: 1; transition: opacity 200ms linear;
+            }
+            .dlg-ov[data-ending-style] { opacity: 0; }
+            .auto-pop { opacity: 1; transition: opacity 200ms linear; }
+            .auto-pop[data-ending-style] { opacity: 0; }
             .outer-ov {
                 position: absolute; left: 10px; top: 10px; width: 90px; height: 40px;
                 background-color: rgb(220, 40, 40); opacity: 1; transition: opacity 100ms linear;
@@ -593,12 +602,19 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
             <view style="position: relative; width: 320px; height: 600px">
                 <button aria:label="CloseInner" on:click={move || inner_open.set(false)}>"ci"</button>
                 <button aria:label="CloseOuter" on:click={move || outer_open.set(false)}>"co"</button>
+                <button aria:label="CloseFrameAndPop" on:click={move || { dlg_open.set(false); auto_pop_open.set(false); }}>"cfp"</button>
                 <button aria:label="OpenBoth" on:click={move || { outer_open.set(true); inner_open.set(true); }}>"ob"</button>
                 <button aria:label="DropView" on:click={move || show_view.set(false)}>"dv"</button>
                 <button aria:label="ToggleOn" on:click={move || on.set(true)}>"on"</button>
                 <view ref={inner_anchor} style="position: absolute; left: 140px; top: 80px; width: 20px; height: 20px" />
                 <overlay aria:label="OuterOv" open={outer_open} class="outer-ov">
                     <overlay aria:label="InnerOv" open={inner_open} anchor={inner_anchor} anchor-facts="none" side="bottom" align="start" class="inner-ov" />
+                </overlay>
+                <overlay aria:label="DlgOv" frame="window" open={dlg_open} class="dlg-ov">
+                    <view aria:label="DlgModal" style="width: 100px; height: 40px; background-color: rgb(255, 0, 0)" />
+                </overlay>
+                <overlay aria:label="AutoPopOv" open={auto_pop_open} anchor={inner_anchor} anchor-facts="none" side="bottom" align="start" class="auto-pop">
+                    <view style="width: 60px; height: 30px; background-color: rgb(0, 128, 255)" />
                 </overlay>
                 <Show when={move || show_view.get()}>
                     <view aria:label="OuterView" class="outer-view">
@@ -631,7 +647,7 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
             })
             .collect()
     }
-    let world_x_of = |scene: &Scene, id: NodeId| -> f32 {
+    let world_pos_of = |scene: &Scene, id: NodeId| -> (f32, f32) {
         let (item, pe) = scene
             .display_list()
             .items
@@ -650,8 +666,10 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
             pe.rect.width,
             pe.rect.height,
         );
-        mat.map_rect(shifted).x
+        let mapped = mat.map_rect(shifted);
+        (mapped.x, mapped.y)
     };
+    let world_x_of = |scene: &Scene, id: NodeId| -> f32 { world_pos_of(scene, id).0 };
 
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
@@ -664,6 +682,9 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
     let snap0 = runtime.presentation().expect("snap0");
     let outer_id = snap0.find_label("OuterOv").unwrap().id();
     let inner_id = snap0.find_label("InnerOv").unwrap().id();
+    let dlg_id = snap0.find_label("DlgOv").unwrap().id();
+    let dlg_modal_id = snap0.find_label("DlgModal").unwrap().id();
+    let auto_pop_id = snap0.find_label("AutoPopOv").unwrap().id();
     let outer_view_id = snap0.find_label("OuterView").unwrap().id();
     let inner_view_id = snap0.find_label("InnerView").unwrap().id();
     let ph_lh_id = snap0.find_label("PhLh").unwrap().id();
@@ -691,6 +712,12 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
     assert!(o80[0].1.resolved.opacity() > 0.2 && o80[0].1.resolved.opacity() < 0.9);
     assert_eq!(i80.len(), 1, "exiting InnerOv must emit 1 ghost paint item");
     assert!(i80[0].1.resolved.opacity() > 0.5 && i80[0].1.resolved.opacity() < 0.9);
+    assert!(
+        i80[0].0 > o80[0].0,
+        "cross-frame nested overlay exit must preserve child-above-parent stacking order (outer={}, inner={})",
+        o80[0].0,
+        i80[0].0
+    );
 
     cache.advance(Duration::from_millis(80)); // t=160ms
     let s160 = Scene::build_cached(&snap_co, vp, &env, &paths, &mut cache).expect("s160");
@@ -739,6 +766,46 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
     assert!(
         (ghost_inner_x - live_inner_x).abs() < 1.0,
         "open nested overlay ghost must keep its live viewport origin {live_inner_x}, got {ghost_inner_x}"
+    );
+
+    // A5. `frame="window"` 模态背板与内容自适应宽度 `<overlay>` 退出幽灵保持与实时叠加层一致的尺寸和 `window_frame_overlay` 标志。
+    runtime.click_label("CloseFrameAndPop").expect("cfp");
+    let snap_cfp = runtime.presentation().expect("snap_cfp");
+    let _ = Scene::build_cached(&snap_cfp, vp, &env, &paths, &mut cache).expect("cfp0");
+    cache.advance(Duration::from_millis(50));
+    let s_cfp = Scene::build_cached(&snap_cfp, vp, &env, &paths, &mut cache).expect("cfp50");
+    let dlg_items = items_for(&s_cfp, dlg_id);
+    assert_eq!(
+        dlg_items.len(),
+        1,
+        "window-frame overlay ghost must emit 1 item"
+    );
+    assert!(
+        dlg_items[0].1.window_frame_overlay,
+        "window-frame overlay ghost must mark window_frame_overlay=true"
+    );
+    assert!(
+        (dlg_items[0].1.rect.width - 320.0).abs() < 0.5
+            && (dlg_items[0].1.rect.height - 600.0).abs() < 0.5,
+        "window-frame overlay ghost must preserve full viewport 320x600 size, got {:?}",
+        dlg_items[0].1.rect
+    );
+    let modal_y = world_pos_of(&s_cfp, dlg_modal_id).1;
+    assert!(
+        (modal_y - 280.0).abs() < 1.0,
+        "centered modal child inside window-frame ghost must stay vertically centered at y=280, got {modal_y}"
+    );
+    let pop_items = items_for(&s_cfp, auto_pop_id);
+    assert_eq!(
+        pop_items.len(),
+        1,
+        "auto-width anchored overlay ghost must emit 1 item"
+    );
+    assert!(
+        (pop_items[0].1.rect.width - 60.0).abs() < 0.5
+            && (pop_items[0].1.rect.height - 30.0).abs() < 0.5,
+        "auto-width anchored overlay ghost must shrink-wrap to 60x30 (not full viewport 320px), got {:?}",
+        pop_items[0].1.rect
     );
 
     // A3. 退出 `<view>` 内含普通 `<overlay>` 包裹的退出 `<view>`：内层 `<view>` 不得被吞并丢绘。

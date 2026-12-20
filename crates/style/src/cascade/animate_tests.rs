@@ -1011,4 +1011,70 @@ fn border_style_width_zeroing_across_interpolate_and_keyframes() {
         &mut dst_grow,
     );
     assert_eq!(dst_grow.layout.border_width.top, FixedPx::ZERO);
+
+    // 5. 多层 `@keyframes` 叠加（`evaluate_keyframe_timeline_layer` + 终态统一重同步）：
+    //    后层无关 `opacity` 动画不得清掉前层 `border-top-width`；跨层 `border-top-style: solid` 可激活
+    //    基线 `none` 上仅声明 `border-top-width` 的前层关键帧。
+    use super::super::animate_keyframes::evaluate_keyframe_timeline_layer;
+    use super::resync_animated_border_widths;
+    let stack_sheet = CompiledSheet::parse_css(
+        "@keyframes widen-s { from { border-top-width: 12px; } to { border-top-width: 20px; } } \
+         @keyframes fade-s { from { opacity: 0.2; } to { opacity: 1; } } \
+         @keyframes show-s { from { border-top-style: solid; } to { border-top-style: solid; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("stack sheet");
+    let find_stack = |name: &str| {
+        stack_sheet
+            .keyframes()
+            .iter()
+            .find(|k| k.name == name)
+            .expect(name)
+    };
+    let tl_widen = CompiledKeyframeTimeline::compile(find_stack("widen-s"), &solid4, &env);
+    let tl_fade = CompiledKeyframeTimeline::compile(find_stack("fade-s"), &solid4, &env);
+    let mut dst_stack = solid4.clone();
+    let r0 = evaluate_keyframe_timeline_layer(
+        &tl_widen,
+        &solid4,
+        &layer_for("widen-s"),
+        100.0,
+        &mut dst_stack,
+    );
+    let r1 = evaluate_keyframe_timeline_layer(
+        &tl_fade,
+        &solid4,
+        &layer_for("fade-s"),
+        100.0,
+        &mut dst_stack,
+    );
+    resync_animated_border_widths(&mut dst_stack, &solid4, r0.written.union(r1.written));
+    assert!(
+        (dst_stack.layout.border_width.top.to_f64_px() - 16.0).abs() < 0.1,
+        "trailing opacity keyframe layer must not clobber earlier border-top-width layer"
+    );
+
+    let tl_widen_none = CompiledKeyframeTimeline::compile(find_stack("widen-s"), &none4, &env);
+    let tl_show_s = CompiledKeyframeTimeline::compile(find_stack("show-s"), &none4, &env);
+    let mut dst_cross = none4.clone();
+    let rc0 = evaluate_keyframe_timeline_layer(
+        &tl_widen_none,
+        &none4,
+        &layer_for("widen-s"),
+        100.0,
+        &mut dst_cross,
+    );
+    let rc1 = evaluate_keyframe_timeline_layer(
+        &tl_show_s,
+        &none4,
+        &layer_for("show-s"),
+        100.0,
+        &mut dst_cross,
+    );
+    resync_animated_border_widths(&mut dst_cross, &none4, rc0.written.union(rc1.written));
+    assert_eq!(dst_cross.paint.border_style.top, BorderStyleVal::Solid);
+    assert!(
+        (dst_cross.layout.border_width.top.to_f64_px() - 16.0).abs() < 0.1,
+        "width-only keyframes compiled on none base must preserve width when another layer restores solid"
+    );
 }

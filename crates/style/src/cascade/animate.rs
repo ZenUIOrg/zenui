@@ -21,6 +21,7 @@ use super::animate_complex::{
 };
 pub use super::animate_keyframes::{
     CompiledKeyframeStop, CompiledKeyframeTimeline, KeyframeEvalResult, evaluate_keyframe_timeline,
+    evaluate_keyframe_timeline_layer,
 };
 use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};

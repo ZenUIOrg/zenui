@@ -343,7 +343,7 @@ impl MotionPresence {
                 continue;
             }
 
-            self.exiting_ghosts.push(ExitingPresenceGhost {
+            let new_ghost = ExitingPresenceGhost {
                 root_id: id,
                 covered_departed: Vec::new(),
                 exit_snapshot,
@@ -359,7 +359,18 @@ impl MotionPresence {
                 ancestors: record.ancestors,
                 is_overlay: record.is_overlay,
                 finite_deadline_ms: None,
-            });
+            };
+            // 跨帧退出时保持逻辑祖先早于后代绘制（例如子 `<overlay>` 先关、父 `<overlay>` 后关时，
+            // 仍须维持父层在下、子层在上的叠加层序，不因退出先后倒置遮挡）。
+            if let Some(pos) = self
+                .exiting_ghosts
+                .iter()
+                .position(|existing| existing.ancestors.contains(&id))
+            {
+                self.exiting_ghosts.insert(pos, new_ghost);
+            } else {
+                self.exiting_ghosts.push(new_ghost);
+            }
         }
 
         // 4. 校验已存幽灵：系统关闭动效或任一存活祖先变为 `display: none` 时立即中止并报告退出完成。
@@ -475,14 +486,17 @@ impl MotionPresence {
         let ghosts = std::mem::take(&mut self.exiting_ghosts);
 
         for mut ghost in ghosts {
-            let (pw, ph) = ghost
-                .parent_id
-                .and_then(|pid| scene.node(pid))
-                .map_or(ghost.last_parent_size, |p| {
-                    (p.content_rect().width, p.content_rect().height)
-                });
-            let mini_vp =
-                Viewport::new(pw.max(1.0), ph.max(1.0), viewport.scale()).unwrap_or(viewport);
+            let mini_vp = if ghost.is_overlay {
+                viewport
+            } else {
+                let (pw, ph) = ghost
+                    .parent_id
+                    .and_then(|pid| scene.node(pid))
+                    .map_or(ghost.last_parent_size, |p| {
+                        (p.content_rect().width, p.content_rect().height)
+                    });
+                Viewport::new(pw.max(1.0), ph.max(1.0), viewport.scale()).unwrap_or(viewport)
+            };
             let empty_paths = InteractionPaths::default();
             let dummy_motion = Motion::new();
             let Ok((mut mini_layout, _, _)) = RetainedLayout::full_with_root_context(

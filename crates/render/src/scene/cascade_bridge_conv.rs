@@ -719,7 +719,11 @@ pub(super) fn overlay_border_colors(
                 {
                     return Some(Color::Literal(rgba));
                 }
-                if !applied || (prev[side].is_none() && out.style.is_direct_current_color(prop)) {
+                if !applied
+                    || (!color_applies
+                        && prev[side].is_none()
+                        && out.style.is_direct_current_color(prop))
+                {
                     return prev[side];
                 }
                 return Some(Color::Literal(rgba));
@@ -816,6 +820,7 @@ pub(super) fn overlay_outline(
     if outline_c {
         if !(is_animation_overlay
             && !outline_became_visible
+            && !color_applies
             && resolved.outline_color.is_none()
             && out
                 .style

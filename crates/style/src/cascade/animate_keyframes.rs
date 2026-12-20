@@ -35,6 +35,7 @@ use super::sheet::KeyframesDef;
 use super::shorthand::{
     ExpandedDecl, expand_shorthand_after_var, expand_to_physical, serialize_css_value_raw,
 };
+use super::types::FixedPx;
 use super::value::{Decl, css_value_contains_var};
 use super::written::WrittenProperties;
 
@@ -449,7 +450,43 @@ impl CompiledKeyframeTimeline {
                     written.insert(*prop);
                 }
             }
-            resync_animated_border_widths(&mut stop_style, base_style, written);
+            // 仅当本停点自身显式声明某侧 `border-*-style` 时在编译期执行该侧宽度归零/恢复；
+            // 仅声明 `border-*-width` 的停点保留声明宽度，交由全层合成后的
+            // `resync_animated_border_widths` 按最终胜出样式统一判定。
+            for (s_prop, w_prop, cur_style, width_slot) in [
+                (
+                    StandardProperty::BorderTopStyle,
+                    StandardProperty::BorderTopWidth,
+                    stop_style.paint.border_style.top,
+                    &mut stop_style.layout.border_width.top,
+                ),
+                (
+                    StandardProperty::BorderRightStyle,
+                    StandardProperty::BorderRightWidth,
+                    stop_style.paint.border_style.right,
+                    &mut stop_style.layout.border_width.right,
+                ),
+                (
+                    StandardProperty::BorderBottomStyle,
+                    StandardProperty::BorderBottomWidth,
+                    stop_style.paint.border_style.bottom,
+                    &mut stop_style.layout.border_width.bottom,
+                ),
+                (
+                    StandardProperty::BorderLeftStyle,
+                    StandardProperty::BorderLeftWidth,
+                    stop_style.paint.border_style.left,
+                    &mut stop_style.layout.border_width.left,
+                ),
+            ] {
+                if written.contains(s_prop) {
+                    if cur_style.suppresses_border_width() {
+                        *width_slot = FixedPx::ZERO;
+                    } else if !written.contains(w_prop) {
+                        *width_slot = base_style.unzeroed_border_width_side(w_prop);
+                    }
+                }
+            }
 
             // 5. 写入已注册 `@property` 自定义属性停点值。
             for (cid, val_text) in resolved_custom {
@@ -509,16 +546,40 @@ fn apply_direction(direction: AnimationDirectionVal, iter_idx: u64, raw_p: f64) 
     }
 }
 
-/// 在给定已流逝毫秒数 `elapsed_ms` 处按 CSS Animations Level 1 采样关键帧时间线，并写入 `dst`。
+/// 在给定已流逝毫秒数 `elapsed_ms` 处按 CSS Animations Level 1 采样单层关键帧时间线，并写入 `dst`。
 ///
 /// 遵循逐属性停点包络规则：缺失 `0%` 或 `100%` 的属性自动以 `base_style` 合成隐式端点，
 /// 段级缓动优先采用起点停点上的 `animation-timing-function` 覆写，否则回落至 `layer.timing_function`。
+/// 本函数作为独立入口在采样后立即执行 `currentColor` 与 `border-*-width` 重同步；多层叠加场景
+/// 应调用 [`evaluate_keyframe_timeline_layer`] 并在全层及过渡合成后统一执行一次重同步。
 pub fn evaluate_keyframe_timeline(
     timeline: &CompiledKeyframeTimeline,
     base_style: &ComputedStyle,
     layer: &ResolvedAnimationLayer,
     elapsed_ms: f64,
     env: &Environment,
+    dst: &mut ComputedStyle,
+) -> KeyframeEvalResult {
+    let res = evaluate_keyframe_timeline_layer(timeline, base_style, layer, elapsed_ms, dst);
+    if res.applied {
+        if res.written.contains(StandardProperty::Color) {
+            resync_animated_current_color(dst, env, res.written);
+        }
+        resync_animated_border_widths(dst, base_style, res.written);
+    }
+    res
+}
+
+/// 采样单层关键帧时间线并写入 `dst`，不执行跨层依赖的 `currentColor` / `border-*-width` 后处理。
+///
+/// 供多动画层叠加引擎（`MotionEngine`）按 CSS Cascade 5 逐层写入，全部关键帧层与过渡合并完成后
+/// 再以累计掩码统一调用一次 `resync_animated_current_color` 与 `resync_animated_border_widths`，
+/// 避免后层无关动画（如 `opacity`）误覆盖前层已写入的 `border-*-width` 或 `currentColor`。
+pub fn evaluate_keyframe_timeline_layer(
+    timeline: &CompiledKeyframeTimeline,
+    base_style: &ComputedStyle,
+    layer: &ResolvedAnimationLayer,
+    elapsed_ms: f64,
     dst: &mut ComputedStyle,
 ) -> KeyframeEvalResult {
     let paused = layer.play_state == AnimationPlayStateVal::Paused;
@@ -677,10 +738,6 @@ pub fn evaluate_keyframe_timeline(
         sample_prop(ap, &|s| s.written_custom.contains(&cid), dst);
         cats = cats.union(AnimCategoryFlags::PAINT);
     }
-    if written.contains(StandardProperty::Color) {
-        resync_animated_current_color(dst, env, written);
-    }
-    resync_animated_border_widths(dst, base_style, written);
 
     KeyframeEvalResult {
         active,

@@ -14,8 +14,8 @@ use zenui_presentation::NodeId;
 use zenui_style::cascade::animate::{
     AnimCategoryFlags, AnimatableProp, CompiledKeyframeTimeline, all_animatable_standard_props,
     anim_category, apply_inherited_animation_deltas, can_interpolate_continuously,
-    copy_property_value, evaluate_keyframe_timeline, interpolate_property_into, property_differs,
-    resync_animated_border_widths, resync_animated_current_color,
+    copy_property_value, evaluate_keyframe_timeline_layer, interpolate_property_into,
+    property_differs, resync_animated_border_widths, resync_animated_current_color,
 };
 use zenui_style::cascade::motion_ir::{
     AnimationIterationCountVal, AnimationPlayStateVal, EasingFunction, MotionStyle,
@@ -375,12 +375,11 @@ impl MotionEngine {
                         let end_elapsed = f64::from(layer.delay_ms)
                             + f64::from(layer.duration_ms.max(0)) * count.to_f64().max(0.0)
                             + 1.0;
-                        let res = evaluate_keyframe_timeline(
+                        let res = evaluate_keyframe_timeline_layer(
                             &timeline,
                             target,
                             &layer,
                             end_elapsed,
-                            input.env,
                             &mut out,
                         );
                         if res.applied {
@@ -391,7 +390,9 @@ impl MotionEngine {
                 }
             }
             if !snapped_cats.is_empty() {
-                if out.text.color != target.text.color {
+                if snapped_written.contains(StandardProperty::Color)
+                    || out.text.color != target.text.color
+                {
                     resync_animated_current_color(&mut out, input.env, snapped_written);
                 }
                 resync_animated_border_widths(&mut out, target, snapped_written);
@@ -722,12 +723,11 @@ impl MotionEngine {
             let elapsed = inst
                 .paused_elapsed_ms
                 .unwrap_or_else(|| (now_ms - inst.start_ms).max(0.0));
-            let res = evaluate_keyframe_timeline(
+            let res = evaluate_keyframe_timeline_layer(
                 &inst.cached_timeline,
                 target,
                 layer,
                 elapsed,
-                input.env,
                 &mut out,
             );
             if res.applied {
@@ -773,7 +773,10 @@ impl MotionEngine {
             }
         }
 
-        if color_transitioned || out.text.color != target.text.color {
+        if color_transitioned
+            || explicit_anim_written.contains(StandardProperty::Color)
+            || out.text.color != target.text.color
+        {
             resync_animated_current_color(&mut out, input.env, explicit_anim_written);
         }
         resync_animated_border_widths(&mut out, target, explicit_anim_written);

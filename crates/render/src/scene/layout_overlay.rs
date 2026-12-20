@@ -22,7 +22,7 @@ use super::overlay::{
     AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
 };
 use super::property_tree::{ClipId, EffectId, PropertyTrees, TransformId};
-use super::retained::{RetainedLayout, compute_layout, count_nodes};
+use super::retained::{RetainedLayout, count_nodes};
 use super::scroll::{ScrollOffset, band_viewport};
 use super::stacking::{
     CollectedTree, LiftedRoot, PendingOverlay, SceneLayer, Stacking, assemble_display_list,
@@ -629,8 +629,46 @@ pub(super) fn emit_ghost_scene(
     is_overlay: bool,
 ) -> Result<Scene, SceneError> {
     let overlay_root = is_overlay.then(|| layout.element_node(root_id)).flatten();
+    let is_window_frame = overlay_root.is_some()
+        && snapshot
+            .elements()
+            .find(|el| el.id() == root_id)
+            .and_then(|el| OverlaySpec::from_element(el).ok())
+            .is_some_and(|spec| spec.frame == OverlayFrame::Window);
     if let Some(ov_node) = overlay_root {
-        compute_layout(&mut layout.tree, ov_node, viewport, shaper)?;
+        let mut style = layout.tree.style(ov_node).map_err(layout_error)?.clone();
+        if is_window_frame {
+            style.size.width = taffy::style::Dimension::length(viewport.width());
+            style.size.height = taffy::style::Dimension::length(viewport.height());
+        } else {
+            style.max_size.width = cap_max_size(style.max_size.width, viewport.width());
+            style.max_size.height = cap_max_size(style.max_size.height, viewport.height());
+        }
+        if layout.tree.style(ov_node).map_err(layout_error)? != &style {
+            layout
+                .tree
+                .set_style(ov_node, style)
+                .map_err(layout_error)?;
+        }
+        let fixed_icb_dir = taffy_direction(env.direction());
+        layout
+            .tree
+            .compute_layout_with_viewport(
+                ov_node,
+                TaffySize {
+                    width: AvailableSpace::MaxContent,
+                    height: AvailableSpace::MaxContent,
+                },
+                TaffySize {
+                    width: viewport.width(),
+                    height: viewport.height(),
+                },
+                fixed_icb_dir,
+                |inputs, _node, context, style, calcs| {
+                    measure_leaf(shaper, inputs, context, style, calcs)
+                },
+            )
+            .map_err(layout_error)?;
     }
     let bases = super::scroll::hoisted_bases(layout)?;
     let plan = super::scroll::plan(layout, viewport, env, &bases, shaper);
@@ -715,6 +753,11 @@ pub(super) fn emit_ghost_scene(
             &mut collected,
             SceneLayer::Overlay,
         )? {
+            if is_window_frame
+                && let Some(pe) = collected.nodes[idx as usize].paint_element.as_mut()
+            {
+                Arc::make_mut(pe).window_frame_overlay = true;
+            }
             collected.content_roots.push(idx);
         }
     } else {
