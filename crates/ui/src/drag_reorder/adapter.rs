@@ -18,7 +18,7 @@ use zenui_runtime::{
     BlurEvent, ClickEvent, ElementRef, EventSource, FocusEvent, Key, KeyEvent, Modifiers,
     MouseButton, PointerEvent, PointerType, Signal, Typeahead, TypeaheadItem,
 };
-use zenui_view::Rect;
+use zenui_view::{HitLevel, Point};
 
 use super::model::{Preview, ReorderModel, move_key, with_preview};
 use super::props::{ReorderHandler, ReorderItem, ReorderSelectionHandler};
@@ -32,8 +32,8 @@ struct DragSession {
     key: String,
     /// 本次手势已经请求过的滚动偏移累计量。
     applied_scroll: f32,
-    /// 按下时从命中路径读到的列表根矩形。
-    rect: Option<Rect>,
+    /// 按下时从命中路径读到的列表根层级（携带本地尺寸与逆仿射矩阵）。
+    root_level: Option<HitLevel>,
 }
 
 /// 行为宿主与视图事件的适配器。
@@ -119,19 +119,20 @@ impl ReorderAdapter {
         if self.model.item(&key).is_some_and(|item| item.is_disabled()) {
             return false;
         }
-        let rect = self.root_rect(event);
+        let root_level = self.root_level(event);
         self.session = Some(DragSession {
             origin: slot,
             key: key.clone(),
             applied_scroll: 0.0,
-            rect,
+            root_level,
         });
         self.active.set(Some(key));
         self.sync_viewport();
+        let position = self.session_position(event);
         self.dispatch(DragEvent::PointerDown {
             pointer_id: event.pointer_id(),
             primary: primary_pointer(event),
-            position: event.position(),
+            position,
         });
         if !self.state().is_some_and(|state| state.is_active()) {
             self.session = None;
@@ -144,9 +145,10 @@ impl ReorderAdapter {
     pub(super) fn pointer_move(&mut self, event: &PointerEvent) -> bool {
         self.sync_gates();
         self.sync_viewport();
+        let position = self.session_position(event);
         self.dispatch(DragEvent::PointerMove {
             pointer_id: event.pointer_id(),
-            position: event.position(),
+            position,
         });
         let Some(state) = self.state() else {
             return false;
@@ -387,15 +389,25 @@ impl ReorderAdapter {
             return None;
         }
         let session = self.session.as_ref()?;
-        let rect = session.rect?;
-        if !(rect.y().is_finite() && rect.height().is_finite() && rect.height() > 0.0) {
+        let level = session.root_level?;
+        let (start, end, height) = if level.inv_world_transform().is_some() {
+            let (_, height) = level.local_size();
+            (0.0, height, height)
+        } else {
+            let rect = level.rect();
+            if !rect.y().is_finite() {
+                return None;
+            }
+            (rect.y(), rect.bottom(), rect.height())
+        };
+        if !(height.is_finite() && height > 0.0) {
             return None;
         }
-        let viewport_height = viewport_height.min(rect.height());
+        let viewport_height = viewport_height.min(height);
         let max_offset = (self.model.len() as f32 * self.row_height - viewport_height).max(0.0);
         let offset = session.applied_scroll.clamp(0.0, max_offset);
         Some(
-            ScrollViewport::new(DragAxis::Vertical, rect.y(), rect.bottom())
+            ScrollViewport::new(DragAxis::Vertical, start, end)
                 .with_offset(offset)
                 .with_max_offset(max_offset),
         )
@@ -574,14 +586,23 @@ impl ReorderAdapter {
         }
     }
 
-    /// 列表根矩形：按下目标是手柄时跳过手柄与行两级；整行拖拽只跳过行。
-    fn root_rect(&self, event: &PointerEvent) -> Option<Rect> {
+    /// 指针在列表根本地坐标系下的位置；无逆变换时回落到场景坐标。
+    fn session_position(&self, event: &PointerEvent) -> Point {
+        self.session
+            .as_ref()
+            .and_then(|session| session.root_level)
+            .and_then(|level| level.scene_to_local(event.position()))
+            .unwrap_or_else(|| event.position())
+    }
+
+    /// 列表根层级：按下目标是手柄时跳过手柄与行两级；整行拖拽只跳过行。
+    fn root_level(&self, event: &PointerEvent) -> Option<HitLevel> {
         let levels = event.hit_path().levels();
         let index = levels
             .iter()
             .position(|level| level.node() == event.current_target())?;
         let extra = if self.handle { 2 } else { 1 };
-        levels.get(index + extra).map(|level| level.rect())
+        levels.get(index + extra).copied()
     }
 }
 

@@ -8,15 +8,14 @@
 //!   非等径/逐角椭圆模糊阴影走单原语 `GaussianBlur` 滤镜层。
 
 use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
-use vello_gpu::kurbo::{BezPath, Rect as KurboRect, Shape};
+use vello_gpu::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
 use vello_gpu::peniko::Fill;
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
+use super::clip_stack::{ActiveClipStack, ExtraClip};
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
-use super::{
-    ActiveClips, FilterBlurCtx, clamp_filter_blur_sigma, color, with_clipped_filter_layer,
-};
+use super::{FilterBlurCtx, clamp_filter_blur_sigma, color};
 
 struct ShadowSpec {
     offset_x: f64,
@@ -55,6 +54,7 @@ fn collect_shadows(style: ResolvedStyle, visuals: Option<&PaintVisuals>) -> Vec<
 }
 
 /// 绘制全部外阴影（背景之前）；逆序叠放并挖空元素自身边框盒。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_outer_shadows(
     target: &mut vello_gpu::Scene,
     rect: KurboRect,
@@ -62,7 +62,8 @@ pub(super) fn paint_outer_shadows(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     blur_ctx: FilterBlurCtx,
-    clips: &ActiveClips,
+    clip_stack: &ActiveClipStack,
+    item_transform: Affine,
 ) {
     let shadows = collect_shadows(style, visuals);
     if !shadows.iter().any(|s| !s.inset) {
@@ -150,14 +151,19 @@ pub(super) fn paint_outer_shadows(
             let shadow_path = build_rounded_rect_path(shadow_rect, shadow_corners);
             let filter =
                 Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
-            with_clipped_filter_layer(
+            let _ = clip_stack.with_filter_layer(
                 target,
-                clips,
-                Some((&cutout, Fill::EvenOdd)),
+                item_transform,
                 filter,
-                |scene| {
+                Some(ExtraClip {
+                    transform: item_transform,
+                    path: &cutout,
+                    fill_rule: Fill::EvenOdd,
+                }),
+                |scene| -> Result<(), ()> {
                     scene.set_paint(color(paint));
                     scene.fill_path(&shadow_path);
+                    Ok(())
                 },
             );
         }
@@ -174,7 +180,8 @@ pub(super) fn paint_inset_shadows(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     blur_ctx: FilterBlurCtx,
-    clips: &ActiveClips,
+    clip_stack: &ActiveClipStack,
+    item_transform: Affine,
 ) {
     let shadows = collect_shadows(style, visuals);
     if !shadows.iter().any(|s| s.inset) {
@@ -298,16 +305,21 @@ pub(super) fn paint_inset_shadows(
             append_path(&mut ring, &build_rounded_rect_path(hole_rect, hole_corners));
             let filter =
                 Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
-            with_clipped_filter_layer(
+            let _ = clip_stack.with_filter_layer(
                 target,
-                clips,
-                Some((&pad_path, Fill::NonZero)),
+                item_transform,
                 filter,
-                |scene| {
+                Some(ExtraClip {
+                    transform: item_transform,
+                    path: &pad_path,
+                    fill_rule: Fill::NonZero,
+                }),
+                |scene| -> Result<(), ()> {
                     scene.set_paint(color(paint));
                     scene.set_fill_rule(Fill::EvenOdd);
                     scene.fill_path(&ring);
                     scene.set_fill_rule(Fill::NonZero);
+                    Ok(())
                 },
             );
         }

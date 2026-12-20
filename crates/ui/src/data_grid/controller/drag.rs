@@ -42,11 +42,25 @@ impl GridInner {
             .iter()
             .map(|key| self.spec(key).map_or(0.0, |spec| self.current_width(spec)))
             .collect();
+        let level = event
+            .hit_path()
+            .level(event.current_target())
+            .copied()
+            .filter(|level| level.inv_world_transform().is_some());
+        let position = level
+            .and_then(|level| level.scene_to_local(event.position()))
+            .unwrap_or_else(|| event.position());
+        let cell_x = if level.is_some() {
+            0.0
+        } else {
+            event.target_rect().x()
+        };
         *self.reorder.borrow_mut() = Some(ReorderSession {
             column,
             slot,
             origin_visual,
-            cell_x: event.target_rect().x(),
+            cell_x,
+            level,
             direction: self.direction,
             widths,
         });
@@ -55,7 +69,7 @@ impl GridInner {
             DragEvent::PointerDown {
                 pointer_id: event.pointer_id(),
                 primary: primary_pointer(event),
-                position: event.position(),
+                position,
             },
         );
         self.apply_commands(report);
@@ -70,20 +84,24 @@ impl GridInner {
     }
 
     fn header_pointer_move(&self, slot: usize, event: &mut PointerEvent) {
-        if self
+        let Some(level) = self
             .reorder
             .borrow()
             .as_ref()
-            .is_none_or(|session| session.slot != slot)
-        {
+            .filter(|session| session.slot == slot)
+            .map(|session| session.level)
+        else {
             return;
-        }
+        };
+        let position = level
+            .and_then(|level| level.scene_to_local(event.position()))
+            .unwrap_or_else(|| event.position());
         let pointer_id = event.pointer_id();
         let report = self.drag_host.borrow_mut().dispatch(
             &self.header_drags[slot],
             DragEvent::PointerMove {
                 pointer_id,
-                position: event.position(),
+                position,
             },
         );
         self.apply_commands(report);
@@ -95,7 +113,7 @@ impl GridInner {
         if !dragging {
             return;
         }
-        let pointer_x = event.position().x();
+        let pointer_x = position.x();
         let target = {
             let session = self.reorder.borrow();
             let Some(session) = session.as_ref() else {
@@ -225,10 +243,19 @@ impl GridInner {
         ));
         self.commit_edit_for_gesture(source);
         self.suppress_header_click.set(true);
+        let level = event
+            .hit_path()
+            .level(event.current_target())
+            .copied()
+            .filter(|level| level.inv_world_transform().is_some());
+        let position = level
+            .and_then(|level| level.scene_to_local(event.position()))
+            .unwrap_or_else(|| event.position());
         *self.resize.borrow_mut() = Some(ResizeSession {
             column: column.clone(),
             slot,
-            start_x: event.position().x(),
+            start_x: position.x(),
+            level,
             start_width: self.current_width(spec),
             direction: self.direction,
         });
@@ -237,7 +264,7 @@ impl GridInner {
             DragEvent::PointerDown {
                 pointer_id: event.pointer_id(),
                 primary: primary_pointer(event),
-                position: event.position(),
+                position,
             },
         );
         self.apply_commands(report);
@@ -252,7 +279,7 @@ impl GridInner {
     }
 
     fn separator_pointer_move(&self, slot: usize, event: &mut PointerEvent) {
-        let Some((column, start_x, start_width, direction)) = self
+        let Some((column, start_x, level, start_width, direction)) = self
             .resize
             .borrow()
             .as_ref()
@@ -261,6 +288,7 @@ impl GridInner {
                 (
                     session.column.clone(),
                     session.start_x,
+                    session.level,
                     session.start_width,
                     session.direction,
                 )
@@ -268,12 +296,15 @@ impl GridInner {
         else {
             return;
         };
+        let position = level
+            .and_then(|level| level.scene_to_local(event.position()))
+            .unwrap_or_else(|| event.position());
         let pointer_id = event.pointer_id();
         let report = self.drag_host.borrow_mut().dispatch(
             &self.separator_drags[slot],
             DragEvent::PointerMove {
                 pointer_id,
-                position: event.position(),
+                position,
             },
         );
         self.apply_commands(report);
@@ -286,7 +317,7 @@ impl GridInner {
             return;
         }
         let sign = if direction.is_rtl() { -1.0 } else { 1.0 };
-        let delta = (event.position().x() - start_x) * sign;
+        let delta = (position.x() - start_x) * sign;
         let Some(spec) = self.spec(&column) else {
             return;
         };

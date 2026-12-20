@@ -9,10 +9,10 @@ use std::sync::Arc;
 use taffy::prelude::{Layout as TaffyLayout, LengthPercentage as TaffyLP, Style};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
-    BoxShadowLayer, ColorRgba, CompiledCurrentColorExpr, ComputedStyle, FixedPercent, FixedPx,
-    ImageRenderingVal, LengthPercentage, LengthPercentageOrAuto, ResolveOutput, StandardProperty,
-    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
-    TransformBoxVal,
+    BoxShadowLayer, ClipPathVal, ColorRgba, CompiledCurrentColorExpr, ComputedStyle, FixedPercent,
+    FixedPx, ImageRenderingVal, LengthPercentage, LengthPercentageOrAuto, ResolveOutput,
+    StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal,
+    TextShadowLayer, TransformBoxVal,
 };
 use zenui_style::{BorderStyle, Color, Property, TextDecoration};
 
@@ -232,6 +232,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) transform_origin: Option<(LengthPercentage, LengthPercentage)>,
     /// 变换参考盒（默认 `ViewBox`，对常规盒等同 `BorderBox`）。
     pub(crate) transform_box: TransformBoxVal,
+    /// 类型化 `clip-path`（非 `none` 时创建层叠上下文与裁剪组）。
+    pub(crate) clip_path: Option<Arc<ClipPathVal>>,
     /// `::placeholder` 伪元素在 `<text-input>` 占位态下的文本绘制覆写。
     pub(crate) placeholder_visual: Option<super::pseudo::PlaceholderVisual>,
     /// `::selection` 伪元素在文本选区上的绘制覆写（背景色、前景色、文本阴影与装饰线）。
@@ -267,6 +269,7 @@ impl Default for PaintVisuals {
             image_rendering: ImageRenderingVal::Auto,
             transform_origin: None,
             transform_box: TransformBoxVal::ViewBox,
+            clip_path: None,
             placeholder_visual: None,
             selection_visual: None,
         }
@@ -305,6 +308,7 @@ impl PaintVisuals {
                 self.transform_box,
                 TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
             )
+            && self.clip_path.is_none()
             && self.placeholder_visual.is_none()
             && self.selection_visual.is_none()
     }
@@ -774,6 +778,9 @@ pub(super) fn overlay_remaining_paint_visuals(
         {
             vis.transform_box = fx.transform_box;
         }
+        if should_apply(out, P::ClipPath, legacy_winners, &[]) {
+            vis.clip_path = fx.clip_path_val.clone();
+        }
     }
 }
 
@@ -883,20 +890,32 @@ mod tests {
         let visuals_of = |label: &str| -> &PaintVisuals {
             let id = snap.find_label(label).unwrap().id();
             scene
-                .paint_elements()
+                .display_list()
+                .items
                 .iter()
-                .find(|entry| entry.element.id == id)
-                .and_then(|entry| entry.element.paint_visuals.as_deref())
+                .find_map(|item| match &item.payload {
+                    crate::scene::DisplayPayload::Element { element, .. } if element.id == id => {
+                        element.paint_visuals.as_deref()
+                    }
+                    _ => None,
+                })
                 .unwrap_or_else(|| panic!("{label} visuals"))
         };
 
         // 1. `text-decoration: underline` (omitted color -> currentColor) stays zero-alloc & keeps `text_decoration_color == Inherit`.
         let dec_short_id = snap.find_label("DecShort").unwrap().id();
         let dec_short_pv = scene
-            .paint_elements()
+            .display_list()
+            .items
             .iter()
-            .find(|entry| entry.element.id == dec_short_id)
-            .and_then(|entry| entry.element.paint_visuals.as_deref());
+            .find_map(|item| match &item.payload {
+                crate::scene::DisplayPayload::Element { element, .. }
+                    if element.id == dec_short_id =>
+                {
+                    element.paint_visuals.as_deref()
+                }
+                _ => None,
+            });
         assert!(
             dec_short_pv.is_none(),
             "plain text-decoration: underline must not allocate PaintVisuals or bake currentColor"
@@ -948,10 +967,17 @@ mod tests {
         // 5. `fill: currentColor` / `stroke: currentColor` keep `IconPaint::InheritText` (zero-alloc default PaintVisuals).
         let icon_cc_id = snap.find_label("IconCc").unwrap().id();
         let icon_cc_pv = scene
-            .paint_elements()
+            .display_list()
+            .items
             .iter()
-            .find(|entry| entry.element.id == icon_cc_id)
-            .and_then(|entry| entry.element.paint_visuals.as_deref());
+            .find_map(|item| match &item.payload {
+                crate::scene::DisplayPayload::Element { element, .. }
+                    if element.id == icon_cc_id =>
+                {
+                    element.paint_visuals.as_deref()
+                }
+                _ => None,
+            });
         assert!(
             icon_cc_pv.is_none_or(
                 |v| v.fill == IconPaint::InheritText && v.stroke == IconPaint::InheritText
@@ -1007,10 +1033,15 @@ mod tests {
         let visuals_of = |label: &str| -> &PaintVisuals {
             let id = snap.find_label(label).unwrap().id();
             scene
-                .paint_elements()
+                .display_list()
+                .items
                 .iter()
-                .find(|entry| entry.element.id == id)
-                .and_then(|entry| entry.element.paint_visuals.as_deref())
+                .find_map(|item| match &item.payload {
+                    crate::scene::DisplayPayload::Element { element, .. } if element.id == id => {
+                        element.paint_visuals.as_deref()
+                    }
+                    _ => None,
+                })
                 .unwrap_or_else(|| panic!("{label} visuals"))
         };
 
@@ -1202,13 +1233,18 @@ mod tests {
             "MixedRadiusHost ::before"
         );
         let before_pv = sc
-            .paint_elements()
+            .display_list()
+            .items
             .iter()
-            .find(|entry| {
-                entry.element.paint_key
-                    == crate::scene::PaintKey::Pseudo(mixed_id, crate::PseudoSlot::Before)
+            .find_map(|item| match &item.payload {
+                crate::scene::DisplayPayload::Element { element, .. }
+                    if element.paint_key
+                        == crate::scene::PaintKey::Pseudo(mixed_id, crate::PseudoSlot::Before) =>
+                {
+                    element.paint_visuals.as_deref()
+                }
+                _ => None,
             })
-            .and_then(|entry| entry.element.paint_visuals.as_deref())
             .expect("MixedRadiusHost ::before paint visuals");
         let rx = before_pv.corner_radii_x.expect("corner_radii_x");
         let ry = before_pv.corner_radii_y.expect("corner_radii_y");

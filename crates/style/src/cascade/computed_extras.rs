@@ -9,10 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::clip_path_ir::ClipPathVal;
 use super::color_spaces::ExactColor;
 use super::computed::{
-    ComputedStyle, ContainerTypeVal, CustomProps, LegacyJustifyItems, LineHeightExact,
-    RegisteredProps, UnforcedColorSnapshot,
+    BlendModeVal, BuiltinAnimationVal, ComputedStyle, ContainerTypeVal, CustomProps,
+    LegacyJustifyItems, LineHeightExact, RegisteredProps, Transform2dOp, TransformBoxVal,
+    TransitionEasing, TransitionPropertyMask, UnforcedColorSnapshot,
 };
 use super::computed_ancestors::{
     AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, ResolvedContainerEntry,
@@ -20,9 +22,72 @@ use super::computed_ancestors::{
 use super::facts::NodeId;
 use super::property::{CustomPropId, StandardProperty};
 use super::resolve_current_color::CurrentColorTemplate;
-use super::types::{BoxEdges, FixedPx, MathF64};
+use super::types::{BoxEdges, FixedDeg, FixedFactor, FixedMs, FixedPx, LengthPercentage, MathF64};
 use super::value::CascadeSystemColor;
 use super::written::{CompactInheritedWritten, WrittenProperties};
+
+/// 变换、滤镜、混合、裁剪与过渡/动画稀疏效果块。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Effects {
+    /// `transform`
+    pub transform: Option<Arc<str>>,
+    /// 2D `transform` 的类型化操作列表（保持声明顺序，供渲染器直接求值）。
+    pub transform_ops: Option<Arc<[Transform2dOp]>>,
+    /// `transform-origin`
+    pub transform_origin: Option<(LengthPercentage, LengthPercentage)>,
+    /// `transform-box`（CSS 初始值 `view-box`）
+    pub transform_box: TransformBoxVal,
+    /// `translate`（独立个体变换）
+    pub translate: Option<(LengthPercentage, LengthPercentage)>,
+    /// `scale`（独立个体缩放）
+    pub scale: Option<(FixedFactor, FixedFactor)>,
+    /// `rotate`（独立个体旋转）
+    pub rotate: Option<FixedDeg>,
+    /// `filter`
+    pub filter: Option<Arc<str>>,
+    /// `backdrop-filter`
+    pub backdrop_filter: Option<Arc<str>>,
+    /// `mix-blend-mode`
+    pub mix_blend_mode: BlendModeVal,
+    /// `clip-path`
+    pub clip_path: Option<Arc<str>>,
+    /// 类型化 `clip-path`（零帧路径解析，供裁剪与命中直接消费）。
+    pub clip_path_val: Option<Arc<ClipPathVal>>,
+    /// `will-change`
+    pub will_change: Option<Arc<str>>,
+    /// `transition-property`
+    pub transition_property: Option<Arc<str>>,
+    /// S01 绘制过渡目标位掩码（默认 [`TransitionPropertyMask::ALL`]）。
+    pub transition_property_mask: TransitionPropertyMask,
+    /// `transition-duration`
+    pub transition_duration: FixedMs,
+    /// `transition-timing-function`
+    pub transition_timing_function: Option<Arc<str>>,
+    /// 类型化三次贝塞尔缓动控制点（`None` 表示默认 `ease`）。
+    pub transition_easing: Option<TransitionEasing>,
+    /// `transition-delay`
+    pub transition_delay: FixedMs,
+    /// `animation-name`
+    pub animation_name: Option<Arc<str>>,
+    /// S01 内置循环动画类型（`None` / `Spin` / `Pulse`）。
+    pub builtin_animation: BuiltinAnimationVal,
+    /// `animation-duration`
+    pub animation_duration: FixedMs,
+    /// `animation-timing-function`
+    pub animation_timing_function: Option<Arc<str>>,
+    /// 类型化动画缓动控制点（`None` 表示默认 `ease`）。
+    pub animation_easing: Option<TransitionEasing>,
+    /// `animation-delay`
+    pub animation_delay: FixedMs,
+    /// `animation-iteration-count`
+    pub animation_iteration_count: Option<Arc<str>>,
+    /// `animation-direction`
+    pub animation_direction: Option<Arc<str>>,
+    /// `animation-fill-mode`
+    pub animation_fill_mode: Option<Arc<str>>,
+    /// `animation-play-state`
+    pub animation_play_state: Option<Arc<str>>,
+}
 
 /// 直接父级已注册 `@property` 槽位（含 `inherits: false`）伴随元信息快照。
 ///

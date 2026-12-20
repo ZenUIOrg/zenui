@@ -10,7 +10,8 @@ use zenui::{
 };
 use zenui_host::{ClipboardProvider, multiline_text, single_line_text};
 use zenui_render::{
-    CaretMotion, Direction, HoverOscillationDiagnostic, Point, Scene, ScrollOffset,
+    CaretMotion, Direction, HoverOscillationDiagnostic, Point, Scene, ScrollOffset, UserSelectVal,
+    Visual,
 };
 
 use crate::scene_summary::SceneSummary;
@@ -159,21 +160,28 @@ impl<'a> TestWindow<'a> {
         let hit = {
             let scene = self.app.scene_for(self.window_ctx())?;
             let point = Point::new(x, y);
-            scene.hit_test(point).map(|node| {
-                let caret = scene
-                    .node(node)
-                    .and_then(|element| element.caret_index(point));
-                (
+            scene.hit_test(point).and_then(|node| {
+                let element = scene.node(node)?;
+                let user_select = element.user_select();
+                let caret = element.caret_index(point);
+                let (word, line) =
+                    if matches!(user_select, UserSelectVal::None | UserSelectVal::All) {
+                        (None, None)
+                    } else {
+                        (
+                            caret.and_then(|caret| scene.word_range(node, caret)),
+                            caret.and_then(|caret| scene.line_range(node, caret)),
+                        )
+                    };
+                Some((
                     node,
-                    TextPressHint::new(
-                        caret,
-                        caret.and_then(|caret| scene.word_range(node, caret)),
-                        caret.and_then(|caret| scene.line_range(node, caret)),
-                    ),
-                )
+                    element.visual(),
+                    user_select,
+                    TextPressHint::new(caret, word, line),
+                ))
             })
         };
-        let Some((node, hint)) = hit else {
+        let Some((node, visual, user_select, hint)) = hit else {
             return Err(TestError::NoHit { x, y });
         };
         let path = self.hit_path(x, y)?;
@@ -188,14 +196,27 @@ impl<'a> TestWindow<'a> {
             path.clone(),
             modifiers,
         )?;
+        let press_modifiers = if visual == Visual::TextInput && user_select == UserSelectVal::None {
+            Modifiers::new(
+                false,
+                modifiers.control(),
+                modifiers.alt(),
+                modifiers.meta(),
+            )
+        } else {
+            modifiers
+        };
         self.app
             .runtime_mut()
             .dispatch_intent(Intent::press_with_pointer(
                 node,
                 hint,
-                modifiers,
+                press_modifiers,
                 Some(zenui::view::PointerType::Mouse),
             ))?;
+        if visual == Visual::TextInput && user_select == UserSelectVal::All && !modifiers.shift() {
+            let _ = self.app.runtime_mut().select_all_node(node)?;
+        }
         let report = self.pointer_dispatch(
             zenui::view::PointerEventKind::Up,
             zenui::view::PointerType::Mouse,
@@ -423,9 +444,13 @@ impl<'a> TestWindow<'a> {
                     .map(|level| {
                         let rect = view_rect(level.rect());
                         let clip = level.clip().map(view_rect);
+                        let (local_w, local_h) = level.local_size();
                         zenui::view::HitLevel::new(level.node(), rect)
+                            .with_local_size(local_w, local_h)
+                            .with_inv_world_transform(level.inv_world_transform())
                             .with_clip(clip)
                             .with_scroll_offset(level.scroll_offset())
+                            .with_scroll_x_offset(level.scroll_x_offset())
                     })
                     .collect(),
             )
@@ -702,7 +727,26 @@ impl<'a> TestWindow<'a> {
     pub fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
         self.app.note_input(format!("key {key:?}"));
         let snapshot = self.snapshot()?;
-        if modifiers.control()
+        let effective_modifiers = if modifiers.shift()
+            && is_nav_key(key)
+            && let Some(node) = snapshot.focus()
+            && self
+                .app
+                .scene_for(self.window_ctx())
+                .ok()
+                .and_then(|scene| scene.node(node))
+                .is_some_and(|element| element.user_select() == UserSelectVal::None)
+        {
+            Modifiers::new(
+                false,
+                modifiers.control(),
+                modifiers.alt(),
+                modifiers.meta(),
+            )
+        } else {
+            modifiers
+        };
+        if effective_modifiers.control()
             && let Some(node) = snapshot.focus()
             && let Some(caret) = snapshot
                 .node(node)
@@ -728,13 +772,19 @@ impl<'a> TestWindow<'a> {
                 }
             };
             if let Some(hint) = hint {
-                let intent =
-                    Intent::keydown_with_hint(node, key, Code::Other(0), modifiers, false, hint);
+                let intent = Intent::keydown_with_hint(
+                    node,
+                    key,
+                    Code::Other(0),
+                    effective_modifiers,
+                    false,
+                    hint,
+                );
                 let report = self.app.runtime_mut().dispatch_intent(intent);
                 return self.finish(report);
             }
         }
-        if !modifiers.control()
+        if !effective_modifiers.control()
             && let Some(node) = snapshot.focus()
             && let Some(element) = snapshot.node(node)
             && element.multiline()
@@ -748,14 +798,22 @@ impl<'a> TestWindow<'a> {
                 let scene = self.app.scene_for(self.window_ctx()).ok()?;
                 scene.caret_motion(node, caret, motion)
             });
-            let intent =
-                Intent::keydown_with_caret(node, key, Code::Other(0), modifiers, false, target);
+            let intent = Intent::keydown_with_caret(
+                node,
+                key,
+                Code::Other(0),
+                effective_modifiers,
+                false,
+                target,
+            );
             let report = self.app.runtime_mut().dispatch_intent(intent);
             return self.finish(report);
         }
         let intent = match (self.target, snapshot.focus()) {
-            (_, Some(node)) => Intent::keydown(node, key, modifiers),
-            (TreeTarget::Window(window), None) => Intent::keydown_window(window, key, modifiers),
+            (_, Some(node)) => Intent::keydown(node, key, effective_modifiers),
+            (TreeTarget::Window(window), None) => {
+                Intent::keydown_window(window, key, effective_modifiers)
+            }
             (TreeTarget::Root, None) => return Err(TestError::NoFocus),
         };
         let report = self.app.runtime_mut().dispatch_intent(intent);
@@ -827,6 +885,20 @@ impl<'a> TestWindow<'a> {
         self.app.settle_checked()?;
         Ok(report)
     }
+}
+
+const fn is_nav_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+    )
 }
 
 /// 逻辑键到视觉行导航；组合键与其它键保持普通 keydown。

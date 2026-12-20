@@ -1,62 +1,29 @@
-//! 按窗口保留的绘制记录与 damage 产出（ADR-0042）。
+//! 按窗口保留的绘制记录与属性树/展示列表 damage 产出（ADR-0042 / ADR-0077 / ADR-0078）。
 //!
-//! 场景构建发射每个可见元素的内容坐标绘制载荷；这里把它们与上次成功呈现
-//! 的记录逐元素比较：
+//! 场景构建发射三棵正交属性树（[`PropertyTrees`]）与按 CSS 2.2 Appendix E 排好序的
+//! [`DisplayList`]；这里与上次成功呈现的基线逐条目比较：
 //!
-//! - 记录内容相同的元素复用同一个 `Arc`，不重新构建；
-//! - 内容变化、新出现或被滚动偏移移出/移入视口的元素重建记录；
-//! - 画面变化的所有区域进入一个保守的 damage 集合，供宿主调度重绘。
-//!
-//! 记录使用未平移内容坐标；每个条目另带这一帧的内容→场景平移与有效裁剪，
-//! 编码时才应用。纯滚动不重写记录，只有平移或裁剪变化的条目进入 damage。
-//! 呈现始终是完整帧：damage 只界定 CPU 记录重建与宿主重绘调度的范围，
-//! 正确性不依赖上一帧的后备缓冲。
-//!
-//! 整客户区回退只在无法证明局部差异完整时发生：首帧、viewport/scale 变化、
-//! 场景主题派生的调色板变化、布局全量重建（revision 断档或缺失 delta）、
-//! revision 回退与内部不一致（重复元素身份、记录数与可见索引不一致）。
+//! - 局部内容相同的元素复用同一个 `Arc<PaintElement>`，不重新构建；
+//! - 内容变化、变换变化、裁剪链变化、效果组链变化（不透明度/`clip-path`/隔离）、
+//!   可见性翻转（`opacity: 0` 与非零切换）、相对层叠重排或内联滚动条/caret 变化均并入
+//!   保守 damage 集合（含非轴对齐与曲面裁剪抗锯齿余量）；
+//! - 整客户区回退仅在无法证明局部差异完整时发生：首帧、viewport/scale 变化、调色板变化、
+//!   布局全量重建、revision 回退、展示列表结构损坏、重复键或非有限几何矩阵/边界。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Rect, Viewport};
-use crate::scene::{Damage, PaintElement, PaintEntry, PaintKey, PaintMatrix, Scene};
+use crate::scene::{
+    ClipId, Damage, DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectId,
+    ElementPart, PropertyTrees, Scene,
+};
 
-use super::Scrollbar;
-
-/// 一帧待编码的绘制条目。
-pub(crate) struct PaintItem {
-    pub(crate) element: Arc<PaintElement>,
-    /// 内容坐标到场景坐标的仿射变换（滚动平移、元素的自身与祖先绘制变换）。
-    pub(crate) transform: PaintMatrix,
-    /// 该元素实际生效的裁剪（场景坐标）。
-    pub(crate) clip: Rect,
-}
-
-impl PaintItem {
-    fn from_entry(entry: &PaintEntry) -> Self {
-        Self {
-            element: Arc::new(entry.element.clone()),
-            transform: entry.transform,
-            clip: entry.clip,
-        }
-    }
-
-    fn key(&self) -> PaintKey {
-        self.element.paint_key
-    }
-
-    /// 条目的场景坐标绘制范围：内容 bounds 经绘制变换后的包围盒与裁剪相交。
-    fn damage_rect(&self) -> Rect {
-        clip_rect(self.transform.map_rect(self.element.bounds), self.clip)
-    }
-}
-
-/// 一帧待编码的绘制记录；只有成功呈现后才成为已应用状态。
+/// 一帧待编码的属性树与展示列表；只有成功呈现后才成为已应用状态。
 pub(crate) struct PaintFrame {
-    pub(crate) items: Vec<PaintItem>,
-    pub(crate) scrollbars: Vec<Scrollbar>,
+    pub(crate) property_trees: PropertyTrees,
+    pub(crate) display_list: DisplayList,
     /// 窗口根的已应用滚动偏移；整页滚动按整个视口计入 damage。
     pub(crate) offset: i32,
     pub(crate) caret_visible: bool,
@@ -83,7 +50,7 @@ impl PaintStats {
         &self.damage
     }
 
-    /// 本帧重建的绘制记录数（元素记录含其装饰；滚动条覆盖层记一条）。
+    /// 本帧重建的绘制记录数（元素/伪元素记录含其装饰；滚动条按轴计条）。
     pub fn elements_rebuilt(&self) -> u64 {
         self.elements_rebuilt
     }
@@ -104,10 +71,6 @@ impl PaintStats {
     }
 
     /// 本帧以替换标记绘制的字形数。
-    ///
-    /// 字形没有任何可绘制表示时（例如彩色字体只带不支持的原始位图数据、
-    /// 且没有轮廓），绘制层在字形位置画一个确定性标记而不是失败或留白；
-    /// 计数来自最近一次 [`crate::GpuRenderer::render_prepared`] 的编码。
     pub fn glyph_fallbacks(&self) -> u64 {
         self.glyph_fallbacks
     }
@@ -119,15 +82,14 @@ impl PaintStats {
 
 /// 上次成功呈现的绘制记录与呈现环境。
 struct Applied {
-    items: Vec<PaintItem>,
-    by_key: HashMap<PaintKey, PaintItem>,
-    order: Vec<PaintKey>,
-    /// 记录所属的窗口根滚动偏移。
+    property_trees: PropertyTrees,
+    display_list: DisplayList,
+    by_key: HashMap<DisplayItemKey, usize>,
+    order: Vec<DisplayItemKey>,
     offset: i32,
     viewport: Viewport,
     palette: RenderPalette,
     caret_visible: bool,
-    scrollbars: Vec<Scrollbar>,
     revision: u64,
 }
 
@@ -197,29 +159,33 @@ impl PaintCache {
             return;
         };
         let by_key = frame
+            .display_list
             .items
             .iter()
-            .map(|item| (item.key(), clone_item(item)))
+            .enumerate()
+            .map(|(idx, item)| (item.key, idx))
             .collect();
-        let order = frame.items.iter().map(PaintItem::key).collect();
+        let order = frame
+            .display_list
+            .items
+            .iter()
+            .map(|item| item.key)
+            .collect();
         self.applied = Some(Applied {
-            items: frame.items,
+            property_trees: frame.property_trees,
+            display_list: frame.display_list,
             by_key,
             order,
             offset: frame.offset,
             viewport: frame.viewport,
             palette: frame.palette,
             caret_visible: frame.caret_visible,
-            scrollbars: frame.scrollbars,
             revision: frame.revision,
         });
         self.prepared = None;
     }
 
     /// 丢弃已应用基线；下一次 `prepare` 从整个客户区回退。
-    ///
-    /// 设备创建/恢复与窗口重新显示使用：GPU 内容或窗口内容已经不可信，
-    /// 必须从保留记录完整重建一帧。
     pub fn invalidate(&mut self) {
         self.applied = None;
         self.frame = None;
@@ -237,30 +203,26 @@ impl PaintCache {
     fn prepare_inner(&mut self, scene: &Scene, palette: RenderPalette) -> PaintStats {
         let viewport = scene.viewport();
         let offset = scene.scroll_offset();
-        let scrollbars = scene.scrollbars().to_vec();
         let caret_visible = scene.caret_visible();
-        let entries = scene.paint_elements();
+        let pt = scene.property_trees();
+        let dl = scene.display_list();
         let revision = scene.cache_key().snapshot_revision();
-        // 退出中的 overlay 只有绘制载荷，因此条目数可能多于可见元素数；
-        // 少于可见数仍说明发射不完整。
         let mut full = self.applied.is_none()
             || scene.layout_stats().full_rebuilds() > 0
-            || entries.len() < scene.visible_count()
-            || duplicate_keys(entries);
+            || !dl.is_well_formed()
+            || dl.items.len() < scene.visible_count()
+            || duplicate_keys(&dl.items)
+            || has_non_finite_geometry(&dl.items, pt);
         if let Some(applied) = &self.applied {
             full |= applied.viewport != viewport
                 || applied.palette != palette
                 || revision < applied.revision;
         }
-        let (damage, items, rebuilt) = if full {
-            let rebuilt = entries.len() as u64 + u64::from(!scrollbars.is_empty());
-            (
-                Damage::full(viewport),
-                entries.iter().map(PaintItem::from_entry).collect(),
-                rebuilt,
-            )
+        let (damage, next_dl, rebuilt) = if full {
+            let rebuilt = dl.items.len() as u64;
+            (Damage::full(viewport), dl.clone(), rebuilt)
         } else {
-            self.diff(viewport, offset, &scrollbars, caret_visible, entries)
+            self.diff(viewport, offset, caret_visible, pt, dl)
         };
         let damaged_elements = damaged_elements(scene, &damage);
         let damage_area = damage.area();
@@ -273,8 +235,8 @@ impl PaintCache {
             glyph_fallbacks: 0,
         };
         self.frame = Some(PaintFrame {
-            items,
-            scrollbars,
+            property_trees: pt.clone(),
+            display_list: next_dl,
             offset,
             caret_visible,
             viewport,
@@ -284,102 +246,187 @@ impl PaintCache {
         stats
     }
 
-    /// 逐元素比较已应用记录与本次发射，产出 damage 与待编码记录。
+    /// 逐条目比较已应用属性树/展示列表与本次发射，复用未变化载荷并产出保守 damage。
     fn diff(
         &self,
         viewport: Viewport,
         offset: i32,
-        scrollbars: &[Scrollbar],
         caret_visible: bool,
-        entries: &[PaintEntry],
-    ) -> (Damage, Vec<PaintItem>, u64) {
+        next_pt: &PropertyTrees,
+        next_dl: &DisplayList,
+    ) -> (Damage, DisplayList, u64) {
         let applied = self
             .applied
             .as_ref()
             .expect("the caller checked the baseline");
+        let prev_pt = &applied.property_trees;
+        let prev_items = &applied.display_list.items;
         let mut damage = Damage::none();
-        // 整页滚动整体平移画面：保守地把整个视口记为变化；逐条目记录仍按
-        // 内容复用，只有条目的平移/裁剪比较可以缩小容器内滚动的 damage。
         if applied.offset != offset {
             damage.absorb(&Damage::full(viewport), viewport);
         }
-        let mut items = Vec::with_capacity(entries.len());
+
+        let mut items = Vec::with_capacity(next_dl.items.len());
         let mut rebuilt = 0_u64;
-        let mut current: HashSet<PaintKey> = HashSet::with_capacity(entries.len());
-        for entry in entries {
-            let key = entry.key();
-            current.insert(key);
-            let previous = applied.by_key.get(&key);
-            let (element, content_changed) = match previous {
-                Some(previous) if *previous.element == entry.element => {
-                    (Arc::clone(&previous.element), false)
+        let mut current_keys: HashSet<DisplayItemKey> = HashSet::with_capacity(next_dl.items.len());
+
+        for next in &next_dl.items {
+            current_keys.insert(next.key);
+            let prev = applied.by_key.get(&next.key).map(|&idx| &prev_items[idx]);
+            let (payload, content_changed) = match (&next.payload, prev.map(|p| &p.payload)) {
+                (
+                    DisplayPayload::Element {
+                        element: next_el,
+                        part,
+                    },
+                    Some(DisplayPayload::Element {
+                        element: prev_el, ..
+                    }),
+                ) if Arc::ptr_eq(prev_el, next_el) || *prev_el == *next_el => (
+                    DisplayPayload::Element {
+                        element: Arc::clone(prev_el),
+                        part: *part,
+                    },
+                    false,
+                ),
+                (DisplayPayload::Scrollbar(nb), Some(DisplayPayload::Scrollbar(pb)))
+                    if nb == pb =>
+                {
+                    (DisplayPayload::Scrollbar(*nb), false)
                 }
                 _ => {
                     rebuilt += 1;
-                    (Arc::new(entry.element.clone()), true)
+                    (next.payload.clone(), true)
                 }
             };
-            let item = PaintItem {
-                element,
-                transform: entry.transform,
-                clip: entry.clip,
-            };
-            let pose_changed = previous.is_none_or(|previous| {
-                previous.transform != item.transform || previous.clip != item.clip
+
+            let next_vis = !next_pt.effects.is_effectively_invisible(next.effect_id);
+            match prev {
+                None => {
+                    if next_vis {
+                        damage.push(&next.world_paint_bounds, viewport);
+                    }
+                }
+                Some(prev) => {
+                    let prev_vis = !prev_pt.effects.is_effectively_invisible(prev.effect_id);
+                    if !prev_vis && !next_vis {
+                        // 始终位于 `opacity: 0` 或空 `clip-path` 子树内：不产出可见 damage。
+                    } else if prev_vis != next_vis {
+                        if prev_vis {
+                            damage.push(&prev.world_paint_bounds, viewport);
+                        }
+                        if next_vis {
+                            damage.push(&next.world_paint_bounds, viewport);
+                        }
+                    } else {
+                        let transform_changed = prev_pt
+                            .transforms
+                            .world_with_offset(prev.transform_id, prev.local_offset)
+                            != next_pt
+                                .transforms
+                                .world_with_offset(next.transform_id, next.local_offset);
+                        let clip_changed =
+                            !clip_chain_eq(prev_pt, prev.clip_id, next_pt, next.clip_id);
+                        let effect_changed =
+                            !effect_chain_eq(prev_pt, prev.effect_id, next_pt, next.effect_id);
+                        if content_changed || transform_changed || clip_changed || effect_changed {
+                            damage.push(&prev.world_paint_bounds, viewport);
+                            damage.push(&next.world_paint_bounds, viewport);
+                        }
+                    }
+                }
+            }
+
+            items.push(DisplayItem {
+                key: next.key,
+                owner_id: next.owner_id,
+                scene_element_idx: next.scene_element_idx,
+                transform_id: next.transform_id,
+                clip_id: next.clip_id,
+                effect_id: next.effect_id,
+                local_offset: next.local_offset,
+                world_paint_bounds: next.world_paint_bounds,
+                has_filter_op: next.has_filter_op,
+                payload,
             });
-            if content_changed || pose_changed {
-                if let Some(previous) = previous {
-                    damage.push(&previous.damage_rect(), viewport);
-                }
-                damage.push(&item.damage_rect(), viewport);
-            }
-            items.push(item);
         }
-        // 消失的元素或伪元素留下需要清除的旧像素。
-        for key in &applied.order {
-            if !current.contains(key)
-                && let Some(previous) = applied.by_key.get(key)
+
+        // 消失的条目（元素、伪元素、拆分前景或滚动条）留下需要清除的旧像素。
+        let mut removed_scrollbar = false;
+        for &key in &applied.order {
+            if !current_keys.contains(&key)
+                && let Some(&idx) = applied.by_key.get(&key)
             {
-                damage.push(&previous.damage_rect(), viewport);
-            }
-        }
-        // 绘制顺序变化可能改变重叠元素的覆盖关系；逐位比较键序列。
-        for (index, previous) in applied.order.iter().enumerate() {
-            if items.get(index).map(PaintItem::key) != Some(*previous) {
-                if let Some(previous) = applied.by_key.get(previous) {
-                    damage.push(&previous.damage_rect(), viewport);
+                let prev = &prev_items[idx];
+                if !prev_pt.effects.is_effectively_invisible(prev.effect_id) {
+                    damage.push(&prev.world_paint_bounds, viewport);
                 }
-                if let Some(next) = items.get(index) {
-                    damage.push(&next.damage_rect(), viewport);
+                if matches!(key, DisplayItemKey::Scrollbar(_, _)) {
+                    removed_scrollbar = true;
                 }
             }
         }
-        // caret 可见性切换只影响 caret 几何；记录内容不因它重建。
+        if removed_scrollbar {
+            rebuilt += 1;
+        }
+
+        // 仅在共同存活键的相对绘制顺序发生反转（如 `z-index` 重排）时并入重排双方边界，
+        // 避免无关插入/移除导致全表误标脏。
+        let common_prev: Vec<DisplayItemKey> = applied
+            .order
+            .iter()
+            .copied()
+            .filter(|k| current_keys.contains(k))
+            .collect();
+        let common_next: Vec<DisplayItemKey> = items
+            .iter()
+            .map(|item| item.key)
+            .filter(|k| applied.by_key.contains_key(k))
+            .collect();
+        if common_prev != common_next {
+            let next_by_key: HashMap<DisplayItemKey, usize> = items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| (item.key, idx))
+                .collect();
+            for (p_key, n_key) in common_prev.iter().zip(common_next.iter()) {
+                if p_key != n_key {
+                    for &k in &[p_key, n_key] {
+                        if let Some(&pi) = applied.by_key.get(k) {
+                            let prev = &prev_items[pi];
+                            if !prev_pt.effects.is_effectively_invisible(prev.effect_id) {
+                                damage.push(&prev.world_paint_bounds, viewport);
+                            }
+                        }
+                        if let Some(&ni) = next_by_key.get(k) {
+                            let next = &items[ni];
+                            if !next_pt.effects.is_effectively_invisible(next.effect_id) {
+                                damage.push(&next.world_paint_bounds, viewport);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // caret 闪烁只影响可见 caret 世界边界；记录内容不因闪烁重建。
         if applied.caret_visible != caret_visible {
             let mut caret_damage = Damage::none();
-            for rect in caret_rects(&applied.items, applied.caret_visible)
+            for rect in caret_rects(prev_items, prev_pt, applied.caret_visible)
                 .into_iter()
-                .chain(caret_rects(&items, caret_visible))
+                .chain(caret_rects(&items, next_pt, caret_visible))
             {
                 caret_damage.push(&rect, viewport);
             }
             damage.absorb(&caret_damage, viewport);
         }
-        // 滚动条覆盖层不是元素：轨道或 thumb 变化时并入旧/新几何。
-        if applied.scrollbars != scrollbars {
-            let mut overlay = Damage::none();
-            for bar in &applied.scrollbars {
-                overlay.push(&bar.track(), viewport);
-                overlay.push(&bar.thumb(), viewport);
-            }
-            for bar in scrollbars {
-                overlay.push(&bar.track(), viewport);
-                overlay.push(&bar.thumb(), viewport);
-            }
-            damage.absorb(&overlay, viewport);
-            rebuilt += u64::from(!scrollbars.is_empty() || !applied.scrollbars.is_empty());
-        }
-        (damage, items, rebuilt)
+
+        let built = DisplayList {
+            items,
+            chunks: next_dl.chunks.clone(),
+            effect_spans: next_dl.effect_spans.clone(),
+        };
+        (damage, built, rebuilt)
     }
 }
 
@@ -389,32 +436,174 @@ impl Default for PaintCache {
     }
 }
 
-fn clone_item(item: &PaintItem) -> PaintItem {
-    PaintItem {
-        element: Arc::clone(&item.element),
-        transform: item.transform,
-        clip: item.clip,
+fn clip_chain_eq(
+    prev_pt: &PropertyTrees,
+    mut prev_id: ClipId,
+    next_pt: &PropertyTrees,
+    mut next_id: ClipId,
+) -> bool {
+    loop {
+        if prev_id == ClipId::ROOT && next_id == ClipId::ROOT {
+            return true;
+        }
+        if prev_id == ClipId::ROOT || next_id == ClipId::ROOT {
+            return false;
+        }
+        let pn = prev_pt.clips.get(prev_id);
+        let nn = next_pt.clips.get(next_id);
+        if pn.is_clip_path != nn.is_clip_path || pn.shape != nn.shape {
+            return false;
+        }
+        let pw = prev_pt
+            .transforms
+            .world_with_offset(pn.transform_id, pn.local_offset);
+        let nw = next_pt
+            .transforms
+            .world_with_offset(nn.transform_id, nn.local_offset);
+        if pw != nw {
+            return false;
+        }
+        match (pn.parent, nn.parent) {
+            (Some(pp), Some(np)) => {
+                prev_id = pp;
+                next_id = np;
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
     }
 }
 
-/// 已应用记录里 caret 可见时的 caret 矩形（场景坐标，已按条目裁剪）。
-fn caret_rects(items: &[PaintItem], visible: bool) -> Vec<Rect> {
+fn effect_chain_eq(
+    prev_pt: &PropertyTrees,
+    mut prev_id: EffectId,
+    next_pt: &PropertyTrees,
+    mut next_id: EffectId,
+) -> bool {
+    loop {
+        if prev_id == EffectId::ROOT && next_id == EffectId::ROOT {
+            return true;
+        }
+        if prev_id == EffectId::ROOT || next_id == EffectId::ROOT {
+            return false;
+        }
+        let pn = prev_pt.effects.get(prev_id);
+        let nn = next_pt.effects.get(next_id);
+        if pn.group_key != nn.group_key
+            || pn.opacity != nn.opacity
+            || pn.isolation != nn.isolation
+            || pn.needs_gpu_layer() != nn.needs_gpu_layer()
+            || pn.clip_path != nn.clip_path
+        {
+            return false;
+        }
+        if pn.clip_path.is_some() || pn.needs_gpu_layer() {
+            let pw = prev_pt
+                .transforms
+                .world_with_offset(pn.transform_id, pn.local_offset);
+            let nw = next_pt
+                .transforms
+                .world_with_offset(nn.transform_id, nn.local_offset);
+            if pw != nw {
+                return false;
+            }
+        }
+        match (pn.parent, nn.parent) {
+            (Some(pp), Some(np)) => {
+                prev_id = pp;
+                next_id = np;
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// 已应用或待编码展示列表里可见 caret 的世界坐标矩形（已跳过不可见效果组并按裁剪 AABB 约束）。
+fn caret_rects(items: &[DisplayItem], pt: &PropertyTrees, visible: bool) -> Vec<Rect> {
     if !visible {
         return Vec::new();
     }
     items
         .iter()
         .filter_map(|item| {
-            let caret = item.element.caret?;
-            Some(clip_rect(item.transform.map_rect(caret), item.clip))
+            let DisplayPayload::Element { element, part } = &item.payload else {
+                return None;
+            };
+            if *part == ElementPart::BackdropOnly {
+                return None;
+            }
+            let caret = element.caret?;
+            if pt.effects.is_effectively_invisible(item.effect_id) {
+                return None;
+            }
+            let world = pt
+                .transforms
+                .world_with_offset(item.transform_id, item.local_offset);
+            let mapped = world.map_rect(caret);
+            let aa = world.world_aa_margin();
+            let inflated = if aa > 0.0 {
+                Rect::new(
+                    mapped.x - aa,
+                    mapped.y - aa,
+                    mapped.width + 2.0 * aa,
+                    mapped.height + 2.0 * aa,
+                )
+            } else {
+                mapped
+            };
+            Some(clip_rect(inflated, pt.clips.get(item.clip_id).world_aabb))
         })
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
         .collect()
 }
 
-fn duplicate_keys(entries: &[PaintEntry]) -> bool {
-    let mut seen = HashSet::with_capacity(entries.len());
-    !entries.iter().all(|entry| seen.insert(entry.key()))
+fn duplicate_keys(items: &[DisplayItem]) -> bool {
+    let mut seen = HashSet::with_capacity(items.len());
+    !items.iter().all(|item| seen.insert(item.key))
+}
+
+fn rect_is_finite(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+}
+
+fn has_non_finite_geometry(items: &[DisplayItem], pt: &PropertyTrees) -> bool {
+    items.iter().any(|item| {
+        if !(rect_is_finite(item.world_paint_bounds)
+            && item.local_offset.x.is_finite()
+            && item.local_offset.y.is_finite()
+            && pt.transforms.get(item.transform_id).world.is_finite())
+        {
+            return true;
+        }
+        let mut cid = Some(item.clip_id);
+        while let Some(id) = cid {
+            let cn = pt.clips.get(id);
+            if !(rect_is_finite(cn.world_aabb)
+                && rect_is_finite(cn.shape.local_bounds())
+                && cn.local_offset.x.is_finite()
+                && cn.local_offset.y.is_finite()
+                && pt.transforms.get(cn.transform_id).world.is_finite())
+            {
+                return true;
+            }
+            cid = cn.parent;
+        }
+        let mut eid = Some(item.effect_id);
+        while let Some(id) = eid {
+            let en = pt.effects.get(id);
+            if !(en.opacity.is_finite()
+                && rect_is_finite(en.subtree_world_bounds)
+                && en.local_offset.x.is_finite()
+                && en.local_offset.y.is_finite()
+                && pt.transforms.get(en.transform_id).world.is_finite())
+            {
+                return true;
+            }
+            eid = en.parent;
+        }
+        false
+    })
 }
 
 fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {
@@ -424,7 +613,7 @@ fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {
     scene
         .elements()
         .iter()
-        .filter(|element| damage.intersects(element.clipped_rect()))
+        .filter(|element| damage.intersects(element.uia_bounds()))
         .count() as u64
 }
 

@@ -554,11 +554,24 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S03 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S04–S09），在 FULL_CASCADE 中放行。
+    // S04 新增属性在 CURRENT 中应当全部放行。
+    let s04_ok_decls = parse_inline_style(
+        "pointer-events: none; pointer-events: auto; isolation: isolate; isolation: auto; \
+         user-select: none; -webkit-user-select: text; user-select: all; \
+         clip-path: none; clip-path: inset(50%); clip-path: inset(4px 8px round 6px) padding-box; \
+         clip-path: circle(50% at center); clip-path: ellipse(40% 25% at left 10px top 20px); \
+         clip-path: polygon(evenodd, 0 0, 100% 0, 50% 100%); \
+         clip-path: path(\"M 0 0 L 10 0 L 10 10 Z\");",
+    )
+    .unwrap();
+    for decl in &s04_ok_decls {
+        CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .unwrap_or_else(|err| panic!("unexpected S04 rejection for {}: {err}", decl.property));
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S05–S09），在 FULL_CASCADE 中放行。
     let deferred_cases = [
-        ("pointer-events: none;", "S04"),
-        ("isolation: isolate;", "S04"),
-        ("clip-path: inset(0);", "S04"),
         ("filter: blur(4px);", "S05"),
         ("mix-blend-mode: multiply;", "S05"),
         ("animation: spin 1s linear infinite;", "S06"),

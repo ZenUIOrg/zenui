@@ -1014,8 +1014,16 @@ fn grid_span_ast(span: GridSpan) -> (CssValue, String) {
 }
 
 fn paint_transform_ast(tr: PaintTransform) -> (CssValue, String) {
+    // 旧封闭词表的 `Property::Transform` 不含 `none`，恒等变换（如 `scale-100`）仍表示已声明
+    // 非 `none` 变换，须下沉为 `scale(1)` 以保留层叠上下文与 `position: fixed` 包含块语义。
     if tr.is_identity() {
-        return (CssValue::Ident("none".to_owned()), "none".to_owned());
+        return (
+            CssValue::Function {
+                name: "scale".to_owned(),
+                args: vec![CssValue::Number(1.0)],
+            },
+            "scale(1)".to_owned(),
+        );
     }
     let mut funcs = Vec::new();
     let mut parts = Vec::new();

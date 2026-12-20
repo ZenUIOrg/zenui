@@ -467,15 +467,6 @@ pub(super) fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextR
         .collect()
 }
 
-pub(super) fn translated_rect(rect: Rect, translation: Point) -> Rect {
-    Rect::new(
-        rect.x + translation.x,
-        rect.y + translation.y,
-        rect.width,
-        rect.height,
-    )
-}
-
 /// 将离屏文本盒矩形按有效 `text-shadow`（含 `::placeholder` 覆写）、非默认装饰偏移/粗细与
 /// 斜体/合成倾斜外探量外扩，使边框盒离屏但文本特效落入视口的文本仍被整形。
 pub(super) fn expand_for_text_overflow_effects(

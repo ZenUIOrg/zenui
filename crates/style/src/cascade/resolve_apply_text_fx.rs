@@ -44,7 +44,7 @@ use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::CompiledCompoundTemplate;
 use super::resolve_format::format_timing_fn;
 use super::resolve_format_fx::{
-    eval_perspective_value, format_animation_range, format_animation_timeline, format_clip_path,
+    eval_perspective_value, format_animation_range, format_animation_timeline,
     format_contain_value, format_keyword_value, format_vertical_align,
 };
 use super::shorthand::serialize_css_value_raw;
@@ -773,17 +773,10 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
-        P::ClipPath => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
-                return Ok(None);
-            }
-            let txt = format_clip_path(value, calc_ctx);
-            set_eff_str(style, &txt, "none", |e, x| e.clip_path = x);
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
+        P::ClipPath => match super::clip_path_ir::apply_clip_path(style, value, calc_ctx) {
+            Some(out) => out,
+            None => return Ok(None),
+        },
         P::WillChange => {
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
                 return Ok(None);

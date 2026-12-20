@@ -255,12 +255,8 @@ impl Host {
             .and_then(|edit| edit.composition())
             .map(|(start, _)| start);
         let caret = composition_start
-            .and_then(|start| {
-                scene
-                    .node(node)
-                    .and_then(|element| element.caret_at_value(start))
-            })
-            .or_else(|| scene.caret(node));
+            .and_then(|start| scene.caret_visual_bounds_at(node, start))
+            .or_else(|| scene.caret_visual_bounds(node));
         let point = caret
             .and_then(|caret| ime_candidate_point(scene.viewport(), caret))
             .unwrap_or(HIDDEN_IME_POINT);

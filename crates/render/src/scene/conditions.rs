@@ -29,6 +29,7 @@ use crate::text::TextShaper;
 
 use super::build::{Kind, element_layout, is_overlay_element};
 use super::interaction::{InteractionPaths, SceneEnv};
+use super::motion::Motion;
 use super::pseudo::PseudoSlot;
 use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, compute_layout};
 use super::style::{ResolvedStyle, SizeContext};
@@ -238,6 +239,7 @@ impl RetainedLayout {
         viewport: Viewport,
         env: &SceneEnv,
         paths: &InteractionPaths,
+        motion: &Motion,
         shaper: &mut TextShaper,
     ) -> Result<(u64, u64), SceneError> {
         if !self.size_conditions {
@@ -299,6 +301,7 @@ impl RetainedLayout {
                 context,
                 env,
                 paths,
+                motion,
                 &index,
                 &cascade_env,
                 &mut invalidated,

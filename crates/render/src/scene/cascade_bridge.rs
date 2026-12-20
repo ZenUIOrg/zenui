@@ -934,6 +934,15 @@ fn overlay_borders_and_paint(
             ZIndexVal::Integer(n) => Some(n),
         };
     }
+    if should_apply(out, StandardProperty::Isolation, legacy_winners, &[]) {
+        resolved.isolation = l.isolation;
+    }
+    if should_apply(out, StandardProperty::PointerEvents, legacy_winners, &[]) {
+        resolved.pointer_events = out.style.props.pointer_events;
+    }
+    if should_apply(out, StandardProperty::UserSelect, legacy_winners, &[]) {
+        resolved.user_select = out.style.props.user_select;
+    }
     if should_apply(
         out,
         StandardProperty::OverflowX,
@@ -1256,16 +1265,24 @@ fn overlay_effects_and_misc(
                 ops.extend_from_slice(list);
             }
         }
-        if !apply_tr && !resolved.transform.is_identity() {
-            append_legacy_transform_ops(resolved.transform, &mut ops);
+        if !apply_tr && (resolved.has_declared_transform || !resolved.transform.is_identity()) {
+            append_legacy_transform_ops(
+                resolved.transform,
+                resolved.has_declared_transform,
+                &mut ops,
+            );
         }
         if ops.is_empty() {
             resolved.transform = PaintTransform::IDENTITY;
+            resolved.has_declared_transform = false;
         } else {
             resolved.transform =
                 try_pack_legacy_transform(&ops).unwrap_or(PaintTransform::IDENTITY);
+            resolved.has_declared_transform = true;
             cascade_transform = Some(CascadeTransform::new(Arc::from(ops.into_boxed_slice())));
         }
+    } else if resolved.has_declared_transform || !resolved.transform.is_identity() {
+        resolved.has_declared_transform = true;
     }
     let apply_dur = should_apply(
         out,

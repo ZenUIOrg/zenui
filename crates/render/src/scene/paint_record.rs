@@ -6,13 +6,15 @@ use zenui_presentation::NodeId;
 
 use crate::icon::IconElement;
 use crate::image::ImageElement;
-use crate::layout::geometry::Rect;
+use crate::layout::geometry::{Point, Rect};
+use crate::paint::Scrollbar;
 
 #[allow(unused_imports)]
 use super::element::SceneElement;
-use super::motion::PaintMatrix;
 use super::paint_visuals::PaintVisuals;
+use super::property_tree::{ClipId, EffectId, TransformId};
 use super::pseudo::PaintKey;
+use super::scroll::ScrollAxis;
 use super::style::ResolvedStyle;
 use super::text_decoration::PropagatedDecorationDraw;
 
@@ -196,28 +198,24 @@ impl Decoration {
     }
 }
 
-/// 一个可见元素的绘制记录载荷；坐标全部是未平移的内容坐标（ADR-0010）。
+/// 一个元素的本地坐标绘制记录载荷（边框盒左上角恒为 `(0, 0)`，ADR-0077 / ADR-0078）。
 ///
-/// 场景发射时与 [`SceneElement`] 在同一遍遍历中产出：`SceneElement` 保留
-/// 已平移的公开几何，这里保留绘制与绘制记录比较所需的输入。滚动只改变
-/// 绘制时应用的偏移，不改变这些值，因此滚动不会重写绘制记录。
-///
-/// 相等性定义“绘制输出相同”：字段覆盖背景、边框、装饰、文本与 caret 的
-/// 全部输入。位置移动、颜色角色或字形变化都会使记录重建；记录本身不解析
-/// 调色板，颜色角色在编码时按当前调色板解析。
+/// 所有内部几何（边框盒、墨迹包围盒、字形 run、装饰线、caret、图标与图像）均相对元素自身
+/// 边框盒原点存储；位置偏移、祖先滚动与 CSS 2D 变换均保留在 [`super::TransformTree`] 与
+/// [`DisplayItem::local_offset`] 中，因此滚动或祖先变换不重写记录内容。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintElement {
     /// 绘制记录的唯一增量身份（区分真实元素与其 `::before`/`::after` 合成盒）。
     pub(crate) paint_key: PaintKey,
     /// 归属的真实元素 `NodeId`（伪元素记录携带源元素 ID）。
     pub(crate) id: NodeId,
-    /// 元素边框盒；内容坐标。
+    /// 元素本地边框盒（恒为 `Rect::new(0.0, 0.0, width, height)`）。
     pub(crate) rect: Rect,
-    /// 该记录可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。
+    /// 元素本地坐标系下的保守墨迹范围：边框盒并上阴影、外轮廓、字形与装饰的越界部分。
     pub(crate) bounds: Rect,
     pub(crate) visual: Visual,
     pub(crate) resolved: ResolvedStyle,
-    /// 稀疏 S03 扩展绘制属性（渐变、逐角圆角、逐边边框、内阴影、文本阴影/装饰等）。
+    /// 稀疏 S03/S04 扩展绘制属性（渐变、逐角圆角、逐边边框、内阴影、文本阴影/装饰、`clip-path` 等）。
     pub(crate) paint_visuals: Option<Arc<PaintVisuals>>,
     /// 布局求值后的内边距 `[top, right, bottom, left]`（供 `background-origin/clip: content-box`）。
     pub(crate) padding: [f32; 4],
@@ -226,45 +224,131 @@ pub(crate) struct PaintElement {
     pub(crate) pointer_pressed: bool,
     /// 当前绘制的文本是否为 `<text-input>` 占位符（决定是否应用 `::placeholder` 文本覆写）。
     pub(crate) is_placeholder_text: bool,
-    /// selection 与 preedit 下划线，按绘制顺序；内容坐标。
+    /// selection 与 preedit 下划线，按绘制顺序；元素本地坐标。
     pub(crate) decorations: Vec<(DecorationKind, Rect)>,
-    /// 由祖先元素沿流内后代传播并按本节点行几何物化的文本装饰（保留声明祖先颜色与样式）。
+    /// 由祖先元素沿流内后代传播并按本节点行几何物化的文本装饰；元素本地坐标。
     pub(crate) propagated_decorations: Vec<PropagatedDecorationDraw>,
-    /// 该元素盒内的字形 run；内容坐标。
+    /// 该元素盒内的字形 run；元素本地坐标。
     pub(crate) text: Vec<TextRun>,
-    /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，内容坐标。
+    /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，元素本地坐标。
     pub(crate) caret: Option<Rect>,
-    /// 图标字形与放置；内容坐标，滚动只改变编码时的平移。
+    /// 图标字形与放置；元素本地坐标。
     pub(crate) icon: Option<IconElement>,
-    /// 图像内容与放置；内容坐标，滚动只改变编码时的平移。
+    /// 图像内容与放置；元素本地坐标。
     pub(crate) image: Option<ImageElement>,
-    /// `frame="window"` 的 overlay 根：铺满客户区的定位层。
+    /// 元素前景内容（直接文本叶盒、输入内容盒、图标/图像内容盒）的本地命中区域。
     ///
-    /// 定位层不铺 intrinsic 容器表面色，否则会盖住整个页面；模态面板因此
-    /// 只剩背板压暗，非模态 drawer 直接挡住页面。
+    /// 当层叠上下文根拆分为桶 1 [`ElementPart::BackdropOnly`] 与桶 4 [`ElementPart::ForegroundOnly`] 时，
+    /// 桶 4 仅在此区域内参与前景命中与滚动条遮挡，确保负 `z-index` 子项在根空白背景区仍可命中。
+    pub(crate) foreground_hit_rects: Vec<Rect>,
+    /// `frame="window"` 的 overlay 根：铺满客户区的定位层。
     pub(crate) window_frame_overlay: bool,
 }
 
-/// 一个可见元素的绘制载荷：未平移内容坐标的记录、这一帧的内容→场景平移
-/// 与有效裁剪。
+/// 元素在 CSS 2.2 Appendix E 层叠发射中的分段角色。
 ///
-/// 平移与裁剪随滚动变化，但不进入绘制记录的内容相等性；记录本身仍按内容
-/// 复用，滚动只改变编码时应用的偏移。
-#[derive(Clone, Debug)]
-pub(crate) struct PaintEntry {
-    pub(crate) element: PaintElement,
-    /// 内容坐标到场景坐标的仿射变换；包含滚动平移、元素自身与祖先的绘制
-    /// 变换以及 overlay 进出场。
-    pub(crate) transform: PaintMatrix,
-    pub(crate) clip: Rect,
+/// 不含前景内容或无后续交叠桶时以 [`Self::Full`] 单条发射（零拆分开销）；
+/// 当层叠上下文根拥有前景内容（文本、装饰、caret、图标、图像、外轮廓）且存在负 `z-index` 或
+/// 流内后代时，根拆分为桶 1 [`Self::BackdropOnly`]（外阴影、背景、内阴影、边框）与桶 4
+/// [`Self::ForegroundOnly`]（文本、装饰、caret、图标、图像、外轮廓）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ElementPart {
+    /// 完整绘制全部视觉层（正常路径）。
+    Full,
+    /// 仅绘制桶 1 背景/阴影/边框（负 `z-index` 子项之前）。
+    BackdropOnly,
+    /// 仅绘制桶 4 前景内容/文本/装饰/caret/外轮廓（负 `z-index` 子项之后）。
+    ForegroundOnly,
 }
 
-impl PaintEntry {
-    pub(crate) const fn key(&self) -> PaintKey {
-        self.element.paint_key
-    }
+/// 展示列表条目的唯一增量差分键（统一覆盖元素、伪元素、拆分前景与内联滚动条）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DisplayItemKey {
+    /// 元素或 `::before`/`::after` 伪元素（含桶拆分角色）。
+    Element(PaintKey, ElementPart),
+    /// 容器或窗口根的内联覆盖式滚动条。
+    Scrollbar(Option<NodeId>, ScrollAxis),
+}
 
-    pub(crate) const fn owner_id(&self) -> NodeId {
-        self.element.paint_key.owner_id()
+/// 展示列表条目载荷：共享局部绘制记录或内联滚动条。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DisplayPayload {
+    /// 元素或伪元素的本地坐标绘制载荷。
+    Element {
+        element: Arc<PaintElement>,
+        part: ElementPart,
+    },
+    /// 内联滚动条（位于所属容器非滚动边框坐标系；窗口根滚动条位于视口坐标系）。
+    Scrollbar(Scrollbar),
+}
+
+/// 按最终 CSS 2.2 Appendix E 绘制顺序排列的一条展示列表项。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DisplayItem {
+    pub(crate) key: DisplayItemKey,
+    pub(crate) owner_id: Option<NodeId>,
+    /// 指向 `Scene::elements` 中活跃真实元素的 O(1) 下标；伪元素、滚动条与退出 overlay 条目为 `None`。
+    pub(crate) scene_element_idx: Option<u32>,
+    pub(crate) transform_id: TransformId,
+    pub(crate) clip_id: ClipId,
+    pub(crate) effect_id: EffectId,
+    /// 在 `transform_id` 坐标系下的静态布局偏移（使上千同级元素共享同一 `TransformNode`）。
+    pub(crate) local_offset: Point,
+    /// 当前帧经过变换、裁剪与非轴对齐抗锯齿余量外扩后的世界空间绘制范围（供 damage 差分）。
+    pub(crate) world_paint_bounds: Rect,
+    /// 该条目是否会触发 `vello_gpu` 滤镜层（如模糊阴影/文本阴影），驱动 `EffectTree::finalize`。
+    pub(crate) has_filter_op: bool,
+    pub(crate) payload: DisplayPayload,
+}
+
+/// 共享同一个 [`EffectId`] 的连续展示列表条目块（供编码器与 S07 局部编码按块裁剪）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PaintChunk {
+    pub(crate) effect_id: EffectId,
+    pub(crate) item_start: u32,
+    pub(crate) item_end: u32,
+    pub(crate) world_bounds: Rect,
+}
+
+/// 单个 [`EffectId`] 对应的连续非交错区间（由 CSS 层叠上下文保证严格树状嵌套）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EffectSpan {
+    pub(crate) effect_id: EffectId,
+    pub(crate) parent_span: Option<u32>,
+    pub(crate) item_start: u32,
+    pub(crate) item_end: u32,
+    pub(crate) chunk_start: u32,
+    pub(crate) chunk_end: u32,
+    pub(crate) world_bounds: Rect,
+}
+
+/// 一帧场景的完整 EffectSpan 分块展示列表（绘制、命中与 damage 共用同一份顺序）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DisplayList {
+    pub(crate) items: Vec<DisplayItem>,
+    pub(crate) chunks: Vec<PaintChunk>,
+    pub(crate) effect_spans: Vec<EffectSpan>,
+}
+
+impl DisplayList {
+    /// 校验展示列表内部索引范围单调且无越界，防止损坏状态绕过完整帧回退。
+    pub(crate) fn is_well_formed(&self) -> bool {
+        let n_items = self.items.len() as u32;
+        let n_chunks = self.chunks.len() as u32;
+        for chunk in &self.chunks {
+            if chunk.item_start > chunk.item_end || chunk.item_end > n_items {
+                return false;
+            }
+        }
+        for span in &self.effect_spans {
+            if span.item_start > span.item_end
+                || span.item_end > n_items
+                || span.chunk_start > span.chunk_end
+                || span.chunk_end > n_chunks
+            {
+                return false;
+            }
+        }
+        true
     }
 }

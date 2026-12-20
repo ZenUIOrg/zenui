@@ -1783,9 +1783,9 @@ fn translucent_images_blend_and_honor_opacity() {
     app.mount(|| {
         view! {
             <view class="flex-col">
-                <image name="ghost" class="w-20 h-10 object-fill" />
-                <image name="ghost" class="w-20 h-10 object-fill opacity-50" />
-                <image name="clear" class="w-20 h-10 object-fill" />
+                <image aria:label="full" name="ghost" class="w-20 h-10 object-fill" />
+                <image aria:label="faded" name="ghost" class="w-20 h-10 object-fill opacity-50" />
+                <image aria:label="clear" name="clear" class="w-20 h-10 object-fill" />
             </view>
         }
     })
@@ -1805,7 +1805,11 @@ fn translucent_images_blend_and_honor_opacity() {
     );
     let scene = image_scene(&snapshot, &env, 200.0, 200.0);
     let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
-    let images = image_nodes(&scene);
+    let node_by_label = |label: &str| {
+        scene
+            .node(snapshot.find_label(label).expect(label).id())
+            .expect(label)
+    };
     let probe = |element: &zenui_render::SceneElement| {
         pixels.at(
             (element.rect().x + 40.0) as u32,
@@ -1813,8 +1817,10 @@ fn translucent_images_blend_and_honor_opacity() {
         )
     };
     // BGRA：红通道在 [2]，绿通道在 [1]。
-    let full = probe(images[0]);
-    let faded = probe(images[1]);
+    // CSS 2.2 Appendix E 下 `opacity-50` 建立层叠上下文（桶 5）晚于非 SC 同级绘制，
+    // 因此按标签而非绘制序索引定位三张图像。
+    let full = probe(node_by_label("full"));
+    let faded = probe(node_by_label("faded"));
     assert!(
         full[2] > 100 && full[1] < 200,
         "a 50% alpha red image blends over the green surface: {full:?}"
@@ -1824,7 +1830,7 @@ fn translucent_images_blend_and_honor_opacity() {
         "opacity-50 fades the image toward the surface: {full:?} -> {faded:?}"
     );
     assert_eq!(
-        probe(images[2]),
+        probe(node_by_label("clear")),
         GREEN_BGRA,
         "a fully transparent image leaves the surface untouched"
     );
@@ -2064,15 +2070,16 @@ fn a_paint_transform_moves_pixels_without_moving_geometry() {
         bgra(TEST_PALETTE.accent),
         "the translated pixels appear below the stable box"
     );
-    assert_eq!(
+    // ADR-0077：命中测试经元素逆变换对齐变换后像素，而非停留在稳定布局框上。
+    assert_ne!(
         scene.hit_test(zenui_render::Point::new(rect.x + 4.0, rect.y + 2.0)),
         Some(moved.id()),
-        "hit testing keeps the stable rect"
+        "the vacated top strip of the layout rect is no longer hit-testable"
     );
-    assert_ne!(
+    assert_eq!(
         scene.hit_test(zenui_render::Point::new(rect.x + 4.0, rect.bottom() + 4.0)),
         Some(moved.id()),
-        "the translated pixels are not hit-testable"
+        "the translated pixels are hit-testable at their visual position"
     );
 }
 
@@ -9166,4 +9173,133 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
             "full selection over own 8px dotted underline must cut out red end-cap stubs completely"
         );
     }
+}
+
+#[test]
+fn s04_group_opacity_prevents_overlapping_child_bleed_through() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="position: relative; width: 120px; height: 120px; background-color: #ff0000">
+                <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; opacity: 0.5">
+                    <view style="position: absolute; left: 0; top: 0; width: 80px; height: 80px; background-color: #00ff00" />
+                    <view style="position: absolute; left: 20px; top: 20px; width: 80px; height: 80px; background-color: #0000ff" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount group opacity fixture");
+    let snap = app.presentation().expect("snapshot");
+    let sc = scene(&snap, 120.0, 120.0, 1.0);
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 120, 120);
+
+    // 重叠区中心 (60, 60)：纯蓝子节点完全覆盖纯绿子节点，随后整组以 0.5 叠到纯红底上。
+    // BGRA 排列为 [B, G, R, A]：若按真正的组级不透明度合成，绿通道 G 必须接近 0，R≈128，B≈128。
+    let overlap = px.at(60, 60);
+    assert!(
+        overlap[1] <= 3,
+        "group opacity must not leak occluded green child through opaque blue child: {overlap:?}"
+    );
+    assert!(
+        (overlap[0] as i32 - 128).abs() <= 6 && (overlap[2] as i32 - 128).abs() <= 6,
+        "group opacity 0.5 blue over red must blend to ~(128, 0, 128): {overlap:?}"
+    );
+}
+
+#[test]
+fn s04_clip_path_shapes_evenodd_hole_and_sr_only_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="position: relative; width: 260px; height: 120px">
+                <view style="position: absolute; left: 10px; top: 10px; width: 80px; height: 80px; background-color: #ff0000; clip-path: circle(30px at 40px 40px)" />
+                <view style="position: absolute; left: 110px; top: 10px; width: 80px; height: 80px; background-color: #0000ff; clip-path: polygon(evenodd, 0px 0px, 80px 0px, 80px 80px, 0px 80px, 0px 0px, 20px 20px, 60px 20px, 60px 60px, 20px 60px, 20px 20px)" />
+                <view style="position: absolute; left: 220px; top: 40px; width: 1px; height: 1px; overflow: hidden; background-color: #ff0000; clip-path: inset(50%)" />
+            </view>
+        }
+    })
+    .expect("mount clip-path fixture");
+    let snap = app.presentation().expect("snapshot");
+    let sc = scene(&snap, 260.0, 120.0, 1.0);
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 260, 120);
+
+    // 圆形中心为红，四角为绿色底面。
+    assert_eq!(px.at(50, 50), [0, 0, 255, 255], "inside circle is red");
+    assert_eq!(px.at(14, 14), GREEN_BGRA, "outside circle is surface green");
+
+    // `polygon(evenodd, ...)` 外环为蓝，中心空洞保持绿色底面。
+    assert_eq!(px.at(120, 20), [255, 0, 0, 255], "outer ring is blue");
+    assert_eq!(px.at(150, 50), GREEN_BGRA, "evenodd center hole is green");
+
+    // `sr-only` (`clip-path: inset(50%)`) 区域零红像素。
+    for y in 36..46 {
+        for x in 216..226 {
+            assert_eq!(
+                px.at(x, y),
+                GREEN_BGRA,
+                "sr-only clip-path: inset(50%) must paint zero pixels at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn s04_negative_z_index_paints_between_sc_backdrop_and_foreground_and_clip_barrier() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view style="position: relative; width: 260px; height: 140px">
+                // 1. 负 z-index 绘于 SC 根蓝底之上、同级黄块之下。
+                <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; isolation: isolate; background-color: #0000ff">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 70px; height: 70px; z-index: -1; background-color: #ff0000" />
+                    <view style="position: absolute; left: 40px; top: 40px; width: 50px; height: 50px; background-color: #ffff00" />
+                </view>
+                // 2. 双层嵌套圆角旋转 `overflow: hidden` + 模糊阴影 + `opacity: 0.8` 组（ClipBarrier N>=2）。
+                <view style="position: absolute; left: 130px; top: 10px; width: 110px; height: 110px; border-radius: 20px; overflow: hidden; background-color: #202020">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 90px; height: 90px; border-radius: 16px; overflow: hidden; transform: rotate(8deg); opacity: 0.8">
+                        <view style="position: absolute; left: 15px; top: 15px; width: 60px; height: 60px; background-color: #ff00ff; box-shadow: 0 4px 8px #000000" />
+                    </view>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount stacking + clip barrier fixture");
+    let snap = app.presentation().expect("snapshot");
+    let sc = scene(&snap, 260.0, 140.0, 1.0);
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 260, 140);
+
+    // SC 根左上角仅可见蓝色背景。
+    assert_eq!(px.at(15, 15), [255, 0, 0, 255], "SC backdrop is blue");
+    // 负 z-index 区域绘在 SC 根蓝底之上 -> 红色。
+    assert_eq!(
+        px.at(30, 30),
+        [0, 0, 255, 255],
+        "negative z-index child paints above SC root backdrop"
+    );
+    // 流内/正层黄块绘在负 z-index 之上 -> 黄色 [0, 255, 255, 255]。
+    assert_eq!(
+        px.at(60, 60),
+        [0, 255, 255, 255],
+        "foreground sibling paints above negative z-index child"
+    );
+    // ClipBarrier 内部中心 (185, 65) 应有高红+高蓝的品红合成像素，外角 (132, 12) 被外层圆角裁掉仍为绿底。
+    let center = px.at(185, 65);
+    assert!(
+        center[0] > 150 && center[2] > 150,
+        "nested rounded ClipBarrier + blur shadow + group opacity renders magenta core: {center:?}"
+    );
+    assert_eq!(
+        px.at(132, 12),
+        GREEN_BGRA,
+        "outer rounded overflow clip survives ClipBarrier un-nest/re-push"
+    );
 }

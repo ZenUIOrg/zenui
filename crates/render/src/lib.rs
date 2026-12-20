@@ -66,5 +66,6 @@ pub use scene::{
 };
 pub use text::ColorGlyphFormat;
 pub use wgpu;
+pub use zenui_style::cascade::{PointerEventsVal, UserSelectVal};
 pub use zenui_style::theme::Theme;
 pub use zenui_style::{Cursor, Direction};

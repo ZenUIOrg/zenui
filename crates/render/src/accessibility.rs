@@ -1130,7 +1130,7 @@ impl TreeBuilder<'_> {
         }
         let text_input = element.tag() == "text-input";
         let control_type = control_type(element);
-        let rect = scene_element.clipped_rect();
+        let rect = scene_element.uia_bounds();
         // 密码模式对辅助功能发布逐字符掩码：偏移长度与值一致，
         // ValuePattern/TextPattern 与 UIA 客户端都拿不到明文。
         let value = if text_input {

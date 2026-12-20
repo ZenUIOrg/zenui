@@ -115,10 +115,22 @@ fn a_spinning_element_advances_paint_only_and_keeps_scheduling_frames() {
         "the stable layout rectangle does not rotate"
     );
     assert_eq!(quarter.node(node(2)).expect("target").clip(), clip);
-    assert_eq!(
+    // ADR-0077：90 度旋转将 (0,0,100,40) 绕中心 (50,20) 映为 x∈[30,70], y∈[-30,70]，
+    // 命中测试跟随当前帧旋转后的实际可视几何。
+    assert_ne!(
         quarter.hit_test(Point::new(10.0, 20.0)),
         Some(node(2)),
-        "hit testing reads the stable rectangle, not the painted frame"
+        "the vacated left arm of the unrotated box is no longer hit at 90 degrees"
+    );
+    assert_eq!(
+        quarter.hit_test(Point::new(50.0, 20.0)),
+        Some(node(2)),
+        "the rotation center remains hittable"
+    );
+    assert_eq!(
+        quarter.hit_test(Point::new(50.0, 60.0)),
+        Some(node(2)),
+        "the rotated lower arm is hittable at its painted position"
     );
     assert!(quarter.is_animating());
     assert!(

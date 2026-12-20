@@ -10,6 +10,7 @@ use super::*;
 use crate::host::input::pointer_modifiers;
 use crate::host_id::to_anchor;
 use zenui_presentation::SnapshotElement;
+use zenui_render::UserSelectVal;
 
 use self::menus::{MenuError, NativeAccelerator, NativeMenu};
 use self::tray::NativeTrayPresenter;
@@ -506,7 +507,7 @@ impl Host {
                 };
                 let hit = window.scene.as_ref().and_then(|scene| {
                     // 覆盖层滚动条属于宿主 UI；落在它上面的右键回退到窗口级菜单。
-                    if scene.scrollbar().is_some_and(|bar| bar.hit(point)) {
+                    if scene.scrollbar_at(point).is_some() {
                         None
                     } else {
                         scene.hit_test(point)
@@ -671,13 +672,22 @@ impl Host {
                 paint = true;
             }
             TextMenuCommand::Undo | TextMenuCommand::Redo | TextMenuCommand::SelectAll => {
-                let report = self.runtime.text_menu_command(target, command);
-                reveal = report
-                    .as_ref()
-                    .is_ok_and(|report| report.reveal().needs_reveal());
-                self.surface_turn_report(Some(window.key()), &report);
-                ignore_expected_dispatch(report)?;
-                paint = true;
+                let blocked = command == TextMenuCommand::SelectAll
+                    && self
+                        .windows
+                        .get(window.key())
+                        .and_then(|entry| entry.scene.as_ref())
+                        .and_then(|scene| scene.node(target))
+                        .is_some_and(|element| element.user_select() == UserSelectVal::None);
+                if !blocked {
+                    let report = self.runtime.text_menu_command(target, command);
+                    reveal = report
+                        .as_ref()
+                        .is_ok_and(|report| report.reveal().needs_reveal());
+                    self.surface_turn_report(Some(window.key()), &report);
+                    ignore_expected_dispatch(report)?;
+                    paint = true;
+                }
             }
         }
         if let Some(entry) = self.windows.get_mut(window.key()) {
@@ -984,11 +994,11 @@ fn screen_to_client_point(hwnd: HWND, x: i32, y: i32, scale: f32) -> Option<Poin
 /// 退回窗口级回退菜单既有的客户区中心。
 fn node_menu_anchor(scene: &Scene, target: NodeId, hwnd: HWND) -> (i32, i32) {
     let logical = scene
-        .caret(target)
+        .caret_visual_bounds(target)
         .map(|caret| (caret.x, caret.bottom()))
         .or_else(|| {
             scene.node(target).map(|element| {
-                let rect = element.rect();
+                let rect = element.target_visual_bounds();
                 (rect.x, rect.bottom())
             })
         });

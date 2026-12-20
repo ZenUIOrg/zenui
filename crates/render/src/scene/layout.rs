@@ -14,47 +14,51 @@
 //! 视口与最终矩形的交集，并在放置后补算子树内的滚动容器。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
-use taffy::Size as TaffySize;
-use taffy::prelude::AvailableSpace;
-use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 use zenui_style::Cursor;
+use zenui_style::cascade::{IsolationVal, PointerEventsVal};
 use zenui_style::vocabulary::access_key_matches;
 
 use crate::SceneError;
 use crate::icon::IconElement;
 use crate::image::ImageElement;
-use crate::layout::geometry::{Point, Rect, Viewport, intersects, viewport_intersects};
-use crate::layout::{content_box, content_box_rect, layout_error, measure_leaf};
+use crate::layout::geometry::{Point, Rect, Viewport, intersects};
+use crate::layout::{content_box, content_box_rect, layout_error};
 use crate::text::{CharRange, ShapedText, TextShaper};
 
 use super::build::Kind;
+use super::clip_path::{
+    ResolvedClipPath, compute_world_paint_bounds, overflow_clip_shape, resolve_element_clip_path,
+};
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
-use super::motion::{Motion, PaintMatrix};
-use super::overlay::{
-    AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
+use super::motion::{Motion, PaintMatrix, SampledTransform};
+use super::property_tree::{
+    ClipId, ClipShape, EffectGroupKey, EffectId, PropertyTrees, TransformId,
 };
 use super::pseudo::{effective_input_text_style, emit_pseudo_node};
-use super::retained::{RetainedLayout, count_nodes};
+use super::retained::RetainedLayout;
 use super::scroll::{
     DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan, band_viewport,
-    emit_scroll_container,
+    emit_scroll_container, local_scrollbars_for,
 };
-use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
+use super::stacking::{
+    CollectedNode, CollectedScrollbar, CollectedTree, PendingOverlay, SceneLayer, Stacking,
+    assemble_display_list, dom_children, element_has_filter_op,
+};
 use super::style::{Intrinsic, visual};
 use super::style_interp::{
-    content_clip, content_clip_for_box, expand_for_text_overflow_effects, paint_bounds,
-    placeholder_text_decorations, taffy_direction, text_decorations, translated_rect,
-    translated_runs,
+    content_clip, expand_for_text_overflow_effects, paint_bounds, placeholder_text_decorations,
+    text_decorations, translated_runs,
 };
 use super::text_decoration::{
     PropagatedDecorationDraw, PropagatedDecorationSpec, add_edit_decorations,
     materialize_propagated_decorations, spec_for_element,
 };
 use super::{
-    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, PaintKey, Scene,
+    CaretStop, Decoration, DecorationKind, DisplayList, LayoutStats, PaintElement, PaintKey, Scene,
     SceneCache, SceneElement, SceneKey, SceneRowBand, TextRun, display_text, next_scene_id,
     value_index,
 };
@@ -73,29 +77,39 @@ struct EditView<'a> {
     origin: Point,
 }
 
-struct Emitter<'a> {
+/// 包含块发射时记录的属性树帧，供托管绝对定位与变换内 `position: fixed` 后代查回。
+#[derive(Clone, Copy)]
+struct CbFrame {
+    tid: TransformId,
+    offset: Point,
+    clip_id: ClipId,
+    cp_depth: usize,
+    legacy_clip: Rect,
+}
+
+pub(super) struct Emitter<'a> {
     /// overlay 放置会重排断开的子树，因此发射阶段持有可变布局。
-    layout: &'a mut RetainedLayout,
+    pub(super) layout: &'a mut RetainedLayout,
     /// 本帧的 paint 过渡与 overlay 进出场状态。
-    motion: &'a mut Motion,
+    pub(super) motion: &'a mut Motion,
     /// 发射前的滚动计划；overlay 放置后按最终布局补算其子树。
-    plan: ScrollPlan,
-    snapshot: &'a PresentationSnapshot,
-    env: &'a SceneEnv,
-    paths: &'a InteractionPaths,
-    viewport: Viewport,
-    elements: HashMap<NodeId, &'a SnapshotElement>,
-    /// 绝对定位节点 → 它的包含块；Taffy 把这些节点的 `location` 记为相对
-    /// 包含块，而不是声明父节点。
-    bases: HashMap<TaffyNodeId, TaffyNodeId>,
+    pub(super) plan: ScrollPlan,
+    pub(super) snapshot: &'a PresentationSnapshot,
+    pub(super) env: &'a SceneEnv,
+    pub(super) paths: &'a InteractionPaths,
+    pub(super) viewport: Viewport,
+    pub(super) elements: HashMap<NodeId, &'a SnapshotElement>,
+    /// 绝对定位与变换内固定定位节点 → 它的包含块。
+    pub(super) bases: HashMap<TaffyNodeId, TaffyNodeId>,
     /// 以视口为 `position: fixed` 初始包含块的布局根集合（页面合成根与每个独立测量的 intrinsic overlay 根）。
-    viewport_icb_roots: std::collections::HashSet<TaffyNodeId>,
+    pub(super) viewport_icb_roots: std::collections::HashSet<TaffyNodeId>,
     /// 已发射节点的边框盒原点（场景坐标与内容坐标），按 Taffy 节点索引。
-    ///
-    /// 包含块总是已发射的祖先，因此绝对定位节点取基址时它已在表里。滚动
-    /// 容器的场景原点是内容已平移的原点，绝对定位后代因此随内容滚动。
     origins: HashMap<TaffyNodeId, (Point, Point)>,
-    /// 同级 z 排序与 overlay 根提升；页面内容发射完后取出 overlay 栈。
+    /// 已发射包含块的属性树帧，供脱离流后代解析变换与裁剪链。
+    cb_frames: HashMap<TaffyNodeId, CbFrame>,
+    /// 当前 DOM 祖先栈上激活的 `clip-path`（用于向脱离 `overflow` 链的定位后代补挂 DOM 祖先 `clip-path`）。
+    pub(super) active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
+    /// 窗口 overlay 提升与关闭子树集合。
     stacking: Stacking,
 }
 
@@ -124,8 +138,14 @@ impl SceneCache {
         // 布局；没有 container 条件时这一步是空操作。若条件重算在中途失败，
         // 部分节点已写入新样式但尚未完成二次 `compute_layout`，必须保持
         // `self.layout = None` 丢弃半更新缓存。
-        let (conditional_nodes, conditional_styles) =
-            layout.resolve_size_conditions(snapshot, viewport, env, paths, &mut self.shaper)?;
+        let (conditional_nodes, conditional_styles) = layout.resolve_size_conditions(
+            snapshot,
+            viewport,
+            env,
+            paths,
+            &self.motion,
+            &mut self.shaper,
+        )?;
         let result = emit(
             &mut layout,
             &mut self.motion,
@@ -182,7 +202,9 @@ fn emit(
         elements: Vec::new(),
         pseudo_elements: Vec::new(),
         visible: Vec::new(),
-        paint: Vec::new(),
+        property_trees: PropertyTrees::new(viewport),
+        display_list: DisplayList::default(),
+        live_display_item_count: 0,
         row_bands: Vec::new(),
         decorations: Vec::new(),
         caret_visible: true,
@@ -209,6 +231,7 @@ fn emit(
         DEFAULT_SCROLLBAR_WIDTH,
         SceneLayer::Content,
     ));
+    let mut collected = CollectedTree::default();
     if let Some(bar) = super::scroll::scrollbar_for(
         viewport_rect,
         None,
@@ -222,7 +245,28 @@ fn emit(
         viewport_rect,
     ) {
         scene.scrollbars.push(bar);
+        collected.root_scrollbars.push(CollectedScrollbar {
+            scrollbar: bar,
+            transform_id: TransformId::ROOT,
+            local_offset: Point::ZERO,
+            clip_id: ClipId::ROOT,
+            effect_id: EffectId::ROOT,
+            world_paint_bounds: intersect_rect(bar.track(), viewport_rect),
+        });
     }
+    let root_tid = if scroll_offset != 0 {
+        scene.property_trees.transforms.push(
+            TransformId::ROOT,
+            None,
+            PaintMatrix::translate(0.0, -(scroll_offset as f32)),
+            PaintMatrix::translate(0.0, -(scroll_offset as f32)),
+            false,
+            true,
+            false,
+        )
+    } else {
+        TransformId::ROOT
+    };
     // 平移发生在布局之后：内容坐标不变，所有 emitted 几何共享同一偏移。
     let origin = Point::new(0.0, 0.0 - scroll_offset as f32);
     let root = layout.root;
@@ -243,6 +287,8 @@ fn emit(
         bases,
         viewport_icb_roots: std::collections::HashSet::from([root]),
         origins: HashMap::new(),
+        cb_frames: HashMap::new(),
+        active_clip_paths: Vec::new(),
         stacking,
     };
     emitter.emit_node(
@@ -251,20 +297,25 @@ fn emit(
         Point::ZERO,
         None,
         viewport_rect,
-        viewport_rect,
+        root_tid,
+        Point::ZERO,
+        ClipId::ROOT,
+        ClipId::ROOT,
+        EffectId::ROOT,
+        false,
+        false,
+        false,
         Cursor::Default,
         false,
-        PaintMatrix::IDENTITY,
         1.0,
         None,
         &[],
         shaper,
         &mut scene,
+        &mut collected,
         SceneLayer::Content,
     )?;
     // overlay 层在页面内容之后发射：绘制覆盖内容，反向命中先于内容。
-    // 单元树按 z-index 与快照逻辑顺序排序，intrinsic overlay 的嵌套子项
-    // 排在父项之后；环境标记的页面根按 B02 语义保持为单个单元。
     let pending: HashMap<NodeId, PendingOverlay> = emitter
         .stacking
         .take_pending()
@@ -274,14 +325,28 @@ fn emit(
     let mut overlay_nodes = 0_u64;
     let units = emitter.stacking.take_units();
     for unit in units {
-        emitter.emit_unit(unit, &pending, shaper, &mut scene, &mut overlay_nodes)?;
+        emitter.emit_unit(
+            unit,
+            &pending,
+            shaper,
+            &mut scene,
+            &mut collected,
+            &mut overlay_nodes,
+        )?;
     }
+    // Phase 2：按 CSS 2.2 Appendix E 组装展示列表并将 `elements`/`visible` 重排为同一绘制顺序。
+    scene.display_list = assemble_display_list(
+        &collected,
+        &mut scene.property_trees,
+        &mut scene.elements,
+        &mut scene.visible,
+    );
+    scene.live_display_item_count = scene.display_list.items.len();
     // 关闭的 overlay 子树没有发射；保留它们的身份，供锚点事实区分隐藏与
     // 不存在。它们不进入元素、命中或辅助功能树。
     scene.hidden_overlay_nodes = emitter.stacking.take_hidden();
     scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
-    // 退出记录来自本帧仍打开的 overlay 绘制记录；先保留再追加退出条目，
-    // 退出条目只有绘制载荷，不进入元素、命中或辅助功能树。
+    // 退出记录来自本帧仍打开的 overlay 子树；先保留再以独立效果组嫁接退出条目。
     motion.retain(&scene, layout);
     motion.append_exits(&mut scene);
     motion.finish(&mut scene);
@@ -325,31 +390,33 @@ fn emit(
 }
 
 impl Emitter<'_> {
-    /// 发射一个节点；`origin` 是场景坐标原点（含祖先滚动平移），
-    /// `content_origin` 是同一节点的未平移内容坐标原点，`clip` 是这一级
-    /// 实际生效的裁剪。
-    ///
-    /// 对绝对定位节点，两个原点已经是包含块的边框盒原点：Taffy 把这类节点的
-    /// `location` 记为相对包含块，而不是声明父节点。
+    /// Phase 1 DOM 遍历发射：更新三棵正交属性树与 `Scene::elements`，并返回 [`CollectedTree`] 节点索引。
     #[allow(clippy::too_many_arguments)]
-    fn emit_node(
+    pub(super) fn emit_node(
         &mut self,
         node: TaffyNodeId,
         origin: Point,
         content_origin: Point,
         parent: Option<NodeId>,
         clip: Rect,
-        paint_clip: Rect,
+        parent_tid: TransformId,
+        parent_local_offset: Point,
+        parent_clip_id: ClipId,
+        parent_clip_for_fixed: ClipId,
+        parent_effect_id: EffectId,
+        parent_is_flex_or_grid: bool,
+        is_layer_root: bool,
+        is_floated: bool,
         inherited_cursor: Cursor,
         inherited_disabled: bool,
-        ancestor: PaintMatrix,
         enter_opacity: f32,
         transform_origin: Option<Point>,
         propagated_decorations: &[PropagatedDecorationSpec],
         shaper: &mut TextShaper,
         scene: &mut Scene,
+        collected: &mut CollectedTree,
         layer: SceneLayer,
-    ) -> Result<(), SceneError> {
+    ) -> Result<Option<u32>, SceneError> {
         let layout = self.layout.tree.layout(node).map_err(layout_error)?;
         let rect = Rect::new(
             origin.x + layout.location.x,
@@ -367,32 +434,44 @@ impl Emitter<'_> {
         let content_border_origin = Point::new(content_rect.x, content_rect.y);
         if node == self.layout.root {
             // 合成根不是元素；它的绝对定位子节点仍以它为包含块。
-            self.origins.insert(
+            self.origins.insert(node, (origin, content_origin));
+            self.cb_frames.insert(
                 node,
-                (
-                    Point::new(origin.x, origin.y),
-                    Point::new(content_origin.x, content_origin.y),
-                ),
+                CbFrame {
+                    tid: parent_tid,
+                    offset: parent_local_offset,
+                    clip_id: parent_clip_id,
+                    cp_depth: self.active_clip_paths.len(),
+                    legacy_clip: clip,
+                },
             );
-            for child in paint_children(self.layout, node)? {
-                self.emit_child(
+            for child in dom_children(self.layout, node)? {
+                if let Some(child_idx) = self.emit_child(
                     child,
                     border_origin,
                     content_border_origin,
                     parent,
                     clip,
-                    paint_clip,
+                    parent_tid,
+                    parent_local_offset,
+                    parent_clip_id,
+                    parent_clip_for_fixed,
+                    parent_effect_id,
+                    false,
+                    false,
                     inherited_cursor,
                     inherited_disabled,
-                    ancestor,
                     enter_opacity,
                     propagated_decorations,
                     shaper,
                     scene,
+                    collected,
                     layer,
-                )?;
+                )? {
+                    collected.content_roots.push(child_idx);
+                }
             }
-            return Ok(());
+            return Ok(None);
         }
         let meta = self
             .layout
@@ -408,32 +487,34 @@ impl Emitter<'_> {
                     self.layout,
                     self.motion,
                     self.env,
-                    self.viewport,
                     node,
                     owner_id,
                     slot,
                     origin,
                     content_origin,
                     clip,
-                    paint_clip,
+                    parent_tid,
+                    parent_local_offset,
+                    parent_clip_id,
+                    parent_effect_id,
+                    parent_is_flex_or_grid,
+                    is_floated,
                     inherited_disabled,
-                    ancestor,
-                    enter_opacity,
                     propagated_decorations,
                     shaper,
                     scene,
+                    collected,
                     layer,
                 );
             }
-            Kind::Text => return Ok(()),
+            Kind::Text => return Ok(None),
         };
-        // `display: none` 节点不参与布局、绘制、命中与辅助功能树，整棵子树直接跳过。
         if meta
             .style
             .as_ref()
             .is_some_and(|s| s.display == taffy::prelude::Display::None)
         {
-            return Ok(());
+            return Ok(None);
         }
         let element = self
             .elements
@@ -451,84 +532,224 @@ impl Emitter<'_> {
         let slide = meta.slide;
         let cascade_transform = meta.cascade_transform.clone();
         let paint_visuals = meta.paint_visuals.clone();
-        let transform_ref_box =
-            super::paint_visuals::transform_reference_box(rect, layout, paint_visuals.as_deref());
-        // 中间帧只替换绘制值；`meta.resolved` 保留目标值，下一次构建继续与
-        // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
+        let local_rect = Rect::new(0.0, 0.0, layout.size.width, layout.size.height);
+        let local_ref_box = super::paint_visuals::transform_reference_box(
+            local_rect,
+            layout,
+            paint_visuals.as_deref(),
+        );
         let (mut resolved, sampled_transform) = self.motion.style(
             id,
-            rect,
-            transform_ref_box,
+            local_rect,
+            local_ref_box,
             target_style,
-            cascade_transform,
+            cascade_transform.clone(),
             self.env,
         );
-        if enter_opacity < 1.0 {
+        let local_origin = transform_origin.unwrap_or_else(|| {
+            super::paint_visuals::compute_transform_origin(local_ref_box, paint_visuals.as_deref())
+        });
+        let target_own_local =
+            SampledTransform::from_pair(target_style.transform(), cascade_transform)
+                .to_matrix(local_ref_box, local_origin);
+        let mut own_local = sampled_transform.to_matrix(local_ref_box, local_origin);
+        if let Some(frame) = self.motion.loop_frame(resolved, self.env) {
+            if let Some(rotation) = frame.rotation {
+                own_local = own_local.then(PaintMatrix::from_transform(rotation, local_origin));
+            }
+            resolved = resolved.with_opacity(resolved.opacity() * frame.opacity);
+        }
+        if let Some(side) = slide {
+            let offset = side.offset(local_rect, resolved.direction());
+            self.motion.record_slide(id, offset);
+            if enter_opacity < 1.0 {
+                let reveal = 1.0 - enter_opacity;
+                own_local =
+                    PaintMatrix::translate(offset.x * reveal, offset.y * reveal).then(own_local);
+            }
+        }
+        // 进入中的 overlay 根将进场不透明度挂在根自身效果组，绝不逐节点乘到后代（ADR-0077）。
+        if is_layer_root && enter_opacity < 1.0 {
             resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
         }
+        let has_declared_transform =
+            resolved.has_declared_transform() || target_style.has_declared_transform();
+        let pos_in_parent = Point::new(
+            parent_local_offset.x + layout.location.x,
+            parent_local_offset.y + layout.location.y,
+        );
+        let (self_tid, self_local_offset) = if !own_local.is_identity()
+            || !target_own_local.is_identity()
+            || has_declared_transform
+            || slide.is_some()
+        {
+            let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
+            let tid = scene.property_trees.transforms.push(
+                parent_tid,
+                Some(id),
+                shift.then(own_local),
+                shift.then(target_own_local),
+                has_declared_transform,
+                false,
+                slide.is_some(),
+            );
+            (tid, Point::ZERO)
+        } else {
+            (parent_tid, pos_in_parent)
+        };
+
+        let own_clip_path =
+            resolve_element_clip_path(local_rect, layout, resolved, paint_visuals.as_deref());
+        let isolation = resolved.isolation() == IsolationVal::Isolate;
+        let own_opacity = resolved.opacity().clamp(0.0, 1.0);
+        let is_positioned = meta
+            .style
+            .as_ref()
+            .is_some_and(|s| s.position != taffy::prelude::Position::Static);
+        let z_index = resolved.z_index();
+        let owns_effect = own_opacity < 1.0 || own_clip_path.is_some() || isolation;
+        let creates_stacking_context = is_layer_root
+            || owns_effect
+            || has_declared_transform
+            || (z_index.is_some() && (is_positioned || parent_is_flex_or_grid))
+            || resolved.container().is_some();
+        let self_effect_id = if owns_effect {
+            scene.property_trees.effects.push(
+                parent_effect_id,
+                EffectGroupKey::Element(PaintKey::Node(id)),
+                self_tid,
+                self_local_offset,
+                parent_clip_id,
+                own_opacity,
+                own_clip_path.clone(),
+                isolation,
+            )
+        } else {
+            parent_effect_id
+        };
+        let (self_clip_id, self_clip_for_fixed, pushed_clip_path) = if let Some(cp) = own_clip_path
+        {
+            let cid = scene.property_trees.clips.push(
+                &scene.property_trees.transforms,
+                parent_clip_id,
+                self_tid,
+                self_local_offset,
+                ClipShape::ClipPath(Arc::clone(&cp)),
+                true,
+                Some(self_effect_id),
+            );
+            let fixed_cid = scene.property_trees.clips.push(
+                &scene.property_trees.transforms,
+                parent_clip_for_fixed,
+                self_tid,
+                self_local_offset,
+                ClipShape::ClipPath(Arc::clone(&cp)),
+                true,
+                Some(self_effect_id),
+            );
+            self.active_clip_paths
+                .push((self_effect_id, self_tid, self_local_offset, cp));
+            (cid, fixed_cid, true)
+        } else {
+            (parent_clip_id, parent_clip_for_fixed, false)
+        };
+        let child_content_clip = {
+            let mut cid = self_clip_id;
+            let both_axes_clipped =
+                resolved.effective_overflow_x().clips() && resolved.effective_overflow_y().clips();
+            // intrinsic `<overlay>` 根自身的祖先裁剪是视口（`ClipId::ROOT`），避免预变换矩形截断
+            // 变换后的浮层本体、阴影或滚动条；其子树仍在本浮层的变换坐标系下按自身边界裁剪。
+            if is_layer_root && meta.intrinsic == Some(Intrinsic::Overlay) && !both_axes_clipped {
+                let is_identity_viewport = self_tid == TransformId::ROOT
+                    && self_local_offset == Point::ZERO
+                    && local_rect
+                        == Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+                if !is_identity_viewport {
+                    cid = scene.property_trees.clips.push(
+                        &scene.property_trees.transforms,
+                        cid,
+                        self_tid,
+                        self_local_offset,
+                        ClipShape::Rect(local_rect),
+                        false,
+                        None,
+                    );
+                }
+            }
+            if let Some(shape) =
+                overflow_clip_shape(local_rect, layout, resolved, paint_visuals.as_deref())
+            {
+                cid = scene.property_trees.clips.push(
+                    &scene.property_trees.transforms,
+                    cid,
+                    self_tid,
+                    self_local_offset,
+                    shape,
+                    false,
+                    None,
+                );
+            }
+            cid
+        };
         let container = self.plan.container(node);
         let own_offset = container.map_or(ScrollOffset::ZERO, |plan| plan.offset);
-        // 元素自身的平移只来自祖先滚动；它自己的偏移只作用于子内容。
-        // 子内容的场景原点是自己的边框盒原点再减去自己的滚动偏移；内容
-        // 坐标原点保持不变，因此平移只影响绘制与命中，不改变布局与记录。
-        let translation = Point::new(
-            border_origin.x - content_border_origin.x,
-            border_origin.y - content_border_origin.y,
-        );
+        let (child_base_tid, child_base_offset) = if own_offset != ScrollOffset::ZERO {
+            let shift = PaintMatrix::translate(
+                self_local_offset.x - own_offset.x() as f32,
+                self_local_offset.y - own_offset.y() as f32,
+            );
+            let scroll_tid = scene.property_trees.transforms.push(
+                self_tid,
+                Some(id),
+                shift,
+                shift,
+                false,
+                true,
+                false,
+            );
+            (scroll_tid, Point::ZERO)
+        } else {
+            (self_tid, self_local_offset)
+        };
         let content_scene_origin = Point::new(
             border_origin.x - own_offset.x() as f32,
             border_origin.y - own_offset.y() as f32,
         );
+        let content_clip = content_clip(rect, layout, resolved, clip);
         self.origins
             .insert(node, (content_scene_origin, content_border_origin));
-        let content_clip = content_clip(rect, layout, resolved, clip);
-        // 先于文本与 `TextInput` 整形求值本节点的世界绘制变换，使被平移入视口的元素不因原布局盒离屏而漏整形。
-        let transform_origin = transform_origin.unwrap_or_else(|| {
-            super::paint_visuals::compute_transform_origin(
-                transform_ref_box,
-                paint_visuals.as_deref(),
-            )
-        });
-        let mut own = sampled_transform.to_matrix(transform_ref_box, transform_origin);
-        // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
-        // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
-        // 矩形、裁剪、命中与辅助功能边界读取稳定几何。
-        if let Some(frame) = self.motion.loop_frame(resolved, self.env) {
-            if let Some(rotation) = frame.rotation {
-                own = own.then(PaintMatrix::from_transform(rotation, transform_origin));
-            }
-            resolved = resolved.with_opacity(resolved.opacity() * frame.opacity);
-        }
-        // `slide-from` 只改绘制：进入中的 overlay 让标记子树从声明边滑入，
-        // 稳定矩形、命中与辅助功能边界仍读最终几何。偏移同时记入动画状态，
-        // 退出保留据此让同一子树滑出。
-        if let Some(side) = slide {
-            let offset = side.offset(rect, resolved.direction());
-            self.motion.record_slide(id, offset);
-            if enter_opacity < 1.0 {
-                let reveal = 1.0 - enter_opacity;
-                own = PaintMatrix::translate(offset.x * reveal, offset.y * reveal).then(own);
-            }
-        }
-        let has_transform = !ancestor.is_identity() || !own.is_identity();
-        let world = ancestor
-            .then(own)
-            .then(PaintMatrix::translate(translation.x, translation.y));
-        // 带变换的裁剪容器必须在世界绘制坐标下求值自身 padding box，避免把变换后的后代拿去与
-        // 未变换布局坐标里的 `content_clip` 比较而错误剔除或裁掉内容。
-        let content_paint_clip = if has_transform {
-            let content_padding_box = Rect::new(
-                content_rect.x + layout.border.left,
-                content_rect.y + layout.border.top,
-                (content_rect.width - layout.border.left - layout.border.right).max(0.0),
-                (content_rect.height - layout.border.top - layout.border.bottom).max(0.0),
-            );
-            content_clip_for_box(world.map_rect(content_padding_box), resolved, paint_clip)
-        } else if paint_clip == clip {
-            content_clip
-        } else {
-            super::style_interp::content_clip(rect, layout, resolved, paint_clip)
-        };
+        self.cb_frames.insert(
+            node,
+            CbFrame {
+                tid: child_base_tid,
+                offset: child_base_offset,
+                clip_id: child_content_clip,
+                cp_depth: self.active_clip_paths.len(),
+                legacy_clip: content_clip,
+            },
+        );
+
+        let world_transform = scene
+            .property_trees
+            .transforms
+            .world_with_offset(self_tid, self_local_offset);
+        let inv_world_transform = world_transform.inverse();
+        let target_world = scene
+            .property_trees
+            .transforms
+            .target_world_with_offset(self_tid, self_local_offset);
+        let visual_bounds = world_transform.map_rect(local_rect);
+        let target_visual_bounds = target_world.map_rect(local_rect);
+        let self_clip_node = scene.property_trees.clips.get(self_clip_id);
+        let uia_bounds = intersect_rect(visual_bounds, self_clip_node.overflow_world_aabb);
+        let clip_aabb = self_clip_node.world_aabb;
+        let clip_empty = self_clip_node.is_empty;
+        let child_clip_aabb = scene
+            .property_trees
+            .clips
+            .get(child_content_clip)
+            .world_aabb;
+
         let css_visible = resolved.is_css_visible();
         let out_of_flow = meta.style.as_ref().is_some_and(|s| {
             matches!(
@@ -546,34 +767,25 @@ impl Emitter<'_> {
             propagated_decorations
         };
         let children = self.layout.tree.children(node).map_err(layout_error)?;
-        // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
-        // `visibility: hidden | collapse` 不绘制自身文本，跳过冗余整形。
-        let mut content_runs: Vec<TextRun> = Vec::new();
-        let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
-        let mut content_propagated: Vec<PropagatedDecorationDraw> = Vec::new();
-        // Alt 助记符只画元素自己直接文本里的第一次命中；嵌套元素的文本由
-        // 它自己的发射循环负责。char 范围来自与字形相同的整形结果。
+        let mut local_runs: Vec<TextRun> = Vec::new();
+        let mut local_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
+        let mut local_propagated: Vec<PropagatedDecorationDraw> = Vec::new();
+        let mut local_foreground_hit_rects: Vec<Rect> = Vec::new();
         let access_key = self
             .env
             .access_keys_visible()
             .then(|| element.access_key())
             .flatten();
         let mut access_key_underlined = false;
-        if css_visible {
+        if css_visible && !clip_empty {
             for child in &children {
                 if self.layout.meta.get(child).map(|meta| meta.kind) != Some(Kind::Text) {
                     continue;
                 }
                 let child_layout = self.layout.tree.layout(*child).map_err(layout_error)?;
-                let child_rect = Rect::new(
-                    content_scene_origin.x + child_layout.location.x,
-                    content_scene_origin.y + child_layout.location.y,
-                    child_layout.size.width,
-                    child_layout.size.height,
-                );
-                let child_content = Rect::new(
-                    content_rect.x + child_layout.location.x,
-                    content_rect.y + child_layout.location.y,
+                let child_local = Rect::new(
+                    child_layout.location.x - own_offset.x() as f32,
+                    child_layout.location.y - own_offset.y() as f32,
                     child_layout.size.width,
                     child_layout.size.height,
                 );
@@ -582,43 +794,31 @@ impl Emitter<'_> {
                         message: String::from("a text leaf has no content"),
                     }
                 })?;
-                let child_vis_rect = expand_for_text_overflow_effects(
-                    child_rect,
+                let child_vis_local = expand_for_text_overflow_effects(
+                    child_local,
                     paint_visuals.as_deref(),
                     active_propagated,
                     context.style,
                     false,
                 );
-                let child_vis_content = expand_for_text_overflow_effects(
-                    child_content,
-                    paint_visuals.as_deref(),
-                    active_propagated,
-                    context.style,
-                    false,
-                );
-                let child_visible = if has_transform || content_paint_clip != content_clip {
-                    intersects(child_vis_rect, content_clip)
-                        || intersects(world.map_rect(child_vis_content), content_paint_clip)
-                } else {
-                    intersects(child_vis_rect, content_clip)
-                };
-                if !child_visible {
+                if !intersects(world_transform.map_rect(child_vis_local), child_clip_aabb) {
                     continue;
                 }
-                let shaped = shaper.shape(&context.text, child_content.width, context.style);
-                let origin = Point::new(child_content.x, child_content.y);
-                content_runs.extend(crate::text::runs(&shaped, origin));
-                content_decorations.extend(text_decorations(
+                local_foreground_hit_rects.push(child_local);
+                let shaped = shaper.shape(&context.text, child_local.width, context.style);
+                let text_origin = Point::new(child_local.x, child_local.y);
+                local_runs.extend(crate::text::runs(&shaped, text_origin));
+                local_decorations.extend(text_decorations(
                     context.style,
                     paint_visuals.as_deref(),
                     &shaped,
-                    origin,
+                    text_origin,
                 ));
-                content_propagated.extend(materialize_propagated_decorations(
+                local_propagated.extend(materialize_propagated_decorations(
                     active_propagated,
                     context.style.size,
                     &shaped,
-                    origin,
+                    text_origin,
                 ));
                 if !access_key_underlined
                     && let Some(declared) = access_key
@@ -627,14 +827,14 @@ impl Emitter<'_> {
                         .chars()
                         .position(|candidate| access_key_matches(declared, candidate))
                 {
-                    let before = content_decorations.len();
-                    for rect in shaped.selection(origin, CharRange::new(index, index + 1)) {
-                        content_decorations.push((
+                    let before = local_decorations.len();
+                    for r in shaped.selection(text_origin, CharRange::new(index, index + 1)) {
+                        local_decorations.push((
                             DecorationKind::AccessKey,
-                            Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
+                            Rect::new(r.x, r.bottom() - 1.0, r.width, 1.0),
                         ));
                     }
-                    access_key_underlined = content_decorations.len() > before;
+                    access_key_underlined = local_decorations.len() > before;
                 }
             }
         }
@@ -649,7 +849,7 @@ impl Emitter<'_> {
         let mut caret_stops = None;
         let mut word_ranges = None;
         let mut is_placeholder_text = false;
-        if intrinsic == Intrinsic::TextInput && css_visible {
+        if intrinsic == Intrinsic::TextInput && css_visible && !clip_empty {
             let display = display_text(element);
             let input_text_style =
                 effective_input_text_style(display.placeholder, resolved, paint_visuals.as_deref());
@@ -668,34 +868,19 @@ impl Emitter<'_> {
             } else {
                 active_propagated
             };
-            let input_vis_rect = expand_for_text_overflow_effects(
-                rect,
+            let input_vis_local = expand_for_text_overflow_effects(
+                local_rect,
                 paint_visuals.as_deref(),
                 input_propagated,
                 input_text_style,
                 display.placeholder,
             );
-            let input_vis_content = expand_for_text_overflow_effects(
-                content_rect,
-                paint_visuals.as_deref(),
-                input_propagated,
-                input_text_style,
-                display.placeholder,
-            );
-            let input_visible = if has_transform || paint_clip != clip {
-                intersects(input_vis_rect, clip)
-                    || intersects(world.map_rect(input_vis_content), paint_clip)
-            } else {
-                intersects(input_vis_rect, clip)
-            };
-            if input_visible {
-                let (content, width) = content_box(content_rect, layout);
-                // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
-                // 与 caret stops 在内容坐标里先平移，再随场景统一平移；元素背景
-                // 与边框留在原处，裁剪是它自己的 padding box。
+            if intersects(world_transform.map_rect(input_vis_local), clip_aabb) {
+                local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
+                let (local_content, width) = content_box(local_rect, layout);
                 let text_origin = Point::new(
-                    content.x - own_offset.x() as f32,
-                    content.y - own_offset.y() as f32,
+                    local_content.x - own_offset.x() as f32,
+                    local_content.y - own_offset.y() as f32,
                 );
                 is_placeholder_text = display.placeholder;
                 let shaped = shaper.shape(&display.text, width, input_text_style);
@@ -707,15 +892,15 @@ impl Emitter<'_> {
                     shaped,
                     origin: text_origin,
                 };
-                content_runs.extend(crate::text::runs(&view.shaped, view.origin));
-                content_decorations.extend(placeholder_text_decorations(
+                local_runs.extend(crate::text::runs(&view.shaped, view.origin));
+                local_decorations.extend(placeholder_text_decorations(
                     input_text_style,
                     paint_visuals.as_deref(),
                     ph_override,
                     &view.shaped,
                     view.origin,
                 ));
-                content_propagated.extend(materialize_propagated_decorations(
+                local_propagated.extend(materialize_propagated_decorations(
                     input_propagated,
                     input_text_style.size,
                     &view.shaped,
@@ -728,7 +913,7 @@ impl Emitter<'_> {
                     &view.shaped,
                     view.origin,
                     focused,
-                    &mut content_decorations,
+                    &mut local_decorations,
                     &mut caret,
                 );
                 caret_stops = Some(
@@ -746,8 +931,6 @@ impl Emitter<'_> {
                         .collect(),
                 );
                 if !view.placeholder {
-                    // 词区间使用与整形相同的显示文本：preedit 偏移按同一映射
-                    // 折回值空间，密码掩码保持逐字符对应。
                     let value_chars = element.text_value().unwrap_or_default().chars().count();
                     let mut ranges: Vec<(usize, usize)> = view
                         .shaped
@@ -769,98 +952,94 @@ impl Emitter<'_> {
         }
 
         let visual = visual(intrinsic, element);
-        // 图标与图像按内容盒放置；`visibility: hidden | collapse` 省略自身视觉载荷。
-        let content_icon = css_visible.then_some(icon_shape).flatten().map(|shape| {
+        let local_icon = css_visible.then_some(icon_shape).flatten().map(|shape| {
             IconElement::new(
                 shape,
-                content_box_rect(content_rect, layout),
+                content_box_rect(local_rect, layout),
                 resolved.mirrored(),
                 resolved.icon_stroke(),
             )
         });
-        let scene_icon = content_icon
+        let scene_icon = local_icon
             .as_ref()
-            .map(|icon| icon.clone().translated(translation));
-        let content_image = css_visible
+            .map(|icon| icon.clone().translated(border_origin));
+        let local_image = css_visible
             .then_some(meta.image.as_ref())
             .flatten()
             .map(|content| {
                 ImageElement::new(
                     content,
-                    content_box_rect(content_rect, layout),
+                    content_box_rect(local_rect, layout),
                     resolved.object_fit(),
                     resolved.image_align_x(),
                     resolved.image_align_y(),
                     resolved.direction(),
                 )
             });
-        let scene_image = content_image
+        let scene_image = local_image
             .as_ref()
-            .map(|image| image.clone().translated(translation));
+            .map(|image| image.clone().translated(border_origin));
+        if local_icon.is_some() || local_image.is_some() {
+            local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
+        } else if matches!(visual, super::Visual::Checkbox { checked: true }) {
+            local_foreground_hit_rects.push(local_rect);
+        }
         let hovered = hovered_self(self.env, self.paths, id);
         let pointer_pressed = pressed_self(self.env, self.paths, id);
-        // 禁用沿已提交祖先链生效，与运行时输入仲裁一致：禁用控件自身与
-        // 整棵子树显示禁止光标；非控件容器不因自身禁用改变光标。
         let effective_disabled = inherited_disabled || element.disabled();
         let mut cursor = declared_cursor.unwrap_or(inherited_cursor);
         if effective_disabled && (cursor_control || inherited_cursor == Cursor::NotAllowed) {
             cursor = Cursor::NotAllowed;
         }
-        let scene_runs = translated_runs(&content_runs, translation);
-        let scene_stops = caret_stops.map(|stops: Vec<CaretStop>| {
-            stops
-                .into_iter()
-                .map(|stop| CaretStop {
-                    value_index: stop.value_index,
-                    caret: translated_rect(stop.caret, translation),
-                })
-                .collect()
-        });
-        // 按实际绘制顺序发射：祖先传播装饰先于元素自身装饰，保持与 `paint_text_decorations_and_selection` 同序。
-        for draw in &content_propagated {
+        let scene_runs = translated_runs(&local_runs, border_origin);
+        for draw in &local_propagated {
             scene.decorations.push(Decoration {
                 node: id,
                 kind: draw.kind,
-                rect: translated_rect(draw.rect, translation),
+                rect: world_transform.map_rect(draw.rect),
             });
         }
-        for (kind, decoration) in &content_decorations {
+        for (kind, decoration) in &local_decorations {
             scene.decorations.push(Decoration {
                 node: id,
                 kind: *kind,
-                rect: translated_rect(*decoration, translation),
+                rect: world_transform.map_rect(*decoration),
             });
         }
-        if let Some(caret) = caret {
-            // caret 与 selection 一样公开场景几何；是否绘制由 caret_visible 决定。
+        if let Some(c) = caret {
             scene.decorations.push(Decoration {
                 node: id,
                 kind: DecorationKind::Caret,
-                rect: translated_rect(caret, translation),
+                rect: world_transform.map_rect(c),
             });
         }
-        // 外轮廓画在边框盒外；绘制记录的保守范围必须覆盖它，否则
-        // 焦点环出现/消失时 damage 会漏掉环带所在的旧像素。
         let outline_extent = if resolved.outline_width() > 0.0 {
             (resolved.outline_offset() + resolved.outline_width()).max(0.0)
         } else {
             0.0
         };
         let (local_ink_bounds, local_bounds) = paint_bounds(
-            content_rect,
-            &content_runs,
-            &content_decorations,
-            &content_propagated,
+            local_rect,
+            &local_runs,
+            &local_decorations,
+            &local_propagated,
             caret,
-            content_icon.as_ref(),
+            local_icon.as_ref(),
             outline_extent,
             resolved,
             paint_visuals.as_deref(),
             is_placeholder_text,
         );
-        let paint_bounds = world.map_rect(local_bounds);
-        let ink_world = world.map_rect(local_ink_bounds);
-        // `visibility: hidden` 仅隐藏祖先自身绘制，不阻断装饰线向 `visibility: visible` 后代传播。
+        let paint_bounds_world = world_transform.map_rect(local_bounds);
+        let ink_world = world_transform.map_rect(local_ink_bounds);
+        let world_paint_bounds = compute_world_paint_bounds(
+            &scene.property_trees.transforms,
+            &scene.property_trees.clips,
+            self_tid,
+            self_local_offset,
+            self_clip_id,
+            local_bounds,
+        );
         let own_prop_spec = spec_for_element(
             resolved,
             paint_visuals.as_deref(),
@@ -868,32 +1047,40 @@ impl Emitter<'_> {
             matches!(visual, super::Visual::Button { pressed: true }),
             shaper,
         );
-        let paint = PaintElement {
-            paint_key: PaintKey::Node(id),
-            id,
-            rect: content_rect,
-            bounds: local_bounds,
-            visual,
-            resolved,
-            paint_visuals,
-            padding: [
-                layout.padding.top,
-                layout.padding.right,
-                layout.padding.bottom,
-                layout.padding.left,
-            ],
-            disabled: element.disabled(),
-            hovered,
-            pointer_pressed,
-            is_placeholder_text,
-            decorations: content_decorations,
-            propagated_decorations: content_propagated,
-            text: content_runs,
-            caret,
-            icon: content_icon,
-            image: content_image,
-            window_frame_overlay: false,
-        };
+        let hit_visible = css_visible && !clip_empty && overlaps_clip(visual_bounds, clip_aabb);
+        let paint_visible =
+            hit_visible || (css_visible && !clip_empty && overlaps_clip(ink_world, clip_aabb));
+        let paint_element = paint_visible.then(|| {
+            Arc::new(PaintElement {
+                paint_key: PaintKey::Node(id),
+                id,
+                rect: local_rect,
+                bounds: local_bounds,
+                visual,
+                resolved,
+                paint_visuals,
+                padding: [
+                    layout.padding.top,
+                    layout.padding.right,
+                    layout.padding.bottom,
+                    layout.padding.left,
+                ],
+                disabled: element.disabled(),
+                hovered,
+                pointer_pressed,
+                is_placeholder_text,
+                decorations: local_decorations,
+                propagated_decorations: local_propagated,
+                text: local_runs,
+                caret,
+                icon: local_icon,
+                image: local_image,
+                foreground_hit_rects: local_foreground_hit_rects,
+                window_frame_overlay: false,
+            })
+        });
+        let has_filter_op = paint_element.as_deref().is_some_and(element_has_filter_op);
+        let scene_element_idx = scene.elements.len();
         scene.elements.push(SceneElement {
             id,
             parent,
@@ -910,40 +1097,24 @@ impl Emitter<'_> {
             focused,
             cursor,
             text: scene_runs,
-            caret_stops: scene_stops,
+            caret_stops,
             word_ranges,
             placement: None,
-            hit_transparent: meta.hit_transparent,
+            hit_transparent: meta.hit_transparent
+                || resolved.pointer_events() == PointerEventsVal::None,
             icon: scene_icon,
             image: scene_image,
-            paint_bounds,
+            paint_bounds: paint_bounds_world,
+            clip_id: self_clip_id,
+            content_clip_id: child_content_clip,
+            effect_id: self_effect_id,
+            world_transform,
+            inv_world_transform,
+            target_world_transform: target_world,
+            visual_bounds,
+            uia_bounds,
+            target_visual_bounds,
         });
-        // 命中可见集合 `scene.visible` 严格按边框盒判定（保持 `visible_elements()` 与命中测试精确）；
-        // 绘制列表 `scene.paint` 额外纳入精确墨迹范围 `ink_world`（不含 1px 抗锯齿余量），
-        // 确保边框盒离屏但外阴影/外轮廓/文本阴影落入视口的元素不会被错误剔除。
-        let hit_visible = css_visible
-            && if has_transform || paint_clip != clip {
-                let transformed_rect = world.map_rect(content_rect);
-                (viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip))
-                    || (viewport_intersects(transformed_rect, self.viewport)
-                        && overlaps_clip(transformed_rect, paint_clip))
-            } else {
-                viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip)
-            };
-        let paint_visible = hit_visible
-            || (css_visible
-                && viewport_intersects(ink_world, self.viewport)
-                && overlaps_clip(ink_world, paint_clip));
-        if paint_visible {
-            scene.paint.push(PaintEntry {
-                element: paint,
-                transform: world,
-                clip: paint_clip,
-            });
-        }
-        if hit_visible {
-            scene.visible.push((scene.elements.len() - 1) as u32);
-        }
         emit_scroll_container(
             self.viewport,
             scene,
@@ -956,8 +1127,62 @@ impl Emitter<'_> {
             css_visible,
             layer,
         );
+        let collected_scrollbars: Vec<CollectedScrollbar> = if !clip_empty {
+            local_scrollbars_for(
+                id,
+                local_rect,
+                layout,
+                container,
+                resolved.direction(),
+                css_visible,
+            )
+            .into_iter()
+            .filter_map(|bar| {
+                let bar_wb = compute_world_paint_bounds(
+                    &scene.property_trees.transforms,
+                    &scene.property_trees.clips,
+                    self_tid,
+                    self_local_offset,
+                    self_clip_id,
+                    bar.track(),
+                );
+                (bar_wb.width > 0.0 && bar_wb.height > 0.0).then_some(CollectedScrollbar {
+                    scrollbar: bar,
+                    transform_id: self_tid,
+                    local_offset: self_local_offset,
+                    clip_id: self_clip_id,
+                    effect_id: self_effect_id,
+                    world_paint_bounds: bar_wb,
+                })
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
 
-        let child_ancestor = ancestor.then(own);
+        let tree_order = collected.alloc_order();
+        let node_idx = collected.push_node(CollectedNode {
+            paint_key: PaintKey::Node(id),
+            owner_id: id,
+            scene_element_idx: Some(scene_element_idx),
+            hit_visible,
+            paint_element,
+            has_filter_op,
+            transform_id: self_tid,
+            local_offset: self_local_offset,
+            self_clip_id,
+            effect_id: self_effect_id,
+            owns_effect,
+            creates_stacking_context,
+            is_positioned,
+            is_floated,
+            z_index,
+            tree_order,
+            scrollbars: collected_scrollbars,
+            children: Vec::new(),
+            world_paint_bounds,
+        });
+
         let mut child_prop_buf = Vec::new();
         let child_propagated = if let Some(spec) = own_prop_spec {
             child_prop_buf.reserve(active_propagated.len() + 1);
@@ -967,45 +1192,62 @@ impl Emitter<'_> {
         } else {
             active_propagated
         };
-        // 仅在块级容器（`block`/`flow-root`）下，`float` 使子项与合成伪元素脱离文档流并阻断祖先装饰传播；
-        // Flex/Grid 容器中 `float` 不生效，子项保持在流内继续接收装饰。
         let parent_is_block = meta.style.as_ref().is_some_and(|s| {
             matches!(
                 s.display,
                 taffy::prelude::Display::Block | taffy::prelude::Display::FlowRoot
             )
         });
-        for child in paint_children(self.layout, node)? {
+        let is_flex_or_grid = meta.style.as_ref().is_some_and(|s| {
+            matches!(
+                s.display,
+                taffy::prelude::Display::Flex | taffy::prelude::Display::Grid
+            )
+        });
+        let mut child_indices = Vec::new();
+        for child in dom_children(self.layout, node)? {
             let child_floated = parent_is_block
                 && self
                     .layout
                     .meta
                     .get(&child)
                     .and_then(|m| m.style.as_ref())
-                    .is_some_and(|s| s.float != taffy::Float::None);
+                    .is_some_and(|s| !s.position.is_out_of_flow() && s.float != taffy::Float::None);
             let child_prop = if child_floated {
                 &[][..]
             } else {
                 child_propagated
             };
-            self.emit_child(
+            if let Some(child_idx) = self.emit_child(
                 child,
                 content_scene_origin,
                 content_border_origin,
                 Some(id),
                 content_clip,
-                content_paint_clip,
+                child_base_tid,
+                child_base_offset,
+                child_content_clip,
+                self_clip_for_fixed,
+                self_effect_id,
+                is_flex_or_grid,
+                child_floated,
                 cursor,
                 effective_disabled,
-                child_ancestor,
                 enter_opacity,
                 child_prop,
                 shaper,
                 scene,
+                collected,
                 layer,
-            )?;
+            )? {
+                child_indices.push(child_idx);
+            }
         }
-        Ok(())
+        collected.nodes[node_idx as usize].children = child_indices;
+        if pushed_clip_path {
+            self.active_clip_paths.pop();
+        }
+        Ok(Some(node_idx))
     }
 
     /// 发射一个子节点；页面内容层里的 overlay 根被推迟到 overlay 层。
@@ -1017,24 +1259,92 @@ impl Emitter<'_> {
         parent_content_origin: Point,
         parent: Option<NodeId>,
         clip: Rect,
-        paint_clip: Rect,
+        parent_tid: TransformId,
+        parent_local_offset: Point,
+        parent_clip_id: ClipId,
+        parent_clip_for_fixed: ClipId,
+        parent_effect_id: EffectId,
+        parent_is_flex_or_grid: bool,
+        is_floated: bool,
         inherited_cursor: Cursor,
         inherited_disabled: bool,
-        ancestor: PaintMatrix,
         enter_opacity: f32,
         propagated_decorations: &[PropagatedDecorationSpec],
         shaper: &mut TextShaper,
         scene: &mut Scene,
+        collected: &mut CollectedTree,
         layer: SceneLayer,
-    ) -> Result<(), SceneError> {
+    ) -> Result<Option<u32>, SceneError> {
         let viewport_fixed = self.is_viewport_fixed(child);
-        let (origin, content_origin, clip, paint_clip, ancestor) = if viewport_fixed {
+        let (
+            origin,
+            content_origin,
+            clip,
+            child_tid,
+            child_offset,
+            child_clip_id,
+            child_fixed_clip,
+        ) = if viewport_fixed {
             let vp = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
-            (Point::ZERO, Point::ZERO, vp, vp, PaintMatrix::IDENTITY)
+            (
+                Point::ZERO,
+                Point::ZERO,
+                vp,
+                TransformId::ROOT,
+                Point::ZERO,
+                parent_clip_for_fixed,
+                parent_clip_for_fixed,
+            )
+        } else if let Some(&base) = self.bases.get(&child) {
+            let (origin, content_origin) = self.origins.get(&base).copied().ok_or_else(|| {
+                SceneError::Layout {
+                    message: String::from(
+                        "an absolutely positioned node was laid out before its containing block",
+                    ),
+                }
+            })?;
+            let frame = self
+                .cb_frames
+                .get(&base)
+                .copied()
+                .ok_or_else(|| SceneError::Layout {
+                    message: String::from(
+                        "an absolutely positioned node has no containing-block frame",
+                    ),
+                })?;
+            let mut eff_clip = frame.clip_id;
+            if self.active_clip_paths.len() > frame.cp_depth {
+                for (eff_id, cp_tid, cp_off, cp) in &self.active_clip_paths[frame.cp_depth..] {
+                    eff_clip = scene.property_trees.clips.push(
+                        &scene.property_trees.transforms,
+                        eff_clip,
+                        *cp_tid,
+                        *cp_off,
+                        ClipShape::ClipPath(Arc::clone(cp)),
+                        true,
+                        Some(*eff_id),
+                    );
+                }
+            }
+            (
+                origin,
+                content_origin,
+                frame.legacy_clip,
+                frame.tid,
+                frame.offset,
+                eff_clip,
+                parent_clip_for_fixed,
+            )
         } else {
-            let (origin, content_origin) =
-                self.child_origin(child, parent_origin, parent_content_origin)?;
-            (origin, content_origin, clip, paint_clip, ancestor)
+            (
+                parent_origin,
+                parent_content_origin,
+                clip,
+                parent_tid,
+                parent_local_offset,
+                parent_clip_id,
+                parent_clip_for_fixed,
+            )
         };
         if layer == SceneLayer::Content
             && let Some(id) = self.overlay_root_id(child)
@@ -1044,11 +1354,14 @@ impl Emitter<'_> {
                 origin,
                 content_origin,
                 id,
+                child_tid,
+                child_offset,
+                child_clip_id,
+                child_fixed_clip,
+                self.active_clip_paths.clone(),
                 clip,
-                paint_clip,
-                ancestor,
             );
-            return Ok(());
+            return Ok(None);
         }
         self.emit_node(
             child,
@@ -1056,15 +1369,22 @@ impl Emitter<'_> {
             content_origin,
             parent,
             clip,
-            paint_clip,
+            child_tid,
+            child_offset,
+            child_clip_id,
+            child_fixed_clip,
+            parent_effect_id,
+            parent_is_flex_or_grid,
+            false,
+            is_floated,
             inherited_cursor,
             inherited_disabled,
-            ancestor,
             enter_opacity,
             None,
             propagated_decorations,
             shaper,
             scene,
+            collected,
             layer,
         )
     }
@@ -1092,7 +1412,7 @@ impl Emitter<'_> {
     }
 
     /// 刷新一棵独立放置子树（intrinsic overlay）内全部节点的托管包含块映射。
-    fn refresh_bases_subtree(&mut self, root: TaffyNodeId) -> Result<(), SceneError> {
+    pub(super) fn refresh_bases_subtree(&mut self, root: TaffyNodeId) -> Result<(), SceneError> {
         let mut nodes = Vec::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -1116,281 +1436,6 @@ impl Emitter<'_> {
         }
         Ok(())
     }
-
-    /// 子节点的基址：正常流子节点用声明父节点，绝对定位子节点用包含块。
-    fn child_origin(
-        &self,
-        child: TaffyNodeId,
-        parent: Point,
-        parent_content: Point,
-    ) -> Result<(Point, Point), SceneError> {
-        let Some(base) = self.bases.get(&child) else {
-            return Ok((parent, parent_content));
-        };
-        self.origins
-            .get(base)
-            .copied()
-            .ok_or_else(|| SceneError::Layout {
-                message: String::from(
-                    "an absolutely positioned node was laid out before its containing block",
-                ),
-            })
-    }
-
-    /// 发射一个 overlay 单元；嵌套单元在父单元之后递归发射。
-    ///
-    /// intrinsic overlay 先独立测量并解析放置，再以最终矩形为原点发射整棵
-    /// 子树，并按放置后的布局补算子树内的滚动容器；环境标记的页面根沿用
-    /// 页面布局时的原点与提升前裁剪。两者都进入 overlay 层，因此绘制后于
-    /// 页面内容、命中先于页面内容。
-    fn emit_unit(
-        &mut self,
-        unit: LiftedRoot,
-        pending: &HashMap<NodeId, PendingOverlay>,
-        shaper: &mut TextShaper,
-        scene: &mut Scene,
-        overlay_nodes: &mut u64,
-    ) -> Result<(), SceneError> {
-        if unit.intrinsic {
-            let element =
-                self.elements
-                    .get(&unit.id)
-                    .copied()
-                    .ok_or_else(|| SceneError::Layout {
-                        message: String::from("an overlay root lost its snapshot element"),
-                    })?;
-            let spec = OverlaySpec::from_element(element)?;
-            let anchor = self.resolve_anchor(&spec, scene)?;
-            let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
-            *overlay_nodes += nodes;
-            self.viewport_icb_roots.insert(unit.node);
-            self.refresh_bases_subtree(unit.node)?;
-            self.refresh_scroll_plan(unit.node, shaper);
-            let location = self
-                .layout
-                .tree
-                .layout(unit.node)
-                .map_err(layout_error)?
-                .location;
-            let origin = Point::new(rect.x - location.x, rect.y - location.y);
-            // 内容坐标 = 场景坐标 + 滚动偏移；绘制记录在编码时统一减去
-            // 条目平移，因此 overlay 不随整页滚动平移。
-            let scroll = scene.scroll_offset as f32;
-            let content_origin = Point::new(origin.x + scroll, origin.y + scroll);
-            let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
-            let clip = intersect_rect(viewport, rect);
-            // 变换原点来自放置结果；进入动画绕同一原点缩放。
-            let transform_origin = Point::new(
-                rect.x + placement.transform_origin().x,
-                rect.y + placement.transform_origin().y,
-            );
-            let enter = self.motion.enter(unit.id, transform_origin, spec.slide);
-            let (ancestor, enter_opacity) = enter.map_or((PaintMatrix::IDENTITY, 1.0), |enter| {
-                (enter.matrix, enter.opacity)
-            });
-            self.emit_node(
-                unit.node,
-                origin,
-                content_origin,
-                None,
-                clip,
-                clip,
-                Cursor::Default,
-                false,
-                ancestor,
-                enter_opacity,
-                Some(transform_origin),
-                &[],
-                shaper,
-                scene,
-                SceneLayer::Overlay,
-            )?;
-            if let Some(element) = scene
-                .elements
-                .iter_mut()
-                .find(|element| element.id() == unit.id)
-            {
-                element.set_placement(placement);
-            }
-            if spec.frame == OverlayFrame::Window
-                && let Some(entry) = scene
-                    .paint
-                    .iter_mut()
-                    .find(|entry| entry.key() == PaintKey::Node(unit.id))
-            {
-                entry.element.window_frame_overlay = true;
-            }
-        } else {
-            let deferred = pending.get(&unit.id).ok_or_else(|| SceneError::Layout {
-                message: String::from("a promoted overlay root was not deferred by page emission"),
-            })?;
-            self.emit_node(
-                deferred.node,
-                deferred.origin,
-                deferred.content_origin,
-                deferred.parent,
-                deferred.clip,
-                deferred.paint_clip,
-                Cursor::Default,
-                false,
-                deferred.ancestor,
-                1.0,
-                None,
-                &[],
-                shaper,
-                scene,
-                SceneLayer::Overlay,
-            )?;
-        }
-        for child in unit.children {
-            self.emit_unit(child, pending, shaper, scene, overlay_nodes)?;
-        }
-        Ok(())
-    }
-
-    /// 放置后按当前 Taffy 几何补算 overlay 子树内的滚动容器。
-    fn refresh_scroll_plan(&mut self, root: TaffyNodeId, shaper: &mut TextShaper) {
-        let Emitter {
-            layout,
-            plan,
-            env,
-            bases,
-            ..
-        } = self;
-        super::scroll::plan_subtree(layout, root, env, bases, shaper, &mut plan.containers);
-    }
-
-    /// 解析 overlay 的锚点：虚拟点是零尺寸矩形，关系锚点读取已发射元素的
-    /// 最终场景矩形与同一帧的有效裁剪。目标不在场景里是显式错误。
-    ///
-    /// 放置使用未裁剪矩形；可见性与关闭事实共用
-    /// [`super::overlay::anchor_visible`]，因此内层滚动容器裁掉锚点时不会
-    /// 因为它在窗口 viewport 内而误报可见。
-    fn resolve_anchor(
-        &self,
-        spec: &OverlaySpec,
-        scene: &Scene,
-    ) -> Result<Option<AnchorGeometry>, SceneError> {
-        let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
-        if let Some(point) = spec.point {
-            let rect = Rect::new(point.x, point.y, 0.0, 0.0);
-            let visible = anchor_visible(rect, viewport);
-            return Ok(Some(AnchorGeometry { rect, visible }));
-        }
-        if let Some(anchor) = spec.anchor {
-            return scene
-                .node(anchor)
-                .map(|element| {
-                    Some(AnchorGeometry {
-                        rect: element.rect(),
-                        visible: element.resolved_style().is_css_visible()
-                            && anchor_visible(element.rect(), element.clip()),
-                    })
-                })
-                .ok_or(SceneError::MissingAnchor {
-                    node: spec.node,
-                    anchor,
-                });
-        }
-        Ok(None)
-    }
-
-    /// 独立测量并放置一个 overlay 根，返回最终矩形、解析结果与重算节点数。
-    ///
-    /// 测量把放置阶段给出的最大宽高写入 Taffy `max_size`；每次构建先回到
-    /// 声明样式再测量，避免上一次的放置限制泄漏到下一次。
-    fn place_overlay(
-        &mut self,
-        root: TaffyNodeId,
-        spec: &OverlaySpec,
-        anchor: Option<AnchorGeometry>,
-        shaper: &mut TextShaper,
-    ) -> Result<(Rect, ResolvedPlacement, u64), SceneError> {
-        let layout = &mut *self.layout;
-        let base = layout
-            .meta
-            .get(&root)
-            .and_then(|meta| meta.style.clone())
-            .ok_or_else(|| SceneError::Layout {
-                message: String::from("an overlay root has no declared layout style"),
-            })?;
-        let viewport = self.viewport;
-        let (rect, placement) = {
-            let tree = &mut layout.tree;
-            if spec.frame == OverlayFrame::Window {
-                // 窗口框架按视口尺寸布局：显式写入根尺寸，子树的百分比、
-                // 绝对定位与居中因此都相对窗口客户区解析。
-                let mut style = base.clone();
-                style.size.width = taffy::style::Dimension::length(viewport.width());
-                style.size.height = taffy::style::Dimension::length(viewport.height());
-                if tree.style(root).map_err(layout_error)? != &style {
-                    tree.set_style(root, style).map_err(layout_error)?;
-                }
-                let fixed_icb_dir = taffy_direction(self.env.direction());
-                tree.compute_layout_with_viewport(
-                    root,
-                    TaffySize {
-                        width: AvailableSpace::MaxContent,
-                        height: AvailableSpace::MaxContent,
-                    },
-                    TaffySize {
-                        width: viewport.width(),
-                        height: viewport.height(),
-                    },
-                    fixed_icb_dir,
-                    |inputs, _node, context, style, calcs| {
-                        measure_leaf(shaper, inputs, context, style, calcs)
-                    },
-                )
-                .map_err(layout_error)?;
-                (
-                    Rect::new(0.0, 0.0, viewport.width(), viewport.height()),
-                    ResolvedPlacement::window_frame(viewport),
-                )
-            } else {
-                let direction = self.env.direction();
-                place(
-                    spec,
-                    anchor,
-                    viewport,
-                    direction,
-                    |cap_width, cap_height| {
-                        let mut style = base.clone();
-                        if let Some(cap) = cap_width {
-                            style.max_size.width = cap_max_size(style.max_size.width, cap);
-                        }
-                        if let Some(cap) = cap_height {
-                            style.max_size.height = cap_max_size(style.max_size.height, cap);
-                        }
-                        if tree.style(root).map_err(layout_error)? != &style {
-                            tree.set_style(root, style).map_err(layout_error)?;
-                        }
-                        let fixed_icb_dir = taffy_direction(direction);
-                        tree.compute_layout_with_viewport(
-                            root,
-                            TaffySize {
-                                width: AvailableSpace::MaxContent,
-                                height: AvailableSpace::MaxContent,
-                            },
-                            TaffySize {
-                                width: viewport.width(),
-                                height: viewport.height(),
-                            },
-                            fixed_icb_dir,
-                            |inputs, _node, context, style, calcs| {
-                                measure_leaf(shaper, inputs, context, style, calcs)
-                            },
-                        )
-                        .map_err(layout_error)?;
-                        let size = tree.layout(root).map_err(layout_error)?.size;
-                        Ok((size.width, size.height))
-                    },
-                )?
-            }
-        };
-        let nodes = count_nodes(&self.layout.tree, root);
-        Ok((rect, placement, nodes))
-    }
 }
 
 /// 元素是否可能落在裁剪内；零面积元素仍保留，和视口剔除的谓词一致。
@@ -1406,18 +1451,10 @@ fn overlaps_clip(rect: Rect, clip: Rect) -> bool {
 }
 
 /// 两个矩形的交集；没有正面积交集时返回零面积矩形。
-fn intersect_rect(left: Rect, right: Rect) -> Rect {
+pub(super) fn intersect_rect(left: Rect, right: Rect) -> Rect {
     let x = left.x.max(right.x);
     let y = left.y.max(right.y);
     let width = (left.right().min(right.right()) - x).max(0.0);
     let height = (left.bottom().min(right.bottom()) - y).max(0.0);
     Rect::new(x, y, width, height)
-}
-
-/// 把 Taffy 的最大尺寸限制到 `cap`；已有的更小长度上限保持不变。
-fn cap_max_size(value: LengthPercentageAuto, cap: f32) -> LengthPercentageAuto {
-    match value.expand() {
-        ExpandedLengthPercentageAuto::Length(length) if length <= cap => value,
-        _ => LengthPercentageAuto::length(cap),
-    }
 }

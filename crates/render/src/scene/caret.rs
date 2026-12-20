@@ -183,7 +183,7 @@ impl Scene {
         if stops.is_empty() {
             return None;
         }
-        let current = element.caret_at_value(caret)?;
+        let current = element.local_caret_at_value(caret)?;
         let lines = visual_lines(stops);
         let index = lines.iter().position(|line| line.contains(current))?;
         match motion {

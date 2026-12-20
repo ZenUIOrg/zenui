@@ -296,7 +296,7 @@ static BACKDROP_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed("absolute inset-0"));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed(
-        "flex flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-3",
+        "relative flex flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-3",
     )
 });
 static INPUT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CONTROL_CLASSES));

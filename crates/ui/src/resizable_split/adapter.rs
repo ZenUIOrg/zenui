@@ -15,6 +15,7 @@ use zenui_runtime::{
     PointerEventKind, PointerType, Signal,
 };
 use zenui_style::Direction;
+use zenui_view::{HitLevel, Point};
 
 use super::props::{SplitHandler, SplitOrientation};
 use crate::control::BoolProp;
@@ -70,6 +71,8 @@ pub(super) struct SplitAdapter {
     reset_ratio: f32,
     disabled: BoolProp,
     callbacks: Callbacks,
+    /// 本次按下时从已提交命中路径读到的父容器层级（用于本地逆变换与主轴尺寸）。
+    container_level: Option<HitLevel>,
     /// 本次按下时从已提交命中路径读到的容器主轴范围。
     extent: f32,
     /// 按下时的比例；取消与结束回调据此判断是否发生真实变化。
@@ -112,6 +115,7 @@ impl SplitAdapter {
             reset_ratio,
             disabled,
             callbacks,
+            container_level: None,
             extent: 0.0,
             gesture_start: None,
             gesture_changed: false,
@@ -141,16 +145,21 @@ impl SplitAdapter {
                     // 第二个指针不建立第二个会话；行为同时只服务一个指针。
                     return true;
                 }
+                self.container_level = self
+                    .parent_level(event)
+                    .filter(|level| level.inv_world_transform().is_some());
                 self.extent = self.container_extent(event).unwrap_or(0.0);
                 let start = self.current();
                 self.gesture_start = Some(start);
                 self.gesture_changed = false;
+                let position = self.drag_position(event);
                 self.dispatch(DragEvent::PointerDown {
                     pointer_id,
                     primary: primary_pointer(event),
-                    position: event.position(),
+                    position,
                 });
                 if !self.state().is_some_and(|state| state.is_active()) {
+                    self.container_level = None;
                     self.gesture_start = None;
                     self.gesture_changed = false;
                 }
@@ -158,9 +167,10 @@ impl SplitAdapter {
             }
             PointerEventKind::Move => {
                 self.sync_gates();
+                let position = self.drag_position(event);
                 self.dispatch(DragEvent::PointerMove {
                     pointer_id,
-                    position: event.position(),
+                    position,
                 });
                 let Some(state) = self.state() else {
                     return false;
@@ -204,6 +214,7 @@ impl SplitAdapter {
                 if was_active && self.gesture_changed {
                     self.finish_gesture_end();
                 }
+                self.container_level = None;
                 self.gesture_start = None;
                 self.gesture_changed = false;
                 was_active && self.state().is_some_and(|state| state.suppresses_click())
@@ -216,6 +227,7 @@ impl SplitAdapter {
                     return false;
                 }
                 self.dispatch(DragEvent::PointerCancel { pointer_id });
+                self.container_level = None;
                 self.gesture_start = None;
                 self.gesture_changed = false;
                 true
@@ -262,6 +274,7 @@ impl SplitAdapter {
     /// 失焦取消进行中的指针会话并恢复按下时的比例。
     pub(super) fn blur(&mut self) {
         self.dispatch(DragEvent::Blur);
+        self.container_level = None;
         self.gesture_start = None;
         self.gesture_changed = false;
     }
@@ -374,17 +387,37 @@ impl SplitAdapter {
         }
     }
 
-    /// 按下目标父元素的已提交主轴范围；命中路径缺失时返回 `None`。
-    fn container_extent(&self, event: &PointerEvent) -> Option<f32> {
+    /// 按下目标父元素的层级；命中路径缺失时返回 `None`。
+    fn parent_level(&self, event: &PointerEvent) -> Option<HitLevel> {
         let levels = event.hit_path().levels();
         let index = levels
             .iter()
             .position(|level| level.node() == event.current_target())?;
-        let parent = levels.get(index + 1)?;
-        let rect = parent.rect();
-        let extent = match self.orientation {
-            SplitOrientation::Horizontal => rect.width(),
-            SplitOrientation::Vertical => rect.height(),
+        levels.get(index + 1).copied()
+    }
+
+    /// 指针在父容器本地坐标系下的位置；无逆变换时回落到场景坐标。
+    fn drag_position(&self, event: &PointerEvent) -> Point {
+        self.container_level
+            .and_then(|level| level.scene_to_local(event.position()))
+            .unwrap_or_else(|| event.position())
+    }
+
+    /// 按下目标父元素的已提交主轴范围；优先使用本地尺寸（配合本地逆变换实现任意 2D 变换不变）。
+    fn container_extent(&self, event: &PointerEvent) -> Option<f32> {
+        let extent = if let Some(level) = self.container_level {
+            let (width, height) = level.local_size();
+            match self.orientation {
+                SplitOrientation::Horizontal => width,
+                SplitOrientation::Vertical => height,
+            }
+        } else {
+            let parent = self.parent_level(event)?;
+            let rect = parent.rect();
+            match self.orientation {
+                SplitOrientation::Horizontal => rect.width(),
+                SplitOrientation::Vertical => rect.height(),
+            }
         };
         (extent.is_finite() && extent > 0.0).then_some(extent)
     }

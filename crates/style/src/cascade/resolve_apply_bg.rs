@@ -607,7 +607,7 @@ pub(crate) fn format_single_bg_position_axis(
     }
 }
 
-fn eval_single_bg_position_axis(
+pub(super) fn eval_single_bg_position_axis(
     value: &CssValue,
     ctx: &CalcContext,
     is_x_axis: bool,

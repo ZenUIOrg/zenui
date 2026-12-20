@@ -693,6 +693,11 @@ impl<'a> Builder<'a> {
                 .set_order(node, layout.order)
                 .map_err(layout_error)?;
         }
+        if layout.resolved.has_declared_transform() {
+            self.tree
+                .set_establishes_fixed_cb(node, true)
+                .map_err(layout_error)?;
+        }
         self.nodes.insert(key, node);
         self.meta.insert(
             node,

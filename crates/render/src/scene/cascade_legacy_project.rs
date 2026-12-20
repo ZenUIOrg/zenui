@@ -1004,7 +1004,11 @@ pub(super) fn project_legacy_winners_into_computed(
                 );
                 if tr_won {
                     let mut ops = Vec::new();
-                    append_legacy_transform_ops(leg_resolved.transform, &mut ops);
+                    append_legacy_transform_ops(
+                        leg_resolved.transform,
+                        leg_resolved.has_declared_transform,
+                        &mut ops,
+                    );
                     eff.transform_ops = (!ops.is_empty()).then(|| Arc::from(ops));
                     eff.transform = None;
                 }

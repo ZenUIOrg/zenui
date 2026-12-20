@@ -12,8 +12,8 @@ use super::input::*;
 use super::turn::*;
 use super::*;
 use zenui_view::{
-    HitPath, MouseButton, Point, PointerEvent, PointerEventKind, PointerInput, PointerType,
-    Rect as ViewRect, WheelEvent, WheelInput,
+    HitLevel, HitPath, MouseButton, Point, PointerEvent, PointerEventKind, PointerInput,
+    PointerType, Rect as ViewRect, WheelEvent, WheelInput,
 };
 
 /// 指针 click 合成阈值。
@@ -105,6 +105,7 @@ pub(crate) struct PointerCapture {
     element: usize,
     tree: TreeSlot,
     rect: ViewRect,
+    level: Option<HitLevel>,
 }
 
 /// 一次按下序列；松开时决定 click/dblclick 合成。
@@ -135,6 +136,7 @@ struct ActivePointer {
     kind: PointerEventKind,
     tree: TreeSlot,
     rect: ViewRect,
+    hit_path: HitPath,
 }
 
 /// 派发结束时清除活动指针标记；提前返回与 unwind 也不能留下过期状态。
@@ -167,9 +169,21 @@ fn geometry(input: &PointerInput) -> (Point, ViewRect, HitPath) {
     (position, rect, path)
 }
 
-fn pointer_event(input: &PointerInput, target: NodeId, rect: ViewRect) -> PointerEvent {
+fn local_point(position: Point, rect: ViewRect, level: Option<HitLevel>) -> Point {
+    level
+        .and_then(|level| level.scene_to_local(position))
+        .unwrap_or_else(|| Point::new(position.x() - rect.x(), position.y() - rect.y()))
+}
+
+fn pointer_event(
+    input: &PointerInput,
+    target: NodeId,
+    rect: ViewRect,
+    fallback_level: Option<HitLevel>,
+) -> PointerEvent {
     let (position, _, path) = geometry(input);
-    let local = Point::new(position.x() - rect.x(), position.y() - rect.y());
+    let level = path.level(target).copied().or(fallback_level);
+    let local = local_point(position, rect, level);
     PointerEvent::new(
         input.kind(),
         target,
@@ -194,7 +208,7 @@ fn boundary_event(
     rect: ViewRect,
 ) -> PointerEvent {
     let (position, _, path) = geometry(input);
-    let local = Point::new(position.x() - rect.x(), position.y() - rect.y());
+    let local = local_point(position, rect, path.level(target).copied());
     PointerEvent::new(
         kind,
         target,
@@ -214,17 +228,19 @@ fn boundary_event(
 
 fn wheel_event(input: &WheelInput, target: NodeId) -> WheelEvent {
     let position = input.position();
-    let rect = input
-        .hit_path()
-        .and_then(HitPath::target_rect)
+    let path = input.hit_path().cloned().unwrap_or_default();
+    let level = path.level(target).copied();
+    let rect = level
+        .map(HitLevel::rect)
+        .or_else(|| path.target_rect())
         .unwrap_or_else(|| origin_rect(position));
-    let local = Point::new(position.x() - rect.x(), position.y() - rect.y());
+    let local = local_point(position, rect, level);
     WheelEvent::new(
         target,
         position,
         local,
         rect,
-        input.hit_path().cloned().unwrap_or_default(),
+        path,
         input.delta(),
         input.modifiers(),
     )
@@ -340,12 +356,15 @@ impl State {
         {
             return false;
         }
+        let level = active.hit_path.level(node).copied();
+        let rect = level.map_or(active.rect, HitLevel::rect);
         self.pointer.capture = Some(PointerCapture {
             pointer_id: active.id,
             node,
             element,
             tree: active.tree,
-            rect: active.rect,
+            rect,
+            level,
         });
         true
     }
@@ -522,7 +541,7 @@ impl Runtime {
                         && !state.element_effectively_disabled(capture.element)
                         && !state.element_is_inert(capture.element)
                     {
-                        Some((capture.element, capture.node, capture.rect))
+                        Some((capture.element, capture.node, capture.rect, capture.level))
                     } else {
                         None
                     }
@@ -541,14 +560,16 @@ impl Runtime {
             }
 
             with_state(|state| {
+                let hit_path = input.hit_path().cloned().unwrap_or_default();
+                let rect = hit_path
+                    .target_rect()
+                    .unwrap_or_else(|| origin_rect(position));
                 state.pointer.active = Some(ActivePointer {
                     id: input.pointer_id(),
                     kind,
                     tree,
-                    rect: input
-                        .hit_path()
-                        .and_then(HitPath::target_rect)
-                        .unwrap_or_else(|| origin_rect(position)),
+                    rect,
+                    hit_path,
                 });
             });
             let _active = ActivePointerGuard;
@@ -641,7 +662,7 @@ impl Runtime {
                                 });
                             });
                         }
-                        let mut event = pointer_event(&input, node, geometry(&input).1);
+                        let mut event = pointer_event(&input, node, geometry(&input).1, None);
                         self.route_pointer(
                             element,
                             EventKind::PointerDownCapture,
@@ -663,14 +684,14 @@ impl Runtime {
                 }
                 PointerEventKind::Move => {
                     if let Some(element) = capture.map(|capture| capture.0).or(target_element) {
-                        let (rect, node) = match capture {
-                            Some((_, node, rect)) => (rect, node),
+                        let (rect, node, level) = match capture {
+                            Some((_, node, rect, level)) => (rect, node, level),
                             None => {
                                 let node = with_state(|state| state.elements[element].id);
-                                (geometry(&input).1, node)
+                                (geometry(&input).1, node, None)
                             }
                         };
-                        let mut event = pointer_event(&input, node, rect);
+                        let mut event = pointer_event(&input, node, rect, level);
                         self.route_pointer(
                             element,
                             EventKind::PointerMoveCapture,
@@ -703,14 +724,14 @@ impl Runtime {
                     let route_target = capture.map(|capture| capture.0).or(target_element);
                     let mut suppressed = false;
                     if let Some(element) = route_target {
-                        let (rect, node) = match capture {
-                            Some((_, node, rect)) => (rect, node),
+                        let (rect, node, level) = match capture {
+                            Some((_, node, rect, level)) => (rect, node, level),
                             None => {
                                 let node = with_state(|state| state.elements[element].id);
-                                (geometry(&input).1, node)
+                                (geometry(&input).1, node, None)
                             }
                         };
-                        let mut event = pointer_event(&input, node, rect);
+                        let mut event = pointer_event(&input, node, rect, level);
                         let (capture_kind, target_kind, bubble_kind) =
                             if kind == PointerEventKind::Up {
                                 (

@@ -30,8 +30,7 @@ const FRAME_CLASSES: &str = "flex flex-col items-center justify-center z-modal t
 const FRAME_STILL_CLASSES: &str =
     "flex flex-col items-center justify-center z-modal transition-none";
 const BACKDROP_CLASSES: &str = "absolute inset-0";
-const PANEL_CLASSES: &str =
-    "flex flex-col gap-3 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
+const PANEL_CLASSES: &str = "relative flex flex-col gap-3 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
 const TITLE_CLASSES: &str = "text-lg font-semibold text-default";
 const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
 const ACTIONS_CLASSES: &str = "flex flex-row justify-between gap-2";

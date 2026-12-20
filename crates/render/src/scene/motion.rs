@@ -7,13 +7,14 @@
 //! 只有声明了 `transition-*` 的元素产生中间帧；overlay 的进出场沿用 overlay
 //! 根自己的过渡声明。没有声明、时长为零、系统减少动态或高对比度时直接使用
 //! 最终值。中间帧只改变绘制属性（颜色、不透明度、圆角、阴影与绘制变换）：
-//! 元素矩形、裁剪、命中路径、滚动容器与辅助功能边界始终读取稳定几何。
+//! 元素布局矩形保持稳定几何，命中、caret 与 UIA 跟随当前帧变换，焦点显露与锚点放置使用目标帧变换（ADR-0077 / ADR-0079）。
 //!
 //! overlay 退出时子树已经不在新快照里，场景把上一帧的绘制记录保留到退出
 //! 完成再丢弃；这些记录只参与绘制与 damage，不进入元素列表，因此退出阶段
 //! 不可命中，也不出现在辅助功能树中。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use taffy::NodeId as TaffyNodeId;
@@ -23,11 +24,16 @@ use zenui_style::{Direction, LoopAnimation, PaintTransform};
 
 use crate::layout::geometry::{Point, Rect};
 
+use super::clip_path::{ResolvedClipPath, compute_world_paint_bounds};
 use super::interaction::SceneEnv;
 use super::motion_transform::{flatten_matching_cascade_blend, interpolate_transform_local};
+use super::property_tree::{EffectGroupKey, union_non_empty};
 use super::retained::RetainedLayout;
 use super::style::{PaintTransition, ResolvedStyle, sample_cubic_bezier_f64};
-use super::{PaintEntry, Scene};
+use super::{
+    ClipId, ClipShape, DisplayItem, DisplayItemKey, DisplayPayload, EffectId, EffectSpan,
+    PaintChunk, Scene, TransformId,
+};
 
 pub(crate) use super::motion_transform::{CascadeTransform, PaintMatrix, SampledTransform};
 
@@ -320,13 +326,65 @@ pub(super) struct SampledLoopFrame {
     pub(super) opacity: f32,
 }
 
-/// 上一帧仍在打开的 overlay 子树；退出时从这里恢复绘制记录。
+struct RetainedTransform {
+    parent: u32,
+    owner: Option<NodeId>,
+    local: PaintMatrix,
+    has_declared_transform: bool,
+    is_scroll_node: bool,
+    is_slide_target: bool,
+}
+
+struct RetainedClip {
+    parent: u32,
+    transform_idx: u32,
+    local_offset: Point,
+    shape: ClipShape,
+    is_clip_path: bool,
+    owner_effect: Option<u32>,
+}
+
+struct RetainedEffect {
+    parent: u32,
+    group_key: EffectGroupKey,
+    transform_idx: u32,
+    local_offset: Point,
+    clip_idx: u32,
+    opacity: f32,
+    clip_path: Option<Arc<ResolvedClipPath>>,
+    isolation: bool,
+}
+
+struct RetainedItem {
+    key: DisplayItemKey,
+    owner_id: Option<NodeId>,
+    transform_idx: u32,
+    clip_idx: u32,
+    effect_idx: u32,
+    local_offset: Point,
+    has_filter_op: bool,
+    payload: DisplayPayload,
+}
+
+/// 保留的 overlay 子树属性树与展示列表切片（共享 `Arc<PaintElement>`，退出时零深拷贝嫁接）。
+#[derive(Default)]
+struct RetainedOverlaySubtree {
+    /// 局部下标 `1..` 对应的变换节点（`0` 隐式指向退出根节点）。
+    transforms: Vec<RetainedTransform>,
+    /// 局部下标 `1..` 对应的裁剪节点（`0` 隐式指向 `ClipId::ROOT`）。
+    clips: Vec<RetainedClip>,
+    /// 局部下标 `1..` 对应的效果节点（`0` 隐式指向退出效果根节点）。
+    effects: Vec<RetainedEffect>,
+    /// 子树内带 `slide-from` 标记的节点出场偏移（退出时直接叠加到对应 `TransformNode`）。
+    slides: HashMap<NodeId, Point>,
+    items: Vec<RetainedItem>,
+}
+
+/// 上一帧仍在打开的 overlay 子树；退出时从这里恢复属性树与绘制记录。
 struct OverlayRetention {
     origin: Point,
     transition: Option<PaintTransition>,
-    entries: Vec<PaintEntry>,
-    /// 与 `entries` 平行的逐条滑动偏移；没有 `slide-from` 祖先时为 0。
-    slides: Vec<Point>,
+    subtree: RetainedOverlaySubtree,
     /// 子树至少有一个非零滑动偏移；退出时跳过整根缩放。
     slide: bool,
     /// 打开时沿逻辑树向上的祖先链，用于在 overlay 节点已被条件卸载后仍检测祖先变为 `display: none`。
@@ -338,8 +396,7 @@ struct OverlayExit {
     root: NodeId,
     origin: Point,
     animation: OverlayAnimation,
-    entries: Vec<PaintEntry>,
-    slides: Vec<Point>,
+    subtree: RetainedOverlaySubtree,
     /// 源 overlay 子树有滑动标记；退出只淡出，不缩放。
     slide: bool,
     /// 源 overlay 打开时的逻辑祖先链；任一存活祖先变为 `display: none` 时立即中止退出动画。
@@ -511,8 +568,7 @@ impl Motion {
                     root,
                     origin: retention.origin,
                     animation: OverlayAnimation::from_transition(now, transition),
-                    entries: retention.entries,
-                    slides: retention.slides,
+                    subtree: retention.subtree,
                     slide: retention.slide,
                     ancestors: retention.ancestors,
                 });
@@ -548,6 +604,66 @@ impl Motion {
             }
         });
         self.entered.extend(finished_enters);
+    }
+
+    /// 当前是否存在任何已登记的 paint 过渡轨迹（用于布局包含块同步快路径判断）。
+    pub(super) fn has_tracks(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
+    /// 迭代当前已登记 paint 过渡轨迹的节点身份。
+    pub(super) fn track_node_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.tracks.keys().copied()
+    }
+
+    /// 预判指定元素在本帧采样后是否因进行中的变换过渡仍需维持 `has_declared_transform`
+    /// （从而保持层叠上下文与 `position: fixed` 包含块直至过渡落稳）。
+    pub(super) fn has_active_transform_transition(
+        &self,
+        id: NodeId,
+        target: ResolvedStyle,
+        target_transform: Option<&CascadeTransform>,
+        env: &SceneEnv,
+    ) -> bool {
+        let Some(track) = self.tracks.get(&id) else {
+            return false;
+        };
+        let now = self.ticker.now_millis();
+        if track.to == target && track.to_transform.as_ref() == target_transform {
+            return track.is_running(now)
+                && track.properties.contains(TransitionPropertyMask::TRANSFORM)
+                && (track.from.has_declared_transform() || track.to.has_declared_transform());
+        }
+        let Some(transition) = target.transition().filter(|transition| {
+            animations_allowed(env)
+                && transition.duration_millis() > 0
+                && transition
+                    .properties()
+                    .contains(TransitionPropertyMask::TRANSFORM)
+        }) else {
+            return false;
+        };
+        let current_has_transform = if track.is_running(now)
+            && track.properties.contains(TransitionPropertyMask::TRANSFORM)
+        {
+            track.from.has_declared_transform() || track.to.has_declared_transform()
+        } else {
+            track.to.has_declared_transform()
+        };
+        if !(current_has_transform || target.has_declared_transform()) {
+            return false;
+        }
+        if track.is_running(now) {
+            true
+        } else {
+            paint_differs_in_mask(
+                track.to,
+                target,
+                track.to_transform.as_ref(),
+                target_transform,
+                transition.properties(),
+            )
+        }
     }
 
     /// 解析一个元素本帧的绘制样式；目标变化时按新样式的过渡声明开始或跳变。
@@ -711,39 +827,47 @@ impl Motion {
         })
     }
 
-    /// 把仍在退出的 overlay 绘制记录追加到场景。
+    /// 把仍在退出的 overlay 子树以独立效果组嫁接到当前帧属性树与展示列表。
     ///
-    /// 这些条目不在元素列表里：退出阶段不可命中，也不进入辅助功能树。
+    /// 这些条目不在元素列表里：退出阶段不可命中，也不进入辅助功能树；整体挂在单一
+    /// 组级不透明度 `EffectNode` 下淡出，消除重叠子节点互相透出。
     pub(super) fn append_exits(&mut self, scene: &mut Scene) {
         let now = self.ticker.now_millis();
         self.exits.retain(|exit| exit.animation.is_running(now));
+        let mut appended = false;
         for exit in &self.exits {
+            if exit.subtree.items.is_empty() {
+                continue;
+            }
+            appended = true;
             let progress = exit.animation.progress(now);
+            let exit_opacity = (1.0 - progress).clamp(0.0, 1.0);
             let exit_matrix = if exit.slide {
                 PaintMatrix::IDENTITY
             } else {
                 PaintMatrix::overlay_exit(exit.origin, progress)
             };
-            for (index, entry) in exit.entries.iter().enumerate() {
-                let mut entry = entry.clone();
-                let opacity = entry.element.resolved.opacity();
-                entry.element.resolved = entry
-                    .element
-                    .resolved
-                    .with_opacity((opacity * (1.0 - progress)).clamp(0.0, 1.0));
-                let slide = exit
-                    .slides
-                    .get(index)
-                    .copied()
-                    .unwrap_or(Point::new(0.0, 0.0));
-                // 退出时元素滑回进入边，再叠加整根的退出矩阵；滑动根的
-                // 退出矩阵是恒等，整根只淡出。
-                let matrix = exit_matrix.then(PaintMatrix::translate(
-                    slide.x * progress,
-                    slide.y * progress,
-                ));
-                entry.transform = matrix.then(entry.transform);
-                scene.paint.push(entry);
+            graft_exit_subtree(
+                scene,
+                exit.root,
+                &exit.subtree,
+                exit_matrix,
+                exit_opacity,
+                progress,
+            );
+        }
+        if appended {
+            scene.property_trees.effects.finalize();
+            if let Some(root_span) = scene.display_list.effect_spans.first_mut() {
+                root_span.item_end = scene.display_list.items.len() as u32;
+                root_span.chunk_end = scene.display_list.chunks.len() as u32;
+            }
+            for span in &mut scene.display_list.effect_spans {
+                span.world_bounds = scene
+                    .property_trees
+                    .effects
+                    .get(span.effect_id)
+                    .subtree_world_bounds;
             }
         }
     }
@@ -769,27 +893,26 @@ impl Motion {
                     )
                 },
             );
-            let mut entries = Vec::new();
-            let mut slides = Vec::new();
-            for entry in scene
-                .paint_elements()
-                .iter()
-                .filter(|entry| is_within(scene, entry.owner_id(), *root))
-            {
-                entries.push(entry.clone());
-                slides.push(slide_offset(scene, &self.slide_offsets, entry.owner_id()));
-            }
-            let slide = slides
-                .iter()
-                .any(|offset| offset.x != 0.0 || offset.y != 0.0);
+            let subtree = extract_overlay_subtree(scene, *root, &self.slide_offsets);
+            let window_frame = subtree.items.iter().any(|item| {
+                matches!(
+                    &item.payload,
+                    DisplayPayload::Element { element, .. }
+                        if item.owner_id == Some(*root) && element.window_frame_overlay
+                )
+            });
+            let slide = window_frame
+                || subtree
+                    .slides
+                    .values()
+                    .any(|offset| offset.x != 0.0 || offset.y != 0.0);
             let ancestors = layout.logical_ancestors(*root);
             self.retention.insert(
                 *root,
                 OverlayRetention {
                     origin,
                     transition: element.resolved_style().transition(),
-                    entries,
-                    slides,
+                    subtree,
                     slide,
                     ancestors,
                 },
@@ -851,22 +974,401 @@ fn animations_allowed(env: &SceneEnv) -> bool {
     !env.reduced_motion() && !env.high_contrast()
 }
 
-/// 一条绘制记录沿祖先链累计的滑动偏移。
-///
-/// 多个 `slide-from` 祖先的组合与进入阶段的绘制变换一致：每一层都把自身
-/// 尺寸的位移加到整棵子树上。
-fn slide_offset(scene: &Scene, offsets: &HashMap<NodeId, Point>, id: NodeId) -> Point {
-    let mut x = 0.0;
-    let mut y = 0.0;
-    let mut current = Some(id);
-    while let Some(node) = current {
-        if let Some(offset) = offsets.get(&node) {
-            x += offset.x;
-            y += offset.y;
+/// 从已组装场景中提取单个打开 overlay 根的属性树切片与共享绘制条目。
+fn extract_overlay_subtree(
+    scene: &Scene,
+    root: NodeId,
+    slide_offsets: &HashMap<NodeId, Point>,
+) -> RetainedOverlaySubtree {
+    let mut subtree = RetainedOverlaySubtree::default();
+    let pt = &scene.property_trees;
+    let mut t_map: HashMap<TransformId, u32> = HashMap::from([(TransformId::ROOT, 0)]);
+    let mut c_map: HashMap<ClipId, u32> = HashMap::from([(ClipId::ROOT, 0)]);
+    let mut e_map: HashMap<EffectId, u32> = HashMap::from([(EffectId::ROOT, 0)]);
+
+    fn intern_transform(
+        old: TransformId,
+        pt: &super::PropertyTrees,
+        t_map: &mut HashMap<TransformId, u32>,
+        out: &mut Vec<RetainedTransform>,
+    ) -> u32 {
+        if let Some(&idx) = t_map.get(&old) {
+            return idx;
         }
-        current = scene.node(node).and_then(|element| element.parent());
+        let node = pt.transforms.get(old);
+        let parent = node
+            .parent
+            .map_or(0, |p| intern_transform(p, pt, t_map, out));
+        let idx = (out.len() + 1) as u32;
+        out.push(RetainedTransform {
+            parent,
+            owner: node.owner,
+            local: node.local,
+            has_declared_transform: node.has_declared_transform,
+            is_scroll_node: node.is_scroll_node,
+            is_slide_target: node.is_slide_target,
+        });
+        t_map.insert(old, idx);
+        idx
     }
-    Point::new(x, y)
+
+    fn intern_effect(
+        old: EffectId,
+        pt: &super::PropertyTrees,
+        t_map: &mut HashMap<TransformId, u32>,
+        e_map: &mut HashMap<EffectId, u32>,
+        t_out: &mut Vec<RetainedTransform>,
+        e_out: &mut Vec<RetainedEffect>,
+        e_old_clips: &mut Vec<ClipId>,
+    ) -> u32 {
+        if let Some(&idx) = e_map.get(&old) {
+            return idx;
+        }
+        let node = pt.effects.get(old);
+        let parent = node.parent.map_or(0, |p| {
+            intern_effect(p, pt, t_map, e_map, t_out, e_out, e_old_clips)
+        });
+        let transform_idx = intern_transform(node.transform_id, pt, t_map, t_out);
+        let idx = (e_out.len() + 1) as u32;
+        e_out.push(RetainedEffect {
+            parent,
+            group_key: node.group_key,
+            transform_idx,
+            local_offset: node.local_offset,
+            clip_idx: 0,
+            opacity: node.opacity,
+            clip_path: node.clip_path.clone(),
+            isolation: node.isolation,
+        });
+        e_old_clips.push(node.clip_id);
+        e_map.insert(old, idx);
+        idx
+    }
+
+    fn intern_clip(
+        old: ClipId,
+        pt: &super::PropertyTrees,
+        t_map: &mut HashMap<TransformId, u32>,
+        c_map: &mut HashMap<ClipId, u32>,
+        e_map: &HashMap<EffectId, u32>,
+        t_out: &mut Vec<RetainedTransform>,
+        c_out: &mut Vec<RetainedClip>,
+    ) -> u32 {
+        if let Some(&idx) = c_map.get(&old) {
+            return idx;
+        }
+        let node = pt.clips.get(old);
+        let parent = node
+            .parent
+            .map_or(0, |p| intern_clip(p, pt, t_map, c_map, e_map, t_out, c_out));
+        let transform_idx = intern_transform(node.transform_id, pt, t_map, t_out);
+        let owner_effect = node.owner_effect.and_then(|oe| e_map.get(&oe).copied());
+        let idx = (c_out.len() + 1) as u32;
+        c_out.push(RetainedClip {
+            parent,
+            transform_idx,
+            local_offset: node.local_offset,
+            shape: node.shape.clone(),
+            is_clip_path: node.is_clip_path,
+            owner_effect,
+        });
+        c_map.insert(old, idx);
+        idx
+    }
+
+    let mut e_old_clips = Vec::new();
+    let matching: Vec<&DisplayItem> = scene
+        .display_list
+        .items
+        .iter()
+        .filter(|item| item.owner_id.is_some_and(|id| is_within(scene, id, root)))
+        .collect();
+    if matching.is_empty() {
+        return subtree;
+    }
+
+    // 先收集全部 EffectId，以便随后 intern ClipId 时 `owner_effect` 均已在表内。
+    for item in &matching {
+        intern_effect(
+            item.effect_id,
+            pt,
+            &mut t_map,
+            &mut e_map,
+            &mut subtree.transforms,
+            &mut subtree.effects,
+            &mut e_old_clips,
+        );
+    }
+    for (idx, old_clip) in e_old_clips.iter().copied().enumerate() {
+        let clip_idx = intern_clip(
+            old_clip,
+            pt,
+            &mut t_map,
+            &mut c_map,
+            &e_map,
+            &mut subtree.transforms,
+            &mut subtree.clips,
+        );
+        subtree.effects[idx].clip_idx = clip_idx;
+    }
+    for item in matching {
+        let transform_idx =
+            intern_transform(item.transform_id, pt, &mut t_map, &mut subtree.transforms);
+        let clip_idx = intern_clip(
+            item.clip_id,
+            pt,
+            &mut t_map,
+            &mut c_map,
+            &e_map,
+            &mut subtree.transforms,
+            &mut subtree.clips,
+        );
+        let effect_idx = e_map[&item.effect_id];
+        subtree.items.push(RetainedItem {
+            key: item.key,
+            owner_id: item.owner_id,
+            transform_idx,
+            clip_idx,
+            effect_idx,
+            local_offset: item.local_offset,
+            has_filter_op: item.has_filter_op,
+            payload: item.payload.clone(),
+        });
+    }
+    for (&node_id, &offset) in slide_offsets {
+        if is_within(scene, node_id, root) && (offset.x != 0.0 || offset.y != 0.0) {
+            subtree.slides.insert(node_id, offset);
+        }
+    }
+    subtree
+}
+
+/// 将保留的退出 overlay 子树嫁接到当前帧 `PropertyTrees` 与 `DisplayList`。
+fn graft_exit_subtree(
+    scene: &mut Scene,
+    root: NodeId,
+    subtree: &RetainedOverlaySubtree,
+    exit_matrix: PaintMatrix,
+    exit_opacity: f32,
+    progress: f32,
+) {
+    let pt = &mut scene.property_trees;
+    let exit_tid = if exit_matrix.is_identity() {
+        TransformId::ROOT
+    } else {
+        pt.transforms.push(
+            TransformId::ROOT,
+            Some(root),
+            exit_matrix,
+            exit_matrix,
+            false,
+            false,
+            false,
+        )
+    };
+    let exit_eid = pt.effects.push(
+        EffectId::ROOT,
+        EffectGroupKey::ExitOverlay(root),
+        exit_tid,
+        Point::ZERO,
+        ClipId::ROOT,
+        exit_opacity,
+        None,
+        false,
+    );
+
+    let mut t_remap = Vec::with_capacity(subtree.transforms.len() + 1);
+    t_remap.push(exit_tid);
+    for t in &subtree.transforms {
+        let parent = t_remap[t.parent as usize];
+        // 仅对带 `slide-from` 标记的真实元素主变换节点叠加滑出平移，避免伪元素二次平移。
+        let local = if t.is_slide_target
+            && let Some(owner) = t.owner
+            && let Some(&offset) = subtree.slides.get(&owner)
+        {
+            PaintMatrix::translate(offset.x * progress, offset.y * progress).then(t.local)
+        } else {
+            t.local
+        };
+        let id = pt.transforms.push(
+            parent,
+            t.owner,
+            local,
+            local,
+            t.has_declared_transform,
+            t.is_scroll_node,
+            t.is_slide_target,
+        );
+        t_remap.push(id);
+    }
+
+    // `EffectNode` 先用占位 `ClipId::ROOT` 推入，待 `ClipNode` 映射完成后回填精确 `clip_id`，
+    // 同时保证 `ClipNode.owner_effect` 在推入时已能指向最终 `EffectId`。
+    let mut e_remap = Vec::with_capacity(subtree.effects.len() + 1);
+    e_remap.push(exit_eid);
+    for e in &subtree.effects {
+        let parent = e_remap[e.parent as usize];
+        let tid = t_remap[e.transform_idx as usize];
+        let id = pt.effects.push(
+            parent,
+            e.group_key,
+            tid,
+            e.local_offset,
+            ClipId::ROOT,
+            e.opacity,
+            e.clip_path.clone(),
+            e.isolation,
+        );
+        e_remap.push(id);
+    }
+
+    let mut c_remap = Vec::with_capacity(subtree.clips.len() + 1);
+    c_remap.push(ClipId::ROOT);
+    for c in &subtree.clips {
+        let parent = c_remap[c.parent as usize];
+        let tid = t_remap[c.transform_idx as usize];
+        let owner_effect = c.owner_effect.map(|oe| e_remap[oe as usize]);
+        let id = pt.clips.push(
+            &pt.transforms,
+            parent,
+            tid,
+            c.local_offset,
+            c.shape.clone(),
+            c.is_clip_path,
+            owner_effect,
+        );
+        c_remap.push(id);
+    }
+    for (idx, e) in subtree.effects.iter().enumerate() {
+        let mapped_eid = e_remap[idx + 1];
+        pt.effects.get_mut(mapped_eid).clip_id = c_remap[e.clip_idx as usize];
+    }
+
+    let dl = &mut scene.display_list;
+    let exit_span_idx = dl.effect_spans.len() as u32;
+    let start_item = dl.items.len() as u32;
+    let start_chunk = dl.chunks.len() as u32;
+    dl.effect_spans.push(EffectSpan {
+        effect_id: exit_eid,
+        parent_span: (!dl.effect_spans.is_empty()).then_some(0),
+        item_start: start_item,
+        item_end: start_item,
+        chunk_start: start_chunk,
+        chunk_end: start_chunk,
+        world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+    });
+    let mut active_spans: Vec<(EffectId, u32)> = vec![(exit_eid, exit_span_idx)];
+    let mut force_new_chunk = true;
+    let mut chain_buf = Vec::new();
+
+    for item in &subtree.items {
+        let mapped_tid = t_remap[item.transform_idx as usize];
+        let mapped_cid = c_remap[item.clip_idx as usize];
+        let mapped_eid = e_remap[item.effect_idx as usize];
+
+        // 维护严格嵌套的 `EffectSpan` 栈。
+        chain_buf.clear();
+        let mut cursor = mapped_eid;
+        while cursor != exit_eid {
+            chain_buf.push(cursor);
+            match pt.effects.get(cursor).parent {
+                Some(p) => cursor = p,
+                None => break,
+            }
+        }
+        chain_buf.push(exit_eid);
+        chain_buf.reverse();
+
+        let mut lcp = 0;
+        while lcp < active_spans.len()
+            && lcp < chain_buf.len()
+            && active_spans[lcp].0 == chain_buf[lcp]
+        {
+            lcp += 1;
+        }
+        while active_spans.len() > lcp {
+            let (_, closed) = active_spans.pop().expect("non-empty span stack");
+            let span = &mut dl.effect_spans[closed as usize];
+            span.item_end = dl.items.len() as u32;
+            span.chunk_end = dl.chunks.len() as u32;
+            force_new_chunk = true;
+        }
+        for &eid in &chain_buf[lcp..] {
+            let parent_span = active_spans.last().map(|&(_, s)| s);
+            let si = dl.effect_spans.len() as u32;
+            dl.effect_spans.push(EffectSpan {
+                effect_id: eid,
+                parent_span,
+                item_start: dl.items.len() as u32,
+                item_end: dl.items.len() as u32,
+                chunk_start: dl.chunks.len() as u32,
+                chunk_end: dl.chunks.len() as u32,
+                world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+            });
+            active_spans.push((eid, si));
+            force_new_chunk = true;
+        }
+
+        let local_bounds = match &item.payload {
+            DisplayPayload::Element { element, .. } => element.bounds,
+            DisplayPayload::Scrollbar(bar) => bar.track(),
+        };
+        let world_paint_bounds = compute_world_paint_bounds(
+            &pt.transforms,
+            &pt.clips,
+            mapped_tid,
+            item.local_offset,
+            mapped_cid,
+            local_bounds,
+        );
+        if item.has_filter_op {
+            pt.effects.mark_has_filter(mapped_eid);
+        }
+        pt.effects.include_bounds(mapped_eid, world_paint_bounds);
+
+        let item_idx = dl.items.len() as u32;
+        dl.items.push(DisplayItem {
+            key: item.key,
+            owner_id: item.owner_id,
+            scene_element_idx: None,
+            transform_id: mapped_tid,
+            clip_id: mapped_cid,
+            effect_id: mapped_eid,
+            local_offset: item.local_offset,
+            world_paint_bounds,
+            has_filter_op: item.has_filter_op,
+            payload: item.payload.clone(),
+        });
+
+        let cur_span_chunk_start = active_spans
+            .last()
+            .map_or(0, |&(_, s)| dl.effect_spans[s as usize].chunk_start);
+        let can_extend = !force_new_chunk
+            && (dl.chunks.len() as u32) > cur_span_chunk_start
+            && dl
+                .chunks
+                .last()
+                .is_some_and(|c| c.effect_id == mapped_eid && c.item_end == item_idx);
+        force_new_chunk = false;
+        if can_extend {
+            let chunk = dl.chunks.last_mut().expect("chunk exists");
+            chunk.item_end = item_idx + 1;
+            chunk.world_bounds = union_non_empty(chunk.world_bounds, world_paint_bounds);
+        } else {
+            dl.chunks.push(PaintChunk {
+                effect_id: mapped_eid,
+                item_start: item_idx,
+                item_end: item_idx + 1,
+                world_bounds: world_paint_bounds,
+            });
+        }
+    }
+
+    while let Some((_, closed)) = active_spans.pop() {
+        let span = &mut dl.effect_spans[closed as usize];
+        span.item_end = dl.items.len() as u32;
+        span.chunk_end = dl.chunks.len() as u32;
+    }
 }
 
 /// 元素是否属于 `root` 的绘制子树（含根本身）。

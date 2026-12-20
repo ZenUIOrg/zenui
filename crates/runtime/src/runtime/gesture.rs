@@ -927,14 +927,21 @@ impl Runtime {
             return Ok(false);
         };
         let kind = gesture_event_kind(emit.kind);
+        let local = emit
+            .hit_path
+            .level(emit.target)
+            .and_then(|level| level.scene_to_local(emit.position))
+            .unwrap_or_else(|| {
+                Point::new(
+                    emit.position.x() - emit.target_rect.x(),
+                    emit.position.y() - emit.target_rect.y(),
+                )
+            });
         let mut event = GestureEvent::new(
             emit.kind,
             emit.target,
             emit.position,
-            Point::new(
-                emit.position.x() - emit.target_rect.x(),
-                emit.position.y() - emit.target_rect.y(),
-            ),
+            local,
             emit.target_rect,
             emit.hit_path,
             emit.pointer_id,

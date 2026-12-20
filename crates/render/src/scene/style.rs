@@ -10,8 +10,8 @@ use taffy::prelude::{
 use taffy::style::LengthPercentageAuto;
 use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
-    FixedPercent, FixedPx, FontFamilyId, LegacyCoexistence, LengthPercentage, TransitionEasing,
-    TransitionPropertyMask, VisibilityVal,
+    FixedPercent, FixedPx, FontFamilyId, IsolationVal, LegacyCoexistence, LengthPercentage,
+    PointerEventsVal, TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal,
 };
 use zenui_style::theme::Theme;
 use zenui_style::token::{RadiusValue, TokenId, TokenValue};
@@ -131,6 +131,14 @@ pub struct ResolvedStyle {
     pub(super) container: Option<ContainerType>,
     /// CSS `visibility` 计算值；`Hidden` / `Collapse` 保留布局盒但跳过绘制、命中与 UIA。
     pub(super) visibility: VisibilityVal,
+    /// CSS `isolation` 计算值（`Isolate` 创建层叠上下文并在存在混合后代时建组）。
+    pub(super) isolation: IsolationVal,
+    /// CSS `pointer-events` 继承计算值（`None` 使节点不参与指针命中，后代可覆写为 `Auto`）。
+    pub(super) pointer_events: PointerEventsVal,
+    /// CSS `user-select` / `-webkit-user-select` 继承计算值。
+    pub(super) user_select: UserSelectVal,
+    /// 是否显式声明了非 `none` 的 2D 变换（即使求值为恒等矩阵，仍创建层叠上下文与 `fixed` 包含块）。
+    pub(super) has_declared_transform: bool,
     /// 元素生效的书写方向（默认继承环境方向，可由 CSS `direction` 逐元素覆盖）。
     pub(super) direction: Direction,
     pub(super) text: text::TextStyle,
@@ -177,6 +185,10 @@ impl ResolvedStyle {
             loop_easing: None,
             container: None,
             visibility: VisibilityVal::Visible,
+            isolation: IsolationVal::Auto,
+            pointer_events: PointerEventsVal::Auto,
+            user_select: UserSelectVal::Auto,
+            has_declared_transform: false,
             direction: Direction::Ltr,
             text: text::TextStyle::DEFAULT,
         }
@@ -356,9 +368,29 @@ impl ResolvedStyle {
         self.shadow
     }
 
-    /// 绘制变换；只影响绘制与 damage，不改变布局、命中或辅助功能几何。
+    /// 绘制变换；进入正交属性树并统一作用于绘制、damage、命中、caret、UIA 与焦点显露（ADR-0077）。
     pub const fn transform(self) -> PaintTransform {
         self.transform
+    }
+
+    /// 元素是否声明了非 `none` 的 2D 变换（用于层叠上下文与 `position: fixed` 包含块判定）。
+    pub const fn has_declared_transform(self) -> bool {
+        self.has_declared_transform
+    }
+
+    /// CSS `isolation` 计算值。
+    pub const fn isolation(self) -> IsolationVal {
+        self.isolation
+    }
+
+    /// CSS `pointer-events` 计算值。
+    pub const fn pointer_events(self) -> PointerEventsVal {
+        self.pointer_events
+    }
+
+    /// CSS `user-select` 计算值。
+    pub const fn user_select(self) -> UserSelectVal {
+        self.user_select
     }
 
     /// 声明并解析后的 paint 过渡；`None` 表示绘制属性变化直接跳到最终值。
@@ -406,6 +438,10 @@ impl ResolvedStyle {
         }
         if mask.contains(TransitionPropertyMask::OPACITY) {
             result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
+        }
+        if mask.contains(TransitionPropertyMask::TRANSFORM) {
+            result.has_declared_transform =
+                self.has_declared_transform || target.has_declared_transform;
         }
         if mask.contains(TransitionPropertyMask::BORDER_RADIUS) {
             let split_linear = |st: Self| -> Option<(f64, f64)> {
@@ -1396,6 +1432,9 @@ fn apply_declaration(
         }
         (Property::Transform, StyleValue::Transform(transform)) => {
             resolved.transform = transform;
+            // 旧封闭词表的 `Property::Transform` 均为非 `none` 变换（含恒等 `scale-100`），按
+            // CSS Transforms 1 始终建立层叠上下文与 `position: fixed` 包含块。
+            resolved.has_declared_transform = true;
         }
         (Property::Transition, StyleValue::Transition(transition)) => {
             let duration = theme

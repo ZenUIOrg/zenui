@@ -25,6 +25,7 @@ use crate::text::TextShaper;
 
 use super::Scene;
 use super::element::SceneElement;
+use super::motion::PaintMatrix;
 use super::retained::RetainedLayout;
 use super::stacking::SceneLayer;
 use super::style::Intrinsic;
@@ -295,13 +296,6 @@ pub(super) fn plan(
     shaper: &mut TextShaper,
 ) -> ScrollPlan {
     let requested = env.scroll_offset_map();
-    let root_layout = layout
-        .tree
-        .layout(layout.root)
-        .expect("a built layout has root geometry");
-    let root_content_height = root_layout.size.height.max(viewport.height());
-    let root_max = (root_content_height - viewport.height()).max(0.0) as i32;
-    let root_offset = env.scroll_offset().clamp(0, root_max);
     let mut origins = HashMap::new();
     assign_origins(
         layout,
@@ -311,11 +305,35 @@ pub(super) fn plan(
         &mut origins,
     );
     let mut extents = HashMap::new();
-    measure(layout, layout.root, bases, &origins, &mut extents);
+    measure(
+        layout,
+        layout.root,
+        Some(layout.root),
+        bases,
+        &origins,
+        &mut extents,
+    );
+    let root_layout = layout
+        .tree
+        .layout(layout.root)
+        .expect("a built layout has root geometry");
+    // 窗口根高度由 Taffy 布局根高决定，使窗口化 `For` 的声明范围不随挂载行内部溢出抖动（ADR-0011）；
+    // 仅并入经非裁剪祖先传播至根的正向变换视觉底边，使页面底部的变换元素可通过显露滚动触达。
+    let transformed_bottom = extents
+        .get(&layout.root)
+        .map_or(f32::NEG_INFINITY, |ext| ext.transformed_bottom);
+    let root_content_height = root_layout
+        .size
+        .height
+        .max(transformed_bottom)
+        .max(viewport.height());
+    let root_max = (root_content_height - viewport.height()).max(0.0) as i32;
+    let root_offset = env.scroll_offset().clamp(0, root_max);
     let mut containers = HashMap::new();
     collect_containers(
         layout,
         layout.root,
+        Some(layout.root),
         bases,
         &origins,
         &extents,
@@ -344,12 +362,13 @@ pub(super) fn plan_subtree(
     containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
 ) {
     let requested = env.scroll_offset_map();
+    let icb_root = (!layout.tree.establishes_fixed_cb(root)).then_some(root);
     let mut origins = HashMap::new();
     assign_origins(layout, root, Point::ZERO, bases, &mut origins);
     let mut extents = HashMap::new();
-    measure(layout, root, bases, &origins, &mut extents);
+    measure(layout, root, icb_root, bases, &origins, &mut extents);
     collect_containers(
-        layout, root, bases, &origins, &extents, &requested, shaper, containers,
+        layout, root, icb_root, bases, &origins, &extents, &requested, shaper, containers,
     );
 }
 
@@ -407,20 +426,84 @@ fn assign_origins(
     }
 }
 
-/// 一个节点向外传播的内容范围（绝对布局坐标）。
+/// 一个节点向外传播的内容范围（绝对布局坐标，含已声明 2D 变换后的正向视觉溢出包围盒）。
 #[derive(Clone, Copy, Debug)]
 struct Extent {
+    left: f32,
+    top: f32,
     right: f32,
     bottom: f32,
+    /// 子树内经声明 2D 变换产生且未被裁剪吸收的最大底边（无变换时为 `-inf`）。
+    transformed_bottom: f32,
+}
+
+impl Extent {
+    fn from_rect(r: Rect) -> Self {
+        Self {
+            left: r.x,
+            top: r.y,
+            right: r.right(),
+            bottom: r.bottom(),
+            transformed_bottom: f32::NEG_INFINITY,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+            transformed_bottom: self.transformed_bottom.max(other.transformed_bottom),
+        }
+    }
+}
+
+/// 解析节点的目标声明局部变换矩阵（不含动画时钟，供滚动范围确定性测量）。
+fn declared_local_transform(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    node_layout: &TaffyLayout,
+) -> Option<super::motion::PaintMatrix> {
+    let meta = layout.meta.get(&node)?;
+    let resolved = meta.resolved?;
+    if !resolved.has_declared_transform() {
+        return None;
+    }
+    let local_rect = Rect::new(0.0, 0.0, node_layout.size.width, node_layout.size.height);
+    let visuals = meta.paint_visuals.as_deref();
+    let ref_box = super::paint_visuals::transform_reference_box(local_rect, node_layout, visuals);
+    let origin = super::paint_visuals::compute_transform_origin(ref_box, visuals);
+    let mat = super::motion::SampledTransform::from_pair(
+        resolved.transform(),
+        meta.cascade_transform.clone(),
+    )
+    .to_matrix(ref_box, origin);
+    (!mat.is_identity()).then_some(mat)
+}
+
+/// 节点是否为以视口根 `icb_root` 为包含块的 `position: fixed` 元素（不撑开任何容器滚动范围）。
+///
+/// 当独立子树根自身因声明变换建立了 `fixed` 包含块时，`icb_root` 为 `None`，托管在该根上的
+/// `position: fixed` 子项归属该容器并正常参与其内容溢出统计。
+fn is_viewport_fixed(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    icb_root: Option<TaffyNodeId>,
+    bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+) -> bool {
+    is_position_fixed(layout, node) && bases.get(&node).is_none_or(|&base| icb_root == Some(base))
 }
 
 /// 自底向上测量每个节点可传播的内容范围。
 ///
 /// 裁剪容器只把自己的边框盒传播给父级，内部溢出由它自己的滚动范围吸收；
-/// 绝对定位节点随包含块一起计入包含块的内容范围。
+/// 带声明 CSS 变换的节点将其本地边界盒与非裁剪后代一并映射到目标视觉空间，
+/// 使正向视觉溢出撑开祖先滚动容器（负向溢出由容器 `max(0)` 自然忽略，绝不产生负滚动）。
 fn measure(
     layout: &RetainedLayout,
     node: TaffyNodeId,
+    icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
     origins: &HashMap<TaffyNodeId, Point>,
     extents: &mut HashMap<TaffyNodeId, Extent>,
@@ -428,19 +511,26 @@ fn measure(
     let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
     if layout.is_node_display_none(node) {
         return Extent {
+            left: origin.x,
+            top: origin.y,
             right: origin.x,
             bottom: origin.y,
+            transformed_bottom: f32::NEG_INFINITY,
         };
     }
     let node_layout = layout
         .tree
         .layout(node)
         .expect("a measured node has layout");
-    let own_right = origin.x + node_layout.size.width;
-    let own_bottom = origin.y + node_layout.size.height;
+    let own_box = Rect::new(
+        origin.x,
+        origin.y,
+        node_layout.size.width,
+        node_layout.size.height,
+    );
+    let own_extent = Extent::from_rect(own_box);
     let overflow = resolved_overflow(layout, node);
-    let mut combined_right = own_right;
-    let mut combined_bottom = own_bottom;
+    let mut combined = own_extent;
     let children: Vec<TaffyNodeId> = layout
         .tree
         .children(node)
@@ -450,31 +540,83 @@ fn measure(
         if layout.is_node_display_none(child) {
             continue;
         }
-        let child_extent = measure(layout, child, bases, origins, extents);
-        // 绝对定位子节点归属它的包含块；`position: fixed` 永远相对视口定位，不撑开任何容器滚动范围。
-        if bases.get(&child).is_some_and(|base| *base != node) || is_position_fixed(layout, child) {
+        let child_extent = measure(layout, child, icb_root, bases, origins, extents);
+        // 脱离当前容器包含块的定位子项与视口固定定位元素不撑开本容器范围；
+        // 以变换容器自身为包含块的 `position: fixed` 子项归属该容器并参与溢出统计。
+        if bases.get(&child).is_some_and(|base| *base != node)
+            || is_viewport_fixed(layout, child, icb_root, bases)
+        {
             continue;
         }
-        combined_right = combined_right.max(child_extent.right);
-        combined_bottom = combined_bottom.max(child_extent.bottom);
+        combined = combined.union(child_extent);
     }
-    let extent = Extent {
-        right: if overflow.0.clips() {
-            own_right
+    // 同时纳入以本节点为包含块的托管绝对定位或变换内 `position: fixed` 后代（排除视口固定节点），
+    // 使非裁剪变换包裹层内正向溢出的托管后代能继续撑开外层滚动容器。
+    if let Ok(hoisted) = layout.tree.hoisted_children(node) {
+        for &child in hoisted {
+            if layout.is_node_display_none(child)
+                || is_viewport_fixed(layout, child, icb_root, bases)
+            {
+                continue;
+            }
+            if let Some(&child_extent) = extents.get(&child) {
+                combined = combined.union(child_extent);
+            }
+        }
+    }
+    let pre_transform = Extent {
+        left: if overflow.0.clips() {
+            own_extent.left
         } else {
-            combined_right
+            combined.left
+        },
+        right: if overflow.0.clips() {
+            own_extent.right
+        } else {
+            combined.right
+        },
+        top: if overflow.1.clips() {
+            own_extent.top
+        } else {
+            combined.top
         },
         bottom: if overflow.1.clips() {
-            own_bottom
+            own_extent.bottom
         } else {
-            combined_bottom
+            combined.bottom
         },
+        transformed_bottom: if overflow.1.clips() {
+            f32::NEG_INFINITY
+        } else {
+            combined.transformed_bottom
+        },
+    };
+    let extent = if let Some(mat) = declared_local_transform(layout, node, node_layout) {
+        let local = Rect::new(
+            pre_transform.left - origin.x,
+            pre_transform.top - origin.y,
+            (pre_transform.right - pre_transform.left).max(0.0),
+            (pre_transform.bottom - pre_transform.top).max(0.0),
+        );
+        let mapped = mat.map_rect(local);
+        let mapped_rect = Rect::new(
+            origin.x + mapped.x,
+            origin.y + mapped.y,
+            mapped.width,
+            mapped.height,
+        );
+        Extent {
+            transformed_bottom: mapped_rect.bottom(),
+            ..Extent::from_rect(mapped_rect)
+        }
+    } else {
+        pre_transform
     };
     extents.insert(node, extent);
     extent
 }
 
-/// 节点是否为 `position: fixed`（永远相对视口定位，不撑开任意滚动容器的内容范围）。
+/// 节点是否声明了 `position: fixed`（是否以视口为包含块由 `is_viewport_fixed` 结合 `bases` 与 `icb_root` 判定）。
 fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId) -> bool {
     layout
         .meta
@@ -503,6 +645,7 @@ fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, O
 fn collect_containers(
     layout: &RetainedLayout,
     node: TaffyNodeId,
+    icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
     origins: &HashMap<TaffyNodeId, Point>,
     extents: &HashMap<TaffyNodeId, Extent>,
@@ -545,13 +688,24 @@ fn collect_containers(
                 .unwrap_or_default();
             for child in children {
                 if bases.get(&child).is_some_and(|base| *base != node)
-                    || is_position_fixed(layout, child)
+                    || is_viewport_fixed(layout, child, icb_root, bases)
                 {
                     continue;
                 }
                 if let Some(extent) = extents.get(&child) {
                     child_right = child_right.max(extent.right);
                     child_bottom = child_bottom.max(extent.bottom);
+                }
+            }
+            // 同时纳入以本容器为包含块的托管绝对定位或变换内 `position: fixed` 后代。
+            if let Ok(hoisted) = layout.tree.hoisted_children(node) {
+                for &child in hoisted {
+                    if !is_viewport_fixed(layout, child, icb_root, bases)
+                        && let Some(extent) = extents.get(&child)
+                    {
+                        child_right = child_right.max(extent.right);
+                        child_bottom = child_bottom.max(extent.bottom);
+                    }
                 }
             }
             // 文本输入没有子节点：它自己整形的多行文本是滚动内容。用与
@@ -604,7 +758,7 @@ fn collect_containers(
         .unwrap_or_default();
     for child in children {
         collect_containers(
-            layout, child, bases, origins, extents, requested, shaper, containers,
+            layout, child, icb_root, bases, origins, extents, requested, shaper, containers,
         );
     }
 }
@@ -781,5 +935,174 @@ pub(super) fn emit_scroll_container(
         )
     {
         scene.scrollbars.push(bar);
+    }
+}
+
+/// 为滚动容器构造元素本地边框盒坐标系下的内联覆盖式滚动条（供 `DisplayList` 随容器变换与效果组绘制）。
+pub(super) fn local_scrollbars_for(
+    id: NodeId,
+    local_rect: Rect,
+    layout: &TaffyLayout,
+    plan: Option<&ContainerPlan>,
+    direction: Direction,
+    css_visible: bool,
+) -> Vec<Scrollbar> {
+    let (Some(plan), true) = (plan, css_visible) else {
+        return Vec::new();
+    };
+    let local_pad = Rect::new(
+        local_rect.x + layout.border.left,
+        local_rect.y + layout.border.top,
+        (local_rect.width - layout.border.left - layout.border.right).max(0.0),
+        (local_rect.height - layout.border.top - layout.border.bottom).max(0.0),
+    );
+    let mut out = Vec::new();
+    if plan.overflow_y.is_scrollable()
+        && let Some(bar) = scrollbar_for(
+            local_pad,
+            Some(id),
+            ScrollAxis::Vertical,
+            plan.offset.y(),
+            plan.max_offset.y(),
+            plan.content_height,
+            direction,
+            plan.scrollbar_width,
+            plan.overflow_y == Overflow::Scroll,
+            local_pad,
+        )
+    {
+        out.push(bar);
+    }
+    if plan.overflow_x.is_scrollable()
+        && let Some(bar) = scrollbar_for(
+            local_pad,
+            Some(id),
+            ScrollAxis::Horizontal,
+            plan.offset.x(),
+            plan.max_offset.x(),
+            plan.content_width,
+            direction,
+            plan.scrollbar_width,
+            plan.overflow_x == Overflow::Scroll,
+            local_pad,
+        )
+    {
+        out.push(bar);
+    }
+    out
+}
+
+/// 在单个元素滚动容器的本地坐标系下计算显露偏移，并返回滚动后更新的目标场景变换矩阵。
+///
+/// 先经 `container_world^-1 * target_world` 将目标本地盒直接映入容器本地坐标（避免旋转容器
+/// 产生二次 AABB 膨胀），再对照容器本地 padding box 逐轴求最小滚动增量，最后沿
+/// `container_world` 线性部分把本地滚动位移 `(-dx, -dy)` 映回场景空间继续供外层求值。
+pub(super) fn reveal_in_element_container(
+    container: &ScrollContainer,
+    container_world: PaintMatrix,
+    target_local_rect: Rect,
+    target_world: PaintMatrix,
+) -> (ScrollOffset, PaintMatrix) {
+    let Some(inv) = container_world.inverse() else {
+        return (container.offset(), target_world);
+    };
+    let rel = inv.then(target_world);
+    let local_rect = rel.map_rect(target_local_rect);
+    let border = container.border_box();
+    let pad = container.padding_box();
+    let local_pad = Rect::new(pad.x - border.x, pad.y - border.y, pad.width, pad.height);
+    let next_offset = reveal_offset_against_box(container, local_pad, local_rect);
+    if next_offset == container.offset() {
+        return (next_offset, target_world);
+    }
+    let dx = -(next_offset.x() - container.offset().x()) as f32;
+    let dy = -(next_offset.y() - container.offset().y()) as f32;
+    let [a, b, c, d, _, _] = container_world.components();
+    let scene_dx = a * dx + c * dy;
+    let scene_dy = b * dx + d * dy;
+    let shifted_world = PaintMatrix::translate(scene_dx, scene_dy).then(target_world);
+    (next_offset, shifted_world)
+}
+
+/// 对齐容器指定可视盒（元素容器为本地 padding box，窗口根为视口矩形）计算最小显露偏移。
+pub(super) fn reveal_offset_against_box(
+    container: &ScrollContainer,
+    box_rect: Rect,
+    rect: Rect,
+) -> ScrollOffset {
+    let mut offset = container.offset();
+    if container.accepts_vertical() {
+        offset = ScrollOffset::new(
+            offset.x(),
+            reveal_axis(
+                offset.y(),
+                container.max_offset().y(),
+                box_rect.y,
+                box_rect.bottom(),
+                rect.y,
+                rect.bottom(),
+            ),
+        );
+    }
+    if container.accepts_horizontal() {
+        offset = ScrollOffset::new(
+            reveal_axis(
+                offset.x(),
+                container.max_offset().x(),
+                box_rect.x,
+                box_rect.right(),
+                rect.x,
+                rect.right(),
+            ),
+            offset.y(),
+        );
+    }
+    offset
+}
+
+/// 吸收逆矩阵旋转/缩放投影在容器贴边处产生的 `f32` 舍入残差，保证重复显露幂等。
+const REVEAL_EDGE_EPS: f32 = 1e-4;
+
+/// 单轴显露：目标在起点之前时对齐顶端（顶部优先），越过终点时对齐末端，
+/// 分数几何向视口外取整，结果夹到 `[0, max]`。
+fn reveal_axis(offset: i32, max: i32, start: f32, end: f32, rect_start: f32, rect_end: f32) -> i32 {
+    let delta = if rect_start + REVEAL_EDGE_EPS < start {
+        rect_start.floor() as i32 - start.floor() as i32
+    } else if rect_end - REVEAL_EDGE_EPS > end {
+        (rect_end - end).ceil() as i32
+    } else {
+        0
+    };
+    offset.saturating_add(delta).clamp(0, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reveal_axis;
+
+    #[test]
+    fn reveal_offsets_are_minimal_axis_moves() {
+        // Above the viewport: align the (floored) top.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, -30.0), 50);
+        // Below: add the ceiling of the overflow.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 690.0, 710.0), 110);
+        // Fully visible: no movement.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 10.0, 30.0), 100);
+        // Taller than the viewport: the top edge wins.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, 850.0), 50);
+        // Clamped at both ends.
+        assert_eq!(reveal_axis(10, 1000, 0.0, 700.0, -50.0, -30.0), 0);
+        assert_eq!(reveal_axis(0, 1000, 0.0, 700.0, -50.0, -30.0), 0);
+        assert_eq!(reveal_axis(1000, 1000, 0.0, 700.0, 690.0, 710.0), 1000);
+        // Fractional geometry rounds away from the viewport edge.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -49.5, -29.5), 50);
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 699.5, 700.5), 101);
+        // The same rule applies to a horizontally scrolled container.
+        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 20.0, 100.0), 0);
+        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 200.0, 300.0), 180);
+        assert_eq!(reveal_axis(200, 400, 20.0, 120.0, 0.0, 60.0), 180);
+        // Sub-epsilon inverse-transform noise on exact edges stays idempotent.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 100.0, -1e-6, 100.00001), 100);
+        assert_eq!(reveal_axis(100, 1000, 0.0, 100.0, -0.5, 100.0), 99);
     }
 }
