@@ -450,6 +450,12 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(true)
     }
 
+    /// 查询节点是否因声明非 `none` 变换而同时成为 `position: fixed` 的包含块。
+    pub(crate) fn establishes_fixed_cb(&self, node: NodeId) -> bool {
+        self.slot_index(node)
+            .is_some_and(|idx| self.slots[idx].establishes_fixed_cb)
+    }
+
     /// 读取用于布局与绘制的子节点序列（Flex/Grid 容器含非零 `order` 时按稳定重排序，否则为 DOM 序）。
     pub(crate) fn layout_children(&self, node: NodeId) -> TaffyResult<&[NodeId]> {
         let slot = self.slot(node)?;
@@ -739,30 +745,37 @@ where
             if inputs.run_mode == RunMode::PerformLayout {
                 let establishes_fixed_cb =
                     view.tree.slots[view.slot_idx(node_id)].establishes_fixed_cb;
-                if establishes_fixed_cb && Some(node_id) != view.root_id {
+                if establishes_fixed_cb {
                     if let Some(area) = output.oof_positioning_area {
-                        if output.oof_candidates.is_empty() {
-                            view.clear_hoisted_children(node_id);
-                        } else {
+                        view.clear_hoisted_children(node_id);
+                        if !output.oof_candidates.is_empty() {
+                            // 声明了非 `none` 变换的容器（含独立测量的变换 `<overlay>` 根）按
+                            // CSS Transforms 1 同时作为 `absolute` 与 `fixed` 后代的包含块；循环
+                            // 清扫确保 `absolute` 子树中浮出的 `fixed` 后代同样落到本容器，不外泄至视口 ICB。
                             let direction = view.tree.slots[view.slot_idx(node_id)].style.direction;
-                            let candidates = output.oof_candidates.take();
-                            let result = compute_oof_layout_for_area(
-                                view,
-                                node_id,
-                                candidates.as_slice(),
-                                area,
-                                direction,
-                                ContainingBlockClaims {
-                                    absolute: true,
-                                    fixed: true,
-                                },
-                            );
-                            view.clear_hoisted_children(node_id);
-                            view.add_hoisted_children(node_id, &result.hoisted);
-                            output.oof_candidates = result.unclaimed;
-                            output.scrollable_overflow_rect = output
-                                .scrollable_overflow_rect
-                                .union(result.scrollable_overflow_rect);
+                            let mut candidates = output.oof_candidates.take();
+                            while !candidates.is_empty() {
+                                let result = compute_oof_layout_for_area(
+                                    view,
+                                    node_id,
+                                    candidates.as_slice(),
+                                    area,
+                                    direction,
+                                    ContainingBlockClaims {
+                                        absolute: true,
+                                        fixed: true,
+                                    },
+                                );
+                                view.add_hoisted_children(node_id, &result.hoisted);
+                                output.scrollable_overflow_rect = output
+                                    .scrollable_overflow_rect
+                                    .union(result.scrollable_overflow_rect);
+                                if result.hoisted.is_empty() {
+                                    output.oof_candidates = result.unclaimed;
+                                    break;
+                                }
+                                candidates = result.unclaimed;
+                            }
                         }
                     }
                 } else {

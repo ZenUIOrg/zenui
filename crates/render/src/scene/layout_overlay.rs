@@ -49,7 +49,9 @@ impl Emitter<'_> {
             let anchor = self.resolve_anchor(&spec, scene)?;
             let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
             *overlay_nodes += nodes;
-            self.viewport_icb_roots.insert(unit.node);
+            if !self.layout.tree.establishes_fixed_cb(unit.node) {
+                self.viewport_icb_roots.insert(unit.node);
+            }
             self.refresh_bases_subtree(unit.node)?;
             self.refresh_scroll_plan(unit.node, shaper);
             let location = self
@@ -144,7 +146,11 @@ impl Emitter<'_> {
             let deferred = pending.get(&unit.id).ok_or_else(|| SceneError::Layout {
                 message: String::from("a promoted overlay root was not deferred by page emission"),
             })?;
-            if let Some(root_idx) = self.emit_node(
+            let saved_clip_paths = std::mem::replace(
+                &mut self.active_clip_paths,
+                deferred.active_clip_paths.clone(),
+            );
+            let emitted = self.emit_node(
                 deferred.node,
                 deferred.origin,
                 deferred.content_origin,
@@ -167,7 +173,9 @@ impl Emitter<'_> {
                 scene,
                 collected,
                 SceneLayer::Overlay,
-            )? {
+            );
+            self.active_clip_paths = saved_clip_paths;
+            if let Some(root_idx) = emitted? {
                 collected.overlay_roots.push(root_idx);
             }
         }

@@ -308,7 +308,7 @@ pub(super) fn plan(
     measure(
         layout,
         layout.root,
-        layout.root,
+        Some(layout.root),
         bases,
         &origins,
         &mut extents,
@@ -333,7 +333,7 @@ pub(super) fn plan(
     collect_containers(
         layout,
         layout.root,
-        layout.root,
+        Some(layout.root),
         bases,
         &origins,
         &extents,
@@ -362,12 +362,13 @@ pub(super) fn plan_subtree(
     containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
 ) {
     let requested = env.scroll_offset_map();
+    let icb_root = (!layout.tree.establishes_fixed_cb(root)).then_some(root);
     let mut origins = HashMap::new();
     assign_origins(layout, root, Point::ZERO, bases, &mut origins);
     let mut extents = HashMap::new();
-    measure(layout, root, root, bases, &origins, &mut extents);
+    measure(layout, root, icb_root, bases, &origins, &mut extents);
     collect_containers(
-        layout, root, root, bases, &origins, &extents, &requested, shaper, containers,
+        layout, root, icb_root, bases, &origins, &extents, &requested, shaper, containers,
     );
 }
 
@@ -482,13 +483,16 @@ fn declared_local_transform(
 }
 
 /// 节点是否为以视口根 `icb_root` 为包含块的 `position: fixed` 元素（不撑开任何容器滚动范围）。
+///
+/// 当独立子树根自身因声明变换建立了 `fixed` 包含块时，`icb_root` 为 `None`，托管在该根上的
+/// `position: fixed` 子项归属该容器并正常参与其内容溢出统计。
 fn is_viewport_fixed(
     layout: &RetainedLayout,
     node: TaffyNodeId,
-    icb_root: TaffyNodeId,
+    icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
 ) -> bool {
-    is_position_fixed(layout, node) && bases.get(&node).is_none_or(|&base| base == icb_root)
+    is_position_fixed(layout, node) && bases.get(&node).is_none_or(|&base| icb_root == Some(base))
 }
 
 /// 自底向上测量每个节点可传播的内容范围。
@@ -499,7 +503,7 @@ fn is_viewport_fixed(
 fn measure(
     layout: &RetainedLayout,
     node: TaffyNodeId,
-    icb_root: TaffyNodeId,
+    icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
     origins: &HashMap<TaffyNodeId, Point>,
     extents: &mut HashMap<TaffyNodeId, Extent>,
@@ -612,7 +616,7 @@ fn measure(
     extent
 }
 
-/// 节点是否为 `position: fixed`（永远相对视口定位，不撑开任意滚动容器的内容范围）。
+/// 节点是否声明了 `position: fixed`（是否以视口为包含块由 `is_viewport_fixed` 结合 `bases` 与 `icb_root` 判定）。
 fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId) -> bool {
     layout
         .meta
@@ -641,7 +645,7 @@ fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, O
 fn collect_containers(
     layout: &RetainedLayout,
     node: TaffyNodeId,
-    icb_root: TaffyNodeId,
+    icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
     origins: &HashMap<TaffyNodeId, Point>,
     extents: &HashMap<TaffyNodeId, Extent>,
@@ -1056,12 +1060,15 @@ pub(super) fn reveal_offset_against_box(
     offset
 }
 
+/// 吸收逆矩阵旋转/缩放投影在容器贴边处产生的 `f32` 舍入残差，保证重复显露幂等。
+const REVEAL_EDGE_EPS: f32 = 1e-4;
+
 /// 单轴显露：目标在起点之前时对齐顶端（顶部优先），越过终点时对齐末端，
 /// 分数几何向视口外取整，结果夹到 `[0, max]`。
 fn reveal_axis(offset: i32, max: i32, start: f32, end: f32, rect_start: f32, rect_end: f32) -> i32 {
-    let delta = if rect_start < start {
+    let delta = if rect_start + REVEAL_EDGE_EPS < start {
         rect_start.floor() as i32 - start.floor() as i32
-    } else if rect_end > end {
+    } else if rect_end - REVEAL_EDGE_EPS > end {
         (rect_end - end).ceil() as i32
     } else {
         0
@@ -1094,5 +1101,8 @@ mod tests {
         assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 20.0, 100.0), 0);
         assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 200.0, 300.0), 180);
         assert_eq!(reveal_axis(200, 400, 20.0, 120.0, 0.0, 60.0), 180);
+        // Sub-epsilon inverse-transform noise on exact edges stays idempotent.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 100.0, -1e-6, 100.00001), 100);
+        assert_eq!(reveal_axis(100, 1000, 0.0, 100.0, -0.5, 100.0), 99);
     }
 }

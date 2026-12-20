@@ -994,7 +994,7 @@ fn s04_caret_visual_bounds_respects_self_overflow_clip() {
     let mut rt = Runtime::new();
     rt.mount(|| {
         view! {
-            <view style="width: 300px; height: 100px; padding: 16px">
+            <view style="width: 600px; height: 100px; padding-left: 200px; padding-top: 16px">
                 <text-input
                     aria:label="ScrollInput"
                     value="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -1019,7 +1019,7 @@ fn s04_caret_visual_bounds_respects_self_overflow_clip() {
     let scene_unscrolled = Scene::build_cached_with_delta(
         &snap,
         None,
-        vp(300.0, 100.0),
+        vp(600.0, 100.0),
         &SceneEnv::default(),
         &InteractionPaths::default(),
         &mut cache,
@@ -1041,12 +1041,19 @@ fn s04_caret_visual_bounds_respects_self_overflow_clip() {
     let scene_scrolled = Scene::build_cached_with_delta(
         &snap,
         None,
-        vp(300.0, 100.0),
+        vp(600.0, 100.0),
         &env_scrolled,
         &InteractionPaths::default(),
         &mut cache,
     )
     .expect("scrolled");
+    let raw_caret = scene_scrolled
+        .caret(input_id)
+        .expect("raw caret geometry still exists while focused");
+    assert!(
+        raw_caret.x > 0.0 && raw_caret.right() < 200.0,
+        "scrolled caret must remain strictly inside viewport [0, 600] yet left of input box at x=200 so viewport clip alone cannot hide it: {raw_caret:?}"
+    );
     assert!(
         scene_scrolled.caret_visual_bounds(input_id).is_none(),
         "caret scrolled left outside input's own overflow box must return None"
@@ -1220,8 +1227,10 @@ fn s04_exiting_slide_overlay_does_not_double_slide_transformed_pseudo() {
     paint_cache.prepare(&s1);
     paint_cache.commit();
 
-    // 同快照推进时钟（增量刷新，`full_rebuilds == 0`），直接检验退出动画中 `::before` 的精确增量 damage 范围。
-    cache.advance(std::time::Duration::from_millis(30));
+    // 同快照推进时钟 50ms（100ms 过渡中点，EASE(0.5) ≈ 0.802；增量刷新 `full_rebuilds == 0`），
+    // 单次向右滑出时面板与 `::before` 右边缘约达 x=281（进入 260..300，远低于 310）；
+    // 若 `::before` 被二次叠加滑出则会到达 x≈361，必然撞入 x=310..390。
+    cache.advance(std::time::Duration::from_millis(50));
     let s2 = Scene::build_cached_with_delta(
         &snap_closed,
         None,
@@ -1231,25 +1240,29 @@ fn s04_exiting_slide_overlay_does_not_double_slide_transformed_pseudo() {
         &mut cache,
     )
     .expect("s2");
+    assert_eq!(
+        s2.layout_stats().full_rebuilds(),
+        0,
+        "mid-exit tick on same snapshot must stay on incremental layout path"
+    );
     assert!(!s2.exiting_overlay_roots().is_empty());
     let stats = paint_cache.prepare(&s2);
     assert!(
         !stats.damage().is_full(),
         "mid-exit incremental tick must not fall back to full damage"
     );
-    // 单次向右滑出 100px 时面板右边缘与 `::before` 最多到达 x=300；若伪元素被二次叠加则会越过 x=320。
     assert!(
         stats
             .damage()
-            .intersects(Rect::new(210.0, 20.0, 90.0, 40.0)),
-        "exiting slide-from panel must slide rightward into x=210..300: {:?}",
+            .intersects(Rect::new(260.0, 20.0, 40.0, 20.0)),
+        "exiting slide-from panel must slide rightward into x=260..300 at t=50ms: {:?}",
         stats.damage()
     );
     assert!(
         !stats
             .damage()
-            .intersects(Rect::new(320.0, 20.0, 80.0, 40.0)),
-        "transformed ::before must not receive double slide-from translation past x=320: {:?}",
+            .intersects(Rect::new(310.0, 20.0, 80.0, 40.0)),
+        "transformed ::before must not receive double slide-from translation past x=310: {:?}",
         stats.damage()
     );
 }
@@ -1483,5 +1496,190 @@ fn s04_transform_transition_to_none_retains_stacking_and_fixed_cb_until_settled(
         paint_order(&s_done, &[host_id, neg_id]),
         vec![neg_id, host_id],
         "negative-z child escapes host once transform settles to none"
+    );
+}
+
+#[test]
+fn s04_transformed_overlay_establishes_fixed_cb_and_scroll_extent() {
+    #[component]
+    fn TransformedOverlayFixedApp() -> MountResult<MountPlan> {
+        let anchor_tx = element_ref();
+        let anchor_plain = element_ref();
+        view! {
+            <view style="width: 600px; height: 400px; position: relative">
+                <button
+                    ref={anchor_tx}
+                    aria:label="AnchorTx"
+                    style="position: absolute; left: 40px; top: 20px; width: 80px; height: 24px"
+                >"Tx"</button>
+                <button
+                    ref={anchor_plain}
+                    aria:label="AnchorPlain"
+                    style="position: absolute; left: 320px; top: 20px; width: 80px; height: 24px"
+                >"Plain"</button>
+                <overlay
+                    open={true}
+                    anchor={anchor_tx}
+                    anchor-facts="none"
+                    side="bottom"
+                    align="start"
+                    collision="none"
+                    aria:label="TxOverlay"
+                    style="width: 200px; height: 150px; transform: translateX(30px); overflow-y: auto"
+                >
+                    <view
+                        aria:label="TxFixedCorner"
+                        style="position: fixed; right: 10px; bottom: 10px; width: 40px; height: 20px; background-color: #ff0000"
+                    />
+                    <view
+                        aria:label="TxFixedOverflow"
+                        style="position: fixed; left: 0px; top: 200px; width: 40px; height: 50px; background-color: #00ff00"
+                    />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 100px; height: 60px">
+                        <view
+                            aria:label="TxFixedInsideAbs"
+                            style="position: fixed; right: 5px; bottom: 5px; width: 20px; height: 10px; background-color: #0000ff"
+                        />
+                    </view>
+                </overlay>
+                <overlay
+                    open={true}
+                    anchor={anchor_plain}
+                    anchor-facts="none"
+                    side="bottom"
+                    align="start"
+                    collision="none"
+                    aria:label="PlainOverlay"
+                    style="width: 200px; height: 150px; overflow-y: auto"
+                >
+                    <view
+                        aria:label="PlainFixed"
+                        style="position: fixed; left: 10px; top: 260px; width: 40px; height: 50px; background-color: #ffff00"
+                    />
+                </overlay>
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <TransformedOverlayFixedApp /> })
+        .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let tx_ov_id = snap.find_label("TxOverlay").unwrap().id();
+    let tx_corner_id = snap.find_label("TxFixedCorner").unwrap().id();
+    let tx_nested_id = snap.find_label("TxFixedInsideAbs").unwrap().id();
+    let plain_ov_id = snap.find_label("PlainOverlay").unwrap().id();
+    let plain_fixed_id = snap.find_label("PlainFixed").unwrap().id();
+
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(600.0, 400.0),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    let tx_ov = scene.node(tx_ov_id).unwrap();
+    let ov_rect = tx_ov.rect();
+    assert_eq!(ov_rect.width, 200.0);
+    assert_eq!(ov_rect.height, 150.0);
+
+    let corner = scene.node(tx_corner_id).unwrap();
+    assert_eq!(
+        corner.rect(),
+        Rect::new(ov_rect.x + 150.0, ov_rect.y + 120.0, 40.0, 20.0),
+        "position: fixed inside transformed overlay must anchor to overlay box, not viewport"
+    );
+    assert_eq!(
+        corner.visual_bounds(),
+        Rect::new(ov_rect.x + 180.0, ov_rect.y + 120.0, 40.0, 20.0),
+        "position: fixed inside transformed overlay must inherit overlay transform"
+    );
+
+    let nested = scene.node(tx_nested_id).unwrap();
+    assert_eq!(
+        nested.rect(),
+        Rect::new(ov_rect.x + 175.0, ov_rect.y + 135.0, 20.0, 10.0),
+        "position: fixed inside position: absolute inside transformed overlay must not leak to viewport ICB"
+    );
+
+    let tx_scroll = scene
+        .scroll_container(Some(tx_ov_id))
+        .expect("transformed overlay scroll container");
+    assert!(
+        tx_scroll.content_height() >= 250.0 && tx_scroll.max_offset().y() >= 100,
+        "transformed overlay scroll extent must include its fixed-CB children: content_h={}, max_y={}",
+        tx_scroll.content_height(),
+        tx_scroll.max_offset().y()
+    );
+
+    let plain_fixed = scene.node(plain_fixed_id).unwrap();
+    assert_eq!(
+        plain_fixed.rect(),
+        Rect::new(10.0, 260.0, 40.0, 50.0),
+        "untransformed overlay must still let position: fixed anchor to viewport ICB"
+    );
+    let plain_scroll = scene
+        .scroll_container(Some(plain_ov_id))
+        .expect("untransformed overlay scroll container");
+    assert_eq!(
+        plain_scroll.max_offset().y(),
+        0,
+        "viewport-fixed child must not expand untransformed overlay scroll extent"
+    );
+}
+
+#[test]
+fn s04_promoted_overlay_preserves_ancestor_clip_path_for_abs_descendant() {
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="position: relative; width: 240px; height: 160px">
+                <view style="width: 240px; height: 160px; clip-path: inset(0px 140px 0px 0px)">
+                    <view aria:label="PromotedRoot" style="width: 240px; height: 160px">
+                        <view
+                            aria:label="ClippedAbs"
+                            style="position: absolute; left: 120px; top: 20px; width: 60px; height: 60px; background-color: #ff0000"
+                        />
+                        <view
+                            aria:label="VisibleAbs"
+                            style="position: absolute; left: 20px; top: 20px; width: 60px; height: 60px; background-color: #00ff00"
+                        />
+                    </view>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let promoted_id = snap.find_label("PromotedRoot").unwrap().id();
+    let clipped_id = snap.find_label("ClippedAbs").unwrap().id();
+    let visible_id = snap.find_label("VisibleAbs").unwrap().id();
+
+    let env = SceneEnv::default().with_overlay_roots([promoted_id]);
+    let mut cache = tuffy_cache();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp(240.0, 160.0),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    assert_eq!(
+        scene.hit_test(Point::new(40.0, 40.0)),
+        Some(visible_id),
+        "in-bounds absolute descendant inside promoted overlay must hit"
+    );
+    assert_ne!(
+        scene.hit_test(Point::new(140.0, 40.0)),
+        Some(clipped_id),
+        "intermediate DOM ancestor clip-path must still clip absolute descendant inside promoted overlay"
     );
 }

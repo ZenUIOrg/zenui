@@ -108,7 +108,7 @@ pub(super) struct Emitter<'a> {
     /// 已发射包含块的属性树帧，供脱离流后代解析变换与裁剪链。
     cb_frames: HashMap<TaffyNodeId, CbFrame>,
     /// 当前 DOM 祖先栈上激活的 `clip-path`（用于向脱离 `overflow` 链的定位后代补挂 DOM 祖先 `clip-path`）。
-    active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
+    pub(super) active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
     /// 窗口 overlay 提升与关闭子树集合。
     stacking: Stacking,
 }
@@ -1335,6 +1335,7 @@ impl Emitter<'_> {
                 child_offset,
                 child_clip_id,
                 child_fixed_clip,
+                self.active_clip_paths.clone(),
                 clip,
             );
             return Ok(None);

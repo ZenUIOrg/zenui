@@ -219,8 +219,8 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `font-normal/medium/semibold/bold` | `font.weight.*` | 字重 |
 | `leading-tight/normal/relaxed/loose` | `font.line-height.*` | 行高倍数 |
 | `tracking-tight/normal/wide` | `font.letter-spacing.*` | 字距；相对字号的 1/64 em 定点值 |
-| `opacity-25/50/75/100` | `opacity.*` | 元素自身绘制的不透明度；主题可覆盖百分比 |
-| `translate-x-1/2`、`translate-y-1/2`、`scale-95/100/105`、`rotate-90/180/270` | `transform.*` | 绘制变换；平移、缩放与旋转按定点 token 解析，不改变稳定几何 |
+| `opacity-25/50/75/100` | `opacity.*` | 元素及其层叠上下文子树的组级不透明度；主题可覆盖百分比 |
+| `translate-x-1/2`、`translate-y-1/2`、`scale-95/100/105`、`rotate-90/180/270` | `transform.*` | 2D 绘制变换；平移、缩放与旋转按定点 token 解析，不触发重排，并同步作用于绘制、命中与几何查询 |
 | `p-*`、`px-*`、`py-*`、`pt-*`、`pr-*`、`pb-*`、`pl-*`、`gap-*`、`gap-x-*`、`gap-y-*`、`w-*`、`h-*`、`min-w-*`、`min-h-*`、`max-w-*`、`max-h-*` | `space.*` | 内边距、间距、元素尺寸与尺寸约束；步长取全部间距 token |
 | `grid-cols-fixed-*`、`grid-rows-fixed-*`、`auto-cols-*`、`auto-rows-*` | `space.*` | 固定网格轨道宽度/高度；`auto`、`min`、`max`、`fr` 与数字模板是字面值，不是 token |
 | `inset-*`、`inset-x-*`、`inset-y-*`、`top-*`、`right-*`、`bottom-*`、`left-*` | `space.*` | inset 边距；步长取全部间距 token |
@@ -282,7 +282,7 @@ gallery 的 themes 页渲染 24 个既有颜色角色，数据表页、高对比
 
 主题测试另外固定：oklch 转换的读数（白、黑、无彩色、四个调色板读数、alpha 取整与超色域收敛）；shadcn 的 40 个颜色源值在浅色与深色主题下逐个转换成登记值；专有角色按派生规则复算；没有 shadcn 变量的角色保持原值；15 组正文角色与表面在浅色、深色与高对比度样本下达到 AA，三组低于 AA 的读数保持不变。
 
-场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，`opacity-*` 与绘制变换按主题 token 进入 `ResolvedStyle` 且不改变稳定几何；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；新角色经 inline `Color::TokenAlpha` 先按主题解析再缩放 alpha；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
+场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，`opacity-*` 与绘制变换按主题 token 进入 `ResolvedStyle` 且不触发布局重排（经属性树同步作用于绘制组、命中与几何查询）；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；新角色经 inline `Color::TokenAlpha` 先按主题解析再缩放 alpha；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
 
 gallery 的 themes 页渲染 24 个既有颜色角色并列出名称；13 个页面的离屏矩阵在 light/dark/高对比度 × 100%/150% 下解析同一套 token。组件样式表的颜色、间距、圆角、阴影与动效声明都来自 token 或 intrinsic 调色板，组件代码不包含 RGBA 字面值；`cargo test -p zenui-ui --locked` 与各组件入口测试固定变体到 token 的映射。
 

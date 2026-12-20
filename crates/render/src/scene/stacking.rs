@@ -23,6 +23,7 @@ use crate::layout::layout_error;
 use crate::paint::Scrollbar;
 
 use super::build::Kind;
+use super::clip_path::ResolvedClipPath;
 use super::element::SceneElement;
 use super::interaction::SceneEnv;
 use super::overlay::OverlaySpec;
@@ -58,6 +59,8 @@ pub(super) struct PendingOverlay {
     pub(super) clip_id: ClipId,
     /// 提升前对 `position: fixed` 后代仍生效的 `clip-path` 链。
     pub(super) clip_for_fixed: ClipId,
+    /// 提升前 DOM 祖先栈上激活的 `clip-path`（供内部定位后代准确补挂与包含块深度对齐的 DOM `clip-path`）。
+    pub(super) active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
     /// 提升前在视口坐标系下已解析的祖先滚动/布局裁剪矩形（供旧诊断字段填充）。
     pub(super) clip: Rect,
 }
@@ -162,6 +165,7 @@ impl Stacking {
         local_offset: Point,
         clip_id: ClipId,
         clip_for_fixed: ClipId,
+        active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
         clip: Rect,
     ) {
         self.pending.push(PendingOverlay {
@@ -174,6 +178,7 @@ impl Stacking {
             local_offset,
             clip_id,
             clip_for_fixed,
+            active_clip_paths,
             clip,
         });
     }
