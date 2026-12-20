@@ -13,12 +13,14 @@ use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
     SnapshotNode, SnapshotState, SnapshotValue,
 };
+use zenui_style::cascade::motion_ir::collect_active_keyframes;
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorRgba, ColorSchemePref, ComputedStyle,
     ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
-    FixedFactor, FixedPx, ForcedColorsPref, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId,
-    PseudoElementMask, PseudoStateFlags, ReducedMotionPref, RelationDeps, SheetRef,
-    SystemColorPalette, ThemeVars,
+    FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LegacyCoexistence,
+    MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoElementMask, PseudoStateFlags,
+    ReducedMotionPref, RelationDeps, Resolve, ResolveInput, SheetRef, StyleLayers,
+    SystemColorPalette, ThemeGeneration, ThemeVars,
 };
 use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
@@ -251,6 +253,149 @@ impl RetainedCascadeTree {
             .and_then(|nid| self.node_pseudo_mask.get(nid.index()))
             .copied()
             .unwrap_or(PseudoElementMask::NONE)
+    }
+
+    /// O(1) 检查该元素是否依赖 `@starting-style`、`[data-starting-style]` 或 `[data-entering]`。
+    pub(super) fn has_enter_presence(&self, key: PresentationKey) -> bool {
+        self.key_to_node
+            .get(&key)
+            .and_then(|nid| self.node_self_states.get(nid.index()))
+            .is_some_and(|st| {
+                st.contains(PseudoStateFlags::STARTING_STYLE)
+                    || st.contains(PseudoStateFlags::PRESENCE_STARTING_STYLE)
+                    || st.contains(PseudoStateFlags::PRESENCE_ENTERING)
+            })
+    }
+
+    /// O(1) 检查该元素是否依赖 `[data-ending-style]` 或 `[data-exiting]`（决定卸载期是否保留活体退出幽灵）。
+    pub(super) fn has_exit_presence(&self, key: PresentationKey) -> bool {
+        self.key_to_node
+            .get(&key)
+            .and_then(|nid| self.node_self_states.get(nid.index()))
+            .is_some_and(|st| {
+                st.contains(PseudoStateFlags::PRESENCE_ENDING_STYLE)
+                    || st.contains(PseudoStateFlags::PRESENCE_EXITING)
+            })
+    }
+
+    /// O(1) 检查该元素是否订阅 `[data-entering]` 状态属性。
+    pub(super) fn has_entering_attr_dep(&self, key: PresentationKey) -> bool {
+        self.key_to_node
+            .get(&key)
+            .and_then(|nid| self.node_self_states.get(nid.index()))
+            .is_some_and(|st| st.contains(PseudoStateFlags::PRESENCE_ENTERING))
+    }
+
+    /// 在当前元素可见的全部样式层内按 CSS Cascade 5 层序与条件收集生效的 `@keyframes` 表。
+    pub(super) fn collect_active_keyframes(
+        &self,
+        element: &SnapshotElement,
+        env: &Environment,
+    ) -> BTreeMap<String, KeyframesDef> {
+        let ancestor_utils = self.ancestor_utilities(element.key());
+        element.style_set().with_parts(|parts| {
+            let mut base = vec![super::defaults::preflight_base_sheet()];
+            for sr in parts.base() {
+                if let Ok(Some(s)) = sr.sheet().try_compiled_ref() {
+                    base.push(s);
+                }
+            }
+            let mut components = vec![super::defaults::intrinsic_components_sheet()];
+            for sr in parts.components() {
+                if let Ok(Some(s)) = sr.sheet().try_compiled_ref() {
+                    components.push(s);
+                }
+            }
+            let mut utilities = Vec::new();
+            for sr in ancestor_utils {
+                if let Ok(Some(s)) = sr.sheet().try_compiled_ref() {
+                    utilities.push(s);
+                }
+            }
+            for sr in parts.utilities() {
+                if let Ok(Some(s)) = sr.sheet().try_compiled_ref() {
+                    utilities.push(s);
+                }
+            }
+            let layers = StyleLayers {
+                base: &base,
+                components: &components,
+                utilities: &utilities,
+                inline: &[],
+            };
+            collect_active_keyframes(&layers, env)
+                .into_iter()
+                .map(|(name, def)| (name, def.clone()))
+                .collect()
+        })
+    }
+
+    /// 临时为指定节点叠加 Presence 瞬态（`STARTING_STYLE` 伪类位与合成 `data-*` 属性）求值计算样式，
+    /// 随即无损恢复 `NodeFacts` 并保持 `TreeIndex` 完整。
+    pub(super) fn resolve_with_presence_override(
+        &mut self,
+        key: PresentationKey,
+        element: &SnapshotElement,
+        parent_computed: Option<&ComputedStyle>,
+        cascade_env: &Environment,
+        starting_style: bool,
+        inject_attrs: &[(&str, &str)],
+    ) -> Option<Arc<ComputedStyle>> {
+        let &nid = self.key_to_node.get(&key)?;
+        let saved = self.tree.node(nid)?.clone();
+        let mut patched = saved.clone();
+        if starting_style {
+            patched.states = patched.states.union(PseudoStateFlags::STARTING_STYLE);
+        }
+        for &(name, val) in inject_attrs {
+            patched
+                .attrs
+                .insert(name.to_ascii_lowercase(), val.to_owned());
+        }
+        let mut ignored = BTreeSet::new();
+        Arc::make_mut(&mut self.tree).update_node_facts_in_place(
+            nid,
+            patched,
+            cascade_env,
+            &mut ignored,
+        );
+        let resolved = (|| {
+            let facts = self.facts_for(key)?;
+            let inherited = match parent_computed {
+                Some(parent) => Inherited::from_parent(parent),
+                None => Inherited::root(cascade_env),
+            };
+            let mut input = ResolveInput::new(
+                element.style_set(),
+                &facts,
+                &inherited,
+                cascade_env,
+                ThemeGeneration::new(0),
+            )
+            .with_default_sheets(
+                Some(super::defaults::preflight_base_sheet()),
+                Some(super::defaults::intrinsic_components_sheet()),
+            )
+            .with_ancestor_utilities(self.ancestor_utilities(key));
+            if let Some(parent) = parent_computed {
+                input = input.with_parent_style(parent);
+            }
+            Resolve::run_with_coexistence_and_deps(
+                input,
+                LegacyCoexistence::EMPTY,
+                element.inline_decls(),
+                None,
+            )
+            .ok()
+            .map(|out| Arc::new(out.style))
+        })();
+        Arc::make_mut(&mut self.tree).update_node_facts_in_place(
+            nid,
+            saved,
+            cascade_env,
+            &mut ignored,
+        );
+        resolved
     }
 
     /// 构造指定元素的树内 [`Facts`]（主体派生容器类型/名称由本次 `Resolve` 单源产出）。

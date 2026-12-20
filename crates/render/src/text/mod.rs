@@ -174,7 +174,7 @@ fn parley_font_families(id: FontFamilyId) -> Vec<FontFamilyName<'static>> {
 }
 
 /// Taffy 文本 leaf 的测量上下文：文本内容与整形样式。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct TextContext {
     pub(crate) text: String,
     pub(crate) style: TextStyle,

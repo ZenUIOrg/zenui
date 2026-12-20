@@ -59,10 +59,11 @@ pub use scene::{
     AnchorAlign, AnchorSide, AnchorVisibility, CaretMotion, Damage, Decoration, DecorationKind,
     HitChain, HitChainLevel, HoverConvergence, HoverConvergenceKey, HoverConvergenceOutcome,
     HoverOscillationDiagnostic, InteractionPaths, LayoutStats, MOTION_FRAME_INTERVAL,
-    PaintTransition, PhysicalAlign, PhysicalSide, PlacementArrow, PositionedGlyph,
-    PresentationApply, PresentationView, PseudoSceneElement, PseudoSlot, ResolvedPlacement,
-    ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneError, SceneKey, SceneLayer,
-    SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Shadow, TextRun, Ticker, Visual,
+    MotionCheckpoint, PaintTransition, PhysicalAlign, PhysicalSide, PlacementArrow,
+    PositionedGlyph, PresentationApply, PresentationView, PseudoSceneElement, PseudoSlot,
+    ResolvedPlacement, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneError,
+    SceneKey, SceneLayer, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Shadow, TextRun,
+    Ticker, Visual,
 };
 pub use text::ColorGlyphFormat;
 pub use wgpu;

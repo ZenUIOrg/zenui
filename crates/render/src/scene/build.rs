@@ -123,6 +123,12 @@ pub(super) struct ElementLayout {
     pub(super) pseudo_before: Option<ResolvedPseudoBox>,
     /// 已解析的 `::after` 合成盒（未生成时为 `None`）。
     pub(super) pseudo_after: Option<ResolvedPseudoBox>,
+    /// 显式声明的标准物理属性掩码（供 S06 父级继承动画传播保护）。
+    pub(super) written_explicit: WrittenProperties,
+    /// `image` 固有宽高比（供 S06 预布局动效重投影复用）。
+    pub(super) intrinsic_aspect_ratio: Option<f32>,
+    /// 逻辑化物理对齐前的原始 `TextAlign`（供 S06 预布局动效重投影复用）。
+    pub(super) owner_logical_align: zenui_style::TextAlign,
 }
 
 /// 解析一个元素。
@@ -268,6 +274,7 @@ pub(super) fn element_layout(
     let (
         cascade_computed,
         cascade_written,
+        written_explicit,
         cascade_reverted,
         cascade_transform,
         mut paint_visuals,
@@ -276,6 +283,7 @@ pub(super) fn element_layout(
         Some(res) => (
             Some((res.primary, res.descendant, res.read_parent_non_inherited)),
             res.written,
+            res.written_explicit,
             res.reverted_utilities_or_above,
             res.cascade_transform,
             res.paint_visuals,
@@ -292,6 +300,7 @@ pub(super) fn element_layout(
                 });
             (
                 None,
+                WrittenProperties::EMPTY,
                 WrittenProperties::EMPTY,
                 WrittenProperties::EMPTY,
                 None,
@@ -416,6 +425,9 @@ pub(super) fn element_layout(
         order,
         pseudo_before,
         pseudo_after,
+        written_explicit,
+        intrinsic_aspect_ratio,
+        owner_logical_align,
     })
 }
 
@@ -703,13 +715,24 @@ impl<'a> Builder<'a> {
             node,
             NodeMeta {
                 kind: Kind::Element(element.id()),
+                snapshot_key: Some(key),
                 intrinsic: Some(layout.intrinsic),
-                style: Some(layout.style),
+                style: Some(layout.style.clone()),
                 order: layout.order,
-                text,
+                text: text.clone(),
                 resolved: Some(layout.resolved),
-                cascade_transform: layout.cascade_transform,
-                paint_visuals: layout.paint_visuals,
+                cascade_transform: layout.cascade_transform.clone(),
+                paint_visuals: layout.paint_visuals.clone(),
+                target_computed: None,
+                target_style: Some(layout.style),
+                target_order: layout.order,
+                target_text: text,
+                target_resolved: Some(layout.resolved),
+                target_cascade_transform: layout.cascade_transform,
+                target_paint_visuals: layout.paint_visuals,
+                written_explicit: layout.written_explicit,
+                intrinsic_aspect_ratio: layout.intrinsic_aspect_ratio,
+                owner_logical_align: layout.owner_logical_align,
                 logical_parent: parent_key,
                 child_index,
                 icon: layout.icon,
@@ -817,26 +840,12 @@ impl<'a> Builder<'a> {
         self.nodes.insert(key, node);
         self.meta.insert(
             node,
-            NodeMeta {
-                kind: Kind::Text,
-                intrinsic: None,
-                style: None,
-                order: 0,
-                text: Some(context),
-                resolved: None,
-                cascade_transform: None,
-                paint_visuals: None,
-                logical_parent: parent_key,
+            NodeMeta::text_leaf(
+                context,
+                parent_key,
                 child_index,
-                icon: None,
-                image: None,
-                cursor: None,
-                cursor_control: false,
-                slide: None,
-                hit_transparent: false,
-                child_keys: Vec::new(),
-                size_context: SizeContext::viewport(self.viewport.width(), self.viewport.height()),
-            },
+                SizeContext::viewport(self.viewport.width(), self.viewport.height()),
+            ),
         );
         Ok(node)
     }

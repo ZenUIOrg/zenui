@@ -41,7 +41,7 @@ use super::property_tree::{
 use super::pseudo::{effective_input_text_style, emit_pseudo_node};
 use super::retained::RetainedLayout;
 use super::scroll::{
-    DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan, band_viewport,
+    DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan,
     emit_scroll_container, local_scrollbars_for,
 };
 use super::stacking::{
@@ -59,8 +59,7 @@ use super::text_decoration::{
 };
 use super::{
     CaretStop, Decoration, DecorationKind, DisplayList, LayoutStats, PaintElement, PaintKey, Scene,
-    SceneCache, SceneElement, SceneKey, SceneRowBand, TextRun, display_text, next_scene_id,
-    value_index,
+    SceneCache, SceneElement, SceneKey, TextRun, display_text, next_scene_id, value_index,
 };
 
 /// 一个文本输入的已整形显示状态，供 run 与装饰共用。
@@ -79,12 +78,12 @@ struct EditView<'a> {
 
 /// 包含块发射时记录的属性树帧，供托管绝对定位与变换内 `position: fixed` 后代查回。
 #[derive(Clone, Copy)]
-struct CbFrame {
-    tid: TransformId,
-    offset: Point,
-    clip_id: ClipId,
-    cp_depth: usize,
-    legacy_clip: Rect,
+pub(super) struct CbFrame {
+    pub(super) tid: TransformId,
+    pub(super) offset: Point,
+    pub(super) clip_id: ClipId,
+    pub(super) cp_depth: usize,
+    pub(super) legacy_clip: Rect,
 }
 
 pub(super) struct Emitter<'a> {
@@ -104,13 +103,13 @@ pub(super) struct Emitter<'a> {
     /// 以视口为 `position: fixed` 初始包含块的布局根集合（页面合成根与每个独立测量的 intrinsic overlay 根）。
     pub(super) viewport_icb_roots: std::collections::HashSet<TaffyNodeId>,
     /// 已发射节点的边框盒原点（场景坐标与内容坐标），按 Taffy 节点索引。
-    origins: HashMap<TaffyNodeId, (Point, Point)>,
+    pub(super) origins: HashMap<TaffyNodeId, (Point, Point)>,
     /// 已发射包含块的属性树帧，供脱离流后代解析变换与裁剪链。
-    cb_frames: HashMap<TaffyNodeId, CbFrame>,
+    pub(super) cb_frames: HashMap<TaffyNodeId, CbFrame>,
     /// 当前 DOM 祖先栈上激活的 `clip-path`（用于向脱离 `overflow` 链的定位后代补挂 DOM 祖先 `clip-path`）。
     pub(super) active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
     /// 窗口 overlay 提升与关闭子树集合。
-    stacking: Stacking,
+    pub(super) stacking: Stacking,
 }
 
 impl SceneCache {
@@ -146,9 +145,18 @@ impl SceneCache {
             &self.motion,
             &mut self.shaper,
         )?;
+        let pre_summary = super::motion_pass::apply_pre_layout_motion(
+            &mut layout,
+            &mut self.motion,
+            snapshot,
+            viewport,
+            env,
+            &mut self.shaper,
+        )?;
         let result = emit(
             &mut layout,
             &mut self.motion,
+            pre_summary,
             snapshot,
             viewport,
             env,
@@ -166,6 +174,7 @@ impl SceneCache {
 fn emit(
     layout: &mut RetainedLayout,
     motion: &mut Motion,
+    pre_summary: super::motion_pass::PreLayoutMotionSummary,
     snapshot: &PresentationSnapshot,
     viewport: Viewport,
     env: &SceneEnv,
@@ -342,50 +351,30 @@ fn emit(
         &mut scene.visible,
     );
     scene.live_display_item_count = scene.display_list.items.len();
-    // 关闭的 overlay 子树没有发射；保留它们的身份，供锚点事实区分隐藏与
-    // 不存在。它们不进入元素、命中或辅助功能树。
     scene.hidden_overlay_nodes = emitter.stacking.take_hidden();
     scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
-    // 退出记录来自本帧仍打开的 overlay 子树；先保留再以独立效果组嫁接退出条目。
+    motion
+        .presence
+        .retain_live_records(&scene, layout, snapshot);
     motion.retain(&scene, layout);
+    let now_ms = motion.ticker().now_millis() as f64;
+    let (presence_exiting, presence_deadline_ms) = motion.presence.render_and_graft_ghosts(
+        &mut scene,
+        &mut motion.engine,
+        now_ms,
+        env,
+        viewport,
+        shaper,
+        palette,
+    )?;
     motion.append_exits(&mut scene);
-    motion.finish(&mut scene);
-    if !snapshot.row_bands().is_empty() {
-        // 行带视口从顶端 spacer 的实际布局祖先链解析：绝对定位节点按包含块
-        // 发射，祖先链与结构树可能不同，布局链才是裁剪与平移的真实来源。
-        let mut element_index = HashMap::new();
-        for (index, element) in scene.elements.iter().enumerate() {
-            element_index.insert(element.id(), index);
-        }
-        for band in snapshot.row_bands() {
-            let Some(&index) = element_index.get(&band.top()) else {
-                // 位于关闭的 overlay 或 `display: none` 子树内的窗口化行带不发射几何，
-                // 正常跳过而不报错。
-                if scene.hidden_overlay_nodes.contains(&band.top())
-                    || layout.is_in_display_none_subtree(band.top())
-                {
-                    continue;
-                }
-                return Err(SceneError::Layout {
-                    message: String::from("a row band lost its top spacer"),
-                });
-            };
-            let element = &scene.elements[index];
-            let viewport = band_viewport(&scene, &element_index, element);
-            let content_top = element.content_rect().y;
-            scene.row_bands.push(SceneRowBand {
-                key: band.key(),
-                container: viewport.container,
-                top: content_top,
-                local_top: content_top - viewport.top,
-                row_height: band.row_height().resolve(element.resolved.font_size()),
-                first_row: band.first_row(),
-                total_rows: band.total_rows(),
-                viewport_height: viewport.height,
-                offset: viewport.offset,
-            });
-        }
-    }
+    motion.finish(
+        &mut scene,
+        pre_summary,
+        presence_exiting,
+        presence_deadline_ms,
+    );
+    super::layout_overlay::emit_row_bands(layout, snapshot, &mut scene)?;
     Ok(scene)
 }
 
@@ -523,42 +512,46 @@ impl Emitter<'_> {
             .ok_or_else(|| SceneError::Layout {
                 message: String::from("the snapshot lost a laid-out element"),
             })?;
-        let target_style = meta.resolved.ok_or_else(|| SceneError::Layout {
+        let mut resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
             message: String::from("a laid-out element has no resolved style"),
         })?;
+        let target_style = meta.target_resolved.unwrap_or(resolved);
         let icon_shape = meta.icon.clone();
         let declared_cursor = meta.cursor;
         let cursor_control = meta.cursor_control;
         let slide = meta.slide;
         let cascade_transform = meta.cascade_transform.clone();
+        let target_cascade_transform = meta.target_cascade_transform.clone();
         let paint_visuals = meta.paint_visuals.clone();
+        let target_paint_visuals = meta.target_paint_visuals.clone();
         let local_rect = Rect::new(0.0, 0.0, layout.size.width, layout.size.height);
         let local_ref_box = super::paint_visuals::transform_reference_box(
             local_rect,
             layout,
             paint_visuals.as_deref(),
         );
-        let (mut resolved, sampled_transform) = self.motion.style(
-            id,
-            local_rect,
-            local_ref_box,
-            target_style,
-            cascade_transform.clone(),
-            self.env,
-        );
         let local_origin = transform_origin.unwrap_or_else(|| {
             super::paint_visuals::compute_transform_origin(local_ref_box, paint_visuals.as_deref())
         });
+        let mut own_local = SampledTransform::from_pair(resolved.transform(), cascade_transform)
+            .to_matrix(local_ref_box, local_origin);
+        let target_rect = self.layout.target_layout_rects.get(&node).copied();
+        let target_local_rect =
+            target_rect.map_or(local_rect, |r| Rect::new(0.0, 0.0, r.width, r.height));
+        let target_ref_box = super::paint_visuals::transform_reference_box(
+            target_local_rect,
+            layout,
+            target_paint_visuals.as_deref(),
+        );
+        let target_local_origin = transform_origin.unwrap_or_else(|| {
+            super::paint_visuals::compute_transform_origin(
+                target_ref_box,
+                target_paint_visuals.as_deref(),
+            )
+        });
         let target_own_local =
-            SampledTransform::from_pair(target_style.transform(), cascade_transform)
-                .to_matrix(local_ref_box, local_origin);
-        let mut own_local = sampled_transform.to_matrix(local_ref_box, local_origin);
-        if let Some(frame) = self.motion.loop_frame(resolved, self.env) {
-            if let Some(rotation) = frame.rotation {
-                own_local = own_local.then(PaintMatrix::from_transform(rotation, local_origin));
-            }
-            resolved = resolved.with_opacity(resolved.opacity() * frame.opacity);
-        }
+            SampledTransform::from_pair(target_style.transform(), target_cascade_transform)
+                .to_matrix(target_ref_box, target_local_origin);
         if let Some(side) = slide {
             let offset = side.offset(local_rect, resolved.direction());
             self.motion.record_slide(id, offset);
@@ -568,7 +561,6 @@ impl Emitter<'_> {
                     PaintMatrix::translate(offset.x * reveal, offset.y * reveal).then(own_local);
             }
         }
-        // 进入中的 overlay 根将进场不透明度挂在根自身效果组，绝不逐节点乘到后代（ADR-0077）。
         if is_layer_root && enter_opacity < 1.0 {
             resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
         }
@@ -578,17 +570,23 @@ impl Emitter<'_> {
             parent_local_offset.x + layout.location.x,
             parent_local_offset.y + layout.location.y,
         );
+        let target_pos_in_parent = target_rect.map_or(pos_in_parent, |r| {
+            Point::new(parent_local_offset.x + r.x, parent_local_offset.y + r.y)
+        });
         let (self_tid, self_local_offset) = if !own_local.is_identity()
             || !target_own_local.is_identity()
+            || target_pos_in_parent != pos_in_parent
             || has_declared_transform
             || slide.is_some()
         {
             let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
+            let target_shift =
+                PaintMatrix::translate(target_pos_in_parent.x, target_pos_in_parent.y);
             let tid = scene.property_trees.transforms.push(
                 parent_tid,
                 Some(id),
                 shift.then(own_local),
-                shift.then(target_own_local),
+                target_shift.then(target_own_local),
                 has_declared_transform,
                 false,
                 slide.is_some(),
@@ -749,7 +747,7 @@ impl Emitter<'_> {
             .transforms
             .target_world_with_offset(self_tid, self_local_offset);
         let visual_bounds = world_transform.map_rect(local_rect);
-        let target_visual_bounds = target_world.map_rect(local_rect);
+        let target_visual_bounds = target_world.map_rect(target_local_rect);
         let self_clip_node = scene.property_trees.clips.get(self_clip_id).clone();
         let uia_bounds = intersect_rect(visual_bounds, self_clip_node.overflow_world_aabb);
         let clip_aabb = self_clip_node.world_aabb;
@@ -1447,32 +1445,6 @@ impl Emitter<'_> {
                 .get(&node)
                 .and_then(|meta| meta.style.as_ref())
                 .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
-    }
-
-    /// 刷新一棵独立放置子树（intrinsic overlay）内全部节点的托管包含块映射。
-    pub(super) fn refresh_bases_subtree(&mut self, root: TaffyNodeId) -> Result<(), SceneError> {
-        let mut nodes = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            nodes.push(node);
-            for child in self.layout.tree.children(node).map_err(layout_error)? {
-                stack.push(child);
-            }
-        }
-        for &node in &nodes {
-            self.bases.remove(&node);
-        }
-        for node in nodes {
-            for &hoisted in self
-                .layout
-                .tree
-                .hoisted_children(node)
-                .map_err(layout_error)?
-            {
-                self.bases.insert(hoisted, node);
-            }
-        }
-        Ok(())
     }
 }
 

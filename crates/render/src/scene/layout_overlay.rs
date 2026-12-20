@@ -15,16 +15,22 @@ use crate::layout::geometry::{Point, Rect};
 use crate::layout::{layout_error, measure_leaf};
 use crate::text::TextShaper;
 
-use super::Scene;
+use super::interaction::{InteractionPaths, SceneEnv};
 use super::layout::{Emitter, intersect_rect};
-use super::motion::PaintMatrix;
+use super::motion::{Motion, PaintMatrix};
 use super::overlay::{
     AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
 };
-use super::property_tree::{ClipId, EffectId, TransformId};
-use super::retained::count_nodes;
-use super::stacking::{CollectedTree, LiftedRoot, PendingOverlay, SceneLayer};
+use super::property_tree::{ClipId, EffectId, PropertyTrees, TransformId};
+use super::retained::{RetainedLayout, compute_layout, count_nodes};
+use super::scroll::{ScrollOffset, band_viewport};
+use super::stacking::{
+    CollectedTree, LiftedRoot, PendingOverlay, SceneLayer, Stacking, assemble_display_list,
+};
 use super::style_interp::taffy_direction;
+use super::{DisplayList, LayoutStats, Scene, SceneKey, SceneRowBand, next_scene_id};
+use crate::layout::geometry::Viewport;
+use zenui_presentation::PresentationSnapshot;
 
 impl Emitter<'_> {
     /// 发射一个 overlay 单元；嵌套单元在父单元之后递归发射。
@@ -308,6 +314,212 @@ impl Emitter<'_> {
         let nodes = count_nodes(&self.layout.tree, root);
         Ok((rect, placement, nodes))
     }
+
+    /// 刷新一棵独立放置子树（intrinsic overlay）内全部节点的托管包含块映射。
+    pub(super) fn refresh_bases_subtree(&mut self, root: TaffyNodeId) -> Result<(), SceneError> {
+        let mut nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            nodes.push(node);
+            for child in self.layout.tree.children(node).map_err(layout_error)? {
+                stack.push(child);
+            }
+        }
+        for &node in &nodes {
+            self.bases.remove(&node);
+        }
+        for node in nodes {
+            for &hoisted in self
+                .layout
+                .tree
+                .hoisted_children(node)
+                .map_err(layout_error)?
+            {
+                self.bases.insert(hoisted, node);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 发射快照声明的窗口化行带视口信息。
+pub(super) fn emit_row_bands(
+    layout: &RetainedLayout,
+    snapshot: &PresentationSnapshot,
+    scene: &mut Scene,
+) -> Result<(), SceneError> {
+    if snapshot.row_bands().is_empty() {
+        return Ok(());
+    }
+    let mut element_index = HashMap::new();
+    for (index, element) in scene.elements.iter().enumerate() {
+        element_index.insert(element.id(), index);
+    }
+    for band in snapshot.row_bands() {
+        let Some(&index) = element_index.get(&band.top()) else {
+            if scene.hidden_overlay_nodes.contains(&band.top())
+                || layout.is_in_display_none_subtree(band.top())
+            {
+                continue;
+            }
+            return Err(SceneError::Layout {
+                message: String::from("a row band lost its top spacer"),
+            });
+        };
+        let element = &scene.elements[index];
+        let viewport = band_viewport(scene, &element_index, element);
+        let content_top = element.content_rect().y;
+        scene.row_bands.push(SceneRowBand {
+            key: band.key(),
+            container: viewport.container,
+            top: content_top,
+            local_top: content_top - viewport.top,
+            row_height: band.row_height().resolve(element.resolved.font_size()),
+            first_row: band.first_row(),
+            total_rows: band.total_rows(),
+            viewport_height: viewport.height,
+            offset: viewport.offset,
+        });
+    }
+    Ok(())
+}
+
+/// 为 S06 Presence `inert` 退出幽灵微场景发射独立的 `DisplayList` 与属性树。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_ghost_scene(
+    layout: &mut RetainedLayout,
+    motion: &mut Motion,
+    snapshot: &PresentationSnapshot,
+    viewport: Viewport,
+    env: &SceneEnv,
+    paths: &InteractionPaths,
+    shaper: &mut TextShaper,
+    palette: crate::gpu::RenderPalette,
+    is_overlay: bool,
+) -> Result<Scene, SceneError> {
+    let overlay_root = is_overlay
+        .then(|| layout.overlays.first().map(|ov| ov.node))
+        .flatten();
+    if let Some(ov_node) = overlay_root {
+        compute_layout(&mut layout.tree, ov_node, viewport, shaper)?;
+    }
+    let bases = super::scroll::hoisted_bases(layout)?;
+    let plan = super::scroll::plan(layout, viewport, env, &bases, shaper);
+    let viewport_rect = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
+    let mut scene = Scene {
+        id: next_scene_id(),
+        key: SceneKey::new(
+            snapshot.revision(),
+            env.env_generation(),
+            paths.generation(),
+        ),
+        palette,
+        viewport,
+        direction: env.direction(),
+        content_extent: viewport_rect,
+        scroll_offset: 0,
+        max_scroll_offset: 0,
+        scroll_containers: Vec::new(),
+        scrollbars: Vec::new(),
+        elements: Vec::new(),
+        pseudo_elements: Vec::new(),
+        visible: Vec::new(),
+        property_trees: PropertyTrees::new(viewport),
+        display_list: DisplayList::default(),
+        live_display_item_count: 0,
+        row_bands: Vec::new(),
+        decorations: Vec::new(),
+        caret_visible: false,
+        layout_stats: LayoutStats::default(),
+        animating: false,
+        frame_delay: None,
+        exiting_overlay_roots: Vec::new(),
+        entered_overlay_roots: Vec::new(),
+        exited_overlay_roots: Vec::new(),
+        hidden_overlay_nodes: std::collections::HashSet::new(),
+    };
+    let mut collected = CollectedTree::default();
+    let emit_root = overlay_root.unwrap_or(layout.root);
+    let stacking = Stacking::new(snapshot, env, layout)?;
+    let mut emitter = Emitter {
+        layout,
+        motion,
+        plan,
+        snapshot,
+        env,
+        paths,
+        viewport,
+        elements: snapshot.elements().map(|e| (e.id(), e)).collect(),
+        bases,
+        viewport_icb_roots: std::collections::HashSet::from([emit_root]),
+        origins: HashMap::new(),
+        cb_frames: HashMap::new(),
+        active_clip_paths: Vec::new(),
+        stacking,
+    };
+    if let Some(ov_node) = overlay_root {
+        emitter.refresh_bases_subtree(ov_node)?;
+        if let Some(idx) = emitter.emit_node(
+            ov_node,
+            Point::ZERO,
+            Point::ZERO,
+            None,
+            viewport_rect,
+            TransformId::ROOT,
+            Point::ZERO,
+            ClipId::ROOT,
+            ClipId::ROOT,
+            EffectId::ROOT,
+            false,
+            true,
+            false,
+            Cursor::Default,
+            false,
+            1.0,
+            None,
+            &[],
+            shaper,
+            &mut scene,
+            &mut collected,
+            SceneLayer::Overlay,
+        )? {
+            collected.content_roots.push(idx);
+        }
+    } else {
+        emitter.emit_node(
+            emit_root,
+            Point::ZERO,
+            Point::ZERO,
+            None,
+            viewport_rect,
+            TransformId::ROOT,
+            Point::ZERO,
+            ClipId::ROOT,
+            ClipId::ROOT,
+            EffectId::ROOT,
+            false,
+            false,
+            false,
+            Cursor::Default,
+            false,
+            1.0,
+            None,
+            &[],
+            shaper,
+            &mut scene,
+            &mut collected,
+            SceneLayer::Content,
+        )?;
+    }
+    scene.display_list = assemble_display_list(
+        &collected,
+        &mut scene.property_trees,
+        &mut scene.elements,
+        &mut scene.visible,
+    );
+    scene.live_display_item_count = scene.display_list.items.len();
+    let _ = ScrollOffset::ZERO;
+    Ok(scene)
 }
 
 /// 把 Taffy 的最大尺寸限制到 `cap`；已有的更小长度上限保持不变。

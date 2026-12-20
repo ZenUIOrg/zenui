@@ -105,6 +105,14 @@ impl PseudoStateFlags {
     pub const MODAL: Self = Self(1 << 34);
     /// `:fullscreen`
     pub const FULLSCREEN: Self = Self(1 << 35);
+    /// 渲染器托管 Presence：`[data-starting-style]` 依赖位。
+    pub const PRESENCE_STARTING_STYLE: Self = Self(1 << 36);
+    /// 渲染器托管 Presence：`[data-ending-style]` 依赖位。
+    pub const PRESENCE_ENDING_STYLE: Self = Self(1 << 37);
+    /// 渲染器托管 Presence：`[data-entering]` 依赖位。
+    pub const PRESENCE_ENTERING: Self = Self(1 << 38);
+    /// 渲染器托管 Presence：`[data-exiting]` 依赖位。
+    pub const PRESENCE_EXITING: Self = Self(1 << 39);
 
     /// 按位合并两个状态集。
     #[must_use]
@@ -121,6 +129,11 @@ impl PseudoStateFlags {
     /// 是否包含指定全部标志位。
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    /// 是否不含任何状态标志位。
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 
     /// 底层位掩码。

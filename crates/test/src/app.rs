@@ -792,6 +792,13 @@ impl TestApp {
         let mut oscillation_recorded = false;
         let scene = if let (Some(point), Some(ck)) = (pointer, conv_key) {
             let saved_hovered = state.hovered;
+            let motion_cp = state
+                .scene_cache
+                .get_or_insert_with(|| {
+                    SceneCache::with_text_assets(assets.clone())
+                        .expect("text assets were validated when the test app was created")
+                })
+                .motion_checkpoint();
             let mut convergence = std::mem::take(&mut state.hover_convergence);
             let result = convergence.resolve_with(
                 ck,
@@ -804,6 +811,9 @@ impl TestApp {
                         SceneCache::with_text_assets(assets.clone())
                             .expect("text assets were validated when the test app was created")
                     });
+                    if !first_pass {
+                        cache.restore_motion_checkpoint(motion_cp.clone());
+                    }
                     Scene::build_cached_with_delta(
                         update.snapshot(),
                         first_pass.then(|| update.delta()).flatten(),

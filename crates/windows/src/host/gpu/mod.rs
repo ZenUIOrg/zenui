@@ -1068,6 +1068,7 @@ impl Host {
             }
             let saved_hovered = window.hovered;
             let initial_candidate = window.hovered;
+            let motion_cp = window.scene_cache.motion_checkpoint();
             let mut convergence = std::mem::take(&mut window.hover_convergence);
             #[cfg(test)]
             let mut total_builds = 0usize;
@@ -1084,6 +1085,10 @@ impl Host {
                     refresh_interaction_paths(snapshot, window);
                     if first_pass {
                         sync_motion_clock(window);
+                    } else {
+                        window
+                            .scene_cache
+                            .restore_motion_checkpoint(motion_cp.clone());
                     }
                     build_once(host_ref, window, first_pass.then_some(delta).flatten())
                 },
@@ -1122,6 +1127,7 @@ impl Host {
                     HoverConvergenceKey::new(point, snapshot.revision(), viewport, post_sig);
                 window.hover_convergence.unlock_if_key_differs(post_key);
                 let post_candidate = self.hover_hit_at(&outcome.scene, point);
+                let post_motion_cp = window.scene_cache.motion_checkpoint();
                 let mut post_conv = std::mem::take(&mut window.hover_convergence);
                 #[cfg(test)]
                 let mut post_builds = 0usize;
@@ -1129,13 +1135,18 @@ impl Host {
                 let post_result = post_conv.resolve_with(
                     post_key,
                     post_candidate,
-                    |candidate, _first_pass| {
+                    |candidate, first_pass| {
                         #[cfg(test)]
                         {
                             post_builds += 1;
                         }
                         window.hovered = candidate;
                         refresh_interaction_paths(snapshot, window);
+                        if !first_pass {
+                            window
+                                .scene_cache
+                                .restore_motion_checkpoint(post_motion_cp.clone());
+                        }
                         build_once(host_ref, window, None)
                     },
                     |built| host_ref.hover_hit_at(built, point),

@@ -20,7 +20,7 @@ use zenui_style::cascade::{
     Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder,
     PseudoElementMask, Resolve, ResolveInput, ResolveOutput, StandardProperty,
     TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
-    ThemeGeneration,
+    ThemeGeneration, WrittenProperties,
 };
 use zenui_style::{Color, Direction, TextAlign, TextDecoration, TextOverflow};
 
@@ -204,6 +204,9 @@ impl SelectionVisual {
 /// 已解析的单个 `::before` 或 `::after` 合成盒布局与绘制输入。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ResolvedPseudoBox {
+    pub(super) computed: Arc<ComputedStyle>,
+    pub(super) written_explicit: WrittenProperties,
+    pub(super) owner_logical_align: TextAlign,
     pub(super) style: Style,
     pub(super) order: i32,
     pub(super) resolved: ResolvedStyle,
@@ -414,6 +417,7 @@ fn resolve_generated_box(
     let ContentVal::Text(content_text) = &out.style.props.content_val else {
         return Ok(None);
     };
+    let content_text = content_text.to_string();
     if out.style.layout.display == DisplayVal::None {
         return Ok(None);
     }
@@ -444,6 +448,7 @@ fn resolve_generated_box(
         &mut resolved,
         &mut ignored_cursor,
     );
+    let pseudo_logical_align = resolved.text.align;
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
     resolved.mirrored &= resolved.direction().is_rtl();
     style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
@@ -451,12 +456,15 @@ fn resolve_generated_box(
     style.scrollbar_width = 0.0;
 
     Ok(Some(ResolvedPseudoBox {
+        computed: Arc::new(out.style),
+        written_explicit: out.written_explicit,
+        owner_logical_align: pseudo_logical_align,
         style,
         order,
         resolved,
         cascade_transform,
         paint_visuals,
-        text: content_text.to_string(),
+        text: content_text,
     }))
 }
 
@@ -688,29 +696,7 @@ pub(super) fn create_pseudo_taffy_node(
         let leaf = tree
             .new_leaf_with_context(text_leaf_style(), context.clone())
             .map_err(layout_error)?;
-        meta.insert(
-            leaf,
-            NodeMeta {
-                kind: Kind::Text,
-                intrinsic: None,
-                style: None,
-                order: 0,
-                text: Some(context),
-                resolved: None,
-                cascade_transform: None,
-                paint_visuals: None,
-                logical_parent: None,
-                child_index: 0,
-                icon: None,
-                image: None,
-                cursor: None,
-                cursor_control: false,
-                slide: None,
-                hit_transparent: false,
-                child_keys: Vec::new(),
-                size_context: viewport_size,
-            },
-        );
+        meta.insert(leaf, NodeMeta::text_leaf(context, None, 0, viewport_size));
         Some(leaf)
     };
     let box_node = match text_node {
@@ -732,13 +718,24 @@ pub(super) fn create_pseudo_taffy_node(
         box_node,
         NodeMeta {
             kind: Kind::Pseudo(owner_id, slot),
+            snapshot_key: None,
             intrinsic: None,
-            style: Some(spec.style),
+            style: Some(spec.style.clone()),
             order: spec.order,
             text: None,
             resolved: Some(spec.resolved),
-            cascade_transform: spec.cascade_transform,
-            paint_visuals: spec.paint_visuals,
+            cascade_transform: spec.cascade_transform.clone(),
+            paint_visuals: spec.paint_visuals.clone(),
+            target_computed: Some(spec.computed),
+            target_style: Some(spec.style),
+            target_order: spec.order,
+            target_text: None,
+            target_resolved: Some(spec.resolved),
+            target_cascade_transform: spec.cascade_transform,
+            target_paint_visuals: spec.paint_visuals,
+            written_explicit: spec.written_explicit,
+            intrinsic_aspect_ratio: None,
+            owner_logical_align: spec.owner_logical_align,
             logical_parent: None,
             child_index: 0,
             icon: None,
@@ -934,29 +931,8 @@ impl RetainedLayout {
                             .tree
                             .new_leaf_with_context(text_leaf_style(), context.clone())
                             .map_err(layout_error)?;
-                        self.meta.insert(
-                            leaf,
-                            NodeMeta {
-                                kind: Kind::Text,
-                                intrinsic: None,
-                                style: None,
-                                order: 0,
-                                text: Some(context),
-                                resolved: None,
-                                cascade_transform: None,
-                                paint_visuals: None,
-                                logical_parent: None,
-                                child_index: 0,
-                                icon: None,
-                                image: None,
-                                cursor: None,
-                                cursor_control: false,
-                                slide: None,
-                                hit_transparent: false,
-                                child_keys: Vec::new(),
-                                size_context: viewport_size,
-                            },
-                        );
+                        self.meta
+                            .insert(leaf, NodeMeta::text_leaf(context, None, 0, viewport_size));
                         self.tree
                             .set_children(box_node, &[leaf])
                             .map_err(layout_error)?;
@@ -985,17 +961,30 @@ impl RetainedLayout {
                             invalidate(&self.tree, self.root, leaf, invalidated);
                         }
                         if let Some(m) = self.meta.get_mut(&leaf) {
-                            m.text = Some(desired);
+                            m.text = Some(desired.clone());
+                            m.target_text = Some(desired);
                         }
                         Some(leaf)
                     }
                 };
                 if let Some(m) = self.meta.get_mut(&box_node) {
-                    m.style = Some(spec.style);
+                    if m.target_style.as_ref() != Some(&spec.style) || m.target_order != spec.order
+                    {
+                        self.target_layout_dirty = true;
+                    }
+                    m.style = Some(spec.style.clone());
                     m.order = spec.order;
                     m.resolved = Some(spec.resolved);
-                    m.cascade_transform = spec.cascade_transform;
-                    m.paint_visuals = spec.paint_visuals;
+                    m.cascade_transform = spec.cascade_transform.clone();
+                    m.paint_visuals = spec.paint_visuals.clone();
+                    m.target_computed = Some(spec.computed);
+                    m.target_style = Some(spec.style);
+                    m.target_order = spec.order;
+                    m.target_resolved = Some(spec.resolved);
+                    m.target_cascade_transform = spec.cascade_transform;
+                    m.target_paint_visuals = spec.paint_visuals;
+                    m.written_explicit = spec.written_explicit;
+                    m.owner_logical_align = spec.owner_logical_align;
                     m.size_context = viewport_size;
                 }
                 entry.text_node = next_text_node;
@@ -1020,11 +1009,11 @@ impl RetainedLayout {
                     return false;
                 };
                 entry.text_content == spec.text
-                    && meta.style.as_ref() == Some(&spec.style)
-                    && meta.order == spec.order
-                    && meta.resolved == Some(spec.resolved)
-                    && meta.cascade_transform == spec.cascade_transform
-                    && meta.paint_visuals == spec.paint_visuals
+                    && meta.target_style.as_ref() == Some(&spec.style)
+                    && meta.target_order == spec.order
+                    && meta.target_resolved == Some(spec.resolved)
+                    && meta.target_cascade_transform == spec.cascade_transform
+                    && meta.target_paint_visuals == spec.paint_visuals
             }
             _ => false,
         }
@@ -1086,45 +1075,60 @@ pub(super) fn emit_pseudo_node(
     {
         return Ok(None);
     }
-    let mut resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
+    let _ = (motion, env);
+    let resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
         message: String::from("a laid-out pseudo-element has no resolved style"),
     })?;
+    let target_resolved = meta.target_resolved.unwrap_or(resolved);
     let cascade_transform = meta.cascade_transform.clone();
+    let target_cascade_transform = meta.target_cascade_transform.clone();
     let paint_visuals = meta.paint_visuals.clone();
+    let target_paint_visuals = meta.target_paint_visuals.clone();
 
     let local_ref_box = transform_reference_box(local_rect, layout, paint_visuals.as_deref());
     let local_origin = compute_transform_origin(local_ref_box, paint_visuals.as_deref());
-    let sampled_transform = SampledTransform::from_pair(resolved.transform(), cascade_transform);
-    let target_own_local = sampled_transform.to_matrix(local_ref_box, local_origin);
-    let mut own_local = target_own_local;
-    if let Some(frame) = motion.loop_frame(resolved, env) {
-        if let Some(rotation) = frame.rotation {
-            own_local = own_local.then(PaintMatrix::from_transform(rotation, local_origin));
-        }
-        resolved = resolved.with_opacity(resolved.opacity() * frame.opacity);
-    }
-    let has_declared_transform = resolved.has_declared_transform();
+    let own_local = SampledTransform::from_pair(resolved.transform(), cascade_transform)
+        .to_matrix(local_ref_box, local_origin);
+    let target_rect = layout_state.target_layout_rects.get(&node).copied();
+    let target_local_rect =
+        target_rect.map_or(local_rect, |r| Rect::new(0.0, 0.0, r.width, r.height));
+    let target_ref_box =
+        transform_reference_box(target_local_rect, layout, target_paint_visuals.as_deref());
+    let target_local_origin =
+        compute_transform_origin(target_ref_box, target_paint_visuals.as_deref());
+    let target_own_local =
+        SampledTransform::from_pair(target_resolved.transform(), target_cascade_transform)
+            .to_matrix(target_ref_box, target_local_origin);
+    let has_declared_transform =
+        resolved.has_declared_transform() || target_resolved.has_declared_transform();
 
     let pos_in_parent = Point::new(
         parent_local_offset.x + layout.location.x,
         parent_local_offset.y + layout.location.y,
     );
-    let (self_tid, self_local_offset) =
-        if !own_local.is_identity() || !target_own_local.is_identity() || has_declared_transform {
-            let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
-            let tid = scene.property_trees.transforms.push(
-                parent_tid,
-                Some(owner_id),
-                shift.then(own_local),
-                shift.then(target_own_local),
-                has_declared_transform,
-                false,
-                false,
-            );
-            (tid, Point::ZERO)
-        } else {
-            (parent_tid, pos_in_parent)
-        };
+    let target_pos_in_parent = target_rect.map_or(pos_in_parent, |r| {
+        Point::new(parent_local_offset.x + r.x, parent_local_offset.y + r.y)
+    });
+    let (self_tid, self_local_offset) = if !own_local.is_identity()
+        || !target_own_local.is_identity()
+        || target_pos_in_parent != pos_in_parent
+        || has_declared_transform
+    {
+        let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
+        let target_shift = PaintMatrix::translate(target_pos_in_parent.x, target_pos_in_parent.y);
+        let tid = scene.property_trees.transforms.push(
+            parent_tid,
+            Some(owner_id),
+            shift.then(own_local),
+            target_shift.then(target_own_local),
+            has_declared_transform,
+            false,
+            false,
+        );
+        (tid, Point::ZERO)
+    } else {
+        (parent_tid, pos_in_parent)
+    };
 
     let own_clip_path =
         resolve_element_clip_path(local_rect, layout, resolved, paint_visuals.as_deref());

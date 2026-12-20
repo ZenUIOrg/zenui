@@ -156,10 +156,15 @@ struct HoverOscillationLock {
 }
 
 /// 宿主无关的悬停布局两遍收敛与静止振荡锁定器。
+///
+/// 同时覆盖单帧两遍振荡（瞬时 `:hover` 改尺寸）与跨动画帧静止指针振荡
+/// （`:hover` 驱动布局过渡使元素在静止指针下反复进出）。
 #[derive(Clone, Debug, Default)]
 pub struct HoverConvergence {
     last_committed_hover: Option<NodeId>,
     lock: Option<HoverOscillationLock>,
+    stationary_key: Option<HoverConvergenceKey>,
+    stationary_history: Vec<Option<NodeId>>,
 }
 
 impl HoverConvergence {
@@ -168,6 +173,8 @@ impl HoverConvergence {
         Self {
             last_committed_hover: None,
             lock: None,
+            stationary_key: None,
+            stationary_history: Vec::new(),
         }
     }
 
@@ -175,11 +182,15 @@ impl HoverConvergence {
     pub fn reset(&mut self) {
         self.last_committed_hover = None;
         self.lock = None;
+        self.stationary_key = None;
+        self.stationary_history.clear();
     }
 
     /// 仅解除当前静止指针振荡锁，保留最近一次已提交的悬停记录。
     pub fn clear_lock(&mut self) {
         self.lock = None;
+        self.stationary_key = None;
+        self.stationary_history.clear();
     }
 
     /// 当当前收敛键与已锁定键不同时立即解除振荡锁。
@@ -189,6 +200,10 @@ impl HoverConvergence {
     pub fn unlock_if_key_differs(&mut self, key: HoverConvergenceKey) {
         if self.lock.is_some_and(|lock| lock.key != key) {
             self.lock = None;
+        }
+        if self.stationary_key.is_some_and(|sk| sk != key) {
+            self.stationary_key = None;
+            self.stationary_history.clear();
         }
     }
 
@@ -201,6 +216,13 @@ impl HoverConvergence {
             .is_some_and(|lock| lock.key.point_x_bits != px || lock.key.point_y_bits != py)
         {
             self.lock = None;
+        }
+        if self
+            .stationary_key
+            .is_some_and(|sk| sk.point_x_bits != px || sk.point_y_bits != py)
+        {
+            self.stationary_key = None;
+            self.stationary_history.clear();
         }
     }
 
@@ -225,6 +247,9 @@ impl HoverConvergence {
     pub fn rekey_lock(&mut self, key: HoverConvergenceKey) {
         if let Some(lock) = &mut self.lock {
             lock.key = key;
+        }
+        if self.stationary_key.is_some() {
+            self.stationary_key = Some(key);
         }
     }
 
@@ -276,9 +301,40 @@ impl HoverConvergence {
         }
 
         self.lock = None;
+        let same_stationary = self.stationary_key == Some(key);
+        if !same_stationary {
+            self.stationary_key = Some(key);
+            self.stationary_history.clear();
+        }
+        let prev_committed = self.last_committed_hover;
+
         let scene1 = build(initial_candidate, true)?;
         let hit1 = hit_test(&scene1);
         if hit1 == initial_candidate {
+            if same_stationary && hit1 != prev_committed && self.stationary_history.contains(&hit1)
+            {
+                let locked_hover = prev_committed.filter(|&id| is_valid_hover(&scene1, id));
+                let settled = build(locked_hover, false)?;
+                self.lock = Some(HoverOscillationLock { key, locked_hover });
+                self.last_committed_hover = locked_hover;
+                let diag = HoverOscillationDiagnostic {
+                    point_x_bits: key.point_x_bits,
+                    point_y_bits: key.point_y_bits,
+                    initial_candidate,
+                    pass1_hit: hit1,
+                    pass2_hit: hit1,
+                    locked_hover,
+                };
+                return Ok(HoverConvergenceOutcome {
+                    scene: settled,
+                    hovered: locked_hover,
+                    passes: 2,
+                    oscillation: Some(diag),
+                });
+            }
+            if !self.stationary_history.contains(&hit1) {
+                self.stationary_history.push(hit1);
+            }
             self.last_committed_hover = hit1;
             return Ok(HoverConvergenceOutcome {
                 scene: scene1,
@@ -291,6 +347,30 @@ impl HoverConvergence {
         let scene2 = build(hit1, false)?;
         let hit2 = hit_test(&scene2);
         if hit2 == hit1 {
+            if same_stationary && hit1 != prev_committed && self.stationary_history.contains(&hit1)
+            {
+                let locked_hover = prev_committed.filter(|&id| is_valid_hover(&scene2, id));
+                let settled = build(locked_hover, false)?;
+                self.lock = Some(HoverOscillationLock { key, locked_hover });
+                self.last_committed_hover = locked_hover;
+                let diag = HoverOscillationDiagnostic {
+                    point_x_bits: key.point_x_bits,
+                    point_y_bits: key.point_y_bits,
+                    initial_candidate,
+                    pass1_hit: hit1,
+                    pass2_hit: hit2,
+                    locked_hover,
+                };
+                return Ok(HoverConvergenceOutcome {
+                    scene: settled,
+                    hovered: locked_hover,
+                    passes: 3,
+                    oscillation: Some(diag),
+                });
+            }
+            if !self.stationary_history.contains(&hit1) {
+                self.stationary_history.push(hit1);
+            }
             self.last_committed_hover = hit1;
             return Ok(HoverConvergenceOutcome {
                 scene: scene2,

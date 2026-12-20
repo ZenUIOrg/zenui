@@ -63,6 +63,8 @@ pub(super) struct CascadeOverlayResult {
     pub(super) read_parent_non_inherited: bool,
     /// 本节点写入的全部标准物理属性（含祖先继承），用于多行 `TextInput` 等显式声明判定。
     pub(super) written: WrittenProperties,
+    /// 本节点自身显式声明的标准物理属性（不含纯祖先继承，供父子继承动画增量传播剪枝）。
+    pub(super) written_explicit: WrittenProperties,
     /// 本节点由高优先级 `revert`/`revert-layer` 回退旧 `utilities` 声明的标准属性掩码。
     pub(super) reverted_utilities_or_above: WrittenProperties,
     /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
@@ -171,6 +173,7 @@ pub(super) fn apply_cascade_overlay(
         order = ord;
     }
     let written = out.written;
+    let written_explicit = out.written_explicit;
     let written_utilities_or_above = out.written_utilities_or_above;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
     let read_parent_non_inherited = out.read_parent_non_inherited;
@@ -200,6 +203,7 @@ pub(super) fn apply_cascade_overlay(
         descendant,
         read_parent_non_inherited,
         written,
+        written_explicit,
         reverted_utilities_or_above,
         cascade_transform,
         paint_visuals,
@@ -308,6 +312,78 @@ pub(super) fn overlay_computed_style(
             ContainerTypeVal::Size => Some(ContainerType::Size),
         };
     }
+    (cascade_transform, paint_visuals, order)
+}
+
+/// 将单帧插值后的 [`ComputedStyle`] 经同一单源桥接函数叠加到目标 `(Style, ResolvedStyle, PaintVisuals)` 上，
+/// 保留未参与动画的 `PaintVisuals` 字段（渐变、伪元素文本覆写等），消除第二份样式转换副本。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay_animated_computed_style(
+    animated: &ComputedStyle,
+    mut diff_written: WrittenProperties,
+    parent_dir: CascadeDirection,
+    has_intrinsic_border: bool,
+    intrinsic_aspect_ratio: Option<f32>,
+    base_paint_visuals: Option<&PaintVisuals>,
+    base_cascade_transform: Option<&CascadeTransform>,
+    base_order: i32,
+    calcs: &mut CalcArena,
+    style: &mut Style,
+    resolved: &mut ResolvedStyle,
+    declared_cursor: &mut Option<Cursor>,
+) -> (Option<CascadeTransform>, Option<Arc<PaintVisuals>>, i32) {
+    let touches_transform = diff_written.contains(StandardProperty::Transform)
+        || diff_written.contains(StandardProperty::Translate)
+        || diff_written.contains(StandardProperty::Scale)
+        || diff_written.contains(StandardProperty::Rotate);
+    if touches_transform {
+        diff_written.insert(StandardProperty::Transform);
+        diff_written.insert(StandardProperty::Translate);
+        diff_written.insert(StandardProperty::Scale);
+        diff_written.insert(StandardProperty::Rotate);
+    }
+    let out = ResolveOutput::for_animation_overlay(animated.clone(), diff_written);
+    let legacy = LegacyWinners::default();
+    let order = if diff_written.contains(StandardProperty::Order) {
+        overlay_layout(
+            &out,
+            parent_dir,
+            intrinsic_aspect_ratio,
+            legacy,
+            calcs,
+            style,
+            resolved,
+        )
+    } else {
+        let _ = overlay_layout(
+            &out,
+            parent_dir,
+            intrinsic_aspect_ratio,
+            legacy,
+            calcs,
+            style,
+            resolved,
+        );
+        base_order
+    };
+    let mut vis = base_paint_visuals.cloned().unwrap_or_default();
+    overlay_borders_and_paint(
+        &out,
+        has_intrinsic_border,
+        legacy,
+        style,
+        resolved,
+        &mut vis,
+    );
+    overlay_typography(&out, legacy, resolved);
+    let new_tr = overlay_effects_and_misc(&out, legacy, resolved, declared_cursor);
+    overlay_remaining_paint_visuals(&out, legacy, resolved, &mut vis);
+    let cascade_transform = if touches_transform {
+        new_tr
+    } else {
+        base_cascade_transform.cloned()
+    };
+    let paint_visuals = (!vis.is_default()).then(|| Arc::new(vis));
     (cascade_transform, paint_visuals, order)
 }
 

@@ -443,6 +443,20 @@ fn has_sibling_combinator(tail: &[(Combinator, CompoundSelector)]) -> bool {
     tail.iter().any(|&(c, _)| is_sibling_combinator(c))
 }
 
+fn presence_attr_state_flag(name: &str) -> PseudoStateFlags {
+    if name.eq_ignore_ascii_case("data-starting-style") {
+        PseudoStateFlags::PRESENCE_STARTING_STYLE
+    } else if name.eq_ignore_ascii_case("data-ending-style") {
+        PseudoStateFlags::PRESENCE_ENDING_STYLE
+    } else if name.eq_ignore_ascii_case("data-entering") {
+        PseudoStateFlags::PRESENCE_ENTERING
+    } else if name.eq_ignore_ascii_case("data-exiting") {
+        PseudoStateFlags::PRESENCE_EXITING
+    } else {
+        PseudoStateFlags::EMPTY
+    }
+}
+
 fn analyze_selector_list_core(
     selector: &SelectorList,
     conditions: &[std::sync::Arc<RuleCondition>],
@@ -560,6 +574,13 @@ fn analyze_selector_list_core(
             }
             WorkItem::Compound(comp, AnalyzeMode::Subject) => {
                 for simple in &comp.simples {
+                    if let SimpleSelector::Attribute(attr) = simple {
+                        let flag = presence_attr_state_flag(&attr.name);
+                        if !flag.is_empty() {
+                            sink.add_self_states(flag);
+                        }
+                        continue;
+                    }
                     let SimpleSelector::PseudoClass(pc) = simple else {
                         continue;
                     };
@@ -666,6 +687,13 @@ fn analyze_selector_list_core(
                     && filter_node
                         .is_none_or(|(node, ci)| compound_static_may_match(comp, node, ci));
                 for simple in &comp.simples {
+                    if let SimpleSelector::Attribute(attr) = simple {
+                        let flag = presence_attr_state_flag(&attr.name);
+                        if !flag.is_empty() && (!is_reentry || local_may_hit_subject) {
+                            sink.add_self_states(flag);
+                        }
+                        continue;
+                    }
                     let SimpleSelector::PseudoClass(pc) = simple else {
                         continue;
                     };
@@ -822,6 +850,9 @@ fn compound_static_may_match(
                 }
             }
             SimpleSelector::Attribute(attr) => {
+                if !presence_attr_state_flag(&attr.name).is_empty() {
+                    continue;
+                }
                 if !attr_matches_node(attr, node) {
                     return false;
                 }

@@ -21,6 +21,10 @@ use taffy::style::{
     ExpandedMaxTrackSizingFunction, ExpandedMinTrackSizingFunction, GridTemplateComponent,
     RepetitionCount,
 };
+use zenui_style::cascade::motion_ir::{
+    AnimationDirectionVal, AnimationFillModeVal, AnimationIterationCountVal, AnimationNameVal,
+    AnimationPlayStateVal, EasingFunction, MotionStyle, TransitionBehaviorVal, TransitionTarget,
+};
 use zenui_style::cascade::{
     AlignVal, AspectRatioVal, BorderStyleVal, BoxShadowLayer, BuiltinAnimationVal, ColorRgba,
     ComputedStyle, CursorVal, DisplayVal, Effects, FixedFactor, FixedMs, FixedPercent, FixedPx,
@@ -1090,6 +1094,117 @@ pub(super) fn project_legacy_winners_into_computed(
                 }
                 if an_play_won {
                     eff.animation_play_state = None;
+                }
+                if td_won
+                    || tp_won
+                    || te_won
+                    || an_name_won
+                    || an_dur_won
+                    || an_tf_won
+                    || an_iter_won
+                    || an_delay_won
+                    || an_dir_won
+                    || an_fill_won
+                    || an_play_won
+                {
+                    let motion = Arc::make_mut(
+                        eff.motion
+                            .get_or_insert_with(|| Arc::new(MotionStyle::default())),
+                    );
+                    if td_won {
+                        motion.transition_durations = Some(Arc::from([eff.transition_duration]));
+                    }
+                    if tp_won {
+                        let mask = eff.transition_property_mask;
+                        let targets: Vec<TransitionTarget> = if mask == TransitionPropertyMask::NONE
+                        {
+                            vec![TransitionTarget::None]
+                        } else if mask == TransitionPropertyMask::ALL {
+                            vec![TransitionTarget::All]
+                        } else {
+                            let mut v = Vec::new();
+                            for (bit, prop) in [
+                                (TransitionPropertyMask::COLOR, P::Color),
+                                (TransitionPropertyMask::BACKGROUND_COLOR, P::BackgroundColor),
+                                (TransitionPropertyMask::BORDER_COLOR, P::BorderColor),
+                                (TransitionPropertyMask::OUTLINE_COLOR, P::OutlineColor),
+                                (
+                                    TransitionPropertyMask::TEXT_DECORATION_COLOR,
+                                    P::TextDecorationColor,
+                                ),
+                                (TransitionPropertyMask::FILL, P::Fill),
+                                (TransitionPropertyMask::STROKE, P::Stroke),
+                                (TransitionPropertyMask::OPACITY, P::Opacity),
+                                (TransitionPropertyMask::BORDER_RADIUS, P::BorderRadius),
+                                (TransitionPropertyMask::BOX_SHADOW, P::BoxShadow),
+                                (TransitionPropertyMask::TRANSFORM, P::Transform),
+                            ] {
+                                if mask.contains(bit) {
+                                    v.push(TransitionTarget::Standard(prop));
+                                }
+                            }
+                            if v.is_empty() {
+                                vec![TransitionTarget::None]
+                            } else {
+                                v
+                            }
+                        };
+                        motion.transition_properties = Some(Arc::from(targets));
+                        motion.transition_behaviors =
+                            Some(Arc::from([TransitionBehaviorVal::Normal]));
+                    }
+                    if te_won {
+                        motion.transition_easings = Some(Arc::from([EasingFunction::CubicBezier(
+                            eff.transition_easing.unwrap_or(TransitionEasing::EASE),
+                        )]));
+                    }
+                    if an_name_won {
+                        motion.animation_names = Some(Arc::from([match eff.builtin_animation {
+                            BuiltinAnimationVal::None => AnimationNameVal::None,
+                            BuiltinAnimationVal::Spin => {
+                                AnimationNameVal::Named(cached_arc_str(&SPIN_STR, "spin"))
+                            }
+                            BuiltinAnimationVal::Pulse => {
+                                AnimationNameVal::Named(cached_arc_str(&PULSE_STR, "pulse"))
+                            }
+                        }]));
+                    }
+                    if an_dur_won {
+                        motion.animation_durations = Some(Arc::from([eff.animation_duration]));
+                    }
+                    if an_tf_won {
+                        motion.animation_easings = Some(Arc::from([EasingFunction::CubicBezier(
+                            eff.animation_easing.unwrap_or(TransitionEasing::EASE),
+                        )]));
+                    }
+                    if an_iter_won {
+                        motion.animation_iteration_counts =
+                            Some(Arc::from([match eff.builtin_animation {
+                                BuiltinAnimationVal::None => AnimationIterationCountVal::Finite(
+                                    zenui_style::cascade::motion_ir::MotionFloat::from_f64(1.0),
+                                ),
+                                BuiltinAnimationVal::Spin | BuiltinAnimationVal::Pulse => {
+                                    AnimationIterationCountVal::Infinite
+                                }
+                            }]));
+                    }
+                    if an_delay_won {
+                        motion.animation_delays = Some(Arc::from([FixedMs::ZERO]));
+                    }
+                    if an_dir_won {
+                        motion.animation_directions =
+                            Some(Arc::from([AnimationDirectionVal::Normal]));
+                    }
+                    if an_fill_won {
+                        motion.animation_fill_modes = Some(Arc::from([AnimationFillModeVal::None]));
+                    }
+                    if an_play_won {
+                        motion.animation_play_states =
+                            Some(Arc::from([AnimationPlayStateVal::Running]));
+                    }
+                    if motion.is_default() {
+                        eff.motion = None;
+                    }
                 }
             }
             for (won, sp) in [

@@ -214,6 +214,21 @@ impl ResolveOutput {
         }
     }
 
+    /// 供动画叠加阶段将插值后的 [`ComputedStyle`] 经单源桥接层投影回布局与绘制样式。
+    #[must_use]
+    pub fn for_animation_overlay(style: ComputedStyle, written: WrittenProperties) -> Self {
+        Self {
+            style,
+            written,
+            written_explicit: written,
+            written_non_default: written,
+            written_utilities_or_above: written,
+            reverted_utilities_or_above: WrittenProperties::EMPTY,
+            descendant_style: None,
+            read_parent_non_inherited: false,
+        }
+    }
+
     /// 返回应缓存并向后代节点传播的计算样式（无并存隔离时直接借用 [`Self::style`]）。
     #[must_use]
     pub fn descendant_style(&self) -> &ComputedStyle {

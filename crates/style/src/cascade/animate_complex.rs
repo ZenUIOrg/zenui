@@ -327,8 +327,9 @@ fn interpolate_mat2d_qr(m1: Mat2d, m2: Mat2d, t: f64) -> Option<Transform2dOp> {
     })
 }
 
-/// 连续插值 2D `transform` 操作列表：优先同构算子逐项插值，否则回退 CSS Transforms 1 QR 2D 分解；
-/// 奇异矩阵或含百分比的不兼容列表返回 `None`。
+/// 插值 2D `transform` 操作列表：优先同构算子逐项插值，否则回退 CSS Transforms 1 QR 2D 分解；
+/// 奇异不可逆矩阵或含百分比的不兼容操作列按 CSS Transforms 1 规范在当前运行过渡内回退 50% 离散跳变，
+/// 保持 `transform` 的非离散动画类别而不放弃过渡。
 pub(crate) fn interpolate_transform_ops_cont(
     from: Option<&[Transform2dOp]>,
     to: Option<&[Transform2dOp]>,
@@ -372,7 +373,12 @@ pub(crate) fn interpolate_transform_ops_cont(
     {
         return Some(Some(Arc::from([mat_op])));
     }
-    None
+    // 3. CSS Transforms 1：奇异矩阵或含百分比不兼容列表按 50% 离散回退（保留过渡）。
+    if t < 0.5 {
+        Some(from.map(Arc::from))
+    } else {
+        Some(to.map(Arc::from))
+    }
 }
 
 /// 构造单个 [`FilterOp`] 的 CSS Filter Effects 1 恒等对应值（用于短列表补齐）。
