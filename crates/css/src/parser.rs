@@ -82,12 +82,14 @@ pub enum ParsedRule {
         /// 匿名 `@layer { … }` 分配互不冲突的合成段 `(anonymous#N)`，与外层父层及无层规则区分。
         layer: Option<Arc<str>>,
     },
-    /// `@keyframes` 关键帧定义（保留包围它的条件链，供展开期 `@supports` 静态裁剪）。
+    /// `@keyframes` 关键帧定义（保留包围它的条件链与可选 `@layer` 层名，供展开期 `@supports` 静态裁剪与跨层解析）。
     Keyframes {
         /// 关键帧规则体。
         rule: KeyframesRule,
         /// 包围本定义的条件链（由外到内）。
         conditions: Arc<[Arc<RuleCondition>]>,
+        /// 若定义位于 `@layer` 块中（仅 `FullCascade`），记录限定层名。
+        layer: Option<Arc<str>>,
     },
     /// `@property` 自定义属性登记（保留包围它的条件链与可选 `@layer` 层名）。
     Property {
@@ -625,6 +627,7 @@ fn parse_rule_list(
                         ParsedRule::Keyframes {
                             rule: kf,
                             conditions: Arc::clone(&conditions.all),
+                            layer: layer.cloned(),
                         },
                         at_offset,
                     )?;
@@ -795,16 +798,98 @@ fn parse_rule_list(
             )?;
         } else {
             out.record_hooks(&selector);
-            let declarations = parse_declaration_list(src, block, DeclListMode::Style)?;
-            out.push_rule(
-                ParsedRule::Style {
-                    selector,
-                    declarations,
-                    conditions: Arc::clone(&conditions.all),
-                    layer: layer.cloned(),
-                },
+            parse_restricted_style_block(
+                src,
+                block,
+                &selector,
+                conditions,
+                layer,
+                depth + 1,
                 rule_start,
+                out,
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// 在 `Restricted` 档解析样式规则体：支持常规声明以及有界嵌套的 `@starting-style { … }`，
+/// 按源码出现顺序交错刷出规则以保持与 CSS Nesting 1 一致的级联顺序，其余嵌套规则仍严格拒绝。
+#[allow(clippy::too_many_arguments)]
+fn parse_restricted_style_block(
+    src: &str,
+    block: &[SpannedToken],
+    selector: &SelectorList,
+    conditions: &ConditionScope,
+    layer: Option<&Arc<str>>,
+    depth: usize,
+    rule_start: usize,
+    out: &mut SheetBuilder,
+) -> Result<(), ParseError> {
+    if !block
+        .iter()
+        .any(|t| matches!(&t.token, CssToken::AtKeyword(kw) if kw.eq_ignore_ascii_case("starting-style")))
+    {
+        let declarations = parse_declaration_list(src, block, DeclListMode::Style)?;
+        out.push_rule(
+            ParsedRule::Style {
+                selector: selector.clone(),
+                declarations,
+                conditions: Arc::clone(&conditions.all),
+                layer: layer.cloned(),
+            },
+            rule_start,
+        )?;
+        return Ok(());
+    }
+    if depth > MAX_BLOCK_DEPTH {
+        return Err(ParseError::new(
+            "nested `@starting-style` exceeds maximum depth",
+            block.first().map_or(rule_start, |t| t.span.offset),
+        ));
+    }
+    let items = crate::parser_decls::split_restricted_style_block(src, block)?;
+    if items.is_empty() {
+        out.push_rule(
+            ParsedRule::Style {
+                selector: selector.clone(),
+                declarations: Vec::new(),
+                conditions: Arc::clone(&conditions.all),
+                layer: layer.cloned(),
+            },
+            rule_start,
+        )?;
+        return Ok(());
+    }
+    for item in items {
+        match item {
+            crate::parser_decls::RestrictedStyleItem::Decls { offset, decls } => {
+                out.push_rule(
+                    ParsedRule::Style {
+                        selector: selector.clone(),
+                        declarations: decls,
+                        conditions: Arc::clone(&conditions.all),
+                        layer: layer.cloned(),
+                    },
+                    offset,
+                )?;
+            }
+            crate::parser_decls::RestrictedStyleItem::StartingStyle {
+                at_offset,
+                block: at_block,
+            } => {
+                let next = conditions.push(RuleCondition::StartingStyle);
+                parse_restricted_style_block(
+                    src,
+                    at_block,
+                    selector,
+                    &next,
+                    layer,
+                    depth + 1,
+                    at_offset,
+                    out,
+                )?;
+            }
         }
     }
     Ok(())

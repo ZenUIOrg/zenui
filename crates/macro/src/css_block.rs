@@ -121,11 +121,26 @@ fn needs_synthetic_space(prev: PrevKind, next: &TokenTree, in_decl_block: bool) 
     }
 }
 
+enum AtRuleState {
+    StmtStart,
+    AtName(String, bool),
+    AtPrelude(String),
+    Other,
+}
+
+fn is_rule_list_at_rule(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "media" | "container" | "supports" | "starting-style" | "keyframes" | "layer"
+    )
+}
+
 fn to_macro_tokens(stream: TokenStream, in_decl_block: bool) -> syn::Result<Vec<MacroToken>> {
     let mut out = Vec::new();
     let mut prev_end: Option<LineColumn> = None;
     let mut prev_has_span = false;
     let mut prev_kind = PrevKind::None;
+    let mut at_state = AtRuleState::StmtStart;
 
     for tree in stream {
         let span = tree.span();
@@ -148,12 +163,27 @@ fn to_macro_tokens(stream: TokenStream, in_decl_block: bool) -> syn::Result<Vec<
             TokenTree::Ident(ident) => {
                 let text = ident.to_string();
                 let name = text.strip_prefix("r#").unwrap_or(&text);
+                at_state = match at_state {
+                    AtRuleState::AtName(mut buf, false) => {
+                        buf.push_str(name);
+                        AtRuleState::AtName(buf, true)
+                    }
+                    AtRuleState::AtName(buf, true) => AtRuleState::AtPrelude(buf),
+                    AtRuleState::AtPrelude(buf) => AtRuleState::AtPrelude(buf),
+                    AtRuleState::StmtStart | AtRuleState::Other => AtRuleState::Other,
+                };
                 out.push(MacroToken::ident(name, spaced_before));
                 prev_end = Some(span.end());
                 prev_has_span = cur_has_span;
                 prev_kind = PrevKind::IdentOrLit;
             }
             TokenTree::Literal(lit) => {
+                at_state = match at_state {
+                    AtRuleState::AtName(buf, _) | AtRuleState::AtPrelude(buf) => {
+                        AtRuleState::AtPrelude(buf)
+                    }
+                    AtRuleState::StmtStart | AtRuleState::Other => AtRuleState::Other,
+                };
                 out.push(MacroToken::literal(lit.to_string(), spaced_before));
                 prev_end = Some(span.end());
                 prev_has_span = cur_has_span;
@@ -161,6 +191,18 @@ fn to_macro_tokens(stream: TokenStream, in_decl_block: bool) -> syn::Result<Vec<
             }
             TokenTree::Punct(punct) => {
                 let ch = punct.as_char();
+                at_state = match (at_state, ch) {
+                    (AtRuleState::StmtStart, '@') => AtRuleState::AtName(String::new(), false),
+                    (AtRuleState::AtName(mut buf, _), '-') => {
+                        buf.push('-');
+                        AtRuleState::AtName(buf, false)
+                    }
+                    (_, ';') => AtRuleState::StmtStart,
+                    (AtRuleState::AtName(buf, _) | AtRuleState::AtPrelude(buf), _) => {
+                        AtRuleState::AtPrelude(buf)
+                    }
+                    _ => AtRuleState::Other,
+                };
                 out.push(MacroToken::punct(ch, spaced_before));
                 prev_end = Some(span.end());
                 prev_has_span = cur_has_span;
@@ -171,9 +213,37 @@ fn to_macro_tokens(stream: TokenStream, in_decl_block: bool) -> syn::Result<Vec<
             }
             TokenTree::Group(group) => {
                 let (delim, inner_decl) = match group.delimiter() {
-                    PmDelimiter::Parenthesis => (CssDelimiter::Parenthesis, false),
-                    PmDelimiter::Bracket => (CssDelimiter::Bracket, false),
-                    PmDelimiter::Brace => (CssDelimiter::Brace, true),
+                    PmDelimiter::Parenthesis => {
+                        at_state = match at_state {
+                            AtRuleState::AtName(buf, _) | AtRuleState::AtPrelude(buf) => {
+                                AtRuleState::AtPrelude(buf)
+                            }
+                            AtRuleState::StmtStart | AtRuleState::Other => AtRuleState::Other,
+                        };
+                        (CssDelimiter::Parenthesis, false)
+                    }
+                    PmDelimiter::Bracket => {
+                        at_state = match at_state {
+                            AtRuleState::AtName(buf, _) | AtRuleState::AtPrelude(buf) => {
+                                AtRuleState::AtPrelude(buf)
+                            }
+                            AtRuleState::StmtStart | AtRuleState::Other => AtRuleState::Other,
+                        };
+                        (CssDelimiter::Bracket, false)
+                    }
+                    PmDelimiter::Brace => {
+                        // 规则列表型 at-rule（`@media`/`@starting-style`/`@keyframes` 等）的顶层花括号
+                        // 内部仍然是选择器/停点列表而非声明块，不能在伪类 `:` 后插合成空格。
+                        let is_rule_list = !in_decl_block
+                            && match &at_state {
+                                AtRuleState::AtName(buf, _) | AtRuleState::AtPrelude(buf) => {
+                                    is_rule_list_at_rule(buf)
+                                }
+                                AtRuleState::StmtStart | AtRuleState::Other => false,
+                            };
+                        at_state = AtRuleState::StmtStart;
+                        (CssDelimiter::Brace, !is_rule_list)
+                    }
                     PmDelimiter::None => {
                         return Err(syn::Error::new(
                             group.span(),
@@ -252,5 +322,36 @@ mod tests {
             compiled.css
         );
         assert_eq!(compiled.hooks, vec!["a", "b", "box"]);
+    }
+
+    #[test]
+    fn synthetic_quote_preserves_pseudo_selectors_inside_rule_list_at_rules() {
+        let tokens = to_macro_tokens(
+            quote! {
+                @starting-style {
+                    .card:hover { opacity: 0; }
+                }
+                .panel {
+                    opacity: 1;
+                    @starting-style { opacity: 0; }
+                }
+                @media (prefers-reduced-motion: reduce) {
+                    .card:focus-visible { color: red; }
+                }
+                @keyframes spin {
+                    from { transform: rotate(0deg); }
+                    to { transform: rotate(360deg); }
+                }
+            },
+            false,
+        )
+        .expect("macro tokens");
+        let css = zenui_css::lexer::tokens_to_css(&tokens).expect("tokens_to_css");
+        assert!(css.contains(".card:hover"), "css={css}");
+        assert!(!css.contains(".card: hover"), "css={css}");
+        assert!(css.contains(".card:focus-visible"), "css={css}");
+        assert!(!css.contains(".card: focus-visible"), "css={css}");
+        assert!(css.contains("opacity: 0"), "css={css}");
+        assert!(css.contains("transform: rotate(0deg)"), "css={css}");
     }
 }

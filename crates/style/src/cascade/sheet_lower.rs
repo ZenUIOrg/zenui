@@ -56,16 +56,19 @@ struct StagedPropertyRule {
     layer: Option<Arc<str>>,
 }
 
+#[derive(Debug)]
 struct StagedKeyframeStop {
     offsets_bp: Vec<u32>,
     decl_start: usize,
     decl_len: usize,
 }
 
+#[derive(Debug)]
 struct StagedKeyframesRule {
     name: String,
     stops: Vec<StagedKeyframeStop>,
     conditions: Arc<[Arc<RuleCondition>]>,
+    layer: Option<Arc<str>>,
 }
 
 impl SheetBuilder {
@@ -210,7 +213,11 @@ impl SheetBuilder {
                             });
                         }
                     }
-                    ParsedRule::Keyframes { rule, conditions } => {
+                    ParsedRule::Keyframes {
+                        rule,
+                        conditions,
+                        layer,
+                    } => {
                         let mut stops = Vec::with_capacity(rule.stops.len());
                         let mut total_kf_decls = 0usize;
                         for stop in &rule.stops {
@@ -254,6 +261,7 @@ impl SheetBuilder {
                             name: rule.name,
                             stops,
                             conditions,
+                            layer: layer.map(&mut qualify_shared_layer),
                         });
                     }
                 }
@@ -354,6 +362,7 @@ impl SheetBuilder {
                 stops,
             });
             self.keyframe_conditions.push(staged.conditions);
+            self.keyframe_layers.push(staged.layer);
         }
         Ok(())
     }
@@ -1105,6 +1114,7 @@ pub(super) struct LoweredStaged {
     staged_relations: StagedRelationCompounds,
     staged_rules: Vec<StagedStyleRule>,
     staged_props: Vec<PreparedPropertyRule>,
+    staged_keyframes: Vec<StagedKeyframesRule>,
     unlayered_prop_slot: HashMap<String, usize>,
     hooks: Vec<String>,
     hooks_seen: HashSet<String>,
@@ -1120,6 +1130,7 @@ impl LoweredStaged {
             staged_relations: StagedRelationCompounds::default(),
             staged_rules: Vec::new(),
             staged_props: Vec::new(),
+            staged_keyframes: Vec::new(),
             unlayered_prop_slot: HashMap::new(),
             hooks: Vec::new(),
             hooks_seen: HashSet::new(),
@@ -1144,6 +1155,75 @@ impl LoweredStaged {
         descriptors: &[(String, String)],
     ) -> Result<(), SheetParseError> {
         run_lowered_property(self, name, descriptors)
+    }
+
+    pub(super) fn push_lowered_keyframes(
+        &mut self,
+        name: &str,
+        stops: &[super::LoweredKeyframeStop<'_>],
+    ) -> Result<(), SheetParseError> {
+        if self.staged_keyframes.len() >= MAX_PARSED_RULES_PER_SHEET {
+            return Err(SheetParseError::Parse(format!(
+                "stylesheet exceeds maximum `@keyframes` count ({MAX_PARSED_RULES_PER_SHEET})"
+            )));
+        }
+        let saved_decls = self.all_prepared_decls.len();
+        let mut staged_stops = Vec::with_capacity(stops.len());
+        let mut total_decls = 0usize;
+        let is_full = self.config.matrix.profile() == CapabilityProfile::FullCascade;
+        let prep_res: Result<(), SheetParseError> = (|| {
+            for stop in stops {
+                let offsets_bp = stop.offsets_bp;
+                let decls = stop.decls;
+                let decl_start = self.all_prepared_decls.len();
+                for (prop, val) in decls {
+                    let parsed = if is_full {
+                        match zenui_css::parser::parse_single_lowered_declaration(prop, val, false)
+                            .map_err(|e| SheetParseError::Parse(e.to_string()))?
+                        {
+                            Some(d) => d,
+                            None => continue,
+                        }
+                    } else {
+                        zenui_css::parser::parse_single_lowered_declaration_strict(prop, val, false)
+                            .map_err(|e| SheetParseError::Parse(e.to_string()))?
+                    };
+                    let _ = prepare_decl_parts_checked_into(
+                        self.config.ignore_unknown_standard_props,
+                        self.config.check_global_capacity,
+                        &parsed.property,
+                        &parsed.value,
+                        &parsed.raw_value,
+                        false,
+                        &mut self.all_prepared_decls,
+                    )?;
+                }
+                let decl_len = self.all_prepared_decls.len() - decl_start;
+                total_decls = total_decls.saturating_add(decl_len);
+                if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                    return Err(SheetParseError::Parse(format!(
+                        "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
+                    )));
+                }
+                staged_stops.push(StagedKeyframeStop {
+                    offsets_bp: offsets_bp.to_vec(),
+                    decl_start,
+                    decl_len,
+                });
+            }
+            Ok(())
+        })();
+        if let Err(err) = prep_res {
+            self.all_prepared_decls.truncate(saved_decls);
+            return Err(err);
+        }
+        self.staged_keyframes.push(StagedKeyframesRule {
+            name: name.to_owned(),
+            stops: staged_stops,
+            conditions: Arc::from([]),
+            layer: None,
+        });
+        Ok(())
     }
 
     pub(super) fn finish(mut self) -> Result<CompiledSheet, SheetParseError> {
@@ -1196,12 +1276,34 @@ impl LoweredStaged {
                 layer: None,
             })
             .collect();
+        let mut keyframes = Vec::with_capacity(self.staged_keyframes.len());
+        let mut keyframe_conditions = Vec::with_capacity(self.staged_keyframes.len());
+        let mut keyframe_layers = Vec::with_capacity(self.staged_keyframes.len());
+        for staged in self.staged_keyframes {
+            let stops = staged
+                .stops
+                .into_iter()
+                .map(|stop| KeyframeStopDef {
+                    offsets_bp: stop.offsets_bp,
+                    decls: Arc::from(
+                        &committed_decls[stop.decl_start..stop.decl_start + stop.decl_len],
+                    ),
+                })
+                .collect();
+            keyframes.push(KeyframesDef {
+                name: staged.name,
+                stops,
+            });
+            keyframe_conditions.push(staged.conditions);
+            keyframe_layers.push(staged.layer);
+        }
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
                 properties,
-                keyframes: Vec::new(),
-                keyframe_conditions: Vec::new(),
+                keyframes,
+                keyframe_conditions,
+                keyframe_layers,
                 hooks: self.hooks,
                 layer_order: self.layers.layer_order,
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,

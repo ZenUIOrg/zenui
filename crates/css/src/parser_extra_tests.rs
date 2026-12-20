@@ -743,3 +743,53 @@ fn media_resolution_color_dpr_grid_and_supports_font_functions_parse_in_full_cas
     );
     assert!(parse_supports_condition("font-format(woff2)", SelectorProfile::Restricted).is_err());
 }
+
+#[test]
+fn keyframes_preserve_layer_and_restricted_allows_nested_starting_style() {
+    let sheet = parse_stylesheet(
+        "@layer base { @keyframes fade { from { opacity: 0; } to { opacity: 1; } } }",
+        SelectorProfile::FullCascade,
+    )
+    .expect("parse layered keyframes");
+    assert_eq!(sheet.rules.len(), 1);
+    match &sheet.rules[0] {
+        ParsedRule::Keyframes { rule, layer, .. } => {
+            assert_eq!(rule.name, "fade");
+            assert_eq!(layer.as_deref(), Some("base"));
+        }
+        other => panic!("expected Keyframes, got {other:?}"),
+    }
+
+    // Restricted 模式支持样式规则内交错嵌套 `@starting-style { ... }` 并严格保持源码顺序。
+    let restricted = parse_stylesheet(
+        ".dialog { opacity: 1; @starting-style { opacity: 0; } transform: scale(1); }",
+        SelectorProfile::Restricted,
+    )
+    .expect("restricted nested @starting-style");
+    assert_eq!(restricted.rules.len(), 3);
+    assert!(
+        matches!(&restricted.rules[0], ParsedRule::Style { conditions, declarations, .. } if conditions.is_empty() && declarations[0].property == "opacity")
+    );
+    assert!(
+        matches!(&restricted.rules[1], ParsedRule::Style { conditions, declarations, .. } if conditions.len() == 1 && matches!(conditions[0].as_ref(), crate::parser::RuleCondition::StartingStyle) && declarations[0].property == "opacity")
+    );
+    assert!(
+        matches!(&restricted.rules[2], ParsedRule::Style { conditions, declarations, .. } if conditions.is_empty() && declarations[0].property == "transform")
+    );
+
+    // 其他嵌套规则在 Restricted 下仍必须拒绝。
+    assert!(
+        parse_stylesheet(
+            ".dialog { opacity: 1; @starting-style { opacity: 0; } @media (min-width: 1px) { opacity: 0.5; } }",
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            ".dialog { @starting-style foo { opacity: 0; } }",
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+}

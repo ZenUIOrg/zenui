@@ -40,7 +40,8 @@ use super::{Importance, Origin};
 pub(crate) use super::sheet_descendant::selector_list_targets_descendants;
 use super::sheet_descendant::{DescendantSelectorFilter, finalize_compiled_rules};
 pub use super::sheet_intern::{
-    Sheet, SheetRef, StaticLoweredProperty, StaticLoweredRule, StyleLayers,
+    Sheet, SheetRef, StaticLoweredKeyframeStop, StaticLoweredKeyframes, StaticLoweredProperty,
+    StaticLoweredRule, StyleLayers,
 };
 
 #[path = "sheet_lower.rs"]
@@ -521,6 +522,41 @@ impl OriginLayerTable {
         }
     }
 
+    pub(crate) fn collect_origin_keyframes<'a>(
+        &self,
+        origin: Origin,
+        sheets: &[&'a CompiledSheet],
+        env: &Environment,
+        keyframes: &mut BTreeMap<String, ((u32, usize, usize), &'a KeyframesDef)>,
+    ) {
+        for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            for (kf_idx, kf_def) in sheet.data.keyframes.iter().enumerate() {
+                let conds = sheet
+                    .data
+                    .keyframe_conditions
+                    .get(kf_idx)
+                    .map_or(&[][..], |c| c.as_ref());
+                if !document_conditions_active(conds, env) {
+                    continue;
+                }
+                let layer = sheet
+                    .data
+                    .keyframe_layers
+                    .get(kf_idx)
+                    .and_then(|l| l.as_deref());
+                let (_, logical_layer) =
+                    self.resolve_rank(origin, sheet_idx, layer, Importance::Normal);
+                let rank = (logical_layer, sheet_idx, kf_idx);
+                let replace = keyframes
+                    .get(&kf_def.name)
+                    .is_none_or(|(prev, _)| rank >= *prev);
+                if replace {
+                    keyframes.insert(kf_def.name.clone(), (rank, kf_def));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn collect_origin_sheets(
         &self,
@@ -689,6 +725,7 @@ pub(crate) struct CompiledSheetData {
     pub(crate) properties: Vec<CompiledPropertyRule>,
     pub(crate) keyframes: Vec<KeyframesDef>,
     pub(crate) keyframe_conditions: Vec<Arc<[Arc<RuleCondition>]>>,
+    pub(crate) keyframe_layers: Vec<Option<Arc<str>>>,
     pub(crate) hooks: Vec<String>,
     pub(crate) layer_order: Vec<LayerOrderDecl>,
     pub(crate) checked_current: bool,
@@ -726,6 +763,7 @@ impl CompiledSheet {
                 properties: Vec::new(),
                 keyframes: Vec::new(),
                 keyframe_conditions: Vec::new(),
+                keyframe_layers: Vec::new(),
                 hooks: Vec::new(),
                 layer_order: Vec::new(),
                 checked_current: true,
@@ -919,6 +957,7 @@ impl CompiledSheet {
                 properties: shared.properties.clone(),
                 keyframes: shared.keyframes.clone(),
                 keyframe_conditions: shared.keyframe_conditions.clone(),
+                keyframe_layers: shared.keyframe_layers.clone(),
                 hooks: shared.hooks.clone(),
                 layer_order: shared.layer_order.clone(),
                 checked_current: shared.checked_current,
@@ -1074,6 +1113,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             properties: Vec::new(),
             keyframes: Vec::new(),
             keyframe_conditions: Vec::new(),
+            keyframe_layers: Vec::new(),
             hooks: Vec::new(),
             layer_order: Vec::new(),
             checked_current: matrix.profile() == CapabilityProfile::Current,
@@ -1107,6 +1147,7 @@ pub struct SheetBuilder {
     latest_unlayered_prop_slot: HashMap<CustomPropId, usize>,
     keyframes: Vec<KeyframesDef>,
     keyframe_conditions: Vec<Arc<[Arc<RuleCondition>]>>,
+    keyframe_layers: Vec<Option<Arc<str>>>,
     hooks: Vec<String>,
     hooks_seen: HashSet<String>,
     layer_order: Vec<LayerOrderDecl>,
@@ -1136,6 +1177,7 @@ impl SheetBuilder {
             latest_unlayered_prop_slot: HashMap::new(),
             keyframes: Vec::new(),
             keyframe_conditions: Vec::new(),
+            keyframe_layers: Vec::new(),
             hooks: Vec::new(),
             hooks_seen: HashSet::new(),
             layer_order: Vec::new(),
@@ -1226,6 +1268,7 @@ impl SheetBuilder {
                 properties: self.properties,
                 keyframes: self.keyframes,
                 keyframe_conditions: self.keyframe_conditions,
+                keyframe_layers: self.keyframe_layers,
                 hooks: self.hooks,
                 layer_order: self.layer_order,
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
@@ -1287,6 +1330,15 @@ impl LoweredSheetChecker {
     }
 }
 
+/// 供 [`LoweredSheetBuilder::push_lowered_keyframes`] 传入的单条关键帧停点切片描述。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoweredKeyframeStop<'a> {
+    /// 停点偏移列表（万分之一百分点，`0..=1_000_000`）。
+    pub offsets_bp: &'a [u32],
+    /// 该停点的 `(property, value)` 声明切片。
+    pub decls: &'a [(String, String)],
+}
+
 /// 面向前端下沉层的整批事务性样式表构造器。
 ///
 /// 在整批 [`Self::push_lowered_rule`] / [`Self::push_lowered_property`] 期间仅在本地暂存并执行
@@ -1333,6 +1385,20 @@ impl LoweredSheetBuilder {
         descriptors: &[(String, String)],
     ) -> Result<&mut Self, SheetParseError> {
         self.inner.push_lowered_property(name, descriptors)?;
+        Ok(self)
+    }
+
+    /// 暂存并校验单条前端提升的 `@keyframes` 关键帧定义（如 Tailwind 内置 `spin`/`ping`/`pulse`/`bounce`）。
+    ///
+    /// # Errors
+    ///
+    /// 达到容量上限或声明非法时返回 [`SheetParseError`]，且不改动 `self`。
+    pub fn push_lowered_keyframes(
+        &mut self,
+        name: &str,
+        stops: &[LoweredKeyframeStop<'_>],
+    ) -> Result<&mut Self, SheetParseError> {
+        self.inner.push_lowered_keyframes(name, stops)?;
         Ok(self)
     }
 

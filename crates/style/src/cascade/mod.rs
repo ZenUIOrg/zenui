@@ -57,6 +57,7 @@ mod matcher_conditions;
 mod matcher_media_supports;
 mod matcher_style_query;
 mod math_canonical;
+pub mod motion_ir;
 pub mod property;
 mod property_syntax;
 mod property_syntax_traits;
@@ -137,10 +138,10 @@ pub use resolve::{
 pub use resolve_current_color::CompiledCurrentColorExpr;
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
-    LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
+    LoweredKeyframeStop, LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
     MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
-    SheetInternError, SheetParseError, SheetRef, StaticLoweredProperty, StaticLoweredRule,
-    StyleLayers,
+    SheetInternError, SheetParseError, SheetRef, StaticLoweredKeyframeStop, StaticLoweredKeyframes,
+    StaticLoweredProperty, StaticLoweredRule, StyleLayers,
 };
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,

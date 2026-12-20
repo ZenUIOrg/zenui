@@ -16,7 +16,7 @@ use super::computed::{
     TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
     UserSelectVal, WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal,
 };
-use super::decl_validate_fn::{eval_color_scheme, is_valid_timing_fn};
+use super::decl_validate_fn::eval_color_scheme;
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply::AppliedOutcome;
@@ -25,15 +25,13 @@ use super::resolve_apply_bg::{
     eval_non_neg_len_or_auto, eval_zoom,
 };
 use super::resolve_apply_eval::{
-    eval_animation_iteration_count, eval_background_attachment_list, eval_background_image,
-    eval_background_repeat_list, eval_blend_mode_list, eval_border_style, eval_border_width,
-    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
-    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
-    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
-    eval_single_image_fn, eval_text_decoration_line, eval_time_seconds, eval_transform_origin,
-    eval_transform_text, eval_translate, format_animation_name, format_font_family,
-    format_transition_property, format_value_with_lengths, format_will_change, set_eff_opt,
-    set_eff_str, set_eff_val,
+    eval_background_attachment_list, eval_background_image, eval_background_repeat_list,
+    eval_blend_mode_list, eval_border_style, eval_border_width, eval_content_value, eval_font_size,
+    eval_font_style, eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height,
+    eval_lp, eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale,
+    eval_scroll_snap_type, eval_single_image_fn, eval_text_decoration_line, eval_transform_origin,
+    eval_transform_text, eval_translate, format_font_family, format_value_with_lengths,
+    format_will_change, set_eff_opt, set_eff_str, set_eff_val,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
@@ -42,14 +40,13 @@ use super::resolve_apply_fx::{
 };
 use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::CompiledCompoundTemplate;
-use super::resolve_format::format_timing_fn;
 use super::resolve_format_fx::{
     eval_perspective_value, format_animation_range, format_animation_timeline,
     format_contain_value, format_keyword_value, format_vertical_align,
 };
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
-    CascadeDirection, FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
+    CascadeDirection, FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
     GenericFontFamily, LengthPercentage, MathF64, OwnedFontFamilyItem, TextDecorationThicknessVal,
 };
 
@@ -793,130 +790,24 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
-        P::TransitionDuration | P::TransitionDelay | P::AnimationDuration | P::AnimationDelay => {
-            let non_neg = matches!(prop, P::TransitionDuration | P::AnimationDuration);
-            let allow_auto = prop == P::AnimationDuration;
-            let Some((ms, txt)) = eval_time_seconds(value, calc_ctx, non_neg, allow_auto) else {
+        P::TransitionDuration
+        | P::TransitionDelay
+        | P::TransitionProperty
+        | P::TransitionBehavior
+        | P::TransitionTimingFunction
+        | P::AnimationDuration
+        | P::AnimationDelay
+        | P::AnimationTimingFunction
+        | P::AnimationName
+        | P::AnimationIterationCount
+        | P::AnimationDirection
+        | P::AnimationFillMode
+        | P::AnimationPlayState => {
+            let Some(Some(txt)) =
+                super::motion_ir::apply_motion_longhand(prop, value, style, calc_ctx, env)
+            else {
                 return Ok(None);
             };
-            match prop {
-                P::TransitionDuration => set_eff_val(style, ms, |e, x| e.transition_duration = x),
-                P::TransitionDelay => set_eff_val(style, ms, |e, x| e.transition_delay = x),
-                P::AnimationDuration => {
-                    let is_current =
-                        env.capability.profile() == super::capability::CapabilityProfile::Current;
-                    // 单层 `auto` 是 CSS Animations 2 初始值，归一回未显式声明态以保持 `ComputedStyle` 结构 `Eq`。
-                    if txt == "auto" {
-                        set_eff_val(style, FixedMs::ZERO, |e, x| e.animation_duration = x);
-                        if let Some(c) = style.cssom.as_deref_mut() {
-                            c.animation_duration_explicit = false;
-                            c.animation_duration_unresolved = None;
-                        }
-                    } else {
-                        set_eff_val(style, ms, |e, x| e.animation_duration = x);
-                        if !is_current {
-                            let c = style.cssom_mut();
-                            c.animation_duration_explicit = true;
-                            c.animation_duration_unresolved = txt
-                                .split(", ")
-                                .any(|part| part == "auto")
-                                .then(|| Arc::from(txt.as_str()));
-                        }
-                    }
-                }
-                P::AnimationDelay => set_eff_val(style, ms, |e, x| e.animation_delay = x),
-                _ => {}
-            }
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::TransitionProperty => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
-                return Ok(None);
-            }
-            let txt = format_transition_property(value);
-            let mask = super::computed_typed::eval_transition_property_mask(value);
-            set_eff_str(style, &txt, "all", |e, x| e.transition_property = x);
-            set_eff_val(style, mask, |e, x| e.transition_property_mask = x);
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::TransitionTimingFunction | P::AnimationTimingFunction => {
-            if !is_valid_timing_fn(value) {
-                return Ok(None);
-            }
-            let txt = format_timing_fn(value, calc_ctx);
-            if prop == P::TransitionTimingFunction {
-                let easing = super::computed_typed::eval_transition_easing_typed(value, calc_ctx)
-                    .filter(|e| *e != super::computed_typed::TransitionEasing::EASE);
-                set_eff_str(style, &txt, "ease", |e, x| e.transition_timing_function = x);
-                set_eff_opt(style, easing, |e, x| e.transition_easing = x);
-            } else {
-                let easing = super::computed_typed::eval_transition_easing_typed(value, calc_ctx)
-                    .filter(|e| *e != super::computed_typed::TransitionEasing::EASE);
-                set_eff_str(style, &txt, "ease", |e, x| e.animation_timing_function = x);
-                set_eff_opt(style, easing, |e, x| e.animation_easing = x);
-            }
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::AnimationName => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
-                return Ok(None);
-            }
-            let txt = format_animation_name(value);
-            let builtin = super::computed_typed::eval_builtin_animation_name(value);
-            set_eff_str(style, &txt, "none", |e, x| e.animation_name = x);
-            set_eff_val(style, builtin, |e, x| e.builtin_animation = x);
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::AnimationIterationCount => {
-            let Some(txt) = eval_animation_iteration_count(value, calc_ctx) else {
-                return Ok(None);
-            };
-            set_eff_str(style, &txt, "1", |e, x| e.animation_iteration_count = x);
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::AnimationDirection => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
-                return Ok(None);
-            }
-            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            set_eff_str(style, &txt, "normal", |e, x| e.animation_direction = x);
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::AnimationFillMode => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
-                return Ok(None);
-            }
-            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            set_eff_str(style, &txt, "none", |e, x| e.animation_fill_mode = x);
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::AnimationPlayState => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
-                return Ok(None);
-            }
-            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            set_eff_str(style, &txt, "running", |e, x| e.animation_play_state = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1456,8 +1347,7 @@ pub(crate) fn apply_typography_and_effects(
         | P::ScrollBehavior
         | P::ScrollSnapStop
         | P::TableLayout
-        | P::TransformStyle
-        | P::TransitionBehavior => {
+        | P::TransformStyle => {
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
                 return Ok(None);
             }

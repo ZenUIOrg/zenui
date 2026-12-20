@@ -1154,6 +1154,7 @@ impl CapabilityMatrix {
             ParsedRule::Keyframes {
                 rule: kf,
                 conditions,
+                ..
             } => {
                 for cond in conditions.iter() {
                     check_rule_condition(cond.as_ref())?;
