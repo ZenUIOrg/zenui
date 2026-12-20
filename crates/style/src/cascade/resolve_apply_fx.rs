@@ -10,7 +10,7 @@ use super::calc_eval::{
     format_css_number, format_css_px,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
-use super::computed::{BoxShadowLayer, TextShadowLayer};
+use super::computed::{BoxShadowLayer, FilterOp, TextShadowLayer};
 use super::resolve_apply_eval::{eval_integer, eval_lp};
 use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::{
@@ -19,7 +19,13 @@ use super::resolve_current_color_compound::{
 };
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
-use super::types::{FixedPx, LengthPercentage};
+use super::types::{FixedDeg, FixedFactor, FixedPx, LengthPercentage};
+
+pub(crate) type EvaluatedFilterList = (
+    String,
+    Option<Arc<[FilterOp]>>,
+    Option<CurrentColorTemplate>,
+);
 
 pub(crate) type EvaluatedBoxShadow = (
     Option<Arc<[BoxShadowLayer]>>,
@@ -263,9 +269,10 @@ pub(crate) fn eval_filter_list(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(String, Option<CurrentColorTemplate>)> {
+    allow_url: bool,
+) -> Option<EvaluatedFilterList> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return Some(("none".to_owned(), None));
+        return Some(("none".to_owned(), None, None));
     }
     let items = match value {
         CssValue::List {
@@ -275,6 +282,8 @@ pub(crate) fn eval_filter_list(
         other => std::slice::from_ref(other),
     };
     let mut out = Vec::new();
+    let mut ops_out: Vec<FilterOp> = Vec::with_capacity(items.len());
+    let mut all_typed = true;
     let mut tmpl_out: Vec<CompiledFilterItem> = Vec::new();
     let mut has_cc = false;
     for item in items {
@@ -283,10 +292,10 @@ pub(crate) fn eval_filter_list(
         };
         let lower = name.to_ascii_lowercase();
         let empty_args = args.is_empty() || matches!(args.as_slice(), [CssValue::Empty]);
-        let (formatted, tmpl_item) = match lower.as_str() {
+        let (formatted, typed_op, tmpl_item) = match lower.as_str() {
             "blur" => {
-                let s = if empty_args {
-                    "blur(0px)".to_owned()
+                let px_clamped = if empty_args {
+                    0.0
                 } else if args.len() == 1 {
                     let arg = &args[0];
                     let is_calc = matches!(arg, CssValue::Calc(_));
@@ -294,17 +303,22 @@ pub(crate) fn eval_filter_list(
                     if px < 0.0 && !is_calc {
                         return None;
                     }
-                    format!("blur({})", format_css_px(px.max(0.0)))
+                    px.max(0.0)
                 } else {
                     return None;
                 };
-                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
-                (s, t)
+                let s = format!("blur({})", format_css_px(px_clamped));
+                let op = FilterOp::Blur(FixedPx::from_f64_px(px_clamped));
+                let t = CompiledFilterItem::Static {
+                    css: s.clone().into_boxed_str(),
+                    op: Some(op),
+                };
+                (s, Some(op), t)
             }
             "brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate"
             | "sepia" => {
-                let s = if empty_args {
-                    format!("{lower}(1)")
+                let clamped = if empty_args {
+                    1.0
                 } else if args.len() == 1 {
                     let arg = &args[0];
                     let is_calc = matches!(arg, CssValue::Calc(_));
@@ -316,33 +330,57 @@ pub(crate) fn eval_filter_list(
                     if num < 0.0 && !is_calc {
                         return None;
                     }
-                    let clamped =
-                        if matches!(lower.as_str(), "grayscale" | "invert" | "opacity" | "sepia") {
-                            css_clamp_f64(num, 0.0, 1.0)
-                        } else if num.is_nan() || num <= 0.0 {
-                            0.0
-                        } else {
-                            num
-                        };
-                    format!("{lower}({})", format_css_number(clamped))
+                    if matches!(lower.as_str(), "grayscale" | "invert" | "opacity" | "sepia") {
+                        css_clamp_f64(num, 0.0, 1.0)
+                    } else if num.is_nan() || num <= 0.0 {
+                        0.0
+                    } else {
+                        num
+                    }
                 } else {
                     return None;
                 };
-                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
-                (s, t)
+                let s = format!("{lower}({})", format_css_number(clamped));
+                let factor = FixedFactor::from_f64(clamped);
+                let op = match lower.as_str() {
+                    "brightness" => FilterOp::Brightness(factor),
+                    "contrast" => FilterOp::Contrast(factor),
+                    "grayscale" => FilterOp::Grayscale(factor),
+                    "invert" => FilterOp::Invert(factor),
+                    "opacity" => FilterOp::Opacity(factor),
+                    "saturate" => FilterOp::Saturate(factor),
+                    "sepia" => FilterOp::Sepia(factor),
+                    _ => unreachable!(),
+                };
+                let t = CompiledFilterItem::Static {
+                    css: s.clone().into_boxed_str(),
+                    op: Some(op),
+                };
+                (s, Some(op), t)
             }
             "hue-rotate" => {
-                let s = if empty_args {
-                    "hue-rotate(0deg)".to_owned()
+                let deg = if empty_args {
+                    0.0
                 } else if args.len() == 1 {
                     let arg = &args[0];
-                    let deg = eval_angle_deg_f64(arg, ctx, true)?;
-                    format!("hue-rotate({}deg)", format_css_number(deg))
+                    eval_angle_deg_f64(arg, ctx, true)?
                 } else {
                     return None;
                 };
-                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
-                (s, t)
+                let s = format!("hue-rotate({}deg)", format_css_number(deg));
+                let deg_for_fixed = if !deg.is_finite() {
+                    0.0
+                } else if deg.abs() > 2_000_000.0 {
+                    deg.rem_euclid(360.0)
+                } else {
+                    deg
+                };
+                let op = FilterOp::HueRotate(FixedDeg::from_f64_deg(deg_for_fixed));
+                let t = CompiledFilterItem::Static {
+                    css: s.clone().into_boxed_str(),
+                    op: Some(op),
+                };
+                (s, Some(op), t)
             }
             "drop-shadow" => {
                 if args.len() != 1 {
@@ -398,34 +436,57 @@ pub(crate) fn eval_filter_list(
                 if blur_raw < 0.0 && !blur_is_calc {
                     return None;
                 }
+                let blur_clamped = blur_raw.max(0.0);
+                let offset_x = FixedPx::from_f64_px(lengths[0].0);
+                let offset_y = FixedPx::from_f64_px(lengths[1].0);
+                let blur_radius = FixedPx::from_f64_px(blur_clamped);
                 let geom = format!(
                     "{} {} {}",
                     format_css_px(lengths[0].0),
                     format_css_px(lengths[1].0),
-                    format_css_px(blur_raw.max(0.0))
+                    format_css_px(blur_clamped)
                 );
                 let formatted = format!("drop-shadow({} {geom})", col.to_css_string());
+                let op = FilterOp::DropShadow {
+                    offset_x,
+                    offset_y,
+                    blur_radius,
+                    color: col.to_rgba8(),
+                };
                 let tmpl = CompiledFilterItem::DropShadow {
                     color: color_slot,
+                    offset_x,
+                    offset_y,
+                    blur_radius,
                     geom_css: geom.into_boxed_str(),
                 };
-                (formatted, tmpl)
+                (formatted, Some(op), tmpl)
             }
-            "url" if args.len() == 1 => {
+            "url" if allow_url && args.len() == 1 => {
                 let s = serialize_css_value_raw(item);
-                let t = CompiledFilterItem::Static(s.clone().into_boxed_str());
-                (s, t)
+                let t = CompiledFilterItem::Static {
+                    css: s.clone().into_boxed_str(),
+                    op: None,
+                };
+                (s, None, t)
             }
             _ => return None,
         };
         out.push(formatted);
+        if let Some(op) = typed_op {
+            ops_out.push(op);
+        } else {
+            all_typed = false;
+        }
         tmpl_out.push(tmpl_item);
     }
     if out.is_empty() {
-        Some(("none".to_owned(), None))
+        Some(("none".to_owned(), None, None))
     } else {
+        let typed = (all_typed && !ops_out.is_empty()).then(|| Arc::from(ops_out));
         Some((
             out.join(" "),
+            typed,
             has_cc.then(|| {
                 CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
                     CompiledCompoundKind::FilterList(tmpl_out.into_boxed_slice()),

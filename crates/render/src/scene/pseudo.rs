@@ -26,7 +26,7 @@ use zenui_style::{Color, Direction, TextAlign, TextDecoration, TextOverflow};
 
 use crate::SceneError;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
-use crate::layout::geometry::{Point, Rect, intersects};
+use crate::layout::geometry::{Point, Rect};
 use crate::layout::{container_style, layout_error, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
@@ -724,7 +724,7 @@ pub(super) fn create_pseudo_taffy_node(
     if spec.order != 0 {
         tree.set_order(box_node, spec.order).map_err(layout_error)?;
     }
-    if spec.resolved.has_declared_transform() {
+    if spec.resolved.establishes_fixed_cb() {
         tree.set_establishes_fixed_cb(box_node, true)
             .map_err(layout_error)?;
     }
@@ -919,7 +919,7 @@ impl RetainedLayout {
                 }
                 if self
                     .tree
-                    .set_establishes_fixed_cb(box_node, spec.resolved.has_declared_transform())
+                    .set_establishes_fixed_cb(box_node, spec.resolved.establishes_fixed_cb())
                     .map_err(layout_error)?
                 {
                     invalidate(&self.tree, self.root, box_node, invalidated);
@@ -1128,18 +1128,32 @@ pub(super) fn emit_pseudo_node(
 
     let own_clip_path =
         resolve_element_clip_path(local_rect, layout, resolved, paint_visuals.as_deref());
-    let isolation = resolved.isolation() == IsolationVal::Isolate;
+    let explicit_isolation = resolved.isolation() == IsolationVal::Isolate;
     let own_opacity = resolved.opacity().clamp(0.0, 1.0);
+    let own_mix_blend = resolved.mix_blend_mode();
+    let has_mix_blend = own_mix_blend != zenui_style::cascade::BlendModeVal::Normal;
+    let own_filter_ops = paint_visuals.as_deref().and_then(|v| v.filter_ops.clone());
+    let has_declared_filter = resolved.has_declared_filter();
     let is_positioned = meta
         .style
         .as_ref()
         .is_some_and(|s| s.position != taffy::prelude::Position::Static);
     let z_index = resolved.z_index();
-    let owns_effect = own_opacity < 1.0 || own_clip_path.is_some() || isolation;
-    let creates_stacking_context = owns_effect
+    let creates_stacking_context = own_opacity < 1.0
+        || own_clip_path.is_some()
+        || explicit_isolation
         || has_declared_transform
+        || has_declared_filter
+        || has_mix_blend
         || (z_index.is_some() && (is_positioned || parent_is_flex_or_grid))
         || resolved.container().is_some();
+    let owns_effect = creates_stacking_context;
+    let is_backdrop_root = own_opacity < 1.0
+        || own_clip_path.is_some()
+        || explicit_isolation
+        || has_declared_transform
+        || has_declared_filter
+        || has_mix_blend;
     let self_effect_id = if owns_effect {
         scene.property_trees.effects.push(
             parent_effect_id,
@@ -1149,7 +1163,10 @@ pub(super) fn emit_pseudo_node(
             parent_clip_id,
             own_opacity,
             own_clip_path.clone(),
-            isolation,
+            own_mix_blend,
+            own_filter_ops,
+            creates_stacking_context,
+            is_backdrop_root,
         )
     } else {
         parent_effect_id
@@ -1172,9 +1189,18 @@ pub(super) fn emit_pseudo_node(
         .property_trees
         .transforms
         .world_with_offset(self_tid, self_local_offset);
-    let clip_node = scene.property_trees.clips.get(self_clip_id);
-    let clip_aabb = clip_node.world_aabb;
-    let clip_empty = clip_node.is_empty;
+    let clip_node = scene.property_trees.clips.get(self_clip_id).clone();
+    let ancestor_filter_outset = scene
+        .property_trees
+        .effects
+        .ancestor_world_filter_outset(&scene.property_trees.transforms, self_effect_id);
+    let has_filter_outset = ancestor_filter_outset.iter().any(|&v| v > 0.0);
+    let vp_rect = scene.property_trees.clips.get(ClipId::ROOT).world_aabb;
+    let paint_clip_empty = if has_filter_outset {
+        clip_node.non_viewport_empty || vp_rect.width <= 0.0 || vp_rect.height <= 0.0
+    } else {
+        clip_node.is_empty
+    };
 
     let css_visible = resolved.is_css_visible();
     let out_of_flow = meta.style.as_ref().is_some_and(|s| {
@@ -1205,7 +1231,7 @@ pub(super) fn emit_pseudo_node(
             continue;
         };
         text_content.push_str(&context.text);
-        if !css_visible || clip_empty {
+        if !css_visible || paint_clip_empty {
             continue;
         }
         let child_layout = layout_state.tree.layout(*child).map_err(layout_error)?;
@@ -1222,7 +1248,12 @@ pub(super) fn emit_pseudo_node(
             context.style,
             false,
         );
-        if !intersects(world_mat.map_rect(child_vis_local), clip_aabb) {
+        if !super::property_tree::EffectTree::rect_paint_visible(
+            world_mat.map_rect(child_vis_local),
+            &clip_node,
+            ancestor_filter_outset,
+            vp_rect,
+        ) {
             continue;
         }
         let shaped = shaper.shape(&context.text, child_local.width, context.style);
@@ -1284,17 +1315,19 @@ pub(super) fn emit_pseudo_node(
         text_content,
     });
 
-    let overlaps_clip = |r: Rect, c: Rect| {
-        c.width > 0.0
-            && c.height > 0.0
-            && r.x < c.right()
-            && r.right() > c.x
-            && r.y < c.bottom()
-            && r.bottom() > c.y
-    };
     let visible = css_visible
-        && !clip_empty
-        && (overlaps_clip(visual_bounds, clip_aabb) || overlaps_clip(ink_world, clip_aabb));
+        && !paint_clip_empty
+        && (super::property_tree::EffectTree::rect_paint_visible(
+            visual_bounds,
+            &clip_node,
+            ancestor_filter_outset,
+            vp_rect,
+        ) || super::property_tree::EffectTree::rect_paint_visible(
+            ink_world,
+            &clip_node,
+            ancestor_filter_outset,
+            vp_rect,
+        ));
     let paint_element = visible.then(|| {
         Arc::new(PaintElement {
             paint_key: PaintKey::Pseudo(owner_id, slot),

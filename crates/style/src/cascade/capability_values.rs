@@ -36,6 +36,9 @@ use super::capability_s03::{
 use super::capability_s04::{
     check_s04_clip_path, check_s04_isolation, check_s04_pointer_events, check_s04_user_select,
 };
+use super::capability_s05::{
+    check_s05_background_blend_mode, check_s05_filter, check_s05_mix_blend_mode,
+};
 use super::capability_values_sizing::{
     SizeKind, check_s01_aspect_ratio, check_s01_flex, check_s01_font_weight, check_s01_gap,
     check_s01_line_height, check_s01_size, check_s02_color_scheme, check_s02_font_family,
@@ -812,7 +815,10 @@ pub(super) fn check_property_value(
             }
         }
         P::Background => check_s01_background(value, raw_value),
+        P::BackgroundBlendMode => check_s05_background_blend_mode(value, raw_value),
         P::BoxShadow => check_s01_box_shadow(value, raw_value),
+        P::Filter => check_s05_filter(value, raw_value),
+        P::MixBlendMode => check_s05_mix_blend_mode(value, raw_value),
         P::Transform => check_s01_transform(value, raw_value),
         P::Translate => check_s01_translate(value, raw_value),
         P::Scale => check_s01_scale(value, raw_value),

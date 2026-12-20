@@ -914,11 +914,17 @@ pub(crate) fn eval_object_position_value(
     Some(format!("{xt} {yt}"))
 }
 
+pub(crate) struct ParsedBlendModes {
+    pub(crate) first: BlendModeVal,
+    pub(crate) multi: Option<std::sync::Arc<[BlendModeVal]>>,
+    pub(crate) text: String,
+}
+
 pub(crate) fn eval_blend_mode_list(
     value: &CssValue,
     allow_comma: bool,
     allow_plus_lighter: bool,
-) -> Option<(BlendModeVal, String)> {
+) -> Option<ParsedBlendModes> {
     let layers: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Comma,
@@ -930,19 +936,24 @@ pub(crate) fn eval_blend_mode_list(
     if layers.is_empty() {
         return None;
     }
-    let mut first = None;
+    let mut modes = Vec::with_capacity(layers.len());
     let mut texts = Vec::with_capacity(layers.len());
     for layer in layers {
         let CssValue::Ident(s) = layer else {
             return None;
         };
         let mode = BlendModeVal::from_css(s, allow_plus_lighter)?;
-        if first.is_none() {
-            first = Some(mode);
-        }
+        modes.push(mode);
         texts.push(mode.as_css_str());
     }
-    Some((first?, texts.join(", ")))
+    let first = *modes.first()?;
+    let multi =
+        (modes.len() > 1 && modes.iter().any(|&m| m != first)).then(|| std::sync::Arc::from(modes));
+    Some(ParsedBlendModes {
+        first,
+        multi,
+        text: texts.join(", "),
+    })
 }
 
 pub(crate) fn eval_font_style(

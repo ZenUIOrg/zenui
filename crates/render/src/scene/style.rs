@@ -10,8 +10,9 @@ use taffy::prelude::{
 use taffy::style::LengthPercentageAuto;
 use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
-    FixedPercent, FixedPx, FontFamilyId, IsolationVal, LegacyCoexistence, LengthPercentage,
-    PointerEventsVal, TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal,
+    BlendModeVal, FixedPercent, FixedPx, FontFamilyId, IsolationVal, LegacyCoexistence,
+    LengthPercentage, PointerEventsVal, TransitionEasing, TransitionPropertyMask, UserSelectVal,
+    VisibilityVal,
 };
 use zenui_style::theme::Theme;
 use zenui_style::token::{RadiusValue, TokenId, TokenValue};
@@ -139,6 +140,10 @@ pub struct ResolvedStyle {
     pub(super) user_select: UserSelectVal,
     /// 是否显式声明了非 `none` 的 2D 变换（即使求值为恒等矩阵，仍创建层叠上下文与 `fixed` 包含块）。
     pub(super) has_declared_transform: bool,
+    /// 是否显式声明了非 `none` 的 CSS `filter`（即使求值为恒等操作，仍创建层叠上下文与 `fixed` 包含块）。
+    pub(super) has_declared_filter: bool,
+    /// CSS `mix-blend-mode` 计算值（非 `Normal` 时创建层叠上下文与 GPU 混合图层）。
+    pub(super) mix_blend_mode: BlendModeVal,
     /// 元素生效的书写方向（默认继承环境方向，可由 CSS `direction` 逐元素覆盖）。
     pub(super) direction: Direction,
     pub(super) text: text::TextStyle,
@@ -189,6 +194,8 @@ impl ResolvedStyle {
             pointer_events: PointerEventsVal::Auto,
             user_select: UserSelectVal::Auto,
             has_declared_transform: false,
+            has_declared_filter: false,
+            mix_blend_mode: BlendModeVal::Normal,
             direction: Direction::Ltr,
             text: text::TextStyle::DEFAULT,
         }
@@ -376,6 +383,21 @@ impl ResolvedStyle {
     /// 元素是否声明了非 `none` 的 2D 变换（用于层叠上下文与 `position: fixed` 包含块判定）。
     pub const fn has_declared_transform(self) -> bool {
         self.has_declared_transform
+    }
+
+    /// 元素是否声明了非 `none` 的 CSS `filter`（用于层叠上下文与 `position: fixed` 包含块判定）。
+    pub const fn has_declared_filter(self) -> bool {
+        self.has_declared_filter
+    }
+
+    /// 元素是否建立 `position: fixed` / `position: absolute` 包含块（CSS Transforms 1 / Filter Effects 1）。
+    pub const fn establishes_fixed_cb(self) -> bool {
+        self.has_declared_transform || self.has_declared_filter
+    }
+
+    /// CSS `mix-blend-mode` 计算值。
+    pub const fn mix_blend_mode(self) -> BlendModeVal {
+        self.mix_blend_mode
     }
 
     /// CSS `isolation` 计算值。

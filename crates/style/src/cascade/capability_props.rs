@@ -492,7 +492,11 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::ClipPath
         | P::PointerEvents
         | P::UserSelect
-        | P::WebkitUserSelect => CapabilityStatus::Supported,
+        | P::WebkitUserSelect
+        // S05：滤镜与混合模式
+        | P::Filter
+        | P::MixBlendMode
+        | P::BackgroundBlendMode => CapabilityStatus::Supported,
 
         P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
             CapabilityStatus::Unsupported {
@@ -500,13 +504,6 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
                 suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead",
             }
         }
-
-        // S05：滤镜与混合模式
-        P::Filter | P::MixBlendMode | P::BackgroundBlendMode => CapabilityStatus::Deferred {
-            step: "S05",
-            reason: "filter layers and blend modes land in step S05",
-            suggestion: Some("use `opacity` or `color-mix()` in S01"),
-        },
 
         // S06：计算值动效、`@keyframes` 与滚动扩展
         P::TransitionBehavior

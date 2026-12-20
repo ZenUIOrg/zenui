@@ -5,6 +5,7 @@
 //! [`records`]；滚动条几何同时供宿主命中测试使用；圆角形状、边框与外轮廓、
 //! 多层/内阴影及背景渐变原语分别位于 [`shape`]、[`border`]、[`shadow`] 与 [`gradient`]。
 
+mod blend;
 mod border;
 mod clip_stack;
 mod gradient;
@@ -26,6 +27,8 @@ mod text_effects;
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 
+use std::collections::HashMap;
+
 use vello_gpu::color::{AlphaColor, Srgb};
 use vello_gpu::kurbo::{
     Affine, BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
@@ -40,11 +43,13 @@ use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
-    DecorationKind, DisplayItem, DisplayPayload, ElementPart, PaintElement, PaintMatrix,
+    DecorationKind, DisplayItem, DisplayPayload, EffectId, ElementPart, PaintElement, PaintMatrix,
     PaintVisuals, ResolvedStyle, TextRun, Visual,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
+pub(crate) use self::blend::ResolvedFilterSlot;
+use self::blend::{FilterBlurCtx, clamp_filter_blur_sigma};
 use self::clip_stack::{ActiveClipStack, RawClipKind};
 pub(crate) use self::records::PaintFrame;
 use self::scale::PaintScale;
@@ -55,105 +60,12 @@ use self::text_effects::{
     paint_text_shadows,
 };
 
-/// 供高斯模糊阴影滤镜层共享的设备空间中间纹理预算上下文。
-///
-/// `vello_gpu` 按每轴中间纹理预算分配滤镜层纹理（默认上限 `max(4096, scene_dim + 512)` 并受设备
-/// `max_texture_dimension_2d` 约束），并在两端各预留 `3σ` 滤波外扩、tile 对齐与 `FILTER_ATLAS_PADDING = 6`；
-/// 在提交滤镜前统一夹紧 `std_deviation` 可防止超大合法 CSS `blur` 触发 `IntermediateTextureError::TooLarge`
-/// 或过度膨胀常驻显存。
-#[derive(Clone, Copy)]
-pub(super) struct FilterBlurCtx {
-    max_filter_w: u32,
-    max_filter_h: u32,
-    scene_w: u32,
-    scene_h: u32,
-    transform_coeffs: [f32; 4],
-    window_scale: f32,
-}
-
-impl FilterBlurCtx {
-    fn from_world(
-        world: PaintMatrix,
-        window_scale: f32,
-        scene_w: u32,
-        scene_h: u32,
-        max_filter_dims: (u32, u32),
-    ) -> Self {
-        let [a, b, c, d, _, _] = world.components();
-        Self {
-            max_filter_w: max_filter_dims.0,
-            max_filter_h: max_filter_dims.1,
-            scene_w,
-            scene_h,
-            transform_coeffs: [a, b, c, d],
-            window_scale: window_scale.max(1e-6),
-        }
-    }
-
-    /// 变换矩阵双轴缩放均为零或非有限时返回 `true`（此时源几何本身已退化为零面积，不应绘制）。
-    pub(super) fn is_degenerate(self) -> bool {
-        let [a, b, c, d] = self.transform_coeffs;
-        let sx = (a.abs() + c.abs()) * self.window_scale;
-        let sy = (b.abs() + d.abs()) * self.window_scale;
-        (!sx.is_finite() || sx <= 1e-6) && (!sy.is_finite() || sy <= 1e-6)
-    }
-}
-
-/// 将请求的高斯标准差夹紧到当前每轴中间纹理尺寸预算内；若源几何或变换退化/无剩余滤镜预算则返回 `0.0`。
-pub(super) fn clamp_filter_blur_sigma(
-    ctx: FilterBlurCtx,
-    requested_sigma: f32,
-    src_local_rect: KurboRect,
-    grows_with_blur: bool,
-) -> f32 {
-    if !requested_sigma.is_finite() || requested_sigma <= 0.0 {
-        return 0.0;
-    }
-    let [a, b, c, d] = ctx.transform_coeffs;
-    let w = src_local_rect.width().max(0.0) as f32;
-    let h = src_local_rect.height().max(0.0) as f32;
-    let src_dev_w = (w * a.abs() + h * c.abs()) * ctx.window_scale;
-    let src_dev_h = (w * b.abs() + h * d.abs()) * ctx.window_scale;
-    let scale_x = (a.abs() + c.abs()) * ctx.window_scale;
-    let scale_y = (b.abs() + d.abs()) * ctx.window_scale;
-    if (!scale_x.is_finite() || scale_x <= 1e-6) && (!scale_y.is_finite() || scale_y <= 1e-6) {
-        return 0.0;
-    }
-
-    // `vello_common` 精确开销：`2 * FILTER_ATLAS_PADDING (12)` + 源盒 tile 向上取整（<= 8）
-    // + `2 * pad` tile 向上取整（<= 8）= 28 物理像素。
-    const EXACT_OVERHEAD_PX: f32 = 28.0;
-
-    let axis_limit = |src_dev: f32, scene_dim: u32, max_dim: u32, axis_scale: f32| -> f32 {
-        if !axis_scale.is_finite() || axis_scale <= 1e-6 {
-            return f32::INFINITY;
-        }
-        let max_f = max_dim as f32;
-        let scene_snapped = scene_dim.next_multiple_of(4) as f32;
-        let by_scene = ((max_f - scene_snapped - EXACT_OVERHEAD_PX) / (12.0 * axis_scale)).max(0.0);
-        let by_src = if !src_dev.is_finite() {
-            0.0
-        } else if grows_with_blur {
-            // `inset` 阴影外包壳按 `3σ + 4` 双向外扩：源宽为 `src_dev + (6σ + 8) * axis_scale`，
-            // 再加 `6σ * axis_scale` 滤镜外扩与 28px 精确对齐/图集开销。
-            ((max_f - src_dev - 8.0 * axis_scale - EXACT_OVERHEAD_PX) / (12.0 * axis_scale))
-                .max(0.0)
-        } else {
-            ((max_f - src_dev - EXACT_OVERHEAD_PX) / (6.0 * axis_scale)).max(0.0)
-        };
-        by_src.max(by_scene)
-    };
-
-    let max_x = axis_limit(src_dev_w, ctx.scene_w, ctx.max_filter_w, scale_x);
-    let max_y = axis_limit(src_dev_h, ctx.scene_h, ctx.max_filter_h, scale_y);
-    requested_sigma.min(max_x).min(max_y).max(0.0)
-}
-
 pub(crate) fn encode(
     frame: &PaintFrame,
     scale: f32,
     palette: RenderPalette,
     max_filter_dims: (u32, u32),
+    resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
 ) -> Result<u64, RenderError> {
@@ -163,6 +75,23 @@ pub(crate) fn encode(
     }
     let scene_w = u32::from(target.width());
     let scene_h = u32::from(target.height());
+    // 当根层直接存在未隔离的 `mix-blend-mode` 子树时，`vello_gpu` 会自动开启透明 `open_root_layer`
+    // 而不读取 swapchain 清屏色；先绘一张视口底色使顶层混合与窗口 `palette.background` 精确作用。
+    if frame
+        .property_trees
+        .effects
+        .get(EffectId::ROOT)
+        .subtree_has_blend
+    {
+        target.reset_transform();
+        target.set_paint(color(palette.background));
+        target.fill_rect(&KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(scene_w),
+            f64::from(scene_h),
+        ));
+    }
     let mut glyph_fallbacks = 0;
     let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
     let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
@@ -181,6 +110,9 @@ pub(crate) fn encode(
         scene_w,
         scene_h,
         max_filter_dims,
+        Affine::IDENTITY,
+        None,
+        resolved_filters,
         &mut clip_stack,
         target,
         resources,
@@ -188,6 +120,72 @@ pub(crate) fn encode(
         &mut tile_budget,
     )?;
     clip_stack.clear(target);
+    target.reset_transform();
+    target.set_fill_rule(Fill::NonZero);
+    Ok(glyph_fallbacks)
+}
+
+/// 将单个活跃 CSS `filter` 效果组的内部内容光栅化到离屏图集 slot 中（跳过祖先裁剪与本组 `clip-path`/`opacity`/`mix-blend-mode`）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_filtered_span_offscreen(
+    frame: &PaintFrame,
+    child_spans: &[Vec<u32>],
+    span_idx: u32,
+    scale: f32,
+    palette: RenderPalette,
+    max_filter_dims: (u32, u32),
+    slot_base_transform: Affine,
+    slot_atlas_clip: KurboRect,
+    resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+) -> Result<u64, RenderError> {
+    let dl = &frame.display_list;
+    let span = dl.effect_spans[span_idx as usize];
+    let eff = frame.property_trees.effects.get(span.effect_id);
+    if eff.is_invisible() || span.item_start >= span.item_end {
+        return Ok(0);
+    }
+    let scene_w = u32::from(target.width());
+    let scene_h = u32::from(target.height());
+    let mut glyph_fallbacks = 0;
+    let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
+
+    // 1. 以硬矩形裁剪隔离本 slot，确保同图集相邻 slot 零串绘。
+    target.reset_transform();
+    target.set_fill_rule(Fill::NonZero);
+    target.push_clip_rect(&slot_atlas_clip);
+
+    // 2. 跳过祖先裁剪链（`<= eff.clip_id`）与本组自身 `clip-path`（`owner_effect == eff`）：
+    //    自身 `overflow` 与全部后代裁剪在滤波前生效，本组 `clip-path`/`opacity`/`mix-blend-mode` 与祖先裁剪在滤波后施加。
+    let mut clip_stack = ActiveClipStack::new();
+    clip_stack.ignore_clip_ancestors(&frame.property_trees.clips, eff.clip_id);
+    clip_stack.push_baked_effect(span.effect_id);
+
+    // 3. 若本组内部存在未隔离的 `mix-blend-mode` 子树，`filter` 建立的层叠上下文已是隔离根，
+    //    整张离屏 slot 初始为透明，天然满足 CSS Compositing 1 隔离语义。
+    encode_span_body(
+        span_idx,
+        frame,
+        child_spans,
+        scale,
+        palette,
+        scene_w,
+        scene_h,
+        max_filter_dims,
+        slot_base_transform,
+        Some(slot_atlas_clip),
+        resolved_filters,
+        &mut clip_stack,
+        target,
+        resources,
+        &mut glyph_fallbacks,
+        &mut tile_budget,
+    )?;
+
+    clip_stack.clear(target);
+    clip_stack.pop_baked_effect(span.effect_id);
+    target.pop_clip();
     target.reset_transform();
     target.set_fill_rule(Fill::NonZero);
     Ok(glyph_fallbacks)
@@ -203,6 +201,9 @@ fn encode_span(
     scene_w: u32,
     scene_h: u32,
     max_filter_dims: (u32, u32),
+    base_transform: Affine,
+    offscreen_slot_clip: Option<KurboRect>,
+    resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -215,31 +216,162 @@ fn encode_span(
     if eff.is_invisible() || span.item_start >= span.item_end {
         return Ok(());
     }
+
+    // 若本组已由 Render-Graph 离线滤波，直接在父场景贴回产物纹理并依次施加 `clip-path -> opacity -> mix-blend-mode` 与祖先裁剪。
+    if let Some(slot) = resolved_filters.get(&span_idx) {
+        let pt = &frame.property_trees;
+        if offscreen_slot_clip.is_some() || !pt.clips.get(eff.clip_id).is_empty {
+            clip_stack.sync_to(
+                target,
+                &pt.clips,
+                &pt.transforms,
+                scale,
+                base_transform,
+                eff.clip_id,
+            );
+            let blend = blend::blend_mode_to_vello(eff.mix_blend_mode);
+            let alpha = (eff.opacity < 1.0).then_some(eff.opacity);
+            let need_layer = blend.is_some() || alpha.is_some();
+            let mut pushed_clip_path = false;
+            if need_layer {
+                if let Some(cp) = &eff.clip_path {
+                    let world = pt
+                        .transforms
+                        .world_with_offset(eff.transform_id, eff.local_offset);
+                    let phys = base_transform * Affine::scale(f64::from(scale)) * world.to_kurbo();
+                    target.set_transform(phys);
+                    target.set_fill_rule(cp.fill_rule);
+                    target.push_layer(Some(&cp.path), blend, alpha, None, None);
+                    target.reset_transform();
+                    target.set_fill_rule(Fill::NonZero);
+                } else {
+                    target.push_layer(None, blend, alpha, None, None);
+                }
+            } else if let Some(cp) = &eff.clip_path {
+                let world = pt
+                    .transforms
+                    .world_with_offset(eff.transform_id, eff.local_offset);
+                let phys = base_transform * Affine::scale(f64::from(scale)) * world.to_kurbo();
+                target.set_transform(phys);
+                target.set_fill_rule(cp.fill_rule);
+                target.push_clip_path(&cp.path);
+                target.reset_transform();
+                target.set_fill_rule(Fill::NonZero);
+                pushed_clip_path = true;
+            }
+
+            target.set_transform(base_transform * slot.composite_transform);
+            target.reset_paint_transform();
+            target.set_paint(ImageBrush {
+                image: ImageSource::external_texture(
+                    slot.texture_id,
+                    TextureRegion::Rect(slot.region),
+                    true,
+                ),
+                sampler: ImageSampler {
+                    alpha: 1.0,
+                    quality: slot.quality,
+                    ..Default::default()
+                },
+            });
+            target.fill_rect(&KurboRect::new(
+                0.0,
+                0.0,
+                f64::from(slot.width),
+                f64::from(slot.height),
+            ));
+            target.reset_transform();
+
+            if need_layer {
+                target.pop_layer();
+            } else if pushed_clip_path {
+                target.pop_clip();
+            }
+        }
+        return Ok(());
+    }
+
+    // 处于视口外被 Render-Graph 剔除的活跃滤镜组不直接回退未滤波内容，避免跳过滤波。
+    if eff.has_active_filter() {
+        return Ok(());
+    }
+
     let pushed_layer = eff.needs_gpu_layer();
     let baked_clip = eff.clip_path_baked_by_layer();
     if pushed_layer {
         // 进入隔离图层前清空全部 `raw_clips`，防止祖先 `overflow` 误裁组内 `position: fixed` 后代。
         clip_stack.clear(target);
+        let blend = blend::blend_mode_to_vello(eff.mix_blend_mode);
+        let alpha = (eff.opacity < 1.0).then_some(eff.opacity);
         if let Some(cp) = &eff.clip_path {
             let world = frame
                 .property_trees
                 .transforms
                 .world_with_offset(eff.transform_id, eff.local_offset);
-            let phys = Affine::scale(f64::from(scale)) * world.to_kurbo();
+            let phys = base_transform * Affine::scale(f64::from(scale)) * world.to_kurbo();
             target.set_transform(phys);
             target.set_fill_rule(cp.fill_rule);
-            let alpha = (eff.opacity < 1.0).then_some(eff.opacity);
-            target.push_layer(Some(&cp.path), None, alpha, None, None);
+            target.push_layer(Some(&cp.path), blend, alpha, None, None);
             target.reset_transform();
             target.set_fill_rule(Fill::NonZero);
         } else {
-            target.push_opacity_layer(eff.opacity);
+            target.push_layer(None, blend, alpha, None, None);
         }
         if baked_clip {
             clip_stack.push_baked_effect(span.effect_id);
         }
     }
 
+    encode_span_body(
+        span_idx,
+        frame,
+        child_spans,
+        scale,
+        palette,
+        scene_w,
+        scene_h,
+        max_filter_dims,
+        base_transform,
+        offscreen_slot_clip,
+        resolved_filters,
+        clip_stack,
+        target,
+        resources,
+        glyph_fallbacks,
+        tile_budget,
+    )?;
+
+    if pushed_layer {
+        clip_stack.clear(target);
+        target.pop_layer();
+        if baked_clip {
+            clip_stack.pop_baked_effect(span.effect_id);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_span_body(
+    span_idx: u32,
+    frame: &PaintFrame,
+    child_spans: &[Vec<u32>],
+    scale: f32,
+    palette: RenderPalette,
+    scene_w: u32,
+    scene_h: u32,
+    max_filter_dims: (u32, u32),
+    base_transform: Affine,
+    offscreen_slot_clip: Option<KurboRect>,
+    resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    clip_stack: &mut ActiveClipStack,
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    glyph_fallbacks: &mut u64,
+    tile_budget: &mut usize,
+) -> Result<(), RenderError> {
+    let dl = &frame.display_list;
+    let span = dl.effect_spans[span_idx as usize];
     let mut cursor = span.item_start;
     for &child_idx in &child_spans[span_idx as usize] {
         let child = dl.effect_spans[child_idx as usize];
@@ -252,6 +384,8 @@ fn encode_span(
                 scene_w,
                 scene_h,
                 max_filter_dims,
+                base_transform,
+                offscreen_slot_clip,
                 clip_stack,
                 target,
                 resources,
@@ -269,6 +403,9 @@ fn encode_span(
             scene_w,
             scene_h,
             max_filter_dims,
+            base_transform,
+            offscreen_slot_clip,
+            resolved_filters,
             clip_stack,
             target,
             resources,
@@ -286,6 +423,8 @@ fn encode_span(
             scene_w,
             scene_h,
             max_filter_dims,
+            base_transform,
+            offscreen_slot_clip,
             clip_stack,
             target,
             resources,
@@ -293,14 +432,6 @@ fn encode_span(
             tile_budget,
         )?;
         cursor += 1;
-    }
-
-    if pushed_layer {
-        clip_stack.clear(target);
-        target.pop_layer();
-        if baked_clip {
-            clip_stack.pop_baked_effect(span.effect_id);
-        }
     }
     Ok(())
 }
@@ -314,6 +445,8 @@ fn encode_item(
     scene_w: u32,
     scene_h: u32,
     max_filter_dims: (u32, u32),
+    base_transform: Affine,
+    offscreen_slot_clip: Option<KurboRect>,
     clip_stack: &mut ActiveClipStack,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -322,14 +455,22 @@ fn encode_item(
 ) -> Result<(), RenderError> {
     let pt = &frame.property_trees;
     let clip_node = pt.clips.get(item.clip_id);
-    if clip_node.is_empty {
+    // 离屏滤镜渲染期间由 `offscreen_slot_clip` 控制反向输入可见域，不被提前截断的祖先/视口裁剪短路。
+    if offscreen_slot_clip.is_none() && clip_node.is_empty {
         return Ok(());
     }
-    clip_stack.sync_to(target, &pt.clips, &pt.transforms, scale, item.clip_id);
+    clip_stack.sync_to(
+        target,
+        &pt.clips,
+        &pt.transforms,
+        scale,
+        base_transform,
+        item.clip_id,
+    );
     let world = pt
         .transforms
         .world_with_offset(item.transform_id, item.local_offset);
-    let item_transform = world_physical_transform(world, scale);
+    let item_transform = base_transform * world_physical_transform(world, scale);
     if item_transform == Affine::IDENTITY {
         target.reset_transform();
     } else {
@@ -337,10 +478,18 @@ fn encode_item(
     }
     match &item.payload {
         DisplayPayload::Element { element, part } => {
-            let blur_ctx =
-                FilterBlurCtx::from_world(world, scale, scene_w, scene_h, max_filter_dims);
-            let visible_local_clip =
-                local_visible_clip_from_components(world.components(), clip_node.world_aabb);
+            let blur_ctx = FilterBlurCtx::from_physical_affine(
+                item_transform,
+                scene_w,
+                scene_h,
+                max_filter_dims,
+            );
+            let visible_local_clip = match offscreen_slot_clip {
+                Some(slot_rect) => inverse_map_rect_affine(item_transform, slot_rect),
+                None => {
+                    local_visible_clip_from_components(world.components(), clip_node.world_aabb)
+                }
+            };
             paint_item(
                 target,
                 element,
@@ -349,7 +498,7 @@ fn encode_item(
                 palette,
                 resources,
                 glyph_fallbacks,
-                glyph_scale(world, scale),
+                glyph_scale_from_affine(item_transform),
                 blur_ctx,
                 clip_stack,
                 item_transform,
@@ -365,13 +514,38 @@ fn encode_item(
     Ok(())
 }
 
+/// 将离屏 slot 矩形经 `item_transform.inverse()` 映射回元素本地空间，用于避免渐变瓦片被视口提前裁掉。
+fn inverse_map_rect_affine(item_transform: Affine, rect: KurboRect) -> Option<KurboRect> {
+    let inv = item_transform.inverse();
+    if !inv.is_finite() {
+        return None;
+    }
+    let corners = [
+        inv * KurboPoint::new(rect.x0, rect.y0),
+        inv * KurboPoint::new(rect.x1, rect.y0),
+        inv * KurboPoint::new(rect.x0, rect.y1),
+        inv * KurboPoint::new(rect.x1, rect.y1),
+    ];
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for p in corners {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    (x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+        .then(|| KurboRect::new(x0, y0, x1, y1))
+}
+
 /// glifo 会把无斜切的等比正缩放吸收进字号；彩色字形的能力判断使用同一
 /// 个有效字号，图集上限与位图选择才不会在 DPI 缩放下错位。
-fn glyph_scale(world: PaintMatrix, window_scale: f32) -> f32 {
-    let [a, b, c, d, _, _] = world.components();
-    let uniform =
-        a > 0.0 && (a - d).abs() < f32::EPSILON && b.abs() < f32::EPSILON && c.abs() < f32::EPSILON;
-    if uniform { a * window_scale } else { 1.0 }
+fn glyph_scale_from_affine(phys: Affine) -> f32 {
+    let [a, b, c, d, _, _] = phys.as_coeffs();
+    let uniform = a > 0.0 && (a - d).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6;
+    if uniform { a as f32 } else { 1.0 }
 }
 
 /// 计算元素自身非 `visible` 的 `overflow-x`/`overflow-y` 内边距盒裁剪几何。

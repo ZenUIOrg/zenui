@@ -128,20 +128,20 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
             "`{bad_s04}` must fail closed under CURRENT in S04"
         );
     }
-    for (cls, expected_step) in [
-        ("blur-[4px]", "S05"),
-        ("brightness-[150%]", "S05"),
-        ("contrast-[125%]", "S05"),
-        ("saturate-[150%]", "S05"),
-        ("hue-rotate-[30deg]", "S05"),
+    for cls in [
+        "blur-[4px]",
+        "brightness-[150%]",
+        "contrast-[125%]",
+        "saturate-[150%]",
+        "hue-rotate-[30deg]",
+        "drop-shadow-[0_4px_8px_rgba(0,0,0,0.25)]",
+        "mix-blend-multiply",
+        "bg-blend-screen",
     ] {
-        let err = ds
-            .compile_checked(cls, CapabilityMatrix::CURRENT)
-            .expect_err(&format!("expected CURRENT to defer `{cls}`"));
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
-            "`{cls}` should be Deferred({expected_step}), got {:?}",
-            err.status
+            ds.compile_checked(cls, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("expected CURRENT to accept `{cls}` in S05: {e}"))
+                .is_some()
         );
         assert!(
             ds.compile_checked(cls, CapabilityMatrix::FULL_CASCADE)

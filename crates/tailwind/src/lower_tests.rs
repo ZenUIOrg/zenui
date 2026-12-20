@@ -148,9 +148,14 @@ fn checked_lowering_enforces_current_capability_matrix_and_prunes_dead_supports(
             .contains(zenui_style::cascade::PseudoElementMask::BEFORE)
     );
 
-    let err = ds
+    let blur_ok = ds
         .lower_candidates_checked(&["blur-md"], CapabilityMatrix::CURRENT)
-        .expect_err("blur-md must be rejected under CURRENT");
+        .expect("blur-md should pass CURRENT in S05");
+    assert_eq!(blur_ok.sheet.rule_count(), 1);
+
+    let err = ds
+        .lower_candidates_checked(&["backdrop-blur-md"], CapabilityMatrix::CURRENT)
+        .expect_err("backdrop-blur-md must be rejected under CURRENT until S09");
     assert!(matches!(err, LowerError::Capability(_)));
 }
 

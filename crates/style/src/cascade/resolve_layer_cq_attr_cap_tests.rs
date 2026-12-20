@@ -849,7 +849,7 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         ("all: var(--a, unset)", Some("S07")),
         ("font: var(--f, 12px sans-serif)", Some("S08")),
         ("text-indent: var(--i, 10px)", Some("S08")),
-        ("filter: var(--fl, blur(4px))", Some("S05")),
+        ("backdrop-filter: var(--fl, blur(4px))", Some("S09")),
         (
             "animation: var(--evil, spin 1s linear infinite)",
             Some("S06"),

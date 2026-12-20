@@ -9303,3 +9303,6 @@ fn s04_negative_z_index_paints_between_sc_backdrop_and_foreground_and_clip_barri
         "outer rounded overflow clip survives ClipBarrier un-nest/re-push"
     );
 }
+
+#[path = "gpu_suites/s05_filters_and_blending.rs"]
+mod s05_filters_and_blending;

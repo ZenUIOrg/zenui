@@ -231,6 +231,11 @@ pub(crate) fn normalize_typed_bg_layers(style: &mut ComputedStyle, layer_count: 
     );
     normalize_slice_to_scalar(&mut layers.origins, n, Some(style.paint.background_origin));
     normalize_slice_to_scalar(&mut layers.clips, n, Some(style.paint.background_clip));
+    normalize_slice_to_scalar(
+        &mut layers.blend_modes,
+        n,
+        Some(style.paint.background_blend_mode),
+    );
 
     if layers.is_empty() {
         style.paint.bg_layers = None;

@@ -1437,12 +1437,12 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
     assert!(c.check_capability(cur).is_err());
 
     let mut c = ds
-        .compile_candidate("supports-[display:table]:blur-sm")
+        .compile_candidate("supports-[display:table]:backdrop-blur-sm")
         .unwrap();
     c.candidate.variants = vec![sup_flex];
     assert!(matches!(
         c.check_capability(cur).unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S05", .. }
+        CapabilityStatus::Deferred { step: "S09", .. }
     ));
     let mut c = ds
         .compile_candidate("supports-[display:flex]:@container")

@@ -713,9 +713,9 @@ impl RetainedLayout {
         env: &SceneEnv,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
-        let from_motion = !resolved.has_declared_transform()
+        let from_motion = !resolved.establishes_fixed_cb()
             && motion.has_active_transform_transition(id, resolved, cascade_transform, env);
-        let desired = resolved.has_declared_transform() || from_motion;
+        let desired = resolved.establishes_fixed_cb() || from_motion;
         if from_motion {
             self.motion_fixed_cbs.insert(tnode);
         } else {

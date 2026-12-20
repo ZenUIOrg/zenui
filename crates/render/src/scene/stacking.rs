@@ -671,7 +671,7 @@ impl<'a> DisplayListBuilder<'a> {
 
     fn finish(mut self) -> (DisplayList, Vec<(usize, bool)>) {
         self.end_effect_span(0);
-        self.pt.effects.finalize();
+        self.pt.effects.finalize(&self.pt.transforms);
         for span in &mut self.effect_spans {
             span.world_bounds = self.pt.effects.get(span.effect_id).subtree_world_bounds;
         }

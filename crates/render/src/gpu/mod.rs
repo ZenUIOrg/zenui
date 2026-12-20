@@ -5,6 +5,9 @@
 //! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
 //! 第二份调色板。
 
+mod filter_graph;
+mod filter_pipeline;
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -310,6 +313,8 @@ pub struct GpuRenderer {
     epoch: u64,
     images: HashMap<u64, CachedImageTexture>,
     image_uploads: u64,
+    /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
+    filter_pipelines: Option<filter_pipeline::FilterPipelines>,
 }
 
 impl GpuRenderer {
@@ -341,18 +346,26 @@ impl GpuRenderer {
             epoch: NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed),
             images: HashMap::new(),
             image_uploads: 0,
+            filter_pipelines: None,
         }
     }
 
     /// 调整目标尺寸；复用已有的 vello 渲染器与资源，只重建深度视图。
     ///
     /// vello 在每帧准备阶段按目标尺寸更新配置缓冲，因此窗口缩放不需要重建
-    /// pipeline 与渲染资源。
+    /// pipeline 与渲染资源；滤镜离屏纹理池同步释放以便按新尺寸按需缩容。
     pub fn resize(&mut self, config: RenderTargetConfig) {
         self.depth = self.renderer.create_depth_texture_view(&RenderSize {
             width: config.width,
             height: config.height,
         });
+        if let Some(pipes) = self.filter_pipelines.as_mut() {
+            if pipes.format() != config.format {
+                self.filter_pipelines = None;
+            } else {
+                pipes.release_textures();
+            }
+        }
         self.config = config;
     }
 
@@ -377,6 +390,9 @@ impl GpuRenderer {
     /// 这里编码；同一份场景重复准备不会重建记录。呈现仍是完整帧：记录覆盖
     /// 场景的全部可见元素，不依赖上一帧后备缓冲。绘制颜色与清屏色都取自
     /// 场景携带的主题派生调色板。
+    ///
+    /// 当本帧包含非恒等 CSS `filter` 效果组时，内部会先按嵌套深度向本渲染器的
+    /// `Queue` 提交离屏滤镜图集子编码器，再将最终主场景编码进调用方 `encoder`。
     pub fn render_prepared(
         &mut self,
         scene: &Scene,
@@ -390,8 +406,7 @@ impl GpuRenderer {
         })?;
         let palette = frame.palette;
         // 绑定只包含本帧实际绘制的图像；占位与不可见元素不上传纹理。
-        let bindings = self.sync_image_textures(frame)?;
-        let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+        let mut bindings = self.sync_image_textures(frame)?;
         let device_max = self
             .device
             .limits()
@@ -413,11 +428,37 @@ impl GpuRenderer {
                     .saturating_add(512),
             )
             .min(device_max);
-        let glyph_fallbacks = crate::paint::encode(
+
+        let mut glyph_fallbacks = 0_u64;
+        let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
+            filter_graph::execute_filter_graph(
+                &self.device,
+                &self.queue,
+                self.config.format,
+                (self.config.width, self.config.height),
+                (max_filter_w, max_filter_h),
+                scene.viewport().scale(),
+                frame,
+                &mut self.renderer,
+                &mut self.resources,
+                &mut self.filter_pipelines,
+                &mut bindings,
+                &mut glyph_fallbacks,
+            )?
+        } else {
+            if let Some(pipes) = self.filter_pipelines.as_mut() {
+                pipes.note_idle_frame();
+            }
+            HashMap::new()
+        };
+
+        let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+        glyph_fallbacks += crate::paint::encode(
             frame,
             scene.viewport().scale(),
             palette,
             (max_filter_w, max_filter_h),
+            &resolved_filters,
             &mut vello_scene,
             &mut self.resources,
         )?;

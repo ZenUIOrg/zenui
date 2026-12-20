@@ -1100,7 +1100,7 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
     assert_eq!(iso_tr.computed_value("isolation"), "isolate");
 
     let sheet = CompiledSheet::parse_css(
-        ".box { --f: revert-layer; filter: var(--f); }",
+        ".box { --f: revert-layer; backdrop-filter: var(--f); }",
         CapabilityMatrix::FULL_CASCADE,
     )
     .unwrap();
@@ -1116,17 +1116,17 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
         &env_cur,
     )
     .expect_err(
-        "unchecked FULL_CASCADE sheet with Deferred(S05) `filter` must fail CURRENT resolve",
+        "unchecked FULL_CASCADE sheet with Deferred(S09) `backdrop-filter` must fail CURRENT resolve",
     );
     assert!(
         matches!(
             err,
             ResolveError::Capability(CapabilityError {
-                status: CapabilityStatus::Deferred { step: "S05", .. },
+                status: CapabilityStatus::Deferred { step: "S09", .. },
                 ..
             })
         ),
-        "expected Deferred(S05) CapabilityError for `filter`, got {err:?}"
+        "expected Deferred(S09) CapabilityError for `backdrop-filter`, got {err:?}"
     );
 }
 

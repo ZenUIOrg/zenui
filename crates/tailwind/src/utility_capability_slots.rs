@@ -124,16 +124,18 @@ pub(crate) fn check_tailwind_internal_prop(
         | "--tw-saturate"
         | "--tw-sepia"
         | "--tw-drop-shadow"
-        | "--tw-drop-shadow-alpha"
-        | "--tw-drop-shadow-color"
-        | "--tw-drop-shadow-size" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S05",
-                reason: "filter layers and drop-shadow effects land in step S05",
-                suggestion: Some("use `opacity` or `color-mix()` in S01"),
-            },
-        )),
+        | "--tw-drop-shadow-size" => {
+            check_tw_filter_slot(property, val, matrix)?;
+            Ok(true)
+        }
+        "--tw-drop-shadow-color" => {
+            check_tw_slot_as_property(property, "color", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-drop-shadow-alpha" => {
+            check_tw_slot_as_property(property, "opacity", val, matrix)?;
+            Ok(true)
+        }
         "--tw-scroll-snap-strictness" => Err(CapabilityError::new(
             property.to_owned(),
             CapabilityStatus::Deferred {
@@ -271,6 +273,7 @@ fn tw_slot_target_property(property: &str) -> Option<&'static str> {
         | "--tw-shadow-color"
         | "--tw-inset-shadow-color"
         | "--tw-text-shadow-color"
+        | "--tw-drop-shadow-color"
         | "--tw-ring-color"
         | "--tw-inset-ring-color"
         | "--tw-ring-offset-color" => Some("color"),
@@ -282,9 +285,15 @@ fn tw_slot_target_property(property: &str) -> Option<&'static str> {
         | "--tw-ring-shadow"
         | "--tw-inset-ring-shadow"
         | "--tw-ring-offset-shadow" => Some("box-shadow"),
-        "--tw-shadow-alpha" | "--tw-inset-shadow-alpha" | "--tw-text-shadow-alpha" => {
-            Some("opacity")
-        }
+        "--tw-blur" => Some("filter-blur"),
+        "--tw-brightness" | "--tw-contrast" | "--tw-grayscale" | "--tw-invert" | "--tw-opacity"
+        | "--tw-saturate" | "--tw-sepia" => Some("opacity"),
+        "--tw-hue-rotate" => Some("rotate"),
+        "--tw-drop-shadow" | "--tw-drop-shadow-size" => Some("box-shadow"),
+        "--tw-shadow-alpha"
+        | "--tw-inset-shadow-alpha"
+        | "--tw-text-shadow-alpha"
+        | "--tw-drop-shadow-alpha" => Some("opacity"),
         "--tw-ring-offset-width" => Some("border-width"),
         "--tw-content" => Some("content"),
         _ => None,
@@ -415,6 +424,68 @@ fn check_tw_gradient_slot(
     } else {
         Err(reject())
     }
+}
+
+/// 校验 S05 `--tw-*` 滤镜组合槽（放行 `blur-none` / `drop-shadow-none` 发出的纯空白清除值，
+/// 其余非空值直接委托 `filter` 能力校验器并递归拦截嵌套 `url()` 与非法 `--tw-drop-shadow-color` 回退）。
+fn check_tw_filter_slot(
+    tw_prop: &str,
+    val: &str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    if value_has_top_level_semicolon(val) {
+        return Err(CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "Tailwind internal slot value cannot contain a top-level `;`",
+                suggestion: "provide a valid CSS filter value without embedded `;`",
+            },
+        ));
+    }
+    let trimmed = trim_js(val);
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    check_tw_slot_as_property(tw_prop, "filter", trimmed, matrix)?;
+    let reject = || {
+        CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "malformed or unsupported filter value in Tailwind slot",
+                suggestion: "use a valid CSS filter function or `var(...)` expression",
+            },
+        )
+    };
+    let parsed = parse_value(trimmed).map_err(|_| reject())?;
+    walk_css_value_exhaustive(
+        &parsed,
+        &mut |node| match node {
+            zenui_css::value::CssValue::RawTokens(_) => Err(reject()),
+            zenui_css::value::CssValue::Function { name, .. }
+                if name.eq_ignore_ascii_case("url") =>
+            {
+                Err(CapabilityError::new(
+                    format!("{tw_prop}: {val}"),
+                    CapabilityStatus::Unsupported {
+                        reason: "SVG `url()` filter references are outside ZenUI's 2D desktop rendering model",
+                        suggestion: "use standard CSS filter functions instead",
+                    },
+                ))
+            }
+            _ => Ok(()),
+        },
+        &mut |name, fallback_raw| {
+            if name == "--tw-drop-shadow-color"
+                && let Some(fb) = fallback_raw
+            {
+                let fb_trimmed = trim_js(fb);
+                if !fb_trimmed.is_empty() && !fb_trimmed.eq_ignore_ascii_case("initial") {
+                    check_tw_slot_as_property(tw_prop, "color", fb_trimmed, matrix)?;
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn check_tw_shadow_color_fallbacks(
@@ -691,6 +762,11 @@ pub(crate) fn check_utility_data_type_hints(
     if stem.starts_with("bg-linear-") && dt == "angle" {
         return Ok(());
     }
+    // Tailwind 4 的 `drop-shadow-[shadow:...]` 将值改写进 `drop-shadow(... var(--tw-drop-shadow-color, ...))` 后写入 `filter`，
+    // 不直接出现在 `box-shadow` 声明中，此处显式对 `drop-shadow-*` 放行 `shadow:` 提示。
+    if stem.starts_with("drop-shadow-") && dt == "shadow" {
+        return Ok(());
+    }
     let mut target_props = Vec::new();
     // 对带固定伴随默认声明的多声明工具（如 `transition-*`），只校验真实承载用户值的目标属性，
     // 避免参数名恰好命中伴随默认声明 `var(--tw-duration, var(--default-transition-duration))` 而绕过门禁。
@@ -859,7 +935,9 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         // Tailwind 4.3.5 的 `outline-*` 将 `length`/`number`/`percentage` 均路由至 `outline-width`；
         // 非法字面量（如 `outline-[number:2]`、`outline-[percentage:50%]`）仍由 `check_s01_border_width_list` 拦截。
         "outline-width" => matches!(data_type, "length" | "number" | "percentage"),
-        "outline-offset" | "letter-spacing" | "text-underline-offset" => data_type == "length",
+        "outline-offset" | "letter-spacing" | "text-underline-offset" | "filter-blur" => {
+            data_type == "length"
+        }
         "line-height" | "stroke-width" => {
             matches!(data_type, "length" | "percentage" | "number")
         }

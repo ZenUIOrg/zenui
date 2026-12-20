@@ -58,6 +58,8 @@ pub(crate) struct ActiveClipStack {
     pushed: Vec<PushedRawClip>,
     /// 当前打开且已把自身 `clip-path` 烘焙进 `Regular` 图层的 [`EffectId`] 集合。
     baked_effects: Vec<EffectId>,
+    /// 离屏滤镜渲染期间须跳过的祖先裁剪集合（将在滤镜后回贴父场景时施加）。
+    ignored_clips: Vec<ClipId>,
     /// 供 LCA 过渡复用的临时路径缓冲（避免逐元素堆分配）。
     scratch_path: Vec<ClipId>,
 }
@@ -68,7 +70,19 @@ impl ActiveClipStack {
             current_clip: ClipId::ROOT,
             pushed: Vec::new(),
             baked_effects: Vec::new(),
+            ignored_clips: Vec::new(),
             scratch_path: Vec::new(),
+        }
+    }
+
+    /// 登记需要跳过的祖先裁剪链（包含 `stop_clip` 直至 `ClipId::ROOT`），用于离屏滤镜 pass。
+    pub(crate) fn ignore_clip_ancestors(&mut self, clips: &ClipTree, mut stop_clip: ClipId) {
+        while stop_clip != ClipId::ROOT {
+            self.ignored_clips.push(stop_clip);
+            match clips.get(stop_clip).parent {
+                Some(p) => stop_clip = p,
+                None => break,
+            }
         }
     }
 
@@ -92,6 +106,7 @@ impl ActiveClipStack {
         clips: &ClipTree,
         transforms: &TransformTree,
         window_scale: f32,
+        base_transform: Affine,
         target_clip: ClipId,
     ) {
         if self.current_clip == target_clip {
@@ -107,10 +122,13 @@ impl ActiveClipStack {
             }
             cursor = clips.get(cursor).parent.unwrap_or(ClipId::ROOT);
         }
-        // 2. 按由浅入深顺序压入 `lca`（不含）到 `target_clip`（含）之间未被外层图层烘焙的裁剪节点。
+        // 2. 按由浅入深顺序压入 `lca`（不含）到 `target_clip`（含）之间未被外层图层烘焙或跳过的裁剪节点。
         clips.collect_path_below(lca, target_clip, &mut self.scratch_path);
-        let scale_affine = Affine::scale(f64::from(window_scale));
+        let scale_affine = base_transform * Affine::scale(f64::from(window_scale));
         for &cid in &self.scratch_path {
+            if self.ignored_clips.contains(&cid) {
+                continue;
+            }
             let node = clips.get(cid);
             if node
                 .owner_effect
@@ -311,7 +329,14 @@ mod tests {
 
         let mut target = vello_gpu::Scene::new(200, 200);
         let mut stack = ActiveClipStack::new();
-        stack.sync_to(&mut target, &pt.clips, &pt.transforms, 1.0, c2);
+        stack.sync_to(
+            &mut target,
+            &pt.clips,
+            &pt.transforms,
+            1.0,
+            Affine::IDENTITY,
+            c2,
+        );
         assert_eq!(stack.pushed.len(), 2);
 
         // Run N=2 ClipBarrier both without and with ExtraClip.
@@ -354,7 +379,14 @@ mod tests {
         assert_eq!(stack.pushed.len(), 2);
 
         // LCA switch c2 -> c3 keeps c1 and swaps c2 for c3.
-        stack.sync_to(&mut target, &pt.clips, &pt.transforms, 1.0, c3);
+        stack.sync_to(
+            &mut target,
+            &pt.clips,
+            &pt.transforms,
+            1.0,
+            Affine::IDENTITY,
+            c3,
+        );
         assert_eq!(stack.pushed.len(), 2);
         assert_eq!(stack.pushed[0].clip_id, c1);
         assert_eq!(stack.pushed[1].clip_id, c3);

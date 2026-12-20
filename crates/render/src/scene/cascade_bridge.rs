@@ -17,9 +17,9 @@ use taffy::prelude::{
 use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    AspectRatioVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
-    ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
-    FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
+    AspectRatioVal, BlendModeVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection,
+    ComputedLineHeight, ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal,
+    FlexWrapVal, FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
     MatchDepRecorder, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError,
     ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
     TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
@@ -1237,6 +1237,14 @@ fn overlay_effects_and_misc(
         *declared_cursor = cursor_to_zenui(out.style.props.cursor);
     }
     let effects = out.style.effects.as_deref();
+    if should_apply(out, StandardProperty::MixBlendMode, legacy_winners, &[]) {
+        resolved.mix_blend_mode = effects.map_or(BlendModeVal::Normal, |e| e.mix_blend_mode);
+    }
+    if should_apply(out, StandardProperty::Filter, legacy_winners, &[]) {
+        resolved.has_declared_filter = effects
+            .and_then(|e| e.filter_ops.as_deref())
+            .is_some_and(|ops| !ops.is_empty());
+    }
     let mut cascade_transform = None;
     let apply_tr = should_apply(
         out,

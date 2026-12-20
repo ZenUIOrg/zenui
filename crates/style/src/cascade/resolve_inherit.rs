@@ -801,7 +801,13 @@ pub(crate) fn copy_property_from_parent(
             style.paint.background_attachment = parent.paint.background_attachment
         }
         P::BackgroundBlendMode => {
-            style.paint.background_blend_mode = parent.paint.background_blend_mode
+            style.paint.background_blend_mode = parent.paint.background_blend_mode;
+            let modes = parent
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.blend_modes.clone());
+            style.paint.set_bg_layer(modes, |b, v| b.blend_modes = v);
         }
         P::BorderTopColor => {
             style.paint.border_color.top = parent.paint.border_color.top;
@@ -1003,7 +1009,15 @@ pub(crate) fn copy_property_from_parent(
         P::Translate => copy_eff_opt(style, parent, |e| e.translate, |e, v| e.translate = v),
         P::Scale => copy_eff_opt(style, parent, |e| e.scale, |e, v| e.scale = v),
         P::Rotate => copy_eff_opt(style, parent, |e| e.rotate, |e, v| e.rotate = v),
-        P::Filter => copy_eff_opt(style, parent, |e| e.filter.clone(), |e, v| e.filter = v),
+        P::Filter => {
+            copy_eff_opt(style, parent, |e| e.filter.clone(), |e, v| e.filter = v);
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.filter_ops.clone(),
+                |e, v| e.filter_ops = v,
+            );
+        }
         P::BackdropFilter => copy_eff_opt(
             style,
             parent,

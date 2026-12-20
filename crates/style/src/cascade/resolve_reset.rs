@@ -391,7 +391,8 @@ pub(crate) fn reset_property_to_initial(
             style.paint.background_attachment = init.paint.background_attachment
         }
         P::BackgroundBlendMode => {
-            style.paint.background_blend_mode = init.paint.background_blend_mode
+            style.paint.background_blend_mode = init.paint.background_blend_mode;
+            style.paint.set_bg_layer(None, |b, v| b.blend_modes = v);
         }
         P::BorderTopColor => {
             style.paint.border_color.top = cur;
@@ -540,7 +541,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::Filter => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).filter = None;
+                let e = Arc::make_mut(e);
+                e.filter = None;
+                e.filter_ops = None;
             }
         }
         P::BackdropFilter => {
@@ -1162,6 +1165,15 @@ pub(crate) fn apply_forced_colors(
             tr.value = "none".to_owned();
         }
     }
+
+    if !inherited_only {
+        super::resolve_current_color_compound::reapply_forced_colors_filter(
+            style,
+            final_fg_eval,
+            record_trace,
+            traces,
+        );
+    }
 }
 
 /// 按 CSS Overflow 3 规范化 `overflow-x` / `overflow-y` 配对计算值：
@@ -1411,27 +1423,6 @@ fn apply_inherited_fields(
     style.props.font_variation_settings = inherited.font_variation_settings.clone();
 }
 
-fn retain_non_inherited_and_merge<V: Clone>(
-    slot: &mut Option<Arc<BTreeMap<StandardProperty, V>>>,
-    from_inherited: Option<&Arc<BTreeMap<StandardProperty, V>>>,
-) {
-    let mut kept: BTreeMap<StandardProperty, V> = slot
-        .as_ref()
-        .map(|map| {
-            map.iter()
-                .filter(|(p, _)| !p.is_inherited())
-                .map(|(&p, v)| (p, v.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(inherited_map) = from_inherited {
-        for (&p, v) in inherited_map.as_ref() {
-            kept.insert(p, v.clone());
-        }
-    }
-    *slot = (!kept.is_empty()).then(|| Arc::new(kept));
-}
-
 /// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，
 /// 随后由 `apply_border_style_width_zeroing` 对 `border-style: none|hidden` 侧归零）。
 pub(crate) fn initial_style_from_inherited(
@@ -1473,15 +1464,18 @@ pub(crate) fn init_pass2_style_from_primary(
         cssom.unforced_color = None;
         cssom.attr_tainted_custom = None;
         cssom.missing_theme_causes = None;
-        retain_non_inherited_and_merge(
+        super::resolve_current_color_compound::retain_non_inherited_and_merge(
             &mut cssom.computed_text_overrides,
             inherited.inherited_text_overrides.as_ref(),
         );
-        retain_non_inherited_and_merge(
+        super::resolve_current_color_compound::retain_non_inherited_and_merge(
             &mut cssom.system_color_props,
             inherited.inherited_system_colors.as_ref(),
         );
-        retain_non_inherited_and_merge(&mut cssom.current_color_exprs, None);
+        super::resolve_current_color_compound::retain_non_inherited_and_merge(
+            &mut cssom.current_color_exprs,
+            None,
+        );
     } else {
         if inherited.inherited_text_overrides.is_some() {
             style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
