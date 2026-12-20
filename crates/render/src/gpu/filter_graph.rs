@@ -24,7 +24,7 @@ use zenui_style::cascade::FilterOp;
 use crate::gpu::RenderError;
 use crate::layout::geometry::Rect;
 use crate::paint::{PaintFrame, ResolvedFilterSlot};
-use crate::scene::{DisplayPayload, EffectId};
+use crate::scene::{ClipId, DisplayItem, DisplayPayload, EffectId, PropertyTrees};
 
 use super::filter_pipeline::{
     AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, FilterPassKind, FilterPipelines,
@@ -123,11 +123,14 @@ pub(super) fn execute_filter_graph(
     pipelines: &mut Option<FilterPipelines>,
     bindings: &mut TextureBindings,
     glyph_fallbacks: &mut u64,
+    tile_budget: &mut usize,
 ) -> Result<HashMap<u32, ResolvedFilterSlot>, RenderError> {
     let dl = &frame.display_list;
-    let effects = &frame.property_trees.effects;
+    let pt = &frame.property_trees;
+    let effects = &pt.effects;
 
-    // 1. 构建 `EffectSpan` 子表并自底向上计算滤镜嵌套深度。
+    // 1. 构建 `EffectSpan` 子表，自底向上同时计算滤镜嵌套深度与未裁切世界包围盒
+    //    （使离屏子滤镜的 `drop-shadow`/`blur` 外扩可准确汇入父滤镜的输入包围盒）。
     let span_count = dl.effect_spans.len();
     let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); span_count];
     for (idx, span) in dl.effect_spans.iter().enumerate() {
@@ -139,9 +142,12 @@ pub(super) fn execute_filter_graph(
     let mut active_flag = vec![false; span_count];
     let mut subtree_depth = vec![0_u32; span_count];
     let mut has_child_filter = vec![false; span_count];
+    let mut span_input_bounds = vec![Rect::new(0.0, 0.0, 0.0, 0.0); span_count];
+    let mut span_output_bounds = vec![Rect::new(0.0, 0.0, 0.0, 0.0); span_count];
     for idx in (0..span_count).rev() {
         let span = dl.effect_spans[idx];
         let eff = effects.get(span.effect_id);
+        let invisible = eff.is_invisible();
         let is_active = span.item_start < span.item_end
             && eff.has_active_filter()
             && !effects.is_effectively_invisible(span.effect_id);
@@ -149,7 +155,21 @@ pub(super) fn execute_filter_graph(
 
         let mut max_child_d = 0_u32;
         let mut any_child = false;
+        let mut input_bounds = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let mut cursor = span.item_start;
         for &c in &child_spans[idx] {
+            let cspan = dl.effect_spans[c as usize];
+            if !invisible {
+                while cursor < cspan.item_start {
+                    input_bounds = union_rect(
+                        input_bounds,
+                        item_unclipped_world_bounds(pt, &dl.items[cursor as usize]),
+                    );
+                    cursor += 1;
+                }
+                input_bounds = union_rect(input_bounds, span_output_bounds[c as usize]);
+                cursor = cspan.item_end;
+            }
             if active_flag[c as usize] || has_child_filter[c as usize] {
                 any_child = true;
                 let cd = if active_flag[c as usize] {
@@ -159,6 +179,37 @@ pub(super) fn execute_filter_graph(
                 };
                 max_child_d = max_child_d.max(cd);
             }
+        }
+        if !invisible {
+            while cursor < span.item_end {
+                input_bounds = union_rect(
+                    input_bounds,
+                    item_unclipped_world_bounds(pt, &dl.items[cursor as usize]),
+                );
+                cursor += 1;
+            }
+            span_input_bounds[idx] = input_bounds;
+            let mut out = input_bounds;
+            if eff.has_active_filter() && out.width > 0.0 && out.height > 0.0 {
+                let [wl, wt, wr, wb] = eff.world_filter_outset;
+                out = Rect::new(
+                    out.x - wl,
+                    out.y - wt,
+                    out.width + wl + wr,
+                    out.height + wt + wb,
+                );
+            }
+            if let Some(cp) = &eff.clip_path {
+                if cp.is_empty {
+                    out = Rect::new(0.0, 0.0, 0.0, 0.0);
+                } else if out.width > 0.0 && out.height > 0.0 {
+                    let nw = pt
+                        .transforms
+                        .world_with_offset(eff.transform_id, eff.local_offset);
+                    out = intersect_rect(out, nw.map_rect(cp.bounds));
+                }
+            }
+            span_output_bounds[idx] = out;
         }
         has_child_filter[idx] = any_child;
         subtree_depth[idx] = max_child_d;
@@ -171,7 +222,7 @@ pub(super) fn execute_filter_graph(
         .min(max_filter_dims.0.max(max_filter_dims.1))
         .max(64);
 
-    // 2. 规划每个活跃滤镜任务的滤波空间与安全裁切框（反向输入依赖传播）。
+    // 2. 规划每个活跃滤镜任务的滤波空间与安全裁切框（分段 W3C 裁剪与逐级反向输入依赖传播）。
     let mut by_depth: Vec<Vec<FilterTask>> = Vec::new();
     let vp_rect = Rect::new(
         0.0,
@@ -186,6 +237,7 @@ pub(super) fn execute_filter_graph(
         if let Some(task) = plan_filter_task(
             idx as u32,
             subtree_depth[idx],
+            span_input_bounds[idx],
             frame,
             scale,
             vp_rect,
@@ -254,6 +306,7 @@ pub(super) fn execute_filter_graph(
                     slot_base,
                     slot_clip,
                     &resolved,
+                    tile_budget,
                     &mut offscreen_scene,
                     resources,
                 )?;
@@ -386,13 +439,31 @@ pub(super) fn execute_filter_graph(
         }
     }
 
+    pipes.note_used_level_outputs(output_page_idx);
     Ok(resolved)
 }
 
-/// 规划单个活跃滤镜效果组的滤波坐标系、可见输出裁剪框与反向输入依赖框。
+fn item_unclipped_world_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
+    let item_world = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset);
+    let local_b = match &item.payload {
+        DisplayPayload::Element { element, .. } => element.bounds,
+        DisplayPayload::Scrollbar(bar) => bar.track(),
+    };
+    let unclipped = item_world.map_rect(local_b);
+    if unclipped.width > 0.0 && unclipped.height > 0.0 {
+        unclipped
+    } else {
+        item.world_paint_bounds
+    }
+}
+
+/// 规划单个活跃滤镜效果组的滤波坐标系、可见输出裁剪框与逐级反向输入依赖框。
 fn plan_filter_task(
     span_idx: u32,
     depth: u32,
+    subtree_world: Rect,
     frame: &PaintFrame,
     scale: f32,
     viewport_logical: Rect,
@@ -408,40 +479,7 @@ fn plan_filter_task(
         .copied()
         .filter(|op| !op.is_identity())
         .collect();
-    if ops.is_empty() {
-        return None;
-    }
-
-    // 收集该效果组直属与子孙条目的未裁切世界包围盒（保留部分离屏内容供反向输入依赖传播采集）。
-    let mut subtree_raw_world = Rect::new(0.0, 0.0, 0.0, 0.0);
-    for item in &dl.items[span.item_start as usize..span.item_end as usize] {
-        let item_world = pt
-            .transforms
-            .world_with_offset(item.transform_id, item.local_offset);
-        let local_b = match &item.payload {
-            DisplayPayload::Element { element, .. } => element.bounds,
-            DisplayPayload::Scrollbar(bar) => bar.track(),
-        };
-        let unclipped = item_world.map_rect(local_b);
-        if unclipped.width > 0.0 && unclipped.height > 0.0 {
-            subtree_raw_world = union_rect(subtree_raw_world, unclipped);
-        } else if item.world_paint_bounds.width > 0.0 && item.world_paint_bounds.height > 0.0 {
-            subtree_raw_world = union_rect(subtree_raw_world, item.world_paint_bounds);
-        }
-    }
-    // 兼顾子滤镜自身已展开的世界外扩。
-    let mut subtree_with_child_outset = subtree_raw_world;
-    for child_span in &dl.effect_spans[(span_idx as usize + 1)..] {
-        if child_span.item_start >= span.item_end {
-            break;
-        }
-        let ceff = pt.effects.get(child_span.effect_id);
-        if ceff.subtree_world_bounds.width > 0.0 && ceff.subtree_world_bounds.height > 0.0 {
-            subtree_with_child_outset =
-                union_rect(subtree_with_child_outset, ceff.subtree_world_bounds);
-        }
-    }
-    if subtree_with_child_outset.width <= 0.0 || subtree_with_child_outset.height <= 0.0 {
+    if ops.is_empty() || subtree_world.width <= 0.0 || subtree_world.height <= 0.0 {
         return None;
     }
 
@@ -451,26 +489,34 @@ fn plan_filter_task(
     let [a, b, c, d, _, _] = world.components();
     let axis_aligned = b.abs() < 1e-5 && c.abs() < 1e-5 && a.abs() > 1e-5 && d.abs() > 1e-5;
 
-    // 自顶向下沿祖先效果链传播最大可见世界裁切框：在每级祖先先施加其外部裁剪与后置 `clip-path`，
-    // 再按其世界滤镜外扩反向扩张输入需求，避免离屏子滤镜在被外层 `drop-shadow` 拉入视口前被提前裁空。
-    let mut ancestor_chain = Vec::new();
+    // 仅沿活跃滤镜祖先链（加本节点）自顶向下增量施加区间裁剪与后置 `clip-path`，
+    // 再按每级外层滤镜的精确逆向外扩 `[wr, wb, wl, wt]` 扩张输入需求：
+    // 1. 绝不重施已在外层滤镜后生效的祖先 `overflow`/`clip-path`；
+    // 2. 不受中间非滤镜层叠上下文 `clip_id` 干扰（保护 `position: fixed` 跳出祖先 `overflow` 的契约）。
+    let mut filter_chain = Vec::new();
     let mut cur_eid = Some(span.effect_id);
     while let Some(eid) = cur_eid {
         if eid == EffectId::ROOT {
             break;
         }
-        ancestor_chain.push(eid);
-        cur_eid = pt.effects.get(eid).parent;
+        let node = pt.effects.get(eid);
+        if eid == span.effect_id || node.has_active_filter() {
+            filter_chain.push(eid);
+        }
+        cur_eid = node.parent;
     }
     let mut visible_world = viewport_logical;
-    for &eid in ancestor_chain.iter().rev() {
+    let mut prev_clip = ClipId::ROOT;
+    let mut prev_eid: Option<EffectId> = None;
+    for &eid in filter_chain.iter().rev() {
         let node = pt.effects.get(eid);
-        if let Some(nv) = pt.clips.get(node.clip_id).non_viewport_world_aabb {
-            visible_world = intersect_rect(visible_world, nv);
-        } else if pt.clips.get(node.clip_id).non_viewport_empty {
-            return None;
-        }
+        visible_world = pt
+            .clips
+            .intersect_range(visible_world, node.clip_id, prev_clip, prev_eid);
         if let Some(cp) = &node.clip_path {
+            if cp.is_empty {
+                return None;
+            }
             let nw = pt
                 .transforms
                 .world_with_offset(node.transform_id, node.local_offset);
@@ -483,16 +529,17 @@ fn plan_filter_task(
         if eid != span.effect_id {
             let [wl, wt, wr, wb] = node.world_filter_outset;
             if wl > 0.0 || wt > 0.0 || wr > 0.0 || wb > 0.0 {
-                let pad_x = wl.max(wr);
-                let pad_y = wt.max(wb);
+                // 正向输出 `[x - wl .. x + wr]` 覆盖目标 `[vx0 .. vx1]` 等价于输入须落入 `[vx0 - wr .. vx1 + wl]`。
                 visible_world = Rect::new(
-                    visible_world.x - pad_x,
-                    visible_world.y - pad_y,
-                    visible_world.width + 2.0 * pad_x,
-                    visible_world.height + 2.0 * pad_y,
+                    visible_world.x - wr,
+                    visible_world.y - wb,
+                    visible_world.width + wr + wl,
+                    visible_world.height + wb + wt,
                 );
             }
         }
+        prev_clip = node.clip_id;
+        prev_eid = Some(eid);
     }
 
     // 构造“世界物理坐标 -> 滤波空间坐标”的线性变换 `phys_to_filter` 与逆变换 `filter_to_phys`。
@@ -536,34 +583,13 @@ fn plan_filter_task(
         let m = phys_to_filter * Affine::scale(f64::from(scale));
         map_rect_affine(m, r)
     };
-    let sub_f = map_world_rect(subtree_with_child_outset);
+    let sub_f = map_world_rect(subtree_world);
     let vis_f = map_world_rect(visible_world);
 
-    // 1. 前向外扩得到完整输出框，与可见框相交得到屏幕实际所需输出框 `O`。
-    let [fl, ft, fr, fb] =
-        compute_scaled_forward_outset(&ops, base_sx, base_sy, off_sign_x, off_sign_y);
-    let out_unclipped = KurboRect::new(
-        sub_f.x0 - f64::from(fl),
-        sub_f.y0 - f64::from(ft),
-        sub_f.x1 + f64::from(fr),
-        sub_f.y1 + f64::from(fb),
-    );
-    let needed_out = out_unclipped.intersect(vis_f);
-    if needed_out.width() <= 0.0 || needed_out.height() <= 0.0 {
-        return None;
-    }
+    // 逐级前向与反向传播：确保统一 slot 同时覆盖可见输出、初始输入及全部中间滤镜阶段的必需像素域。
+    let combined =
+        compute_chain_slot_bounds(sub_f, vis_f, &ops, base_sx, base_sy, off_sign_x, off_sign_y)?;
 
-    // 2. 从 `O` 沿滤镜链反向传播输入依赖框 `I`，仅与子树源内容相交避免扩张空白区域。
-    let needed_in =
-        propagate_reverse_input_bounds(needed_out, &ops, base_sx, base_sy, off_sign_x, off_sign_y)
-            .intersect(sub_f);
-
-    // 3. 统一 slot 覆盖 `O ∪ (I ∩ sub_f)` 并向外取整到整数像素网格（加 1px 抗锯齿余量）。
-    let combined = if needed_in.width() > 0.0 && needed_in.height() > 0.0 {
-        needed_out.union(needed_in)
-    } else {
-        needed_out
-    };
     let x0 = (combined.x0.floor() - 1.0).max(-1e6);
     let y0 = (combined.y0.floor() - 1.0).max(-1e6);
     let x1 = (combined.x1.ceil() + 1.0).min(1e6);
@@ -574,15 +600,16 @@ fn plan_filter_task(
         return None;
     }
 
-    // 4. 若 slot 尺寸超出设备安全上限，按统一比例 `fit_scale` 优雅降尺，永不越界或失败。
-    let limit_f = f64::from(max_dim.saturating_sub(ATLAS_SLOT_GUTTER));
+    // 若 slot 尺寸超出设备安全上限，按统一比例 `fit_scale` 优雅降尺，并严格钳制到 `max_dim - gutter`。
+    let max_slot_dim = max_dim.saturating_sub(ATLAS_SLOT_GUTTER).max(1);
+    let limit_f = f64::from(max_slot_dim);
     let fit_scale = if raw_w > limit_f || raw_h > limit_f {
         (limit_f / raw_w).min(limit_f / raw_h).clamp(1e-4, 1.0)
     } else {
         1.0
     };
-    let slot_w = ((raw_w * fit_scale).ceil() as u32).clamp(1, max_dim);
-    let slot_h = ((raw_h * fit_scale).ceil() as u32).clamp(1, max_dim);
+    let slot_w = ((raw_w * fit_scale).ceil() as u32).clamp(1, max_slot_dim);
+    let slot_h = ((raw_h * fit_scale).ceil() as u32).clamp(1, max_slot_dim);
 
     let fit_mat = if fit_scale < 1.0 {
         Affine::scale(fit_scale)
@@ -618,94 +645,117 @@ fn plan_filter_task(
     })
 }
 
-fn compute_scaled_forward_outset(
+/// 计算滤镜链在统一 slot 上所需的最小合并域：先逐级前向计算每步支撑域 `F_0..=F_n`，
+/// 取最终可见输出 `O = F_n ∩ vis_f`，再逆序逐级反向扩张并汇入 `need ∩ F_k`，避免中间离屏产物被提前截断。
+fn compute_chain_slot_bounds(
+    sub_f: KurboRect,
+    vis_f: KurboRect,
     ops: &[FilterOp],
     sx: f32,
     sy: f32,
     sign_x: f32,
     sign_y: f32,
-) -> [f32; 4] {
-    let mut left = 0.0_f32;
-    let mut top = 0.0_f32;
-    let mut right = 0.0_f32;
-    let mut bottom = 0.0_f32;
+) -> Option<KurboRect> {
+    let mut forward = Vec::with_capacity(ops.len() + 1);
+    forward.push(sub_f);
     for &op in ops {
-        match op {
-            FilterOp::Blur(px) => {
-                let r = px.to_f32_px().max(0.0);
-                let rx = 3.0 * r * sx;
-                let ry = 3.0 * r * sy;
-                left += rx;
-                right += rx;
-                top += ry;
-                bottom += ry;
-            }
-            FilterOp::DropShadow {
-                offset_x,
-                offset_y,
-                blur_radius,
-                color,
-            } => {
-                if color.alpha() == 0 {
-                    continue;
-                }
-                let dx = offset_x.to_f32_px() * sx * sign_x;
-                let dy = offset_y.to_f32_px() * sy * sign_y;
-                let rx = 3.0 * blur_radius.to_f32_px().max(0.0) * sx;
-                let ry = 3.0 * blur_radius.to_f32_px().max(0.0) * sy;
-                left += (-dx + rx).max(0.0);
-                right += (dx + rx).max(0.0);
-                top += (-dy + ry).max(0.0);
-                bottom += (dy + ry).max(0.0);
-            }
-            _ => {}
+        let prev = *forward.last().expect("forward non-empty");
+        forward.push(expand_single_op_forward(prev, op, sx, sy, sign_x, sign_y));
+    }
+    let needed_out = forward[ops.len()].intersect(vis_f);
+    if needed_out.width() <= 0.0 || needed_out.height() <= 0.0 {
+        return None;
+    }
+    let mut need = needed_out;
+    let mut combined = needed_out;
+    for (k, &op) in ops.iter().enumerate().rev() {
+        need = expand_single_op_reverse(need, op, sx, sy, sign_x, sign_y);
+        let stage_req = need.intersect(forward[k]);
+        if stage_req.width() > 0.0 && stage_req.height() > 0.0 {
+            combined = combined.union(stage_req);
         }
     }
-    [left, top, right, bottom]
+    Some(combined)
 }
 
-fn propagate_reverse_input_bounds(
-    out_rect: KurboRect,
-    ops: &[FilterOp],
+fn expand_single_op_forward(
+    rect: KurboRect,
+    op: FilterOp,
     sx: f32,
     sy: f32,
     sign_x: f32,
     sign_y: f32,
 ) -> KurboRect {
-    let mut need = out_rect;
-    for &op in ops.iter().rev() {
-        match op {
-            FilterOp::Blur(px) => {
-                let r = px.to_f32_px().max(0.0);
-                let rx = f64::from(3.0 * r * sx);
-                let ry = f64::from(3.0 * r * sy);
-                need = KurboRect::new(need.x0 - rx, need.y0 - ry, need.x1 + rx, need.y1 + ry);
-            }
-            FilterOp::DropShadow {
-                offset_x,
-                offset_y,
-                blur_radius,
-                color,
-            } => {
-                if color.alpha() == 0 {
-                    continue;
-                }
-                let dx = f64::from(offset_x.to_f32_px() * sx * sign_x);
-                let dy = f64::from(offset_y.to_f32_px() * sy * sign_y);
-                let rx = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sx);
-                let ry = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sy);
-                let shifted = KurboRect::new(
-                    need.x0 - dx - rx,
-                    need.y0 - dy - ry,
-                    need.x1 - dx + rx,
-                    need.y1 - dy + ry,
-                );
-                need = need.union(shifted);
-            }
-            _ => {}
+    match op {
+        FilterOp::Blur(px) => {
+            let r = px.to_f32_px().max(0.0);
+            let rx = f64::from(3.0 * r * sx);
+            let ry = f64::from(3.0 * r * sy);
+            KurboRect::new(rect.x0 - rx, rect.y0 - ry, rect.x1 + rx, rect.y1 + ry)
         }
+        FilterOp::DropShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        } => {
+            if color.alpha() == 0 {
+                return rect;
+            }
+            let dx = f64::from(offset_x.to_f32_px() * sx * sign_x);
+            let dy = f64::from(offset_y.to_f32_px() * sy * sign_y);
+            let rx = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sx);
+            let ry = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sy);
+            let shadow = KurboRect::new(
+                rect.x0 + dx - rx,
+                rect.y0 + dy - ry,
+                rect.x1 + dx + rx,
+                rect.y1 + dy + ry,
+            );
+            rect.union(shadow)
+        }
+        _ => rect,
     }
-    need
+}
+
+fn expand_single_op_reverse(
+    need: KurboRect,
+    op: FilterOp,
+    sx: f32,
+    sy: f32,
+    sign_x: f32,
+    sign_y: f32,
+) -> KurboRect {
+    match op {
+        FilterOp::Blur(px) => {
+            let r = px.to_f32_px().max(0.0);
+            let rx = f64::from(3.0 * r * sx);
+            let ry = f64::from(3.0 * r * sy);
+            KurboRect::new(need.x0 - rx, need.y0 - ry, need.x1 + rx, need.y1 + ry)
+        }
+        FilterOp::DropShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        } => {
+            if color.alpha() == 0 {
+                return need;
+            }
+            let dx = f64::from(offset_x.to_f32_px() * sx * sign_x);
+            let dy = f64::from(offset_y.to_f32_px() * sy * sign_y);
+            let rx = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sx);
+            let ry = f64::from(3.0 * blur_radius.to_f32_px().max(0.0) * sy);
+            let shifted = KurboRect::new(
+                need.x0 - dx - rx,
+                need.y0 - dy - ry,
+                need.x1 - dx + rx,
+                need.y1 - dy + ry,
+            );
+            need.union(shifted)
+        }
+        _ => need,
+    }
 }
 
 /// 货架打包（shelf-pack）：将同深度所有滤镜 slot 紧凑排入一张或多张不超过 `max_dim × max_dim` 的离屏图集。
@@ -725,24 +775,29 @@ fn shelf_pack_pages(mut tasks: Vec<FilterTask>, max_dim: u32) -> Vec<(u32, u32, 
     let mut max_w = 0_u32;
 
     for task in tasks {
-        let w = task.slot_w;
-        let h = task.slot_h;
+        let w = task.slot_w.min(max_dim);
+        let h = task.slot_h.min(max_dim);
         let step_x = if cur_x == 0 { 0 } else { ATLAS_SLOT_GUTTER };
-        if cur_x + step_x + w > max_dim {
-            cur_y = cur_y
+        let wraps_row = cur_x > 0 && cur_x.saturating_add(step_x).saturating_add(w) > max_dim;
+        let cand_y = if wraps_row {
+            cur_y
                 .saturating_add(row_h)
-                .saturating_add(ATLAS_SLOT_GUTTER);
-            cur_x = 0;
-            row_h = 0;
-        }
-        if cur_y + h > max_dim && !cur_packed.is_empty() {
-            let page_h = cur_y.saturating_add(row_h).max(1);
-            let page_w = max_w.max(1);
+                .saturating_add(ATLAS_SLOT_GUTTER)
+        } else {
+            cur_y
+        };
+        if cand_y.saturating_add(h) > max_dim && !cur_packed.is_empty() {
+            let page_h = cur_y.saturating_add(row_h).clamp(1, max_dim);
+            let page_w = max_w.clamp(1, max_dim);
             pages.push((page_w, page_h, std::mem::take(&mut cur_packed)));
             cur_x = 0;
             cur_y = 0;
             row_h = 0;
             max_w = 0;
+        } else if wraps_row {
+            cur_y = cand_y;
+            cur_x = 0;
+            row_h = 0;
         }
         let place_x = if cur_x == 0 {
             0
@@ -761,8 +816,8 @@ fn shelf_pack_pages(mut tasks: Vec<FilterTask>, max_dim: u32) -> Vec<(u32, u32, 
         cur_packed.push(PackedTask { task, slot });
     }
     if !cur_packed.is_empty() {
-        let page_h = cur_y.saturating_add(row_h).max(1);
-        let page_w = max_w.max(1);
+        let page_h = cur_y.saturating_add(row_h).clamp(1, max_dim);
+        let page_w = max_w.clamp(1, max_dim);
         pages.push((page_w, page_h, cur_packed));
     }
     pages
@@ -1321,4 +1376,95 @@ fn intersect_rect(a: Rect, b: Rect) -> Rect {
     let right = a.right().min(b.right());
     let bottom = a.bottom().min(b.bottom());
     Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenui_style::cascade::{ColorRgba, FixedPx};
+
+    fn dummy_task(span_idx: u32, slot_w: u32, slot_h: u32) -> FilterTask {
+        FilterTask {
+            span_idx,
+            depth: 0,
+            slot_base_transform: Affine::IDENTITY,
+            composite_transform: Affine::IDENTITY,
+            slot_w,
+            slot_h,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            offset_sign_x: 1.0,
+            offset_sign_y: 1.0,
+            quality: ImageQuality::Low,
+            ops: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn shelf_pack_pages_never_exceeds_max_dim_after_row_wrap() {
+        for (max_dim, dims) in [
+            (8192_u32, vec![(5000, 4095), (5000, 4095), (5000, 100)]),
+            (4096_u32, vec![(4000, 2000), (4000, 2093), (1000, 100)]),
+        ] {
+            let tasks: Vec<FilterTask> = dims
+                .iter()
+                .enumerate()
+                .map(|(i, &(w, h))| dummy_task(i as u32, w, h))
+                .collect();
+            let pages = shelf_pack_pages(tasks, max_dim);
+            assert_eq!(
+                pages.len(),
+                2,
+                "must split into 2 pages for max_dim={max_dim}"
+            );
+            let mut total_slots = 0usize;
+            for (pw, ph, packed) in &pages {
+                assert!(
+                    *pw >= 1 && *pw <= max_dim,
+                    "page_w={pw} exceeded max_dim={max_dim}"
+                );
+                assert!(
+                    *ph >= 1 && *ph <= max_dim,
+                    "page_h={ph} exceeded max_dim={max_dim}"
+                );
+                for (i, a) in packed.iter().enumerate() {
+                    assert!(a.slot.x1() <= *pw && a.slot.y1() <= *ph);
+                    for b in &packed[(i + 1)..] {
+                        let sep_x = a.slot.x1().saturating_add(ATLAS_SLOT_GUTTER) <= b.slot.x0
+                            || b.slot.x1().saturating_add(ATLAS_SLOT_GUTTER) <= a.slot.x0;
+                        let sep_y = a.slot.y1().saturating_add(ATLAS_SLOT_GUTTER) <= b.slot.y0
+                            || b.slot.y1().saturating_add(ATLAS_SLOT_GUTTER) <= a.slot.y0;
+                        assert!(
+                            sep_x || sep_y,
+                            "slots on same page must keep gutter separation"
+                        );
+                    }
+                }
+                total_slots += packed.len();
+            }
+            assert_eq!(total_slots, dims.len());
+        }
+    }
+
+    #[test]
+    fn compute_chain_slot_bounds_preserves_intermediate_offscreen_shadow_for_downstream_blur() {
+        let ops = vec![
+            FilterOp::DropShadow {
+                offset_x: FixedPx::from_px_i32(-30),
+                offset_y: FixedPx::from_px_i32(0),
+                blur_radius: FixedPx::from_px_i32(0),
+                color: ColorRgba::new(255, 0, 0, 255),
+            },
+            FilterOp::Blur(FixedPx::from_px_i32(10)),
+        ];
+        let sub_f = KurboRect::new(10.0, 20.0, 30.0, 60.0);
+        let vis_f = KurboRect::new(0.0, 0.0, 200.0, 100.0);
+        let combined =
+            compute_chain_slot_bounds(sub_f, vis_f, &ops, 1.0, 1.0, 1.0, 1.0).expect("slot bounds");
+        assert!(
+            combined.x0 <= -20.0 + 1e-6,
+            "slot must cover offscreen drop-shadow at x=-20..0 before blur(10px), got {combined:?}"
+        );
+        assert!(combined.x1 >= 60.0 - 1e-6);
+    }
 }

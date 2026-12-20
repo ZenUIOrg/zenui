@@ -50,12 +50,18 @@ pub(crate) struct ExtraClip<'a> {
     pub(crate) fill_rule: Fill,
 }
 
+/// 供 `ActiveClipStack` 区分底层固定裁剪与元素临时裁剪的哨兵句柄。
+const PINNED_CLIP_ID: ClipId = ClipId(u32::MAX - 1);
+const EPHEMERAL_CLIP_ID: ClipId = ClipId(u32::MAX);
+
 /// 跟踪当前已压入 `vello_gpu::Scene` `raw_clips` 栈的 [`ClipTree`] 节点链。
 pub(crate) struct ActiveClipStack {
     /// 当前逻辑裁剪目标（位于 `ClipTree`）。
     current_clip: ClipId,
     /// 实际已压入 `vello_gpu::Scene` 的 `raw_clips` 条目（跳过已被外层 `EffectNode` 图层烘焙的 `clip-path`）。
     pushed: Vec<PushedRawClip>,
+    /// 位于 `pushed` 最底层、跨越 [`Self::clear`] 仍保持生效的固定裁剪数量（如离屏滤镜图集 slot 边界）。
+    pinned_count: usize,
     /// 当前打开且已把自身 `clip-path` 烘焙进 `Regular` 图层的 [`EffectId`] 集合。
     baked_effects: Vec<EffectId>,
     /// 离屏滤镜渲染期间须跳过的祖先裁剪集合（将在滤镜后回贴父场景时施加）。
@@ -69,10 +75,38 @@ impl ActiveClipStack {
         Self {
             current_clip: ClipId::ROOT,
             pushed: Vec::new(),
+            pinned_count: 0,
             baked_effects: Vec::new(),
             ignored_clips: Vec::new(),
             scratch_path: Vec::new(),
         }
+    }
+
+    /// 压入跨越 [`Self::clear`] 保持生效的底层固定矩形裁剪（供离屏滤镜图集 slot 隔离边界使用，
+    /// 并完整纳入 [`Self::with_filter_layer`] 的 N 层裁剪屏障烘焙与恢复流程，杜绝模糊阴影跨 slot 渗色或预模糊裁切）。
+    pub(crate) fn push_pinned_rect(&mut self, target: &mut vello_gpu::Scene, rect: KurboRect) {
+        debug_assert_eq!(self.pushed.len(), self.pinned_count);
+        let shape = RawClipKind::Rect(rect);
+        push_raw_clip(target, Affine::IDENTITY, &shape, Fill::NonZero);
+        self.pushed.push(PushedRawClip {
+            clip_id: PINNED_CLIP_ID,
+            transform: Affine::IDENTITY,
+            shape,
+            fill_rule: Fill::NonZero,
+        });
+        self.pinned_count += 1;
+        target.reset_transform();
+        target.set_fill_rule(Fill::NonZero);
+    }
+
+    /// 弹出 [`Self::push_pinned_rect`] 压入的底层固定裁剪（须在清空普通裁剪后成对调用）。
+    pub(crate) fn pop_pinned(&mut self, target: &mut vello_gpu::Scene) {
+        debug_assert!(self.pinned_count > 0);
+        debug_assert_eq!(self.pushed.len(), self.pinned_count);
+        let popped = self.pushed.pop();
+        debug_assert!(popped.is_some_and(|p| p.clip_id == PINNED_CLIP_ID));
+        self.pinned_count -= 1;
+        target.pop_clip();
     }
 
     /// 登记需要跳过的祖先裁剪链（包含 `stop_clip` 直至 `ClipId::ROOT`），用于离屏滤镜 pass。
@@ -164,9 +198,10 @@ impl ActiveClipStack {
         self.current_clip = target_clip;
     }
 
-    /// 弹出全部已压入的 `raw_clips`（常用于 `EffectNode` 图层开闭边界与整帧收尾）。
+    /// 弹出全部非固定 `raw_clips`（常用于 `EffectNode` 图层开闭边界与整帧收尾；保留底层固定裁剪）。
     pub(crate) fn clear(&mut self, target: &mut vello_gpu::Scene) {
-        while self.pushed.pop().is_some() {
+        while self.pushed.len() > self.pinned_count {
+            self.pushed.pop();
             target.pop_clip();
         }
         self.current_clip = ClipId::ROOT;
@@ -182,7 +217,7 @@ impl ActiveClipStack {
     ) {
         push_raw_clip(target, transform, &shape, fill_rule);
         self.pushed.push(PushedRawClip {
-            clip_id: ClipId(u32::MAX),
+            clip_id: EPHEMERAL_CLIP_ID,
             transform,
             shape,
             fill_rule,
@@ -194,7 +229,7 @@ impl ActiveClipStack {
     /// 弹出 [`Self::push_ephemeral`] 压入的临时裁剪。
     pub(crate) fn pop_ephemeral(&mut self, target: &mut vello_gpu::Scene) {
         let popped = self.pushed.pop();
-        debug_assert!(popped.is_some_and(|p| p.clip_id == ClipId(u32::MAX)));
+        debug_assert!(popped.is_some_and(|p| p.clip_id == EPHEMERAL_CLIP_ID));
         target.pop_clip();
     }
 
@@ -392,6 +427,41 @@ mod tests {
         assert_eq!(stack.pushed[1].clip_id, c3);
 
         stack.clear(&mut target);
+        assert!(stack.pushed.is_empty());
+
+        // Verify pinned slot clip survives `clear()` and participates in `with_filter_layer` barrier.
+        let blur2 =
+            Filter::from_primitive(vello_gpu::filter_effects::FilterPrimitive::gaussian_blur(
+                4.0,
+                vello_gpu::filter_effects::EdgeMode::None,
+            ));
+        stack.push_pinned_rect(&mut target, KurboRect::new(0.0, 0.0, 80.0, 80.0));
+        stack.sync_to(
+            &mut target,
+            &pt.clips,
+            &pt.transforms,
+            1.0,
+            Affine::IDENTITY,
+            c1,
+        );
+        assert_eq!(stack.pushed.len(), 2);
+        stack.clear(&mut target);
+        assert_eq!(stack.pushed.len(), 1);
+        assert_eq!(stack.pushed[0].clip_id, PINNED_CLIP_ID);
+        stack
+            .with_filter_layer(
+                &mut target,
+                Affine::IDENTITY,
+                blur2,
+                None,
+                |s| -> Result<(), ()> {
+                    s.fill_rect(&KurboRect::new(10.0, 10.0, 40.0, 40.0));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(stack.pushed.len(), 1);
+        stack.pop_pinned(&mut target);
         assert!(stack.pushed.is_empty());
     }
 }

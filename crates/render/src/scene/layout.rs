@@ -621,6 +621,7 @@ impl Emitter<'_> {
         // 按 CSS Compositing 1 规范，任意层叠上下文均隔离后代 `mix-blend-mode`；无混合后代时自动省略 GPU 图层。
         let self_effect_id = if creates_stacking_context {
             scene.property_trees.effects.push(
+                &scene.property_trees.transforms,
                 parent_effect_id,
                 EffectGroupKey::Element(PaintKey::Node(id)),
                 self_tid,
@@ -753,15 +754,12 @@ impl Emitter<'_> {
         let uia_bounds = intersect_rect(visual_bounds, self_clip_node.overflow_world_aabb);
         let clip_aabb = self_clip_node.world_aabb;
         let clip_empty = self_clip_node.is_empty;
-        let child_clip_node = scene.property_trees.clips.get(child_content_clip).clone();
-        let ancestor_filter_outset = scene
+        let has_filter_outset = scene
             .property_trees
             .effects
-            .ancestor_world_filter_outset(&scene.property_trees.transforms, self_effect_id);
-        let has_filter_outset = ancestor_filter_outset.iter().any(|&v| v > 0.0);
-        let vp_rect = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+            .has_ancestor_filter_outset(self_effect_id);
         let paint_clip_empty = if has_filter_outset {
-            self_clip_node.non_viewport_empty || vp_rect.width <= 0.0 || vp_rect.height <= 0.0
+            scene.property_trees.clips.get(ClipId::ROOT).is_empty
         } else {
             clip_empty
         };
@@ -795,7 +793,7 @@ impl Emitter<'_> {
         let mut access_key_underlined = false;
         if css_visible
             && !paint_clip_empty
-            && (!has_filter_outset || !child_clip_node.non_viewport_empty)
+            && (has_filter_outset || !scene.property_trees.clips.get(child_content_clip).is_empty)
         {
             for child in &children {
                 if self.layout.meta.get(child).map(|meta| meta.kind) != Some(Kind::Text) {
@@ -820,11 +818,10 @@ impl Emitter<'_> {
                     context.style,
                     false,
                 );
-                if !super::property_tree::EffectTree::rect_paint_visible(
+                if !scene.property_trees.rect_paint_visible(
                     world_transform.map_rect(child_vis_local),
-                    &child_clip_node,
-                    ancestor_filter_outset,
-                    vp_rect,
+                    child_content_clip,
+                    self_effect_id,
                 ) {
                     continue;
                 }
@@ -899,11 +896,10 @@ impl Emitter<'_> {
                 input_text_style,
                 display.placeholder,
             );
-            if super::property_tree::EffectTree::rect_paint_visible(
+            if scene.property_trees.rect_paint_visible(
                 world_transform.map_rect(input_vis_local),
-                &self_clip_node,
-                ancestor_filter_outset,
-                vp_rect,
+                self_clip_id,
+                self_effect_id,
             ) {
                 local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
                 let (local_content, width) = content_box(local_rect, layout);
@@ -1080,11 +1076,10 @@ impl Emitter<'_> {
         let paint_visible = hit_visible
             || (css_visible
                 && !paint_clip_empty
-                && super::property_tree::EffectTree::rect_paint_visible(
+                && scene.property_trees.rect_paint_visible(
                     ink_world,
-                    &self_clip_node,
-                    ancestor_filter_outset,
-                    vp_rect,
+                    self_clip_id,
+                    self_effect_id,
                 ));
         let paint_element = paint_visible.then(|| {
             Arc::new(PaintElement {

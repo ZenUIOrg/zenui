@@ -312,3 +312,133 @@ fn s05_paint_cache_damage_covers_filter_outsets_rotated_shadows_and_dynamic_fixe
     );
     paint.commit();
 }
+
+#[test]
+fn s05_paint_cache_damage_covers_overflow_clipped_nested_filters_and_caret_blink() {
+    #[component]
+    fn S05ClippedNestedCaretApp() -> MountResult<MountPlan> {
+        css! {
+            .bg-a { background: rgb(255, 0, 0); }
+            .bg-b { background: rgb(0, 0, 255); }
+        }
+        let toggled = signal(false);
+        let cls = memo(move || {
+            if toggled.get() {
+                "bg-b".to_owned()
+            } else {
+                "bg-a".to_owned()
+            }
+        });
+        view! {
+            <view style="position: relative; width: 300px; height: 220px">
+                <button
+                    aria:label="Toggle"
+                    style="position: absolute; left: 240px; top: 185px; width: 40px; height: 24px"
+                    on:click={move || toggled.set(!toggled.get())}
+                >"T"</button>
+                // 1. 位于祖先 `overflow: hidden` 外的滤镜子元素，借 `+40px` drop-shadow 投射进 `(60..80, 20..40)`。
+                <view style="position: absolute; left: 50px; top: 10px; width: 100px; height: 60px; overflow: hidden">
+                    <view
+                        class={cls}
+                        style="position: absolute; left: -30px; top: 10px; width: 20px; height: 20px; filter: drop-shadow(40px 0px 0px rgb(0, 255, 0))"
+                    />
+                </view>
+                // 2. 位于视口外（`left: -35px`）的内层滤镜子元素，经外层 `+40px` drop-shadow 投射进 `(0..21, 84..116)`。
+                <view style="position: absolute; left: 0px; top: 80px; width: 200px; height: 60px; filter: drop-shadow(40px 0px 0px rgb(0, 255, 0))">
+                    <view
+                        class={cls}
+                        style="position: absolute; left: -35px; top: 10px; width: 10px; height: 20px; filter: blur(2px)"
+                    />
+                </view>
+                // 3. 聚焦态滤镜 `<text-input>`，光标闪烁时须同时标脏光标本体与 `+40px` 阴影区。
+                <text-input
+                    aria:label="FilteredInput"
+                    value="A"
+                    style="position: absolute; left: 30px; top: 150px; width: 120px; height: 28px; padding: 4px; filter: drop-shadow(40px 0px 0px rgb(255, 0, 0))"
+                />
+            </view>
+        }
+    }
+
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <S05ClippedNestedCaretApp /> })
+        .expect("mount");
+    let snap0 = rt.presentation().expect("snap0");
+    let toggle_id = snap0.find_label("Toggle").expect("Toggle").id();
+    let input_id = snap0
+        .find_label("FilteredInput")
+        .expect("FilteredInput")
+        .id();
+    rt.focus("FilteredInput").expect("focus input");
+
+    let mut cache = tuffy_cache();
+    let mut paint = PaintCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let build = |rt: &mut Runtime, cache: &mut SceneCache| {
+        let update = rt.presentation_update().expect("presentation_update");
+        Scene::build_cached_with_delta(
+            update.snapshot(),
+            update.delta(),
+            vp(300.0, 220.0),
+            &env,
+            &paths,
+            cache,
+        )
+        .expect("scene")
+    };
+
+    let sc0 = build(&mut rt, &mut cache);
+    paint.prepare(&sc0);
+    paint.commit();
+
+    // 变更 1：切换离屏与祖先 overflow 外滤镜子元素样式 -> 两处阴影投射区均须产生非空 damage。
+    rt.click_node(toggle_id).expect("toggle");
+    let sc1 = build(&mut rt, &mut cache);
+    let st1 = paint.prepare(&sc1);
+    assert!(
+        damage_covers(st1.damage(), Rect::new(62.0, 22.0, 16.0, 16.0)),
+        "damage must cover shadow cast into ancestor overflow: hidden clip, got {:?}",
+        st1.damage()
+    );
+    assert!(
+        damage_covers(st1.damage(), Rect::new(2.0, 88.0, 16.0, 24.0)),
+        "damage must cover nested offscreen child filter shadow entering viewport, got {:?}",
+        st1.damage()
+    );
+    paint.commit();
+
+    // 变更 2：仅闪烁聚焦态滤镜 `<text-input>` 光标（无 DOM/样式变更）-> damage 须同时覆盖光标与其 +40px 阴影。
+    rt.focus("FilteredInput").expect("refocus input");
+    let mut sc2 = build(&mut rt, &mut cache);
+    sc2.set_caret_visible(true);
+    paint.prepare(&sc2);
+    paint.commit();
+
+    let caret_box = sc2
+        .decorations()
+        .iter()
+        .find(|d| d.node() == input_id && d.kind() == zenui_render::DecorationKind::Caret)
+        .expect("focused input must emit caret decoration")
+        .rect();
+    let mut sc3 = build(&mut rt, &mut cache);
+    sc3.set_caret_visible(false);
+    let st_blink = paint.prepare(&sc3);
+    assert!(
+        !st_blink.full_rebuild(),
+        "caret blink must use incremental damage, not full rebuild"
+    );
+    let shadow_caret = Rect::new(
+        caret_box.x + 40.0,
+        caret_box.y,
+        caret_box.width.max(1.0),
+        caret_box.height.max(1.0),
+    );
+    assert!(
+        damage_covers(st_blink.damage(), shadow_caret),
+        "caret blink damage must cover filtered +40px drop-shadow {:?}, got {:?}",
+        shadow_caret,
+        st_blink.damage()
+    );
+}

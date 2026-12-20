@@ -1176,6 +1176,7 @@ fn graft_exit_subtree(
         )
     };
     let exit_eid = pt.effects.push(
+        &pt.transforms,
         EffectId::ROOT,
         EffectGroupKey::ExitOverlay(root),
         exit_tid,
@@ -1222,6 +1223,7 @@ fn graft_exit_subtree(
         let parent = e_remap[e.parent as usize];
         let tid = t_remap[e.transform_idx as usize];
         let id = pt.effects.push(
+            &pt.transforms,
             parent,
             e.group_key,
             tid,

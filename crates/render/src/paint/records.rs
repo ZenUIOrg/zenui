@@ -474,30 +474,15 @@ fn clip_chain_eq(
     }
 }
 
-/// 沿条目所属效果组祖先链向外展开四向滤镜外扩并约束到各级祖先裁剪，得到可用于保守 damage 的最终屏幕边界。
+/// 沿条目所属效果组祖先链按 W3C 顺序展开四向滤镜外扩并分段施加前后裁剪，得到可用于保守 damage 的最终屏幕边界。
 fn effective_paint_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
-    // 快路径：祖先链上无活跃 CSS `filter` 时直接返回条目已裁剪世界边界。
-    let mut has_filter_ancestor = false;
-    {
-        let mut check = item.effect_id;
-        while check != EffectId::ROOT {
-            let eff = pt.effects.get(check);
-            if eff.has_active_filter() {
-                has_filter_ancestor = true;
-                break;
-            }
-            match eff.parent {
-                Some(p) => check = p,
-                None => break,
-            }
-        }
-    }
-    if !has_filter_ancestor {
+    // 快路径：祖先链上无非零世界空间滤镜外扩时直接返回条目已裁剪世界边界。
+    if !pt.effects.has_ancestor_filter_outset(item.effect_id) {
         return item.world_paint_bounds;
     }
 
-    // 存在活跃滤镜祖先时从未裁剪的本地墨迹范围出发展开滤镜外扩，再按滤镜之后的自身 `clip-path` 与祖先裁剪求交，
-    // 确保屏幕外元素通过 `drop-shadow`/`blur` 投射进视口的脏区不会被提前裁空。
+    // 存在滤镜外扩祖先时从未裁剪的本地墨迹范围出发，经统一 W3C 传播链展开外扩并分段裁剪，
+    // 确保屏幕外元素或被外层 `overflow: hidden` 包裹的滤镜子元素投射进可见区的脏区不被提前裁空。
     let world_mat = pt
         .transforms
         .world_with_offset(item.transform_id, item.local_offset);
@@ -515,32 +500,7 @@ fn effective_paint_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
             rect.height + 2.0 * aa,
         );
     }
-    let mut eid = item.effect_id;
-    while eid != EffectId::ROOT {
-        let eff = pt.effects.get(eid);
-        let [wl, wt, wr, wb] = eff.world_filter_outset;
-        if wl > 0.0 || wt > 0.0 || wr > 0.0 || wb > 0.0 {
-            rect = Rect::new(
-                rect.x - wl,
-                rect.y - wt,
-                rect.width + wl + wr,
-                rect.height + wt + wb,
-            );
-            if let Some(cp) = &eff.clip_path {
-                let cp_world = pt
-                    .transforms
-                    .world_with_offset(eff.transform_id, eff.local_offset)
-                    .map_rect(cp.bounds);
-                rect = clip_rect(rect, cp_world);
-            }
-            rect = clip_rect(rect, pt.clips.get(eff.clip_id).world_aabb);
-        }
-        match eff.parent {
-            Some(p) => eid = p,
-            None => break,
-        }
-    }
-    rect
+    pt.propagate_rect_through_effects(rect, item.clip_id, item.effect_id, true)
 }
 
 fn effect_chain_eq(
@@ -628,7 +588,7 @@ fn caret_rects(items: &[DisplayItem], pt: &PropertyTrees, visible: bool) -> Vec<
             } else {
                 mapped
             };
-            Some(clip_rect(inflated, pt.clips.get(item.clip_id).world_aabb))
+            Some(pt.propagate_rect_through_effects(inflated, item.clip_id, item.effect_id, true))
         })
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
         .collect()
@@ -693,12 +653,4 @@ fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {
         .iter()
         .filter(|element| damage.intersects(element.uia_bounds()))
         .count() as u64
-}
-
-fn clip_rect(rect: Rect, clip: Rect) -> Rect {
-    let x = rect.x.max(clip.x);
-    let y = rect.y.max(clip.y);
-    let width = (rect.right().min(clip.right()) - x).max(0.0);
-    let height = (rect.bottom().min(clip.bottom()) - y).max(0.0);
-    Rect::new(x, y, width, height)
 }

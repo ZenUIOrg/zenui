@@ -358,7 +358,7 @@ fn s05_gpu_large_blur_pyramid_tiny_slot_rotated_and_mirrored_shadows() {
         view! {
             <view style="position: relative; width: 420px; height: 220px">
                 <view style="position: absolute; left: 50px; top: 60px; width: 40px; height: 40px; background: rgb(255, 0, 0); filter: blur(24px)" />
-                <view style="position: absolute; left: 160px; top: 80px; width: 3px; height: 3px; background: rgb(0, 0, 255); filter: blur(20px)" />
+                <view style="position: absolute; left: 160px; top: 80px; width: 2px; height: 2px; background: rgb(0, 0, 255); filter: blur(5px); clip-path: inset(0)" />
                 <view style="position: absolute; left: 220px; top: 50px; width: 40px; height: 40px; background: rgb(0, 0, 255); transform: rotate(90deg); filter: drop-shadow(24px 0px 0px rgb(255, 0, 0))" />
                 <view style="position: absolute; left: 340px; top: 50px; width: 40px; height: 40px; background: rgb(0, 0, 255); transform: scaleX(-1); filter: drop-shadow(20px 0px 0px rgb(0, 255, 0))" />
             </view>
@@ -380,6 +380,11 @@ fn s05_gpu_large_blur_pyramid_tiny_slot_rotated_and_mirrored_shadows() {
     assert!(
         far_halo[0] > 15 && far_halo[0] < center[0],
         "blur(24px) pyramid should produce smooth wide halo at +18px, got {far_halo:?}"
+    );
+    let tiny = px.rgba(161, 81);
+    assert!(
+        tiny[2] >= 2 && tiny[0] <= 1 && tiny[1] <= 1,
+        "<=4x4 tiny-slot blur fallback must retain non-zero blue energy, got {tiny:?}"
     );
 
     assert_rgb_near(px.rgba(240, 70), [0, 0, 255], 4, "rotated box interior");
@@ -784,5 +789,149 @@ fn s05_gpu_tailwind_utilities_srgb_target_and_idle_pool_reclaim() {
     assert_eq!(
         before.data, after.data,
         "re-allocating filter pool after 65 idle frames must produce bit-identical pixels"
+    );
+}
+
+#[test]
+fn s05_gpu_clip_filter_order_nested_offscreen_multi_op_and_s03_shadow_isolation() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="position: relative; width: 420px; height: 220px">
+                // (A) 祖先 `overflow: hidden` 之外的滤镜元素与文本字形，借 `drop-shadow` 投射进可见裁剪框内。
+                <view style="position: absolute; left: 50px; top: 10px; width: 80px; height: 60px; overflow: hidden">
+                    <view style="position: absolute; left: -30px; top: 10px; width: 20px; height: 20px; background: rgb(255, 0, 0); filter: drop-shadow(50px 0px 0px rgb(0, 255, 0))" />
+                    <view style="position: absolute; left: -35px; top: 32px; width: 30px; height: 24px; color: rgb(255, 255, 255); font-size: 18px; filter: drop-shadow(55px 0px 0px rgb(0, 255, 255))">"H"</view>
+                </view>
+                // (B) 父级同时具 `filter` 与 `clip-path`：子元素位于后置 `clip-path` 之外，其滤镜阴影落入 `clip-path` 内。
+                <view style="position: absolute; left: 150px; top: 10px; width: 100px; height: 60px; background: transparent; filter: drop-shadow(50px 0px 0px rgb(0, 255, 0)); clip-path: inset(0 0 0 40px)">
+                    <view style="position: absolute; left: 5px; top: 10px; width: 20px; height: 20px; background: rgb(255, 0, 0)" />
+                </view>
+                // (C) 嵌套离屏子滤镜：外层 `brightness(0.5)` 包裹位于视口外的内层 `drop-shadow(+60px)`，必须输出暗绿 (0, 128, 0)。
+                <view style="position: absolute; left: -50px; top: 90px; width: 30px; height: 30px; background: transparent; filter: brightness(0.5)">
+                    <view style="width: 30px; height: 30px; background: rgb(255, 0, 0); filter: drop-shadow(60px 0px 0px rgb(0, 255, 0))" />
+                </view>
+                // (D) 祖先 `overflow: hidden` + 外层 `drop-shadow` + 内层位于裁剪外的活跃滤镜子元素。
+                <view style="position: absolute; left: 60px; top: 90px; width: 80px; height: 50px; overflow: hidden; background: transparent">
+                    <view style="width: 80px; height: 50px; background: transparent; filter: drop-shadow(50px 0px 0px rgb(0, 255, 0))">
+                        <view style="position: absolute; left: -30px; top: 10px; width: 20px; height: 20px; background: rgb(255, 0, 0); filter: brightness(1.5)" />
+                    </view>
+                </view>
+                // (E) 多算子滤镜链中间域保留：`drop-shadow(-30px)` 落于视口左外 `[-20..0]`，再经 `blur(10px)` 晕染入视口 `[0..10]`。
+                <view style="position: absolute; left: 10px; top: 155px; width: 20px; height: 40px; background: rgb(0, 0, 255); filter: drop-shadow(-30px 0px 0px rgb(255, 0, 0)) blur(10px)" />
+                // (F) 同页相邻滤镜槽内含 S03 模糊 `text-shadow` 与非均匀圆角模糊 `inset box-shadow`：零跨槽渗色且内阴影完整。
+                <view style="position: absolute; left: 170px; top: 90px; width: 50px; height: 40px; color: rgb(255, 255, 255); font-size: 28px; text-shadow: 12px 0 12px rgb(255, 0, 0); filter: brightness(0.95)">"M"</view>
+                <view style="position: absolute; left: 240px; top: 90px; width: 50px; height: 40px; background: rgb(0, 0, 0); filter: brightness(0.95)" />
+                <view style="position: absolute; left: 310px; top: 90px; width: 60px; height: 60px; background: rgb(255, 255, 255); border-radius: 12px 4px 12px 4px; box-shadow: inset 0 0 16px rgb(255, 0, 0); filter: brightness(0.99)" />
+                // (G) `background-clip: text` + `background-blend-mode: screen`（红底 + 绿渐变 -> 黄色字形）。
+                <view style="position: absolute; left: 170px; top: 155px; width: 100px; height: 44px; font-size: 32px; font-weight: 700; color: transparent; background-color: rgb(255, 0, 0); background-image: linear-gradient(rgb(0, 255, 0), rgb(0, 255, 0)); background-blend-mode: screen; background-clip: text">"H"</view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = rt.presentation().expect("snap");
+    let env = SceneEnv::default().with_theme(black_canvas_theme());
+    let scene = build_scene(&snap, 420, 220, &env);
+    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 420, 220);
+
+    // (A) Ancestor overflow: hidden — off-clip box and text cast shadows inside clip.
+    assert_rgb_near(
+        px.rgba(80, 30),
+        [0, 255, 0],
+        4,
+        "filtered box outside ancestor overflow: hidden casts green shadow inside clip",
+    );
+    assert_rgb_near(
+        px.rgba(30, 30),
+        [0, 0, 0],
+        3,
+        "source box outside ancestor overflow: hidden remains clipped",
+    );
+    let mut cyan_text_shadow_pixels = 0u32;
+    for y in 42..68 {
+        for x in 65..105 {
+            let c = px.rgba(x, y);
+            if c[1] > 100 && c[2] > 100 && c[0] < 30 {
+                cyan_text_shadow_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        cyan_text_shadow_pixels >= 10,
+        "filtered text glyph outside ancestor overflow: hidden must cast cyan shadow inside clip, found {cyan_text_shadow_pixels} pixels"
+    );
+
+    // (B) Parent filter + post-filter clip-path.
+    assert_rgb_near(
+        px.rgba(215, 30),
+        [0, 255, 0],
+        4,
+        "child outside parent post-filter clip-path casts green shadow inside clip-path",
+    );
+    assert_rgb_near(
+        px.rgba(165, 30),
+        [0, 0, 0],
+        3,
+        "source outside parent post-filter clip-path remains clipped",
+    );
+
+    // (C) Nested offscreen child filter under outer brightness(0.5).
+    assert_rgb_near(
+        px.rgba(25, 105),
+        [0, 128, 0],
+        4,
+        "nested offscreen child drop-shadow must be darkened by outer brightness(0.5)",
+    );
+
+    // (D) Nested filtered child outside ancestor overflow: hidden under outer drop-shadow.
+    assert_rgb_near(
+        px.rgba(90, 110),
+        [0, 255, 0],
+        4,
+        "nested filtered child outside ancestor overflow: hidden must cast outer green shadow inside clip",
+    );
+
+    // (E) Multi-op intermediate offscreen shadow blurred back into viewport.
+    let multi_edge = px.rgba(2, 175);
+    assert!(
+        multi_edge[0] >= 40,
+        "drop-shadow(-30px 0 red) blur(10px) must preserve offscreen red shadow halo at x=2, got {multi_edge:?}"
+    );
+
+    // (F) Sibling black slot has zero cross-slot bleed from blurry text-shadow; inset box-shadow stays intact.
+    for y in 92..128 {
+        for x in 242..288 {
+            let c = px.rgba(x, y);
+            assert!(
+                c[0] <= 1 && c[1] <= 1 && c[2] <= 1,
+                "blurry text-shadow inside CSS filter must not bleed into sibling slot at ({x},{y}): {c:?}"
+            );
+        }
+    }
+    let inset_edge = px.rgba(314, 120);
+    assert!(
+        inset_edge[0] > inset_edge[1].saturating_add(35)
+            && inset_edge[0] > inset_edge[2].saturating_add(35),
+        "blurred inset box-shadow inside CSS filter must keep red edge tint, got {inset_edge:?}"
+    );
+
+    // (G) background-clip: text + background-blend-mode: screen -> yellow glyph pixels.
+    let mut yellow_glyph_pixels = 0u32;
+    for y in 155..198 {
+        for x in 170..230 {
+            let c = px.rgba(x, y);
+            if c[0] > 180 && c[1] > 180 && c[2] < 30 {
+                yellow_glyph_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        yellow_glyph_pixels >= 20,
+        "background-clip: text + background-blend-mode: screen must render yellow glyph, found {yellow_glyph_pixels} pixels"
     );
 }

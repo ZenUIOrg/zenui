@@ -51,6 +51,7 @@ use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 pub(crate) use self::blend::ResolvedFilterSlot;
 use self::blend::{FilterBlurCtx, clamp_filter_blur_sigma};
 use self::clip_stack::{ActiveClipStack, RawClipKind};
+pub(crate) use self::gradient::MAX_FRAME_BG_TILES;
 pub(crate) use self::records::PaintFrame;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
@@ -60,12 +61,14 @@ use self::text_effects::{
     paint_text_shadows,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     frame: &PaintFrame,
     scale: f32,
     palette: RenderPalette,
     max_filter_dims: (u32, u32),
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
 ) -> Result<u64, RenderError> {
@@ -93,7 +96,6 @@ pub(crate) fn encode(
         ));
     }
     let mut glyph_fallbacks = 0;
-    let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
     let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
     for (idx, span) in dl.effect_spans.iter().enumerate() {
         if let Some(parent) = span.parent_span {
@@ -117,7 +119,7 @@ pub(crate) fn encode(
         target,
         resources,
         &mut glyph_fallbacks,
-        &mut tile_budget,
+        tile_budget,
     )?;
     clip_stack.clear(target);
     target.reset_transform();
@@ -137,6 +139,7 @@ pub(crate) fn encode_filtered_span_offscreen(
     slot_base_transform: Affine,
     slot_atlas_clip: KurboRect,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
 ) -> Result<u64, RenderError> {
@@ -149,16 +152,14 @@ pub(crate) fn encode_filtered_span_offscreen(
     let scene_w = u32::from(target.width());
     let scene_h = u32::from(target.height());
     let mut glyph_fallbacks = 0;
-    let mut tile_budget = gradient::MAX_FRAME_BG_TILES;
 
-    // 1. 以硬矩形裁剪隔离本 slot，确保同图集相邻 slot 零串绘。
-    target.reset_transform();
-    target.set_fill_rule(Fill::NonZero);
-    target.push_clip_rect(&slot_atlas_clip);
+    // 1. 通过 `ActiveClipStack` 固定底层硬矩形裁剪隔离本 slot：既跨 `clear()` 保持同图集相邻 slot 零串绘，
+    //    又自动纳入 `with_filter_layer` 裁剪屏障，杜绝 S03 模糊阴影跨 slot 渗色或预模糊裁切。
+    let mut clip_stack = ActiveClipStack::new();
+    clip_stack.push_pinned_rect(target, slot_atlas_clip);
 
     // 2. 跳过祖先裁剪链（`<= eff.clip_id`）与本组自身 `clip-path`（`owner_effect == eff`）：
     //    自身 `overflow` 与全部后代裁剪在滤波前生效，本组 `clip-path`/`opacity`/`mix-blend-mode` 与祖先裁剪在滤波后施加。
-    let mut clip_stack = ActiveClipStack::new();
     clip_stack.ignore_clip_ancestors(&frame.property_trees.clips, eff.clip_id);
     clip_stack.push_baked_effect(span.effect_id);
 
@@ -180,12 +181,12 @@ pub(crate) fn encode_filtered_span_offscreen(
         target,
         resources,
         &mut glyph_fallbacks,
-        &mut tile_budget,
+        tile_budget,
     )?;
 
     clip_stack.clear(target);
     clip_stack.pop_baked_effect(span.effect_id);
-    target.pop_clip();
+    clip_stack.pop_pinned(target);
     target.reset_transform();
     target.set_fill_rule(Fill::NonZero);
     Ok(glyph_fallbacks)

@@ -612,6 +612,8 @@ pub(super) struct FilterPipelines {
     pub(super) scratch_c: Option<PooledTexture>,
     pub(super) level_outputs: Vec<PooledTexture>,
     idle_frames: u32,
+    recent_peak_outputs: usize,
+    output_trim_frames: u32,
 }
 
 impl FilterPipelines {
@@ -763,6 +765,8 @@ impl FilterPipelines {
             scratch_c: None,
             level_outputs: Vec::new(),
             idle_frames: 0,
+            recent_peak_outputs: 0,
+            output_trim_frames: 0,
         }
     }
 
@@ -817,6 +821,22 @@ impl FilterPipelines {
         self.idle_frames = 0;
     }
 
+    /// 活跃滤镜帧结束后对尾部闲置多页输出纹理执行冷却裁切，避免瞬时深层嵌套尖峰长期占住显存。
+    pub(super) fn note_used_level_outputs(&mut self, used_count: usize) {
+        if used_count < self.level_outputs.len() {
+            self.recent_peak_outputs = self.recent_peak_outputs.max(used_count);
+            self.output_trim_frames = self.output_trim_frames.saturating_add(1);
+            if self.output_trim_frames >= IDLE_RECLAIM_FRAMES {
+                self.level_outputs.truncate(self.recent_peak_outputs);
+                self.recent_peak_outputs = 0;
+                self.output_trim_frames = 0;
+            }
+        } else {
+            self.recent_peak_outputs = 0;
+            self.output_trim_frames = 0;
+        }
+    }
+
     /// 释放全部池化离屏纹理（保留已编译的 wgpu 管线）。
     pub(super) fn release_textures(&mut self) {
         self.scratch_a = None;
@@ -824,6 +844,8 @@ impl FilterPipelines {
         self.scratch_c = None;
         self.level_outputs.clear();
         self.idle_frames = 0;
+        self.recent_peak_outputs = 0;
+        self.output_trim_frames = 0;
     }
 
     /// 确保动态 Uniform 缓冲足够容纳 `bytes`，并在本批次提交前一次性写入 GPU。

@@ -430,6 +430,7 @@ impl GpuRenderer {
             .min(device_max);
 
         let mut glyph_fallbacks = 0_u64;
+        let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             filter_graph::execute_filter_graph(
                 &self.device,
@@ -444,6 +445,7 @@ impl GpuRenderer {
                 &mut self.filter_pipelines,
                 &mut bindings,
                 &mut glyph_fallbacks,
+                &mut tile_budget,
             )?
         } else {
             if let Some(pipes) = self.filter_pipelines.as_mut() {
@@ -459,6 +461,7 @@ impl GpuRenderer {
             palette,
             (max_filter_w, max_filter_h),
             &resolved_filters,
+            &mut tile_budget,
             &mut vello_scene,
             &mut self.resources,
         )?;

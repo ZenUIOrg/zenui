@@ -1156,6 +1156,7 @@ pub(super) fn emit_pseudo_node(
         || has_mix_blend;
     let self_effect_id = if owns_effect {
         scene.property_trees.effects.push(
+            &scene.property_trees.transforms,
             parent_effect_id,
             EffectGroupKey::Element(PaintKey::Pseudo(owner_id, slot)),
             self_tid,
@@ -1189,17 +1190,14 @@ pub(super) fn emit_pseudo_node(
         .property_trees
         .transforms
         .world_with_offset(self_tid, self_local_offset);
-    let clip_node = scene.property_trees.clips.get(self_clip_id).clone();
-    let ancestor_filter_outset = scene
+    let has_filter_outset = scene
         .property_trees
         .effects
-        .ancestor_world_filter_outset(&scene.property_trees.transforms, self_effect_id);
-    let has_filter_outset = ancestor_filter_outset.iter().any(|&v| v > 0.0);
-    let vp_rect = scene.property_trees.clips.get(ClipId::ROOT).world_aabb;
+        .has_ancestor_filter_outset(self_effect_id);
     let paint_clip_empty = if has_filter_outset {
-        clip_node.non_viewport_empty || vp_rect.width <= 0.0 || vp_rect.height <= 0.0
+        scene.property_trees.clips.get(ClipId::ROOT).is_empty
     } else {
-        clip_node.is_empty
+        scene.property_trees.clips.get(self_clip_id).is_empty
     };
 
     let css_visible = resolved.is_css_visible();
@@ -1248,11 +1246,10 @@ pub(super) fn emit_pseudo_node(
             context.style,
             false,
         );
-        if !super::property_tree::EffectTree::rect_paint_visible(
+        if !scene.property_trees.rect_paint_visible(
             world_mat.map_rect(child_vis_local),
-            &clip_node,
-            ancestor_filter_outset,
-            vp_rect,
+            self_clip_id,
+            self_effect_id,
         ) {
             continue;
         }
@@ -1317,17 +1314,12 @@ pub(super) fn emit_pseudo_node(
 
     let visible = css_visible
         && !paint_clip_empty
-        && (super::property_tree::EffectTree::rect_paint_visible(
-            visual_bounds,
-            &clip_node,
-            ancestor_filter_outset,
-            vp_rect,
-        ) || super::property_tree::EffectTree::rect_paint_visible(
-            ink_world,
-            &clip_node,
-            ancestor_filter_outset,
-            vp_rect,
-        ));
+        && (scene
+            .property_trees
+            .rect_paint_visible(visual_bounds, self_clip_id, self_effect_id)
+            || scene
+                .property_trees
+                .rect_paint_visible(ink_world, self_clip_id, self_effect_id));
     let paint_element = visible.then(|| {
         Arc::new(PaintElement {
             paint_key: PaintKey::Pseudo(owner_id, slot),

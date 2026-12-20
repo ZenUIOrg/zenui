@@ -32,7 +32,7 @@ supersedes: [0077]
   - S03 的 `box-shadow` 与 `text-shadow` 维持现有 `vello_gpu` 滤镜层不变，保护 S03 金图与零额外提交开销。
 - **混合模式与层叠隔离直接走 `vello_gpu 0.4.0` 原生 GPU 管线**：
   - `mix-blend-mode` 支持 16 种标准模式与 `plus-lighter`（拒绝 `plus-darker`）；`background-blend-mode` 支持多层逗号列表的 16 种标准模式（拒绝 `plus-lighter` / `plus-darker`），背景组在存在非 `normal` 层时以单一隔离层包裹，避免与元素后方内容混合。
-  - 所有 CSS 层叠上下文在 `EffectTree` 上标记 `isolation = true` 与 `is_backdrop_root = true`；`EffectTree::finalize` 在隔离边界吸收后代未隔离混合，仅在子树实际存在混合后代时才为隔离组分配 `vello_gpu` 离屏图层（无混合后代零 GPU 成本）。当根层存在未隔离混合后代时，先绘视口底色使顶层混合与窗口 `palette.background` 作用。
+  - 所有 CSS 层叠上下文在 `EffectTree` 上标记 `isolation = true`，其中符合 CSS Filter Effects 2 Backdrop Root 触发条件的节点（`opacity < 1`、`clip-path`、`isolation: isolate`、非 `none` `transform`/`filter`、`mix-blend-mode != normal` 与 overlay 根，不含纯 `z-index` 或 `container-type`）同步标记 `is_backdrop_root = true`；`EffectTree::finalize` 在隔离边界吸收后代未隔离混合，仅在子树实际存在混合后代时才为隔离组分配 `vello_gpu` 离屏图层（无混合后代零 GPU 成本）。当根层存在未隔离混合后代时，先绘视口底色使顶层混合与窗口 `palette.background` 作用。
   - 声明非 `none` `filter`（含恒等 `blur(0px)`）的元素按 CSS Filter Effects 1 建立层叠上下文与 `position: absolute` / `position: fixed` 包含块；滤镜四向外扩仅扩大绘制可见性与 `PaintCache` damage 脏区，不改变布局、命中测试或 UIA 边界。
 - **面向 S09 的平滑复用边界**：
   - WGSL 模糊与缩放管线内置 `EdgeMode::{Transparent, Clamp}` 参数，S05 仅启用 `Transparent`，`Clamp` 供 S09 `backdrop-filter` 直接复用；`backdrop-filter`、`-webkit-backdrop-filter`、`--tw-backdrop-*` 与 `mask*` 在 S05 中继续严格保留 `Deferred { step: "S09" }` 门禁，运行期绝不触达 `vello_gpu` 的 `unimplemented!()`。
