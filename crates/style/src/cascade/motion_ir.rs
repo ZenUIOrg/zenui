@@ -652,7 +652,10 @@ impl MotionStyle {
 #[path = "motion_ir_eval.rs"]
 mod eval;
 
-pub(crate) use eval::{apply_motion_longhand, inherit_motion_longhand, reset_motion_longhand};
+pub(crate) use eval::{
+    apply_motion_longhand, eval_easing_function_single, inherit_motion_longhand,
+    reset_motion_longhand,
+};
 
 // ============================================================================
 // 跨原点与 `@layer` 的 `@keyframes` 级联查找

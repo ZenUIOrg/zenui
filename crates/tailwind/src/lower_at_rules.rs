@@ -12,8 +12,8 @@ use zenui_css::lexer::{CssToken, SpannedToken, tokenize, trim_css_ascii_ws};
 use zenui_css::parser::{MAX_BLOCK_DEPTH, is_hard_resource_limit_error};
 use zenui_css::selector::SelectorProfile;
 use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CapabilityStatus, LoweredSheetBuilder, LoweredSheetChecker,
-    SheetParseError,
+    CapabilityError, CapabilityMatrix, CapabilityStatus, LoweredKeyframeStop, LoweredSheetBuilder,
+    LoweredSheetChecker, SheetParseError,
 };
 
 use crate::lower::{LowerError, MAX_LOWER_AST_DEPTH};
@@ -96,11 +96,30 @@ pub struct OwnedLoweredProperty {
     pub descriptors: Vec<(String, String)>,
 }
 
-/// 供 `LowerSink::Build` 可选录制的规则与 `@property` 列表。
+/// 供编译期宏序列化为 `StaticLoweredKeyframeStop` 的拥有型关键帧停点记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLoweredKeyframeStop {
+    /// 万分之一百分点偏移列表（`0..=1_000_000`）。
+    pub offsets_bp: Vec<u32>,
+    /// 该停点上的声明列表 `(property, value)`。
+    pub decls: Vec<(String, String)>,
+}
+
+/// 供编译期宏序列化为 `StaticLoweredKeyframes` 的拥有型 `@keyframes` 记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLoweredKeyframes {
+    /// 关键帧名称。
+    pub name: String,
+    /// 停点列表。
+    pub stops: Vec<OwnedLoweredKeyframeStop>,
+}
+
+/// 供 `LowerSink::Build` 可选录制的规则、`@property` 与内置 `@keyframes` 列表。
 #[derive(Default)]
 pub(crate) struct RecordedLowered {
     pub(crate) rules: Vec<OwnedLoweredRule>,
     pub(crate) properties: Vec<OwnedLoweredProperty>,
+    pub(crate) keyframes: Vec<OwnedLoweredKeyframes>,
 }
 
 /// 统一驱动下沉构建与干跑校验的单一真值源目标槽（消除影子预算器与真实 `SheetBuilder` 的双份漂移）。
@@ -110,10 +129,106 @@ pub(crate) enum LowerSink {
         conflict_rules: Vec<NormalizedConflictRule>,
         next_rule_order: u32,
         recorded: Option<Box<RecordedLowered>>,
+        builtin_keyframes_mask: u8,
     },
     Check {
         checker: LoweredSheetChecker,
     },
+}
+
+const BUILTIN_KF_SPIN: u8 = 1 << 0;
+const BUILTIN_KF_PING: u8 = 1 << 1;
+const BUILTIN_KF_PULSE: u8 = 1 << 2;
+const BUILTIN_KF_BOUNCE: u8 = 1 << 3;
+
+fn scan_builtin_animate_var_mask(decls: &[(String, String, bool)]) -> u8 {
+    let mut mask = 0u8;
+    for (prop, val, _) in decls {
+        if !prop.eq_ignore_ascii_case("animation") && !prop.eq_ignore_ascii_case("animation-name") {
+            continue;
+        }
+        let Ok(tokens) = tokenize(val) else {
+            continue;
+        };
+        let mut i = 0;
+        while i < tokens.len() {
+            if let CssToken::Function(ref fname) = tokens[i].token
+                && fname.eq_ignore_ascii_case("var")
+            {
+                let mut j = i + 1;
+                while j < tokens.len() && matches!(tokens[j].token, CssToken::Whitespace) {
+                    j += 1;
+                }
+                if let Some(CssToken::Ident(name)) = tokens.get(j).map(|t| &t.token) {
+                    match name.as_str() {
+                        "--animate-spin" => mask |= BUILTIN_KF_SPIN,
+                        "--animate-ping" => mask |= BUILTIN_KF_PING,
+                        "--animate-pulse" => mask |= BUILTIN_KF_PULSE,
+                        "--animate-bounce" => mask |= BUILTIN_KF_BOUNCE,
+                        _ => {}
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    mask
+}
+
+fn builtin_tailwind_keyframe_def(bit: u8) -> Option<OwnedLoweredKeyframes> {
+    let kf = match bit {
+        BUILTIN_KF_SPIN => OwnedLoweredKeyframes {
+            name: "spin".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![1_000_000],
+                decls: vec![("transform".to_owned(), "rotate(360deg)".to_owned())],
+            }],
+        },
+        BUILTIN_KF_PING => OwnedLoweredKeyframes {
+            name: "ping".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![750_000, 1_000_000],
+                decls: vec![
+                    ("transform".to_owned(), "scale(2)".to_owned()),
+                    ("opacity".to_owned(), "0".to_owned()),
+                ],
+            }],
+        },
+        BUILTIN_KF_PULSE => OwnedLoweredKeyframes {
+            name: "pulse".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![500_000],
+                decls: vec![("opacity".to_owned(), "0.5".to_owned())],
+            }],
+        },
+        BUILTIN_KF_BOUNCE => OwnedLoweredKeyframes {
+            name: "bounce".to_owned(),
+            stops: vec![
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![0, 1_000_000],
+                    decls: vec![
+                        ("transform".to_owned(), "translateY(-25%)".to_owned()),
+                        (
+                            "animation-timing-function".to_owned(),
+                            "cubic-bezier(0.8, 0, 1, 1)".to_owned(),
+                        ),
+                    ],
+                },
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![500_000],
+                    decls: vec![
+                        ("transform".to_owned(), "none".to_owned()),
+                        (
+                            "animation-timing-function".to_owned(),
+                            "cubic-bezier(0, 0, 0.2, 1)".to_owned(),
+                        ),
+                    ],
+                },
+            ],
+        },
+        _ => return None,
+    };
+    Some(kf)
 }
 
 impl LowerSink {
@@ -123,6 +238,7 @@ impl LowerSink {
             conflict_rules: Vec::new(),
             next_rule_order: 0,
             recorded: None,
+            builtin_keyframes_mask: 0,
         }
     }
 
@@ -132,6 +248,7 @@ impl LowerSink {
             conflict_rules: Vec::new(),
             next_rule_order: 0,
             recorded: Some(Box::new(RecordedLowered::default())),
+            builtin_keyframes_mask: 0,
         }
     }
 
@@ -211,6 +328,7 @@ impl LowerSink {
                 conflict_rules,
                 next_rule_order,
                 recorded,
+                builtin_keyframes_mask,
             } => {
                 let order = *next_rule_order;
                 let surviving = builder.push_lowered_rule(
@@ -228,6 +346,7 @@ impl LowerSink {
                     .into_iter()
                     .filter_map(|idx| rule.decls.get(idx).cloned())
                     .collect();
+                *builtin_keyframes_mask |= scan_builtin_animate_var_mask(&surviving_decls);
                 if let Some(rec) = recorded {
                     rec.rules.push(OwnedLoweredRule {
                         rule_order: order,
@@ -253,6 +372,47 @@ impl LowerSink {
                 checker.check_lowered_rule(&rule.selector, &rule.at_rules, &rule.decls)
             }
         }
+    }
+
+    pub(crate) fn emit_builtin_keyframes(&mut self) -> Result<(), SheetParseError> {
+        let Self::Build {
+            builder,
+            recorded,
+            builtin_keyframes_mask,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let mask = *builtin_keyframes_mask;
+        if mask == 0 {
+            return Ok(());
+        }
+        for bit in [
+            BUILTIN_KF_SPIN,
+            BUILTIN_KF_PING,
+            BUILTIN_KF_PULSE,
+            BUILTIN_KF_BOUNCE,
+        ] {
+            if (mask & bit) == 0 {
+                continue;
+            }
+            if let Some(kf) = builtin_tailwind_keyframe_def(bit) {
+                let stops: Vec<LoweredKeyframeStop<'_>> = kf
+                    .stops
+                    .iter()
+                    .map(|s| LoweredKeyframeStop {
+                        offsets_bp: &s.offsets_bp,
+                        decls: &s.decls,
+                    })
+                    .collect();
+                builder.push_lowered_keyframes(&kf.name, &stops)?;
+                if let Some(rec) = recorded {
+                    rec.keyframes.push(kf);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

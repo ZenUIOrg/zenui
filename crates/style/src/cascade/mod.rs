@@ -17,6 +17,9 @@
 //! 本模块遵循 ADR-0073 与 Tier-1 公共面边界：不依赖 `zenui-tailwind`，也不对外
 //! 暴露任何 `zenui-css` 内部语法树类型。
 
+pub mod animate;
+mod animate_complex;
+mod animate_keyframes;
 mod calc_eval;
 mod calc_eval_ops;
 mod calc_size;

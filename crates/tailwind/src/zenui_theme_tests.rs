@@ -430,3 +430,49 @@ fn s02_tailwind_layout_vocabulary_and_space_utilities_lower_and_resolve() {
         LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::ZERO))
     );
 }
+
+#[test]
+fn builtin_tailwind_animate_utilities_attach_official_keyframes_on_demand() {
+    let mut ds = DesignSystem::zenui();
+    let spec_none = ds
+        .lower_candidates_static_spec(&["flex", "p-4"], CapabilityMatrix::CURRENT)
+        .expect("lower plain utilities");
+    assert!(spec_none.keyframes.is_empty());
+
+    let spec_current = ds
+        .lower_candidates_static_spec(
+            &["animate-spin", "animate-pulse"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("lower animate-spin and animate-pulse");
+    let names_current: Vec<&str> = spec_current
+        .keyframes
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert_eq!(names_current, vec!["spin", "pulse"]);
+
+    let lowered_all = ds
+        .lower_candidates_with_defaults(
+            &[
+                "animate-spin",
+                "animate-ping",
+                "animate-pulse",
+                "animate-bounce",
+            ],
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("lower all 4 built-in tailwind animations");
+    let kf_names: Vec<&str> = lowered_all
+        .sheet
+        .keyframes()
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert_eq!(kf_names, vec!["spin", "ping", "pulse", "bounce"]);
+    // `bounce` 包含两个停点（0%/100% 与 50%）并保留段级缓动函数声明。
+    let bounce = &lowered_all.sheet.keyframes()[3];
+    assert_eq!(bounce.stops.len(), 2);
+    assert_eq!(bounce.stops[0].offsets_bp, vec![0, 1_000_000]);
+    assert_eq!(bounce.stops[1].offsets_bp, vec![500_000]);
+}

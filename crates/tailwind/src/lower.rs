@@ -627,6 +627,7 @@ fn lower_ordered_emissions(
         };
         process_emission_into_sink(&mut sink, input, ctx)?;
     }
+    sink.emit_builtin_keyframes()?;
     let LowerSink::Build {
         builder,
         conflict_rules,
