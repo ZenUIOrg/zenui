@@ -159,8 +159,8 @@ pub(crate) struct PlaceholderVisual {
     pub(crate) background_color: Option<DynamicColorOverride>,
     /// `::placeholder { opacity }`（默认 `1.0`，绘制时在外层元素不透明度隔离组内单独成组）。
     pub(crate) opacity: f32,
-    /// 叠加 `::placeholder` 排版属性后的占位符整形样式。
-    pub(crate) text_style: TextStyle,
+    /// 仅当 `::placeholder` 实际改变排版属性时保存覆写样式（`None` 时实时跟随源控件动画字号/排版）。
+    pub(crate) text_style: Option<TextStyle>,
     /// `::placeholder` 是否显式声明了 `text-shadow`。
     pub(crate) text_shadows_explicit: bool,
     /// `::placeholder` 显式声明的 `text-shadow` 列表。
@@ -237,8 +237,12 @@ pub(super) fn effective_input_text_style(
     resolved: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
 ) -> TextStyle {
-    if is_placeholder && let Some(ph) = visuals.and_then(|v| v.placeholder_visual.as_ref()) {
-        return ph.text_style;
+    if is_placeholder
+        && let Some(ts) = visuals
+            .and_then(|v| v.placeholder_visual.as_ref())
+            .and_then(|ph| ph.text_style)
+    {
+        return ts;
     }
     resolved.text_style()
 }
@@ -490,10 +494,11 @@ fn resolve_placeholder_visual(
         cascade_env,
         dep_recorder,
     )?;
-    if out.written_explicit.is_empty() {
+    let raw_exp = out.written_explicit;
+    if raw_exp.is_empty() {
         return Ok(None);
     }
-    let exp = out.written_explicit;
+    let exp = raw_exp.without(out.inherited_forwarded);
     let mut ph_resolved = owner_resolved;
     ph_resolved.text.align = owner_logical_align;
     // 直接传入完整 `&out`：保留 `::placeholder` 从 `primary` 继承的绝对 `line-height` / `letter-spacing`
@@ -512,18 +517,22 @@ fn resolve_placeholder_visual(
     let color = exp
         .contains(StandardProperty::Color)
         .then_some(Color::Literal(out.style.text.color.0));
-    let background_color = exp.contains(StandardProperty::BackgroundColor).then(|| {
-        dynamic_color_from_computed(
-            &out.style,
-            StandardProperty::BackgroundColor,
-            out.style.paint.background_color,
-        )
-    });
-    let opacity = if exp.contains(StandardProperty::Opacity) {
+    let background_color = raw_exp
+        .contains(StandardProperty::BackgroundColor)
+        .then(|| {
+            dynamic_color_from_computed(
+                &out.style,
+                StandardProperty::BackgroundColor,
+                out.style.paint.background_color,
+            )
+        });
+    let opacity = if raw_exp.contains(StandardProperty::Opacity) {
         out.style.paint.opacity.to_f32().clamp(0.0, 1.0)
     } else {
         1.0
     };
+    let text_style = (ph_resolved.text_style() != owner_resolved.text_style())
+        .then_some(ph_resolved.text_style());
     let text_shadows_explicit = exp.contains(StandardProperty::TextShadow)
         || (exp.contains(StandardProperty::Color)
             && primary_computed.has_current_color_expr(StandardProperty::TextShadow));
@@ -562,7 +571,7 @@ fn resolve_placeholder_visual(
     if color.is_none()
         && background_color.is_none()
         && (opacity - 1.0).abs() < f32::EPSILON
-        && ph_resolved.text_style() == owner_resolved.text_style()
+        && text_style.is_none()
         && !text_shadows_explicit
         && text_decoration_line.is_none()
         && text_decoration_color == DynamicColorOverride::Inherit
@@ -577,7 +586,7 @@ fn resolve_placeholder_visual(
         color,
         background_color,
         opacity,
-        text_style: ph_resolved.text_style(),
+        text_style,
         text_shadows_explicit,
         text_shadows,
         text_decoration_line,
@@ -608,17 +617,20 @@ fn resolve_selection_visual(
         cascade_env,
         dep_recorder,
     )?;
-    let exp = out.written_explicit;
-    if exp.is_empty() {
+    let raw_exp = out.written_explicit;
+    if raw_exp.is_empty() {
         return Ok(None);
     }
-    let background_color = exp.contains(StandardProperty::BackgroundColor).then(|| {
-        dynamic_color_from_computed(
-            &out.style,
-            StandardProperty::BackgroundColor,
-            out.style.paint.background_color,
-        )
-    });
+    let exp = raw_exp.without(out.inherited_forwarded);
+    let background_color = raw_exp
+        .contains(StandardProperty::BackgroundColor)
+        .then(|| {
+            dynamic_color_from_computed(
+                &out.style,
+                StandardProperty::BackgroundColor,
+                out.style.paint.background_color,
+            )
+        });
     let color = exp
         .contains(StandardProperty::Color)
         .then_some(Color::Literal(out.style.text.color.0));
@@ -1047,6 +1059,7 @@ pub(super) fn emit_pseudo_node(
     clip: Rect,
     parent_tid: TransformId,
     parent_local_offset: Point,
+    target_parent: super::layout_overlay::TargetParentFrame,
     parent_clip_id: ClipId,
     parent_effect_id: EffectId,
     parent_is_flex_or_grid: bool,
@@ -1121,18 +1134,26 @@ pub(super) fn emit_pseudo_node(
         parent_local_offset.x + layout.location.x,
         parent_local_offset.y + layout.location.y,
     );
-    let target_pos_in_parent = target_rect.map_or(pos_in_parent, |r| {
-        Point::new(parent_local_offset.x + r.x, parent_local_offset.y + r.y)
-    });
+    let target_pos_in_parent = target_rect.map_or_else(
+        || {
+            Point::new(
+                target_parent.offset.x + layout.location.x,
+                target_parent.offset.y + layout.location.y,
+            )
+        },
+        |r| Point::new(target_parent.offset.x + r.x, target_parent.offset.y + r.y),
+    );
     let (self_tid, self_local_offset) = if !own_local.is_identity()
         || !target_own_local.is_identity()
+        || target_parent.tid != parent_tid
         || target_pos_in_parent != pos_in_parent
         || has_declared_transform
     {
         let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
         let target_shift = PaintMatrix::translate(target_pos_in_parent.x, target_pos_in_parent.y);
-        let tid = scene.property_trees.transforms.push(
+        let tid = scene.property_trees.transforms.push_with_target_parent(
             parent_tid,
+            target_parent.tid,
             Some(owner_id),
             shift.then(own_local),
             target_shift.then(target_own_local),

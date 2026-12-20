@@ -159,7 +159,7 @@ fn run_motion_pass_core(
     let mut updates: Vec<PendingNodeUpdate> = Vec::new();
     let mut pseudo_text_updates: Vec<(TaffyNodeId, TextContext)> = Vec::new();
     let mut text_refresh_elements: Vec<(TaffyNodeId, ResolvedStyle, PresentationKey)> = Vec::new();
-    let mut any_layout_animated = false;
+    let mut layout_animated_nodes: HashSet<TaffyNodeId> = HashSet::new();
     let empty_kf: BTreeMap<String, KeyframesDef> = BTreeMap::new();
 
     // 按快照前序遍历，保证父节点 `(target, animated)` 严格先于子节点与伪元素就绪（跳过关闭的 `<overlay>` 子树）。
@@ -335,7 +335,7 @@ fn run_motion_pass_core(
             });
 
             if let Some(pres) = presence.as_deref_mut()
-                && (has_enter_presence || rescued || is_presence_overlay_newly_open)
+                && (has_enter_presence || rescued || was_entering || is_presence_overlay_newly_open)
             {
                 if !animations_enabled {
                     if newly || rescued || was_entering || is_presence_overlay_newly_open {
@@ -397,7 +397,7 @@ fn run_motion_pass_core(
                 new_tr,
                 new_pv,
                 new_text_ctx,
-                layout_differs,
+                base_layout_diff,
             ) = if !diff_from_target {
                 (
                     target_style.clone(),
@@ -451,9 +451,6 @@ fn run_motion_pass_core(
                 (st, ord, res, tr, pv, new_text, layout_diff)
             };
 
-            if layout_differs {
-                any_layout_animated = true;
-            }
             if outcome
                 .categories
                 .contains(AnimCategoryFlags::AFFECTS_FIXED_CB)
@@ -479,6 +476,11 @@ fn run_motion_pass_core(
                 }
             }
             let establishes_fixed_cb = new_resolved.establishes_fixed_cb();
+            let layout_differs =
+                base_layout_diff || establishes_fixed_cb != target_resolved.establishes_fixed_cb();
+            if layout_differs {
+                layout_animated_nodes.insert(tnode);
+            }
             let cur_diff = cur_style_opt.as_ref() != Some(&new_style)
                 || cur_order != new_order
                 || cur_resolved_opt != Some(new_resolved)
@@ -611,11 +613,12 @@ fn run_motion_pass_core(
                         st.scrollbar_width = 0.0;
                         let ld = st != p_target_st
                             || ord != p_target_ord
-                            || res.text_style() != p_target_res.text_style();
+                            || res.text_style() != p_target_res.text_style()
+                            || res.establishes_fixed_cb() != p_target_res.establishes_fixed_cb();
                         (st, ord, res, tr, pv, ld)
                     };
                     if p_layout_diff {
-                        any_layout_animated = true;
+                        layout_animated_nodes.insert(pnode);
                     }
                     if p_cur_st.as_ref() != Some(&p_st)
                         || p_cur_ord != p_ord
@@ -706,80 +709,78 @@ fn run_motion_pass_core(
         }
     }
 
-    // Scheme L2 目标布局缓存：仅当存在活动布局/文本动画且目标几何未缓存或已变脏时求解目标 Taffy 布局一次。
+    // Scheme L2 目标布局缓存：按子树隔离（页面根与独立浮层互不污染），仅在目标输入变脏或首次进入动画时求解一次。
     let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
     let mut restored_for_target: HashSet<TaffyNodeId> = HashSet::new();
+    let any_layout_animated = !layout_animated_nodes.is_empty();
+    if layout.target_layout_dirty {
+        layout.clear_target_layout_cache();
+        layout.target_layout_dirty = false;
+    }
     if any_layout_animated {
-        if layout.target_layout_dirty || layout.target_layout_rects.is_empty() {
-            // 先确保 Taffy 持有目标样式（含 `establishes_fixed_cb`），求解一次后缓存全部节点的几何与边框/内边距。
-            let mut target_inv = HashSet::new();
-            for (&tnode, meta) in &layout.meta {
-                if let Some(ref ts) = meta.target_style
-                    && meta.style.as_ref() != Some(ts)
-                {
-                    layout
-                        .tree
-                        .set_style(tnode, ts.clone())
-                        .map_err(layout_error)?;
-                    invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
-                    restored_for_target.insert(tnode);
+        let page_nodes = collect_taffy_subtree(&layout.tree, layout.root);
+        let page_layout_animated = page_nodes.iter().any(|n| layout_animated_nodes.contains(n));
+        if page_layout_animated {
+            if !layout.target_layout_rects.contains_key(&layout.root) {
+                let mut target_inv = HashSet::new();
+                for &tnode in &page_nodes {
+                    let Some(meta) = layout.meta.get(&tnode) else {
+                        continue;
+                    };
+                    if let Some(ref ts) = meta.target_style
+                        && meta.style.as_ref() != Some(ts)
+                    {
+                        layout
+                            .tree
+                            .set_style(tnode, ts.clone())
+                            .map_err(layout_error)?;
+                        invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
+                        restored_for_target.insert(tnode);
+                    }
+                    if meta.order != meta.target_order
+                        && layout
+                            .tree
+                            .set_order(tnode, meta.target_order)
+                            .map_err(layout_error)?
+                        && let Some(parent) = layout.tree.parent(tnode)
+                    {
+                        invalidate(&layout.tree, layout.root, parent, &mut target_inv);
+                        restored_for_target.insert(tnode);
+                    }
+                    if let Some(ref tt) = meta.target_text
+                        && meta.text.as_ref() != Some(tt)
+                    {
+                        layout
+                            .tree
+                            .set_node_context(tnode, Some(tt.clone()))
+                            .map_err(layout_error)?;
+                        invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
+                        restored_for_target.insert(tnode);
+                    }
+                    if let Some(tr) = meta.target_resolved
+                        && layout
+                            .tree
+                            .set_establishes_fixed_cb(tnode, tr.establishes_fixed_cb())
+                            .map_err(layout_error)?
+                    {
+                        invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
+                        restored_for_target.insert(tnode);
+                    }
                 }
-                if meta.order != meta.target_order
-                    && layout
-                        .tree
-                        .set_order(tnode, meta.target_order)
-                        .map_err(layout_error)?
-                    && let Some(parent) = layout.tree.parent(tnode)
-                {
-                    invalidate(&layout.tree, layout.root, parent, &mut target_inv);
-                    restored_for_target.insert(tnode);
+                if !target_inv.is_empty() {
+                    compute_layout(&mut layout.tree, layout.root, viewport, shaper)?;
                 }
-                if let Some(ref tt) = meta.target_text
-                    && meta.text.as_ref() != Some(tt)
-                {
-                    layout
-                        .tree
-                        .set_node_context(tnode, Some(tt.clone()))
-                        .map_err(layout_error)?;
-                    invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
-                    restored_for_target.insert(tnode);
-                }
-                if let Some(tr) = meta.target_resolved
-                    && layout
-                        .tree
-                        .set_establishes_fixed_cb(tnode, tr.establishes_fixed_cb())
-                        .map_err(layout_error)?
-                {
-                    invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
-                    restored_for_target.insert(tnode);
-                }
+                snapshot_target_subtree(layout, &page_nodes)?;
             }
-            if !target_inv.is_empty() {
-                compute_layout(&mut layout.tree, layout.root, viewport, shaper)?;
-            }
-            layout.target_layout_rects.clear();
-            for &tnode in layout.meta.keys() {
-                if let Ok(l) = layout.tree.layout(tnode) {
-                    layout.target_layout_rects.insert(
-                        tnode,
-                        TargetLayoutBox {
-                            rect: Rect::new(
-                                l.location.x,
-                                l.location.y,
-                                l.size.width,
-                                l.size.height,
-                            ),
-                            border: l.border,
-                            padding: l.padding,
-                        },
-                    );
-                }
-            }
-            layout.target_layout_dirty = false;
+        } else if layout.target_layout_rects.contains_key(&layout.root) {
+            clear_target_subtree(layout, &page_nodes);
         }
         layout.has_active_layout_animation = true;
-    } else if layout.has_active_layout_animation {
-        layout.target_layout_rects.clear();
+    } else if layout.has_active_layout_animation
+        || !layout.target_layout_rects.is_empty()
+        || !layout.target_overlay_rects.is_empty()
+    {
+        layout.clear_target_layout_cache();
         layout.has_active_layout_animation = false;
     }
 
@@ -938,9 +939,71 @@ fn collect_live_presence_ids(snapshot: &PresentationSnapshot) -> HashSet<NodeId>
 fn compute_diff_written(target: &ComputedStyle, animated: &ComputedStyle) -> WrittenProperties {
     let mut out = WrittenProperties::EMPTY;
     for &prop in all_animatable_standard_props() {
-        if property_differs(target, animated, AnimatableProp::Standard(prop)) {
+        if property_differs(target, animated, AnimatableProp::Standard(prop))
+            || target.has_current_color_expr(prop) != animated.has_current_color_expr(prop)
+        {
             out.insert(prop);
         }
     }
+    if target.paint.background_layers() != animated.paint.background_layers() {
+        out.insert(StandardProperty::BackgroundImage);
+    }
     out
+}
+
+/// 收集以 `root` 为根的完整 Taffy 子树节点（含 `root` 本身，前序）。
+pub(super) fn collect_taffy_subtree(
+    tree: &crate::layout::calc_tree::CalcTaffyTree<TextContext>,
+    root: TaffyNodeId,
+) -> Vec<TaffyNodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        out.push(node);
+        if let Ok(children) = tree.children(node) {
+            for &child in children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
+/// 原子性地将已求解目标态的 `subtree_nodes`（含子树根）几何与托管包含块映射写入 L2 缓存。
+pub(super) fn snapshot_target_subtree(
+    layout: &mut RetainedLayout,
+    subtree_nodes: &[TaffyNodeId],
+) -> Result<(), SceneError> {
+    clear_target_subtree(layout, subtree_nodes);
+    for &tnode in subtree_nodes {
+        if let Ok(l) = layout.tree.layout(tnode) {
+            layout.target_layout_rects.insert(
+                tnode,
+                TargetLayoutBox {
+                    rect: Rect::new(l.location.x, l.location.y, l.size.width, l.size.height),
+                    border: l.border,
+                    padding: l.padding,
+                },
+            );
+        }
+        let hoisted = layout.tree.hoisted_children(tnode).map_err(layout_error)?;
+        if !hoisted.is_empty() {
+            let mut list = Vec::with_capacity(hoisted.len());
+            for &child in hoisted {
+                layout.target_bases.insert(child, tnode);
+                list.push(child);
+            }
+            layout.target_hoisted.insert(tnode, list);
+        }
+    }
+    Ok(())
+}
+
+/// 从 L2 缓存中清除指定子树的全部目标布局与包含块条目。
+pub(super) fn clear_target_subtree(layout: &mut RetainedLayout, subtree_nodes: &[TaffyNodeId]) {
+    for &tnode in subtree_nodes {
+        layout.target_layout_rects.remove(&tnode);
+        layout.target_bases.remove(&tnode);
+        layout.target_hoisted.remove(&tnode);
+    }
 }

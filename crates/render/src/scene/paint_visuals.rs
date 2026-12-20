@@ -329,6 +329,7 @@ pub(super) fn overlay_borders_and_radii(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
+    is_animation_overlay: bool,
     color_applies: bool,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -413,7 +414,8 @@ pub(super) fn overlay_borders_and_radii(
             let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
             let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
                 || legacy_winners.contains(legacy_side);
-            w_ok || (s_ok && (suppressed || (!legacy_has_w && !any_legacy_border_w)))
+            w_ok || (s_ok
+                && (suppressed || (!is_animation_overlay && !legacy_has_w && !any_legacy_border_w)))
         };
     if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
         let v = l.border_width.top.to_f32_px().max(0.0);
@@ -442,26 +444,27 @@ pub(super) fn overlay_borders_and_radii(
         } else {
             BorderStyleVal::Solid
         };
+        let prev_styles = vis.border_styles.unwrap_or([fallback_style; 4]);
         let styles = [
             if bt_s {
                 p.border_style.top
             } else {
-                fallback_style
+                prev_styles[0]
             },
             if br_s {
                 p.border_style.right
             } else {
-                fallback_style
+                prev_styles[1]
             },
             if bb_s {
                 p.border_style.bottom
             } else {
-                fallback_style
+                prev_styles[2]
             },
             if bl_s {
                 p.border_style.left
             } else {
-                fallback_style
+                prev_styles[3]
             },
         ];
         let all_solid = styles.iter().all(|s| *s == BorderStyleVal::Solid);
@@ -522,9 +525,17 @@ pub(super) fn overlay_borders_and_radii(
             .contains(Property::BorderColor)
             .then_some(resolved.border_color)
             .flatten();
+        let prev_colors =
+            is_animation_overlay.then(|| vis.border_colors.unwrap_or([resolved.border_color; 4]));
         let cascade_default_for_unwritten =
             any_author_border || color_applies || !has_intrinsic_border;
-        let pick_c = |applied: bool, rgba: [u8; 4]| {
+        let pick_c = |applied: bool, prop: P, rgba: [u8; 4], side: usize| {
+            if let Some(prev) = prev_colors {
+                if !applied || (prev[side].is_none() && out.style.is_direct_current_color(prop)) {
+                    return prev[side];
+                }
+                return Some(Color::Literal(rgba));
+            }
             if applied {
                 Some(Color::Literal(rgba))
             } else if let Some(lc) = legacy_color {
@@ -536,10 +547,10 @@ pub(super) fn overlay_borders_and_radii(
             }
         };
         let colors = [
-            pick_c(c_t, p.border_color.top.0),
-            pick_c(c_r, p.border_color.right.0),
-            pick_c(c_b, p.border_color.bottom.0),
-            pick_c(c_l, p.border_color.left.0),
+            pick_c(c_t, P::BorderTopColor, p.border_color.top.0, 0),
+            pick_c(c_r, P::BorderRightColor, p.border_color.right.0, 1),
+            pick_c(c_b, P::BorderBottomColor, p.border_color.bottom.0, 2),
+            pick_c(c_l, P::BorderLeftColor, p.border_color.left.0, 3),
         ];
         let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
         if all_same {
@@ -548,7 +559,7 @@ pub(super) fn overlay_borders_and_radii(
         } else {
             vis.border_colors = Some(colors);
         }
-    } else {
+    } else if !is_animation_overlay {
         let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
         if !legacy_winners.contains(Property::BorderColor)
             && resolved.border_style != BorderStyle::None
@@ -588,31 +599,54 @@ pub(super) fn overlay_borders_and_radii(
         &[Property::Radius],
     );
     if r_tl || r_tr || r_br || r_bl {
-        let legacy_r = legacy_winners
-            .contains(Property::Radius)
+        let base_r = (is_animation_overlay || legacy_winners.contains(Property::Radius))
             .then(|| resolved_radius_lp(resolved));
-        let pick_r = |applied: bool, val: LengthPercentage| {
+        let prev_x = is_animation_overlay.then_some(vis.corner_radii_x).flatten();
+        let prev_y = is_animation_overlay
+            .then(|| vis.corner_radii_y.or(vis.corner_radii_x))
+            .flatten();
+        let pick_r = |applied: bool, val: LengthPercentage, prev: Option<LengthPercentage>| {
             if applied {
                 val
             } else {
-                legacy_r.unwrap_or(val)
+                prev.or(base_r).unwrap_or(val)
             }
         };
         let x_radii = BorderRadii {
-            top_left: pick_r(r_tl, p.border_radius.top_left),
-            top_right: pick_r(r_tr, p.border_radius.top_right),
-            bottom_right: pick_r(r_br, p.border_radius.bottom_right),
-            bottom_left: pick_r(r_bl, p.border_radius.bottom_left),
+            top_left: pick_r(r_tl, p.border_radius.top_left, prev_x.map(|b| b.top_left)),
+            top_right: pick_r(r_tr, p.border_radius.top_right, prev_x.map(|b| b.top_right)),
+            bottom_right: pick_r(
+                r_br,
+                p.border_radius.bottom_right,
+                prev_x.map(|b| b.bottom_right),
+            ),
+            bottom_left: pick_r(
+                r_bl,
+                p.border_radius.bottom_left,
+                prev_x.map(|b| b.bottom_left),
+            ),
         };
-        let y_radii = p
-            .border_radius_y()
-            .map(|py| BorderRadii {
-                top_left: pick_r(r_tl, py.top_left),
-                top_right: pick_r(r_tr, py.top_right),
-                bottom_right: pick_r(r_br, py.bottom_right),
-                bottom_left: pick_r(r_bl, py.bottom_left),
-            })
-            .filter(|yr| *yr != x_radii);
+        let y_radii = if is_animation_overlay
+            && (p.border_radius_y().is_some() || vis.corner_radii_y.is_some())
+        {
+            let py = p.border_radius_y().unwrap_or(&p.border_radius);
+            let yr = BorderRadii {
+                top_left: pick_r(r_tl, py.top_left, prev_y.map(|b| b.top_left)),
+                top_right: pick_r(r_tr, py.top_right, prev_y.map(|b| b.top_right)),
+                bottom_right: pick_r(r_br, py.bottom_right, prev_y.map(|b| b.bottom_right)),
+                bottom_left: pick_r(r_bl, py.bottom_left, prev_y.map(|b| b.bottom_left)),
+            };
+            (yr != x_radii).then_some(yr)
+        } else {
+            p.border_radius_y()
+                .map(|py| BorderRadii {
+                    top_left: pick_r(r_tl, py.top_left, None),
+                    top_right: pick_r(r_tr, py.top_right, None),
+                    bottom_right: pick_r(r_br, py.bottom_right, None),
+                    bottom_left: pick_r(r_bl, py.bottom_left, None),
+                })
+                .filter(|yr| *yr != x_radii)
+        };
         let uniform = y_radii.is_none()
             && x_radii.top_left == x_radii.top_right
             && x_radii.top_right == x_radii.bottom_right

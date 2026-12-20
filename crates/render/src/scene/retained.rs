@@ -206,8 +206,12 @@ pub(super) struct RetainedLayout {
     pub(super) overlays: Vec<OverlayRoot>,
     /// 挂接在源元素 Taffy 节点下的 `::before` / `::after` 合成节点记录。
     pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
-    /// L2 目标布局缓存：仅在存在活动布局/文本动画时缓存一次目标态的几何与边框/内边距。
+    /// L2 目标布局缓存：仅在存在活动布局/文本动画时缓存一次目标态的几何、包含块映射与浮层放置矩形。
     pub(super) target_layout_rects: HashMap<TaffyNodeId, TargetLayoutBox>,
+    pub(super) target_bases: HashMap<TaffyNodeId, TaffyNodeId>,
+    pub(super) target_hoisted: HashMap<TaffyNodeId, Vec<TaffyNodeId>>,
+    pub(super) target_overlay_rects:
+        HashMap<TaffyNodeId, (Option<super::overlay::AnchorGeometry>, Rect)>,
     pub(super) target_layout_dirty: bool,
     pub(super) has_active_layout_animation: bool,
 }
@@ -262,10 +266,21 @@ impl RetainedLayout {
         motion: &Motion,
         shaper: &mut TextShaper,
     ) -> Result<(Self, u64, u64), SceneError> {
-        Self::full_with_root_context(snapshot, viewport, env, paths, motion, shaper, None, &[])
+        Self::full_with_root_context(
+            snapshot,
+            viewport,
+            env,
+            paths,
+            motion,
+            shaper,
+            false,
+            None,
+            &[],
+            None,
+        )
     }
 
-    /// 同 [`Self::full`]，额外支持为独立退出幽灵微场景注入卸载前父级计算样式与祖先工具表。
+    /// 同 [`Self::full`]，额外支持为独立退出幽灵微场景注入卸载前父级计算样式、祖先工具表与兄弟序号。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn full_with_root_context(
         snapshot: &PresentationSnapshot,
@@ -274,12 +289,19 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         motion: &Motion,
         shaper: &mut TextShaper,
+        ghost_detached: bool,
         ghost_parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
         ghost_ancestor_utilities: &[zenui_style::cascade::SheetRef],
+        ghost_root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
     ) -> Result<(Self, u64, u64), SceneError> {
         let registered_fonts = shaper.registered_fonts();
         let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone())
-            .with_ghost_root_context(ghost_parent_computed, ghost_ancestor_utilities);
+            .with_ghost_root_context(
+                ghost_detached,
+                ghost_parent_computed,
+                ghost_ancestor_utilities,
+                ghost_root_sibling_position,
+            );
         let root = builder.build_roots()?;
         let _ = motion;
         compute_layout(&mut builder.tree, root, viewport, shaper)?;
@@ -322,6 +344,9 @@ impl RetainedLayout {
             overlays,
             pseudo_nodes: builder.pseudo_nodes,
             target_layout_rects: HashMap::new(),
+            target_bases: HashMap::new(),
+            target_hoisted: HashMap::new(),
+            target_overlay_rects: HashMap::new(),
             target_layout_dirty: true,
             has_active_layout_animation: false,
         };
@@ -1368,6 +1393,22 @@ impl RetainedLayout {
 impl RetainedLayout {
     pub(super) fn element_node(&self, id: NodeId) -> Option<TaffyNodeId> {
         self.nodes.get(&id.presentation_key()).copied()
+    }
+
+    /// 节点在目标态样式下是否建立 `position: fixed` 包含块。
+    pub(super) fn node_target_establishes_fixed_cb(&self, node: TaffyNodeId) -> bool {
+        self.meta
+            .get(&node)
+            .and_then(|meta| meta.target_resolved.or(meta.resolved))
+            .is_some_and(ResolvedStyle::establishes_fixed_cb)
+    }
+
+    /// 清空全部 L2 目标布局缓存（页面与独立浮层）。
+    pub(super) fn clear_target_layout_cache(&mut self) {
+        self.target_layout_rects.clear();
+        self.target_bases.clear();
+        self.target_hoisted.clear();
+        self.target_overlay_rects.clear();
     }
 
     /// 判断保留布局树中的 `CalcArena` 是否已超出有界复用阈值，需要回退全量重建以清空历史槽位。

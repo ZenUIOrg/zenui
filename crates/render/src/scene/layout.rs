@@ -34,6 +34,7 @@ use super::clip_path::{
     ResolvedClipPath, compute_world_paint_bounds, overflow_clip_shape, resolve_element_clip_path,
 };
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
+use super::layout_overlay::TargetParentFrame;
 use super::motion::{Motion, PaintMatrix, SampledTransform};
 use super::property_tree::{
     ClipId, ClipShape, EffectGroupKey, EffectId, PropertyTrees, TransformId,
@@ -102,6 +103,8 @@ pub(super) struct Emitter<'a> {
     pub(super) bases: HashMap<TaffyNodeId, TaffyNodeId>,
     /// 以视口为 `position: fixed` 初始包含块的布局根集合（页面合成根与每个独立测量的 intrinsic overlay 根）。
     pub(super) viewport_icb_roots: std::collections::HashSet<TaffyNodeId>,
+    /// 目标态下以视口为 `position: fixed` 初始包含块的布局根集合。
+    pub(super) target_viewport_icb_roots: std::collections::HashSet<TaffyNodeId>,
     /// 已发射节点的边框盒原点（场景坐标与内容坐标），按 Taffy 节点索引。
     pub(super) origins: HashMap<TaffyNodeId, (Point, Point)>,
     /// 已发射包含块的属性树帧，供脱离流后代解析变换与裁剪链。
@@ -298,6 +301,7 @@ fn emit(
             .collect(),
         bases,
         viewport_icb_roots: std::collections::HashSet::from([root]),
+        target_viewport_icb_roots: std::collections::HashSet::from([root]),
         origins: HashMap::new(),
         cb_frames: HashMap::new(),
         active_clip_paths: Vec::new(),
@@ -311,6 +315,7 @@ fn emit(
         viewport_rect,
         root_tid,
         Point::ZERO,
+        TargetParentFrame::new(root_tid, Point::ZERO),
         ClipId::ROOT,
         ClipId::ROOT,
         EffectId::ROOT,
@@ -393,6 +398,7 @@ impl Emitter<'_> {
         clip: Rect,
         parent_tid: TransformId,
         parent_local_offset: Point,
+        target_parent: TargetParentFrame,
         parent_clip_id: ClipId,
         parent_clip_for_fixed: ClipId,
         parent_effect_id: EffectId,
@@ -487,6 +493,7 @@ impl Emitter<'_> {
                     clip,
                     parent_tid,
                     parent_local_offset,
+                    target_parent,
                     parent_clip_id,
                     parent_effect_id,
                     parent_is_flex_or_grid,
@@ -575,11 +582,16 @@ impl Emitter<'_> {
             parent_local_offset.x + layout.location.x,
             parent_local_offset.y + layout.location.y,
         );
-        let target_pos_in_parent = target_rect.map_or(pos_in_parent, |r| {
-            Point::new(parent_local_offset.x + r.x, parent_local_offset.y + r.y)
+        let t_loc = target_rect.map_or(Point::new(layout.location.x, layout.location.y), |r| {
+            Point::new(r.x, r.y)
         });
+        let target_pos_in_parent = Point::new(
+            target_parent.offset.x + t_loc.x,
+            target_parent.offset.y + t_loc.y,
+        );
         let (self_tid, self_local_offset) = if !own_local.is_identity()
             || !target_own_local.is_identity()
+            || target_parent.tid != parent_tid
             || target_pos_in_parent != pos_in_parent
             || has_declared_transform
             || slide.is_some()
@@ -587,8 +599,9 @@ impl Emitter<'_> {
             let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
             let target_shift =
                 PaintMatrix::translate(target_pos_in_parent.x, target_pos_in_parent.y);
-            let tid = scene.property_trees.transforms.push(
+            let tid = scene.property_trees.transforms.push_with_target_parent(
                 parent_tid,
+                target_parent.tid,
                 Some(id),
                 shift.then(own_local),
                 target_shift.then(target_own_local),
@@ -1388,6 +1401,13 @@ impl Emitter<'_> {
                 parent_clip_for_fixed,
             )
         };
+        let target_parent = self.resolve_target_parent_frame(
+            child,
+            parent_tid,
+            parent_local_offset,
+            child_tid,
+            child_offset,
+        );
         if layer == SceneLayer::Content
             && let Some(id) = self.overlay_root_id(child)
         {
@@ -1398,6 +1418,7 @@ impl Emitter<'_> {
                 id,
                 child_tid,
                 child_offset,
+                target_parent,
                 child_clip_id,
                 child_fixed_clip,
                 self.active_clip_paths.clone(),
@@ -1413,6 +1434,7 @@ impl Emitter<'_> {
             clip,
             child_tid,
             child_offset,
+            target_parent,
             child_clip_id,
             child_fixed_clip,
             parent_effect_id,
@@ -1438,19 +1460,6 @@ impl Emitter<'_> {
             return None;
         };
         self.stacking.is_overlay_root(id).then_some(id)
-    }
-
-    /// 节点是否为以视口（合成根或独立测量 overlay 根）为包含块的 `position: fixed` 元素。
-    fn is_viewport_fixed(&self, node: TaffyNodeId) -> bool {
-        self.bases
-            .get(&node)
-            .is_some_and(|base| self.viewport_icb_roots.contains(base))
-            && self
-                .layout
-                .meta
-                .get(&node)
-                .and_then(|meta| meta.style.as_ref())
-                .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
     }
 }
 

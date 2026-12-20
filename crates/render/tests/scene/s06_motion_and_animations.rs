@@ -1672,3 +1672,563 @@ fn s06_l2_target_layout_font_size_text_reveal_and_dynamic_pseudo_dirtying() {
         "creating ::before during active layout animation must dirty L2 target cache (y0={y_after0}, y2={y_after2})"
     );
 }
+
+#[test]
+fn s06_l2_target_root_scroll_fixed_cb_detached_overlay_and_overlay_edge_cases() {
+    #[component]
+    fn L2AndOverlayApp() -> MountResult<MountPlan> {
+        let mode = signal(0u32);
+        let fixed_a = signal(true);
+        let fixed_b = signal(false);
+        let ov_big = signal(false);
+        let col_open = signal(false);
+        let font_big = signal(false);
+        let ov_anchor_ref = element_ref();
+        css! {
+            .page-grow {
+                width: 100px;
+                height: 100px;
+                transition: height 200ms linear;
+            }
+            .page-grow[data-mode="1"] { height: 600px; }
+            .page-grow[data-mode="2"] { height: 300px; }
+            .fixed-host-a {
+                position: relative;
+                width: 120px;
+                height: 60px;
+                filter: blur(4px);
+                transition: filter 200ms linear;
+            }
+            .fixed-host-a[data-on="false"] {
+                filter: none;
+            }
+            .fixed-host-b {
+                position: relative;
+                width: 120px;
+                height: 60px;
+                filter: none;
+                transition: filter 200ms linear 100ms;
+            }
+            .fixed-host-b[data-on="true"] {
+                filter: blur(4px);
+            }
+            .fixed-child {
+                position: fixed;
+                top: 10px;
+                left: 10px;
+                width: 20px;
+                height: 20px;
+            }
+            .ov-box {
+                width: 180px;
+                height: 120px;
+                overflow-y: auto;
+                display: flex;
+                flex-direction: column;
+            }
+            .ov-grow {
+                width: 100px;
+                height: 20px;
+                flex-shrink: 0;
+                transition: height 200ms linear;
+            }
+            .ov-grow[data-big="true"] { height: 200px; }
+            .ov-static {
+                width: 80px;
+                height: 40px;
+            }
+            .col-disc {
+                display: none;
+                flex-direction: column;
+                transition: display 200ms linear allow-discrete;
+            }
+            .col-disc[data-open="true"] {
+                display: flex;
+            }
+            .fixed-typo {
+                font-size: 16px;
+                line-height: 24px;
+                letter-spacing: 2px;
+                transition: font-size 200ms linear;
+            }
+            .fixed-typo[data-big="true"] {
+                font-size: 32px;
+            }
+        }
+        view! {
+            <view style="width: 300px; display: flex; flex-direction: column">
+                <view style="display: flex; height: 20px">
+                    <button aria:label="Mode1" on:click={move || mode.set(1)}>"1"</button>
+                    <button aria:label="Mode2" on:click={move || mode.set(2)}>"2"</button>
+                    <button aria:label="FlipA" on:click={move || fixed_a.set(false)}>"A"</button>
+                    <button aria:label="FlipB" on:click={move || fixed_b.set(true)}>"B"</button>
+                    <button aria:label="OvBig" on:click={move || ov_big.set(true)}>"O"</button>
+                    <button aria:label="OpenCol" on:click={move || col_open.set(true)}>"C"</button>
+                    <button aria:label="BigFont" on:click={move || font_big.set(true)}>"F"</button>
+                </view>
+                <view aria:label="PageGrow" class="page-grow" data:mode={move || mode.get().to_string()} />
+                <view aria:label="FixedHostA" class="fixed-host-a" data:on={move || fixed_a.get().to_string()}>
+                    <view aria:label="FixedChildA" class="fixed-child" />
+                </view>
+                <view aria:label="FixedHostB" class="fixed-host-b" data:on={move || fixed_b.get().to_string()}>
+                    <view aria:label="FixedChildB" class="fixed-child" />
+                </view>
+                <view aria:label="ColDisc" class="col-disc" data:open={move || col_open.get().to_string()}>
+                    <view aria:label="ColC1" style="width: 30px; height: 20px" />
+                    <view aria:label="ColC2" style="width: 30px; height: 20px" />
+                </view>
+                <view aria:label="FixedTypo" class="fixed-typo" data:big={move || font_big.get().to_string()}>"Aa"</view>
+                <view aria:label="BottomItem" style="width: 40px; height: 20px" />
+                <overlay aria:label="AnimOv" open={true} class="ov-box">
+                    <view aria:label="OvGrow" class="ov-grow" data:big={move || ov_big.get().to_string()} />
+                    <view ref={ov_anchor_ref} aria:label="OvAnchor" style="width: 40px; height: 20px; flex-shrink: 0" />
+                    <view aria:label="OvBottom" style="width: 40px; height: 20px; flex-shrink: 0" />
+                    <overlay aria:label="NestedOv" open={true} anchor={ov_anchor_ref} anchor-facts="none" side="bottom" align="start" style="width: 40px; height: 20px" />
+                </overlay>
+                <overlay aria:label="StaticOv" open={true} class="ov-static">
+                    <view aria:label="StaticOvInner" style="width: 40px; height: 20px" />
+                </overlay>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <L2AndOverlayApp /> })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let snap0 = runtime.presentation().expect("snap0");
+    let bottom_id = snap0.find_label("BottomItem").unwrap().id();
+    let fixed_a_id = snap0.find_label("FixedChildA").unwrap().id();
+    let fixed_b_id = snap0.find_label("FixedChildB").unwrap().id();
+    let host_a_id = snap0.find_label("FixedHostA").unwrap().id();
+    let host_b_id = snap0.find_label("FixedHostB").unwrap().id();
+    let anim_ov_id = snap0.find_label("AnimOv").unwrap().id();
+    let ov_bottom_id = snap0.find_label("OvBottom").unwrap().id();
+    let nested_ov_id = snap0.find_label("NestedOv").unwrap().id();
+    let static_ov_inner_id = snap0.find_label("StaticOvInner").unwrap().id();
+    let col_c1_id = snap0.find_label("ColC1").unwrap().id();
+    let col_c2_id = snap0.find_label("ColC2").unwrap().id();
+    let typo_id = snap0.find_label("FixedTypo").unwrap().id();
+    let s0 = Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s0");
+    let host_a_y0 = s0.node(host_a_id).unwrap().rect().y;
+    let host_b_y0 = s0.node(host_b_id).unwrap().rect().y;
+    let nested_y0 = s0.node(nested_ov_id).unwrap().rect().y;
+
+    // 1. 双向 `fixed` 包含块过渡 + 页面滚动 40px：`filter: blur(4px) -> none` 与 `none -> blur(4px)`（delay 中）均精确计算 `target_visual_bounds`。
+    runtime.click_label("FlipA").expect("flip a");
+    runtime.click_label("FlipB").expect("flip b");
+    let snap_f = runtime.presentation().expect("snap_f");
+    let env_scrolled = SceneEnv::default().with_scroll_offset(40);
+    let _ = Scene::build_cached(&snap_f, vp(300.0, 200.0), &env_scrolled, &paths, &mut cache)
+        .expect("f0");
+    cache.advance(Duration::from_millis(50));
+    let s_f50 = Scene::build_cached(&snap_f, vp(300.0, 200.0), &env_scrolled, &paths, &mut cache)
+        .expect("f50");
+    let fa = s_f50.node(fixed_a_id).unwrap();
+    assert!(
+        (fa.visual_bounds().y - (host_a_y0 - 40.0 + 10.0)).abs() < 1.5,
+        "blur->none current y must stay hosted in scrolled parent, got {}",
+        fa.visual_bounds().y
+    );
+    assert!(
+        (fa.target_visual_bounds().y - 10.0).abs() < 1.5,
+        "blur->none target y must escape to viewport ICB (10.0), got {}",
+        fa.target_visual_bounds().y
+    );
+    let fb = s_f50.node(fixed_b_id).unwrap();
+    assert!(
+        (fb.visual_bounds().y - 10.0).abs() < 1.5,
+        "none->blur during delay current y must stay in viewport ICB (10.0), got {}",
+        fb.visual_bounds().y
+    );
+    assert!(
+        (fb.target_visual_bounds().y - (host_b_y0 - 40.0 + 10.0)).abs() < 1.5,
+        "none->blur during delay target y must resolve into parent CB, got {}",
+        fb.target_visual_bounds().y
+    );
+
+    // 2. 页面根目标高度扩展 + 静态 overlay 隔离：页面展开至 600px，首帧即产出根滚动显露且不破坏静态 overlay。
+    cache.advance(Duration::from_millis(350));
+    let _ = Scene::build_cached(&snap_f, vp(300.0, 200.0), &env, &paths, &mut cache).expect("fset");
+    runtime.click_label("Mode1").expect("mode1");
+    let snap_m1 = runtime.presentation().expect("snap_m1");
+    let s_m1 =
+        Scene::build_cached(&snap_m1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("m1");
+    let root_reveal = s_m1
+        .scroll_offsets_to_reveal(bottom_id)
+        .into_iter()
+        .find(|(id, _)| id.is_none())
+        .map(|(_, o)| o.y())
+        .unwrap_or(0);
+    assert!(
+        root_reveal >= 500,
+        "root page target scroll height must reveal bottom item at t=0, got {root_reveal}"
+    );
+    let st_ov = s_m1.node(static_ov_inner_id).unwrap();
+    assert_eq!(
+        st_ov.target_visual_bounds(),
+        st_ov.visual_bounds(),
+        "unrelated page layout animation must never zero out static overlay target_visual_bounds"
+    );
+
+    // 根高度收缩夹取：当前高度 600px、滚动偏移 500 -> 目标高度 300px 时，目标根最大滚动偏移必须同步下调。
+    cache.advance(Duration::from_millis(250));
+    let _ =
+        Scene::build_cached(&snap_m1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("m1set");
+    runtime.click_label("Mode2").expect("mode2");
+    let snap_m2 = runtime.presentation().expect("snap_m2");
+    let env_far = SceneEnv::default().with_scroll_offset(500);
+    let s_m2 =
+        Scene::build_cached(&snap_m2, vp(300.0, 200.0), &env_far, &paths, &mut cache).expect("m2");
+    let clamped_root_y = s_m2
+        .scroll_offsets_to_reveal(bottom_id)
+        .into_iter()
+        .find(|(id, _)| id.is_none())
+        .map(|(_, o)| o.y())
+        .unwrap_or(500);
+    assert!(
+        clamped_root_y < 420,
+        "shrinking root page must clamp target max scroll to target height, got {clamped_root_y}"
+    );
+
+    // 3. 独立测量 `<overlay>` 内展开项首帧即刷新内部滚动目标显露与嵌套 `<overlay>` 锚点位置。
+    cache.advance(Duration::from_millis(250));
+    let _ = Scene::build_cached(&snap_m2, vp(300.0, 200.0), &env, &paths, &mut cache).expect("m2s");
+    runtime.click_label("OvBig").expect("ov big");
+    let snap_ov = runtime.presentation().expect("snap_ov");
+    let s_ov =
+        Scene::build_cached(&snap_ov, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ov0");
+    let ov_scroll_y = s_ov
+        .scroll_offsets_to_reveal(ov_bottom_id)
+        .into_iter()
+        .find(|(id, _)| *id == Some(anim_ov_id))
+        .map(|(_, o)| o.y())
+        .unwrap_or(0);
+    assert!(
+        ov_scroll_y >= 100,
+        "detached animated overlay must solve L2 target scroll reveal at t=0, got {ov_scroll_y}"
+    );
+    let nested_y1 = s_ov.node(nested_ov_id).unwrap().rect().y;
+    assert!(
+        nested_y1 > nested_y0 + 10.0,
+        "nested overlay anchored inside animated overlay must track target anchor y (y0={nested_y0}, y1={nested_y1})"
+    );
+
+    // 4. `display: none -> flex` 保留 `flex-direction: column`；`font-size` 动画保持固定像素 `line-height`/`letter-spacing`。
+    runtime.click_label("OpenCol").expect("open col");
+    runtime.click_label("BigFont").expect("big font");
+    let snap_ft = runtime.presentation().expect("snap_ft");
+    let _ = Scene::build_cached(&snap_ft, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ft0");
+    cache.advance(Duration::from_millis(100));
+    let s_ft =
+        Scene::build_cached(&snap_ft, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ft100");
+    let c1 = s_ft.node(col_c1_id).unwrap().rect();
+    let c2 = s_ft.node(col_c2_id).unwrap().rect();
+    assert!(
+        c2.y >= c1.y + 19.0 && (c2.x - c1.x).abs() < 1.0,
+        "allow-discrete display: none -> flex must preserve flex-direction: column (c1={c1:?}, c2={c2:?})"
+    );
+    let rs = s_ft.node(typo_id).unwrap().resolved_style();
+    assert!(
+        (rs.font_size() - 24.0).abs() < 1.5,
+        "font-size at 50% should be ~24px, got {}",
+        rs.font_size()
+    );
+    assert!(
+        (rs.line_height() * rs.font_size() - 24.0).abs() < 0.8,
+        "fixed px line-height: 24px must not scale with animated font-size (got {})",
+        rs.line_height() * rs.font_size()
+    );
+    assert!(
+        (rs.letter_spacing() - 2.0).abs() < 0.2,
+        "fixed px letter-spacing: 2px must not scale with animated font-size (got {})",
+        rs.letter_spacing()
+    );
+}
+
+#[test]
+fn s06_presence_exit_only_reopen_nested_covered_strict_keyframes_and_isolated_delay_reversal() {
+    #[component]
+    fn PresenceAndDelayApp() -> MountResult<MountPlan> {
+        let exit_only_open = signal(true);
+        let nested_open = signal(true);
+        let nested_parent_hide = signal(false);
+        let nested_enter_open = signal(true);
+        let delay_on = signal(false);
+        css! {
+            .exit-only {
+                width: 80px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .exit-only[data-ending-style] { opacity: 0; }
+            .outer-exit {
+                width: 100px;
+                height: 60px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .outer-exit[data-ending-style] { opacity: 0; }
+            .inner-exit {
+                width: 50px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .inner-exit[data-ending-style] { opacity: 0; }
+            .inner-enter-only {
+                width: 50px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+                @starting-style { opacity: 0; }
+            }
+            .hide-wrap[data-hide="true"] { display: none; }
+            .delay-box {
+                width: 40px;
+                height: 20px;
+                opacity: 0.2;
+                transition: opacity 200ms linear 500ms;
+            }
+            .delay-box[data-on="true"] { opacity: 0.9; }
+        }
+        view! {
+            <view style="width: 300px; height: 200px">
+                <button aria:label="ToggleExitOnly" on:click={move || exit_only_open.set(!exit_only_open.get())}>"E"</button>
+                <button aria:label="ToggleNested" on:click={move || nested_open.set(!nested_open.get())}>"N"</button>
+                <button aria:label="HideWrap" on:click={move || nested_parent_hide.set(!nested_parent_hide.get())}>"H"</button>
+                <button aria:label="ToggleNestedEnter" on:click={move || nested_enter_open.set(!nested_enter_open.get())}>"NE"</button>
+                <button aria:label="ToggleDelay" on:click={move || delay_on.set(!delay_on.get())}>"D"</button>
+                <overlay aria:label="ExitOnlyOv" open={exit_only_open} class="exit-only" />
+                <view class="hide-wrap" data:hide={move || nested_parent_hide.get().to_string()}>
+                    <overlay aria:label="OuterOv" open={nested_open} class="outer-exit">
+                        <view aria:label="InnerExit" class="inner-exit" />
+                    </overlay>
+                </view>
+                <overlay aria:label="OuterEnterOv" open={nested_enter_open} class="outer-exit">
+                    <view aria:label="InnerEnterOnly" class="inner-enter-only" />
+                </overlay>
+                <view aria:label="DelayBox" class="delay-box" data:on={move || delay_on.get().to_string()} />
+                <view aria:label="StrictPing" style="width: 20px; height: 20px; animation: ping 200ms linear" />
+                <view aria:label="StrictBounce" style="width: 20px; height: 20px; animation: bounce 200ms linear" />
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <PresenceAndDelayApp /> })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let env_reduced = SceneEnv::default().with_reduced_motion(true);
+    let paths = InteractionPaths::default();
+
+    let snap0 = runtime.presentation().expect("snap0");
+    let exit_only_id = snap0.find_label("ExitOnlyOv").unwrap().id();
+    let outer_id = snap0.find_label("OuterOv").unwrap().id();
+    let inner_id = snap0.find_label("InnerExit").unwrap().id();
+    let inner_enter_id = snap0.find_label("InnerEnterOnly").unwrap().id();
+    let _ = Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s0");
+    cache.advance(Duration::from_millis(250));
+    let s_settled =
+        Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("settled");
+
+    // 未声明 `@keyframes ping` / `bounce` 且无 `animate-*` 类时绝不回退启动动画。
+    assert!(
+        !s_settled.is_animating(),
+        "undeclared `ping`/`bounce` animation names without @keyframes must not animate"
+    );
+
+    // 独立隔离验证正 delay 反向取消：`is_animating()` 与 `frame_delay()` 立即归零。
+    runtime.click_label("ToggleDelay").expect("d on");
+    let snap_d1 = runtime.presentation().expect("d1");
+    let s_d1 =
+        Scene::build_cached(&snap_d1, vp(300.0, 200.0), &env, &paths, &mut cache).expect("sd1");
+    assert!(s_d1.is_animating() && s_d1.frame_delay().is_some());
+    cache.advance(Duration::from_millis(100));
+    runtime.click_label("ToggleDelay").expect("d off");
+    let snap_d0 = runtime.presentation().expect("d0");
+    let s_d0 =
+        Scene::build_cached(&snap_d0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("sd0");
+    assert!(
+        !s_d0.is_animating() && s_d0.frame_delay().is_none(),
+        "reversing transition during positive delay must cancel immediately with zero ghost timer"
+    );
+
+    // 单侧退场 `<overlay>` 退场中途重开 -> 平滑反转 -> 完成后交付 `entered_overlay_roots`（以及 `reduced_motion` 立即交付）。
+    runtime.click_label("ToggleExitOnly").expect("close eo");
+    let snap_eo_close = runtime.presentation().expect("eo_c");
+    let _ = Scene::build_cached(&snap_eo_close, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("eoc0");
+    cache.advance(Duration::from_millis(100));
+    let _ = Scene::build_cached(&snap_eo_close, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("eoc100");
+    runtime.click_label("ToggleExitOnly").expect("reopen eo");
+    let snap_eo_open = runtime.presentation().expect("eo_o");
+    let s_eo_reopen =
+        Scene::build_cached(&snap_eo_open, vp(300.0, 200.0), &env, &paths, &mut cache)
+            .expect("eoo");
+    let eo_op = s_eo_reopen
+        .node(exit_only_id)
+        .unwrap()
+        .resolved_style()
+        .opacity();
+    assert!(
+        (0.3..=0.7).contains(&eo_op),
+        "exit-only overlay mid-exit reopen must smoothly reverse from mid opacity, got {eo_op}"
+    );
+    cache.advance(Duration::from_millis(220));
+    let s_eo_done = Scene::build_cached(&snap_eo_open, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("eodone");
+    assert!(
+        s_eo_done.entered_overlay_roots().contains(&exit_only_id),
+        "exit-only overlay must deliver enterfinished after mid-exit reversal completes"
+    );
+
+    // 再测反转中途切换 `reduced_motion = true` 立即交付 `enterfinished`。
+    runtime.click_label("ToggleExitOnly").expect("close eo2");
+    let snap_eo_c2 = runtime.presentation().expect("eoc2");
+    let _ = Scene::build_cached(&snap_eo_c2, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("eoc2_0");
+    cache.advance(Duration::from_millis(100));
+    let _ = Scene::build_cached(&snap_eo_c2, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("eoc2_100");
+    runtime.click_label("ToggleExitOnly").expect("reopen eo2");
+    let snap_eo_o2 = runtime.presentation().expect("eoo2");
+    let _ = Scene::build_cached(&snap_eo_o2, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("eoo2_0");
+    let s_eo_rm = Scene::build_cached(
+        &snap_eo_o2,
+        vp(300.0, 200.0),
+        &env_reduced,
+        &paths,
+        &mut cache,
+    )
+    .expect("eo_rm");
+    assert!(
+        s_eo_rm.entered_overlay_roots().contains(&exit_only_id),
+        "toggling reduced_motion mid-reversal must immediately deliver enterfinished"
+    );
+    let _ = Scene::build_cached(&snap_eo_o2, vp(300.0, 200.0), &env, &paths, &mut cache)
+        .expect("restore env");
+
+    // 嵌套退出（完整退场 / `reduced_motion` 中止 / 祖先 `display: none` 中止 / 中途重开）均同时交付 `outer_id` 与 `inner_id`。
+    runtime.click_label("ToggleNested").expect("close nested");
+    let snap_nc = runtime.presentation().expect("nc");
+    let _ = Scene::build_cached(&snap_nc, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nc0");
+    cache.advance(Duration::from_millis(250));
+    let s_nc_done =
+        Scene::build_cached(&snap_nc, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ncd");
+    assert!(
+        s_nc_done.exited_overlay_roots().contains(&outer_id)
+            && s_nc_done.exited_overlay_roots().contains(&inner_id),
+        "merged nested exit completion must notify both outer and covered inner nodes"
+    );
+
+    // 重开后再次关闭，中途用 `reduced_motion` 中止 -> 两者均交付 `exited`。
+    runtime.click_label("ToggleNested").expect("open nested2");
+    let snap_no = runtime.presentation().expect("no");
+    let _ = Scene::build_cached(&snap_no, vp(300.0, 200.0), &env, &paths, &mut cache).expect("no0");
+    runtime.click_label("ToggleNested").expect("close nested2");
+    let snap_nc2 = runtime.presentation().expect("nc2");
+    let _ =
+        Scene::build_cached(&snap_nc2, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nc2_0");
+    let s_nc_rm = Scene::build_cached(
+        &snap_nc2,
+        vp(300.0, 200.0),
+        &env_reduced,
+        &paths,
+        &mut cache,
+    )
+    .expect("nc_rm");
+    assert!(
+        s_nc_rm.exited_overlay_roots().contains(&outer_id)
+            && s_nc_rm.exited_overlay_roots().contains(&inner_id),
+        "reduced_motion abort must notify both outer and covered inner nodes"
+    );
+
+    // 重开后再次关闭，中途祖先变为 `display: none` -> 两者均交付 `exited`。
+    runtime.click_label("ToggleNested").expect("open nested3");
+    let snap_no3 = runtime.presentation().expect("no3");
+    let _ =
+        Scene::build_cached(&snap_no3, vp(300.0, 200.0), &env, &paths, &mut cache).expect("no3");
+    runtime.click_label("ToggleNested").expect("close nested3");
+    let snap_nc3 = runtime.presentation().expect("nc3");
+    let _ =
+        Scene::build_cached(&snap_nc3, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nc3");
+    runtime.click_label("HideWrap").expect("hide wrap");
+    let snap_nh = runtime.presentation().expect("nh");
+    let s_nh =
+        Scene::build_cached(&snap_nh, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nh0");
+    assert!(
+        s_nh.exited_overlay_roots().contains(&outer_id)
+            && s_nh.exited_overlay_roots().contains(&inner_id),
+        "ancestor display: none abort must notify both outer and covered inner nodes"
+    );
+    runtime.click_label("HideWrap").expect("unhide wrap");
+
+    // 嵌套退场中途重开 -> 两者平滑反转并在完成后均交付 `entered_overlay_roots`。
+    runtime.click_label("ToggleNested").expect("open nested4");
+    let snap_no4 = runtime.presentation().expect("no4");
+    let _ =
+        Scene::build_cached(&snap_no4, vp(300.0, 200.0), &env, &paths, &mut cache).expect("no4");
+    runtime.click_label("ToggleNested").expect("close nested4");
+    let snap_nc4 = runtime.presentation().expect("nc4");
+    let _ =
+        Scene::build_cached(&snap_nc4, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nc4");
+    cache.advance(Duration::from_millis(100));
+    let _ =
+        Scene::build_cached(&snap_nc4, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nc4m");
+    runtime.click_label("ToggleNested").expect("reopen nested4");
+    let snap_nr4 = runtime.presentation().expect("nr4");
+    let s_nr4 =
+        Scene::build_cached(&snap_nr4, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nr4");
+    let inner_reopen_op = s_nr4.node(inner_id).unwrap().resolved_style().opacity();
+    assert!(
+        (0.3..=0.7).contains(&inner_reopen_op),
+        "covered inner node must reverse smoothly on mid-exit reopen, got {inner_reopen_op}"
+    );
+    cache.advance(Duration::from_millis(250));
+    let s_nr4_done =
+        Scene::build_cached(&snap_nr4, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nr4d");
+    assert!(
+        s_nr4_done.entered_overlay_roots().contains(&outer_id)
+            && s_nr4_done.entered_overlay_roots().contains(&inner_id),
+        "mid-exit reopen must deliver enterfinished to both outer and covered inner nodes"
+    );
+
+    // 非退场纯入场后代随父退场幽灵中途重开：须重新触发 `@starting-style` 并在完成后交付 `entered_overlay_roots`。
+    runtime.click_label("ToggleNestedEnter").expect("close ne");
+    let snap_nec = runtime.presentation().expect("nec");
+    let _ =
+        Scene::build_cached(&snap_nec, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nec0");
+    cache.advance(Duration::from_millis(100));
+    let _ =
+        Scene::build_cached(&snap_nec, vp(300.0, 200.0), &env, &paths, &mut cache).expect("nec1");
+    runtime.click_label("ToggleNestedEnter").expect("reopen ne");
+    let snap_neo = runtime.presentation().expect("neo");
+    let s_neo =
+        Scene::build_cached(&snap_neo, vp(300.0, 200.0), &env, &paths, &mut cache).expect("neo0");
+    assert!(
+        s_neo
+            .node(inner_enter_id)
+            .unwrap()
+            .resolved_style()
+            .opacity()
+            < 0.1,
+        "non-exiting enter-only descendant must re-trigger @starting-style upon parent ghost reopen"
+    );
+    cache.advance(Duration::from_millis(250));
+    let s_neo_done =
+        Scene::build_cached(&snap_neo, vp(300.0, 200.0), &env, &paths, &mut cache).expect("neod");
+    assert!(
+        s_neo_done.entered_overlay_roots().contains(&inner_enter_id),
+        "non-exiting enter-only descendant must deliver enterfinished after parent ghost reopen"
+    );
+}

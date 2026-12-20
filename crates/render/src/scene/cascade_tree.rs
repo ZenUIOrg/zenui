@@ -18,9 +18,9 @@ use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorRgba, ColorSchemePref, ComputedStyle,
     ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
     FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LegacyCoexistence,
-    MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoElementMask, PseudoStateFlags,
-    ReducedMotionPref, RelationDeps, Resolve, ResolveInput, SheetRef, StyleLayers,
-    SystemColorPalette, ThemeGeneration, ThemeVars,
+    LogicalSiblingPosition, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId,
+    PseudoElementMask, PseudoStateFlags, ReducedMotionPref, RelationDeps, Resolve, ResolveInput,
+    SheetRef, StyleLayers, SystemColorPalette, ThemeGeneration, ThemeVars,
 };
 use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
@@ -246,10 +246,17 @@ impl RetainedCascadeTree {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// 标记当前级联树为脱离原父节点的独立幽灵子树，禁止幽灵根误匹配 `:root`。
-    pub(super) fn mark_detached_subtree(&mut self) {
+    /// 查询节点卸载前生效的逻辑兄弟序号（供退出幽灵保留 `:nth-child`/`:first-child` 语义）。
+    pub(super) fn sibling_position(&self, key: PresentationKey) -> Option<LogicalSiblingPosition> {
+        self.key_to_node
+            .get(&key)
+            .and_then(|&nid| self.tree.effective_sibling_position(nid))
+    }
+
+    /// 标记独立幽灵子树：禁止顶层误匹配 `:root` 并可选注入卸载前兄弟序号。
+    pub(super) fn mark_detached_subtree(&mut self, root_pos: Option<LogicalSiblingPosition>) {
         if self.any_cascade {
-            Arc::make_mut(&mut self.tree).set_detached_subtree(true);
+            Arc::make_mut(&mut self.tree).set_detached_subtree_with_root_position(root_pos);
         }
     }
 

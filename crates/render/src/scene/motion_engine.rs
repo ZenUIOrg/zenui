@@ -77,6 +77,9 @@ impl PropertyTransitionTrack {
         let elapsed = now_ms - self.start_ms;
         if elapsed < self.delay_ms {
             copy_property_value(&self.from_style, self.prop, dst);
+            if let AnimatableProp::Standard(sp) = self.prop {
+                dst.clear_current_color_expr(sp);
+            }
             return;
         }
         if self.duration_ms <= 0.0 || elapsed >= self.delay_ms + self.duration_ms {
@@ -92,6 +95,9 @@ impl PropertyTransitionTrack {
             self.allow_discrete,
             dst,
         );
+        if let AnimatableProp::Standard(sp) = self.prop {
+            dst.clear_current_color_expr(sp);
+        }
     }
 }
 
@@ -827,7 +833,7 @@ pub(super) fn is_builtin_tailwind_keyframe(def: &KeyframesDef) -> bool {
         .is_some_and(|builtin| builtin == def)
 }
 
-/// 优先查找当前元素可见样式层解析出的 `@keyframes`，缺失时为旧通道 `spin`/`pulse` 提供内建回退。
+/// 优先查找当前元素可见样式层解析出的 `@keyframes`，缺失时仅对 S01 旧通道内建 `spin`/`pulse` 回退。
 fn lookup_keyframe_with_builtins<'a>(
     name: &str,
     keyframes: &'a BTreeMap<String, KeyframesDef>,
@@ -835,7 +841,9 @@ fn lookup_keyframe_with_builtins<'a>(
     if let Some(kf) = keyframes.get(name) {
         return Some(kf);
     }
-    builtin_fallback_keyframes().get(name)
+    matches!(name, "spin" | "pulse")
+        .then(|| builtin_fallback_keyframes().get(name))
+        .flatten()
 }
 
 fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {

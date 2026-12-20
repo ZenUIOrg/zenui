@@ -367,17 +367,18 @@ pub(super) fn plan(
         shaper,
         &mut containers,
     );
-    // 存在活跃布局动画（L2 目标布局缓存非空）时，以目标布局几何补充各容器的目标显露上限，
+    // 存在活跃页面布局动画（L2 缓存含页面根）时，以目标布局几何与目标包含块映射补充各容器的目标显露上限，
     // 确保展开中的折叠/手风琴在首帧即可按最终位置计算焦点显露，不因当前帧高度未到位被截断为零。
-    let root_target_max = if layout.target_layout_rects.is_empty() {
+    let root_target_max = if !layout.target_layout_rects.contains_key(&layout.root) {
         root_max
     } else {
+        let t_bases = &layout.target_bases;
         let mut t_origins = HashMap::new();
         assign_origins(
             layout,
             layout.root,
             Point::new(0.0, 0.0),
-            bases,
+            t_bases,
             true,
             &mut t_origins,
         );
@@ -386,7 +387,7 @@ pub(super) fn plan(
             layout,
             layout.root,
             Some(layout.root),
-            bases,
+            t_bases,
             &t_origins,
             true,
             &mut t_extents,
@@ -395,7 +396,7 @@ pub(super) fn plan(
             layout,
             layout.root,
             Some(layout.root),
-            bases,
+            t_bases,
             &t_origins,
             &t_extents,
             shaper,
@@ -441,21 +442,23 @@ pub(super) fn plan_subtree(
     collect_containers(
         layout, root, icb_root, bases, &origins, &extents, &requested, shaper, containers,
     );
-    if !layout.target_layout_rects.is_empty() {
+    if layout.target_layout_rects.contains_key(&root) {
+        let t_bases = &layout.target_bases;
+        let t_icb_root = (!layout.node_target_establishes_fixed_cb(root)).then_some(root);
         let mut t_origins = HashMap::new();
-        assign_origins(layout, root, Point::ZERO, bases, true, &mut t_origins);
+        assign_origins(layout, root, Point::ZERO, t_bases, true, &mut t_origins);
         let mut t_extents = HashMap::new();
         measure(
             layout,
             root,
-            icb_root,
-            bases,
+            t_icb_root,
+            t_bases,
             &t_origins,
             true,
             &mut t_extents,
         );
         collect_target_reveal(
-            layout, root, icb_root, bases, &t_origins, &t_extents, shaper, containers,
+            layout, root, t_icb_root, t_bases, &t_origins, &t_extents, shaper, containers,
         );
     }
 }
@@ -622,8 +625,10 @@ fn is_viewport_fixed(
     node: TaffyNodeId,
     icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    use_target: bool,
 ) -> bool {
-    is_position_fixed(layout, node) && bases.get(&node).is_none_or(|&base| icb_root == Some(base))
+    is_position_fixed(layout, node, use_target)
+        && bases.get(&node).is_none_or(|&base| icb_root == Some(base))
 }
 
 /// 自底向上测量每个节点可传播的内容范围。
@@ -672,7 +677,7 @@ fn measure(
         // 脱离当前容器包含块的定位子项与视口固定定位元素不撑开本容器范围；
         // 以变换容器自身为包含块的 `position: fixed` 子项归属该容器并参与溢出统计。
         if bases.get(&child).is_some_and(|base| *base != node)
-            || is_viewport_fixed(layout, child, icb_root, bases)
+            || is_viewport_fixed(layout, child, icb_root, bases, use_target)
         {
             continue;
         }
@@ -680,16 +685,19 @@ fn measure(
     }
     // 同时纳入以本节点为包含块的托管绝对定位或变换内 `position: fixed` 后代（排除视口固定节点），
     // 使非裁剪变换包裹层内正向溢出的托管后代能继续撑开外层滚动容器。
-    if let Ok(hoisted) = layout.tree.hoisted_children(node) {
-        for &child in hoisted {
-            if is_hidden_for_scroll(layout, child, use_target)
-                || is_viewport_fixed(layout, child, icb_root, bases)
-            {
-                continue;
-            }
-            if let Some(&child_extent) = extents.get(&child) {
-                combined = combined.union(child_extent);
-            }
+    let hoisted: &[TaffyNodeId] = if use_target {
+        layout.target_hoisted.get(&node).map_or(&[], Vec::as_slice)
+    } else {
+        layout.tree.hoisted_children(node).unwrap_or(&[])
+    };
+    for &child in hoisted {
+        if is_hidden_for_scroll(layout, child, use_target)
+            || is_viewport_fixed(layout, child, icb_root, bases, use_target)
+        {
+            continue;
+        }
+        if let Some(&child_extent) = extents.get(&child) {
+            combined = combined.union(child_extent);
         }
     }
     let pre_transform = Extent {
@@ -746,11 +754,17 @@ fn measure(
 }
 
 /// 节点是否声明了 `position: fixed`（是否以视口为包含块由 `is_viewport_fixed` 结合 `bases` 与 `icb_root` 判定）。
-fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId) -> bool {
+fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId, use_target: bool) -> bool {
     layout
         .meta
         .get(&node)
-        .and_then(|meta| meta.style.as_ref())
+        .and_then(|meta| {
+            if use_target {
+                meta.target_style.as_ref().or(meta.style.as_ref())
+            } else {
+                meta.style.as_ref()
+            }
+        })
         .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
 }
 
@@ -826,7 +840,7 @@ fn collect_containers(
                 .unwrap_or_default();
             for child in children {
                 if bases.get(&child).is_some_and(|base| *base != node)
-                    || is_viewport_fixed(layout, child, icb_root, bases)
+                    || is_viewport_fixed(layout, child, icb_root, bases, false)
                 {
                     continue;
                 }
@@ -838,7 +852,7 @@ fn collect_containers(
             // 同时纳入以本容器为包含块的托管绝对定位或变换内 `position: fixed` 后代。
             if let Ok(hoisted) = layout.tree.hoisted_children(node) {
                 for &child in hoisted {
-                    if !is_viewport_fixed(layout, child, icb_root, bases)
+                    if !is_viewport_fixed(layout, child, icb_root, bases, false)
                         && let Some(extent) = extents.get(&child)
                     {
                         child_right = child_right.max(extent.right);
@@ -959,7 +973,7 @@ fn collect_target_reveal(
             .unwrap_or_default();
         for child in children {
             if bases.get(&child).is_some_and(|base| *base != node)
-                || is_viewport_fixed(layout, child, icb_root, bases)
+                || is_viewport_fixed(layout, child, icb_root, bases, true)
             {
                 continue;
             }
@@ -968,9 +982,9 @@ fn collect_target_reveal(
                 child_bottom = child_bottom.max(extent.bottom);
             }
         }
-        if let Ok(hoisted) = layout.tree.hoisted_children(node) {
+        if let Some(hoisted) = layout.target_hoisted.get(&node) {
             for &child in hoisted {
-                if !is_viewport_fixed(layout, child, icb_root, bases)
+                if !is_viewport_fixed(layout, child, icb_root, bases, true)
                     && let Some(extent) = extents.get(&child)
                 {
                     child_right = child_right.max(extent.right);

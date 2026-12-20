@@ -419,7 +419,7 @@ fn clamp_along(desired: f32, start: f32, extent: f32, inset: f32) -> f32 {
 }
 
 /// 一个已解析锚点：放置使用未裁剪矩形，可见性使用同一帧的有效裁剪。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct AnchorGeometry {
     pub(super) rect: Rect,
     pub(super) visible: bool,

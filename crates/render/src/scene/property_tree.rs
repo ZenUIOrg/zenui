@@ -100,9 +100,36 @@ impl TransformTree {
         is_scroll_node: bool,
         is_slide_target: bool,
     ) -> TransformId {
-        let p = &self.nodes[parent.0 as usize];
-        let world = p.world.then(local);
-        let target_world = p.target_world.then(target_local);
+        self.push_with_target_parent(
+            parent,
+            parent,
+            owner,
+            local,
+            target_local,
+            has_declared_transform,
+            is_scroll_node,
+            is_slide_target,
+        )
+    }
+
+    /// 在当前帧与目标帧的包含块父变换不同（例如祖先 `filter`/`transform` 过渡改变 `fixed` 包含块）
+    /// 时分别沿 `parent` 与 `target_parent` 累积 `world` 与 `target_world`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_with_target_parent(
+        &mut self,
+        parent: TransformId,
+        target_parent: TransformId,
+        owner: Option<NodeId>,
+        local: PaintMatrix,
+        target_local: PaintMatrix,
+        has_declared_transform: bool,
+        is_scroll_node: bool,
+        is_slide_target: bool,
+    ) -> TransformId {
+        let world = self.nodes[parent.0 as usize].world.then(local);
+        let target_world = self.nodes[target_parent.0 as usize]
+            .target_world
+            .then(target_local);
         let inv_world = world.inverse();
         let id = TransformId(self.nodes.len() as u32);
         self.nodes.push(TransformNode {

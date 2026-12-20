@@ -619,14 +619,16 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// 为独立退出幽灵微场景注入卸载前保留的父节点计算样式与祖先工具类表。
+    /// 为独立退出幽灵微场景注入卸载前保留的父节点计算样式、祖先工具类表与兄弟序号。
     pub(super) fn with_ghost_root_context(
         mut self,
+        detached: bool,
         parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
         ancestor_utilities: &[zenui_style::cascade::SheetRef],
+        root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
     ) -> Self {
-        if parent_computed.is_some() {
-            self.cascade.mark_detached_subtree();
+        if detached || parent_computed.is_some() || root_sibling_position.is_some() {
+            self.cascade.mark_detached_subtree(root_sibling_position);
         }
         self.root_parent_computed = parent_computed;
         self.cascade.prepend_ancestor_utilities(ancestor_utilities);
