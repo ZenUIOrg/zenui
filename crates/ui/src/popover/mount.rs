@@ -32,7 +32,7 @@ use super::options::PopoverOptions;
 use crate::overlay_arrow::uses_absolute_placement;
 use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
-const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring z-overlay";
+const TRIGGER_CLASSES: &str = "relative rounded-sm focus-visible:ring z-overlay";
 const PANEL_CLASSES: &str =
     "flex flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-3";
 const PANEL_MODAL_CLASSES: &str =

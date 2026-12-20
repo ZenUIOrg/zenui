@@ -21,6 +21,7 @@ use zenui_runtime::{
     PointerEvent, PointerEventKind, PointerType, Signal,
 };
 use zenui_style::Direction;
+use zenui_view::{HitLevel, Point};
 
 use super::props::{
     RangeSliderCommitHandler, RangeSliderHandler, SliderCommitHandler, SliderFlag, SliderHandler,
@@ -199,6 +200,8 @@ pub(super) struct SliderAdapter {
     /// 刚开始的指针会话。真正的焦点离开发生在后续 turn，标志已被 thumb
     /// 焦点处理器或下一次派发清除。
     suppress_blur: bool,
+    /// 当前轨道层级（按下/移动期间保存，供逆变换映射到轨道本地坐标系）。
+    track_level: Option<HitLevel>,
 }
 
 impl SliderAdapter {
@@ -237,6 +240,7 @@ impl SliderAdapter {
             gesture_changed: false,
             gesture_commit: None,
             suppress_blur: false,
+            track_level: None,
         }
     }
 
@@ -249,14 +253,20 @@ impl SliderAdapter {
         ));
         match event.kind() {
             PointerEventKind::Down => {
+                self.track_level = event
+                    .hit_path()
+                    .level(event.current_target())
+                    .copied()
+                    .filter(|level| level.inv_world_transform().is_some());
                 if let Some(geometry) = self.track_geometry(event) {
                     self.set_track(geometry);
                 }
+                let position = self.track_position(event);
                 self.apply(
                     SliderEvent::Drag(DragEvent::PointerDown {
                         pointer_id,
                         primary: primary_pointer(event),
-                        position: event.position(),
+                        position,
                     }),
                     GestureKind::PointerDown,
                     ChangeReason::TrackPress,
@@ -264,31 +274,46 @@ impl SliderAdapter {
                 );
             }
             PointerEventKind::Move => {
+                if let Some(level) = event
+                    .hit_path()
+                    .level(event.current_target())
+                    .copied()
+                    .filter(|level| level.inv_world_transform().is_some())
+                {
+                    self.track_level = Some(level);
+                }
                 if let Some(geometry) = self.track_geometry(event) {
                     self.set_track(geometry);
                 }
+                let position = self.track_position(event);
                 self.apply(
                     SliderEvent::Drag(DragEvent::PointerMove {
                         pointer_id,
-                        position: event.position(),
+                        position,
                     }),
                     GestureKind::PointerMove,
                     ChangeReason::Drag,
                     source,
                 );
             }
-            PointerEventKind::Up => self.apply(
-                SliderEvent::Drag(DragEvent::PointerUp { pointer_id }),
-                GestureKind::PointerUp,
-                ChangeReason::Drag,
-                source,
-            ),
-            PointerEventKind::Cancel => self.apply(
-                SliderEvent::Drag(DragEvent::PointerCancel { pointer_id }),
-                GestureKind::PointerCancel,
-                ChangeReason::Imperative,
-                source,
-            ),
+            PointerEventKind::Up => {
+                self.apply(
+                    SliderEvent::Drag(DragEvent::PointerUp { pointer_id }),
+                    GestureKind::PointerUp,
+                    ChangeReason::Drag,
+                    source,
+                );
+                self.track_level = None;
+            }
+            PointerEventKind::Cancel => {
+                self.apply(
+                    SliderEvent::Drag(DragEvent::PointerCancel { pointer_id }),
+                    GestureKind::PointerCancel,
+                    ChangeReason::Imperative,
+                    source,
+                );
+                self.track_level = None;
+            }
             PointerEventKind::Enter | PointerEventKind::Leave => {}
         }
     }
@@ -357,6 +382,7 @@ impl SliderAdapter {
             ChangeReason::Imperative,
             None,
         );
+        self.track_level = None;
     }
 
     /// 辅助技术的范围写入；只读或不可解析的输入被忽略。
@@ -433,8 +459,31 @@ impl SliderAdapter {
         }
     }
 
-    /// 轨道矩形：命中路径里本元素的层级优先，捕获重定向时回落到目标矩形。
+    /// 轨道坐标下的指针位置：有逆变换时映回轨道本地坐标，缺省回落到场景坐标。
+    fn track_position(&self, event: &PointerEvent) -> Point {
+        self.track_level
+            .and_then(|level| level.scene_to_local(event.position()))
+            .unwrap_or_else(|| event.position())
+    }
+
+    /// 轨道几何：优先使用轨道本地尺寸（配合 [`Self::track_position`] 实现任意 2D 变换不变），
+    /// 缺省回落到场景目标矩形。
     fn track_geometry(&self, event: &PointerEvent) -> Option<TrackGeometry> {
+        if let Some(level) = self.track_level {
+            let (width, height) = level.local_size();
+            return Some(match self.axis {
+                DragAxis::Horizontal => {
+                    let (start, end) = if self.direction.is_rtl() {
+                        (width, 0.0)
+                    } else {
+                        (0.0, width)
+                    };
+                    TrackGeometry::new(DragAxis::Horizontal, start, end)
+                }
+                // 垂直轨道的值从底部向上增长，与 ArrowUp 递增一致。
+                DragAxis::Vertical => TrackGeometry::new(DragAxis::Vertical, height, 0.0),
+            });
+        }
         let rect = event
             .hit_path()
             .level(event.current_target())

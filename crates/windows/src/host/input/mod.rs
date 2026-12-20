@@ -12,7 +12,7 @@ use crate::host::gpu::{PendingScene, request_repaint};
 use crate::host::ime::{any_composition, focused_input, is_composing};
 
 use zenui_presentation::SnapshotElement;
-use zenui_render::CaretMotion;
+use zenui_render::{CaretMotion, UserSelectVal};
 
 impl Host {
     /// 输入前把场景推进到最终状态：纯构建之后，在构建调用栈之外应用行窗口。
@@ -156,22 +156,30 @@ impl Host {
         let hit = window.scene.as_ref().and_then(|scene| {
             let node = scene.hit_test(point)?;
             let element = scene.node(node)?;
+            let user_select = element.user_select();
             let caret = element.caret_index(point);
-            let word = caret.and_then(|caret| scene.word_range(node, caret));
-            let line = caret.and_then(|caret| scene.line_range(node, caret));
+            let (word, line) = if user_select == UserSelectVal::None {
+                (None, None)
+            } else {
+                (
+                    caret.and_then(|caret| scene.word_range(node, caret)),
+                    caret.and_then(|caret| scene.line_range(node, caret)),
+                )
+            };
             Some((
                 node,
                 element.visual(),
+                user_select,
                 TextPressHint::new(caret, word, line),
             ))
         });
-        let hit = hit.filter(|(node, _, _)| {
+        let hit = hit.filter(|(node, _, _, _)| {
             !self
                 .runtime
                 .node_effectively_disabled(*node)
                 .unwrap_or(true)
         });
-        let Some((node, visual, hint)) = hit else {
+        let Some((node, visual, user_select, hint)) = hit else {
             window.hovered = None;
             let report = self
                 .runtime
@@ -188,10 +196,22 @@ impl Host {
         if focus {
             // 按下与 headless 共用 Press Intent：最近可聚焦祖先获得焦点，
             // text-input 使用场景算出的字符偏移放置 caret；禁用目标不会走到这里。
+            let raw_modifiers = pointer_modifiers();
+            let press_modifiers =
+                if visual == Visual::TextInput && user_select == UserSelectVal::None {
+                    Modifiers::new(
+                        false,
+                        raw_modifiers.control(),
+                        raw_modifiers.alt(),
+                        raw_modifiers.meta(),
+                    )
+                } else {
+                    raw_modifiers
+                };
             let press = self.runtime.dispatch_intent(Intent::press_with_pointer(
                 node,
                 hint,
-                pointer_modifiers(),
+                press_modifiers,
                 Some(sample.pointer_type),
             ));
             let press_reveal = press
@@ -201,9 +221,22 @@ impl Host {
             ignore_expected_dispatch(press)?;
             if visual == Visual::TextInput {
                 window.reveal_requested |= press_reveal;
-                // 文本输入按下后进入拖选：后续同主键移动按场景 caret
-                // 扩展 selection，抬起/取消清除。
-                window.text_drag = Some(node);
+                match user_select {
+                    UserSelectVal::None => {}
+                    UserSelectVal::All if !raw_modifiers.shift() => {
+                        let select_report = self.runtime.select_all_node(node);
+                        window.reveal_requested |= select_report
+                            .as_ref()
+                            .is_ok_and(|report| report.reveal().needs_reveal());
+                        self.surface_turn_report(Some(window.ctx.key()), &select_report);
+                        ignore_expected_dispatch(select_report)?;
+                    }
+                    _ => {
+                        // 文本输入按下后进入拖选：后续同主键移动按场景 caret
+                        // 扩展 selection，抬起/取消清除。
+                        window.text_drag = Some(node);
+                    }
+                }
             }
             // 按压目标是路由后的最近 click 元素，而不是命中的内层子节点；
             // 松开时 runtime 按同一目标合成 click。
@@ -1051,12 +1084,13 @@ impl Host {
             && let Some(motion) = multiline_motion(key)
         {
             let target = self.multiline_caret_target(window, node, motion);
+            let effective = nav_modifiers(window, node, key, modifiers);
             let report = self.dispatch_key_intent_with_caret(
                 window,
                 host_key(key),
                 code,
                 repeat,
-                modifiers,
+                effective,
                 target,
             )?;
             window.reveal_requested |= report.reveal().needs_reveal();
@@ -1116,12 +1150,13 @@ impl Host {
         // Ctrl+Left/Right 的词移动与 Ctrl+Backspace/Delete 的词删除使用
         // 已提交场景的分词语料（应用词典）；提示随 keydown 交给 runtime。
         if control && let Some(hint) = self.word_key_hint(window, focused, key)? {
+            let effective = nav_modifiers(window, focused, key, modifiers);
             let report = self.dispatch_key_intent_with_hint(
                 window,
                 host_key(key),
                 code,
                 repeat,
-                modifiers,
+                effective,
                 hint,
             )?;
             window.reveal_requested |= report.reveal().needs_reveal();
@@ -1131,13 +1166,20 @@ impl Host {
         if let Some(action) = editor_shortcut(key, control, true, composing) {
             match action {
                 EditorAction::SelectAll => {
-                    let report = self.runtime.select_all_node(focused);
-                    window.reveal_requested |= report
+                    let blocked = window
+                        .scene
                         .as_ref()
-                        .is_ok_and(|report| report.reveal().needs_reveal());
-                    self.surface_turn_report(Some(window.ctx.key()), &report);
-                    ignore_expected_dispatch(report)?;
-                    window.paint_requested = true;
+                        .and_then(|scene| scene.node(focused))
+                        .is_some_and(|element| element.user_select() == UserSelectVal::None);
+                    if !blocked {
+                        let report = self.runtime.select_all_node(focused);
+                        window.reveal_requested |= report
+                            .as_ref()
+                            .is_ok_and(|report| report.reveal().needs_reveal());
+                        self.surface_turn_report(Some(window.ctx.key()), &report);
+                        ignore_expected_dispatch(report)?;
+                        window.paint_requested = true;
+                    }
                 }
                 EditorAction::Undo => {
                     let report = self.runtime.undo_node(focused);
@@ -1165,7 +1207,8 @@ impl Host {
         }
         // L3 用户 keydown → L4 控件默认全部在 runtime 内完成；宿主只保留
         // L1 快捷键、IME 与 L5 滚动/绘制。
-        let report = self.dispatch_key_intent(window, host_key(key), code, repeat, modifiers)?;
+        let effective = nav_modifiers(window, focused, key, modifiers);
+        let report = self.dispatch_key_intent(window, host_key(key), code, repeat, effective)?;
         window.reveal_requested |= report.reveal().needs_reveal();
         window.paint_requested = true;
         Ok(report)
@@ -1739,10 +1782,13 @@ pub(super) fn pointer_hit_path(
             .map(|level| {
                 let rect = level.rect();
                 let clip = level.clip();
+                let (local_w, local_h) = level.local_size();
                 zenui_runtime::HitLevel::new(
                     level.node(),
                     zenui_runtime::Rect::new(rect.x, rect.y, rect.width, rect.height),
                 )
+                .with_local_size(local_w, local_h)
+                .with_inv_world_transform(level.inv_world_transform())
                 .with_clip(
                     clip.map(|clip| {
                         zenui_runtime::Rect::new(clip.x, clip.y, clip.width, clip.height)
@@ -1831,6 +1877,36 @@ pub(super) const fn host_key(key: VIRTUAL_KEY) -> Key {
         0x41..=0x5A => Key::Character((key.0 as u8 as char).to_ascii_lowercase()),
         0x70..=0x87 => Key::Function((key.0 - 0x6F) as u8),
         _ => Key::Other,
+    }
+}
+
+const fn is_nav_vkey(key: VIRTUAL_KEY) -> bool {
+    matches!(
+        key,
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+    )
+}
+
+fn nav_modifiers(
+    window: &WindowHost,
+    node: NodeId,
+    key: VIRTUAL_KEY,
+    modifiers: Modifiers,
+) -> Modifiers {
+    let blocked = window
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.node(node))
+        .is_some_and(|element| element.user_select() == UserSelectVal::None);
+    if blocked && modifiers.shift() && is_nav_vkey(key) {
+        Modifiers::new(
+            false,
+            modifiers.control(),
+            modifiers.alt(),
+            modifiers.meta(),
+        )
+    } else {
+        modifiers
     }
 }
 

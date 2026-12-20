@@ -35,7 +35,7 @@ use zenui_runtime::{
     Read, Signal, WheelEvent, element_ref, mount_cx, on_cleanup, signal,
 };
 use zenui_style::{Direction, Length};
-use zenui_view::{Modifiers, MouseButton, PointerType};
+use zenui_view::{HitLevel, Modifiers, MouseButton, PointerType};
 
 use crate::table::{
     TableActivate, TableColumn, TableRow, TableRowKey, TableSelection, TableSelectionChange,
@@ -106,6 +106,7 @@ struct ReorderSession {
     slot: usize,
     origin_visual: usize,
     cell_x: f32,
+    level: Option<HitLevel>,
     direction: Direction,
     widths: Vec<f32>,
 }
@@ -115,6 +116,7 @@ struct ResizeSession {
     column: String,
     slot: usize,
     start_x: f32,
+    level: Option<HitLevel>,
     start_width: f32,
     direction: Direction,
 }

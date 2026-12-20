@@ -340,7 +340,7 @@ class_styles!(
 );
 class_styles!(
     state_wrapper_styles,
-    "flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
+    "relative flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
 );
 class_styles!(zebra_styles, "absolute inset-0 bg-control");
 class_styles!(

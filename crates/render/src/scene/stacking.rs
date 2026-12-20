@@ -717,9 +717,11 @@ pub(super) fn element_has_filter_op(el: &PaintElement) -> bool {
 fn collect_buckets_from_slice(
     tree: &CollectedTree,
     children: &[u32],
+    subtree_ends: &[u32],
     neg_scs: &mut Vec<(i32, u32, u32)>,
     zero_and_pos_auto: &mut Vec<(u32, u32)>,
     pos_scs: &mut Vec<(i32, u32, u32)>,
+    non_sc_scrollbars: &mut Vec<(u32, u32, u32)>,
 ) {
     for &child_idx in children {
         let child = &tree.nodes[child_idx as usize];
@@ -730,11 +732,100 @@ fn collect_buckets_from_slice(
                 _ => zero_and_pos_auto.push((child.tree_order, child_idx)),
             }
         } else {
+            if !child.scrollbars.is_empty() {
+                non_sc_scrollbars.push((
+                    child.tree_order,
+                    subtree_ends[child_idx as usize],
+                    child_idx,
+                ));
+            }
             if child.is_positioned {
                 zero_and_pos_auto.push((child.tree_order, child_idx));
             }
-            collect_buckets_from_slice(tree, &child.children, neg_scs, zero_and_pos_auto, pos_scs);
+            collect_buckets_from_slice(
+                tree,
+                &child.children,
+                subtree_ends,
+                neg_scs,
+                zero_and_pos_auto,
+                pos_scs,
+                non_sc_scrollbars,
+            );
         }
+    }
+}
+
+fn compute_subtree_ends(tree: &CollectedTree) -> Vec<u32> {
+    fn dfs(tree: &CollectedTree, idx: u32, ends: &mut [u32]) -> u32 {
+        let mut max_order = tree.nodes[idx as usize].tree_order;
+        for &child in &tree.nodes[idx as usize].children {
+            max_order = max_order.max(dfs(tree, child, ends));
+        }
+        ends[idx as usize] = max_order;
+        max_order
+    }
+    let mut ends = vec![0; tree.nodes.len()];
+    for &root in &tree.content_roots {
+        dfs(tree, root, &mut ends);
+    }
+    for &root in &tree.overlay_roots {
+        dfs(tree, root, &mut ends);
+    }
+    ends
+}
+
+fn flush_expired_scrollbars(
+    pending: &mut Vec<(u32, u32)>,
+    next_order: u32,
+    tree: &CollectedTree,
+    out: &mut DisplayListBuilder<'_>,
+) {
+    let mut expired = Vec::new();
+    while pending.last().is_some_and(|&(end, _)| end < next_order) {
+        if let Some((_, idx)) = pending.pop() {
+            expired.push(idx);
+        }
+    }
+    for idx in expired.into_iter().rev() {
+        out.push_scrollbars(&tree.nodes[idx as usize].scrollbars);
+    }
+}
+
+fn emit_bucket5_with_scrollbars(
+    tree: &CollectedTree,
+    subtree_ends: &[u32],
+    zero_and_pos_auto: &[(u32, u32)],
+    non_sc_scrollbars: &[(u32, u32, u32)],
+    out: &mut DisplayListBuilder<'_>,
+) {
+    let mut bar_idx = 0usize;
+    let mut pending: Vec<(u32, u32)> = Vec::new();
+    for &(order, idx) in zero_and_pos_auto {
+        while let Some(&(bar_order, bar_end, bar_node)) = non_sc_scrollbars.get(bar_idx) {
+            if bar_order > order {
+                break;
+            }
+            flush_expired_scrollbars(&mut pending, bar_order, tree, out);
+            pending.push((bar_end, bar_node));
+            bar_idx += 1;
+        }
+        flush_expired_scrollbars(&mut pending, order, tree, out);
+        let child = &tree.nodes[idx as usize];
+        if child.creates_stacking_context {
+            emit_stacking_context(tree, subtree_ends, idx, out);
+        } else {
+            out.push_element(child, ElementPart::Full);
+            emit_in_flow_slice(tree, &child.children, false, out);
+            emit_in_flow_slice(tree, &child.children, true, out);
+        }
+    }
+    while let Some(&(bar_order, bar_end, bar_node)) = non_sc_scrollbars.get(bar_idx) {
+        flush_expired_scrollbars(&mut pending, bar_order, tree, out);
+        pending.push((bar_end, bar_node));
+        bar_idx += 1;
+    }
+    for (_, idx) in pending {
+        out.push_scrollbars(&tree.nodes[idx as usize].scrollbars);
     }
 }
 
@@ -758,20 +849,23 @@ fn emit_in_flow_slice(
             if !child.scrollbars.is_empty() {
                 // 非 SC 滚动容器同时建立 BFC，浮动后代收拢于容器滚动条之下。
                 emit_in_flow_slice(tree, &child.children, true, out);
-                out.push_scrollbars(&child.scrollbars);
             }
         } else if child.is_floated {
             out.push_element(child, ElementPart::Full);
             emit_in_flow_slice(tree, &child.children, false, out);
             emit_in_flow_slice(tree, &child.children, true, out);
-            out.push_scrollbars(&child.scrollbars);
         } else if child.scrollbars.is_empty() {
             emit_in_flow_slice(tree, &child.children, true, out);
         }
     }
 }
 
-fn emit_stacking_context(tree: &CollectedTree, sc_idx: u32, out: &mut DisplayListBuilder<'_>) {
+fn emit_stacking_context(
+    tree: &CollectedTree,
+    subtree_ends: &[u32],
+    sc_idx: u32,
+    out: &mut DisplayListBuilder<'_>,
+) {
     let node = &tree.nodes[sc_idx as usize];
     let span_idx = node
         .owns_effect
@@ -780,16 +874,20 @@ fn emit_stacking_context(tree: &CollectedTree, sc_idx: u32, out: &mut DisplayLis
     let mut neg_scs = Vec::new();
     let mut zero_and_pos_auto = Vec::new();
     let mut pos_scs = Vec::new();
+    let mut non_sc_scrollbars = Vec::new();
     collect_buckets_from_slice(
         tree,
         &node.children,
+        subtree_ends,
         &mut neg_scs,
         &mut zero_and_pos_auto,
         &mut pos_scs,
+        &mut non_sc_scrollbars,
     );
     neg_scs.sort_by_key(|&(z, order, _)| (z, order));
     zero_and_pos_auto.sort_by_key(|&(order, _)| order);
     pos_scs.sort_by_key(|&(z, order, _)| (z, order));
+    non_sc_scrollbars.sort_by_key(|&(order, _, _)| order);
 
     let split_root = !neg_scs.is_empty() && node.paint_element.is_some();
 
@@ -802,7 +900,7 @@ fn emit_stacking_context(tree: &CollectedTree, sc_idx: u32, out: &mut DisplayLis
 
     // 桶 2：负 `z-index` 子层叠上下文（按 `(z_index, 文档序)` 升序）。
     for &(_, _, child_sc) in &neg_scs {
-        emit_stacking_context(tree, child_sc, out);
+        emit_stacking_context(tree, subtree_ends, child_sc, out);
     }
 
     // 桶 3：流内非定位块级后代，随后为同层浮动后代（CSS 2.2 Appendix E 第 4–5 步）。
@@ -814,22 +912,19 @@ fn emit_stacking_context(tree: &CollectedTree, sc_idx: u32, out: &mut DisplayLis
         out.push_element(node, ElementPart::ForegroundOnly);
     }
 
-    // 桶 5：非 SC 的定位 `z-index: auto` 后代与 `z-index: auto | 0` 子层叠上下文（按文档序）。
-    for &(_, idx) in &zero_and_pos_auto {
-        let child = &tree.nodes[idx as usize];
-        if child.creates_stacking_context {
-            emit_stacking_context(tree, idx, out);
-        } else {
-            out.push_element(child, ElementPart::Full);
-            emit_in_flow_slice(tree, &child.children, false, out);
-            emit_in_flow_slice(tree, &child.children, true, out);
-            out.push_scrollbars(&child.scrollbars);
-        }
-    }
+    // 桶 5：非 SC 的定位 `z-index: auto` 后代与 `z-index: auto | 0` 子层叠上下文（按文档序），
+    // 非 SC 滚动容器的内联滚动条紧随其自身后代之后、后续同级之前发射。
+    emit_bucket5_with_scrollbars(
+        tree,
+        subtree_ends,
+        &zero_and_pos_auto,
+        &non_sc_scrollbars,
+        out,
+    );
 
     // 桶 6：正 `z-index` 子层叠上下文（按 `(z_index, 文档序)` 升序）。
     for &(_, _, child_sc) in &pos_scs {
-        emit_stacking_context(tree, child_sc, out);
+        emit_stacking_context(tree, subtree_ends, child_sc, out);
     }
 
     // 桶 7：本层叠上下文容器自身的覆盖式滚动条。
@@ -848,46 +943,47 @@ pub(super) fn assemble_display_list(
     visible: &mut Vec<u32>,
 ) -> DisplayList {
     let mut out = DisplayListBuilder::new(pt, elements.len());
+    let subtree_ends = compute_subtree_ends(tree);
 
     // 1. 页面内容层（合成视口根层叠上下文，含 `content_roots` 与窗口根滚动条）。
     let mut neg_scs = Vec::new();
     let mut zero_and_pos_auto = Vec::new();
     let mut pos_scs = Vec::new();
+    let mut non_sc_scrollbars = Vec::new();
     collect_buckets_from_slice(
         tree,
         &tree.content_roots,
+        &subtree_ends,
         &mut neg_scs,
         &mut zero_and_pos_auto,
         &mut pos_scs,
+        &mut non_sc_scrollbars,
     );
     neg_scs.sort_by_key(|&(z, order, _)| (z, order));
     zero_and_pos_auto.sort_by_key(|&(order, _)| order);
     pos_scs.sort_by_key(|&(z, order, _)| (z, order));
+    non_sc_scrollbars.sort_by_key(|&(order, _, _)| order);
 
     for &(_, _, child_sc) in &neg_scs {
-        emit_stacking_context(tree, child_sc, &mut out);
+        emit_stacking_context(tree, &subtree_ends, child_sc, &mut out);
     }
     emit_in_flow_slice(tree, &tree.content_roots, false, &mut out);
     emit_in_flow_slice(tree, &tree.content_roots, true, &mut out);
-    for &(_, idx) in &zero_and_pos_auto {
-        let child = &tree.nodes[idx as usize];
-        if child.creates_stacking_context {
-            emit_stacking_context(tree, idx, &mut out);
-        } else {
-            out.push_element(child, ElementPart::Full);
-            emit_in_flow_slice(tree, &child.children, false, &mut out);
-            emit_in_flow_slice(tree, &child.children, true, &mut out);
-            out.push_scrollbars(&child.scrollbars);
-        }
-    }
+    emit_bucket5_with_scrollbars(
+        tree,
+        &subtree_ends,
+        &zero_and_pos_auto,
+        &non_sc_scrollbars,
+        &mut out,
+    );
     for &(_, _, child_sc) in &pos_scs {
-        emit_stacking_context(tree, child_sc, &mut out);
+        emit_stacking_context(tree, &subtree_ends, child_sc, &mut out);
     }
     out.push_scrollbars(&tree.root_scrollbars);
 
     // 2. 窗口 overlay 顶层：每个提升单元都是独立的顶层层叠上下文。
     for &root_idx in &tree.overlay_roots {
-        emit_stacking_context(tree, root_idx, &mut out);
+        emit_stacking_context(tree, &subtree_ends, root_idx, &mut out);
     }
 
     let (display_list, element_order) = out.finish();

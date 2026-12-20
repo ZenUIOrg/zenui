@@ -555,13 +555,104 @@ impl Scene {
         &self.scrollbars
     }
 
-    /// 指针下的滚动条；后绘制的覆盖层优先。
+    /// 指针下的滚动条；按展示列表绘制顺序反向命中，支持容器变换、裁剪树与上层元素遮挡。
     pub fn scrollbar_at(&self, point: Point) -> Option<Scrollbar> {
-        self.scrollbars
+        let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+        if !viewport.contains(point) {
+            return None;
+        }
+        let pt = &self.property_trees;
+        for item in self.display_list.items.iter().rev() {
+            match item.payload {
+                DisplayPayload::Scrollbar(local_bar) => {
+                    if pt.effects.is_effectively_invisible(item.effect_id) {
+                        continue;
+                    }
+                    if !pt.clips.contains_point(&pt.transforms, item.clip_id, point) {
+                        continue;
+                    }
+                    let Some(local_pt) =
+                        pt.transforms
+                            .scene_to_local(item.transform_id, item.local_offset, point)
+                    else {
+                        continue;
+                    };
+                    if local_bar.hit(local_pt) {
+                        return self
+                            .scrollbars
+                            .iter()
+                            .copied()
+                            .find(|bar| {
+                                bar.container() == local_bar.container()
+                                    && bar.axis() == local_bar.axis()
+                            })
+                            .or(Some(local_bar));
+                    }
+                }
+                DisplayPayload::Element { .. } => {
+                    let Some(owner) = item.owner_id else {
+                        continue;
+                    };
+                    let Some(element) = self.node(owner) else {
+                        continue;
+                    };
+                    if element.hit_transparent {
+                        continue;
+                    }
+                    let vb = element.visual_bounds;
+                    if point.x < vb.x - 1e-3
+                        || point.x > vb.right() + 1e-3
+                        || point.y < vb.y - 1e-3
+                        || point.y > vb.bottom() + 1e-3
+                    {
+                        continue;
+                    }
+                    let Some(local_pt) = element.scene_to_local(point) else {
+                        continue;
+                    };
+                    let local_box = Rect::new(0.0, 0.0, element.rect.width, element.rect.height);
+                    if local_box.contains(local_pt)
+                        && pt
+                            .clips
+                            .contains_point(&pt.transforms, element.clip_id, point)
+                    {
+                        // 上层可命中元素（如覆盖在页面之上的模态背板或更高 z-index 兄弟）遮挡了下方滚动条。
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 查找指定容器与轴向在元素本地边框盒坐标系下的内联滚动条几何（窗口根位于视口坐标系）。
+    ///
+    /// 宿主滚动条拖动结合 [`Scene::scrollbar_local_point`] 使用，使旋转/缩放容器内的
+    /// 滚动条 thumb 拖动与视觉位置保持几何一致。
+    pub fn local_scrollbar(
+        &self,
+        container: Option<NodeId>,
+        axis: ScrollAxis,
+    ) -> Option<Scrollbar> {
+        self.display_list
+            .items
             .iter()
-            .rev()
-            .copied()
-            .find(|bar| bar.hit(point))
+            .find_map(|item| match item.payload {
+                DisplayPayload::Scrollbar(bar)
+                    if bar.container() == container && bar.axis() == axis =>
+                {
+                    Some(bar)
+                }
+                _ => None,
+            })
+    }
+
+    /// 将场景坐标点换算到指定滚动容器的本地边框盒坐标系（窗口根返回原点自身）；奇异变换返回 `None`。
+    pub fn scrollbar_local_point(&self, container: Option<NodeId>, point: Point) -> Option<Point> {
+        match container {
+            None => Some(point),
+            Some(id) => self.node(id)?.scene_to_local(point),
+        }
     }
 
     /// 指针下最深的可滚动容器到窗口根的候选链。
@@ -618,11 +709,10 @@ impl Scene {
         chain
     }
 
-    /// 把 `node` 显露到视口内所需的目标矩形。
+    /// 把 `node` 显露到视口内所需的目标矩形（ADR-0077 / ADR-0079）。
     ///
     /// caret 几何优先；没有 caret 时使用该节点非折叠 selection 装饰的并集；
-    /// 两者都没有时使用元素未裁剪的边框盒。目标矩形是场景坐标，已按当前
-    /// 偏移平移；越界与夹取由 [`Scene::scroll_offsets_to_reveal`] 负责。
+    /// 两者都没有时使用元素目标帧经变换后的可视化边框盒（无动效时等同当前视觉边界）。
     pub fn reveal_rect_for(&self, node: NodeId) -> Option<Rect> {
         let element = self.node(node)?;
         if let Some(caret) = self.caret(node) {
@@ -635,7 +725,7 @@ impl Scene {
             selection =
                 Some(selection.map_or(decoration.rect, |rect| union_rect(rect, decoration.rect)));
         }
-        Some(selection.unwrap_or_else(|| element.rect()))
+        Some(selection.unwrap_or_else(|| element.target_visual_bounds()))
     }
 
     /// 把 `node` 逐层显露到最近的可滚动祖先所需的偏移变化，由内到外。
@@ -662,7 +752,9 @@ impl Scene {
         let Some(element) = self.node(node) else {
             return Vec::new();
         };
-        let mut rect = self.reveal_rect_for(node).unwrap_or_else(|| element.rect());
+        let mut rect = self
+            .reveal_rect_for(node)
+            .unwrap_or_else(|| element.target_visual_bounds());
         let overlay = element.layer() == SceneLayer::Overlay;
         let mut changes = Vec::new();
         // 文本输入的文本是它自己的滚动内容：caret/selection 先在输入自己的
@@ -798,7 +890,8 @@ impl Scene {
             if !element.resolved_style().is_css_visible() {
                 return AnchorVisibility::Hidden;
             }
-            return if compute_anchor_visible(element.rect(), element.clip()) {
+            let clip_aabb = self.property_trees.clips.get(element.clip_id).world_aabb;
+            return if compute_anchor_visible(element.target_visual_bounds(), clip_aabb) {
                 AnchorVisibility::Visible
             } else {
                 AnchorVisibility::Clipped
@@ -967,7 +1060,7 @@ impl Scene {
     /// 这是宿主唯一的光标解析入口：按键瞬态只是输入，解析仍只读取已提交的
     /// 场景与语义。
     pub fn cursor_at(&self, point: Point, pointer_down: bool) -> Cursor {
-        if self.scrollbars().iter().any(|bar| bar.hit(point)) {
+        if self.scrollbar_at(point).is_some() {
             return Cursor::Default;
         }
         self.hit_test(point)
@@ -999,12 +1092,46 @@ impl Scene {
         &self.decorations
     }
 
-    /// 某个文本输入当前的 caret 矩形（只有聚焦时才存在）。
+    /// 某个文本输入当前的 caret 矩形（只有聚焦时才存在，已应用元素累计世界变换）。
     pub fn caret(&self, node: NodeId) -> Option<Rect> {
         self.decorations
             .iter()
             .find(|decoration| decoration.node == node && decoration.kind == DecorationKind::Caret)
             .map(|decoration| decoration.rect)
+    }
+
+    /// 聚焦文本输入当前可见的 caret 世界边界（经元素世界变换并与有效裁剪 AABB 求交；
+    /// 处于不可见效果组或完全被裁剪时返回 `None`，供 IME 候选窗定位与测试复用）。
+    pub fn caret_visual_bounds(&self, node: NodeId) -> Option<Rect> {
+        let element = self.node(node)?;
+        if self
+            .property_trees
+            .effects
+            .is_effectively_invisible(element.effect_id)
+        {
+            return None;
+        }
+        let caret = self.caret(node)?;
+        let clip_aabb = self.property_trees.clips.get(element.clip_id).world_aabb;
+        let clipped = intersect_rect(caret, clip_aabb);
+        (clipped.width > 0.0 && clipped.height > 0.0).then_some(clipped)
+    }
+
+    /// 指定字符值偏移处可见的 caret 世界边界（经元素世界变换并与有效裁剪 AABB 求交；
+    /// 处于不可见效果组或完全被裁剪时返回 `None`，供 IME 组合起点候选窗定位）。
+    pub fn caret_visual_bounds_at(&self, node: NodeId, value_index: usize) -> Option<Rect> {
+        let element = self.node(node)?;
+        if self
+            .property_trees
+            .effects
+            .is_effectively_invisible(element.effect_id)
+        {
+            return None;
+        }
+        let caret = element.caret_at_value(value_index)?;
+        let clip_aabb = self.property_trees.clips.get(element.clip_id).world_aabb;
+        let clipped = intersect_rect(caret, clip_aabb);
+        (clipped.width > 0.0 && clipped.height > 0.0).then_some(clipped)
     }
 }
 

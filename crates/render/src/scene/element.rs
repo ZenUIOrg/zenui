@@ -95,7 +95,6 @@ pub struct SceneElement {
     pub(super) paint_bounds: Rect,
     /// 属性树句柄与单源变换/裁剪派生几何（ADR-0077 / ADR-0079）。
     pub(super) clip_id: ClipId,
-    #[allow(dead_code)]
     pub(super) effect_id: EffectId,
     pub(super) world_transform: PaintMatrix,
     pub(super) inv_world_transform: Option<PaintMatrix>,

@@ -153,13 +153,16 @@ impl PointerButtons {
 
 /// 指针下的一个元素层级；路径按“最深命中 → 根”排列。
 ///
-/// `rect` 是元素在窗口逻辑坐标下的已提交边界盒；`clip` 是这一级实际生效的
-/// 祖先裁剪（窗口视口与嵌套滚动容器 padding box 的交集），`scroll_offset`
-/// 与 `scroll_x` 是这一级边框盒已经应用的垂直与水平滚动偏移。
+/// `rect` 是元素在窗口逻辑坐标下的已提交边界盒；`local_size` 与
+/// `inv_world_transform` 携带元素本地盒尺寸及场景→本地逆仿射矩阵，供拖拽与
+/// 滑块适配器在任意 2D 变换下直接在元素本地坐标系计算比例与位移；`clip` 是
+/// 这一级实际生效的裁剪，`scroll_offset` 与 `scroll_x` 是累计滚动偏移。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitLevel {
     node: NodeId,
     rect: Rect,
+    local_size: (f32, f32),
+    inv_world_transform: Option<[f32; 6]>,
     clip: Option<Rect>,
     scroll_offset: i32,
     scroll_x: i32,
@@ -171,10 +174,24 @@ impl HitLevel {
         Self {
             node,
             rect,
+            local_size: (rect.width, rect.height),
+            inv_world_transform: Some([1.0, 0.0, 0.0, 1.0, -rect.x, -rect.y]),
             clip: None,
             scroll_offset: 0,
             scroll_x: 0,
         }
+    }
+
+    /// 设置这一级元素的本地边框盒尺寸 `(width, height)`。
+    pub const fn with_local_size(mut self, width: f32, height: f32) -> Self {
+        self.local_size = (width, height);
+        self
+    }
+
+    /// 设置这一级元素从场景坐标到本地坐标的逆仿射矩阵 `[a, b, c, d, tx, ty]`；奇异矩阵为 `None`。
+    pub const fn with_inv_world_transform(mut self, inv: Option<[f32; 6]>) -> Self {
+        self.inv_world_transform = inv;
+        self
     }
 
     /// 设置这一级的裁剪矩形。
@@ -203,6 +220,26 @@ impl HitLevel {
     /// 这一级的已提交窗口逻辑矩形。
     pub const fn rect(self) -> Rect {
         self.rect
+    }
+
+    /// 这一级元素的本地边框盒尺寸 `(width, height)`（变换前）。
+    pub const fn local_size(self) -> (f32, f32) {
+        self.local_size
+    }
+
+    /// 这一级元素从场景坐标到本地坐标的逆仿射矩阵 `[a, b, c, d, tx, ty]`；奇异变换时为 `None`。
+    pub const fn inv_world_transform(self) -> Option<[f32; 6]> {
+        self.inv_world_transform
+    }
+
+    /// 将窗口逻辑坐标下的点通过本级逆变换映回元素本地坐标系；奇异变换返回 `None`。
+    pub fn scene_to_local(self, scene_point: Point) -> Option<Point> {
+        let [a, b, c, d, tx, ty] = self.inv_world_transform?;
+        let x = f64::from(scene_point.x());
+        let y = f64::from(scene_point.y());
+        let lx = f64::from(a) * x + f64::from(c) * y + f64::from(tx);
+        let ly = f64::from(b) * x + f64::from(d) * y + f64::from(ty);
+        (lx.is_finite() && ly.is_finite()).then_some(Point::new(lx as f32, ly as f32))
     }
 
     /// 这一级实际生效的裁剪矩形；没有额外裁剪时为 `None`。

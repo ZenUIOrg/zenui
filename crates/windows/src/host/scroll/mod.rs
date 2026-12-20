@@ -189,17 +189,27 @@ impl Host {
     ) -> Result<(), HostError> {
         // 上一次拖动只会在捕获丢失后留下；按下总是重新开始一次手势。
         window.scrollbar_drag = None;
-        let thumb = bar.thumb();
-        if thumb.contains(point) {
+        // 旋转/缩放容器内的滚动条按下与翻页必须在容器本地边框盒坐标系下完成。
+        let (active_bar, active_point) = window
+            .scene
+            .as_ref()
+            .and_then(|scene| {
+                let local_bar = scene.local_scrollbar(bar.container(), bar.axis())?;
+                let local_point = scene.scrollbar_local_point(bar.container(), point)?;
+                Some((local_bar, local_point))
+            })
+            .unwrap_or((bar, point));
+        let thumb = active_bar.thumb();
+        if thumb.contains(active_point) {
             // 捕获指针：拖动离开轨道后松开仍回到本窗口。
             // 安全：捕获转移会同步向旧捕获窗口送出 WM_CAPTURECHANGED；
             // 在禁止重入的窗口里调用 SetCapture。
             self.without_routing(Some(window.hwnd()), |_| unsafe {
                 SetCapture(window.hwnd());
             });
-            let grab = match bar.axis() {
-                ScrollAxis::Vertical => point.y - thumb.y,
-                ScrollAxis::Horizontal => point.x - thumb.x,
+            let grab = match active_bar.axis() {
+                ScrollAxis::Vertical => active_point.y - thumb.y,
+                ScrollAxis::Horizontal => active_point.x - thumb.x,
             };
             window.scrollbar_drag = Some(ScrollbarDrag {
                 target: bar.container(),
@@ -225,9 +235,9 @@ impl Host {
         let axis_offset = axis_offset(current, axis);
         // RTL 水平轴的 thumb 随偏移向左移动：指针在 thumb 左侧才是正向。
         let forward = match axis {
-            ScrollAxis::Vertical => point.y >= thumb.y,
-            ScrollAxis::Horizontal if rtl => point.x < thumb.x,
-            ScrollAxis::Horizontal => point.x >= thumb.x,
+            ScrollAxis::Vertical => active_point.y >= thumb.y,
+            ScrollAxis::Horizontal if rtl => active_point.x < thumb.x,
+            ScrollAxis::Horizontal => active_point.x >= thumb.x,
         };
         let target_axis = if forward {
             axis_offset.saturating_add(page)
@@ -250,15 +260,21 @@ impl Host {
             return Ok(());
         };
         let resolved = window.scene.as_ref().and_then(|scene| {
-            let bar = scene
-                .scrollbars()
-                .iter()
-                .copied()
-                .find(|bar| bar.container() == drag.target && bar.axis() == drag.axis)?;
+            let (bar, local_point) =
+                if let Some(local_bar) = scene.local_scrollbar(drag.target, drag.axis) {
+                    let local_pt = scene.scrollbar_local_point(drag.target, point)?;
+                    (local_bar, local_pt)
+                } else {
+                    let fallback =
+                        scene.scrollbars().iter().copied().find(|bar| {
+                            bar.container() == drag.target && bar.axis() == drag.axis
+                        })?;
+                    (fallback, point)
+                };
             let container = *scene.scroll_container(drag.target)?;
-            Some((bar, container, scene.direction().is_rtl()))
+            Some((bar, local_point, container, scene.direction().is_rtl()))
         });
-        let Some((bar, container, rtl)) = resolved else {
+        let Some((bar, local_point, container, rtl)) = resolved else {
             self.end_scrollbar_drag(window);
             return Ok(());
         };
@@ -268,8 +284,8 @@ impl Host {
             return Ok(());
         }
         let pointer = match drag.axis {
-            ScrollAxis::Vertical => point.y,
-            ScrollAxis::Horizontal => point.x,
+            ScrollAxis::Vertical => local_point.y,
+            ScrollAxis::Horizontal => local_point.x,
         };
         let Some(value) =
             scrollbar_drag_offset(bar.track(), bar.thumb(), drag.grab, pointer, max, drag.axis)

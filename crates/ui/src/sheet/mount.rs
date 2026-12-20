@@ -37,7 +37,7 @@ const PANEL_TOP: &str = "flex flex-col gap-3 bg-surface text-default border bord
                          p-4 overflow-y-auto shrink-0 absolute top-0 left-0 right-0";
 const PANEL_BOTTOM: &str = "flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                             p-4 overflow-y-auto shrink-0 absolute bottom-0 left-0 right-0";
-const PANEL_INLINE: &str = "flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
+const PANEL_INLINE: &str = "relative flex flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                             p-4 overflow-y-auto shrink-0 h-full";
 const TITLE_CLASSES: &str = "text-lg font-semibold text-default";
 const DESCRIPTION_CLASSES: &str = "text-sm text-muted";

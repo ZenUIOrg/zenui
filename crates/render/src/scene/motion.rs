@@ -833,10 +833,18 @@ impl Motion {
                 },
             );
             let subtree = extract_overlay_subtree(scene, *root, &self.slide_offsets);
-            let slide = subtree
-                .slides
-                .values()
-                .any(|offset| offset.x != 0.0 || offset.y != 0.0);
+            let window_frame = subtree.items.iter().any(|item| {
+                matches!(
+                    &item.payload,
+                    DisplayPayload::Element { element, .. }
+                        if item.owner_id == Some(*root) && element.window_frame_overlay
+                )
+            });
+            let slide = window_frame
+                || subtree
+                    .slides
+                    .values()
+                    .any(|offset| offset.x != 0.0 || offset.y != 0.0);
             let ancestors = layout.logical_ancestors(*root);
             self.retention.insert(
                 *root,

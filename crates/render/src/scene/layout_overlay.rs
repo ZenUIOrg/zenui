@@ -78,7 +78,11 @@ impl Emitter<'_> {
             };
             let local_origin = placement.transform_origin();
             let scene_origin = Point::new(rect.x + local_origin.x, rect.y + local_origin.y);
-            let enter = self.motion.enter(unit.id, scene_origin, spec.slide);
+            let enter = self.motion.enter(
+                unit.id,
+                scene_origin,
+                spec.slide || spec.frame == OverlayFrame::Window,
+            );
             let (enter_tid, enter_opacity) = match enter {
                 Some(enter) => {
                     let tid = if enter.matrix.is_identity() {
@@ -201,10 +205,12 @@ impl Emitter<'_> {
             return scene
                 .node(anchor)
                 .map(|element| {
+                    let target_rect = element.target_visual_bounds();
+                    let clip_aabb = scene.property_trees().clips.get(element.clip_id).world_aabb;
                     Some(AnchorGeometry {
-                        rect: element.rect(),
+                        rect: target_rect,
                         visible: element.resolved_style().is_css_visible()
-                            && anchor_visible(element.rect(), element.clip()),
+                            && anchor_visible(target_rect, clip_aabb),
                     })
                 })
                 .ok_or(SceneError::MissingAnchor {
