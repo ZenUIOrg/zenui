@@ -215,33 +215,22 @@ fn sample_linear_easing(stops: &[LinearEasingStop], progress: f64) -> f64 {
         return first.value.to_f64();
     }
     if progress < first.progress.to_f64() {
-        let b = stops
-            .iter()
-            .skip(1)
-            .find(|s| s.progress.to_f64() > first.progress.to_f64());
-        return match b {
-            Some(b) => {
-                let slope = (b.value.to_f64() - first.value.to_f64())
-                    / (b.progress.to_f64() - first.progress.to_f64());
-                first.value.to_f64() + slope * (progress - first.progress.to_f64())
-            }
-            None => first.value.to_f64(),
-        };
+        let second = stops[1];
+        let dx = second.progress.to_f64() - first.progress.to_f64();
+        if dx <= 1e-12 {
+            return first.value.to_f64();
+        }
+        let slope = (second.value.to_f64() - first.value.to_f64()) / dx;
+        return first.value.to_f64() + slope * (progress - first.progress.to_f64());
     }
     if progress > last.progress.to_f64() {
-        let a = stops
-            .iter()
-            .rev()
-            .skip(1)
-            .find(|s| s.progress.to_f64() < last.progress.to_f64());
-        return match a {
-            Some(a) => {
-                let slope = (last.value.to_f64() - a.value.to_f64())
-                    / (last.progress.to_f64() - a.progress.to_f64());
-                last.value.to_f64() + slope * (progress - last.progress.to_f64())
-            }
-            None => last.value.to_f64(),
-        };
+        let prev = stops[stops.len() - 2];
+        let dx = last.progress.to_f64() - prev.progress.to_f64();
+        if dx <= 1e-12 {
+            return last.value.to_f64();
+        }
+        let slope = (last.value.to_f64() - prev.value.to_f64()) / dx;
+        return last.value.to_f64() + slope * (progress - last.progress.to_f64());
     }
     // 选择 `progress` 之前最后一个不大于它的停点及其后续点，保证平台跳变处取右侧值。
     let mut a_idx = 0usize;
@@ -289,9 +278,9 @@ pub enum TransitionTarget {
 }
 
 impl TransitionTarget {
-    /// 判断本目标是否匹配指定的标准物理属性（支持简写展开，例如 `background` 覆盖 `background-color`）。
+    /// 判断本目标在指定书写方向下是否匹配目标标准物理属性（支持简写展开与方向感知逻辑属性映射）。
     #[must_use]
-    pub fn matches_standard(&self, prop: StandardProperty) -> bool {
+    pub fn matches_standard_in(&self, prop: StandardProperty, dir: CascadeDirection) -> bool {
         match self {
             Self::All => true,
             Self::None | Self::Custom(_) | Self::Unknown(_) => false,
@@ -299,7 +288,7 @@ impl TransitionTarget {
                 if *target == prop {
                     return true;
                 }
-                let expanded = shorthand_targets(*target, CascadeDirection::Ltr);
+                let expanded = shorthand_targets(*target, dir);
                 if !expanded.is_empty() {
                     if expanded.contains(&prop) {
                         return true;
@@ -307,19 +296,20 @@ impl TransitionTarget {
                     // 部分简写（如 `border` -> `border-width` -> `border-top-width`）做二级展开。
                     if expanded
                         .iter()
-                        .any(|&sub| shorthand_targets(sub, CascadeDirection::Ltr).contains(&prop))
+                        .any(|&sub| shorthand_targets(sub, dir).contains(&prop))
                     {
                         return true;
                     }
                 }
-                let expanded_rtl = shorthand_targets(*target, CascadeDirection::Rtl);
-                if expanded_rtl.contains(&prop) {
-                    return true;
-                }
-                // 逻辑属性按物理轴别名覆盖对应物理长手。
-                logical_matches_physical(*target, prop)
+                logical_matches_physical(*target, prop, dir)
             }
         }
+    }
+
+    /// 默认按 `Ltr` 方向判断本目标是否匹配指定的标准物理属性。
+    #[must_use]
+    pub fn matches_standard(&self, prop: StandardProperty) -> bool {
+        self.matches_standard_in(prop, CascadeDirection::Ltr)
     }
 
     /// 判断本目标是否匹配指定的已注册自定义属性。
@@ -333,8 +323,15 @@ impl TransitionTarget {
     }
 }
 
-fn logical_matches_physical(logical: StandardProperty, physical: StandardProperty) -> bool {
+fn logical_matches_physical(
+    logical: StandardProperty,
+    physical: StandardProperty,
+    dir: CascadeDirection,
+) -> bool {
     use StandardProperty as P;
+    let is_rtl = dir == CascadeDirection::Rtl;
+    let inline_start = |l, r| if is_rtl { r } else { l };
+    let inline_end = |l, r| if is_rtl { l } else { r };
     match logical {
         P::InlineSize => physical == P::Width,
         P::BlockSize => physical == P::Height,
@@ -342,36 +339,48 @@ fn logical_matches_physical(logical: StandardProperty, physical: StandardPropert
         P::MaxInlineSize => physical == P::MaxWidth,
         P::MinBlockSize => physical == P::MinHeight,
         P::MaxBlockSize => physical == P::MaxHeight,
-        P::MarginInlineStart | P::MarginInlineEnd => {
-            matches!(physical, P::MarginLeft | P::MarginRight)
-        }
+        P::MarginInlineStart => physical == inline_start(P::MarginLeft, P::MarginRight),
+        P::MarginInlineEnd => physical == inline_end(P::MarginLeft, P::MarginRight),
         P::MarginBlockStart => physical == P::MarginTop,
         P::MarginBlockEnd => physical == P::MarginBottom,
-        P::PaddingInlineStart | P::PaddingInlineEnd => {
-            matches!(physical, P::PaddingLeft | P::PaddingRight)
-        }
+        P::PaddingInlineStart => physical == inline_start(P::PaddingLeft, P::PaddingRight),
+        P::PaddingInlineEnd => physical == inline_end(P::PaddingLeft, P::PaddingRight),
         P::PaddingBlockStart => physical == P::PaddingTop,
         P::PaddingBlockEnd => physical == P::PaddingBottom,
-        P::InsetInlineStart | P::InsetInlineEnd => matches!(physical, P::Left | P::Right),
+        P::InsetInlineStart => physical == inline_start(P::Left, P::Right),
+        P::InsetInlineEnd => physical == inline_end(P::Left, P::Right),
         P::InsetBlockStart => physical == P::Top,
         P::InsetBlockEnd => physical == P::Bottom,
-        P::BorderInlineStartWidth | P::BorderInlineEndWidth => {
-            matches!(physical, P::BorderLeftWidth | P::BorderRightWidth)
+        P::BorderInlineStartWidth => {
+            physical == inline_start(P::BorderLeftWidth, P::BorderRightWidth)
         }
+        P::BorderInlineEndWidth => physical == inline_end(P::BorderLeftWidth, P::BorderRightWidth),
         P::BorderBlockStartWidth => physical == P::BorderTopWidth,
         P::BorderBlockEndWidth => physical == P::BorderBottomWidth,
-        P::BorderInlineStartColor | P::BorderInlineEndColor => {
-            matches!(physical, P::BorderLeftColor | P::BorderRightColor)
+        P::BorderInlineStartColor => {
+            physical == inline_start(P::BorderLeftColor, P::BorderRightColor)
         }
+        P::BorderInlineEndColor => physical == inline_end(P::BorderLeftColor, P::BorderRightColor),
         P::BorderBlockStartColor => physical == P::BorderTopColor,
         P::BorderBlockEndColor => physical == P::BorderBottomColor,
-        P::BorderStartStartRadius | P::BorderStartEndRadius => {
-            matches!(physical, P::BorderTopLeftRadius | P::BorderTopRightRadius)
+        P::BorderInlineStartStyle => {
+            physical == inline_start(P::BorderLeftStyle, P::BorderRightStyle)
         }
-        P::BorderEndStartRadius | P::BorderEndEndRadius => matches!(
-            physical,
-            P::BorderBottomLeftRadius | P::BorderBottomRightRadius
-        ),
+        P::BorderInlineEndStyle => physical == inline_end(P::BorderLeftStyle, P::BorderRightStyle),
+        P::BorderBlockStartStyle => physical == P::BorderTopStyle,
+        P::BorderBlockEndStyle => physical == P::BorderBottomStyle,
+        P::BorderStartStartRadius => {
+            physical == inline_start(P::BorderTopLeftRadius, P::BorderTopRightRadius)
+        }
+        P::BorderStartEndRadius => {
+            physical == inline_end(P::BorderTopLeftRadius, P::BorderTopRightRadius)
+        }
+        P::BorderEndStartRadius => {
+            physical == inline_start(P::BorderBottomLeftRadius, P::BorderBottomRightRadius)
+        }
+        P::BorderEndEndRadius => {
+            physical == inline_end(P::BorderBottomLeftRadius, P::BorderBottomRightRadius)
+        }
         _ => false,
     }
 }
@@ -607,18 +616,59 @@ impl MotionStyle {
         out
     }
 
-    /// 针对单个标准物理属性查找最后一条匹配的过渡配置（遵循 CSS Transitions 1 后写覆盖规则）。
+    /// 针对单个标准物理属性在指定书写方向下查找最后一条匹配的过渡配置（遵循 CSS Transitions 1 后写覆盖规则）。
     #[must_use]
-    pub fn transition_for_standard(
+    pub fn transition_for_standard_in(
         &self,
         prop: StandardProperty,
+        dir: CascadeDirection,
     ) -> Option<ResolvedTransitionLayer> {
         let layers = self.resolved_transitions();
         layers
             .into_iter()
             .rev()
-            .find(|layer| layer.target.matches_standard(prop))
+            .find(|layer| layer.target.matches_standard_in(prop, dir))
             .filter(|layer| layer.duration_ms > 0 || layer.delay_ms != 0)
+    }
+
+    /// 针对单个标准物理属性（默认 LTR）查找最后一条匹配的过渡配置。
+    #[must_use]
+    pub fn transition_for_standard(
+        &self,
+        prop: StandardProperty,
+    ) -> Option<ResolvedTransitionLayer> {
+        self.transition_for_standard_in(prop, CascadeDirection::Ltr)
+    }
+
+    /// 判断 `transition-property` 列表（忽略时长/延迟变化）在指定书写方向下是否仍匹配给定标准属性。
+    ///
+    /// 用于 CSS Transitions 1 规则：仅修改 `transition-duration` / `transition-delay` 不得取消正在运行中的同目标过渡，
+    /// 只有 `transition-property` 不再包含该属性（如切到 `none` 或排除该属性）时才取消运行轨道。
+    #[must_use]
+    pub fn matches_transition_property_standard(
+        &self,
+        prop: StandardProperty,
+        dir: CascadeDirection,
+    ) -> bool {
+        let default_props = [TransitionTarget::All];
+        let props = self
+            .transition_properties
+            .as_deref()
+            .unwrap_or(&default_props);
+        props
+            .iter()
+            .any(|target| target.matches_standard_in(prop, dir))
+    }
+
+    /// 判断 `transition-property` 列表（忽略时长/延迟变化）是否仍匹配给定已注册自定义属性。
+    #[must_use]
+    pub fn matches_transition_property_custom(&self, id: CustomPropId) -> bool {
+        let default_props = [TransitionTarget::All];
+        let props = self
+            .transition_properties
+            .as_deref()
+            .unwrap_or(&default_props);
+        props.iter().any(|target| target.matches_custom(id))
     }
 
     /// 针对单个已注册自定义属性查找最后一条匹配的过渡配置。
@@ -898,5 +948,107 @@ mod tests {
             CssValue::Number(v) => assert!((v - 1.0).abs() < 1e-6, "got {v}"),
             other => panic!("expected Number(1.0), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn linear_duplicate_endpoints_rtl_logical_targets_and_bare_double_dash() {
+        // 1. CSS Easing 2：首/尾停点共享相同 progress 时，越界外推直接返回首/尾值。
+        let dup_start = EasingFunction::Linear(Arc::from([
+            LinearEasingStop {
+                value: MotionFloat::from_f64(0.2),
+                progress: MotionFloat::from_f64(0.0),
+            },
+            LinearEasingStop {
+                value: MotionFloat::from_f64(0.8),
+                progress: MotionFloat::from_f64(0.0),
+            },
+            LinearEasingStop {
+                value: MotionFloat::from_f64(1.0),
+                progress: MotionFloat::from_f64(1.0),
+            },
+        ]));
+        assert!((dup_start.sample(-0.5, false) - 0.2).abs() < 1e-6);
+
+        let dup_end = EasingFunction::Linear(Arc::from([
+            LinearEasingStop {
+                value: MotionFloat::from_f64(0.0),
+                progress: MotionFloat::from_f64(0.0),
+            },
+            LinearEasingStop {
+                value: MotionFloat::from_f64(0.2),
+                progress: MotionFloat::from_f64(1.0),
+            },
+            LinearEasingStop {
+                value: MotionFloat::from_f64(0.9),
+                progress: MotionFloat::from_f64(1.0),
+            },
+        ]));
+        assert!((dup_end.sample(1.5, false) - 0.9).abs() < 1e-6);
+
+        // 2. 书写方向感知逻辑属性匹配（含 logical border-style）。
+        let margin_start = TransitionTarget::Standard(StandardProperty::MarginInlineStart);
+        assert!(
+            margin_start.matches_standard_in(StandardProperty::MarginLeft, CascadeDirection::Ltr)
+        );
+        assert!(
+            !margin_start.matches_standard_in(StandardProperty::MarginRight, CascadeDirection::Ltr)
+        );
+        assert!(
+            margin_start.matches_standard_in(StandardProperty::MarginRight, CascadeDirection::Rtl)
+        );
+        assert!(
+            !margin_start.matches_standard_in(StandardProperty::MarginLeft, CascadeDirection::Rtl)
+        );
+
+        let bis_style = TransitionTarget::Standard(StandardProperty::BorderInlineStartStyle);
+        assert!(
+            bis_style.matches_standard_in(StandardProperty::BorderLeftStyle, CascadeDirection::Ltr)
+        );
+        assert!(
+            !bis_style
+                .matches_standard_in(StandardProperty::BorderRightStyle, CascadeDirection::Ltr)
+        );
+        assert!(
+            bis_style
+                .matches_standard_in(StandardProperty::BorderRightStyle, CascadeDirection::Rtl)
+        );
+
+        // 3. `transition-property: --, opacity` 不得令整条列表解析失败，且保持 `opacity` 的槽位对齐。
+        let env = Environment::new();
+        let sheet = CompiledSheet::parse_css(
+            ".t { transition-property: --, opacity; transition-duration: 100ms, 300ms; }",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("parse --");
+        let resolved = Resolve::resolve_layers(
+            &StyleLayers {
+                components: &[&sheet],
+                ..StyleLayers::EMPTY
+            },
+            &Facts::standalone(NodeFacts::new("view").with_class("t")),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .expect("resolve");
+        let motion = resolved
+            .effects
+            .as_deref()
+            .and_then(|e| e.motion.as_deref())
+            .expect("motion");
+        let op_layer = motion
+            .transition_for_standard_in(StandardProperty::Opacity, CascadeDirection::Ltr)
+            .expect("opacity transition preserved");
+        assert_eq!(op_layer.duration_ms, 300);
+        assert!(motion.matches_transition_property_standard(
+            StandardProperty::Opacity,
+            CascadeDirection::Ltr
+        ));
+        assert!(
+            !motion.matches_transition_property_standard(
+                StandardProperty::Width,
+                CascadeDirection::Ltr
+            )
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! S06 单属性差分、拷贝与连续插值分派表（nimate 内部子模块）。
+//! S06 单属性差分、拷贝与连续插值分派表（animate 内部子模块）。
 
 use super::*;
 
@@ -1162,8 +1162,8 @@ pub(super) fn try_interpolate_continuous(
             true
         }
         P::Order => {
-            let v =
-                f64::from(from.layout.order) + f64::from(to.layout.order - from.layout.order) * t;
+            let v = f64::from(from.layout.order)
+                + (f64::from(to.layout.order) - f64::from(from.layout.order)) * t;
             dst.layout.order = v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
             true
         }

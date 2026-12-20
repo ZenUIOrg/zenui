@@ -476,3 +476,107 @@ fn builtin_tailwind_animate_utilities_attach_official_keyframes_on_demand() {
     assert_eq!(bounce.stops[0].offsets_bp, vec![0, 1_000_000]);
     assert_eq!(bounce.stops[1].offsets_bp, vec![500_000]);
 }
+
+#[test]
+fn explicit_keyframes_in_same_sheet_beat_builtin_and_check_rejects_unsupported_keyframe_decls() {
+    use crate::lower_at_rules::{FlattenedCssRule, LowerSink};
+    use crate::{OwnedLoweredKeyframeStop, OwnedLoweredKeyframes};
+    use zenui_style::cascade::{
+        LoweredSheetBuilder, LoweredSheetChecker, PropertyId, StandardProperty,
+    };
+
+    let custom_spin = OwnedLoweredKeyframes {
+        name: "spin".to_owned(),
+        stops: vec![
+            OwnedLoweredKeyframeStop {
+                offsets_bp: vec![0],
+                decls: vec![("opacity".to_owned(), "0.2".to_owned())],
+            },
+            OwnedLoweredKeyframeStop {
+                offsets_bp: vec![1_000_000],
+                decls: vec![("opacity".to_owned(), "0.8".to_owned())],
+            },
+        ],
+    };
+    let spin_rule = FlattenedCssRule {
+        selector: ".animate-spin".to_owned(),
+        selector_pattern: "&".to_owned(),
+        at_rules: Vec::new(),
+        decls: vec![(
+            "animation".to_owned(),
+            "var(--animate-spin)".to_owned(),
+            false,
+        )],
+    };
+
+    // 1. 同一份下沉样式表中先出现显式 `@keyframes spin` 且后续使用 `var(--animate-spin)` 时，
+    //    `emit_builtin_keyframes` 不得覆盖或重复追加内置 `spin`。
+    let mut build_sink = LowerSink::Build {
+        builder: Box::new(LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)),
+        conflict_rules: Vec::new(),
+        next_rule_order: 0,
+        recorded: None,
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    build_sink
+        .push_keyframes(custom_spin)
+        .expect("push explicit spin");
+    build_sink
+        .push_rule(0, "animate-spin", false, spin_rule)
+        .expect("push animate-spin rule");
+    build_sink
+        .emit_builtin_keyframes()
+        .expect("emit remaining builtins");
+    let sheet = match build_sink {
+        LowerSink::Build { builder, .. } => builder.finish().expect("finish"),
+        LowerSink::Check { .. } => unreachable!(),
+    };
+    let spins: Vec<_> = sheet
+        .keyframes()
+        .iter()
+        .filter(|k| k.name == "spin")
+        .collect();
+    assert_eq!(
+        spins.len(),
+        1,
+        "builtin `spin` must not duplicate or overwrite explicit `@keyframes spin`"
+    );
+    assert!(
+        spins[0].stops[0]
+            .decls
+            .iter()
+            .any(|d| d.property == PropertyId::Standard(StandardProperty::Opacity)),
+        "preserved `@keyframes spin` must be the explicit opacity definition"
+    );
+
+    // 2. `LowerSink::Check` 与 `LowerSink::Build` 在 `CURRENT` 下对 `@keyframes` 内未支持属性对称拒绝。
+    let bad_kf = OwnedLoweredKeyframes {
+        name: "bad-kf".to_owned(),
+        stops: vec![OwnedLoweredKeyframeStop {
+            offsets_bp: vec![0],
+            decls: vec![("backdrop-filter".to_owned(), "blur(4px)".to_owned())],
+        }],
+    };
+    let mut check_sink = LowerSink::Check {
+        checker: LoweredSheetChecker::new(CapabilityMatrix::CURRENT),
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    assert!(
+        check_sink.push_keyframes(bad_kf.clone()).is_err(),
+        "LowerSink::Check must reject unsupported `backdrop-filter` inside @keyframes under CURRENT"
+    );
+    let mut bad_build = LowerSink::Build {
+        builder: Box::new(LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)),
+        conflict_rules: Vec::new(),
+        next_rule_order: 0,
+        recorded: None,
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    assert!(
+        bad_build.push_keyframes(bad_kf).is_err(),
+        "LowerSink::Build must reject unsupported `backdrop-filter` inside @keyframes under CURRENT"
+    );
+}

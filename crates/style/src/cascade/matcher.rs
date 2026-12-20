@@ -655,7 +655,8 @@ fn match_simple_in_tree(
                     && type_index_from_end(tree, node_id).is_some_and(|idx| ab.matches(idx))
             }
             PseudoClass::Root => {
-                t_node.parent.is_none() || node.states.contains(PseudoStateFlags::ROOT)
+                (!tree.is_detached_subtree() && t_node.parent.is_none())
+                    || node.states.contains(PseudoStateFlags::ROOT)
             }
             PseudoClass::Scope => {
                 if !ctx.take_step() {
@@ -664,7 +665,7 @@ fn match_simple_in_tree(
                 record_ancestors(tree, node_id, ctx);
                 node.states.contains(PseudoStateFlags::SCOPE)
                     || (!ancestor_chain_has_scope(tree, node_id)
-                        && (t_node.parent.is_none()
+                        && ((!tree.is_detached_subtree() && t_node.parent.is_none())
                             || node.states.contains(PseudoStateFlags::ROOT)))
             }
             PseudoClass::Lang(ranges) => {

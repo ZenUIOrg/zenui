@@ -575,8 +575,8 @@ pub fn evaluate_keyframe_timeline(
                 }
             }
         };
-        let (dp, _) = apply_direction(layer.direction, iter_idx, raw_p);
-        (dp, false, false, true)
+        let (dp, reversed) = apply_direction(layer.direction, iter_idx, raw_p);
+        (dp, reversed, false, true)
     } else {
         let active_time = (elapsed_ms - delay).max(0.0);
         let iter_float = if duration > 0.0 {
@@ -593,18 +593,34 @@ pub fn evaluate_keyframe_timeline(
     let sample_prop = |prop: AnimatableProp,
                        has_stop: &dyn Fn(&CompiledKeyframeStop) -> bool,
                        dst: &mut ComputedStyle| {
+        // 按 Web Animations 1 / CSS Animations 1 选取包含 `directed_p` 的有效非零跨度区间 `[s0, s1]`，
+        // 保证停点边界处（如 `0%`/`50%`/`100%`）仍完整执行 `step-start`、`steps(..., jump-start/both)`
+        // 与非 `[0, 1]` 端点 `linear(...)` 缓动采样。
         let mut prev_idx: Option<usize> = None;
         let mut next_idx: Option<usize> = None;
-        for (idx, stop) in timeline.stops.iter().enumerate() {
-            if !has_stop(stop) {
-                continue;
+        if directed_p >= 1.0 - 1e-12 {
+            for (idx, stop) in timeline.stops.iter().enumerate() {
+                if !has_stop(stop) {
+                    continue;
+                }
+                let off = stop.offset();
+                if off < 1.0 - 1e-12 {
+                    prev_idx = Some(idx);
+                } else {
+                    next_idx = Some(idx);
+                }
             }
-            let off = stop.offset();
-            if off <= directed_p + 1e-12 {
-                prev_idx = Some(idx);
-            }
-            if off >= directed_p - 1e-12 && next_idx.is_none() {
-                next_idx = Some(idx);
+        } else {
+            for (idx, stop) in timeline.stops.iter().enumerate() {
+                if !has_stop(stop) {
+                    continue;
+                }
+                let off = stop.offset();
+                if off <= directed_p + 1e-12 {
+                    prev_idx = Some(idx);
+                } else if next_idx.is_none() {
+                    next_idx = Some(idx);
+                }
             }
         }
         let (s0_off, s0_style, s0_easing) = match prev_idx {
@@ -626,7 +642,7 @@ pub fn evaluate_keyframe_timeline(
             None => (1.0, base_style),
         };
         let span = s1_off - s0_off;
-        if span.abs() <= 1e-12 {
+        if span <= 1e-12 {
             copy_property_value(s1_style, prop, dst);
         } else {
             let local_p = ((directed_p - s0_off) / span).clamp(0.0, 1.0);

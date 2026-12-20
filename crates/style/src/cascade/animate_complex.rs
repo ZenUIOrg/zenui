@@ -340,10 +340,11 @@ pub(crate) fn interpolate_transform_ops_cont(
     if a.is_empty() && b.is_empty() {
         return Some(None);
     }
-    // 1. 同构前缀或一侧为空列表时直接逐项插值（无损保留 `%` 平移与多圈大角度旋转）。
+    // 1. 同构前缀或一侧为空列表时按 CSS Transforms 1 短表恒等补齐逐项插值
+    //    （无损保留 `%` 平移、多圈大角度旋转与不同长度的共享前缀变换列表）。
     let min_len = a.len().min(b.len());
     let all_match = (0..min_len).all(|i| transform_op_same_kind(a[i], b[i]));
-    if all_match && (a.len() == b.len() || a.is_empty() || b.is_empty()) {
+    if all_match {
         let len = a.len().max(b.len());
         let mut out = Vec::with_capacity(len);
         let mut ok = true;

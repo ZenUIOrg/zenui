@@ -308,6 +308,10 @@ pub(crate) fn eval_transition_targets(value: &CssValue) -> Option<Vec<Transition
     for item in items {
         let name = extract_ident(item)?;
         if name.starts_with("--") {
+            if name == "--" {
+                out.push(TransitionTarget::Unknown(Arc::from("--")));
+                continue;
+            }
             let id = CustomPropId::try_intern(&name).ok()?;
             out.push(TransitionTarget::Custom(id));
             continue;

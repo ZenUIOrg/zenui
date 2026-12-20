@@ -1316,16 +1316,22 @@ impl LoweredSheetChecker {
     }
 
     /// 校验单条前端提升的 `@property` 自定义属性注册。
-    ///
-    /// # Errors
-    ///
-    /// 达到容量上限、能力矩阵拒绝或属性名/初始值超限时返回 [`SheetParseError`]。
     pub fn check_lowered_property(
         &mut self,
         name: &str,
         descriptors: &[(String, String)],
     ) -> Result<&mut Self, SheetParseError> {
         self.inner.check_lowered_property(name, descriptors)?;
+        Ok(self)
+    }
+
+    /// 校验单条前端提升的 `@keyframes` 关键帧定义（同源于 `LoweredSheetBuilder::push_lowered_keyframes`）。
+    pub fn check_lowered_keyframes(
+        &mut self,
+        name: &str,
+        stops: &[LoweredKeyframeStop<'_>],
+    ) -> Result<&mut Self, SheetParseError> {
+        self.inner.check_lowered_keyframes(name, stops)?;
         Ok(self)
     }
 }
@@ -1374,11 +1380,7 @@ impl LoweredSheetBuilder {
             .push_lowered_rule(rule_order, selector, at_rules, decls, label)
     }
 
-    /// 暂存并校验单条前端提升的 `@property` 自定义属性注册。
-    ///
-    /// # Errors
-    ///
-    /// 达到容量上限、能力矩阵拒绝或属性名/初始值超限时返回 [`SheetParseError`]，且不改动 `self`。
+    /// 暂存并校验单条前端提升的 `@property` 自定义属性注册（失败时回滚不改动 `self`）。
     pub fn push_lowered_property(
         &mut self,
         name: &str,
@@ -1388,11 +1390,7 @@ impl LoweredSheetBuilder {
         Ok(self)
     }
 
-    /// 暂存并校验单条前端提升的 `@keyframes` 关键帧定义（如 Tailwind 内置 `spin`/`ping`/`pulse`/`bounce`）。
-    ///
-    /// # Errors
-    ///
-    /// 达到容量上限或声明非法时返回 [`SheetParseError`]，且不改动 `self`。
+    /// 暂存并校验单条前端提升的 `@keyframes` 关键帧定义（失败时回滚不改动 `self`）。
     pub fn push_lowered_keyframes(
         &mut self,
         name: &str,
@@ -1402,11 +1400,7 @@ impl LoweredSheetBuilder {
         Ok(self)
     }
 
-    /// 原子提交整批已暂存的声明与 `@property` 注册并产出 [`CompiledSheet`]。
-    ///
-    /// # Errors
-    ///
-    /// 全局属性表或复杂值驻留池容量不足时返回 [`SheetParseError`]，且不写入任何条目。
+    /// 原子提交整批已暂存的声明、`@property` 与 `@keyframes` 并产出 [`CompiledSheet`]。
     pub fn finish(self) -> Result<CompiledSheet, SheetParseError> {
         self.inner.finish()
     }

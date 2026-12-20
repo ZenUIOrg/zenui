@@ -663,7 +663,7 @@ fn interpolate_z_index(a: ZIndexVal, b: ZIndexVal, t: f64) -> Option<ZIndexVal> 
     match (a, b) {
         (ZIndexVal::Auto, ZIndexVal::Auto) => Some(ZIndexVal::Auto),
         (ZIndexVal::Integer(ia), ZIndexVal::Integer(ib)) => {
-            let v = f64::from(ia) + f64::from(ib - ia) * t;
+            let v = f64::from(ia) + (f64::from(ib) - f64::from(ia)) * t;
             Some(ZIndexVal::Integer(
                 v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
             ))
@@ -740,6 +740,14 @@ pub fn interpolate_property_into(
     allow_discrete: bool,
     dst: &mut ComputedStyle,
 ) -> bool {
+    if t == 0.0 || t == 1.0 {
+        if can_interpolate_continuously(from, to, prop) || allow_discrete {
+            copy_property_value(if t == 0.0 { from } else { to }, prop, dst);
+            return true;
+        }
+        copy_property_value(to, prop, dst);
+        return false;
+    }
     if try_interpolate_continuous(from, to, prop, t, dst) {
         return true;
     }
@@ -865,7 +873,9 @@ pub fn apply_inherited_animation_deltas(
         }
     }
     if color_changed {
-        resync_animated_current_color(dst, env, child_written_explicit);
+        // 子节点自身显式声明的 `border-color: currentColor` 等恰恰需要随继承动画色重算；
+        // 若子节点独立动画了某属性，由调用方在后续本节点过渡/关键帧阶段覆写。
+        resync_animated_current_color(dst, env, WrittenProperties::EMPTY);
     }
     flags
 }

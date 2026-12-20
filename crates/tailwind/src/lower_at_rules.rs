@@ -246,10 +246,23 @@ pub(crate) enum LowerSink {
         next_rule_order: u32,
         recorded: Option<Box<RecordedLowered>>,
         builtin_keyframes_mask: u8,
+        explicit_keyframes_mask: u8,
     },
     Check {
         checker: LoweredSheetChecker,
+        builtin_keyframes_mask: u8,
+        explicit_keyframes_mask: u8,
     },
+}
+
+fn builtin_keyframe_bit_for_name(name: &str) -> u8 {
+    match name {
+        "spin" => BUILTIN_KF_SPIN,
+        "ping" => BUILTIN_KF_PING,
+        "pulse" => BUILTIN_KF_PULSE,
+        "bounce" => BUILTIN_KF_BOUNCE,
+        _ => 0,
+    }
 }
 
 const BUILTIN_KF_SPIN: u8 = 1 << 0;
@@ -355,6 +368,7 @@ impl LowerSink {
             next_rule_order: 0,
             recorded: None,
             builtin_keyframes_mask: 0,
+            explicit_keyframes_mask: 0,
         }
     }
 
@@ -365,12 +379,15 @@ impl LowerSink {
             next_rule_order: 0,
             recorded: Some(Box::new(RecordedLowered::default())),
             builtin_keyframes_mask: 0,
+            explicit_keyframes_mask: 0,
         }
     }
 
     pub(crate) fn check(matrix: CapabilityMatrix) -> Self {
         Self::Check {
             checker: LoweredSheetChecker::new(matrix),
+            builtin_keyframes_mask: 0,
+            explicit_keyframes_mask: 0,
         }
     }
 
@@ -391,7 +408,7 @@ impl LowerSink {
                     });
                 }
             }
-            Self::Check { checker } => {
+            Self::Check { checker, .. } => {
                 checker.check_lowered_property(name, descriptors)?;
             }
         }
@@ -402,21 +419,35 @@ impl LowerSink {
         &mut self,
         kf: OwnedLoweredKeyframes,
     ) -> Result<(), SheetParseError> {
-        if let Self::Build {
-            builder, recorded, ..
-        } = self
-        {
-            let stops: Vec<LoweredKeyframeStop<'_>> = kf
-                .stops
-                .iter()
-                .map(|s| LoweredKeyframeStop {
-                    offsets_bp: &s.offsets_bp,
-                    decls: &s.decls,
-                })
-                .collect();
-            builder.push_lowered_keyframes(&kf.name, &stops)?;
-            if let Some(rec) = recorded {
-                rec.keyframes.push(kf);
+        let stops: Vec<LoweredKeyframeStop<'_>> = kf
+            .stops
+            .iter()
+            .map(|s| LoweredKeyframeStop {
+                offsets_bp: &s.offsets_bp,
+                decls: &s.decls,
+            })
+            .collect();
+        let bit = builtin_keyframe_bit_for_name(&kf.name);
+        match self {
+            Self::Build {
+                builder,
+                recorded,
+                explicit_keyframes_mask,
+                ..
+            } => {
+                builder.push_lowered_keyframes(&kf.name, &stops)?;
+                *explicit_keyframes_mask |= bit;
+                if let Some(rec) = recorded {
+                    rec.keyframes.push(kf);
+                }
+            }
+            Self::Check {
+                checker,
+                explicit_keyframes_mask,
+                ..
+            } => {
+                checker.check_lowered_keyframes(&kf.name, &stops)?;
+                *explicit_keyframes_mask |= bit;
             }
         }
         Ok(())
@@ -433,7 +464,7 @@ impl LowerSink {
             Self::Build { builder, .. } => {
                 let _ = builder.push_lowered_rule(0, "*", at_rules, &[], None)?;
             }
-            Self::Check { checker } => {
+            Self::Check { checker, .. } => {
                 checker.check_lowered_rule("*", at_rules, &[])?;
             }
         }
@@ -469,6 +500,7 @@ impl LowerSink {
                 next_rule_order,
                 recorded,
                 builtin_keyframes_mask,
+                ..
             } => {
                 let order = *next_rule_order;
                 let surviving = builder.push_lowered_rule(
@@ -508,23 +540,31 @@ impl LowerSink {
                 });
                 Ok(())
             }
-            Self::Check { checker } => {
-                checker.check_lowered_rule(&rule.selector, &rule.at_rules, &rule.decls)
+            Self::Check {
+                checker,
+                builtin_keyframes_mask,
+                ..
+            } => {
+                checker.check_lowered_rule(&rule.selector, &rule.at_rules, &rule.decls)?;
+                *builtin_keyframes_mask |= scan_builtin_animate_var_mask(&rule.decls);
+                Ok(())
             }
         }
     }
 
     pub(crate) fn emit_builtin_keyframes(&mut self) -> Result<(), SheetParseError> {
-        let Self::Build {
-            builder,
-            recorded,
-            builtin_keyframes_mask,
-            ..
-        } = self
-        else {
-            return Ok(());
+        let mask = match self {
+            Self::Build {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            }
+            | Self::Check {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            } => *builtin_keyframes_mask & !*explicit_keyframes_mask,
         };
-        let mask = *builtin_keyframes_mask;
         if mask == 0 {
             return Ok(());
         }
@@ -546,9 +586,18 @@ impl LowerSink {
                         decls: &s.decls,
                     })
                     .collect();
-                builder.push_lowered_keyframes(&kf.name, &stops)?;
-                if let Some(rec) = recorded {
-                    rec.keyframes.push(kf);
+                match self {
+                    Self::Build {
+                        builder, recorded, ..
+                    } => {
+                        builder.push_lowered_keyframes(&kf.name, &stops)?;
+                        if let Some(rec) = recorded {
+                            rec.keyframes.push(kf);
+                        }
+                    }
+                    Self::Check { checker, .. } => {
+                        checker.check_lowered_keyframes(&kf.name, &stops)?;
+                    }
                 }
             }
         }

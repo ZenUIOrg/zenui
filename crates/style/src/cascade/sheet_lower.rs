@@ -29,6 +29,8 @@ use super::super::decl_validate::is_valid_full_cascade_decl;
 use super::super::deps::{PreparedRuleRelationPlan, StagedRelationCompounds};
 use super::super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::super::value::{Decl, DeclInternError, PreparedDecl};
+#[path = "sheet_keyframes.rs"]
+mod sheet_keyframes;
 use super::{
     BuilderLayerSeen, CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledPropertyRule,
     CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef, KeyframesDef,
@@ -1162,67 +1164,15 @@ impl LoweredStaged {
         name: &str,
         stops: &[super::LoweredKeyframeStop<'_>],
     ) -> Result<(), SheetParseError> {
-        if self.staged_keyframes.len() >= MAX_PARSED_RULES_PER_SHEET {
-            return Err(SheetParseError::Parse(format!(
-                "stylesheet exceeds maximum `@keyframes` count ({MAX_PARSED_RULES_PER_SHEET})"
-            )));
+        if let Some(staged) = sheet_keyframes::validate_and_stage_lowered_keyframes(
+            self.config,
+            self.staged_keyframes.len(),
+            name,
+            stops,
+            Some(&mut self.all_prepared_decls),
+        )? {
+            self.staged_keyframes.push(staged);
         }
-        let saved_decls = self.all_prepared_decls.len();
-        let mut staged_stops = Vec::with_capacity(stops.len());
-        let mut total_decls = 0usize;
-        let is_full = self.config.matrix.profile() == CapabilityProfile::FullCascade;
-        let prep_res: Result<(), SheetParseError> = (|| {
-            for stop in stops {
-                let offsets_bp = stop.offsets_bp;
-                let decls = stop.decls;
-                let decl_start = self.all_prepared_decls.len();
-                for (prop, val) in decls {
-                    let parsed = if is_full {
-                        match zenui_css::parser::parse_single_lowered_declaration(prop, val, false)
-                            .map_err(|e| SheetParseError::Parse(e.to_string()))?
-                        {
-                            Some(d) => d,
-                            None => continue,
-                        }
-                    } else {
-                        zenui_css::parser::parse_single_lowered_declaration_strict(prop, val, false)
-                            .map_err(|e| SheetParseError::Parse(e.to_string()))?
-                    };
-                    let _ = prepare_decl_parts_checked_into(
-                        self.config.ignore_unknown_standard_props,
-                        self.config.check_global_capacity,
-                        &parsed.property,
-                        &parsed.value,
-                        &parsed.raw_value,
-                        false,
-                        &mut self.all_prepared_decls,
-                    )?;
-                }
-                let decl_len = self.all_prepared_decls.len() - decl_start;
-                total_decls = total_decls.saturating_add(decl_len);
-                if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
-                    return Err(SheetParseError::Parse(format!(
-                        "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
-                    )));
-                }
-                staged_stops.push(StagedKeyframeStop {
-                    offsets_bp: offsets_bp.to_vec(),
-                    decl_start,
-                    decl_len,
-                });
-            }
-            Ok(())
-        })();
-        if let Err(err) = prep_res {
-            self.all_prepared_decls.truncate(saved_decls);
-            return Err(err);
-        }
-        self.staged_keyframes.push(StagedKeyframesRule {
-            name: name.to_owned(),
-            stops: staged_stops,
-            conditions: Arc::from([]),
-            layer: None,
-        });
         Ok(())
     }
 
@@ -1402,6 +1352,7 @@ pub(super) struct LoweredDryRun {
     layers: LoweredLayerTracker,
     staged_relations: StagedRelationCompounds,
     rule_count: usize,
+    keyframe_count: usize,
     unlayered_props: HashSet<String>,
 }
 
@@ -1412,6 +1363,7 @@ impl LoweredDryRun {
             layers: LoweredLayerTracker::default(),
             staged_relations: StagedRelationCompounds::default(),
             rule_count: 0,
+            keyframe_count: 0,
             unlayered_props: HashSet::new(),
         }
     }
@@ -1432,6 +1384,22 @@ impl LoweredDryRun {
         descriptors: &[(String, String)],
     ) -> Result<(), SheetParseError> {
         run_lowered_property(self, name, descriptors)
+    }
+
+    pub(super) fn check_lowered_keyframes(
+        &mut self,
+        name: &str,
+        stops: &[super::LoweredKeyframeStop<'_>],
+    ) -> Result<(), SheetParseError> {
+        let _ = sheet_keyframes::validate_and_stage_lowered_keyframes(
+            self.config,
+            self.keyframe_count,
+            name,
+            stops,
+            None,
+        )?;
+        self.keyframe_count = self.keyframe_count.saturating_add(1);
+        Ok(())
     }
 }
 

@@ -1137,3 +1137,82 @@ fn sheet_builder_push_lowered_rule_advances_next_auto_order_for_subsequent_style
         );
     }
 }
+
+#[test]
+fn lowered_keyframes_builder_and_checker_share_single_capability_gate() {
+    use super::{LoweredKeyframeStop, LoweredSheetBuilder, LoweredSheetChecker};
+
+    let unsupported_cases: [(&str, &str); 3] = [
+        ("backdrop-filter", "blur(4px)"),
+        ("perspective", "400px"),
+        ("scroll-snap-type", "x mandatory"),
+    ];
+    for (prop, val) in unsupported_cases {
+        let decls = [(prop.to_owned(), val.to_owned())];
+        let stops = [LoweredKeyframeStop {
+            offsets_bp: &[0],
+            decls: &decls,
+        }];
+        let mut builder = LoweredSheetBuilder::new(CapabilityMatrix::CURRENT);
+        assert!(
+            builder.push_lowered_keyframes("bad-kf", &stops).is_err(),
+            "LoweredSheetBuilder(CURRENT) must reject `{prop}: {val}` inside @keyframes"
+        );
+        let mut checker = LoweredSheetChecker::new(CapabilityMatrix::CURRENT);
+        assert!(
+            checker.check_lowered_keyframes("bad-kf", &stops).is_err(),
+            "LoweredSheetChecker(CURRENT) must reject `{prop}: {val}` inside @keyframes"
+        );
+    }
+
+    // 越界 offset 与空名称同样必须同时被 Builder 与 Checker 拒绝。
+    let bad_decls = [("opacity".to_owned(), "1".to_owned())];
+    let bad_offset = [LoweredKeyframeStop {
+        offsets_bp: &[1_000_001],
+        decls: &bad_decls,
+    }];
+    assert!(
+        LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)
+            .push_lowered_keyframes("bad-off", &bad_offset)
+            .is_err()
+    );
+    assert!(
+        LoweredSheetChecker::new(CapabilityMatrix::CURRENT)
+            .check_lowered_keyframes("bad-off", &bad_offset)
+            .is_err()
+    );
+    let ok_d0 = [("opacity".to_owned(), "0".to_owned())];
+    let ok_d1 = [("opacity".to_owned(), "1".to_owned())];
+    let ok_stops = [
+        LoweredKeyframeStop {
+            offsets_bp: &[0],
+            decls: &ok_d0,
+        },
+        LoweredKeyframeStop {
+            offsets_bp: &[1_000_000],
+            decls: &ok_d1,
+        },
+    ];
+    assert!(
+        LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)
+            .push_lowered_keyframes("", &ok_stops)
+            .is_err()
+    );
+    assert!(
+        LoweredSheetChecker::new(CapabilityMatrix::CURRENT)
+            .check_lowered_keyframes("", &ok_stops)
+            .is_err()
+    );
+
+    // 合法 S06 `@keyframes` 在 Builder 与 Checker 两侧对称通过。
+    let mut ok_builder = LoweredSheetBuilder::new(CapabilityMatrix::CURRENT);
+    ok_builder
+        .push_lowered_keyframes("ok-fade", &ok_stops)
+        .expect("builder accepts valid S06 @keyframes");
+    let sheet = ok_builder.finish().expect("finish");
+    assert_eq!(sheet.keyframes().len(), 1);
+    let mut ok_checker = LoweredSheetChecker::new(CapabilityMatrix::CURRENT);
+    ok_checker
+        .check_lowered_keyframes("ok-fade", &ok_stops)
+        .expect("checker accepts valid S06 @keyframes");
+}

@@ -13,12 +13,12 @@ use super::super::clip_path_ir::{ClipBasicShape, ClipGeometryBox, ClipPathVal};
 use super::super::computed::{
     AlignVal, BoxShadowLayer, ComputedStyle, CustomPropValue, CustomProps, DisplayVal, Effects,
     FilterOp, GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, Inherited,
-    RegisteredProps, Transform2dOp, VisibilityVal,
+    RegisteredProps, Transform2dOp, VisibilityVal, ZIndexVal,
 };
 use super::super::facts::{Environment, Facts, NodeFacts};
 use super::super::motion_ir::{
     AnimationDirectionVal, AnimationFillModeVal, AnimationIterationCountVal, AnimationPlayStateVal,
-    EasingFunction, MotionFloat, ResolvedAnimationLayer, StepPosition,
+    EasingFunction, LinearEasingStop, MotionFloat, ResolvedAnimationLayer, StepPosition,
 };
 use super::super::property::{CustomPropId, StandardProperty};
 use super::super::sheet::{CompiledSheet, StyleLayers};
@@ -514,4 +514,199 @@ fn keyframes_var_substitution_per_stop_easing_direction_and_fill_modes() {
     let _ = evaluate_keyframe_timeline(&tl2, &resolved, &simple_layer, 250.0, &env, &mut out2);
     // 0% 隐式取自 base (0.8)，50% 为 0.5，25% 处应为 0.65。
     assert!((out2.paint.opacity.to_f64() - 0.65).abs() < 1e-4);
+}
+
+#[test]
+fn extreme_integer_spans_step_stop_boundaries_unequal_transforms_and_inherited_current_color() {
+    let env = Environment::new();
+
+    // 1. `z-index` 与 `order` 极端跨度（`i32::MIN..=i32::MAX`）不得有符号减法溢出。
+    let mut from_int = ComputedStyle::default();
+    from_int.layout.z_index = ZIndexVal::Integer(i32::MIN);
+    from_int.layout.order = i32::MIN;
+    let mut to_int = ComputedStyle::default();
+    to_int.layout.z_index = ZIndexVal::Integer(i32::MAX);
+    to_int.layout.order = i32::MAX;
+    let mid_int = Animate::interpolate_styles(&from_int, &to_int, 0.5, false, &env);
+    assert!(
+        matches!(mid_int.layout.z_index, ZIndexVal::Integer(z) if z.abs() <= 1),
+        "z-index midpoint must not overflow, got {:?}",
+        mid_int.layout.z_index
+    );
+    assert!(
+        mid_int.layout.order.abs() <= 1,
+        "order midpoint must not overflow, got {}",
+        mid_int.layout.order
+    );
+
+    // 2. `@keyframes` 精确停点（0%/50%/100%）须按 `s0_easing.sample(local_p, before_flag)` 求值：
+    //    覆盖 `step-start`、`steps(4, jump-start)`、`linear(0.3 0%, 0.7 100%)` 与 `reverse + forwards` 的 `before_flag`。
+    let kf_sheet = CompiledSheet::parse_css(
+        "@keyframes step-kf { from { opacity: 0; } to { opacity: 1; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse step-kf");
+    let base = ComputedStyle::default();
+    let tl = CompiledKeyframeTimeline::compile(&kf_sheet.keyframes()[0], &base, &env);
+
+    let step_start_layer = ResolvedAnimationLayer {
+        name: Arc::from("step-kf"),
+        duration_ms: 1000,
+        easing: EasingFunction::Steps {
+            count: 1,
+            position: StepPosition::JumpStart,
+        },
+        delay_ms: 0,
+        iteration_count: AnimationIterationCountVal::Finite(MotionFloat::from_f64(1.0)),
+        direction: AnimationDirectionVal::Normal,
+        fill_mode: AnimationFillModeVal::Both,
+        play_state: AnimationPlayStateVal::Running,
+    };
+    let mut out = base.clone();
+    let _ = evaluate_keyframe_timeline(&tl, &base, &step_start_layer, 0.0, &env, &mut out);
+    assert!(
+        (out.paint.opacity.to_f64() - 1.0).abs() < 1e-4,
+        "step-start at active t=0 must jump to 1.0, got {}",
+        out.paint.opacity.to_f64()
+    );
+
+    let lin_layer = ResolvedAnimationLayer {
+        easing: EasingFunction::Linear(Arc::from([
+            LinearEasingStop {
+                value: MotionFloat::from_f64(0.3),
+                progress: MotionFloat::from_f64(0.0),
+            },
+            LinearEasingStop {
+                value: MotionFloat::from_f64(0.7),
+                progress: MotionFloat::from_f64(1.0),
+            },
+        ])),
+        ..step_start_layer.clone()
+    };
+    let mut out0 = base.clone();
+    let _ = evaluate_keyframe_timeline(&tl, &base, &lin_layer, 0.0, &env, &mut out0);
+    assert!((out0.paint.opacity.to_f64() - 0.3).abs() < 1e-4);
+    let mut out1 = base.clone();
+    let _ = evaluate_keyframe_timeline(&tl, &base, &lin_layer, 1000.0, &env, &mut out1);
+    assert!((out1.paint.opacity.to_f64() - 0.7).abs() < 1e-4);
+
+    // `direction: reverse; fill-mode: forwards` 结束后 `before_flag == true`，`steps(4, jump-end)` 在 0% 侧保持 0。
+    let rev_layer = ResolvedAnimationLayer {
+        easing: EasingFunction::Steps {
+            count: 4,
+            position: StepPosition::JumpStart,
+        },
+        direction: AnimationDirectionVal::Reverse,
+        fill_mode: AnimationFillModeVal::Forwards,
+        ..step_start_layer
+    };
+    let mut out_rev = base.clone();
+    let _ = evaluate_keyframe_timeline(&tl, &base, &rev_layer, 1500.0, &env, &mut out_rev);
+    assert!(
+        out_rev.paint.opacity.to_f64() < 1e-4,
+        "reverse forwards after-phase before_flag=true must yield 0.0 on jump-start, got {}",
+        out_rev.paint.opacity.to_f64()
+    );
+
+    // 3. 不等长共享前缀变换列表：`translateX(0%) -> translateX(50%) rotate(90deg)` 须补齐单位算子连续插值。
+    let tr_sheet = CompiledSheet::parse_css(
+        ".a { transform: translateX(0%); } .b { transform: translateX(50%) rotate(90deg); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse tr");
+    let tr_layers = StyleLayers {
+        components: &[&tr_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let tr_a = Resolve::resolve_layers(
+        &tr_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("a")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("a");
+    let tr_b = Resolve::resolve_layers(
+        &tr_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("b")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("b");
+    let tr_mid = Animate::interpolate_styles(&tr_a, &tr_b, 0.5, false, &env);
+    let ops = tr_mid
+        .effects
+        .as_deref()
+        .and_then(|e| e.transform_ops.as_deref())
+        .expect("interpolated transform ops");
+    assert_eq!(ops.len(), 2, "padded prefix transform list must keep 2 ops");
+    assert!(matches!(
+        ops[0],
+        Transform2dOp::Translate(LengthPercentage::Percent(p), _) if (p.to_f64_percent() - 25.0).abs() < 1e-3
+    ));
+    assert!(matches!(
+        ops[1],
+        Transform2dOp::Rotate(deg) if (deg.to_f64_deg() - 45.0).abs() < 1e-3
+    ));
+
+    // 4. 显式 `color: inherit` / `unset` 与 `border-color: currentColor` 须随父动画重算。
+    let inherit_sheet = CompiledSheet::parse_css(
+        ".p1 { color: rgb(255, 0, 0); } \
+         .p2 { color: rgb(0, 0, 255); } \
+         .c { color: inherit; border-top: 2px solid currentColor; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse inherit");
+    let inherit_layers = StyleLayers {
+        components: &[&inherit_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let p_target = Resolve::resolve_layers(
+        &inherit_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("p2")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("p2");
+    let p_anim = Resolve::resolve_layers(
+        &inherit_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("p1")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("p1");
+    let child_out = Resolve::resolve_layers_with_written(
+        &inherit_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("c")),
+        &Inherited::from_parent(&p_target),
+        Some(&p_target),
+        &env,
+    )
+    .expect("child");
+    assert!(
+        child_out
+            .inherited_forwarded
+            .contains(StandardProperty::Color),
+        "`color: inherit` must be recorded in inherited_forwarded"
+    );
+    let effective_written = child_out
+        .written_explicit
+        .without(child_out.inherited_forwarded);
+    let mut child_anim = child_out.style.clone();
+    let _ = apply_inherited_animation_deltas(
+        &p_target,
+        &p_anim,
+        effective_written,
+        &mut child_anim,
+        &env,
+    );
+    assert_eq!(child_anim.text.color, ColorRgba([255, 0, 0, 255]));
+    assert_eq!(
+        child_anim.paint.border_color.top,
+        ColorRgba([255, 0, 0, 255]),
+        "explicit `border-top: 2px solid currentColor` must resync with parent's animated color"
+    );
 }

@@ -256,6 +256,7 @@ pub(super) fn eval_physical_slot(
     let winner_label = winner.label.clone();
     let mut iacvt = false;
     let mut read_parent_non_inherited = false;
+    let mut copied_from_parent = false;
 
     let applied_wide_kw = match &resolved_css_val {
         Some(CssValue::Wide(kw @ (CssWideKeyword::Inherit | CssWideKeyword::Unset))) => Some(*kw),
@@ -284,6 +285,7 @@ pub(super) fn eval_physical_slot(
             if !prop.is_inherited() {
                 read_parent_non_inherited = true;
             }
+            copied_from_parent = true;
             copy_property_from_parent(
                 prop,
                 style,
@@ -304,6 +306,7 @@ pub(super) fn eval_physical_slot(
         }
         Some(CssValue::Wide(CssWideKeyword::Unset)) => {
             if prop.is_inherited() {
+                copied_from_parent = true;
                 copy_property_from_parent(
                     prop,
                     style,
@@ -351,6 +354,7 @@ pub(super) fn eval_physical_slot(
                         CssValue::Color(CssColor::CurrentColor(_))
                     ) || matches!(val, CssValue::Ident(ref s) if s.eq_ignore_ascii_case("currentcolor"));
                     if is_direct_current_color {
+                        copied_from_parent = true;
                         current_color_props.insert(prop);
                     } else {
                         current_color_props.remove(&prop);
@@ -416,6 +420,7 @@ pub(super) fn eval_physical_slot(
     if iacvt {
         // CSS Custom Properties Level 1: IACVT 等价于 `unset`（不落回低优先级规则）。
         if prop.is_inherited() {
+            copied_from_parent = true;
             copy_property_from_parent(
                 prop,
                 style,
@@ -483,5 +488,6 @@ pub(super) fn eval_physical_slot(
         reverted_legacy,
         cands[idx].from_isolated_legacy_inline,
         read_parent_non_inherited,
-    ))
+    )
+    .with_copied_from_parent(copied_from_parent))
 }
