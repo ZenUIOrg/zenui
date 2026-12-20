@@ -864,6 +864,17 @@ pub fn apply_inherited_animation_deltas(
             continue;
         }
         let ap = AnimatableProp::Standard(prop);
+        // 若父节点该属性仅因父 `color` 动画而重算了相同的 `currentColor` 模板，不覆盖子节点的 RGBA；
+        // 若子节点未覆写 `color`，下方的 `resync_animated_current_color` 会按子节点色重算；
+        // 若子节点显式覆写了 `color`，其自身 `currentColor` 模板继续绑定子节点前景色。
+        if prop != StandardProperty::Color
+            && parent_target.has_current_color_expr(prop)
+            && parent_animated.has_current_color_expr(prop)
+            && parent_target.current_color_template_owned(prop)
+                == parent_animated.current_color_template_owned(prop)
+        {
+            continue;
+        }
         if property_differs(parent_target, parent_animated, ap) {
             copy_property_value(parent_animated, ap, dst);
             flags = flags.union(anim_category(ap));

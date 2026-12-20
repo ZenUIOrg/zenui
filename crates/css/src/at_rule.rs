@@ -466,6 +466,72 @@ pub(crate) fn parse_keyframes_block(
     })
 }
 
+/// 按 CSS Animations 1 校验并解析 `@keyframes` 前导令牌中的单一关键帧名称（支持普通标识符或引号字符串，拒绝保留未引号关键字）。
+///
+/// # Errors
+///
+/// 前导不是单个合法标识符/字符串，或未引号使用了 `none`/`initial`/`inherit`/`unset`/`revert`/`revert-layer`/`default` 时返回 [`ParseError`]。
+pub fn parse_keyframe_name_tokens(
+    tokens: &[SpannedToken],
+    offset: usize,
+) -> Result<String, ParseError> {
+    match crate::parser::trim_ws(tokens) {
+        [
+            SpannedToken {
+                token: CssToken::Ident(n),
+                span,
+            },
+        ] if !n.is_empty() => {
+            if matches!(
+                n.to_ascii_lowercase().as_str(),
+                "none" | "default" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+            ) {
+                return Err(ParseError::new(
+                    format!(
+                        "reserved keyword `{n}` cannot be used as an unquoted `@keyframes` name"
+                    ),
+                    span.offset,
+                ));
+            }
+            Ok(n.clone())
+        }
+        [
+            SpannedToken {
+                token: CssToken::String(n),
+                ..
+            },
+        ] if !n.is_empty() => Ok(n.clone()),
+        _ => Err(ParseError::new(
+            "`@keyframes` requires a single identifier or string name",
+            offset,
+        )),
+    }
+}
+
+/// 在独立词法边界内解析原始 `@keyframes` 名称字符串（防前端 AST 文本拼接逃逸）。
+///
+/// # Errors
+///
+/// 词法失败或名称不符合 CSS Animations 1 规则时返回 [`ParseError`]。
+pub fn parse_keyframe_name(raw: &str) -> Result<String, ParseError> {
+    let tokens = tokenize(raw)?;
+    parse_keyframe_name_tokens(&tokens, 0)
+}
+
+/// 在独立词法边界内解析关键帧停点选择器（`from`/`to`/`0%..=100%` 逗号列表）为万分之一百分点偏移（`0..=1_000_000`）。
+///
+/// # Errors
+///
+/// 词法失败、停点越界或包含非停点令牌时返回 [`ParseError`]。
+pub fn parse_keyframe_selector_offsets_bp(raw: &str) -> Result<Vec<u32>, ParseError> {
+    let tokens = tokenize(raw)?;
+    let offsets = parse_keyframe_offsets(&tokens, 0)?;
+    Ok(offsets
+        .into_iter()
+        .map(|p| (p * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32)
+        .collect())
+}
+
 fn parse_keyframe_offsets(tokens: &[SpannedToken], offset: usize) -> Result<Vec<f64>, ParseError> {
     let mut offsets = Vec::new();
     for segment in tokens.split(|t| matches!(t.token, CssToken::Comma)) {

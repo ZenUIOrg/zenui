@@ -298,6 +298,40 @@ pub fn property_differs(a: &ComputedStyle, b: &ComputedStyle, prop: AnimatablePr
     }
 }
 
+/// 判断标准属性是否可能携带符号化 `currentColor` 绑定。
+const fn is_current_color_bearing(p: StandardProperty) -> bool {
+    use StandardProperty as P;
+    matches!(
+        p,
+        P::BackgroundColor
+            | P::BorderTopColor
+            | P::BorderRightColor
+            | P::BorderBottomColor
+            | P::BorderLeftColor
+            | P::OutlineColor
+            | P::TextDecorationColor
+            | P::AccentColor
+            | P::CaretColor
+            | P::Fill
+            | P::Stroke
+            | P::BoxShadow
+            | P::TextShadow
+            | P::Filter
+    )
+}
+
+/// 将 `src` 在指定属性上的符号化 `currentColor` 标记同步到 `dst`。
+fn sync_current_color_marker(src: &ComputedStyle, p: StandardProperty, dst: &mut ComputedStyle) {
+    if !is_current_color_bearing(p) {
+        return;
+    }
+    if let Some(tmpl) = src.current_color_template_owned(p) {
+        dst.set_current_color_expr(p, tmpl);
+    } else {
+        dst.clear_current_color_expr(p);
+    }
+}
+
 /// 将 `src` 在指定属性上的计算值原样复制到 `dst`（零额外重级联）。
 pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut ComputedStyle) {
     use StandardProperty as P;
@@ -512,6 +546,7 @@ pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut 
         P::OverflowWrap => dst.text.overflow_wrap = src.text.overflow_wrap,
         _ => {}
     }
+    sync_current_color_marker(src, p, dst);
 }
 
 /// 尝试连续插值单个属性并写入 `dst`；返回 `true` 表示支持连续插值且已写入，
@@ -545,7 +580,7 @@ pub(super) fn try_interpolate_continuous(
             return true;
         }
     };
-    match p {
+    let ok = match p {
         P::Opacity => {
             let v = interpolate_fixed_factor(from.paint.opacity, to.paint.opacity, t);
             dst.paint.opacity = FixedFactor::from_f64(v.to_f64().clamp(0.0, 1.0));
@@ -1218,5 +1253,9 @@ pub(super) fn try_interpolate_continuous(
             }
         }
         _ => false,
+    };
+    if ok && is_current_color_bearing(p) {
+        dst.clear_current_color_expr(p);
     }
+    ok
 }

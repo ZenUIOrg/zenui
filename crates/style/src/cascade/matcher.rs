@@ -1148,7 +1148,7 @@ fn child_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)>
         return Some((logical.index_1based, logical.total));
     }
     if tn.parent.is_none() {
-        return Some((1, 1));
+        return (!tree.is_detached_subtree()).then_some((1, 1));
     }
     tree.tree_index().author_child_position(node_id)
 }
@@ -1167,7 +1167,7 @@ fn filtered_child_position(
         return None;
     }
     let Some(parent) = tree.parent(node_id) else {
-        return Some((1, 1));
+        return (!tree.is_detached_subtree()).then_some((1, 1));
     };
     let mut idx = 0usize;
     let mut total = 0usize;
@@ -1203,16 +1203,24 @@ fn filtered_child_position(
 
 /// 返回节点自起端起的 1-based 同标签顺位；存在逻辑位置覆盖时绝不回退物理挂载窗口序号。
 fn type_index_from_start(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
-    if let Some(pos) = tree.tree_node(node_id).and_then(|tn| tn.logical_position) {
+    let tn = tree.tree_node(node_id)?;
+    if let Some(pos) = tn.logical_position {
         return pos.of_type_from_start;
+    }
+    if tn.parent.is_none() && tree.is_detached_subtree() {
+        return None;
     }
     tree.tree_index().type_position(node_id).map(|(idx, _)| idx)
 }
 
 /// 返回节点自末端起的 1-based 同标签倒序位；存在逻辑位置覆盖时绝不回退物理挂载窗口序号。
 fn type_index_from_end(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
-    if let Some(pos) = tree.tree_node(node_id).and_then(|tn| tn.logical_position) {
+    let tn = tree.tree_node(node_id)?;
+    if let Some(pos) = tn.logical_position {
         return pos.of_type_from_end;
+    }
+    if tn.parent.is_none() && tree.is_detached_subtree() {
+        return None;
     }
     tree.tree_index()
         .type_position(node_id)

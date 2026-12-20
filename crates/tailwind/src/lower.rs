@@ -315,6 +315,7 @@ impl DesignSystem {
                 None,
                 0,
                 emission.variants.is_empty(),
+                false,
             )?;
             let snap = collected.thresholds.get(&emission.raw);
             let base_selector = format!(".{}", css_escape_ident(&emission.raw));
@@ -434,6 +435,7 @@ fn process_emission_into_sink(
         ctx.prune_inactive_supports,
         0,
         input.variants.is_empty(),
+        ctx.enforce_current.is_some(),
     )?;
     let base_selector = format!(".{}", css_escape_ident(input.raw));
     let outcome = lower_candidate_top_down(
@@ -557,6 +559,7 @@ pub(crate) fn check_compiled_candidate_lowered(
         };
         process_emission_into_sink(&mut sink, input, ctx)?;
     }
+    sink.emit_builtin_keyframes()?;
     Ok(())
 }
 
@@ -579,6 +582,7 @@ pub(crate) fn check_ordered_emissions(
         enforce_current,
         prune_inactive_supports: None,
     };
+    let mut builtin_raw: Option<String> = None;
     for (emission_idx, emission) in ordered.iter().enumerate() {
         let input = LowerEmitInput {
             emission_idx,
@@ -590,7 +594,15 @@ pub(crate) fn check_ordered_emissions(
         };
         process_emission_into_sink(&mut sink, input, ctx)
             .map_err(|err| (emission.raw.clone(), err))?;
+        if builtin_raw.is_none() && sink.has_pending_builtin_keyframes() {
+            builtin_raw = Some(emission.raw.clone());
+        }
     }
+    let fallback_raw = builtin_raw
+        .or_else(|| ordered.last().map(|e| e.raw.clone()))
+        .unwrap_or_default();
+    sink.emit_builtin_keyframes()
+        .map_err(|err| (fallback_raw, err.into()))?;
     Ok(())
 }
 

@@ -6,7 +6,8 @@
 use std::borrow::Cow;
 
 use zenui_css::at_rule::{
-    parse_container_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
+    parse_container_query_list, parse_keyframe_name, parse_keyframe_selector_offsets_bp,
+    parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize, trim_css_ascii_ws};
 use zenui_css::parser::{MAX_BLOCK_DEPTH, is_hard_resource_limit_error};
@@ -33,15 +34,18 @@ pub(crate) fn collect_hoisted_at_root(
     depth: usize,
 ) -> Result<(), SheetParseError> {
     let mut ignored_kf = Vec::new();
-    collect_hoisted_at_root_with_keyframes(node, out, &mut ignored_kf, depth)
+    collect_hoisted_at_root_with_keyframes(node, out, &mut ignored_kf, depth, false)
 }
 
 /// 收集 `AstNode::AtRoot` 内的 `@property` 与 `@keyframes` 定义至暂存列表。
+///
+/// `strict == true`（`CURRENT`）时非法 `@keyframes` 立即报错；`false`（`FULL_CASCADE`）按容错规则忽略非法停点或单条 `!important` 声明。
 pub(crate) fn collect_hoisted_at_root_with_keyframes(
     node: &AstNode,
     out_props: &mut Vec<HoistedProperty>,
     out_keyframes: &mut Vec<OwnedLoweredKeyframes>,
     depth: usize,
+    strict: bool,
 ) -> Result<(), SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
@@ -73,13 +77,21 @@ pub(crate) fn collect_hoisted_at_root_with_keyframes(
             params,
             nodes,
         } if name.eq_ignore_ascii_case("@keyframes") => {
-            if let Some(kf) = parse_at_keyframes_ast_node(params, nodes) {
+            if let Some(kf) = lower_at_keyframes_ast_node(params, nodes, strict)
+                .map_err(SheetParseError::Capability)?
+            {
                 out_keyframes.push(kf);
             }
         }
         AstNode::AtRoot { nodes } => {
             for child in nodes {
-                collect_hoisted_at_root_with_keyframes(child, out_props, out_keyframes, depth + 1)?;
+                collect_hoisted_at_root_with_keyframes(
+                    child,
+                    out_props,
+                    out_keyframes,
+                    depth + 1,
+                    strict,
+                )?;
             }
         }
         _ => {}
@@ -87,16 +99,37 @@ pub(crate) fn collect_hoisted_at_root_with_keyframes(
     Ok(())
 }
 
-fn serialize_at_keyframes_ast(params: &str, nodes: &[AstNode]) -> Result<String, CapabilityError> {
-    let params_trimmed = trim_css_ascii_ws(params);
-    let target = format!("@keyframes {params_trimmed}");
-    let mut body = String::new();
+/// 以词法隔离方式直接把 Tailwind `@keyframes` AST 下沉为结构化 [`OwnedLoweredKeyframes`]，
+/// 彻底消除原始 CSS 字符串拼接往返与注释/花括号走私风险。
+fn lower_at_keyframes_ast_node(
+    params: &str,
+    nodes: &[AstNode],
+    strict: bool,
+) -> Result<Option<OwnedLoweredKeyframes>, CapabilityError> {
+    let target = format!("@keyframes {}", trim_css_ascii_ws(params));
+    let kf_name = match parse_keyframe_name(params) {
+        Ok(name) => name,
+        Err(_) if !strict => return Ok(None),
+        Err(_) => {
+            return Err(CapabilityError::new(
+                target,
+                CapabilityStatus::Unsupported {
+                    reason: "`@keyframes` requires a single valid identifier or string name",
+                    suggestion: "use a non-reserved identifier or quoted string for the `@keyframes` name",
+                },
+            ));
+        }
+    };
+    let mut stops = Vec::with_capacity(nodes.len());
     for stop in nodes {
         let AstNode::Rule {
             selector,
             nodes: decls,
         } = stop
         else {
+            if !strict {
+                continue;
+            }
             return Err(CapabilityError::new(
                 target,
                 CapabilityStatus::Unsupported {
@@ -105,8 +138,20 @@ fn serialize_at_keyframes_ast(params: &str, nodes: &[AstNode]) -> Result<String,
                 },
             ));
         };
-        body.push_str(selector);
-        body.push_str(" { ");
+        let offsets_bp = match parse_keyframe_selector_offsets_bp(selector) {
+            Ok(offsets) => offsets,
+            Err(_) if !strict => continue,
+            Err(_) => {
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid `@keyframes` stop selector",
+                        suggestion: "use `from`, `to`, or `0%..=100%` percentage stops",
+                    },
+                ));
+            }
+        };
+        let mut stop_decls = Vec::with_capacity(decls.len());
         for decl in decls {
             let AstNode::Declaration {
                 property,
@@ -114,6 +159,9 @@ fn serialize_at_keyframes_ast(params: &str, nodes: &[AstNode]) -> Result<String,
                 important,
             } = decl
             else {
+                if !strict {
+                    continue;
+                }
                 return Err(CapabilityError::new(
                     target,
                     CapabilityStatus::Unsupported {
@@ -123,63 +171,68 @@ fn serialize_at_keyframes_ast(params: &str, nodes: &[AstNode]) -> Result<String,
                 ));
             };
             if *important {
+                if !strict {
+                    continue;
+                }
                 return Err(CapabilityError::new(
                     target,
                     CapabilityStatus::Unsupported {
-                        reason: "`!important` is ignored inside `@keyframes` declarations",
+                        reason: "`!important` is not allowed inside `@keyframes` declarations",
                         suggestion: "omit `!important` inside `@keyframes`",
                     },
                 ));
             }
-            body.push_str(property);
-            body.push_str(": ");
-            body.push_str(val);
-            body.push_str("; ");
+            stop_decls.push((property.clone(), val.clone()));
         }
-        body.push_str("} ");
+        stops.push(OwnedLoweredKeyframeStop {
+            offsets_bp,
+            decls: stop_decls,
+        });
     }
-    Ok(format!("@keyframes {params_trimmed} {{ {body}}}"))
+    Ok(Some(OwnedLoweredKeyframes {
+        name: kf_name,
+        stops,
+    }))
 }
 
-fn parse_at_keyframes_ast_node(params: &str, nodes: &[AstNode]) -> Option<OwnedLoweredKeyframes> {
-    let css = serialize_at_keyframes_ast(params, nodes).ok()?;
-    let parsed = zenui_css::parser::parse_stylesheet(&css, SelectorProfile::FullCascade).ok()?;
-    for rule in parsed.rules {
-        if let zenui_css::parser::ParsedRule::Keyframes { rule: kf, .. } = rule {
-            let stops = kf
-                .stops
-                .into_iter()
-                .map(|s| OwnedLoweredKeyframeStop {
-                    offsets_bp: s
-                        .offsets
-                        .into_iter()
-                        .map(|p| (p * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32)
-                        .collect(),
-                    decls: s
-                        .declarations
-                        .into_iter()
-                        .map(|(p, raw, _)| (p, raw))
-                        .collect(),
-                })
-                .collect();
-            return Some(OwnedLoweredKeyframes {
-                name: kf.name,
-                stops,
-            });
-        }
-    }
-    None
-}
-
-/// 在 `CURRENT` 下校验单条 `@keyframes` AST 节点（单源委托 `matrix.check_stylesheet_css`）。
+/// 在 `CURRENT` 下校验单条 `@keyframes` AST 节点（直连 `LoweredSheetChecker::check_lowered_keyframes` 单一真值源）。
 pub(crate) fn check_at_keyframes_ast_node(
     _name: &str,
     params: &str,
     nodes: &[AstNode],
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
-    let css = serialize_at_keyframes_ast(params, nodes)?;
-    matrix.check_stylesheet_css(&css)
+    let Some(kf) = lower_at_keyframes_ast_node(params, nodes, true)? else {
+        return Err(CapabilityError::new(
+            format!("@keyframes {}", trim_css_ascii_ws(params)),
+            CapabilityStatus::Unsupported {
+                reason: "invalid `@keyframes` rule",
+                suggestion: "provide a valid `@keyframes` name and stop blocks",
+            },
+        ));
+    };
+    let stops: Vec<LoweredKeyframeStop<'_>> = kf
+        .stops
+        .iter()
+        .map(|s| LoweredKeyframeStop {
+            offsets_bp: &s.offsets_bp,
+            decls: &s.decls,
+        })
+        .collect();
+    let mut checker = LoweredSheetChecker::new(matrix);
+    checker
+        .check_lowered_keyframes(&kf.name, &stops)
+        .map(|_| ())
+        .map_err(|err| match err {
+            SheetParseError::Capability(cap) => cap,
+            _ => CapabilityError::new(
+                format!("@keyframes {}", kf.name),
+                CapabilityStatus::Unsupported {
+                    reason: "`@keyframes` declaration failed strict CSS syntax or budget validation",
+                    suggestion: "use valid single-property CSS declarations within `@keyframes` limits",
+                },
+            ),
+        })
 }
 
 pub(crate) fn has_layer_at_rule(at_rules: &[(String, String)]) -> bool {
@@ -545,11 +598,37 @@ impl LowerSink {
                 builtin_keyframes_mask,
                 ..
             } => {
-                checker.check_lowered_rule(&rule.selector, &rule.at_rules, &rule.decls)?;
-                *builtin_keyframes_mask |= scan_builtin_animate_var_mask(&rule.decls);
+                let surviving = checker.check_lowered_rule_surviving(
+                    &rule.selector,
+                    &rule.at_rules,
+                    &rule.decls,
+                )?;
+                if !surviving.is_empty() {
+                    let surviving_decls: Vec<(String, String, bool)> = surviving
+                        .into_iter()
+                        .filter_map(|idx| rule.decls.get(idx).cloned())
+                        .collect();
+                    *builtin_keyframes_mask |= scan_builtin_animate_var_mask(&surviving_decls);
+                }
                 Ok(())
             }
         }
+    }
+
+    pub(crate) fn has_pending_builtin_keyframes(&self) -> bool {
+        let mask = match self {
+            Self::Build {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            }
+            | Self::Check {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            } => *builtin_keyframes_mask & !*explicit_keyframes_mask,
+        };
+        mask != 0
     }
 
     pub(crate) fn emit_builtin_keyframes(&mut self) -> Result<(), SheetParseError> {
@@ -838,6 +917,7 @@ pub(crate) fn ast_contains_at_supports(nodes: &[AstNode]) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_ast_nodes(
     nodes: &[AstNode],
     strip_injected_content: &mut bool,
@@ -846,6 +926,7 @@ pub(crate) fn convert_ast_nodes(
     prune_inactive_supports: Option<CapabilityMatrix>,
     depth: usize,
     allow_bare_property: bool,
+    strict_keyframes: bool,
 ) -> Result<Vec<LowerNode>, SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
@@ -885,6 +966,7 @@ pub(crate) fn convert_ast_nodes(
                         pending_props,
                         pending_keyframes,
                         depth + 1,
+                        strict_keyframes,
                     )?;
                 }
             }
@@ -900,6 +982,7 @@ pub(crate) fn convert_ast_nodes(
                     prune_inactive_supports,
                     depth + 1,
                     false,
+                    strict_keyframes,
                 )?;
                 out.push(LowerNode::Rule {
                     selector: selector.clone(),
@@ -919,6 +1002,7 @@ pub(crate) fn convert_ast_nodes(
                             pending_props,
                             pending_keyframes,
                             depth,
+                            strict_keyframes,
                         )?;
                     }
                     continue;
@@ -939,6 +1023,7 @@ pub(crate) fn convert_ast_nodes(
                     prune_inactive_supports,
                     depth + 1,
                     false,
+                    strict_keyframes,
                 )?;
                 out.push(LowerNode::AtRule {
                     name: name.clone(),

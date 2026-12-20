@@ -1215,4 +1215,47 @@ fn lowered_keyframes_builder_and_checker_share_single_capability_gate() {
     ok_checker
         .check_lowered_keyframes("ok-fade", &ok_stops)
         .expect("checker accepts valid S06 @keyframes");
+
+    // `@keyframes` 内 `!important`：`CURRENT` 下严格拒绝，`FULL_CASCADE` 下按 W3C 忽略单条声明并保留其余合法声明。
+    let imp_decls = [
+        ("opacity".to_owned(), "0 !important".to_owned()),
+        ("transform".to_owned(), "scale(2)".to_owned()),
+    ];
+    let imp_stops = [LoweredKeyframeStop {
+        offsets_bp: &[0],
+        decls: &imp_decls,
+    }];
+    assert!(
+        LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)
+            .push_lowered_keyframes("imp-kf", &imp_stops)
+            .is_err(),
+        "LoweredSheetBuilder(CURRENT) must reject `!important` inside @keyframes"
+    );
+    assert!(
+        LoweredSheetChecker::new(CapabilityMatrix::CURRENT)
+            .check_lowered_keyframes("imp-kf", &imp_stops)
+            .is_err(),
+        "LoweredSheetChecker(CURRENT) must reject `!important` inside @keyframes"
+    );
+
+    let mut full_builder = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    full_builder
+        .push_lowered_keyframes("imp-kf", &imp_stops)
+        .expect("FULL_CASCADE builder ignores !important decl inside @keyframes");
+    let full_sheet = full_builder.finish().expect("finish full");
+    assert_eq!(full_sheet.keyframes().len(), 1);
+    let stop_decls = &full_sheet.keyframes()[0].stops[0].decls;
+    assert_eq!(
+        stop_decls.len(),
+        1,
+        "FULL_CASCADE must drop `!important` decl and keep valid sibling decl"
+    );
+    assert_eq!(
+        stop_decls[0].property,
+        super::PropertyId::Standard(super::StandardProperty::Transform)
+    );
+    let mut full_checker = LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE);
+    full_checker
+        .check_lowered_keyframes("imp-kf", &imp_stops)
+        .expect("FULL_CASCADE checker accepts and ignores !important decl");
 }

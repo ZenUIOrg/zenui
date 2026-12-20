@@ -784,7 +784,8 @@ impl ComputedStyle {
         .insert(prop, expr);
     }
 
-    pub(crate) fn clear_current_color_expr(&mut self, prop: StandardProperty) {
+    /// 清除指定属性上的符号化 `currentColor` 绑定，表示该属性已持有具体颜色值。
+    pub fn clear_current_color_expr(&mut self, prop: StandardProperty) {
         self.initial_current_color_mask.remove(prop);
         self.remove_current_color_map_entry(prop);
     }

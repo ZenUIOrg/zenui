@@ -1374,8 +1374,17 @@ impl LoweredDryRun {
         at_rules: &[(String, String)],
         decls: &[(String, String, bool)],
     ) -> Result<(), SheetParseError> {
-        let _ = run_lowered_rule(self, 0, selector, at_rules, decls, None)?;
+        let _ = self.check_lowered_rule_surviving(selector, at_rules, decls)?;
         Ok(())
+    }
+
+    pub(super) fn check_lowered_rule_surviving(
+        &mut self,
+        selector: &str,
+        at_rules: &[(String, String)],
+        decls: &[(String, String, bool)],
+    ) -> Result<Vec<usize>, SheetParseError> {
+        run_lowered_rule(self, 0, selector, at_rules, decls, None)
     }
 
     pub(super) fn check_lowered_property(

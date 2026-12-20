@@ -557,51 +557,13 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let kf_name = match trim_ws(prelude_tokens) {
-                        [
-                            SpannedToken {
-                                token: CssToken::Ident(n),
-                                span,
-                            },
-                        ] if !n.is_empty() => {
-                            if matches!(
-                                n.to_ascii_lowercase().as_str(),
-                                "none"
-                                    | "default"
-                                    | "initial"
-                                    | "inherit"
-                                    | "unset"
-                                    | "revert"
-                                    | "revert-layer"
-                            ) {
-                                if profile == SelectorProfile::FullCascade {
-                                    continue;
-                                }
-                                return Err(ParseError::new(
-                                    format!(
-                                        "reserved keyword `{n}` cannot be used as an unquoted `@keyframes` name"
-                                    ),
-                                    span.offset,
-                                ));
-                            }
-                            n.as_str()
-                        }
-                        [
-                            SpannedToken {
-                                token: CssToken::String(n),
-                                ..
-                            },
-                        ] if !n.is_empty() => n.as_str(),
-                        _ => {
-                            if profile == SelectorProfile::FullCascade {
-                                continue;
-                            }
-                            return Err(ParseError::new(
-                                "`@keyframes` requires a single identifier or string name",
-                                at_offset,
-                            ));
-                        }
-                    };
+                    let kf_name =
+                        match crate::at_rule::parse_keyframe_name_tokens(prelude_tokens, at_offset)
+                        {
+                            Ok(name) => name,
+                            Err(_) if profile == SelectorProfile::FullCascade => continue,
+                            Err(err) => return Err(err),
+                        };
                     let kf_decl_mode = if profile == SelectorProfile::FullCascade {
                         DeclListMode::KeyframesFullCascade
                     } else {
@@ -609,7 +571,7 @@ fn parse_rule_list(
                     };
                     let kf = parse_keyframes_block(
                         src,
-                        kf_name,
+                        &kf_name,
                         block,
                         at_offset,
                         profile,

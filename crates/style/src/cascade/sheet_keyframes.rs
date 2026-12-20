@@ -87,6 +87,14 @@ pub(super) fn validate_and_stage_lowered_keyframes(
                     parse_single_lowered_declaration_strict(prop, val, false)
                         .map_err(|e| SheetParseError::Parse(e.to_string()))?
                 };
+                if parsed.important {
+                    if is_full {
+                        continue;
+                    }
+                    return Err(SheetParseError::Parse(
+                        "`!important` is not allowed in `@keyframes`".to_owned(),
+                    ));
+                }
                 if !is_full {
                     config.matrix.check_declaration(&parsed)?;
                 }
@@ -108,13 +116,13 @@ pub(super) fn validate_and_stage_lowered_keyframes(
                 )?;
                 if survived {
                     stop_decls = stop_decls.saturating_add(1);
+                    total_decls = total_decls.saturating_add(1);
+                    if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                        return Err(SheetParseError::Parse(format!(
+                            "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
+                        )));
+                    }
                 }
-            }
-            total_decls = total_decls.saturating_add(stop_decls);
-            if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
-                return Err(SheetParseError::Parse(format!(
-                    "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
-                )));
             }
             if decl_sink.is_some() {
                 staged_stops.push(StagedKeyframeStop {

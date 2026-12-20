@@ -710,3 +710,115 @@ fn extreme_integer_spans_step_stop_boundaries_unequal_transforms_and_inherited_c
         "explicit `border-top: 2px solid currentColor` must resync with parent's animated color"
     );
 }
+
+#[test]
+fn current_color_marker_sync_in_keyframes_and_child_color_override_isolation() {
+    let env = Environment::new();
+    let sheet = CompiledSheet::parse_css(
+        "@keyframes deco-red-green { \
+            from { text-decoration-color: rgb(255, 0, 0); } \
+            to { text-decoration-color: rgb(0, 255, 0); } \
+         } \
+         .host { \
+            color: rgb(0, 0, 255); \
+            text-decoration-line: underline; \
+            animation: deco-red-green 200ms linear; \
+         } \
+         .p-a { color: rgb(255, 0, 0); fill: color-mix(in srgb, currentColor 50%, rgb(255, 255, 255)); } \
+         .p-b { color: rgb(0, 0, 255); fill: color-mix(in srgb, currentColor 50%, rgb(255, 255, 255)); } \
+         .child-override { color: rgb(255, 255, 0); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse sheet");
+    let layers = StyleLayers {
+        components: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 1. Keyframe 显式字面颜色停点必须清除 `base_style` 上默认的 `text-decoration-color: currentColor` 标记。
+    let host = Resolve::resolve_layers(
+        &layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("host")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("host");
+    assert!(
+        host.is_direct_current_color(StandardProperty::TextDecorationColor),
+        "base_style must start with initial currentColor on text-decoration-color"
+    );
+    let kf = &sheet.keyframes()[0];
+    let tl = CompiledKeyframeTimeline::compile(kf, &host, &env);
+    let layer = host
+        .effects
+        .as_deref()
+        .and_then(|e| e.motion.as_deref())
+        .expect("motion")
+        .resolved_animations()[0]
+        .clone();
+    let mut at_zero = host.clone();
+    evaluate_keyframe_timeline(&tl, &host, &layer, 0.0, &env, &mut at_zero);
+    assert_eq!(
+        at_zero.text.text_decoration_color,
+        ColorRgba([255, 0, 0, 255])
+    );
+    assert!(
+        !at_zero.has_current_color_expr(StandardProperty::TextDecorationColor),
+        "literal keyframe stop must clear symbolic currentColor marker at t=0"
+    );
+    let mut at_mid = host.clone();
+    evaluate_keyframe_timeline(&tl, &host, &layer, 100.0, &env, &mut at_mid);
+    assert!(
+        !at_mid.has_current_color_expr(StandardProperty::TextDecorationColor),
+        "interpolated keyframe midpoint must not retain symbolic currentColor marker"
+    );
+
+    // 2. 父元素仅动画 `color` 并携带继承的 `fill: color-mix(..., currentColor, ...)`；
+    //    子节点覆写 `color: yellow` 时不得把父动画色覆盖到子节点的 `fill` 上。
+    let p_target = Resolve::resolve_layers(
+        &layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("p-b")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("p_b");
+    let p_anim = Resolve::resolve_layers(
+        &layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("p-a")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("p_a");
+    let child_out = Resolve::resolve_layers_with_written(
+        &layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("child-override")),
+        &Inherited::from_parent(&p_target),
+        Some(&p_target),
+        &env,
+    )
+    .expect("child");
+    let expected_fill = child_out.style.paint.fill;
+    assert_eq!(
+        expected_fill,
+        Some(ColorRgba([255, 255, 128, 255])),
+        "child fill must evaluate color-mix against child's own yellow color"
+    );
+    let mut child_anim = child_out.style.clone();
+    let effective_written = child_out
+        .written_explicit
+        .without(child_out.inherited_forwarded);
+    let _ = apply_inherited_animation_deltas(
+        &p_target,
+        &p_anim,
+        effective_written,
+        &mut child_anim,
+        &env,
+    );
+    assert_eq!(
+        child_anim.paint.fill, expected_fill,
+        "child with overridden `color` must not inherit parent's resynced currentColor RGBA"
+    );
+}

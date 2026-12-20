@@ -366,19 +366,28 @@ impl CompiledKeyframeTimeline {
                         | CssWideKeyword::RevertLayer => return true,
                     }
                 }
-                matches!(
-                    apply_standard_longhand(
-                        prop,
-                        val,
-                        style,
-                        calc,
-                        color_ctx,
-                        &dummy_facts,
-                        &dummy_inherited,
-                        env,
-                    ),
-                    Ok(Some(_))
-                )
+                match apply_standard_longhand(
+                    prop,
+                    val,
+                    style,
+                    calc,
+                    color_ctx,
+                    &dummy_facts,
+                    &dummy_inherited,
+                    env,
+                ) {
+                    Ok(Some(outcome)) => {
+                        if prop != StandardProperty::Color {
+                            if let Some(tmpl) = outcome.current_color_template {
+                                style.set_current_color_expr(prop, tmpl);
+                            } else {
+                                style.clear_current_color_expr(prop);
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                }
             };
 
             let mut color_ctx = ColorEvalCtx {

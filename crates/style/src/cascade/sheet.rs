@@ -1315,6 +1315,17 @@ impl LoweredSheetChecker {
         self.inner.check_lowered_rule(selector, at_rules, decls)
     }
 
+    /// 同 [`Self::check_lowered_rule`]，并返回通过解析与能力门禁的存活声明下标列表。
+    pub fn check_lowered_rule_surviving(
+        &mut self,
+        selector: &str,
+        at_rules: &[(String, String)],
+        decls: &[(String, String, bool)],
+    ) -> Result<Vec<usize>, SheetParseError> {
+        self.inner
+            .check_lowered_rule_surviving(selector, at_rules, decls)
+    }
+
     /// 校验单条前端提升的 `@property` 自定义属性注册。
     pub fn check_lowered_property(
         &mut self,
