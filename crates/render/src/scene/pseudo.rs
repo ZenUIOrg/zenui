@@ -16,11 +16,11 @@ use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
-    CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
-    Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder,
-    PseudoElementMask, Resolve, ResolveInput, ResolveOutput, StandardProperty,
-    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
-    ThemeGeneration, WrittenProperties,
+    CascadeDirection, CascadePseudoElement, ComputedLineHeight, ComputedStyle, ContentVal,
+    DisplayVal, Environment, Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto,
+    MatchDepRecorder, PseudoElementMask, Resolve, ResolveInput, ResolveOutput, SpacingVal,
+    StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal,
+    TextShadowLayer, ThemeGeneration, WrittenProperties,
 };
 use zenui_style::{Color, Direction, TextAlign, TextDecoration, TextOverflow};
 
@@ -150,6 +150,16 @@ impl PseudoSceneElement {
     }
 }
 
+/// `::placeholder` 显式声明（排除 `inherit` 转发）的逐字段排版覆写载体，
+/// 复用 `overlay_typography` 单源转换实时叠加到源控件当前动画态 `ResolvedStyle`。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlaceholderTypographyOverride {
+    pub(crate) style: Arc<ComputedStyle>,
+    pub(crate) written: WrittenProperties,
+    pub(crate) direction: Option<Direction>,
+    pub(crate) owner_logical_align: TextAlign,
+}
+
 /// `::placeholder` 伪元素在 `<text-input>` 显示占位符时的完整文本绘制覆写。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlaceholderVisual {
@@ -159,8 +169,8 @@ pub(crate) struct PlaceholderVisual {
     pub(crate) background_color: Option<DynamicColorOverride>,
     /// `::placeholder { opacity }`（默认 `1.0`，绘制时在外层元素不透明度隔离组内单独成组）。
     pub(crate) opacity: f32,
-    /// 仅当 `::placeholder` 实际改变排版属性时保存覆写样式（`None` 时实时跟随源控件动画字号/排版）。
-    pub(crate) text_style: Option<TextStyle>,
+    /// `::placeholder` 显式排版覆写（`None` 时全部排版属性实时跟随源控件动画态）。
+    pub(crate) typography_override: Option<PlaceholderTypographyOverride>,
     /// `::placeholder` 是否显式声明了 `text-shadow`。
     pub(crate) text_shadows_explicit: bool,
     /// `::placeholder` 显式声明的 `text-shadow` 列表。
@@ -231,18 +241,28 @@ pub(super) struct ResolvedPseudos {
     pub(super) selection: Option<SelectionVisual>,
 }
 
-/// 计算 `<text-input>` 当前显示文本应使用的 [`TextStyle`]（占位符激活时应用 `::placeholder` 排版覆写）。
+/// 计算 `<text-input>` 当前显示文本应使用的 [`TextStyle`]（占位符激活时逐字段叠加 `::placeholder` 显式排版覆写）。
 pub(super) fn effective_input_text_style(
     is_placeholder: bool,
     resolved: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
 ) -> TextStyle {
     if is_placeholder
-        && let Some(ts) = visuals
+        && let Some(ov) = visuals
             .and_then(|v| v.placeholder_visual.as_ref())
-            .and_then(|ph| ph.text_style)
+            .and_then(|ph| ph.typography_override.as_ref())
     {
-        return ts;
+        let mut r = resolved;
+        let fake_out = ResolveOutput::for_animation_overlay((*ov.style).clone(), ov.written);
+        overlay_typography(&fake_out, LegacyWinners::default(), &mut r);
+        if ov.written.contains(StandardProperty::TextAlign) || ov.direction.is_some() {
+            if !ov.written.contains(StandardProperty::TextAlign) {
+                r.text.align = ov.owner_logical_align;
+            }
+            let dir = ov.direction.unwrap_or_else(|| resolved.direction());
+            r.text.align = physical_text_align(r.text.align, dir);
+        }
+        return r.text_style();
     }
     resolved.text_style()
 }
@@ -478,7 +498,7 @@ fn resolve_placeholder_visual(
     base_facts: &zenui_style::cascade::Facts,
     inherited: &Inherited,
     primary_computed: &ComputedStyle,
-    owner_resolved: ResolvedStyle,
+    _owner_resolved: ResolvedStyle,
     owner_logical_align: TextAlign,
     ancestor_utils: &[zenui_style::cascade::SheetRef],
     cascade_env: &Environment,
@@ -499,20 +519,55 @@ fn resolve_placeholder_visual(
         return Ok(None);
     }
     let exp = raw_exp.without(out.inherited_forwarded);
-    let mut ph_resolved = owner_resolved;
-    ph_resolved.text.align = owner_logical_align;
-    // 直接传入完整 `&out`：保留 `::placeholder` 从 `primary` 继承的绝对 `line-height` / `letter-spacing`
-    // 等排版度量，避免 `::placeholder { font-size }` 覆写字号时二次按比例缩放，同时不触碰未声明的非继承属性。
-    overlay_typography(&out, LegacyWinners::default(), &mut ph_resolved);
-    let ph_dir = if exp.contains(StandardProperty::Direction) {
-        match out.style.props.direction {
-            CascadeDirection::Ltr => Direction::Ltr,
-            CascadeDirection::Rtl => Direction::Rtl,
+    let mut typo_written = WrittenProperties::EMPTY;
+    for prop in [
+        StandardProperty::FontFamily,
+        StandardProperty::FontSize,
+        StandardProperty::FontWeight,
+        StandardProperty::FontStyle,
+        StandardProperty::FontStretch,
+        StandardProperty::FontVariantNumeric,
+        StandardProperty::WebkitLineClamp,
+        StandardProperty::LineHeight,
+        StandardProperty::LetterSpacing,
+        StandardProperty::TextAlign,
+        StandardProperty::TextDecorationLine,
+        StandardProperty::TextOverflow,
+        StandardProperty::TextWrapMode,
+        StandardProperty::WordBreak,
+        StandardProperty::OverflowWrap,
+    ] {
+        if exp.contains(prop) {
+            typo_written.insert(prop);
         }
-    } else {
-        owner_resolved.direction()
-    };
-    ph_resolved.text.align = physical_text_align(ph_resolved.text.align, ph_dir);
+    }
+    // `::placeholder` 显式覆写字号时，继承自源控件的固定像素 `line-height` / `letter-spacing`
+    // 需按占位符字号重新换算比例，避免二次缩放。
+    if typo_written.contains(StandardProperty::FontSize) {
+        if matches!(out.style.text.line_height, ComputedLineHeight::Px(_)) {
+            typo_written.insert(StandardProperty::LineHeight);
+        }
+        if matches!(
+            out.style.text.letter_spacing,
+            SpacingVal::Px(_) | SpacingVal::Calc(_)
+        ) {
+            typo_written.insert(StandardProperty::LetterSpacing);
+        }
+    }
+    let ph_dir_override =
+        exp.contains(StandardProperty::Direction)
+            .then_some(match out.style.props.direction {
+                CascadeDirection::Ltr => Direction::Ltr,
+                CascadeDirection::Rtl => Direction::Rtl,
+            });
+    let typography_override = (!typo_written.is_empty() || ph_dir_override.is_some()).then(|| {
+        PlaceholderTypographyOverride {
+            style: Arc::new(out.style.clone()),
+            written: typo_written,
+            direction: ph_dir_override,
+            owner_logical_align,
+        }
+    });
 
     let color = exp
         .contains(StandardProperty::Color)
@@ -531,8 +586,6 @@ fn resolve_placeholder_visual(
     } else {
         1.0
     };
-    let text_style = (ph_resolved.text_style() != owner_resolved.text_style())
-        .then_some(ph_resolved.text_style());
     let text_shadows_explicit = exp.contains(StandardProperty::TextShadow)
         || (exp.contains(StandardProperty::Color)
             && primary_computed.has_current_color_expr(StandardProperty::TextShadow));
@@ -571,7 +624,7 @@ fn resolve_placeholder_visual(
     if color.is_none()
         && background_color.is_none()
         && (opacity - 1.0).abs() < f32::EPSILON
-        && text_style.is_none()
+        && typography_override.is_none()
         && !text_shadows_explicit
         && text_decoration_line.is_none()
         && text_decoration_color == DynamicColorOverride::Inherit
@@ -586,7 +639,7 @@ fn resolve_placeholder_visual(
         color,
         background_color,
         opacity,
-        text_style,
+        typography_override,
         text_shadows_explicit,
         text_shadows,
         text_decoration_line,

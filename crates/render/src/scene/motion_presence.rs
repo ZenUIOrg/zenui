@@ -27,7 +27,7 @@ use super::cascade_tree::RetainedCascadeTree;
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::motion::{Motion, PaintMatrix, graft_mini_scene_as_exit};
 use super::motion_engine::{MotionEngine, MotionKey};
-use super::motion_pass::apply_pre_layout_motion_for_ghost;
+use super::motion_pass::{apply_pre_layout_motion_for_ghost, is_closed_overlay};
 use super::retained::RetainedLayout;
 use super::{Scene, SceneError};
 
@@ -36,6 +36,7 @@ use super::{Scene, SceneError};
 pub(super) struct PresenceLiveRecord {
     pub(super) element: Arc<SnapshotElement>,
     pub(super) parent_id: Option<NodeId>,
+    pub(super) detached: bool,
     pub(super) parent_computed: Option<Arc<ComputedStyle>>,
     pub(super) ancestor_utilities: Vec<SheetRef>,
     pub(super) sibling_position: Option<LogicalSiblingPosition>,
@@ -54,6 +55,7 @@ struct ExitingPresenceGhost {
     exit_snapshot: PresentationSnapshot,
     subtree_keys: Vec<MotionKey>,
     parent_id: Option<NodeId>,
+    detached: bool,
     parent_computed: Option<Arc<ComputedStyle>>,
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
@@ -178,6 +180,12 @@ impl MotionPresence {
         }
     }
 
+    fn key_owned_by_surviving_ghost(&self, key: MotionKey) -> bool {
+        self.exiting_ghosts
+            .iter()
+            .any(|g| g.subtree_keys.contains(&key))
+    }
+
     fn retire_ghost(
         &mut self,
         engine: &mut MotionEngine,
@@ -186,7 +194,9 @@ impl MotionPresence {
         keys: &[MotionKey],
     ) {
         for &k in keys {
-            engine.remove_node(k);
+            if !self.key_owned_by_surviving_ghost(k) {
+                engine.remove_node(k);
+            }
         }
         self.push_exited_unique(root_id);
         for &cid in covered_departed {
@@ -249,7 +259,7 @@ impl MotionPresence {
                 let eid = match k {
                     MotionKey::Element(id) | MotionKey::Pseudo(id, _) => id,
                 };
-                if !preserved_ids.contains(&eid) {
+                if !preserved_ids.contains(&eid) && !self.key_owned_by_surviving_ghost(k) {
                     engine.remove_node(k);
                 }
             }
@@ -322,7 +332,7 @@ impl MotionPresence {
             // 干跑检查是否存在至少一条有限退出动画（保留卸载前父级继承样式、祖先工具表与兄弟序号；无限循环不阻塞）。
             if !dry_run_ghost_has_finite_exit(
                 &exit_snapshot,
-                record.parent_id.is_some(),
+                record.detached,
                 record.parent_computed.as_deref(),
                 &record.ancestor_utilities,
                 record.sibling_position,
@@ -340,6 +350,7 @@ impl MotionPresence {
                 exit_snapshot,
                 subtree_keys,
                 parent_id: record.parent_id,
+                detached: record.detached,
                 parent_computed: record.parent_computed,
                 ancestor_utilities: record.ancestor_utilities,
                 sibling_position: record.sibling_position,
@@ -429,6 +440,7 @@ impl MotionPresence {
                 PresenceLiveRecord {
                     element: Arc::new(element.clone()),
                     parent_id,
+                    detached: parent_key_map.contains_key(&id),
                     parent_computed,
                     ancestor_utilities,
                     sibling_position,
@@ -460,6 +472,7 @@ impl MotionPresence {
         let mut active_roots = Vec::new();
         let mut max_deadline: Option<f64> = None;
         let mut keep = Vec::with_capacity(self.exiting_ghosts.len());
+        let mut retired: Vec<(NodeId, Vec<NodeId>, Vec<MotionKey>)> = Vec::new();
         let ghosts = std::mem::take(&mut self.exiting_ghosts);
 
         for mut ghost in ghosts {
@@ -480,17 +493,12 @@ impl MotionPresence {
                 &empty_paths,
                 &dummy_motion,
                 shaper,
-                ghost.parent_id.is_some(),
+                ghost.detached,
                 ghost.parent_computed.clone(),
                 &ghost.ancestor_utilities,
                 ghost.sibling_position,
             ) else {
-                self.retire_ghost(
-                    engine,
-                    ghost.root_id,
-                    &ghost.covered_departed,
-                    &ghost.subtree_keys,
-                );
+                retired.push((ghost.root_id, ghost.covered_departed, ghost.subtree_keys));
                 continue;
             };
 
@@ -505,12 +513,7 @@ impl MotionPresence {
             )?;
 
             if !summary.has_running_finite {
-                self.retire_ghost(
-                    engine,
-                    ghost.root_id,
-                    &ghost.covered_departed,
-                    &ghost.subtree_keys,
-                );
+                retired.push((ghost.root_id, ghost.covered_departed, ghost.subtree_keys));
                 continue;
             }
 
@@ -553,6 +556,9 @@ impl MotionPresence {
         }
 
         self.exiting_ghosts = keep;
+        for (root_id, covered, keys) in retired {
+            self.retire_ghost(engine, root_id, &covered, &keys);
+        }
         Ok((active_roots, max_deadline))
     }
 }
@@ -566,6 +572,9 @@ fn inject_exit_attrs_recursive(
     departed_exit_ids: &HashSet<NodeId>,
 ) -> SnapshotElement {
     let should_inject = element.id() == root_id || departed_exit_ids.contains(&element.id());
+    if !should_inject && is_closed_overlay(element) {
+        return element.clone();
+    }
     let is_overlay = element.tag() == "overlay";
     let attrs: Vec<SnapshotAttr> = if should_inject {
         let mut filtered: Vec<SnapshotAttr> = element
@@ -616,8 +625,41 @@ fn inject_exit_attrs_recursive(
     .with_inline_decls(element.inline_decls().to_vec())
 }
 
+fn collect_open_subtree_elements<'a>(
+    snapshot: &'a PresentationSnapshot,
+    out: &mut Vec<(
+        &'a SnapshotElement,
+        Option<zenui_presentation::PresentationKey>,
+    )>,
+) {
+    let mut stack: Vec<(
+        &'a SnapshotElement,
+        Option<zenui_presentation::PresentationKey>,
+    )> = Vec::new();
+    for root in snapshot.roots().iter().rev() {
+        if let SnapshotNode::Element(el) = root
+            && !is_closed_overlay(el)
+        {
+            stack.push((el, None));
+        }
+    }
+    while let Some((el, parent_key)) = stack.pop() {
+        out.push((el, parent_key));
+        let children: Vec<&SnapshotNode> = el.children().collect();
+        for child in children.into_iter().rev() {
+            if let SnapshotNode::Element(ce) = child
+                && !is_closed_overlay(ce)
+            {
+                stack.push((ce, Some(el.key())));
+            }
+        }
+    }
+}
+
 fn collect_subtree_motion_keys(snapshot: &PresentationSnapshot, out: &mut Vec<MotionKey>) {
-    for el in snapshot.elements() {
+    let mut open_elems = Vec::new();
+    collect_open_subtree_elements(snapshot, &mut open_elems);
+    for (el, _) in open_elems {
         out.push(MotionKey::Element(el.id()));
         out.push(MotionKey::Pseudo(
             el.id(),
@@ -643,30 +685,20 @@ fn dry_run_ghost_has_finite_exit(
     if !cascade.is_active() {
         return false;
     }
-    if detached || root_parent_computed.is_some() || root_sibling_position.is_some() {
+    if detached || root_parent_computed.is_some() {
         cascade.mark_detached_subtree(root_sibling_position);
     }
     cascade.prepend_ancestor_utilities(root_ancestor_utilities);
     let mut computed_by_key: HashMap<zenui_presentation::PresentationKey, Arc<ComputedStyle>> =
         HashMap::new();
-    let mut walk_parent: HashMap<
-        zenui_presentation::PresentationKey,
-        zenui_presentation::PresentationKey,
-    > = HashMap::new();
-    for el in exit_snapshot.elements() {
-        for child in el.children() {
-            if let SnapshotNode::Element(ce) = child {
-                walk_parent.insert(ce.key(), el.key());
-            }
-        }
-    }
-    for el in exit_snapshot.elements() {
+    let mut open_elems = Vec::new();
+    collect_open_subtree_elements(exit_snapshot, &mut open_elems);
+    for (el, parent_key) in open_elems {
         let Some(facts) = cascade.facts_for(el.key()) else {
             continue;
         };
-        let parent_c = walk_parent
-            .get(&el.key())
-            .and_then(|pk| computed_by_key.get(pk))
+        let parent_c = parent_key
+            .and_then(|pk| computed_by_key.get(&pk))
             .map(Arc::as_ref)
             .or(root_parent_computed);
         let inherited = match parent_c {
@@ -937,6 +969,19 @@ mod tests {
                     color: inherit;
                     background-color: rgb(17, 34, 51);
                 }
+                .ph-italic-input {
+                    width: 140px;
+                    height: 36px;
+                    font-size: 16px;
+                    transition: font-size 200ms linear;
+                }
+                .ph-italic-input[data-active="true"] {
+                    font-size: 32px;
+                }
+                .ph-italic-input::placeholder {
+                    font-style: italic;
+                    font-weight: 700;
+                }
                 .sel-bg-inherit {
                     width: 140px;
                     height: 32px;
@@ -969,6 +1014,7 @@ mod tests {
                     <button aria:label="BtnAll" class="btn-all-color" data:active={move || active.get().to_string()}>"B1"</button>
                     <button aria:label="BtnTop" class="btn-top-only" data:active={move || active.get().to_string()}>"B2"</button>
                     <text-input aria:label="InheritInput" class="inherit-input" data:active={move || active.get().to_string()} placeholder="ph" value="" />
+                    <text-input aria:label="PhItalicInput" class="ph-italic-input" data:active={move || active.get().to_string()} placeholder="ph" value="" />
                     <text-input aria:label="SelBgInherit" class="sel-bg-inherit" value="hello" />
                     <view>
                         <view aria:label="Item1" class="ghost-row" />
@@ -1012,6 +1058,7 @@ mod tests {
         let btn_all_id = snap0.find_label("BtnAll").unwrap().id();
         let btn_top_id = snap0.find_label("BtnTop").unwrap().id();
         let inherit_in_id = snap0.find_label("InheritInput").unwrap().id();
+        let ph_italic_id = snap0.find_label("PhItalicInput").unwrap().id();
         let sel_bg_id = snap0.find_label("SelBgInherit").unwrap().id();
         let item2_id = snap0.find_label("Item2").unwrap().id();
 
@@ -1077,7 +1124,7 @@ mod tests {
         assert_eq!(cc300.fill, IconPaint::InheritText);
         assert!(matches!(cc300.stroke, IconPaint::Expr(_)));
 
-        // 触发 active 动画并在 100ms（50%）核对梯度、单边边框样式/颜色与 `::placeholder`/`::selection` `inherit`。
+        // 触发 active 动画并在 50ms（25%，离散属性保持 `from`）与 100ms（50%）及 250ms（终态）核对真实插值与覆写。
         let grad_before = find_paint(&s300, grad_id)
             .paint_visuals
             .as_deref()
@@ -1086,29 +1133,29 @@ mod tests {
         runtime.click_label("Act").expect("act");
         let snap1 = runtime.presentation().expect("snap1");
         let _ = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("a0");
-        cache.advance(Duration::from_millis(100));
+        cache.advance(Duration::from_millis(50));
+        let s_qtr = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("a50");
+
+        // 单边 `border-top-style` 在 t=0.25（仍持 `from: solid`）时绝不得覆写其余三边的 `Dashed`。
+        let ps_50 = find_paint(&s_qtr, pstyle_id)
+            .paint_visuals
+            .as_deref()
+            .and_then(|v| v.border_styles)
+            .expect("partial border_styles at 25%");
+        assert_eq!(ps_50[0], BorderStyleVal::Solid);
+        assert_eq!(ps_50[1], BorderStyleVal::Dashed);
+        assert_eq!(ps_50[2], BorderStyleVal::Dashed);
+        assert_eq!(ps_50[3], BorderStyleVal::Dashed);
+
+        cache.advance(Duration::from_millis(50));
         let s_mid = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("amid");
 
-        // `background-image: linear-gradient(currentColor, ...)` 随 `color` 动画更新 `vis.bg_layers`。
+        // `background-image: linear-gradient(currentColor, ...)` 在 50% 时须既不同于起点红也不同于终态蓝。
         let grad_mid = find_paint(&s_mid, grad_id)
             .paint_visuals
             .as_deref()
             .and_then(|v| v.bg_layers.clone())
             .expect("grad mid");
-        assert_ne!(
-            grad_mid, grad_before,
-            "color animation must update currentColor gradient stops in PaintVisuals::bg_layers"
-        );
-
-        // 单边 `border-top-style` 动画绝不得覆写其余三边的 `Dashed`。
-        let ps_mid = find_paint(&s_mid, pstyle_id)
-            .paint_visuals
-            .as_deref()
-            .and_then(|v| v.border_styles)
-            .expect("partial border_styles");
-        assert_eq!(ps_mid[1], BorderStyleVal::Dashed);
-        assert_eq!(ps_mid[2], BorderStyleVal::Dashed);
-        assert_eq!(ps_mid[3], BorderStyleVal::Dashed);
 
         // `<button>` 单边 `border-top-color` 动画保留其余三边显式绿；未设三边时保持 `None`（调色板边框）。
         let btn_all_mid = find_paint(&s_mid, btn_all_id)
@@ -1134,7 +1181,7 @@ mod tests {
         assert_eq!(bt_mid[3], None);
 
         // `::placeholder`/`::selection` `color: inherit` 保持 `None` 随动画动态跟随；
-        // `::selection { background-color: inherit }` 仍保留显式继承背景色而不回落调色板。
+        // 部分排版覆写（`font-style: italic; font-weight: 700`）不得冻结源控件动画中的 `font-size`。
         let inherit_pv = find_paint(&s_mid, inherit_in_id)
             .paint_visuals
             .as_deref()
@@ -1145,8 +1192,24 @@ mod tests {
             "::placeholder color: inherit must stay None"
         );
         assert_eq!(
-            ph.text_style, None,
-            "::placeholder without font overrides must stay None to follow animated font-size"
+            ph.typography_override, None,
+            "::placeholder without typography overrides must stay None to follow animated font-size"
+        );
+        let ph_italic_el = find_paint(&s_mid, ph_italic_id);
+        let ph_italic_ts = super::super::pseudo::effective_input_text_style(
+            true,
+            ph_italic_el.resolved,
+            ph_italic_el.paint_visuals.as_deref(),
+        );
+        assert_eq!(ph_italic_ts.weight, 700);
+        assert_eq!(
+            ph_italic_ts.font_style,
+            zenui_style::cascade::FontStyleVal::Italic
+        );
+        assert!(
+            (ph_italic_ts.size - 24.0).abs() < 1.5,
+            "::placeholder partial font-style/weight override must inherit animated owner font-size (~24px), got {}",
+            ph_italic_ts.size
         );
         let sel = inherit_pv.selection_visual.as_ref().expect("sel visual");
         assert_eq!(sel.color, None, "::selection color: inherit must stay None");
@@ -1165,6 +1228,20 @@ mod tests {
             sel_bg.background_color,
             Some(DynamicColorOverride::Literal(red)),
             "::selection background-color: inherit must keep owner's red background"
+        );
+
+        // 推进至稳态并验证 `grad_mid` 确实位于起点红与终态蓝之间（排除目标态短路重言式断言）。
+        cache.advance(Duration::from_millis(150));
+        let s_end = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("aend");
+        let grad_target = find_paint(&s_end, grad_id)
+            .paint_visuals
+            .as_deref()
+            .and_then(|v| v.bg_layers.clone())
+            .expect("grad target");
+        assert_ne!(grad_mid, grad_before);
+        assert_ne!(
+            grad_mid, grad_target,
+            "midpoint currentColor gradient must differ from settled target gradient"
         );
 
         // 卸载列表第 2 项时，脱离幽灵保留卸载前 `:nth-child(2n)`（蓝），不误匹配 `:first-child`/`:last-child`/`:only-child`。

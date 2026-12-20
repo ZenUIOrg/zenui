@@ -627,7 +627,7 @@ impl<'a> Builder<'a> {
         ancestor_utilities: &[zenui_style::cascade::SheetRef],
         root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
     ) -> Self {
-        if detached || parent_computed.is_some() || root_sibling_position.is_some() {
+        if detached || parent_computed.is_some() {
             self.cascade.mark_detached_subtree(root_sibling_position);
         }
         self.root_parent_computed = parent_computed;

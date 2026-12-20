@@ -821,4 +821,57 @@ fn current_color_marker_sync_in_keyframes_and_child_color_override_isolation() {
         child_anim.paint.fill, expected_fill,
         "child with overridden `color` must not inherit parent's resynced currentColor RGBA"
     );
+
+    // 3. 父元素在两个不同 `currentColor` 模板之间切换继承 `text-shadow` 且子节点覆写 `color: yellow` 时，
+    //    子节点继承新模板后必须立刻按自身 `yellow` 重算阴影色，而非残留父颜色。
+    let ts_sheet = CompiledSheet::parse_css(
+        ".pt1 { color: rgb(255, 0, 0); text-shadow: 0px 1px 0px currentColor; } \
+         .pt2 { color: rgb(255, 0, 0); text-shadow: 0px 4px 0px currentColor; } \
+         .ct { color: rgb(255, 255, 0); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse ts");
+    let ts_layers = StyleLayers {
+        components: &[&ts_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let pt_tgt = Resolve::resolve_layers(
+        &ts_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("pt2")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("pt2");
+    let pt_anim = Resolve::resolve_layers(
+        &ts_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("pt1")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("pt1");
+    let ct_out = Resolve::resolve_layers_with_written(
+        &ts_layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("ct")),
+        &Inherited::from_parent(&pt_tgt),
+        Some(&pt_tgt),
+        &env,
+    )
+    .expect("ct");
+    let mut ct_anim = ct_out.style.clone();
+    let _ = apply_inherited_animation_deltas(
+        &pt_tgt,
+        &pt_anim,
+        ct_out.written_explicit.without(ct_out.inherited_forwarded),
+        &mut ct_anim,
+        &env,
+    );
+    let ts_layers_out = ct_anim.paint.text_shadow.as_deref().expect("text shadow");
+    assert_eq!(ts_layers_out[0].offset_y, FixedPx::from_px_i32(1));
+    assert_eq!(
+        ts_layers_out[0].color,
+        ColorRgba([255, 255, 0, 255]),
+        "inherited text-shadow switching currentColor templates must evaluate against child's own yellow color"
+    );
 }

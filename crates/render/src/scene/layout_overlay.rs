@@ -339,7 +339,10 @@ impl Emitter<'_> {
             self.layout.target_overlay_rects.remove(&root);
             return Ok(None);
         }
-        if let Some(&(cached_anchor, cached_rect)) = self.layout.target_overlay_rects.get(&root)
+        let placement_key = spec.placement_key();
+        if let Some(&(cached_key, cached_anchor, cached_rect)) =
+            self.layout.target_overlay_rects.get(&root)
+            && cached_key == placement_key
             && cached_anchor == anchor
             && self.layout.target_layout_rects.contains_key(&root)
         {
@@ -433,7 +436,7 @@ impl Emitter<'_> {
         snapped?;
         self.layout
             .target_overlay_rects
-            .insert(root, (anchor, target_rect));
+            .insert(root, (placement_key, anchor, target_rect));
         Ok(Some(target_rect))
     }
 

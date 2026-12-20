@@ -210,8 +210,14 @@ pub(super) struct RetainedLayout {
     pub(super) target_layout_rects: HashMap<TaffyNodeId, TargetLayoutBox>,
     pub(super) target_bases: HashMap<TaffyNodeId, TaffyNodeId>,
     pub(super) target_hoisted: HashMap<TaffyNodeId, Vec<TaffyNodeId>>,
-    pub(super) target_overlay_rects:
-        HashMap<TaffyNodeId, (Option<super::overlay::AnchorGeometry>, Rect)>,
+    pub(super) target_overlay_rects: HashMap<
+        TaffyNodeId,
+        (
+            super::overlay::OverlayPlacementKey,
+            Option<super::overlay::AnchorGeometry>,
+            Rect,
+        ),
+    >,
     pub(super) target_layout_dirty: bool,
     pub(super) has_active_layout_animation: bool,
 }

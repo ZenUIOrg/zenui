@@ -987,7 +987,9 @@ fn overlay_borders_and_paint(
             } else {
                 0.0
             };
-        } else if !legacy_winners.contains(Property::OutlineWidth) {
+        } else if !legacy_winners.contains(Property::OutlineWidth)
+            && (!is_animation_overlay || resolved.outline_width == 0.0)
+        {
             resolved.outline_width = p.outline_width.to_f32_px().max(0.0);
         }
     }

@@ -845,6 +845,52 @@ pub fn resync_animated_current_color(
     }
 }
 
+/// 按 CSS Backgrounds 3 used-value 规则同步动效采样后的 `border-*-width` 与 `border-*-style`：
+/// 任一侧样式为 `none`/`hidden` 时宽度归零；若某侧由目标态 `none`/`hidden` 恢复为可见样式且宽度未独立动画，
+/// 则从目标态归零前快照恢复声明宽度。
+pub fn resync_animated_border_widths(
+    style: &mut ComputedStyle,
+    target: &ComputedStyle,
+    explicitly_animated: WrittenProperties,
+) {
+    let sides = [
+        (
+            StandardProperty::BorderTopWidth,
+            style.paint.border_style.top,
+            target.paint.border_style.top,
+            &mut style.layout.border_width.top,
+        ),
+        (
+            StandardProperty::BorderRightWidth,
+            style.paint.border_style.right,
+            target.paint.border_style.right,
+            &mut style.layout.border_width.right,
+        ),
+        (
+            StandardProperty::BorderBottomWidth,
+            style.paint.border_style.bottom,
+            target.paint.border_style.bottom,
+            &mut style.layout.border_width.bottom,
+        ),
+        (
+            StandardProperty::BorderLeftWidth,
+            style.paint.border_style.left,
+            target.paint.border_style.left,
+            &mut style.layout.border_width.left,
+        ),
+    ];
+    for (w_prop, cur_style, tgt_style, width_slot) in sides {
+        if cur_style.suppresses_border_width() {
+            *width_slot = FixedPx::ZERO;
+        } else if tgt_style.suppresses_border_width()
+            && !explicitly_animated.contains(w_prop)
+            && *width_slot == FixedPx::ZERO
+        {
+            *width_slot = target.unzeroed_border_width_side(w_prop);
+        }
+    }
+}
+
 /// 将父节点正在动画中的继承属性增量传播到未显式覆写该属性的子节点计算样式，
 /// 返回本次传播实际修改的动画类别标志（父节点无动画时 O(1) 零分配短路）。
 pub fn apply_inherited_animation_deltas(
@@ -859,6 +905,7 @@ pub fn apply_inherited_animation_deltas(
     }
     let mut flags = AnimCategoryFlags::NONE;
     let mut color_changed = false;
+    let mut copied_current_color_expr = false;
     for &prop in INHERITED_ANIMATABLE_PROPS {
         if child_written_explicit.contains(prop) {
             continue;
@@ -875,16 +922,21 @@ pub fn apply_inherited_animation_deltas(
         {
             continue;
         }
-        if property_differs(parent_target, parent_animated, ap) {
+        if property_differs(parent_target, parent_animated, ap)
+            || parent_target.current_color_template_owned(prop)
+                != parent_animated.current_color_template_owned(prop)
+        {
             copy_property_value(parent_animated, ap, dst);
             flags = flags.union(anim_category(ap));
             if prop == StandardProperty::Color {
                 color_changed = true;
+            } else if parent_animated.has_current_color_expr(prop) {
+                copied_current_color_expr = true;
             }
         }
     }
-    if color_changed {
-        // 子节点自身显式声明的 `border-color: currentColor` 等恰恰需要随继承动画色重算；
+    if color_changed || copied_current_color_expr {
+        // 子节点自身显式声明或新继承的 `currentColor` 模板必须按子节点当前 `color` 重算；
         // 若子节点独立动画了某属性，由调用方在后续本节点过渡/关键帧阶段覆写。
         resync_animated_current_color(dst, env, WrittenProperties::EMPTY);
     }
@@ -964,6 +1016,9 @@ impl super::Animate {
         }
         if animated.contains(StandardProperty::Color) {
             resync_animated_current_color(&mut out, env, animated);
+        }
+        if out.paint.border_style != to.paint.border_style {
+            resync_animated_border_widths(&mut out, to, animated);
         }
         out
     }

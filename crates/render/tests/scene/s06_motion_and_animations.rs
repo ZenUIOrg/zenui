@@ -1681,7 +1681,7 @@ fn s06_l2_target_root_scroll_fixed_cb_detached_overlay_and_overlay_edge_cases() 
         let fixed_a = signal(true);
         let fixed_b = signal(false);
         let ov_big = signal(false);
-        let col_open = signal(false);
+        let col_open = signal(true);
         let font_big = signal(false);
         let ov_anchor_ref = element_ref();
         css! {
@@ -1738,12 +1738,12 @@ fn s06_l2_target_root_scroll_fixed_cb_detached_overlay_and_overlay_edge_cases() 
                 height: 40px;
             }
             .col-disc {
-                display: none;
+                display: flex;
                 flex-direction: column;
                 transition: display 200ms linear allow-discrete;
             }
-            .col-disc[data-open="true"] {
-                display: flex;
+            .col-disc[data-open="false"] {
+                display: none;
             }
             .fixed-typo {
                 font-size: 16px;
@@ -1763,7 +1763,7 @@ fn s06_l2_target_root_scroll_fixed_cb_detached_overlay_and_overlay_edge_cases() 
                     <button aria:label="FlipA" on:click={move || fixed_a.set(false)}>"A"</button>
                     <button aria:label="FlipB" on:click={move || fixed_b.set(true)}>"B"</button>
                     <button aria:label="OvBig" on:click={move || ov_big.set(true)}>"O"</button>
-                    <button aria:label="OpenCol" on:click={move || col_open.set(true)}>"C"</button>
+                    <button aria:label="CloseCol" on:click={move || col_open.set(false)}>"C"</button>
                     <button aria:label="BigFont" on:click={move || font_big.set(true)}>"F"</button>
                 </view>
                 <view aria:label="PageGrow" class="page-grow" data:mode={move || mode.get().to_string()} />
@@ -1918,20 +1918,24 @@ fn s06_l2_target_root_scroll_fixed_cb_detached_overlay_and_overlay_edge_cases() 
         "nested overlay anchored inside animated overlay must track target anchor y (y0={nested_y0}, y1={nested_y1})"
     );
 
-    // 4. `display: none -> flex` 保留 `flex-direction: column`；`font-size` 动画保持固定像素 `line-height`/`letter-spacing`。
-    runtime.click_label("OpenCol").expect("open col");
+    // 4. `display: flex -> none`（t=25% 期间目标为 `none`、动画保活 `flex`）保留 `flex-direction: column`；
+    //    `font-size` 动画保持固定像素 `line-height`/`letter-spacing`。
+    runtime.click_label("CloseCol").expect("close col");
     runtime.click_label("BigFont").expect("big font");
     let snap_ft = runtime.presentation().expect("snap_ft");
     let _ = Scene::build_cached(&snap_ft, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ft0");
-    cache.advance(Duration::from_millis(100));
-    let s_ft =
-        Scene::build_cached(&snap_ft, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ft100");
-    let c1 = s_ft.node(col_c1_id).unwrap().rect();
-    let c2 = s_ft.node(col_c2_id).unwrap().rect();
+    cache.advance(Duration::from_millis(50));
+    let s_ft50 =
+        Scene::build_cached(&snap_ft, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ft50");
+    let c1 = s_ft50.node(col_c1_id).unwrap().rect();
+    let c2 = s_ft50.node(col_c2_id).unwrap().rect();
     assert!(
         c2.y >= c1.y + 19.0 && (c2.x - c1.x).abs() < 1.0,
-        "allow-discrete display: none -> flex must preserve flex-direction: column (c1={c1:?}, c2={c2:?})"
+        "allow-discrete display: flex -> none mid-transition must preserve flex-direction: column (c1={c1:?}, c2={c2:?})"
     );
+    cache.advance(Duration::from_millis(50));
+    let s_ft =
+        Scene::build_cached(&snap_ft, vp(300.0, 200.0), &env, &paths, &mut cache).expect("ft100");
     let rs = s_ft.node(typo_id).unwrap().resolved_style();
     assert!(
         (rs.font_size() - 24.0).abs() < 1.5,
@@ -2014,10 +2018,56 @@ fn s06_presence_exit_only_reopen_nested_covered_strict_keyframes_and_isolated_de
                     <view aria:label="InnerEnterOnly" class="inner-enter-only" />
                 </overlay>
                 <view aria:label="DelayBox" class="delay-box" data:on={move || delay_on.get().to_string()} />
-                <view aria:label="StrictPing" style="width: 20px; height: 20px; animation: ping 200ms linear" />
-                <view aria:label="StrictBounce" style="width: 20px; height: 20px; animation: bounce 200ms linear" />
             </view>
         }
+    }
+
+    // 独立隔离验证未声明 `@keyframes ping` / `bounce` 时在 t=0 与 t=100ms 均零动画、零计时器。
+    {
+        let mut iso_rt = Runtime::with_clock(FakeClock::new());
+        iso_rt
+            .mount(|| {
+                view! {
+                    <view style="width: 120px; height: 80px">
+                        <view aria:label="StrictPing" style="width: 20px; height: 20px; animation: ping 200ms linear" />
+                        <view aria:label="StrictBounce" style="width: 20px; height: 20px; animation: bounce 200ms linear" />
+                    </view>
+                }
+            })
+            .expect("mount strict");
+        let mut iso_cache = SceneCache::new();
+        let iso_env = SceneEnv::default();
+        let iso_paths = InteractionPaths::default();
+        let iso_snap = iso_rt.presentation().expect("iso snap");
+        let ping_id = iso_snap.find_label("StrictPing").unwrap().id();
+        let bounce_id = iso_snap.find_label("StrictBounce").unwrap().id();
+        let iso_s0 = Scene::build_cached(
+            &iso_snap,
+            vp(120.0, 80.0),
+            &iso_env,
+            &iso_paths,
+            &mut iso_cache,
+        )
+        .expect("iso s0");
+        assert!(
+            !iso_s0.is_animating() && iso_s0.frame_delay().is_none(),
+            "undeclared ping/bounce without @keyframes must not start animating at t=0"
+        );
+        let ping_b0 = iso_s0.node(ping_id).unwrap().visual_bounds();
+        let bounce_b0 = iso_s0.node(bounce_id).unwrap().visual_bounds();
+        iso_cache.advance(Duration::from_millis(100));
+        let iso_s100 = Scene::build_cached(
+            &iso_snap,
+            vp(120.0, 80.0),
+            &iso_env,
+            &iso_paths,
+            &mut iso_cache,
+        )
+        .expect("iso s100");
+        assert!(!iso_s100.is_animating());
+        assert!((iso_s100.node(ping_id).unwrap().resolved_style().opacity() - 1.0).abs() < 1e-4);
+        assert_eq!(iso_s100.node(ping_id).unwrap().visual_bounds(), ping_b0);
+        assert_eq!(iso_s100.node(bounce_id).unwrap().visual_bounds(), bounce_b0);
     }
 
     let mut runtime = Runtime::with_clock(FakeClock::new());
@@ -2036,14 +2086,8 @@ fn s06_presence_exit_only_reopen_nested_covered_strict_keyframes_and_isolated_de
     let inner_enter_id = snap0.find_label("InnerEnterOnly").unwrap().id();
     let _ = Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("s0");
     cache.advance(Duration::from_millis(250));
-    let s_settled =
+    let _ =
         Scene::build_cached(&snap0, vp(300.0, 200.0), &env, &paths, &mut cache).expect("settled");
-
-    // 未声明 `@keyframes ping` / `bounce` 且无 `animate-*` 类时绝不回退启动动画。
-    assert!(
-        !s_settled.is_animating(),
-        "undeclared `ping`/`bounce` animation names without @keyframes must not animate"
-    );
 
     // 独立隔离验证正 delay 反向取消：`is_animating()` 与 `frame_delay()` 立即归零。
     runtime.click_label("ToggleDelay").expect("d on");
@@ -2230,5 +2274,323 @@ fn s06_presence_exit_only_reopen_nested_covered_strict_keyframes_and_isolated_de
     assert!(
         s_neo_done.entered_overlay_roots().contains(&inner_enter_id),
         "non-exiting enter-only descendant must deliver enterfinished after parent ghost reopen"
+    );
+}
+
+#[test]
+fn s06_overlay_placement_key_closed_nested_ghost_legacy_color_and_border_style_zeroing() {
+    #[component]
+    fn EdgeRegressionApp() -> MountResult<MountPlan> {
+        let side = signal("bottom".to_owned());
+        let ov_big = signal(false);
+        let outer_open = signal(true);
+        let inner_open = signal(true);
+        let border_off = signal(false);
+        let border_on = signal(false);
+        let anchor_ref = element_ref();
+        css! {
+            .ov-grow {
+                width: 80px;
+                height: 20px;
+                transition: height 200ms linear;
+            }
+            .ov-grow[data-big="true"] { height: 60px; }
+            .outer-ov {
+                width: 100px;
+                height: 60px;
+                opacity: 1;
+                transition: opacity 100ms linear;
+            }
+            .outer-ov[data-ending-style] { opacity: 0; }
+            .inner-ov {
+                width: 50px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 300ms linear;
+            }
+            .inner-ov[data-ending-style] { opacity: 0; }
+            .bs-fwd {
+                width: 80px;
+                height: 20px;
+                border-style: none;
+                border-top-width: 4px;
+                border-top-style: solid;
+                outline-width: 4px;
+                outline-style: solid;
+                outline-color: rgb(255, 0, 0);
+                transition: border-top-style 200ms linear allow-discrete,
+                            outline-style 200ms linear allow-discrete;
+            }
+            .bs-fwd[data-off="true"] {
+                border-top-style: none;
+                outline-style: none;
+            }
+            .bs-rev {
+                width: 80px;
+                height: 20px;
+                border-style: none;
+                border-top-width: 4px;
+                transition: border-top-style 200ms linear allow-discrete;
+            }
+            .bs-rev[data-on="true"] {
+                border-top-style: solid;
+            }
+        }
+        view! {
+            <view style="width: 300px; height: 300px">
+                <button aria:label="FlipSide" on:click={move || side.set("top".to_owned())}>"S"</button>
+                <button aria:label="GrowOv" on:click={move || ov_big.set(true)}>"G"</button>
+                <button aria:label="ToggleOuter" on:click={move || outer_open.set(!outer_open.get())}>"TO"</button>
+                <button aria:label="CloseInner" on:click={move || inner_open.set(false)}>"CI"</button>
+                <button aria:label="ToggleBorders" on:click={move || {
+                    border_off.set(true);
+                    border_on.set(true);
+                }}>"B"</button>
+                <view ref={anchor_ref} aria:label="AnchorMid" style="position: absolute; left: 100px; top: 140px; width: 40px; height: 20px" />
+                <overlay aria:label="SideOv" open={true} anchor={anchor_ref} anchor-facts="none" side={side} align="start" style="width: 80px">
+                    <view aria:label="SideOvGrow" class="ov-grow" data:big={move || ov_big.get().to_string()} />
+                </overlay>
+                <overlay aria:label="OuterShortOv" open={outer_open} class="outer-ov">
+                    <overlay aria:label="InnerLongOv" open={inner_open} class="inner-ov" />
+                </overlay>
+                <view aria:label="BsFwd" class="bs-fwd" data:off={move || border_off.get().to_string()}>
+                    <view aria:label="BsFwdChild" style="width: 10px; height: 10px" />
+                </view>
+                <view aria:label="BsRev" class="bs-rev" data:on={move || border_on.get().to_string()}>
+                    <view aria:label="BsRevChild" style="width: 10px; height: 10px" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <EdgeRegressionApp /> })
+        .expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let u0 = runtime.presentation_update().expect("u0");
+    let snap0 = u0.snapshot();
+    let anchor_id = snap0.find_label("AnchorMid").unwrap().id();
+    let side_ov_id = snap0.find_label("SideOv").unwrap().id();
+    let outer_id = snap0.find_label("OuterShortOv").unwrap().id();
+    let inner_id = snap0.find_label("InnerLongOv").unwrap().id();
+    let bs_fwd_id = snap0.find_label("BsFwd").unwrap().id();
+    let bs_fwd_child_id = snap0.find_label("BsFwdChild").unwrap().id();
+    let bs_rev_id = snap0.find_label("BsRev").unwrap().id();
+    let bs_rev_child_id = snap0.find_label("BsRevChild").unwrap().id();
+    let s0 = Scene::build_cached_with_delta(
+        snap0,
+        u0.delta(),
+        vp(300.0, 300.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s0");
+    let anchor_y = s0.node(anchor_id).unwrap().rect().y;
+
+    // 1. 增量 delta 下动画运行中途修改 `<overlay side>`：`target_visual_bounds` 必须立即刷新到锚点上方。
+    runtime.click_label("GrowOv").expect("grow ov");
+    let u1 = runtime.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(300.0, 300.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s1");
+    assert!(
+        s1.node(side_ov_id).unwrap().target_visual_bounds().y >= anchor_y + 19.0,
+        "initial side=bottom target_visual_bounds must be below anchor"
+    );
+    cache.advance(Duration::from_millis(50));
+    runtime.click_label("FlipSide").expect("flip side");
+    let u2 = runtime.presentation_update().expect("u2");
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 300.0),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("s2");
+    assert_eq!(
+        s2.layout_stats().full_rebuilds(),
+        0,
+        "flipping overlay side must stay on the incremental delta path"
+    );
+    assert!(
+        s2.node(side_ov_id).unwrap().target_visual_bounds().y < anchor_y,
+        "changing overlay side to top mid-animation must invalidate target_overlay_rects (target_y={}, anchor_y={})",
+        s2.node(side_ov_id).unwrap().target_visual_bounds().y,
+        anchor_y
+    );
+
+    // 2. 纯旧 `StyleList` 通道（无 `StyleSet`/级联表）过渡文本 `color` 时，
+    //    显式 `border-accent` 与 `outline-accent` 绝不被默认 `currentColor` 掩码覆盖。
+    {
+        use zenui_presentation::{
+            Appearance, NodeId as PresNodeId, NodeRef, PresentationSnapshot, SnapshotElement,
+            SnapshotNode, SnapshotSemantics,
+        };
+        let leg_id = PresNodeId::mint(1, NodeRef::new(901, 1).expect("nonzero gen"));
+        let styles = zenui_style::parse_class_literal(
+            "transition-fast text-muted hover:text-default border-2 border-accent outline-2 outline-accent",
+        )
+        .expect("parse legacy styles");
+        let el = SnapshotElement::new(
+            leg_id,
+            "view",
+            Vec::new(),
+            zenui_style::StyleList::from(styles),
+            None,
+            SnapshotSemantics::default(),
+            Vec::new(),
+        );
+        let leg_snap = PresentationSnapshot::new(
+            vec![SnapshotNode::Element(el)],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            1,
+        );
+        let mut leg_cache = SceneCache::new();
+        let leg_s0 = Scene::build_cached(&leg_snap, vp(200.0, 100.0), &env, &paths, &mut leg_cache)
+            .expect("leg0");
+        let leg_rs0 = leg_s0.node(leg_id).unwrap().resolved_style();
+        let leg_border0 = leg_rs0.border_color();
+        let leg_outline0 = leg_rs0.outline_color();
+        let leg_text0 = leg_rs0.text_color();
+        assert!(leg_border0.is_some() && leg_outline0.is_some());
+
+        leg_cache.advance(Duration::from_millis(30));
+        let leg_env_hov = SceneEnv::default().with_hovered(Some(leg_id));
+        let leg_paths_hov = InteractionPaths::new(vec![leg_id], Vec::new(), Vec::new(), 1);
+        let _ = Scene::build_cached(
+            &leg_snap,
+            vp(200.0, 100.0),
+            &leg_env_hov,
+            &leg_paths_hov,
+            &mut leg_cache,
+        )
+        .expect("leg_hov0");
+        leg_cache.advance(Duration::from_millis(50));
+        let leg_s_mid = Scene::build_cached(
+            &leg_snap,
+            vp(200.0, 100.0),
+            &leg_env_hov,
+            &leg_paths_hov,
+            &mut leg_cache,
+        )
+        .expect("leg_hov50");
+        let leg_rs_mid = leg_s_mid.node(leg_id).unwrap().resolved_style();
+        assert_ne!(
+            leg_rs_mid.text_color(),
+            leg_text0,
+            "legacy text color must be mid-transition"
+        );
+        assert_eq!(
+            leg_rs_mid.border_color(),
+            leg_border0,
+            "pure legacy text color transition must not corrupt explicit border_color"
+        );
+        assert_eq!(
+            leg_rs_mid.outline_color(),
+            leg_outline0,
+            "pure legacy text color transition must not corrupt explicit outline_color"
+        );
+    }
+
+    // 3. 离散 `border-top-style` / `outline-style` 跨越 `none` 双向在 t=25% 保持准确的 used width 与内容盒布局。
+    runtime
+        .click_label("ToggleBorders")
+        .expect("toggle borders");
+    let snap3 = runtime.presentation().expect("snap3");
+    let _ = Scene::build_cached(&snap3, vp(300.0, 300.0), &env, &paths, &mut cache).expect("b0");
+    cache.advance(Duration::from_millis(50));
+    let s_b50 =
+        Scene::build_cached(&snap3, vp(300.0, 300.0), &env, &paths, &mut cache).expect("b50");
+    let fwd = s_b50.node(bs_fwd_id).unwrap();
+    let fwd_inset = s_b50.node(bs_fwd_child_id).unwrap().rect().y - fwd.rect().y;
+    assert_eq!(
+        fwd.resolved_style().border_style(),
+        zenui_style::BorderStyle::Solid,
+        "solid -> none at t=25% must hold solid border style"
+    );
+    assert!(
+        (fwd_inset - 4.0).abs() < 0.5,
+        "solid -> none at t=25% must preserve 4px Taffy border inset (got {fwd_inset})"
+    );
+    assert!(
+        (fwd.resolved_style().outline_width() - 4.0).abs() < 0.1,
+        "outline-style solid -> none at t=25% must retain 4px outline width"
+    );
+    let rev = s_b50.node(bs_rev_id).unwrap();
+    let rev_inset = s_b50.node(bs_rev_child_id).unwrap().rect().y - rev.rect().y;
+    assert_eq!(
+        rev.resolved_style().border_style(),
+        zenui_style::BorderStyle::None,
+        "none -> solid at t=25% must hold none border style"
+    );
+    assert!(
+        rev_inset.abs() < 0.5,
+        "none -> solid at t=25% must not reserve 4px Taffy border inset while style holds none (got {rev_inset})"
+    );
+    // 再推进 100ms（t=75%）：两侧均已翻过离散中点，Taffy 边框内缩同步翻转。
+    cache.advance(Duration::from_millis(100));
+    let s_b150 =
+        Scene::build_cached(&snap3, vp(300.0, 300.0), &env, &paths, &mut cache).expect("b150");
+    let fwd_inset_75 =
+        s_b150.node(bs_fwd_child_id).unwrap().rect().y - s_b150.node(bs_fwd_id).unwrap().rect().y;
+    let rev_inset_75 =
+        s_b150.node(bs_rev_child_id).unwrap().rect().y - s_b150.node(bs_rev_id).unwrap().rect().y;
+    assert!(
+        fwd_inset_75.abs() < 0.5,
+        "solid -> none at t=75% must collapse border inset to 0px (got {fwd_inset_75})"
+    );
+    assert!(
+        (rev_inset_75 - 4.0).abs() < 0.5,
+        "none -> solid at t=75% must restore 4px border inset (got {rev_inset_75})"
+    );
+
+    // 4. 外层 Presence `<overlay>` 退出/完成/重开绝不得清掉内部已独立退场的关闭嵌套 `<overlay>` 轨道。
+    cache.advance(Duration::from_millis(250));
+    let _ = Scene::build_cached(&snap3, vp(300.0, 300.0), &env, &paths, &mut cache).expect("bset");
+    runtime.click_label("CloseInner").expect("close inner");
+    let snap_ci = runtime.presentation().expect("snap_ci");
+    let _ = Scene::build_cached(&snap_ci, vp(300.0, 300.0), &env, &paths, &mut cache).expect("ci0");
+    cache.advance(Duration::from_millis(50));
+    runtime.click_label("ToggleOuter").expect("close outer");
+    let snap_co = runtime.presentation().expect("snap_co");
+    let _ = Scene::build_cached(&snap_co, vp(300.0, 300.0), &env, &paths, &mut cache).expect("co0");
+    // 推进 110ms（总 t=160ms）：100ms 的外层已完成退场，300ms 的内层仍应存活且未提前报 `exited`。
+    cache.advance(Duration::from_millis(110));
+    let s_outer_done =
+        Scene::build_cached(&snap_co, vp(300.0, 300.0), &env, &paths, &mut cache).expect("co110");
+    assert!(
+        s_outer_done.exited_overlay_roots().contains(&outer_id),
+        "outer 100ms ghost should finish by t=160ms"
+    );
+    assert!(
+        !s_outer_done.exited_overlay_roots().contains(&inner_id),
+        "outer ghost retirement must not prematurely abort independent 300ms inner overlay ghost"
+    );
+    assert!(
+        s_outer_done.exiting_overlay_roots().contains(&inner_id),
+        "independent 300ms inner overlay ghost must remain active after outer ghost finishes"
+    );
+    // 再推进 180ms（总 t=340ms）：内层自然完成退场并交付一次 `exited`。
+    cache.advance(Duration::from_millis(180));
+    let s_inner_done =
+        Scene::build_cached(&snap_co, vp(300.0, 300.0), &env, &paths, &mut cache).expect("co290");
+    assert!(
+        s_inner_done.exited_overlay_roots().contains(&inner_id),
+        "inner overlay ghost must deliver exited upon its own 300ms completion"
     );
 }

@@ -41,6 +41,18 @@ pub(super) fn legacy_resolved_to_computed(
     cascade_transform: Option<&CascadeTransform>,
 ) -> ComputedStyle {
     let mut style = ComputedStyle::initial();
+    // 纯旧 `StyleList` 通道全部颜色均已解析为具体字面色，必须清除默认 `currentColor` 掩码，
+    // 避免文本 `color` 过渡时 `resync_animated_current_color` 覆盖显式边框或轮廓色。
+    for prop in [
+        StandardProperty::BorderTopColor,
+        StandardProperty::BorderRightColor,
+        StandardProperty::BorderBottomColor,
+        StandardProperty::BorderLeftColor,
+        StandardProperty::OutlineColor,
+        StandardProperty::TextDecorationColor,
+    ] {
+        style.clear_current_color_expr(prop);
+    }
     style.paint.background_color = color_to_rgba(resolved.background());
     style.text.color = color_to_rgba(resolved.text_color());
     let bc = color_to_rgba(resolved.border_color());

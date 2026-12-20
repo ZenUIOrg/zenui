@@ -909,7 +909,7 @@ fn run_motion_pass_core(
     Ok(summary)
 }
 
-fn is_closed_overlay(el: &SnapshotElement) -> bool {
+pub(super) fn is_closed_overlay(el: &SnapshotElement) -> bool {
     el.tag() == "overlay" && super::overlay::OverlaySpec::open_of(el).ok() != Some(true)
 }
 
