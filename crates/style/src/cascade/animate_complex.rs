@@ -728,9 +728,9 @@ fn interpolate_grid_track_size(
     t: f64,
 ) -> Option<GridTrackSize> {
     match (a, b) {
-        (GridTrackSize::Breadth(ba), GridTrackSize::Breadth(bb)) => {
-            Some(GridTrackSize::Breadth(interpolate_grid_breadth(ba, bb, t)?))
-        }
+        (GridTrackSize::Breadth(lhs), GridTrackSize::Breadth(rhs)) => Some(GridTrackSize::Breadth(
+            interpolate_grid_breadth(lhs, rhs, t)?,
+        )),
         (GridTrackSize::MinMax(a1, a2), GridTrackSize::MinMax(b1, b2)) => {
             Some(GridTrackSize::MinMax(
                 interpolate_grid_breadth(a1, b1, t)?,

@@ -711,7 +711,7 @@ impl super::SceneCache {
         self.motion.checkpoint()
     }
 
-    /// 恢复此前经 [`SceneCache::motion_checkpoint`] 保存的动效与 Presence 状态机检查点。
+    /// 恢复此前经 [`super::SceneCache::motion_checkpoint`] 保存的动效与 Presence 状态机检查点。
     pub fn restore_motion_checkpoint(&mut self, checkpoint: MotionCheckpoint) {
         self.motion.restore(checkpoint);
     }

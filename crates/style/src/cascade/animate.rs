@@ -380,7 +380,7 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
 /// 1. `from == to`、`t == 0.0`、`t == 1.0` 严格无损返回端点字节，零舍入漂移；
 /// 2. 任一端点完全透明（`alpha == 0`）时其 RGB 通道按无力通道规则直接承接非透明端点的色相与亮度，
 ///    消除 `transparent -> color` 的灰黑边缘；
-/// 3. 过冲或高饱和插值超出 sRGB 色域时自动走 [`oklch_to_rgba8`] 的 16 步确定性色度二分色域映射。
+/// 3. 过冲或高饱和插值超出 sRGB 色域时自动走 `oklch_to_rgba8` 的 16 步确定性色度二分色域映射。
 #[must_use]
 pub fn interpolate_color_oklab(from: ColorRgba, to: ColorRgba, t: f64) -> ColorRgba {
     if from == to || t == 0.0 {

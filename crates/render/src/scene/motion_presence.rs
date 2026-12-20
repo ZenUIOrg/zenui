@@ -187,7 +187,7 @@ impl MotionPresence {
                 || record
                     .ancestors
                     .iter()
-                    .any(|&anc| layout.is_in_display_none_subtree(anc));
+                    .any(|&ancestor| layout.is_in_display_none_subtree(ancestor));
             if !animations_enabled || hidden_by_ancestor {
                 engine.remove_node(MotionKey::Element(id));
                 self.exited.push(id);
@@ -234,7 +234,7 @@ impl MotionPresence {
                 || ghost
                     .ancestors
                     .iter()
-                    .any(|&anc| layout.is_in_display_none_subtree(anc));
+                    .any(|&ancestor| layout.is_in_display_none_subtree(ancestor));
             if !animations_enabled || hidden {
                 aborted.push((ghost.root_id, ghost.subtree_keys.clone()));
                 false
