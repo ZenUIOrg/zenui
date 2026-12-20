@@ -17,7 +17,7 @@ use super::capability_images::{
     is_valid_radial_gradient_prelude,
 };
 use super::color_eval::{ColorEvalCtx, EvalColorSpace, EvaluatedColor, eval_css_color};
-use super::computed_enums::{BackgroundBoxVal, BackgroundRepeatVal};
+use super::computed_enums::{BackgroundBoxVal, BackgroundRepeatVal, BlendModeVal};
 use super::computed_typed::{ObjectPositionVal, eval_typed_lp};
 use super::resolve_apply_bg::parse_background_box_layer;
 use super::resolve_current_color::CurrentColorTemplate;
@@ -469,6 +469,8 @@ pub struct BackgroundLayers {
     pub origins: Option<Arc<[BackgroundBoxVal]>>,
     /// 多层 `background-clip`（仅图层数 > 1 时保存；单层在 `PaintStyle.background_clip`）。
     pub clips: Option<Arc<[BackgroundBoxVal]>>,
+    /// 多层 `background-blend-mode`（仅图层数 > 1 且不全相同时保存；单层在 `PaintStyle.background_blend_mode`）。
+    pub blend_modes: Option<Arc<[BlendModeVal]>>,
 }
 
 impl BackgroundLayers {
@@ -482,6 +484,7 @@ impl BackgroundLayers {
             && self.repeats.is_none()
             && self.origins.is_none()
             && self.clips.is_none()
+            && self.blend_modes.is_none()
     }
 }
 
@@ -1178,6 +1181,15 @@ impl super::computed::PaintStyle {
             .as_deref()
             .and_then(|b| b.clips.as_deref())
             .unwrap_or(std::slice::from_ref(&self.background_clip))
+    }
+
+    /// 类型化 `background-blend-mode` 列表（单层返回自身标量切片）。
+    #[must_use]
+    pub fn background_blend_modes_typed(&self) -> &[BlendModeVal] {
+        self.bg_layers
+            .as_deref()
+            .and_then(|b| b.blend_modes.as_deref())
+            .unwrap_or(std::slice::from_ref(&self.background_blend_mode))
     }
 
     pub(crate) fn set_bg_layer<T>(

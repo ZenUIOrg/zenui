@@ -570,10 +570,8 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S04 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S05–S09），在 FULL_CASCADE 中放行。
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06–S09），在 FULL_CASCADE 中放行。
     let deferred_cases = [
-        ("filter: blur(4px);", "S05"),
-        ("mix-blend-mode: multiply;", "S05"),
         ("animation: spin 1s linear infinite;", "S06"),
         ("animation-duration: 1s;", "S06"),
         ("transition-property: width;", "S06"),

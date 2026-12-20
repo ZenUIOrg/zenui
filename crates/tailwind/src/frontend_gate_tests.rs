@@ -97,16 +97,21 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // 4. `--tw-*` 内部槽位在直接写入时按目标属性门禁校验（S03 边框/轮廓线型放行，S05/S06 延后，非法值拒绝）。
-    for ok_s03_slot in ["[--tw-border-style:dashed]", "[--tw-outline-style:dashed]"] {
+    // 4. `--tw-*` 内部槽位在直接写入时按目标属性门禁校验（S03/S05 放行，S06/S09 延后，非法值拒绝）。
+    for ok_slot in [
+        "[--tw-border-style:dashed]",
+        "[--tw-outline-style:dashed]",
+        "[--tw-blur:blur(4px)]",
+        "[--tw-saturate:saturate(50%)]",
+    ] {
         assert!(
-            ds.compile_checked(ok_s03_slot, CapabilityMatrix::CURRENT)
-                .expect("S03 --tw-* slot should pass CURRENT")
+            ds.compile_checked(ok_slot, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_slot}` should pass CURRENT: {e}"))
                 .is_some()
         );
     }
     for (slot_cls, expected_step) in [
-        ("[--tw-blur:blur(4px)]", "S05"),
+        ("[--tw-backdrop-blur:blur(4px)]", "S09"),
         ("[--tw-ease:steps(4,end)]", "S06"),
     ] {
         let err = ds
@@ -369,12 +374,18 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             def.name
         );
     }
+    // `--tw-saturate` 须为合法 `<filter-function>`，裸 `50%` 闭默认拒绝；`saturate(50%)` 放行。
     assert!(matches!(
         ds.compile_checked("[--tw-saturate:50%]", CapabilityMatrix::CURRENT)
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S05", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
+    assert!(
+        ds.compile_checked("[--tw-saturate:saturate(50%)]", CapabilityMatrix::CURRENT)
+            .expect("--tw-saturate filter function should pass CURRENT in S05")
+            .is_some()
+    );
     assert!(matches!(
         ds.compile_checked("[--tw-backdrop-blur:4px]", CapabilityMatrix::CURRENT)
             .unwrap_err()

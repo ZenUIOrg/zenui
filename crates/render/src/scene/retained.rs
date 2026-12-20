@@ -256,7 +256,7 @@ impl RetainedLayout {
         if motion.has_tracks() {
             for (&tnode, meta) in &builder.meta {
                 if let (Kind::Element(id), Some(resolved)) = (meta.kind, meta.resolved)
-                    && !resolved.has_declared_transform()
+                    && !resolved.establishes_fixed_cb()
                     && motion.has_active_transform_transition(
                         id,
                         resolved,
@@ -955,8 +955,8 @@ impl RetainedLayout {
         debug_assert!(!self.cascade.is_active());
         let mut layout_changed = meta.style.as_ref() != Some(&fresh.style)
             || meta.order != fresh.order
-            || meta.resolved.map(ResolvedStyle::has_declared_transform)
-                != Some(fresh.resolved.has_declared_transform());
+            || meta.resolved.map(ResolvedStyle::establishes_fixed_cb)
+                != Some(fresh.resolved.establishes_fixed_cb());
         if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {
             layout_changed = true;
         }
@@ -1261,7 +1261,7 @@ impl RetainedLayout {
                                 .set_order(made, layout.order)
                                 .map_err(layout_error)?;
                         }
-                        if layout.resolved.has_declared_transform() {
+                        if layout.resolved.establishes_fixed_cb() {
                             self.tree
                                 .set_establishes_fixed_cb(made, true)
                                 .map_err(layout_error)?;

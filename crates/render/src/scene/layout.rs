@@ -25,7 +25,7 @@ use zenui_style::vocabulary::access_key_matches;
 use crate::SceneError;
 use crate::icon::IconElement;
 use crate::image::ImageElement;
-use crate::layout::geometry::{Point, Rect, Viewport, intersects};
+use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::layout::{content_box, content_box_rect, layout_error};
 use crate::text::{CharRange, ShapedText, TextShaper};
 
@@ -600,21 +600,28 @@ impl Emitter<'_> {
 
         let own_clip_path =
             resolve_element_clip_path(local_rect, layout, resolved, paint_visuals.as_deref());
-        let isolation = resolved.isolation() == IsolationVal::Isolate;
         let own_opacity = resolved.opacity().clamp(0.0, 1.0);
+        let own_mix_blend = resolved.mix_blend_mode();
+        let own_filter_ops = paint_visuals.as_deref().and_then(|v| v.filter_ops.clone());
         let is_positioned = meta
             .style
             .as_ref()
             .is_some_and(|s| s.position != taffy::prelude::Position::Static);
         let z_index = resolved.z_index();
-        let owns_effect = own_opacity < 1.0 || own_clip_path.is_some() || isolation;
-        let creates_stacking_context = is_layer_root
-            || owns_effect
+        let is_backdrop_root = is_layer_root
+            || own_opacity < 1.0
+            || own_clip_path.is_some()
+            || resolved.isolation() == IsolationVal::Isolate
             || has_declared_transform
+            || resolved.has_declared_filter()
+            || own_mix_blend != zenui_style::cascade::BlendModeVal::Normal;
+        let creates_stacking_context = is_backdrop_root
             || (z_index.is_some() && (is_positioned || parent_is_flex_or_grid))
             || resolved.container().is_some();
-        let self_effect_id = if owns_effect {
+        // 按 CSS Compositing 1 规范，任意层叠上下文均隔离后代 `mix-blend-mode`；无混合后代时自动省略 GPU 图层。
+        let self_effect_id = if creates_stacking_context {
             scene.property_trees.effects.push(
+                &scene.property_trees.transforms,
                 parent_effect_id,
                 EffectGroupKey::Element(PaintKey::Node(id)),
                 self_tid,
@@ -622,7 +629,10 @@ impl Emitter<'_> {
                 parent_clip_id,
                 own_opacity,
                 own_clip_path.clone(),
-                isolation,
+                own_mix_blend,
+                own_filter_ops,
+                true,
+                is_backdrop_root,
             )
         } else {
             parent_effect_id
@@ -740,15 +750,19 @@ impl Emitter<'_> {
             .target_world_with_offset(self_tid, self_local_offset);
         let visual_bounds = world_transform.map_rect(local_rect);
         let target_visual_bounds = target_world.map_rect(local_rect);
-        let self_clip_node = scene.property_trees.clips.get(self_clip_id);
+        let self_clip_node = scene.property_trees.clips.get(self_clip_id).clone();
         let uia_bounds = intersect_rect(visual_bounds, self_clip_node.overflow_world_aabb);
         let clip_aabb = self_clip_node.world_aabb;
         let clip_empty = self_clip_node.is_empty;
-        let child_clip_aabb = scene
+        let has_filter_outset = scene
             .property_trees
-            .clips
-            .get(child_content_clip)
-            .world_aabb;
+            .effects
+            .has_ancestor_filter_outset(self_effect_id);
+        let paint_clip_empty = if has_filter_outset {
+            scene.property_trees.clips.get(ClipId::ROOT).is_empty
+        } else {
+            clip_empty
+        };
 
         let css_visible = resolved.is_css_visible();
         let out_of_flow = meta.style.as_ref().is_some_and(|s| {
@@ -777,7 +791,10 @@ impl Emitter<'_> {
             .then(|| element.access_key())
             .flatten();
         let mut access_key_underlined = false;
-        if css_visible && !clip_empty {
+        if css_visible
+            && !paint_clip_empty
+            && (has_filter_outset || !scene.property_trees.clips.get(child_content_clip).is_empty)
+        {
             for child in &children {
                 if self.layout.meta.get(child).map(|meta| meta.kind) != Some(Kind::Text) {
                     continue;
@@ -801,7 +818,11 @@ impl Emitter<'_> {
                     context.style,
                     false,
                 );
-                if !intersects(world_transform.map_rect(child_vis_local), child_clip_aabb) {
+                if !scene.property_trees.rect_paint_visible(
+                    world_transform.map_rect(child_vis_local),
+                    child_content_clip,
+                    self_effect_id,
+                ) {
                     continue;
                 }
                 local_foreground_hit_rects.push(child_local);
@@ -849,7 +870,7 @@ impl Emitter<'_> {
         let mut caret_stops = None;
         let mut word_ranges = None;
         let mut is_placeholder_text = false;
-        if intrinsic == Intrinsic::TextInput && css_visible && !clip_empty {
+        if intrinsic == Intrinsic::TextInput && css_visible && !paint_clip_empty {
             let display = display_text(element);
             let input_text_style =
                 effective_input_text_style(display.placeholder, resolved, paint_visuals.as_deref());
@@ -875,7 +896,11 @@ impl Emitter<'_> {
                 input_text_style,
                 display.placeholder,
             );
-            if intersects(world_transform.map_rect(input_vis_local), clip_aabb) {
+            if scene.property_trees.rect_paint_visible(
+                world_transform.map_rect(input_vis_local),
+                self_clip_id,
+                self_effect_id,
+            ) {
                 local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
                 let (local_content, width) = content_box(local_rect, layout);
                 let text_origin = Point::new(
@@ -1048,8 +1073,14 @@ impl Emitter<'_> {
             shaper,
         );
         let hit_visible = css_visible && !clip_empty && overlaps_clip(visual_bounds, clip_aabb);
-        let paint_visible =
-            hit_visible || (css_visible && !clip_empty && overlaps_clip(ink_world, clip_aabb));
+        let paint_visible = hit_visible
+            || (css_visible
+                && !paint_clip_empty
+                && scene.property_trees.rect_paint_visible(
+                    ink_world,
+                    self_clip_id,
+                    self_effect_id,
+                ));
         let paint_element = paint_visible.then(|| {
             Arc::new(PaintElement {
                 paint_key: PaintKey::Node(id),
@@ -1127,7 +1158,7 @@ impl Emitter<'_> {
             css_visible,
             layer,
         );
-        let collected_scrollbars: Vec<CollectedScrollbar> = if !clip_empty {
+        let collected_scrollbars: Vec<CollectedScrollbar> = if !paint_clip_empty {
             local_scrollbars_for(
                 id,
                 local_rect,
@@ -1146,7 +1177,14 @@ impl Emitter<'_> {
                     self_clip_id,
                     bar.track(),
                 );
-                (bar_wb.width > 0.0 && bar_wb.height > 0.0).then_some(CollectedScrollbar {
+                let visible = (bar_wb.width > 0.0 && bar_wb.height > 0.0)
+                    || (has_filter_outset
+                        && scene.property_trees.rect_paint_visible(
+                            world_transform.map_rect(bar.track()),
+                            self_clip_id,
+                            self_effect_id,
+                        ));
+                visible.then_some(CollectedScrollbar {
                     scrollbar: bar,
                     transform_id: self_tid,
                     local_offset: self_local_offset,
@@ -1172,7 +1210,7 @@ impl Emitter<'_> {
             local_offset: self_local_offset,
             self_clip_id,
             effect_id: self_effect_id,
-            owns_effect,
+            owns_effect: creates_stacking_context,
             creates_stacking_context,
             is_positioned,
             is_floated,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::clip_path_ir::ClipPathVal;
 use super::color_spaces::ExactColor;
 use super::computed::{
-    BlendModeVal, BuiltinAnimationVal, ComputedStyle, ContainerTypeVal, CustomProps,
+    BlendModeVal, BuiltinAnimationVal, ComputedStyle, ContainerTypeVal, CustomProps, FilterOp,
     LegacyJustifyItems, LineHeightExact, RegisteredProps, Transform2dOp, TransformBoxVal,
     TransitionEasing, TransitionPropertyMask, UnforcedColorSnapshot,
 };
@@ -45,6 +45,8 @@ pub struct Effects {
     pub rotate: Option<FixedDeg>,
     /// `filter`
     pub filter: Option<Arc<str>>,
+    /// 类型化 `filter` 操作列表（零帧路径解析，供 Render-Graph 与 damage 直接消费）。
+    pub filter_ops: Option<Arc<[FilterOp]>>,
     /// `backdrop-filter`
     pub backdrop_filter: Option<Arc<str>>,
     /// `mix-blend-mode`

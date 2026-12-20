@@ -693,7 +693,7 @@ impl<'a> Builder<'a> {
                 .set_order(node, layout.order)
                 .map_err(layout_error)?;
         }
-        if layout.resolved.has_declared_transform() {
+        if layout.resolved.establishes_fixed_cb() {
             self.tree
                 .set_establishes_fixed_cb(node, true)
                 .map_err(layout_error)?;

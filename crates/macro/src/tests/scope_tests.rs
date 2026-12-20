@@ -1155,7 +1155,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
         "{deferred}"
     );
 
-    // S03 起 `::after` 伪元素在 `css!` 中合法通过，延后至 S05 的 `filter` 仍诚实拒绝。
+    // S03 起 `::after` 伪元素在 `css!` 中合法通过；S05 起 `filter`/`mix-blend-mode` 通过，S09 延后项仍诚实拒绝。
     let pseudo_ok = expand_component(
         quote! {},
         quote! {
@@ -1168,11 +1168,24 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .expect("::after should pass css! in S03");
     assert!(pseudo_ok.to_string().contains("::after"), "{pseudo_ok}");
 
+    // S05 起 `filter` 与 `mix-blend-mode` 在 `css!` 中合法通过，延后至 S09 的 `backdrop-filter` 仍诚实拒绝。
+    let s05_ok = expand_component(
+        quote! {},
+        quote! {
+            fn ProbeS05Ok() -> MountResult<MountPlan> {
+                css! { .card { filter: blur(4px) brightness(110%); mix-blend-mode: multiply; } }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .expect("filter and mix-blend-mode should pass css! in S05");
+    assert!(s05_ok.to_string().contains("card"), "{s05_ok}");
+
     let deferred_css = expand_component(
         quote! {},
         quote! {
             fn Probe() -> MountResult<MountPlan> {
-                css! { .card { filter: blur(4px); } }
+                css! { .card { backdrop-filter: blur(4px); } }
                 view! { <view class="card" /> }
             }
         },
@@ -1180,7 +1193,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .unwrap_err();
     assert!(
         deferred_css.to_string().contains("invalid `css!` block")
-            && deferred_css.to_string().contains("S05"),
+            && deferred_css.to_string().contains("S09"),
         "{deferred_css}"
     );
 }

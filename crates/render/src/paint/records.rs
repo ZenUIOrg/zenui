@@ -304,7 +304,7 @@ impl PaintCache {
             match prev {
                 None => {
                     if next_vis {
-                        damage.push(&next.world_paint_bounds, viewport);
+                        damage.push(&effective_paint_bounds(next_pt, next), viewport);
                     }
                 }
                 Some(prev) => {
@@ -313,10 +313,10 @@ impl PaintCache {
                         // 始终位于 `opacity: 0` 或空 `clip-path` 子树内：不产出可见 damage。
                     } else if prev_vis != next_vis {
                         if prev_vis {
-                            damage.push(&prev.world_paint_bounds, viewport);
+                            damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
                         }
                         if next_vis {
-                            damage.push(&next.world_paint_bounds, viewport);
+                            damage.push(&effective_paint_bounds(next_pt, next), viewport);
                         }
                     } else {
                         let transform_changed = prev_pt
@@ -330,8 +330,8 @@ impl PaintCache {
                         let effect_changed =
                             !effect_chain_eq(prev_pt, prev.effect_id, next_pt, next.effect_id);
                         if content_changed || transform_changed || clip_changed || effect_changed {
-                            damage.push(&prev.world_paint_bounds, viewport);
-                            damage.push(&next.world_paint_bounds, viewport);
+                            damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
+                            damage.push(&effective_paint_bounds(next_pt, next), viewport);
                         }
                     }
                 }
@@ -359,7 +359,7 @@ impl PaintCache {
             {
                 let prev = &prev_items[idx];
                 if !prev_pt.effects.is_effectively_invisible(prev.effect_id) {
-                    damage.push(&prev.world_paint_bounds, viewport);
+                    damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
                 }
                 if matches!(key, DisplayItemKey::Scrollbar(_, _)) {
                     removed_scrollbar = true;
@@ -395,13 +395,13 @@ impl PaintCache {
                         if let Some(&pi) = applied.by_key.get(k) {
                             let prev = &prev_items[pi];
                             if !prev_pt.effects.is_effectively_invisible(prev.effect_id) {
-                                damage.push(&prev.world_paint_bounds, viewport);
+                                damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
                             }
                         }
                         if let Some(&ni) = next_by_key.get(k) {
                             let next = &items[ni];
                             if !next_pt.effects.is_effectively_invisible(next.effect_id) {
-                                damage.push(&next.world_paint_bounds, viewport);
+                                damage.push(&effective_paint_bounds(next_pt, next), viewport);
                             }
                         }
                     }
@@ -474,6 +474,35 @@ fn clip_chain_eq(
     }
 }
 
+/// 沿条目所属效果组祖先链按 W3C 顺序展开四向滤镜外扩并分段施加前后裁剪，得到可用于保守 damage 的最终屏幕边界。
+fn effective_paint_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
+    // 快路径：祖先链上无非零世界空间滤镜外扩时直接返回条目已裁剪世界边界。
+    if !pt.effects.has_ancestor_filter_outset(item.effect_id) {
+        return item.world_paint_bounds;
+    }
+
+    // 存在滤镜外扩祖先时从未裁剪的本地墨迹范围出发，经统一 W3C 传播链展开外扩并分段裁剪，
+    // 确保屏幕外元素或被外层 `overflow: hidden` 包裹的滤镜子元素投射进可见区的脏区不被提前裁空。
+    let world_mat = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset);
+    let local_bounds = match &item.payload {
+        DisplayPayload::Element { element, .. } => element.bounds,
+        DisplayPayload::Scrollbar(bar) => bar.track(),
+    };
+    let mut rect = world_mat.map_rect(local_bounds);
+    let aa = world_mat.world_aa_margin();
+    if aa > 0.0 && rect.width > 0.0 && rect.height > 0.0 {
+        rect = Rect::new(
+            rect.x - aa,
+            rect.y - aa,
+            rect.width + 2.0 * aa,
+            rect.height + 2.0 * aa,
+        );
+    }
+    pt.propagate_rect_through_effects(rect, item.clip_id, item.effect_id, true, true)
+}
+
 fn effect_chain_eq(
     prev_pt: &PropertyTrees,
     mut prev_id: EffectId,
@@ -492,12 +521,19 @@ fn effect_chain_eq(
         if pn.group_key != nn.group_key
             || pn.opacity != nn.opacity
             || pn.isolation != nn.isolation
+            || pn.is_backdrop_root != nn.is_backdrop_root
+            || pn.mix_blend_mode != nn.mix_blend_mode
+            || pn.filter_ops != nn.filter_ops
             || pn.needs_gpu_layer() != nn.needs_gpu_layer()
             || pn.clip_path != nn.clip_path
         {
             return false;
         }
-        if pn.clip_path.is_some() || pn.needs_gpu_layer() {
+        if pn.clip_path.is_some()
+            || pn.needs_gpu_layer()
+            || pn.has_active_filter()
+            || pn.mix_blend_mode != zenui_style::cascade::BlendModeVal::Normal
+        {
             let pw = prev_pt
                 .transforms
                 .world_with_offset(pn.transform_id, pn.local_offset);
@@ -552,7 +588,13 @@ fn caret_rects(items: &[DisplayItem], pt: &PropertyTrees, visible: bool) -> Vec<
             } else {
                 mapped
             };
-            Some(clip_rect(inflated, pt.clips.get(item.clip_id).world_aabb))
+            Some(pt.propagate_rect_through_effects(
+                inflated,
+                item.clip_id,
+                item.effect_id,
+                true,
+                true,
+            ))
         })
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
         .collect()
@@ -593,6 +635,8 @@ fn has_non_finite_geometry(items: &[DisplayItem], pt: &PropertyTrees) -> bool {
         while let Some(id) = eid {
             let en = pt.effects.get(id);
             if !(en.opacity.is_finite()
+                && en.filter_outset.iter().all(|v| v.is_finite())
+                && en.world_filter_outset.iter().all(|v| v.is_finite())
                 && rect_is_finite(en.subtree_world_bounds)
                 && en.local_offset.x.is_finite()
                 && en.local_offset.y.is_finite()
@@ -615,12 +659,4 @@ fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {
         .iter()
         .filter(|element| damage.intersects(element.uia_bounds()))
         .count() as u64
-}
-
-fn clip_rect(rect: Rect, clip: Rect) -> Rect {
-    let x = rect.x.max(clip.x);
-    let y = rect.y.max(clip.y);
-    let width = (rect.right().min(clip.right()) - x).max(0.0);
-    let height = (rect.bottom().min(clip.bottom()) - y).max(0.0);
-    Rect::new(x, y, width, height)
 }

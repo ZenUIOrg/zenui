@@ -29,6 +29,7 @@ pub use super::computed_typed::{
     TransitionPropertyMask, WebkitBoxOrientVal,
 };
 use super::facts::Environment;
+pub use super::filter_ir::{FilterOp, filter_ops_has_active};
 use super::property::{CustomPropId, StandardProperty};
 use super::resolve_current_color::{CompiledCurrentColorExpr, CurrentColorTemplate};
 use super::types::{

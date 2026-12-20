@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use taffy::prelude::{Layout as TaffyLayout, LengthPercentage as TaffyLP, Style};
 use zenui_style::cascade::{
-    BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BorderRadii, BorderStyleVal,
-    BoxShadowLayer, ClipPathVal, ColorRgba, CompiledCurrentColorExpr, ComputedStyle, FixedPercent,
-    FixedPx, ImageRenderingVal, LengthPercentage, LengthPercentageOrAuto, ResolveOutput,
-    StandardProperty, TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal,
-    TextShadowLayer, TransformBoxVal,
+    BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BlendModeVal, BorderRadii,
+    BorderStyleVal, BoxShadowLayer, ClipPathVal, ColorRgba, CompiledCurrentColorExpr,
+    ComputedStyle, FilterOp, FixedPercent, FixedPx, ImageRenderingVal, LengthPercentage,
+    LengthPercentageOrAuto, ResolveOutput, StandardProperty, TextDecorationLineFlags,
+    TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer, TransformBoxVal,
 };
 use zenui_style::{BorderStyle, Color, Property, TextDecoration};
 
@@ -203,6 +203,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) bg_origin: BackgroundBoxVal,
     /// 单层背景裁剪盒（`bg_layers.clips` 为 `None` 时的标量回落）。
     pub(crate) bg_clip: BackgroundBoxVal,
+    /// 单层背景混合模式（`bg_layers.blend_modes` 为 `None` 时的标量回落）。
+    pub(crate) bg_blend_mode: BlendModeVal,
     /// 文本阴影列表（多层按逆序先底后顶绘制）。
     pub(crate) text_shadows: Option<Arc<[TextShadowLayer]>>,
     /// 扩展文本装饰线位掩码（支持 `underline | overline | line-through` 任意组合）。
@@ -234,6 +236,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) transform_box: TransformBoxVal,
     /// 类型化 `clip-path`（非 `none` 时创建层叠上下文与裁剪组）。
     pub(crate) clip_path: Option<Arc<ClipPathVal>>,
+    /// 类型化 CSS `filter` 操作链（非空时创建层叠上下文与 `fixed` 包含块；含非恒等项时走 WGSL 滤镜管线）。
+    pub(crate) filter_ops: Option<Arc<[FilterOp]>>,
     /// `::placeholder` 伪元素在 `<text-input>` 占位态下的文本绘制覆写。
     pub(crate) placeholder_visual: Option<super::pseudo::PlaceholderVisual>,
     /// `::selection` 伪元素在文本选区上的绘制覆写（背景色、前景色、文本阴影与装饰线）。
@@ -255,6 +259,7 @@ impl Default for PaintVisuals {
             bg_repeat: BackgroundRepeatVal::Repeat,
             bg_origin: BackgroundBoxVal::PaddingBox,
             bg_clip: BackgroundBoxVal::BorderBox,
+            bg_blend_mode: BlendModeVal::Normal,
             text_shadows: None,
             text_decoration_line: None,
             text_decoration_stop: false,
@@ -270,6 +275,7 @@ impl Default for PaintVisuals {
             transform_origin: None,
             transform_box: TransformBoxVal::ViewBox,
             clip_path: None,
+            filter_ops: None,
             placeholder_visual: None,
             selection_visual: None,
         }
@@ -291,6 +297,7 @@ impl PaintVisuals {
             && self.bg_repeat == BackgroundRepeatVal::Repeat
             && self.bg_origin == BackgroundBoxVal::PaddingBox
             && self.bg_clip == BackgroundBoxVal::BorderBox
+            && self.bg_blend_mode == BlendModeVal::Normal
             && self.text_shadows.is_none()
             && self.text_decoration_line.is_none()
             && !self.text_decoration_stop
@@ -309,6 +316,7 @@ impl PaintVisuals {
                 TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
             )
             && self.clip_path.is_none()
+            && self.filter_ops.is_none()
             && self.placeholder_visual.is_none()
             && self.selection_visual.is_none()
     }
@@ -666,7 +674,8 @@ pub(super) fn overlay_remaining_paint_visuals(
     let bg_rep = should_apply(out, P::BackgroundRepeat, legacy_winners, &[]);
     let bg_orig = should_apply(out, P::BackgroundOrigin, legacy_winners, &[]);
     let bg_clip = should_apply(out, P::BackgroundClip, legacy_winners, &[]);
-    if bg_img || bg_sz || bg_px || bg_py || bg_rep || bg_orig || bg_clip {
+    let bg_blend = should_apply(out, P::BackgroundBlendMode, legacy_winners, &[]);
+    if bg_img || bg_sz || bg_px || bg_py || bg_rep || bg_orig || bg_clip || bg_blend {
         vis.bg_layers = p.background_layers().cloned();
         if bg_px {
             vis.bg_pos_x = p.background_position_x;
@@ -682,6 +691,9 @@ pub(super) fn overlay_remaining_paint_visuals(
         }
         if bg_clip {
             vis.bg_clip = p.background_clip;
+        }
+        if bg_blend {
+            vis.bg_blend_mode = p.background_blend_mode;
         }
     }
 
@@ -780,6 +792,9 @@ pub(super) fn overlay_remaining_paint_visuals(
         }
         if should_apply(out, P::ClipPath, legacy_winners, &[]) {
             vis.clip_path = fx.clip_path_val.clone();
+        }
+        if should_apply(out, P::Filter, legacy_winners, &[]) {
+            vis.filter_ops = fx.filter_ops.clone().filter(|ops| !ops.is_empty());
         }
     }
 }

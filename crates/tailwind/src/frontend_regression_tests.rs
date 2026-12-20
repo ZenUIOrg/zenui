@@ -128,9 +128,33 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         );
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S04–S09），在 FULL_CASCADE 中放行。
+    for ok_s05 in [
+        "blur-sm",
+        "blur-none",
+        "brightness-125",
+        "contrast-75",
+        "grayscale",
+        "hue-rotate-90",
+        "-hue-rotate-30",
+        "invert",
+        "saturate-150",
+        "sepia",
+        "drop-shadow-md",
+        "drop-shadow-none",
+        "mix-blend-multiply",
+        "mix-blend-plus-lighter",
+        "bg-blend-overlay",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s05, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("S05 utility `{ok_s05}` rejected: {err}"))
+                .is_some(),
+            "`{ok_s05}` should compile in S05"
+        );
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06–S09），在 FULL_CASCADE 中放行。
     let deferred = [
-        ("blur-sm", "S05"),
         ("starting:opacity-0", "S06"),
         ("[@starting-style]:opacity-0", "S06"),
         ("transition-[width]", "S06"),

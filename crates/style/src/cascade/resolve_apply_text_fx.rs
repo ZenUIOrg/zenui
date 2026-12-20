@@ -675,17 +675,20 @@ pub(crate) fn apply_typography_and_effects(
         }
         P::BackgroundBlendMode | P::MixBlendMode => {
             let is_bg = prop == P::BackgroundBlendMode;
-            let Some((v, txt)) = eval_blend_mode_list(value, is_bg, !is_bg) else {
+            let Some(parsed) = eval_blend_mode_list(value, is_bg, !is_bg) else {
                 return Ok(None);
             };
             if is_bg {
-                style.paint.background_blend_mode = v;
+                style.paint.background_blend_mode = parsed.first;
+                style
+                    .paint
+                    .set_bg_layer(parsed.multi, |b, x| b.blend_modes = x);
             } else {
-                set_eff_val(style, v, |e, x| e.mix_blend_mode = x);
+                set_eff_val(style, parsed.first, |e, x| e.mix_blend_mode = x);
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: parsed.text,
             }
         }
 
@@ -757,17 +760,19 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Filter | P::BackdropFilter => {
-            let Some((txt, tmpl)) = eval_filter_list(value, calc_ctx, color_ctx) else {
+            let allow_url =
+                env.capability.profile() != super::capability::CapabilityProfile::Current;
+            let Some((txt, ops, tmpl)) = eval_filter_list(value, calc_ctx, color_ctx, allow_url)
+            else {
                 return Ok(None);
             };
             *current_color_template = tmpl;
-            set_eff_str(style, &txt, "none", |e, x| {
-                if prop == P::Filter {
-                    e.filter = x;
-                } else {
-                    e.backdrop_filter = x;
-                }
-            });
+            if prop == P::Filter {
+                set_eff_str(style, &txt, "none", |e, x| e.filter = x);
+                set_eff_opt(style, ops, |e, x| e.filter_ops = x);
+            } else {
+                set_eff_str(style, &txt, "none", |e, x| e.backdrop_filter = x);
+            }
             AppliedOutcome {
                 color: None,
                 css_text: txt,

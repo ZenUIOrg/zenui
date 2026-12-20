@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use zenui_presentation::NodeId;
+use zenui_style::cascade::{BlendModeVal, FilterOp, filter_ops_has_active};
 
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::CornerRadii;
@@ -224,6 +225,10 @@ pub(crate) struct ClipNode {
     pub(crate) world_aabb: Rect,
     /// 仅包含祖先与自身 overflow/视口裁剪的世界空间包围盒（排除 `clip-path`，供 UIA 边界与 `IsOffscreen` 使用）。
     pub(crate) overflow_world_aabb: Rect,
+    /// 本裁剪节点自身几何经世界变换后的保守包围盒（不含祖先裁剪，供跨越滤镜边界的分段裁剪求交使用）。
+    pub(crate) own_world_aabb: Rect,
+    /// 本裁剪节点自身几何是否退化为空。
+    pub(crate) shape_empty: bool,
     /// 累计裁剪区域是否已退化为空。
     pub(crate) is_empty: bool,
 }
@@ -249,6 +254,8 @@ impl ClipTree {
                 owner_effect: None,
                 world_aabb: vp,
                 overflow_world_aabb: vp,
+                own_world_aabb: vp,
+                shape_empty: is_empty,
                 is_empty,
             }],
         }
@@ -298,6 +305,8 @@ impl ClipTree {
             owner_effect,
             world_aabb,
             overflow_world_aabb,
+            own_world_aabb: own_world,
+            shape_empty,
             is_empty,
         });
         id
@@ -370,6 +379,53 @@ impl ClipTree {
         }
         out.reverse();
     }
+
+    /// 将 `rect` 依次与 `from_clip`（含）向上至 `stop_clip`（不含）路径上的非视口裁剪节点求交。
+    ///
+    /// 先取 `lca(from_clip, stop_clip)` 作为停点，避免 `position: fixed` 跳出祖先 `overflow`
+    /// 裁剪链时越界；跳过 `ClipId::ROOT` 与归属于 `skip_owner_effect` 的自身 `clip-path`。
+    /// 当 `inflate_aa_clips` 为 `true`（供 damage 保守计算使用）时，对圆角、`clip-path` 与非平移变换裁剪按 ±1px 扩边。
+    pub(crate) fn intersect_range(
+        &self,
+        transforms: &TransformTree,
+        mut rect: Rect,
+        from_clip: ClipId,
+        stop_clip: ClipId,
+        skip_owner_effect: Option<EffectId>,
+        inflate_aa_clips: bool,
+    ) -> Rect {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let stop = self.lca(from_clip, stop_clip);
+        let mut cursor = from_clip;
+        while cursor != stop && cursor != ClipId::ROOT {
+            let node = &self.nodes[cursor.0 as usize];
+            if skip_owner_effect.is_none_or(|oe| node.owner_effect != Some(oe)) {
+                if node.shape_empty {
+                    return Rect::new(0.0, 0.0, 0.0, 0.0);
+                }
+                let mut clip_box = node.own_world_aabb;
+                if inflate_aa_clips && clip_node_has_aa_edge(node, transforms) {
+                    clip_box = Rect::new(
+                        clip_box.x - 1.0,
+                        clip_box.y - 1.0,
+                        clip_box.width + 2.0,
+                        clip_box.height + 2.0,
+                    );
+                }
+                rect = intersect_rect(rect, clip_box);
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    return Rect::new(0.0, 0.0, 0.0, 0.0);
+                }
+            }
+            match node.parent {
+                Some(p) => cursor = p,
+                None => break,
+            }
+        }
+        rect
+    }
 }
 
 /// 效果组的稳定归属身份（供增量 damage 识别条目切换至参数相同但归属不同的效果组）。
@@ -381,6 +437,69 @@ pub(crate) enum EffectGroupKey {
     Element(PaintKey),
     /// 正在退出的 overlay 根包裹组。
     ExitOverlay(NodeId),
+}
+
+/// 按 CSS Filter Effects 1 声明顺序计算滤镜链在局部坐标系下的保守四向外扩 `[left, top, right, bottom]`（逻辑 px，恒 ≥ 0）。
+pub(crate) fn compute_filter_local_outset(ops: &[FilterOp]) -> [f32; 4] {
+    let mut left = 0.0_f32;
+    let mut top = 0.0_f32;
+    let mut right = 0.0_f32;
+    let mut bottom = 0.0_f32;
+    for &op in ops {
+        match op {
+            FilterOp::Blur(px) => {
+                let r = 3.0 * px.to_f32_px().max(0.0);
+                if r.is_finite() && r > 0.0 {
+                    left += r;
+                    top += r;
+                    right += r;
+                    bottom += r;
+                }
+            }
+            FilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur_radius,
+                color,
+            } => {
+                if color.alpha() == 0 {
+                    continue;
+                }
+                let dx = offset_x.to_f32_px();
+                let dy = offset_y.to_f32_px();
+                let r = 3.0 * blur_radius.to_f32_px().max(0.0);
+                if dx.is_finite() && dy.is_finite() && r.is_finite() {
+                    left += (-dx + r).max(0.0);
+                    right += (dx + r).max(0.0);
+                    top += (-dy + r).max(0.0);
+                    bottom += (dy + r).max(0.0);
+                }
+            }
+            FilterOp::Brightness(_)
+            | FilterOp::Contrast(_)
+            | FilterOp::Grayscale(_)
+            | FilterOp::HueRotate(_)
+            | FilterOp::Invert(_)
+            | FilterOp::Opacity(_)
+            | FilterOp::Saturate(_)
+            | FilterOp::Sepia(_) => {}
+        }
+    }
+    [left, top, right, bottom]
+}
+
+/// 将局部坐标四向外扩 `[left, top, right, bottom]` 经 2×2 线性世界变换矩阵映射为场景轴对齐四向外扩。
+pub(crate) fn map_local_outset_to_world(world: PaintMatrix, outset: [f32; 4]) -> [f32; 4] {
+    let [l, t, r, b] = outset;
+    if l <= 0.0 && t <= 0.0 && r <= 0.0 && b <= 0.0 {
+        return [0.0; 4];
+    }
+    let [ma, mb, mc, md, _, _] = world.components();
+    let wr = ma.max(0.0) * r + (-ma).max(0.0) * l + mc.max(0.0) * b + (-mc).max(0.0) * t;
+    let wl = (-ma).max(0.0) * r + ma.max(0.0) * l + (-mc).max(0.0) * b + mc.max(0.0) * t;
+    let wb = mb.max(0.0) * r + (-mb).max(0.0) * l + md.max(0.0) * b + (-md).max(0.0) * t;
+    let wt = (-mb).max(0.0) * r + mb.max(0.0) * l + (-md).max(0.0) * b + md.max(0.0) * t;
+    [wl.max(0.0), wt.max(0.0), wr.max(0.0), wb.max(0.0)]
 }
 
 /// 绘制效果组节点（与 CSS 层叠上下文一一对应，保证在展示列表中形成连续非交错区间）。
@@ -397,16 +516,26 @@ pub(crate) struct EffectNode {
     pub(crate) opacity: f32,
     /// 组级 `clip-path`（非 `None` 时同时在 `ClipTree` 存在对应裁剪节点）。
     pub(crate) clip_path: Option<Arc<ResolvedClipPath>>,
-    /// CSS `isolation: isolate`。
+    /// 组级 `mix-blend-mode`（`Normal` 表示默认 `SrcOver`）。
+    pub(crate) mix_blend_mode: BlendModeVal,
+    /// 组级类型化 CSS `filter` 操作链（含非恒等操作时由 WGSL Render-Graph 合成）。
+    pub(crate) filter_ops: Option<Arc<[FilterOp]>>,
+    /// 是否作为 CSS 层叠上下文隔离组（阻止后代 `mix-blend-mode` 穿透本组）。
     pub(crate) isolation: bool,
     /// CSS Filter Effects 2 Backdrop Root 标记（S09 直接复用）。
     pub(crate) is_backdrop_root: bool,
-    /// 子树内是否存在滤镜原语（S03 模糊阴影或 S05 `filter`），由 `finalize` 派生。
+    /// 本节点是否直接拥有滤镜绘制项（S03 模糊阴影），供 `finalize` 幂等重算派生位。
+    pub(crate) own_has_filter: bool,
+    /// 直属绘制条目的世界包围盒并集，供 `finalize` 幂等重算 `subtree_world_bounds`。
+    pub(crate) own_world_bounds: Rect,
+    /// 子树内是否存在滤镜原语（S03 模糊阴影或 S05 非恒等 `filter`），由 `finalize` 派生。
     pub(crate) subtree_has_filter: bool,
-    /// 子树内是否存在非 `Normal` 混合模式（S05 启用后按此省去无混合后代的 `isolation` 图层）。
+    /// 子树内是否存在需要被本组隔离的非 `Normal` 混合模式，由 `finalize` 派生。
     pub(crate) subtree_has_blend: bool,
-    /// 组级滤镜外扩像素（S04 恒为 `0.0`，S05 填充模糊/阴影外扩）。
-    pub(crate) filter_outset_px: f32,
+    /// 组级滤镜局部坐标四向外扩 `[left, top, right, bottom]`（逻辑 px）。
+    pub(crate) filter_outset: [f32; 4],
+    /// 组级滤镜经世界变换展开后的四向外扩 `[left, top, right, bottom]`（场景 px）。
+    pub(crate) world_filter_outset: [f32; 4],
     /// 整个效果组子树在场景坐标系下的保守包围盒，由 `finalize` 自底向上汇总。
     pub(crate) subtree_world_bounds: Rect,
     /// 本组自身 `clip-path` 是否为空（如 `inset(50%)`）。
@@ -419,16 +548,24 @@ impl EffectNode {
         self.opacity <= 0.0 || self.empty_clip
     }
 
-    /// 是否需要分配 `vello_gpu` 离屏 `Regular` 图层。
+    /// 该节点是否拥有至少一个非恒等 CSS `filter` 操作（需分配 WGSL Render-Graph 离屏 pass）。
+    pub(crate) fn has_active_filter(&self) -> bool {
+        self.filter_ops
+            .as_deref()
+            .is_some_and(filter_ops_has_active)
+    }
+
+    /// 是否需要分配 `vello_gpu` 离屏 `Regular` 图层（包裹 `opacity`、`mix-blend-mode`、带滤镜 `clip-path` 或有混合后代的隔离组）。
     ///
-    /// - `opacity < 1.0` 必须建组（防止重叠子节点互相透出，ADR-0077）；
-    /// - 纯 `clip-path`（`opacity == 1.0` 且子树无滤镜/混合）退化为零纹理 CPU `raw_clip`；
-    /// - 纯 `isolation: isolate` 在子树无混合模式时零 GPU 图层开销。
+    /// - `opacity < 1.0` 或 `mix-blend-mode != normal` 必须建组；
+    /// - 纯 `clip-path`（`opacity == 1.0`、`Normal` 混合且子树无滤镜）退化为零纹理 CPU `raw_clip`；
+    /// - 层叠上下文隔离组仅在子树存在未隔离混合后代时建组，无混合后代时零 GPU 图层开销。
     pub(crate) fn needs_gpu_layer(&self) -> bool {
         if self.parent.is_none() || self.is_invisible() {
             return false;
         }
         self.opacity < 1.0
+            || self.mix_blend_mode != BlendModeVal::Normal
             || (self.clip_path.is_some() && self.subtree_has_filter)
             || (self.isolation && self.subtree_has_blend)
     }
@@ -457,11 +594,16 @@ impl EffectTree {
                 clip_id: ClipId::ROOT,
                 opacity: 1.0,
                 clip_path: None,
+                mix_blend_mode: BlendModeVal::Normal,
+                filter_ops: None,
                 isolation: false,
                 is_backdrop_root: true,
+                own_has_filter: false,
+                own_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                 subtree_has_filter: false,
                 subtree_has_blend: false,
-                filter_outset_px: 0.0,
+                filter_outset: [0.0; 4],
+                world_filter_outset: [0.0; 4],
                 subtree_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                 empty_clip: false,
             }],
@@ -471,6 +613,7 @@ impl EffectTree {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push(
         &mut self,
+        transforms: &TransformTree,
         parent: EffectId,
         group_key: EffectGroupKey,
         transform_id: TransformId,
@@ -478,12 +621,23 @@ impl EffectTree {
         clip_id: ClipId,
         opacity: f32,
         clip_path: Option<Arc<ResolvedClipPath>>,
+        mix_blend_mode: BlendModeVal,
+        filter_ops: Option<Arc<[FilterOp]>>,
         isolation: bool,
+        is_backdrop_root: bool,
     ) -> EffectId {
         let p_depth = self.nodes[parent.0 as usize].depth;
         let opacity = opacity.clamp(0.0, 1.0);
         let empty_clip = clip_path.as_ref().is_some_and(|cp| cp.is_empty);
-        let is_backdrop_root = opacity < 1.0 || clip_path.is_some() || isolation;
+        let filter_outset = filter_ops
+            .as_deref()
+            .map_or([0.0; 4], compute_filter_local_outset);
+        let world_filter_outset = if filter_ops.as_deref().is_some_and(filter_ops_has_active) {
+            let w = transforms.world_with_offset(transform_id, local_offset);
+            map_local_outset_to_world(w, filter_outset)
+        } else {
+            [0.0; 4]
+        };
         let id = EffectId(self.nodes.len() as u32);
         self.nodes.push(EffectNode {
             parent: Some(parent),
@@ -494,11 +648,16 @@ impl EffectTree {
             clip_id,
             opacity,
             clip_path,
+            mix_blend_mode,
+            filter_ops,
             isolation,
             is_backdrop_root,
+            own_has_filter: false,
+            own_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
             subtree_has_filter: false,
             subtree_has_blend: false,
-            filter_outset_px: 0.0,
+            filter_outset,
+            world_filter_outset,
             subtree_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
             empty_clip,
         });
@@ -515,7 +674,9 @@ impl EffectTree {
 
     /// 标记某个效果节点直接包含滤镜绘制项（如模糊 `box-shadow` / `text-shadow`）。
     pub(crate) fn mark_has_filter(&mut self, id: EffectId) {
-        self.nodes[id.0 as usize].subtree_has_filter = true;
+        let node = &mut self.nodes[id.0 as usize];
+        node.own_has_filter = true;
+        node.subtree_has_filter = true;
     }
 
     /// 并入单个直属条目的世界包围盒。
@@ -523,35 +684,51 @@ impl EffectTree {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let slot = &mut self.nodes[id.0 as usize].subtree_world_bounds;
-        *slot = union_non_empty(*slot, rect);
+        let node = &mut self.nodes[id.0 as usize];
+        node.own_world_bounds = union_non_empty(node.own_world_bounds, rect);
+        node.subtree_world_bounds = union_non_empty(node.subtree_world_bounds, rect);
     }
 
-    /// 单遍 O(effects) 自底向上汇总 `subtree_has_filter`、`subtree_has_blend` 与 `subtree_world_bounds`。
+    /// 单遍 O(effects) 自底向上幂等汇总 `subtree_has_filter`、`subtree_has_blend`、`world_filter_outset` 与 `subtree_world_bounds`。
     ///
-    /// 利用拓扑序（父下标严格小于子下标）逆序扫描即可完成全部派生。
-    pub(crate) fn finalize(&mut self) {
+    /// - 每次调用前先从 `own_*` 原值重置派生字段，确保退出动画二次调用时结果严格幂等；
+    /// - 隔离边界（`isolation == true`）吸收后代的未隔离混合模式，仅将本节点自身的非 `Normal`
+    ///   `mix_blend_mode` 向上传播，避免祖先层叠上下文分配多余隔离图层。
+    pub(crate) fn finalize(&mut self, transforms: &TransformTree) {
+        for node in &mut self.nodes {
+            let has_own_filter = node.has_active_filter();
+            node.subtree_has_filter = node.own_has_filter || has_own_filter;
+            node.subtree_has_blend = false;
+            node.subtree_world_bounds = node.own_world_bounds;
+            node.world_filter_outset = if has_own_filter {
+                let w = transforms.world_with_offset(node.transform_id, node.local_offset);
+                map_local_outset_to_world(w, node.filter_outset)
+            } else {
+                [0.0; 4]
+            };
+        }
         for idx in (1..self.nodes.len()).rev() {
             let parent = self.nodes[idx].parent;
-            let outset = self.nodes[idx].filter_outset_px;
-            if outset > 0.0 {
+            let world_outset = self.nodes[idx].world_filter_outset;
+            if world_outset.iter().any(|&v| v > 0.0) {
+                let [wl, wt, wr, wb] = world_outset;
                 let b = &mut self.nodes[idx].subtree_world_bounds;
                 if b.width > 0.0 && b.height > 0.0 {
-                    *b = Rect::new(
-                        b.x - outset,
-                        b.y - outset,
-                        b.width + 2.0 * outset,
-                        b.height + 2.0 * outset,
-                    );
+                    *b = Rect::new(b.x - wl, b.y - wt, b.width + wl + wr, b.height + wt + wb);
                 }
             }
             let has_filter = self.nodes[idx].subtree_has_filter;
-            let has_blend = self.nodes[idx].subtree_has_blend;
+            let self_blends = self.nodes[idx].mix_blend_mode != BlendModeVal::Normal;
+            let escapes_blend = if self.nodes[idx].isolation {
+                self_blends
+            } else {
+                self.nodes[idx].subtree_has_blend || self_blends
+            };
             let bounds = self.nodes[idx].subtree_world_bounds;
             if let Some(pid) = parent {
                 let p = &mut self.nodes[pid.0 as usize];
                 p.subtree_has_filter |= has_filter;
-                p.subtree_has_blend |= has_blend;
+                p.subtree_has_blend |= escapes_blend;
                 if bounds.width > 0.0 && bounds.height > 0.0 {
                     p.subtree_world_bounds = union_non_empty(p.subtree_world_bounds, bounds);
                 }
@@ -572,6 +749,21 @@ impl EffectTree {
             }
         }
     }
+
+    /// 判断 `id` 或其任一祖先效果节点是否存在非零世界空间滤镜外扩（供可见性与 damage O(1) 快路径分支使用）。
+    pub(crate) fn has_ancestor_filter_outset(&self, mut id: EffectId) -> bool {
+        while id != EffectId::ROOT {
+            let node = &self.nodes[id.0 as usize];
+            if node.world_filter_outset.iter().any(|&v| v > 0.0) {
+                return true;
+            }
+            match node.parent {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        false
+    }
 }
 
 /// 一帧场景的三棵正交属性树集合。
@@ -590,6 +782,147 @@ impl PropertyTrees {
             effects: EffectTree::new(),
         }
     }
+
+    /// 严格按 W3C 顺序（`前置裁剪 → 滤镜四向外扩 → 自身 clip-path → 祖先裁剪 → 视口`）
+    /// 将 `world_r` 自底向上传播过整条效果链与裁剪链，作为可见性剔除、条目 damage 与光标 damage 的唯一真相源。
+    pub(crate) fn propagate_rect_through_effects(
+        &self,
+        world_r: Rect,
+        start_clip_id: ClipId,
+        start_effect_id: EffectId,
+        apply_viewport_clip: bool,
+        inflate_aa_clips: bool,
+    ) -> Rect {
+        if world_r.width <= 0.0 || world_r.height <= 0.0 {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
+        if !self.effects.has_ancestor_filter_outset(start_effect_id) {
+            if apply_viewport_clip && !inflate_aa_clips {
+                let c = self.clips.get(start_clip_id);
+                if c.is_empty {
+                    return Rect::new(0.0, 0.0, 0.0, 0.0);
+                }
+                return intersect_rect(world_r, c.world_aabb);
+            }
+            let r = self.clips.intersect_range(
+                &self.transforms,
+                world_r,
+                start_clip_id,
+                ClipId::ROOT,
+                None,
+                inflate_aa_clips,
+            );
+            if !apply_viewport_clip || r.width <= 0.0 || r.height <= 0.0 {
+                return r;
+            }
+            let vp = self.clips.get(ClipId::ROOT);
+            if vp.shape_empty {
+                return Rect::new(0.0, 0.0, 0.0, 0.0);
+            }
+            return intersect_rect(r, vp.own_world_aabb);
+        }
+
+        let mut rect = world_r;
+        let mut cur_clip = start_clip_id;
+        let mut cur_eid = start_effect_id;
+        while cur_eid != EffectId::ROOT {
+            let eff = self.effects.get(cur_eid);
+            if eff.has_active_filter() {
+                // 1. 仅施加本滤镜内部前置裁剪（跳过本组后置 `clip-path` 与全部祖先裁剪）。
+                rect = self.clips.intersect_range(
+                    &self.transforms,
+                    rect,
+                    cur_clip,
+                    eff.clip_id,
+                    Some(cur_eid),
+                    inflate_aa_clips,
+                );
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    return Rect::new(0.0, 0.0, 0.0, 0.0);
+                }
+                // 2. 沿本滤镜世界外扩展开。
+                let [wl, wt, wr, wb] = eff.world_filter_outset;
+                if wl > 0.0 || wt > 0.0 || wr > 0.0 || wb > 0.0 {
+                    rect = Rect::new(
+                        rect.x - wl,
+                        rect.y - wt,
+                        rect.width + wl + wr,
+                        rect.height + wt + wb,
+                    );
+                }
+                // 3. 施加本滤镜的后置 `clip-path`。
+                if let Some(cp) = &eff.clip_path {
+                    if cp.is_empty {
+                        return Rect::new(0.0, 0.0, 0.0, 0.0);
+                    }
+                    let mut cp_world = self
+                        .transforms
+                        .world_with_offset(eff.transform_id, eff.local_offset)
+                        .map_rect(cp.bounds);
+                    if inflate_aa_clips && cp_world.width > 0.0 && cp_world.height > 0.0 {
+                        cp_world = Rect::new(
+                            cp_world.x - 1.0,
+                            cp_world.y - 1.0,
+                            cp_world.width + 2.0,
+                            cp_world.height + 2.0,
+                        );
+                    }
+                    rect = intersect_rect(rect, cp_world);
+                    if rect.width <= 0.0 || rect.height <= 0.0 {
+                        return Rect::new(0.0, 0.0, 0.0, 0.0);
+                    }
+                }
+                cur_clip = eff.clip_id;
+            }
+            match eff.parent {
+                Some(p) => cur_eid = p,
+                None => break,
+            }
+        }
+        // 4. 施加最外层滤镜之上的全部非视口祖先裁剪，最后按需与视口求交。
+        rect = self.clips.intersect_range(
+            &self.transforms,
+            rect,
+            cur_clip,
+            ClipId::ROOT,
+            None,
+            inflate_aa_clips,
+        );
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
+        if apply_viewport_clip {
+            let vp = self.clips.get(ClipId::ROOT);
+            if vp.shape_empty {
+                return Rect::new(0.0, 0.0, 0.0, 0.0);
+            }
+            rect = intersect_rect(rect, vp.own_world_aabb);
+        }
+        rect
+    }
+
+    /// 结合 W3C 滤镜外扩与分阶段裁剪顺序判断 `world_r` 是否可能在视口内产出可见绘制像素（不改变命中或 UIA）。
+    pub(crate) fn rect_paint_visible(
+        &self,
+        world_r: Rect,
+        start_clip_id: ClipId,
+        start_effect_id: EffectId,
+    ) -> bool {
+        let out = self.propagate_rect_through_effects(
+            world_r,
+            start_clip_id,
+            start_effect_id,
+            true,
+            false,
+        );
+        out.width > 0.0 && out.height > 0.0
+    }
+}
+
+fn clip_node_has_aa_edge(node: &ClipNode, transforms: &TransformTree) -> bool {
+    matches!(node.shape, ClipShape::RoundedRect { radii, .. } if !radii.is_zero())
+        || matches!(node.shape, ClipShape::ClipPath(_))
+        || transforms.get(node.transform_id).world.world_aa_margin() > 0.0
 }
 
 pub(crate) fn union_non_empty(a: Rect, b: Rect) -> Rect {
@@ -647,6 +980,7 @@ mod tests {
             CornerRadii::ZERO,
         ));
         let eff = pt.effects.push(
+            &pt.transforms,
             EffectId::ROOT,
             EffectGroupKey::Root,
             TransformId::ROOT,
@@ -654,7 +988,10 @@ mod tests {
             overflow_clip,
             1.0,
             Some(Arc::clone(&sr_cp)),
-            false,
+            BlendModeVal::Normal,
+            None,
+            true,
+            true,
         );
         let cp_clip = pt.clips.push(
             &pt.transforms,
@@ -733,6 +1070,7 @@ mod tests {
     fn effect_tree_finalize_propagates_filter_and_elides_isolation_without_blend() {
         let mut pt = PropertyTrees::new(Viewport::new(400.0, 400.0, 1.0).unwrap());
         let iso = pt.effects.push(
+            &pt.transforms,
             EffectId::ROOT,
             EffectGroupKey::Root,
             TransformId::ROOT,
@@ -740,6 +1078,9 @@ mod tests {
             ClipId::ROOT,
             1.0,
             None,
+            BlendModeVal::Normal,
+            None,
+            true,
             true,
         );
         let lp10 = LengthPercentage::Px(FixedPx::from_px_i32(10));
@@ -761,6 +1102,7 @@ mod tests {
             CornerRadii::ZERO,
         ));
         let cp_eff = pt.effects.push(
+            &pt.transforms,
             iso,
             EffectGroupKey::Root,
             TransformId::ROOT,
@@ -768,11 +1110,14 @@ mod tests {
             ClipId::ROOT,
             1.0,
             Some(cp),
-            false,
+            BlendModeVal::Normal,
+            None,
+            true,
+            true,
         );
         pt.effects
             .include_bounds(cp_eff, Rect::new(10.0, 10.0, 80.0, 80.0));
-        pt.effects.finalize();
+        pt.effects.finalize(&pt.transforms);
         // No filter, no blend -> BOTH `isolation` and pure `clip-path` need 0 GPU layers!
         assert!(!pt.effects.get(iso).needs_gpu_layer());
         assert!(!pt.effects.get(cp_eff).needs_gpu_layer());
@@ -783,10 +1128,130 @@ mod tests {
 
         // Once a child item marks `has_filter`, `cp_eff` promotes to GPU layer so `raw_clips` stay empty for filters!
         pt.effects.mark_has_filter(cp_eff);
-        pt.effects.finalize();
+        pt.effects.finalize(&pt.transforms);
         assert!(pt.effects.get(cp_eff).needs_gpu_layer());
         assert!(pt.effects.get(cp_eff).clip_path_baked_by_layer());
         // `isolation` STILL elides its GPU layer because `subtree_has_blend == false`.
         assert!(!pt.effects.get(iso).needs_gpu_layer());
+    }
+
+    #[test]
+    fn effect_tree_finalize_is_idempotent_for_active_filters() {
+        let mut pt = PropertyTrees::new(Viewport::new(400.0, 400.0, 1.0).unwrap());
+        let ops: Arc<[FilterOp]> = Arc::from([FilterOp::DropShadow {
+            offset_x: FixedPx::from_px_i32(40),
+            offset_y: FixedPx::from_px_i32(0),
+            blur_radius: FixedPx::from_px_i32(0),
+            color: zenui_style::cascade::ColorRgba::new(0, 255, 0, 255),
+        }]);
+        let f = pt.effects.push(
+            &pt.transforms,
+            EffectId::ROOT,
+            EffectGroupKey::Root,
+            TransformId::ROOT,
+            Point::ZERO,
+            ClipId::ROOT,
+            1.0,
+            None,
+            BlendModeVal::Normal,
+            Some(ops),
+            true,
+            true,
+        );
+        pt.effects
+            .include_bounds(f, Rect::new(10.0, 10.0, 20.0, 20.0));
+        pt.effects.finalize(&pt.transforms);
+        let first = pt.effects.get(f).subtree_world_bounds;
+        assert_eq!(first, Rect::new(10.0, 10.0, 60.0, 20.0));
+        pt.effects.finalize(&pt.transforms);
+        assert_eq!(
+            pt.effects.get(f).subtree_world_bounds,
+            first,
+            "second finalize call must not double-expand world_filter_outset"
+        );
+    }
+
+    #[test]
+    fn propagate_rect_through_effects_respects_pre_vs_post_filter_clip_order() {
+        let mut pt = PropertyTrees::new(Viewport::new(200.0, 200.0, 1.0).unwrap());
+        let ancestor_ovf = pt.clips.push(
+            &pt.transforms,
+            ClipId::ROOT,
+            TransformId::ROOT,
+            Point::ZERO,
+            ClipShape::Rect(Rect::new(50.0, 50.0, 100.0, 100.0)),
+            false,
+            None,
+        );
+        let ops: Arc<[FilterOp]> = Arc::from([FilterOp::DropShadow {
+            offset_x: FixedPx::from_px_i32(40),
+            offset_y: FixedPx::from_px_i32(0),
+            blur_radius: FixedPx::from_px_i32(0),
+            color: zenui_style::cascade::ColorRgba::new(0, 255, 0, 255),
+        }]);
+        let lp0 = LengthPercentage::Px(FixedPx::from_px_i32(0));
+        let lp50 = LengthPercentage::Px(FixedPx::from_px_i32(50));
+        let cp = Arc::new(resolve_clip_path(
+            &ClipPathVal {
+                reference_box: ClipGeometryBox::BorderBox,
+                shape: Some(ClipBasicShape::Inset {
+                    top: lp0,
+                    right: lp0,
+                    bottom: lp0,
+                    left: lp50,
+                    round: None,
+                }),
+            },
+            Rect::new(0.0, 0.0, 150.0, 150.0),
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            CornerRadii::ZERO,
+        ));
+        let f_eff = pt.effects.push(
+            &pt.transforms,
+            EffectId::ROOT,
+            EffectGroupKey::Root,
+            TransformId::ROOT,
+            Point::ZERO,
+            ancestor_ovf,
+            1.0,
+            Some(Arc::clone(&cp)),
+            BlendModeVal::Normal,
+            Some(ops),
+            true,
+            true,
+        );
+        let self_clip = pt.clips.push(
+            &pt.transforms,
+            ancestor_ovf,
+            TransformId::ROOT,
+            Point::ZERO,
+            ClipShape::ClipPath(cp),
+            true,
+            Some(f_eff),
+        );
+        // Own pre-filter overflow `[10..40]` is strictly disjoint from ancestor_ovf `[50..150]`!
+        let own_ovf = pt.clips.push(
+            &pt.transforms,
+            self_clip,
+            TransformId::ROOT,
+            Point::ZERO,
+            ClipShape::Rect(Rect::new(10.0, 60.0, 30.0, 30.0)),
+            false,
+            None,
+        );
+        // Child inside `[20..40]` casts +40px drop-shadow to `[60..80]` inside both clip-path and ancestor_ovf!
+        let propagated = pt.propagate_rect_through_effects(
+            Rect::new(20.0, 70.0, 20.0, 20.0),
+            own_ovf,
+            f_eff,
+            true,
+            false,
+        );
+        assert_eq!(propagated, Rect::new(50.0, 70.0, 30.0, 20.0));
+        assert!(pt.rect_paint_visible(Rect::new(20.0, 70.0, 20.0, 20.0), own_ovf, f_eff));
+        // Child clipped away by pre-filter `own_ovf` `[10..40]` stays culled even though +40px would reach `[50..150]`.
+        assert!(!pt.rect_paint_visible(Rect::new(0.0, 70.0, 5.0, 20.0), own_ovf, f_eff));
     }
 }

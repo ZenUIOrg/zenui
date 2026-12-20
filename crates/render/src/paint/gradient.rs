@@ -12,12 +12,13 @@ use vello_gpu::kurbo::{Affine, Rect as KurboRect};
 use vello_gpu::peniko::{BlendMode, Compose, Extend, Mix};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer,
-    BackgroundSizeLayer, FixedPercent, LengthPercentage, LengthPercentageOrAuto,
+    BlendModeVal, FixedPercent, LengthPercentage,
 };
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
 use super::PaintScale;
+use super::blend::{blend_mode_to_vello, resolve_bg_box, resolve_tile_size};
 use super::gradient_avg::{average_conic_tile_2d, average_linear_tile_2d, average_radial_tile_2d};
 use super::gradient_bands::{
     compute_tile_grid_strides, emit_1d_repeat_strips, emit_gradient_tiles, emit_stops_1d_tiles,
@@ -31,11 +32,11 @@ use super::gradient_overlay::emit_overlay_tiles;
 use super::gradient_radial::resolve_radial_geom;
 use super::gradient_stops::{map_color_space, map_hue_direction, resolve_author_entries};
 use super::gradient_subdiv::{AdaptivePlan, emit_adaptive_tiles};
-use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
+use super::shape::{CornerRadii, build_rounded_rect_path};
 use super::{color, push_self_overflow_clip, with_opacity};
 
 /// 单帧所有背景图层共享的最大 tile 绘制预算，防止多层小尺寸 2D 渐变放大为帧级 CPU/GPU DoS。
-pub(super) const MAX_FRAME_BG_TILES: usize = 65_536;
+pub(crate) const MAX_FRAME_BG_TILES: usize = 65_536;
 pub(super) const MAX_LAYER_BG_TILES: usize = 16_384;
 pub(super) const MAX_REPEAT_TILES_PER_AXIS: i64 = 4096;
 
@@ -51,6 +52,7 @@ enum BgLayerOp<'a> {
         primary_tile: KurboRect,
         repeat: BackgroundRepeatLayer,
         clip: BackgroundBoxVal,
+        blend_mode: BlendModeVal,
     },
 }
 
@@ -162,6 +164,10 @@ pub(super) fn paint_background_layers(
                 v.bg_repeat
             }),
         );
+        let blend_slice = layers
+            .and_then(|l| l.blend_modes.as_deref())
+            .filter(|s| !s.is_empty());
+        let fallback_blend = visuals.map_or(BlendModeVal::Normal, |v| v.bg_blend_mode);
 
         for (idx, image) in images.iter().enumerate().rev() {
             if matches!(image, BackgroundImageLayer::None) {
@@ -173,6 +179,9 @@ pub(super) fn paint_background_layers(
             let clip_box_kind = clip_slice
                 .map(|s| s[idx % s.len()])
                 .unwrap_or(fallback_clip);
+            let blend_mode = blend_slice
+                .map(|s| s[idx % s.len()])
+                .unwrap_or(fallback_blend);
             let size_spec = size_slice.map(|s| s[idx % s.len()]).unwrap_or_default();
             let pos_x = pos_x_slice
                 .map(|s| s[idx % s.len()])
@@ -258,8 +267,20 @@ pub(super) fn paint_background_layers(
                 primary_tile,
                 repeat,
                 clip: clip_box_kind,
+                blend_mode,
             });
         }
+    }
+
+    // 按 CSS Compositing 1 规范，`background-blend-mode` 在元素自身隔离的背景组内混合，绝不穿透到元素后方内容。
+    let any_bg_blend = ops.iter().any(|op| {
+        matches!(
+            op,
+            BgLayerOp::Image { blend_mode, .. } if blend_mode_to_vello(*blend_mode).is_some()
+        )
+    });
+    if any_bg_blend {
+        target.push_layer(None, None, None, None, None);
     }
 
     // 3. 单相从底到顶执行：盒裁剪层直接绘制，连续 `background-clip: text` 层合批进一次 `SrcIn` 字形蒙版层。
@@ -281,42 +302,97 @@ pub(super) fn paint_background_layers(
             }
             let self_clipped =
                 push_self_overflow_clip(target, border_rect, border_widths, corners, style);
-            // 隔离图层绘制不透明白色字形蒙版一次，再以 `Compose::SrcIn` 合成全部连续 `text` 背景层。
-            target.push_layer(None, None, None, None, None);
-            draw_glyph_mask(target);
-            target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
-            for op in &ops[start..i] {
-                match op {
-                    BgLayerOp::Color { rgba, .. } => {
-                        target.set_paint(color(*rgba));
-                        target.fill_rect(&text_cull);
-                    }
-                    BgLayerOp::Image {
-                        image,
-                        built,
-                        origin_rect,
-                        primary_tile,
-                        repeat,
-                        ..
-                    } => {
-                        paint_tiled_image_layer(
-                            target,
+            let has_prior_box_layer = start > 0 && any_bg_blend;
+            if has_prior_box_layer {
+                // 若下方存在非 `text` 盒裁剪背景层且含非 `Normal` 混合，逐层以字形蒙版裁剪后再与下方背景混合。
+                for op in &ops[start..i] {
+                    match op {
+                        BgLayerOp::Color { rgba, .. } => {
+                            target.push_layer(None, None, None, None, None);
+                            draw_glyph_mask(target);
+                            target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
+                            target.set_paint(color(*rgba));
+                            target.fill_rect(&text_cull);
+                            target.pop_layer();
+                            target.pop_layer();
+                        }
+                        BgLayerOp::Image {
                             image,
                             built,
-                            opacity,
-                            *origin_rect,
-                            *primary_tile,
-                            *repeat,
-                            text_cull,
-                            paint_scale,
-                            item_transform,
-                            tile_budget,
-                        );
+                            origin_rect,
+                            primary_tile,
+                            repeat,
+                            blend_mode,
+                            ..
+                        } => {
+                            let blend = blend_mode_to_vello(*blend_mode);
+                            target.push_layer(None, blend, None, None, None);
+                            draw_glyph_mask(target);
+                            target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
+                            paint_tiled_image_layer(
+                                target,
+                                image,
+                                built,
+                                opacity,
+                                *origin_rect,
+                                *primary_tile,
+                                *repeat,
+                                text_cull,
+                                paint_scale,
+                                item_transform,
+                                tile_budget,
+                            );
+                            target.pop_layer();
+                            target.pop_layer();
+                        }
                     }
                 }
+            } else {
+                // 隔离图层绘制不透明白色字形蒙版一次，再以 `Compose::SrcIn` 合成全部连续 `text` 背景层。
+                target.push_layer(None, None, None, None, None);
+                draw_glyph_mask(target);
+                target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
+                for op in &ops[start..i] {
+                    match op {
+                        BgLayerOp::Color { rgba, .. } => {
+                            target.set_paint(color(*rgba));
+                            target.fill_rect(&text_cull);
+                        }
+                        BgLayerOp::Image {
+                            image,
+                            built,
+                            origin_rect,
+                            primary_tile,
+                            repeat,
+                            blend_mode,
+                            ..
+                        } => {
+                            let blend = blend_mode_to_vello(*blend_mode);
+                            if let Some(bm) = blend {
+                                target.push_blend_layer(bm);
+                            }
+                            paint_tiled_image_layer(
+                                target,
+                                image,
+                                built,
+                                opacity,
+                                *origin_rect,
+                                *primary_tile,
+                                *repeat,
+                                text_cull,
+                                paint_scale,
+                                item_transform,
+                                tile_budget,
+                            );
+                            if blend.is_some() {
+                                target.pop_layer();
+                            }
+                        }
+                    }
+                }
+                target.pop_layer();
+                target.pop_layer();
             }
-            target.pop_layer();
-            target.pop_layer();
             if self_clipped.is_some() {
                 target.pop_clip();
             }
@@ -345,6 +421,7 @@ pub(super) fn paint_background_layers(
                 origin_rect,
                 primary_tile,
                 repeat,
+                blend_mode,
                 ..
             } => {
                 let cull_rect = visible_local_clip
@@ -357,6 +434,10 @@ pub(super) fn paint_background_layers(
                     target.push_clip_path(&build_rounded_rect_path(clip_rect, clip_corners));
                 } else {
                     target.push_clip_rect(&clip_rect);
+                }
+                let blend = blend_mode_to_vello(*blend_mode);
+                if let Some(bm) = blend {
+                    target.push_blend_layer(bm);
                 }
                 paint_tiled_image_layer(
                     target,
@@ -371,9 +452,15 @@ pub(super) fn paint_background_layers(
                     item_transform,
                     tile_budget,
                 );
+                if blend.is_some() {
+                    target.pop_layer();
+                }
                 target.pop_clip();
             }
         }
+    }
+    if any_bg_blend {
+        target.pop_layer();
     }
 }
 
@@ -1371,70 +1458,6 @@ fn fill_box(target: &mut vello_gpu::Scene, rect: KurboRect, corners: CornerRadii
         target.fill_rect(&rect);
     } else {
         target.fill_path(&build_rounded_rect_path(rect, corners));
-    }
-}
-
-fn resolve_bg_box(
-    border_rect: KurboRect,
-    border_widths: [f32; 4],
-    padding_widths: [f32; 4],
-    corners: CornerRadii,
-    box_kind: BackgroundBoxVal,
-) -> (KurboRect, CornerRadii) {
-    match box_kind {
-        BackgroundBoxVal::BorderBox
-        | BackgroundBoxVal::Text
-        | BackgroundBoxVal::BorderArea
-        | BackgroundBoxVal::BorderAreaText => (border_rect, corners),
-        BackgroundBoxVal::PaddingBox => {
-            let r = inset_rect(
-                border_rect,
-                f64::from(border_widths[0]),
-                f64::from(border_widths[1]),
-                f64::from(border_widths[2]),
-                f64::from(border_widths[3]),
-            );
-            let c = corners
-                .inset(
-                    f64::from(border_widths[0]),
-                    f64::from(border_widths[1]),
-                    f64::from(border_widths[2]),
-                    f64::from(border_widths[3]),
-                )
-                .clamp_overlap(r.width(), r.height());
-            (r, c)
-        }
-        BackgroundBoxVal::ContentBox => {
-            let top = f64::from(border_widths[0]) + f64::from(padding_widths[0]);
-            let right = f64::from(border_widths[1]) + f64::from(padding_widths[1]);
-            let bottom = f64::from(border_widths[2]) + f64::from(padding_widths[2]);
-            let left = f64::from(border_widths[3]) + f64::from(padding_widths[3]);
-            let r = inset_rect(border_rect, top, right, bottom, left);
-            let c = corners
-                .inset(top, right, bottom, left)
-                .clamp_overlap(r.width(), r.height());
-            (r, c)
-        }
-    }
-}
-
-fn resolve_tile_size(origin: KurboRect, size: BackgroundSizeLayer) -> (f64, f64) {
-    let w = origin.width();
-    let h = origin.height();
-    match size {
-        // CSS 渐变无固有宽高比，`cover`/`contain`/`auto` 均占满定位盒。
-        BackgroundSizeLayer::Cover | BackgroundSizeLayer::Contain => (w, h),
-        BackgroundSizeLayer::Explicit(sx, sy) => {
-            let rw = match sx {
-                LengthPercentageOrAuto::Auto => w,
-                LengthPercentageOrAuto::Value(lp) => lp.resolve_px_f64(w).max(0.0),
-            };
-            let rh = match sy {
-                LengthPercentageOrAuto::Auto => h,
-                LengthPercentageOrAuto::Value(lp) => lp.resolve_px_f64(h).max(0.0),
-            };
-            (rw, rh)
-        }
     }
 }
 

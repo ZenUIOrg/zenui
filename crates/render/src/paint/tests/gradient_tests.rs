@@ -1,4 +1,5 @@
 use super::*;
+use zenui_style::cascade::{BackgroundSizeLayer, LengthPercentageOrAuto};
 
 #[test]
 fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seamless_y() {

@@ -173,13 +173,10 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             "`{filter_cls}` must compile in FULL_CASCADE"
         );
         assert!(
-            matches!(
-                ds.compile_checked(filter_cls, CapabilityMatrix::CURRENT)
-                    .unwrap_err()
-                    .status,
-                CapabilityStatus::Deferred { step: "S05", .. }
-            ),
-            "`{filter_cls}` must defer to S05 in CURRENT"
+            ds.compile_checked(filter_cls, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{filter_cls}` must pass CURRENT in S05: {e}"))
+                .is_some(),
+            "`{filter_cls}` must compile in CURRENT in S05"
         );
     }
 
@@ -396,10 +393,19 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             .is_some()
     );
 
-    // 转义或注释拼写不能绕过 `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时合法转义标准属性放行。
+    // 转义或注释拼写不能绕过 `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时合法转义标准属性与 S05 滤镜槽放行。
+    for escaped_s05_ok in [
+        r"[--tw-bl\75r:blur(4px)]",
+        "[--tw-saturate/**/:saturate(50%)]",
+    ] {
+        assert!(
+            ds.compile_checked(escaped_s05_ok, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{escaped_s05_ok}` must pass CURRENT in S05: {e}"))
+                .is_some()
+        );
+    }
     for (escaped_deferred, step) in [
-        (r"[--tw-bl\75r:blur(4px)]", "S05"),
-        ("[--tw-saturate/**/:saturate(50%)]", "S05"),
+        (r"[--tw-backdrop-bl\75r:blur(4px)]", "S09"),
         ("[--tw-backdrop-blur/**/:blur(4px)]", "S09"),
     ] {
         let err = ds

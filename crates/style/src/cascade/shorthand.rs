@@ -630,6 +630,7 @@ pub(crate) fn shorthand_targets(
             P::BackgroundOrigin,
             P::BackgroundClip,
             P::BackgroundAttachment,
+            P::BackgroundBlendMode,
         ],
         P::BackgroundPosition => vec![P::BackgroundPositionX, P::BackgroundPositionY],
         P::Font => vec![

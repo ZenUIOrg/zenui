@@ -78,7 +78,7 @@
 | [0074](0074-cascade-order-follows-tailwind.md) | 级联顺序取自 Tailwind v4.3.5 | accepted | 2026-12-06 | supersedes [0066](0066-unstyled-primitives-and-part-model.md), [0068](0068-shadcn-skin-crate-and-second-public-path.md) |
 | [0075](0075-box-model-and-css-defaults.md) | 盒模型与 CSS 默认值 | accepted | 2026-12-06 | - |
 | [0076](0076-authoring-surfaces-and-css-text.md) | 作者面：运行时 class、开放属性、CSS 文本与作用域样式表 | accepted | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
-| [0077](0077-paint-groups-and-transform-aware-hit-testing.md) | 绘制组、变换后的几何消费者与层叠上下文 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
+| [0077](0077-paint-groups-and-transform-aware-hit-testing.md) | 绘制组、变换后的几何消费者与层叠上下文 | superseded-in-part | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md); superseded by [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) |
 | [0078](0078-incremental-emit-and-damage-closed-encode.md) | 增量发射与损伤闭合编码 | accepted | 2026-12-06 | supersedes [0042](0042-incremental-presentation-contract.md) |
 | [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
 | [0080](0080-change-reason-and-source.md) | change 的原因与来源词表 | superseded-in-part | 2026-12-06 | superseded by [0085](0085-change-reason-desktop-vocabulary.md) |
@@ -88,6 +88,7 @@
 | [0084](0084-shared-live-region-announcer.md) | 共享实时区域播报器 | accepted | 2026-12-07 | - |
 | [0085](0085-change-reason-desktop-vocabulary.md) | 桌面组件 ChangeReason 词表补齐与 Web-only 边界 | accepted | 2026-12-08 | supersedes [0080](0080-change-reason-and-source.md) |
 | [0086](0086-css-compatibility-boundary-and-verification-profile.md) | 样式引擎 CSS 兼容性边界、参考验证档与收敛策略 | accepted | 2026-12-15 | - |
+| [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) | 统一 WGSL Render-Graph 滤镜与效果合成架构 | accepted | 2026-12-20 | supersedes [0077](0077-paint-groups-and-transform-aware-hit-testing.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

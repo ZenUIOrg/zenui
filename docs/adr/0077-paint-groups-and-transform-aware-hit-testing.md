@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-06
 supersedes: [0052]
+superseded_by: [0087]
 ---
 
 # 绘制组、变换后的几何消费者与层叠上下文

@@ -12,13 +12,13 @@ use zenui_css::value::CssValue;
 
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::color_spaces::ExactColor;
-use super::computed::{BoxShadowLayer, ComputedStyle, ContentVal, TextShadowLayer};
+use super::computed::{BoxShadowLayer, ComputedStyle, ContentVal, FilterOp, TextShadowLayer};
 use super::computed_bg::{
     BackgroundImageLayer, GradientColorInterpolation, GradientColorSpace, GradientHueDirection,
     GradientStopColor, GradientStopItem,
 };
 use super::property::StandardProperty;
-use super::resolve_apply_eval::set_eff_str;
+use super::resolve_apply_eval::{set_eff_opt, set_eff_str};
 use super::resolve_current_color::{
     CompiledCurrentColorExpr, CurrentColorTemplate, compile_current_color_template,
 };
@@ -116,9 +116,15 @@ pub(crate) struct CompiledTextShadowLayer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CompiledFilterItem {
-    Static(Box<str>),
+    Static {
+        css: Box<str>,
+        op: Option<FilterOp>,
+    },
     DropShadow {
         color: CompiledColorSlot,
+        offset_x: FixedPx,
+        offset_y: FixedPx,
+        blur_radius: FixedPx,
         geom_css: Box<str>,
     },
 }
@@ -520,12 +526,33 @@ impl CompiledCompoundTemplate {
             }
             CompiledCompoundKind::FilterList(items) => {
                 let mut parts = Vec::with_capacity(items.len());
+                let mut ops = Vec::with_capacity(items.len());
+                let mut all_typed = true;
                 for item in items {
                     match item {
-                        CompiledFilterItem::Static(s) => parts.push(s.as_ref().to_owned()),
-                        CompiledFilterItem::DropShadow { color, geom_css } => {
+                        CompiledFilterItem::Static { css, op } => {
+                            parts.push(css.as_ref().to_owned());
+                            if let Some(op) = *op {
+                                ops.push(op);
+                            } else {
+                                all_typed = false;
+                            }
+                        }
+                        CompiledFilterItem::DropShadow {
+                            color,
+                            offset_x,
+                            offset_y,
+                            blur_radius,
+                            geom_css,
+                        } => {
                             let c = color.eval(current_color)?;
                             parts.push(format!("drop-shadow({} {geom_css})", c.to_css_string()));
+                            ops.push(FilterOp::DropShadow {
+                                offset_x: *offset_x,
+                                offset_y: *offset_y,
+                                blur_radius: *blur_radius,
+                                color: c.to_rgba8(),
+                            });
                         }
                     }
                 }
@@ -534,6 +561,8 @@ impl CompiledCompoundTemplate {
                 } else {
                     parts.join(" ")
                 };
+                let typed =
+                    (prop == P::Filter && all_typed && !ops.is_empty()).then(|| Arc::from(ops));
                 set_eff_str(style, &txt, "none", |e, x| {
                     if prop == P::Filter {
                         e.filter = x;
@@ -541,6 +570,9 @@ impl CompiledCompoundTemplate {
                         e.backdrop_filter = x;
                     }
                 });
+                if prop == P::Filter {
+                    set_eff_opt(style, typed, |e, x| e.filter_ops = x);
+                }
                 Some((!is_current).then_some(txt))
             }
             CompiledCompoundKind::BackgroundImage {
@@ -641,8 +673,10 @@ impl CompiledCompoundKind {
             Self::FilterList(items) => items
                 .iter()
                 .map(|item| match item {
-                    CompiledFilterItem::Static(s) => s.as_ref().to_owned(),
-                    CompiledFilterItem::DropShadow { color, geom_css } => {
+                    CompiledFilterItem::Static { css, .. } => css.as_ref().to_owned(),
+                    CompiledFilterItem::DropShadow {
+                        color, geom_css, ..
+                    } => {
                         format!("drop-shadow({} {geom_css})", color.format_template_css())
                     }
                 })
@@ -671,4 +705,55 @@ impl CompiledCompoundKind {
             }
         }
     }
+}
+
+/// 强制配色下保留 `filter`，但同步按最终前景色重算其中依赖 `currentColor` 的 `drop-shadow` 类型化 IR 与文本。
+pub(crate) fn reapply_forced_colors_filter(
+    style: &mut ComputedStyle,
+    final_fg_eval: EvaluatedColor,
+    record_trace: bool,
+    traces: &mut std::collections::BTreeMap<String, super::resolve::PropertyTrace>,
+) {
+    if let Some(super::resolve_current_color::CurrentColorTemplate::Compound(tmpl)) = style
+        .cssom()
+        .and_then(|c| c.current_color_exprs.as_ref())
+        .and_then(|m| m.get(&StandardProperty::Filter))
+        .cloned()
+        && let Some(txt_opt) = tmpl.apply(
+            StandardProperty::Filter,
+            final_fg_eval,
+            style,
+            !record_trace,
+        )
+    {
+        style.clear_text_override(StandardProperty::Filter);
+        if record_trace
+            && let Some(txt) = txt_opt
+            && let Some(tr) = traces.get_mut("filter")
+        {
+            tr.value = txt;
+        }
+    }
+}
+
+/// 保留当前样式中所有非继承属性的辅助表条目，并与父级继承的同名条目合并。
+pub(crate) fn retain_non_inherited_and_merge<V: Clone>(
+    slot: &mut Option<Arc<std::collections::BTreeMap<StandardProperty, V>>>,
+    from_inherited: Option<&Arc<std::collections::BTreeMap<StandardProperty, V>>>,
+) {
+    let mut kept: std::collections::BTreeMap<StandardProperty, V> = slot
+        .as_ref()
+        .map(|map| {
+            map.iter()
+                .filter(|(p, _)| !p.is_inherited())
+                .map(|(&p, v)| (p, v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(inherited_map) = from_inherited {
+        for (&p, v) in inherited_map.as_ref() {
+            kept.insert(p, v.clone());
+        }
+    }
+    *slot = (!kept.is_empty()).then(|| Arc::new(kept));
 }

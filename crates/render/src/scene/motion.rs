@@ -352,7 +352,10 @@ struct RetainedEffect {
     clip_idx: u32,
     opacity: f32,
     clip_path: Option<Arc<ResolvedClipPath>>,
+    mix_blend_mode: zenui_style::cascade::BlendModeVal,
+    filter_ops: Option<Arc<[zenui_style::cascade::FilterOp]>>,
     isolation: bool,
+    is_backdrop_root: bool,
 }
 
 struct RetainedItem {
@@ -857,7 +860,10 @@ impl Motion {
             );
         }
         if appended {
-            scene.property_trees.effects.finalize();
+            scene
+                .property_trees
+                .effects
+                .finalize(&scene.property_trees.transforms);
             if let Some(root_span) = scene.display_list.effect_spans.first_mut() {
                 root_span.item_end = scene.display_list.items.len() as u32;
                 root_span.chunk_end = scene.display_list.chunks.len() as u32;
@@ -1038,7 +1044,10 @@ fn extract_overlay_subtree(
             clip_idx: 0,
             opacity: node.opacity,
             clip_path: node.clip_path.clone(),
+            mix_blend_mode: node.mix_blend_mode,
+            filter_ops: node.filter_ops.clone(),
             isolation: node.isolation,
+            is_backdrop_root: node.is_backdrop_root,
         });
         e_old_clips.push(node.clip_id);
         e_map.insert(old, idx);
@@ -1167,6 +1176,7 @@ fn graft_exit_subtree(
         )
     };
     let exit_eid = pt.effects.push(
+        &pt.transforms,
         EffectId::ROOT,
         EffectGroupKey::ExitOverlay(root),
         exit_tid,
@@ -1174,7 +1184,10 @@ fn graft_exit_subtree(
         ClipId::ROOT,
         exit_opacity,
         None,
-        false,
+        zenui_style::cascade::BlendModeVal::Normal,
+        None,
+        true,
+        true,
     );
 
     let mut t_remap = Vec::with_capacity(subtree.transforms.len() + 1);
@@ -1210,6 +1223,7 @@ fn graft_exit_subtree(
         let parent = e_remap[e.parent as usize];
         let tid = t_remap[e.transform_idx as usize];
         let id = pt.effects.push(
+            &pt.transforms,
             parent,
             e.group_key,
             tid,
@@ -1217,7 +1231,10 @@ fn graft_exit_subtree(
             ClipId::ROOT,
             e.opacity,
             e.clip_path.clone(),
+            e.mix_blend_mode,
+            e.filter_ops.clone(),
             e.isolation,
+            e.is_backdrop_root,
         );
         e_remap.push(id);
     }

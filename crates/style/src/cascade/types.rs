@@ -209,6 +209,11 @@ impl FixedDeg {
         Self(clamped as i32)
     }
 
+    /// 内部原始千分之一度整数值。
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+
     /// 转为度数 `f64`。
     pub fn to_f64_deg(self) -> f64 {
         f64::from(self.0) / f64::from(Self::SCALE)
