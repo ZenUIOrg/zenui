@@ -1,5 +1,0 @@
-error: class `--tw-backdrop-blur` is not supported in S01: `--tw-backdrop-blur` is not yet supported in this step (planned for S09): `backdrop-filter` requires vello backdrop support scheduled for step S09 (hint: use a translucent `background-color` via `color-mix(in oklab, ...)`)
- --> tests/compile_fail/class_deferred_s09.rs:5:21
-  |
-5 |         <view class="backdrop-blur-md" />
-  |                     ^^^^^^^^^^^^^^^^^^

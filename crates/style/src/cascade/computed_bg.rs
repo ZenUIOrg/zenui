@@ -559,7 +559,7 @@ fn eval_gradient_stop_pos_typed(
     }
 }
 
-fn eval_gradient_position_axis_typed(
+pub(super) fn eval_gradient_position_axis_typed(
     value: &CssValue,
     ctx: &CalcContext,
     is_x_axis: bool,
@@ -1010,6 +1010,45 @@ pub(crate) fn eval_background_sizes_typed(
     Some(Arc::from(out))
 }
 
+pub(super) fn parse_repeat_layer(layer: &CssValue) -> Option<BackgroundRepeatLayer> {
+    let parse_axis = |kw: &str| match kw {
+        "repeat" => Some(BackgroundRepeatAxis::Repeat),
+        "no-repeat" => Some(BackgroundRepeatAxis::NoRepeat),
+        "round" => Some(BackgroundRepeatAxis::Round),
+        "space" => Some(BackgroundRepeatAxis::Space),
+        _ => None,
+    };
+    let items: &[CssValue] = match layer {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    match items {
+        [CssValue::Ident(s)] => match s.to_ascii_lowercase().as_str() {
+            "repeat" => Some(BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat)),
+            "no-repeat" => Some(BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat)),
+            "repeat-x" => Some(BackgroundRepeatLayer {
+                x: BackgroundRepeatAxis::Repeat,
+                y: BackgroundRepeatAxis::NoRepeat,
+            }),
+            "repeat-y" => Some(BackgroundRepeatLayer {
+                x: BackgroundRepeatAxis::NoRepeat,
+                y: BackgroundRepeatAxis::Repeat,
+            }),
+            "round" => Some(BackgroundRepeatLayer::both(BackgroundRepeatAxis::Round)),
+            "space" => Some(BackgroundRepeatLayer::both(BackgroundRepeatAxis::Space)),
+            _ => None,
+        },
+        [CssValue::Ident(a), CssValue::Ident(b)] => Some(BackgroundRepeatLayer {
+            x: parse_axis(&a.to_ascii_lowercase())?,
+            y: parse_axis(&b.to_ascii_lowercase())?,
+        }),
+        _ => None,
+    }
+}
+
 /// 从 `background-repeat` AST 求值多层或双轴异构类型化平铺列表（单层可由标量表示时返回 `None`）。
 pub(crate) fn eval_background_repeats_typed(
     value: &CssValue,
@@ -1024,45 +1063,9 @@ pub(crate) fn eval_background_repeats_typed(
     if layers.is_empty() {
         return None;
     }
-    let parse_axis = |kw: &str| match kw {
-        "repeat" => Some(BackgroundRepeatAxis::Repeat),
-        "no-repeat" => Some(BackgroundRepeatAxis::NoRepeat),
-        "round" => Some(BackgroundRepeatAxis::Round),
-        "space" => Some(BackgroundRepeatAxis::Space),
-        _ => None,
-    };
     let mut out = Vec::with_capacity(layers.len());
     for layer in layers {
-        let items: &[CssValue] = match layer {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => items.as_slice(),
-            other => std::slice::from_ref(other),
-        };
-        let rep = match items {
-            [CssValue::Ident(s)] => match s.to_ascii_lowercase().as_str() {
-                "repeat" => BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat),
-                "no-repeat" => BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat),
-                "repeat-x" => BackgroundRepeatLayer {
-                    x: BackgroundRepeatAxis::Repeat,
-                    y: BackgroundRepeatAxis::NoRepeat,
-                },
-                "repeat-y" => BackgroundRepeatLayer {
-                    x: BackgroundRepeatAxis::NoRepeat,
-                    y: BackgroundRepeatAxis::Repeat,
-                },
-                "round" => BackgroundRepeatLayer::both(BackgroundRepeatAxis::Round),
-                "space" => BackgroundRepeatLayer::both(BackgroundRepeatAxis::Space),
-                _ => return None,
-            },
-            [CssValue::Ident(a), CssValue::Ident(b)] => BackgroundRepeatLayer {
-                x: parse_axis(&a.to_ascii_lowercase())?,
-                y: parse_axis(&b.to_ascii_lowercase())?,
-            },
-            _ => return None,
-        };
-        out.push(rep);
+        out.push(parse_repeat_layer(layer)?);
     }
     if out.len() == 1 && out[0].to_scalar().is_some() {
         return None;

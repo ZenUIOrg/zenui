@@ -520,7 +520,18 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::Hyphens
         | P::WhiteSpaceCollapse
         | P::TabSize
-        | P::WebkitFontSmoothing => CapabilityStatus::Supported,
+        | P::WebkitFontSmoothing
+        // S09：遮罩与背景滤镜
+        | P::BackdropFilter
+        | P::Mask
+        | P::MaskImage
+        | P::MaskComposite
+        | P::MaskMode
+        | P::MaskSize
+        | P::MaskClip
+        | P::MaskPosition
+        | P::MaskRepeat
+        | P::MaskOrigin => CapabilityStatus::Supported,
 
         P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
             CapabilityStatus::Unsupported {
@@ -584,26 +595,13 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
             reason: "legacy `-moz-osx-font-smoothing` prefix is unsupported; ZenUI implements `-webkit-font-smoothing`",
             suggestion: "use `-webkit-font-smoothing` (`auto`, `antialiased`, `subpixel-antialiased`, `none`) instead",
         },
-
-        // S09：vello mask 与 backdrop-filter 扩展
-        P::BackdropFilter | P::WebkitBackdropFilter => CapabilityStatus::Deferred {
-            step: "S09",
-            reason: "`backdrop-filter` requires vello backdrop support scheduled for step S09",
-            suggestion: Some("use a translucent `background-color` via `color-mix(in oklab, ...)`"),
+        P::WebkitBackdropFilter => CapabilityStatus::Unsupported {
+            reason: "legacy `-webkit-backdrop-filter` prefix is unsupported; ZenUI implements standard `backdrop-filter`",
+            suggestion: "use standard `backdrop-filter` instead",
         },
-        P::Mask
-        | P::MaskImage
-        | P::MaskComposite
-        | P::MaskMode
-        | P::MaskType
-        | P::MaskSize
-        | P::MaskClip
-        | P::MaskPosition
-        | P::MaskRepeat
-        | P::MaskOrigin => CapabilityStatus::Deferred {
-            step: "S09",
-            reason: "CSS `mask-*` requires vello mask support scheduled for step S09",
-            suggestion: Some("use `overflow: hidden` with `border-radius` until S09"),
+        P::MaskType => CapabilityStatus::Unsupported {
+            reason: "SVG `<mask>` element `mask-type` is outside ZenUI's 2D CSS mask model",
+            suggestion: "use `mask-mode: alpha` or `mask-mode: luminance` instead",
         },
 
         // 永久不支持项：超出桌面盒/弹性/网格渲染模型

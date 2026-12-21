@@ -73,7 +73,8 @@ pub(crate) use paint_record::{
 pub(crate) use paint_visuals::{DynamicColorOverride, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub(crate) use property_tree::{
-    ClipId, ClipShape, ClipTree, EffectId, PropertyTrees, TransformId, TransformTree,
+    ClipId, ClipShape, ClipTree, EffectGroupKey, EffectId, MaskEffectData, PropertyTrees,
+    TransformId, TransformTree,
 };
 pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};

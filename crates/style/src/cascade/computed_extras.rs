@@ -19,6 +19,7 @@ use super::computed::{
 use super::computed_ancestors::{
     AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, ResolvedContainerEntry,
 };
+use super::computed_mask::MaskLayers;
 use super::facts::NodeId;
 use super::property::{CustomPropId, StandardProperty};
 use super::resolve_current_color::CurrentColorTemplate;
@@ -118,6 +119,10 @@ pub struct Effects {
     pub filter_ops: Option<Arc<[FilterOp]>>,
     /// `backdrop-filter`
     pub backdrop_filter: Option<Arc<str>>,
+    /// 类型化 `backdrop-filter` 操作列表（零帧路径解析，供 Render-Graph 与 damage 直接消费）。
+    pub backdrop_filter_ops: Option<Arc<[FilterOp]>>,
+    /// 稀疏多图层 CSS `mask-*` 渲染规格（全默认时折叠为 `None`）。
+    pub mask: Option<Arc<MaskLayers>>,
     /// `mix-blend-mode`
     pub mix_blend_mode: BlendModeVal,
     /// `clip-path`

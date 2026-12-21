@@ -99,7 +99,7 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
         "U+0085 NEL is not ECMAScript StrWhiteSpace; `10rem` must fall back to lexicographic order before `2rem`"
     );
 
-    // 完整 `backdrop-*` 工具族在 `FULL_CASCADE` 正常编译，在 `CURRENT` 诚实返回 `Deferred(S09)` 而非 `Ok(None)`。
+    // 完整 `backdrop-*` 与 `mask-*` 工具族在 `FULL_CASCADE` 和 `CURRENT` 均正常编译（成对 `-webkit-backdrop-filter` 由 `CURRENT` 自动裁剪）。
     for backdrop_cls in [
         "backdrop-filter",
         "backdrop-filter-none",
@@ -129,6 +129,33 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
         "backdrop-sepia-50",
         "backdrop-filter-[blur(4px)]",
         "backdrop-filter-(--my-bf)",
+        "mask-none",
+        "mask-alpha",
+        "mask-luminance",
+        "mask-match",
+        "mask-add",
+        "mask-subtract",
+        "mask-intersect",
+        "mask-exclude",
+        "mask-clip-border",
+        "mask-clip-padding",
+        "mask-clip-content",
+        "mask-no-clip",
+        "mask-origin-border",
+        "mask-origin-padding",
+        "mask-origin-content",
+        "mask-cover",
+        "mask-contain",
+        "mask-auto",
+        "mask-center",
+        "mask-top-left",
+        "mask-repeat",
+        "mask-no-repeat",
+        "mask-t-from-50%",
+        "mask-b-from-20%",
+        "mask-b-to-80%",
+        "mask-radial-from-50%",
+        "mask-conic-from-50%",
     ] {
         assert!(
             ds.compile_checked(backdrop_cls, CapabilityMatrix::FULL_CASCADE)
@@ -137,13 +164,10 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             "`{backdrop_cls}` must compile in FULL_CASCADE"
         );
         assert!(
-            matches!(
-                ds.compile_checked(backdrop_cls, CapabilityMatrix::CURRENT)
-                    .unwrap_err()
-                    .status,
-                CapabilityStatus::Deferred { step: "S09", .. }
-            ),
-            "`{backdrop_cls}` must defer to S09 in CURRENT"
+            ds.compile_checked(backdrop_cls, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{backdrop_cls}` must compile in CURRENT: {e}"))
+                .is_some(),
+            "`{backdrop_cls}` must compile in CURRENT"
         );
     }
     for filter_cls in [
@@ -393,20 +417,22 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             .is_some()
     );
 
-    // 转义或注释拼写不能绕过 `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时合法转义标准属性与 S05 滤镜槽放行。
-    for escaped_s05_ok in [
+    // 转义或注释拼写不能绕过 `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时合法转义标准属性与滤镜/背景滤镜槽放行。
+    for escaped_ok in [
         r"[--tw-bl\75r:blur(4px)]",
         "[--tw-saturate/**/:saturate(50%)]",
+        r"[--tw-backdrop-bl\75r:blur(4px)]",
+        "[--tw-backdrop-blur/**/:blur(4px)]",
     ] {
         assert!(
-            ds.compile_checked(escaped_s05_ok, CapabilityMatrix::CURRENT)
-                .unwrap_or_else(|e| panic!("`{escaped_s05_ok}` must pass CURRENT in S05: {e}"))
+            ds.compile_checked(escaped_ok, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{escaped_ok}` must pass CURRENT: {e}"))
                 .is_some()
         );
     }
     for (escaped_deferred, step) in [
-        (r"[--tw-backdrop-bl\75r:blur(4px)]", "S09"),
-        ("[--tw-backdrop-blur/**/:blur(4px)]", "S09"),
+        (r"[--tw-scroll-snap-\73trictness:mandatory]", "S06"),
+        ("[--tw-scroll-snap-strictness/**/:mandatory]", "S06"),
     ] {
         let err = ds
             .compile_checked(escaped_deferred, CapabilityMatrix::CURRENT)

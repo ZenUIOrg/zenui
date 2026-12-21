@@ -848,7 +848,7 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
     for (decl_css, expected_step) in [
         ("all: var(--a, unset)", Some("S07")),
         ("contain: var(--c, layout)", Some("S07")),
-        ("backdrop-filter: var(--fl, blur(4px))", Some("S09")),
+        ("will-change: var(--wc, transform)", Some("S07")),
         ("scroll-margin-top: var(--sm, 8px)", Some("S06")),
         ("table-layout: var(--t, fixed)", None),
         ("width: attr(data-w type(<length>), 20px)", None),
@@ -957,8 +957,8 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         ("*|view:lang(en) { color: red; }", None),
         ("view:hover { container-type: inline-size; }", None),
         (
-            "@keyframes bad_s09 { from { backdrop-filter: blur(4px); } to { backdrop-filter: none; } }",
-            Some("S09"),
+            "@keyframes bad_s07 { from { will-change: transform; } to { will-change: auto; } }",
+            Some("S07"),
         ),
         (
             "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: rotateX(45deg); }",
@@ -1419,7 +1419,7 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
     // S06 已在 CURRENT 下放行合法 `@keyframes`，同时对 `@keyframes` 内嵌的未落地/不支持属性闭默认拦截。
     let valid_live_kf = CompiledSheet::parse_css(
         r#"
-            @supports (display: inline-flex) { @keyframes dead { from { backdrop-filter: blur(4px); } } }
+            @supports (display: inline-flex) { @keyframes dead { from { will-change: transform; } } }
             @keyframes live { from { opacity: 0; } to { opacity: 1; } }
         "#,
         CapabilityMatrix::FULL_CASCADE,
@@ -1439,8 +1439,8 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
 
     let dead_then_deferred_kf = CompiledSheet::parse_css(
         r#"
-            @supports (display: inline-flex) { @keyframes dead { from { backdrop-filter: blur(4px); } } }
-            @keyframes live_s09 { from { backdrop-filter: blur(4px); } to { backdrop-filter: none; } }
+            @supports (display: inline-flex) { @keyframes dead { from { will-change: transform; } } }
+            @keyframes live_s07 { from { will-change: transform; } to { will-change: auto; } }
         "#,
         CapabilityMatrix::FULL_CASCADE,
     )
@@ -1455,11 +1455,11 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
         None,
         &cur_env,
     )
-    .expect_err("live @keyframes with S09 property after dead @supports must still fail");
+    .expect_err("live @keyframes with S07 property after dead @supports must still fail");
     assert!(matches!(
         live_err,
         ResolveError::Capability(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S09", .. },
+            status: CapabilityStatus::Deferred { step: "S07", .. },
             ..
         })
     ));

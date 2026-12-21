@@ -524,6 +524,14 @@ fn run_motion_pass_core(
                 {
                     new_resolved.has_declared_filter = true;
                 }
+                if anim_computed
+                    .effects
+                    .as_deref()
+                    .and_then(|e| e.backdrop_filter_ops.as_deref())
+                    .is_some_and(|ops| !ops.is_empty())
+                {
+                    new_resolved.has_declared_backdrop_filter = true;
+                }
             }
             let establishes_fixed_cb = new_resolved.establishes_fixed_cb();
             let layout_differs =
@@ -625,7 +633,7 @@ fn run_motion_pass_core(
                         p_out.finite_deadline_ms,
                     );
                     let p_diff = p_out.animated != p_target_c;
-                    let (p_st, p_ord, p_res, p_tr, p_pv, p_layout_diff) = if !p_diff {
+                    let (p_st, p_ord, mut p_res, p_tr, p_pv, p_base_layout_diff) = if !p_diff {
                         (
                             p_target_st.clone(),
                             p_target_ord,
@@ -664,10 +672,34 @@ fn run_motion_pass_core(
                         st.scrollbar_width = 0.0;
                         let ld = st != p_target_st
                             || ord != p_target_ord
-                            || res.text_style() != p_target_res.text_style()
-                            || res.establishes_fixed_cb() != p_target_res.establishes_fixed_cb();
+                            || res.text_style() != p_target_res.text_style();
                         (st, ord, res, tr, pv, ld)
                     };
+                    if p_out
+                        .categories
+                        .contains(AnimCategoryFlags::AFFECTS_FIXED_CB)
+                        && let Some(fx) = p_out.animated.effects.as_deref()
+                    {
+                        if fx.transform_ops.as_deref().is_some_and(|o| !o.is_empty())
+                            || fx.translate.is_some()
+                            || fx.scale.is_some()
+                            || fx.rotate.is_some()
+                        {
+                            p_res.has_declared_transform = true;
+                        }
+                        if fx.filter_ops.as_deref().is_some_and(|o| !o.is_empty()) {
+                            p_res.has_declared_filter = true;
+                        }
+                        if fx
+                            .backdrop_filter_ops
+                            .as_deref()
+                            .is_some_and(|o| !o.is_empty())
+                        {
+                            p_res.has_declared_backdrop_filter = true;
+                        }
+                    }
+                    let p_layout_diff = p_base_layout_diff
+                        || p_res.establishes_fixed_cb() != p_target_res.establishes_fixed_cb();
                     if p_layout_diff {
                         layout_animated_nodes.insert(pnode);
                     }
@@ -1258,6 +1290,11 @@ fn compute_diff_written(target: &ComputedStyle, animated: &ComputedStyle) -> Wri
     }
     if target.paint.background_layers() != animated.paint.background_layers() {
         out.insert(StandardProperty::BackgroundImage);
+    }
+    if target.effects.as_deref().and_then(|e| e.mask.as_deref())
+        != animated.effects.as_deref().and_then(|e| e.mask.as_deref())
+    {
+        out.insert(StandardProperty::MaskImage);
     }
     out
 }

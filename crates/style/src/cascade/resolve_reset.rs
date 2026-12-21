@@ -551,9 +551,19 @@ pub(crate) fn reset_property_to_initial(
         }
         P::BackdropFilter => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).backdrop_filter = None;
+                let e = Arc::make_mut(e);
+                e.backdrop_filter = None;
+                e.backdrop_filter_ops = None;
             }
         }
+        P::MaskImage
+        | P::MaskMode
+        | P::MaskComposite
+        | P::MaskOrigin
+        | P::MaskClip
+        | P::MaskRepeat
+        | P::MaskSize
+        | P::MaskPosition => super::computed_mask::reset_mask_layer_prop(prop, style),
         P::MixBlendMode => {
             if let Some(ref mut e) = style.effects {
                 Arc::make_mut(e).mix_blend_mode = Default::default();
@@ -747,15 +757,7 @@ pub(crate) fn reset_property_to_initial(
         | P::TransformStyle
         | P::BackfaceVisibility
         | P::BackgroundPosition
-        | P::MaskImage
-        | P::MaskComposite
-        | P::MaskMode
         | P::MaskType
-        | P::MaskSize
-        | P::MaskClip
-        | P::MaskPosition
-        | P::MaskRepeat
-        | P::MaskOrigin
         | P::Padding
         | P::PaddingInline
         | P::PaddingBlock

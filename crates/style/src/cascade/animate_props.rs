@@ -165,6 +165,46 @@ pub fn property_differs(a: &ComputedStyle, b: &ComputedStyle, prop: AnimatablePr
             a.effects.as_deref().and_then(|e| e.filter_ops.as_deref())
                 != b.effects.as_deref().and_then(|e| e.filter_ops.as_deref())
         }
+        P::BackdropFilter => {
+            a.effects
+                .as_deref()
+                .and_then(|e| e.backdrop_filter_ops.as_deref())
+                != b.effects
+                    .as_deref()
+                    .and_then(|e| e.backdrop_filter_ops.as_deref())
+        }
+        P::MaskImage => {
+            a.mask_layers().and_then(|m| m.images.as_deref())
+                != b.mask_layers().and_then(|m| m.images.as_deref())
+        }
+        P::MaskMode => {
+            a.mask_layers().and_then(|m| m.modes.as_deref())
+                != b.mask_layers().and_then(|m| m.modes.as_deref())
+        }
+        P::MaskComposite => {
+            a.mask_layers().and_then(|m| m.composites.as_deref())
+                != b.mask_layers().and_then(|m| m.composites.as_deref())
+        }
+        P::MaskOrigin => {
+            a.mask_layers().and_then(|m| m.origins.as_deref())
+                != b.mask_layers().and_then(|m| m.origins.as_deref())
+        }
+        P::MaskClip => {
+            a.mask_layers().and_then(|m| m.clips.as_deref())
+                != b.mask_layers().and_then(|m| m.clips.as_deref())
+        }
+        P::MaskRepeat => {
+            a.mask_layers().and_then(|m| m.repeats.as_deref())
+                != b.mask_layers().and_then(|m| m.repeats.as_deref())
+        }
+        P::MaskSize => {
+            a.mask_layers().and_then(|m| m.sizes.as_deref())
+                != b.mask_layers().and_then(|m| m.sizes.as_deref())
+        }
+        P::MaskPosition => {
+            a.mask_layers().and_then(|m| m.positions.as_deref())
+                != b.mask_layers().and_then(|m| m.positions.as_deref())
+        }
         P::ClipPath => {
             a.effects
                 .as_deref()
@@ -326,6 +366,8 @@ const fn is_current_color_bearing(p: StandardProperty) -> bool {
             | P::BoxShadow
             | P::TextShadow
             | P::Filter
+            | P::BackdropFilter
+            | P::MaskImage
     )
 }
 
@@ -421,6 +463,25 @@ pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut 
             if ops.is_some() || dst.effects.is_some() {
                 effects_mut(dst).filter_ops = ops;
             }
+        }
+        P::BackdropFilter => {
+            let ops = src
+                .effects
+                .as_deref()
+                .and_then(|e| e.backdrop_filter_ops.clone());
+            if ops.is_some() || dst.effects.is_some() {
+                effects_mut(dst).backdrop_filter_ops = ops;
+            }
+        }
+        P::MaskImage
+        | P::MaskMode
+        | P::MaskComposite
+        | P::MaskOrigin
+        | P::MaskClip
+        | P::MaskRepeat
+        | P::MaskSize
+        | P::MaskPosition => {
+            crate::cascade::computed_mask::inherit_mask_layer_prop(p, dst, src);
         }
         P::ClipPath => {
             let cp = src.effects.as_deref().and_then(|e| e.clip_path_val.clone());
@@ -816,6 +877,45 @@ pub(super) fn try_interpolate_continuous(
             if v.is_some() || dst.effects.is_some() {
                 effects_mut(dst).filter_ops = v;
             }
+            true
+        }
+        P::BackdropFilter => {
+            let Some(v) = interpolate_filter_ops_cont(
+                from.effects
+                    .as_deref()
+                    .and_then(|e| e.backdrop_filter_ops.as_deref()),
+                to.effects
+                    .as_deref()
+                    .and_then(|e| e.backdrop_filter_ops.as_deref()),
+                t,
+            ) else {
+                return false;
+            };
+            if v.is_some() || dst.effects.is_some() {
+                effects_mut(dst).backdrop_filter_ops = v;
+            }
+            true
+        }
+        P::MaskPosition => {
+            let Some(v) = interpolate_mask_positions_cont(
+                from.mask_layers().and_then(|m| m.positions.as_deref()),
+                to.mask_layers().and_then(|m| m.positions.as_deref()),
+                t,
+            ) else {
+                return false;
+            };
+            dst.set_mask_layer(v, |m, x| m.positions = x);
+            true
+        }
+        P::MaskSize => {
+            let Some(v) = interpolate_mask_sizes_cont(
+                from.mask_layers().and_then(|m| m.sizes.as_deref()),
+                to.mask_layers().and_then(|m| m.sizes.as_deref()),
+                t,
+            ) else {
+                return false;
+            };
+            dst.set_mask_layer(v, |m, x| m.sizes = x);
             true
         }
         P::ClipPath => {

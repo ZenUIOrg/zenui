@@ -149,16 +149,17 @@ pub(super) fn check_s03_content(value: &CssValue, raw_value: &str) -> Result<(),
     }
 }
 
-pub(super) fn check_s03_background_image(
+pub(super) fn check_gradient_image_list(
+    prop_name: &str,
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
         return Err(unsupported(
-            "background-image",
+            prop_name,
             raw_value,
-            "empty `background-image` list",
+            "empty image layer list",
             "use `none` or CSS gradient function(s)",
         ));
     }
@@ -170,25 +171,33 @@ pub(super) fn check_s03_background_image(
             continue;
         }
         return Err(unsupported(
-            "background-image",
+            prop_name,
             raw_value,
-            "`url()`, `image-set()`, and `cross-fade()` background images are outside ZenUI's desktop asset model",
-            "use `<image>` for bitmap/SVG assets, or CSS `linear-gradient()` / `radial-gradient()` / `conic-gradient()`",
+            "`url()`, `image-set()`, and `cross-fade()` images are outside ZenUI's desktop asset model",
+            "use CSS `linear-gradient()` / `radial-gradient()` / `conic-gradient()`, or `<image>` for bitmap/SVG assets",
         ));
     }
     Ok(())
 }
 
-pub(super) fn check_s03_background_size(
+pub(super) fn check_s03_background_image(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(), CapabilityError> {
+    check_gradient_image_list("background-image", value, raw_value)
+}
+
+pub(super) fn check_layer_size_list(
+    prop_name: &str,
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
         return Err(unsupported(
-            "background-size",
+            prop_name,
             raw_value,
-            "empty `background-size` list",
+            "empty layer size list",
             "use `auto`, `cover`, `contain`, or 1–2 non-negative lengths/percentages",
         ));
     }
@@ -200,9 +209,9 @@ pub(super) fn check_s03_background_size(
     for layer in layers {
         let Some(items) = space_items(layer) else {
             return Err(unsupported(
-                "background-size",
+                prop_name,
                 raw_value,
-                "invalid `background-size` layer",
+                "invalid layer size entry",
                 "use `auto`, `cover`, `contain`, or 1–2 non-negative lengths/percentages",
             ));
         };
@@ -218,14 +227,21 @@ pub(super) fn check_s03_background_size(
         };
         if !ok {
             return Err(unsupported(
-                "background-size",
+                prop_name,
                 raw_value,
-                "invalid `background-size` value",
+                "invalid layer size value",
                 "use `auto`, `cover`, `contain`, or 1–2 non-negative lengths/percentages",
             ));
         }
     }
     Ok(())
+}
+
+pub(super) fn check_s03_background_size(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(), CapabilityError> {
+    check_layer_size_list("background-size", value, raw_value)
 }
 
 pub(super) fn check_s03_background_position(
@@ -329,16 +345,17 @@ pub(super) fn check_s03_background_position_axis(
     Ok(())
 }
 
-pub(super) fn check_s03_background_repeat(
+pub(super) fn check_layer_repeat_list(
+    prop_name: &str,
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
         return Err(unsupported(
-            "background-repeat",
+            prop_name,
             raw_value,
-            "empty `background-repeat` list",
+            "empty layer repeat list",
             "use `repeat`, `no-repeat`, `repeat-x`, `repeat-y`, `round`, or `space`",
         ));
     }
@@ -352,9 +369,9 @@ pub(super) fn check_s03_background_repeat(
     for layer in layers {
         let Some(items) = space_items(layer) else {
             return Err(unsupported(
-                "background-repeat",
+                prop_name,
                 raw_value,
-                "invalid `background-repeat` layer",
+                "invalid layer repeat entry",
                 "use `repeat`, `no-repeat`, `repeat-x`, `repeat-y`, `round`, or `space`",
             ));
         };
@@ -371,14 +388,21 @@ pub(super) fn check_s03_background_repeat(
         };
         if !ok {
             return Err(unsupported(
-                "background-repeat",
+                prop_name,
                 raw_value,
-                "invalid `background-repeat` value",
+                "invalid layer repeat value",
                 "use `repeat`, `no-repeat`, `repeat-x`, `repeat-y`, `round`, or `space`",
             ));
         }
     }
     Ok(())
+}
+
+pub(super) fn check_s03_background_repeat(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(), CapabilityError> {
+    check_layer_repeat_list("background-repeat", value, raw_value)
 }
 
 pub(super) fn check_s03_background_box(

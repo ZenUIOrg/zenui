@@ -22,17 +22,16 @@ use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply::AppliedOutcome;
 use super::resolve_apply_bg::{
-    eval_background_or_mask_size, eval_border_spacing, eval_cursor_value, eval_mask_position,
-    eval_non_neg_len_or_auto, eval_zoom,
+    eval_border_spacing, eval_cursor_value, eval_non_neg_len_or_auto, eval_zoom,
 };
 use super::resolve_apply_eval::{
-    eval_background_attachment_list, eval_background_image, eval_background_repeat_list,
-    eval_blend_mode_list, eval_border_style, eval_border_width, eval_content_value, eval_font_size,
-    eval_font_style, eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height,
-    eval_lp, eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale,
-    eval_scroll_snap_type, eval_single_image_fn, eval_text_decoration_line, eval_transform_origin,
-    eval_transform_text, eval_translate, format_font_family, format_value_with_lengths,
-    format_will_change, set_eff_opt, set_eff_str, set_eff_val,
+    eval_background_attachment_list, eval_blend_mode_list, eval_border_style, eval_border_width,
+    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
+    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
+    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
+    eval_single_image_fn, eval_text_decoration_line, eval_transform_origin, eval_transform_text,
+    eval_translate, format_font_family, format_value_with_lengths, format_will_change, set_eff_opt,
+    set_eff_str, set_eff_val,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
@@ -790,6 +789,7 @@ pub(crate) fn apply_typography_and_effects(
                 set_eff_opt(style, ops, |e, x| e.filter_ops = x);
             } else {
                 set_eff_str(style, &txt, "none", |e, x| e.backdrop_filter = x);
+                set_eff_opt(style, ops, |e, x| e.backdrop_filter_ops = x);
             }
             AppliedOutcome {
                 color: None,
@@ -1221,18 +1221,22 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
-        P::MaskImage => {
-            let Some((_, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
-                return Ok(None);
-            };
-            *current_color_template = CompiledCompoundTemplate::from_image_list(tmpl);
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::MaskSize => {
-            let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
+        P::MaskImage
+        | P::MaskMode
+        | P::MaskComposite
+        | P::MaskOrigin
+        | P::MaskClip
+        | P::MaskRepeat
+        | P::MaskSize
+        | P::MaskPosition => {
+            let Some(txt) = super::computed_mask::apply_mask_layer_prop(
+                prop,
+                value,
+                style,
+                calc_ctx,
+                color_ctx,
+                current_color_template,
+            ) else {
                 return Ok(None);
             };
             AppliedOutcome {
@@ -1251,15 +1255,6 @@ pub(crate) fn apply_typography_and_effects(
         }
         P::BorderSpacing => {
             let Some(txt) = eval_border_spacing(value, calc_ctx) else {
-                return Ok(None);
-            };
-            AppliedOutcome {
-                color: None,
-                css_text: txt,
-            }
-        }
-        P::MaskPosition => {
-            let Some(txt) = eval_mask_position(value, calc_ctx) else {
                 return Ok(None);
             };
             AppliedOutcome {
@@ -1312,15 +1307,6 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: format_contain_value(value),
             }
         }
-        P::MaskRepeat => {
-            let Some((_, css_text)) = eval_background_repeat_list(value) else {
-                return Ok(None);
-            };
-            AppliedOutcome {
-                color: None,
-                css_text,
-            }
-        }
         P::ScrollbarGutter => {
             let Some(css_text) = eval_scrollbar_gutter(value) else {
                 return Ok(None);
@@ -1360,10 +1346,6 @@ pub(crate) fn apply_typography_and_effects(
         | P::InterpolateSize
         | P::ColumnWrap
         | P::FieldSizing
-        | P::MaskClip
-        | P::MaskComposite
-        | P::MaskMode
-        | P::MaskOrigin
         | P::MaskType
         | P::ScrollBehavior
         | P::ScrollSnapStop

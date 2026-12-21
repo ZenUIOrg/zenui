@@ -17,10 +17,10 @@ use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
     CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
-    Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder,
-    PseudoElementMask, Resolve, ResolveInput, ResolveOutput, StandardProperty, TextAlignVal,
-    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextOverflowVal,
-    TextShadowLayer, ThemeGeneration, WrittenProperties,
+    Inherited, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask,
+    Resolve, ResolveInput, ResolveOutput, StandardProperty, TextAlignVal, TextDecorationLineFlags,
+    TextDecorationStyleVal, TextDecorationThicknessVal, TextOverflowVal, TextShadowLayer,
+    ThemeGeneration, WrittenProperties,
 };
 use zenui_style::{Color, Direction, TextDecoration};
 
@@ -1206,51 +1206,29 @@ pub(super) fn emit_pseudo_node(
 
     let own_clip_path =
         resolve_element_clip_path(local_rect, layout, resolved, paint_visuals.as_deref());
-    let explicit_isolation = resolved.isolation() == IsolationVal::Isolate;
-    let own_opacity = resolved.opacity().clamp(0.0, 1.0);
-    let own_mix_blend = resolved.mix_blend_mode();
-    let has_mix_blend = own_mix_blend != zenui_style::cascade::BlendModeVal::Normal;
-    let own_filter_ops = paint_visuals.as_deref().and_then(|v| v.filter_ops.clone());
-    let has_declared_filter = resolved.has_declared_filter();
     let is_positioned = meta
         .style
         .as_ref()
         .is_some_and(|s| s.position != taffy::prelude::Position::Static);
     let z_index = resolved.z_index();
-    let creates_stacking_context = own_opacity < 1.0
-        || own_clip_path.is_some()
-        || explicit_isolation
-        || has_declared_transform
-        || has_declared_filter
-        || has_mix_blend
-        || (z_index.is_some() && (is_positioned || parent_is_flex_or_grid))
-        || resolved.container().is_some();
+    let (self_effect_id, creates_stacking_context) = super::property_tree::push_element_effect(
+        &mut scene.property_trees,
+        parent_effect_id,
+        EffectGroupKey::Element(PaintKey::Pseudo(owner_id, slot)),
+        self_tid,
+        self_local_offset,
+        parent_clip_id,
+        local_rect,
+        layout,
+        resolved,
+        paint_visuals.as_deref(),
+        own_clip_path.clone(),
+        has_declared_transform,
+        false,
+        is_positioned,
+        parent_is_flex_or_grid,
+    );
     let owns_effect = creates_stacking_context;
-    let is_backdrop_root = own_opacity < 1.0
-        || own_clip_path.is_some()
-        || explicit_isolation
-        || has_declared_transform
-        || has_declared_filter
-        || has_mix_blend;
-    let self_effect_id = if owns_effect {
-        let pt = Arc::make_mut(&mut scene.property_trees);
-        pt.effects.push(
-            &pt.transforms,
-            parent_effect_id,
-            EffectGroupKey::Element(PaintKey::Pseudo(owner_id, slot)),
-            self_tid,
-            self_local_offset,
-            parent_clip_id,
-            own_opacity,
-            own_clip_path.clone(),
-            own_mix_blend,
-            own_filter_ops,
-            creates_stacking_context,
-            is_backdrop_root,
-        )
-    } else {
-        parent_effect_id
-    };
     let self_clip_id = if let Some(cp) = own_clip_path {
         let pt = Arc::make_mut(&mut scene.property_trees);
         pt.clips.push(

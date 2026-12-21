@@ -17,6 +17,7 @@ mod gradient_project;
 mod gradient_radial;
 mod gradient_stops;
 mod gradient_subdiv;
+mod mask;
 mod partial;
 mod records;
 mod scale;
@@ -25,7 +26,10 @@ mod shadow;
 mod shape;
 mod text_effects;
 
-pub(crate) use partial::{PartialEncodePlan, encode_partial, plan_partial_encode};
+pub(crate) use mask::encode_mask_layer_offscreen;
+pub(crate) use partial::{
+    PartialEncodePlan, encode_partial, encode_span_range, plan_partial_encode,
+};
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
@@ -46,8 +50,8 @@ use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
-    DecorationKind, DisplayItem, DisplayPayload, EffectId, ElementPart, PaintElement, PaintMatrix,
-    PaintVisuals, ResolvedStyle, TextRun, Visual,
+    DecorationKind, DisplayItem, DisplayPayload, EffectGroupKey, EffectId, ElementPart,
+    PaintElement, PaintMatrix, PaintVisuals, ResolvedStyle, TextRun, Visual,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
@@ -78,6 +82,7 @@ pub(crate) fn encode(
     palette: RenderPalette,
     max_filter_dims: (u32, u32),
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -127,6 +132,7 @@ pub(crate) fn encode(
         Affine::IDENTITY,
         None,
         resolved_filters,
+        resolved_backdrops,
         &mut clip_stack,
         target,
         resources,
@@ -155,6 +161,7 @@ pub(crate) fn encode_filtered_span_offscreen(
     slot_base_transform: Affine,
     slot_atlas_clip: KurboRect,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -195,6 +202,7 @@ pub(crate) fn encode_filtered_span_offscreen(
         slot_base_transform,
         Some(slot_atlas_clip),
         resolved_filters,
+        resolved_backdrops,
         &mut clip_stack,
         target,
         resources,
@@ -225,6 +233,7 @@ pub(super) fn encode_span(
     base_transform: Affine,
     offscreen_slot_clip: Option<KurboRect>,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -317,8 +326,8 @@ pub(super) fn encode_span(
         return Ok(());
     }
 
-    // 处于视口外被 Render-Graph 剔除的活跃滤镜组不直接回退未滤波内容，避免跳过滤波。
-    if eff.has_active_filter() {
+    // 处于视口外被 Render-Graph 剔除的离屏滤镜/蒙版/嵌套 Backdrop Root 组不直接回退未处理内容。
+    if eff.needs_offscreen_slot() {
         return Ok(());
     }
 
@@ -361,6 +370,7 @@ pub(super) fn encode_span(
         base_transform,
         offscreen_slot_clip,
         resolved_filters,
+        resolved_backdrops,
         clip_stack,
         target,
         resources,
@@ -393,6 +403,7 @@ fn encode_span_body(
     base_transform: Affine,
     offscreen_slot_clip: Option<KurboRect>,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -422,6 +433,7 @@ fn encode_span_body(
             max_filter_dims,
             base_transform,
             offscreen_slot_clip,
+            resolved_backdrops,
             clip_stack,
             target,
             resources,
@@ -442,6 +454,7 @@ fn encode_span_body(
             base_transform,
             offscreen_slot_clip,
             resolved_filters,
+            resolved_backdrops,
             clip_stack,
             target,
             resources,
@@ -463,6 +476,7 @@ fn encode_span_body(
         max_filter_dims,
         base_transform,
         offscreen_slot_clip,
+        resolved_backdrops,
         clip_stack,
         target,
         resources,
@@ -483,6 +497,7 @@ pub(super) fn encode_item(
     max_filter_dims: (u32, u32),
     base_transform: Affine,
     offscreen_slot_clip: Option<KurboRect>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -521,11 +536,19 @@ pub(super) fn encode_item(
                 max_filter_dims,
             );
             let visible_local_clip = match offscreen_slot_clip {
-                Some(slot_rect) => inverse_map_rect_affine(item_transform, slot_rect),
+                Some(slot_rect) => mask::inverse_map_rect_affine(item_transform, slot_rect),
                 None => {
                     local_visible_clip_from_components(world.components(), clip_node.world_aabb)
                 }
             };
+            let backdrop_slot = matches!(part, ElementPart::Full | ElementPart::BackdropOnly)
+                .then(|| {
+                    (pt.effects.get(item.effect_id).group_key
+                        == EffectGroupKey::Element(element.paint_key))
+                    .then(|| resolved_backdrops.get(&item.effect_id))
+                    .flatten()
+                })
+                .flatten();
             paint_item(
                 target,
                 element,
@@ -537,8 +560,10 @@ pub(super) fn encode_item(
                 glyph_scale_from_affine(item_transform),
                 blur_ctx,
                 clip_stack,
+                base_transform,
                 item_transform,
                 visible_local_clip,
+                backdrop_slot,
                 tile_budget,
             )?;
         }
@@ -548,32 +573,6 @@ pub(super) fn encode_item(
     }
     target.reset_transform();
     Ok(())
-}
-
-/// 将离屏 slot 矩形经 `item_transform.inverse()` 映射回元素本地空间，用于避免渐变瓦片被视口提前裁掉。
-fn inverse_map_rect_affine(item_transform: Affine, rect: KurboRect) -> Option<KurboRect> {
-    let inv = item_transform.inverse();
-    if !inv.is_finite() {
-        return None;
-    }
-    let corners = [
-        inv * KurboPoint::new(rect.x0, rect.y0),
-        inv * KurboPoint::new(rect.x1, rect.y0),
-        inv * KurboPoint::new(rect.x0, rect.y1),
-        inv * KurboPoint::new(rect.x1, rect.y1),
-    ];
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for p in corners {
-        x0 = x0.min(p.x);
-        y0 = y0.min(p.y);
-        x1 = x1.max(p.x);
-        y1 = y1.max(p.y);
-    }
-    (x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
-        .then(|| KurboRect::new(x0, y0, x1, y1))
 }
 
 /// glifo 会把无斜切的等比正缩放吸收进字号；彩色字形的能力判断使用同一
@@ -662,8 +661,10 @@ fn paint_item(
     glyph_scale: f32,
     blur_ctx: FilterBlurCtx,
     clip_stack: &mut ActiveClipStack,
+    base_transform: Affine,
     item_transform: Affine,
     visible_local_clip: Option<KurboRect>,
+    backdrop_slot: Option<&ResolvedFilterSlot>,
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
     let rect = logical_rect(element.rect);
@@ -677,7 +678,7 @@ fn paint_item(
     let draw_foreground = matches!(part, ElementPart::Full | ElementPart::ForegroundOnly);
 
     if draw_backdrop {
-        // 1. 外阴影（位于背景之下，边框盒内挖空）
+        // 1. 外阴影（位于背景与 backdrop-filter 之下，边框盒内挖空）
         shadow::paint_outer_shadows(
             target,
             rect,
@@ -688,6 +689,18 @@ fn paint_item(
             clip_stack,
             item_transform,
         );
+
+        // 1b. CSS `backdrop-filter`（位于外阴影之后、自身背景之前，裁剪至圆角边框盒）
+        if let Some(bd_slot) = backdrop_slot {
+            mask::paint_backdrop_slot(
+                target,
+                rect,
+                corners,
+                base_transform,
+                item_transform,
+                bd_slot,
+            );
+        }
 
         // 2. 背景底色与多图层渐变
         let bg_color = resolve_background_color(element, style, palette);

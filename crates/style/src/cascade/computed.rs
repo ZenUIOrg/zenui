@@ -24,6 +24,9 @@ pub use super::computed_extras::Effects;
 pub(crate) use super::computed_extras::{
     CssomExtras, InitialCurrentColorMask, LegacyJustifyItems, ParentSlotMeta, PropagationState,
 };
+pub use super::computed_mask::{
+    MaskBoxVal, MaskClipVal, MaskCompositeVal, MaskLayers, MaskModeVal,
+};
 pub use super::computed_typed::{
     BuiltinAnimationVal, ContentVal, GridLineNameList, GridLineNames, GridLinePlacement,
     GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry,

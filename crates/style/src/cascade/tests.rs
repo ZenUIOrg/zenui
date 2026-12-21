@@ -602,13 +602,11 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S08 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（非动效 scroll / S07 / S09），在 FULL_CASCADE 中放行。
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（非动效 scroll / S07），在 FULL_CASCADE 中放行。
     let deferred_cases = [
         ("scroll-margin-top: 8px;", "S06"),
         ("will-change: transform;", "S07"),
         ("contain: layout;", "S07"),
-        ("backdrop-filter: blur(8px);", "S09"),
-        ("mask-image: linear-gradient(black, transparent);", "S09"),
     ];
     for (css, expected_step) in deferred_cases {
         let decl = &parse_inline_style(css).unwrap()[0];
@@ -796,7 +794,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     assert!(
         !CapabilityMatrix::CURRENT.evaluate_supports(
             &zenui_css::at_rule::parse_supports_condition(
-                "(backdrop-filter: blur(8px))",
+                "(will-change: transform)",
                 SelectorProfile::Restricted,
             )
             .unwrap()
@@ -804,7 +802,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     );
 
     let mut pruned = parse_stylesheet(
-        "@supports (display: bogus) { .a { color: red; } } @supports (backdrop-filter: blur(8px)) { .b { backdrop-filter: blur(8px); } } @supports (display: grid) { .c { padding: 8px; } }",
+        "@supports (display: bogus) { .a { color: red; } } @supports (will-change: transform) { .b { will-change: transform; } } @supports (display: grid) { .c { padding: 8px; } }",
         SelectorProfile::Restricted,
     )
     .unwrap();
@@ -814,7 +812,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     assert_eq!(pruned.rules.len(), 1);
 
     let mut active_bad = parse_stylesheet(
-        "@supports (display: grid) { .c { backdrop-filter: blur(8px); } }",
+        "@supports (display: grid) { .c { will-change: transform; } }",
         SelectorProfile::Restricted,
     )
     .unwrap();
@@ -823,7 +821,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .check_and_prune_sheet(&mut active_bad)
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S09", .. }
+        CapabilityStatus::Deferred { step: "S07", .. }
     ));
 
     // 拒绝未知属性（经能力矩阵或 `Decl::try_from_parsed`）均不得向全局属性驻留表写入条目。
@@ -891,7 +889,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         Ok(true)
     );
     assert_eq!(
-        CapabilityMatrix::CURRENT.evaluate_supports_css("(backdrop-filter: blur(8px))"),
+        CapabilityMatrix::CURRENT.evaluate_supports_css("(will-change: transform)"),
         Ok(false)
     );
     assert!(
@@ -936,15 +934,15 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     );
     assert!(
         CapabilityMatrix::CURRENT
-            .check_stylesheet_css("@supports (backdrop-filter: blur(8px)) { .a { backdrop-filter: blur(8px); } } .b { display: flex; }")
+            .check_stylesheet_css("@supports (will-change: transform) { .a { will-change: transform; } } .b { display: flex; }")
             .is_ok()
     );
     assert!(matches!(
         CapabilityMatrix::CURRENT
-            .check_stylesheet_css(".b { backdrop-filter: blur(8px); }")
+            .check_stylesheet_css(".b { will-change: transform; }")
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S09", .. }
+        CapabilityStatus::Deferred { step: "S07", .. }
     ));
 
     // `FULL_CASCADE` 下的 `check_declaration_css` 仍强制单声明语法校验，仅放行能力矩阵检查。

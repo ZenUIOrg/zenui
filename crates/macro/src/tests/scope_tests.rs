@@ -1086,10 +1086,14 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
         "{non_literal}"
     );
 
-    let deferred = expand(quote! { <view style="backdrop-filter: blur(4px)" /> }).unwrap_err();
+    let s09_ok = expand(quote! { <view style="backdrop-filter: blur(4px)" /> })
+        .expect("S09 backdrop-filter inline style must lower");
+    assert!(s09_ok.to_string().contains("backdrop-filter"), "{s09_ok}");
+
+    let deferred = expand(quote! { <view style="will-change: transform" /> }).unwrap_err();
     assert!(
         deferred.to_string().contains("invalid inline `style`")
-            && deferred.to_string().contains("S09"),
+            && deferred.to_string().contains("S07"),
         "{deferred}"
     );
 }
@@ -1148,14 +1152,23 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     assert!(tokens.contains("#ff0000"), "{tokens}");
     assert!(tokens.contains("7px"), "{tokens}");
 
-    let deferred = expand(quote! { <view class="backdrop-blur-md" /> }).unwrap_err();
+    let s09_class = expand(quote! { <view class="backdrop-blur-md mask-t-from-50%" /> })
+        .expect("S09 backdrop/mask Tailwind classes must lower");
+    assert!(
+        s09_class
+            .to_string()
+            .contains("Sheet :: interned_lowered_class"),
+        "{s09_class}"
+    );
+
+    let deferred = expand(quote! { <view class="will-change-transform" /> }).unwrap_err();
     assert!(
         deferred.to_string().contains("not supported in S01")
-            && deferred.to_string().contains("S09"),
+            && deferred.to_string().contains("S07"),
         "{deferred}"
     );
 
-    // S03 起 `::after` 伪元素在 `css!` 中合法通过；S05 起 `filter`/`mix-blend-mode` 通过，S09 延后项仍诚实拒绝。
+    // S03 起 `::after` 伪元素在 `css!` 中合法通过；S05 起 `filter`/`mix-blend-mode` 通过；S09 起 `backdrop-filter`/`mask` 通过，未解锁项仍诚实拒绝。
     let pseudo_ok = expand_component(
         quote! {},
         quote! {
@@ -1168,24 +1181,24 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .expect("::after should pass css! in S03");
     assert!(pseudo_ok.to_string().contains("::after"), "{pseudo_ok}");
 
-    // S05 起 `filter` 与 `mix-blend-mode` 在 `css!` 中合法通过，延后至 S09 的 `backdrop-filter` 仍诚实拒绝。
+    // S05/S09 起 `filter`、`mix-blend-mode`、`backdrop-filter` 与 `mask-image` 在 `css!` 中合法通过，延后项 `will-change` 仍诚实拒绝。
     let s05_ok = expand_component(
         quote! {},
         quote! {
             fn ProbeS05Ok() -> MountResult<MountPlan> {
-                css! { .card { filter: blur(4px) brightness(110%); mix-blend-mode: multiply; } }
+                css! { .card { filter: blur(4px) brightness(110%); mix-blend-mode: multiply; backdrop-filter: blur(4px); mask-image: linear-gradient(black, transparent); } }
                 view! { <view class="card" /> }
             }
         },
     )
-    .expect("filter and mix-blend-mode should pass css! in S05");
+    .expect("filter, mix-blend-mode, backdrop-filter, and mask-image should pass css!");
     assert!(s05_ok.to_string().contains("card"), "{s05_ok}");
 
     let deferred_css = expand_component(
         quote! {},
         quote! {
             fn Probe() -> MountResult<MountPlan> {
-                css! { .card { backdrop-filter: blur(4px); } }
+                css! { .card { will-change: transform; } }
                 view! { <view class="card" /> }
             }
         },
@@ -1193,7 +1206,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .unwrap_err();
     assert!(
         deferred_css.to_string().contains("invalid `css!` block")
-            && deferred_css.to_string().contains("S09"),
+            && deferred_css.to_string().contains("S07"),
         "{deferred_css}"
     );
 }

@@ -115,7 +115,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     // 嵌套在死 `@supports` 分支内的 `@keyframes` / `@property` 被正确裁剪；
     // `@supports` 中转义属性名 `--a\:b` 复解析安全；`@media` / `@container` 拒绝 `var()`。
     let mut dead_kf = parse_stylesheet(
-        "@supports (backdrop-filter: blur(8px)) { @keyframes fade { from { opacity: 0; } to { opacity: 1; } } }",
+        "@supports (will-change: transform) { @keyframes fade { from { opacity: 0; } to { opacity: 1; } } }",
         SelectorProfile::Restricted,
     )
     .unwrap();

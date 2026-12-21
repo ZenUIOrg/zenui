@@ -17,8 +17,8 @@ use crate::theme::oklch::{
 use super::Clock;
 use super::animate_complex::{
     interpolate_box_shadows_cont, interpolate_clip_path_cont, interpolate_custom_prop_value_cont,
-    interpolate_filter_ops_cont, interpolate_grid_tracks_cont, interpolate_text_shadows,
-    interpolate_transform_ops_cont,
+    interpolate_filter_ops_cont, interpolate_grid_tracks_cont, interpolate_mask_positions_cont,
+    interpolate_mask_sizes_cont, interpolate_text_shadows, interpolate_transform_ops_cont,
 };
 pub use super::animate_keyframes::{
     CompiledKeyframeStop, CompiledKeyframeTimeline, KeyframeEvalResult, evaluate_keyframe_timeline,
@@ -157,7 +157,10 @@ const ANIMATABLE_STANDARD_PROPS: &[StandardProperty] = &[
     StandardProperty::Scale,
     StandardProperty::Rotate,
     StandardProperty::Filter,
+    StandardProperty::BackdropFilter,
     StandardProperty::ClipPath,
+    StandardProperty::MaskPosition,
+    StandardProperty::MaskSize,
     StandardProperty::BackgroundPositionX,
     StandardProperty::BackgroundPositionY,
     StandardProperty::ObjectPosition,
@@ -228,6 +231,12 @@ const ANIMATABLE_STANDARD_PROPS: &[StandardProperty] = &[
     StandardProperty::BorderLeftStyle,
     StandardProperty::OutlineStyle,
     StandardProperty::MixBlendMode,
+    StandardProperty::MaskImage,
+    StandardProperty::MaskMode,
+    StandardProperty::MaskComposite,
+    StandardProperty::MaskOrigin,
+    StandardProperty::MaskClip,
+    StandardProperty::MaskRepeat,
     StandardProperty::BackgroundBlendMode,
     StandardProperty::BackgroundRepeat,
     StandardProperty::BackgroundOrigin,
@@ -315,7 +324,7 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
     };
     let base = match p {
         P::Color => F::PAINT.union(F::AFFECTS_CURRENT_COLOR),
-        P::Transform | P::Translate | P::Scale | P::Rotate | P::Filter => {
+        P::Transform | P::Translate | P::Scale | P::Rotate | P::Filter | P::BackdropFilter => {
             F::PAINT.union(F::AFFECTS_FIXED_CB)
         }
         P::Opacity
@@ -341,6 +350,8 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
         | P::TextShadow
         | P::TransformOrigin
         | P::ClipPath
+        | P::MaskPosition
+        | P::MaskSize
         | P::BackgroundPositionX
         | P::BackgroundPositionY
         | P::ObjectPosition

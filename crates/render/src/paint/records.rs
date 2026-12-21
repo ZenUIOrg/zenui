@@ -464,12 +464,15 @@ impl PaintCache {
             }
         }
 
+        expand_backdrop_damage(next_pt, next_dl, viewport, &mut damage);
+
         let built = DisplayList {
             items,
             chunks: Arc::clone(&next_dl.chunks),
             effect_spans: Arc::clone(&next_dl.effect_spans),
             image_item_indices: Arc::clone(&next_dl.image_item_indices),
             filtered_span_indices: Arc::clone(&next_dl.filtered_span_indices),
+            backdrop_span_indices: Arc::clone(&next_dl.backdrop_span_indices),
             effect_to_span: Arc::clone(&next_dl.effect_to_span),
             spatial_grid: Arc::clone(&next_dl.spatial_grid),
         };
@@ -651,12 +654,15 @@ impl PaintCache {
             damage.absorb(&caret_damage, viewport);
         }
 
+        expand_backdrop_damage(next_pt, next_dl, viewport, &mut damage);
+
         let built = DisplayList {
             items,
             chunks: Arc::clone(&next_dl.chunks),
             effect_spans: Arc::clone(&next_dl.effect_spans),
             image_item_indices: Arc::clone(&next_dl.image_item_indices),
             filtered_span_indices: Arc::clone(&next_dl.filtered_span_indices),
+            backdrop_span_indices: Arc::clone(&next_dl.backdrop_span_indices),
             effect_to_span: Arc::clone(&next_dl.effect_to_span),
             spatial_grid: Arc::clone(&next_dl.spatial_grid),
         };
@@ -729,6 +735,8 @@ fn effect_chain_eq(
             || pn.is_backdrop_root != nn.is_backdrop_root
             || pn.mix_blend_mode != nn.mix_blend_mode
             || pn.filter_ops != nn.filter_ops
+            || pn.backdrop_filter != nn.backdrop_filter
+            || pn.mask != nn.mask
             || pn.needs_gpu_layer() != nn.needs_gpu_layer()
             || pn.clip_path != nn.clip_path
         {
@@ -737,6 +745,8 @@ fn effect_chain_eq(
         if pn.clip_path.is_some()
             || pn.needs_gpu_layer()
             || pn.has_active_filter()
+            || pn.has_active_backdrop_filter()
+            || pn.has_active_mask()
             || pn.mix_blend_mode != zenui_style::cascade::BlendModeVal::Normal
         {
             let pw = prev_pt
@@ -841,6 +851,15 @@ fn item_has_non_finite_geometry(item: &DisplayItem, pt: &PropertyTrees) -> bool 
         if !(en.opacity.is_finite()
             && en.filter_outset.iter().all(|v| v.is_finite())
             && en.world_filter_outset.iter().all(|v| v.is_finite())
+            && en.backdrop_filter.as_deref().is_none_or(|bf| {
+                rect_is_finite(bf.border_rect)
+                    && bf.input_outset.iter().all(|v| v.is_finite())
+                    && bf.world_input_outset.iter().all(|v| v.is_finite())
+            })
+            && en
+                .mask
+                .as_deref()
+                .is_none_or(|m| rect_is_finite(m.border_rect))
             && rect_is_finite(en.subtree_world_bounds)
             && en.local_offset.x.is_finite()
             && en.local_offset.y.is_finite()
@@ -870,6 +889,56 @@ fn has_non_finite_geometry(items: &PagedItems, pt: &PropertyTrees) -> bool {
     items
         .iter()
         .any(|item| item_has_non_finite_geometry(item, pt))
+}
+
+/// 按绘制顺序对活跃 `backdrop-filter` 效果组执行传递性 damage 外扩：
+/// 任一底层像素脏区落入 `B` 的反向采样输入域（边框盒按 `world_input_outset` 外扩）时，
+/// 将 `B` 的可见边框盒并入 `damage`，再依次向下游叠加的 `backdrop-filter` 传播。
+fn expand_backdrop_damage(
+    pt: &PropertyTrees,
+    dl: &DisplayList,
+    viewport: Viewport,
+    damage: &mut Damage,
+) {
+    if damage.is_empty() || damage.is_full() || dl.backdrop_span_indices.is_empty() {
+        return;
+    }
+    for &span_idx in dl.backdrop_span_indices.iter() {
+        let span = dl.effect_spans[span_idx as usize];
+        let eff = pt.effects.get(span.effect_id);
+        let Some(bf) = eff.backdrop_filter.as_deref() else {
+            continue;
+        };
+        let world = pt
+            .transforms
+            .world_with_offset(eff.transform_id, eff.local_offset);
+        let border_world = world.map_rect(bf.border_rect);
+        if border_world.width <= 0.0 || border_world.height <= 0.0 {
+            continue;
+        }
+        let aa = world.world_aa_margin() + 1.0;
+        let [wl, wt, wr, wb] = bf.world_input_outset;
+        let input_world = Rect::new(
+            border_world.x - wl - aa,
+            border_world.y - wt - aa,
+            border_world.width + wl + wr + 2.0 * aa,
+            border_world.height + wt + wb + 2.0 * aa,
+        );
+        if !damage.intersects(input_world) {
+            continue;
+        }
+        let inflated = Rect::new(
+            border_world.x - aa,
+            border_world.y - aa,
+            border_world.width + 2.0 * aa,
+            border_world.height + 2.0 * aa,
+        );
+        let visible =
+            pt.propagate_rect_through_effects(inflated, eff.clip_id, span.effect_id, true, true);
+        if visible.width > 0.0 && visible.height > 0.0 {
+            damage.push(&visible, viewport);
+        }
+    }
 }
 
 fn damaged_elements_full(scene: &Scene, damage: &Damage) -> u64 {

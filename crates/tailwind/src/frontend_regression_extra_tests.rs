@@ -358,7 +358,7 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
 
     let guarded_deferred = ds
         .compile_checked(
-            "supports-[backdrop-filter:blur(8px)]:backdrop-blur-md",
+            "supports-[will-change:transform]:scroll-m-2",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -368,13 +368,23 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
 
     assert!(matches!(
         ds.compile_checked(
-            "supports-[display:grid]:backdrop-blur-md",
+            "supports-[display:grid]:scroll-m-2",
             CapabilityMatrix::CURRENT
         )
         .unwrap_err()
         .status,
-        CapabilityStatus::Deferred { step: "S09", .. }
+        CapabilityStatus::Deferred { step: "S06", .. }
     ));
+
+    let active_backdrop_sup = ds
+        .compile_checked(
+            "supports-[backdrop-filter:blur(8px)]:backdrop-blur-md",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(active_backdrop_sup.supports_active(CapabilityMatrix::CURRENT));
+    assert!(!active_backdrop_sup.is_empty());
 
     // 9. `container` 工具跟随主题自定义断点动态展开。
     let mut custom_bp_ds = DesignSystem::with_theme_overrides(&[("--breakpoint-xs", "20rem")]);
@@ -504,7 +514,7 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
     // 4. `not-supports-*`、`not-[@supports(...)]` 与混合大小写 `[@Supports(...)]` 正确取反和静态裁剪。
     let not_sup_active = ds
         .compile_checked(
-            "not-supports-[backdrop-filter:blur(8px)]:p-4",
+            "not-supports-[will-change:transform]:p-4",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -514,17 +524,17 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
 
     assert!(matches!(
         ds.compile_checked(
-            "not-supports-[backdrop-filter:blur(8px)]:backdrop-blur-md",
+            "not-supports-[will-change:transform]:scroll-m-2",
             CapabilityMatrix::CURRENT,
         )
         .unwrap_err()
         .status,
-        CapabilityStatus::Deferred { step: "S09", .. }
+        CapabilityStatus::Deferred { step: "S06", .. }
     ));
 
     let not_sup_pruned = ds
         .compile_checked(
-            "not-supports-[display:grid]:backdrop-blur-md",
+            "not-supports-[display:grid]:scroll-m-2",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -534,7 +544,7 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
 
     let not_arb_sup_active = ds
         .compile_checked(
-            "not-[@supports(backdrop-filter:blur(8px))]:p-4",
+            "not-[@supports(will-change:transform)]:p-4",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -812,7 +822,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         "[@supports/*x*/(display:bogus)]:p-4",
         r"[@sup\70_orts(display:bogus)]:p-4",
         "not-[@supports_/*x*/(display:flex)]:p-4",
-        "[@supports/*x*/(backdrop-filter:blur(8px))]:backdrop-blur-md",
+        "[@supports/*x*/(will-change:transform)]:scroll-m-2",
     ] {
         let compiled = ds
             .compile_checked(pruned_sup, CapabilityMatrix::CURRENT)

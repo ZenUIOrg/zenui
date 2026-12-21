@@ -28,16 +28,15 @@ pub(super) const DIRECT_BLUR_MAX_SIGMA: f32 = 12.0;
 /// 连续无滤镜帧数达到该阈值后自动释放离屏池化纹理，归还显存。
 const IDLE_RECLAIM_FRAMES: u32 = 60;
 
-/// 高斯模糊与缩放的边界采样模式（S05 `filter` 用 `Transparent`，S09 `backdrop-filter` 复用 `Clamp`）。
+/// 高斯模糊、缩放与阴影的边界采样模式（S05 `filter` 用 `Transparent`，S09 `backdrop-filter` 用 `Clamp`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum EdgeMode {
     Transparent,
     Clamp,
 }
 
 impl EdgeMode {
-    const fn as_f32(self) -> f32 {
+    pub(super) const fn as_f32(self) -> f32 {
         match self {
             Self::Transparent => 0.0,
             Self::Clamp => 1.0,
@@ -196,7 +195,7 @@ pub(super) struct PooledTexture {
 }
 
 impl PooledTexture {
-    fn create(
+    pub(super) fn create(
         device: &Device,
         format: TextureFormat,
         width: u32,
@@ -231,7 +230,7 @@ impl PooledTexture {
         }
     }
 
-    fn matches_at_least(&self, format: TextureFormat, min_w: u32, min_h: u32) -> bool {
+    pub(super) fn matches_at_least(&self, format: TextureFormat, min_w: u32, min_h: u32) -> bool {
         self.format == format
             && self.width >= min_w
             && self.height >= min_h
@@ -241,7 +240,7 @@ impl PooledTexture {
     }
 }
 
-const WGSL_COMMON: &str = include_str!("filter.wgsl");
+pub(super) const WGSL_COMMON: &str = include_str!("filter.wgsl");
 
 const WGSL_COLOR_ENTRY: &str = r#"
 struct ColorOp {
@@ -392,10 +391,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dst_xy = vec2<i32>(floor(frag_pos.xy));
     let orig_off = vec2<i32>(round(u_shadow.header.params.xy));
-    let orig = load_texel(orig_tex, dst_xy + orig_off, u_shadow.header.src_rect, 0.0);
+    let edge_mode = u_shadow.header.params.z;
+    let orig = load_texel(orig_tex, dst_xy + orig_off, u_shadow.header.src_rect, edge_mode);
 
     let blur_pos = frag_pos.xy + u_shadow.blurred_offset_shift.xy - u_shadow.blurred_offset_shift.zw;
-    let blurred = sample_bilinear(blurred_tex, blur_pos, u_shadow.blurred_rect, 0.0);
+    let blurred = sample_bilinear(blurred_tex, blur_pos, u_shadow.blurred_rect, edge_mode);
     let sa = clamp(blurred.a * u_shadow.shadow_color.a, 0.0, 1.0);
     let shadow = vec4<f32>(u_shadow.shadow_color.rgb * sa, sa);
     return orig + shadow * (1.0 - orig.a);
@@ -426,18 +426,18 @@ impl UniformStaging {
         self.bytes.clear();
     }
 
-    fn align_offset(&mut self) -> u32 {
+    pub(super) fn align_offset(&mut self) -> u32 {
         let cur = self.bytes.len() as u64;
         let aligned = cur.next_multiple_of(self.alignment);
         self.bytes.resize(aligned as usize, 0);
         aligned as u32
     }
 
-    fn push_f32(&mut self, v: f32) {
+    pub(super) fn push_f32(&mut self, v: f32) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn push_u32(&mut self, v: u32) {
+    pub(super) fn push_u32(&mut self, v: u32) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -445,13 +445,13 @@ impl UniformStaging {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn push_vec4(&mut self, v: [f32; 4]) {
+    pub(super) fn push_vec4(&mut self, v: [f32; 4]) {
         for x in v {
             self.push_f32(x);
         }
     }
 
-    fn push_header(
+    pub(super) fn push_header(
         &mut self,
         dst_slot: AtlasSlot,
         dst_tex_size: (u32, u32),
@@ -564,9 +564,10 @@ impl UniformStaging {
         blurred_slot: AtlasSlot,
         shift: (f32, f32),
         shadow_rgba: [f32; 4],
+        edge: EdgeMode,
     ) -> u32 {
         let off = self.align_offset();
-        self.push_header(dst_slot, dst_tex_size, orig_slot, [0.0, 0.0]);
+        self.push_header(dst_slot, dst_tex_size, orig_slot, [edge.as_f32(), 0.0]);
         self.push_vec4([
             blurred_slot.x0 as f32,
             blurred_slot.y0 as f32,
@@ -611,6 +612,7 @@ pub(super) struct FilterPipelines {
     pub(super) scratch_b: Option<PooledTexture>,
     pub(super) scratch_c: Option<PooledTexture>,
     pub(super) level_outputs: Vec<PooledTexture>,
+    pub(super) s09: super::mask_pipeline::S09Pipelines,
     idle_frames: u32,
     recent_peak_outputs: usize,
     output_trim_frames: u32,
@@ -742,6 +744,14 @@ impl FilterPipelines {
                 &uniform_bgl_shadow,
             );
 
+        let s09 = super::mask_pipeline::S09Pipelines::new(
+            device,
+            format,
+            &uniform_buffer,
+            &tex1_bgl,
+            &tex2_bgl,
+        );
+
         Self {
             format,
             uniform_bgl_color,
@@ -764,6 +774,7 @@ impl FilterPipelines {
             scratch_b: None,
             scratch_c: None,
             level_outputs: Vec::new(),
+            s09,
             idle_frames: 0,
             recent_peak_outputs: 0,
             output_trim_frames: 0,
@@ -843,6 +854,7 @@ impl FilterPipelines {
         self.scratch_b = None;
         self.scratch_c = None;
         self.level_outputs.clear();
+        self.s09.release_textures();
         self.idle_frames = 0;
         self.recent_peak_outputs = 0;
         self.output_trim_frames = 0;
@@ -876,6 +888,7 @@ impl FilterPipelines {
             self.uniform_bg_blur = bg_b;
             self.uniform_bg_scale = bg_s;
             self.uniform_bg_shadow = bg_d;
+            self.s09.rebind_uniform_buffer(device, &self.uniform_buffer);
         }
         queue.write_buffer(&self.uniform_buffer, 0, bytes);
     }

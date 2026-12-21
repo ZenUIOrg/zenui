@@ -33,6 +33,7 @@ mod s05_filters_and_blending;
 mod s06_motion_and_animations;
 mod s07_incremental_emit;
 mod s08_text_engine;
+mod s09_mask_and_backdrop_filter;
 mod scene;
 mod segmentation;
 mod size_conditions;

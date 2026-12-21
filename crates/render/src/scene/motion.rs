@@ -206,6 +206,8 @@ struct RetainedEffect {
     clip_path: Option<Arc<ResolvedClipPath>>,
     mix_blend_mode: zenui_style::cascade::BlendModeVal,
     filter_ops: Option<Arc<[zenui_style::cascade::FilterOp]>>,
+    backdrop_filter: Option<Box<super::property_tree::BackdropEffectData>>,
+    mask: Option<Box<super::property_tree::MaskEffectData>>,
     isolation: bool,
     is_backdrop_root: bool,
 }
@@ -826,6 +828,8 @@ fn extract_overlay_subtree(
             clip_path: node.clip_path.clone(),
             mix_blend_mode: node.mix_blend_mode,
             filter_ops: node.filter_ops.clone(),
+            backdrop_filter: node.backdrop_filter.clone(),
+            mask: node.mask.clone(),
             isolation: node.isolation,
             is_backdrop_root: node.is_backdrop_root,
         });
@@ -955,19 +959,23 @@ fn graft_exit_subtree(
             false,
         )
     };
-    let exit_eid = pt.effects.push(
+    let exit_eid = pt.effects.push_spec(
         &pt.transforms,
         EffectId::ROOT,
-        EffectGroupKey::ExitOverlay(root),
-        exit_tid,
-        Point::ZERO,
-        ClipId::ROOT,
-        exit_opacity,
-        None,
-        zenui_style::cascade::BlendModeVal::Normal,
-        None,
-        true,
-        true,
+        super::property_tree::EffectNodeSpec {
+            group_key: EffectGroupKey::ExitOverlay(root),
+            transform_id: exit_tid,
+            local_offset: Point::ZERO,
+            clip_id: ClipId::ROOT,
+            opacity: exit_opacity,
+            clip_path: None,
+            mix_blend_mode: zenui_style::cascade::BlendModeVal::Normal,
+            filter_ops: None,
+            backdrop_filter: None,
+            mask: None,
+            isolation: true,
+            is_backdrop_root: exit_opacity < 1.0,
+        },
     );
 
     let mut t_remap = Vec::with_capacity(subtree.transforms.len() + 1);
@@ -1002,19 +1010,23 @@ fn graft_exit_subtree(
     for e in &subtree.effects {
         let parent = e_remap[e.parent as usize];
         let tid = t_remap[e.transform_idx as usize];
-        let id = pt.effects.push(
+        let id = pt.effects.push_spec(
             &pt.transforms,
             parent,
-            e.group_key,
-            tid,
-            e.local_offset,
-            ClipId::ROOT,
-            e.opacity,
-            e.clip_path.clone(),
-            e.mix_blend_mode,
-            e.filter_ops.clone(),
-            e.isolation,
-            e.is_backdrop_root,
+            super::property_tree::EffectNodeSpec {
+                group_key: e.group_key,
+                transform_id: tid,
+                local_offset: e.local_offset,
+                clip_id: ClipId::ROOT,
+                opacity: e.opacity,
+                clip_path: e.clip_path.clone(),
+                mix_blend_mode: e.mix_blend_mode,
+                filter_ops: e.filter_ops.clone(),
+                backdrop_filter: e.backdrop_filter.clone(),
+                mask: e.mask.clone(),
+                isolation: e.isolation,
+                is_backdrop_root: e.is_backdrop_root,
+            },
         );
         e_remap.push(id);
     }

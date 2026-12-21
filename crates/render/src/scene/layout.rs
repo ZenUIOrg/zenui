@@ -19,7 +19,7 @@ use std::sync::Arc;
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotElement};
 use zenui_style::Cursor;
-use zenui_style::cascade::{IsolationVal, PointerEventsVal};
+use zenui_style::cascade::PointerEventsVal;
 use zenui_style::vocabulary::access_key_matches;
 
 use crate::SceneError;
@@ -558,44 +558,28 @@ impl Emitter<'_> {
 
         let own_clip_path =
             resolve_element_clip_path(local_rect, layout, resolved, paint_visuals.as_deref());
-        let own_opacity = resolved.opacity().clamp(0.0, 1.0);
-        let own_mix_blend = resolved.mix_blend_mode();
-        let own_filter_ops = paint_visuals.as_deref().and_then(|v| v.filter_ops.clone());
         let is_positioned = meta
             .style
             .as_ref()
             .is_some_and(|s| s.position != taffy::prelude::Position::Static);
         let z_index = resolved.z_index();
-        let is_backdrop_root = is_layer_root
-            || own_opacity < 1.0
-            || own_clip_path.is_some()
-            || resolved.isolation() == IsolationVal::Isolate
-            || has_declared_transform
-            || resolved.has_declared_filter()
-            || own_mix_blend != zenui_style::cascade::BlendModeVal::Normal;
-        let creates_stacking_context = is_backdrop_root
-            || (z_index.is_some() && (is_positioned || parent_is_flex_or_grid))
-            || resolved.container().is_some();
-        // 按 CSS Compositing 1 规范，任意层叠上下文均隔离后代 `mix-blend-mode`；无混合后代时自动省略 GPU 图层。
-        let self_effect_id = if creates_stacking_context {
-            let pt = Arc::make_mut(&mut scene.property_trees);
-            pt.effects.push(
-                &pt.transforms,
-                parent_effect_id,
-                EffectGroupKey::Element(PaintKey::Node(id)),
-                self_tid,
-                self_local_offset,
-                parent_clip_id,
-                own_opacity,
-                own_clip_path.clone(),
-                own_mix_blend,
-                own_filter_ops,
-                true,
-                is_backdrop_root,
-            )
-        } else {
-            parent_effect_id
-        };
+        let (self_effect_id, creates_stacking_context) = super::property_tree::push_element_effect(
+            &mut scene.property_trees,
+            parent_effect_id,
+            EffectGroupKey::Element(PaintKey::Node(id)),
+            self_tid,
+            self_local_offset,
+            parent_clip_id,
+            local_rect,
+            layout,
+            resolved,
+            paint_visuals.as_deref(),
+            own_clip_path.clone(),
+            has_declared_transform,
+            is_layer_root,
+            is_positioned,
+            parent_is_flex_or_grid,
+        );
         let (self_clip_id, self_clip_for_fixed, pushed_clip_path) = if let Some(cp) = own_clip_path
         {
             let pt = Arc::make_mut(&mut scene.property_trees);

@@ -519,8 +519,10 @@ pub(crate) struct DisplayList {
     pub(crate) effect_spans: Arc<Vec<EffectSpan>>,
     /// 含图像载荷的展示项下标列表（0 图像页面直接 O(0) 跳过纹理同步）。
     pub(crate) image_item_indices: Arc<[u32]>,
-    /// 携带非空 CSS `filter` 链的 `EffectSpan` 下标列表（局部编码按需触发离屏滤波）。
+    /// 需要统一 WGSL Render-Graph 离屏槽位的 `EffectSpan` 下标列表（活跃 `filter`/`mask` 或含 `backdrop-filter` 后代的非根 Backdrop Root）。
     pub(crate) filtered_span_indices: Arc<[u32]>,
+    /// 携带活跃 CSS `backdrop-filter` 的 `EffectSpan` 下标列表（按绘制顺序排列，供传递性 damage 与波次合批使用）。
+    pub(crate) backdrop_span_indices: Arc<[u32]>,
     /// `EffectId -> EffectSpan` 下标 O(1) 映射表（未映射槽位为 `u32::MAX`）。
     pub(crate) effect_to_span: Arc<[u32]>,
     /// 2D 均匀网格空间索引（按 `effective_paint_bounds` 建索引，供 O(K) damage 查询与局部编码召回）。
@@ -535,6 +537,7 @@ impl Default for DisplayList {
             effect_spans: empty_effect_spans_arc(),
             image_item_indices: empty_u32_arc(),
             filtered_span_indices: empty_u32_arc(),
+            backdrop_span_indices: empty_u32_arc(),
             effect_to_span: empty_u32_arc(),
             spatial_grid: empty_spatial_grid_arc(),
         }
@@ -589,10 +592,17 @@ impl DisplayList {
             Arc::from(images)
         };
         let mut filtered = Vec::new();
+        let mut backdrops = Vec::new();
         if self.effect_spans.len() == 1 && self.effect_spans[0].effect_id == EffectId::ROOT {
             let eff = pt.effects.get(EffectId::ROOT);
-            if eff.has_active_filter() && !eff.is_invisible() {
+            if eff.needs_offscreen_slot() && !eff.is_invisible() {
                 filtered.push(0);
+            }
+            if eff.has_active_backdrop_filter()
+                && !eff.is_invisible()
+                && self.effect_spans[0].item_start < self.effect_spans[0].item_end
+            {
+                backdrops.push(0);
             }
             self.effect_to_span = root_span_map_arc();
         } else {
@@ -604,8 +614,13 @@ impl DisplayList {
             for (idx, span) in self.effect_spans.iter().enumerate() {
                 effect_to_span[span.effect_id.0 as usize] = idx as u32;
                 let eff = pt.effects.get(span.effect_id);
-                if eff.has_active_filter() && !eff.is_invisible() {
-                    filtered.push(idx as u32);
+                if !pt.effects.is_effectively_invisible(span.effect_id) {
+                    if eff.needs_offscreen_slot() {
+                        filtered.push(idx as u32);
+                    }
+                    if eff.has_active_backdrop_filter() && span.item_start < span.item_end {
+                        backdrops.push(idx as u32);
+                    }
                 }
             }
             self.effect_to_span = Arc::from(effect_to_span);
@@ -614,6 +629,11 @@ impl DisplayList {
             empty_u32_arc()
         } else {
             Arc::from(filtered)
+        };
+        self.backdrop_span_indices = if backdrops.is_empty() {
+            empty_u32_arc()
+        } else {
+            Arc::from(backdrops)
         };
         self.spatial_grid = Arc::new(super::spatial_grid::SpatialGrid::build(
             viewport,

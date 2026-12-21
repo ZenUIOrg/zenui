@@ -27,50 +27,53 @@ use crate::paint::{PaintFrame, ResolvedFilterSlot};
 use crate::scene::{ClipId, DisplayItem, DisplayPayload, EffectId, PropertyTrees};
 
 use super::filter_pipeline::{
-    AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, FilterPassKind, FilterPipelines,
-    MAX_COLOR_OPS_PER_PASS, PackedColorOp, UniformStaging,
+    AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, FilterPassKind, FilterPipelines, UniformStaging,
 };
+#[cfg(test)]
+use super::filter_schedule::schedule_gaussian_blur;
+pub(super) use super::filter_schedule::{PoolSizes, schedule_slot_passes_with_edge};
 
 /// 滤镜离屏图集专用 `TextureId` 高位保留段，与用户图像 `ImageHandle` 单调递增编号永久隔离。
-const FILTER_ATLAS_TEXTURE_ID_BASE: u64 = 1_u64 << 63;
+pub(super) const FILTER_ATLAS_TEXTURE_ID_BASE: u64 = 1_u64 << 63;
 
 /// 同图集相邻 slot 之间预留的透明隔离带（物理像素），杜绝边界渗色。
-const ATLAS_SLOT_GUTTER: u32 = 2;
+pub(super) const ATLAS_SLOT_GUTTER: u32 = 2;
 
-/// 大模糊降采样金字塔最大层数（5 层 = 1/32 边长）。
-const MAX_PYRAMID_LEVELS: usize = 5;
-
-/// 单个待执行的活跃滤镜效果组规划。
-struct FilterTask {
-    span_idx: u32,
-    depth: u32,
+/// 单个待执行的活跃离屏效果组规划（CSS `filter` / `mask` / 嵌套 Backdrop Root 共用）。
+pub(super) struct FilterTask {
+    pub(super) span_idx: u32,
+    pub(super) depth: u32,
     /// 将场景物理坐标映射进该 slot 局部像素 `[0..slot_w, 0..slot_h]` 的前置矩阵（尚未叠加图集偏移）。
-    slot_base_transform: Affine,
-    /// 将滤波后 slot `[0..slot_w, 0..slot_h]` 贴回父场景物理坐标的合成矩阵。
-    composite_transform: Affine,
+    pub(super) slot_base_transform: Affine,
+    /// 将处理后 slot `[0..slot_w, 0..slot_h]` 贴回父场景物理坐标的合成矩阵。
+    pub(super) composite_transform: Affine,
     /// slot 在滤波空间中的物理尺寸（整数像素，≥ 1）。
-    slot_w: u32,
-    slot_h: u32,
+    pub(super) slot_w: u32,
+    pub(super) slot_h: u32,
     /// 滤波空间每逻辑像素对应的物理缩放 `(sx, sy)`（含降尺 `fit_scale`）。
-    scale_x: f32,
-    scale_y: f32,
+    pub(super) scale_x: f32,
+    pub(super) scale_y: f32,
     /// `drop-shadow` 偏移符号（轴对齐镜像变换时保留负号）。
-    offset_sign_x: f32,
-    offset_sign_y: f32,
+    pub(super) offset_sign_x: f32,
+    pub(super) offset_sign_y: f32,
     /// 贴回父场景时的采样质量（轴对齐 1:1 用 `Low`，旋转/缩放回退用 `Medium`）。
-    quality: ImageQuality,
-    /// 过滤后的非恒等滤镜操作链。
-    ops: Vec<FilterOp>,
+    pub(super) quality: ImageQuality,
+    /// 过滤后的非恒等滤镜操作链（纯 `mask` 或纯嵌套 Backdrop Root 时可为空）。
+    pub(super) ops: Vec<FilterOp>,
+    /// 该任务是否需要在滤波之后继续执行 CSS `mask-*` 多图层蒙版合成。
+    pub(super) has_mask: bool,
+    /// 该任务是否为非根 Backdrop Root（需由 `backdrop_graph` 递归执行内部波次）。
+    pub(super) is_nested_backdrop_root: bool,
 }
 
 /// 打包进某张离屏图集页的单个任务。
-struct PackedTask {
-    task: FilterTask,
-    slot: AtlasSlot,
+pub(super) struct PackedTask {
+    pub(super) task: FilterTask,
+    pub(super) slot: AtlasSlot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TexRole {
+pub(super) enum TexRole {
     ScratchA,
     ScratchB,
     ScratchC,
@@ -78,7 +81,7 @@ enum TexRole {
 }
 
 impl TexRole {
-    const fn other_scratch(self) -> Self {
+    pub(super) const fn other_scratch(self) -> Self {
         match self {
             Self::ScratchA => Self::ScratchB,
             Self::ScratchB | Self::ScratchC | Self::LevelOutput => Self::ScratchA,
@@ -86,33 +89,38 @@ impl TexRole {
     }
 }
 
-struct ScheduledPass {
-    kind: FilterPassKind,
-    src0: TexRole,
-    src1: Option<TexRole>,
-    dst: TexRole,
-    uniform_offset: u32,
+pub(super) struct ScheduledPass {
+    pub(super) kind: FilterPassKind,
+    pub(super) src0: TexRole,
+    pub(super) src1: Option<TexRole>,
+    pub(super) dst: TexRole,
+    pub(super) uniform_offset: u32,
 }
 
-/// O(1) 检查展示列表是否存在至少一个活跃 CSS `filter` 效果组（供快路径短路）。
+/// 单帧 `EffectSpan` 子表与自底向上派生的离屏深度与未裁切输入包围盒。
+pub(super) struct SpanTreeBounds {
+    pub(super) child_spans: Vec<Vec<u32>>,
+    pub(super) active_flag: Vec<bool>,
+    pub(super) subtree_depth: Vec<u32>,
+    pub(super) span_input_bounds: Vec<Rect>,
+}
+
+/// O(1) 检查展示列表是否存在至少一个需要离屏槽位的效果组（`filter` / `mask` / 嵌套 Backdrop Root）。
 pub(crate) fn frame_has_active_filters(frame: &PaintFrame) -> bool {
     !frame.display_list.filtered_span_indices.is_empty()
 }
 
-/// 纯 CPU 规划本帧真正会产出离屏槽位的滤镜任务与 `EffectSpan` 子表（单源供 GPU `execute_filter_graph` 与 CPU `planned_encode_ops` 共用）。
-fn collect_filter_tasks(
-    frame: &PaintFrame,
-    allowed_spans: Option<&HashSet<u32>>,
-    scale: f32,
-    viewport_phys: (u16, u16),
-    max_dim: u32,
-) -> (Vec<Vec<FilterTask>>, Vec<Vec<u32>>) {
+/// O(1) 检查展示列表是否存在至少一个活跃 CSS `backdrop-filter` 效果组。
+pub(crate) fn frame_has_active_backdrops(frame: &PaintFrame) -> bool {
+    !frame.display_list.backdrop_span_indices.is_empty()
+}
+
+/// 构建 `EffectSpan` 子表，并自底向上汇总每个 span 的离屏嵌套深度与未裁切世界输入包围盒。
+pub(super) fn build_span_tree_and_bounds(frame: &PaintFrame) -> SpanTreeBounds {
     let dl = &frame.display_list;
     let pt = &frame.property_trees;
     let effects = &pt.effects;
 
-    // 1. 构建 `EffectSpan` 子表，自底向上同时计算滤镜嵌套深度与未裁切世界包围盒
-    //    （使离屏子滤镜的 `drop-shadow`/`blur` 外扩可准确汇入父滤镜的输入包围盒）。
     let span_count = dl.effect_spans.len();
     let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); span_count];
     for (idx, span) in dl.effect_spans.iter().enumerate() {
@@ -123,7 +131,7 @@ fn collect_filter_tasks(
 
     let mut active_flag = vec![false; span_count];
     let mut subtree_depth = vec![0_u32; span_count];
-    let mut has_child_filter = vec![false; span_count];
+    let mut has_child_offscreen = vec![false; span_count];
     let mut span_input_bounds = vec![Rect::new(0.0, 0.0, 0.0, 0.0); span_count];
     let mut span_output_bounds = vec![Rect::new(0.0, 0.0, 0.0, 0.0); span_count];
     for idx in (0..span_count).rev() {
@@ -131,7 +139,7 @@ fn collect_filter_tasks(
         let eff = effects.get(span.effect_id);
         let invisible = eff.is_invisible();
         let is_active = span.item_start < span.item_end
-            && eff.has_active_filter()
+            && eff.needs_offscreen_slot()
             && !effects.is_effectively_invisible(span.effect_id);
         active_flag[idx] = is_active;
 
@@ -152,7 +160,7 @@ fn collect_filter_tasks(
                 input_bounds = union_rect(input_bounds, span_output_bounds[c as usize]);
                 cursor = cspan.item_end;
             }
-            if active_flag[c as usize] || has_child_filter[c as usize] {
+            if active_flag[c as usize] || has_child_offscreen[c as usize] {
                 any_child = true;
                 let cd = if active_flag[c as usize] {
                     subtree_depth[c as usize] + 1
@@ -193,11 +201,28 @@ fn collect_filter_tasks(
             }
             span_output_bounds[idx] = out;
         }
-        has_child_filter[idx] = any_child;
+        has_child_offscreen[idx] = any_child;
         subtree_depth[idx] = max_child_d;
     }
 
-    // 2. 规划每个活跃滤镜任务的滤波空间与安全裁切框（分段 W3C 裁剪与逐级反向输入依赖传播）。
+    SpanTreeBounds {
+        child_spans,
+        active_flag,
+        subtree_depth,
+        span_input_bounds,
+    }
+}
+
+/// 纯 CPU 规划本帧真正会产出离屏槽位的任务与 `EffectSpan` 子表（单源供 GPU 执行器与 CPU `planned_encode_ops` 共用）。
+fn collect_filter_tasks(
+    frame: &PaintFrame,
+    allowed_spans: Option<&HashSet<u32>>,
+    skip_nested_backdrop_roots: bool,
+    scale: f32,
+    viewport_phys: (u16, u16),
+    max_dim: u32,
+) -> (Vec<Vec<FilterTask>>, Vec<Vec<u32>>) {
+    let tree = build_span_tree_and_bounds(frame);
     let mut by_depth: Vec<Vec<FilterTask>> = Vec::new();
     let vp_rect = Rect::new(
         0.0,
@@ -205,19 +230,22 @@ fn collect_filter_tasks(
         f32::from(viewport_phys.0) / scale.max(1e-6),
         f32::from(viewport_phys.1) / scale.max(1e-6),
     );
-    for (idx, &is_active) in active_flag.iter().enumerate() {
+    for (idx, &is_active) in tree.active_flag.iter().enumerate() {
         if !is_active || allowed_spans.is_some_and(|set| !set.contains(&(idx as u32))) {
             continue;
         }
         if let Some(task) = plan_filter_task(
             idx as u32,
-            subtree_depth[idx],
-            span_input_bounds[idx],
+            tree.subtree_depth[idx],
+            tree.span_input_bounds[idx],
             frame,
             scale,
             vp_rect,
             max_dim,
         ) {
+            if skip_nested_backdrop_roots && task.is_nested_backdrop_root {
+                continue;
+            }
             let d = task.depth as usize;
             if by_depth.len() <= d {
                 by_depth.resize_with(d + 1, Vec::new);
@@ -225,10 +253,10 @@ fn collect_filter_tasks(
             by_depth[d].push(task);
         }
     }
-    (by_depth, child_spans)
+    (by_depth, tree.child_spans)
 }
 
-/// 纯 CPU 计算将被滤镜图实际产出槽位的 `EffectSpan` 下标集合（无活跃滤镜时 O(1) 返回空集）。
+/// 纯 CPU 计算将被离屏 Render-Graph 实际产出槽位的 `EffectSpan` 下标集合（无活跃离屏组时 O(1) 返回空集）。
 pub(crate) fn planned_resolved_filter_spans(
     frame: &PaintFrame,
     allowed_spans: Option<&HashSet<u32>>,
@@ -253,7 +281,8 @@ pub(crate) fn planned_resolved_filter_spans(
         )
         .min(u32::from(u16::MAX));
     let max_dim = max_filter_w.max(max_filter_h).max(64);
-    let (by_depth, _) = collect_filter_tasks(frame, allowed_spans, scale, viewport_phys, max_dim);
+    let (by_depth, _) =
+        collect_filter_tasks(frame, allowed_spans, false, scale, viewport_phys, max_dim);
     let mut out = HashSet::new();
     for level in by_depth {
         for task in level {
@@ -263,10 +292,7 @@ pub(crate) fn planned_resolved_filter_spans(
     out
 }
 
-/// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` 效果组执行自底向上 WGSL Render-Graph 合成。
-///
-/// 返回 `span_idx -> ResolvedFilterSlot` 映射表，并将对应离屏图集纹理写入 `bindings`
-/// 供主场景编码直接采样。
+/// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` / `mask` 效果组执行自底向上 WGSL Render-Graph 合成。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_filter_graph(
     device: &Device,
@@ -284,20 +310,78 @@ pub(super) fn execute_filter_graph(
     glyph_fallbacks: &mut u64,
     tile_budget: &mut usize,
 ) -> Result<HashMap<u32, ResolvedFilterSlot>, RenderError> {
+    let mut resolved = HashMap::new();
+    let empty_backdrops = HashMap::new();
+    let mut output_page_idx = 0usize;
+    let ran = execute_filter_graph_into(
+        device,
+        queue,
+        format,
+        viewport_phys,
+        max_filter_dims,
+        scale,
+        frame,
+        allowed_spans,
+        false,
+        vello,
+        resources,
+        pipelines,
+        bindings,
+        &mut resolved,
+        &empty_backdrops,
+        &mut output_page_idx,
+        glyph_fallbacks,
+        tile_budget,
+    )?;
+    if ran {
+        if let Some(pipes) = pipelines.as_mut() {
+            pipes.note_used_level_outputs(output_page_idx);
+        }
+    } else if let Some(pipes) = pipelines.as_mut() {
+        pipes.note_idle_frame();
+    }
+    Ok(resolved)
+}
+
+/// 供 `execute_filter_graph` 与 `backdrop_graph` 共用的作用域离屏滤波/蒙版执行器。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_filter_graph_into(
+    device: &Device,
+    queue: &Queue,
+    format: TextureFormat,
+    viewport_phys: (u16, u16),
+    max_filter_dims: (u32, u32),
+    scale: f32,
+    frame: &PaintFrame,
+    allowed_spans: Option<&HashSet<u32>>,
+    skip_nested_backdrop_roots: bool,
+    vello: &mut vello_gpu::Renderer,
+    resources: &mut vello_gpu::Resources,
+    pipelines: &mut Option<FilterPipelines>,
+    bindings: &mut TextureBindings,
+    resolved: &mut HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
+    output_page_idx: &mut usize,
+    glyph_fallbacks: &mut u64,
+    tile_budget: &mut usize,
+) -> Result<bool, RenderError> {
     let max_dim = device
         .limits()
         .max_texture_dimension_2d
         .min(u32::from(u16::MAX))
         .min(max_filter_dims.0.max(max_filter_dims.1))
         .max(64);
-    let (by_depth, child_spans) =
-        collect_filter_tasks(frame, allowed_spans, scale, viewport_phys, max_dim);
+    let (by_depth, child_spans) = collect_filter_tasks(
+        frame,
+        allowed_spans,
+        skip_nested_backdrop_roots,
+        scale,
+        viewport_phys,
+        max_dim,
+    );
 
     if by_depth.iter().all(Vec::is_empty) {
-        if let Some(pipes) = pipelines.as_mut() {
-            pipes.note_idle_frame();
-        }
-        return Ok(HashMap::new());
+        return Ok(false);
     }
 
     let pipes = pipelines.get_or_insert_with(|| FilterPipelines::new(device, format));
@@ -305,8 +389,6 @@ pub(super) fn execute_filter_graph(
 
     let min_align = device.limits().min_uniform_buffer_offset_alignment;
     let mut staging = UniformStaging::new(min_align);
-    let mut resolved: HashMap<u32, ResolvedFilterSlot> = HashMap::new();
-    let mut output_page_idx = 0usize;
 
     // 3. 按深度从叶到根执行；每张图集页独立 `sub_encoder -> queue.submit()`，杜绝字形图集竞态。
     for tasks in by_depth {
@@ -315,15 +397,17 @@ pub(super) fn execute_filter_graph(
         }
         let pages = shelf_pack_pages(tasks, max_dim);
         for (atlas_w, atlas_h, packed_tasks) in pages {
-            let tex_id = TextureId(FILTER_ATLAS_TEXTURE_ID_BASE | (output_page_idx as u64));
+            let page_idx = *output_page_idx;
+            let tex_id = TextureId(FILTER_ATLAS_TEXTURE_ID_BASE | (page_idx as u64));
             let needs_c = packed_tasks.iter().any(|p| task_needs_scratch_c(&p.task));
+            let any_mask = packed_tasks.iter().any(|p| p.task.has_mask);
 
             pipes.ensure_scratch_a(device, atlas_w, atlas_h);
             pipes.ensure_scratch_b(device, atlas_w, atlas_h);
             if needs_c {
                 pipes.ensure_scratch_c(device, atlas_w, atlas_h);
             }
-            pipes.ensure_level_output(device, output_page_idx, atlas_w, atlas_h);
+            pipes.ensure_level_output(device, page_idx, atlas_w, atlas_h);
 
             let (tex_a_w, tex_a_h) = {
                 let a = pipes.scratch_a.as_ref().expect("scratch A allocated");
@@ -350,7 +434,8 @@ pub(super) fn execute_filter_graph(
                     (max_filter_dims.0, max_filter_dims.1),
                     slot_base,
                     slot_clip,
-                    &resolved,
+                    resolved,
+                    resolved_backdrops,
                     tile_budget,
                     &mut offscreen_scene,
                     resources,
@@ -384,67 +469,69 @@ pub(super) fn execute_filter_graph(
                     })?;
             }
 
-            // 3b. Phase A：规划本页全部 WGSL 滤镜 pass 并填充动态 Uniform 暂存切片。
+            // 3b. Phase A：规划本页全部 WGSL 滤镜 pass（带蒙版任务停在暂存纹理，纯滤镜直写 `LevelOutput`）。
             staging.clear();
             let mut scheduled: Vec<ScheduledPass> = Vec::new();
-            let dims = |role: TexRole, p: &FilterPipelines| -> (u32, u32) {
-                match role {
-                    TexRole::ScratchA => {
-                        let t = p.scratch_a.as_ref().expect("scratch A");
-                        (t.width, t.height)
-                    }
-                    TexRole::ScratchB => {
-                        let t = p.scratch_b.as_ref().expect("scratch B");
-                        (t.width, t.height)
-                    }
-                    TexRole::ScratchC => {
-                        let t = p.scratch_c.as_ref().expect("scratch C");
-                        (t.width, t.height)
-                    }
-                    TexRole::LevelOutput => {
-                        let t = &p.level_outputs[output_page_idx];
-                        (t.width, t.height)
-                    }
-                }
-            };
-            let tex_sizes = PoolSizes {
-                a: dims(TexRole::ScratchA, pipes),
-                b: dims(TexRole::ScratchB, pipes),
-                c: if needs_c {
-                    dims(TexRole::ScratchC, pipes)
-                } else {
-                    (1, 1)
-                },
-                out: dims(TexRole::LevelOutput, pipes),
-            };
+            let mut mask_content_roles: Vec<Option<TexRole>> =
+                Vec::with_capacity(packed_tasks.len());
+            let tex_sizes = pool_sizes_for(pipes, page_idx, needs_c);
 
             for pt in &packed_tasks {
-                schedule_slot_passes(pt, tex_sizes, &mut staging, &mut scheduled);
+                if pt.task.has_mask {
+                    let role = if pt.task.ops.is_empty() {
+                        TexRole::ScratchA
+                    } else {
+                        schedule_slot_passes_with_edge(
+                            &pt.task.ops,
+                            pt.task.scale_x,
+                            pt.task.scale_y,
+                            pt.task.offset_sign_x,
+                            pt.task.offset_sign_y,
+                            pt.slot,
+                            None,
+                            EdgeMode::Transparent,
+                            tex_sizes,
+                            &mut staging,
+                            &mut scheduled,
+                        )
+                    };
+                    mask_content_roles.push(Some(role));
+                } else {
+                    schedule_slot_passes_with_edge(
+                        &pt.task.ops,
+                        pt.task.scale_x,
+                        pt.task.scale_y,
+                        pt.task.offset_sign_x,
+                        pt.task.offset_sign_y,
+                        pt.slot,
+                        Some(TexRole::LevelOutput),
+                        EdgeMode::Transparent,
+                        tex_sizes,
+                        &mut staging,
+                        &mut scheduled,
+                    );
+                    mask_content_roles.push(None);
+                }
             }
 
-            // 3c. Phase B：在任何 render pass 录制前一次性上传 Uniform（确保动态缓冲不失效）。
+            // 3c. Phase B：在任何 render pass 录制前一次性上传 Uniform。
             pipes.upload_uniforms(device, queue, staging.as_bytes());
 
-            // 3d. Phase C：录制全部 WGSL pass；首次写 `LevelOutput` 时清空透明背景。
-            let view_of = |role: TexRole| -> &wgpu::TextureView {
-                match role {
-                    TexRole::ScratchA => &pipes.scratch_a.as_ref().expect("scratch A").view,
-                    TexRole::ScratchB => &pipes.scratch_b.as_ref().expect("scratch B").view,
-                    TexRole::ScratchC => &pipes.scratch_c.as_ref().expect("scratch C").view,
-                    TexRole::LevelOutput => &pipes.level_outputs[output_page_idx].view,
-                }
-            };
-
+            // 3d. Phase C：录制全部 WGSL 滤镜 pass；首次写 `LevelOutput` 时清空透明背景。
             let mut cleared_output = false;
             for pass in &scheduled {
-                let dst_view = view_of(pass.dst);
+                let dst_view = view_of_role(pipes, page_idx, pass.dst);
                 let clear_dst = pass.dst == TexRole::LevelOutput && !cleared_output;
                 if clear_dst {
                     cleared_output = true;
                 }
                 let tex_bg = match pass.src1 {
-                    Some(src1) => pipes.make_tex2_bg(device, view_of(pass.src0), view_of(src1)),
-                    None => pipes.make_tex1_bg(device, view_of(pass.src0)),
+                    Some(src1) => pipes.make_tex2_bg(
+                        device,
+                        view_of_role(pipes, page_idx, pass.src0),
+                        view_of_role(pipes, page_idx, src1),
+                    ),
+                    None => pipes.make_tex1_bg(device, view_of_role(pipes, page_idx, pass.src0)),
                 };
                 pipes.encode_pass(
                     &mut sub_encoder,
@@ -456,10 +543,32 @@ pub(super) fn execute_filter_graph(
                 );
             }
 
-            // 3e. 立即提交本深度页，使离屏滤波产物与字形图集均已落盘后再进入上层深度。
+            // 3e. 立即提交本深度页，使离屏内容与字形图集均已落盘。
             queue.submit(Some(sub_encoder.finish()));
 
-            bindings.insert(tex_id, pipes.level_outputs[output_page_idx].view.clone());
+            // 3f. 若本页存在 CSS `mask-*` 任务，按 W3C 顺序在滤镜之后执行多层蒙版合成并写入 `LevelOutput`。
+            if any_mask {
+                super::backdrop_graph::execute_mask_page(
+                    device,
+                    queue,
+                    scale,
+                    frame,
+                    &packed_tasks,
+                    &mask_content_roles,
+                    atlas_w,
+                    atlas_h,
+                    page_idx,
+                    &mut cleared_output,
+                    vello,
+                    resources,
+                    pipes,
+                    bindings,
+                    &mut staging,
+                    tile_budget,
+                )?;
+            }
+
+            bindings.insert(tex_id, pipes.level_outputs[page_idx].view.clone());
 
             for pt in packed_tasks {
                 let region = vello_gpu::RectU16::new(
@@ -480,15 +589,49 @@ pub(super) fn execute_filter_graph(
                     },
                 );
             }
-            output_page_idx += 1;
+            *output_page_idx += 1;
         }
     }
 
-    pipes.note_used_level_outputs(output_page_idx);
-    Ok(resolved)
+    Ok(true)
 }
 
-fn item_unclipped_world_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
+pub(super) fn pool_sizes_for(
+    pipes: &FilterPipelines,
+    output_page_idx: usize,
+    needs_c: bool,
+) -> PoolSizes {
+    let a = pipes.scratch_a.as_ref().expect("scratch A");
+    let b = pipes.scratch_b.as_ref().expect("scratch B");
+    let c = if needs_c {
+        let t = pipes.scratch_c.as_ref().expect("scratch C");
+        (t.width, t.height)
+    } else {
+        (1, 1)
+    };
+    let out = &pipes.level_outputs[output_page_idx];
+    PoolSizes {
+        a: (a.width, a.height),
+        b: (b.width, b.height),
+        c,
+        out: (out.width, out.height),
+    }
+}
+
+pub(super) fn view_of_role(
+    pipes: &FilterPipelines,
+    output_page_idx: usize,
+    role: TexRole,
+) -> &wgpu::TextureView {
+    match role {
+        TexRole::ScratchA => &pipes.scratch_a.as_ref().expect("scratch A").view,
+        TexRole::ScratchB => &pipes.scratch_b.as_ref().expect("scratch B").view,
+        TexRole::ScratchC => &pipes.scratch_c.as_ref().expect("scratch C").view,
+        TexRole::LevelOutput => &pipes.level_outputs[output_page_idx].view,
+    }
+}
+
+pub(super) fn item_unclipped_world_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
     let item_world = pt
         .transforms
         .world_with_offset(item.transform_id, item.local_offset);
@@ -504,8 +647,8 @@ fn item_unclipped_world_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
     }
 }
 
-/// 规划单个活跃滤镜效果组的滤波坐标系、可见输出裁剪框与逐级反向输入依赖框。
-fn plan_filter_task(
+/// 规划单个活跃离屏效果组的滤波坐标系、可见输出裁剪框与逐级反向输入依赖框。
+pub(super) fn plan_filter_task(
     span_idx: u32,
     depth: u32,
     subtree_world: Rect,
@@ -518,13 +661,17 @@ fn plan_filter_task(
     let pt = &frame.property_trees;
     let span = dl.effect_spans[span_idx as usize];
     let eff = pt.effects.get(span.effect_id);
-    let raw_ops = eff.filter_ops.as_deref()?;
-    let ops: Vec<FilterOp> = raw_ops
-        .iter()
-        .copied()
-        .filter(|op| !op.is_identity())
-        .collect();
-    if ops.is_empty() || subtree_world.width <= 0.0 || subtree_world.height <= 0.0 {
+    let ops: Vec<FilterOp> = eff
+        .filter_ops
+        .as_deref()
+        .map(|raw| raw.iter().copied().filter(|op| !op.is_identity()).collect())
+        .unwrap_or_default();
+    let has_mask = eff.has_active_mask();
+    let is_nested_backdrop_root = eff.is_nested_backdrop_root();
+    if (ops.is_empty() && !has_mask && !is_nested_backdrop_root)
+        || subtree_world.width <= 0.0
+        || subtree_world.height <= 0.0
+    {
         return None;
     }
 
@@ -534,10 +681,6 @@ fn plan_filter_task(
     let [a, b, c, d, _, _] = world.components();
     let axis_aligned = b.abs() < 1e-5 && c.abs() < 1e-5 && a.abs() > 1e-5 && d.abs() > 1e-5;
 
-    // 仅沿活跃滤镜祖先链（加本节点）自顶向下增量施加区间裁剪与后置 `clip-path`，
-    // 再按每级外层滤镜的精确逆向外扩 `[wr, wb, wl, wt]` 扩张输入需求：
-    // 1. 绝不重施已在外层滤镜后生效的祖先 `overflow`/`clip-path`；
-    // 2. 不受中间非滤镜层叠上下文 `clip_id` 干扰（保护 `position: fixed` 跳出祖先 `overflow` 的契约）。
     let mut filter_chain = Vec::new();
     let mut cur_eid = Some(span.effect_id);
     while let Some(eid) = cur_eid {
@@ -545,7 +688,7 @@ fn plan_filter_task(
             break;
         }
         let node = pt.effects.get(eid);
-        if eid == span.effect_id || node.has_active_filter() {
+        if eid == span.effect_id || node.needs_offscreen_slot() {
             filter_chain.push(eid);
         }
         cur_eid = node.parent;
@@ -692,6 +835,8 @@ fn plan_filter_task(
         offset_sign_y: off_sign_y,
         quality,
         ops,
+        has_mask,
+        is_nested_backdrop_root,
     })
 }
 
@@ -759,7 +904,7 @@ fn compute_chain_slot_bounds(
 }
 
 /// 单步前向（`dir_sign = 1.0`）或反向（`dir_sign = -1.0`）支撑域展开。
-fn expand_single_op(
+pub(super) fn expand_single_op(
     rect: KurboRect,
     op: FilterOp,
     sx: f32,
@@ -800,7 +945,10 @@ fn expand_single_op(
 }
 
 /// 货架打包（shelf-pack）：将同深度所有滤镜 slot 紧凑排入一张或多张不超过 `max_dim × max_dim` 的离屏图集。
-fn shelf_pack_pages(mut tasks: Vec<FilterTask>, max_dim: u32) -> Vec<(u32, u32, Vec<PackedTask>)> {
+pub(super) fn shelf_pack_pages(
+    mut tasks: Vec<FilterTask>,
+    max_dim: u32,
+) -> Vec<(u32, u32, Vec<PackedTask>)> {
     // 按高度降序排序提高货架空间利用率。
     tasks.sort_by(|a, b| {
         b.slot_h
@@ -864,7 +1012,7 @@ fn shelf_pack_pages(mut tasks: Vec<FilterTask>, max_dim: u32) -> Vec<(u32, u32, 
     pages
 }
 
-fn task_needs_scratch_c(task: &FilterTask) -> bool {
+pub(super) fn task_needs_scratch_c(task: &FilterTask) -> bool {
     task.ops.iter().any(|op| match *op {
         FilterOp::DropShadow { blur_radius, .. } => {
             blur_radius.to_f32_px() * task.scale_x.max(task.scale_y) > 0.0
@@ -877,461 +1025,7 @@ fn task_needs_scratch_c(task: &FilterTask) -> bool {
     })
 }
 
-/// 将滤镜链归并为步骤列表（连续色彩算子按 16 个一批合并为单 pass）。
-enum CoalescedStep {
-    ColorBatch(Vec<PackedColorOp>),
-    Blur {
-        sigma_x: f32,
-        sigma_y: f32,
-    },
-    DropShadow {
-        dx: f32,
-        dy: f32,
-        sigma_x: f32,
-        sigma_y: f32,
-        rgba: [f32; 4],
-    },
-}
-
-fn coalesce_steps(task: &FilterTask) -> Vec<CoalescedStep> {
-    let mut steps = Vec::new();
-    let mut pending_colors: Vec<PackedColorOp> = Vec::new();
-    let flush_colors = |pending: &mut Vec<PackedColorOp>, out: &mut Vec<CoalescedStep>| {
-        while !pending.is_empty() {
-            let take = pending.len().min(MAX_COLOR_OPS_PER_PASS);
-            let chunk: Vec<PackedColorOp> = pending.drain(..take).collect();
-            out.push(CoalescedStep::ColorBatch(chunk));
-        }
-    };
-
-    for &op in &task.ops {
-        if let Some(packed) = PackedColorOp::from_filter_op(op) {
-            pending_colors.push(packed);
-            continue;
-        }
-        flush_colors(&mut pending_colors, &mut steps);
-        match op {
-            FilterOp::Blur(px) => {
-                let r = px.to_f32_px().max(0.0);
-                let sx = r * task.scale_x;
-                let sy = r * task.scale_y;
-                if sx > 1e-4 || sy > 1e-4 {
-                    steps.push(CoalescedStep::Blur {
-                        sigma_x: sx,
-                        sigma_y: sy,
-                    });
-                }
-            }
-            FilterOp::DropShadow {
-                offset_x,
-                offset_y,
-                blur_radius,
-                color,
-            } => {
-                if color.alpha() == 0 {
-                    continue;
-                }
-                let r = blur_radius.to_f32_px().max(0.0);
-                steps.push(CoalescedStep::DropShadow {
-                    dx: offset_x.to_f32_px() * task.scale_x * task.offset_sign_x,
-                    dy: offset_y.to_f32_px() * task.scale_y * task.offset_sign_y,
-                    sigma_x: r * task.scale_x,
-                    sigma_y: r * task.scale_y,
-                    rgba: [
-                        f32::from(color.0[0]) / 255.0,
-                        f32::from(color.0[1]) / 255.0,
-                        f32::from(color.0[2]) / 255.0,
-                        f32::from(color.0[3]) / 255.0,
-                    ],
-                });
-            }
-            _ => {}
-        }
-    }
-    flush_colors(&mut pending_colors, &mut steps);
-    steps
-}
-
-#[derive(Clone, Copy)]
-struct PoolSizes {
-    a: (u32, u32),
-    b: (u32, u32),
-    c: (u32, u32),
-    out: (u32, u32),
-}
-
-fn tex_size_of(role: TexRole, sizes: PoolSizes) -> (u32, u32) {
-    match role {
-        TexRole::ScratchA => sizes.a,
-        TexRole::ScratchB => sizes.b,
-        TexRole::ScratchC => sizes.c,
-        TexRole::LevelOutput => sizes.out,
-    }
-}
-
-/// 为单个 slot 调度全部 WGSL pass，确保最终结果精确落入 `TexRole::LevelOutput` 且全程零读写同源。
-fn schedule_slot_passes(
-    pt: &PackedTask,
-    sizes: PoolSizes,
-    staging: &mut UniformStaging,
-    out: &mut Vec<ScheduledPass>,
-) {
-    let slot = pt.slot;
-    let steps = coalesce_steps(&pt.task);
-    if steps.is_empty() {
-        // 极端退化（如缩放后 sigma 下溢为 0）：1:1 透传复制至 `LevelOutput`。
-        let u_off = staging.push_scale(
-            slot,
-            tex_size_of(TexRole::LevelOutput, sizes),
-            slot,
-            EdgeMode::Transparent,
-            false,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Scale,
-            src0: TexRole::ScratchA,
-            src1: None,
-            dst: TexRole::LevelOutput,
-            uniform_offset: u_off,
-        });
-        return;
-    }
-
-    let mut cur = TexRole::ScratchA;
-    let last_idx = steps.len() - 1;
-    for (idx, step) in steps.into_iter().enumerate() {
-        let is_last = idx == last_idx;
-        let dst = if is_last {
-            TexRole::LevelOutput
-        } else {
-            cur.other_scratch()
-        };
-        match step {
-            CoalescedStep::ColorBatch(ops) => {
-                let u_off = staging.push_color_chain(slot, tex_size_of(dst, sizes), slot, &ops);
-                out.push(ScheduledPass {
-                    kind: FilterPassKind::Color,
-                    src0: cur,
-                    src1: None,
-                    dst,
-                    uniform_offset: u_off,
-                });
-                cur = dst;
-            }
-            CoalescedStep::Blur { sigma_x, sigma_y } => {
-                let temp = if dst == TexRole::LevelOutput {
-                    cur.other_scratch()
-                } else {
-                    // `cur` 与 `dst` 分占 `ScratchA` / `ScratchB`，若双轴模糊且需独立临时缓冲，
-                    // 两步（H: cur -> dst，V: dst -> cur）只在 `is_last == false` 时需要最终落 `dst`；
-                    // 更简单做法：令 `cur` 在双轴模糊后直接回写 `cur`（`H: cur -> other, V: other -> cur`），
-                    // 仅当 `is_last == true` 时最后一步直写 `LevelOutput`！
-                    cur.other_scratch()
-                };
-                if is_last {
-                    schedule_gaussian_blur(
-                        cur,
-                        slot,
-                        TexRole::LevelOutput,
-                        temp,
-                        TexRole::ScratchC,
-                        sigma_x,
-                        sigma_y,
-                        EdgeMode::Transparent,
-                        sizes,
-                        staging,
-                        out,
-                    );
-                    cur = TexRole::LevelOutput;
-                } else {
-                    // 非末步模糊：若双轴均非零，可原地回落 `cur`（H: cur -> temp, V: temp -> cur），
-                    // 省去额外缓冲且保持读写纹理严格分离；单轴时写入 `temp`。
-                    let target = if sigma_x > 1e-4 && sigma_y > 1e-4 {
-                        cur
-                    } else {
-                        temp
-                    };
-                    schedule_gaussian_blur(
-                        cur,
-                        slot,
-                        target,
-                        temp,
-                        TexRole::ScratchC,
-                        sigma_x,
-                        sigma_y,
-                        EdgeMode::Transparent,
-                        sizes,
-                        staging,
-                        out,
-                    );
-                    cur = target;
-                }
-            }
-            CoalescedStep::DropShadow {
-                dx,
-                dy,
-                sigma_x,
-                sigma_y,
-                rgba,
-            } => {
-                let orig_tex = cur;
-                let blur_temp = orig_tex.other_scratch();
-                let shadow_dst = if is_last {
-                    TexRole::LevelOutput
-                } else {
-                    blur_temp
-                };
-                if sigma_x <= 1e-4 && sigma_y <= 1e-4 {
-                    let u_off = staging.push_drop_shadow(
-                        slot,
-                        tex_size_of(shadow_dst, sizes),
-                        slot,
-                        slot,
-                        (dx, dy),
-                        rgba,
-                    );
-                    out.push(ScheduledPass {
-                        kind: FilterPassKind::DropShadow,
-                        src0: orig_tex,
-                        src1: Some(orig_tex),
-                        dst: shadow_dst,
-                        uniform_offset: u_off,
-                    });
-                } else {
-                    // 保留 `orig_tex` 原图不动，将模糊后的阴影 alpha 源写入 `ScratchC`。
-                    schedule_gaussian_blur(
-                        orig_tex,
-                        slot,
-                        TexRole::ScratchC,
-                        blur_temp,
-                        blur_temp,
-                        sigma_x,
-                        sigma_y,
-                        EdgeMode::Transparent,
-                        sizes,
-                        staging,
-                        out,
-                    );
-                    let u_off = staging.push_drop_shadow(
-                        slot,
-                        tex_size_of(shadow_dst, sizes),
-                        slot,
-                        slot,
-                        (dx, dy),
-                        rgba,
-                    );
-                    out.push(ScheduledPass {
-                        kind: FilterPassKind::DropShadow,
-                        src0: orig_tex,
-                        src1: Some(TexRole::ScratchC),
-                        dst: shadow_dst,
-                        uniform_offset: u_off,
-                    });
-                }
-                cur = shadow_dst;
-            }
-        }
-    }
-}
-
-/// 调度 2D 可分离高斯模糊（支持各向异性 `(sigma_x, sigma_y)`；超大半径自动降采样金字塔有界执行）。
-///
-/// 约束：`temp` 必须与 `src` 及 `dst` 均不同（单轴直通时 `dst != src`）。
-/// 金字塔中间层均落在 `slot` 内部子矩形 `(slot.x0, slot.y0, cur_w, cur_h)`，绝不污染相邻 slot。
-#[allow(clippy::too_many_arguments)]
-fn schedule_gaussian_blur(
-    src: TexRole,
-    slot: AtlasSlot,
-    dst: TexRole,
-    temp: TexRole,
-    pyramid_alt: TexRole,
-    sigma_x: f32,
-    sigma_y: f32,
-    edge: EdgeMode,
-    sizes: PoolSizes,
-    staging: &mut UniformStaging,
-    out: &mut Vec<ScheduledPass>,
-) {
-    let needs_pyramid = sigma_x > DIRECT_BLUR_MAX_SIGMA || sigma_y > DIRECT_BLUR_MAX_SIGMA;
-    if !needs_pyramid {
-        schedule_direct_separable_blur(
-            src, slot, dst, temp, sigma_x, sigma_y, edge, sizes, staging, out,
-        );
-        return;
-    }
-
-    // 计算降采样层级（每层长宽减半、有效 sigma 减半，直至两轴均 <= DIRECT_BLUR_MAX_SIGMA）。
-    let mut level_slots = vec![slot];
-    let mut eff_sx = sigma_x;
-    let mut eff_sy = sigma_y;
-    for _ in 0..MAX_PYRAMID_LEVELS {
-        if eff_sx <= DIRECT_BLUR_MAX_SIGMA && eff_sy <= DIRECT_BLUR_MAX_SIGMA {
-            break;
-        }
-        let prev = *level_slots.last().expect("at least one level");
-        if prev.width <= 4 && prev.height <= 4 {
-            break;
-        }
-        let next = AtlasSlot {
-            x0: slot.x0,
-            y0: slot.y0,
-            width: prev.width.div_ceil(2).max(1),
-            height: prev.height.div_ceil(2).max(1),
-        };
-        level_slots.push(next);
-        eff_sx *= 0.5;
-        eff_sy *= 0.5;
-    }
-    // 超过 5 层上限的极端模糊（如 `blur(1000px)`）将有效 sigma 有界夹紧，防止单 pass 超时。
-    eff_sx = eff_sx.min(DIRECT_BLUR_MAX_SIGMA);
-    eff_sy = eff_sy.min(DIRECT_BLUR_MAX_SIGMA);
-
-    // 极小 slot（`<= 4×4`）无法继续降采样时退回单层直接分离滤波，保证精确写入 `dst` 且不覆写 `src`。
-    if level_slots.len() == 1 {
-        schedule_direct_separable_blur(
-            src, slot, dst, temp, eff_sx, eff_sy, edge, sizes, staging, out,
-        );
-        return;
-    }
-
-    // 选定一对不触及 `src` 的金字塔乒乓缓冲 `(p0, p1)`：
-    // 若 `pyramid_alt != temp` 则使用 `(temp, pyramid_alt)`；若 `pyramid_alt == temp`（即 `DropShadow` 场景
-    // 下 `dst == ScratchC` 且 `temp == blur_temp`），则使用 `(temp, dst)`！
-    let (p0, p1) = if pyramid_alt != temp && pyramid_alt != src {
-        (temp, pyramid_alt)
-    } else {
-        (temp, dst)
-    };
-    debug_assert_ne!(p0, src);
-    debug_assert_ne!(p0, p1);
-
-    // 1. 逐层 2× 降采样（始终只在 `p0` / `p1` 间乒乓，绝不覆写 `src`）。
-    let mut cur_tex = src;
-    for i in 1..level_slots.len() {
-        let next_tex = if cur_tex == p0 { p1 } else { p0 };
-        let u_off = staging.push_scale(
-            level_slots[i],
-            tex_size_of(next_tex, sizes),
-            level_slots[i - 1],
-            edge,
-            true,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Scale,
-            src0: cur_tex,
-            src1: None,
-            dst: next_tex,
-            uniform_offset: u_off,
-        });
-        cur_tex = next_tex;
-    }
-
-    // 2. 在最底层分辨率执行分离高斯模糊（仍在 `p0` / `p1` 间乒乓）。
-    let small_slot = *level_slots.last().expect("small level");
-    let other_p = if cur_tex == p0 { p1 } else { p0 };
-    if eff_sx > 1e-4 && eff_sy > 1e-4 {
-        schedule_direct_separable_blur(
-            cur_tex, small_slot, cur_tex, other_p, eff_sx, eff_sy, edge, sizes, staging, out,
-        );
-    } else {
-        schedule_direct_separable_blur(
-            cur_tex, small_slot, other_p, cur_tex, eff_sx, eff_sy, edge, sizes, staging, out,
-        );
-        cur_tex = other_p;
-    }
-
-    // 3. 逐层双线性上采样回完整 slot 分辨率，最后一层精确落盘到 `dst`。
-    for i in (0..(level_slots.len() - 1)).rev() {
-        let target = if i == 0 {
-            dst
-        } else if cur_tex == p0 {
-            p1
-        } else {
-            p0
-        };
-        // 若 `i == 0` 恰好 `cur_tex == dst`（例如 `p1 == dst`），先做一次中转写到 `p0` 避免读写同源。
-        let (read_tex, src_slot) = if target == cur_tex {
-            let hop = if cur_tex == p0 { p1 } else { p0 };
-            let hop_off = staging.push_scale(
-                level_slots[i + 1],
-                tex_size_of(hop, sizes),
-                level_slots[i + 1],
-                edge,
-                false,
-            );
-            out.push(ScheduledPass {
-                kind: FilterPassKind::Scale,
-                src0: cur_tex,
-                src1: None,
-                dst: hop,
-                uniform_offset: hop_off,
-            });
-            (hop, level_slots[i + 1])
-        } else {
-            (cur_tex, level_slots[i + 1])
-        };
-        let u_off = staging.push_scale(
-            level_slots[i],
-            tex_size_of(target, sizes),
-            src_slot,
-            edge,
-            false,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Scale,
-            src0: read_tex,
-            src1: None,
-            dst: target,
-            uniform_offset: u_off,
-        });
-        cur_tex = target;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn schedule_direct_separable_blur(
-    src: TexRole,
-    slot: AtlasSlot,
-    dst: TexRole,
-    temp: TexRole,
-    sigma_x: f32,
-    sigma_y: f32,
-    edge: EdgeMode,
-    sizes: PoolSizes,
-    staging: &mut UniformStaging,
-    out: &mut Vec<ScheduledPass>,
-) {
-    let mut push_axis = |in_role: TexRole, out_role: TexRole, dir: (f32, f32), sigma: f32| {
-        let radius = (3.0 * sigma).ceil().clamp(1.0, 48.0) as i32;
-        let u = staging.push_blur(
-            slot,
-            tex_size_of(out_role, sizes),
-            slot,
-            dir,
-            sigma,
-            radius,
-            edge,
-        );
-        out.push(ScheduledPass {
-            kind: FilterPassKind::Blur,
-            src0: in_role,
-            src1: None,
-            dst: out_role,
-            uniform_offset: u,
-        });
-    };
-    let (do_x, do_y) = (sigma_x > 1e-4, sigma_y > 1e-4);
-    if do_x && do_y {
-        push_axis(src, temp, (1.0, 0.0), sigma_x);
-        push_axis(temp, dst, (0.0, 1.0), sigma_y);
-    } else if do_x {
-        push_axis(src, dst, (1.0, 0.0), sigma_x);
-    } else if do_y {
-        push_axis(src, dst, (0.0, 1.0), sigma_y);
-    }
-}
-
-fn map_rect_affine(m: Affine, r: Rect) -> KurboRect {
+pub(super) fn map_rect_affine(m: Affine, r: Rect) -> KurboRect {
     let corners = [
         m * KurboPoint::new(f64::from(r.x), f64::from(r.y)),
         m * KurboPoint::new(f64::from(r.right()), f64::from(r.y)),
@@ -1351,6 +1045,10 @@ fn map_rect_affine(m: Affine, r: Rect) -> KurboRect {
     KurboRect::new(min_x, min_y, max_x, max_y)
 }
 
+pub(super) fn union_rect_pub(a: Rect, b: Rect) -> Rect {
+    union_rect(a, b)
+}
+
 fn union_rect(a: Rect, b: Rect) -> Rect {
     if a.width <= 0.0 || a.height <= 0.0 {
         return b;
@@ -1365,7 +1063,7 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
-fn intersect_rect(a: Rect, b: Rect) -> Rect {
+pub(super) fn intersect_rect(a: Rect, b: Rect) -> Rect {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     let right = a.right().min(b.right());

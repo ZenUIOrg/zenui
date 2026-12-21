@@ -44,6 +44,11 @@ use super::capability_s08::{
     check_s08_text_wrap_style, check_s08_white_space, check_s08_white_space_collapse,
     check_s08_word_spacing,
 };
+use super::capability_s09::{
+    check_s09_backdrop_filter, check_s09_mask_clip, check_s09_mask_composite, check_s09_mask_image,
+    check_s09_mask_mode, check_s09_mask_origin, check_s09_mask_position, check_s09_mask_repeat,
+    check_s09_mask_shorthand, check_s09_mask_size,
+};
 use super::capability_values_sizing::{
     SizeKind, check_s01_aspect_ratio, check_s01_flex, check_s01_font_weight, check_s01_gap,
     check_s01_line_height, check_s01_size, check_s02_color_scheme, check_s02_font_family,
@@ -765,6 +770,16 @@ pub(super) fn check_property_value(
         P::BackgroundBlendMode => check_s05_background_blend_mode(value, raw_value),
         P::BoxShadow => check_s01_box_shadow(value, raw_value),
         P::Filter => check_s05_filter(value, raw_value),
+        P::BackdropFilter => check_s09_backdrop_filter(value, raw_value),
+        P::Mask => check_s09_mask_shorthand(value, raw_value),
+        P::MaskImage => check_s09_mask_image(value, raw_value),
+        P::MaskComposite => check_s09_mask_composite(value, raw_value),
+        P::MaskMode => check_s09_mask_mode(value, raw_value),
+        P::MaskSize => check_s09_mask_size(value, raw_value),
+        P::MaskClip => check_s09_mask_clip(value, raw_value),
+        P::MaskPosition => check_s09_mask_position(value, raw_value),
+        P::MaskRepeat => check_s09_mask_repeat(value, raw_value),
+        P::MaskOrigin => check_s09_mask_origin(value, raw_value),
         P::MixBlendMode => check_s05_mix_blend_mode(value, raw_value),
         P::Transform => check_s01_transform(value, raw_value),
         P::Translate => check_s01_translate(value, raw_value),

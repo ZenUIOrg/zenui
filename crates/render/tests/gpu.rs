@@ -9312,3 +9312,5 @@ mod s06_motion_and_animations;
 mod s07_damage_closed_encode;
 #[path = "gpu_suites/s08_text_engine.rs"]
 mod s08_text_engine;
+#[path = "gpu_suites/s09_mask_and_backdrop_filter.rs"]
+mod s09_mask_and_backdrop_filter;

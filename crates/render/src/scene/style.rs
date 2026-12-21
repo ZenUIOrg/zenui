@@ -140,6 +140,10 @@ pub struct ResolvedStyle {
     pub(super) has_declared_transform: bool,
     /// 是否显式声明了非 `none` 的 CSS `filter`（即使求值为恒等操作，仍创建层叠上下文与 `fixed` 包含块）。
     pub(super) has_declared_filter: bool,
+    /// 是否显式声明了非 `none` 的 CSS `backdrop-filter`（即使求值为恒等操作，仍创建层叠上下文、Backdrop Root 与 `fixed` 包含块）。
+    pub(super) has_declared_backdrop_filter: bool,
+    /// 是否显式声明了至少一层非 `none` 的 CSS `mask-image`（创建层叠上下文与 Backdrop Root，但不建立 `fixed` 包含块）。
+    pub(super) has_declared_mask: bool,
     /// CSS `mix-blend-mode` 计算值（非 `Normal` 时创建层叠上下文与 GPU 混合图层）。
     pub(super) mix_blend_mode: BlendModeVal,
     /// 元素生效的书写方向（默认继承环境方向，可由 CSS `direction` 逐元素覆盖）。
@@ -192,6 +196,8 @@ impl ResolvedStyle {
             user_select: UserSelectVal::Auto,
             has_declared_transform: false,
             has_declared_filter: false,
+            has_declared_backdrop_filter: false,
+            has_declared_mask: false,
             mix_blend_mode: BlendModeVal::Normal,
             direction: Direction::Ltr,
             text: text::TextStyle::DEFAULT,
@@ -346,9 +352,19 @@ impl ResolvedStyle {
         self.has_declared_filter
     }
 
-    /// 元素是否建立 `position: fixed` / `position: absolute` 包含块（CSS Transforms 1 / Filter Effects 1）。
+    /// 元素是否声明了非 `none` 的 CSS `backdrop-filter`（用于层叠上下文、Backdrop Root 与 `position: fixed` 包含块判定）。
+    pub const fn has_declared_backdrop_filter(self) -> bool {
+        self.has_declared_backdrop_filter
+    }
+
+    /// 元素是否声明了至少一层非 `none` 的 CSS `mask-image`（用于层叠上下文与 Backdrop Root 判定）。
+    pub const fn has_declared_mask(self) -> bool {
+        self.has_declared_mask
+    }
+
+    /// 元素是否建立 `position: fixed` / `position: absolute` 包含块（CSS Transforms 1 / Filter Effects 1 & 2）。
     pub const fn establishes_fixed_cb(self) -> bool {
-        self.has_declared_transform || self.has_declared_filter
+        self.has_declared_transform || self.has_declared_filter || self.has_declared_backdrop_filter
     }
 
     /// CSS `mix-blend-mode` 计算值。

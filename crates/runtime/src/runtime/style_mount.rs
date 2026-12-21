@@ -804,7 +804,7 @@ mod tests {
             .mount(|| {
                 let res = InlineDecl::parse_css_cached(
                     &ERR_CACHE,
-                    "backdrop-filter: blur(4px)",
+                    "mask-type: luminance",
                     CapabilityMatrix::CURRENT,
                 );
                 Ok(MountPlan::new(vec![
