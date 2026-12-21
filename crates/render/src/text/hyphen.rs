@@ -187,7 +187,7 @@ fn default_english_engine() -> &'static LiangEngine {
     ENGINE.get_or_init(|| LiangEngine::compile(include_str!("en_us_patterns.txt")))
 }
 
-/// 基于 Parley 真实 UAX-14 机会单元与单行簇前进宽扫描候选连字符断点列表（零重整形）。
+/// 基于 Parley 真实 UAX-14 机会单元与前缀和二分扫描候选连字符断点列表（零重整形，O(N log N)）。
 pub(super) fn find_hyphen_breaks(
     layout: &mut Layout<()>,
     display: &str,
@@ -196,31 +196,44 @@ pub(super) fn find_hyphen_breaks(
     indent: IndentSpec,
     hyphen_adv: f32,
 ) -> Vec<usize> {
-    if hyphen_adv <= 0.0 || !hyphen_adv.is_finite() {
+    if hyphen_adv <= 0.0 || !hyphen_adv.is_finite() || hyphen_points.is_empty() {
         return Vec::new();
     }
+    debug_assert!(hyphen_points.windows(2).all(|w| w[0] < w[1]));
 
-    // 1. 零重整形读取每个簇的精确前进宽；遍历 `line.runs()` 确保每个 `Run` 及其内联制表位仅计一次。
+    // 1. 零重整形读取每个簇的精确前进宽，并构建 f64 前缀和使任意子串宽度查询为 O(1)。
     layout.set_alignment(Alignment::Start, AlignmentOptions::default());
     layout.set_text_indent(0.0, parley::IndentOptions::default());
     layout.break_all_lines(None);
 
-    let mut char_adv = vec![0.0_f32; display.len() + 1];
+    let mut char_adv = vec![0.0_f64; display.len()];
     for line in layout.lines() {
         for run in line.runs() {
             for cluster in run.clusters() {
                 let r = cluster.text_range();
                 if r.start < display.len() && r.end <= display.len() {
-                    char_adv[r.start] += cluster.advance();
+                    char_adv[r.start] += f64::from(cluster.advance());
                 }
             }
         }
     }
+    let mut prefix_adv = Vec::with_capacity(display.len() + 1);
+    prefix_adv.push(0.0_f64);
+    let mut running = 0.0_f64;
+    let mut all_non_negative = true;
+    for &adv in &char_adv {
+        if adv < 0.0 {
+            all_non_negative = false;
+        }
+        running += adv;
+        prefix_adv.push(running);
+    }
     let span_width = |start: usize, end: usize| -> f32 {
         if end <= start {
-            return 0.0;
+            0.0
+        } else {
+            (prefix_adv[end] - prefix_adv[start]) as f32
         }
-        char_adv[start..end].iter().copied().sum()
     };
 
     // 2. 复用 Parley 机会单元（遵循真实 UAX-14、`word-break`、CJK、原连字符与 `\u{FFFC}` 边界）。
@@ -234,6 +247,13 @@ pub(super) fn find_hyphen_breaks(
     let mut para_start = true;
     let mut u_idx = 0usize;
     let mut sub_start: Option<usize> = None;
+
+    // 单调游标与按溢出单元缓存的后缀最小值表：保证正/负字距下均严格 O(N log N) 定位最右断点。
+    let mut hp_cursor = 0usize;
+    let mut cached_unit_idx: Option<usize> = None;
+    let mut cached_base_lo = 0usize;
+    let mut cached_hp_hi = 0usize;
+    let mut cached_suffix_min: Vec<f64> = Vec::new();
 
     while u_idx < units.len() {
         let is_scope = line_idx == 0 || (indent.flags.each_line() && para_start);
@@ -267,20 +287,48 @@ pub(super) fn find_hyphen_breaks(
                 continue;
             }
 
-            // 当前单元放不下：仅在非空白有效词体 `seg_start..word_end` 内部寻找最右侧可放下断点。
-            let word_end = display[seg_start..seg_end]
-                .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FFFC}')
-                .len()
-                + seg_start;
-            let best_split = hyphen_points
-                .iter()
-                .copied()
-                .filter(|&p| p > seg_start && p < word_end)
-                .filter(|&p| {
-                    let part_w = span_width(seg_start, p);
-                    cur_x + part_w + hyphen_adv <= avail + WIDTH_EPSILON
-                })
-                .max();
+            // 当前单元放不下：仅在非空白有效词体 `seg_start..word_end` 内部二分最右侧可放下断点。
+            while hp_cursor < hyphen_points.len() && hyphen_points[hp_cursor] <= seg_start {
+                hp_cursor += 1;
+            }
+            if cached_unit_idx != Some(u_idx) {
+                let word_end = display[unit.start_byte..unit.end_byte]
+                    .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FFFC}')
+                    .len()
+                    + unit.start_byte;
+                let hi = hp_cursor + hyphen_points[hp_cursor..].partition_point(|&p| p < word_end);
+                cached_unit_idx = Some(u_idx);
+                cached_base_lo = hp_cursor;
+                cached_hp_hi = hi;
+                cached_suffix_min.clear();
+                if !all_non_negative && hi > hp_cursor {
+                    // 负字距可能导致前缀和非单调；后缀最小值单调不降，partition_point 仍精确返回最右满足位。
+                    let slice = &hyphen_points[hp_cursor..hi];
+                    cached_suffix_min.resize(slice.len(), 0.0);
+                    let mut min_so_far = f64::INFINITY;
+                    for (slot, &p) in cached_suffix_min.iter_mut().rev().zip(slice.iter().rev()) {
+                        min_so_far = min_so_far.min(prefix_adv[p]);
+                        *slot = min_so_far;
+                    }
+                }
+            }
+
+            let cands = &hyphen_points[hp_cursor..cached_hp_hi.max(hp_cursor)];
+            let best_split = if cands.is_empty() {
+                None
+            } else {
+                let max_prefix =
+                    prefix_adv[seg_start] + f64::from(avail) + f64::from(WIDTH_EPSILON)
+                        - f64::from(cur_x)
+                        - f64::from(hyphen_adv);
+                let rel = if all_non_negative {
+                    cands.partition_point(|&p| prefix_adv[p] <= max_prefix)
+                } else {
+                    let smin = &cached_suffix_min[(hp_cursor - cached_base_lo)..];
+                    smin.partition_point(|&m| m <= max_prefix)
+                };
+                rel.checked_sub(1).map(|i| cands[i])
+            };
             if let Some(split) = best_split {
                 chosen.push(split);
                 sub_start = Some(split);
@@ -308,7 +356,7 @@ pub(super) fn unshift_byte(byte: usize, inserted_hyphens: &[usize]) -> usize {
     byte.saturating_sub(inserted_hyphens.partition_point(|&h| h < byte))
 }
 
-/// 同步位移合成小型大写字节区间，并在区间内部插入合成 `'-'` 时切分区间以保持 `'-'` 为正常字号。
+/// 同步位移合成小型大写字节区间，并在区间内部插入合成 `'-'` 时切分区间以保持 `'-'` 为正常字号（O(R + I)）。
 pub(super) fn shift_ranges(
     ranges: &[Range<usize>],
     insertions: &[(usize, usize)],
@@ -316,46 +364,50 @@ pub(super) fn shift_ranges(
     if ranges.is_empty() || insertions.is_empty() {
         return ranges.to_vec();
     }
+    debug_assert!(ranges.windows(2).all(|w| w[0].end <= w[1].start));
+    debug_assert!(insertions.windows(2).all(|w| w[0].0 <= w[1].0));
     let mut out = Vec::with_capacity(ranges.len() + insertions.len());
+    let mut ins_idx = 0usize;
+    let mut acc_delta = 0usize;
     for r in ranges {
+        while ins_idx < insertions.len() && insertions[ins_idx].0 <= r.start {
+            acc_delta += insertions[ins_idx].1;
+            ins_idx += 1;
+        }
         let mut cur_orig = r.start;
-        let mut delta = 0usize;
-        for &(ins_pos, ins_len) in insertions {
-            if ins_pos <= r.start {
-                delta += ins_len;
-            } else if ins_pos < r.end {
-                if ins_pos > cur_orig {
-                    out.push((cur_orig + delta)..(ins_pos + delta));
-                }
-                delta += ins_len;
-                cur_orig = ins_pos;
-            } else {
-                break;
+        while ins_idx < insertions.len() && insertions[ins_idx].0 < r.end {
+            let (ins_pos, ins_len) = insertions[ins_idx];
+            if ins_pos > cur_orig {
+                out.push((cur_orig + acc_delta)..(ins_pos + acc_delta));
             }
+            acc_delta += ins_len;
+            cur_orig = ins_pos;
+            ins_idx += 1;
         }
         if r.end > cur_orig {
-            out.push((cur_orig + delta)..(r.end + delta));
+            out.push((cur_orig + acc_delta)..(r.end + acc_delta));
         }
     }
     out
 }
 
+/// 按有序插入表同步位移有序字节偏移（O(T + I)）。
 pub(super) fn shift_offsets(offsets: &[usize], insertions: &[(usize, usize)]) -> Vec<usize> {
     if offsets.is_empty() || insertions.is_empty() {
         return offsets.to_vec();
     }
+    debug_assert!(offsets.windows(2).all(|w| w[0] <= w[1]));
+    debug_assert!(insertions.windows(2).all(|w| w[0].0 <= w[1].0));
+    let mut ins_idx = 0usize;
+    let mut acc_delta = 0usize;
     offsets
         .iter()
         .map(|&pos| {
-            let mut s = 0usize;
-            for &(ins_pos, len) in insertions {
-                if pos >= ins_pos {
-                    s += len;
-                } else {
-                    break;
-                }
+            while ins_idx < insertions.len() && insertions[ins_idx].0 <= pos {
+                acc_delta += insertions[ins_idx].1;
+                ins_idx += 1;
             }
-            pos + s
+            pos + acc_delta
         })
         .collect()
 }

@@ -256,7 +256,7 @@ impl SourceMap {
 /// 预处理后的可整形文本及其附带元数据。
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedText {
-    /// 送入 Parley 整形的显示文本（已应用空白折叠、大小写变换、软连字符剥离与 `\t -> U+FFFC`）。
+    /// 送入 Parley 整形的显示文本（已应用空白折叠、大小写变换、软连字符剥离与保留态 `\t -> U+FFFC`）。
     pub(crate) display: String,
     /// 源字符与显示字节之间的单调双向映射。
     pub(crate) map: SourceMap,
@@ -370,19 +370,19 @@ pub(crate) fn prepare_text(
         // 仅在真正需要上下文的 `Lowercase`（`Σ`）与 `Capitalize`（词内撇号）按需扫描，
         // 避免无关变换和长组合附加符序列上的无谓遍历并保持严格线性最坏复杂度。
         let next_ch = phase1.get(idx + 1).map(|&(c, _, _)| c);
-        let mut transformed = [('\0', false); 4];
+        let mut transformed = ['\0'; 4];
         let mut t_len = 0usize;
         let mut step = 1usize;
 
         match transform {
             TextTransformVal::None => {
-                transformed[0] = (ch, false);
+                transformed[0] = ch;
                 t_len = 1;
             }
             TextTransformVal::Uppercase => {
                 for up in ch.to_uppercase() {
                     if t_len < transformed.len() {
-                        transformed[t_len] = (up, false);
+                        transformed[t_len] = up;
                         t_len += 1;
                     }
                 }
@@ -394,12 +394,12 @@ pub(crate) fn prepare_text(
                     && has_cased_across_case_ignorable(&phase1, idx, false)
                     && !has_cased_across_case_ignorable(&phase1, idx, true)
                 {
-                    transformed[0] = ('ς', false);
+                    transformed[0] = 'ς';
                     t_len = 1;
                 } else {
                     for lo in ch.to_lowercase() {
                         if t_len < transformed.len() {
-                            transformed[t_len] = (lo, false);
+                            transformed[t_len] = lo;
                             t_len += 1;
                         }
                     }
@@ -409,12 +409,12 @@ pub(crate) fn prepare_text(
                 if at_word_start && ch.is_lowercase() {
                     for up in ch.to_uppercase() {
                         if t_len < transformed.len() {
-                            transformed[t_len] = (up, false);
+                            transformed[t_len] = up;
                             t_len += 1;
                         }
                     }
                 } else {
-                    transformed[0] = (ch, false);
+                    transformed[0] = ch;
                     t_len = 1;
                 }
             }
@@ -424,11 +424,11 @@ pub(crate) fn prepare_text(
                     step = 2;
                     src_end = phase1[idx + 1].2;
                 }
-                transformed[0] = (fw, false);
+                transformed[0] = fw;
                 t_len = 1;
             }
             TextTransformVal::FullSizeKana => {
-                transformed[0] = (to_full_size_kana(ch), false);
+                transformed[0] = to_full_size_kana(ch);
                 t_len = 1;
             }
         }
@@ -448,7 +448,7 @@ pub(crate) fn prepare_text(
 
         // 施加合成小型大写（若字体原生缺少 `smcp`/`c2sc`/`pcap`/`c2pc`）：
         // 仅作用于 Unicode `Cased` 字符，绝不缩小时/日/韩/阿/希伯来等无大小写文字。
-        for &(tc, _) in &transformed[..t_len] {
+        for &tc in &transformed[..t_len] {
             let needs_small_cap = match synthetic_caps {
                 SyntheticCapsMode::None => false,
                 SyntheticCapsMode::LowercaseOnly => tc.is_lowercase(),
@@ -513,14 +513,8 @@ pub(crate) fn prepare_text(
             pts
         }
     };
-    hyphen_points.retain(|&b| {
-        b > 0
-            && b < display.len()
-            && map.is_source_boundary(&display, b)
-            && display[b..]
-                .chars()
-                .any(|c| !c.is_whitespace() && c != '\u{FFFC}')
-    });
+    let last_vis = last_visible_byte(&display);
+    hyphen_points.retain(|&b| b > 0 && b < last_vis && map.is_source_boundary(&display, b));
 
     PreparedText {
         display,
@@ -713,9 +707,10 @@ fn is_word_extend_or_format(ch: char) -> bool {
     )
 }
 
-/// Unicode SpecialCasing `Final_Sigma` 上下文判定：
-/// 检查 `idx` 一侧是否存在 `Cased` 字符且其与 `idx` 之间全为 `Case_Ignorable` 字符。
-/// 先判 `Cased` 再判 `!Case_Ignorable`，确保兼具两者的修饰字母（如 `U+02B0`）按规范生效。
+/// Unicode SpecialCasing `Final_Sigma` 上下文判定（Unicode Table 3-17）：
+/// `Case_Ignorable*` 为占有匹配，且 `Cased` 与 `Case_Ignorable` 存在重叠（如 `U+0345` 与
+/// `U+02B0`），因此必须先跳过全部 `Case_Ignorable` 字符，再仅对首个非 `Case_Ignorable`
+/// 字符检验 `Cased`。由于 `'Σ'` 本身非 `Case_Ignorable`，相邻 `'Σ'` 立即截断扫描，总复杂度 O(N)。
 fn has_cased_across_case_ignorable(
     phase1: &[(char, usize, usize)],
     idx: usize,
@@ -724,12 +719,10 @@ fn has_cased_across_case_ignorable(
     let cased = CodePointSetData::new::<Cased>();
     let ignorable = CodePointSetData::new::<CaseIgnorable>();
     let check = |c: char| -> Option<bool> {
-        if cased.contains(c) {
-            Some(true)
-        } else if !ignorable.contains(c) {
-            Some(false)
-        } else {
+        if ignorable.contains(c) {
             None
+        } else {
+            Some(cased.contains(c))
         }
     };
     if forward {
@@ -961,6 +954,13 @@ fn to_full_size_kana(ch: char) -> char {
         'ｮ' => 'ﾖ',
         other => other,
     }
+}
+
+/// 返回 `text` 中最后一个非空白且非制表位占位符（`U+FFFC`）字符之后的 UTF-8 字节偏移（单趟 O(N)）。
+#[inline]
+pub(crate) fn last_visible_byte(text: &str) -> usize {
+    text.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FFFC}')
+        .len()
 }
 
 pub(crate) fn byte_of_char(text: &str, char_offset: usize) -> usize {

@@ -127,6 +127,40 @@ impl ShapedText {
     /// 过滤合成断词行尾 `'-'`（不将单个被断词的词拆成两段）、将保留制表位 `U+FFFC` 与全角空白视作
     /// 分隔符，并按 `(source_start, display_start)` 确定性合并 1-to-N 展开（如 `"ß" -> "SS"`）的词首标志。
     pub(crate) fn word_ranges(&self) -> Vec<(usize, usize)> {
+        // `SourceMap::Identity` 下单趟 O(N) 预计算显示字节到源字符偏移的映射，
+        // 避免逐簇调用 `chars().count()` 退化为 O(N²)。
+        let identity_b2c = matches!(self.map, SourceMap::Identity { .. }).then(|| {
+            let vis = &self.shaped_text[..self.visible_display_byte];
+            let mut table = vec![0usize; vis.len() + 1];
+            let mut ci = 0usize;
+            for (b, ch) in vis.char_indices() {
+                for slot in &mut table[b..b + ch.len_utf8()] {
+                    *slot = ci;
+                }
+                ci += 1;
+            }
+            table[vis.len()] = ci;
+            table
+        });
+        let disp_to_src = |byte: usize| -> usize {
+            match &identity_b2c {
+                Some(table) => table[byte.min(self.visible_display_byte)].min(self.visible),
+                None => self
+                    .map
+                    .display_byte_to_source_char(&self.shaped_text, byte, self.visible),
+            }
+        };
+        let disp_range_to_src_end = |start: usize, end: usize| -> usize {
+            match &identity_b2c {
+                Some(table) => table[end.min(self.visible_display_byte)].min(self.visible),
+                None => self.map.display_range_to_source_end(
+                    &self.shaped_text,
+                    start..end,
+                    self.visible,
+                ),
+            }
+        };
+
         let mut raw_clusters: Vec<(usize, usize, usize, bool, bool)> = Vec::new();
         for line in self.layout.lines() {
             for run in line.runs() {
@@ -149,16 +183,8 @@ impl ShapedText {
                             .binary_search(&(range.start - 1))
                             .is_ok();
                     let clamped_end = range.end.min(self.visible_display_byte);
-                    let start = self.map.display_byte_to_source_char(
-                        &self.shaped_text,
-                        range.start,
-                        self.visible,
-                    );
-                    let end = self.map.display_range_to_source_end(
-                        &self.shaped_text,
-                        range.start..clamped_end,
-                        self.visible,
-                    );
+                    let start = disp_to_src(range.start);
+                    let end = disp_range_to_src_end(range.start, clamped_end);
                     let slice = self.shaped_text.get(range.start..clamped_end).unwrap_or("");
                     let is_tab_or_ws = slice == "\u{FFFC}"
                         || (!slice.is_empty() && slice.chars().all(char::is_whitespace));
@@ -176,15 +202,9 @@ impl ShapedText {
         // 保留模式下的 `\t` 以 `InlineBox`（`U+FFFC`）存在，可能不进入 `line.runs()`，显式补充为分隔符。
         let visible_slice = &self.shaped_text[..self.visible_display_byte];
         for (byte_pos, _) in visible_slice.match_indices('\u{FFFC}') {
-            let start =
-                self.map
-                    .display_byte_to_source_char(&self.shaped_text, byte_pos, self.visible);
+            let start = disp_to_src(byte_pos);
             let tab_end = (byte_pos + '\u{FFFC}'.len_utf8()).min(self.visible_display_byte);
-            let end = self.map.display_range_to_source_end(
-                &self.shaped_text,
-                byte_pos..tab_end,
-                self.visible,
-            );
+            let end = disp_range_to_src_end(byte_pos, tab_end);
             raw_clusters.push((start, byte_pos, end, true, true));
         }
 
@@ -220,14 +240,27 @@ impl ShapedText {
         ranges
     }
 
-    /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移。
+    /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移（`Identity` 与 `Mapped` 均严格 O(N)）。
     pub(crate) fn caret_stops(&self, origin: Point) -> Vec<(usize, Rect)> {
-        (0..=self.source_chars())
-            .map(|offset| {
-                let byte = self.byte_of_source(offset);
-                (offset, caret_at_byte(&self.layout, origin, byte))
-            })
-            .collect()
+        let count = self.source_chars() + 1;
+        let mut stops = Vec::with_capacity(count);
+        match &self.map {
+            SourceMap::Identity { .. } => {
+                let vis_byte = self.visible_display_byte;
+                let mut chars = self.shaped_text[..vis_byte].char_indices();
+                for offset in 0..count {
+                    let byte = chars.next().map_or(vis_byte, |(b, _)| b);
+                    stops.push((offset, caret_at_byte(&self.layout, origin, byte)));
+                }
+            }
+            SourceMap::Mapped { .. } => {
+                for offset in 0..count {
+                    let byte = self.byte_of_source(offset);
+                    stops.push((offset, caret_at_byte(&self.layout, origin, byte)));
+                }
+            }
+        }
+        stops
     }
 
     /// 源字符范围对应的 selection 矩形；隐藏部分折叠到可见前缀后没有几何。

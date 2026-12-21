@@ -859,12 +859,28 @@ fn final_sigma_honors_full_unicode_case_ignorable_and_cased_rules() {
     assert_eq!(lower("Α\u{FEFF}Σ"), "α\u{FEFF}ς");
     assert_eq!(lower("Α\u{202E}Σ"), "α\u{202E}ς");
     assert_eq!(lower("ΑΣ\u{2060}Β"), "ασ\u{2060}β");
-    // Titlecase Lt（U+01C5）与兼具 Cased+Case_Ignorable 的修饰字母（U+02B0）均属于 Cased。
-    assert_eq!(lower("ǅΣ"), "ǆς");
-    assert_eq!(lower("ʰΣ"), "ʰς");
-    assert_eq!(lower("ΑΣʰ"), "ασʰ");
-    assert_eq!(lower("Σ"), "σ");
-    assert_eq!(lower("Α Σ"), "α σ");
+    // Titlecase Lt（U+01C5）属 Cased 且非 Case_Ignorable；
+    // 兼具 Cased 与 Case_Ignorable 的字符（U+0345、U+02B0）按 Unicode Table 3-17 占有规则
+    // 必须被跳过，仅对首个非 Case_Ignorable 字符检验 Cased（与 Rust std `to_lowercase()` 一致）。
+    for (input, expected) in [
+        ("ǅΣ", "ǆς"),
+        ("\u{0345}Σ", "\u{0345}σ"),
+        ("Α\u{0345}Σ", "α\u{0345}ς"),
+        ("ΑΣ\u{0345}", "ας\u{0345}"),
+        ("ΑΣ\u{0345}Α", "ασ\u{0345}α"),
+        ("ʰΣ", "ʰσ"),
+        ("ΑΣʰ", "αςʰ"),
+        ("ΑʰΣ", "αʰς"),
+        ("Σ", "σ"),
+        ("Α Σ", "α σ"),
+    ] {
+        assert_eq!(lower(input), expected, "Final_Sigma mismatch for {input:?}");
+        assert_eq!(
+            lower(input),
+            input.to_lowercase(),
+            "Final_Sigma must match Rust std Unicode SpecialCasing for {input:?}"
+        );
+    }
 }
 
 #[test]
@@ -891,4 +907,133 @@ fn capitalize_apostrophe_context_skips_combining_marks_and_word_format_without_s
     assert_eq!(cap("e\u{200B}'s"), "E\u{200B}'S");
     // 词首 Titlecase Lt 字符不被误转成全大写。
     assert_eq!(cap("ǅa"), "ǅa");
+}
+
+#[test]
+fn identity_caret_stops_and_word_ranges_match_per_offset_and_scale_linearly() {
+    let mut shaper = tuffy_shaper();
+    let plain = "a中b🎉c hello 世界";
+    let whole = shaper.shape(plain, 400.0, TextStyle::DEFAULT);
+    let stops = whole.caret_stops(Point::ZERO);
+    assert_eq!(stops.len(), whole.source_chars() + 1);
+    for (offset, rect) in &stops {
+        assert_eq!(*rect, whole.caret(Point::ZERO, *offset));
+    }
+    let truncated = shaper.shape(
+        plain,
+        60.0,
+        TextStyle {
+            line_clamp: Some(1),
+            text_overflow: TextOverflowVal::Ellipsis,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert!(truncated.is_truncated());
+    let t_stops = truncated.caret_stops(Point::ZERO);
+    assert_eq!(t_stops.len(), truncated.source_chars() + 1);
+    for (offset, rect) in &t_stops {
+        assert_eq!(*rect, truncated.caret(Point::ZERO, *offset));
+    }
+
+    // 2,000 字符普通文本走 Identity 路径，验证 caret_stops 与 word_ranges 精确且线性完成。
+    let big = "ab中 ".repeat(500);
+    let big_shaped = shaper.shape(&big, 320.0, TextStyle::DEFAULT);
+    assert_eq!(big_shaped.caret_stops(Point::ZERO).len(), 2_001);
+    let words = big_shaped.word_ranges();
+    assert_eq!(words.first().copied(), Some((0, 2)));
+    assert_eq!(words.last().copied(), Some((1_998, 1_999)));
+}
+
+#[test]
+fn linear_hyphen_break_search_shift_helpers_and_negative_letter_spacing() {
+    // 1. 验证 shift_ranges 与 shift_offsets 在边界与区间内多次插入下的精确切分。
+    let shifted_r =
+        super::hyphen::shift_ranges(&[0..6, 6..10, 12..15], &[(0, 1), (3, 1), (6, 1), (8, 1)]);
+    assert_eq!(shifted_r, vec![1..4, 5..8, 9..11, 12..14, 16..19]);
+    let shifted_o = super::hyphen::shift_offsets(&[0, 3, 6, 12], &[(0, 1), (3, 1), (6, 1), (8, 1)]);
+    assert_eq!(shifted_o, vec![1, 5, 9, 16]);
+
+    // 2. 验证尾随大量软连字符+空白时 O(N) 过滤精确剔除全部尾部无效断点。
+    let trailing_ws = format!("a{}", " \u{00AD}".repeat(2_000));
+    let prep_drop = super::transform::prepare_text(
+        &trailing_ws,
+        WhiteSpaceCollapseVal::Preserve,
+        TextTransformVal::None,
+        super::opentype::SyntheticCapsMode::None,
+        HyphensVal::Manual,
+        None,
+    );
+    assert!(prep_drop.hyphen_points.is_empty());
+
+    let bounded_ws = format!("a{}b", "\u{00AD} ".repeat(500));
+    let prep_keep = super::transform::prepare_text(
+        &bounded_ws,
+        WhiteSpaceCollapseVal::Preserve,
+        TextTransformVal::None,
+        super::opentype::SyntheticCapsMode::None,
+        HyphensVal::Manual,
+        None,
+    );
+    assert_eq!(prep_keep.hyphen_points.len(), 500);
+
+    // 3. 长连续软连字符词（含正常与负 letter-spacing）在窄宽下快速收敛且零残余连字符。
+    let mut shaper = tuffy_shaper();
+    let long_shy = format!("{}ab", "ab\u{00AD}".repeat(300));
+    let normal = shaper.shape(
+        &long_shy,
+        60.0,
+        TextStyle {
+            hyphens: HyphensVal::Manual,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert!(normal.layout().len() > 20);
+    assert_no_stray_hyphens(&normal, "long_shy_normal");
+
+    let neg_ls = shaper.shape(
+        &format!("{}Wi", "Wi\u{00AD}".repeat(80)),
+        60.0,
+        TextStyle {
+            size: 16.0,
+            hyphens: HyphensVal::Manual,
+            letter_spacing: StyleLetterSpacing::from_fixed(-24),
+            ..TextStyle::DEFAULT
+        },
+    );
+    let has_negative_cluster = neg_ls.layout().lines().any(|line| {
+        line.runs()
+            .any(|run| run.clusters().any(|c| c.advance() < 0.0))
+    });
+    assert!(
+        has_negative_cluster,
+        "negative letter-spacing test must produce negative cluster advances to exercise suffix_min"
+    );
+    assert!(neg_ls.layout().len() > 5);
+    assert_no_stray_hyphens(&neg_ls, "long_shy_negative_letter_spacing");
+
+    // 4. 多制表位 + 合成小型大写单调游标验证：每行 `a\tb` 的列对齐结果一致。
+    let many_tabs = "a\tb\n".repeat(40);
+    let tab_shaped = shaper.shape(
+        &many_tabs,
+        400.0,
+        TextStyle {
+            white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+            font_variant_caps: FontVariantCapsVal::SmallCaps,
+            tab_size: TabSizeVal::Px(FixedPx::from_px_i32(48)),
+            ..TextStyle::DEFAULT
+        },
+    );
+    let mut tab_line_widths: Vec<f32> = tab_shaped
+        .layout()
+        .lines()
+        .filter(|l| l.metrics().advance > 0.0)
+        .map(|l| l.metrics().advance)
+        .collect();
+    assert_eq!(tab_line_widths.len(), 40);
+    let first_w = tab_line_widths.remove(0);
+    assert!(first_w >= 48.0);
+    assert!(
+        tab_line_widths.iter().all(|&w| (w - first_w).abs() < 0.05),
+        "all 40 small-caps tab-aligned lines must share identical advance: first={first_w}, rest={tab_line_widths:?}"
+    );
 }

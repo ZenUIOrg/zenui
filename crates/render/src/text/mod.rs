@@ -61,7 +61,7 @@ use self::opentype::{
     SYNTHETIC_SMALL_CAPS_SCALE, SyntheticCapsMode, determine_synthetic_caps, resolve_font_features,
     resolve_font_variations,
 };
-use self::transform::{PreparedText, SourceMap, prepare_text};
+use self::transform::{PreparedText, SourceMap, last_visible_byte, prepare_text};
 
 /// 正文与控件的默认字号（ADR-0075：默认 `16pt`）；所有几何使用逻辑像素。
 pub(crate) const FONT_SIZE: f32 = 16.0;
@@ -333,6 +333,7 @@ struct FontProbeKey {
     font_oblique_angle_cdeg: i16,
     font_stretch: FixedPercent,
     letter_spacing: i16,
+    font_variant_numeric: FontVariantNumericFlags,
     font_features: FontFeatureSettingsId,
     font_variations: FontVariationSettingsId,
 }
@@ -347,6 +348,7 @@ impl FontProbeKey {
             font_oblique_angle_cdeg: style.font_oblique_angle_cdeg,
             font_stretch: style.font_stretch,
             letter_spacing: style.letter_spacing.fixed(),
+            font_variant_numeric: style.font_variant_numeric,
             font_features: style.font_features,
             font_variations: style.font_variations,
         }
@@ -680,6 +682,7 @@ impl TextShaper {
         let mut boxes = Vec::with_capacity(tab_offsets.len());
         let mut col_x = 0.0_f32;
         let mut seg_cursor = 0usize;
+        let mut cap_cursor = 0usize;
 
         for (idx, &tab_byte) in tab_offsets.iter().enumerate() {
             // 若前一段到当前制表符之间跨越了硬换行，重置列坐标至最后一行起点。
@@ -689,14 +692,25 @@ impl TextShaper {
             }
             let seg = &display[seg_cursor..tab_byte];
             if !seg.is_empty() {
-                let seg_caps: Vec<Range<usize>> = small_cap_ranges
-                    .iter()
-                    .filter_map(|r| {
-                        let s = r.start.max(seg_cursor);
-                        let e = r.end.min(tab_byte);
-                        (s < e).then(|| (s - seg_cursor)..(e - seg_cursor))
-                    })
-                    .collect();
+                while cap_cursor < small_cap_ranges.len()
+                    && small_cap_ranges[cap_cursor].end <= seg_cursor
+                {
+                    cap_cursor += 1;
+                }
+                let mut seg_caps = Vec::new();
+                let mut scan = cap_cursor;
+                while scan < small_cap_ranges.len() && small_cap_ranges[scan].start < tab_byte {
+                    let r = &small_cap_ranges[scan];
+                    let s = r.start.max(seg_cursor);
+                    let e = r.end.min(tab_byte);
+                    if s < e {
+                        seg_caps.push((s - seg_cursor)..(e - seg_cursor));
+                    }
+                    if r.end <= tab_byte {
+                        cap_cursor = scan + 1;
+                    }
+                    scan += 1;
+                }
                 let seg_layout =
                     self.build_raw(seg, style, &seg_caps, &[], word_spacing_px, primary_font);
                 col_x += seg_layout.calculate_content_widths().max;
@@ -921,17 +935,11 @@ impl TextShaper {
         );
 
         let base_hyphen_points: Vec<usize> = if allow_hyphens && wrap_enabled {
-            prepared
+            let prefix_last_vis = last_visible_byte(prefix);
+            let cut = prepared
                 .hyphen_points
-                .iter()
-                .copied()
-                .filter(|&b| {
-                    b < prefix_end
-                        && prefix[b..]
-                            .chars()
-                            .any(|c| !c.is_whitespace() && c != '\u{FFFC}')
-                })
-                .collect()
+                .partition_point(|&b| b < prefix_last_vis);
+            prepared.hyphen_points[..cut].to_vec()
         } else {
             Vec::new()
         };
@@ -992,19 +1000,24 @@ impl TextShaper {
                     .take(h_layout.len().saturating_sub(1))
                     .map(|l| l.text_range().end)
                     .collect();
+                debug_assert!(non_final_ends.windows(2).all(|w| w[0] <= w[1]));
+                let shifted_last_vis = last_visible_byte(&h_display[..shifted_visible_end]);
                 let mut shifted_hyphens = Vec::with_capacity(insertions.len());
                 let mut surviving = Vec::with_capacity(insertions.len());
                 let mut delta = 0usize;
+                let mut line_cursor = 0usize;
                 for &(orig_pos, ins_len) in &insertions {
                     let shifted_pos = orig_pos + delta;
                     let hyphen_end = shifted_pos + ins_len;
                     delta += ins_len;
-                    if non_final_ends.contains(&hyphen_end)
-                        && hyphen_end < shifted_visible_end
-                        && h_display[hyphen_end..shifted_visible_end]
-                            .chars()
-                            .any(|c| !c.is_whitespace() && c != '\u{FFFC}')
+                    while line_cursor < non_final_ends.len()
+                        && non_final_ends[line_cursor] < hyphen_end
                     {
+                        line_cursor += 1;
+                    }
+                    let terminates_non_final = line_cursor < non_final_ends.len()
+                        && non_final_ends[line_cursor] == hyphen_end;
+                    if terminates_non_final && hyphen_end < shifted_last_vis {
                         shifted_hyphens.push(shifted_pos);
                         surviving.push(orig_pos);
                     }
