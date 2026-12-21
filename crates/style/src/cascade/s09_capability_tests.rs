@@ -436,59 +436,61 @@ fn s09_keyframes_var_expanding_to_url_or_image_set_is_dropped_as_iacvt() {
     use crate::cascade::animate::{CompiledKeyframeTimeline, evaluate_keyframe_timeline};
 
     let env = Environment::default();
-    for bad_val in ["url(mask.svg)", "image-set(url(a.png) 1x)"] {
-        let css = format!(
-            "@keyframes k {{ \
-                from {{ mask-image: linear-gradient(black, transparent); }} \
-                to {{ mask-image: var(--bad); }} \
-            }} \
-            .x {{ \
-                --bad: {bad_val}; \
-                mask-image: linear-gradient(black, transparent); \
-                animation: k 1s linear both; \
-            }}"
-        );
-        let sheet = CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT)
-            .unwrap_or_else(|e| panic!("stylesheet with runtime var() must parse: {e}"));
-        let base = Resolve::resolve_layers_with_trace(
-            &StyleLayers {
-                utilities: &[&sheet],
-                ..StyleLayers::EMPTY
-            },
-            &Facts::standalone(NodeFacts::new("view").with_class("x")),
-            &Inherited::root(&env),
-            None,
-            &env,
-        )
-        .expect("resolve")
-        .style;
-        let kf = sheet
-            .keyframes()
-            .iter()
-            .find(|k| k.name == "k")
-            .expect("keyframes k");
-        let timeline = CompiledKeyframeTimeline::compile(kf, &base, &env);
-        let layers = base
-            .effects
-            .as_deref()
-            .and_then(|e| e.motion.as_deref())
-            .expect("motion")
-            .resolved_animations();
-        let layer = layers.first().expect("resolved animation layer");
-        let mut at_end = base.clone();
-        let _ = evaluate_keyframe_timeline(&timeline, &base, layer, 1000.0, &env, &mut at_end);
-        let mask = at_end
-            .effects
-            .as_deref()
-            .and_then(|e| e.mask.as_deref())
-            .expect("base active mask must not be clobbered by IACVT keyframe var()");
-        assert!(
-            mask.has_active_mask(),
-            "keyframe `mask-image: var(--bad)` expanding to `{bad_val}` must be dropped as IACVT"
-        );
-        assert!(
-            mask.image_text.as_deref() != Some(bad_val),
-            "unsupported `{bad_val}` must never leak into MaskLayers::image_text"
-        );
+    for prop in ["mask-image", "mask"] {
+        for bad_val in ["url(mask.svg)", "image-set(url(a.png) 1x)"] {
+            let css = format!(
+                "@keyframes k {{ \
+                    from {{ {prop}: linear-gradient(black, transparent); }} \
+                    to {{ {prop}: var(--bad); }} \
+                }} \
+                .x {{ \
+                    --bad: {bad_val}; \
+                    mask-image: linear-gradient(black, transparent); \
+                    animation: k 1s linear both; \
+                }}"
+            );
+            let sheet = CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("stylesheet with runtime var() must parse: {e}"));
+            let base = Resolve::resolve_layers_with_trace(
+                &StyleLayers {
+                    utilities: &[&sheet],
+                    ..StyleLayers::EMPTY
+                },
+                &Facts::standalone(NodeFacts::new("view").with_class("x")),
+                &Inherited::root(&env),
+                None,
+                &env,
+            )
+            .expect("resolve")
+            .style;
+            let kf = sheet
+                .keyframes()
+                .iter()
+                .find(|k| k.name == "k")
+                .expect("keyframes k");
+            let timeline = CompiledKeyframeTimeline::compile(kf, &base, &env);
+            let layers = base
+                .effects
+                .as_deref()
+                .and_then(|e| e.motion.as_deref())
+                .expect("motion")
+                .resolved_animations();
+            let layer = layers.first().expect("resolved animation layer");
+            let mut at_end = base.clone();
+            let _ = evaluate_keyframe_timeline(&timeline, &base, layer, 1000.0, &env, &mut at_end);
+            let mask = at_end
+                .effects
+                .as_deref()
+                .and_then(|e| e.mask.as_deref())
+                .expect("base active mask must not be clobbered by IACVT keyframe var()");
+            assert!(
+                mask.has_active_mask(),
+                "keyframe `{prop}: var(--bad)` expanding to `{bad_val}` must be dropped as IACVT"
+            );
+            assert!(
+                mask.image_text.as_deref() != Some(bad_val),
+                "unsupported `{bad_val}` via `{prop}` must never leak into MaskLayers::image_text"
+            );
+        }
     }
 }

@@ -265,7 +265,7 @@ pub(super) struct S09Pipelines {
     pub(super) mask_layer_tex: Option<PooledTexture>,
     pub(super) mask_accum_a: Option<PooledTexture>,
     pub(super) mask_accum_b: Option<PooledTexture>,
-    /// 按 Backdrop Root 嵌套深度分配的乒乓离屏表面（`depth * 2` / `depth * 2 + 1`）。
+    /// 按 Backdrop 作用域递归深度分配的三联离屏表面（`depth * 3 + {0, 1, 2}`：`surf_a` / `surf_b` / `snap_surf`）。
     pub(super) backdrop_surfaces: Vec<PooledTexture>,
     /// 帧内各波次已滤波 `backdrop-filter` 图集输出页。
     pub(super) backdrop_outputs: Vec<PooledTexture>,

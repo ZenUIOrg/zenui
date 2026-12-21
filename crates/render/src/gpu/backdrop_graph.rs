@@ -920,7 +920,7 @@ impl BackdropGraphCtx<'_> {
             }
         }
 
-        // 1. 先按嵌套深度从深到浅解析嵌套 Backdrop Root（保证外层 `filter`/`mask` 可直接采样它们）。
+        // 1. 先按子树深度升序解析同层嵌套 Backdrop Root（同层互无祖先关系，供外层 `filter`/`mask` 直接采样）。
         nested_brs.sort_by_key(|&(d, si)| (d, si));
         for (_, br_span_idx) in nested_brs {
             self.render_nested_backdrop_root_to_slot(br_span_idx, depth + 1)?;

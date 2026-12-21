@@ -1,4 +1,4 @@
-//! S09 Tailwind 内部 `--tw-mask-*` 组合槽（全部 40 项）的闭默认能力校验。
+//! S09 Tailwind 内部 `--tw-mask-*` 组合槽（40 项工具及 3 项渐变停点槽位）的闭默认能力校验。
 
 use zenui_css::value::{CssValue, parse_value};
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};

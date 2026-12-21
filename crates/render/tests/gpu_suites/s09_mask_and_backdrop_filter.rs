@@ -684,19 +684,19 @@ fn s09_gpu_isolated_passthrough_blend_filter_outset_and_ancestor_shadow_waves() 
     };
 
     // 1. 非 Backdrop Root 隔离层（`isolation: isolate` 与 `transform: translateX(0px)`）同时包含
-    //    `backdrop-filter`（需透传外层白底 + 前段红底）与更晚绘出的 `mix-blend-mode: multiply`（须只与
-    //    隔离层前段红底混合而不与外层白底混合）。
+    //    `backdrop-filter`（需透传外层黄底 + 前段红底）与更晚绘出的 `mix-blend-mode: multiply`（须只与
+    //    隔离层前段红底混合，延伸到外层黄底上方时保持青色 `(0, 255, 255)`，而非与黄底相乘成绿色 `(0, 255, 0)`）。
     #[component]
     fn IsolatedPassthroughScene() -> MountResult<MountPlan> {
         view! {
-            <view style="width: 260px; height: 120px; background: #ffffff">
+            <view style="width: 260px; height: 120px; background: #ffff00">
                 <view style="position: absolute; left: 0px; top: 0px; width: 110px; height: 100px; isolation: isolate; background: #ff0000">
                     <view style="position: absolute; left: 0px; top: 0px; width: 40px; height: 120px; background: transparent; backdrop-filter: invert(100%)" />
                     <view style="position: absolute; left: 50px; top: 0px; width: 40px; height: 120px; background: #00ffff; mix-blend-mode: multiply" />
                 </view>
                 <view style="position: absolute; left: 130px; top: 0px; width: 110px; height: 100px; transform: translateX(0px); background: #ff0000">
                     <view style="position: absolute; left: 0px; top: 0px; width: 40px; height: 60px; background: transparent; backdrop-filter: invert(100%)" />
-                    <view style="position: absolute; left: 50px; top: 0px; width: 40px; height: 60px; background: #00ffff; mix-blend-mode: multiply" />
+                    <view style="position: absolute; left: 50px; top: 0px; width: 40px; height: 120px; background: #00ffff; mix-blend-mode: multiply" />
                 </view>
             </view>
         }
@@ -708,11 +708,11 @@ fn s09_gpu_isolated_passthrough_blend_filter_outset_and_ancestor_shadow_waves() 
     let px1 = render_snapshot(
         &ctx,
         &rt1.presentation().expect("snap"),
-        solid_canvas_theme([255, 255, 255, 255]),
+        solid_canvas_theme([255, 255, 0, 255]),
         260,
         120,
     );
-    // 1a. `isolation: isolate`：玻璃内红底上方 -> 青；玻璃延伸至外层白底 -> 黑（证明外层背景透传）。
+    // 1a. `isolation: isolate`：玻璃内红底上方 -> 青；玻璃延伸至外层黄底 -> 蓝（证明外层背景透传）。
     let iso_glass_in = px1.rgba(20, 50);
     assert!(
         iso_glass_in[0] <= 5 && iso_glass_in[1] >= 250 && iso_glass_in[2] >= 250,
@@ -720,10 +720,10 @@ fn s09_gpu_isolated_passthrough_blend_filter_outset_and_ancestor_shadow_waves() 
     );
     let iso_glass_out = px1.rgba(20, 110);
     assert!(
-        iso_glass_out[0] <= 5 && iso_glass_out[1] <= 5 && iso_glass_out[2] <= 5,
-        "backdrop-filter extending over outer white must invert to black, got {iso_glass_out:?}"
+        iso_glass_out[0] <= 5 && iso_glass_out[1] <= 5 && iso_glass_out[2] >= 250,
+        "backdrop-filter extending over outer yellow must invert to blue, got {iso_glass_out:?}"
     );
-    // 1b. `isolation: isolate` 后绘 `multiply(#00ffff)`：红底上方乘为黑 (0,0,0)；延伸出红底到白底上方保持青 (0,255,255)（证明隔离有效）。
+    // 1b. `isolation: isolate` 后绘 `multiply(#00ffff)`：红底上方乘为黑 (0,0,0)；延伸到外层黄底上方保持青 (0,255,255)（未隔离则乘为绿 (0,255,0)）。
     let iso_blend_in = px1.rgba(70, 50);
     assert!(
         iso_blend_in[0] <= 5 && iso_blend_in[1] <= 5 && iso_blend_in[2] <= 5,
@@ -732,13 +732,18 @@ fn s09_gpu_isolated_passthrough_blend_filter_outset_and_ancestor_shadow_waves() 
     let iso_blend_out = px1.rgba(70, 110);
     assert!(
         iso_blend_out[0] <= 5 && iso_blend_out[1] >= 250 && iso_blend_out[2] >= 250,
-        "multiply outside red box inside isolation must stay isolated from outer white, got {iso_blend_out:?}"
+        "multiply outside red box inside isolation must stay cyan instead of blending to green with outer yellow, got {iso_blend_out:?}"
     );
-    // 1c. `transform: translateX(0px)` 同样保持跨波次隔离混合（红 × 青 = 黑）。
+    // 1c. `transform: translateX(0px)` 同样保持跨波次组内混合（红 × 青 = 黑）与外层隔离（黄底上方保持青）。
     let tr_blend_in = px1.rgba(200, 30);
     assert!(
         tr_blend_in[0] <= 5 && tr_blend_in[1] <= 5 && tr_blend_in[2] <= 5,
         "multiply inside transform stacking context after backdrop wave must be black, got {tr_blend_in:?}"
+    );
+    let tr_blend_out = px1.rgba(200, 110);
+    assert!(
+        tr_blend_out[0] <= 5 && tr_blend_out[1] >= 250 && tr_blend_out[2] >= 250,
+        "multiply outside red box inside transform stacking context must stay cyan, got {tr_blend_out:?}"
     );
 
     // 2. `backdrop-filter + filter` 可见域反向扩张（视口外 `drop-shadow` 投射入屏 + `blur` 遇 `clip-path` 零黑边）。

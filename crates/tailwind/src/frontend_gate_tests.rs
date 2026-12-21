@@ -107,6 +107,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-mask-linear-position:45deg]",
         "[--tw-mask-linear-from-position:50%]",
         "[--tw-mask-linear-stops:black_0%,transparent_100%]",
+        "[--tw-mask-radial-stops:black_0%,transparent_100%]",
+        "[--tw-mask-conic-stops:black_0deg,transparent_180deg]",
         "[--tw-ease:steps(4,end)]",
     ] {
         assert!(
@@ -132,6 +134,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-font-weight:bogus]",
         "[--tw-mask-linear-position:50%]",
         "[--tw-mask-linear-stops:bogus]",
+        "[--tw-mask-radial-stops:bogus]",
+        "[--tw-mask-conic-stops:bogus]",
     ] {
         assert!(matches!(
             ds.compile_checked(invalid_slot, CapabilityMatrix::CURRENT)
