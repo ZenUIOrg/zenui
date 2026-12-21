@@ -1,5 +1,5 @@
 //! S09 统一 WGSL Render-Graph v2 执行器：多图层 CSS `mask-*` 合成与 CSS `backdrop-filter`
-//! 递归 Backdrop Root / 依赖波次合批（Dependency Wave Batching）。
+//! 递归 Backdrop Root / 持久化隔离透传表面 / 依赖波次合批（Dependency Wave Batching）。
 //!
 //! 关键不变量：
 //! - `mask` 严格按 W3C 顺序在 `filter` 之后执行，图层按声明逆序（`N-1 -> 0`）从底到顶合成，
@@ -7,31 +7,33 @@
 //! - `backdrop-filter` 严格按 W3C Filter Effects 2 Backdrop Root 边界隔离：`<overlay>`、`transform`
 //!   与 `isolation: isolate` 透传外层背景，而 `opacity < 1`、`filter`、`backdrop-filter`、`mask`、
 //!   `clip-path`、`mix-blend-mode != normal` 建立独立嵌套 Backdrop Root 离屏表面；
-//! - 同 Backdrop Root 内互不依赖的 `backdrop-filter` 卡片合批进同一波次，每波次单次货架打包与
-//!   `EdgeMode::Clamp` 滤波，兼顾轴对齐 1:1 零糊边与旋转/斜切预旋转局部空间精确滤波。
+//! - 含 `mix-blend-mode` 的非 Backdrop Root 隔离层叠上下文若内部包含穿透 `backdrop-filter`，
+//!   则分配独立持久化隔离表面：其内 `mix-blend-mode` 仅与本隔离层累积像素混合（跨波次不丢失），
+//!   而其内 `backdrop-filter` 采样「外层背景 + 本隔离层累积像素」的瞬时合成快照，结束时再一次性
+//!   `SrcOver` 合成回外层表面。
 
 use std::collections::{HashMap, HashSet};
 
 use vello_gpu::color::{AlphaColor, Srgb};
 use vello_gpu::kurbo::{Affine, Rect as KurboRect};
-use vello_gpu::peniko::ImageQuality;
 use vello_gpu::{
     ClearSettings, RenderOptions, RenderTarget, TargetInit, TextureBindings, TextureId,
 };
 use wgpu::{CommandEncoder, CommandEncoderDescriptor, Device, Queue, TextureFormat, TextureView};
-use zenui_style::cascade::{BlendModeVal, FilterOp};
 
 use crate::gpu::RenderError;
 use crate::layout::geometry::Rect;
 use crate::paint::{EncodeStats, PaintFrame, ResolvedFilterSlot};
 use crate::scene::{ClipId, EffectId};
 
+use super::backdrop_plan::{
+    ScopeStep, chunk_has_unisolated_root_blend, collect_scope_steps, plan_backdrop_task,
+};
 use super::filter_graph::{
-    ATLAS_SLOT_GUTTER, FILTER_ATLAS_TEXTURE_ID_BASE, FilterTask, PackedTask, PoolSizes,
-    ScheduledPass, SpanTreeBounds, TexRole, build_span_tree_and_bounds, execute_filter_graph_into,
-    expand_single_op, intersect_rect, item_unclipped_world_bounds, map_rect_affine,
-    plan_filter_task, pool_sizes_for, schedule_slot_passes_with_edge, shelf_pack_pages,
-    task_needs_scratch_c, view_of_role,
+    FILTER_ATLAS_TEXTURE_ID_BASE, FilterTask, PackedTask, PoolSizes, ScheduledPass, SpanTreeBounds,
+    TexRole, build_span_tree_and_bounds, execute_filter_graph_into, plan_filter_task,
+    pool_sizes_for, schedule_slot_passes_with_edge, shelf_pack_pages, task_needs_scratch_c,
+    view_of_role,
 };
 use super::filter_pipeline::{AtlasSlot, EdgeMode, FilterPipelines, UniformStaging};
 use super::mask_pipeline::{MaskCompositeOp, S09PassKind};
@@ -293,7 +295,7 @@ pub(super) fn execute_mask_page(
 }
 
 /// 当帧内存在至少一个活跃 `backdrop-filter` 时，运行统一 WGSL Render-Graph v2（递归 Backdrop Root
-/// + 依赖波次合批 + 离屏滤镜/蒙版 + 最终 1:1 拷屏到调用方 `target`）。
+/// + 隔离透传表面 + 依赖波次合批 + 离屏滤镜/蒙版 + 最终 1:1 拷屏到调用方 `target`）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_frame_with_backdrops(
     device: &Device,
@@ -345,8 +347,8 @@ pub(super) fn render_frame_with_backdrops(
         tile_budget,
     };
 
-    let root_consumers = collect_direct_backdrop_consumers(frame, &tree.child_spans, 0);
-    if root_consumers.is_empty() {
+    let root_steps = collect_scope_steps(frame, &tree.child_spans, 0);
+    if root_steps.is_empty() {
         // 所有 `backdrop-filter` 均位于嵌套 Backdrop Root 内：先解析全部根下离屏槽位，再直绘调用方 `target`（零额外全屏表面）。
         let root_span = frame.display_list.effect_spans[0];
         ctx.resolve_offscreen_spans_in_range(0, root_span.item_start, root_span.item_end, 0)?;
@@ -399,13 +401,17 @@ pub(super) fn render_frame_with_backdrops(
         });
     }
 
-    let (ops_encoded, final_surf_idx) = ctx.render_backdrop_root(
+    let (ops_encoded, final_surf_idx) = ctx.render_backdrop_scope(
         0,
         0,
         u32::from(viewport_phys.0),
         u32::from(viewport_phys.1),
         Affine::IDENTITY,
         crate::paint::color(frame.palette.background),
+        None,
+        None,
+        None,
+        None,
     )?;
 
     let out_pages = ctx.output_page_idx;
@@ -456,9 +462,10 @@ struct BackdropGraphCtx<'a> {
 }
 
 impl BackdropGraphCtx<'_> {
-    /// 渲染一个 Backdrop Root 效果组（`root_span_idx == 0` 为视口根，`!= 0` 为嵌套 Backdrop Root），
-    /// 返回 `(ops_encoded, final_backdrop_surface_idx)`。
-    fn render_backdrop_root(
+    /// 渲染单个 Backdrop 作用域（视口根 `0`、嵌套 Backdrop Root，或含 `mix-blend-mode` 的
+    /// 隔离透传层叠上下文），返回 `(ops_encoded, final_backdrop_surface_idx)`。
+    #[allow(clippy::too_many_arguments)]
+    fn render_backdrop_scope(
         &mut self,
         root_span_idx: u32,
         depth: usize,
@@ -466,16 +473,19 @@ impl BackdropGraphCtx<'_> {
         surface_h: u32,
         root_base_transform: Affine,
         clear_color: AlphaColor<Srgb>,
+        outer_backdrop_surf: Option<usize>,
+        offscreen_root_clip_ignore: Option<ClipId>,
+        baked_effect_id: Option<EffectId>,
+        offscreen_slot_clip: Option<KurboRect>,
     ) -> Result<(u64, usize), RenderError> {
         let dl = &self.frame.display_list;
-        let pt = &self.frame.property_trees;
         let root_span = dl.effect_spans[root_span_idx as usize];
-        let consumers =
-            collect_direct_backdrop_consumers(self.frame, &self.tree.child_spans, root_span_idx);
-        let waves = partition_backdrop_waves(self.frame, &consumers);
+        let steps = collect_scope_steps(self.frame, &self.tree.child_spans, root_span_idx);
 
-        let surf_a = depth * 2;
-        let surf_b = depth * 2 + 1;
+        // 每层递归预留 3 张池化表面：`surf_a`、`surf_b`（根级混合乒乓）与 `snap_surf`（透传快照合成）。
+        let surf_a = depth * 3;
+        let surf_b = depth * 3 + 1;
+        let snap_surf = depth * 3 + 2;
         {
             let pipes = self.pipelines.as_mut().expect("pipelines");
             pipes
@@ -485,152 +495,372 @@ impl BackdropGraphCtx<'_> {
         self.max_surfaces_used = self.max_surfaces_used.max(surf_a + 1);
         let mut cur_surf = surf_a;
         let mut total_ops = 0_u64;
+        let mut cursor = root_span.item_start;
+        let mut is_first = true;
 
-        let slot_clip = (root_span_idx != 0)
-            .then(|| KurboRect::new(0.0, 0.0, f64::from(surface_w), f64::from(surface_h)));
+        for step in &steps {
+            match step {
+                ScopeStep::Wave(wave) => {
+                    total_ops += self.flush_scope_chunk(
+                        root_span_idx,
+                        depth,
+                        cursor,
+                        wave.start_item,
+                        is_first,
+                        surface_w,
+                        surface_h,
+                        root_base_transform,
+                        clear_color,
+                        offscreen_root_clip_ignore,
+                        baked_effect_id,
+                        offscreen_slot_clip,
+                        surf_a,
+                        surf_b,
+                        &mut cur_surf,
+                    )?;
+                    is_first = false;
+                    cursor = wave.start_item;
 
-        let chunk_count = waves.len() + 1;
-        for c in 0..chunk_count {
-            let chunk_start = if c == 0 {
-                root_span.item_start
-            } else {
-                waves[c - 1].start_item
-            };
-            let chunk_end = if c < waves.len() {
-                waves[c].start_item
-            } else {
-                root_span.item_end
-            };
+                    let snapshot_surf = self.build_backdrop_snapshot(
+                        cur_surf,
+                        outer_backdrop_surf,
+                        snap_surf,
+                        surface_w,
+                        surface_h,
+                    );
+                    self.execute_backdrop_wave(
+                        &wave.span_indices,
+                        snapshot_surf,
+                        surface_w,
+                        surface_h,
+                        root_base_transform,
+                    )?;
+                }
+                ScopeStep::Passthrough(p_span_idx) => {
+                    let p_span = dl.effect_spans[*p_span_idx as usize];
+                    total_ops += self.flush_scope_chunk(
+                        root_span_idx,
+                        depth,
+                        cursor,
+                        p_span.item_start,
+                        is_first,
+                        surface_w,
+                        surface_h,
+                        root_base_transform,
+                        clear_color,
+                        offscreen_root_clip_ignore,
+                        baked_effect_id,
+                        offscreen_slot_clip,
+                        surf_a,
+                        surf_b,
+                        &mut cur_surf,
+                    )?;
+                    is_first = false;
 
-            // 1. 先解析落在本 chunk 内的全部离屏子槽位（嵌套 Backdrop Root 优先，其次常规 `filter`/`mask`）。
-            self.resolve_offscreen_spans_in_range(root_span_idx, chunk_start, chunk_end, depth)?;
+                    let snapshot_surf = self.build_backdrop_snapshot(
+                        cur_surf,
+                        outer_backdrop_surf,
+                        snap_surf,
+                        surface_w,
+                        surface_h,
+                    );
+                    let (p_ops, p_surf) = self.render_backdrop_scope(
+                        *p_span_idx,
+                        depth + 1,
+                        surface_w,
+                        surface_h,
+                        root_base_transform,
+                        AlphaColor::TRANSPARENT,
+                        Some(snapshot_surf),
+                        offscreen_root_clip_ignore,
+                        baked_effect_id,
+                        offscreen_slot_clip,
+                    )?;
+                    total_ops += p_ops;
 
-            // 2. 将本 chunk 编码到当前（或乒乓）Backdrop 表面并立即提交。
-            let is_first = c == 0;
-            let needs_blend_pingpong = !is_first
-                && chunk_has_unisolated_root_blend(
-                    self.frame,
-                    &self.tree.child_spans,
-                    root_span_idx,
-                    chunk_start,
-                    chunk_end,
-                );
-            let target_surf = if needs_blend_pingpong {
-                let other = if cur_surf == surf_a { surf_b } else { surf_a };
-                let pipes = self.pipelines.as_mut().expect("pipelines");
-                pipes
-                    .s09
-                    .ensure_backdrop_surface(self.device, other, surface_w, surface_h);
-                self.max_surfaces_used = self.max_surfaces_used.max(other + 1);
-                other
-            } else {
-                cur_surf
-            };
-
-            let (tex_w, tex_h) = {
-                let pipes = self.pipelines.as_ref().expect("pipelines");
-                let t = &pipes.s09.backdrop_surfaces[target_surf];
-                (t.width, t.height)
-            };
-
-            let seed_tex_id = TextureId(BACKDROP_SEED_TEXTURE_ID_BASE | (depth as u64));
-            let seed_info = if needs_blend_pingpong {
-                let pipes = self.pipelines.as_ref().expect("pipelines");
-                self.bindings.insert(
-                    seed_tex_id,
-                    pipes.s09.backdrop_surfaces[cur_surf].view.clone(),
-                );
-                Some((seed_tex_id, surface_w, surface_h))
-            } else {
-                None
-            };
-            let fill_root_bg = (is_first
-                && root_span_idx == 0
-                && pt.effects.get(EffectId::ROOT).subtree_has_blend)
-                .then_some(self.frame.palette.background);
-
-            let mut vello_scene = vello_gpu::Scene::new(tex_w as u16, tex_h as u16);
-            let encoded = crate::paint::encode_span_range(
-                root_span_idx,
-                chunk_start,
-                chunk_end,
-                self.frame,
-                &self.tree.child_spans,
-                self.scale,
-                self.frame.palette,
-                self.max_filter_dims,
-                root_base_transform,
-                slot_clip,
-                seed_info,
-                fill_root_bg,
-                &self.resolved_filters,
-                &self.resolved_backdrops,
-                self.tile_budget,
-                &mut vello_scene,
-                self.resources,
-            )?;
-            self.glyph_fallbacks += encoded.glyph_fallbacks;
-            total_ops += encoded.ops_encoded;
-
-            let mut sub_encoder = self
-                .device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("zenui backdrop chunk encoder"),
-                });
-            {
-                let mut options = RenderOptions::default();
-                options.target_init = if is_first {
-                    TargetInit::Clear(ClearSettings::Viewport { color: clear_color })
-                } else if needs_blend_pingpong {
-                    TargetInit::Clear(ClearSettings::Viewport {
-                        color: AlphaColor::TRANSPARENT,
-                    })
-                } else {
-                    TargetInit::SrcOver
-                };
-                let dst_view = &self
-                    .pipelines
-                    .as_ref()
-                    .expect("pipelines")
-                    .s09
-                    .backdrop_surfaces[target_surf]
-                    .view;
-                self.vello
-                    .render(
-                        &vello_scene,
-                        self.resources,
-                        &mut sub_encoder,
-                        RenderTarget {
-                            view: dst_view,
-                            depth_view: None,
-                        },
-                        self.bindings,
-                        options,
-                    )
-                    .map_err(|error| RenderError::Render {
-                        message: error.to_string(),
-                    })?;
-            }
-            self.queue.submit(Some(sub_encoder.finish()));
-
-            if needs_blend_pingpong {
-                self.bindings.remove(seed_tex_id);
-                cur_surf = target_surf;
-            }
-
-            // 3. 若紧随其后存在波次 `W_c`，从当前表面 `cur_surf` 批量提取并滤波全部波次成员。
-            if c < waves.len() {
-                self.execute_backdrop_wave(
-                    &waves[c].span_indices,
-                    cur_surf,
-                    surface_w,
-                    surface_h,
-                    root_base_transform,
-                )?;
+                    // 将已独立隔离合成完成的 `p_surf` 一次性预乘 `SrcOver` 回贴到当前作用域表面。
+                    self.composite_surface_src_over(p_surf, cur_surf, surface_w, surface_h);
+                    cursor = p_span.item_end;
+                }
             }
         }
 
+        total_ops += self.flush_scope_chunk(
+            root_span_idx,
+            depth,
+            cursor,
+            root_span.item_end,
+            is_first,
+            surface_w,
+            surface_h,
+            root_base_transform,
+            clear_color,
+            offscreen_root_clip_ignore,
+            baked_effect_id,
+            offscreen_slot_clip,
+            surf_a,
+            surf_b,
+            &mut cur_surf,
+        )?;
+
         Ok((total_ops, cur_surf))
+    }
+
+    /// 将当前作用域区间 `[chunk_start, chunk_end)` 解析离屏子槽位并提交至 `cur_surf`（或混合乒乓表面）。
+    #[allow(clippy::too_many_arguments)]
+    fn flush_scope_chunk(
+        &mut self,
+        root_span_idx: u32,
+        depth: usize,
+        chunk_start: u32,
+        chunk_end: u32,
+        is_first: bool,
+        surface_w: u32,
+        surface_h: u32,
+        root_base_transform: Affine,
+        clear_color: AlphaColor<Srgb>,
+        offscreen_root_clip_ignore: Option<ClipId>,
+        baked_effect_id: Option<EffectId>,
+        offscreen_slot_clip: Option<KurboRect>,
+        surf_a: usize,
+        surf_b: usize,
+        cur_surf: &mut usize,
+    ) -> Result<u64, RenderError> {
+        if !is_first && chunk_start >= chunk_end {
+            return Ok(0);
+        }
+
+        // 1. 先解析落在本 chunk 内的全部离屏子槽位（嵌套 Backdrop Root 优先，其次常规 `filter`/`mask`）。
+        self.resolve_offscreen_spans_in_range(root_span_idx, chunk_start, chunk_end, depth)?;
+
+        // 2. 将本 chunk 编码到当前（或乒乓）表面并立即提交。
+        let needs_blend_pingpong = !is_first
+            && chunk_has_unisolated_root_blend(
+                self.frame,
+                &self.tree.child_spans,
+                root_span_idx,
+                chunk_start,
+                chunk_end,
+            );
+        let target_surf = if needs_blend_pingpong {
+            let other = if *cur_surf == surf_a { surf_b } else { surf_a };
+            let pipes = self.pipelines.as_mut().expect("pipelines");
+            pipes
+                .s09
+                .ensure_backdrop_surface(self.device, other, surface_w, surface_h);
+            self.max_surfaces_used = self.max_surfaces_used.max(other + 1);
+            other
+        } else {
+            *cur_surf
+        };
+
+        let (tex_w, tex_h) = {
+            let pipes = self.pipelines.as_ref().expect("pipelines");
+            let t = &pipes.s09.backdrop_surfaces[target_surf];
+            (t.width, t.height)
+        };
+
+        let seed_tex_id = TextureId(BACKDROP_SEED_TEXTURE_ID_BASE | (depth as u64));
+        let seed_info = if needs_blend_pingpong {
+            let pipes = self.pipelines.as_ref().expect("pipelines");
+            self.bindings.insert(
+                seed_tex_id,
+                pipes.s09.backdrop_surfaces[*cur_surf].view.clone(),
+            );
+            Some((seed_tex_id, surface_w, surface_h))
+        } else {
+            None
+        };
+        let fill_root_bg = (is_first
+            && root_span_idx == 0
+            && self
+                .frame
+                .property_trees
+                .effects
+                .get(EffectId::ROOT)
+                .subtree_has_blend)
+            .then_some(self.frame.palette.background);
+
+        let mut vello_scene = vello_gpu::Scene::new(tex_w as u16, tex_h as u16);
+        let encoded = crate::paint::encode_span_range(
+            root_span_idx,
+            chunk_start,
+            chunk_end,
+            self.frame,
+            &self.tree.child_spans,
+            self.scale,
+            self.frame.palette,
+            self.max_filter_dims,
+            root_base_transform,
+            offscreen_slot_clip,
+            offscreen_root_clip_ignore,
+            baked_effect_id,
+            seed_info,
+            fill_root_bg,
+            &self.resolved_filters,
+            &self.resolved_backdrops,
+            self.tile_budget,
+            &mut vello_scene,
+            self.resources,
+        )?;
+        self.glyph_fallbacks += encoded.glyph_fallbacks;
+
+        let mut sub_encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("zenui backdrop chunk encoder"),
+            });
+        {
+            let mut options = RenderOptions::default();
+            options.target_init = if is_first {
+                TargetInit::Clear(ClearSettings::Viewport { color: clear_color })
+            } else if needs_blend_pingpong {
+                TargetInit::Clear(ClearSettings::Viewport {
+                    color: AlphaColor::TRANSPARENT,
+                })
+            } else {
+                TargetInit::SrcOver
+            };
+            let dst_view = &self
+                .pipelines
+                .as_ref()
+                .expect("pipelines")
+                .s09
+                .backdrop_surfaces[target_surf]
+                .view;
+            self.vello
+                .render(
+                    &vello_scene,
+                    self.resources,
+                    &mut sub_encoder,
+                    RenderTarget {
+                        view: dst_view,
+                        depth_view: None,
+                    },
+                    self.bindings,
+                    options,
+                )
+                .map_err(|error| RenderError::Render {
+                    message: error.to_string(),
+                })?;
+        }
+        self.queue.submit(Some(sub_encoder.finish()));
+
+        if needs_blend_pingpong {
+            self.bindings.remove(seed_tex_id);
+            *cur_surf = target_surf;
+        }
+        Ok(encoded.ops_encoded)
+    }
+
+    /// 为当前作用域的波次或子透传构造精确背景快照：
+    /// 顶层/嵌套 Backdrop Root 直接返回 `cur_surf`；隔离透传层则将 `cur_surf` 预乘 `SrcOver`
+    /// 合成在 `outer_backdrop_surf` 之上并写入 `snap_surf`。
+    fn build_backdrop_snapshot(
+        &mut self,
+        cur_surf: usize,
+        outer_backdrop_surf: Option<usize>,
+        snap_surf: usize,
+        surface_w: u32,
+        surface_h: u32,
+    ) -> usize {
+        let Some(outer_surf) = outer_backdrop_surf else {
+            return cur_surf;
+        };
+        let min_align = self.device.limits().min_uniform_buffer_offset_alignment;
+        let mut staging = UniformStaging::new(min_align);
+        let pipes = self.pipelines.as_mut().expect("pipelines");
+        pipes
+            .s09
+            .ensure_backdrop_surface(self.device, snap_surf, surface_w, surface_h);
+        self.max_surfaces_used = self.max_surfaces_used.max(snap_surf + 1);
+
+        let dst_size = {
+            let t = &pipes.s09.backdrop_surfaces[snap_surf];
+            (t.width, t.height)
+        };
+        let full = AtlasSlot {
+            x0: 0,
+            y0: 0,
+            width: surface_w,
+            height: surface_h,
+        };
+        let copy_off =
+            staging.push_affine_sample(full, dst_size, full, Affine::IDENTITY, EdgeMode::Clamp);
+        let over_off =
+            staging.push_affine_sample(full, dst_size, full, Affine::IDENTITY, EdgeMode::Clamp);
+        pipes.upload_uniforms(self.device, self.queue, staging.as_bytes());
+
+        let mut sub_encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("zenui backdrop passthrough snapshot encoder"),
+            });
+        let outer_bg =
+            pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[outer_surf].view);
+        let cur_bg = pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[cur_surf].view);
+        let dst_view = &pipes.s09.backdrop_surfaces[snap_surf].view;
+        pipes.s09.encode_pass(
+            &mut sub_encoder,
+            S09PassKind::AffineSample,
+            dst_view,
+            true,
+            &outer_bg,
+            copy_off,
+        );
+        pipes.s09.encode_pass(
+            &mut sub_encoder,
+            S09PassKind::AffineSampleSrcOver,
+            dst_view,
+            false,
+            &cur_bg,
+            over_off,
+        );
+        self.queue.submit(Some(sub_encoder.finish()));
+        snap_surf
+    }
+
+    /// 将 `src_surf` 的 `[0..surface_w, 0..surface_h)` 区域以预乘 `SrcOver` 合成到 `dst_surf`。
+    fn composite_surface_src_over(
+        &mut self,
+        src_surf: usize,
+        dst_surf: usize,
+        surface_w: u32,
+        surface_h: u32,
+    ) {
+        let min_align = self.device.limits().min_uniform_buffer_offset_alignment;
+        let mut staging = UniformStaging::new(min_align);
+        let pipes = self.pipelines.as_mut().expect("pipelines");
+        let dst_size = {
+            let t = &pipes.s09.backdrop_surfaces[dst_surf];
+            (t.width, t.height)
+        };
+        let full = AtlasSlot {
+            x0: 0,
+            y0: 0,
+            width: surface_w,
+            height: surface_h,
+        };
+        let over_off =
+            staging.push_affine_sample(full, dst_size, full, Affine::IDENTITY, EdgeMode::Clamp);
+        pipes.upload_uniforms(self.device, self.queue, staging.as_bytes());
+
+        let mut sub_encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("zenui backdrop passthrough composite encoder"),
+            });
+        let src_bg = pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[src_surf].view);
+        let dst_view = &pipes.s09.backdrop_surfaces[dst_surf].view;
+        pipes.s09.encode_pass(
+            &mut sub_encoder,
+            S09PassKind::AffineSampleSrcOver,
+            dst_view,
+            false,
+            &src_bg,
+            over_off,
+        );
+        self.queue.submit(Some(sub_encoder.finish()));
     }
 
     /// 解析严格落在 `[range_start, range_end)` 内的所有 `needs_offscreen_slot()` 后代 span。
@@ -647,7 +877,7 @@ impl BackdropGraphCtx<'_> {
         let dl = &self.frame.display_list;
         let pt = &self.frame.property_trees;
 
-        // 收集区间内所有尚未解析的离屏后代 span（不越过嵌套 Backdrop Root 内部，由递归自行处理）。
+        // 收集区间内所有尚未解析的离屏后代 span（不越过嵌套 Backdrop Root 或隔离透传层内部）。
         let mut nested_brs: Vec<(u32, u32)> = Vec::new();
         let mut regular_offscreen: HashSet<u32> = HashSet::new();
         let mut stack: Vec<u32> = Vec::new();
@@ -670,7 +900,10 @@ impl BackdropGraphCtx<'_> {
                 if span.item_start >= range_start && span.item_end <= range_end {
                     nested_brs.push((self.tree.subtree_depth[si as usize], si));
                 }
-                // 不展开其子 span，交由 `render_nested_backdrop_root_to_slot` 递归处理。
+                continue;
+            }
+            if eff.is_isolated_backdrop_passthrough() {
+                // 隔离透传层由 `render_backdrop_scope` 独立递归，其内部离屏槽位在递归时按段解析。
                 continue;
             }
             if eff.needs_offscreen_slot()
@@ -744,13 +977,25 @@ impl BackdropGraphCtx<'_> {
             return Ok(());
         };
 
-        let (_, surf_idx) = self.render_backdrop_root(
+        let br_span = self.frame.display_list.effect_spans[span_idx as usize];
+        let br_eff = self.frame.property_trees.effects.get(br_span.effect_id);
+        let br_slot_clip = Some(KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(task.slot_w),
+            f64::from(task.slot_h),
+        ));
+        let (_, surf_idx) = self.render_backdrop_scope(
             span_idx,
             depth,
             task.slot_w,
             task.slot_h,
             task.slot_base_transform,
             AlphaColor::TRANSPARENT,
+            None,
+            Some(br_eff.clip_id),
+            Some(br_span.effect_id),
+            br_slot_clip,
         )?;
 
         let page_idx = self.output_page_idx;
@@ -1145,353 +1390,4 @@ impl BackdropGraphCtx<'_> {
         }
         Ok(())
     }
-}
-
-struct BackdropWave {
-    start_item: u32,
-    span_indices: Vec<u32>,
-}
-
-/// 收集直属 `root_span_idx`（未被中间 `is_backdrop_root` 隔断）的全部活跃 `backdrop-filter` 后代 span（按绘制顺序）。
-fn collect_direct_backdrop_consumers(
-    frame: &PaintFrame,
-    child_spans: &[Vec<u32>],
-    root_span_idx: u32,
-) -> Vec<u32> {
-    let dl = &frame.display_list;
-    let pt = &frame.property_trees;
-    let mut out = Vec::new();
-    fn visit(
-        span_idx: u32,
-        dl: &crate::scene::DisplayList,
-        pt: &crate::scene::PropertyTrees,
-        child_spans: &[Vec<u32>],
-        out: &mut Vec<u32>,
-    ) {
-        for &c in &child_spans[span_idx as usize] {
-            let span = dl.effect_spans[c as usize];
-            let eff = pt.effects.get(span.effect_id);
-            if eff.is_invisible() || span.item_start >= span.item_end {
-                continue;
-            }
-            if eff.has_active_backdrop_filter() {
-                out.push(c);
-            }
-            if !eff.is_backdrop_root {
-                visit(c, dl, pt, child_spans, out);
-            }
-        }
-    }
-    visit(root_span_idx, dl, pt, child_spans, &mut out);
-    out.sort_by_key(|&si| dl.effect_spans[si as usize].item_start);
-    out
-}
-
-/// 将有序 `backdrop-filter` 消费者按严格空间依赖划分为最少波次：
-/// 仅当 `B_j` 的反向输入采样域与 `[wave.start_item .. B_j.item_start)` 内全部已绘几何严格不相交时合批。
-fn partition_backdrop_waves(frame: &PaintFrame, consumers: &[u32]) -> Vec<BackdropWave> {
-    let dl = &frame.display_list;
-    let pt = &frame.property_trees;
-    let mut waves: Vec<BackdropWave> = Vec::new();
-    let mut dirty_rects: Vec<Rect> = Vec::new();
-    let mut dirty_cursor: u32 = 0;
-
-    let backdrop_input_world = |span_idx: u32| -> Rect {
-        let span = dl.effect_spans[span_idx as usize];
-        let eff = pt.effects.get(span.effect_id);
-        let Some(bf) = eff.backdrop_filter.as_deref() else {
-            return span.world_bounds;
-        };
-        let w = pt
-            .transforms
-            .world_with_offset(eff.transform_id, eff.local_offset);
-        let br = w.map_rect(bf.border_rect);
-        let [wl, wt, wr, wb] = bf.world_input_outset;
-        let pad = w.world_aa_margin() + 2.0;
-        Rect::new(
-            br.x - wl - pad,
-            br.y - wt - pad,
-            br.width + wl + wr + 2.0 * pad,
-            br.height + wt + wb + 2.0 * pad,
-        )
-    };
-
-    for &si in consumers {
-        let span = dl.effect_spans[si as usize];
-        let in_rect = backdrop_input_world(si);
-        let can_merge = if let Some(last_wave) = waves.last() {
-            // 将自上一波次快照点以来、位于 `span.item_start` 之前的全部已绘几何并入 `dirty_rects`。
-            while dirty_cursor < span.item_start {
-                let item = &dl.items[dirty_cursor as usize];
-                if !pt.effects.is_effectively_invisible(item.effect_id) {
-                    let mut b = item_unclipped_world_bounds(pt, item);
-                    if let Some(item_si) = dl.span_of_effect(item.effect_id) {
-                        let sb = dl.effect_spans[item_si as usize].world_bounds;
-                        if sb.width > 0.0 && sb.height > 0.0 {
-                            b = super::filter_graph::union_rect_pub(b, sb);
-                        }
-                    }
-                    if b.width > 0.0 && b.height > 0.0 {
-                        if dirty_rects.len() >= 64 {
-                            let merged = dirty_rects
-                                .drain(..)
-                                .fold(b, super::filter_graph::union_rect_pub);
-                            dirty_rects.push(merged);
-                        } else {
-                            dirty_rects.push(b);
-                        }
-                    }
-                }
-                dirty_cursor += 1;
-            }
-            let _ = last_wave;
-            dirty_rects.iter().all(|&dr| {
-                intersect_rect(dr, in_rect).width <= 0.0
-                    || intersect_rect(dr, in_rect).height <= 0.0
-            })
-        } else {
-            false
-        };
-
-        if can_merge {
-            waves.last_mut().expect("non-empty").span_indices.push(si);
-        } else {
-            dirty_rects.clear();
-            dirty_cursor = span.item_start;
-            waves.push(BackdropWave {
-                start_item: span.item_start,
-                span_indices: vec![si],
-            });
-        }
-    }
-    waves
-}
-
-/// 检查 `[range_start, range_end)` 内是否存在直接对 `root_span_idx` 表面生效的未隔离 `mix-blend-mode`。
-fn chunk_has_unisolated_root_blend(
-    frame: &PaintFrame,
-    child_spans: &[Vec<u32>],
-    root_span_idx: u32,
-    range_start: u32,
-    range_end: u32,
-) -> bool {
-    let dl = &frame.display_list;
-    let pt = &frame.property_trees;
-    if !pt
-        .effects
-        .get(dl.effect_spans[root_span_idx as usize].effect_id)
-        .subtree_has_blend
-    {
-        return false;
-    }
-    fn scan(
-        span_idx: u32,
-        range_start: u32,
-        range_end: u32,
-        dl: &crate::scene::DisplayList,
-        pt: &crate::scene::PropertyTrees,
-        child_spans: &[Vec<u32>],
-    ) -> bool {
-        for &c in &child_spans[span_idx as usize] {
-            let child = dl.effect_spans[c as usize];
-            if child.item_end <= range_start || child.item_start >= range_end {
-                continue;
-            }
-            let eff = pt.effects.get(child.effect_id);
-            if eff.is_invisible() {
-                continue;
-            }
-            if eff.mix_blend_mode != BlendModeVal::Normal {
-                return true;
-            }
-            if !eff.isolation && scan(c, range_start, range_end, dl, pt, child_spans) {
-                return true;
-            }
-        }
-        false
-    }
-    scan(root_span_idx, range_start, range_end, dl, pt, child_spans)
-}
-
-/// 规划单个 `backdrop-filter` 消费者的滤波空间、反向输入域与图集 slot 尺寸。
-#[allow(clippy::too_many_arguments)]
-fn plan_backdrop_task(
-    span_idx: u32,
-    frame: &PaintFrame,
-    scale: f32,
-    viewport_phys: (u16, u16),
-    surface_w: u32,
-    surface_h: u32,
-    root_base_transform: Affine,
-    max_dim: u32,
-) -> Option<FilterTask> {
-    let dl = &frame.display_list;
-    let pt = &frame.property_trees;
-    let span = dl.effect_spans[span_idx as usize];
-    let eff = pt.effects.get(span.effect_id);
-    let bf = eff.backdrop_filter.as_deref()?;
-    let ops: Vec<FilterOp> = bf
-        .ops
-        .iter()
-        .copied()
-        .filter(|op| !op.is_identity())
-        .collect();
-    if ops.is_empty() || bf.border_rect.width <= 0.0 || bf.border_rect.height <= 0.0 {
-        return None;
-    }
-
-    let world = pt
-        .transforms
-        .world_with_offset(eff.transform_id, eff.local_offset);
-    let [a, b, c, d, _, _] = world.components();
-    let axis_aligned = b.abs() < 1e-5 && c.abs() < 1e-5 && a.abs() > 1e-5 && d.abs() > 1e-5;
-
-    let vp_logical = Rect::new(
-        0.0,
-        0.0,
-        f32::from(viewport_phys.0) / scale.max(1e-6),
-        f32::from(viewport_phys.1) / scale.max(1e-6),
-    );
-    let mut visible_world = pt.clips.intersect_range(
-        &pt.transforms,
-        vp_logical,
-        eff.clip_id,
-        ClipId::ROOT,
-        None,
-        false,
-    );
-    if let Some(cp) = &eff.clip_path {
-        if cp.is_empty {
-            return None;
-        }
-        visible_world = intersect_rect(visible_world, world.map_rect(cp.bounds));
-    }
-    if visible_world.width <= 0.0 || visible_world.height <= 0.0 {
-        return None;
-    }
-
-    let (phys_to_filter, filter_to_phys, base_sx, base_sy, off_sign_x, off_sign_y, is_1to1) =
-        if axis_aligned {
-            (
-                Affine::IDENTITY,
-                Affine::IDENTITY,
-                a.abs() * scale,
-                d.abs() * scale,
-                a.signum(),
-                d.signum(),
-                true,
-            )
-        } else {
-            let sx = a.hypot(b) * scale;
-            let sy = c.hypot(d) * scale;
-            if !sx.is_finite() || !sy.is_finite() || sx <= 1e-4 || sy <= 1e-4 {
-                return None;
-            }
-            let world_phys = Affine::scale(f64::from(scale)) * world.to_kurbo();
-            let inv_world_phys = world_phys.inverse();
-            if !inv_world_phys.is_finite() {
-                return None;
-            }
-            let s_mat = Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
-            let inv_s = Affine::scale_non_uniform(1.0 / f64::from(sx), 1.0 / f64::from(sy));
-            (
-                s_mat * inv_world_phys,
-                world_phys * inv_s,
-                sx,
-                sy,
-                1.0,
-                1.0,
-                false,
-            )
-        };
-
-    // 将元素自身边框盒精确映射到滤波空间（旋转元素保持紧凑局部矩形而非世界 AABB）。
-    let local_to_filter = phys_to_filter * Affine::scale(f64::from(scale)) * world.to_kurbo();
-    let border_f = map_rect_affine(local_to_filter, bf.border_rect);
-    let vis_f = map_rect_affine(
-        phys_to_filter * Affine::scale(f64::from(scale)),
-        visible_world,
-    );
-    let needed_out = border_f.intersect(vis_f);
-    if needed_out.width() <= 0.0 || needed_out.height() <= 0.0 {
-        return None;
-    }
-
-    // 反向展开全部滤镜算子以覆盖所需周边采样源，并夹紧到当前 Backdrop 表面边界（防止超大 blur 分配爆炸）。
-    let mut need = needed_out;
-    for &op in ops.iter().rev() {
-        need = expand_single_op(need, op, base_sx, base_sy, off_sign_x, off_sign_y, -1.0);
-    }
-    let root_bounds_f = {
-        let inv_root = root_base_transform.inverse();
-        if inv_root.is_finite() {
-            map_rect_affine(
-                phys_to_filter * inv_root,
-                Rect::new(0.0, 0.0, surface_w as f32, surface_h as f32),
-            )
-        } else {
-            vis_f
-        }
-    };
-    let clamped_need = need.intersect(root_bounds_f.inflate(2.0, 2.0));
-    let combined = if clamped_need.width() > 0.0 && clamped_need.height() > 0.0 {
-        needed_out.union(clamped_need)
-    } else {
-        needed_out
-    };
-
-    let x0 = (combined.x0.floor() - 1.0).max(-1e6);
-    let y0 = (combined.y0.floor() - 1.0).max(-1e6);
-    let x1 = (combined.x1.ceil() + 1.0).min(1e6);
-    let y1 = (combined.y1.ceil() + 1.0).min(1e6);
-    let raw_w = (x1 - x0).max(1.0);
-    let raw_h = (y1 - y0).max(1.0);
-    if !raw_w.is_finite() || !raw_h.is_finite() {
-        return None;
-    }
-
-    let max_slot_dim = max_dim.saturating_sub(ATLAS_SLOT_GUTTER).max(1);
-    let limit_f = f64::from(max_slot_dim);
-    let fit_scale = if raw_w > limit_f || raw_h > limit_f {
-        (limit_f / raw_w).min(limit_f / raw_h).clamp(1e-4, 1.0)
-    } else {
-        1.0
-    };
-    let slot_w = ((raw_w * fit_scale).ceil() as u32).clamp(1, max_slot_dim);
-    let slot_h = ((raw_h * fit_scale).ceil() as u32).clamp(1, max_slot_dim);
-
-    let fit_mat = if fit_scale < 1.0 {
-        Affine::scale(fit_scale)
-    } else {
-        Affine::IDENTITY
-    };
-    let inv_fit_mat = if fit_scale < 1.0 {
-        Affine::scale(1.0 / fit_scale)
-    } else {
-        Affine::IDENTITY
-    };
-    let slot_base_transform = fit_mat * Affine::translate((-x0, -y0)) * phys_to_filter;
-    let composite_transform = filter_to_phys * Affine::translate((x0, y0)) * inv_fit_mat;
-    let quality = if is_1to1 && fit_scale == 1.0 {
-        ImageQuality::Low
-    } else {
-        ImageQuality::Medium
-    };
-
-    Some(FilterTask {
-        span_idx,
-        depth: 0,
-        slot_base_transform,
-        composite_transform,
-        slot_w,
-        slot_h,
-        scale_x: base_sx * (fit_scale as f32),
-        scale_y: base_sy * (fit_scale as f32),
-        offset_sign_x: off_sign_x,
-        offset_sign_y: off_sign_y,
-        quality,
-        ops,
-        has_mask: false,
-        is_nested_backdrop_root: false,
-    })
 }

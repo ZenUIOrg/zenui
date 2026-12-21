@@ -336,6 +336,8 @@ pub(super) fn execute_filter_graph(
     if ran {
         if let Some(pipes) = pipelines.as_mut() {
             pipes.note_used_level_outputs(output_page_idx);
+            // 非 backdrop 帧上主动归零背景池峰值计数，使关闭玻璃浮层后即使仍有 filter/mask 动画也能在 60 帧后回收背景表面。
+            pipes.s09.note_used_backdrop_resources(0, 0);
         }
     } else if let Some(pipes) = pipelines.as_mut() {
         pipes.note_idle_frame();
@@ -647,6 +649,80 @@ pub(super) fn item_unclipped_world_bounds(pt: &PropertyTrees, item: &DisplayItem
     }
 }
 
+/// 自顶向下沿离线效果链计算 `span_idx` 所需的逻辑世界可见域：
+/// 依次与祖先 `clip_id`、`clip_path` 求交，并按每级滤镜的 `world_filter_outset` 反向扩张，
+/// 保证离屏阴影或模糊把视口外/裁剪外像素拉入可见区时不被提前截断。
+///
+/// - `plan_filter_task` 传入 `expand_self_filter_outset = false`（其自身滤镜算子在滤波空间单独反向展开）；
+/// - `plan_backdrop_task` 传入 `expand_self_filter_outset = true`，确保同元素 `backdrop-filter + filter`
+///   与 `clip-path` 组合时为下游 `filter` 保留完整背景像素输入域。
+pub(super) fn compute_filter_chain_visible_world(
+    span_idx: u32,
+    frame: &PaintFrame,
+    viewport_logical: Rect,
+    expand_self_filter_outset: bool,
+) -> Option<Rect> {
+    let dl = &frame.display_list;
+    let pt = &frame.property_trees;
+    let span = dl.effect_spans[span_idx as usize];
+
+    let mut filter_chain = Vec::new();
+    let mut cur_eid = Some(span.effect_id);
+    while let Some(eid) = cur_eid {
+        if eid == EffectId::ROOT {
+            break;
+        }
+        let node = pt.effects.get(eid);
+        if eid == span.effect_id || node.needs_offscreen_slot() {
+            filter_chain.push(eid);
+        }
+        cur_eid = node.parent;
+    }
+
+    let mut visible_world = viewport_logical;
+    let mut prev_clip = ClipId::ROOT;
+    let mut prev_eid: Option<EffectId> = None;
+    for &eid in filter_chain.iter().rev() {
+        let node = pt.effects.get(eid);
+        visible_world = pt.clips.intersect_range(
+            &pt.transforms,
+            visible_world,
+            node.clip_id,
+            prev_clip,
+            prev_eid,
+            false,
+        );
+        if let Some(cp) = &node.clip_path {
+            if cp.is_empty {
+                return None;
+            }
+            let nw = pt
+                .transforms
+                .world_with_offset(node.transform_id, node.local_offset);
+            let cp_world = nw.map_rect(cp.bounds);
+            visible_world = intersect_rect(visible_world, cp_world);
+        }
+        if visible_world.width <= 0.0 || visible_world.height <= 0.0 {
+            return None;
+        }
+        if eid != span.effect_id || expand_self_filter_outset {
+            let [wl, wt, wr, wb] = node.world_filter_outset;
+            if wl > 0.0 || wt > 0.0 || wr > 0.0 || wb > 0.0 {
+                // 正向输出 `[x - wl .. x + wr]` 覆盖目标 `[vx0 .. vx1]` 等价于输入须落入 `[vx0 - wr .. vx1 + wl]`。
+                visible_world = Rect::new(
+                    visible_world.x - wr,
+                    visible_world.y - wb,
+                    visible_world.width + wr + wl,
+                    visible_world.height + wb + wt,
+                );
+            }
+        }
+        prev_clip = node.clip_id;
+        prev_eid = Some(eid);
+    }
+    Some(visible_world)
+}
+
 /// 规划单个活跃离屏效果组的滤波坐标系、可见输出裁剪框与逐级反向输入依赖框。
 pub(super) fn plan_filter_task(
     span_idx: u32,
@@ -681,59 +757,8 @@ pub(super) fn plan_filter_task(
     let [a, b, c, d, _, _] = world.components();
     let axis_aligned = b.abs() < 1e-5 && c.abs() < 1e-5 && a.abs() > 1e-5 && d.abs() > 1e-5;
 
-    let mut filter_chain = Vec::new();
-    let mut cur_eid = Some(span.effect_id);
-    while let Some(eid) = cur_eid {
-        if eid == EffectId::ROOT {
-            break;
-        }
-        let node = pt.effects.get(eid);
-        if eid == span.effect_id || node.needs_offscreen_slot() {
-            filter_chain.push(eid);
-        }
-        cur_eid = node.parent;
-    }
-    let mut visible_world = viewport_logical;
-    let mut prev_clip = ClipId::ROOT;
-    let mut prev_eid: Option<EffectId> = None;
-    for &eid in filter_chain.iter().rev() {
-        let node = pt.effects.get(eid);
-        visible_world = pt.clips.intersect_range(
-            &pt.transforms,
-            visible_world,
-            node.clip_id,
-            prev_clip,
-            prev_eid,
-            false,
-        );
-        if let Some(cp) = &node.clip_path {
-            if cp.is_empty {
-                return None;
-            }
-            let nw = pt
-                .transforms
-                .world_with_offset(node.transform_id, node.local_offset);
-            let cp_world = nw.map_rect(cp.bounds);
-            visible_world = intersect_rect(visible_world, cp_world);
-        }
-        if visible_world.width <= 0.0 || visible_world.height <= 0.0 {
-            return None;
-        }
-        if eid != span.effect_id {
-            let [wl, wt, wr, wb] = node.world_filter_outset;
-            if wl > 0.0 || wt > 0.0 || wr > 0.0 || wb > 0.0 {
-                // 正向输出 `[x - wl .. x + wr]` 覆盖目标 `[vx0 .. vx1]` 等价于输入须落入 `[vx0 - wr .. vx1 + wl]`。
-                visible_world = Rect::new(
-                    visible_world.x - wr,
-                    visible_world.y - wb,
-                    visible_world.width + wr + wl,
-                    visible_world.height + wb + wt,
-                );
-            }
-        }
-        prev_clip = node.clip_id;
-        prev_eid = Some(eid);
-    }
+    let visible_world =
+        compute_filter_chain_visible_world(span_idx, frame, viewport_logical, false)?;
 
     // 构造“世界物理坐标 -> 滤波空间坐标”的线性变换 `phys_to_filter` 与逆变换 `filter_to_phys`。
     let (phys_to_filter, filter_to_phys, base_sx, base_sy, off_sign_x, off_sign_y, is_1to1) =

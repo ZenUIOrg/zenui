@@ -21,7 +21,7 @@ use zenui_style::cascade::BlendModeVal;
 
 use crate::gpu::{RenderError, RenderPalette};
 use crate::layout::geometry::Rect;
-use crate::scene::{Damage, DisplayPayload, EffectId, effective_paint_bounds};
+use crate::scene::{ClipId, Damage, DisplayPayload, EffectId, effective_paint_bounds};
 
 use super::blend::ResolvedFilterSlot;
 use super::clip_stack::ActiveClipStack;
@@ -545,12 +545,14 @@ pub(crate) fn encode_partial(
     })
 }
 
-/// 按严格区间 `[range_start, range_end)` 编码 Backdrop Root `root_span_idx` 内的单个波次片段。
+/// 按严格区间 `[range_start, range_end)` 编码 Backdrop 作用域 `root_span_idx` 内的单个波次片段。
 ///
-/// 由 W3C Filter Effects 2 不变量保证：任一跨越波次切点的中间 `EffectSpan` 必为非 Backdrop Root
-/// （无 `opacity < 1`、`clip-path`、`filter`、`mask` 或 `mix-blend-mode`），因此按条目切片与
-/// 完整单遍编码语义严格等价；`root_span_idx != 0` 时与 `encode_filtered_span_offscreen` 共享同一套
-/// 离屏槽位隔离裁剪与祖先裁剪忽略规则。
+/// 不变量：任一需要离屏图层（`needs_gpu_layer()`）的后代 span 要么是嵌套 Backdrop Root
+/// （作为单一离屏槽位整体合成），要么是隔离透传层叠上下文（由 `backdrop_graph` 递归至
+/// 独立持久化隔离表面执行），绝不会在 `encode_span_body_range` 中被波次切点截断成两次
+/// 独立的 `push_layer`；仅无 GPU 图层的普通透传容器才会跨波次区间切分。
+/// `offscreen_root_clip_ignore` 与 `baked_effect_id` 由调用方显式指定（嵌套 Backdrop Root
+/// 忽略自身祖先裁剪并记为已烘焙，而隔离透传层继承外层 Backdrop Root 的裁剪边界）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_span_range(
     root_span_idx: u32,
@@ -563,6 +565,8 @@ pub(crate) fn encode_span_range(
     max_filter_dims: (u32, u32),
     base_transform: Affine,
     offscreen_slot_clip: Option<KurboRect>,
+    offscreen_root_clip_ignore: Option<ClipId>,
+    baked_effect_id: Option<EffectId>,
     seed_backdrop_tex: Option<(vello_gpu::TextureId, u32, u32)>,
     fill_root_bg: Option<[u8; 4]>,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
@@ -611,16 +615,15 @@ pub(crate) fn encode_span_range(
         return Ok(super::EncodeStats::default());
     }
 
-    let root_span = dl.effect_spans[root_span_idx as usize];
-    let root_eff = frame.property_trees.effects.get(root_span.effect_id);
     let mut clip_stack = ActiveClipStack::new();
-    let is_offscreen_root = root_span_idx != 0;
     if let Some(slot_clip) = offscreen_slot_clip {
         clip_stack.push_pinned_rect(target, slot_clip);
     }
-    if is_offscreen_root {
-        clip_stack.ignore_clip_ancestors(&frame.property_trees.clips, root_eff.clip_id);
-        clip_stack.push_baked_effect(root_span.effect_id);
+    if let Some(ignore_clip_id) = offscreen_root_clip_ignore {
+        clip_stack.ignore_clip_ancestors(&frame.property_trees.clips, ignore_clip_id);
+    }
+    if let Some(baked_eid) = baked_effect_id {
+        clip_stack.push_baked_effect(baked_eid);
     }
 
     let mut glyph_fallbacks = 0_u64;
@@ -649,8 +652,8 @@ pub(crate) fn encode_span_range(
     )?;
 
     clip_stack.clear(target);
-    if is_offscreen_root {
-        clip_stack.pop_baked_effect(root_span.effect_id);
+    if let Some(baked_eid) = baked_effect_id {
+        clip_stack.pop_baked_effect(baked_eid);
     }
     if offscreen_slot_clip.is_some() {
         clip_stack.pop_pinned(target);
@@ -739,14 +742,14 @@ fn encode_span_body_range(
                     tile_budget,
                 )?;
             } else {
-                // 非 Backdrop Root 中间层叠上下文跨越波次边界：按交集区间递归发射。
+                // 非 Backdrop Root 且无需 GPU 图层的透传容器跨越波次边界：按交集区间直接递归发射。
+                // 需要 GPU 图层的隔离透传容器已由 `backdrop_graph` 递归至持久化隔离表面，绝不在此切分。
                 let child_eff = frame.property_trees.effects.get(child.effect_id);
                 if !child_eff.is_invisible() {
-                    let pushed = child_eff.needs_gpu_layer();
-                    if pushed {
-                        clip_stack.clear(target);
-                        target.push_layer(None, None, None, None, None);
-                    }
+                    debug_assert!(
+                        !child_eff.needs_gpu_layer(),
+                        "needs_gpu_layer span must not straddle a wave boundary in encode_span_body_range"
+                    );
                     encode_span_body_range(
                         child_idx,
                         range_start,
@@ -769,10 +772,6 @@ fn encode_span_body_range(
                         ops_encoded,
                         tile_budget,
                     )?;
-                    if pushed {
-                        clip_stack.clear(target);
-                        target.pop_layer();
-                    }
                 }
             }
         }

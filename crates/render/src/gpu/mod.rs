@@ -6,6 +6,7 @@
 //! 第二份调色板。
 
 mod backdrop_graph;
+mod backdrop_plan;
 pub(crate) mod filter_graph;
 mod filter_pipeline;
 mod filter_schedule;

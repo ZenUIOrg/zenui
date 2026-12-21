@@ -463,6 +463,7 @@ pub(crate) fn apply_mask_layer_prop(
     style: &mut ComputedStyle,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
+    allow_url: bool,
     current_color_template: &mut Option<CurrentColorTemplate>,
 ) -> Option<String> {
     use StandardProperty as P;
@@ -474,6 +475,9 @@ pub(crate) fn apply_mask_layer_prop(
                 Some((layers, tpl)) => (Some(layers), Some(tpl)),
                 None => (None, None),
             };
+            if !allow_url && img_text.is_some() && typed.is_none() {
+                return None;
+            }
             *current_color_template = tmpl_layers.map(|layers| {
                 CurrentColorTemplate::Compound(CompiledCompoundTemplate::new(
                     CompiledCompoundKind::MaskImage {

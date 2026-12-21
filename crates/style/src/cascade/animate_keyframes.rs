@@ -276,6 +276,15 @@ impl CompiledKeyframeTimeline {
                                         else {
                                             continue;
                                         };
+                                        if env
+                                            .capability
+                                            .check_substituted_property_value(
+                                                target, &reparsed, &sub,
+                                            )
+                                            .is_err()
+                                        {
+                                            continue;
+                                        }
                                         reparsed
                                     } else {
                                         value

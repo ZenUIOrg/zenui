@@ -676,3 +676,133 @@ fn s09_gpu_persistent_partial_encode_parity_for_mask_and_backdrop() {
         "updated green behind invert(100%) glass must turn magenta, got {glass:?}"
     );
 }
+
+#[test]
+fn s09_gpu_isolated_passthrough_blend_filter_outset_and_ancestor_shadow_waves() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+
+    // 1. 非 Backdrop Root 隔离层（`isolation: isolate` 与 `transform: translateX(0px)`）同时包含
+    //    `backdrop-filter`（需透传外层白底 + 前段红底）与更晚绘出的 `mix-blend-mode: multiply`（须只与
+    //    隔离层前段红底混合而不与外层白底混合）。
+    #[component]
+    fn IsolatedPassthroughScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 260px; height: 120px; background: #ffffff">
+                <view style="position: absolute; left: 0px; top: 0px; width: 110px; height: 100px; isolation: isolate; background: #ff0000">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 40px; height: 120px; background: transparent; backdrop-filter: invert(100%)" />
+                    <view style="position: absolute; left: 50px; top: 0px; width: 40px; height: 120px; background: #00ffff; mix-blend-mode: multiply" />
+                </view>
+                <view style="position: absolute; left: 130px; top: 0px; width: 110px; height: 100px; transform: translateX(0px); background: #ff0000">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 40px; height: 60px; background: transparent; backdrop-filter: invert(100%)" />
+                    <view style="position: absolute; left: 50px; top: 0px; width: 40px; height: 60px; background: #00ffff; mix-blend-mode: multiply" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut rt1 = Runtime::new();
+    rt1.mount(|| view! { <IsolatedPassthroughScene /> })
+        .expect("mount");
+    let px1 = render_snapshot(
+        &ctx,
+        &rt1.presentation().expect("snap"),
+        solid_canvas_theme([255, 255, 255, 255]),
+        260,
+        120,
+    );
+    // 1a. `isolation: isolate`：玻璃内红底上方 -> 青；玻璃延伸至外层白底 -> 黑（证明外层背景透传）。
+    let iso_glass_in = px1.rgba(20, 50);
+    assert!(
+        iso_glass_in[0] <= 5 && iso_glass_in[1] >= 250 && iso_glass_in[2] >= 250,
+        "backdrop-filter over inner red must be cyan, got {iso_glass_in:?}"
+    );
+    let iso_glass_out = px1.rgba(20, 110);
+    assert!(
+        iso_glass_out[0] <= 5 && iso_glass_out[1] <= 5 && iso_glass_out[2] <= 5,
+        "backdrop-filter extending over outer white must invert to black, got {iso_glass_out:?}"
+    );
+    // 1b. `isolation: isolate` 后绘 `multiply(#00ffff)`：红底上方乘为黑 (0,0,0)；延伸出红底到白底上方保持青 (0,255,255)（证明隔离有效）。
+    let iso_blend_in = px1.rgba(70, 50);
+    assert!(
+        iso_blend_in[0] <= 5 && iso_blend_in[1] <= 5 && iso_blend_in[2] <= 5,
+        "multiply inside isolation after backdrop wave must blend with prior red to black, got {iso_blend_in:?}"
+    );
+    let iso_blend_out = px1.rgba(70, 110);
+    assert!(
+        iso_blend_out[0] <= 5 && iso_blend_out[1] >= 250 && iso_blend_out[2] >= 250,
+        "multiply outside red box inside isolation must stay isolated from outer white, got {iso_blend_out:?}"
+    );
+    // 1c. `transform: translateX(0px)` 同样保持跨波次隔离混合（红 × 青 = 黑）。
+    let tr_blend_in = px1.rgba(200, 30);
+    assert!(
+        tr_blend_in[0] <= 5 && tr_blend_in[1] <= 5 && tr_blend_in[2] <= 5,
+        "multiply inside transform stacking context after backdrop wave must be black, got {tr_blend_in:?}"
+    );
+
+    // 2. `backdrop-filter + filter` 可见域反向扩张（视口外 `drop-shadow` 投射入屏 + `blur` 遇 `clip-path` 零黑边）。
+    #[component]
+    fn BackdropFilterOutsetScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 220px; height: 200px; background: #ff0000">
+                <view style="position: absolute; left: -40px; top: 10px; width: 40px; height: 60px; background: transparent; backdrop-filter: invert(100%); filter: drop-shadow(70px 0px 0px #00ff00)" />
+                <view style="position: absolute; left: 20px; top: 80px; width: 100px; height: 100px; background: transparent; backdrop-filter: invert(100%); filter: blur(8px); clip-path: inset(0px 0px 0px 50px)" />
+            </view>
+        }
+    }
+
+    let mut rt2 = Runtime::new();
+    rt2.mount(|| view! { <BackdropFilterOutsetScene /> })
+        .expect("mount");
+    let px2 = render_snapshot(
+        &ctx,
+        &rt2.presentation().expect("snap"),
+        solid_canvas_theme([255, 0, 0, 255]),
+        220,
+        200,
+    );
+    // 2a. 视口外元素的 `+70px` 绿阴影须完整落在 `(45, 40)`。
+    let shadow_px = px2.rgba(45, 40);
+    assert!(
+        shadow_px[0] <= 5 && shadow_px[1] >= 250 && shadow_px[2] <= 5,
+        "offscreen backdrop-filter + drop-shadow must project green shadow into viewport, got {shadow_px:?}"
+    );
+    // 2b. `clip-path` 左边界 `x=70` 内侧 `x=72` 经 `blur(8px)` 须保持饱满青色（距上下/左右盒边均 ≥ 6σ，零截断暗边）。
+    let clip_blur_edge = px2.rgba(72, 130);
+    assert!(
+        clip_blur_edge[0] <= 5 && clip_blur_edge[1] >= 250 && clip_blur_edge[2] >= 250,
+        "backdrop-filter + blur + clip-path must not bleed dark edge inside clip boundary, got {clip_blur_edge:?}"
+    );
+
+    // 3. 中间不可见 `filter: drop-shadow` 容器将阴影投射至下游玻璃卡后方：波次规划须追踪祖先 `world_filter_outset` 并拆分波次。
+    #[component]
+    fn AncestorFilterWaveScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 240px; height: 100px; background: #000000">
+                <view style="position: absolute; left: 0px; top: 10px; width: 40px; height: 60px; background: transparent; backdrop-filter: invert(100%)" />
+                <view style="position: absolute; left: 50px; top: 10px; width: 30px; height: 60px; visibility: hidden; filter: drop-shadow(100px 0px 0px #00ff00)">
+                    <view style="position: relative; z-index: 1; width: 30px; height: 60px; visibility: visible; background: #ff0000" />
+                </view>
+                <view style="position: absolute; left: 145px; top: 10px; width: 40px; height: 60px; background: transparent; backdrop-filter: invert(100%)" />
+            </view>
+        }
+    }
+
+    let mut rt3 = Runtime::new();
+    rt3.mount(|| view! { <AncestorFilterWaveScene /> })
+        .expect("mount");
+    let px3 = render_snapshot(
+        &ctx,
+        &rt3.presentation().expect("snap"),
+        solid_canvas_theme([0, 0, 0, 255]),
+        240,
+        100,
+    );
+    // Card 2 `(165, 40)` 须反相祖先绿阴影为品红 `(255, 0, 255)`，而非误合并进 Wave 0 反相黑底为白。
+    let card2_px = px3.rgba(165, 40);
+    assert!(
+        card2_px[0] >= 250 && card2_px[1] <= 5 && card2_px[2] >= 250,
+        "card 2 behind hidden filtered ancestor drop-shadow must invert green to magenta, got {card2_px:?}"
+    );
+}

@@ -1229,12 +1229,15 @@ pub(crate) fn apply_typography_and_effects(
         | P::MaskRepeat
         | P::MaskSize
         | P::MaskPosition => {
+            let allow_url =
+                env.capability.profile() != super::capability::CapabilityProfile::Current;
             let Some(txt) = super::computed_mask::apply_mask_layer_prop(
                 prop,
                 value,
                 style,
                 calc_ctx,
                 color_ctx,
+                allow_url,
                 current_color_template,
             ) else {
                 return Ok(None);

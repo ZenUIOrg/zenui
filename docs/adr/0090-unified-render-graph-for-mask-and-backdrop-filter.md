@@ -21,7 +21,7 @@ supersedes: [0087]
 
 部分取代 [ADR-0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) 中关于「将 `mask-*` / `backdrop-filter` 保持 `Deferred("S09")`」及「将 `isolation: isolate`、`transform` 与 `<overlay>` 根标记为 `is_backdrop_root`」的条款（保留其零 Fork `vello_gpu 0.4.0`、统一 WGSL Render-Graph 与 10 个标准滤镜函数条款），确立 S09 统一 WGSL Render-Graph v2 架构：
 
-- **保持原版 `vello_gpu 0.4.0` 零 Fork，扩展自研 WGSL Render-Graph 至 v2（`crates/render/src/gpu/{mask_pipeline,backdrop_graph,filter_schedule}.rs`、`crates/render/src/paint/mask.rs`）**：
+- **保持原版 `vello_gpu 0.4.0` 零 Fork，扩展自研 WGSL Render-Graph 至 v2（`crates/render/src/gpu/{mask_pipeline,backdrop_graph,backdrop_plan,filter_schedule}.rs`、`crates/render/src/paint/mask.rs`）**：
   - 全链路维持 `#![forbid(unsafe_code)]`，复用 `filter.wgsl` 的 `SlotHeader` / `load_texel` / `sample_bilinear`、`FilterPipelines` 共享动态 Uniform 缓冲与 60 帧闲置显存回收策略。
   - 新增 3 条最小化 WGSL 片元管线：`MaskComposite`（逐像素提取 `alpha` 或预乘亮度 `dot(p.rgb, luma)` 并执行 `Set`/`Add`/`Subtract`/`Intersect`/`Exclude`）、`ApplyMask`（以累积蒙版覆盖率调制离屏内容）与 `AffineSample`（用于旋转/轴对齐 `EdgeMode::Clamp` 背景抽取及最终 1:1 拷屏，最终拷屏使用独占静态 96 B Uniform 缓冲，绝不与帧内动态暂存冲突）。
 - **多图层 CSS `mask-*` 精确合成与单源渐变复用**：

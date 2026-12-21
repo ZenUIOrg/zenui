@@ -228,6 +228,39 @@ pub(crate) fn check_tw_mask_slot(
             check_tw_slot_as_property(property, "mask-position", val, matrix)?;
             Ok(true)
         }
+        "--tw-mask-linear-stops" => {
+            check_mask_probe(
+                property,
+                val,
+                |e| format!("linear-gradient({e})"),
+                "invalid stop list in Tailwind linear mask stops slot",
+                "use valid CSS linear-gradient stops",
+                matrix,
+            )?;
+            Ok(true)
+        }
+        "--tw-mask-radial-stops" => {
+            check_mask_probe(
+                property,
+                val,
+                |e| format!("radial-gradient({e})"),
+                "invalid stop list in Tailwind radial mask stops slot",
+                "use valid CSS radial-gradient stops",
+                matrix,
+            )?;
+            Ok(true)
+        }
+        "--tw-mask-conic-stops" => {
+            check_mask_probe(
+                property,
+                val,
+                |e| format!("conic-gradient({e})"),
+                "invalid stop list in Tailwind conic mask stops slot",
+                "use valid CSS conic-gradient stops",
+                matrix,
+            )?;
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }

@@ -851,6 +851,17 @@ impl EffectNode {
             && !self.is_invisible()
     }
 
+    /// 该节点是否为非 Backdrop Root、需独立隔离 GPU 图层（含 `mix-blend-mode` 后代）且
+    /// 子树包含穿透 `backdrop-filter` 的层叠上下文（如 `isolation: isolate`、`transform`、
+    /// `z-index`、`<overlay>`）。
+    pub(crate) fn is_isolated_backdrop_passthrough(&self) -> bool {
+        self.parent.is_some()
+            && !self.is_backdrop_root
+            && self.needs_gpu_layer()
+            && self.subtree_has_backdrop_filter
+            && !self.is_invisible()
+    }
+
     /// 该节点是否须由统一 WGSL Render-Graph 分配离屏槽位并作为产物纹理合成回父场景。
     pub(crate) fn needs_offscreen_slot(&self) -> bool {
         self.has_active_filter() || self.has_active_mask() || self.is_nested_backdrop_root()

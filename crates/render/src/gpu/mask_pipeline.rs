@@ -242,6 +242,8 @@ pub(super) enum S09PassKind {
     MaskComposite,
     ApplyMask,
     AffineSample,
+    /// 使用预乘 `SrcOver` 混合状态的仿射采样管线（用于在隔离透传表面与外层 Backdrop 表面间合成）。
+    AffineSampleSrcOver,
 }
 
 /// 挂在 [`super::filter_pipeline::FilterPipelines`] 内的 S09 蒙版与背景滤镜管线/纹理池。
@@ -253,6 +255,7 @@ pub(super) struct S09Pipelines {
     mask_comp_pipeline: RenderPipeline,
     apply_mask_pipeline: RenderPipeline,
     affine_pipeline: RenderPipeline,
+    affine_src_over_pipeline: RenderPipeline,
     uniform_bg_mask_comp: BindGroup,
     uniform_bg_apply_mask: BindGroup,
     uniform_bg_affine: BindGroup,
@@ -302,65 +305,78 @@ impl S09Pipelines {
         let uniform_bgl_affine =
             make_uniform_bgl("zenui affine sample ubo bgl", AFFINE_SAMPLE_UNIFORM_SIZE);
 
-        let make_pipeline =
-            |label: &str, entry_wgsl: &str, u_bgl: &BindGroupLayout, t_bgl: &BindGroupLayout| {
-                let source = format!("{WGSL_COMMON}\n{entry_wgsl}");
-                let module = device.create_shader_module(ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: ShaderSource::Wgsl(source.into()),
-                });
-                let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                    label: Some(label),
-                    bind_group_layouts: &[Some(u_bgl), Some(t_bgl)],
-                    immediate_size: 0,
-                });
-                device.create_render_pipeline(&RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: VertexState {
-                        module: &module,
-                        entry_point: Some("vs_main"),
-                        buffers: &[],
-                        compilation_options: PipelineCompilationOptions::default(),
-                    },
-                    fragment: Some(FragmentState {
-                        module: &module,
-                        entry_point: Some("fs_main"),
-                        targets: &[Some(ColorTargetState {
-                            format,
-                            blend: None,
-                            write_mask: ColorWrites::ALL,
-                        })],
-                        compilation_options: PipelineCompilationOptions::default(),
-                    }),
-                    primitive: PrimitiveState {
-                        topology: PrimitiveTopology::TriangleStrip,
-                        ..Default::default()
-                    },
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
+        let make_pipeline = |label: &str,
+                             entry_wgsl: &str,
+                             u_bgl: &BindGroupLayout,
+                             t_bgl: &BindGroupLayout,
+                             blend: Option<wgpu::BlendState>| {
+            let source = format!("{WGSL_COMMON}\n{entry_wgsl}");
+            let module = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some(label),
+                source: ShaderSource::Wgsl(source.into()),
+            });
+            let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(u_bgl), Some(t_bgl)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: PipelineCompilationOptions::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                    compilation_options: PipelineCompilationOptions::default(),
+                }),
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let mask_comp_pipeline = make_pipeline(
             "zenui mask composite pipeline",
             WGSL_MASK_COMPOSITE_ENTRY,
             &uniform_bgl_mask_comp,
             tex2_bgl,
+            None,
         );
         let apply_mask_pipeline = make_pipeline(
             "zenui apply mask pipeline",
             WGSL_APPLY_MASK_ENTRY,
             &uniform_bgl_apply_mask,
             tex2_bgl,
+            None,
         );
         let affine_pipeline = make_pipeline(
             "zenui affine sample pipeline",
             WGSL_AFFINE_SAMPLE_ENTRY,
             &uniform_bgl_affine,
             tex1_bgl,
+            None,
+        );
+        let affine_src_over_pipeline = make_pipeline(
+            "zenui affine sample src-over pipeline",
+            WGSL_AFFINE_SAMPLE_ENTRY,
+            &uniform_bgl_affine,
+            tex1_bgl,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
 
         let (uniform_bg_mask_comp, uniform_bg_apply_mask, uniform_bg_affine) =
@@ -399,6 +415,7 @@ impl S09Pipelines {
             mask_comp_pipeline,
             apply_mask_pipeline,
             affine_pipeline,
+            affine_src_over_pipeline,
             uniform_bg_mask_comp,
             uniform_bg_apply_mask,
             uniform_bg_affine,
@@ -619,6 +636,9 @@ impl S09Pipelines {
             S09PassKind::MaskComposite => (&self.mask_comp_pipeline, &self.uniform_bg_mask_comp),
             S09PassKind::ApplyMask => (&self.apply_mask_pipeline, &self.uniform_bg_apply_mask),
             S09PassKind::AffineSample => (&self.affine_pipeline, &self.uniform_bg_affine),
+            S09PassKind::AffineSampleSrcOver => {
+                (&self.affine_src_over_pipeline, &self.uniform_bg_affine)
+            }
         };
         let load = if clear_target {
             LoadOp::Clear(Color::TRANSPARENT)
