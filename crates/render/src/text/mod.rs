@@ -15,6 +15,8 @@ mod shaped;
 mod transform;
 
 #[cfg(test)]
+mod s08_tests;
+#[cfg(test)]
 mod tests;
 
 pub use color::ColorGlyphFormat;
@@ -27,11 +29,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use parley::layout::{ContentWidths, PositionedLayoutItem};
+use parley::layout::ContentWidths;
 use parley::{
-    Alignment, AlignmentOptions, BaseDirection, DictionaryProvider, FontContext, FontData,
-    FontFamily, FontFamilyName, FontFeatures, FontVariations, GenericFamily, InlineBox,
-    InlineBoxKind, Layout, LayoutContext, OverflowWrap as ParleyOverflowWrap, StyleProperty,
+    Alignment, BaseDirection, DictionaryProvider, FontContext, FontData, FontFamily,
+    FontFamilyName, FontFeatures, FontVariations, GenericFamily, InlineBox, InlineBoxKind, Layout,
+    LayoutContext, OverflowWrap as ParleyOverflowWrap, StyleProperty,
     TextWrapMode as ParleyWrapMode, VerticalAlign, WhiteSpaceCollapse as ParleyWhiteSpaceCollapse,
     WordBreak as ParleyWordBreak,
 };
@@ -51,8 +53,10 @@ use zenui_style::{
 use crate::assets::{TextAssetError, TextAssets};
 use crate::layout::geometry::Point;
 
-use self::hyphen::insert_visible_hyphens;
-use self::line_break::{IndentSpec, apply_line_breaking, extract_opportunity_units};
+use self::hyphen::{
+    find_hyphen_breaks, insert_visible_hyphens, shift_offsets, shift_ranges, unshift_byte,
+};
+use self::line_break::{IndentSpec, apply_line_breaking, layout_end_extent, line_end_extent};
 use self::opentype::{
     SYNTHETIC_SMALL_CAPS_SCALE, SyntheticCapsMode, determine_synthetic_caps, resolve_font_features,
     resolve_font_variations,
@@ -690,7 +694,7 @@ impl TextShaper {
                     .filter_map(|r| {
                         let s = r.start.max(seg_cursor);
                         let e = r.end.min(tab_byte);
-                        (s < e).then_some((s - seg_cursor)..(e - seg_cursor))
+                        (s < e).then(|| (s - seg_cursor)..(e - seg_cursor))
                     })
                     .collect();
                 let seg_layout =
@@ -850,52 +854,114 @@ impl TextShaper {
         )
     }
 
-    /// 在给定宽度下对已预处理文本执行断行（含连字符行尾 `'-'` 注入与 `balance`/`pretty` DP）。
+    /// 对 `prepared.display[..prefix_end]`（可选附加截断 `suffix`）执行统一断行、连字符校验与提交。
     ///
-    /// 同时返回与最终 `display` 字节偏移严格对齐的 `(small_cap_ranges, tab_offsets, inserted_hyphen_bytes)`，
-    /// 供 [`Self::clamp_shape`] 与 [`ShapedText::word_ranges`] 复用，并保证每处合成插入的 `'-'`
-    /// 均严格位于非末行行尾（绝不残留词中假连字符）。
-    #[allow(clippy::type_complexity)]
-    fn layout_prepared(
+    /// 单源服务未截断布局、截断二分候选与回退分支，保证每处合成插入的 `'-'` 均严格落于非末行行尾
+    /// 且其后存在可见非空白源字符（绝不残留词中、收尾串前或末行假连字符）。
+    #[allow(clippy::too_many_arguments)]
+    fn layout_prepared_prefix(
         &mut self,
         prepared: &PreparedText,
+        prefix_end: usize,
+        suffix: &str,
         width: f32,
         style: TextStyle,
-    ) -> (
-        Layout<()>,
-        String,
-        SourceMap,
-        Vec<Range<usize>>,
-        Vec<usize>,
-        Vec<usize>,
-    ) {
+        wrap_style: TextWrapStyleVal,
+        allow_hyphens: bool,
+    ) -> LaidOutText {
         let indent = IndentSpec {
             amount_px: style.resolved_indent_px(width),
             flags: style.text_indent_flags,
         };
         let wrap_enabled = style.text_wrap == TextWrapMode::Wrap;
         let align = alignment(style.align);
+        let word_spacing_px = self.resolve_word_spacing_px(style);
+        let primary_font = self.primary_font_for_caps(style);
 
-        let mut layout = self.build_prepared(prepared, style);
+        let prefix = &prepared.display[..prefix_end];
+        let base_caps: Vec<Range<usize>> = prepared
+            .small_cap_ranges
+            .iter()
+            .filter_map(|r| {
+                let s = r.start.min(prefix_end);
+                let e = r.end.min(prefix_end);
+                (s < e).then_some(s..e)
+            })
+            .collect();
+        let base_tabs: Vec<usize> = prepared
+            .tab_offsets
+            .iter()
+            .copied()
+            .filter(|&b| b < prefix_end)
+            .collect();
+        let base_display = if suffix.is_empty() {
+            prefix.to_owned()
+        } else {
+            let mut s = String::with_capacity(prefix_end + suffix.len());
+            s.push_str(prefix);
+            s.push_str(suffix);
+            s
+        };
 
-        // 若存在软连字符或自动断词候选且允许换行，基于 Parley 真实 UAX-14 机会单元规划候选断点，
-        // 并在 `apply_line_breaking` 后验证每个插入的 `'-'` 确实落于非末行行尾；未被消费的断点会被剪枝重试。
-        if wrap_enabled && !prepared.hyphen_points.is_empty() && width > 0.0 {
-            let mut active_breaks =
-                self.find_hyphen_breaks(&mut layout, prepared, width, indent, style);
+        let base_tab_boxes = self.compute_tab_boxes(
+            &base_display,
+            &base_tabs,
+            &base_caps,
+            style,
+            word_spacing_px,
+            primary_font.as_ref(),
+        );
+        let mut layout = self.build_raw(
+            &base_display,
+            style,
+            &base_caps,
+            &base_tab_boxes,
+            word_spacing_px,
+            primary_font.as_ref(),
+        );
+
+        let base_hyphen_points: Vec<usize> = if allow_hyphens && wrap_enabled {
+            prepared
+                .hyphen_points
+                .iter()
+                .copied()
+                .filter(|&b| {
+                    b < prefix_end
+                        && prefix[b..]
+                            .chars()
+                            .any(|c| !c.is_whitespace() && c != '\u{FFFC}')
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // 基于 Parley 真实 UAX-14 机会单元规划候选连字符断点，并在 `apply_line_breaking` 后
+        // 严格校验每处合成 `'-'` 均终止非末行且后接可见非空白源字符；未消费断点剪枝收敛。
+        if !base_hyphen_points.is_empty() && (width - indent.amount_px.min(0.0)) > 0.0 {
+            let hyphen_adv = self.probe_font(style).hyphen_advance;
+            let mut active_breaks = find_hyphen_breaks(
+                &mut layout,
+                &base_display,
+                &base_hyphen_points,
+                width,
+                indent,
+                hyphen_adv,
+            );
             while !active_breaks.is_empty() {
-                let (h_display, insertions) =
-                    insert_visible_hyphens(&prepared.display, &active_breaks);
+                let (mut h_display, insertions) = insert_visible_hyphens(prefix, &active_breaks);
                 if insertions.is_empty() {
                     break;
+                }
+                let shifted_visible_end = h_display.len();
+                if !suffix.is_empty() {
+                    h_display.push_str(suffix);
                 }
                 let h_map = prepared
                     .map
                     .with_inserted_display_bytes(&prepared.display, &insertions);
-                let h_caps = shift_ranges(&prepared.small_cap_ranges, &insertions);
-                let h_tabs = shift_offsets(&prepared.tab_offsets, &insertions);
-                let word_spacing_px = self.resolve_word_spacing_px(style);
-                let primary_font = self.primary_font_for_caps(style);
+                let h_caps = shift_ranges(&base_caps, &insertions);
+                let h_tabs = shift_offsets(&base_tabs, &insertions);
                 let tab_boxes = self.compute_tab_boxes(
                     &h_display,
                     &h_tabs,
@@ -918,7 +984,7 @@ impl TextShaper {
                     width,
                     align,
                     indent,
-                    style.text_wrap_style,
+                    wrap_style,
                     wrap_enabled,
                 );
                 let non_final_ends: Vec<usize> = h_layout
@@ -933,13 +999,24 @@ impl TextShaper {
                     let shifted_pos = orig_pos + delta;
                     let hyphen_end = shifted_pos + ins_len;
                     delta += ins_len;
-                    if non_final_ends.contains(&hyphen_end) {
+                    if non_final_ends.contains(&hyphen_end)
+                        && hyphen_end < shifted_visible_end
+                        && h_display[hyphen_end..shifted_visible_end]
+                            .chars()
+                            .any(|c| !c.is_whitespace() && c != '\u{FFFC}')
+                    {
                         shifted_hyphens.push(shifted_pos);
                         surviving.push(orig_pos);
                     }
                 }
                 if surviving.len() == insertions.len() {
-                    return (h_layout, h_display, h_map, h_caps, h_tabs, shifted_hyphens);
+                    return LaidOutText {
+                        layout: h_layout,
+                        display: h_display,
+                        map: h_map,
+                        visible_display_byte: shifted_visible_end,
+                        inserted_hyphens: shifted_hyphens,
+                    };
                 }
                 if surviving.len() >= active_breaks.len() {
                     break;
@@ -950,152 +1027,20 @@ impl TextShaper {
 
         apply_line_breaking(
             &mut layout,
-            &prepared.display,
+            &base_display,
             width,
             align,
             indent,
-            style.text_wrap_style,
+            wrap_style,
             wrap_enabled,
         );
-        (
+        LaidOutText {
             layout,
-            prepared.display.clone(),
-            prepared.map.clone(),
-            prepared.small_cap_ranges.clone(),
-            prepared.tab_offsets.clone(),
-            Vec::new(),
-        )
-    }
-
-    /// 基于 Parley 真实 UAX-14 机会单元与单行簇前进宽扫描候选连字符断点列表（零重整形）。
-    fn find_hyphen_breaks(
-        &mut self,
-        layout: &mut Layout<()>,
-        prepared: &PreparedText,
-        width: f32,
-        indent: IndentSpec,
-        style: TextStyle,
-    ) -> Vec<usize> {
-        let hyphen_adv = self.probe_font(style).hyphen_advance;
-        if hyphen_adv <= 0.0 || !hyphen_adv.is_finite() {
-            return Vec::new();
+            display: base_display,
+            map: prepared.map.clone(),
+            visible_display_byte: prefix_end,
+            inserted_hyphens: Vec::new(),
         }
-        let letter_spacing_extra = style.letter_spacing.resolve(style.size).max(0.0);
-
-        // 1. 零重整形读取每个簇与制表位 `InlineBox` 的精确前进宽。
-        layout.set_alignment(Alignment::Start, AlignmentOptions::default());
-        layout.set_text_indent(0.0, parley::IndentOptions::default());
-        layout.break_all_lines(None);
-
-        let display = &prepared.display;
-        let mut char_adv = vec![0.0_f32; display.len() + 1];
-        for line in layout.lines() {
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        for cluster in glyph_run.run().clusters() {
-                            let r = cluster.text_range();
-                            if r.start < display.len() && r.end <= display.len() {
-                                char_adv[r.start] += cluster.advance();
-                            }
-                        }
-                    }
-                    PositionedLayoutItem::InlineBox(ib) => {
-                        if let Some(&tab_byte) = prepared.tab_offsets.get(ib.id as usize)
-                            && tab_byte < display.len()
-                        {
-                            char_adv[tab_byte] += ib.width;
-                        }
-                    }
-                }
-            }
-        }
-        let span_width = |start: usize, end: usize| -> f32 {
-            if end <= start {
-                return 0.0;
-            }
-            char_adv[start..end].iter().copied().sum()
-        };
-
-        // 2. 复用 Parley 机会单元（遵循真实 UAX-14、`word-break`、CJK、原连字符与 `\u{FFFC}` 边界）。
-        let units = extract_opportunity_units(layout, display, indent);
-        if units.is_empty() {
-            return Vec::new();
-        }
-
-        let mut chosen = Vec::new();
-        let mut line_idx = 0usize;
-        let mut para_start = true;
-        let mut u_idx = 0usize;
-        let mut sub_start: Option<usize> = None;
-
-        while u_idx < units.len() {
-            let is_scope = line_idx == 0 || (indent.flags.each_line() && para_start);
-            let line_indent = indent.line_indent(is_scope);
-            let avail = (width - line_indent).max(0.0);
-            let mut cur_x = 0.0_f32;
-            let mut line_has_content = false;
-            para_start = false;
-
-            while u_idx < units.len() {
-                let unit = units[u_idx];
-                let seg_start = sub_start.unwrap_or(unit.start_byte);
-                let seg_end = unit.end_byte;
-                let (seg_full, seg_trimmed) = if sub_start.is_none() {
-                    (unit.full_advance, unit.trimmed_advance)
-                } else {
-                    let full = span_width(seg_start, seg_end);
-                    let hanging = (unit.full_advance - unit.trimmed_advance).max(0.0);
-                    (full, (full - hanging).max(0.0))
-                };
-
-                if cur_x + seg_trimmed <= avail + WIDTH_EPSILON {
-                    cur_x += seg_full;
-                    line_has_content = true;
-                    sub_start = None;
-                    u_idx += 1;
-                    if unit.hard_break_after {
-                        para_start = true;
-                        break;
-                    }
-                    continue;
-                }
-
-                // 当前单元放不下：仅在非空白有效词体 `seg_start..word_end` 内部寻找最右侧可放下断点。
-                let word_end = display[seg_start..seg_end]
-                    .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FFFC}')
-                    .len()
-                    + seg_start;
-                let best_split = prepared
-                    .hyphen_points
-                    .iter()
-                    .copied()
-                    .filter(|&p| p > seg_start && p < word_end)
-                    .filter(|&p| {
-                        let part_w = span_width(seg_start, p);
-                        cur_x + part_w + hyphen_adv + letter_spacing_extra <= avail + WIDTH_EPSILON
-                    })
-                    .max();
-                if let Some(split) = best_split {
-                    chosen.push(split);
-                    sub_start = Some(split);
-                    break;
-                }
-                if !line_has_content {
-                    // 单行放不下整个单元也无可用更短断点，接受整单元推进防死循环。
-                    sub_start = None;
-                    u_idx += 1;
-                    if unit.hard_break_after {
-                        para_start = true;
-                    }
-                    break;
-                }
-                // 留给下一行处理。
-                break;
-            }
-            line_idx += 1;
-        }
-        chosen
     }
 
     fn content_widths(&mut self, text: &str, style: TextStyle) -> ContentWidths {
@@ -1141,155 +1086,186 @@ impl TextShaper {
     }
 
     /// 断行完整文本；超出上限时只保留可见前缀，并按需要追加省略号或自定义 `text-overflow` 串。
+    ///
+    /// 截断二分与回退全部直接基于不可变的 `prepared`（连字符注入前）并复用 [`Self::layout_prepared_prefix`]，
+    /// 彻底消除连字符残留、1-to-N 切分、`balance`/`pretty` 欠填充及有符号 `text-indent` 溢出误判。
     fn clamp_shape(&mut self, text: &str, width: f32, style: TextStyle) -> ShapedText {
         let prepared = self.prepare(text, style);
+        let full_len = prepared.display.len();
         let Some(max_lines) = style.line_limit() else {
-            let (layout, display, map, _, _, inserted_hyphens) =
-                self.layout_prepared(&prepared, width, style);
-            return ShapedText::whole(layout, display, map, inserted_hyphens);
+            let out = self.layout_prepared_prefix(
+                &prepared,
+                full_len,
+                "",
+                width,
+                style,
+                style.text_wrap_style,
+                true,
+            );
+            return ShapedText::whole(out.layout, out.display, out.map, out.inserted_hyphens);
         };
-        let (layout, display, map, small_cap_ranges, tab_offsets, inserted_hyphens) =
-            self.layout_prepared(&prepared, width, style);
-        if layout.len() <= max_lines && layout.width() <= width + WIDTH_EPSILON {
-            return ShapedText::whole(layout, display, map, inserted_hyphens);
+
+        let initial = self.layout_prepared_prefix(
+            &prepared,
+            full_len,
+            "",
+            width,
+            style,
+            style.text_wrap_style,
+            true,
+        );
+        if layout_fits(&initial.layout, width, max_lines) {
+            return ShapedText::whole(
+                initial.layout,
+                initial.display,
+                initial.map,
+                initial.inserted_hyphens,
+            );
         }
 
-        let last = layout.get(max_lines - 1);
-        let line_start = last.map_or(0, |line| line.text_range().start);
-        let raw_line_end = last.map_or(display.len(), |line| line.text_range().end);
-        // 若截断行末尾存在合成断词 `'-'`，截断收尾替代了该次断行，剥离此 `'-'` 避免 `"inter-…"`。
-        let stripped_trailing_hyphen = raw_line_end > line_start
-            && inserted_hyphens.binary_search(&(raw_line_end - 1)).is_ok();
-        let line_end = if stripped_trailing_hyphen {
-            raw_line_end - 1
+        // 若 `balance`/`pretty` 触发了截断，基于贪心布局确定最大可填充截断行，避免前序行均衡欠填充。
+        let greedy = if matches!(
+            style.text_wrap_style,
+            TextWrapStyleVal::Auto | TextWrapStyleVal::Stable
+        ) {
+            initial
         } else {
-            raw_line_end
+            let g = self.layout_prepared_prefix(
+                &prepared,
+                full_len,
+                "",
+                width,
+                style,
+                TextWrapStyleVal::Auto,
+                true,
+            );
+            if layout_fits(&g.layout, width, max_lines) {
+                return ShapedText::whole(g.layout, g.display, g.map, g.inserted_hyphens);
+            }
+            g
         };
-        let suffix = style.truncation_suffix();
-        let word_spacing_px = self.resolve_word_spacing_px(style);
-        let primary_font = self.primary_font_for_caps(style);
-        let indent = IndentSpec {
-            amount_px: style.resolved_indent_px(width),
-            flags: style.text_indent_flags,
-        };
-        let align = alignment(style.align);
 
-        // 仅在源字符边界上截断，避免切开 1-to-N 展开（如 `"ß" -> "SS"`）破坏 `SourceMap` 可见性与选区不变量。
-        let mut boundaries: Vec<usize> = display[line_start..line_end]
-            .char_indices()
-            .map(|(offset, _)| line_start + offset)
-            .filter(|&b| map.is_source_boundary(&display, b))
-            .collect();
-        if (stripped_trailing_hyphen || map.is_source_boundary(&display, line_end))
-            && boundaries.last().copied() != Some(line_end)
+        let clamped_count = max_lines.min(greedy.layout.len());
+        let target_idx = (0..clamped_count)
+            .find(|&i| {
+                greedy
+                    .layout
+                    .get(i)
+                    .is_some_and(|line| line_end_extent(&line) > width + WIDTH_EPSILON)
+            })
+            .unwrap_or_else(|| {
+                max_lines
+                    .saturating_sub(1)
+                    .min(greedy.layout.len().saturating_sub(1))
+            });
+
+        let target_line = greedy.layout.get(target_idx);
+        let raw_start = target_line
+            .as_ref()
+            .map_or(0, |line| line.text_range().start);
+        let raw_end = target_line
+            .as_ref()
+            .map_or(greedy.display.len(), |line| line.text_range().end);
+        let prep_line_start = unshift_byte(raw_start, &greedy.inserted_hyphens).min(full_len);
+        let mut prep_line_end = unshift_byte(raw_end, &greedy.inserted_hyphens).min(full_len);
+        // 若截断目标行末尾曾被合成连字符切分，将搜索上界延展回 `prepared.display` 当前词尾，
+        // 避免单行或末行截断被连字符位提前截短（如 `"a\u{00AD}bcdefgh"` 误截为 `"a…"`）。
+        if raw_end > raw_start
+            && greedy
+                .inserted_hyphens
+                .binary_search(&(raw_end - 1))
+                .is_ok()
         {
-            boundaries.push(line_end);
+            while prep_line_end < full_len {
+                let Some(ch) = prepared.display[prep_line_end..].chars().next() else {
+                    break;
+                };
+                if ch.is_whitespace() || ch == '\u{FFFC}' {
+                    break;
+                }
+                prep_line_end += ch.len_utf8();
+            }
         }
 
-        let mut best: Option<(usize, String, Layout<()>)> = None;
+        let suffix = style.truncation_suffix();
+        let allow_hyphens = max_lines > 1;
+        // 严格限定候选截断点落在 `prepared` 源字符边界上，绝不切开 1-to-N 展开（如 `"ß" -> "SS"`）。
+        let mut boundaries: Vec<usize> = prepared.display[prep_line_start..prep_line_end]
+            .char_indices()
+            .map(|(offset, _)| prep_line_start + offset)
+            .filter(|&b| prepared.map.is_source_boundary(&prepared.display, b))
+            .collect();
+        if prepared
+            .map
+            .is_source_boundary(&prepared.display, prep_line_end)
+            && boundaries.last().copied() != Some(prep_line_end)
+        {
+            boundaries.push(prep_line_end);
+        }
+
+        let mut best: Option<(usize, LaidOutText)> = None;
         let mut low = 0usize;
         let mut high = boundaries.len();
         while low < high {
             let middle = (low + high) / 2;
-            let end = boundaries[middle];
-            let mut candidate = String::with_capacity(end + suffix.len());
-            candidate.push_str(&display[..end]);
-            candidate.push_str(suffix);
-            let cand_caps: Vec<Range<usize>> = small_cap_ranges
-                .iter()
-                .filter_map(|r| {
-                    let s = r.start.min(end);
-                    let e = r.end.min(end);
-                    (s < e).then_some(s..e)
-                })
-                .collect();
-            let cand_tabs: Vec<usize> = tab_offsets.iter().copied().filter(|&b| b < end).collect();
-            let tab_boxes = self.compute_tab_boxes(
-                &candidate,
-                &cand_tabs,
-                &cand_caps,
+            let prep_end = boundaries[middle];
+            let cand = self.layout_prepared_prefix(
+                &prepared,
+                prep_end,
+                suffix,
+                width,
                 style,
-                word_spacing_px,
-                primary_font.as_ref(),
+                TextWrapStyleVal::Auto,
+                allow_hyphens,
             );
-            let mut cand_layout = self.build_raw(
-                &candidate,
-                style,
-                &cand_caps,
-                &tab_boxes,
-                word_spacing_px,
-                primary_font.as_ref(),
-            );
-            cand_layout.set_alignment(align, AlignmentOptions::default());
-            cand_layout.set_text_indent(indent.amount_px, indent.to_parley_options());
-            cand_layout.break_all_lines(Some(width));
-            if fits(&cand_layout, width, max_lines) {
-                best = Some((end, candidate, cand_layout));
+            if layout_fits(&cand.layout, width, max_lines) {
+                best = Some((prep_end, cand));
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
-        if let Some((end, shaped_text, cand_layout)) = best {
-            let visible = map.display_byte_to_source_char(&display, end, map.source_chars());
-            let kept_hyphens: Vec<usize> =
-                inserted_hyphens.into_iter().filter(|&b| b < end).collect();
+        if let Some((prep_end, cand)) = best {
+            let visible = prepared.map.display_byte_to_source_char(
+                &prepared.display,
+                prep_end,
+                prepared.map.source_chars(),
+            );
             return ShapedText::truncated(
-                cand_layout,
-                shaped_text,
-                map,
-                end,
+                cand.layout,
+                cand.display,
+                cand.map,
+                cand.visible_display_byte,
                 visible,
-                kept_hyphens,
+                cand.inserted_hyphens,
             );
         }
-        // 收尾串连一行都放不下：保留上一条完整行之前的内容，不追加收尾。
-        let safe_start = map.floor_source_boundary(&display, line_start);
-        let fallback_text = display[..safe_start].to_owned();
-        let fb_caps: Vec<Range<usize>> = small_cap_ranges
-            .iter()
-            .filter_map(|r| {
-                let s = r.start.min(safe_start);
-                let e = r.end.min(safe_start);
-                (s < e).then_some(s..e)
-            })
-            .collect();
-        let fb_tabs: Vec<usize> = tab_offsets
-            .iter()
-            .copied()
-            .filter(|&b| b < safe_start)
-            .collect();
-        let tab_boxes = self.compute_tab_boxes(
-            &fallback_text,
-            &fb_tabs,
-            &fb_caps,
-            style,
-            word_spacing_px,
-            primary_font.as_ref(),
-        );
-        let mut fallback = self.build_raw(
-            &fallback_text,
-            style,
-            &fb_caps,
-            &tab_boxes,
-            word_spacing_px,
-            primary_font.as_ref(),
-        );
-        fallback.set_alignment(align, AlignmentOptions::default());
-        fallback.set_text_indent(indent.amount_px, indent.to_parley_options());
-        fallback.break_all_lines(Some(width));
-        let visible = map.display_byte_to_source_char(&display, safe_start, map.source_chars());
-        let kept_hyphens: Vec<usize> = inserted_hyphens
-            .into_iter()
-            .filter(|&b| b < safe_start)
-            .collect();
-        ShapedText::truncated(
-            fallback,
-            fallback_text,
-            map,
+
+        // 收尾串连一行都放不下：保留上一条完整行之前的内容，不追加收尾，同样经 `layout_prepared_prefix` 清净断行。
+        let safe_start = prepared
+            .map
+            .floor_source_boundary(&prepared.display, prep_line_start);
+        let fallback = self.layout_prepared_prefix(
+            &prepared,
             safe_start,
+            "",
+            width,
+            style,
+            TextWrapStyleVal::Auto,
+            allow_hyphens,
+        );
+        let visible = prepared.map.display_byte_to_source_char(
+            &prepared.display,
+            safe_start,
+            prepared.map.source_chars(),
+        );
+        ShapedText::truncated(
+            fallback.layout,
+            fallback.display,
+            fallback.map,
+            fallback.visible_display_byte,
             visible,
-            kept_hyphens,
+            fallback.inserted_hyphens,
         )
     }
 
@@ -1322,6 +1298,7 @@ impl TextShaper {
         };
         let shaped = self.shape(text, width, style);
         let layout = shaped.layout();
+        let end_extent = layout_end_extent(layout);
         let preserves_box_width = matches!(
             style.text_wrap_style,
             TextWrapStyleVal::Balance | TextWrapStyleVal::Pretty
@@ -1330,14 +1307,14 @@ impl TextShaper {
             AvailableSpace::MinContent => content.min,
             AvailableSpace::MaxContent => content.max,
             AvailableSpace::Definite(avail) if dimensions.width.is_none() => {
-                let base = layout.width().max(content.min.min(avail));
+                let base = end_extent.max(content.min.min(avail));
                 if preserves_box_width {
                     base.max(content.max.min(avail))
                 } else {
                     base
                 }
             }
-            AvailableSpace::Definite(_) => layout.width(),
+            AvailableSpace::Definite(_) => end_extent,
         };
         let intrinsic_width = intrinsic_width.ceil();
         let height = layout.height();
@@ -1357,47 +1334,14 @@ impl TextShaper {
     }
 }
 
-fn shift_ranges(ranges: &[Range<usize>], insertions: &[(usize, usize)]) -> Vec<Range<usize>> {
-    if ranges.is_empty() || insertions.is_empty() {
-        return ranges.to_vec();
-    }
-    let shift = |pos: usize| -> usize {
-        let mut s = 0usize;
-        for &(ins_pos, len) in insertions {
-            if pos >= ins_pos {
-                s += len;
-            } else {
-                break;
-            }
-        }
-        pos + s
-    };
-    ranges
-        .iter()
-        .map(|r| shift(r.start)..shift(r.end))
-        .collect()
+struct LaidOutText {
+    layout: Layout<()>,
+    display: String,
+    map: SourceMap,
+    visible_display_byte: usize,
+    inserted_hyphens: Vec<usize>,
 }
 
-fn shift_offsets(offsets: &[usize], insertions: &[(usize, usize)]) -> Vec<usize> {
-    if offsets.is_empty() || insertions.is_empty() {
-        return offsets.to_vec();
-    }
-    offsets
-        .iter()
-        .map(|&pos| {
-            let mut s = 0usize;
-            for &(ins_pos, len) in insertions {
-                if pos >= ins_pos {
-                    s += len;
-                } else {
-                    break;
-                }
-            }
-            pos + s
-        })
-        .collect()
-}
-
-fn fits(layout: &Layout<()>, width: f32, max_lines: usize) -> bool {
-    layout.len() <= max_lines && layout.width() <= width + WIDTH_EPSILON
+fn layout_fits(layout: &Layout<()>, width: f32, max_lines: usize) -> bool {
+    layout.len() <= max_lines && layout_end_extent(layout) <= width + WIDTH_EPSILON
 }

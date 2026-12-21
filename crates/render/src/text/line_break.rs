@@ -69,6 +69,29 @@ impl IndentSpec {
     }
 }
 
+/// 计算单行相对于内容起点的有效末端外探宽度（准确计入有符号 `line.metrics().indent`）。
+///
+/// Parley 的 `Layout::width()` 会把负缩进夹紧到 `0.0`，直接比较会在负 `text-indent` 下误判溢出；
+/// 空行（无可见字形宽）外探宽度为 `0.0`，避免正缩进空行误触发截断。
+#[inline]
+pub(super) fn line_end_extent(line: &parley::Line<'_, ()>) -> f32 {
+    let m = line.metrics();
+    let visible = (m.advance - m.hanging_advance).max(0.0);
+    if visible > 0.0 {
+        (visible + m.indent).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// 计算整份布局在所有行上的最大末端外探宽度（单源用于断行校验、截断判定与 `measure()`）。
+pub(super) fn layout_end_extent(layout: &Layout<()>) -> f32 {
+    layout
+        .lines()
+        .map(|l| line_end_extent(&l))
+        .fold(0.0_f32, f32::max)
+}
+
 /// 对已整形的 `Layout<()>` 应用对齐、缩进与 `text-wrap-style` 断行（全程零 HarfRust 重整形）。
 pub(crate) fn apply_line_breaking(
     layout: &mut Layout<()>,
@@ -108,7 +131,7 @@ pub(crate) fn apply_line_breaking(
         return;
     }
 
-    let greedy_width = layout.width();
+    let greedy_end_extent = layout_end_extent(layout);
     let greedy_line_ends: Vec<usize> = layout.lines().map(|l| l.text_range().end).collect();
     let greedy_had_emergency = layout
         .lines()
@@ -149,13 +172,13 @@ pub(crate) fn apply_line_breaking(
         return;
     };
 
-    // 3. 无损提交回原生 `Layout<()>`，并做严格安全校验（行数、宽度与字符完整性）。
+    // 3. 无损提交回原生 `Layout<()>`，并做严格安全校验（行数、逐行有符号缩进末端宽度与字符完整性）。
     let committed_ok = commit_line_breaks(layout, &line_chars, width);
     let expected_lines = line_chars.len();
     let total_chars: u32 = line_chars.iter().copied().sum();
     let expected_chars = display.chars().count() as u32;
-    let max_line_cap = width.max(width - indent.amount_px.min(0.0));
-    let width_safe = layout.width() <= max_line_cap.max(greedy_width) + WIDTH_EPSILON * 4.0;
+    let width_safe =
+        layout_end_extent(layout) <= width.max(greedy_end_extent) + WIDTH_EPSILON * 4.0;
     if !committed_ok
         || layout.len() != expected_lines
         || total_chars != expected_chars

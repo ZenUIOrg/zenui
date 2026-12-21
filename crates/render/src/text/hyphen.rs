@@ -7,7 +7,13 @@
 //! - 实际断行处若命中连字符断点，在行尾插入可见连字符 `'-'` 并同步更新 [`super::transform::SourceMap`]，
 //!   使未断行处保持零宽度不可见，且光标、选区与 UIA 偏移始终无损对齐源文本。
 
+use std::ops::Range;
 use std::sync::OnceLock;
+
+use parley::{Alignment, AlignmentOptions, Layout};
+
+use super::WIDTH_EPSILON;
+use super::line_break::{IndentSpec, extract_opportunity_units};
 
 /// 应用可插拔的自动断词连字符（`hyphens: auto`）断点提供器。
 ///
@@ -179,4 +185,177 @@ impl LiangEngine {
 fn default_english_engine() -> &'static LiangEngine {
     static ENGINE: OnceLock<LiangEngine> = OnceLock::new();
     ENGINE.get_or_init(|| LiangEngine::compile(include_str!("en_us_patterns.txt")))
+}
+
+/// 基于 Parley 真实 UAX-14 机会单元与单行簇前进宽扫描候选连字符断点列表（零重整形）。
+pub(super) fn find_hyphen_breaks(
+    layout: &mut Layout<()>,
+    display: &str,
+    hyphen_points: &[usize],
+    width: f32,
+    indent: IndentSpec,
+    hyphen_adv: f32,
+) -> Vec<usize> {
+    if hyphen_adv <= 0.0 || !hyphen_adv.is_finite() {
+        return Vec::new();
+    }
+
+    // 1. 零重整形读取每个簇的精确前进宽；遍历 `line.runs()` 确保每个 `Run` 及其内联制表位仅计一次。
+    layout.set_alignment(Alignment::Start, AlignmentOptions::default());
+    layout.set_text_indent(0.0, parley::IndentOptions::default());
+    layout.break_all_lines(None);
+
+    let mut char_adv = vec![0.0_f32; display.len() + 1];
+    for line in layout.lines() {
+        for run in line.runs() {
+            for cluster in run.clusters() {
+                let r = cluster.text_range();
+                if r.start < display.len() && r.end <= display.len() {
+                    char_adv[r.start] += cluster.advance();
+                }
+            }
+        }
+    }
+    let span_width = |start: usize, end: usize| -> f32 {
+        if end <= start {
+            return 0.0;
+        }
+        char_adv[start..end].iter().copied().sum()
+    };
+
+    // 2. 复用 Parley 机会单元（遵循真实 UAX-14、`word-break`、CJK、原连字符与 `\u{FFFC}` 边界）。
+    let units = extract_opportunity_units(layout, display, indent);
+    if units.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chosen = Vec::new();
+    let mut line_idx = 0usize;
+    let mut para_start = true;
+    let mut u_idx = 0usize;
+    let mut sub_start: Option<usize> = None;
+
+    while u_idx < units.len() {
+        let is_scope = line_idx == 0 || (indent.flags.each_line() && para_start);
+        let line_indent = indent.line_indent(is_scope);
+        let avail = (width - line_indent).max(0.0);
+        let mut cur_x = 0.0_f32;
+        let mut line_has_content = false;
+        para_start = false;
+
+        while u_idx < units.len() {
+            let unit = units[u_idx];
+            let seg_start = sub_start.unwrap_or(unit.start_byte);
+            let seg_end = unit.end_byte;
+            let (seg_full, seg_trimmed) = if sub_start.is_none() {
+                (unit.full_advance, unit.trimmed_advance)
+            } else {
+                let full = span_width(seg_start, seg_end);
+                let hanging = (unit.full_advance - unit.trimmed_advance).max(0.0);
+                (full, (full - hanging).max(0.0))
+            };
+
+            if cur_x + seg_trimmed <= avail + WIDTH_EPSILON {
+                cur_x += seg_full;
+                line_has_content = true;
+                sub_start = None;
+                u_idx += 1;
+                if unit.hard_break_after {
+                    para_start = true;
+                    break;
+                }
+                continue;
+            }
+
+            // 当前单元放不下：仅在非空白有效词体 `seg_start..word_end` 内部寻找最右侧可放下断点。
+            let word_end = display[seg_start..seg_end]
+                .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FFFC}')
+                .len()
+                + seg_start;
+            let best_split = hyphen_points
+                .iter()
+                .copied()
+                .filter(|&p| p > seg_start && p < word_end)
+                .filter(|&p| {
+                    let part_w = span_width(seg_start, p);
+                    cur_x + part_w + hyphen_adv <= avail + WIDTH_EPSILON
+                })
+                .max();
+            if let Some(split) = best_split {
+                chosen.push(split);
+                sub_start = Some(split);
+                break;
+            }
+            if !line_has_content {
+                // 单行放不下整个单元也无可用更短断点，接受整单元推进防死循环。
+                sub_start = None;
+                u_idx += 1;
+                if unit.hard_break_after {
+                    para_start = true;
+                }
+                break;
+            }
+            // 留给下一行处理。
+            break;
+        }
+        line_idx += 1;
+    }
+    chosen
+}
+
+/// 将带合成 `'-'` 的显示字节偏移逆映射回未插入连字符的 `prepared.display` 字节偏移。
+pub(super) fn unshift_byte(byte: usize, inserted_hyphens: &[usize]) -> usize {
+    byte.saturating_sub(inserted_hyphens.partition_point(|&h| h < byte))
+}
+
+/// 同步位移合成小型大写字节区间，并在区间内部插入合成 `'-'` 时切分区间以保持 `'-'` 为正常字号。
+pub(super) fn shift_ranges(
+    ranges: &[Range<usize>],
+    insertions: &[(usize, usize)],
+) -> Vec<Range<usize>> {
+    if ranges.is_empty() || insertions.is_empty() {
+        return ranges.to_vec();
+    }
+    let mut out = Vec::with_capacity(ranges.len() + insertions.len());
+    for r in ranges {
+        let mut cur_orig = r.start;
+        let mut delta = 0usize;
+        for &(ins_pos, ins_len) in insertions {
+            if ins_pos <= r.start {
+                delta += ins_len;
+            } else if ins_pos < r.end {
+                if ins_pos > cur_orig {
+                    out.push((cur_orig + delta)..(ins_pos + delta));
+                }
+                delta += ins_len;
+                cur_orig = ins_pos;
+            } else {
+                break;
+            }
+        }
+        if r.end > cur_orig {
+            out.push((cur_orig + delta)..(r.end + delta));
+        }
+    }
+    out
+}
+
+pub(super) fn shift_offsets(offsets: &[usize], insertions: &[(usize, usize)]) -> Vec<usize> {
+    if offsets.is_empty() || insertions.is_empty() {
+        return offsets.to_vec();
+    }
+    offsets
+        .iter()
+        .map(|&pos| {
+            let mut s = 0usize;
+            for &(ins_pos, len) in insertions {
+                if pos >= ins_pos {
+                    s += len;
+                } else {
+                    break;
+                }
+            }
+            pos + s
+        })
+        .collect()
 }

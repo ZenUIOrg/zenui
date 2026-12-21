@@ -550,7 +550,8 @@ pub(crate) fn apply_typography_and_effects(
             };
             let lower = s.to_ascii_lowercase();
             style.text.font_smoothing = match lower.as_str() {
-                "auto" | "subpixel-antialiased" => FontSmoothingVal::Auto,
+                "auto" => FontSmoothingVal::Auto,
+                "subpixel-antialiased" => FontSmoothingVal::SubpixelAntialiased,
                 "antialiased" => FontSmoothingVal::Antialiased,
                 "none" => FontSmoothingVal::None,
                 _ => return Ok(None),

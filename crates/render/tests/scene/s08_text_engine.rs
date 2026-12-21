@@ -198,6 +198,12 @@ fn s08_text_wrap_balance_pretty_stable_justify_and_indent() {
     let pp_lines = line_widths_of(pp);
     assert!(pp_lines.len() <= gp_lines.len());
     assert!(pp_lines.len() >= 2);
+    let gp_last_w = gp_lines.last().map_or(0.0, |&(l, r)| r - l);
+    let pp_last_w = pp_lines.last().map_or(0.0, |&(l, r)| r - l);
+    assert!(
+        pp_last_w > gp_last_w + 10.0,
+        "text-pretty must pull extra word(s) onto the orphan last line: pretty={pp_last_w} vs greedy={gp_last_w}"
+    );
     let sp = el("StablePara");
     assert_eq!(
         sp.resolved_style().text_wrap_style(),

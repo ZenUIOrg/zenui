@@ -25,6 +25,8 @@ pub(crate) enum SourceMap {
         source_to_display_byte: Box<[usize]>,
         /// 长度 `display_bytes + 1`：每个显示字节偏移对应的源字符索引（向上对齐到字符起点）。
         display_byte_to_source_char: Box<[usize]>,
+        /// 长度 `display_bytes`：每个显示字节所属源字符的独占结束索引（不跨过被折叠/剥离的源字符）。
+        display_byte_to_source_end: Box<[usize]>,
     },
 }
 
@@ -88,6 +90,34 @@ impl SourceMap {
         raw.min(visible_source_chars)
     }
 
+    /// 将显示字节半开区间映射为其覆盖源字符的独占结束索引（绝不吞并区间之后被折叠的空白或硬换行）。
+    pub(crate) fn display_range_to_source_end(
+        &self,
+        display: &str,
+        byte_range: Range<usize>,
+        visible_source_chars: usize,
+    ) -> usize {
+        match self {
+            Self::Identity { .. } => {
+                self.display_byte_to_source_char(display, byte_range.end, visible_source_chars)
+            }
+            Self::Mapped {
+                display_byte_to_source_end,
+                ..
+            } => {
+                if byte_range.is_empty() || display_byte_to_source_end.is_empty() {
+                    return self.display_byte_to_source_char(
+                        display,
+                        byte_range.start,
+                        visible_source_chars,
+                    );
+                }
+                let last = (byte_range.end - 1).min(display_byte_to_source_end.len() - 1);
+                display_byte_to_source_end[last].min(visible_source_chars)
+            }
+        }
+    }
+
     /// 判断显示字节偏移 `byte` 是否恰好落在某源字符边界上（避免截断切开 1-to-N 展开字符如 `"ß" -> "SS"`）。
     pub(crate) fn is_source_boundary(&self, display: &str, byte: usize) -> bool {
         if byte > display.len() || !display.is_char_boundary(byte) {
@@ -128,9 +158,9 @@ impl SourceMap {
         }
     }
 
-    /// 在指定显示字节位置插入非源字符（如自动断词行尾 `'-'`）后重建一致映射。
+    /// 在指定显示字节位置插入非源字符（如自动断词行尾 `'-'`）后在 O(N) 内重建一致映射。
     ///
-    /// 插入的新字符映射到紧邻其前的源字符边界，不产生幻影 caret 停靠点。
+    /// 插入的新字符映射到紧邻其前的源字符边界，不产生幻影 caret 停靠点，也不跨过被折叠的空白。
     pub(crate) fn with_inserted_display_bytes(
         &self,
         old_display: &str,
@@ -157,31 +187,66 @@ impl SourceMap {
             shift
         };
 
-        let mut s2d = Vec::with_capacity(source_chars + 1);
-        for sc in 0..=source_chars {
-            let old_b = self.source_char_to_display_byte(old_display, sc, old_len);
-            s2d.push(old_b + shift_at(old_b));
-        }
+        let (s2d, old_d2s_owned, old_d2s_end_owned);
+        let (old_d2s, old_d2s_end): (&[usize], &[usize]) = match self {
+            Self::Identity { .. } => {
+                let mut id_s2d = Vec::with_capacity(source_chars + 1);
+                let mut id_d2s = Vec::with_capacity(old_len + 1);
+                let mut id_d2s_end = Vec::with_capacity(old_len);
+                for (ci, (byte_idx, ch)) in old_display.char_indices().enumerate() {
+                    id_s2d.push(byte_idx + shift_at(byte_idx));
+                    for _ in 0..ch.len_utf8() {
+                        id_d2s.push(ci);
+                        id_d2s_end.push(ci + 1);
+                    }
+                }
+                id_s2d.push(old_len + shift_at(old_len));
+                id_d2s.push(source_chars);
+                s2d = id_s2d;
+                old_d2s_owned = id_d2s;
+                old_d2s_end_owned = id_d2s_end;
+                (&old_d2s_owned, &old_d2s_end_owned)
+            }
+            Self::Mapped {
+                source_to_display_byte,
+                display_byte_to_source_char,
+                display_byte_to_source_end,
+                ..
+            } => {
+                s2d = source_to_display_byte
+                    .iter()
+                    .map(|&old_b| old_b + shift_at(old_b))
+                    .collect();
+                (display_byte_to_source_char, display_byte_to_source_end)
+            }
+        };
 
         let mut d2s = Vec::with_capacity(new_len + 1);
+        let mut d2s_end = Vec::with_capacity(new_len);
         let mut ins_idx = 0usize;
         for old_b in 0..=old_len {
-            let src_c = self.display_byte_to_source_char(old_display, old_b, source_chars);
+            let src_c = old_d2s[old_b];
             while ins_idx < insertions.len() && insertions[ins_idx].0 == old_b {
                 let ins_len = insertions[ins_idx].1;
                 for _ in 0..ins_len {
                     d2s.push(src_c);
+                    d2s_end.push(src_c);
                 }
                 ins_idx += 1;
             }
             d2s.push(src_c);
+            if old_b < old_len {
+                d2s_end.push(old_d2s_end[old_b]);
+            }
         }
         debug_assert_eq!(d2s.len(), new_len + 1);
+        debug_assert_eq!(d2s_end.len(), new_len);
 
         Self::Mapped {
             source_chars,
             source_to_display_byte: s2d.into_boxed_slice(),
             display_byte_to_source_char: d2s.into_boxed_slice(),
+            display_byte_to_source_end: d2s_end.into_boxed_slice(),
         }
     }
 }
@@ -242,13 +307,14 @@ pub(crate) fn prepare_text(
         };
     }
 
-    // 阶段 1：按字符流执行 Phase I 空白折叠，记录每个输出字符对应的源字符下标。
+    // 阶段 1：按字符流执行 Phase I 空白折叠，记录每个输出字符对应的半开源字符跨度 `(src_start, src_end)`。
     let phase1 = collapse_whitespace_phase1(source, collapse);
 
     // 阶段 2–5：顺序执行 `text-transform`、合成小型大写、软连字符提取与 `\t -> U+FFFC`。
     let mut display = String::with_capacity(source.len());
     let mut source_to_display_byte = vec![0usize; source_chars + 1];
     let mut display_byte_to_source_char: Vec<usize> = Vec::with_capacity(source.len() + 1);
+    let mut display_byte_to_source_end: Vec<usize> = Vec::with_capacity(source.len());
     let mut small_cap_ranges: Vec<Range<usize>> = Vec::new();
     let mut manual_hyphen_points: Vec<usize> = Vec::new();
     let mut tab_offsets: Vec<usize> = Vec::new();
@@ -262,7 +328,7 @@ pub(crate) fn prepare_text(
     let mut idx = 0usize;
 
     while idx < chars_len {
-        let (ch, src_idx) = phase1[idx];
+        let (ch, src_idx, mut src_end) = phase1[idx];
         let out_start = display.len();
         if source_to_display_byte[src_idx] == usize::MAX {
             source_to_display_byte[src_idx] = out_start;
@@ -287,8 +353,10 @@ pub(crate) fn prepare_text(
             push_mapped_char(
                 &mut display,
                 &mut display_byte_to_source_char,
+                &mut display_byte_to_source_end,
                 '\u{FFFC}',
                 src_idx,
+                src_end,
             );
             at_word_start = true;
             idx += 1;
@@ -296,9 +364,12 @@ pub(crate) fn prepare_text(
         }
 
         // 收集当前字符经 `text-transform` 变换后的输出字符序列。
-        let prev_is_cased = idx > 0 && is_cased_letter(phase1[idx - 1].0);
-        let next_is_cased = idx + 1 < chars_len && is_cased_letter(phase1[idx + 1].0);
-        let next_ch = phase1.get(idx + 1).map(|&(c, _)| c);
+        // 希腊语词尾 `Σ -> ς` 跳过 Unicode Case_Ignorable 与 `\u{00AD}`；词内撇号跳过 `\u{00AD}`。
+        let prev_sigma_cased = prev_effective_char(&phase1, idx, true).is_some_and(is_cased_letter);
+        let next_sigma_cased = next_effective_char(&phase1, idx, true).is_some_and(is_cased_letter);
+        let prev_word_cased = prev_effective_char(&phase1, idx, false).is_some_and(is_cased_letter);
+        let next_word_cased = next_effective_char(&phase1, idx, false).is_some_and(is_cased_letter);
+        let next_ch = phase1.get(idx + 1).map(|&(c, _, _)| c);
         let mut transformed = [('\0', false); 4];
         let mut t_len = 0usize;
         let mut step = 1usize;
@@ -318,7 +389,7 @@ pub(crate) fn prepare_text(
             }
             TextTransformVal::Lowercase => {
                 // 希腊语词尾小写 Σ -> ς（CSS Text 3 / Unicode SpecialCasing）。
-                if ch == 'Σ' && prev_is_cased && !next_is_cased {
+                if ch == 'Σ' && prev_sigma_cased && !next_sigma_cased {
                     transformed[0] = ('ς', false);
                     t_len = 1;
                 } else {
@@ -347,6 +418,7 @@ pub(crate) fn prepare_text(
                 let (fw, consumed_extra) = to_full_width(ch, next_ch);
                 if consumed_extra {
                     step = 2;
+                    src_end = phase1[idx + 1].2;
                 }
                 transformed[0] = (fw, false);
                 t_len = 1;
@@ -357,9 +429,10 @@ pub(crate) fn prepare_text(
             }
         }
 
-        // 更新 `capitalize` 词首状态：空白或标点后重启词首，字母/数字/词内撇号保持词中。
+        // 更新 `capitalize` 词首状态：空白或标点后重启词首，字母/数字/词内撇号/组合附加符保持词中。
         let in_word = ch.is_alphanumeric()
-            || (matches!(ch, '\'' | '\u{2019}') && prev_is_cased && next_is_cased);
+            || (!at_word_start && is_combining_mark(ch))
+            || (matches!(ch, '\'' | '\u{2019}') && prev_word_cased && next_word_cased);
         at_word_start = !in_word;
 
         // 施加合成小型大写（若字体原生缺少 `smcp`/`c2sc`/`pcap`/`c2pc`）。
@@ -372,12 +445,26 @@ pub(crate) fn prepare_text(
             if needs_small_cap {
                 let range_start = display.len();
                 for up in tc.to_uppercase() {
-                    push_mapped_char(&mut display, &mut display_byte_to_source_char, up, src_idx);
+                    push_mapped_char(
+                        &mut display,
+                        &mut display_byte_to_source_char,
+                        &mut display_byte_to_source_end,
+                        up,
+                        src_idx,
+                        src_end,
+                    );
                 }
                 let range_end = display.len();
                 push_merged_range(&mut small_cap_ranges, range_start..range_end);
             } else {
-                push_mapped_char(&mut display, &mut display_byte_to_source_char, tc, src_idx);
+                push_mapped_char(
+                    &mut display,
+                    &mut display_byte_to_source_char,
+                    &mut display_byte_to_source_end,
+                    tc,
+                    src_idx,
+                    src_end,
+                );
             }
         }
         idx += step;
@@ -393,8 +480,17 @@ pub(crate) fn prepare_text(
         }
     }
     debug_assert_eq!(display_byte_to_source_char.len(), final_len + 1);
+    debug_assert_eq!(display_byte_to_source_end.len(), final_len);
 
-    let hyphen_points = match hyphens {
+    let map = SourceMap::Mapped {
+        source_chars,
+        source_to_display_byte: source_to_display_byte.into_boxed_slice(),
+        display_byte_to_source_char: display_byte_to_source_char.into_boxed_slice(),
+        display_byte_to_source_end: display_byte_to_source_end.into_boxed_slice(),
+    };
+
+    // 单源过滤断词点：绝不落在 1-to-N 展开内部（如 `"ß" -> "SS"`、`"ﬃ" -> "FFI"`）或尾部无有效字符处。
+    let mut hyphen_points = match hyphens {
         HyphensVal::None => Vec::new(),
         HyphensVal::Manual => manual_hyphen_points,
         HyphensVal::Auto => {
@@ -402,30 +498,41 @@ pub(crate) fn prepare_text(
             pts.extend(manual_hyphen_points);
             pts.sort_unstable();
             pts.dedup();
-            pts.retain(|&b| b > 0 && b < display.len() && display.is_char_boundary(b));
             pts
         }
     };
+    hyphen_points.retain(|&b| {
+        b > 0
+            && b < display.len()
+            && map.is_source_boundary(&display, b)
+            && display[b..]
+                .chars()
+                .any(|c| !c.is_whitespace() && c != '\u{FFFC}')
+    });
 
     PreparedText {
         display,
-        map: SourceMap::Mapped {
-            source_chars,
-            source_to_display_byte: source_to_display_byte.into_boxed_slice(),
-            display_byte_to_source_char: display_byte_to_source_char.into_boxed_slice(),
-        },
+        map,
         small_cap_ranges,
         hyphen_points,
         tab_offsets,
     }
 }
 
-fn push_mapped_char(display: &mut String, d2s: &mut Vec<usize>, ch: char, src_idx: usize) {
+fn push_mapped_char(
+    display: &mut String,
+    d2s: &mut Vec<usize>,
+    d2s_end: &mut Vec<usize>,
+    ch: char,
+    src_start: usize,
+    src_end: usize,
+) {
     let before = display.len();
     display.push(ch);
     let added = display.len() - before;
     for _ in 0..added {
-        d2s.push(src_idx);
+        d2s.push(src_start);
+        d2s_end.push(src_end);
     }
 }
 
@@ -481,19 +588,25 @@ fn is_whitespace_already_canonical(text: &str, collapse: WhiteSpaceCollapseVal) 
     }
 }
 
-/// Phase I 空白折叠（CSS Text 4）：返回 `(输出字符, 源字符索引)` 列表。
-fn collapse_whitespace_phase1(source: &str, collapse: WhiteSpaceCollapseVal) -> Vec<(char, usize)> {
-    // 第一步：统一规范化 `\r\n` 与孤立 `\r` 为 `\n`，保持原字符下标映射。
-    let mut normalized: Vec<(char, usize)> = Vec::with_capacity(source.len());
+/// Phase I 空白折叠（CSS Text 4）：返回 `(输出字符, 源起始索引, 源结束索引)` 列表。
+fn collapse_whitespace_phase1(
+    source: &str,
+    collapse: WhiteSpaceCollapseVal,
+) -> Vec<(char, usize, usize)> {
+    // 第一步：统一规范化 `\r\n` 与孤立 `\r` 为 `\n`，保持精确半开源字符跨度。
+    let mut normalized: Vec<(char, usize, usize)> = Vec::with_capacity(source.len());
     let mut iter = source.chars().enumerate().peekable();
     while let Some((idx, ch)) = iter.next() {
         if ch == '\r' {
-            if matches!(iter.peek(), Some(&(_, '\n'))) {
+            let end = if matches!(iter.peek(), Some(&(_, '\n'))) {
                 iter.next();
-            }
-            normalized.push(('\n', idx));
+                idx + 2
+            } else {
+                idx + 1
+            };
+            normalized.push(('\n', idx, end));
         } else {
-            normalized.push((ch, idx));
+            normalized.push((ch, idx, idx + 1));
         }
     }
 
@@ -501,20 +614,20 @@ fn collapse_whitespace_phase1(source: &str, collapse: WhiteSpaceCollapseVal) -> 
         WhiteSpaceCollapseVal::Preserve | WhiteSpaceCollapseVal::BreakSpaces => normalized,
         WhiteSpaceCollapseVal::PreserveSpaces => normalized
             .into_iter()
-            .map(|(ch, idx)| (if ch == '\n' { ' ' } else { ch }, idx))
+            .map(|(ch, s, e)| (if ch == '\n' { ' ' } else { ch }, s, e))
             .collect(),
         WhiteSpaceCollapseVal::PreserveBreaks => {
-            let mut out: Vec<(char, usize)> = Vec::with_capacity(normalized.len());
+            let mut out: Vec<(char, usize, usize)> = Vec::with_capacity(normalized.len());
             let mut after_break = true;
             let mut prev_space = false;
-            for (ch, idx) in normalized {
+            for (ch, s, e) in normalized {
                 match ch {
                     '\n' => {
                         // 去除硬换行前的可折叠空白。
-                        if matches!(out.last(), Some(&(' ', _))) {
+                        if matches!(out.last(), Some(&(' ', _, _))) {
                             out.pop();
                         }
-                        out.push(('\n', idx));
+                        out.push(('\n', s, e));
                         after_break = true;
                         prev_space = false;
                     }
@@ -522,31 +635,31 @@ fn collapse_whitespace_phase1(source: &str, collapse: WhiteSpaceCollapseVal) -> 
                         if after_break || prev_space {
                             continue;
                         }
-                        out.push((' ', idx));
+                        out.push((' ', s, e));
                         prev_space = true;
                     }
                     other => {
-                        out.push((other, idx));
+                        out.push((other, s, e));
                         after_break = false;
                         prev_space = false;
                     }
                 }
             }
-            if matches!(out.last(), Some(&(' ', _))) {
+            if matches!(out.last(), Some(&(' ', _, _))) {
                 out.pop();
             }
             out
         }
         WhiteSpaceCollapseVal::Collapse => {
-            let mut out: Vec<(char, usize)> = Vec::with_capacity(normalized.len());
+            let mut out: Vec<(char, usize, usize)> = Vec::with_capacity(normalized.len());
             let mut prev_space = false;
             let len = normalized.len();
             let mut i = 0usize;
             while i < len {
-                let (ch, idx) = normalized[i];
+                let (ch, s, e) = normalized[i];
                 if matches!(ch, ' ' | '\t' | '\n') {
                     // 检查是否为位于两个东亚宽字符之间的纯段断行（CSS Text 4：直接消去而非转空格）。
-                    let prev_non_ws = out.last().copied().map(|(c, _)| c);
+                    let prev_non_ws = out.last().copied().map(|(c, _, _)| c);
                     let mut j = i;
                     let mut saw_newline = false;
                     while j < len && matches!(normalized[j].0, ' ' | '\t' | '\n') {
@@ -555,18 +668,18 @@ fn collapse_whitespace_phase1(source: &str, collapse: WhiteSpaceCollapseVal) -> 
                         }
                         j += 1;
                     }
-                    let next_non_ws = normalized.get(j).map(|&(c, _)| c);
+                    let next_non_ws = normalized.get(j).map(|&(c, _, _)| c);
                     let drop_cjk_break = saw_newline
                         && prev_non_ws.is_some_and(is_cjk_segment_break_elide)
                         && next_non_ws.is_some_and(is_cjk_segment_break_elide);
                     if !drop_cjk_break && !prev_space && !out.is_empty() && next_non_ws.is_some() {
-                        out.push((' ', idx));
+                        out.push((' ', s, normalized[j - 1].2));
                         prev_space = true;
                     }
                     i = j;
                     continue;
                 }
-                out.push((ch, idx));
+                out.push((ch, s, e));
                 prev_space = false;
                 i += 1;
             }
@@ -578,6 +691,56 @@ fn collapse_whitespace_phase1(source: &str, collapse: WhiteSpaceCollapseVal) -> 
 #[inline]
 fn is_cased_letter(ch: char) -> bool {
     ch.is_uppercase() || ch.is_lowercase()
+}
+
+#[inline]
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+#[inline]
+fn is_sigma_case_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}' | '\u{200C}' | '\u{200D}' | '\'' | '\u{2019}' | '\u{00B7}'
+    ) || is_combining_mark(ch)
+}
+
+fn prev_effective_char(
+    phase1: &[(char, usize, usize)],
+    idx: usize,
+    skip_case_ignorable: bool,
+) -> Option<char> {
+    let mut k = idx;
+    while k > 0 {
+        k -= 1;
+        let c = phase1[k].0;
+        if c == '\u{00AD}' || (skip_case_ignorable && is_sigma_case_ignorable(c)) {
+            continue;
+        }
+        return Some(c);
+    }
+    None
+}
+
+fn next_effective_char(
+    phase1: &[(char, usize, usize)],
+    idx: usize,
+    skip_case_ignorable: bool,
+) -> Option<char> {
+    let mut k = idx + 1;
+    while k < phase1.len() {
+        let c = phase1[k].0;
+        if c == '\u{00AD}' || (skip_case_ignorable && is_sigma_case_ignorable(c)) {
+            k += 1;
+            continue;
+        }
+        return Some(c);
+    }
+    None
 }
 
 /// 东亚宽字符（汉字/假名/全角标点，不含使用词间空格的韩文）之间的换行在

@@ -1371,7 +1371,7 @@ where
     Glyphs: Iterator<Item = glifo::Glyph> + Clone,
 {
     let (hint, aliased) = match run.font_smoothing() {
-        FontSmoothingVal::Auto => (true, false),
+        FontSmoothingVal::Auto | FontSmoothingVal::SubpixelAntialiased => (true, false),
         FontSmoothingVal::Antialiased => (false, false),
         FontSmoothingVal::None => (false, true),
     };

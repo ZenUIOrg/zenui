@@ -574,7 +574,7 @@ pub(crate) fn eval_font_feature_settings(
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
-    if entries.is_empty() {
+    if entries.is_empty() || entries.len() > super::text_types::MAX_INTERNED_FONT_SETTINGS_ENTRIES {
         return None;
     }
     // CSS Fonts 4：重复 OpenType 特性标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。
@@ -646,7 +646,7 @@ pub(crate) fn eval_font_variation_settings(
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
-    if entries.is_empty() {
+    if entries.is_empty() || entries.len() > super::text_types::MAX_INTERNED_FONT_SETTINGS_ENTRIES {
         return None;
     }
     // CSS Fonts 4：重复变体轴标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。

@@ -849,6 +849,8 @@ pub enum FontSmoothingVal {
     /// `auto`
     #[default]
     Auto,
+    /// `subpixel-antialiased`（渲染等价于 `auto`，保留独立计算值关键字以对齐 CSSOM 序列化）
+    SubpixelAntialiased,
     /// `antialiased`
     Antialiased,
     /// `none`
@@ -860,6 +862,7 @@ impl FontSmoothingVal {
     pub const fn as_css_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::SubpixelAntialiased => "subpixel-antialiased",
             Self::Antialiased => "antialiased",
             Self::None => "none",
         }

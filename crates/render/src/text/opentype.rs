@@ -81,28 +81,32 @@ fn resolve_caps_plan(
             synthetic: SyntheticCapsMode::None,
         },
         FontVariantCapsVal::SmallCaps => {
-            let synthetic = if explicit_val(b"smcp") == Some(0) || font_has(*b"smcp") {
-                SyntheticCapsMode::None
+            if explicit_val(b"smcp") == Some(0) || font_has(*b"smcp") {
+                CapsPlan {
+                    tags: TAGS_SMCP,
+                    synthetic: SyntheticCapsMode::None,
+                }
             } else {
-                SyntheticCapsMode::LowercaseOnly
-            };
-            CapsPlan {
-                tags: TAGS_SMCP,
-                synthetic,
+                // 启用合成小型大写时不再同时下发原生特性标签，避免回退字体或部分表造成双重缩放。
+                CapsPlan {
+                    tags: &[],
+                    synthetic: SyntheticCapsMode::LowercaseOnly,
+                }
             }
         }
         FontVariantCapsVal::AllSmallCaps => {
-            let synthetic = if (explicit_val(b"smcp") == Some(0)
-                && explicit_val(b"c2sc") == Some(0))
+            if (explicit_val(b"smcp") == Some(0) && explicit_val(b"c2sc") == Some(0))
                 || (font_has(*b"smcp") && font_has(*b"c2sc"))
             {
-                SyntheticCapsMode::None
+                CapsPlan {
+                    tags: TAGS_ALL_SMCP,
+                    synthetic: SyntheticCapsMode::None,
+                }
             } else {
-                SyntheticCapsMode::AllLetters
-            };
-            CapsPlan {
-                tags: TAGS_ALL_SMCP,
-                synthetic,
+                CapsPlan {
+                    tags: &[],
+                    synthetic: SyntheticCapsMode::AllLetters,
+                }
             }
         }
         FontVariantCapsVal::PetiteCaps => {
@@ -118,7 +122,7 @@ fn resolve_caps_plan(
                 }
             } else {
                 CapsPlan {
-                    tags: TAGS_PCAP,
+                    tags: &[],
                     synthetic: SyntheticCapsMode::LowercaseOnly,
                 }
             }
@@ -138,7 +142,7 @@ fn resolve_caps_plan(
                 }
             } else {
                 CapsPlan {
-                    tags: TAGS_ALL_PCAP,
+                    tags: &[],
                     synthetic: SyntheticCapsMode::AllLetters,
                 }
             }

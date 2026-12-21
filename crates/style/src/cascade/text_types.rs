@@ -485,13 +485,14 @@ fn font_variation_table() -> std::sync::MutexGuard<'static, FontVariationTable> 
 mod tests {
     use super::*;
     use crate::cascade::{
-        CapabilityMatrix, CompiledSheet, Environment, Facts, Inherited, NodeFacts, Resolve,
-        StyleLayers, TextAlignVal,
+        CapabilityMatrix, CompiledSheet, Environment, Facts, FontSmoothingVal, Inherited,
+        NodeFacts, Resolve, StyleLayers, TextAlignVal,
     };
 
     #[test]
     fn s08_full_cascade_and_current_share_intern_limits_and_try_intern_canonicalizes() {
         let env = Environment::full_cascade();
+        let env_cur = Environment::new();
         let node = || Facts::standalone(NodeFacts::new("div").with_attr("class", "a"));
         let resolve_fc = |css: &str| {
             let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE)
@@ -502,6 +503,22 @@ mod tests {
             };
             Resolve::resolve_layers_with_trace(&layers, &node(), &Inherited::default(), None, &env)
                 .expect("over-limit value must not abort resolve with InternCapacity")
+        };
+        let resolve_cur = |css: &str| {
+            let sheet =
+                CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("current parse");
+            let layers = StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            };
+            Resolve::resolve_layers_with_trace(
+                &layers,
+                &node(),
+                &Inherited::default(),
+                None,
+                &env_cur,
+            )
+            .expect("current resolve")
         };
 
         let long_ov = "x".repeat(MAX_INTERNED_TEXT_OVERFLOW_BYTES + 1);
@@ -597,6 +614,51 @@ mod tests {
                 OpenTypeVariation::new(*b"opsz", 16.0),
                 OpenTypeVariation::new(*b"wght", 700.0),
             ]
+        );
+
+        // `var()` 展开超过 128 条重复标签时，在去重前同样触发 IACVT（`CURRENT` 与 `FULL_CASCADE` 一致）。
+        let dup_feats = vec!["\"liga\" 1"; MAX_INTERNED_FONT_SETTINGS_ENTRIES + 1].join(", ");
+        let dup_feat_css = format!(".a {{ --f: {dup_feats}; font-feature-settings: var(--f); }}");
+        assert_eq!(
+            resolve_fc(&dup_feat_css).style.text.font_features,
+            FontFeatureSettingsId::NORMAL
+        );
+        assert_eq!(
+            resolve_cur(&dup_feat_css).style.text.font_features,
+            FontFeatureSettingsId::NORMAL
+        );
+
+        let dup_vars = vec!["\"wght\" 500"; MAX_INTERNED_FONT_SETTINGS_ENTRIES + 1].join(", ");
+        let dup_var_css = format!(".a {{ --v: {dup_vars}; font-variation-settings: var(--v); }}");
+        assert_eq!(
+            resolve_fc(&dup_var_css).style.text.font_variations,
+            FontVariationSettingsId::NORMAL
+        );
+        assert_eq!(
+            resolve_cur(&dup_var_css).style.text.font_variations,
+            FontVariationSettingsId::NORMAL
+        );
+
+        // `-webkit-font-smoothing: subpixel-antialiased` 在 `CURRENT` 与 `FULL_CASCADE` 下保持一致 CSSOM 序列化与继承。
+        let sm_css = ".a { -webkit-font-smoothing: subpixel-antialiased; }";
+        let sm_cur = resolve_cur(sm_css);
+        let sm_fc = resolve_fc(sm_css);
+        assert_eq!(
+            sm_cur.style.text.font_smoothing,
+            FontSmoothingVal::SubpixelAntialiased
+        );
+        assert_eq!(
+            sm_fc.style.text.font_smoothing,
+            FontSmoothingVal::SubpixelAntialiased
+        );
+        assert_eq!(
+            sm_cur.style.text.font_smoothing.as_css_str(),
+            "subpixel-antialiased"
+        );
+        let child_inherited = Inherited::from_parent(&sm_cur.style);
+        assert_eq!(
+            child_inherited.font_smoothing,
+            FontSmoothingVal::SubpixelAntialiased
         );
     }
 }

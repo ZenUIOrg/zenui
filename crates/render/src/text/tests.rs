@@ -1054,7 +1054,7 @@ fn s08_negative_text_indent_balance_pretty_and_tail_window_indent() {
         flags: TextIndentFlags::NONE,
     };
     raw.set_text_indent(indent.amount_px, indent.to_parley_options());
-    let units = extract_opportunity_units(&mut raw, &prepared.display, indent);
+    let units = super::line_break::extract_opportunity_units(&mut raw, &prepared.display, indent);
     assert!(
         units.len() >= 8,
         "extract_opportunity_units must preserve individual word units under negative text-indent, got {}",

@@ -96,6 +96,12 @@ impl ShapedText {
         &self.shaped_text
     }
 
+    /// `display_text()` 中属于源文本可见前缀的字节上界（排除截断收尾串）。
+    #[cfg(test)]
+    pub(crate) fn visible_display_byte(&self) -> usize {
+        self.visible_display_byte
+    }
+
     /// 是否以省略号、自定义串或裁剪丢弃了源文本后缀。
     #[cfg(test)]
     pub(crate) fn is_truncated(&self) -> bool {
@@ -142,20 +148,18 @@ impl ShapedText {
                             .inserted_hyphen_bytes
                             .binary_search(&(range.start - 1))
                             .is_ok();
+                    let clamped_end = range.end.min(self.visible_display_byte);
                     let start = self.map.display_byte_to_source_char(
                         &self.shaped_text,
                         range.start,
                         self.visible,
                     );
-                    let end = self.map.display_byte_to_source_char(
+                    let end = self.map.display_range_to_source_end(
                         &self.shaped_text,
-                        range.end.min(self.visible_display_byte),
+                        range.start..clamped_end,
                         self.visible,
                     );
-                    let slice = self
-                        .shaped_text
-                        .get(range.start..range.end.min(self.visible_display_byte))
-                        .unwrap_or("");
+                    let slice = self.shaped_text.get(range.start..clamped_end).unwrap_or("");
                     let is_tab_or_ws = slice == "\u{FFFC}"
                         || (!slice.is_empty() && slice.chars().all(char::is_whitespace));
                     let separator =
@@ -175,9 +179,10 @@ impl ShapedText {
             let start =
                 self.map
                     .display_byte_to_source_char(&self.shaped_text, byte_pos, self.visible);
-            let end = self.map.display_byte_to_source_char(
+            let tab_end = (byte_pos + '\u{FFFC}'.len_utf8()).min(self.visible_display_byte);
+            let end = self.map.display_range_to_source_end(
                 &self.shaped_text,
-                (byte_pos + '\u{FFFC}'.len_utf8()).min(self.visible_display_byte),
+                byte_pos..tab_end,
                 self.visible,
             );
             raw_clusters.push((start, byte_pos, end, true, true));
@@ -198,14 +203,16 @@ impl ShapedText {
         }
         let mut ranges = Vec::new();
         for (index, cluster) in clusters.iter().enumerate() {
-            let (start, _, boundary, separator) = *cluster;
+            let (start, mut end, boundary, separator) = *cluster;
             if !boundary || separator {
                 continue;
             }
-            let end = clusters[index + 1..]
-                .iter()
-                .find(|next| next.2 || next.3)
-                .map_or(self.visible, |next| next.0);
+            for next in &clusters[index + 1..] {
+                if next.2 || next.3 {
+                    break;
+                }
+                end = end.max(next.1);
+            }
             if start < end {
                 ranges.push((start, end));
             }
