@@ -13,8 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
-use taffy::Size as TaffySize;
-use taffy::prelude::{AvailableSpace, Style};
+use taffy::prelude::Style;
 use zenui_presentation::{
     NodeId, PresentationDelta, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
@@ -27,10 +26,11 @@ use crate::icon::{IconRegistry, IconShape};
 use crate::image::{ImageRegistry, ResolvedImage};
 use crate::layout::calc_tree::CalcTaffyTree;
 use crate::layout::geometry::{Rect, Viewport};
-use crate::layout::{layout_error, measure_leaf, text_leaf_style};
+use crate::layout::{layout_error, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
 use super::build::{Builder, Kind, OverlayRoot, element_layout, is_overlay_element};
+pub(super) use super::build::{compute_layout, compute_layout_with_root_width};
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::conditions::{ContainerMeasure, has_container_conditions};
 use super::interaction::{InteractionPaths, SceneEnv};
@@ -220,6 +220,8 @@ pub(super) struct RetainedLayout {
     >,
     pub(super) target_layout_dirty: bool,
     pub(super) has_active_layout_animation: bool,
+    /// 非 overlay 退出幽灵合成根的父容器内容宽度；常规主场景与 overlay 幽灵为 `None`。
+    pub(super) ghost_root_width: Option<f32>,
 }
 
 /// 快照的 key 索引；保留构建按 key 定位节点与父节点。
@@ -272,22 +274,10 @@ impl RetainedLayout {
         motion: &Motion,
         shaper: &mut TextShaper,
     ) -> Result<(Self, u64, u64), SceneError> {
-        Self::full_with_root_context(
-            snapshot,
-            viewport,
-            env,
-            paths,
-            motion,
-            shaper,
-            false,
-            None,
-            &[],
-            None,
-        )
+        Self::full_with_root_context(snapshot, viewport, env, paths, motion, shaper, None)
     }
 
-    /// 同 [`Self::full`]，额外支持为独立退出幽灵微场景注入卸载前父级计算样式、祖先工具表与兄弟序号。
-    #[allow(clippy::too_many_arguments)]
+    /// 同 [`Self::full`]，额外支持为独立退出幽灵微场景注入卸载前父级上下文与父容器尺寸。
     pub(super) fn full_with_root_context(
         snapshot: &PresentationSnapshot,
         viewport: Viewport,
@@ -295,22 +285,25 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         motion: &Motion,
         shaper: &mut TextShaper,
-        ghost_detached: bool,
-        ghost_parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
-        ghost_ancestor_utilities: &[zenui_style::cascade::SheetRef],
-        ghost_root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
+        ghost_ctx: Option<super::build::GhostRootContext<'_>>,
     ) -> Result<(Self, u64, u64), SceneError> {
         let registered_fonts = shaper.registered_fonts();
-        let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone())
-            .with_ghost_root_context(
-                ghost_detached,
-                ghost_parent_computed,
-                ghost_ancestor_utilities,
-                ghost_root_sibling_position,
-            );
+        let ghost_root_width = ghost_ctx
+            .as_ref()
+            .and_then(|c| c.container_size.map(|(w, _)| w));
+        let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone());
+        if let Some(ctx) = ghost_ctx {
+            builder = builder.with_ghost_root_context(ctx);
+        }
         let root = builder.build_roots()?;
         let _ = motion;
-        compute_layout(&mut builder.tree, root, viewport, shaper)?;
+        compute_layout_with_root_width(
+            &mut builder.tree,
+            root,
+            viewport,
+            ghost_root_width,
+            shaper,
+        )?;
         // overlay 子树与页面根断开，不计入页面布局；它们每次场景构建都会
         // 重新测量，由发射阶段把节点数补进 LayoutStats。
         let overlay_nodes: u64 = builder
@@ -355,6 +348,7 @@ impl RetainedLayout {
             target_overlay_rects: HashMap::new(),
             target_layout_dirty: true,
             has_active_layout_animation: false,
+            ghost_root_width,
         };
         Ok((state, nodes_recomputed, styles_resolved))
     }
@@ -1470,29 +1464,4 @@ pub(super) fn invalidate(
         invalidated.insert(node);
         current = tree.parent(node);
     }
-}
-
-pub(super) fn compute_layout(
-    tree: &mut CalcTaffyTree<TextContext>,
-    root: TaffyNodeId,
-    viewport: Viewport,
-    shaper: &mut TextShaper,
-) -> Result<(), SceneError> {
-    let available = TaffySize {
-        width: AvailableSpace::Definite(viewport.width()),
-        height: AvailableSpace::MaxContent,
-    };
-    let fixed_icb = TaffySize {
-        width: viewport.width(),
-        height: viewport.height(),
-    };
-    let fixed_icb_direction = tree.style(root).map_err(layout_error)?.direction;
-    tree.compute_layout_with_viewport(
-        root,
-        available,
-        fixed_icb,
-        fixed_icb_direction,
-        |inputs, _node, context, style, calcs| measure_leaf(shaper, inputs, context, style, calcs),
-    )
-    .map_err(layout_error)
 }

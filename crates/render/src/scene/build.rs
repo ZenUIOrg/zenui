@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
 use taffy::ResolveOrZero;
-use taffy::prelude::{Style, length};
+use taffy::Size as TaffySize;
+use taffy::prelude::{AvailableSpace, Style, length};
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
     SnapshotNode, SnapshotOrientation, SnapshotState,
@@ -28,9 +29,9 @@ use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
 use crate::layout::geometry::Viewport;
 use crate::layout::{
     button_style, checkbox_style, container_style, icon_style, image_style, input_style,
-    layout_error, overlay_style, root_style, text_container_style, text_leaf_style,
+    layout_error, measure_leaf, overlay_style, root_style, text_container_style, text_leaf_style,
 };
-use crate::text::TextContext;
+use crate::text::{TextContext, TextShaper};
 
 use super::cascade_bridge::apply_cascade_overlay;
 use super::cascade_bridge_conv::overflow_to_taffy;
@@ -538,6 +539,16 @@ fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, 
         })
 }
 
+/// 独立退出幽灵微场景的根上下文：保留卸载前父级计算样式、祖先工具表、兄弟序号与父容器内容尺寸。
+pub(super) struct GhostRootContext<'a> {
+    pub(super) detached: bool,
+    pub(super) parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+    pub(super) ancestor_utilities: &'a [zenui_style::cascade::SheetRef],
+    pub(super) root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
+    /// 非 overlay 幽灵卸载前的父容器内容尺寸 `(pw, ph)`；仅约束合成根布局可用区，不替换真实视口。
+    pub(super) container_size: Option<(f32, f32)>,
+}
+
 /// 全量构建的 Taffy 树；结果交给 `RetainedLayout` 成为下一轮保留状态。
 pub(super) struct Builder<'a> {
     pub(super) snapshot: &'a PresentationSnapshot,
@@ -564,6 +575,8 @@ pub(super) struct Builder<'a> {
     pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
     /// 退出幽灵微场景根部继承的卸载前父节点计算样式（常规主场景为 `None`）。
     root_parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+    /// 非 overlay 退出幽灵合成根的父容器内容尺寸（常规主场景与 overlay 幽灵为 `None`）。
+    ghost_container_size: Option<(f32, f32)>,
 }
 
 /// 元素是否是 overlay intrinsic；调用方据此把子树从页面流中摘出。
@@ -616,22 +629,20 @@ impl<'a> Builder<'a> {
             overlays: Vec::new(),
             pseudo_nodes: HashMap::new(),
             root_parent_computed: None,
+            ghost_container_size: None,
         }
     }
 
-    /// 为独立退出幽灵微场景注入卸载前保留的父节点计算样式、祖先工具类表与兄弟序号。
-    pub(super) fn with_ghost_root_context(
-        mut self,
-        detached: bool,
-        parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
-        ancestor_utilities: &[zenui_style::cascade::SheetRef],
-        root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
-    ) -> Self {
-        if detached || parent_computed.is_some() {
-            self.cascade.mark_detached_subtree(root_sibling_position);
+    /// 为独立退出幽灵微场景注入卸载前保留的父节点计算样式、祖先工具类表、兄弟序号与父容器尺寸。
+    pub(super) fn with_ghost_root_context(mut self, ctx: GhostRootContext<'_>) -> Self {
+        if ctx.detached || ctx.parent_computed.is_some() {
+            self.cascade
+                .mark_detached_subtree(ctx.root_sibling_position);
         }
-        self.root_parent_computed = parent_computed;
-        self.cascade.prepend_ancestor_utilities(ancestor_utilities);
+        self.root_parent_computed = ctx.parent_computed;
+        self.cascade
+            .prepend_ancestor_utilities(ctx.ancestor_utilities);
+        self.ghost_container_size = ctx.container_size;
         self
     }
 
@@ -654,8 +665,13 @@ impl<'a> Builder<'a> {
                 SnapshotNode::Text(_) => return Err(SceneError::BareRootText),
             }
         }
+        let mut style = root_style(viewport, self.env.direction());
+        if let Some((pw, ph)) = self.ghost_container_size {
+            style.size.width = taffy::style::Dimension::length(pw);
+            style.min_size.height = taffy::style::LengthPercentageAuto::length(ph);
+        }
         self.tree
-            .new_with_children(root_style(viewport, self.env.direction()), &roots)
+            .new_with_children(style, &roots)
             .map_err(layout_error)
     }
 
@@ -870,4 +886,39 @@ impl<'a> Builder<'a> {
         );
         Ok(node)
     }
+}
+
+pub(super) fn compute_layout(
+    tree: &mut CalcTaffyTree<TextContext>,
+    root: TaffyNodeId,
+    viewport: Viewport,
+    shaper: &mut TextShaper,
+) -> Result<(), SceneError> {
+    compute_layout_with_root_width(tree, root, viewport, None, shaper)
+}
+
+pub(super) fn compute_layout_with_root_width(
+    tree: &mut CalcTaffyTree<TextContext>,
+    root: TaffyNodeId,
+    viewport: Viewport,
+    root_width: Option<f32>,
+    shaper: &mut TextShaper,
+) -> Result<(), SceneError> {
+    let available = TaffySize {
+        width: AvailableSpace::Definite(root_width.unwrap_or(viewport.width())),
+        height: AvailableSpace::MaxContent,
+    };
+    let fixed_icb = TaffySize {
+        width: viewport.width(),
+        height: viewport.height(),
+    };
+    let fixed_icb_direction = tree.style(root).map_err(layout_error)?.direction;
+    tree.compute_layout_with_viewport(
+        root,
+        available,
+        fixed_icb,
+        fixed_icb_direction,
+        |inputs, _node, context, style, calcs| measure_leaf(shaper, inputs, context, style, calcs),
+    )
+    .map_err(layout_error)
 }

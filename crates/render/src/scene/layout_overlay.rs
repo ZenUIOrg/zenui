@@ -672,7 +672,16 @@ pub(super) fn emit_ghost_scene(
     last_origin: Point,
     anchor_shift: &mut Option<Point>,
 ) -> Result<Scene, SceneError> {
-    let overlay_root = overlay_state.and_then(|_| layout.element_node(root_id));
+    let overlay_root = match overlay_state {
+        Some(_) => Some(
+            layout
+                .element_node(root_id)
+                .ok_or_else(|| SceneError::Layout {
+                    message: String::from("an exiting overlay ghost lost its layout root"),
+                })?,
+        ),
+        None => None,
+    };
     if let (Some(ov_node), Some(ov_state)) = (overlay_root, overlay_state) {
         let mut style = layout.tree.style(ov_node).map_err(layout_error)?.clone();
         if ov_state.is_window_frame {
@@ -757,6 +766,41 @@ pub(super) fn emit_ghost_scene(
     if overlay_root.is_none_or(|ov| !layout.node_target_establishes_fixed_cb(ov)) {
         target_viewport_icb_roots.insert(emit_root);
     }
+    // 非 overlay 幽灵同样在真实视口坐标 `non_overlay_origin` 处直接发射，使视口裁剪与
+    // 内部 `position: fixed` 后代均落到真实视口坐标系；若离场根节点自身是 `position: fixed`
+    // 且相对某非零变换祖先定位（`origin != ZERO`），则 `layout.root` 代理该变换祖先而非视口 ICB。
+    let non_overlay_origin = if overlay_root.is_none() {
+        let ghost_node = layout.element_node(root_id);
+        let (child_loc, is_hidden, is_fixed_root) = match ghost_node {
+            Some(node) => {
+                let loc = layout.tree.layout(node).map_err(layout_error)?.location;
+                let style = layout.tree.style(node).map_err(layout_error)?;
+                (
+                    Point::new(loc.x, loc.y),
+                    style.display == taffy::prelude::Display::None,
+                    style.position == taffy::prelude::Position::Fixed,
+                )
+            }
+            None => (Point::ZERO, true, false),
+        };
+        let origin = match *anchor_shift {
+            Some(pt) => pt,
+            None => {
+                let pt = Point::new(last_origin.x - child_loc.x, last_origin.y - child_loc.y);
+                if !is_hidden {
+                    *anchor_shift = Some(pt);
+                }
+                pt
+            }
+        };
+        if is_fixed_root && (origin.x != 0.0 || origin.y != 0.0) {
+            viewport_icb_roots.remove(&emit_root);
+            target_viewport_icb_roots.remove(&emit_root);
+        }
+        origin
+    } else {
+        Point::ZERO
+    };
     let stacking = Stacking::new(snapshot, env, layout)?;
     let mut emitter = Emitter {
         layout,
@@ -779,14 +823,28 @@ pub(super) fn emit_ghost_scene(
         emitter.refresh_bases_subtree(ov_node)?;
         emitter.refresh_scroll_plan(ov_node, shaper);
         let ov_layout = emitter.layout.tree.layout(ov_node).map_err(layout_error)?;
+        let is_hidden = emitter
+            .layout
+            .tree
+            .style(ov_node)
+            .map_err(layout_error)?
+            .display
+            == taffy::prelude::Display::None;
         // `<overlay>` 幽灵直接在真实视口坐标 `origin` 处发射（外层嫁接不叠平移），
         // 使视口裁剪与无变换浮层内的 `position: fixed` 子元素均与存活 `emit_unit` 保持一致。
-        let origin = *anchor_shift.get_or_insert_with(|| {
-            Point::new(
-                last_origin.x - ov_layout.location.x,
-                last_origin.y - ov_layout.location.y,
-            )
-        });
+        let origin = match *anchor_shift {
+            Some(pt) => pt,
+            None => {
+                let pt = Point::new(
+                    last_origin.x - ov_layout.location.x,
+                    last_origin.y - ov_layout.location.y,
+                );
+                if !is_hidden {
+                    *anchor_shift = Some(pt);
+                }
+                pt
+            }
+        };
         let rect = Rect::new(
             origin.x + ov_layout.location.x,
             origin.y + ov_layout.location.y,
@@ -840,13 +898,13 @@ pub(super) fn emit_ghost_scene(
     } else {
         emitter.emit_node(
             emit_root,
-            Point::ZERO,
-            Point::ZERO,
+            non_overlay_origin,
+            non_overlay_origin,
             None,
             viewport_rect,
             TransformId::ROOT,
-            Point::ZERO,
-            TargetParentFrame::new(TransformId::ROOT, Point::ZERO),
+            non_overlay_origin,
+            TargetParentFrame::new(TransformId::ROOT, non_overlay_origin),
             ClipId::ROOT,
             ClipId::ROOT,
             EffectId::ROOT,

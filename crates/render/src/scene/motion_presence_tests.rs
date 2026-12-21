@@ -1317,3 +1317,182 @@ fn overlay_exit_ghost_preserves_placement_caps_transform_origin_and_fixed_cb() {
         "position:fixed child inside non-transforming anchored overlay must stay at viewport (10,20), got {ghost_plain_fixed_r:?}"
     );
 }
+
+#[test]
+fn non_overlay_exit_ghost_uses_real_viewport_for_culling_fixed_descendants_and_media_vw() {
+    use std::time::Duration;
+    use zenui_presentation::SnapshotElement;
+
+    fn find_label<'a>(snap: &'a PresentationSnapshot, label: &str) -> &'a SnapshotElement {
+        snap.elements()
+            .find(|el| el.semantics().label() == Some(label))
+            .expect(label)
+    }
+
+    fn world_rect_opt(scene: &Scene, id: NodeId) -> Option<crate::layout::geometry::Rect> {
+        let (item, pe) = scene
+            .display_list()
+            .items
+            .iter()
+            .find_map(|it| match &it.payload {
+                DisplayPayload::Element { element, .. } if element.id == id => {
+                    Some((it, element.as_ref()))
+                }
+                _ => None,
+            })?;
+        let mat = scene.property_trees.transforms.get(item.transform_id).world;
+        let shifted = crate::layout::geometry::Rect::new(
+            pe.rect.x + item.local_offset.x,
+            pe.rect.y + item.local_offset.y,
+            pe.rect.width,
+            pe.rect.height,
+        );
+        Some(mat.map_rect(shifted))
+    }
+
+    #[component]
+    fn NonOverlayViewportApp() -> MountResult<MountPlan> {
+        let show = signal(true);
+        css! {
+            .slide-up {
+                width: 100px; height: 40px; opacity: 1; transform: translateY(0px);
+                transition: transform 200ms linear, opacity 200ms linear;
+                background-color: rgb(255, 0, 0);
+            }
+            .slide-up[data-ending-style] { transform: translateY(-60px); opacity: 0; }
+            .slide-over {
+                width: 60px; height: 30px; opacity: 1; transform: translateX(0px);
+                transition: transform 200ms linear, opacity 200ms linear;
+                background-color: rgb(255, 128, 0);
+            }
+            .slide-over[data-ending-style] { transform: translateX(160px); opacity: 0; }
+            .card-fixed {
+                width: 80px; height: 40px; opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(0, 180, 0);
+            }
+            .card-fixed[data-ending-style] { opacity: 0; }
+            .tr-card {
+                width: 80px; height: 40px; opacity: 1; transform: translateY(0px);
+                transition: transform 200ms linear, opacity 200ms linear;
+                background-color: rgb(0, 140, 180);
+            }
+            .tr-card[data-ending-style] { transform: translateY(80px); opacity: 0; }
+            .vw-exit {
+                width: 50vw; height: 30px; opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(0, 0, 255);
+            }
+            @media (min-width: 300px) {
+                .vw-exit[data-ending-style] { opacity: 0; }
+            }
+            .tr-host {
+                position: absolute; left: 100px; top: 120px; width: 100px; height: 60px;
+                transform: translateX(0px);
+            }
+            .fixed-root {
+                position: fixed; left: 10px; top: 20px; width: 40px; height: 30px;
+                opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(200, 0, 200);
+            }
+            .fixed-root[data-ending-style] { opacity: 0; }
+        }
+        view! {
+            <view style="position: relative; width: 320px; height: 400px">
+                <button aria:label="HideAll" on:click={move || show.set(false)}>"h"</button>
+                <view style="width: 320px; height: 180px" />
+                <Show when={show}>
+                    <view aria:label="SlideUp" class="slide-up" />
+                    <view aria:label="CardFixed" class="card-fixed">
+                        <view aria:label="CardFixedChild"
+                              style="position: fixed; left: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(255, 0, 255)" />
+                        <view aria:label="CardFixedRight"
+                              style="position: fixed; right: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(0, 255, 255)" />
+                    </view>
+                    <view aria:label="TrCard" class="tr-card">
+                        <view aria:label="TrCardFixed"
+                              style="position: fixed; left: 10px; top: 20px; width: 20px; height: 20px; background-color: rgb(255, 255, 0)" />
+                    </view>
+                </Show>
+                <view style="width: 100px; height: 60px">
+                    <Show when={show}>
+                        <view aria:label="VwExit" class="vw-exit" />
+                        <view aria:label="SlideOver" class="slide-over" />
+                    </Show>
+                </view>
+                <view class="tr-host">
+                    <Show when={show}>
+                        <view aria:label="FixedRoot" class="fixed-root" />
+                    </Show>
+                </view>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <NonOverlayViewportApp /> })
+        .expect("mount");
+    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let snap0 = runtime.presentation().expect("snap0");
+    let slide_up_id = find_label(&snap0, "SlideUp").id();
+    let card_fixed_child = find_label(&snap0, "CardFixedChild").id();
+    let card_fixed_right = find_label(&snap0, "CardFixedRight").id();
+    let tr_card_id = find_label(&snap0, "TrCard").id();
+    let tr_card_fixed = find_label(&snap0, "TrCardFixed").id();
+    let vw_exit_id = find_label(&snap0, "VwExit").id();
+    let slide_over_id = find_label(&snap0, "SlideOver").id();
+    let fixed_root_id = find_label(&snap0, "FixedRoot").id();
+
+    let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
+    let live_slide_y = s0.node(slide_up_id).unwrap().rect().y;
+    let live_tr_y = s0.node(tr_card_id).unwrap().rect().y;
+    let live_fixed_root = world_rect_opt(&s0, fixed_root_id).expect("live fixed root");
+    assert!((live_fixed_root.x - 110.0).abs() < 0.5 && (live_fixed_root.y - 140.0).abs() < 0.5);
+
+    runtime.click_label("HideAll").expect("hide");
+    let snap1 = runtime.presentation().expect("snap1");
+    let _ = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("hide0");
+    cache.advance(Duration::from_millis(100)); // t=50%
+    let s50 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s50");
+
+    // 1) 无变换退出容器的 position:fixed 后代留在真实视口坐标，且 right:10px 按 320px 视口而非窄父容器计算
+    let cf_r = world_rect_opt(&s50, card_fixed_child).expect("cf child");
+    assert!(
+        (cf_r.x - 10.0).abs() < 0.5 && (cf_r.y - 20.0).abs() < 0.5,
+        "{cf_r:?}"
+    );
+    let cfr_r = world_rect_opt(&s50, card_fixed_right).expect("cf right");
+    assert!(
+        (cfr_r.x - 280.0).abs() < 0.5 && (cfr_r.y - 20.0).abs() < 0.5,
+        "{cfr_r:?}"
+    );
+    // 2) 带 transform 的退出容器内 position:fixed 后代跟随容器平移 +40px
+    let trf_r = world_rect_opt(&s50, tr_card_fixed).expect("tr fixed");
+    assert!(
+        (trf_r.y - (live_tr_y + 40.0 + 20.0)).abs() < 0.5,
+        "{trf_r:?}"
+    );
+    // 3) 窄父容器 (100x60) 内的 50vw + @media(min-width: 300px) 保持 160px 且继续退场不提前中止
+    let vw_r = world_rect_opt(&s50, vw_exit_id).expect("vw ghost alive at t=50%");
+    assert!(
+        (vw_r.width - 160.0).abs() < 0.5,
+        "50vw must stay 160px (not 50px), got {vw_r:?}"
+    );
+    // 4) 位于变换祖先内的 position:fixed 幽灵根保持原世界坐标 (110, 140) 不跳回 (10, 20)
+    let fr_r = world_rect_opt(&s50, fixed_root_id).expect("fixed root ghost");
+    assert!(
+        (fr_r.x - 110.0).abs() < 0.5 && (fr_r.y - 140.0).abs() < 0.5,
+        "{fr_r:?}"
+    );
+
+    cache.advance(Duration::from_millis(50)); // t=75% (translateY=-45px, translateX=+120px)
+    let s75 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s75");
+    // 5) 向上滑出 translateY=-45px（完整越过本地 y=0）与向右滑出窄父容器（x=+120px > pw=100）均不得提前被剔除
+    let su_r = world_rect_opt(&s75, slide_up_id).expect("slide-up must not be culled at t=75%");
+    assert!((su_r.y - (live_slide_y - 45.0)).abs() < 0.5, "{su_r:?}");
+    let so_r = world_rect_opt(&s75, slide_over_id)
+        .expect("slide-over past narrow parent must not be culled");
+    assert!((so_r.x - 120.0).abs() < 0.5, "{so_r:?}");
+}

@@ -23,6 +23,7 @@ use zenui_style::cascade::{ComputedStyle, Environment, LogicalSiblingPosition, S
 use crate::layout::geometry::{Point, Viewport};
 use crate::text::TextShaper;
 
+use super::build::GhostRootContext;
 use super::cascade_tree::RetainedCascadeTree;
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::layout_overlay::OverlayGhostState;
@@ -61,7 +62,7 @@ struct ExitingPresenceGhost {
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
     last_origin: Point,
-    /// 首帧确定的原点补偿（普通幽灵为嫁接平移，overlay 幽灵为微场景内视口发射原点），避免重复累加外边距。
+    /// 首帧确定的微场景视口发射原点补偿，避免重复累加外边距。
     anchor_shift: Option<Point>,
     last_parent_size: (f32, f32),
     ancestors: Vec<NodeId>,
@@ -494,30 +495,31 @@ impl MotionPresence {
         let ghosts = std::mem::take(&mut self.exiting_ghosts);
 
         for mut ghost in ghosts {
-            let mini_vp = if ghost.overlay_state.is_some() {
-                viewport
-            } else {
+            let container_size = ghost.overlay_state.is_none().then(|| {
                 let (pw, ph) = ghost
                     .parent_id
                     .and_then(|pid| scene.node(pid))
                     .map_or(ghost.last_parent_size, |p| {
                         (p.content_rect().width, p.content_rect().height)
                     });
-                Viewport::new(pw.max(1.0), ph.max(1.0), viewport.scale()).unwrap_or(viewport)
-            };
+                (pw.max(1.0), ph.max(1.0))
+            });
             let empty_paths = InteractionPaths::default();
             let dummy_motion = Motion::new();
             let Ok((mut mini_layout, _, _)) = RetainedLayout::full_with_root_context(
                 &ghost.exit_snapshot,
-                mini_vp,
+                viewport,
                 env,
                 &empty_paths,
                 &dummy_motion,
                 shaper,
-                ghost.detached,
-                ghost.parent_computed.clone(),
-                &ghost.ancestor_utilities,
-                ghost.sibling_position,
+                Some(GhostRootContext {
+                    detached: ghost.detached,
+                    parent_computed: ghost.parent_computed.clone(),
+                    ancestor_utilities: &ghost.ancestor_utilities,
+                    root_sibling_position: ghost.sibling_position,
+                    container_size,
+                }),
             ) else {
                 retired.push((ghost.root_id, ghost.covered_departed, ghost.subtree_keys));
                 continue;
@@ -527,7 +529,7 @@ impl MotionPresence {
                 &mut mini_layout,
                 engine,
                 &ghost.exit_snapshot,
-                mini_vp,
+                viewport,
                 env,
                 now_ms,
                 shaper,
@@ -543,7 +545,7 @@ impl MotionPresence {
                 &mut mini_layout,
                 &mut temp_motion,
                 &ghost.exit_snapshot,
-                mini_vp,
+                viewport,
                 env,
                 &empty_paths,
                 shaper,
@@ -554,26 +556,7 @@ impl MotionPresence {
                 &mut ghost.anchor_shift,
             )?;
 
-            let shift = if ghost.overlay_state.is_some() {
-                PaintMatrix::IDENTITY
-            } else {
-                let shift_pt = match ghost.anchor_shift {
-                    Some(pt) => pt,
-                    None => {
-                        let mini_origin = mini_scene
-                            .node(ghost.root_id)
-                            .map_or(Point::ZERO, |el| Point::new(el.rect().x, el.rect().y));
-                        let pt = Point::new(
-                            ghost.last_origin.x - mini_origin.x,
-                            ghost.last_origin.y - mini_origin.y,
-                        );
-                        ghost.anchor_shift = Some(pt);
-                        pt
-                    }
-                };
-                PaintMatrix::translate(shift_pt.x, shift_pt.y)
-            };
-            graft_mini_scene_as_exit(scene, ghost.root_id, &mini_scene, shift);
+            graft_mini_scene_as_exit(scene, ghost.root_id, &mini_scene, PaintMatrix::IDENTITY);
 
             active_roots.push(ghost.root_id);
             ghost.finite_deadline_ms = summary.finite_deadline_ms;
