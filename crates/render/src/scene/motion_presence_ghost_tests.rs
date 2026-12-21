@@ -945,6 +945,25 @@ fn non_overlay_exit_ghost_preserves_hoisted_fixed_descendant_static_shift_and_ed
         crate::layout::geometry::Rect::new(240.0, 280.0, 0.0, 0.0),
         "live SingularPanel collapsed at scale(0) origin",
     );
+    // 显式核实两处中间滚动容器未触发夹紧：提升的 `position: fixed` 自动轴不受中间滚动容器偏移影响。
+    assert!(
+        (live_sfa.y - live_sp.y - 8.0).abs() < 0.5,
+        "live ScrolledFixedAuto must stay 8px below scrolled flow panel (unscrolled by MidScroller): sp={live_sp:?}, sfa={live_sfa:?}"
+    );
+    rect_approx_eq(
+        live_psp,
+        crate::layout::geometry::Rect::new(150.0, 338.0, 60.0, 20.0),
+        "live PlainScrolledPanel (330 + 14 - 6 scroll)",
+    );
+    rect_approx_eq(
+        live_psfa_plain,
+        crate::layout::geometry::Rect::new(150.0, 344.0, 12.0, 12.0),
+        "live PlainScrolledFixedAuto (330 + 14 unscrolled)",
+    );
+    assert!(
+        (live_psfa_plain.y - live_psp.y - 6.0).abs() < 0.5,
+        "live PlainScrolledFixedAuto must stay 6px below PlainScrolledPanel: psp={live_psp:?}, psfa={live_psfa_plain:?}"
+    );
 
     runtime.click_label("HideDesc").expect("hide");
     let snap1 = runtime.presentation().expect("snap1");
@@ -1104,4 +1123,240 @@ fn non_overlay_exit_ghost_preserves_hoisted_fixed_descendant_static_shift_and_ed
         "singular scale(0) ghost must stay finite: {sing120:?}"
     );
     rect_approx_eq(sing120, live_sing, "s120 SingularPanel");
+}
+
+#[test]
+fn non_overlay_exit_ghost_inside_untransformed_overlay_and_scrolled_page_preserves_fixed_static_origin()
+ {
+    #[component]
+    fn OverlayAndScrolledPageFixedGhostApp() -> MountResult<MountPlan> {
+        let show = signal(true);
+        css! {
+            .panel {
+                width: 80px;
+                height: 30px;
+                opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(60, 140, 80);
+            }
+            .panel[data-ending-style] {
+                opacity: 0;
+            }
+            .rel-to-fixed {
+                position: relative;
+                width: 60px;
+                height: 24px;
+                opacity: 1;
+                transition: opacity 200ms linear, position 200ms linear allow-discrete;
+                background-color: rgb(90, 130, 210);
+            }
+            .rel-to-fixed[data-ending-style] {
+                position: fixed;
+                opacity: 0;
+            }
+            .disc-left {
+                position: fixed;
+                width: 18px;
+                height: 18px;
+                left: auto;
+                transition: left 200ms linear allow-discrete;
+                background-color: rgb(220, 90, 60);
+            }
+            .panel[data-ending-style] .disc-left {
+                left: 40px;
+            }
+        }
+        view! {
+            <view style="width: 320px; height: 1000px; padding-left: 20px; padding-top: 80px">
+                <button aria:label="HideOv" on:click={move || show.set(false)}>"h"</button>
+                // 1) 滚动页面普通流幽灵 + 视口 fixed auto 后代（流受 -50 页面滚动影响，fixed auto 保持未滚动静态位置）
+                <Show when={show}>
+                    <view aria:label="PageScrolledPanel" class="panel" style="margin-top: 30px">
+                        <view aria:label="PageScrolledFixedAuto"
+                              style="position: fixed; width: 16px; height: 16px; background-color: rgb(200, 120, 40)" />
+                    </view>
+                </Show>
+                // 2) 未变换 frame="window" overlay 内的非 overlay 幽灵（含 fixed auto 后代与 relative -> fixed 根）
+                <overlay open={true} frame="window">
+                    <view style="padding-left: 10px; padding-top: 14px">
+                        <Show when={show}>
+                            <view aria:label="WinModalPanel" class="panel">
+                                <view aria:label="WinModalFixedAuto"
+                                      style="position: fixed; width: 20px; height: 20px; background-color: rgb(255, 60, 60)" />
+                            </view>
+                        </Show>
+                        <Show when={show}>
+                            <view aria:label="WinModalRelToFixed" class="rel-to-fixed" />
+                        </Show>
+                    </view>
+                </overlay>
+                // 3) 未变换锚点 overlay（anchor 100,120）内的非 overlay 幽灵（验证不混入 placement + page scroll）
+                <overlay open={true} anchor-x="100" anchor-y="120" side="bottom"
+                         align="start" collision="none" style="width: 120px; height: 80px">
+                    <view style="padding-left: 12px; padding-top: 16px">
+                        <Show when={show}>
+                            <view aria:label="AnchoredPanel" class="panel">
+                                <view aria:label="AnchoredFixedAuto"
+                                      style="position: fixed; width: 20px; height: 20px; background-color: rgb(80, 220, 140)" />
+                                <view aria:label="AnchoredDisc" class="disc-left" />
+                            </view>
+                        </Show>
+                    </view>
+                </overlay>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <OverlayAndScrolledPageFixedGhostApp /> })
+        .expect("mount");
+    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let snap0 = runtime.presentation().expect("snap0");
+
+    let page_panel = label_id(&snap0, "PageScrolledPanel");
+    let page_fa = label_id(&snap0, "PageScrolledFixedAuto");
+    let win_panel = label_id(&snap0, "WinModalPanel");
+    let win_fa = label_id(&snap0, "WinModalFixedAuto");
+    let win_r2f = label_id(&snap0, "WinModalRelToFixed");
+    let anchored_panel = label_id(&snap0, "AnchoredPanel");
+    let anchored_fa = label_id(&snap0, "AnchoredFixedAuto");
+    let anchored_disc = label_id(&snap0, "AnchoredDisc");
+
+    // 显式注入 50px 页面垂直滚动，验证 overlay 内部幽灵绝不混入 page scroll 或 placement。
+    let env = SceneEnv::default().with_scroll_offset(50);
+    let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
+    assert_eq!(s0.scroll_offset(), 50);
+
+    let live_page_panel = world_rect_of(&s0, page_panel);
+    let live_page_fa = world_rect_of(&s0, page_fa);
+    let live_win_panel = world_rect_of(&s0, win_panel);
+    let live_win_fa = world_rect_of(&s0, win_fa);
+    let live_win_r2f = world_rect_of(&s0, win_r2f);
+    let live_anchored_panel = world_rect_of(&s0, anchored_panel);
+    let live_anchored_fa = world_rect_of(&s0, anchored_fa);
+    let live_anchored_disc = world_rect_of(&s0, anchored_disc);
+
+    // 明确数值锚定，防止 live/ghost 同偏掩盖回归。
+    assert!(
+        (live_page_fa.y - live_page_panel.y - 50.0).abs() < 0.5,
+        "page scrolled fixed auto must stay 50px below scrolled flow panel: panel={live_page_panel:?}, fa={live_page_fa:?}"
+    );
+    rect_approx_eq(
+        live_win_panel,
+        crate::layout::geometry::Rect::new(10.0, 14.0, 80.0, 30.0),
+        "live WinModalPanel",
+    );
+    rect_approx_eq(
+        live_win_fa,
+        crate::layout::geometry::Rect::new(10.0, 14.0, 20.0, 20.0),
+        "live WinModalFixedAuto (no +50 page scroll leak)",
+    );
+    rect_approx_eq(
+        live_win_r2f,
+        crate::layout::geometry::Rect::new(10.0, 44.0, 60.0, 24.0),
+        "live WinModalRelToFixed",
+    );
+    rect_approx_eq(
+        live_anchored_panel,
+        crate::layout::geometry::Rect::new(112.0, 136.0, 80.0, 30.0),
+        "live AnchoredPanel (100+12, 120+16)",
+    );
+    rect_approx_eq(
+        live_anchored_fa,
+        crate::layout::geometry::Rect::new(12.0, 16.0, 20.0, 20.0),
+        "live AnchoredFixedAuto (overlay-root local Taffy coords, no placement/scroll)",
+    );
+    rect_approx_eq(
+        live_anchored_disc,
+        crate::layout::geometry::Rect::new(12.0, 16.0, 18.0, 18.0),
+        "live AnchoredDisc",
+    );
+
+    runtime.click_label("HideOv").expect("hide");
+    let snap1 = runtime.presentation().expect("snap1");
+
+    // t=0ms：首帧全部幽灵根与 fixed auto 后代与 live 完全一致。
+    let s_ex0 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("ex0");
+    rect_approx_eq(
+        world_rect_of(&s_ex0, page_panel),
+        live_page_panel,
+        "ex0 PageScrolledPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, page_fa),
+        live_page_fa,
+        "ex0 PageScrolledFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, win_panel),
+        live_win_panel,
+        "ex0 WinModalPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, win_fa),
+        crate::layout::geometry::Rect::new(10.0, 14.0, 20.0, 20.0),
+        "ex0 WinModalFixedAuto must not teleport by +(50, 50)",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, win_r2f),
+        live_win_r2f,
+        "ex0 WinModalRelToFixed",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, anchored_panel),
+        live_anchored_panel,
+        "ex0 AnchoredPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, anchored_fa),
+        crate::layout::geometry::Rect::new(12.0, 16.0, 20.0, 20.0),
+        "ex0 AnchoredFixedAuto must not teleport by placement + page scroll",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, anchored_disc),
+        live_anchored_disc,
+        "ex0 AnchoredDisc",
+    );
+
+    // t=120ms：allow-discrete 翻转后，relative -> fixed 保持原位 (10, 44)，left: auto -> 40px 落到 (40, 16)。
+    cache.advance(Duration::from_millis(120));
+    let s120 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s120");
+    rect_approx_eq(
+        world_rect_of(&s120, page_panel),
+        live_page_panel,
+        "s120 PageScrolledPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, page_fa),
+        live_page_fa,
+        "s120 PageScrolledFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, win_fa),
+        crate::layout::geometry::Rect::new(10.0, 14.0, 20.0, 20.0),
+        "s120 WinModalFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, win_r2f),
+        crate::layout::geometry::Rect::new(10.0, 44.0, 60.0, 24.0),
+        "s120 WinModalRelToFixed stays at (10, 44) after position: relative -> fixed flip",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, anchored_panel),
+        live_anchored_panel,
+        "s120 AnchoredPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, anchored_fa),
+        crate::layout::geometry::Rect::new(12.0, 16.0, 20.0, 20.0),
+        "s120 AnchoredFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, anchored_disc),
+        crate::layout::geometry::Rect::new(40.0, 16.0, 18.0, 18.0),
+        "s120 AnchoredDisc flips X to explicit 40 while preserving Y=16",
+    );
 }

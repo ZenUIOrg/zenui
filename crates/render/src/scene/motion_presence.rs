@@ -43,7 +43,7 @@ pub(super) struct PresenceLiveRecord {
     pub(super) ancestor_utilities: Vec<SheetRef>,
     pub(super) sibling_position: Option<LogicalSiblingPosition>,
     pub(super) last_origin: Point,
-    pub(super) last_content_origin: Point,
+    pub(super) last_fixed_static_origin: Point,
     pub(super) last_parent_size: (f32, f32),
     pub(super) ancestors: Vec<NodeId>,
     pub(super) overlay_state: Option<OverlayGhostState>,
@@ -64,7 +64,7 @@ struct ExitingPresenceGhost {
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
     last_origin: Point,
-    last_content_origin: Point,
+    last_fixed_static_origin: Point,
     /// 首个可见帧确定的微场景视口发射原点补偿（普通流/浮层与 `position: fixed` 静态轴隔离锁存）。
     anchor_shift: GhostAnchorShift,
     last_parent_size: (f32, f32),
@@ -360,7 +360,7 @@ impl MotionPresence {
                 ancestor_utilities: record.ancestor_utilities,
                 sibling_position: record.sibling_position,
                 last_origin: record.last_origin,
-                last_content_origin: record.last_content_origin,
+                last_fixed_static_origin: record.last_fixed_static_origin,
                 anchor_shift: GhostAnchorShift::default(),
                 last_parent_size: record.last_parent_size,
                 ancestors: record.ancestors,
@@ -465,6 +465,12 @@ impl MotionPresence {
             } else {
                 resolve_live_fixed_cb(scene, layout, id, scene_el.rect(), scene_el.content_rect())
             };
+            let last_fixed_static_origin = layout
+                .element_node(id)
+                .and_then(|start| resolve_taffy_fixed_static_origin(layout, start, None))
+                .unwrap_or_else(|| {
+                    Point::new(scene_el.content_rect().x, scene_el.content_rect().y)
+                });
             self.live_exit_records.insert(
                 id,
                 PresenceLiveRecord {
@@ -475,10 +481,7 @@ impl MotionPresence {
                     ancestor_utilities,
                     sibling_position,
                     last_origin: Point::new(scene_el.rect().x, scene_el.rect().y),
-                    last_content_origin: Point::new(
-                        scene_el.content_rect().x,
-                        scene_el.content_rect().y,
-                    ),
+                    last_fixed_static_origin,
                     last_parent_size: parent_size,
                     ancestors,
                     overlay_state,
@@ -571,7 +574,7 @@ impl MotionPresence {
                 ghost.overlay_state,
                 ghost.fixed_cb,
                 ghost.last_origin,
-                ghost.last_content_origin,
+                ghost.last_fixed_static_origin,
                 &mut ghost.anchor_shift,
             )?;
 
@@ -636,17 +639,28 @@ fn resolve_live_fixed_cb(
             ));
             // 因为 `ancestor` 是最近 `establishes_fixed_cb` 祖先，两者间无任何中间 CSS 变换；
             // 用双方变换前布局矩形差值直接得到元素在 `ancestor` padding-box 坐标系内的精确局部原点，
-            // 并另用 `content_rect` 差值保存未含中间滚动容器偏移的静态原点供提升的 `position: fixed` 后代使用。
+            // 并沿 Taffy 包含块链累加未滚动态偏移供提升的 `position: fixed` 后代使用。
             let local_origin = Point::new(
                 element_rect.x - (ancestor_el.rect().x - scroll.0 + ancestor_layout.border.left),
                 element_rect.y - (ancestor_el.rect().y - scroll.1 + ancestor_layout.border.top),
             );
-            let fixed_static_origin = Point::new(
-                element_content_rect.x
-                    - (ancestor_el.content_rect().x + ancestor_layout.border.left),
-                element_content_rect.y
-                    - (ancestor_el.content_rect().y + ancestor_layout.border.top),
-            );
+            let fixed_static_origin =
+                resolve_taffy_fixed_static_origin(layout, start, Some(ancestor)).map_or_else(
+                    || {
+                        Point::new(
+                            element_content_rect.x
+                                - (ancestor_el.content_rect().x + ancestor_layout.border.left),
+                            element_content_rect.y
+                                - (ancestor_el.content_rect().y + ancestor_layout.border.top),
+                        )
+                    },
+                    |pt| {
+                        Point::new(
+                            pt.x - ancestor_layout.border.left,
+                            pt.y - ancestor_layout.border.top,
+                        )
+                    },
+                );
             return Some(GhostFixedCb {
                 transform,
                 local_origin,
@@ -656,6 +670,37 @@ fn resolve_live_fixed_cb(
             });
         }
         cur = layout.tree.parent(ancestor);
+    }
+    None
+}
+
+/// 沿存活 Taffy 包含块链（`hoisted_by` 优先于 `parent`）累加未滚动态布局偏移，
+/// 得到元素在目标包含块（`stop_at` 或所属 Taffy 布局根，含页面合成根与无变换 `<overlay>` 根）
+/// 坐标系下的静态原点；不混入页面滚动、中间滚动容器或浮层 placement 偏移。
+fn resolve_taffy_fixed_static_origin(
+    layout: &RetainedLayout,
+    start: taffy::NodeId,
+    stop_at: Option<taffy::NodeId>,
+) -> Option<Point> {
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    let mut cur = start;
+    for _ in 0..4096 {
+        if stop_at.is_some_and(|stop| cur == stop) || cur == layout.root {
+            return Some(Point::new(x, y));
+        }
+        let next = layout
+            .tree
+            .hoisted_by(cur)
+            .or_else(|| layout.tree.parent(cur));
+        let Some(next) = next else {
+            // `cur` 是独立 `<overlay>` 布局根；存活视口 `fixed` 后代以浮层根偏移 0 为 ICB 原点。
+            return stop_at.is_none().then_some(Point::new(x, y));
+        };
+        let loc = layout.tree.layout(cur).ok()?.location;
+        x += loc.x;
+        y += loc.y;
+        cur = next;
     }
     None
 }

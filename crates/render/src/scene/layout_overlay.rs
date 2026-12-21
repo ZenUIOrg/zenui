@@ -168,6 +168,7 @@ impl Emitter<'_> {
         if child != ghost_shift.root_node {
             let mut cur = self.layout.tree.parent(child);
             while let Some(ancestor) = cur {
+                // `ghost_shift.root_node` 自身的显式轴已在构造 `ghost_shift` 时归零，非 `fixed` 根不截断静态链。
                 if ancestor == self.layout.root || ancestor == ghost_shift.root_node {
                     break;
                 }
@@ -765,7 +766,7 @@ pub(super) fn emit_ghost_scene(
     overlay_state: Option<OverlayGhostState>,
     fixed_cb: Option<super::build::GhostFixedCb>,
     last_origin: Point,
-    last_content_origin: Point,
+    last_fixed_static_origin: Point,
     anchor_shift: &mut GhostAnchorShift,
 ) -> Result<Scene, SceneError> {
     let overlay_root = match overlay_state {
@@ -884,11 +885,10 @@ pub(super) fn emit_ghost_scene(
         _ => (TransformId::ROOT, Point::ZERO),
     };
     let mut ghost_fixed_static_shift: Option<GhostFixedStaticShift> = None;
-    let (non_overlay_tid, non_overlay_origin, non_overlay_target_origin) = if overlay_root.is_none()
-    {
+    let (non_overlay_tid, non_overlay_origin) = if overlay_root.is_none() {
         let ghost_node = layout.element_node(root_id);
         let flow_last = fixed_cb.map_or(last_origin, |cb| cb.local_origin);
-        let fixed_last = fixed_cb.map_or(last_content_origin, |cb| cb.fixed_static_origin);
+        let fixed_last = fixed_cb.map_or(last_fixed_static_origin, |cb| cb.fixed_static_origin);
         match ghost_node {
             Some(node) => {
                 let loc = layout.tree.layout(node).map_err(layout_error)?.location;
@@ -975,42 +975,32 @@ pub(super) fn emit_ghost_scene(
                     .map_or(Point::new(loc.x, loc.y), |tb| {
                         Point::new(tb.rect.x, tb.rect.y)
                     });
-                let (target_shift, target_origin) =
-                    if target_style.position == taffy::prelude::Position::Fixed {
-                        let (target_sx, target_sy) = Emitter::fixed_static_axes(target_style);
-                        let sx = if target_sx {
-                            anchor_shift
-                                .fixed_static_x
-                                .unwrap_or(fixed_last.x - target_loc.x)
-                        } else {
-                            0.0
-                        };
-                        let sy = if target_sy {
-                            anchor_shift
-                                .fixed_static_y
-                                .unwrap_or(fixed_last.y - target_loc.y)
-                        } else {
-                            0.0
-                        };
-                        (Point::new(sx, sy), fixed_icb_offset)
-                    } else {
-                        let flow_shift = anchor_shift.flow.unwrap_or_else(|| {
-                            Point::new(flow_last.x - target_loc.x, flow_last.y - target_loc.y)
-                        });
-                        let sx = anchor_shift
+                let target_shift = if target_style.position == taffy::prelude::Position::Fixed {
+                    let (target_sx, target_sy) = Emitter::fixed_static_axes(target_style);
+                    let sx = if target_sx {
+                        anchor_shift
                             .fixed_static_x
-                            .unwrap_or(fixed_last.x - target_loc.x);
-                        let sy = anchor_shift
-                            .fixed_static_y
-                            .unwrap_or(fixed_last.y - target_loc.y);
-                        (
-                            Point::new(sx, sy),
-                            Point::new(
-                                fixed_icb_offset.x + flow_shift.x,
-                                fixed_icb_offset.y + flow_shift.y,
-                            ),
-                        )
+                            .unwrap_or(fixed_last.x - target_loc.x)
+                    } else {
+                        0.0
                     };
+                    let sy = if target_sy {
+                        anchor_shift
+                            .fixed_static_y
+                            .unwrap_or(fixed_last.y - target_loc.y)
+                    } else {
+                        0.0
+                    };
+                    Point::new(sx, sy)
+                } else {
+                    let sx = anchor_shift
+                        .fixed_static_x
+                        .unwrap_or(fixed_last.x - target_loc.x);
+                    let sy = anchor_shift
+                        .fixed_static_y
+                        .unwrap_or(fixed_last.y - target_loc.y);
+                    Point::new(sx, sy)
+                };
                 if cur_shift != Point::ZERO || target_shift != Point::ZERO {
                     ghost_fixed_static_shift = Some(GhostFixedStaticShift {
                         root_node: node,
@@ -1018,12 +1008,12 @@ pub(super) fn emit_ghost_scene(
                         target: target_shift,
                     });
                 }
-                (fixed_icb_tid, cur_origin, target_origin)
+                (fixed_icb_tid, cur_origin)
             }
-            None => (fixed_icb_tid, fixed_icb_offset, fixed_icb_offset),
+            None => (fixed_icb_tid, fixed_icb_offset),
         }
     } else {
-        (TransformId::ROOT, Point::ZERO, Point::ZERO)
+        (TransformId::ROOT, Point::ZERO)
     };
     let stacking = Stacking::new(snapshot, env, layout)?;
     let mut emitter = Emitter {
@@ -1131,7 +1121,7 @@ pub(super) fn emit_ghost_scene(
             viewport_rect,
             non_overlay_tid,
             non_overlay_origin,
-            TargetParentFrame::new(non_overlay_tid, non_overlay_target_origin),
+            TargetParentFrame::new(non_overlay_tid, non_overlay_origin),
             ClipId::ROOT,
             ClipId::ROOT,
             EffectId::ROOT,
