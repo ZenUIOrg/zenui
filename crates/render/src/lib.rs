@@ -54,7 +54,9 @@ pub use image::{
     ImageHandle, ImageInfo, ImageRegistry, MAX_IMAGE_DIMENSION,
 };
 pub use layout::geometry::{Point, Rect, Viewport};
-pub use paint::{PaintCache, PaintStats, Scrollbar, planned_encode_ops};
+pub use paint::{
+    PaintCache, PaintStats, Scrollbar, planned_encode_ops, planned_encode_ops_for_target,
+};
 pub use parley::FontData;
 pub use scene::{
     AnchorAlign, AnchorSide, AnchorVisibility, CaretMotion, Damage, Decoration, DecorationKind,

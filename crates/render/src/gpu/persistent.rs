@@ -68,6 +68,21 @@ impl PersistentTarget {
         self.valid && self.texture.is_some()
     }
 
+    /// 检查当前持久纹理是否有效且与给定物理尺寸、缩放比和调色板兼容（供 CPU 侧规划精确匹配 GPU 路径）。
+    pub(crate) fn is_compatible_for_plan(
+        &self,
+        width: u16,
+        height: u16,
+        scale: f32,
+        palette: RenderPalette,
+    ) -> bool {
+        self.is_valid()
+            && self.width == width
+            && self.height == height
+            && self.scale_bits == scale.to_bits()
+            && self.palette == Some(palette)
+    }
+
     /// 上一次未提交成功的累积脏区是否为空。
     pub fn has_uncommitted_dirty(&self) -> bool {
         !self.uncommitted_dirty.is_empty()

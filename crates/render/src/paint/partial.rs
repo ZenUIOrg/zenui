@@ -2,8 +2,8 @@
 //!
 //! 仅当全部前置条件成立时才启用局部编码：
 //! 1. 物理像素对齐的脏矩形集合非空、数量与面积占比均在阈值内；
-//! 2. 场景根不含触发 `vello_gpu` `root_is_blend_target` 的未隔离混合模式（既含根级
-//!    `mix-blend-mode`，也含根层直接调用 `push_blend_layer` 的 `background-blend-mode`）；
+//! 2. 场景根不含触发 `vello_gpu` `root_is_blend_target` 的未隔离混合模式，且对顶层无 GPU 隔离图层的
+//!    非 `Normal` `background-blend-mode` 保守回退全帧编码；
 //! 3. 所有与物理像素脏区（含 ±1px 抗锯齿边缘召回余量）相交的展示项与滤镜效果组（含被裁剪盒的
 //!    滤镜外溢祖先与嵌套子滤镜）均完整纳入；
 //! 4. 局部编码在懒分配的同尺寸暂存纹理上以 `ClearSettings::Rects` 与 `depth_view: None`
@@ -120,8 +120,9 @@ impl PartialEncodePlan {
 /// 纯 CPU 规划与统计本帧编码条目数（与 GPU `render_prepared_persistent` 共用同一份
 /// `plan_partial_encode` 与 `filter_graph::planned_resolved_filter_spans` 逻辑）。
 ///
-/// 按已提交且有效的 [`crate::PersistentTarget`] 建模返回 `(ops_encoded, partial_encode)`
-/// （若持久目标已作废或存在未提交脏区，GPU 侧会自动回退整帧编码）；供无头性能基准在无 GPU 设备下精确测量 `ops_encoded`。
+/// 按已提交、有效且无残留 `uncommitted_dirty` 的 [`crate::PersistentTarget`] 建模返回
+/// `(ops_encoded, partial_encode)`（调用方应传入与 `scene.viewport().scale()` 一致的 `scale`）；
+/// 若需要结合真实持久目标的有效状态与未提交脏区合并语义进行规划，请使用 [`planned_encode_ops_for_target`]。
 pub fn planned_encode_ops(
     scene: &crate::scene::Scene,
     paint: &super::PaintCache,
@@ -133,11 +134,60 @@ pub fn planned_encode_ops(
     let stats = paint.stats();
     let phys_w = (scene.viewport().width() * scale).round().max(1.0) as u16;
     let phys_h = (scene.viewport().height() * scale).round().max(1.0) as u16;
-    if !stats.full_rebuild() && stats.damage().is_empty() {
+    planned_encode_ops_with_damage(
+        frame,
+        stats.full_rebuild(),
+        stats.damage(),
+        true,
+        scale,
+        phys_w,
+        phys_h,
+    )
+}
+
+/// 结合真实 [`crate::PersistentTarget`] 事务状态（兼容性、有效位与 `uncommitted_dirty ∪ frame_damage` 合并）
+/// 纯 CPU 规划本帧将实际提交给 GPU 编码器的 `(ops_encoded, partial_encode)`，与
+/// `GpuRenderer::render_prepared_persistent` 的判定逻辑单源完全一致。
+pub fn planned_encode_ops_for_target(
+    scene: &crate::scene::Scene,
+    paint: &super::PaintCache,
+    persistent: &crate::gpu::PersistentTarget,
+    scale: f32,
+) -> (u64, bool) {
+    let Some(frame) = paint.frame() else {
+        return (0, false);
+    };
+    let stats = paint.stats();
+    let phys_w = (scene.viewport().width() * scale).round().max(1.0) as u16;
+    let phys_h = (scene.viewport().height() * scale).round().max(1.0) as u16;
+    let persistent_valid = persistent.is_compatible_for_plan(phys_w, phys_h, scale, frame.palette);
+    let effective_damage = persistent.effective_damage(stats.damage(), scene.viewport());
+    planned_encode_ops_with_damage(
+        frame,
+        stats.full_rebuild(),
+        &effective_damage,
+        persistent_valid,
+        scale,
+        phys_w,
+        phys_h,
+    )
+}
+
+fn planned_encode_ops_with_damage(
+    frame: &PaintFrame,
+    full_rebuild: bool,
+    effective_damage: &Damage,
+    persistent_valid: bool,
+    scale: f32,
+    phys_w: u16,
+    phys_h: u16,
+) -> (u64, bool) {
+    let can_try_partial = persistent_valid && !full_rebuild;
+    if can_try_partial && effective_damage.is_empty() {
         return (0, true);
     }
-    if !stats.full_rebuild()
-        && let Some(plan) = plan_partial_encode(frame, stats.damage(), scale, phys_w, phys_h)
+    if can_try_partial
+        && let Some(plan) = plan_partial_encode(frame, effective_damage, scale, phys_w, phys_h)
     {
         let resolved_filters = crate::gpu::filter_graph::planned_resolved_filter_spans(
             frame,

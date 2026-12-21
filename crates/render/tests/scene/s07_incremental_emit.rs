@@ -1161,9 +1161,10 @@ fn s07_overflow_rounded_full_scrollbar_width_offscreen_shadow_and_focused_hover(
         let inc =
             Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("hover");
         let ora = Scene::build_with(&snapshot, viewport, &env, &paths).expect("oracle");
-        assert!(
-            inc.layout_stats().nodes_emitted() <= 2,
-            "unchanged focused text-input must not defeat O(K) incremental hover, emitted {}",
+        assert_eq!(
+            inc.layout_stats().nodes_emitted(),
+            1,
+            "unchanged focused text-input must not enter dirty_tnodes on sibling hover, emitted {}",
             inc.layout_stats().nodes_emitted()
         );
         assert_scene_equivalent(&inc, &ora, &snapshot, "hover while text-input focused");

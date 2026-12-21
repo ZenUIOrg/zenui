@@ -18,7 +18,8 @@ use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode};
 use zenui_render::{
     GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
-    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops, wgpu,
+    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops,
+    planned_encode_ops_for_target, wgpu,
 };
 
 fn gpu_context() -> Option<GpuContext> {
@@ -441,13 +442,20 @@ fn s07_gpu_differential_pixel_gate_all_scales() {
                 continue;
             }
 
-            // 预计算纯 CPU planned_encode_ops（在 prepare 之后、commit 之前），检验与 GPU 实际 ops_encoded 单源一致。
-            let pre_stats = paint.prepare(&inc_scene);
-            let (planned_ops, planned_partial) = planned_encode_ops(&inc_scene, &paint, scale);
-            let can_expect_plan_match = persistent.is_valid()
+            // 预计算纯 CPU 规划（在 prepare 之后、commit 之前）：
+            // - `planned_encode_ops_for_target` 在全部事务态（首帧无效、未提交脏区合并、局部与全帧回退）下
+            //   与 GPU `render_prepared_persistent` 100% 严格一致；
+            // - 无残留脏区且持久目标兼容有效时，无头 `planned_encode_ops` 也与之一致。
+            let _pre_stats = paint.prepare(&inc_scene);
+            let (target_planned_ops, target_planned_partial) =
+                planned_encode_ops_for_target(&inc_scene, &paint, &persistent, scale);
+            let headless_check = persistent.is_valid()
                 && !persistent.has_uncommitted_dirty()
-                && !pre_stats.full_rebuild()
-                && step != 19;
+                && step != 0
+                && step != 19
+                && step != 20
+                && step != 21;
+            let (headless_ops, headless_partial) = planned_encode_ops(&inc_scene, &paint, scale);
 
             let mut encoder =
                 ctx.device()
@@ -461,17 +469,18 @@ fn s07_gpu_differential_pixel_gate_all_scales() {
             persistent.commit_submitted(inc_scene.build_id(), !render_stats.partial_encode());
             paint.commit();
 
-            if can_expect_plan_match && planned_partial {
+            assert_eq!(
+                (render_stats.ops_encoded(), render_stats.partial_encode()),
+                (target_planned_ops, target_planned_partial),
+                "scale={scale} step={step}: GPU (ops={}, partial={}) != planned_encode_ops_for_target ({target_planned_ops}, {target_planned_partial})",
+                render_stats.ops_encoded(),
+                render_stats.partial_encode()
+            );
+            if headless_check {
                 assert_eq!(
-                    render_stats.partial_encode(),
-                    planned_partial,
-                    "scale={scale} step={step}: GPU partial_encode diverged from planned_encode_ops"
-                );
-                assert_eq!(
-                    render_stats.ops_encoded(),
-                    planned_ops,
-                    "scale={scale} step={step}: GPU ops_encoded={} != planned_ops={planned_ops}",
-                    render_stats.ops_encoded()
+                    (render_stats.ops_encoded(), render_stats.partial_encode()),
+                    (headless_ops, headless_partial),
+                    "scale={scale} step={step}: headless planned_encode_ops diverged on clean valid target"
                 );
             }
 
@@ -791,7 +800,9 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
 
 #[test]
 fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
-    let ctx = GpuContext::new().expect("gpu context");
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
     let format = wgpu::TextureFormat::Bgra8Unorm;
     let w: u16 = 200;
     let h: u16 = 100;
@@ -810,6 +821,10 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
                     <view
                         class="absolute left-[2000px] top-[10px] w-[40px] h-[40px] bg-[#00ff00]"
                         style="filter: blur(4px)"
+                    />
+                    <view
+                        class="absolute left-[140px] top-[10px] w-[20px] h-[20px] bg-[#00aa00]"
+                        style="filter: blur(4px); clip-path: inset(0px 0px 0px 20px)"
                     />
                     <view
                         aria:label="btn"
@@ -831,7 +846,7 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
 
-    // 第 0 帧全帧渲染：验证完全离屏滤镜元素被滤镜图剔除时 CPU `planned_encode_ops` 与 GPU `ops_encoded` 严格一致。
+    // 第 0 帧全帧渲染：验证完全离屏与空裁剪滤镜 span 被滤镜图剔除时 CPU 规划与 GPU `ops_encoded` 严格一致。
     let s0 = Scene::build_cached(
         &snap,
         viewport,
@@ -841,7 +856,8 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
     )
     .expect("s0");
     let _ = paint.prepare(&s0);
-    let (planned_ops0, planned_partial0) = planned_encode_ops(&s0, &paint, scale);
+    let (planned_ops0, planned_partial0) =
+        planned_encode_ops_for_target(&s0, &paint, &persistent, scale);
     let mut enc0 = ctx.device().create_command_encoder(&Default::default());
     let st0 = renderer
         .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut enc0)
@@ -852,7 +868,7 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
     assert_eq!(
         (planned_ops0, planned_partial0),
         (st0.ops_encoded(), st0.partial_encode()),
-        "offscreen culled filter span must match GPU ops_encoded"
+        "offscreen/clipped culled filter span must match GPU ops_encoded"
     );
 
     // 第 1 帧悬停与离屏 drop-shadow 重叠的半透明按钮：必须走局部编码且保留背后红色阴影（0 像素偏差）。
@@ -860,7 +876,8 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
     let paths1 = InteractionPaths::new(path_to_root(&snap, btn_id), Vec::new(), Vec::new(), 1);
     let s1 = Scene::build_cached(&snap, viewport, &env1, &paths1, &mut cache).expect("s1");
     let _ = paint.prepare(&s1);
-    let (planned_ops1, planned_partial1) = planned_encode_ops(&s1, &paint, scale);
+    let (planned_ops1, planned_partial1) =
+        planned_encode_ops_for_target(&s1, &paint, &persistent, scale);
     let mut enc1 = ctx.device().create_command_encoder(&Default::default());
     let st1 = renderer
         .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc1)
@@ -890,5 +907,40 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
         &actual,
         &expected,
         "offscreen filter drop-shadow bleed under partial encode",
+    );
+
+    // 第 2 帧模拟 Timeout/Occluded 留下 uncommitted_dirty 后下一帧退回空 frame_damage：
+    // `planned_encode_ops_for_target` 必须按 `uncommitted_dirty ∪ frame_damage` 预测出非零局部编码操作数，
+    // 与 GPU `render_prepared_persistent` 100% 匹配。
+    let s_unhover = Scene::build_cached(
+        &snap,
+        viewport,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s_unhover");
+    let skip_stats = paint.prepare(&s_unhover);
+    persistent.note_uncommitted(skip_stats.damage(), s_unhover.viewport());
+    assert!(persistent.has_uncommitted_dirty());
+
+    let _ = paint.prepare(&s1);
+    let (planned_ops2, planned_partial2) =
+        planned_encode_ops_for_target(&s1, &paint, &persistent, scale);
+    assert!(
+        planned_ops2 > 0 && planned_partial2,
+        "target planner must account for uncommitted_dirty even when frame_damage is empty"
+    );
+    let mut enc2 = ctx.device().create_command_encoder(&Default::default());
+    let st2 = renderer
+        .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc2)
+        .expect("r2");
+    ctx.queue().submit([enc2.finish()]);
+    persistent.commit_submitted(s1.build_id(), !st2.partial_encode());
+    paint.commit();
+    assert_eq!(
+        (planned_ops2, planned_partial2),
+        (st2.ops_encoded(), st2.partial_encode()),
+        "uncommitted_dirty recovery must match planned_encode_ops_for_target exactly"
     );
 }

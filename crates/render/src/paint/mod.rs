@@ -25,8 +25,8 @@ mod shadow;
 mod shape;
 mod text_effects;
 
-pub use partial::planned_encode_ops;
 pub(crate) use partial::{PartialEncodePlan, encode_partial, plan_partial_encode};
+pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 

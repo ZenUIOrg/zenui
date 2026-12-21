@@ -54,23 +54,61 @@ pub(super) fn snapshot_has_presence(
             .any(|el| cascade.has_enter_presence(el.key()) || cascade.has_exit_presence(el.key()))
 }
 
-/// 比较两份 `TextStyle` 的全部排版整形字段（排除仅影响绘制的 `decoration`）。
+/// 穷举解构比较两份 `TextStyle` 的全部排版整形字段（排除由调用方另行校验的 `decoration`）。
+///
+/// 禁止使用 `..` 省略：未来向 `TextStyle` 新增任何字段都会触发编译错误。
 fn text_style_layout_eq(a: TextStyle, b: TextStyle) -> bool {
-    a.size.to_bits() == b.size.to_bits()
-        && a.weight == b.weight
-        && a.line_height.to_bits() == b.line_height.to_bits()
-        && a.align == b.align
-        && a.letter_spacing == b.letter_spacing
-        && a.word_break == b.word_break
-        && a.text_wrap == b.text_wrap
-        && a.overflow_wrap == b.overflow_wrap
-        && a.line_clamp == b.line_clamp
-        && a.text_overflow == b.text_overflow
-        && a.font_family == b.font_family
-        && a.font_style == b.font_style
-        && a.font_oblique_angle_cdeg == b.font_oblique_angle_cdeg
-        && a.font_stretch == b.font_stretch
-        && a.font_variant_numeric == b.font_variant_numeric
+    let TextStyle {
+        size: a_size,
+        weight: a_weight,
+        line_height: a_lh,
+        align: a_align,
+        decoration: _,
+        letter_spacing: a_ls,
+        word_break: a_wb,
+        text_wrap: a_tw,
+        overflow_wrap: a_ow,
+        line_clamp: a_lc,
+        text_overflow: a_to,
+        font_family: a_ff,
+        font_style: a_fs,
+        font_oblique_angle_cdeg: a_oa,
+        font_stretch: a_fst,
+        font_variant_numeric: a_fvn,
+    } = a;
+    let TextStyle {
+        size: b_size,
+        weight: b_weight,
+        line_height: b_lh,
+        align: b_align,
+        decoration: _,
+        letter_spacing: b_ls,
+        word_break: b_wb,
+        text_wrap: b_tw,
+        overflow_wrap: b_ow,
+        line_clamp: b_lc,
+        text_overflow: b_to,
+        font_family: b_ff,
+        font_style: b_fs,
+        font_oblique_angle_cdeg: b_oa,
+        font_stretch: b_fst,
+        font_variant_numeric: b_fvn,
+    } = b;
+    a_size.to_bits() == b_size.to_bits()
+        && a_weight == b_weight
+        && a_lh.to_bits() == b_lh.to_bits()
+        && a_align == b_align
+        && a_ls == b_ls
+        && a_wb == b_wb
+        && a_tw == b_tw
+        && a_ow == b_ow
+        && a_lc == b_lc
+        && a_to == b_to
+        && a_ff == b_ff
+        && a_fs == b_fs
+        && a_oa == b_oa
+        && a_fst == b_fst
+        && a_fvn == b_fvn
 }
 
 impl SceneCache {
@@ -789,18 +827,16 @@ pub(super) fn try_incremental_emit(
                 pt_mut.effects.set_opacity(eid, new_op);
             }
         }
-        // 将每个 Tier 1B 变动的 `EffectSpan` 下的全部展示项记入补丁清单。
-        let spans = baseline.scene.display_list.effect_spans.clone();
+        // O(1) 定位每个 Tier 1B 变动的 `EffectSpan`，将其涵盖的全部展示项记入补丁清单。
         for patch in &prepared {
-            if let Some((eid, _)) = patch.opacity_update {
-                for span in spans.iter() {
-                    if span.effect_id == eid {
-                        for item_idx in span.item_start..span.item_end {
-                            let item = &baseline.scene.display_list.items[item_idx as usize];
-                            let eb = effective_paint_bounds(&baseline.scene.property_trees, item);
-                            dirty_items_map.entry(item_idx).or_insert((eb, eb));
-                        }
-                    }
+            if let Some((eid, _)) = patch.opacity_update
+                && let Some(span_idx) = baseline.scene.display_list.span_of_effect(eid)
+            {
+                let span = baseline.scene.display_list.effect_spans[span_idx as usize];
+                for item_idx in span.item_start..span.item_end {
+                    let item = &baseline.scene.display_list.items[item_idx as usize];
+                    let eb = effective_paint_bounds(&baseline.scene.property_trees, item);
+                    dirty_items_map.entry(item_idx).or_insert((eb, eb));
                 }
             }
         }
