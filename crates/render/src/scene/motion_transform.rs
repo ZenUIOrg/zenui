@@ -47,7 +47,7 @@ impl PaintMatrix {
 
     /// 若矩阵为纯平移（含恒等），返回 `(tx, ty)`；包含缩放/旋转/错切时返回 `None`。
     pub(crate) fn pure_translation(self) -> Option<Point> {
-        (self.a == 1.0 && self.b == 0.0 && self.c == 0.0 && self.d == 1.0)
+        self.is_pure_translation()
             .then_some(Point::new(self.tx, self.ty))
     }
 

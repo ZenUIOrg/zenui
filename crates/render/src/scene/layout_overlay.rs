@@ -46,6 +46,15 @@ pub(super) struct OverlayMeasureCaps {
     pub(super) height: Option<f32>,
 }
 
+/// 退出幽灵在首个可见帧锁存的原点补偿（普通流/浮层与 `position: fixed` 逐轴静态补偿严格隔离，
+/// 避免 `@keyframes`/`allow-discrete` 在退出中途切换 `auto` 或 `position` 时产生跨轴或跨模式串扰）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GhostAnchorShift {
+    pub(super) flow: Option<Point>,
+    pub(super) fixed_static_x: Option<f32>,
+    pub(super) fixed_static_y: Option<f32>,
+}
+
 /// 存活期 `<overlay>` 根的框架、解析放置与最终测量上限快照，供退出幽灵复现存活态几何与变换原点。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OverlayGhostState {
@@ -682,7 +691,7 @@ pub(super) fn emit_ghost_scene(
     overlay_state: Option<OverlayGhostState>,
     fixed_cb: Option<super::build::GhostFixedCb>,
     last_origin: Point,
-    anchor_shift: &mut Option<Point>,
+    anchor_shift: &mut GhostAnchorShift,
 ) -> Result<Scene, SceneError> {
     let overlay_root = match overlay_state {
         Some(_) => Some(
@@ -778,9 +787,9 @@ pub(super) fn emit_ghost_scene(
     if overlay_root.is_none_or(|ov| !layout.node_target_establishes_fixed_cb(ov)) {
         target_viewport_icb_roots.insert(emit_root);
     }
-    // 非 overlay 幽灵在真实视口坐标 `non_overlay_origin` 处直接发射；其托管 `position: fixed`
-    // 节点的基准帧显式来自卸载前记录的最近 `establishes_fixed_cb` 祖先（无此类祖先时为视口原点），
-    // 不依赖启发式猜测。若离场根节点自身是 `position: fixed` 且声明了 `auto` 静态轴，仅补偿该静态轴。
+    // 非 overlay 幽灵统一复用卸载前记录的最近 `establishes_fixed_cb` 祖先变换帧（无此类祖先时为
+    // 视口原点）：普通流/绝对定位根与 `position: fixed` 根/后代共用同一祖先 padding-box 坐标系，
+    // 既保持非恒等祖先变换（平移/缩放/旋转）连续不撕裂，又对 `position: fixed` 的 `auto` 轴按轴门控。
     let (fixed_icb_tid, fixed_icb_offset) = match fixed_cb {
         Some(cb) if overlay_root.is_none() => match cb.transform.pure_translation() {
             Some(offset) => (TransformId::ROOT, offset),
@@ -800,8 +809,9 @@ pub(super) fn emit_ghost_scene(
         _ => (TransformId::ROOT, Point::ZERO),
     };
     let mut fixed_root_static_shift: Option<(TaffyNodeId, Point)> = None;
-    let non_overlay_origin = if overlay_root.is_none() {
+    let (non_overlay_tid, non_overlay_origin) = if overlay_root.is_none() {
         let ghost_node = layout.element_node(root_id);
+        let local_last = fixed_cb.map_or(last_origin, |cb| cb.local_origin);
         match ghost_node {
             Some(node) => {
                 let loc = layout.tree.layout(node).map_err(layout_error)?.location;
@@ -821,47 +831,59 @@ pub(super) fn emit_ghost_scene(
                                 style.inset.bottom.expand(),
                                 ExpandedLengthPercentageAuto::Auto
                             );
-                    if static_x || static_y {
-                        let shift = match *anchor_shift {
-                            Some(pt) => pt,
+                    let sx = if static_x {
+                        match anchor_shift.fixed_static_x {
+                            Some(v) => v,
                             None => {
-                                let local_last = fixed_cb
-                                    .and_then(|cb| {
-                                        cb.transform.inverse().map(|inv| inv.map_point(last_origin))
-                                    })
-                                    .unwrap_or(last_origin);
-                                let pt = Point::new(
-                                    if static_x { local_last.x - loc.x } else { 0.0 },
-                                    if static_y { local_last.y - loc.y } else { 0.0 },
-                                );
+                                let v = local_last.x - loc.x;
                                 if !is_hidden {
-                                    *anchor_shift = Some(pt);
+                                    anchor_shift.fixed_static_x = Some(v);
                                 }
-                                pt
+                                v
                             }
-                        };
-                        if shift != Point::ZERO {
-                            fixed_root_static_shift = Some((node, shift));
                         }
+                    } else {
+                        0.0
+                    };
+                    let sy = if static_y {
+                        match anchor_shift.fixed_static_y {
+                            Some(v) => v,
+                            None => {
+                                let v = local_last.y - loc.y;
+                                if !is_hidden {
+                                    anchor_shift.fixed_static_y = Some(v);
+                                }
+                                v
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
+                    if sx != 0.0 || sy != 0.0 {
+                        fixed_root_static_shift = Some((node, Point::new(sx, sy)));
                     }
-                    Point::ZERO
+                    (fixed_icb_tid, fixed_icb_offset)
                 } else {
-                    match *anchor_shift {
+                    let shift = match anchor_shift.flow {
                         Some(pt) => pt,
                         None => {
-                            let pt = Point::new(last_origin.x - loc.x, last_origin.y - loc.y);
+                            let pt = Point::new(local_last.x - loc.x, local_last.y - loc.y);
                             if !is_hidden {
-                                *anchor_shift = Some(pt);
+                                anchor_shift.flow = Some(pt);
                             }
                             pt
                         }
-                    }
+                    };
+                    (
+                        fixed_icb_tid,
+                        Point::new(fixed_icb_offset.x + shift.x, fixed_icb_offset.y + shift.y),
+                    )
                 }
             }
-            None => Point::ZERO,
+            None => (fixed_icb_tid, fixed_icb_offset),
         }
     } else {
-        Point::ZERO
+        (TransformId::ROOT, Point::ZERO)
     };
     let stacking = Stacking::new(snapshot, env, layout)?;
     let mut emitter = Emitter {
@@ -897,7 +919,7 @@ pub(super) fn emit_ghost_scene(
             == taffy::prelude::Display::None;
         // `<overlay>` 幽灵直接在真实视口坐标 `origin` 处发射（外层嫁接不叠平移），
         // 使视口裁剪与无变换浮层内的 `position: fixed` 子元素均与存活 `emit_unit` 保持一致。
-        let origin = match *anchor_shift {
+        let origin = match anchor_shift.flow {
             Some(pt) => pt,
             None => {
                 let pt = Point::new(
@@ -905,7 +927,7 @@ pub(super) fn emit_ghost_scene(
                     last_origin.y - ov_layout.location.y,
                 );
                 if !is_hidden {
-                    *anchor_shift = Some(pt);
+                    anchor_shift.flow = Some(pt);
                 }
                 pt
             }
@@ -967,9 +989,9 @@ pub(super) fn emit_ghost_scene(
             non_overlay_origin,
             None,
             viewport_rect,
-            TransformId::ROOT,
+            non_overlay_tid,
             non_overlay_origin,
-            TargetParentFrame::new(TransformId::ROOT, non_overlay_origin),
+            TargetParentFrame::new(non_overlay_tid, non_overlay_origin),
             ClipId::ROOT,
             ClipId::ROOT,
             EffectId::ROOT,

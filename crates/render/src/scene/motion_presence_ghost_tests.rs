@@ -461,3 +461,217 @@ fn non_overlay_exit_ghost_uses_real_viewport_for_culling_fixed_descendants_and_m
         .expect("slide-over past narrow parent must not be culled");
     assert!((so_r.x - 120.0).abs() < 0.5, "{so_r:?}");
 }
+
+#[test]
+fn non_overlay_exit_ghost_preserves_non_identity_ancestor_transform_and_per_axis_static_shift() {
+    #[component]
+    fn TransformedAncestorAndDiscreteFixedApp() -> MountResult<MountPlan> {
+        let show = signal(true);
+        css! {
+            .tr-shift {
+                position: absolute; left: 100px; top: 120px; width: 100px; height: 60px;
+                border-style: solid; border-width: 4px;
+                transform: translateX(50px);
+            }
+            .tr-scale {
+                position: absolute; left: 100px; top: 120px; width: 100px; height: 60px;
+                transform: scale(2);
+            }
+            .fixed-auto {
+                position: fixed; width: 40px; height: 20px; opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(200, 0, 200);
+            }
+            .fixed-auto[data-ending-style] { opacity: 0; }
+            .fixed-single {
+                position: fixed; left: 10px; width: 30px; height: 20px; opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(200, 120, 0);
+            }
+            .fixed-single[data-ending-style] { opacity: 0; }
+            .tr-panel {
+                width: 80px; height: 30px; opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(80, 160, 80);
+            }
+            .tr-panel[data-ending-style] { opacity: 0; }
+            .auto-to-explicit {
+                position: fixed; left: auto; top: auto; width: 60px; height: 30px;
+                opacity: 1;
+                transition: left 200ms linear allow-discrete, opacity 200ms linear;
+                background-color: rgb(220, 40, 40);
+            }
+            .auto-to-explicit[data-ending-style] { left: 120px; opacity: 0; }
+            .rel-to-fixed {
+                position: relative; left: 0px; top: 0px; width: 60px; height: 30px;
+                opacity: 1;
+                transition: position 200ms linear allow-discrete, left 200ms linear allow-discrete, top 200ms linear allow-discrete, opacity 200ms linear;
+                background-color: rgb(40, 80, 220);
+            }
+            .rel-to-fixed[data-ending-style] { position: fixed; left: 20px; top: auto; opacity: 0; }
+        }
+        view! {
+            <view style="position: relative; width: 320px; height: 400px">
+                <button aria:label="HideTr" on:click={move || show.set(false)}>"h"</button>
+                <view class="tr-shift">
+                    <view style="width: 80px; height: 15px" />
+                    <Show when={show}>
+                        <view aria:label="FixedAutoShift" class="fixed-auto" />
+                        <view aria:label="FixedSingleShift" class="fixed-single" />
+                        <view aria:label="PanelShift" class="tr-panel">
+                            <view aria:label="PanelShiftFixed"
+                                  style="position: fixed; left: 10px; top: 20px; width: 20px; height: 20px; background-color: rgb(0, 200, 255)" />
+                        </view>
+                    </Show>
+                </view>
+                <view class="tr-scale">
+                    <view style="width: 80px; height: 15px" />
+                    <Show when={show}>
+                        <view aria:label="FixedAutoScale" class="fixed-auto" />
+                        <view aria:label="PanelScale" class="tr-panel">
+                            <view aria:label="PanelScaleFixed"
+                                  style="position: fixed; left: 10px; top: 20px; width: 20px; height: 20px; background-color: rgb(255, 220, 0)" />
+                        </view>
+                    </Show>
+                </view>
+                <view style="position: absolute; left: 40px; top: 180px; width: 200px; height: 80px">
+                    <Show when={show}>
+                        <view aria:label="AutoToExplicit" class="auto-to-explicit" />
+                        <view aria:label="RelToFixed" class="rel-to-fixed" />
+                    </Show>
+                </view>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <TransformedAncestorAndDiscreteFixedApp /> })
+        .expect("mount");
+    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let snap0 = runtime.presentation().expect("snap0");
+
+    let fa_shift = label_id(&snap0, "FixedAutoShift");
+    let fs_shift = label_id(&snap0, "FixedSingleShift");
+    let p_shift = label_id(&snap0, "PanelShift");
+    let pf_shift = label_id(&snap0, "PanelShiftFixed");
+    let fa_scale = label_id(&snap0, "FixedAutoScale");
+    let p_scale = label_id(&snap0, "PanelScale");
+    let pf_scale = label_id(&snap0, "PanelScaleFixed");
+    let a2e_id = label_id(&snap0, "AutoToExplicit");
+    let r2f_id = label_id(&snap0, "RelToFixed");
+
+    let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
+    let live_fa_shift = world_rect_of(&s0, fa_shift);
+    let live_fs_shift = world_rect_of(&s0, fs_shift);
+    let live_p_shift = world_rect_of(&s0, p_shift);
+    let live_pf_shift = world_rect_of(&s0, pf_shift);
+    let live_fa_scale = world_rect_of(&s0, fa_scale);
+    let live_p_scale = world_rect_of(&s0, p_scale);
+    let live_pf_scale = world_rect_of(&s0, pf_scale);
+    let live_a2e = world_rect_of(&s0, a2e_id);
+    let live_r2f = world_rect_of(&s0, r2f_id);
+
+    // 校验存活态真实坐标（含 translateX(50) + border 4px 与 scale(2) 2x 放大）
+    assert!(
+        (live_fa_shift.x - 154.0).abs() < 0.5 && (live_fa_shift.y - 139.0).abs() < 0.5,
+        "{live_fa_shift:?}"
+    );
+    assert!(
+        (live_fs_shift.x - 164.0).abs() < 0.5 && (live_fs_shift.y - 139.0).abs() < 0.5,
+        "{live_fs_shift:?}"
+    );
+    assert!(
+        (live_p_shift.x - 154.0).abs() < 0.5 && (live_p_shift.y - 139.0).abs() < 0.5,
+        "{live_p_shift:?}"
+    );
+    assert!(
+        (live_pf_shift.x - 164.0).abs() < 0.5 && (live_pf_shift.y - 144.0).abs() < 0.5,
+        "{live_pf_shift:?}"
+    );
+    assert!(
+        (live_fa_scale.x - 50.0).abs() < 0.5
+            && (live_fa_scale.y - 120.0).abs() < 0.5
+            && (live_fa_scale.width - 80.0).abs() < 0.5,
+        "{live_fa_scale:?}"
+    );
+    assert!(
+        (live_p_scale.x - 50.0).abs() < 0.5
+            && (live_p_scale.y - 120.0).abs() < 0.5
+            && (live_p_scale.width - 160.0).abs() < 0.5,
+        "{live_p_scale:?}"
+    );
+    assert!(
+        (live_pf_scale.x - 70.0).abs() < 0.5
+            && (live_pf_scale.y - 130.0).abs() < 0.5
+            && (live_pf_scale.width - 40.0).abs() < 0.5,
+        "{live_pf_scale:?}"
+    );
+    assert!(
+        (live_a2e.x - 40.0).abs() < 0.5 && (live_a2e.y - 180.0).abs() < 0.5,
+        "{live_a2e:?}"
+    );
+    assert!(
+        (live_r2f.x - 40.0).abs() < 0.5 && (live_r2f.y - 180.0).abs() < 0.5,
+        "{live_r2f:?}"
+    );
+
+    runtime.click_label("HideTr").expect("hide");
+    let snap1 = runtime.presentation().expect("snap1");
+    // t=0ms 首帧：锁存静态轴与流式原点
+    let s_ex0 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("ex0");
+    assert!((world_rect_of(&s_ex0, a2e_id).x - 40.0).abs() < 0.5);
+    assert!((world_rect_of(&s_ex0, r2f_id).x - 40.0).abs() < 0.5);
+
+    // t=120ms（60%，allow-discrete 属性已翻转）：验证全部非恒等变换祖先与逐轴静态隔离
+    cache.advance(Duration::from_millis(120));
+    let s120 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s120");
+    assert_eq!(
+        world_rect_of(&s120, fa_shift),
+        live_fa_shift,
+        "auto fixed root must keep +50px transform + 4px border"
+    );
+    assert_eq!(
+        world_rect_of(&s120, fs_shift),
+        live_fs_shift,
+        "single-axis auto fixed root must keep +50px transform"
+    );
+    assert_eq!(
+        world_rect_of(&s120, p_shift),
+        live_p_shift,
+        "in-flow panel must keep +50px ancestor transform"
+    );
+    assert_eq!(
+        world_rect_of(&s120, pf_shift),
+        live_pf_shift,
+        "fixed descendant of in-flow panel must stay aligned"
+    );
+    assert_eq!(
+        world_rect_of(&s120, fa_scale),
+        live_fa_scale,
+        "auto fixed root must keep scale(2) ancestor transform"
+    );
+    assert_eq!(
+        world_rect_of(&s120, p_scale),
+        live_p_scale,
+        "in-flow panel must keep scale(2) ancestor transform"
+    );
+    assert_eq!(
+        world_rect_of(&s120, pf_scale),
+        live_pf_scale,
+        "fixed descendant must stay aligned under scale(2)"
+    );
+
+    let a2e120 = world_rect_of(&s120, a2e_id);
+    assert!(
+        (a2e120.x - 120.0).abs() < 0.5 && (a2e120.y - 180.0).abs() < 0.5,
+        "left: auto -> 120px must not leak cached static_x (+40) onto explicit left=120, got {a2e120:?}"
+    );
+    let r2f120 = world_rect_of(&s120, r2f_id);
+    assert!(
+        (r2f120.x - 12.0).abs() < 0.5 && (r2f120.y - 180.0).abs() < 0.5,
+        "position: relative -> fixed at 60% (left 0->20 = 12px) must not leak flow anchor_shift (+40px), got {r2f120:?}"
+    );
+}

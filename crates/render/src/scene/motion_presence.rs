@@ -26,7 +26,7 @@ use crate::text::TextShaper;
 use super::build::{GhostFixedCb, GhostRootContext};
 use super::cascade_tree::RetainedCascadeTree;
 use super::interaction::{InteractionPaths, SceneEnv};
-use super::layout_overlay::OverlayGhostState;
+use super::layout_overlay::{GhostAnchorShift, OverlayGhostState};
 use super::motion::{Motion, PaintMatrix, graft_mini_scene_as_exit};
 use super::motion_engine::{MotionEngine, MotionKey};
 use super::motion_pass::{apply_pre_layout_motion_for_ghost, is_closed_overlay};
@@ -63,8 +63,8 @@ struct ExitingPresenceGhost {
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
     last_origin: Point,
-    /// 首个可见帧确定的微场景视口发射原点补偿，避免重复累加外边距。
-    anchor_shift: Option<Point>,
+    /// 首个可见帧确定的微场景视口发射原点补偿（普通流/浮层与 `position: fixed` 静态轴隔离锁存）。
+    anchor_shift: GhostAnchorShift,
     last_parent_size: (f32, f32),
     ancestors: Vec<NodeId>,
     overlay_state: Option<OverlayGhostState>,
@@ -358,7 +358,7 @@ impl MotionPresence {
                 ancestor_utilities: record.ancestor_utilities,
                 sibling_position: record.sibling_position,
                 last_origin: record.last_origin,
-                anchor_shift: None,
+                anchor_shift: GhostAnchorShift::default(),
                 last_parent_size: record.last_parent_size,
                 ancestors: record.ancestors,
                 overlay_state: record.overlay_state,
@@ -460,7 +460,7 @@ impl MotionPresence {
             let fixed_cb = if overlay_state.is_some() {
                 None
             } else {
-                resolve_live_fixed_cb(scene, layout, id)
+                resolve_live_fixed_cb(scene, layout, id, scene_el.rect())
             };
             self.live_exit_records.insert(
                 id,
@@ -592,6 +592,7 @@ fn resolve_live_fixed_cb(
     scene: &Scene,
     layout: &RetainedLayout,
     id: NodeId,
+    element_rect: crate::layout::geometry::Rect,
 ) -> Option<GhostFixedCb> {
     let start = layout.element_node(id)?;
     let mut cur = layout.tree.parent(start);
@@ -624,8 +625,15 @@ fn resolve_live_fixed_cb(
                 ancestor_layout.border.left - scroll.0,
                 ancestor_layout.border.top - scroll.1,
             ));
+            // 因为 `ancestor` 是最近 `establishes_fixed_cb` 祖先，两者间无任何中间 CSS 变换；
+            // 用双方变换前布局矩形差值直接得到元素在 `ancestor` padding-box 坐标系内的精确局部原点。
+            let local_origin = Point::new(
+                element_rect.x - (ancestor_el.rect().x - scroll.0 + ancestor_layout.border.left),
+                element_rect.y - (ancestor_el.rect().y - scroll.1 + ancestor_layout.border.top),
+            );
             return Some(GhostFixedCb {
                 transform,
+                local_origin,
                 size: (pad_w, pad_h),
                 direction: ancestor_style.direction,
             });

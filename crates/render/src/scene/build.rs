@@ -26,7 +26,7 @@ use crate::SceneError;
 use crate::icon::IconShape;
 use crate::image::ResolvedImage;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
-use crate::layout::geometry::Viewport;
+use crate::layout::geometry::{Point, Viewport};
 use crate::layout::{
     button_style, checkbox_style, container_style, icon_style, image_style, input_style,
     layout_error, measure_leaf, overlay_style, root_style, text_container_style, text_leaf_style,
@@ -544,6 +544,8 @@ fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, 
 pub(super) struct GhostFixedCb {
     /// 祖先 padding-box 到场景坐标的完整 2D 变换（含祖先变换、边框偏移与自身滚动偏移）。
     pub(super) transform: PaintMatrix,
+    /// 离场根元素在祖先 padding-box 坐标系内的变换前局部原点（零逆矩阵求值，对奇异变换同样精确）。
+    pub(super) local_origin: Point,
     /// 祖先 padding-box 尺寸 `(width, height)`，供 Taffy `fixed_icb` 求值 `%` 与 `right`/`bottom`。
     pub(super) size: (f32, f32),
     /// 祖先 Taffy 排版方向（供 `fixed_icb_direction`）。
