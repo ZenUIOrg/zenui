@@ -585,16 +585,28 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S06 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（非动效 scroll / S07–S09），在 FULL_CASCADE 中放行。
+    // S08 文本引擎扩展属性与值在 CURRENT 中全部放行。
+    let s08_ok_decls = parse_inline_style(
+        "text-wrap: balance; text-wrap-style: pretty; text-wrap: wrap balance; \
+         text-wrap: wrap pretty; text-align: justify; text-indent: 16px hanging each-line; \
+         word-spacing: 4px; text-transform: full-width; text-overflow: \"...\"; \
+         white-space: pre-wrap; white-space-collapse: preserve-breaks; tab-size: 4; \
+         hyphens: auto; font: italic bold 16px/1.5 sans-serif; font-variant-caps: small-caps; \
+         font-feature-settings: \"liga\" 1, \"ss01\"; font-variation-settings: \"wght\" 550; \
+         -webkit-font-smoothing: antialiased;",
+    )
+    .unwrap();
+    for decl in &s08_ok_decls {
+        CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .unwrap_or_else(|err| panic!("unexpected S08 rejection for {}: {err}", decl.property));
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（非动效 scroll / S07 / S09），在 FULL_CASCADE 中放行。
     let deferred_cases = [
         ("scroll-margin-top: 8px;", "S06"),
         ("will-change: transform;", "S07"),
         ("contain: layout;", "S07"),
-        ("text-wrap: balance;", "S08"),
-        ("text-wrap-style: pretty;", "S08"),
-        ("text-wrap: wrap balance;", "S08"),
-        ("text-wrap: wrap pretty;", "S08"),
-        ("text-align: justify;", "S08"),
         ("backdrop-filter: blur(8px);", "S09"),
         ("mask-image: linear-gradient(black, transparent);", "S09"),
     ];
@@ -1435,13 +1447,21 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "image-set(cross-fade(bogus) 1x)",
         "cross-fade(bogus)",
         "10px red var(--x) / cover",
+        "image-set(url(a.png) var(--res))",
+        "image-set(var(--src) 2x type(\"image/webp\"))",
+        "image-set(linear-gradient(to var(--dir), red, blue) 2x)",
+        "image-set(linear-gradient(to var(--dir), red, blue) 2x, var(--fallback))",
+        "image-set(cross-fade(url(a.png) 50%, url(b.png)) 1x)",
+        "image-set(url(a.png) type(var(--t)) 2x)",
+        "cross-fade(url(a.png) 50%, url(b.png))",
+        "cross-fade(url(a.png) 50%, image-set(url(b.png) 1x))",
     ] {
         let err = CapabilityMatrix::CURRENT
             .check_declaration_css("background", bad_bg)
-            .expect_err("invalid gradient in background must fail CURRENT");
+            .expect_err("invalid or unsupported background image must fail CURRENT");
         assert!(
             matches!(err.status, CapabilityStatus::Unsupported { .. }),
-            "invalid gradient `{bad_bg}` must be Unsupported, got {:?}",
+            "{bad_bg}: {:?}",
             err.status
         );
     }
@@ -1465,27 +1485,6 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
     ] {
         CapabilityMatrix::CURRENT
             .check_declaration_css("background", ok_gradient_bg)
-            .unwrap_or_else(|e| {
-                panic!("valid gradient `{ok_gradient_bg}` must pass CURRENT in S03: {e:?}")
-            });
-    }
-    for unsupported_image_bg in [
-        "image-set(url(a.png) var(--res))",
-        "image-set(var(--src) 2x type(\"image/webp\"))",
-        "image-set(linear-gradient(to var(--dir), red, blue) 2x)",
-        "image-set(linear-gradient(to var(--dir), red, blue) 2x, var(--fallback))",
-        "image-set(cross-fade(url(a.png) 50%, url(b.png)) 1x)",
-        "image-set(url(a.png) type(var(--t)) 2x)",
-        "cross-fade(url(a.png) 50%, url(b.png))",
-        "cross-fade(url(a.png) 50%, image-set(url(b.png) 1x))",
-    ] {
-        let err = CapabilityMatrix::CURRENT
-            .check_declaration_css("background", unsupported_image_bg)
-            .expect_err("image-set/cross-fade must be Unsupported in CURRENT");
-        assert!(
-            matches!(err.status, CapabilityStatus::Unsupported { .. }),
-            "`{unsupported_image_bg}` must be Unsupported in CURRENT, got {:?}",
-            err.status
-        );
+            .unwrap_or_else(|e| panic!("valid gradient `{ok_gradient_bg}` must pass: {e:?}"));
     }
 }

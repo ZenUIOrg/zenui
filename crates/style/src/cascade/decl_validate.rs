@@ -35,6 +35,7 @@ use super::resolve_apply_fx::is_opentype_tag;
 use super::shorthand::{expand_concrete_shorthand, logical_to_physical};
 use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::shorthand_grid_flex::{is_animation_range_name, parse_and_format_grid_template_areas};
+use super::text_types::{MAX_INTERNED_FONT_SETTINGS_ENTRIES, MAX_INTERNED_TEXT_OVERFLOW_BYTES};
 use super::types::{CascadeDirection, ColorRgba, ColorSchemePref};
 
 pub(super) fn dummy_calc_ctx() -> CalcContext {
@@ -967,6 +968,7 @@ pub(crate) fn is_valid_physical_longhand(
             }
             let items = comma_items(v);
             !items.is_empty()
+                && items.len() <= MAX_INTERNED_FONT_SETTINGS_ENTRIES
                 && items.into_iter().all(|entry| {
                     space_items(entry).is_some_and(|parts| match parts {
                         [CssValue::String(tag)] => is_opentype_tag(tag),
@@ -984,6 +986,7 @@ pub(crate) fn is_valid_physical_longhand(
             }
             let items = comma_items(v);
             !items.is_empty()
+                && items.len() <= MAX_INTERNED_FONT_SETTINGS_ENTRIES
                 && items.into_iter().all(|entry| {
                     space_items(entry).is_some_and(|parts| match parts {
                         [CssValue::String(tag), num] => is_opentype_tag(tag) && is_full_number(num),
@@ -1030,7 +1033,10 @@ pub(crate) fn is_valid_physical_longhand(
                 "break-word",
             ],
         ),
-        P::TextOverflow => kw(v, &["clip", "ellipsis"]) || matches!(v, CssValue::String(_)),
+        P::TextOverflow => {
+            kw(v, &["clip", "ellipsis"])
+                || matches!(v, CssValue::String(s) if s.len() <= MAX_INTERNED_TEXT_OVERFLOW_BYTES)
+        }
         P::Hyphens => kw(v, &["none", "manual", "auto"]),
         P::WebkitHyphens | P::MozOsxFontSmoothing | P::WebkitBackdropFilter => false,
         P::WhiteSpaceCollapse => kw(

@@ -585,51 +585,10 @@ impl TextAlignVal {
     }
 }
 
-/// `text-transform` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextTransformVal {
-    /// `none`
-    #[default]
-    None,
-    /// `uppercase`
-    Uppercase,
-    /// `lowercase`
-    Lowercase,
-    /// `capitalize`
-    Capitalize,
-}
-
-impl TextTransformVal {
-    /// 返回标准 CSS 关键字文本。
-    pub const fn as_css_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Uppercase => "uppercase",
-            Self::Lowercase => "lowercase",
-            Self::Capitalize => "capitalize",
-        }
-    }
-}
-
-/// `text-overflow` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextOverflowVal {
-    /// `clip`
-    #[default]
-    Clip,
-    /// `ellipsis`
-    Ellipsis,
-}
-
-impl TextOverflowVal {
-    /// 返回标准 CSS 关键字文本。
-    pub const fn as_css_str(self) -> &'static str {
-        match self {
-            Self::Clip => "clip",
-            Self::Ellipsis => "ellipsis",
-        }
-    }
-}
+pub use super::text_types::{
+    FontFeatureSettingsId, FontVariationSettingsId, OpenTypeFeature, OpenTypeVariation,
+    TextIndentFlags, TextOverflowStringId, TextOverflowVal, TextTransformVal,
+};
 
 /// `text-decoration-line` 位标志。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -890,6 +849,8 @@ pub enum FontSmoothingVal {
     /// `auto`
     #[default]
     Auto,
+    /// `subpixel-antialiased`（渲染等价于 `auto`，保留独立计算值关键字以对齐 CSSOM 序列化）
+    SubpixelAntialiased,
     /// `antialiased`
     Antialiased,
     /// `none`
@@ -901,6 +862,7 @@ impl FontSmoothingVal {
     pub const fn as_css_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::SubpixelAntialiased => "subpixel-antialiased",
             Self::Antialiased => "antialiased",
             Self::None => "none",
         }

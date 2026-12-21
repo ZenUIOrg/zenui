@@ -507,7 +507,20 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::AnimationIterationCount
         | P::AnimationDirection
         | P::AnimationFillMode
-        | P::AnimationPlayState => CapabilityStatus::Supported,
+        | P::AnimationPlayState
+        // S08：文本引擎扩展（统一最优断行、连字符、空白折叠、制表位、字形特性与字体微调）
+        | P::TextWrapStyle
+        | P::TextIndent
+        | P::WordSpacing
+        | P::Font
+        | P::FontFeatureSettings
+        | P::FontVariationSettings
+        | P::FontVariantCaps
+        | P::TextTransform
+        | P::Hyphens
+        | P::WhiteSpaceCollapse
+        | P::TabSize
+        | P::WebkitFontSmoothing => CapabilityStatus::Supported,
 
         P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
             CapabilityStatus::Unsupported {
@@ -562,28 +575,14 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
             suggestion: None,
         },
 
-        // S08：文本引擎宽度搜索与整形排版扩展
-        P::TextWrapStyle => CapabilityStatus::Deferred {
-            step: "S08",
-            reason: "typographic line balancing (`text-wrap-style`) is scheduled for step S08",
-            suggestion: Some("use `text-wrap: wrap` or `text-wrap: nowrap` until S08"),
+        // 遗留非标准浏览器前缀属性（与 `is_rejected_in_full_cascade()` 同源，保持 `CURRENT ⊆ FULL_CASCADE`）
+        P::WebkitHyphens => CapabilityStatus::Unsupported {
+            reason: "legacy `-webkit-hyphens` prefix is unsupported; ZenUI implements standard `hyphens`",
+            suggestion: "use standard `hyphens` (`none`, `manual`, `auto`) instead",
         },
-        P::TextIndent
-        | P::WordSpacing
-        | P::Font
-        | P::FontFeatureSettings
-        | P::FontVariationSettings
-        | P::FontVariantCaps
-        | P::TextTransform
-        | P::Hyphens
-        | P::WebkitHyphens
-        | P::WhiteSpaceCollapse
-        | P::TabSize
-        | P::WebkitFontSmoothing
-        | P::MozOsxFontSmoothing => CapabilityStatus::Deferred {
-            step: "S08",
-            reason: "text shaping, font feature/variation tables, and whitespace-collapse typography land in step S08",
-            suggestion: None,
+        P::MozOsxFontSmoothing => CapabilityStatus::Unsupported {
+            reason: "legacy `-moz-osx-font-smoothing` prefix is unsupported; ZenUI implements `-webkit-font-smoothing`",
+            suggestion: "use `-webkit-font-smoothing` (`auto`, `antialiased`, `subpixel-antialiased`, `none`) instead",
         },
 
         // S09：vello mask 与 backdrop-filter 扩展

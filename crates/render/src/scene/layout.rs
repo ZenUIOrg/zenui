@@ -790,7 +790,11 @@ impl Emitter<'_> {
                 local_foreground_hit_rects.push(child_local);
                 let shaped = shaper.shape(&context.text, child_local.width, context.style);
                 let text_origin = Point::new(child_local.x, child_local.y);
-                local_runs.extend(crate::text::runs(&shaped, text_origin));
+                local_runs.extend(crate::text::runs(
+                    &shaped,
+                    text_origin,
+                    context.style.font_smoothing,
+                ));
                 local_decorations.extend(text_decorations(
                     context.style,
                     paint_visuals.as_deref(),
@@ -879,7 +883,11 @@ impl Emitter<'_> {
                     shaped,
                     origin: text_origin,
                 };
-                local_runs.extend(crate::text::runs(&view.shaped, view.origin));
+                local_runs.extend(crate::text::runs(
+                    &view.shaped,
+                    view.origin,
+                    input_text_style.font_smoothing,
+                ));
                 local_decorations.extend(placeholder_text_decorations(
                     input_text_style,
                     paint_visuals.as_deref(),

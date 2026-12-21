@@ -74,13 +74,10 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         );
     }
 
-    // S06 已放行合法阶跃缓动；`white-space: pre` 保持 S08 延后；`-webkit-line-clamp: 2` 在 S03 放行。
+    // S06 已放行合法阶跃缓动；S08 已放行 `white-space: pre`；`-webkit-line-clamp: 2` 在 S03 放行。
     assert!(check_decl("transition-timing-function: steps(4, end)").is_ok());
     assert!(check_decl("transition: opacity 150ms step-end").is_ok());
-    assert!(matches!(
-        check_decl("white-space: pre").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S08", .. }
-    ));
+    assert!(check_decl("white-space: pre").is_ok());
     assert!(check_decl("-webkit-line-clamp: 2").is_ok());
 
     // 不变量 8：`container-type` / `container` 不可在条件选择器或动态 `@media`/`@container` 下声明。
@@ -290,9 +287,12 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         check_decl("text-wrap: balance bogus").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
+    assert!(check_decl("text-wrap: wrap balance").is_ok());
+    assert!(check_decl("text-wrap: nowrap pretty").is_ok());
+    assert!(check_decl("text-wrap-style: stable").is_ok());
     assert!(matches!(
-        check_decl("text-wrap: wrap balance").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S08", .. }
+        check_decl("text-wrap: balance pretty").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
     ));
 
     // 注释分隔 `@supports` 边界、`(not: flex)`、`!important`、`text-wrap: auto`、

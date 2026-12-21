@@ -36,6 +36,14 @@ use super::capability_s04::{
 use super::capability_s05::{
     check_s05_background_blend_mode, check_s05_filter, check_s05_mix_blend_mode,
 };
+use super::capability_s08::{
+    check_s08_font_feature_settings, check_s08_font_shorthand, check_s08_font_size,
+    check_s08_font_smoothing, check_s08_font_variant_caps, check_s08_font_variation_settings,
+    check_s08_hyphens, check_s08_tab_size, check_s08_text_align, check_s08_text_indent,
+    check_s08_text_overflow, check_s08_text_transform, check_s08_text_wrap,
+    check_s08_text_wrap_style, check_s08_white_space, check_s08_white_space_collapse,
+    check_s08_word_spacing,
+};
 use super::capability_values_sizing::{
     SizeKind, check_s01_aspect_ratio, check_s01_flex, check_s01_font_weight, check_s01_gap,
     check_s01_line_height, check_s01_size, check_s02_color_scheme, check_s02_font_family,
@@ -52,23 +60,6 @@ pub(super) fn unsupported(
     CapabilityError::new(
         format!("{prop_name}: {raw_value}"),
         CapabilityStatus::Unsupported { reason, suggestion },
-    )
-}
-
-pub(super) fn deferred(
-    prop_name: &str,
-    raw_value: &str,
-    step: &'static str,
-    reason: &'static str,
-    suggestion: Option<&'static str>,
-) -> CapabilityError {
-    CapabilityError::new(
-        format!("{prop_name}: {raw_value}"),
-        CapabilityStatus::Deferred {
-            step,
-            reason,
-            suggestion,
-        },
     )
 }
 
@@ -271,46 +262,22 @@ pub(super) fn check_property_value(
             "cursor value is outside ZenUI's closed S01 `Cursor` vocabulary",
             "use `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, or `not-allowed`",
         ),
-        P::TextAlign => {
-            if as_ident_lower(value).as_deref() == Some("justify") {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S08",
-                    "`text-align: justify` lands with typographic justification in step S08",
-                    Some("use `start`, `end`, `left`, `right`, or `center` in S01"),
-                ));
-            }
-            check_keyword_allowlist(
-                prop_name,
-                value,
-                raw_value,
-                &["start", "end", "left", "right", "center"],
-                "unsupported `text-align` value in S01",
-                "use `start`, `end`, `left`, `right`, or `center`",
-            )
-        }
-        P::TextWrap | P::TextWrapMode => check_s01_text_wrap(prop_name, value, raw_value),
-        P::TextOverflow => {
-            if matches!(value, CssValue::String(_)) {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S08",
-                    "custom `text-overflow` string rendering lands in step S08",
-                    Some("use `clip` or `ellipsis` until S08"),
-                ));
-            }
-            check_keyword_allowlist(
-                prop_name,
-                value,
-                raw_value,
-                &["clip", "ellipsis"],
-                "`text-overflow` only accepts `clip`, `ellipsis`, or a string",
-                "use `clip` or `ellipsis`",
-            )
-        }
-        P::WhiteSpace => check_s01_white_space(value, raw_value),
+        P::TextAlign => check_s08_text_align(value, raw_value),
+        P::TextWrap | P::TextWrapMode => check_s08_text_wrap(prop_name, value, raw_value),
+        P::TextWrapStyle => check_s08_text_wrap_style(value, raw_value),
+        P::TextOverflow => check_s08_text_overflow(value, raw_value),
+        P::WhiteSpace => check_s08_white_space(value, raw_value),
+        P::WhiteSpaceCollapse => check_s08_white_space_collapse(value, raw_value),
+        P::TabSize => check_s08_tab_size(value, raw_value),
+        P::TextIndent => check_s08_text_indent(value, raw_value),
+        P::WordSpacing => check_s08_word_spacing(value, raw_value),
+        P::TextTransform => check_s08_text_transform(value, raw_value),
+        P::Hyphens => check_s08_hyphens(value, raw_value),
+        P::Font => check_s08_font_shorthand(value, raw_value),
+        P::FontVariantCaps => check_s08_font_variant_caps(value, raw_value),
+        P::FontFeatureSettings => check_s08_font_feature_settings(value, raw_value),
+        P::FontVariationSettings => check_s08_font_variation_settings(value, raw_value),
+        P::WebkitFontSmoothing => check_s08_font_smoothing(value, raw_value),
         P::WordBreak => check_keyword_allowlist(
             prop_name,
             value,
@@ -585,7 +552,7 @@ pub(super) fn check_property_value(
         | P::PaddingLeft => check_length_list(prop_name, value, raw_value, 1, false, true, true),
         P::Gap => check_s01_gap(prop_name, value, raw_value, 2),
         P::ColumnGap | P::RowGap => check_s01_gap(prop_name, value, raw_value, 1),
-        P::FontSize => check_length_list(prop_name, value, raw_value, 1, false, true, true),
+        P::FontSize => check_s08_font_size(value, raw_value),
         P::LineHeight => check_s01_line_height(value, raw_value),
         P::FontWeight => check_s01_font_weight(value, raw_value),
         P::LetterSpacing => {
@@ -1090,60 +1057,6 @@ fn check_s01_container_shorthand(value: &CssValue, raw_value: &str) -> Result<()
     check_s01_container_name(value, raw_value)
 }
 
-fn check_s01_text_wrap(
-    prop_name: &str,
-    value: &CssValue,
-    raw_value: &str,
-) -> Result<(), CapabilityError> {
-    let is_mode_only = prop_name == "text-wrap-mode";
-    if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "wrap" | "nowrap") || (!is_mode_only && kw == "auto") {
-            return Ok(());
-        }
-        if !is_mode_only && matches!(kw.as_str(), "balance" | "pretty" | "stable") {
-            return Err(deferred(
-                prop_name,
-                raw_value,
-                "S08",
-                "typographic line wrapping styles (`balance`/`pretty`/`stable`) land in step S08",
-                Some("use `text-wrap: wrap`, `nowrap`, or `auto` until S08"),
-            ));
-        }
-    }
-    if !is_mode_only
-        && let Some(items) = space_items(value)
-        && items.len() == 2
-    {
-        let k0 = as_ident_lower(&items[0]);
-        let k1 = as_ident_lower(&items[1]);
-        let is_mode = |k: Option<&str>| matches!(k, Some("wrap" | "nowrap"));
-        let is_deferred_style =
-            |k: Option<&str>| matches!(k, Some("balance" | "pretty" | "stable"));
-        if (is_mode(k0.as_deref()) && k1.as_deref() == Some("auto"))
-            || (k0.as_deref() == Some("auto") && is_mode(k1.as_deref()))
-        {
-            return Ok(());
-        }
-        if (is_mode(k0.as_deref()) && is_deferred_style(k1.as_deref()))
-            || (is_deferred_style(k0.as_deref()) && is_mode(k1.as_deref()))
-        {
-            return Err(deferred(
-                prop_name,
-                raw_value,
-                "S08",
-                "typographic line wrapping styles (`balance`/`pretty`/`stable`) land in step S08",
-                Some("use `text-wrap: wrap`, `nowrap`, or `auto` until S08"),
-            ));
-        }
-    }
-    Err(unsupported(
-        prop_name,
-        raw_value,
-        "unsupported `text-wrap` value in S01",
-        "use `wrap`, `nowrap`, or `auto`",
-    ))
-}
-
 fn check_s01_text_decoration(
     prop_name: &str,
     value: &CssValue,
@@ -1395,32 +1308,6 @@ fn check_s01_grid_auto_flow(value: &CssValue, raw_value: &str) -> Result<(), Cap
             "use `row`, `column`, `dense`, `row dense`, or `column dense`",
         ))
     }
-}
-
-fn check_s01_white_space(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
-    if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "normal" | "nowrap") {
-            return Ok(());
-        }
-        if matches!(
-            kw.as_str(),
-            "pre" | "pre-line" | "pre-wrap" | "break-spaces"
-        ) {
-            return Err(deferred(
-                "white-space",
-                raw_value,
-                "S08",
-                "whitespace-preserving modes (`pre`, `pre-line`, `pre-wrap`, `break-spaces`) land in step S08",
-                Some("use `white-space: normal` or `white-space: nowrap` until S08"),
-            ));
-        }
-    }
-    Err(unsupported(
-        "white-space",
-        raw_value,
-        "unsupported `white-space` value in S01",
-        "use `normal` or `nowrap`",
-    ))
 }
 
 fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {

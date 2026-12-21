@@ -847,10 +847,10 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
     // 1. Deferred/Unsupported `var()` and `attr()` declarations never short-circuit under CURRENT.
     for (decl_css, expected_step) in [
         ("all: var(--a, unset)", Some("S07")),
-        ("font: var(--f, 12px sans-serif)", Some("S08")),
-        ("text-indent: var(--i, 10px)", Some("S08")),
+        ("contain: var(--c, layout)", Some("S07")),
         ("backdrop-filter: var(--fl, blur(4px))", Some("S09")),
         ("scroll-margin-top: var(--sm, 8px)", Some("S06")),
+        ("table-layout: var(--t, fixed)", None),
         ("width: attr(data-w type(<length>), 20px)", None),
         ("width: attr(data-w px)", None),
     ] {

@@ -9310,3 +9310,5 @@ mod s05_filters_and_blending;
 mod s06_motion_and_animations;
 #[path = "gpu_suites/s07_damage_closed_encode.rs"]
 mod s07_damage_closed_encode;
+#[path = "gpu_suites/s08_text_engine.rs"]
+mod s08_text_engine;

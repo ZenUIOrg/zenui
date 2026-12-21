@@ -18,11 +18,11 @@ use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
     CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
     Inherited, IsolationVal, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder,
-    PseudoElementMask, Resolve, ResolveInput, ResolveOutput, StandardProperty,
-    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
-    ThemeGeneration, WrittenProperties,
+    PseudoElementMask, Resolve, ResolveInput, ResolveOutput, StandardProperty, TextAlignVal,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextOverflowVal,
+    TextShadowLayer, ThemeGeneration, WrittenProperties,
 };
-use zenui_style::{Color, Direction, TextAlign, TextDecoration, TextOverflow};
+use zenui_style::{Color, Direction, TextDecoration};
 
 use crate::SceneError;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
@@ -206,7 +206,7 @@ impl SelectionVisual {
 pub(super) struct ResolvedPseudoBox {
     pub(super) computed: Arc<ComputedStyle>,
     pub(super) written_explicit: WrittenProperties,
-    pub(super) owner_logical_align: TextAlign,
+    pub(super) owner_logical_align: TextAlignVal,
     pub(super) style: Style,
     pub(super) order: i32,
     pub(super) resolved: ResolvedStyle,
@@ -260,7 +260,7 @@ pub(super) fn refresh_animated_inline_pseudos(
     diff_written: WrittenProperties,
     slots_changed: bool,
     owner_resolved: ResolvedStyle,
-    owner_logical_align: TextAlign,
+    owner_logical_align: TextAlignVal,
     paint_visuals: &mut Option<Arc<PaintVisuals>>,
 ) -> Result<(), SceneError> {
     let mask = cascade.pseudo_mask(element.key());
@@ -356,16 +356,27 @@ const INLINE_PSEUDO_TYPO_PROPS: &[StandardProperty] = {
         P::FontWeight,
         P::FontStyle,
         P::FontStretch,
+        P::FontVariantCaps,
         P::FontVariantNumeric,
+        P::FontFeatureSettings,
+        P::FontVariationSettings,
+        P::WebkitFontSmoothing,
         P::WebkitLineClamp,
         P::LineHeight,
         P::LetterSpacing,
+        P::WordSpacing,
         P::TextAlign,
+        P::TextIndent,
+        P::TextTransform,
         P::TextDecorationLine,
         P::TextOverflow,
         P::TextWrapMode,
+        P::TextWrapStyle,
+        P::WhiteSpaceCollapse,
         P::WordBreak,
         P::OverflowWrap,
+        P::Hyphens,
+        P::TabSize,
         P::Direction,
     ]
 };
@@ -399,7 +410,7 @@ pub(super) fn resolve_pseudo_elements(
     intrinsic: Intrinsic,
     primary_computed: &ComputedStyle,
     owner_resolved: ResolvedStyle,
-    owner_logical_align: TextAlign,
+    owner_logical_align: TextAlignVal,
     calcs: &mut CalcArena,
     mut dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<ResolvedPseudos>, SceneError> {
@@ -492,7 +503,7 @@ fn resolve_generated_box(
     ctx: &PseudoResolveCtx<'_>,
     slot: PseudoSlot,
     owner_resolved: ResolvedStyle,
-    owner_logical_align: TextAlign,
+    owner_logical_align: TextAlignVal,
     calcs: &mut CalcArena,
     dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<ResolvedPseudoBox>, SceneError> {
@@ -517,7 +528,7 @@ fn resolve_generated_box(
     resolved.text.align = owner_logical_align;
     resolved.text.decoration = TextDecoration::None;
     resolved.text.line_clamp = None;
-    resolved.text.text_overflow = TextOverflow::Clip;
+    resolved.text.text_overflow = TextOverflowVal::Clip;
     resolved.text_color = owner_resolved.text_color;
     let mut ignored_cursor = None;
 
@@ -533,6 +544,7 @@ fn resolve_generated_box(
         &mut ignored_cursor,
     );
     let pseudo_logical_align = resolved.text.align;
+    resolved.text.direction = resolved.direction();
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
     resolved.mirrored &= resolved.direction().is_rtl();
     style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
@@ -641,7 +653,7 @@ impl InlinePseudoVisualFields {
 fn resolve_placeholder_visual(
     ctx: &PseudoResolveCtx<'_>,
     owner_resolved: ResolvedStyle,
-    owner_logical_align: TextAlign,
+    owner_logical_align: TextAlignVal,
     dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<Option<PlaceholderVisual>, SceneError> {
     let out = ctx.run(CascadePseudoElement::Placeholder, dep_recorder)?;
@@ -661,6 +673,7 @@ fn resolve_placeholder_visual(
                 CascadeDirection::Rtl => Direction::Rtl,
             };
         }
+        r.text.direction = r.direction();
         r.text.align = physical_text_align(r.text.align, r.direction());
         r.text_style()
     });
@@ -1322,7 +1335,11 @@ pub(super) fn emit_pseudo_node(
         }
         let shaped = shaper.shape(&context.text, child_local.width, context.style);
         let text_origin = Point::new(child_local.x, child_local.y);
-        local_runs.extend(crate::text::runs(&shaped, text_origin));
+        local_runs.extend(crate::text::runs(
+            &shaped,
+            text_origin,
+            context.style.font_smoothing,
+        ));
         local_decorations.extend(text_decorations(
             context.style,
             paint_visuals.as_deref(),

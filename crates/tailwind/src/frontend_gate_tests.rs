@@ -635,6 +635,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     for (cls, expected_prop, expected_val) in [
         ("text-[size:16px]", "font-size", "16px"),
         ("text-(size:--fs)", "font-size", "var(--fs)"),
+        ("text-[absolute-size:large]", "font-size", "large"),
+        ("text-[relative-size:larger]", "font-size", "larger"),
         ("text-[absolute-size:var(--fs)]", "font-size", "var(--fs)"),
         ("text-(absolute-size:--fs)", "font-size", "var(--fs)"),
         ("text-[relative-size:var(--fs)]", "font-size", "var(--fs)"),
@@ -668,7 +670,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
     for bad_calc_and_hint in [
-        "text-[absolute-size:large]",
+        "text-[absolute-size:bogus]",
         "auto-rows-[color:var(--row)]",
         "z-[calc(infinity)]",
         "grid-cols-[repeat(calc(infinity),1fr)]",

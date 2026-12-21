@@ -1355,10 +1355,7 @@ fn shorthands_gradients_validators_and_grid_single_source_invariants() {
          }",
         &env,
     );
-    assert_eq!(
-        tr_otf.style.props.font_feature_settings.as_deref(),
-        Some("\"liga\" 0")
-    );
+    assert_eq!(tr_otf.style.text.font_features.as_str(), Some("\"liga\" 0"));
 
     let tr_ff = resolve_box(
         ".box {

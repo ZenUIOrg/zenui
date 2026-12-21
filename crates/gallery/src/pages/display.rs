@@ -48,6 +48,21 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                 <text class="text-base">"Base regular text"</text>
                 <text class="text-sm text-muted">"Small muted text"</text>
                 <text class="text-xs text-muted">"Extra small muted text"</text>
+                <view class="flex flex-row gap-4 pt-2">
+                    <text class="text-sm font-semibold text-balance" style:width={once(px(210.0))}>
+                        "Balanced heading splits lines evenly across the container width"
+                    </text>
+                    <text class="text-sm text-pretty" style:width={once(px(210.0))}>
+                        "Pretty wrapping avoids leaving a lone trailing orphan word behind"
+                    </text>
+                    <text class="text-sm text-justify" style:width={once(px(210.0))}>
+                        "Justified lines stretch interior word spacing while leaving the last line natural."
+                    </text>
+                    <view class="flex flex-col gap-1" style:width={once(px(180.0))}>
+                        <text class="text-xs uppercase antialiased">"uppercase smoothed"</text>
+                        <text class="text-xs whitespace-pre-wrap">"Pre-wrap\n  preserves spaces"</text>
+                    </view>
+                </view>
             </view>
             <view class="flex flex-row gap-4">
                 <view class="flex flex-col gap-1 p-4 bg-surface border rounded-md shadow-sm" style:width={once(px(220.0))}>

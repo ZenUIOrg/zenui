@@ -120,8 +120,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 trybuild = "1.0"
 
-# 分词 spike：版本必须与 parley 的 `icu_segmenter ~2.3.0` / `icu_provider 2.3.0`
-# 要求兼容，否则 `DictionaryProvider` 的 blanket 实现不再匹配。
+# 分词与 Unicode 大小写上下文属性：版本与 feature 与 parley_engine 保持一致，
+# 不引入新的依赖图节点，且保证 `DictionaryProvider` 的 blanket 实现兼容。
+icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 icu_provider = { version = "2.3.0", default-features = false }
 icu_segmenter = { version = "~2.3.0", default-features = false, features = ["compiled_data"] }
 

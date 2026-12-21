@@ -10,11 +10,12 @@ use super::calc_eval::{
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
-    ComputedStyle, ContainerTypeVal, FontSmoothingVal, FontVariantCapsVal, HyphensVal,
-    ImageRenderingVal, Inherited, ListStylePositionVal, ObjectFitVal, OverflowWrapVal,
-    PointerEventsVal, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal,
-    TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
-    UserSelectVal, WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal,
+    ComputedStyle, ContainerTypeVal, FontFeatureSettingsId, FontSmoothingVal, FontVariantCapsVal,
+    FontVariationSettingsId, HyphensVal, ImageRenderingVal, Inherited, ListStylePositionVal,
+    ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal, ScrollbarWidthVal, SpacingVal,
+    TabSizeVal, TextAlignVal, TextDecorationStyleVal, TextOverflowStringId, TextOverflowVal,
+    TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal, WebkitBoxOrientVal,
+    WhiteSpaceCollapseVal, WordBreakVal,
 };
 use super::decl_validate_fn::eval_color_scheme;
 use super::facts::{Environment, Facts, ResolveError};
@@ -168,23 +169,35 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::FontFeatureSettings => {
-            let Some(val) = eval_font_feature_settings(value, calc_ctx) else {
+            let Some((val, entries)) = eval_font_feature_settings(value, calc_ctx) else {
                 return Ok(None);
             };
-            style.props.font_feature_settings = val.clone();
+            if entries.len() > super::text_types::MAX_INTERNED_FONT_SETTINGS_ENTRIES {
+                return Ok(None);
+            }
+            let css = val.as_deref().unwrap_or("normal");
+            let id = FontFeatureSettingsId::try_intern_with_css(css, &entries)
+                .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+            style.text.font_features = id;
             AppliedOutcome {
                 color: None,
-                css_text: val.as_deref().unwrap_or("normal").to_owned(),
+                css_text: css.to_owned(),
             }
         }
         P::FontVariationSettings => {
-            let Some(val) = eval_font_variation_settings(value, calc_ctx) else {
+            let Some((val, entries)) = eval_font_variation_settings(value, calc_ctx) else {
                 return Ok(None);
             };
-            style.props.font_variation_settings = val.clone();
+            if entries.len() > super::text_types::MAX_INTERNED_FONT_SETTINGS_ENTRIES {
+                return Ok(None);
+            }
+            let css = val.as_deref().unwrap_or("normal");
+            let id = FontVariationSettingsId::try_intern_with_css(css, &entries)
+                .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+            style.text.font_variations = id;
             AppliedOutcome {
                 color: None,
-                css_text: val.as_deref().unwrap_or("normal").to_owned(),
+                css_text: css.to_owned(),
             }
         }
         P::FontVariantCaps => {
@@ -292,10 +305,11 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TextIndent => {
-            let Some((lp, txt)) = eval_text_indent(value, calc_ctx) else {
+            let Some((lp, flags, txt)) = eval_text_indent(value, calc_ctx) else {
                 return Ok(None);
             };
             style.text.text_indent = lp;
+            style.text.text_indent_flags = flags;
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -311,7 +325,8 @@ pub(crate) fn apply_typography_and_effects(
                 "uppercase" => TextTransformVal::Uppercase,
                 "lowercase" => TextTransformVal::Lowercase,
                 "capitalize" => TextTransformVal::Capitalize,
-                "full-width" | "full-size-kana" => TextTransformVal::None,
+                "full-width" => TextTransformVal::FullWidth,
+                "full-size-kana" => TextTransformVal::FullSizeKana,
                 _ => return Ok(None),
             };
             AppliedOutcome {
@@ -333,7 +348,12 @@ pub(crate) fn apply_typography_and_effects(
                 }
             }
             CssValue::String(s) => {
-                style.text.text_overflow = TextOverflowVal::Clip;
+                if s.len() > super::text_types::MAX_INTERNED_TEXT_OVERFLOW_BYTES {
+                    return Ok(None);
+                }
+                let id = TextOverflowStringId::try_intern(s)
+                    .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+                style.text.text_overflow = TextOverflowVal::Custom(id);
                 AppliedOutcome {
                     color: None,
                     css_text: super::resolve_custom::escape_css_string_literal(s),
@@ -530,7 +550,8 @@ pub(crate) fn apply_typography_and_effects(
             };
             let lower = s.to_ascii_lowercase();
             style.text.font_smoothing = match lower.as_str() {
-                "auto" | "subpixel-antialiased" => FontSmoothingVal::Auto,
+                "auto" => FontSmoothingVal::Auto,
+                "subpixel-antialiased" => FontSmoothingVal::SubpixelAntialiased,
                 "antialiased" => FontSmoothingVal::Antialiased,
                 "none" => FontSmoothingVal::None,
                 _ => return Ok(None),

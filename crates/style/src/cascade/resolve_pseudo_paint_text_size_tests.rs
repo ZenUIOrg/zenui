@@ -432,13 +432,11 @@ fn animation_range_scroll_text_overflow_string_text_indent_flags_and_stretch_mat
             "@supports rejected `{bad}`"
         );
     }
-    assert!(matches!(
-        CapabilityMatrix::CURRENT.check_inline_style_css("text-overflow: \"...\""),
-        Err(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S08", .. },
-            ..
-        })
-    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css("text-overflow: \"...\"")
+            .is_ok()
+    );
     assert!(matches!(
         CapabilityMatrix::CURRENT.check_inline_style_css("text-overflow: clip ellipsis"),
         Err(CapabilityError {

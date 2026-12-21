@@ -1189,9 +1189,36 @@ mod tests {
             parley::fontique::Blob::new(std::sync::Arc::new(zenui_test_support::TUFFY)),
             0,
         );
-        let run0 = TextRun::new(font.clone(), 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 0.0);
-        let run1 = TextRun::new(font.clone(), 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 1.25);
-        let run2 = TextRun::new(font, 16.0, Vec::new(), 20.0, Vec::new(), 0.0, 0.0);
+        let run0 = TextRun::new(
+            font.clone(),
+            16.0,
+            Vec::new(),
+            20.0,
+            Vec::new(),
+            0.0,
+            0.0,
+            zenui_style::cascade::FontSmoothingVal::Auto,
+        );
+        let run1 = TextRun::new(
+            font.clone(),
+            16.0,
+            Vec::new(),
+            20.0,
+            Vec::new(),
+            0.0,
+            1.25,
+            zenui_style::cascade::FontSmoothingVal::Auto,
+        );
+        let run2 = TextRun::new(
+            font,
+            16.0,
+            Vec::new(),
+            20.0,
+            Vec::new(),
+            0.0,
+            0.0,
+            zenui_style::cascade::FontSmoothingVal::Auto,
+        );
         let idx = crate::scene::VisualLineIndex::build(&[run0, run1, run2]);
         assert_eq!(idx.lines.len(), 1);
         assert!((idx.lines[0].font_underline_thickness - 1.25).abs() < 1e-6);

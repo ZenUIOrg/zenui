@@ -11,6 +11,8 @@ use std::sync::Arc;
 use parley::fontique::{Blob, Collection, CollectionOptions};
 use parley::{DictionaryProvider, FontContext, FontFamilyName};
 
+use crate::text::HyphenationProvider;
+
 /// 随应用分发的一份字体字节。
 ///
 /// 字节原样保存在内存中；同一份 [`FontAsset`] 克隆后共享同一份数据。
@@ -44,6 +46,7 @@ pub struct TextAssets {
     fallbacks: Vec<String>,
     system_fallback: bool,
     dictionary: Option<Arc<dyn DictionaryProvider>>,
+    hyphenator: Option<Arc<dyn HyphenationProvider>>,
 }
 
 impl fmt::Debug for TextAssets {
@@ -54,6 +57,7 @@ impl fmt::Debug for TextAssets {
             .field("fallbacks", &self.fallbacks)
             .field("system_fallback", &self.system_fallback)
             .field("dictionary", &self.dictionary.is_some())
+            .field("hyphenator", &self.hyphenator.is_some())
             .finish()
     }
 }
@@ -68,6 +72,7 @@ impl TextAssets {
             fallbacks: Vec::new(),
             system_fallback: false,
             dictionary: None,
+            hyphenator: None,
         }
     }
 
@@ -102,6 +107,16 @@ impl TextAssets {
     #[must_use]
     pub fn with_dictionary_provider(mut self, provider: Arc<dyn DictionaryProvider>) -> Self {
         self.dictionary = Some(provider);
+        self
+    }
+
+    /// 注入自定义自动断词连字符提供器，用于覆盖内置英文 Liang 规则或扩展多语言词典。
+    ///
+    /// 未配置时，`hyphens: auto` 对英文单词使用内置纯 Rust Liang 引擎，对未覆盖脚本
+    /// 按 CSS Text 3 规范优雅降级为 `hyphens: manual`（仅响应显式软连字符 `\u{00AD}`）。
+    #[must_use]
+    pub fn with_hyphenation_provider(mut self, provider: Arc<dyn HyphenationProvider>) -> Self {
+        self.hyphenator = Some(provider);
         self
     }
 }
@@ -170,6 +185,7 @@ pub(crate) struct TextFonts {
     pub(crate) families: Vec<FontFamilyName<'static>>,
     pub(crate) registered_families: Arc<[String]>,
     pub(crate) dictionary: Option<Arc<dyn DictionaryProvider>>,
+    pub(crate) hyphenator: Option<Arc<dyn HyphenationProvider>>,
 }
 
 impl TextAssets {
@@ -229,6 +245,7 @@ impl TextAssets {
             families,
             registered_families: Arc::from(available),
             dictionary: self.dictionary,
+            hyphenator: self.hyphenator,
         })
     }
 }

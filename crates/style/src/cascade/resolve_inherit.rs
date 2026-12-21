@@ -236,11 +236,11 @@ pub(crate) fn copy_property_from_parent(
             return;
         }
         P::FontFeatureSettings => {
-            style.props.font_feature_settings = inherited.font_feature_settings.clone();
+            style.text.font_features = inherited.font_features;
             return;
         }
         P::FontVariationSettings => {
-            style.props.font_variation_settings = inherited.font_variation_settings.clone();
+            style.text.font_variations = inherited.font_variations;
             return;
         }
         P::LineHeight => {
@@ -262,6 +262,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::TextIndent => {
             style.text.text_indent = inherited.text_indent;
+            style.text.text_indent_flags = inherited.text_indent_flags;
             return;
         }
         P::TextTransform => {

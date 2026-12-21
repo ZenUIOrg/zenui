@@ -177,11 +177,62 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         );
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06 非动效滚动 / S07–S09），在 FULL_CASCADE 中放行。
+    // S08 文本引擎扩展工具类在 CURRENT 中放行（含成对遗留供应商前缀剥离的 `hyphens-*` / `antialiased`）。
+    for ok_s08 in [
+        "text-balance",
+        "text-pretty",
+        "text-justify",
+        "whitespace-pre",
+        "whitespace-pre-line",
+        "whitespace-pre-wrap",
+        "whitespace-break-spaces",
+        "uppercase",
+        "lowercase",
+        "capitalize",
+        "normal-case",
+        "indent-4",
+        "-indent-px",
+        "tab-4",
+        "tab-[10px]",
+        "hyphens-none",
+        "hyphens-manual",
+        "hyphens-auto",
+        "antialiased",
+        "subpixel-antialiased",
+        "font-features-[\"smcp\"]",
+        "[font:italic_bold_16px/1.5_sans-serif]",
+        "[font-variant-caps:small-caps]",
+        "[text-overflow:\"...\"]",
+        "[word-spacing:4px]",
+        "[-webkit-font-smoothing:none]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s08, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("S08 utility `{ok_s08}` rejected: {err}"))
+                .is_some(),
+            "`{ok_s08}` should compile in S08"
+        );
+    }
+
+    // 独立遗留供应商前缀（未与标准属性成对）在 CURRENT 中仍闭默认拒绝。
+    for bad_vendor in [
+        "[-webkit-hyphens:auto]",
+        "[-moz-osx-font-smoothing:grayscale]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_vendor, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "standalone legacy vendor prefix `{bad_vendor}` must remain Unsupported in CURRENT"
+        );
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06 非动效滚动 / S09），在 FULL_CASCADE 中放行。
     let deferred = [
         ("scroll-m-2", "S06"),
-        ("text-balance", "S08"),
-        ("text-justify", "S08"),
         ("backdrop-blur-sm", "S09"),
         ("[backdrop-filter:blur(8px)]", "S09"),
     ];

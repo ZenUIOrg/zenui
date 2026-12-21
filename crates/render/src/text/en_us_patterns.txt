@@ -1,0 +1,54 @@
+# Compact English Knuth-Liang hyphenation patterns (prefixes, suffixes, common UI/tech roots, VC-CV and digraph guards).
+.an3ti1 .au3to1 .bi2o1 .co3or .coun3ter1 .de3com .dis3 .ex3tra1 .hy3per1 .in3ter1
+.in3tra1 .in4tro .mac3ro1 .mi3cro1 .mis3 .mul3ti1 .non3 .o3ver1 .out3 .pa3ra1
+.post3 .pre3 .pro3 .pseu3do1 .re3 .se3mi1 .sub3 .su3per1 .trans3 .ul3tra1 .un3 .un3der1
+
+1a3ble. 1a3bly. 1a3tion. 1a3tions. 1a3tive. 1a3tor. 1al3ly. 1an3ce. 1an3ces. 1an3cy.
+1ar3y. 1en3ce. 1en3ces. 1en3cy. 1er3y. 1ful3 1ful. 1graph3 1i3ble. 1i3bly. 1i3cal.
+1i3fy. 1i3ty. 1i3ties. 1i3za3tion. 1i3ze. 1i3zed. 1i3zing. 1ing. 1ings. 1ion. 1ions.
+1ious. 1ish. 1ism. 1ist. 1ists. 1ive. 1less. 1less3 1log3ic 1log3y. 1ment. 1ments.
+1men3tal 1me3ter. 1ness. 1ness3 1o3gy. 1ous. 1phone. 1scope. 1ship. 1ships. 1sion.
+1sions. 1sive. 1some. 1tion. 1tions. 1tive. 1tor. 1tors. 1tude. 1ture. 1tures. 1ward.
+1wards. 1wise. 1work.
+
+ac3ces ac3tion ad3just al3go3rithm al3ign an3i3ma ap3pli3ca ar3chi3tec ar3gu as3sem
+at3tri3bute au3then3ti avail3a3ble back3ground bal3ance ba3se3line be3hav3ior bor3der
+bound3a3ry brea3k but3ton cal3cu3la can3cel ca3pa3bil ca3pac3i3ty cat3e3go cen3ter
+char3ac3ter check3box col3lapse col3lec col3umn com3bi3na com3mand com3pa3ti com3pi3la
+com3po3nent com3pos3it com3pu3ta con3di3tion con3fig3u con3flict con3nec con3sis3tent
+con3stant con3strain con3tain3er con3tent con3text con3tin3u con3trast con3trol con3ver
+co3or3di3nate cor3rect cus3tom dec3la3ra dec3o3ra de3fault de3fi3ni de3liv3er de3pen3den
+de3scrip de3ter3min de3vel3op di3a3log dic3tion3a3ry dif3fer3en di3men3sion di3rec3tion
+dis3play dis3trib3ute doc3u3ment du3ra3tion dy3nam3ic el3e3ment el3lip3sis em3bed en3a3ble
+en3cod en3gine en3vi3ron e3qual es3tab3lish e3val3u3ate ex3am3ple ex3cep3tion ex3e3cute
+ex3pan ex3pect ex3pres3sion ex3ten3sion ex3ter3nal fall3back fea3ture fil3ter flex3i3ble
+fo3cus for3mat frag3ment frame3work func3tion gen3er3ate ge3om3e3try gra3di3ent graph3ic
+han3dle head3ing high3light hor3i3zon3tal hy3phen i3den3ti ig3nore im3age im3ple3ment
+in3clude in3cre3men3tal in3dent in3di3ca in3her3it in3i3tial in3line in3put in3sert
+in3stance in3ter3ac in3ter3face in3ter3nal in3ter3po3la in3ter3sec in3ter3val in3val3id
+in3var3i3ant i3so3la jus3ti3fy key3board key3frame la3bel lan3guage lay3er lay3out let3ter
+li3bra3ry lig3a3ture lin3e3ar lo3cal lo3ca3tion mar3gin ma3trix max3i3mum mea3sure mem3o3ry
+mes3sage met3ric min3i3mum mod3i3fy mod3ule mon3o3space mo3tion mul3ti3line nav3i3ga
+neg3a3tive net3work nor3mal no3ti3fi3ca num3ber ob3ject ob3serve off3set o3pac3i3ty
+op3er3a op3ti3mal op3ti3mize op3tion or3der o3ri3en3ta o3rig3in out3line out3put o3ver3flow
+o3ver3lay o3ver3ride pad3ding pal3ette pan3el par3a3graph pa3ram3e3ter par3ent par3tial
+pat3tern per3cen3tage per3for3mance per3sis3tent pix3el place3hold3er place3ment plat3form
+point3er po3si3tion pos3i3tive pre3ci3sion pre3fix pre3sen3ta pre3serve pre3view pri3ma3ry
+pri3or3i3ty pro3cess pro3file prog3ress pro3jec prop3a3gate prop3er3ty pro3vide pseu3do
+pub3lic que3ry ra3di3al ra3di3us rec3tan3gle ref3er3ence re3gion reg3is3ter rel3a3tive
+ren3der re3peat re3place re3port re3quest re3quire re3solve re3source re3sponse re3sult
+re3tain ro3tate run3time sam3ple scal3ing sched3ule scroll3bar sec3ond sec3tion seg3ment
+se3lec3tion se3lec3tor se3man3tic sep3a3rate se3quence se3ri3al3ize set3ting shad3ow
+shap3ing short3hand sib3ling sig3nal sim3ple sin3gle siz3ing smooth3ing snap3shot sol3id
+sourc3e spac3ing spec3i3fi3ca stack3ing stan3dard stat3ic stra3te3gy stretch string
+struc3ture style3sheet sub3pix3el sub3tree suf3fix sum3ma3ry sup3port sur3face syl3la3ble
+sym3bol syn3tax syn3thet3ic sys3tem ta3ble tar3get tem3plate tex3ture thresh3old time3line
+to3ken tool3tip trans3form tran3si3tion trans3late trans3par3ent trig3ger trun3cate
+ty3pog3ra3phy un3der3line u3ni3code u3ni3form up3date up3per3case u3til3i3ty val3i3date
+val3ue var3i3a3ble var3i3ant var3i3a3tion vec3tor ver3i3fy ver3sion ver3ti3cal view3port
+vis3i3ble vis3u3al vo3cab3u3la3ry weight white3space wid3get win3dow wrap3ping
+
+b1b c1c d1d f1f g1g l1l m1m n1n p1p r1r s1s t1t
+n1t n1d n1c m1p m1b r1t r1d r1c r1k r1m r1n r1p r1s l1t l1d l1c l1m l1p s1t s1p s1c c1t p1t
+2ch c2h 2sh s2h 2th t2h 2ph p2h 2wh w2h 2ck c2k 2qu q2u 2gh g2h 2ng n2g
+2str 2sp 2st 2tr 2pr 2br 2cr 2dr 2fr 2gr 2pl 2bl 2cl 2fl 2gl

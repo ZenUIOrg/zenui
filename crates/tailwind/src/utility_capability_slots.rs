@@ -914,13 +914,15 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "translate"
         | "flex-basis"
         | "text-indent"
+        | "word-spacing"
         | "text-decoration-thickness" => matches!(data_type, "length" | "percentage"),
         // Tailwind 4.3.5 的 `text-*` 将 `length`/`percentage`/`size`/`absolute-size`/`relative-size` 均路由至 `font-size`；
-        // S01 不支持的字面量关键字（如 `text-[absolute-size:large]`）仍由 `check_property_value` 拦截。
+        // S08 已放行标准 `font-size` 绝对/相对关键字，非合法字面量仍由 `check_property_value` 拦截。
         "font-size" => matches!(
             data_type,
             "length" | "percentage" | "size" | "absolute-size" | "relative-size"
         ),
+        "tab-size" => matches!(data_type, "number" | "integer" | "length"),
         "border-width"
         | "border-inline-width"
         | "border-block-width"
@@ -987,6 +989,9 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         "font-family" => matches!(data_type, "family-name" | "generic-name"),
         "container-type" | "container-name" => matches!(data_type, "ident" | "custom-ident"),
         "content" => matches!(data_type, "string" | "url" | "image"),
+        "text-overflow" | "font-feature-settings" | "font-variation-settings" => {
+            data_type == "string"
+        }
         "animation" => matches!(data_type, "custom-ident" | "ident" | "time"),
         // 闭默认拒绝未登记的数据类型提示（例如非 S01 专用提示或拼写错误），防止经 `var()` 绕过类型校验。
         _ => false,

@@ -2456,6 +2456,7 @@ name = "zenui-render"
 version = "0.1.0"
 dependencies = [
  "glifo",
+ "icu_properties",
  "parley",
  "pollster",
  "skrifa",

@@ -647,21 +647,19 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
         "shrink-3",
         "pbs-4",
         "pbe-4",
+        "whitespace-pre",
+        "whitespace-pre-wrap",
+        "whitespace-pre-line",
+        "whitespace-break-spaces",
         "@container-[inline-size]/card",
     ] {
         assert!(
             ds.compile_checked(ok_s01, CapabilityMatrix::CURRENT)
                 .unwrap()
                 .is_some(),
-            "`{ok_s01}` should pass S01 CURRENT"
+            "`{ok_s01}` should pass CURRENT"
         );
     }
-    assert!(matches!(
-        ds.compile_checked("whitespace-pre", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S08", .. }
-    ));
 }
 
 #[test]

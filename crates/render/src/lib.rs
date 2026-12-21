@@ -68,7 +68,7 @@ pub use scene::{
     SceneKey, SceneLayer, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Shadow, TextRun,
     Ticker, Visual,
 };
-pub use text::ColorGlyphFormat;
+pub use text::{ColorGlyphFormat, HyphenationProvider};
 pub use wgpu;
 pub use zenui_style::cascade::{PointerEventsVal, UserSelectVal};
 pub use zenui_style::theme::Theme;

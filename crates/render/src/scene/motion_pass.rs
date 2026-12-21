@@ -470,6 +470,7 @@ fn run_motion_pass_core(
                 } else {
                     owner_logical_align
                 };
+                res.text.direction = res.direction();
                 res.text.align = physical_text_align(live_logical_align, res.direction());
                 if let Some(intrinsic) = intrinsic_opt {
                     refresh_animated_inline_pseudos(
@@ -652,6 +653,7 @@ fn run_motion_pass_core(
                             &mut res,
                             &mut cur,
                         );
+                        res.text.direction = res.direction();
                         if !dw.contains(StandardProperty::TextAlign) {
                             res.text.align = physical_text_align(p_align, res.direction());
                         } else {
@@ -1184,6 +1186,7 @@ fn try_run_motion_pass_incremental(
                 &mut res,
                 &mut cur,
             );
+            res.text.direction = res.direction();
             res.text.align = physical_text_align(owner_logical_align, res.direction());
             if let Some(intrinsic) = intrinsic_opt
                 && let Some(el) = layout.lookup_snapshot_element(snapshot, pk)

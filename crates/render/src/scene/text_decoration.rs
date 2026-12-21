@@ -1043,6 +1043,7 @@ mod tests {
             Vec::new(),
             0.0,
             0.0,
+            zenui_style::cascade::FontSmoothingVal::Auto,
         );
         let idx = VisualLineIndex::build(&[run_large]);
         let (b_m, fs_m, ul_m) = resolve_selection_line_metrics(&idx, Some(0), 0.0, 16.0);
@@ -1056,8 +1057,26 @@ mod tests {
         assert!((fb_b - 56.0).abs() < 1e-9 && (fb_fs - 20.0).abs() < 1e-6 && fb_ul == 0.0);
 
         // 3. 仅声明 `::selection { color: ... }` 的 `recolor_base_flags` 路径对超出行宽的选区矩形仍纳入 `paint_bounds`。
-        let run_l1 = TextRun::new(font.clone(), 16.0, Vec::new(), 24.0, Vec::new(), 0.0, 0.0);
-        let run_l2 = TextRun::new(font, 16.0, Vec::new(), 64.0, Vec::new(), 0.0, 0.0);
+        let run_l1 = TextRun::new(
+            font.clone(),
+            16.0,
+            Vec::new(),
+            24.0,
+            Vec::new(),
+            0.0,
+            0.0,
+            zenui_style::cascade::FontSmoothingVal::Auto,
+        );
+        let run_l2 = TextRun::new(
+            font,
+            16.0,
+            Vec::new(),
+            64.0,
+            Vec::new(),
+            0.0,
+            0.0,
+            zenui_style::cascade::FontSmoothingVal::Auto,
+        );
         let recolor_vis = PaintVisuals {
             text_decoration_line: Some(TextDecorationLineFlags::UNDERLINE),
             text_underline_offset: LengthPercentageOrAuto::Value(lp_px(10.0)),
