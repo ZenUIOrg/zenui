@@ -701,9 +701,6 @@ impl CapabilityMatrix {
         if !status.is_supported() {
             return Err(CapabilityError::new(prop.css_name(), status));
         }
-        if prop == StandardProperty::Animation {
-            return super::capability_motion::check_substituted_s01_animation(value, raw_value);
-        }
         check_property_value(prop, value, raw_value)
     }
 
@@ -1154,11 +1151,20 @@ impl CapabilityMatrix {
             ParsedRule::Keyframes {
                 rule: kf,
                 conditions,
+                layer,
             } => {
+                if layer.is_some() {
+                    return Err(layer_unsupported_error());
+                }
                 for cond in conditions.iter() {
                     check_rule_condition(cond.as_ref())?;
                 }
-                Err(keyframes_deferred_error(&kf.name))
+                for stop in &kf.stops {
+                    for (prop, raw_val, val) in &stop.declarations {
+                        self.check_property_and_value(prop, val, raw_val)?;
+                    }
+                }
+                Ok(())
             }
             ParsedRule::Property {
                 rule,
@@ -1304,17 +1310,6 @@ pub(super) fn layer_unsupported_error() -> CapabilityError {
         CapabilityStatus::Unsupported {
             reason: "`@layer` cascade layers require the full cascade profile",
             suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
-        },
-    )
-}
-
-pub(super) fn keyframes_deferred_error(name: &str) -> CapabilityError {
-    CapabilityError::new(
-        format!("@keyframes {name}"),
-        CapabilityStatus::Deferred {
-            step: "S06",
-            reason: "custom `@keyframes` animations land in step S06",
-            suggestion: Some("use built-in `animate-spin` or `animate-pulse` in S01"),
         },
     )
 }

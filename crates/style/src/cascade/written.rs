@@ -144,6 +144,19 @@ impl WrittenProperties {
         ])
     }
 
+    /// 计算差集（保留存在于 `self` 且不在 `other` 中的属性）。
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self([
+            self.0[0] & !other.0[0],
+            self.0[1] & !other.0[1],
+            self.0[2] & !other.0[2],
+            self.0[3] & !other.0[3],
+            self.0[4] & !other.0[4],
+            self.0[5] & !other.0[5],
+        ])
+    }
+
     /// 是否不包含任何属性。
     #[must_use]
     pub const fn is_empty(self) -> bool {
@@ -185,6 +198,9 @@ pub struct ResolveOutput {
     /// 并存期存在非继承旧类或孤立旧通道 `style:*` 胜出继承属性时，由 `Resolve` 单源产出的
     /// 后代传播样式；常规路径为 `None`（零堆分配），直接复用 `style`。
     descendant_style: Option<Box<ComputedStyle>>,
+    /// 本次求值期间通过 `inherit`、继承属性的 `unset`/IACVT 或 `color: currentColor` 直接转发父节点值的属性掩码；
+    /// 供前置 `Animate` 阶段区分真实作者覆写与继承转发，确保父级动画色/字号实时向下同步。
+    pub inherited_forwarded: WrittenProperties,
     /// 本次求值期间是否存在非继承标准属性通过显式 `inherit`（含 `all: inherit` 或 `var()` 展开为
     /// `inherit`）读取了父节点计算样式；供增量级联引擎精准决定是否绕过 `Inherited` 剪枝向该子节点传播。
     pub read_parent_non_inherited: bool,
@@ -200,6 +216,7 @@ impl ResolveOutput {
         written_utilities_or_above: WrittenProperties,
         reverted_utilities_or_above: WrittenProperties,
         descendant_style: Option<Box<ComputedStyle>>,
+        inherited_forwarded: WrittenProperties,
         read_parent_non_inherited: bool,
     ) -> Self {
         Self {
@@ -210,7 +227,24 @@ impl ResolveOutput {
             written_utilities_or_above,
             reverted_utilities_or_above,
             descendant_style,
+            inherited_forwarded,
             read_parent_non_inherited,
+        }
+    }
+
+    /// 供动画叠加阶段将插值后的 [`ComputedStyle`] 经单源桥接层投影回布局与绘制样式。
+    #[must_use]
+    pub fn for_animation_overlay(style: ComputedStyle, written: WrittenProperties) -> Self {
+        Self {
+            style,
+            written,
+            written_explicit: written,
+            written_non_default: written,
+            written_utilities_or_above: written,
+            reverted_utilities_or_above: WrittenProperties::EMPTY,
+            descendant_style: None,
+            inherited_forwarded: WrittenProperties::EMPTY,
+            read_parent_non_inherited: false,
         }
     }
 
@@ -257,6 +291,7 @@ pub(super) struct CoreResolveResult {
     pub(super) written_utilities_or_above: WrittenProperties,
     pub(super) reverted_utilities_or_above: WrittenProperties,
     pub(super) descendant_suppressed: WrittenProperties,
+    pub(super) inherited_forwarded: WrittenProperties,
     pub(super) container_type_explicit: bool,
     pub(super) container_name_explicit: bool,
     pub(super) read_parent_non_inherited: bool,
@@ -401,6 +436,7 @@ pub(crate) struct WrittenTracker {
     pub(crate) utilities_or_above: WrittenProperties,
     pub(crate) reverted_utilities_or_above: WrittenProperties,
     pub(crate) descendant_suppressed: WrittenProperties,
+    pub(crate) copied_from_parent: WrittenProperties,
     pub(crate) read_parent_non_inherited: bool,
 }
 
@@ -411,6 +447,7 @@ pub(crate) struct SlotEvalOutcome {
     pub(crate) reverted_legacy: bool,
     pub(crate) suppress_descendant: bool,
     pub(crate) read_parent_non_inherited: bool,
+    pub(crate) copied_from_parent: bool,
 }
 
 impl SlotEvalOutcome {
@@ -429,7 +466,13 @@ impl SlotEvalOutcome {
             reverted_legacy,
             suppress_descendant,
             read_parent_non_inherited,
+            copied_from_parent: false,
         }
+    }
+
+    pub(crate) const fn with_copied_from_parent(mut self, copied: bool) -> Self {
+        self.copied_from_parent = copied;
+        self
     }
 }
 
@@ -442,6 +485,7 @@ impl WrittenTracker {
             utilities_or_above: WrittenProperties::EMPTY,
             reverted_utilities_or_above: WrittenProperties::EMPTY,
             descendant_suppressed: WrittenProperties::EMPTY,
+            copied_from_parent: WrittenProperties::EMPTY,
             read_parent_non_inherited: false,
         }
     }
@@ -455,6 +499,9 @@ impl WrittenTracker {
             }
             if outcome.util_or_above {
                 self.utilities_or_above.insert(prop);
+            }
+            if outcome.copied_from_parent {
+                self.copied_from_parent.insert(prop);
             }
         }
         if outcome.reverted_legacy {

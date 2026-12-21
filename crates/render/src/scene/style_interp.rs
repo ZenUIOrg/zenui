@@ -1,4 +1,4 @@
-//! 场景绘制样式的阴影、过渡、圆角插值端点与旧胜出位集类型。
+//! 场景绘制样式的阴影、过渡与旧胜出位集类型。
 
 use taffy::prelude::{
     FromFr, FromLength, GridPlacement, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
@@ -9,12 +9,12 @@ use taffy::style::{
 };
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    FixedFactor, FontStyleVal, LengthPercentage, LengthPercentageOrAuto, TextDecorationLineFlags,
+    FixedFactor, FontStyleVal, LengthPercentageOrAuto, TextDecorationLineFlags,
     TextDecorationThicknessVal, TransitionEasing, TransitionPropertyMask,
 };
 use zenui_style::token::{CubicBezier, LineHeight};
 use zenui_style::{
-    Color, Direction, GridSpan, GridTemplate, GridTrack, Property, TextAlign, TextDecoration,
+    Direction, GridSpan, GridTemplate, GridTrack, Property, TextAlign, TextDecoration,
 };
 
 use crate::icon::IconElement;
@@ -23,35 +23,6 @@ use crate::text::{MAX_SYNTHETIC_OBLIQUE_DEG, ShapedText, TextStyle, line_geometr
 
 use super::style::{Intrinsic, ResolvedStyle};
 use super::{DecorationKind, PositionedGlyph, TextRun, Visual};
-
-/// 非线性圆角过渡（`full` 或 `Math`）的端点快照，绘制时按边框盒宽高求值后插值。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RadiusEndpoint {
-    Px(f32),
-    Full,
-    Lp(LengthPercentage),
-    Resolved(f32, f32),
-}
-
-impl RadiusEndpoint {
-    pub(super) fn eval(self, width: f32, height: f32) -> (f32, f32) {
-        match self {
-            Self::Px(r) => {
-                let r = r.max(0.0);
-                (r, r)
-            }
-            Self::Full => {
-                let r = width.min(height) * 0.5;
-                (r, r)
-            }
-            Self::Lp(lp) => (
-                lp.resolve_px(width).max(0.0),
-                lp.resolve_px(height).max(0.0),
-            ),
-            Self::Resolved(rx, ry) => (rx.max(0.0), ry.max(0.0)),
-        }
-    }
-}
 
 /// 主题 `shadow.*` token 解析后的绘制阴影。
 ///
@@ -101,49 +72,6 @@ impl Shadow {
     /// 阴影颜色（RGBA 字节）。
     pub const fn color(self) -> [u8; 4] {
         self.color
-    }
-
-    /// 两个可选阴影之间的插值；`None` 按同几何的透明阴影处理。
-    pub(super) fn lerp(from: Option<Self>, to: Option<Self>, progress: f32) -> Option<Self> {
-        let transparent = |shadow: Self| {
-            Self::new(
-                shadow.offset_x,
-                shadow.offset_y,
-                shadow.blur,
-                shadow.spread,
-                [shadow.color[0], shadow.color[1], shadow.color[2], 0],
-            )
-        };
-        match (from, to) {
-            (None, None) => None,
-            (Some(from), Some(to)) => Some(Self::new(
-                lerp(from.offset_x, to.offset_x, progress),
-                lerp(from.offset_y, to.offset_y, progress),
-                lerp(from.blur, to.blur, progress).max(0.0),
-                lerp(from.spread, to.spread, progress),
-                lerp_color(from.color, to.color, progress),
-            )),
-            (None, Some(to)) => {
-                let from = transparent(to);
-                Some(Self::new(
-                    to.offset_x,
-                    to.offset_y,
-                    to.blur,
-                    to.spread,
-                    lerp_color(from.color, to.color, progress),
-                ))
-            }
-            (Some(from), None) => {
-                let to = transparent(from);
-                Some(Self::new(
-                    from.offset_x,
-                    from.offset_y,
-                    from.blur,
-                    from.spread,
-                    lerp_color(from.color, to.color, progress),
-                ))
-            }
-        }
     }
 }
 
@@ -315,39 +243,6 @@ impl LegacyWinners {
     pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
     }
-}
-
-pub(super) fn lerp(from: f32, to: f32, progress: f32) -> f32 {
-    from + (to - from) * progress
-}
-
-pub(super) fn lerp_color(from: [u8; 4], to: [u8; 4], progress: f32) -> [u8; 4] {
-    let channel = |from: u8, to: u8| {
-        lerp(f32::from(from), f32::from(to), progress)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    [
-        channel(from[0], to[0]),
-        channel(from[1], to[1]),
-        channel(from[2], to[2]),
-        channel(from[3], to[3]),
-    ]
-}
-
-/// 声明颜色之间的插值；任一端未声明时跳到目标值。
-///
-/// 未声明的颜色由 intrinsic 视觉与调色板在绘制阶段决定，场景值无法表达
-/// 它的中间帧，因此不猜测起点。
-pub(super) fn lerp_declared_color(
-    from: Option<Color>,
-    to: Option<Color>,
-    progress: f32,
-) -> Option<Color> {
-    let (Some(Color::Literal(from)), Some(Color::Literal(to))) = (from, to) else {
-        return to;
-    };
-    Some(Color::Literal(lerp_color(from, to, progress)))
 }
 
 /// 显式网格模板到 Taffy 轨道组件。

@@ -686,6 +686,44 @@ impl TestApp {
         &mut self.runtime
     }
 
+    /// 推进根树场景动效时钟、按当前交互/悬停收敛重建场景并交付 Presence 完成事实。
+    pub fn advance_motion(&mut self, delta: std::time::Duration) -> Result<&Scene, TestError> {
+        self.advance_motion_for(None, delta)
+    }
+
+    pub(crate) fn advance_motion_for(
+        &mut self,
+        target: Option<WindowCtx>,
+        delta: std::time::Duration,
+    ) -> Result<&Scene, TestError> {
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        let (width, height) = match target {
+            Some(window) => self
+                .runtime
+                .windows()
+                .into_iter()
+                .find(|info| {
+                    info.window.key() == window.key()
+                        && info.window.activation() == window.activation()
+                })
+                .map_or((900, 700), |info| info.spec.size()),
+            None => (900, 700),
+        };
+        self.host.ensure_tree(id, width, height);
+        let assets = self.text_assets.clone();
+        let state = self.host.tree_state(id);
+        let cache = state.scene_cache.get_or_insert_with(|| {
+            SceneCache::with_text_assets(assets)
+                .expect("text assets were validated when the test app was created")
+        });
+        cache.advance(delta);
+        state.scene_key = None;
+        self.scene_for(target)
+    }
+
     pub(crate) fn scene_for(&mut self, target: Option<WindowCtx>) -> Result<&Scene, TestError> {
         let snapshot = match target {
             Some(window) => self.runtime.presentation_of(window)?,
@@ -792,6 +830,13 @@ impl TestApp {
         let mut oscillation_recorded = false;
         let scene = if let (Some(point), Some(ck)) = (pointer, conv_key) {
             let saved_hovered = state.hovered;
+            let motion_cp = state
+                .scene_cache
+                .get_or_insert_with(|| {
+                    SceneCache::with_text_assets(assets.clone())
+                        .expect("text assets were validated when the test app was created")
+                })
+                .motion_checkpoint();
             let mut convergence = std::mem::take(&mut state.hover_convergence);
             let result = convergence.resolve_with(
                 ck,
@@ -804,6 +849,9 @@ impl TestApp {
                         SceneCache::with_text_assets(assets.clone())
                             .expect("text assets were validated when the test app was created")
                     });
+                    if !first_pass {
+                        cache.restore_motion_checkpoint(motion_cp.clone());
+                    }
                     Scene::build_cached_with_delta(
                         update.snapshot(),
                         first_pass.then(|| update.delta()).flatten(),

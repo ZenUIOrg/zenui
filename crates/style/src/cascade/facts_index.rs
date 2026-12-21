@@ -389,6 +389,49 @@ impl ElementTree {
         }
     }
 
+    /// 查询节点当前生效的逻辑兄弟序号（优先返回显式覆盖，其次由树索引推导；脱离树顶层节点返回 `None`）。
+    pub fn effective_sibling_position(&self, id: NodeId) -> Option<LogicalSiblingPosition> {
+        let tn = self.tree_node(id)?;
+        if let Some(pos) = tn.logical_position {
+            return Some(pos);
+        }
+        if tn.parent.is_none() && self.is_detached_subtree() {
+            return None;
+        }
+        let (index_1based, total) = if tn.parent.is_none() {
+            (1, 1)
+        } else {
+            self.tree_index().author_child_position(id)?
+        };
+        let (of_type_from_start, of_type_from_end) = self
+            .tree_index()
+            .type_position(id)
+            .map_or((None, None), |(idx, tot)| {
+                (Some(idx), Some(tot.saturating_sub(idx) + 1))
+            });
+        Some(LogicalSiblingPosition {
+            index_1based,
+            total,
+            of_type_from_start,
+            of_type_from_end,
+        })
+    }
+
+    /// 标记当前树为脱离原父节点的独立幽灵子树，并为顶层节点注入卸载前捕获的兄弟序号（若有）。
+    pub fn set_detached_subtree_with_root_position(
+        &mut self,
+        root_pos: Option<LogicalSiblingPosition>,
+    ) {
+        self.set_detached_subtree(true);
+        if let Some(pos) = root_pos {
+            for node in &mut self.nodes {
+                if node.parent.is_none() {
+                    node.logical_position = Some(pos);
+                }
+            }
+        }
+    }
+
     /// 将节点标记为窗口化 `For` 合成定位 spacer：将其从兄弟链表摘除并重新衔接相邻真实兄弟，
     /// 使 `:first-child`/`:last-child`/`:nth-child`/`:empty`/`+`/`~` 完全不可见该占位元素。
     pub fn set_synthetic_spacer(&mut self, id: NodeId) {

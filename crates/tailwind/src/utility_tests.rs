@@ -1416,11 +1416,14 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
     };
 
     // 1. 替换 `md:p-4` 的 `variants[0]` 不得复用旧 `md` 下标快照。
+    let unsupported_print = Variant::Static {
+        root: "print".into(),
+    };
     let mut c = ds.compile_candidate("md:p-4").unwrap();
-    c.candidate.variants = vec![starting.clone()];
+    c.candidate.variants = vec![unsupported_print.clone()];
     assert!(matches!(
         c.check_capability(cur).unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S06", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
     c.candidate.variants = vec![sup_table];
     assert!(!c.supports_active(cur));
@@ -1433,8 +1436,9 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
         .unwrap();
     c.candidate.variants = vec![hover.clone()];
     assert!(c.supports_active(cur) && c.check_capability(cur).is_ok());
-    c.candidate.variants = vec![starting];
+    c.candidate.variants = vec![unsupported_print];
     assert!(c.check_capability(cur).is_err());
+    let _ = starting;
 
     let mut c = ds
         .compile_candidate("supports-[display:table]:backdrop-blur-sm")

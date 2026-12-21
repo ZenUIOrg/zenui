@@ -9,6 +9,7 @@ use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect};
 
 use super::intersect_rect;
+use super::layout_overlay::OverlayGhostState;
 use super::motion::PaintMatrix;
 use super::overlay::ResolvedPlacement;
 use super::paint_record::{TextRun, Visual};
@@ -87,6 +88,8 @@ pub struct SceneElement {
     /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
     pub(super) word_ranges: Option<Box<[(usize, usize)]>>,
     pub(super) placement: Option<ResolvedPlacement>,
+    /// 存活 `<overlay>` 的框架、解析放置与最终测量上限快照，供退出幽灵复现与存活态完全一致的布局。
+    pub(super) overlay_ghost_state: Option<OverlayGhostState>,
     /// 元素矩形不参与指针命中；子元素仍然正常命中。
     pub(super) hit_transparent: bool,
     pub(super) icon: Option<IconElement>,
@@ -107,6 +110,8 @@ pub struct SceneElement {
     pub(super) uia_bounds: Rect,
     /// 目标帧经变换后的边框盒场景 AABB（供焦点显露与 overlay 锚点放置，无动效时等同 `visual_bounds`）。
     pub(super) target_visual_bounds: Rect,
+    /// 目标帧本地边框盒尺寸 `(width, height)`（供焦点显露在布局展开动画期间按最终尺寸计算）。
+    pub(super) target_local_size: (f32, f32),
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
@@ -145,6 +150,11 @@ impl SceneElement {
     /// 元素本地坐标系下的边框盒尺寸 `(width, height)`。
     pub const fn local_size(&self) -> (f32, f32) {
         (self.rect.width, self.rect.height)
+    }
+
+    /// 目标帧本地坐标系下的边框盒矩形（供焦点显露按最终尺寸计算）。
+    pub(super) const fn target_local_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.target_local_size.0, self.target_local_size.1)
     }
 
     /// 当前帧经过变换后的边框盒场景 AABB（未裁剪）。
@@ -249,8 +259,14 @@ impl SceneElement {
         self.placement
     }
 
-    pub(super) const fn set_placement(&mut self, placement: ResolvedPlacement) {
-        self.placement = Some(placement);
+    pub(super) const fn set_placement(&mut self, ghost_state: OverlayGhostState) {
+        self.placement = Some(ghost_state.placement);
+        self.overlay_ghost_state = Some(ghost_state);
+    }
+
+    /// 存活 `<overlay>` 根的放置框架、解析放置与最终测量上限快照；非 overlay 元素为 `None`。
+    pub(super) const fn overlay_ghost_state(&self) -> Option<OverlayGhostState> {
+        self.overlay_ghost_state
     }
 
     /// 元素是否只让子树参与指针命中；`hit-transparent` 的已提交结果。

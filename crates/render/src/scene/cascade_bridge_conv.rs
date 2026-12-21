@@ -12,14 +12,20 @@ use taffy::style::{
     RepetitionCount,
 };
 use zenui_style::cascade::{
-    AlignVal, BoxSizingVal, CascadeDirection, ClearVal, CursorVal, FixedDeg, FixedFactor, FixedPx,
-    FloatVal, GridLineNameList, GridLinePlacement, GridRepeatCount, GridTemplateAreasVal,
-    GridTrackBreadth, GridTrackEntry, GridTrackSize, LengthPercentage, LengthPercentageOrAuto,
-    OverflowVal, ResolveOutput, SizeValue, StandardProperty, Transform2dOp,
+    AlignVal, BorderStyleVal, BoxSizingVal, CascadeDirection, ClearVal, CursorVal, FixedDeg,
+    FixedFactor, FixedPx, FloatVal, GridLineNameList, GridLinePlacement, GridRepeatCount,
+    GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize, LengthPercentage,
+    LengthPercentageOrAuto, OverflowVal, ResolveOutput, SizeValue, StandardProperty, Transform2dOp,
 };
-use zenui_style::{Cursor, ImageAlignX, ImageAlignY, Overflow, PaintTransform, Property};
+use zenui_style::{
+    BorderStyle, Color, Cursor, ImageAlignX, ImageAlignY, Overflow, PaintTransform, Property,
+};
 
 use crate::layout::calc_tree::{CalcArena, CalcEntry};
+
+use super::cascade_bridge::should_apply;
+use super::paint_visuals::PaintVisuals;
+use super::style::{LegacyWinners, ResolvedStyle};
 
 /// 按 `PaintMatrix::from_transform`（`T * R * S`）顺序把旧 [`PaintTransform`] 展开为级联变换操作。
 ///
@@ -627,4 +633,207 @@ pub(super) fn legacy_property_superseded_by_cascade(prop: Property, out: &Resolv
             out.written_utilities_or_above.contains(sp)
                 || out.reverted_utilities_or_above.contains(sp)
         })
+}
+
+/// 计算四条边当前是否处于可见绘制状态（样式非 `none`/`hidden` 且有效宽度大于 0），
+/// 用于在动画叠加期区分目标态已被抑制的边与固有主题边框控件的未触及边。
+pub(super) fn border_sides_visible(
+    resolved: ResolvedStyle,
+    vis: &PaintVisuals,
+    has_intrinsic_border: bool,
+) -> [bool; 4] {
+    let default_w = if has_intrinsic_border { 1.0 } else { 0.0 };
+    let fallback_style = if resolved.border_style == BorderStyle::None {
+        BorderStyleVal::None
+    } else {
+        BorderStyleVal::Solid
+    };
+    let styles = vis.border_styles.unwrap_or([fallback_style; 4]);
+    std::array::from_fn(|i| {
+        !matches!(styles[i], BorderStyleVal::None | BorderStyleVal::Hidden)
+            && resolved.border_widths[i].unwrap_or(default_w) > 0.0
+    })
+}
+
+/// 叠加四边边框颜色与 CSS 初始 `currentColor` 回落（同时保护固有主题边框控件的未触及边）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay_border_colors(
+    out: &ResolveOutput,
+    has_intrinsic_border: bool,
+    legacy_winners: LegacyWinners,
+    is_animation_overlay: bool,
+    color_applies: bool,
+    any_author_border: bool,
+    prev_visible: Option<[bool; 4]>,
+    resolved: &mut ResolvedStyle,
+    vis: &mut PaintVisuals,
+) {
+    use StandardProperty as P;
+    let p = &out.style.paint;
+    let c_t = should_apply(
+        out,
+        P::BorderTopColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_r = should_apply(
+        out,
+        P::BorderRightColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_b = should_apply(
+        out,
+        P::BorderBottomColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let c_l = should_apply(
+        out,
+        P::BorderLeftColor,
+        legacy_winners,
+        &[Property::BorderColor],
+    );
+    let became_visible = prev_visible.map(|pv| {
+        let cur = border_sides_visible(*resolved, vis, has_intrinsic_border);
+        std::array::from_fn::<bool, 4, _>(|i| !pv[i] && cur[i])
+    });
+    let any_became_visible = became_visible.is_some_and(|b| b.iter().any(|&v| v));
+    if c_t || c_r || c_b || c_l || any_became_visible {
+        let legacy_color = legacy_winners
+            .contains(Property::BorderColor)
+            .then_some(resolved.border_color)
+            .flatten();
+        let prev_colors =
+            is_animation_overlay.then(|| vis.border_colors.unwrap_or([resolved.border_color; 4]));
+        let cascade_default_for_unwritten =
+            any_author_border || color_applies || !has_intrinsic_border;
+        let pick_c = |applied: bool, prop: P, rgba: [u8; 4], side: usize| {
+            if let Some(prev) = prev_colors {
+                let pv = prev_visible.unwrap_or([true; 4]);
+                // 目标态因 `border-*-style: none|hidden` 或 `0px` 未实体化默认 `currentColor` 时，
+                // 离散/宽度过渡恢复可见边必须还原 CSS 初始 `currentColor`，不回落 `palette.border`。
+                if prev[side].is_none()
+                    && (became_visible.is_some_and(|b| b[side])
+                        || (any_became_visible && !pv[side]))
+                {
+                    return Some(Color::Literal(rgba));
+                }
+                if !applied
+                    || (!color_applies
+                        && prev[side].is_none()
+                        && out.style.is_direct_current_color(prop))
+                {
+                    return prev[side];
+                }
+                return Some(Color::Literal(rgba));
+            }
+            if applied {
+                Some(Color::Literal(rgba))
+            } else if let Some(lc) = legacy_color {
+                Some(lc)
+            } else if cascade_default_for_unwritten {
+                Some(Color::Literal(rgba))
+            } else {
+                None
+            }
+        };
+        let colors = [
+            pick_c(c_t, P::BorderTopColor, p.border_color.top.0, 0),
+            pick_c(c_r, P::BorderRightColor, p.border_color.right.0, 1),
+            pick_c(c_b, P::BorderBottomColor, p.border_color.bottom.0, 2),
+            pick_c(c_l, P::BorderLeftColor, p.border_color.left.0, 3),
+        ];
+        let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
+        if all_same {
+            resolved.border_color = colors[0];
+            vis.border_colors = None;
+        } else {
+            vis.border_colors = Some(colors);
+        }
+    } else if !is_animation_overlay {
+        let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
+        if !legacy_winners.contains(Property::BorderColor)
+            && resolved.border_style != BorderStyle::None
+            && resolved
+                .border_widths
+                .iter()
+                .any(|w| w.unwrap_or(default_border_w) > 0.0)
+            && (any_author_border || color_applies)
+        {
+            resolved.border_color = Some(Color::Literal(p.border_color.top.0));
+        }
+    }
+}
+
+/// 叠加轮廓样式、宽度与 CSS 初始 `currentColor` 颜色回落（保留旧焦点环 `palette.ring` 兼容）。
+pub(super) fn overlay_outline(
+    out: &ResolveOutput,
+    legacy_winners: LegacyWinners,
+    is_animation_overlay: bool,
+    color_applies: bool,
+    resolved: &mut ResolvedStyle,
+) {
+    let p = &out.style.paint;
+    let outline_was_hidden = resolved.outline_width <= 0.0;
+    let outline_s = should_apply(
+        out,
+        StandardProperty::OutlineStyle,
+        legacy_winners,
+        &[Property::OutlineWidth],
+    );
+    let outline_w = should_apply(
+        out,
+        StandardProperty::OutlineWidth,
+        legacy_winners,
+        &[Property::OutlineWidth],
+    );
+    if outline_s || outline_w {
+        let suppressed = matches!(
+            p.outline_style,
+            BorderStyleVal::None | BorderStyleVal::Hidden
+        );
+        if suppressed && outline_s {
+            resolved.outline_width = 0.0;
+        } else if outline_w {
+            let active =
+                !suppressed || (legacy_winners.contains(Property::OutlineWidth) && !outline_s);
+            resolved.outline_width = if active {
+                p.outline_width.to_f32_px().max(0.0)
+            } else {
+                0.0
+            };
+        } else if !legacy_winners.contains(Property::OutlineWidth)
+            && (!is_animation_overlay || resolved.outline_width == 0.0)
+        {
+            resolved.outline_width = p.outline_width.to_f32_px().max(0.0);
+        }
+    }
+    let outline_became_visible =
+        is_animation_overlay && outline_was_hidden && resolved.outline_width > 0.0;
+    let outline_c = should_apply(
+        out,
+        StandardProperty::OutlineColor,
+        legacy_winners,
+        &[Property::OutlineColor],
+    );
+    if outline_c {
+        if !(is_animation_overlay
+            && !outline_became_visible
+            && !color_applies
+            && resolved.outline_color.is_none()
+            && out
+                .style
+                .is_direct_current_color(StandardProperty::OutlineColor))
+        {
+            resolved.outline_color = Some(Color::Literal(p.outline_color.0));
+        }
+    } else if !legacy_winners.contains(Property::OutlineColor)
+        && resolved.outline_width > 0.0
+        && (outline_became_visible
+            || (!is_animation_overlay && (outline_s || outline_w || color_applies)))
+    {
+        // CSS 初始 `outline-color` 为 `currentColor`：级联驱动或动画恢复可见轮廓时防止绘制层回落 `palette.ring`。
+        resolved.outline_color = Some(Color::Literal(p.outline_color.0));
+    }
 }

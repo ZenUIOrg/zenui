@@ -31,6 +31,10 @@ mod interaction;
 mod layout;
 mod layout_overlay;
 mod motion;
+mod motion_engine;
+mod motion_legacy;
+mod motion_pass;
+mod motion_presence;
 mod motion_transform;
 mod overlay;
 mod paint_record;
@@ -55,7 +59,7 @@ pub use hover_stability::{
     HoverConvergence, HoverConvergenceKey, HoverConvergenceOutcome, HoverOscillationDiagnostic,
 };
 pub use interaction::{InteractionPaths, SceneEnv};
-pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
+pub use motion::{MOTION_FRAME_INTERVAL, MotionCheckpoint, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Visual};
 pub(crate) use paint_record::{
@@ -838,7 +842,7 @@ impl Scene {
             };
         }
         (
-            Rect::new(0.0, 0.0, element.rect.width, element.rect.height),
+            element.target_local_rect(),
             element.target_world_transform,
             false,
         )
@@ -872,6 +876,7 @@ impl Scene {
                 container_world,
                 target_local_rect,
                 target_world,
+                false,
             );
             if next_offset != container.offset() {
                 changes.push((Some(node), next_offset));
@@ -898,6 +903,7 @@ impl Scene {
                     container_world,
                     target_local_rect,
                     target_world,
+                    !is_edit,
                 );
                 if next_offset != container.offset() {
                     changes.push((Some(id), next_offset));
@@ -916,8 +922,12 @@ impl Scene {
         }
         if !overlay && let Some(container) = self.scroll_container(None) {
             let scene_rect = target_world.map_rect(target_local_rect);
-            let next_offset =
-                scroll::reveal_offset_against_box(container, container.padding_box(), scene_rect);
+            let next_offset = scroll::reveal_offset_against_box(
+                container,
+                container.padding_box(),
+                scene_rect,
+                !is_edit,
+            );
             if next_offset != container.offset() {
                 changes.push((None, next_offset));
             }

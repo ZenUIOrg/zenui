@@ -13,14 +13,7 @@ pub(super) use super::property_syntax::check_property_rule;
 
 pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), CapabilityError> {
     match cond {
-        RuleCondition::StartingStyle => Err(CapabilityError::new(
-            "@starting-style",
-            CapabilityStatus::Deferred {
-                step: "S06",
-                reason: "`@starting-style` entry transitions land in step S06",
-                suggestion: None,
-            },
-        )),
+        RuleCondition::StartingStyle => Ok(()),
         RuleCondition::Media(list) => {
             for query in &list.queries {
                 if matches!(query.media_type, Some(MediaType::Print | MediaType::Other)) {

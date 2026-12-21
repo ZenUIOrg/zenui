@@ -38,7 +38,9 @@ mod utility_capability_slots;
 mod value_ast;
 mod zenui_theme;
 
-pub use lower_at_rules::{OwnedLoweredProperty, OwnedLoweredRule};
+pub use lower_at_rules::{
+    OwnedLoweredKeyframeStop, OwnedLoweredKeyframes, OwnedLoweredProperty, OwnedLoweredRule,
+};
 pub use zenui_theme::{LoweredStaticSpec, default_theme_vars, is_builtin_marker_class};
 
 #[cfg(test)]

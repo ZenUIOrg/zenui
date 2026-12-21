@@ -97,12 +97,13 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // 4. `--tw-*` 内部槽位在直接写入时按目标属性门禁校验（S03/S05 放行，S06/S09 延后，非法值拒绝）。
+    // 4. `--tw-*` 内部槽位在直接写入时按目标属性门禁校验（S03/S05/S06 放行，S09 延后，非法值拒绝）。
     for ok_slot in [
         "[--tw-border-style:dashed]",
         "[--tw-outline-style:dashed]",
         "[--tw-blur:blur(4px)]",
         "[--tw-saturate:saturate(50%)]",
+        "[--tw-ease:steps(4,end)]",
     ] {
         assert!(
             ds.compile_checked(ok_slot, CapabilityMatrix::CURRENT)
@@ -112,7 +113,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     }
     for (slot_cls, expected_step) in [
         ("[--tw-backdrop-blur:blur(4px)]", "S09"),
-        ("[--tw-ease:steps(4,end)]", "S06"),
+        ("[--tw-scroll-snap-strictness:mandatory]", "S06"),
     ] {
         let err = ds
             .compile_checked(slot_cls, CapabilityMatrix::CURRENT)
@@ -241,13 +242,12 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // 7. `transition-[--]` 延后至 S06；`object-[length:var(--x)]` 在 S01 中被拒绝。
-    assert!(matches!(
+    // 7. `transition-[--]` 在 S06 放行；`object-[length:var(--x)]` 仍被拒绝。
+    assert!(
         ds.compile_checked("transition-[--]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+            .unwrap()
+            .is_some()
+    );
     assert!(matches!(
         ds.compile_checked("object-[length:var(--x)]", CapabilityMatrix::CURRENT)
             .unwrap_err()
@@ -346,12 +346,11 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    assert!(matches!(
+    assert!(
         ds.compile_checked("[@starting-style/*note*/]:p-4", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+            .unwrap()
+            .is_some()
+    );
     assert!(matches!(
         ds.compile_checked("[@starting-style_screen]:p-4", CapabilityMatrix::CURRENT)
             .unwrap_err()
@@ -711,12 +710,11 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         .unwrap()
         .is_some()
     );
-    assert!(matches!(
+    assert!(
         ds.compile_checked("ease-[linear(0,0.25,1)]", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         crate::candidate::decode_arbitrary_value("'Hello_World'"),
         "'Hello World'"

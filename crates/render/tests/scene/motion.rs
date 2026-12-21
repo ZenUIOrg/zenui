@@ -144,17 +144,12 @@ fn easing() -> CubicBezier {
 }
 
 fn lerp_color(from: [u8; 4], to: [u8; 4], progress: f32) -> [u8; 4] {
-    let channel = |from: u8, to: u8| {
-        (f32::from(from) + (f32::from(to) - f32::from(from)) * progress)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    [
-        channel(from[0], to[0]),
-        channel(from[1], to[1]),
-        channel(from[2], to[2]),
-        channel(from[3], to[3]),
-    ]
+    zenui_style::cascade::animate::interpolate_color_oklab(
+        zenui_style::cascade::ColorRgba(from),
+        zenui_style::cascade::ColorRgba(to),
+        f64::from(progress),
+    )
+    .to_array()
 }
 
 fn background(scene: &Scene, slot: u32) -> [u8; 4] {

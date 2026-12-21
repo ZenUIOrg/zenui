@@ -306,13 +306,16 @@ impl DesignSystem {
                 .unwrap_or(false);
             let mut strip_once = injected_content;
             let mut pending_props: Vec<HoistedProperty> = Vec::new();
+            let mut pending_keyframes = Vec::new();
             let base_nodes = convert_ast_nodes(
                 &emission.nodes,
                 &mut strip_once,
                 &mut pending_props,
+                &mut pending_keyframes,
                 None,
                 0,
                 emission.variants.is_empty(),
+                false,
             )?;
             let snap = collected.thresholds.get(&emission.raw);
             let base_selector = format!(".{}", css_escape_ident(&emission.raw));
@@ -423,13 +426,16 @@ fn process_emission_into_sink(
 ) -> Result<(), LowerError> {
     let mut strip_once = input.injected_content;
     let mut pending_props: Vec<HoistedProperty> = Vec::new();
+    let mut pending_keyframes = Vec::new();
     let base_nodes = convert_ast_nodes(
         input.nodes,
         &mut strip_once,
         &mut pending_props,
+        &mut pending_keyframes,
         ctx.prune_inactive_supports,
         0,
         input.variants.is_empty(),
+        ctx.enforce_current.is_some(),
     )?;
     let base_selector = format!(".{}", css_escape_ident(input.raw));
     let outcome = lower_candidate_top_down(
@@ -453,6 +459,9 @@ fn process_emission_into_sink(
     // 语义提交该候选依赖的 `@property` 定义（非法重复定义绝不擦除已注册项）。
     for (prop_name, descriptors) in pending_props {
         sink.push_property(&prop_name, &descriptors)?;
+    }
+    for kf in pending_keyframes {
+        sink.push_keyframes(kf)?;
     }
 
     for item in items {
@@ -550,6 +559,7 @@ pub(crate) fn check_compiled_candidate_lowered(
         };
         process_emission_into_sink(&mut sink, input, ctx)?;
     }
+    sink.emit_builtin_keyframes()?;
     Ok(())
 }
 
@@ -572,6 +582,7 @@ pub(crate) fn check_ordered_emissions(
         enforce_current,
         prune_inactive_supports: None,
     };
+    let mut builtin_raw: Option<String> = None;
     for (emission_idx, emission) in ordered.iter().enumerate() {
         let input = LowerEmitInput {
             emission_idx,
@@ -583,7 +594,15 @@ pub(crate) fn check_ordered_emissions(
         };
         process_emission_into_sink(&mut sink, input, ctx)
             .map_err(|err| (emission.raw.clone(), err))?;
+        if builtin_raw.is_none() && sink.has_pending_builtin_keyframes() {
+            builtin_raw = Some(emission.raw.clone());
+        }
     }
+    let fallback_raw = builtin_raw
+        .or_else(|| ordered.last().map(|e| e.raw.clone()))
+        .unwrap_or_default();
+    sink.emit_builtin_keyframes()
+        .map_err(|err| (fallback_raw, err.into()))?;
     Ok(())
 }
 
@@ -627,6 +646,7 @@ fn lower_ordered_emissions(
         };
         process_emission_into_sink(&mut sink, input, ctx)?;
     }
+    sink.emit_builtin_keyframes()?;
     let LowerSink::Build {
         builder,
         conflict_rules,

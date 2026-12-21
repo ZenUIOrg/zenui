@@ -30,6 +30,7 @@ mod s02_layout;
 mod s03_paint_and_pseudo;
 mod s04_paint_groups_and_geometry;
 mod s05_filters_and_blending;
+mod s06_motion_and_animations;
 mod scene;
 mod segmentation;
 mod size_conditions;

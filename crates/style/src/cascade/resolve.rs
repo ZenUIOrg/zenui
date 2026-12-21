@@ -207,6 +207,7 @@ pub(crate) fn resolve_layers_with_coexistence_and_defaults_inner(
         primary.written_utilities_or_above,
         primary.reverted_utilities_or_above,
         descendant_style,
+        primary.inherited_forwarded,
         primary.read_parent_non_inherited,
     ))
 }
@@ -1095,6 +1096,7 @@ fn resolve_layers_core(
         written_utilities_or_above: tracker.utilities_or_above,
         reverted_utilities_or_above: tracker.reverted_utilities_or_above,
         descendant_suppressed: tracker.descendant_suppressed,
+        inherited_forwarded: tracker.copied_from_parent,
         container_type_explicit,
         container_name_explicit,
         read_parent_non_inherited: tracker.read_parent_non_inherited,

@@ -9306,3 +9306,5 @@ fn s04_negative_z_index_paints_between_sc_backdrop_and_foreground_and_clip_barri
 
 #[path = "gpu_suites/s05_filters_and_blending.rs"]
 mod s05_filters_and_blending;
+#[path = "gpu_suites/s06_motion_and_animations.rs"]
+mod s06_motion_and_animations;

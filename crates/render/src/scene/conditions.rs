@@ -409,11 +409,11 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
             dep_recorder.as_mut(),
         )?;
-        let stable = meta.style.as_ref() == Some(&fresh.style)
-            && meta.order == fresh.order
-            && meta.resolved == Some(fresh.resolved)
-            && meta.cascade_transform == fresh.cascade_transform
-            && meta.paint_visuals == fresh.paint_visuals
+        let stable = meta.target_style.as_ref() == Some(&fresh.style)
+            && meta.target_order == fresh.order
+            && meta.target_resolved == Some(fresh.resolved)
+            && meta.target_cascade_transform == fresh.cascade_transform
+            && meta.target_paint_visuals == fresh.paint_visuals
             && meta.cursor == fresh.cursor
             && self.pseudo_box_matches(node, PseudoSlot::Before, fresh.pseudo_before.as_ref())
             && self.pseudo_box_matches(node, PseudoSlot::After, fresh.pseudo_after.as_ref())

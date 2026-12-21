@@ -784,7 +784,8 @@ impl ComputedStyle {
         .insert(prop, expr);
     }
 
-    pub(crate) fn clear_current_color_expr(&mut self, prop: StandardProperty) {
+    /// 清除指定属性上的符号化 `currentColor` 绑定，表示该属性已持有具体颜色值。
+    pub fn clear_current_color_expr(&mut self, prop: StandardProperty) {
         self.initial_current_color_mask.remove(prop);
         self.remove_current_color_map_entry(prop);
     }
@@ -1437,5 +1438,50 @@ impl Inherited {
             from_parent: true,
             written_inherited: parent.written_inherited(),
         }
+    }
+
+    /// 基于当前帧动画态父级 [`ComputedStyle`] 与差异掩码构造供内联伪元素实时重算的继承块。
+    ///
+    /// 合并已动画的继承属性至 `written_inherited`，并清掉与动画属性冲突的静态目标态高精度
+    /// CSSOM 缓存，确保 `::placeholder` / `::selection` 读取到实时插值结果而非目标态残留。
+    #[must_use]
+    pub fn from_animated_parent(parent: &ComputedStyle, diff_written: WrittenProperties) -> Self {
+        let mut inherited = Self::from_parent(parent);
+        inherited.written_inherited = inherited
+            .written_inherited
+            .union(diff_written.inherited_only());
+        if diff_written.contains(StandardProperty::Color) {
+            inherited.color_exact = None;
+            inherited.color_css = None;
+            inherited.color_system = None;
+            inherited.unforced_color = None;
+        }
+        if diff_written.contains(StandardProperty::FontWeight) {
+            inherited.font_weight_exact = None;
+        }
+        if diff_written.contains(StandardProperty::LineHeight) {
+            inherited.line_height_exact = None;
+        }
+        if let Some(map) = inherited.inherited_text_overrides.as_ref()
+            && map.keys().any(|&p| diff_written.contains(p))
+        {
+            let kept: BTreeMap<StandardProperty, Arc<str>> = map
+                .iter()
+                .filter(|&(&p, _)| !diff_written.contains(p))
+                .map(|(&p, v)| (p, Arc::clone(v)))
+                .collect();
+            inherited.inherited_text_overrides = (!kept.is_empty()).then(|| Arc::new(kept));
+        }
+        if let Some(map) = inherited.inherited_system_colors.as_ref()
+            && map.keys().any(|&p| diff_written.contains(p))
+        {
+            let kept: BTreeMap<StandardProperty, CascadeSystemColor> = map
+                .iter()
+                .filter(|&(&p, _)| !diff_written.contains(p))
+                .map(|(&p, &v)| (p, v))
+                .collect();
+            inherited.inherited_system_colors = (!kept.is_empty()).then(|| Arc::new(kept));
+        }
+        inherited
     }
 }

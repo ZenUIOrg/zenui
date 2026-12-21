@@ -17,6 +17,9 @@
 //! 本模块遵循 ADR-0073 与 Tier-1 公共面边界：不依赖 `zenui-tailwind`，也不对外
 //! 暴露任何 `zenui-css` 内部语法树类型。
 
+pub mod animate;
+mod animate_complex;
+mod animate_keyframes;
 mod calc_eval;
 mod calc_eval_ops;
 mod calc_size;
@@ -57,6 +60,7 @@ mod matcher_conditions;
 mod matcher_media_supports;
 mod matcher_style_query;
 mod math_canonical;
+pub mod motion_ir;
 pub mod property;
 mod property_syntax;
 mod property_syntax_traits;
@@ -137,10 +141,10 @@ pub use resolve::{
 pub use resolve_current_color::CompiledCurrentColorExpr;
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
-    LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
+    LoweredKeyframeStop, LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
     MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
-    SheetInternError, SheetParseError, SheetRef, StaticLoweredProperty, StaticLoweredRule,
-    StyleLayers,
+    SheetInternError, SheetParseError, SheetRef, StaticLoweredKeyframeStop, StaticLoweredKeyframes,
+    StaticLoweredProperty, StaticLoweredRule, StyleLayers,
 };
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,

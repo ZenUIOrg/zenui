@@ -570,21 +570,28 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S04 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06–S09），在 FULL_CASCADE 中放行。
+    // S06 动效属性与延后步骤项（scroll/S07–S09）边界。
+    let s06_ok_decls = parse_inline_style(
+        "animation: spin 1s linear infinite; animation-duration: 1s; \
+         transition-property: width; transition: width 1s; transition: opacity 150ms 50ms; \
+         transition-delay: 100ms; transition: 150ms ease; transition: opacity 1s, color 2s; \
+         transition-behavior: allow-discrete; animation-direction: alternate; \
+         animation-fill-mode: both; animation-play-state: paused;",
+    )
+    .unwrap();
+    for decl in &s06_ok_decls {
+        CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .unwrap_or_else(|err| panic!("unexpected S06 rejection for {}: {err}", decl.property));
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（非动效 scroll / S07–S09），在 FULL_CASCADE 中放行。
     let deferred_cases = [
-        ("animation: spin 1s linear infinite;", "S06"),
-        ("animation-duration: 1s;", "S06"),
-        ("transition-property: width;", "S06"),
-        ("transition: width 1s;", "S06"),
-        ("transition: opacity 150ms 50ms;", "S06"),
-        ("transition-delay: 100ms;", "S06"),
         ("scroll-margin-top: 8px;", "S06"),
         ("will-change: transform;", "S07"),
         ("contain: layout;", "S07"),
         ("text-wrap: balance;", "S08"),
         ("text-wrap-style: pretty;", "S08"),
-        ("transition: 150ms ease;", "S06"),
-        ("transition: opacity 1s, color 2s;", "S06"),
         ("text-wrap: wrap balance;", "S08"),
         ("text-wrap: wrap pretty;", "S08"),
         ("text-align: justify;", "S08"),
@@ -707,36 +714,27 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         .check_sheet(&pseudo_sheet)
         .unwrap();
 
-    // `@keyframes` 延后到 S06，CURRENT 拒绝、FULL_CASCADE 放行。
+    // `@keyframes` 与 `@starting-style` 在 S06 放行（CURRENT 与 FULL_CASCADE 均通过）。
     let kf_sheet = parse_stylesheet(
         "@keyframes spin { from { rotate: 0deg; } to { rotate: 360deg; } }",
         SelectorProfile::FullCascade,
     )
     .unwrap();
-    let err = CapabilityMatrix::CURRENT
+    CapabilityMatrix::CURRENT
         .check_sheet(&kf_sheet)
-        .expect_err("expected @keyframes to be deferred in S01");
-    assert!(matches!(
-        err.status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+        .expect("@keyframes should pass CURRENT in S06");
     CapabilityMatrix::FULL_CASCADE
         .check_sheet(&kf_sheet)
         .unwrap();
 
-    // `@starting-style` 延后到 S06，CURRENT 拒绝、FULL_CASCADE 放行。
     let start_sheet = parse_stylesheet(
         "@starting-style { .card { opacity: 0; } }",
         SelectorProfile::Restricted,
     )
     .unwrap();
-    let err = CapabilityMatrix::CURRENT
+    CapabilityMatrix::CURRENT
         .check_sheet(&start_sheet)
-        .expect_err("expected @starting-style to be deferred in S01");
-    assert!(matches!(
-        err.status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+        .expect("@starting-style should pass CURRENT in S06");
     CapabilityMatrix::FULL_CASCADE
         .check_sheet(&start_sheet)
         .unwrap();

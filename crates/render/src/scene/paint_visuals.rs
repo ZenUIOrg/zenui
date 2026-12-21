@@ -16,10 +16,10 @@ use zenui_style::cascade::{
 };
 use zenui_style::{BorderStyle, Color, Property, TextDecoration};
 
-use crate::layout::content_box_rect;
 use crate::layout::geometry::{Point, Rect};
 
 use super::cascade_bridge::should_apply;
+use super::cascade_bridge_conv::{border_sides_visible, overlay_border_colors};
 use super::style::{LegacyWinners, ResolvedStyle};
 
 /// 预编译的复合 `currentColor` 颜色表达式（如 `color-mix(in srgb, currentColor 50%, white)`），
@@ -330,6 +330,7 @@ pub(super) fn overlay_borders_and_radii(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
+    is_animation_overlay: bool,
     color_applies: bool,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -338,6 +339,8 @@ pub(super) fn overlay_borders_and_radii(
     use StandardProperty as P;
     let l = &out.style.layout;
     let p = &out.style.paint;
+    let prev_visible =
+        is_animation_overlay.then(|| border_sides_visible(*resolved, vis, has_intrinsic_border));
 
     // 1. 逐边边框宽度与样式（统一冲突列表：旧 `BorderWidth` / `Border{Side}` 位于 utilities 级）。
     let bt_w = should_apply(
@@ -414,7 +417,8 @@ pub(super) fn overlay_borders_and_radii(
             let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
             let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
                 || legacy_winners.contains(legacy_side);
-            w_ok || (s_ok && (suppressed || (!legacy_has_w && !any_legacy_border_w)))
+            w_ok || (s_ok
+                && (suppressed || (!is_animation_overlay && !legacy_has_w && !any_legacy_border_w)))
         };
     if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
         let v = l.border_width.top.to_f32_px().max(0.0);
@@ -443,26 +447,27 @@ pub(super) fn overlay_borders_and_radii(
         } else {
             BorderStyleVal::Solid
         };
+        let prev_styles = vis.border_styles.unwrap_or([fallback_style; 4]);
         let styles = [
             if bt_s {
                 p.border_style.top
             } else {
-                fallback_style
+                prev_styles[0]
             },
             if br_s {
                 p.border_style.right
             } else {
-                fallback_style
+                prev_styles[1]
             },
             if bb_s {
                 p.border_style.bottom
             } else {
-                fallback_style
+                prev_styles[2]
             },
             if bl_s {
                 p.border_style.left
             } else {
-                fallback_style
+                prev_styles[3]
             },
         ];
         let all_solid = styles.iter().all(|s| *s == BorderStyleVal::Solid);
@@ -476,34 +481,12 @@ pub(super) fn overlay_borders_and_radii(
         };
         if !all_solid && !all_hidden {
             vis.border_styles = Some(styles);
+        } else {
+            vis.border_styles = None;
         }
     }
 
     // 2. 逐边边框颜色与 CSS 初始 `currentColor` 回落（与上方 `bt_w..bl_s` 共享同一批胜出判定）。
-    let c_t = should_apply(
-        out,
-        P::BorderTopColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_r = should_apply(
-        out,
-        P::BorderRightColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_b = should_apply(
-        out,
-        P::BorderBottomColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_l = should_apply(
-        out,
-        P::BorderLeftColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
     let any_author_border = [
         (bt_w, P::BorderTopWidth),
         (br_w, P::BorderRightWidth),
@@ -516,49 +499,17 @@ pub(super) fn overlay_borders_and_radii(
     ]
     .into_iter()
     .any(|(applied, prop)| applied && out.written_non_default.contains(prop));
-    if c_t || c_r || c_b || c_l {
-        let legacy_color = legacy_winners
-            .contains(Property::BorderColor)
-            .then_some(resolved.border_color)
-            .flatten();
-        let cascade_default_for_unwritten =
-            any_author_border || color_applies || !has_intrinsic_border;
-        let pick_c = |applied: bool, rgba: [u8; 4]| {
-            if applied {
-                Some(Color::Literal(rgba))
-            } else if let Some(lc) = legacy_color {
-                Some(lc)
-            } else if cascade_default_for_unwritten {
-                Some(Color::Literal(rgba))
-            } else {
-                None
-            }
-        };
-        let colors = [
-            pick_c(c_t, p.border_color.top.0),
-            pick_c(c_r, p.border_color.right.0),
-            pick_c(c_b, p.border_color.bottom.0),
-            pick_c(c_l, p.border_color.left.0),
-        ];
-        let all_same = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
-        if all_same {
-            resolved.border_color = colors[0];
-        } else {
-            vis.border_colors = Some(colors);
-        }
-    } else {
-        let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
-        if !legacy_winners.contains(Property::BorderColor)
-            && resolved.border_style != BorderStyle::None
-            && resolved
-                .border_widths
-                .iter()
-                .any(|w| w.unwrap_or(default_border_w) > 0.0)
-            && (any_author_border || color_applies)
-        {
-            resolved.border_color = Some(Color::Literal(p.border_color.top.0));
-        }
-    }
+    overlay_border_colors(
+        out,
+        has_intrinsic_border,
+        legacy_winners,
+        is_animation_overlay,
+        color_applies,
+        any_author_border,
+        prev_visible,
+        resolved,
+        vis,
+    );
 
     // 3. 逐角与椭圆圆角（合并旧 `Property::Radius` 到未覆写角，同时作用于 X 与 Y 轴半径）。
     let r_tl = should_apply(
@@ -586,37 +537,62 @@ pub(super) fn overlay_borders_and_radii(
         &[Property::Radius],
     );
     if r_tl || r_tr || r_br || r_bl {
-        let legacy_r = legacy_winners
-            .contains(Property::Radius)
+        let base_r = (is_animation_overlay || legacy_winners.contains(Property::Radius))
             .then(|| resolved_radius_lp(resolved));
-        let pick_r = |applied: bool, val: LengthPercentage| {
+        let prev_x = is_animation_overlay.then_some(vis.corner_radii_x).flatten();
+        let prev_y = is_animation_overlay
+            .then(|| vis.corner_radii_y.or(vis.corner_radii_x))
+            .flatten();
+        let pick_r = |applied: bool, val: LengthPercentage, prev: Option<LengthPercentage>| {
             if applied {
                 val
             } else {
-                legacy_r.unwrap_or(val)
+                prev.or(base_r).unwrap_or(val)
             }
         };
         let x_radii = BorderRadii {
-            top_left: pick_r(r_tl, p.border_radius.top_left),
-            top_right: pick_r(r_tr, p.border_radius.top_right),
-            bottom_right: pick_r(r_br, p.border_radius.bottom_right),
-            bottom_left: pick_r(r_bl, p.border_radius.bottom_left),
+            top_left: pick_r(r_tl, p.border_radius.top_left, prev_x.map(|b| b.top_left)),
+            top_right: pick_r(r_tr, p.border_radius.top_right, prev_x.map(|b| b.top_right)),
+            bottom_right: pick_r(
+                r_br,
+                p.border_radius.bottom_right,
+                prev_x.map(|b| b.bottom_right),
+            ),
+            bottom_left: pick_r(
+                r_bl,
+                p.border_radius.bottom_left,
+                prev_x.map(|b| b.bottom_left),
+            ),
         };
-        let y_radii = p
-            .border_radius_y()
-            .map(|py| BorderRadii {
-                top_left: pick_r(r_tl, py.top_left),
-                top_right: pick_r(r_tr, py.top_right),
-                bottom_right: pick_r(r_br, py.bottom_right),
-                bottom_left: pick_r(r_bl, py.bottom_left),
-            })
-            .filter(|yr| *yr != x_radii);
+        let y_radii = if is_animation_overlay
+            && (p.border_radius_y().is_some() || vis.corner_radii_y.is_some())
+        {
+            let py = p.border_radius_y().unwrap_or(&p.border_radius);
+            let yr = BorderRadii {
+                top_left: pick_r(r_tl, py.top_left, prev_y.map(|b| b.top_left)),
+                top_right: pick_r(r_tr, py.top_right, prev_y.map(|b| b.top_right)),
+                bottom_right: pick_r(r_br, py.bottom_right, prev_y.map(|b| b.bottom_right)),
+                bottom_left: pick_r(r_bl, py.bottom_left, prev_y.map(|b| b.bottom_left)),
+            };
+            (yr != x_radii).then_some(yr)
+        } else {
+            p.border_radius_y()
+                .map(|py| BorderRadii {
+                    top_left: pick_r(r_tl, py.top_left, None),
+                    top_right: pick_r(r_tr, py.top_right, None),
+                    bottom_right: pick_r(r_br, py.bottom_right, None),
+                    bottom_left: pick_r(r_bl, py.bottom_left, None),
+                })
+                .filter(|yr| *yr != x_radii)
+        };
         let uniform = y_radii.is_none()
             && x_radii.top_left == x_radii.top_right
             && x_radii.top_right == x_radii.bottom_right
             && x_radii.bottom_right == x_radii.bottom_left;
         if uniform {
             write_uniform_radius(resolved, x_radii.top_left);
+            vis.corner_radii_x = None;
+            vis.corner_radii_y = None;
         } else {
             vis.corner_radii_x = Some(x_radii);
             vis.corner_radii_y = y_radii;
@@ -647,23 +623,25 @@ pub(super) fn overlay_remaining_paint_visuals(
         P::OutlineStyle,
         legacy_winners,
         &[Property::OutlineWidth],
-    ) && !matches!(
-        p.outline_style,
-        BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
     ) {
-        vis.outline_style = p.outline_style;
+        vis.outline_style = if matches!(
+            p.outline_style,
+            BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
+        ) {
+            BorderStyleVal::Solid
+        } else {
+            p.outline_style
+        };
     }
 
     // 5. 多层与内阴影 `box-shadow`（忽略 Tailwind 未启用槽位产出的全透明占位层，
     //    让单层可见外阴影留在 `ResolvedStyle.shadow` 零分配且可插值快路径上）。
-    if should_apply(out, P::BoxShadow, legacy_winners, &[Property::Shadow])
-        && let Some(layers) = p.box_shadow.as_ref()
-    {
-        let visible_count = layers.iter().filter(|l| l.color.0[3] > 0).count();
-        let has_visible_inset = layers.iter().any(|l| l.inset && l.color.0[3] > 0);
-        if visible_count > 1 || has_visible_inset {
-            vis.box_shadows = Some(Arc::clone(layers));
-        }
+    if should_apply(out, P::BoxShadow, legacy_winners, &[Property::Shadow]) {
+        vis.box_shadows = p.box_shadow.as_ref().and_then(|layers| {
+            let visible_count = layers.iter().filter(|l| l.color.0[3] > 0).count();
+            let has_visible_inset = layers.iter().any(|l| l.inset && l.color.0[3] > 0);
+            (visible_count > 1 || has_visible_inset).then(|| Arc::clone(layers))
+        });
     }
 
     // 6. 渐变与多图层背景
@@ -698,11 +676,12 @@ pub(super) fn overlay_remaining_paint_visuals(
     }
 
     // 7. 文本阴影与扩展文本装饰线
-    if should_apply(out, P::TextShadow, legacy_winners, &[])
-        && let Some(shadows) = p.text_shadow.as_ref()
-        && !shadows.is_empty()
-    {
-        vis.text_shadows = Some(Arc::clone(shadows));
+    if should_apply(out, P::TextShadow, legacy_winners, &[]) {
+        vis.text_shadows = p
+            .text_shadow
+            .as_ref()
+            .filter(|shadows| !shadows.is_empty())
+            .map(Arc::clone);
     }
     if should_apply(
         out,
@@ -714,29 +693,23 @@ pub(super) fn overlay_remaining_paint_visuals(
         let needs_ext = flags.contains(TextDecorationLineFlags::OVERLINE)
             || (flags.contains(TextDecorationLineFlags::UNDERLINE)
                 && flags.contains(TextDecorationLineFlags::LINE_THROUGH));
-        if needs_ext {
-            vis.text_decoration_line = Some(flags);
-        }
-        if flags == TextDecorationLineFlags::NONE
-            && out.written_explicit.contains(P::TextDecorationLine)
-        {
-            vis.text_decoration_stop = true;
-        }
+        vis.text_decoration_line = needs_ext.then_some(flags);
+        vis.text_decoration_stop = flags == TextDecorationLineFlags::NONE
+            && out.written_explicit.contains(P::TextDecorationLine);
     } else if legacy_winners.contains(Property::TextDecoration)
         && resolved.text_decoration() == TextDecoration::None
     {
         vis.text_decoration_stop = true;
     }
-    if should_apply(out, P::TextDecorationColor, legacy_winners, &[])
-        && (out.written_non_default.contains(P::TextDecorationColor)
+    if should_apply(out, P::TextDecorationColor, legacy_winners, &[]) {
+        vis.text_decoration_color = if (out.written_non_default.contains(P::TextDecorationColor)
             || out.style.has_current_color_expr(P::TextDecorationColor))
-        && !out.style.is_direct_current_color(P::TextDecorationColor)
-    {
-        vis.text_decoration_color = dynamic_color_from_computed(
-            &out.style,
-            P::TextDecorationColor,
-            t.text_decoration_color,
-        );
+            && !out.style.is_direct_current_color(P::TextDecorationColor)
+        {
+            dynamic_color_from_computed(&out.style, P::TextDecorationColor, t.text_decoration_color)
+        } else {
+            DynamicColorOverride::Inherit
+        };
     }
     if should_apply(out, P::TextDecorationStyle, legacy_winners, &[]) {
         vis.text_decoration_style = t.text_decoration_style;
@@ -772,29 +745,46 @@ pub(super) fn overlay_remaining_paint_visuals(
         vis.image_rendering = props.image_rendering;
     }
 
-    // 9. `transform-origin` 与 `transform-box`
-    if let Some(fx) = fx {
-        if should_apply(out, P::TransformOrigin, legacy_winners, &[])
-            && let Some((ox, oy)) = fx.transform_origin
-        {
-            let half = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
-            if ox != half || oy != half {
-                vis.transform_origin = Some((ox, oy));
-            }
-        }
-        if should_apply(out, P::TransformBox, legacy_winners, &[])
-            && !matches!(
-                fx.transform_box,
-                TransformBoxVal::ViewBox | TransformBoxVal::BorderBox
-            )
-        {
-            vis.transform_box = fx.transform_box;
-        }
-        if should_apply(out, P::ClipPath, legacy_winners, &[]) {
-            vis.clip_path = fx.clip_path_val.clone();
-        }
-        if should_apply(out, P::Filter, legacy_winners, &[]) {
-            vis.filter_ops = fx.filter_ops.clone().filter(|ops| !ops.is_empty());
+    // 9. `transform-origin`、`transform-box`、`clip-path` 与 `filter`（`fx == None` 时同步复位，防止动画帧残留目标态）
+    if should_apply(out, P::TransformOrigin, legacy_winners, &[]) {
+        let half = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
+        vis.transform_origin = fx
+            .and_then(|e| e.transform_origin)
+            .filter(|&(ox, oy)| ox != half || oy != half);
+    }
+    if should_apply(out, P::TransformBox, legacy_winners, &[]) {
+        vis.transform_box = fx
+            .map(|e| e.transform_box)
+            .filter(|tb| !matches!(tb, TransformBoxVal::ViewBox | TransformBoxVal::BorderBox))
+            .unwrap_or(TransformBoxVal::ViewBox);
+    }
+    if should_apply(out, P::ClipPath, legacy_winners, &[]) {
+        vis.clip_path = fx.and_then(|e| e.clip_path_val.clone());
+    }
+    if should_apply(out, P::Filter, legacy_winners, &[]) {
+        vis.filter_ops = fx
+            .and_then(|e| e.filter_ops.clone())
+            .filter(|ops| !ops.is_empty());
+    }
+}
+
+/// 按显式边框/内边距与 `transform-box` 解析变换参考盒（供当前帧与 L2 目标布局共用）。
+pub(crate) fn transform_reference_box_with_insets(
+    border_box: Rect,
+    border: taffy::Rect<f32>,
+    padding: taffy::Rect<f32>,
+    visuals: Option<&PaintVisuals>,
+) -> Rect {
+    match visuals.map_or(TransformBoxVal::ViewBox, |v| v.transform_box) {
+        TransformBoxVal::ContentBox | TransformBoxVal::FillBox => Rect::new(
+            border_box.x + border.left + padding.left,
+            border_box.y + border.top + padding.top,
+            (border_box.width - border.left - border.right - padding.left - padding.right).max(0.0),
+            (border_box.height - border.top - border.bottom - padding.top - padding.bottom)
+                .max(0.0),
+        ),
+        TransformBoxVal::BorderBox | TransformBoxVal::StrokeBox | TransformBoxVal::ViewBox => {
+            border_box
         }
     }
 }
@@ -805,14 +795,7 @@ pub(crate) fn transform_reference_box(
     layout: &TaffyLayout,
     visuals: Option<&PaintVisuals>,
 ) -> Rect {
-    match visuals.map_or(TransformBoxVal::ViewBox, |v| v.transform_box) {
-        TransformBoxVal::ContentBox | TransformBoxVal::FillBox => {
-            content_box_rect(border_box, layout)
-        }
-        TransformBoxVal::BorderBox | TransformBoxVal::StrokeBox | TransformBoxVal::ViewBox => {
-            border_box
-        }
-    }
+    transform_reference_box_with_insets(border_box, layout.border, layout.padding, visuals)
 }
 
 /// 按参考盒与 `transform-origin` 计算变换枢轴点（默认参考盒中心 `50% 50%`）。

@@ -6,14 +6,15 @@
 use std::borrow::Cow;
 
 use zenui_css::at_rule::{
-    parse_container_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
+    parse_container_query_list, parse_keyframe_name, parse_keyframe_selector_offsets_bp,
+    parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize, trim_css_ascii_ws};
 use zenui_css::parser::{MAX_BLOCK_DEPTH, is_hard_resource_limit_error};
 use zenui_css::selector::SelectorProfile;
 use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CapabilityStatus, LoweredSheetBuilder, LoweredSheetChecker,
-    SheetParseError,
+    CapabilityError, CapabilityMatrix, CapabilityStatus, LoweredKeyframeStop, LoweredSheetBuilder,
+    LoweredSheetChecker, SheetParseError,
 };
 
 use crate::lower::{LowerError, MAX_LOWER_AST_DEPTH};
@@ -22,18 +23,33 @@ use crate::order::AstNode;
 use crate::utility_capability::{check_extracted_at_rule_prelude, decode_single_property_ident};
 use crate::utility_capability_slots::has_unbalanced_or_top_level_semi;
 
-/// 待提交到 [`SheetBuilder::push_lowered_property`] 的提升 `@property` 记录。
+/// 待提交到 [`SheetBuilder`] 的提升 `@property` 或 `@keyframes` 记录。
 pub(crate) type HoistedProperty = (String, Vec<(String, String)>);
 
-/// 收集 `AstNode::AtRoot` 内的 `@property` 定义至暂存列表，待候选确认未被变体阶段拒绝后再写入样式表。
+/// 收集 `AstNode::AtRoot` 内的 `@property` 定义至暂存列表（测试辅助入口）。
+#[cfg(test)]
 pub(crate) fn collect_hoisted_at_root(
     node: &AstNode,
     out: &mut Vec<HoistedProperty>,
     depth: usize,
 ) -> Result<(), SheetParseError> {
+    let mut ignored_kf = Vec::new();
+    collect_hoisted_at_root_with_keyframes(node, out, &mut ignored_kf, depth, false)
+}
+
+/// 收集 `AstNode::AtRoot` 内的 `@property` 与 `@keyframes` 定义至暂存列表。
+///
+/// `strict == true`（`CURRENT`）时非法 `@keyframes` 立即报错；`false`（`FULL_CASCADE`）按容错规则忽略非法停点或单条 `!important` 声明。
+pub(crate) fn collect_hoisted_at_root_with_keyframes(
+    node: &AstNode,
+    out_props: &mut Vec<HoistedProperty>,
+    out_keyframes: &mut Vec<OwnedLoweredKeyframes>,
+    depth: usize,
+    strict: bool,
+) -> Result<(), SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
-            "hoisted `@property` AST exceeds maximum nesting depth ({MAX_LOWER_AST_DEPTH})"
+            "hoisted `@property`/`@keyframes` AST exceeds maximum nesting depth ({MAX_LOWER_AST_DEPTH})"
         )));
     }
     match node {
@@ -54,16 +70,169 @@ pub(crate) fn collect_hoisted_at_root(
                     descriptors.push((property.clone(), val.clone()));
                 }
             }
-            out.push((prop_name, descriptors));
+            out_props.push((prop_name, descriptors));
+        }
+        AstNode::AtRule {
+            name,
+            params,
+            nodes,
+        } if name.eq_ignore_ascii_case("@keyframes") => {
+            if let Some(kf) = lower_at_keyframes_ast_node(params, nodes, strict)
+                .map_err(SheetParseError::Capability)?
+            {
+                out_keyframes.push(kf);
+            }
         }
         AstNode::AtRoot { nodes } => {
             for child in nodes {
-                collect_hoisted_at_root(child, out, depth + 1)?;
+                collect_hoisted_at_root_with_keyframes(
+                    child,
+                    out_props,
+                    out_keyframes,
+                    depth + 1,
+                    strict,
+                )?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// 以词法隔离方式直接把 Tailwind `@keyframes` AST 下沉为结构化 [`OwnedLoweredKeyframes`]，
+/// 彻底消除原始 CSS 字符串拼接往返与注释/花括号走私风险。
+fn lower_at_keyframes_ast_node(
+    params: &str,
+    nodes: &[AstNode],
+    strict: bool,
+) -> Result<Option<OwnedLoweredKeyframes>, CapabilityError> {
+    let target = format!("@keyframes {}", trim_css_ascii_ws(params));
+    let kf_name = match parse_keyframe_name(params) {
+        Ok(name) => name,
+        Err(_) if !strict => return Ok(None),
+        Err(_) => {
+            return Err(CapabilityError::new(
+                target,
+                CapabilityStatus::Unsupported {
+                    reason: "`@keyframes` requires a single valid identifier or string name",
+                    suggestion: "use a non-reserved identifier or quoted string for the `@keyframes` name",
+                },
+            ));
+        }
+    };
+    let mut stops = Vec::with_capacity(nodes.len());
+    for stop in nodes {
+        let AstNode::Rule {
+            selector,
+            nodes: decls,
+        } = stop
+        else {
+            if !strict {
+                continue;
+            }
+            return Err(CapabilityError::new(
+                target,
+                CapabilityStatus::Unsupported {
+                    reason: "`@keyframes` rule may only contain keyframe stop blocks",
+                    suggestion: "write `from`/`to` or percentage stops containing declarations",
+                },
+            ));
+        };
+        let offsets_bp = match parse_keyframe_selector_offsets_bp(selector) {
+            Ok(offsets) => offsets,
+            Err(_) if !strict => continue,
+            Err(_) => {
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid `@keyframes` stop selector",
+                        suggestion: "use `from`, `to`, or `0%..=100%` percentage stops",
+                    },
+                ));
+            }
+        };
+        let mut stop_decls = Vec::with_capacity(decls.len());
+        for decl in decls {
+            let AstNode::Declaration {
+                property,
+                value: Some(val),
+                important,
+            } = decl
+            else {
+                if !strict {
+                    continue;
+                }
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "`@keyframes` stop may only contain property declarations",
+                        suggestion: "place standard CSS declarations inside each keyframe stop",
+                    },
+                ));
+            };
+            if *important {
+                if !strict {
+                    continue;
+                }
+                return Err(CapabilityError::new(
+                    target,
+                    CapabilityStatus::Unsupported {
+                        reason: "`!important` is not allowed inside `@keyframes` declarations",
+                        suggestion: "omit `!important` inside `@keyframes`",
+                    },
+                ));
+            }
+            stop_decls.push((property.clone(), val.clone()));
+        }
+        stops.push(OwnedLoweredKeyframeStop {
+            offsets_bp,
+            decls: stop_decls,
+        });
+    }
+    Ok(Some(OwnedLoweredKeyframes {
+        name: kf_name,
+        stops,
+    }))
+}
+
+/// 在 `CURRENT` 下校验单条 `@keyframes` AST 节点（直连 `LoweredSheetChecker::check_lowered_keyframes` 单一真值源）。
+pub(crate) fn check_at_keyframes_ast_node(
+    _name: &str,
+    params: &str,
+    nodes: &[AstNode],
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let Some(kf) = lower_at_keyframes_ast_node(params, nodes, true)? else {
+        return Err(CapabilityError::new(
+            format!("@keyframes {}", trim_css_ascii_ws(params)),
+            CapabilityStatus::Unsupported {
+                reason: "invalid `@keyframes` rule",
+                suggestion: "provide a valid `@keyframes` name and stop blocks",
+            },
+        ));
+    };
+    let stops: Vec<LoweredKeyframeStop<'_>> = kf
+        .stops
+        .iter()
+        .map(|s| LoweredKeyframeStop {
+            offsets_bp: &s.offsets_bp,
+            decls: &s.decls,
+        })
+        .collect();
+    let mut checker = LoweredSheetChecker::new(matrix);
+    checker
+        .check_lowered_keyframes(&kf.name, &stops)
+        .map(|_| ())
+        .map_err(|err| match err {
+            SheetParseError::Capability(cap) => cap,
+            _ => CapabilityError::new(
+                format!("@keyframes {}", kf.name),
+                CapabilityStatus::Unsupported {
+                    reason: "`@keyframes` declaration failed strict CSS syntax or budget validation",
+                    suggestion: "use valid single-property CSS declarations within `@keyframes` limits",
+                },
+            ),
+        })
 }
 
 pub(crate) fn has_layer_at_rule(at_rules: &[(String, String)]) -> bool {
@@ -96,11 +265,30 @@ pub struct OwnedLoweredProperty {
     pub descriptors: Vec<(String, String)>,
 }
 
-/// 供 `LowerSink::Build` 可选录制的规则与 `@property` 列表。
+/// 供编译期宏序列化为 `StaticLoweredKeyframeStop` 的拥有型关键帧停点记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLoweredKeyframeStop {
+    /// 万分之一百分点偏移列表（`0..=1_000_000`）。
+    pub offsets_bp: Vec<u32>,
+    /// 该停点上的声明列表 `(property, value)`。
+    pub decls: Vec<(String, String)>,
+}
+
+/// 供编译期宏序列化为 `StaticLoweredKeyframes` 的拥有型 `@keyframes` 记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLoweredKeyframes {
+    /// 关键帧名称。
+    pub name: String,
+    /// 停点列表。
+    pub stops: Vec<OwnedLoweredKeyframeStop>,
+}
+
+/// 供 `LowerSink::Build` 可选录制的规则、`@property` 与内置 `@keyframes` 列表。
 #[derive(Default)]
 pub(crate) struct RecordedLowered {
     pub(crate) rules: Vec<OwnedLoweredRule>,
     pub(crate) properties: Vec<OwnedLoweredProperty>,
+    pub(crate) keyframes: Vec<OwnedLoweredKeyframes>,
 }
 
 /// 统一驱动下沉构建与干跑校验的单一真值源目标槽（消除影子预算器与真实 `SheetBuilder` 的双份漂移）。
@@ -110,10 +298,119 @@ pub(crate) enum LowerSink {
         conflict_rules: Vec<NormalizedConflictRule>,
         next_rule_order: u32,
         recorded: Option<Box<RecordedLowered>>,
+        builtin_keyframes_mask: u8,
+        explicit_keyframes_mask: u8,
     },
     Check {
         checker: LoweredSheetChecker,
+        builtin_keyframes_mask: u8,
+        explicit_keyframes_mask: u8,
     },
+}
+
+fn builtin_keyframe_bit_for_name(name: &str) -> u8 {
+    match name {
+        "spin" => BUILTIN_KF_SPIN,
+        "ping" => BUILTIN_KF_PING,
+        "pulse" => BUILTIN_KF_PULSE,
+        "bounce" => BUILTIN_KF_BOUNCE,
+        _ => 0,
+    }
+}
+
+const BUILTIN_KF_SPIN: u8 = 1 << 0;
+const BUILTIN_KF_PING: u8 = 1 << 1;
+const BUILTIN_KF_PULSE: u8 = 1 << 2;
+const BUILTIN_KF_BOUNCE: u8 = 1 << 3;
+
+fn scan_builtin_animate_var_mask(decls: &[(String, String, bool)]) -> u8 {
+    let mut mask = 0u8;
+    for (prop, val, _) in decls {
+        if !prop.eq_ignore_ascii_case("animation") && !prop.eq_ignore_ascii_case("animation-name") {
+            continue;
+        }
+        let Ok(tokens) = tokenize(val) else {
+            continue;
+        };
+        let mut i = 0;
+        while i < tokens.len() {
+            if let CssToken::Function(ref fname) = tokens[i].token
+                && fname.eq_ignore_ascii_case("var")
+            {
+                let mut j = i + 1;
+                while j < tokens.len() && matches!(tokens[j].token, CssToken::Whitespace) {
+                    j += 1;
+                }
+                if let Some(CssToken::Ident(name)) = tokens.get(j).map(|t| &t.token) {
+                    match name.as_str() {
+                        "--animate-spin" => mask |= BUILTIN_KF_SPIN,
+                        "--animate-ping" => mask |= BUILTIN_KF_PING,
+                        "--animate-pulse" => mask |= BUILTIN_KF_PULSE,
+                        "--animate-bounce" => mask |= BUILTIN_KF_BOUNCE,
+                        _ => {}
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    mask
+}
+
+fn builtin_tailwind_keyframe_def(bit: u8) -> Option<OwnedLoweredKeyframes> {
+    let kf = match bit {
+        BUILTIN_KF_SPIN => OwnedLoweredKeyframes {
+            name: "spin".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![1_000_000],
+                decls: vec![("transform".to_owned(), "rotate(360deg)".to_owned())],
+            }],
+        },
+        BUILTIN_KF_PING => OwnedLoweredKeyframes {
+            name: "ping".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![750_000, 1_000_000],
+                decls: vec![
+                    ("transform".to_owned(), "scale(2)".to_owned()),
+                    ("opacity".to_owned(), "0".to_owned()),
+                ],
+            }],
+        },
+        BUILTIN_KF_PULSE => OwnedLoweredKeyframes {
+            name: "pulse".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![500_000],
+                decls: vec![("opacity".to_owned(), "0.5".to_owned())],
+            }],
+        },
+        BUILTIN_KF_BOUNCE => OwnedLoweredKeyframes {
+            name: "bounce".to_owned(),
+            stops: vec![
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![0, 1_000_000],
+                    decls: vec![
+                        ("transform".to_owned(), "translateY(-25%)".to_owned()),
+                        (
+                            "animation-timing-function".to_owned(),
+                            "cubic-bezier(0.8, 0, 1, 1)".to_owned(),
+                        ),
+                    ],
+                },
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![500_000],
+                    decls: vec![
+                        ("transform".to_owned(), "none".to_owned()),
+                        (
+                            "animation-timing-function".to_owned(),
+                            "cubic-bezier(0, 0, 0.2, 1)".to_owned(),
+                        ),
+                    ],
+                },
+            ],
+        },
+        _ => return None,
+    };
+    Some(kf)
 }
 
 impl LowerSink {
@@ -123,6 +420,8 @@ impl LowerSink {
             conflict_rules: Vec::new(),
             next_rule_order: 0,
             recorded: None,
+            builtin_keyframes_mask: 0,
+            explicit_keyframes_mask: 0,
         }
     }
 
@@ -132,12 +431,16 @@ impl LowerSink {
             conflict_rules: Vec::new(),
             next_rule_order: 0,
             recorded: Some(Box::new(RecordedLowered::default())),
+            builtin_keyframes_mask: 0,
+            explicit_keyframes_mask: 0,
         }
     }
 
     pub(crate) fn check(matrix: CapabilityMatrix) -> Self {
         Self::Check {
             checker: LoweredSheetChecker::new(matrix),
+            builtin_keyframes_mask: 0,
+            explicit_keyframes_mask: 0,
         }
     }
 
@@ -158,8 +461,46 @@ impl LowerSink {
                     });
                 }
             }
-            Self::Check { checker } => {
+            Self::Check { checker, .. } => {
                 checker.check_lowered_property(name, descriptors)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_keyframes(
+        &mut self,
+        kf: OwnedLoweredKeyframes,
+    ) -> Result<(), SheetParseError> {
+        let stops: Vec<LoweredKeyframeStop<'_>> = kf
+            .stops
+            .iter()
+            .map(|s| LoweredKeyframeStop {
+                offsets_bp: &s.offsets_bp,
+                decls: &s.decls,
+            })
+            .collect();
+        let bit = builtin_keyframe_bit_for_name(&kf.name);
+        match self {
+            Self::Build {
+                builder,
+                recorded,
+                explicit_keyframes_mask,
+                ..
+            } => {
+                builder.push_lowered_keyframes(&kf.name, &stops)?;
+                *explicit_keyframes_mask |= bit;
+                if let Some(rec) = recorded {
+                    rec.keyframes.push(kf);
+                }
+            }
+            Self::Check {
+                checker,
+                explicit_keyframes_mask,
+                ..
+            } => {
+                checker.check_lowered_keyframes(&kf.name, &stops)?;
+                *explicit_keyframes_mask |= bit;
             }
         }
         Ok(())
@@ -176,7 +517,7 @@ impl LowerSink {
             Self::Build { builder, .. } => {
                 let _ = builder.push_lowered_rule(0, "*", at_rules, &[], None)?;
             }
-            Self::Check { checker } => {
+            Self::Check { checker, .. } => {
                 checker.check_lowered_rule("*", at_rules, &[])?;
             }
         }
@@ -211,6 +552,8 @@ impl LowerSink {
                 conflict_rules,
                 next_rule_order,
                 recorded,
+                builtin_keyframes_mask,
+                ..
             } => {
                 let order = *next_rule_order;
                 let surviving = builder.push_lowered_rule(
@@ -228,6 +571,7 @@ impl LowerSink {
                     .into_iter()
                     .filter_map(|idx| rule.decls.get(idx).cloned())
                     .collect();
+                *builtin_keyframes_mask |= scan_builtin_animate_var_mask(&surviving_decls);
                 if let Some(rec) = recorded {
                     rec.rules.push(OwnedLoweredRule {
                         rule_order: order,
@@ -249,10 +593,94 @@ impl LowerSink {
                 });
                 Ok(())
             }
-            Self::Check { checker } => {
-                checker.check_lowered_rule(&rule.selector, &rule.at_rules, &rule.decls)
+            Self::Check {
+                checker,
+                builtin_keyframes_mask,
+                ..
+            } => {
+                let surviving = checker.check_lowered_rule_surviving(
+                    &rule.selector,
+                    &rule.at_rules,
+                    &rule.decls,
+                )?;
+                if !surviving.is_empty() {
+                    let surviving_decls: Vec<(String, String, bool)> = surviving
+                        .into_iter()
+                        .filter_map(|idx| rule.decls.get(idx).cloned())
+                        .collect();
+                    *builtin_keyframes_mask |= scan_builtin_animate_var_mask(&surviving_decls);
+                }
+                Ok(())
             }
         }
+    }
+
+    pub(crate) fn has_pending_builtin_keyframes(&self) -> bool {
+        let mask = match self {
+            Self::Build {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            }
+            | Self::Check {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            } => *builtin_keyframes_mask & !*explicit_keyframes_mask,
+        };
+        mask != 0
+    }
+
+    pub(crate) fn emit_builtin_keyframes(&mut self) -> Result<(), SheetParseError> {
+        let mask = match self {
+            Self::Build {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            }
+            | Self::Check {
+                builtin_keyframes_mask,
+                explicit_keyframes_mask,
+                ..
+            } => *builtin_keyframes_mask & !*explicit_keyframes_mask,
+        };
+        if mask == 0 {
+            return Ok(());
+        }
+        for bit in [
+            BUILTIN_KF_SPIN,
+            BUILTIN_KF_PING,
+            BUILTIN_KF_PULSE,
+            BUILTIN_KF_BOUNCE,
+        ] {
+            if (mask & bit) == 0 {
+                continue;
+            }
+            if let Some(kf) = builtin_tailwind_keyframe_def(bit) {
+                let stops: Vec<LoweredKeyframeStop<'_>> = kf
+                    .stops
+                    .iter()
+                    .map(|s| LoweredKeyframeStop {
+                        offsets_bp: &s.offsets_bp,
+                        decls: &s.decls,
+                    })
+                    .collect();
+                match self {
+                    Self::Build {
+                        builder, recorded, ..
+                    } => {
+                        builder.push_lowered_keyframes(&kf.name, &stops)?;
+                        if let Some(rec) = recorded {
+                            rec.keyframes.push(kf);
+                        }
+                    }
+                    Self::Check { checker, .. } => {
+                        checker.check_lowered_keyframes(&kf.name, &stops)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -489,13 +917,16 @@ pub(crate) fn ast_contains_at_supports(nodes: &[AstNode]) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_ast_nodes(
     nodes: &[AstNode],
     strip_injected_content: &mut bool,
     pending_props: &mut Vec<HoistedProperty>,
+    pending_keyframes: &mut Vec<OwnedLoweredKeyframes>,
     prune_inactive_supports: Option<CapabilityMatrix>,
     depth: usize,
     allow_bare_property: bool,
+    strict_keyframes: bool,
 ) -> Result<Vec<LowerNode>, SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
@@ -530,7 +961,13 @@ pub(crate) fn convert_ast_nodes(
             AstNode::Declaration { value: None, .. } => {}
             AstNode::AtRoot { nodes: root_nodes } => {
                 for rn in root_nodes {
-                    collect_hoisted_at_root(rn, pending_props, depth + 1)?;
+                    collect_hoisted_at_root_with_keyframes(
+                        rn,
+                        pending_props,
+                        pending_keyframes,
+                        depth + 1,
+                        strict_keyframes,
+                    )?;
                 }
             }
             AstNode::Rule {
@@ -541,9 +978,11 @@ pub(crate) fn convert_ast_nodes(
                     nested_nodes,
                     strip_injected_content,
                     pending_props,
+                    pending_keyframes,
                     prune_inactive_supports,
                     depth + 1,
                     false,
+                    strict_keyframes,
                 )?;
                 out.push(LowerNode::Rule {
                     selector: selector.clone(),
@@ -555,9 +994,16 @@ pub(crate) fn convert_ast_nodes(
                 params,
                 nodes: nested_nodes,
             } => {
-                if name.eq_ignore_ascii_case("@property") {
+                if name.eq_ignore_ascii_case("@property") || name.eq_ignore_ascii_case("@keyframes")
+                {
                     if allow_bare_property {
-                        collect_hoisted_at_root(node, pending_props, depth)?;
+                        collect_hoisted_at_root_with_keyframes(
+                            node,
+                            pending_props,
+                            pending_keyframes,
+                            depth,
+                            strict_keyframes,
+                        )?;
                     }
                     continue;
                 }
@@ -573,9 +1019,11 @@ pub(crate) fn convert_ast_nodes(
                     nested_nodes,
                     strip_injected_content,
                     pending_props,
+                    pending_keyframes,
                     prune_inactive_supports,
                     depth + 1,
                     false,
+                    strict_keyframes,
                 )?;
                 out.push(LowerNode::AtRule {
                     name: name.clone(),
@@ -698,8 +1146,8 @@ pub(crate) fn check_at_property_ast_node(
     matrix.check_stylesheet_css(&css)
 }
 
-/// 在 `CURRENT` 下严格校验 `AstNode::AtRoot` 子节点：仅允许提升 `@property` 规则与非空嵌套 `AtRoot`，
-/// 对 `@keyframes` 保留 `S06` 延后诊断，拒绝其余会在下沉阶段被丢弃的规则/声明/条件块。
+/// 在 `CURRENT` 下严格校验 `AstNode::AtRoot` 子节点：允许提升 `@property` / `@keyframes` 规则与非空嵌套 `AtRoot`，
+/// 拒绝其余会在下沉阶段被丢弃的规则/声明/条件块。
 pub(crate) fn check_at_root_nodes_capability(
     nodes: &[AstNode],
     matrix: CapabilityMatrix,
@@ -708,8 +1156,8 @@ pub(crate) fn check_at_root_nodes_capability(
         return Err(CapabilityError::new(
             "@root",
             CapabilityStatus::Unsupported {
-                reason: "`AstNode::AtRoot` must contain at least one `@property` rule under `CapabilityMatrix::CURRENT`",
-                suggestion: "remove empty `AstNode::AtRoot` containers or emit `@property` rules inside them",
+                reason: "`AstNode::AtRoot` must contain at least one `@property` or `@keyframes` rule under `CapabilityMatrix::CURRENT`",
+                suggestion: "remove empty `AstNode::AtRoot` containers or emit `@property`/`@keyframes` rules inside them",
             },
         ));
     }
@@ -722,17 +1170,12 @@ pub(crate) fn check_at_root_nodes_capability(
             } if name.eq_ignore_ascii_case("@property") => {
                 check_at_property_ast_node(name, params, nodes, matrix)?;
             }
-            AstNode::AtRule { name, .. } if name.eq_ignore_ascii_case("@keyframes") => {
-                return Err(CapabilityError::new(
-                    "@keyframes",
-                    CapabilityStatus::Deferred {
-                        step: "S06",
-                        reason: "`@keyframes` animations land in step S06",
-                        suggestion: Some(
-                            "use `animate-none`, `animate-spin`, or `animate-pulse` in S01",
-                        ),
-                    },
-                ));
+            AstNode::AtRule {
+                name,
+                params,
+                nodes,
+            } if name.eq_ignore_ascii_case("@keyframes") => {
+                check_at_keyframes_ast_node(name, params, nodes, matrix)?;
             }
             AstNode::AtRoot { nodes: inner } => {
                 check_at_root_nodes_capability(inner, matrix)?;
@@ -741,7 +1184,7 @@ pub(crate) fn check_at_root_nodes_capability(
                 return Err(CapabilityError::new(
                     "@root",
                     CapabilityStatus::Unsupported {
-                        reason: "`AstNode::AtRoot` only supports hoisted `@property` rules under `CapabilityMatrix::CURRENT`",
+                        reason: "`AstNode::AtRoot` only supports hoisted `@property` or `@keyframes` rules under `CapabilityMatrix::CURRENT`",
                         suggestion: "place style rules, declarations, and conditional at-rules outside `AstNode::AtRoot`",
                     },
                 ));

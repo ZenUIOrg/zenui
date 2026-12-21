@@ -568,77 +568,20 @@ pub(crate) fn reset_property_to_initial(
                 Arc::make_mut(e).will_change = None;
             }
         }
-        P::TransitionProperty => {
-            if let Some(ref mut e) = style.effects {
-                let e = Arc::make_mut(e);
-                e.transition_property = None;
-                e.transition_property_mask = Default::default();
-            }
-        }
-        P::TransitionDuration => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transition_duration = Default::default();
-            }
-        }
-        P::TransitionTimingFunction => {
-            if let Some(ref mut e) = style.effects {
-                let e = Arc::make_mut(e);
-                e.transition_timing_function = None;
-                e.transition_easing = None;
-            }
-        }
-        P::TransitionDelay => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).transition_delay = Default::default();
-            }
-        }
-        P::AnimationName => {
-            if let Some(ref mut e) = style.effects {
-                let e = Arc::make_mut(e);
-                e.animation_name = None;
-                e.builtin_animation = Default::default();
-            }
-        }
-        P::AnimationDuration => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_duration = Default::default();
-            }
-            if let Some(c) = style.cssom.as_deref_mut() {
-                c.animation_duration_explicit = false;
-                c.animation_duration_unresolved = None;
-            }
-        }
-        P::AnimationTimingFunction => {
-            if let Some(ref mut e) = style.effects {
-                let e = Arc::make_mut(e);
-                e.animation_timing_function = None;
-                e.animation_easing = None;
-            }
-        }
-        P::AnimationDelay => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_delay = Default::default();
-            }
-        }
-        P::AnimationIterationCount => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_iteration_count = None;
-            }
-        }
-        P::AnimationDirection => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_direction = None;
-            }
-        }
-        P::AnimationFillMode => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_fill_mode = None;
-            }
-        }
-        P::AnimationPlayState => {
-            if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).animation_play_state = None;
-            }
+        P::TransitionProperty
+        | P::TransitionDuration
+        | P::TransitionTimingFunction
+        | P::TransitionDelay
+        | P::TransitionBehavior
+        | P::AnimationName
+        | P::AnimationDuration
+        | P::AnimationTimingFunction
+        | P::AnimationDelay
+        | P::AnimationIterationCount
+        | P::AnimationDirection
+        | P::AnimationFillMode
+        | P::AnimationPlayState => {
+            let _ = super::motion_ir::reset_motion_longhand(prop, style);
         }
 
         // --- 节点交互/滚动/容器属性 ---
@@ -824,7 +767,6 @@ pub(crate) fn reset_property_to_initial(
         | P::TextDecoration
         | P::Outline
         | P::Transition
-        | P::TransitionBehavior
         | P::Contain => {}
     }
 }

@@ -50,7 +50,36 @@ pub(super) struct OverlaySpec {
     pub(super) slide: bool,
 }
 
+/// 供 L2 浮层目标布局缓存比对放置意图是否变化的轻量拷贝键（涵盖全部影响放置/尺寸上限的属性）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct OverlayPlacementKey {
+    pub(super) side: PlacementSide,
+    pub(super) align: PlacementAlign,
+    pub(super) offset: f32,
+    pub(super) align_offset: f32,
+    pub(super) collision: CollisionPolicy,
+    pub(super) collision_padding: f32,
+    pub(super) arrow_padding: f32,
+    pub(super) point: Option<Point>,
+    pub(super) frame: OverlayFrame,
+}
+
 impl OverlaySpec {
+    /// 提取影响放置几何与可用尺寸上限的缓存键。
+    pub(super) const fn placement_key(&self) -> OverlayPlacementKey {
+        OverlayPlacementKey {
+            side: self.side,
+            align: self.align,
+            offset: self.offset,
+            align_offset: self.align_offset,
+            collision: self.collision,
+            collision_padding: self.collision_padding,
+            arrow_padding: self.arrow_padding,
+            point: self.point,
+            frame: self.frame,
+        }
+    }
+
     /// 只读取 `open`；层叠排序需要在解析全部放置意图之前跳过关闭的子树。
     pub(super) fn open_of(element: &SnapshotElement) -> Result<bool, SceneError> {
         match element.attr("open") {
@@ -419,7 +448,7 @@ fn clamp_along(desired: f32, start: f32, extent: f32, inset: f32) -> f32 {
 }
 
 /// 一个已解析锚点：放置使用未裁剪矩形，可见性使用同一帧的有效裁剪。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct AnchorGeometry {
     pub(super) rect: Rect,
     pub(super) visible: bool,
@@ -503,9 +532,10 @@ pub(super) fn place(
                 anchor_rect: None,
                 available_width: max_width,
                 available_height: max_height,
-                transform_origin: transform_origin(
+                transform_origin: transform_origin_for(
                     requested,
-                    physical_align,
+                    spec.align,
+                    direction,
                     content_width,
                     content_height,
                 ),
@@ -697,7 +727,13 @@ pub(super) fn place(
         anchor_rect: Some(anchor),
         available_width,
         available_height,
-        transform_origin: transform_origin(side, physical_align, content_width, content_height),
+        transform_origin: transform_origin_for(
+            side,
+            spec.align,
+            direction,
+            content_width,
+            content_height,
+        ),
         anchor_visible,
         flipped,
         clamped,
@@ -814,6 +850,19 @@ fn align_y(anchor: Rect, height: f32, align: PlacementAlign, align_offset: f32) 
         PlacementAlign::Center => anchor.y + anchor.height / 2.0 - height / 2.0 + align_offset,
         PlacementAlign::End => anchor.bottom() - height - align_offset,
     }
+}
+
+/// 按已解析放置边、逻辑对齐与排版方向计算 overlay 自身局部变换原点（供存活放置与退出幽灵共用）。
+pub(super) fn transform_origin_for(
+    side: PlacementSide,
+    align: PlacementAlign,
+    direction: Direction,
+    width: f32,
+    height: f32,
+) -> Point {
+    let resolved_side = side.resolve(direction);
+    let phys_align = physical_align(resolved_side, align, direction.is_rtl());
+    transform_origin(resolved_side, phys_align, width, height)
 }
 
 fn transform_origin(side: PlacementSide, align: PlacementAlign, width: f32, height: f32) -> Point {

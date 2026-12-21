@@ -105,6 +105,14 @@ impl PseudoStateFlags {
     pub const MODAL: Self = Self(1 << 34);
     /// `:fullscreen`
     pub const FULLSCREEN: Self = Self(1 << 35);
+    /// 渲染器托管 Presence：`[data-starting-style]` 依赖位。
+    pub const PRESENCE_STARTING_STYLE: Self = Self(1 << 36);
+    /// 渲染器托管 Presence：`[data-ending-style]` 依赖位。
+    pub const PRESENCE_ENDING_STYLE: Self = Self(1 << 37);
+    /// 渲染器托管 Presence：`[data-entering]` 依赖位。
+    pub const PRESENCE_ENTERING: Self = Self(1 << 38);
+    /// 渲染器托管 Presence：`[data-exiting]` 依赖位。
+    pub const PRESENCE_EXITING: Self = Self(1 << 39);
 
     /// 按位合并两个状态集。
     #[must_use]
@@ -121,6 +129,11 @@ impl PseudoStateFlags {
     /// 是否包含指定全部标志位。
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    /// 是否不含任何状态标志位。
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 
     /// 底层位掩码。
@@ -426,6 +439,7 @@ pub struct ElementTree {
     pub(super) index: OnceLock<TreeIndex>,
     pub(super) relation_facts: Option<TreeRelationFacts>,
     pub(super) instance_id: u64,
+    pub(super) detached_subtree: bool,
 }
 
 impl Default for ElementTree {
@@ -435,6 +449,7 @@ impl Default for ElementTree {
             index: OnceLock::new(),
             relation_facts: None,
             instance_id: next_tree_instance_id(),
+            detached_subtree: false,
         }
     }
 }
@@ -446,6 +461,7 @@ impl Clone for ElementTree {
             index: OnceLock::new(),
             relation_facts: None,
             instance_id: next_tree_instance_id(),
+            detached_subtree: self.detached_subtree,
         }
     }
 }
@@ -454,13 +470,14 @@ impl fmt::Debug for ElementTree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ElementTree")
             .field("nodes", &self.nodes)
+            .field("detached_subtree", &self.detached_subtree)
             .finish()
     }
 }
 
 impl PartialEq for ElementTree {
     fn eq(&self, other: &Self) -> bool {
-        self.nodes == other.nodes
+        self.nodes == other.nodes && self.detached_subtree == other.detached_subtree
     }
 }
 
@@ -561,6 +578,30 @@ impl ElementTree {
             parent_node.children.push(id);
         }
         Ok(id)
+    }
+
+    /// 标记本元素树为脱离原父节点的独立子树（如 Presence 退出幽灵微场景）。
+    ///
+    /// 开启后，顶层无父节点的元素不再匹配 `:root`，避免 UA `:root` 默认字号/行高覆盖卸载前父级继承值。
+    pub fn set_detached_subtree(&mut self, detached: bool) {
+        self.detached_subtree = detached;
+        if detached {
+            for node in &mut self.nodes {
+                if node.parent.is_none() {
+                    node.facts.states =
+                        PseudoStateFlags(node.facts.states.0 & !PseudoStateFlags::ROOT.0);
+                }
+            }
+        }
+        let _ = self.index.take();
+        self.relation_facts = None;
+        self.instance_id = next_tree_instance_id();
+    }
+
+    /// 本元素树是否为脱离原父节点的独立子树。
+    #[must_use]
+    pub const fn is_detached_subtree(&self) -> bool {
+        self.detached_subtree
     }
 
     /// 按 [`NodeId`] 读取节点事实。
@@ -759,7 +800,8 @@ impl Facts {
         match &self.inner {
             FactsInner::Standalone { node, .. } => node.states.contains(PseudoStateFlags::ROOT),
             FactsInner::InTree { tree, node } => tree.tree_node(*node).is_some_and(|tn| {
-                tn.parent.is_none() || tn.facts.states.contains(PseudoStateFlags::ROOT)
+                (!tree.is_detached_subtree() && tn.parent.is_none())
+                    || tn.facts.states.contains(PseudoStateFlags::ROOT)
             }),
         }
     }

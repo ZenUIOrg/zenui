@@ -92,6 +92,8 @@ pub struct ScrollContainer {
     content_height: f32,
     offset: ScrollOffset,
     max_offset: ScrollOffset,
+    target_local_padding: Rect,
+    target_max_offset: ScrollOffset,
     overflow_x: Overflow,
     overflow_y: Overflow,
     scrollbar_width: f32,
@@ -188,6 +190,12 @@ impl ScrollContainer {
         scrollbar_width: f32,
         layer: SceneLayer,
     ) -> Self {
+        let local_padding = Rect::new(
+            padding_box.x - border_box.x,
+            padding_box.y - border_box.y,
+            padding_box.width,
+            padding_box.height,
+        );
         Self {
             node,
             border_box,
@@ -196,11 +204,24 @@ impl ScrollContainer {
             content_height,
             offset,
             max_offset,
+            target_local_padding: local_padding,
+            target_max_offset: max_offset,
             overflow_x,
             overflow_y,
             scrollbar_width,
             layer,
         }
+    }
+
+    /// 附加 L2 目标布局期的本地内边距盒与最大滚动偏移（供元素焦点显露使用，不影响当前帧渲染与滚动条）。
+    pub(super) const fn with_target_reveal(
+        mut self,
+        target_local_padding: Rect,
+        target_max_offset: ScrollOffset,
+    ) -> Self {
+        self.target_local_padding = target_local_padding;
+        self.target_max_offset = target_max_offset;
+        self
     }
 
     /// 该轴的轨道页面尺寸：垂直用 padding box 高度，水平用宽度。
@@ -262,6 +283,7 @@ pub(super) struct ScrollPlan {
     pub(super) root_content_height: f32,
     pub(super) root_offset: i32,
     pub(super) root_max: i32,
+    pub(super) root_target_max: i32,
     pub(super) containers: HashMap<TaffyNodeId, ContainerPlan>,
 }
 
@@ -274,6 +296,8 @@ pub(super) struct ContainerPlan {
     pub(super) content_height: f32,
     pub(super) offset: ScrollOffset,
     pub(super) max_offset: ScrollOffset,
+    pub(super) target_local_padding: Rect,
+    pub(super) target_max_offset: ScrollOffset,
 }
 
 impl ScrollPlan {
@@ -302,6 +326,7 @@ pub(super) fn plan(
         layout.root,
         Point::new(0.0, 0.0),
         bases,
+        false,
         &mut origins,
     );
     let mut extents = HashMap::new();
@@ -311,6 +336,7 @@ pub(super) fn plan(
         Some(layout.root),
         bases,
         &origins,
+        false,
         &mut extents,
     );
     let root_layout = layout
@@ -341,10 +367,56 @@ pub(super) fn plan(
         shaper,
         &mut containers,
     );
+    // 存在活跃页面布局动画（L2 缓存含页面根）时，以目标布局几何与目标包含块映射补充各容器的目标显露上限，
+    // 确保展开中的折叠/手风琴在首帧即可按最终位置计算焦点显露，不因当前帧高度未到位被截断为零。
+    let root_target_max = if !layout.target_layout_rects.contains_key(&layout.root) {
+        root_max
+    } else {
+        let t_bases = &layout.target_bases;
+        let mut t_origins = HashMap::new();
+        assign_origins(
+            layout,
+            layout.root,
+            Point::new(0.0, 0.0),
+            t_bases,
+            true,
+            &mut t_origins,
+        );
+        let mut t_extents = HashMap::new();
+        measure(
+            layout,
+            layout.root,
+            Some(layout.root),
+            t_bases,
+            &t_origins,
+            true,
+            &mut t_extents,
+        );
+        collect_target_reveal(
+            layout,
+            layout.root,
+            Some(layout.root),
+            t_bases,
+            &t_origins,
+            &t_extents,
+            shaper,
+            &mut containers,
+        );
+        let t_root_h = layout
+            .target_layout_rects
+            .get(&layout.root)
+            .map_or(root_layout.size.height, |tb| tb.rect.height);
+        let t_bottom = t_extents
+            .get(&layout.root)
+            .map_or(f32::NEG_INFINITY, |ext| ext.transformed_bottom);
+        let t_content_h = t_root_h.max(t_bottom).max(viewport.height());
+        (t_content_h - viewport.height()).max(0.0) as i32
+    };
     ScrollPlan {
         root_content_height,
         root_offset,
         root_max,
+        root_target_max,
         containers,
     }
 }
@@ -364,12 +436,31 @@ pub(super) fn plan_subtree(
     let requested = env.scroll_offset_map();
     let icb_root = (!layout.tree.establishes_fixed_cb(root)).then_some(root);
     let mut origins = HashMap::new();
-    assign_origins(layout, root, Point::ZERO, bases, &mut origins);
+    assign_origins(layout, root, Point::ZERO, bases, false, &mut origins);
     let mut extents = HashMap::new();
-    measure(layout, root, icb_root, bases, &origins, &mut extents);
+    measure(layout, root, icb_root, bases, &origins, false, &mut extents);
     collect_containers(
         layout, root, icb_root, bases, &origins, &extents, &requested, shaper, containers,
     );
+    if layout.target_layout_rects.contains_key(&root) {
+        let t_bases = &layout.target_bases;
+        let t_icb_root = (!layout.node_target_establishes_fixed_cb(root)).then_some(root);
+        let mut t_origins = HashMap::new();
+        assign_origins(layout, root, Point::ZERO, t_bases, true, &mut t_origins);
+        let mut t_extents = HashMap::new();
+        measure(
+            layout,
+            root,
+            t_icb_root,
+            t_bases,
+            &t_origins,
+            true,
+            &mut t_extents,
+        );
+        collect_target_reveal(
+            layout, root, t_icb_root, t_bases, &t_origins, &t_extents, shaper, containers,
+        );
+    }
 }
 
 /// 绝对定位节点 → 包含块；与发射共用同一张表。
@@ -394,15 +485,36 @@ pub(super) fn hoisted_bases(
     Ok(bases)
 }
 
+/// 读取节点的布局矩形（`use_target` 为真且存在 L2 目标缓存时优先读取目标布局）。
+fn node_layout_rect(layout: &RetainedLayout, node: TaffyNodeId, use_target: bool) -> Rect {
+    if use_target && let Some(&tb) = layout.target_layout_rects.get(&node) {
+        return tb.rect;
+    }
+    layout
+        .tree
+        .layout(node)
+        .map(|l| Rect::new(l.location.x, l.location.y, l.size.width, l.size.height))
+        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+}
+
+fn is_hidden_for_scroll(layout: &RetainedLayout, node: TaffyNodeId, use_target: bool) -> bool {
+    if use_target {
+        layout.is_node_target_display_none(node)
+    } else {
+        layout.is_node_display_none(node)
+    }
+}
+
 /// 每个节点的未平移边框盒原点；绝对定位节点取包含块原点。
 fn assign_origins(
     layout: &RetainedLayout,
     node: TaffyNodeId,
     origin: Point,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    use_target: bool,
     origins: &mut HashMap<TaffyNodeId, Point>,
 ) {
-    if layout.is_node_display_none(node) {
+    if is_hidden_for_scroll(layout, node, use_target) {
         return;
     }
     origins.insert(node, origin);
@@ -410,19 +522,15 @@ fn assign_origins(
         return;
     };
     for child in children {
-        let location = layout
-            .tree
-            .layout(child)
-            .map(|layout| layout.location)
-            .unwrap_or_default();
+        let rect = node_layout_rect(layout, child, use_target);
         let child_origin = match bases.get(&child) {
             Some(base) => {
                 let base = origins.get(base).copied().unwrap_or(origin);
-                Point::new(base.x + location.x, base.y + location.y)
+                Point::new(base.x + rect.x, base.y + rect.y)
             }
-            None => Point::new(origin.x + location.x, origin.y + location.y),
+            None => Point::new(origin.x + rect.x, origin.y + rect.y),
         };
-        assign_origins(layout, child, child_origin, bases, origins);
+        assign_origins(layout, child, child_origin, bases, use_target, origins);
     }
 }
 
@@ -459,26 +567,52 @@ impl Extent {
     }
 }
 
-/// 解析节点的目标声明局部变换矩阵（不含动画时钟，供滚动范围确定性测量）。
+/// 解析节点的声明局部变换矩阵（`use_target == true` 时读取 L2 目标样式、目标几何与目标内边距）。
 fn declared_local_transform(
     layout: &RetainedLayout,
     node: TaffyNodeId,
     node_layout: &TaffyLayout,
+    use_target: bool,
 ) -> Option<super::motion::PaintMatrix> {
     let meta = layout.meta.get(&node)?;
-    let resolved = meta.resolved?;
-    if !resolved.has_declared_transform() {
-        return None;
-    }
-    let local_rect = Rect::new(0.0, 0.0, node_layout.size.width, node_layout.size.height);
-    let visuals = meta.paint_visuals.as_deref();
-    let ref_box = super::paint_visuals::transform_reference_box(local_rect, node_layout, visuals);
+    let (resolved, cascade_transform, visuals, local_rect, border, padding) = if use_target {
+        let resolved = meta.target_resolved.or(meta.resolved)?;
+        if !resolved.has_declared_transform() {
+            return None;
+        }
+        let tb = layout.target_layout_rects.get(&node).copied();
+        let local_rect = tb.map_or_else(
+            || Rect::new(0.0, 0.0, node_layout.size.width, node_layout.size.height),
+            |b| Rect::new(0.0, 0.0, b.rect.width, b.rect.height),
+        );
+        (
+            resolved,
+            meta.target_cascade_transform.clone(),
+            meta.target_paint_visuals.as_deref(),
+            local_rect,
+            tb.map_or(node_layout.border, |b| b.border),
+            tb.map_or(node_layout.padding, |b| b.padding),
+        )
+    } else {
+        let resolved = meta.resolved?;
+        if !resolved.has_declared_transform() {
+            return None;
+        }
+        (
+            resolved,
+            meta.cascade_transform.clone(),
+            meta.paint_visuals.as_deref(),
+            Rect::new(0.0, 0.0, node_layout.size.width, node_layout.size.height),
+            node_layout.border,
+            node_layout.padding,
+        )
+    };
+    let ref_box = super::paint_visuals::transform_reference_box_with_insets(
+        local_rect, border, padding, visuals,
+    );
     let origin = super::paint_visuals::compute_transform_origin(ref_box, visuals);
-    let mat = super::motion::SampledTransform::from_pair(
-        resolved.transform(),
-        meta.cascade_transform.clone(),
-    )
-    .to_matrix(ref_box, origin);
+    let mat = super::motion::SampledTransform::from_pair(resolved.transform(), cascade_transform)
+        .to_matrix(ref_box, origin);
     (!mat.is_identity()).then_some(mat)
 }
 
@@ -491,8 +625,10 @@ fn is_viewport_fixed(
     node: TaffyNodeId,
     icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    use_target: bool,
 ) -> bool {
-    is_position_fixed(layout, node) && bases.get(&node).is_none_or(|&base| icb_root == Some(base))
+    is_position_fixed(layout, node, use_target)
+        && bases.get(&node).is_none_or(|&base| icb_root == Some(base))
 }
 
 /// 自底向上测量每个节点可传播的内容范围。
@@ -506,10 +642,11 @@ fn measure(
     icb_root: Option<TaffyNodeId>,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
     origins: &HashMap<TaffyNodeId, Point>,
+    use_target: bool,
     extents: &mut HashMap<TaffyNodeId, Extent>,
 ) -> Extent {
     let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
-    if layout.is_node_display_none(node) {
+    if is_hidden_for_scroll(layout, node, use_target) {
         return Extent {
             left: origin.x,
             top: origin.y,
@@ -522,14 +659,10 @@ fn measure(
         .tree
         .layout(node)
         .expect("a measured node has layout");
-    let own_box = Rect::new(
-        origin.x,
-        origin.y,
-        node_layout.size.width,
-        node_layout.size.height,
-    );
+    let rect = node_layout_rect(layout, node, use_target);
+    let own_box = Rect::new(origin.x, origin.y, rect.width, rect.height);
     let own_extent = Extent::from_rect(own_box);
-    let overflow = resolved_overflow(layout, node);
+    let overflow = resolved_overflow(layout, node, use_target);
     let mut combined = own_extent;
     let children: Vec<TaffyNodeId> = layout
         .tree
@@ -537,14 +670,14 @@ fn measure(
         .map(|children| children.to_vec())
         .unwrap_or_default();
     for child in children {
-        if layout.is_node_display_none(child) {
+        if is_hidden_for_scroll(layout, child, use_target) {
             continue;
         }
-        let child_extent = measure(layout, child, icb_root, bases, origins, extents);
+        let child_extent = measure(layout, child, icb_root, bases, origins, use_target, extents);
         // 脱离当前容器包含块的定位子项与视口固定定位元素不撑开本容器范围；
         // 以变换容器自身为包含块的 `position: fixed` 子项归属该容器并参与溢出统计。
         if bases.get(&child).is_some_and(|base| *base != node)
-            || is_viewport_fixed(layout, child, icb_root, bases)
+            || is_viewport_fixed(layout, child, icb_root, bases, use_target)
         {
             continue;
         }
@@ -552,16 +685,19 @@ fn measure(
     }
     // 同时纳入以本节点为包含块的托管绝对定位或变换内 `position: fixed` 后代（排除视口固定节点），
     // 使非裁剪变换包裹层内正向溢出的托管后代能继续撑开外层滚动容器。
-    if let Ok(hoisted) = layout.tree.hoisted_children(node) {
-        for &child in hoisted {
-            if layout.is_node_display_none(child)
-                || is_viewport_fixed(layout, child, icb_root, bases)
-            {
-                continue;
-            }
-            if let Some(&child_extent) = extents.get(&child) {
-                combined = combined.union(child_extent);
-            }
+    let hoisted: &[TaffyNodeId] = if use_target {
+        layout.target_hoisted.get(&node).map_or(&[], Vec::as_slice)
+    } else {
+        layout.tree.hoisted_children(node).unwrap_or(&[])
+    };
+    for &child in hoisted {
+        if is_hidden_for_scroll(layout, child, use_target)
+            || is_viewport_fixed(layout, child, icb_root, bases, use_target)
+        {
+            continue;
+        }
+        if let Some(&child_extent) = extents.get(&child) {
+            combined = combined.union(child_extent);
         }
     }
     let pre_transform = Extent {
@@ -591,7 +727,8 @@ fn measure(
             combined.transformed_bottom
         },
     };
-    let extent = if let Some(mat) = declared_local_transform(layout, node, node_layout) {
+    let extent = if let Some(mat) = declared_local_transform(layout, node, node_layout, use_target)
+    {
         let local = Rect::new(
             pre_transform.left - origin.x,
             pre_transform.top - origin.y,
@@ -617,25 +754,40 @@ fn measure(
 }
 
 /// 节点是否声明了 `position: fixed`（是否以视口为包含块由 `is_viewport_fixed` 结合 `bases` 与 `icb_root` 判定）。
-fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId) -> bool {
+fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId, use_target: bool) -> bool {
     layout
         .meta
         .get(&node)
-        .and_then(|meta| meta.style.as_ref())
+        .and_then(|meta| {
+            if use_target {
+                meta.target_style.as_ref().or(meta.style.as_ref())
+            } else {
+                meta.style.as_ref()
+            }
+        })
         .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
 }
 
 /// 节点的有效 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
-fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, Overflow) {
+fn resolved_overflow(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    use_target: bool,
+) -> (Overflow, Overflow) {
     match layout.meta.get(&node) {
-        Some(meta) => meta
-            .resolved
-            .map_or((Overflow::Visible, Overflow::Visible), |resolved| {
+        Some(meta) => {
+            let resolved = if use_target {
+                meta.target_resolved.or(meta.resolved)
+            } else {
+                meta.resolved
+            };
+            resolved.map_or((Overflow::Visible, Overflow::Visible), |resolved| {
                 (
                     resolved.effective_overflow_x(),
                     resolved.effective_overflow_y(),
                 )
-            }),
+            })
+        }
         None => (Overflow::Visible, Overflow::Visible),
     }
 }
@@ -688,7 +840,7 @@ fn collect_containers(
                 .unwrap_or_default();
             for child in children {
                 if bases.get(&child).is_some_and(|base| *base != node)
-                    || is_viewport_fixed(layout, child, icb_root, bases)
+                    || is_viewport_fixed(layout, child, icb_root, bases, false)
                 {
                     continue;
                 }
@@ -700,7 +852,7 @@ fn collect_containers(
             // 同时纳入以本容器为包含块的托管绝对定位或变换内 `position: fixed` 后代。
             if let Ok(hoisted) = layout.tree.hoisted_children(node) {
                 for &child in hoisted {
-                    if !is_viewport_fixed(layout, child, icb_root, bases)
+                    if !is_viewport_fixed(layout, child, icb_root, bases, false)
                         && let Some(extent) = extents.get(&child)
                     {
                         child_right = child_right.max(extent.right);
@@ -732,6 +884,12 @@ fn collect_containers(
                 0
             };
             let requested = requested.get(&id).copied().unwrap_or(ScrollOffset::ZERO);
+            let local_padding = Rect::new(
+                border.left,
+                border.top,
+                padding_box.width,
+                padding_box.height,
+            );
             containers.insert(
                 node,
                 ContainerPlan {
@@ -747,6 +905,8 @@ fn collect_containers(
                         requested.y().clamp(0, max_y),
                     ),
                     max_offset: ScrollOffset::new(max_x, max_y),
+                    target_local_padding: local_padding,
+                    target_max_offset: ScrollOffset::new(max_x, max_y),
                 },
             );
         }
@@ -759,6 +919,124 @@ fn collect_containers(
     for child in children {
         collect_containers(
             layout, child, icb_root, bases, origins, extents, requested, shaper, containers,
+        );
+    }
+}
+
+/// 用 L2 目标布局几何补充各滚动容器的目标本地 padding box 与最大显露偏移。
+#[allow(clippy::too_many_arguments)]
+fn collect_target_reveal(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    icb_root: Option<TaffyNodeId>,
+    bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    origins: &HashMap<TaffyNodeId, Point>,
+    extents: &HashMap<TaffyNodeId, Extent>,
+    shaper: &mut TextShaper,
+    containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
+) {
+    if layout.is_node_target_display_none(node) {
+        return;
+    }
+    if let Some(plan) = containers.get_mut(&node)
+        && let Some(meta) = layout.meta.get(&node)
+    {
+        let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
+        let node_layout = layout.tree.layout(node).expect("a planned node has layout");
+        let target_box = layout.target_layout_rects.get(&node).copied();
+        let rect = target_box.map_or_else(
+            || {
+                Rect::new(
+                    node_layout.location.x,
+                    node_layout.location.y,
+                    node_layout.size.width,
+                    node_layout.size.height,
+                )
+            },
+            |tb| tb.rect,
+        );
+        let border = target_box.map_or(node_layout.border, |tb| tb.border);
+        let padding = target_box.map_or(node_layout.padding, |tb| tb.padding);
+        let border_box = Rect::new(origin.x, origin.y, rect.width, rect.height);
+        let padding_box = Rect::new(
+            border_box.x + border.left,
+            border_box.y + border.top,
+            (border_box.width - border.left - border.right).max(0.0),
+            (border_box.height - border.top - border.bottom).max(0.0),
+        );
+        let mut child_right = padding_box.right();
+        let mut child_bottom = padding_box.bottom();
+        let children: Vec<TaffyNodeId> = layout
+            .tree
+            .children(node)
+            .map(|children| children.to_vec())
+            .unwrap_or_default();
+        for child in children {
+            if bases.get(&child).is_some_and(|base| *base != node)
+                || is_viewport_fixed(layout, child, icb_root, bases, true)
+            {
+                continue;
+            }
+            if let Some(extent) = extents.get(&child) {
+                child_right = child_right.max(extent.right);
+                child_bottom = child_bottom.max(extent.bottom);
+            }
+        }
+        if let Some(hoisted) = layout.target_hoisted.get(&node) {
+            for &child in hoisted {
+                if !is_viewport_fixed(layout, child, icb_root, bases, true)
+                    && let Some(extent) = extents.get(&child)
+                {
+                    child_right = child_right.max(extent.right);
+                    child_bottom = child_bottom.max(extent.bottom);
+                }
+            }
+        }
+        if meta.intrinsic == Some(Intrinsic::TextInput)
+            && let Some(context) = meta
+                .target_text
+                .as_ref()
+                .or_else(|| layout.tree.get_node_context(node))
+        {
+            let content_origin = Point::new(
+                border_box.x + border.left + padding.left,
+                border_box.y + border.top + padding.top,
+            );
+            let content_width =
+                (border_box.width - border.left - border.right - padding.left - padding.right)
+                    .max(0.0);
+            let shaped = shaper.shape(&context.text, content_width, context.style);
+            child_right = child_right.max(content_origin.x + shaped.layout().width());
+            child_bottom = child_bottom.max(content_origin.y + shaped.layout().height());
+        }
+        let content_width = (child_right - padding_box.x).max(padding_box.width);
+        let content_height = (child_bottom - padding_box.y).max(padding_box.height);
+        let max_x = if plan.overflow_x.is_scrollable() {
+            (content_width - padding_box.width).max(0.0).floor() as i32
+        } else {
+            0
+        };
+        let max_y = if plan.overflow_y.is_scrollable() {
+            (content_height - padding_box.height).max(0.0).floor() as i32
+        } else {
+            0
+        };
+        plan.target_local_padding = Rect::new(
+            border.left,
+            border.top,
+            padding_box.width,
+            padding_box.height,
+        );
+        plan.target_max_offset = ScrollOffset::new(max_x, max_y);
+    }
+    let children: Vec<TaffyNodeId> = layout
+        .tree
+        .children(node)
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+    for child in children {
+        collect_target_reveal(
+            layout, child, icb_root, bases, origins, extents, shaper, containers,
         );
     }
 }
@@ -876,19 +1154,22 @@ pub(super) fn emit_scroll_container(
         (rect.width - layout.border.left - layout.border.right).max(0.0),
         (rect.height - layout.border.top - layout.border.bottom).max(0.0),
     );
-    scene.scroll_containers.push(ScrollContainer::new(
-        Some(id),
-        rect,
-        padding_box,
-        plan.content_width,
-        plan.content_height,
-        plan.offset,
-        plan.max_offset,
-        plan.overflow_x,
-        plan.overflow_y,
-        plan.scrollbar_width,
-        layer,
-    ));
+    scene.scroll_containers.push(
+        ScrollContainer::new(
+            Some(id),
+            rect,
+            padding_box,
+            plan.content_width,
+            plan.content_height,
+            plan.offset,
+            plan.max_offset,
+            plan.overflow_x,
+            plan.overflow_y,
+            plan.scrollbar_width,
+            layer,
+        )
+        .with_target_reveal(plan.target_local_padding, plan.target_max_offset),
+    );
     if !css_visible {
         return;
     }
@@ -1002,16 +1283,21 @@ pub(super) fn reveal_in_element_container(
     container_world: PaintMatrix,
     target_local_rect: Rect,
     target_world: PaintMatrix,
+    use_target: bool,
 ) -> (ScrollOffset, PaintMatrix) {
     let Some(inv) = container_world.inverse() else {
         return (container.offset(), target_world);
     };
     let rel = inv.then(target_world);
     let local_rect = rel.map_rect(target_local_rect);
-    let border = container.border_box();
-    let pad = container.padding_box();
-    let local_pad = Rect::new(pad.x - border.x, pad.y - border.y, pad.width, pad.height);
-    let next_offset = reveal_offset_against_box(container, local_pad, local_rect);
+    let local_pad = if use_target {
+        container.target_local_padding
+    } else {
+        let border = container.border_box();
+        let pad = container.padding_box();
+        Rect::new(pad.x - border.x, pad.y - border.y, pad.width, pad.height)
+    };
+    let next_offset = reveal_offset_against_box(container, local_pad, local_rect, use_target);
     if next_offset == container.offset() {
         return (next_offset, target_world);
     }
@@ -1029,14 +1315,20 @@ pub(super) fn reveal_offset_against_box(
     container: &ScrollContainer,
     box_rect: Rect,
     rect: Rect,
+    use_target: bool,
 ) -> ScrollOffset {
     let mut offset = container.offset();
+    let max_offset = if use_target {
+        container.target_max_offset
+    } else {
+        container.max_offset()
+    };
     if container.accepts_vertical() {
         offset = ScrollOffset::new(
             offset.x(),
             reveal_axis(
                 offset.y(),
-                container.max_offset().y(),
+                max_offset.y(),
                 box_rect.y,
                 box_rect.bottom(),
                 rect.y,
@@ -1048,7 +1340,7 @@ pub(super) fn reveal_offset_against_box(
         offset = ScrollOffset::new(
             reveal_axis(
                 offset.x(),
-                container.max_offset().x(),
+                max_offset.x(),
                 box_rect.x,
                 box_rect.right(),
                 rect.x,

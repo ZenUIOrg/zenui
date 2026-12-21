@@ -754,23 +754,16 @@ fn current_enforces_at_root_empty_branch_and_per_candidate_resource_budget_parit
     ] {
         assert_all_four_unsupported(&mut ds, bad);
     }
-    let kf_err = ds
-        .compile_checked("atroot-keyframes", CapabilityMatrix::CURRENT)
-        .expect_err("@keyframes in AtRoot must remain Deferred S06");
-    assert!(matches!(
-        kf_err.status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
-    let kf_low = ds
+    assert!(
+        ds.compile_checked("atroot-keyframes", CapabilityMatrix::CURRENT)
+            .expect("@keyframes in AtRoot passes CURRENT in S06")
+            .is_some()
+    );
+    let kf_lowered = ds
         .lower_candidates_checked(&["atroot-keyframes"], CapabilityMatrix::CURRENT)
-        .expect_err("@keyframes in AtRoot must fail lower_candidates_checked");
-    assert!(matches!(
-        kf_low,
-        crate::lower::LowerError::Capability(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S06", .. },
-            ..
-        })
-    ));
+        .expect("@keyframes in AtRoot lowers cleanly in S06");
+    assert_eq!(kf_lowered.sheet.keyframes().len(), 1);
+    assert_eq!(kf_lowered.sheet.keyframes()[0].name, "spin2");
     assert!(
         ds.compile_checked("atroot-nested-prop", CapabilityMatrix::CURRENT)
             .expect("nested AtRoot @property passes")

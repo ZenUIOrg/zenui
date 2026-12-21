@@ -695,14 +695,7 @@ pub(crate) fn check_variant_capability_ctx(
                     "Tailwind `open:` lowers to `:popover-open` which is outside ZenUI's selector model",
                     "use `data-[state=open]:` or `[&:open]:`",
                 )),
-                "starting" => Err(CapabilityError::new(
-                    "starting:",
-                    CapabilityStatus::Deferred {
-                        step: "S06",
-                        reason: "`@starting-style` entry transitions land in step S06",
-                        suggestion: None,
-                    },
-                )),
+                "starting" => Ok(()),
                 "inverted-colors" | "noscript" | "print" => Err(unsupported(
                     format!("{root}:"),
                     "unsupported `@media` feature in ZenUI",
@@ -990,14 +983,7 @@ pub(crate) fn check_extracted_at_rule_prelude(
                     },
                 ));
             }
-            Err(CapabilityError::new(
-                label,
-                CapabilityStatus::Deferred {
-                    step: "S06",
-                    reason: "`@starting-style` entry transitions land in step S06",
-                    suggestion: None,
-                },
-            ))
+            Ok(())
         }
         "media" => {
             let _ = parse_media_query_list(params, SelectorProfile::Restricted).map_err(|_| {
@@ -1350,28 +1336,29 @@ pub(crate) fn check_ast_nodes_capability(
             } => {
                 let lower = name.to_ascii_lowercase();
                 if lower == "@keyframes" {
-                    return Err(CapabilityError::new(
-                        "@keyframes",
-                        CapabilityStatus::Deferred {
-                            step: "S06",
-                            reason: "`@keyframes` animations land in step S06",
-                            suggestion: Some(
-                                "use `animate-none`, `animate-spin`, or `animate-pulse` in S01",
-                            ),
-                        },
-                    ));
+                    if !allow_bare_property {
+                        return Err(unsupported(
+                            format!("{name} {params}"),
+                            "non-`@at-root` `@keyframes` cannot be nested inside selector rules, variants, or conditional at-rules",
+                            "wrap global `@keyframes` definitions in `AstNode::AtRoot` or place `@keyframes` at top level without variants",
+                        ));
+                    }
+                    crate::lower_at_rules::check_at_keyframes_ast_node(
+                        name, params, nodes, matrix,
+                    )?;
+                    continue;
                 }
-                if lower == "@starting-style" {
-                    return Err(CapabilityError::new(
-                        "@starting-style",
-                        CapabilityStatus::Deferred {
-                            step: "S06",
-                            reason: "`@starting-style` entry transitions land in step S06",
-                            suggestion: None,
-                        },
-                    ));
-                }
-                let child_forbid = if lower == "@supports" {
+                let child_forbid = if lower == "@starting-style" {
+                    let prelude = format!("{name} {params}");
+                    check_single_at_rule_prelude(
+                        &prelude,
+                        &prelude,
+                        "`@starting-style` does not accept a prelude",
+                        "write `@starting-style` without trailing tokens",
+                        matrix,
+                    )?;
+                    true
+                } else if lower == "@supports" {
                     let params_trimmed = trim_css_ascii_ws(params);
                     parse_supports_condition(params_trimmed, SelectorProfile::Restricted).map_err(
                         |_| {

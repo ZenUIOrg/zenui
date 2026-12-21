@@ -10,9 +10,8 @@ use taffy::prelude::{
 use taffy::style::LengthPercentageAuto;
 use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
-    BlendModeVal, FixedPercent, FixedPx, FontFamilyId, IsolationVal, LegacyCoexistence,
-    LengthPercentage, PointerEventsVal, TransitionEasing, TransitionPropertyMask, UserSelectVal,
-    VisibilityVal,
+    BlendModeVal, FontFamilyId, IsolationVal, LegacyCoexistence, LengthPercentage,
+    PointerEventsVal, TransitionEasing, UserSelectVal, VisibilityVal,
 };
 use zenui_style::theme::Theme;
 use zenui_style::token::{RadiusValue, TokenId, TokenValue};
@@ -28,11 +27,10 @@ use crate::SceneError;
 use crate::text;
 
 pub(super) use super::style_interp::visual;
-pub(crate) use super::style_interp::{LegacyWinners, RadiusEndpoint, sample_cubic_bezier_f64};
+pub(crate) use super::style_interp::{LegacyWinners, sample_cubic_bezier_f64};
 pub use super::style_interp::{PaintTransition, Shadow};
 use super::style_interp::{
-    grid_line, grid_template, lerp, lerp_declared_color, line_multiplier, taffy_direction,
-    taffy_track,
+    grid_line, grid_template, line_multiplier, taffy_direction, taffy_track,
 };
 
 /// 场景理解的 intrinsic；其他 tag 是显式错误。
@@ -100,8 +98,6 @@ pub struct ResolvedStyle {
     pub(super) radius_full: bool,
     /// CSS 百分比或 `calc()`/`min()`/`max()`/`clamp()` 圆角；非 `None` 时在绘制阶段按边框盒宽高求值。
     pub(super) radius_lp: Option<LengthPercentage>,
-    /// 非线性圆角（`full` / `Math`）的过渡中间帧端点与进度；稳态为 `None`。
-    pub(super) radius_blend: Option<(RadiusEndpoint, RadiusEndpoint, f32)>,
     pub(super) opacity: f32,
     pub(super) z_index: Option<i32>,
     pub(super) overflow_x: Overflow,
@@ -171,7 +167,6 @@ impl ResolvedStyle {
             radius: 0.0,
             radius_full: false,
             radius_lp: None,
-            radius_blend: None,
             opacity: 1.0,
             z_index: None,
             overflow_x: Overflow::Visible,
@@ -282,11 +277,6 @@ impl ResolvedStyle {
         self.radius_lp
     }
 
-    /// 非线性圆角过渡状态（`full` / `Math` 端点插值）。
-    pub(crate) const fn radius_blend(self) -> Option<(RadiusEndpoint, RadiusEndpoint, f32)> {
-        self.radius_blend
-    }
-
     /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）。
     pub(crate) const fn loop_period_ms(self) -> Option<u32> {
         self.loop_period_ms
@@ -295,38 +285,6 @@ impl ResolvedStyle {
     /// 级联 `animation-timing-function` 覆盖的循环动画缓动控制点。
     pub(crate) const fn loop_easing(self) -> Option<TransitionEasing> {
         self.loop_easing
-    }
-
-    fn to_radius_endpoint(self) -> RadiusEndpoint {
-        if let Some((from, _, t)) = self.radius_blend
-            && t <= 0.0
-        {
-            return from;
-        }
-        if let Some((_, to, t)) = self.radius_blend
-            && t >= 1.0
-        {
-            return to;
-        }
-        if let Some(lp) = self.radius_lp {
-            RadiusEndpoint::Lp(lp)
-        } else if self.radius_full {
-            RadiusEndpoint::Full
-        } else {
-            RadiusEndpoint::Px(self.radius)
-        }
-    }
-
-    /// 中途改目标时按当前边框盒拍平非线性 `radius_blend`，保证连续过渡且不递归嵌套。
-    pub(super) fn snapshot_radius_for_retarget(&mut self, width: f32, height: f32) {
-        if let Some((from, to, t)) = self.radius_blend {
-            let (fx, fy) = from.eval(width.max(0.0), height.max(0.0));
-            let (tx, ty) = to.eval(width.max(0.0), height.max(0.0));
-            let rx = lerp(fx, tx, t).max(0.0);
-            let ry = lerp(fy, ty, t).max(0.0);
-            let ep = RadiusEndpoint::Resolved(rx, ry);
-            self.radius_blend = Some((ep, ep, 1.0));
-        }
     }
 
     /// 在给定逻辑边框盒宽高下求值有效的水平/垂直圆角半径 `(rx, ry)`（含 CSS 叠角缩减）。
@@ -340,11 +298,7 @@ impl ResolvedStyle {
         if width <= 0.0 || height <= 0.0 {
             return (0.0, 0.0);
         }
-        let (rx, ry) = if let Some((from, to, t)) = self.radius_blend {
-            let (fx, fy) = from.eval(width, height);
-            let (tx, ty) = to.eval(width, height);
-            (lerp(fx, tx, t).max(0.0), lerp(fy, ty, t).max(0.0))
-        } else if let Some(lp) = self.radius_lp {
+        let (rx, ry) = if let Some(lp) = self.radius_lp {
             (
                 lp.resolve_px(width).max(0.0),
                 lp.resolve_px(height).max(0.0),
@@ -431,101 +385,6 @@ impl ResolvedStyle {
     pub(super) const fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
         self
-    }
-
-    /// 绘制属性在两个已解析样式之间的中间值，按 [`TransitionPropertyMask`] 逐项门控。
-    ///
-    /// 仅位于 `mask` 内的绘制属性参与插值，其余绘制属性及全部布局/排版/边框宽度始终立即取目标值；
-    /// 未声明的颜色没有可插值的起点，直接使用目标值。
-    pub(super) fn interpolate_paint(
-        self,
-        target: Self,
-        progress: f32,
-        mask: TransitionPropertyMask,
-    ) -> Self {
-        let mut result = target;
-        if mask.contains(TransitionPropertyMask::BACKGROUND_COLOR) {
-            result.background = lerp_declared_color(self.background, target.background, progress);
-        }
-        if mask.contains(TransitionPropertyMask::COLOR) {
-            result.text_color = lerp_declared_color(self.text_color, target.text_color, progress);
-        }
-        if mask.contains(TransitionPropertyMask::BORDER_COLOR) {
-            result.border_color =
-                lerp_declared_color(self.border_color, target.border_color, progress);
-        }
-        if mask.contains(TransitionPropertyMask::OUTLINE_COLOR) {
-            result.outline_color =
-                lerp_declared_color(self.outline_color, target.outline_color, progress);
-        }
-        if mask.contains(TransitionPropertyMask::OPACITY) {
-            result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
-        }
-        if mask.contains(TransitionPropertyMask::TRANSFORM) {
-            result.has_declared_transform =
-                self.has_declared_transform || target.has_declared_transform;
-        }
-        if mask.contains(TransitionPropertyMask::BORDER_RADIUS) {
-            let split_linear = |st: Self| -> Option<(f64, f64)> {
-                if st.radius_full || st.radius_blend.is_some() {
-                    return None;
-                }
-                match st.radius_lp {
-                    None => Some((0.0, f64::from(st.radius.max(0.0)))),
-                    Some(LengthPercentage::Px(px)) => Some((0.0, px.to_f64_px().max(0.0))),
-                    Some(LengthPercentage::Percent(p)) => Some((p.to_f64_percent().max(0.0), 0.0)),
-                    Some(LengthPercentage::Calc { percent, px }) => {
-                        Some((percent.to_f64_percent(), px.to_f64_px()))
-                    }
-                    Some(LengthPercentage::Math(_)) => None,
-                }
-            };
-            if self.radius_lp.is_none()
-                && target.radius_lp.is_none()
-                && self.radius_blend.is_none()
-                && target.radius_blend.is_none()
-                && self.radius_full == target.radius_full
-            {
-                result.radius = lerp(self.radius, target.radius, progress).max(0.0);
-                result.radius_lp = None;
-                result.radius_blend = None;
-            } else if let (Some((p0, x0)), Some((p1, x1))) =
-                (split_linear(self), split_linear(target))
-            {
-                let t = f64::from(progress);
-                let p = p0 + (p1 - p0) * t;
-                let x = x0 + (x1 - x0) * t;
-                result.radius_full = false;
-                result.radius = 0.0;
-                result.radius_blend = None;
-                result.radius_lp = Some(if p.abs() <= 1e-9 {
-                    LengthPercentage::Px(FixedPx::from_f64_px(x.max(0.0)))
-                } else if x.abs() <= 1e-9 {
-                    LengthPercentage::Percent(FixedPercent::from_f64_percent(p.max(0.0)))
-                } else {
-                    LengthPercentage::Calc {
-                        percent: FixedPercent::from_f64_percent(p),
-                        px: FixedPx::from_f64_px(x),
-                    }
-                });
-            } else {
-                result.radius_full = false;
-                result.radius = 0.0;
-                result.radius_lp = None;
-                result.radius_blend = Some((
-                    self.to_radius_endpoint(),
-                    target.to_radius_endpoint(),
-                    progress,
-                ));
-            }
-        }
-        if mask.contains(TransitionPropertyMask::BOX_SHADOW) {
-            result.shadow = Shadow::lerp(self.shadow, target.shadow, progress);
-        }
-        if mask.contains(TransitionPropertyMask::TRANSFORM) {
-            result.transform = self.transform.lerp(target.transform, progress);
-        }
-        result
     }
 
     /// 声明的同级绘制顺序；`None` 表示未声明，参与同级 0 层。

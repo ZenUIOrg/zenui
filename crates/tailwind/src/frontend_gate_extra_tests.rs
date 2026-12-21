@@ -822,18 +822,18 @@ fn breakpoint_override_registration_precedence_and_order_parity() {
         ("--breakpoint-rtl", "50rem"),
         ("--breakpoint-dark", "50rem"),
     ]);
-    assert!(matches!(
-        post_ds
-            .compile_checked("starting:p-4", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
     assert!(
         post_ds
-            .compile_checked("starting:p-4", CapabilityMatrix::FULL_CASCADE)
-            .unwrap()
+            .compile_checked("starting:p-4", CapabilityMatrix::CURRENT)
+            .expect("starting:p-4 passes CURRENT in S06")
             .is_some()
+    );
+    let starting_css = post_ds
+        .lower_candidate_debug_css("starting:p-4")
+        .expect("starting:p-4 lowers");
+    assert!(
+        starting_css.contains("@starting-style") && !starting_css.contains("50rem"),
+        "`--breakpoint-starting` must not override built-in `@starting-style` variant: {starting_css}"
     );
     assert!(post_ds.compile_candidate("not-starting:p-4").is_none());
     assert!(
@@ -842,24 +842,20 @@ fn breakpoint_override_registration_precedence_and_order_parity() {
             .unwrap()
             .is_some()
     );
-    // 跨变体快照隔离：`min-starting:starting:p-4` 不得因 `min-starting` 捕获阈值而把 `starting:` 当作断点放行。
-    assert!(matches!(
+    // 跨变体快照隔离：`min-starting:starting:p-4` 同时保留 `min-starting` 断点阈值与 `starting` 的 `@starting-style`。
+    let pair_css = post_ds
+        .lower_candidate_debug_css("min-starting:starting:p-4")
+        .expect("min-starting:starting:p-4 lowers");
+    assert!(
+        pair_css.contains("50rem") && pair_css.contains("@starting-style"),
+        "expected both 50rem media and @starting-style: {pair_css}"
+    );
+    assert!(
         post_ds
             .compile_checked("min-starting:starting:p-4", CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
-    let compiled_pair = post_ds
-        .compile_candidate("min-starting:starting:p-4")
-        .expect("min-starting:starting:p-4 compiles in FULL_CASCADE");
-    assert!(matches!(
-        compiled_pair
-            .check_capability(CapabilityMatrix::CURRENT)
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+            .unwrap()
+            .is_some()
+    );
     for unsup in [
         "inverted-colors:p-4",
         "not-inverted-colors:p-4",

@@ -19,14 +19,16 @@ use std::time::Duration;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::NodeId;
-use zenui_style::cascade::{TransitionEasing, TransitionPropertyMask};
-use zenui_style::{Direction, LoopAnimation, PaintTransform};
+use zenui_style::Direction;
+use zenui_style::cascade::TransitionEasing;
 
 use crate::layout::geometry::{Point, Rect};
 
 use super::clip_path::{ResolvedClipPath, compute_world_paint_bounds};
 use super::interaction::SceneEnv;
-use super::motion_transform::{flatten_matching_cascade_blend, interpolate_transform_local};
+use super::motion_engine::{MotionEngine, MotionEngineCheckpoint};
+use super::motion_pass::PreLayoutMotionSummary;
+use super::motion_presence::{MotionPresence, MotionPresenceCheckpoint};
 use super::property_tree::{EffectGroupKey, union_non_empty};
 use super::retained::RetainedLayout;
 use super::style::{PaintTransition, ResolvedStyle, sample_cubic_bezier_f64};
@@ -126,152 +128,6 @@ impl SlideSide {
     }
 }
 
-/// 一个元素的 paint 过渡状态。
-struct StyleTrack {
-    from: ResolvedStyle,
-    to: ResolvedStyle,
-    from_transform: Option<CascadeTransform>,
-    to_transform: Option<CascadeTransform>,
-    start_ms: u64,
-    duration_ms: u32,
-    easing: zenui_style::token::CubicBezier,
-    exact_easing: Option<TransitionEasing>,
-    properties: TransitionPropertyMask,
-}
-
-impl StyleTrack {
-    fn settled(style: ResolvedStyle, transform: Option<CascadeTransform>, now_ms: u64) -> Self {
-        Self {
-            from: style,
-            to: style,
-            from_transform: transform.clone(),
-            to_transform: transform,
-            start_ms: now_ms,
-            duration_ms: 0,
-            // 零时长不读取曲线；用内建 standard 值填满字段。
-            easing: zenui_style::token::CubicBezier::new(400, 0, 200, 1_000),
-            exact_easing: None,
-            properties: TransitionPropertyMask::ALL,
-        }
-    }
-
-    fn end_ms(&self) -> u64 {
-        self.start_ms.saturating_add(u64::from(self.duration_ms))
-    }
-
-    fn is_running(&self, now_ms: u64) -> bool {
-        self.duration_ms > 0 && now_ms < self.end_ms()
-    }
-
-    fn eased_progress(&self, now_ms: u64) -> f32 {
-        let elapsed = now_ms - self.start_ms;
-        let progress = (elapsed as f64 / f64::from(self.duration_ms)) as f32;
-        if let Some(te) = self.exact_easing {
-            sample_cubic_bezier_f64(
-                te.x1.to_f64(),
-                te.y1.to_f64(),
-                te.x2.to_f64(),
-                te.y2.to_f64(),
-                progress,
-            )
-        } else {
-            self.easing.sample(progress)
-        }
-    }
-
-    fn sample(&self, now_ms: u64) -> (ResolvedStyle, SampledTransform) {
-        if !self.is_running(now_ms) {
-            return (
-                self.to,
-                SampledTransform::from_pair(self.to.transform(), self.to_transform.clone()),
-            );
-        }
-        let eased = self.eased_progress(now_ms);
-        let style = self.from.interpolate_paint(self.to, eased, self.properties);
-        let transform = if self.properties.contains(TransitionPropertyMask::TRANSFORM)
-            && (self.from_transform.is_some() || self.to_transform.is_some())
-        {
-            SampledTransform::Blend {
-                from: self.from_transform.clone(),
-                from_legacy: self.from.transform(),
-                to: self.to_transform.clone(),
-                to_legacy: self.to.transform(),
-                progress: eased,
-            }
-        } else {
-            SampledTransform::from_pair(style.transform(), self.to_transform.clone())
-        };
-        (style, transform)
-    }
-
-    /// 供中途改目标时捕获当前已插值起点（平坦化级联变换与非线性圆角，避免递归嵌套或跳变）。
-    fn snapshot_current(
-        &self,
-        now_ms: u64,
-        rect: Rect,
-        transform_ref_box: Rect,
-    ) -> (ResolvedStyle, Option<CascadeTransform>) {
-        if !self.is_running(now_ms) {
-            return (self.to, self.to_transform.clone());
-        }
-        let eased = self.eased_progress(now_ms);
-        let mut style = self.from.interpolate_paint(self.to, eased, self.properties);
-        style.snapshot_radius_for_retarget(rect.width, rect.height);
-        let transform = if !self.properties.contains(TransitionPropertyMask::TRANSFORM) {
-            self.to_transform.clone()
-        } else if self.from_transform.is_none() && self.to_transform.is_none() {
-            None
-        } else {
-            flatten_matching_cascade_blend(
-                self.from_transform.as_ref(),
-                self.from.transform(),
-                self.to_transform.as_ref(),
-                self.to.transform(),
-                eased,
-            )
-            .or_else(|| {
-                let local = interpolate_transform_local(
-                    self.from_transform.as_ref(),
-                    self.from.transform(),
-                    self.to_transform.as_ref(),
-                    self.to.transform(),
-                    transform_ref_box,
-                    eased,
-                );
-                Some(CascadeTransform::from_matrix(local))
-            })
-        };
-        (style, transform)
-    }
-}
-
-/// 检查在 `mask` 门控范围内是否存在至少一项实际变化的绘制属性，避免非过渡属性变化时
-/// 误启动空闲动画帧循环。
-fn paint_differs_in_mask(
-    from: ResolvedStyle,
-    to: ResolvedStyle,
-    from_transform: Option<&CascadeTransform>,
-    to_transform: Option<&CascadeTransform>,
-    mask: TransitionPropertyMask,
-) -> bool {
-    (mask.contains(TransitionPropertyMask::BACKGROUND_COLOR)
-        && from.background() != to.background())
-        || (mask.contains(TransitionPropertyMask::COLOR) && from.text_color() != to.text_color())
-        || (mask.contains(TransitionPropertyMask::BORDER_COLOR)
-            && from.border_color() != to.border_color())
-        || (mask.contains(TransitionPropertyMask::OUTLINE_COLOR)
-            && from.outline_color() != to.outline_color())
-        || (mask.contains(TransitionPropertyMask::OPACITY) && from.opacity() != to.opacity())
-        || (mask.contains(TransitionPropertyMask::BORDER_RADIUS)
-            && (from.radius() != to.radius()
-                || from.is_radius_full() != to.is_radius_full()
-                || from.radius_lp() != to.radius_lp()
-                || from.radius_blend() != to.radius_blend()))
-        || (mask.contains(TransitionPropertyMask::BOX_SHADOW) && from.shadow() != to.shadow())
-        || (mask.contains(TransitionPropertyMask::TRANSFORM)
-            && (from.transform() != to.transform() || from_transform != to_transform))
-}
-
 /// overlay 的动画状态：进入中或退出中的时间与曲线。
 #[derive(Clone, Copy, Debug)]
 struct OverlayAnimation {
@@ -319,13 +175,7 @@ impl OverlayAnimation {
     }
 }
 
-/// 本帧采样得到的循环动画变换与不透明度系数。
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SampledLoopFrame {
-    pub(super) rotation: Option<PaintTransform>,
-    pub(super) opacity: f32,
-}
-
+#[derive(Clone)]
 struct RetainedTransform {
     parent: u32,
     owner: Option<NodeId>,
@@ -335,6 +185,7 @@ struct RetainedTransform {
     is_slide_target: bool,
 }
 
+#[derive(Clone)]
 struct RetainedClip {
     parent: u32,
     transform_idx: u32,
@@ -344,6 +195,7 @@ struct RetainedClip {
     owner_effect: Option<u32>,
 }
 
+#[derive(Clone)]
 struct RetainedEffect {
     parent: u32,
     group_key: EffectGroupKey,
@@ -358,6 +210,7 @@ struct RetainedEffect {
     is_backdrop_root: bool,
 }
 
+#[derive(Clone)]
 struct RetainedItem {
     key: DisplayItemKey,
     owner_id: Option<NodeId>,
@@ -370,7 +223,7 @@ struct RetainedItem {
 }
 
 /// 保留的 overlay 子树属性树与展示列表切片（共享 `Arc<PaintElement>`，退出时零深拷贝嫁接）。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RetainedOverlaySubtree {
     /// 局部下标 `1..` 对应的变换节点（`0` 隐式指向退出根节点）。
     transforms: Vec<RetainedTransform>,
@@ -384,6 +237,7 @@ struct RetainedOverlaySubtree {
 }
 
 /// 上一帧仍在打开的 overlay 子树；退出时从这里恢复属性树与绘制记录。
+#[derive(Clone)]
 struct OverlayRetention {
     origin: Point,
     transition: Option<PaintTransition>,
@@ -395,6 +249,7 @@ struct OverlayRetention {
 }
 
 /// 一个正在退出的 overlay。
+#[derive(Clone)]
 struct OverlayExit {
     root: NodeId,
     origin: Point,
@@ -406,12 +261,27 @@ struct OverlayExit {
     ancestors: Vec<NodeId>,
 }
 
-/// 每棵树的动画状态：时钟、paint 过渡与 overlay 生命周期。
+/// 供悬停两遍收敛在试探遍前保存、试探未收敛时回滚的事务性动效检查点。
+#[derive(Clone)]
+pub struct MotionCheckpoint {
+    engine: MotionEngineCheckpoint,
+    presence: MotionPresenceCheckpoint,
+    retention: HashMap<NodeId, OverlayRetention>,
+    entering: HashMap<NodeId, OverlayAnimation>,
+    exits: Vec<OverlayExit>,
+    current_roots: Vec<NodeId>,
+    seen_build: bool,
+    entered: Vec<NodeId>,
+    exited: Vec<NodeId>,
+}
+
+/// 每棵树的统一动画状态：时钟、计算值动效引擎、Presence 与旧 overlay 生命周期。
 ///
 /// 状态随 `SceneCache` 与窗口树同生共死；节点消失后轨迹在下一次构建被清理。
 pub(super) struct Motion {
     ticker: Ticker,
-    tracks: HashMap<NodeId, StyleTrack>,
+    pub(super) engine: MotionEngine,
+    pub(super) presence: MotionPresence,
     retention: HashMap<NodeId, OverlayRetention>,
     entering: HashMap<NodeId, OverlayAnimation>,
     exits: Vec<OverlayExit>,
@@ -420,16 +290,13 @@ pub(super) struct Motion {
     /// 发射时记录，`retain` 用祖先链把偏移展开到每条绘制记录，退出阶段
     /// 因此不需要重新读取快照或布局。
     slide_offsets: HashMap<NodeId, Point>,
-    /// 本帧打开的 intrinsic overlay 根；保持发射顺序，退出与保留顺序因此
+    /// 本帧打开的旧式 intrinsic overlay 根；保持发射顺序，退出与保留顺序因此
     /// 与 z/逻辑顺序一致且跨运行确定。
     current_roots: Vec<NodeId>,
-    touched: HashSet<NodeId>,
-    /// 本帧是否有元素采样了循环动画；它决定 `is_animating` 与帧间隔。
-    looping: bool,
     seen_build: bool,
-    /// 本帧完成进入阶段的 overlay 根。
+    /// 本帧完成进入阶段的旧式 overlay 根。
     entered: Vec<NodeId>,
-    /// 本帧完成退出阶段的 overlay 根。
+    /// 本帧完成退出阶段的旧式 overlay 根。
     exited: Vec<NodeId>,
 }
 
@@ -437,18 +304,44 @@ impl Motion {
     pub(super) fn new() -> Self {
         Self {
             ticker: Ticker::new(),
-            tracks: HashMap::new(),
+            engine: MotionEngine::new(),
+            presence: MotionPresence::new(),
             retention: HashMap::new(),
             entering: HashMap::new(),
             exits: Vec::new(),
             slide_offsets: HashMap::new(),
             current_roots: Vec::new(),
-            touched: HashSet::new(),
-            looping: false,
             seen_build: false,
             entered: Vec::new(),
             exited: Vec::new(),
         }
+    }
+
+    pub(super) fn checkpoint(&self) -> MotionCheckpoint {
+        MotionCheckpoint {
+            engine: self.engine.checkpoint(),
+            presence: self.presence.checkpoint(),
+            retention: self.retention.clone(),
+            entering: self.entering.clone(),
+            exits: self.exits.clone(),
+            current_roots: self.current_roots.clone(),
+            seen_build: self.seen_build,
+            entered: self.entered.clone(),
+            exited: self.exited.clone(),
+        }
+    }
+
+    pub(super) fn restore(&mut self, cp: MotionCheckpoint) {
+        self.engine.restore(cp.engine);
+        self.presence.restore(cp.presence);
+        self.retention = cp.retention;
+        self.entering = cp.entering;
+        self.exits = cp.exits;
+        self.current_roots = cp.current_roots;
+        self.seen_build = cp.seen_build;
+        self.entered = cp.entered;
+        self.exited = cp.exited;
+        self.slide_offsets.clear();
     }
 
     pub(super) const fn ticker(&self) -> Ticker {
@@ -459,12 +352,14 @@ impl Motion {
         self.ticker.advance(delta);
     }
 
-    /// 丢弃 overlay 进入/退出记录与保留帧。
+    /// 丢弃 overlay / Presence 进入/退出记录与保留帧。
     ///
     /// 窗口隐藏或最终关闭后不会再有动画帧唤醒：继续保留退出记录会让重新
     /// 显示的第一帧画出已经逻辑关闭的子树，保留的进入状态也会从旧进度继续。
     /// 下一次构建按首次构建处理，直接呈现最终状态。
     pub(super) fn clear_overlay_lifecycle(&mut self) {
+        self.engine.clear_all();
+        self.presence.clear_all();
         self.entering.clear();
         self.exits.clear();
         self.retention.clear();
@@ -475,11 +370,8 @@ impl Motion {
         self.seen_build = false;
     }
 
-    /// 开始一次构建：根据上一帧的 open overlay 根决定进入/退出。
-    ///
-    /// 首帧不产生进入动画：已经打开的界面直接呈现最终状态。退出动画只覆盖
-    /// 上一帧确实绘制过的 intrinsic overlay；没有过渡声明、时长零、减少动态
-    /// 或高对比度时直接卸载。
+    /// 开始一次构建：根据上一帧的旧式 open overlay 根决定进入/退出
+    /// （已声明 S06 Presence 入场/退场样式的 overlay 根由 `MotionPresence` 托管，避免双重缩淡）。
     pub(super) fn begin(
         &mut self,
         env: &SceneEnv,
@@ -488,17 +380,25 @@ impl Motion {
     ) {
         let now = self.ticker.now_millis();
         let enabled = animations_allowed(env);
-        // 循环动画的采样发生在本次构建的发射阶段；先清空上一帧的活动标记。
-        self.looping = false;
         // 发射阶段重新记录；退出保留只读本帧的偏移。
         self.slide_offsets.clear();
         self.entered.clear();
         self.exited.clear();
-        let current: Vec<NodeId> = roots.iter().map(|(id, _)| *id).collect();
+        let legacy_roots: Vec<(NodeId, TaffyNodeId)> = roots
+            .iter()
+            .copied()
+            .filter(|&(_, tnode)| {
+                let uses_s06_presence = layout.meta.get(&tnode).is_some_and(|m| {
+                    m.snapshot_key.is_some_and(|k| {
+                        layout.cascade.has_enter_presence(k) || layout.cascade.has_exit_presence(k)
+                    })
+                });
+                !uses_s06_presence
+            })
+            .collect();
+        let current: Vec<NodeId> = legacy_roots.iter().map(|(id, _)| *id).collect();
         let previous = std::mem::replace(&mut self.current_roots, current.clone());
         if !enabled {
-            // 系统偏好关闭动画：进行中的进入/退出直接完成，不留下一个
-            // 等待不会再到来的动画帧的阶段。
             self.entered.extend(self.entering.keys().copied());
             self.exited.extend(self.exits.iter().map(|exit| exit.root));
             for root in &current {
@@ -514,14 +414,13 @@ impl Motion {
             self.entering.clear();
             self.exits.clear();
         } else if self.seen_build {
-            for (root, node) in roots {
+            for (root, node) in &legacy_roots {
                 if !previous.contains(root) {
-                    // 重新打开取消同一根的退出。
                     self.exits.retain(|exit| exit.root != *root);
                     let transition = layout
                         .meta
                         .get(node)
-                        .and_then(|meta| meta.resolved)
+                        .and_then(|meta| meta.target_resolved.or(meta.resolved))
                         .and_then(ResolvedStyle::transition);
                     if let Some(transition) = transition
                         && transition.duration_millis() > 0
@@ -530,7 +429,6 @@ impl Motion {
                         self.entering
                             .insert(*root, OverlayAnimation::from_transition(now, transition));
                     } else {
-                        // 没有过渡或时长为零：本帧就是最终状态。
                         self.entered.push(*root);
                     }
                 }
@@ -541,8 +439,6 @@ impl Motion {
                 }
                 self.entering.remove(&root);
                 let retention = self.retention.remove(&root);
-                // 逻辑祖先变为 `display: none` 时立即从界面移除，绝不启动 overlay 退出动画
-                // （即使 overlay 节点自身已在同一 delta 中被条件移除，也通过保留的祖先链检查）。
                 let hidden_by_ancestor = layout.is_in_display_none_subtree(root)
                     || retention.as_ref().is_some_and(|retained| {
                         retained
@@ -555,7 +451,6 @@ impl Motion {
                     continue;
                 }
                 let Some(retention) = retention else {
-                    // 从未绘制过的根也报告一次完成，避免状态机停在 Closing。
                     self.exited.push(root);
                     continue;
                 };
@@ -577,11 +472,9 @@ impl Motion {
                 });
             }
         } else {
-            // 首次构建：已经打开的根直接呈现最终状态，进入阶段立即完成。
             self.entered.extend(self.current_roots.iter().copied());
         }
         self.seen_build = true;
-        // 已经结束的退出或祖先变为 `display: none` 的退出不再参与绘制；持续中的退出保留到 `append_exits`。
         let mut finished_exits = Vec::new();
         self.exits.retain(|exit| {
             let hidden = layout.is_in_display_none_subtree(exit.root)
@@ -607,206 +500,6 @@ impl Motion {
             }
         });
         self.entered.extend(finished_enters);
-    }
-
-    /// 当前是否存在任何已登记的 paint 过渡轨迹（用于布局包含块同步快路径判断）。
-    pub(super) fn has_tracks(&self) -> bool {
-        !self.tracks.is_empty()
-    }
-
-    /// 迭代当前已登记 paint 过渡轨迹的节点身份。
-    pub(super) fn track_node_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.tracks.keys().copied()
-    }
-
-    /// 预判指定元素在本帧采样后是否因进行中的变换过渡仍需维持 `has_declared_transform`
-    /// （从而保持层叠上下文与 `position: fixed` 包含块直至过渡落稳）。
-    pub(super) fn has_active_transform_transition(
-        &self,
-        id: NodeId,
-        target: ResolvedStyle,
-        target_transform: Option<&CascadeTransform>,
-        env: &SceneEnv,
-    ) -> bool {
-        let Some(track) = self.tracks.get(&id) else {
-            return false;
-        };
-        let now = self.ticker.now_millis();
-        if track.to == target && track.to_transform.as_ref() == target_transform {
-            return track.is_running(now)
-                && track.properties.contains(TransitionPropertyMask::TRANSFORM)
-                && (track.from.has_declared_transform() || track.to.has_declared_transform());
-        }
-        let Some(transition) = target.transition().filter(|transition| {
-            animations_allowed(env)
-                && transition.duration_millis() > 0
-                && transition
-                    .properties()
-                    .contains(TransitionPropertyMask::TRANSFORM)
-        }) else {
-            return false;
-        };
-        let current_has_transform = if track.is_running(now)
-            && track.properties.contains(TransitionPropertyMask::TRANSFORM)
-        {
-            track.from.has_declared_transform() || track.to.has_declared_transform()
-        } else {
-            track.to.has_declared_transform()
-        };
-        if !(current_has_transform || target.has_declared_transform()) {
-            return false;
-        }
-        if track.is_running(now) {
-            true
-        } else {
-            paint_differs_in_mask(
-                track.to,
-                target,
-                track.to_transform.as_ref(),
-                target_transform,
-                transition.properties(),
-            )
-        }
-    }
-
-    /// 解析一个元素本帧的绘制样式；目标变化时按新样式的过渡声明开始或跳变。
-    ///
-    /// 只为声明了非零过渡的元素保存轨迹：没有声明的元素直接取目标值，避免
-    /// 大列表为每个节点常驻一份 `ResolvedStyle`。声明在目标变化之后才加入时
-    /// 没有可插值的起点，与未声明一样直接使用目标值。
-    pub(super) fn style(
-        &mut self,
-        id: NodeId,
-        rect: Rect,
-        transform_ref_box: Rect,
-        target: ResolvedStyle,
-        target_transform: Option<CascadeTransform>,
-        env: &SceneEnv,
-    ) -> (ResolvedStyle, SampledTransform) {
-        self.touched.insert(id);
-        let now = self.ticker.now_millis();
-        let transition = target.transition().filter(|transition| {
-            animations_allowed(env)
-                && transition.duration_millis() > 0
-                && transition.properties() != TransitionPropertyMask::NONE
-        });
-        let (current, current_transform) = match self.tracks.get_mut(&id) {
-            None => {
-                if transition.is_some() {
-                    self.tracks.insert(
-                        id,
-                        StyleTrack::settled(target, target_transform.clone(), now),
-                    );
-                }
-                return (
-                    target,
-                    SampledTransform::from_pair(target.transform(), target_transform),
-                );
-            }
-            Some(track) if track.to == target && track.to_transform == target_transform => {
-                return track.sample(now);
-            }
-            Some(track) => track.snapshot_current(now, rect, transform_ref_box),
-        };
-        let Some(transition) = transition else {
-            self.tracks.remove(&id);
-            return (
-                target,
-                SampledTransform::from_pair(target.transform(), target_transform),
-            );
-        };
-        let mask = transition.properties();
-        if !paint_differs_in_mask(
-            current,
-            target,
-            current_transform.as_ref(),
-            target_transform.as_ref(),
-            mask,
-        ) {
-            self.tracks.insert(
-                id,
-                StyleTrack::settled(target, target_transform.clone(), now),
-            );
-            return (
-                target,
-                SampledTransform::from_pair(target.transform(), target_transform),
-            );
-        }
-        let track = StyleTrack {
-            from: current,
-            to: target,
-            from_transform: current_transform,
-            to_transform: target_transform,
-            start_ms: now,
-            duration_ms: transition.duration_millis(),
-            easing: transition.easing(),
-            exact_easing: transition.exact_easing(),
-            properties: mask,
-        };
-        // 在起始帧（`t = 0`）即经 `sample(now)` 门控输出：未列在 `transition-property` 中的属性立即生效。
-        let sampled = track.sample(now);
-        self.tracks.insert(id, track);
-        sampled
-    }
-
-    /// 采样一个元素的循环动画。
-    ///
-    /// 返回本次构建的附加旋转与不透明度系数。减少动态或高对比度时不采样：
-    /// 元素直接使用声明值与静止不透明度，同时不参与帧调度。
-    pub(super) fn loop_frame(
-        &mut self,
-        style: ResolvedStyle,
-        env: &SceneEnv,
-    ) -> Option<SampledLoopFrame> {
-        let animation = style.animation();
-        if !animation.is_running() || !animations_allowed(env) {
-            return None;
-        }
-        if let Some(period_ms) = style.loop_period_ms() {
-            if period_ms == 0 {
-                return None;
-            }
-            self.looping = true;
-            let phase = ((self.ticker.now_millis() % u64::from(period_ms)) as f64
-                / f64::from(period_ms)) as f32;
-            let te = style.loop_easing().unwrap_or(TransitionEasing::EASE);
-            let sample_ease = |p: f32| {
-                sample_cubic_bezier_f64(
-                    te.x1.to_f64(),
-                    te.y1.to_f64(),
-                    te.x2.to_f64(),
-                    te.y2.to_f64(),
-                    p,
-                )
-            };
-            return Some(match animation {
-                LoopAnimation::None => SampledLoopFrame {
-                    rotation: None,
-                    opacity: 1.0,
-                },
-                LoopAnimation::Spin => SampledLoopFrame {
-                    rotation: Some(PaintTransform::rotate(sample_ease(phase) * 360.0)),
-                    opacity: 1.0,
-                },
-                LoopAnimation::Pulse => {
-                    let opacity = if phase <= 0.5 {
-                        1.0 - 0.5 * sample_ease(phase * 2.0)
-                    } else {
-                        0.5 + 0.5 * sample_ease((phase - 0.5) * 2.0)
-                    };
-                    SampledLoopFrame {
-                        rotation: None,
-                        opacity: opacity.clamp(0.0, 1.0),
-                    }
-                }
-            });
-        }
-        self.looping = true;
-        let frame = animation.sample(self.ticker.now());
-        Some(SampledLoopFrame {
-            rotation: frame.rotation(),
-            opacity: frame.opacity(),
-        })
     }
 
     /// overlay 根的进入状态；不在进入中或已经完成时返回 `None`。
@@ -931,15 +624,30 @@ impl Motion {
         self.slide_offsets.insert(id, offset);
     }
 
-    /// 结束一次构建：清理轨迹并报告活动动画与下一帧时间。
-    pub(super) fn finish(&mut self, scene: &mut Scene) {
+    /// 结束一次构建：汇总统一动效引擎、Presence 与旧式 overlay 的完成报告和下一帧延迟。
+    pub(super) fn finish(
+        &mut self,
+        scene: &mut Scene,
+        pre_summary: PreLayoutMotionSummary,
+        presence_exiting: Vec<NodeId>,
+        presence_deadline_ms: Option<f64>,
+    ) {
         let now = self.ticker.now_millis();
-        self.tracks.retain(|id, _| self.touched.contains(id));
-        self.touched.clear();
+        let mut keep_keys = HashSet::new();
+        self.presence.collect_ghost_motion_keys(&mut keep_keys);
+        self.engine.finish_frame(&keep_keys);
+
         let mut deadline: Option<u64> = None;
-        for track in self.tracks.values() {
-            if track.is_running(now) {
-                deadline = Some(deadline.map_or(track.end_ms(), |end| end.max(track.end_ms())));
+        if let Some(d) = pre_summary.finite_deadline_ms {
+            let end = d.ceil().max(now as f64) as u64;
+            if end > now {
+                deadline = Some(deadline.map_or(end, |cur| cur.max(end)));
+            }
+        }
+        if let Some(d) = presence_deadline_ms {
+            let end = d.ceil().max(now as f64) as u64;
+            if end > now {
+                deadline = Some(deadline.map_or(end, |cur| cur.max(end)));
             }
         }
         for animation in self.entering.values() {
@@ -957,21 +665,85 @@ impl Motion {
                 }));
             }
         }
+        for id in presence_exiting {
+            if !exiting.contains(&id) {
+                exiting.push(id);
+            }
+        }
+
+        let mut entered = std::mem::take(&mut self.entered);
+        for id in self.presence.take_entered() {
+            if !entered.contains(&id) {
+                entered.push(id);
+            }
+        }
+        let mut exited = std::mem::take(&mut self.exited);
+        for id in self.presence.take_exited() {
+            if !exited.contains(&id) {
+                exited.push(id);
+            }
+        }
+
         scene.exiting_overlay_roots = exiting;
-        scene.entered_overlay_roots = std::mem::take(&mut self.entered);
-        scene.exited_overlay_roots = std::mem::take(&mut self.exited);
-        scene.animating = deadline.is_some();
+        scene.entered_overlay_roots = entered;
+        scene.exited_overlay_roots = exited;
+        scene.animating = deadline.is_some()
+            || pre_summary.has_running_finite
+            || pre_summary.has_running_infinite;
         scene.frame_delay = deadline.map(|end| {
             let remaining = Duration::from_millis(end.saturating_sub(now));
             remaining.min(MOTION_FRAME_INTERVAL)
         });
-        // 循环动画没有结束时刻：只要本帧有元素采样，就按帧间隔持续调度。
-        if self.looping {
+        if pre_summary.has_running_infinite
+            || (pre_summary.has_running_finite && scene.frame_delay.is_none())
+        {
             scene.animating = true;
             scene.frame_delay = Some(scene.frame_delay.map_or(MOTION_FRAME_INTERVAL, |delay| {
                 delay.min(MOTION_FRAME_INTERVAL)
             }));
         }
+    }
+}
+
+impl super::SceneCache {
+    /// 获取当前动效与 Presence 状态机的事务性检查点，供悬停两遍收敛在试探遍失败后回滚。
+    pub fn motion_checkpoint(&self) -> MotionCheckpoint {
+        self.motion.checkpoint()
+    }
+
+    /// 恢复此前经 [`super::SceneCache::motion_checkpoint`] 保存的动效与 Presence 状态机检查点。
+    pub fn restore_motion_checkpoint(&mut self, checkpoint: MotionCheckpoint) {
+        self.motion.restore(checkpoint);
+    }
+}
+
+/// 将退出幽灵微场景的完整展示列表与属性树以 `inert` 独立效果组嫁接到主场景末尾。
+pub(super) fn graft_mini_scene_as_exit(
+    scene: &mut Scene,
+    root: NodeId,
+    mini: &Scene,
+    shift: PaintMatrix,
+) {
+    let empty_slides = HashMap::new();
+    let subtree = extract_overlay_subtree(mini, root, &empty_slides);
+    if subtree.items.is_empty() {
+        return;
+    }
+    graft_exit_subtree(scene, root, &subtree, shift, 1.0, 0.0);
+    scene
+        .property_trees
+        .effects
+        .finalize(&scene.property_trees.transforms);
+    if let Some(root_span) = scene.display_list.effect_spans.first_mut() {
+        root_span.item_end = scene.display_list.items.len() as u32;
+        root_span.chunk_end = scene.display_list.chunks.len() as u32;
+    }
+    for span in &mut scene.display_list.effect_spans {
+        span.world_bounds = scene
+            .property_trees
+            .effects
+            .get(span.effect_id)
+            .subtree_world_bounds;
     }
 }
 

@@ -1059,128 +1059,21 @@ pub(crate) fn copy_property_from_parent(
             |e| e.will_change.clone(),
             |e, v| e.will_change = v,
         ),
-        P::TransitionProperty => {
-            copy_eff_opt(
-                style,
-                parent,
-                |e| e.transition_property.clone(),
-                |e, v| e.transition_property = v,
-            );
-            copy_eff_val(
-                style,
-                parent,
-                |e| e.transition_property_mask,
-                |e, v| e.transition_property_mask = v,
-            );
+        P::TransitionProperty
+        | P::TransitionDuration
+        | P::TransitionTimingFunction
+        | P::TransitionDelay
+        | P::TransitionBehavior
+        | P::AnimationName
+        | P::AnimationDuration
+        | P::AnimationTimingFunction
+        | P::AnimationDelay
+        | P::AnimationIterationCount
+        | P::AnimationDirection
+        | P::AnimationFillMode
+        | P::AnimationPlayState => {
+            let _ = super::motion_ir::inherit_motion_longhand(prop, style, parent, is_current);
         }
-        P::TransitionDuration => copy_eff_val(
-            style,
-            parent,
-            |e| e.transition_duration,
-            |e, v| e.transition_duration = v,
-        ),
-        P::TransitionTimingFunction => {
-            copy_eff_opt(
-                style,
-                parent,
-                |e| e.transition_timing_function.clone(),
-                |e, v| e.transition_timing_function = v,
-            );
-            copy_eff_opt(
-                style,
-                parent,
-                |e| e.transition_easing,
-                |e, v| e.transition_easing = v,
-            );
-        }
-        P::TransitionDelay => copy_eff_val(
-            style,
-            parent,
-            |e| e.transition_delay,
-            |e, v| e.transition_delay = v,
-        ),
-        P::AnimationName => {
-            copy_eff_opt(
-                style,
-                parent,
-                |e| e.animation_name.clone(),
-                |e, v| e.animation_name = v,
-            );
-            copy_eff_val(
-                style,
-                parent,
-                |e| e.builtin_animation,
-                |e, v| e.builtin_animation = v,
-            );
-        }
-        P::AnimationDuration => {
-            copy_eff_val(
-                style,
-                parent,
-                |e| e.animation_duration,
-                |e, v| e.animation_duration = v,
-            );
-            if !is_current {
-                let p_exp = parent
-                    .cssom()
-                    .is_some_and(|c| c.animation_duration_explicit);
-                let p_unres = parent
-                    .cssom()
-                    .and_then(|c| c.animation_duration_unresolved.clone());
-                if p_exp || p_unres.is_some() || style.cssom.is_some() {
-                    let c = style.cssom_mut();
-                    c.animation_duration_explicit = p_exp;
-                    c.animation_duration_unresolved = p_unres.clone();
-                }
-                if let Some(raw) = &p_unres {
-                    style.set_text_override(P::AnimationDuration, Arc::clone(raw));
-                }
-            }
-        }
-        P::AnimationTimingFunction => {
-            copy_eff_opt(
-                style,
-                parent,
-                |e| e.animation_timing_function.clone(),
-                |e, v| e.animation_timing_function = v,
-            );
-            copy_eff_opt(
-                style,
-                parent,
-                |e| e.animation_easing,
-                |e, v| e.animation_easing = v,
-            );
-        }
-        P::AnimationDelay => copy_eff_val(
-            style,
-            parent,
-            |e| e.animation_delay,
-            |e, v| e.animation_delay = v,
-        ),
-        P::AnimationIterationCount => copy_eff_opt(
-            style,
-            parent,
-            |e| e.animation_iteration_count.clone(),
-            |e, v| e.animation_iteration_count = v,
-        ),
-        P::AnimationDirection => copy_eff_opt(
-            style,
-            parent,
-            |e| e.animation_direction.clone(),
-            |e, v| e.animation_direction = v,
-        ),
-        P::AnimationFillMode => copy_eff_opt(
-            style,
-            parent,
-            |e| e.animation_fill_mode.clone(),
-            |e, v| e.animation_fill_mode = v,
-        ),
-        P::AnimationPlayState => copy_eff_opt(
-            style,
-            parent,
-            |e| e.animation_play_state.clone(),
-            |e, v| e.animation_play_state = v,
-        ),
 
         // --- 节点属性 ---
         P::TouchAction => style.props.touch_action = parent.props.touch_action.clone(),
@@ -1406,7 +1299,6 @@ pub(crate) fn copy_property_from_parent(
         | P::TextDecoration
         | P::Outline
         | P::Transition
-        | P::TransitionBehavior
         | P::Contain => {}
     }
 }

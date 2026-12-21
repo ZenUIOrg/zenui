@@ -29,6 +29,8 @@ use super::super::decl_validate::is_valid_full_cascade_decl;
 use super::super::deps::{PreparedRuleRelationPlan, StagedRelationCompounds};
 use super::super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::super::value::{Decl, DeclInternError, PreparedDecl};
+#[path = "sheet_keyframes.rs"]
+mod sheet_keyframes;
 use super::{
     BuilderLayerSeen, CapabilityError, CapabilityMatrix, CapabilityProfile, CompiledPropertyRule,
     CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef, KeyframesDef,
@@ -56,16 +58,19 @@ struct StagedPropertyRule {
     layer: Option<Arc<str>>,
 }
 
+#[derive(Debug)]
 struct StagedKeyframeStop {
     offsets_bp: Vec<u32>,
     decl_start: usize,
     decl_len: usize,
 }
 
+#[derive(Debug)]
 struct StagedKeyframesRule {
     name: String,
     stops: Vec<StagedKeyframeStop>,
     conditions: Arc<[Arc<RuleCondition>]>,
+    layer: Option<Arc<str>>,
 }
 
 impl SheetBuilder {
@@ -210,7 +215,11 @@ impl SheetBuilder {
                             });
                         }
                     }
-                    ParsedRule::Keyframes { rule, conditions } => {
+                    ParsedRule::Keyframes {
+                        rule,
+                        conditions,
+                        layer,
+                    } => {
                         let mut stops = Vec::with_capacity(rule.stops.len());
                         let mut total_kf_decls = 0usize;
                         for stop in &rule.stops {
@@ -254,6 +263,7 @@ impl SheetBuilder {
                             name: rule.name,
                             stops,
                             conditions,
+                            layer: layer.map(&mut qualify_shared_layer),
                         });
                     }
                 }
@@ -354,6 +364,7 @@ impl SheetBuilder {
                 stops,
             });
             self.keyframe_conditions.push(staged.conditions);
+            self.keyframe_layers.push(staged.layer);
         }
         Ok(())
     }
@@ -1105,6 +1116,7 @@ pub(super) struct LoweredStaged {
     staged_relations: StagedRelationCompounds,
     staged_rules: Vec<StagedStyleRule>,
     staged_props: Vec<PreparedPropertyRule>,
+    staged_keyframes: Vec<StagedKeyframesRule>,
     unlayered_prop_slot: HashMap<String, usize>,
     hooks: Vec<String>,
     hooks_seen: HashSet<String>,
@@ -1120,6 +1132,7 @@ impl LoweredStaged {
             staged_relations: StagedRelationCompounds::default(),
             staged_rules: Vec::new(),
             staged_props: Vec::new(),
+            staged_keyframes: Vec::new(),
             unlayered_prop_slot: HashMap::new(),
             hooks: Vec::new(),
             hooks_seen: HashSet::new(),
@@ -1144,6 +1157,23 @@ impl LoweredStaged {
         descriptors: &[(String, String)],
     ) -> Result<(), SheetParseError> {
         run_lowered_property(self, name, descriptors)
+    }
+
+    pub(super) fn push_lowered_keyframes(
+        &mut self,
+        name: &str,
+        stops: &[super::LoweredKeyframeStop<'_>],
+    ) -> Result<(), SheetParseError> {
+        if let Some(staged) = sheet_keyframes::validate_and_stage_lowered_keyframes(
+            self.config,
+            self.staged_keyframes.len(),
+            name,
+            stops,
+            Some(&mut self.all_prepared_decls),
+        )? {
+            self.staged_keyframes.push(staged);
+        }
+        Ok(())
     }
 
     pub(super) fn finish(mut self) -> Result<CompiledSheet, SheetParseError> {
@@ -1196,12 +1226,34 @@ impl LoweredStaged {
                 layer: None,
             })
             .collect();
+        let mut keyframes = Vec::with_capacity(self.staged_keyframes.len());
+        let mut keyframe_conditions = Vec::with_capacity(self.staged_keyframes.len());
+        let mut keyframe_layers = Vec::with_capacity(self.staged_keyframes.len());
+        for staged in self.staged_keyframes {
+            let stops = staged
+                .stops
+                .into_iter()
+                .map(|stop| KeyframeStopDef {
+                    offsets_bp: stop.offsets_bp,
+                    decls: Arc::from(
+                        &committed_decls[stop.decl_start..stop.decl_start + stop.decl_len],
+                    ),
+                })
+                .collect();
+            keyframes.push(KeyframesDef {
+                name: staged.name,
+                stops,
+            });
+            keyframe_conditions.push(staged.conditions);
+            keyframe_layers.push(staged.layer);
+        }
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
                 properties,
-                keyframes: Vec::new(),
-                keyframe_conditions: Vec::new(),
+                keyframes,
+                keyframe_conditions,
+                keyframe_layers,
                 hooks: self.hooks,
                 layer_order: self.layers.layer_order,
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
@@ -1300,6 +1352,7 @@ pub(super) struct LoweredDryRun {
     layers: LoweredLayerTracker,
     staged_relations: StagedRelationCompounds,
     rule_count: usize,
+    keyframe_count: usize,
     unlayered_props: HashSet<String>,
 }
 
@@ -1310,6 +1363,7 @@ impl LoweredDryRun {
             layers: LoweredLayerTracker::default(),
             staged_relations: StagedRelationCompounds::default(),
             rule_count: 0,
+            keyframe_count: 0,
             unlayered_props: HashSet::new(),
         }
     }
@@ -1320,8 +1374,17 @@ impl LoweredDryRun {
         at_rules: &[(String, String)],
         decls: &[(String, String, bool)],
     ) -> Result<(), SheetParseError> {
-        let _ = run_lowered_rule(self, 0, selector, at_rules, decls, None)?;
+        let _ = self.check_lowered_rule_surviving(selector, at_rules, decls)?;
         Ok(())
+    }
+
+    pub(super) fn check_lowered_rule_surviving(
+        &mut self,
+        selector: &str,
+        at_rules: &[(String, String)],
+        decls: &[(String, String, bool)],
+    ) -> Result<Vec<usize>, SheetParseError> {
+        run_lowered_rule(self, 0, selector, at_rules, decls, None)
     }
 
     pub(super) fn check_lowered_property(
@@ -1330,6 +1393,22 @@ impl LoweredDryRun {
         descriptors: &[(String, String)],
     ) -> Result<(), SheetParseError> {
         run_lowered_property(self, name, descriptors)
+    }
+
+    pub(super) fn check_lowered_keyframes(
+        &mut self,
+        name: &str,
+        stops: &[super::LoweredKeyframeStop<'_>],
+    ) -> Result<(), SheetParseError> {
+        let _ = sheet_keyframes::validate_and_stage_lowered_keyframes(
+            self.config,
+            self.keyframe_count,
+            name,
+            stops,
+            None,
+        )?;
+        self.keyframe_count = self.keyframe_count.saturating_add(1);
+        Ok(())
     }
 }
 

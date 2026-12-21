@@ -153,14 +153,33 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         );
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06–S09），在 FULL_CASCADE 中放行。
+    // S06 动效与 `@starting-style` 工具类在 CURRENT 中放行。
+    for ok_s06 in [
+        "starting:opacity-0",
+        "[@starting-style]:opacity-0",
+        "transition-[width]",
+        "[transition:150ms_ease]",
+        "delay-100",
+        "delay-[250ms]",
+        "transition-discrete",
+        "transition-normal",
+        "animate-ping",
+        "animate-bounce",
+        "animate-[fade_200ms_ease_forwards]",
+        "ease-[steps(4,end)]",
+        "ease-[linear(0,0.5,1)]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s06, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("S06 utility `{ok_s06}` rejected: {err}"))
+                .is_some(),
+            "`{ok_s06}` should compile in S06"
+        );
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06 非动效滚动 / S07–S09），在 FULL_CASCADE 中放行。
     let deferred = [
-        ("starting:opacity-0", "S06"),
-        ("[@starting-style]:opacity-0", "S06"),
-        ("transition-[width]", "S06"),
-        ("[transition:150ms_ease]", "S06"),
-        ("delay-100", "S06"),
-        ("delay-[250ms]", "S06"),
+        ("scroll-m-2", "S06"),
         ("text-balance", "S08"),
         ("text-justify", "S08"),
         ("backdrop-blur-sm", "S09"),

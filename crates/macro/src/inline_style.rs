@@ -204,13 +204,56 @@ pub(crate) fn lower_tailwind_class_sheet(
         .map(|(k, v)| quote! { (#k, #v) })
         .collect();
 
-    let sheet_expr = quote! {
-        #root::style::cascade::Sheet::interned_lowered_class(
-            &[#(#tokens),*],
-            &[#(#rule_tokens),*],
-            &[#(#prop_tokens),*],
-            &[#(#default_tokens),*],
-        )
+    let sheet_expr = if spec.keyframes.is_empty() {
+        quote! {
+            #root::style::cascade::Sheet::interned_lowered_class(
+                &[#(#tokens),*],
+                &[#(#rule_tokens),*],
+                &[#(#prop_tokens),*],
+                &[#(#default_tokens),*],
+            )
+        }
+    } else {
+        let keyframe_tokens: Vec<TokenStream> = spec
+            .keyframes
+            .iter()
+            .map(|kf| {
+                let name = &kf.name;
+                let stop_tokens: Vec<TokenStream> = kf
+                    .stops
+                    .iter()
+                    .map(|stop| {
+                        let offsets = &stop.offsets_bp;
+                        let decls: Vec<TokenStream> = stop
+                            .decls
+                            .iter()
+                            .map(|(p, v)| quote! { (#p, #v) })
+                            .collect();
+                        quote! {
+                            #root::style::cascade::StaticLoweredKeyframeStop {
+                                offsets_bp: &[#(#offsets),*],
+                                decls: &[#(#decls),*],
+                            }
+                        }
+                    })
+                    .collect();
+                quote! {
+                    #root::style::cascade::StaticLoweredKeyframes {
+                        name: #name,
+                        stops: &[#(#stop_tokens),*],
+                    }
+                }
+            })
+            .collect();
+        quote! {
+            #root::style::cascade::Sheet::interned_lowered_class_with_keyframes(
+                &[#(#tokens),*],
+                &[#(#rule_tokens),*],
+                &[#(#prop_tokens),*],
+                &[#(#keyframe_tokens),*],
+                &[#(#default_tokens),*],
+            )
+        }
     };
     Ok(TailwindClassLowering { sheet_expr, hooks })
 }

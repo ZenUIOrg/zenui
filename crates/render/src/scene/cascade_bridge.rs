@@ -1,12 +1,8 @@
 //! `ComputedStyle` → `taffy::Style` + `ResolvedStyle` 零解析类型化桥接层。
 //!
-//! 本模块仅读取 [`ComputedStyle`] 中的紧凑定点/类型化字段，绝不在帧路径解析任何
-//! CSS 字符串。配合 [`WrittenProperties`]、`written_utilities_or_above` 与 [`LegacyWinners`]
-//! 实现 S01 并存期精确叠加：
-//! - 纯新引擎元素（`legacy_winners.is_empty()`）：叠加全部 `out.written`（含祖先继承）；
-//! - 混合过渡元素：先跑既有 `resolve_style`，再按原点序叠加级联结果（旧 `ClassList` 位于
-//!   `utilities` 级，仅级联 `utilities`/`inline`/`!important` 可覆盖同属性旧胜出声明，
-//!   避免 `components` 原点或纯继承反压旧类），同时保留既有黄金基线逐字节零漂移。
+//! 仅读取 [`ComputedStyle`] 定点/类型化字段，不解析 CSS 字符串。纯新引擎元素叠加全部
+//! `out.written`；混合过渡元素按原点序叠加（仅 `utilities`/`inline`/`!important` 可覆写同属性
+//! 旧类胜出值），保持既有黄金基线零漂移。
 
 use std::sync::Arc;
 
@@ -17,9 +13,9 @@ use taffy::prelude::{
 use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    AspectRatioVal, BlendModeVal, BorderStyleVal, BuiltinAnimationVal, CascadeDirection,
-    ComputedLineHeight, ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal,
-    FlexWrapVal, FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
+    AspectRatioVal, BlendModeVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
+    ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
+    FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
     MatchDepRecorder, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError,
     ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
     TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
@@ -41,7 +37,7 @@ use super::cascade_bridge_conv::{
     grid_line_names_to_taffy, grid_line_to_taffy, grid_track_size_to_taffy,
     justify_content_to_taffy, justify_items_to_taffy, justify_self_to_taffy,
     legacy_property_superseded_by_cascade, lp_to_taffy, lpa_to_taffy, overflow_to_zenui,
-    size_to_lpa, size_to_taffy, try_pack_legacy_transform,
+    overlay_outline, size_to_lpa, size_to_taffy, try_pack_legacy_transform,
 };
 use super::cascade_legacy_project::project_legacy_winners_into_computed;
 
@@ -63,6 +59,8 @@ pub(super) struct CascadeOverlayResult {
     pub(super) read_parent_non_inherited: bool,
     /// 本节点写入的全部标准物理属性（含祖先继承），用于多行 `TextInput` 等显式声明判定。
     pub(super) written: WrittenProperties,
+    /// 本节点自身显式声明的标准物理属性（不含纯祖先继承，供父子继承动画增量传播剪枝）。
+    pub(super) written_explicit: WrittenProperties,
     /// 本节点由高优先级 `revert`/`revert-layer` 回退旧 `utilities` 声明的标准属性掩码。
     pub(super) reverted_utilities_or_above: WrittenProperties,
     /// 保留声明顺序与百分比基数的级联 2D 变换（仅当级联实际写入非空变换时为 `Some`）。
@@ -171,6 +169,7 @@ pub(super) fn apply_cascade_overlay(
         order = ord;
     }
     let written = out.written;
+    let written_explicit = out.written_explicit.without(out.inherited_forwarded);
     let written_utilities_or_above = out.written_utilities_or_above;
     let reverted_utilities_or_above = out.reverted_utilities_or_above;
     let read_parent_non_inherited = out.read_parent_non_inherited;
@@ -200,6 +199,7 @@ pub(super) fn apply_cascade_overlay(
         descendant,
         read_parent_non_inherited,
         written,
+        written_explicit,
         reverted_utilities_or_above,
         cascade_transform,
         paint_visuals,
@@ -276,6 +276,7 @@ pub(super) fn overlay_computed_style(
         parent_dir,
         intrinsic_aspect_ratio,
         legacy_winners,
+        false,
         calcs,
         style,
         resolved,
@@ -285,6 +286,7 @@ pub(super) fn overlay_computed_style(
         out,
         has_intrinsic_border,
         legacy_winners,
+        false,
         style,
         resolved,
         &mut vis,
@@ -308,6 +310,97 @@ pub(super) fn overlay_computed_style(
             ContainerTypeVal::Size => Some(ContainerType::Size),
         };
     }
+    (cascade_transform, paint_visuals, order)
+}
+
+/// 将单帧插值后的 [`ComputedStyle`] 经同一单源桥接函数叠加到目标 `(Style, ResolvedStyle, PaintVisuals)` 上，
+/// 保留未参与动画的 `PaintVisuals` 字段（渐变、伪元素文本覆写等），消除第二份样式转换副本。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay_animated_computed_style(
+    animated: &ComputedStyle,
+    mut diff_written: WrittenProperties,
+    parent_dir: CascadeDirection,
+    has_intrinsic_border: bool,
+    intrinsic_aspect_ratio: Option<f32>,
+    base_paint_visuals: Option<&PaintVisuals>,
+    base_cascade_transform: Option<&CascadeTransform>,
+    base_order: i32,
+    calcs: &mut CalcArena,
+    style: &mut Style,
+    resolved: &mut ResolvedStyle,
+    declared_cursor: &mut Option<Cursor>,
+) -> (Option<CascadeTransform>, Option<Arc<PaintVisuals>>, i32) {
+    let touches_transform = diff_written.contains(StandardProperty::Transform)
+        || diff_written.contains(StandardProperty::Translate)
+        || diff_written.contains(StandardProperty::Scale)
+        || diff_written.contains(StandardProperty::Rotate);
+    if touches_transform {
+        diff_written.insert(StandardProperty::Transform);
+        diff_written.insert(StandardProperty::Translate);
+        diff_written.insert(StandardProperty::Scale);
+        diff_written.insert(StandardProperty::Rotate);
+    }
+    if diff_written.contains(StandardProperty::FontSize) {
+        if matches!(animated.text.line_height, ComputedLineHeight::Px(_)) {
+            diff_written.insert(StandardProperty::LineHeight);
+        }
+        if matches!(
+            animated.text.letter_spacing,
+            SpacingVal::Px(_) | SpacingVal::Calc(_)
+        ) {
+            diff_written.insert(StandardProperty::LetterSpacing);
+        }
+    }
+    if diff_written.contains(StandardProperty::Display)
+        || diff_written.contains(StandardProperty::FlexDirection)
+    {
+        diff_written.insert(StandardProperty::JustifyContent);
+    }
+    let out = ResolveOutput::for_animation_overlay(animated.clone(), diff_written);
+    let legacy = LegacyWinners::default();
+    let order = if diff_written.contains(StandardProperty::Order) {
+        overlay_layout(
+            &out,
+            parent_dir,
+            intrinsic_aspect_ratio,
+            legacy,
+            true,
+            calcs,
+            style,
+            resolved,
+        )
+    } else {
+        let _ = overlay_layout(
+            &out,
+            parent_dir,
+            intrinsic_aspect_ratio,
+            legacy,
+            true,
+            calcs,
+            style,
+            resolved,
+        );
+        base_order
+    };
+    let mut vis = base_paint_visuals.cloned().unwrap_or_default();
+    overlay_borders_and_paint(
+        &out,
+        has_intrinsic_border,
+        legacy,
+        true,
+        style,
+        resolved,
+        &mut vis,
+    );
+    overlay_typography(&out, legacy, resolved);
+    let new_tr = overlay_effects_and_misc(&out, legacy, resolved, declared_cursor);
+    overlay_remaining_paint_visuals(&out, legacy, resolved, &mut vis);
+    let cascade_transform = if touches_transform {
+        new_tr
+    } else {
+        base_cascade_transform.cloned()
+    };
+    let paint_visuals = (!vis.is_default()).then(|| Arc::new(vis));
     (cascade_transform, paint_visuals, order)
 }
 
@@ -345,11 +438,13 @@ fn webkit_box_overrides_legacy(
             .contains(StandardProperty::WebkitBoxOrient)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overlay_layout(
     out: &ResolveOutput,
     parent_dir: CascadeDirection,
     intrinsic_aspect_ratio: Option<f32>,
     legacy_winners: LegacyWinners,
+    is_animation_overlay: bool,
     calcs: &mut CalcArena,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -406,7 +501,8 @@ fn overlay_layout(
                 DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
                 _ => TaffyDisplay::Block,
             };
-            if matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
+            if !is_animation_overlay
+                && matches!(l.display, DisplayVal::Flex | DisplayVal::InlineFlex)
                 && !out.written.contains(StandardProperty::FlexDirection)
                 && !legacy_winners.contains(Property::FlexDirection)
             {
@@ -820,10 +916,12 @@ fn overlay_layout(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overlay_borders_and_paint(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
     legacy_winners: LegacyWinners,
+    is_animation_overlay: bool,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     vis: &mut PaintVisuals,
@@ -853,60 +951,20 @@ fn overlay_borders_and_paint(
         out,
         has_intrinsic_border,
         legacy_winners,
+        is_animation_overlay,
         color_applies,
         style,
         resolved,
         vis,
     );
 
-    // CSS `outline-style: none|hidden` 抑制轮廓绘制，即使 `outline-width` 非零；
-    // 仅声明可见 `outline-style: solid` 而未写 `outline-width` 时不得用 CSS 初始 `3px` 覆写旧 `outline-*` 宽度。
-    let outline_s = should_apply(
+    overlay_outline(
         out,
-        StandardProperty::OutlineStyle,
         legacy_winners,
-        &[Property::OutlineWidth],
+        is_animation_overlay,
+        color_applies,
+        resolved,
     );
-    let outline_w = should_apply(
-        out,
-        StandardProperty::OutlineWidth,
-        legacy_winners,
-        &[Property::OutlineWidth],
-    );
-    if outline_s || outline_w {
-        let suppressed = matches!(
-            p.outline_style,
-            BorderStyleVal::None | BorderStyleVal::Hidden
-        );
-        if suppressed && outline_s {
-            resolved.outline_width = 0.0;
-        } else if outline_w {
-            let active =
-                !suppressed || (legacy_winners.contains(Property::OutlineWidth) && !outline_s);
-            resolved.outline_width = if active {
-                p.outline_width.to_f32_px().max(0.0)
-            } else {
-                0.0
-            };
-        } else if !legacy_winners.contains(Property::OutlineWidth) {
-            resolved.outline_width = p.outline_width.to_f32_px().max(0.0);
-        }
-    }
-    if should_apply(
-        out,
-        StandardProperty::OutlineColor,
-        legacy_winners,
-        &[Property::OutlineColor],
-    ) {
-        resolved.outline_color = Some(Color::Literal(p.outline_color.0));
-    } else if !legacy_winners.contains(Property::OutlineColor)
-        && resolved.outline_width > 0.0
-        && (outline_s || outline_w || color_applies)
-    {
-        // CSS 初始 `outline-color` 为 `currentColor`：级联驱动了可见轮廓或前景 `color` 且未显式
-        // 声明轮廓色时落入计算 `currentColor`，防止绘制层回落到旧默认 `palette.ring`。
-        resolved.outline_color = Some(Color::Literal(p.outline_color.0));
-    }
     if should_apply(
         out,
         StandardProperty::OutlineOffset,

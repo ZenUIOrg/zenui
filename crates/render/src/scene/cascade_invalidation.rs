@@ -27,7 +27,7 @@ use crate::text::{TextContext, TextStyle};
 
 use super::build::{Kind, element_layout};
 use super::interaction::{InteractionPaths, SceneEnv};
-use super::motion::{CascadeTransform, Motion};
+use super::motion::Motion;
 use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, invalidate};
 use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 
@@ -238,13 +238,20 @@ impl RetainedLayout {
                         return Ok(None);
                     };
                     let parent_key = self.meta.get(&tnode).and_then(|m| m.logical_parent);
-                    let parent_style = parent_key
+                    let parent_meta = parent_key
                         .and_then(|pk| self.nodes.get(&pk))
-                        .and_then(|pnode| self.meta.get(pnode))
+                        .and_then(|pnode| self.meta.get(pnode));
+                    let parent_style = parent_meta
                         .and_then(|m| m.resolved)
                         .map(ResolvedStyle::text_style)
                         .unwrap_or(TextStyle::DEFAULT);
+                    let parent_target_style = parent_meta
+                        .and_then(|m| m.target_resolved.or(m.resolved))
+                        .map(ResolvedStyle::text_style)
+                        .unwrap_or(TextStyle::DEFAULT);
                     let desired = TextContext::new(text.text().to_owned(), parent_style);
+                    let desired_target =
+                        TextContext::new(text.text().to_owned(), parent_target_style);
                     let current = self.tree.get_node_context(tnode);
                     let equal = current
                         .is_some_and(|ctx| ctx.text == desired.text && ctx.style == desired.style);
@@ -253,9 +260,14 @@ impl RetainedLayout {
                             .set_node_context(tnode, Some(desired.clone()))
                             .map_err(layout_error)?;
                         invalidate(&self.tree, self.root, tnode, invalidated);
+                        self.target_layout_dirty = true;
                     }
                     if let Some(meta) = self.meta.get_mut(&tnode) {
+                        if meta.target_text.as_ref() != Some(&desired_target) {
+                            self.target_layout_dirty = true;
+                        }
                         meta.text = Some(desired);
+                        meta.target_text = Some(desired_target);
                     }
                     if let Some(pk) = parent_key {
                         text_parents.push(pk);
@@ -331,6 +343,13 @@ impl RetainedLayout {
             let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
             let old_style = meta.style.clone();
             let old_order = meta.order;
+            let old_target_style = meta.target_style.clone();
+            let old_target_order = meta.target_order;
+            let old_target_text_style = meta.target_resolved.map(ResolvedStyle::text_style);
+            let old_target_fixed_cb = meta
+                .target_resolved
+                .map(ResolvedStyle::establishes_fixed_cb);
+            let old_target_text = meta.target_text.clone();
             let size = self.size_context_fast(key, viewport);
             let parent_computed = parent_key.and_then(|pk| self.cascade.computed(pk));
 
@@ -393,6 +412,14 @@ impl RetainedLayout {
             let style_changed = old_style.as_ref() != Some(&new_style);
             let order_changed = old_order != fresh.order;
             let text_style_changed = old_text_style != Some(fresh.resolved.text_style());
+            let target_layout_changed = old_target_style.as_ref() != Some(&new_style)
+                || old_target_order != fresh.order
+                || old_target_text_style != Some(fresh.resolved.text_style())
+                || old_target_fixed_cb != Some(fresh.resolved.establishes_fixed_cb())
+                || old_target_text != fresh.display_text;
+            if target_layout_changed {
+                self.target_layout_dirty = true;
+            }
             if style_changed {
                 self.tree
                     .set_style(tnode, new_style.clone())
@@ -408,15 +435,14 @@ impl RetainedLayout {
             {
                 invalidate(&self.tree, self.root, parent, invalidated);
             }
-            self.sync_element_fixed_cb(
-                tnode,
-                element.id(),
-                fresh.resolved,
-                fresh.cascade_transform.as_ref(),
-                motion,
-                env,
-                invalidated,
-            )?;
+            let _ = motion;
+            if self
+                .tree
+                .set_establishes_fixed_cb(tnode, fresh.resolved.establishes_fixed_cb())
+                .map_err(layout_error)?
+            {
+                invalidate(&self.tree, self.root, tnode, invalidated);
+            }
             if let Some(desired) = fresh.display_text {
                 let current = self.tree.get_node_context(tnode);
                 let equal = current.is_some_and(|context| {
@@ -429,11 +455,12 @@ impl RetainedLayout {
                     invalidate(&self.tree, self.root, tnode, invalidated);
                 }
                 if let Some(meta) = self.meta.get_mut(&tnode) {
-                    meta.text = Some(desired);
+                    meta.text = Some(desired.clone());
+                    meta.target_text = Some(desired);
                 }
             }
-            if text_style_changed {
-                self.refresh_text_children(element, fresh.resolved, invalidated)?;
+            if text_style_changed || old_target_text_style != Some(fresh.resolved.text_style()) {
+                self.refresh_text_children(element, fresh.resolved, true, invalidated)?;
             }
             self.sync_pseudo_children(
                 tnode,
@@ -444,11 +471,19 @@ impl RetainedLayout {
                 invalidated,
             )?;
             if let Some(meta) = self.meta.get_mut(&tnode) {
-                meta.style = Some(new_style);
+                meta.style = Some(new_style.clone());
                 meta.order = fresh.order;
                 meta.resolved = Some(fresh.resolved);
-                meta.cascade_transform = fresh.cascade_transform;
-                meta.paint_visuals = fresh.paint_visuals;
+                meta.cascade_transform = fresh.cascade_transform.clone();
+                meta.paint_visuals = fresh.paint_visuals.clone();
+                meta.target_style = Some(new_style);
+                meta.target_order = fresh.order;
+                meta.target_resolved = Some(fresh.resolved);
+                meta.target_cascade_transform = fresh.cascade_transform;
+                meta.target_paint_visuals = fresh.paint_visuals;
+                meta.written_explicit = fresh.written_explicit;
+                meta.intrinsic_aspect_ratio = fresh.intrinsic_aspect_ratio;
+                meta.owner_logical_align = fresh.owner_logical_align;
                 meta.icon = fresh.icon;
                 meta.image = fresh.image;
                 meta.cursor = fresh.cursor;
@@ -600,6 +635,18 @@ impl RetainedLayout {
         let style_changed = meta.style.as_ref() != Some(&new_style);
         let order_changed = meta.order != fresh.order;
         let text_style_changed = old_text_style != Some(fresh.resolved.text_style());
+        let old_target_text_style = meta.target_resolved.map(ResolvedStyle::text_style);
+        let target_layout_changed = meta.target_style.as_ref() != Some(&new_style)
+            || meta.target_order != fresh.order
+            || old_target_text_style != Some(fresh.resolved.text_style())
+            || meta
+                .target_resolved
+                .map(ResolvedStyle::establishes_fixed_cb)
+                != Some(fresh.resolved.establishes_fixed_cb())
+            || meta.target_text != fresh.display_text;
+        if target_layout_changed {
+            self.target_layout_dirty = true;
+        }
         if style_changed {
             self.tree
                 .set_style(node, new_style.clone())
@@ -615,15 +662,14 @@ impl RetainedLayout {
         {
             invalidate(&self.tree, self.root, parent, invalidated);
         }
-        self.sync_element_fixed_cb(
-            node,
-            element.id(),
-            fresh.resolved,
-            fresh.cascade_transform.as_ref(),
-            motion,
-            env,
-            invalidated,
-        )?;
+        let _ = motion;
+        if self
+            .tree
+            .set_establishes_fixed_cb(node, fresh.resolved.establishes_fixed_cb())
+            .map_err(layout_error)?
+        {
+            invalidate(&self.tree, self.root, node, invalidated);
+        }
         if let Some(desired) = fresh.display_text {
             let current = self.tree.get_node_context(node);
             let equal = current.is_some_and(|context| {
@@ -636,11 +682,15 @@ impl RetainedLayout {
                 invalidate(&self.tree, self.root, node, invalidated);
             }
             if let Some(meta) = self.meta.get_mut(&node) {
-                meta.text = Some(desired);
+                meta.text = Some(desired.clone());
+                meta.target_text = Some(desired);
             }
         }
-        if text_style_changed || self.cascade.is_active() {
-            self.refresh_text_children(element, fresh.resolved, invalidated)?;
+        if text_style_changed
+            || old_target_text_style != Some(fresh.resolved.text_style())
+            || self.cascade.is_active()
+        {
+            self.refresh_text_children(element, fresh.resolved, true, invalidated)?;
         }
         self.sync_pseudo_children(
             node,
@@ -651,11 +701,19 @@ impl RetainedLayout {
             invalidated,
         )?;
         if let Some(meta) = self.meta.get_mut(&node) {
-            meta.style = Some(new_style);
+            meta.style = Some(new_style.clone());
             meta.order = fresh.order;
             meta.resolved = Some(fresh.resolved);
-            meta.cascade_transform = fresh.cascade_transform;
-            meta.paint_visuals = fresh.paint_visuals;
+            meta.cascade_transform = fresh.cascade_transform.clone();
+            meta.paint_visuals = fresh.paint_visuals.clone();
+            meta.target_style = Some(new_style);
+            meta.target_order = fresh.order;
+            meta.target_resolved = Some(fresh.resolved);
+            meta.target_cascade_transform = fresh.cascade_transform;
+            meta.target_paint_visuals = fresh.paint_visuals;
+            meta.written_explicit = fresh.written_explicit;
+            meta.intrinsic_aspect_ratio = fresh.intrinsic_aspect_ratio;
+            meta.owner_logical_align = fresh.owner_logical_align;
             meta.logical_parent = index.parent(key);
             meta.icon = fresh.icon;
             meta.image = fresh.image;
@@ -669,10 +727,14 @@ impl RetainedLayout {
     }
 
     /// 父元素字号变化时，直接文本子节点的测量输入随之变化。
+    ///
+    /// `update_target == true` 时同时更新 `meta.target_text` 并在目标变化时标脏 L2 缓存；
+    /// 动效帧叠加路径传入 `false`，保留 L2 目标文本输入不被动画中间字号污染。
     pub(super) fn refresh_text_children(
         &mut self,
         element: &SnapshotElement,
         resolved: ResolvedStyle,
+        update_target: bool,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
         for child in element.children() {
@@ -687,90 +749,88 @@ impl RetainedLayout {
             let equal = current.is_some_and(|context| {
                 context.text == desired.text && context.style == desired.style
             });
-            if equal {
-                continue;
+            if !equal {
+                self.tree
+                    .set_node_context(node, Some(desired.clone()))
+                    .map_err(layout_error)?;
+                invalidate(&self.tree, self.root, node, invalidated);
             }
-            self.tree
-                .set_node_context(node, Some(desired.clone()))
-                .map_err(layout_error)?;
-            invalidate(&self.tree, self.root, node, invalidated);
             if let Some(meta) = self.meta.get_mut(&node) {
-                meta.text = Some(desired);
+                meta.text = Some(desired.clone());
+                if update_target && meta.target_text.as_ref() != Some(&desired) {
+                    meta.target_text = Some(desired);
+                    self.target_layout_dirty = true;
+                }
             }
         }
         Ok(())
     }
 
-    /// 单源同步元素的 `position: fixed` 包含块标记：综合静态声明变换与运行中的变换过渡。
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sync_element_fixed_cb(
-        &mut self,
-        tnode: TaffyNodeId,
-        id: NodeId,
-        resolved: ResolvedStyle,
-        cascade_transform: Option<&CascadeTransform>,
-        motion: &Motion,
-        env: &SceneEnv,
-        invalidated: &mut HashSet<TaffyNodeId>,
-    ) -> Result<(), SceneError> {
-        let from_motion = !resolved.establishes_fixed_cb()
-            && motion.has_active_transform_transition(id, resolved, cascade_transform, env);
-        let desired = resolved.establishes_fixed_cb() || from_motion;
-        if from_motion {
-            self.motion_fixed_cbs.insert(tnode);
-        } else {
-            self.motion_fixed_cbs.remove(&tnode);
-        }
-        if self
-            .tree
-            .set_establishes_fixed_cb(tnode, desired)
-            .map_err(layout_error)?
-        {
-            invalidate(&self.tree, self.root, tnode, invalidated);
-        }
-        Ok(())
+    /// 检查给定 Taffy 节点在目标态是否声明了 `display: none`（供 L2 目标滚动测量使用）。
+    pub(super) fn is_node_target_display_none(&self, node: TaffyNodeId) -> bool {
+        self.meta.get(&node).is_some_and(|meta| {
+            meta.target_style
+                .as_ref()
+                .or(meta.style.as_ref())
+                .is_some_and(|s| s.display == taffy::prelude::Display::None)
+        })
     }
 
-    /// 在样式未变化或仅时钟推进帧同步受变换过渡维持的 `position: fixed` 包含块；
-    /// 过渡落稳后自动释放包含块并仅对该子树触发一次重排。
-    pub(super) fn sync_motion_fixed_cbs(
-        &mut self,
-        motion: &Motion,
-        env: &SceneEnv,
-        invalidated: &mut HashSet<TaffyNodeId>,
-    ) -> Result<(), SceneError> {
-        if self.motion_fixed_cbs.is_empty() && !motion.has_tracks() {
-            return Ok(());
+    /// 检查给定 Taffy 节点是否声明了 `display: none`。
+    pub(super) fn is_node_display_none(&self, node: TaffyNodeId) -> bool {
+        self.meta.get(&node).is_some_and(|meta| {
+            meta.style
+                .as_ref()
+                .is_some_and(|s| s.display == taffy::prelude::Display::None)
+        })
+    }
+
+    /// 检查给定 Taffy 节点自身或其任意逻辑祖先（跨越脱离 Taffy 流的 `<overlay>` 根）是否声明了 `display: none`。
+    pub(super) fn is_node_in_display_none_subtree(&self, mut node: TaffyNodeId) -> bool {
+        loop {
+            if node == self.root {
+                return false;
+            }
+            if self.is_node_display_none(node) {
+                return true;
+            }
+            let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) else {
+                return false;
+            };
+            let Some(&parent_node) = self.nodes.get(&parent_key) else {
+                return false;
+            };
+            node = parent_node;
         }
-        let mut candidates: Vec<TaffyNodeId> = self.motion_fixed_cbs.iter().copied().collect();
-        for id in motion.track_node_ids() {
-            if let Some(tnode) = self.element_node(id)
-                && !self.motion_fixed_cbs.contains(&tnode)
+    }
+
+    /// 检查给定元素自身或其任意逻辑祖先是否声明了 `display: none`。
+    pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
+        self.element_node(id)
+            .is_some_and(|node| self.is_node_in_display_none_subtree(node))
+    }
+
+    /// 返回给定元素沿逻辑父链向上的全部祖先元素 ID（不含自身）。
+    pub(super) fn logical_ancestors(&self, id: NodeId) -> Vec<NodeId> {
+        let mut ancestors = Vec::new();
+        let Some(mut node) = self.element_node(id) else {
+            return ancestors;
+        };
+        while let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) {
+            let Some(&parent_node) = self.nodes.get(&parent_key) else {
+                break;
+            };
+            if parent_node == self.root {
+                break;
+            }
+            if let Some(super::build::Kind::Element(parent_id)) =
+                self.meta.get(&parent_node).map(|m| m.kind)
             {
-                candidates.push(tnode);
+                ancestors.push(parent_id);
             }
+            node = parent_node;
         }
-        for tnode in candidates {
-            let Some(meta) = self.meta.get(&tnode) else {
-                self.motion_fixed_cbs.remove(&tnode);
-                continue;
-            };
-            let (Kind::Element(id), Some(resolved)) = (meta.kind, meta.resolved) else {
-                self.motion_fixed_cbs.remove(&tnode);
-                continue;
-            };
-            let cascade_transform = meta.cascade_transform.clone();
-            self.sync_element_fixed_cb(
-                tnode,
-                id,
-                resolved,
-                cascade_transform.as_ref(),
-                motion,
-                env,
-                invalidated,
-            )?;
-        }
-        Ok(())
+        ancestors
     }
 }
 

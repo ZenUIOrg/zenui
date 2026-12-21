@@ -74,19 +74,9 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         );
     }
 
-    // 合法阶跃缓动与 `white-space: pre` 返回明确步骤的 Deferred；`-webkit-line-clamp: 2` 在 S03 放行。
-    assert!(matches!(
-        check_decl("transition-timing-function: steps(4, end)")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
-    assert!(matches!(
-        check_decl("transition: opacity 150ms step-end")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+    // S06 已放行合法阶跃缓动；`white-space: pre` 保持 S08 延后；`-webkit-line-clamp: 2` 在 S03 放行。
+    assert!(check_decl("transition-timing-function: steps(4, end)").is_ok());
+    assert!(check_decl("transition: opacity 150ms step-end").is_ok());
     assert!(matches!(
         check_decl("white-space: pre").unwrap_err().status,
         CapabilityStatus::Deferred { step: "S08", .. }
@@ -260,12 +250,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     }
     assert!(check_decl("transition-property: none").is_ok());
     assert!(check_decl("transition-property: inherit").is_ok());
-    assert!(matches!(
-        check_decl("transition-property: initial")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+    assert!(check_decl("transition-property: initial").is_ok());
     assert!(check_decl("transition: none 150ms").is_ok());
     assert!(check_decl("transition-duration: 0ms").is_ok());
     assert!(check_decl("rotate: 0deg").is_ok());
@@ -406,14 +391,8 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         Err(DeclInternError::UnknownProperty(p)) if p == "--"
     ));
     assert!(!super::property::is_custom_interned("--"));
-    assert!(matches!(
-        check_decl("transition-property: --").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
-    assert!(matches!(
-        check_decl("transition: -- 150ms").unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+    assert!(check_decl("transition-property: --").is_ok());
+    assert!(check_decl("transition: -- 150ms").is_ok());
 
     for ok_outline in [
         "outline-style: auto",
@@ -497,12 +476,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
             "`{bad_multi}` must be Unsupported"
         );
     }
-    assert!(matches!(
-        check_decl("transition: opacity 150ms, transform 200ms")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+    assert!(check_decl("transition: opacity 150ms, transform 200ms").is_ok());
     assert!(matches!(check_decl("box-shadow: red var(--a)"), Ok(())));
 }
 
@@ -660,18 +634,8 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
         check_decl("border-radius: 1 / 2").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(matches!(
-        check_decl("transition: opacity 150ms -50ms")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
-    assert!(matches!(
-        check_decl("transition: opacity -150ms 50ms")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+    assert!(check_decl("transition: opacity 150ms -50ms").is_ok());
+    assert!(check_decl("transition: opacity -150ms 50ms").is_ok());
     for ok_ar in [
         "aspect-ratio: auto 16 / 9",
         "aspect-ratio: 16 / 9 auto",
@@ -931,18 +895,8 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             .unwrap()
         )
     );
-    assert!(matches!(
-        check_decl("transition-timing-function: steps(calc(2.0))")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
-    assert!(matches!(
-        check_decl("transition: var(--dur) -150ms")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
-    ));
+    assert!(check_decl("transition-timing-function: steps(calc(2.0))").is_ok());
+    assert!(check_decl("transition: var(--dur) -150ms").is_ok());
 
     for bad_bg in [
         "background: red red",
@@ -1085,7 +1039,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         );
     }
     assert!(check_decl("background: 0 / 0").is_ok());
-    for def_s06 in [
+    for ok_s06 in [
         "transition-timing-function: steps(calc(2.0))",
         "transition-timing-function: steps(calc(2), jump-none)",
         "transition-timing-function: linear(0, 1)",
@@ -1104,11 +1058,9 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "animation: spin 1s linear infinite, pulse 2s ease",
     ] {
         assert!(
-            matches!(
-                check_decl(def_s06).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S06", .. }
-            ),
-            "`{def_s06}` should be Deferred(S06)"
+            check_decl(ok_s06).is_ok(),
+            "`{ok_s06}` should pass CURRENT in S06, got {:?}",
+            check_decl(ok_s06)
         );
     }
 
@@ -1250,7 +1202,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         CapabilityStatus::Unsupported { .. }
     ));
 
-    for def_s06_motion in [
+    for ok_s06_motion in [
         "transition-property: red",
         "transition-property: transparent",
         "transition-property: currentColor",
@@ -1270,12 +1222,9 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "transition-timing-function: linear(0 10%, 50% 1)",
     ] {
         assert!(
-            matches!(
-                check_decl(def_s06_motion).unwrap_err().status,
-                CapabilityStatus::Deferred { step: "S06", .. }
-            ),
-            "`{def_s06_motion}` should be Deferred(S06), got {:?}",
-            check_decl(def_s06_motion)
+            check_decl(ok_s06_motion).is_ok(),
+            "`{ok_s06_motion}` should pass CURRENT in S06, got {:?}",
+            check_decl(ok_s06_motion)
         );
     }
 

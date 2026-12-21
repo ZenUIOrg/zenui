@@ -43,6 +43,24 @@ pub struct StaticLoweredProperty {
     pub descriptors: &'static [(&'static str, &'static str)],
 }
 
+/// 供 `view!` 宏展开静态已下沉 `class="..."` 使用的单个 `@keyframes` 停点静态描述。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticLoweredKeyframeStop {
+    /// 停点偏移（万分之一百分点，`0..=1_000_000`）。
+    pub offsets_bp: &'static [u32],
+    /// 声明列表 `(property, value)`。
+    pub decls: &'static [(&'static str, &'static str)],
+}
+
+/// 供 `view!` 宏展开静态已下沉 `class="..."` 使用的 `@keyframes` 静态描述。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticLoweredKeyframes {
+    /// 关键帧动画名（如 `spin`/`ping`/`pulse`/`bounce`）。
+    pub name: &'static str,
+    /// 关键帧停点列表。
+    pub stops: &'static [StaticLoweredKeyframeStop],
+}
+
 /// 一张样式表：保持 `Copy` 与零 `Drop` 胶水，支持 `const` 作用域表与零锁已编译样式表句柄。
 #[derive(Clone, Copy, Debug)]
 pub struct Sheet {
@@ -342,6 +360,17 @@ impl Sheet {
         properties: &'static [StaticLoweredProperty],
         theme_defaults: &'static [(&'static str, &'static str)],
     ) -> &'static Sheet {
+        Self::interned_lowered_class_with_keyframes(tokens, rules, properties, &[], theme_defaults)
+    }
+
+    /// 驻留带前端提升 `@keyframes` 定义的已下沉 class 样式表。
+    pub fn interned_lowered_class_with_keyframes(
+        tokens: &'static [&'static str],
+        rules: &'static [StaticLoweredRule],
+        properties: &'static [StaticLoweredProperty],
+        keyframes: &'static [StaticLoweredKeyframes],
+        theme_defaults: &'static [(&'static str, &'static str)],
+    ) -> &'static Sheet {
         let res = Self::try_intern_lowered_class_with(tokens, || {
             let mut builder = LoweredSheetBuilder::new(CapabilityMatrix::CURRENT);
             for prop in properties {
@@ -351,6 +380,28 @@ impl Sheet {
                     .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                     .collect();
                 builder.push_lowered_property(prop.name, &descs)?;
+            }
+            for kf in keyframes {
+                let owned_decls: Vec<Vec<(String, String)>> = kf
+                    .stops
+                    .iter()
+                    .map(|stop| {
+                        stop.decls
+                            .iter()
+                            .map(|&(p, v)| (p.to_owned(), v.to_owned()))
+                            .collect()
+                    })
+                    .collect();
+                let stop_refs: Vec<super::sheet::LoweredKeyframeStop<'_>> = kf
+                    .stops
+                    .iter()
+                    .zip(&owned_decls)
+                    .map(|(stop, decls)| super::sheet::LoweredKeyframeStop {
+                        offsets_bp: stop.offsets_bp,
+                        decls: decls.as_slice(),
+                    })
+                    .collect();
+                builder.push_lowered_keyframes(kf.name, &stop_refs)?;
             }
             for rule in rules {
                 let at_rules: Vec<(String, String)> = rule

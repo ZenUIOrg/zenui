@@ -119,6 +119,11 @@ impl<'a> TestWindow<'a> {
         Ok(TestTree::from_snapshot(&self.snapshot()?))
     }
 
+    /// 推进当前窗口/树场景的确定性动效时钟、执行悬停布局收敛并交付 Presence 进出场完成事实。
+    pub fn advance_motion(&mut self, delta: std::time::Duration) -> Result<&Scene, TestError> {
+        self.app.advance_motion_for(self.window_ctx(), delta)
+    }
+
     /// 当前场景；按 `(revision, env generation, interaction generation)` 缓存。
     pub fn scene(&mut self) -> Result<&Scene, TestError> {
         self.app.scene_for(self.window_ctx())

@@ -1036,13 +1036,13 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
             );
         }
 
+        // S06 已放行 `transition-property: all` 初始态，`transition-property`/`transition` 上的 CSS-wide 重置放行。
         for prop in ["transition-property", "transition"] {
-            let err = CapabilityMatrix::CURRENT
-                .check_declaration_css(prop, kw)
-                .expect_err("S06-initial wide reset must fail CURRENT");
             assert!(
-                matches!(err.status, CapabilityStatus::Deferred { step: "S06", .. }),
-                "`{prop}: {kw}` expected Deferred(S06), got {err:?}"
+                CapabilityMatrix::CURRENT
+                    .check_declaration_css(prop, kw)
+                    .is_ok(),
+                "`{prop}: {kw}` must pass CURRENT in S06"
             );
         }
     }
@@ -1122,7 +1122,7 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
         &env,
     )
     .expect("resolve var() under CURRENT");
-    for prop in ["display", "cursor", "transition-property"] {
+    for prop in ["display", "cursor"] {
         assert!(
             trace
                 .properties
@@ -1133,6 +1133,7 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
     }
     assert_eq!(trace.computed_value("container-type"), "normal");
     assert_eq!(trace.computed_value("flex-basis"), "auto");
+    assert_eq!(trace.computed_value("transition-property"), "all");
 
     // Tier 2（resolve 期）：有合法下层/父级 S01 值时，`revert-layer`/`inherit`/继承 `cursor: unset|revert` 正常求值。
     let comp_sheet = CompiledSheet::parse_css(
@@ -1237,7 +1238,10 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
 
     // Tier 2 负例：无下层/根节点上落回 S01 排除值的上下文关键字显式返回 `Err(ResolveError::Capability)`。
     for (css, expected_step) in [
-        ("view { display: flex; display: revert-layer; }", None),
+        (
+            "view { display: flex; display: revert-layer; }",
+            None::<&str>,
+        ),
         ("view { display: inherit; }", None),
         (
             "view { display: flex; display: var(--missing, revert-layer); }",
@@ -1259,9 +1263,6 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
             "view { cursor: pointer; cursor: var(--missing, revert-layer); }",
             None,
         ),
-        ("view { transition-property: revert-layer; }", Some("S06")),
-        ("view { transition: revert-layer; }", Some("S06")),
-        ("view { transition-property: inherit; }", Some("S06")),
     ] {
         let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse ok");
         let err = Resolve::resolve_layers_with_trace(

@@ -13,24 +13,24 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
-use taffy::Size as TaffySize;
-use taffy::prelude::{AvailableSpace, Style};
+use taffy::prelude::Style;
 use zenui_presentation::{
     NodeId, PresentationDelta, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
 use zenui_style::Cursor;
-use zenui_style::cascade::{Environment, ThemeVars};
+use zenui_style::cascade::{ComputedStyle, Environment, ThemeVars, WrittenProperties};
 use zenui_style::theme::Theme;
 
 use crate::SceneError;
 use crate::icon::{IconRegistry, IconShape};
 use crate::image::{ImageRegistry, ResolvedImage};
 use crate::layout::calc_tree::CalcTaffyTree;
-use crate::layout::geometry::Viewport;
-use crate::layout::{layout_error, measure_leaf, text_leaf_style};
+use crate::layout::geometry::{Rect, Viewport};
+use crate::layout::{layout_error, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
-use super::build::{Builder, Kind, OverlayRoot, element_layout, is_overlay_element};
+use super::build::{Builder, GhostFixedCb, Kind, OverlayRoot, element_layout, is_overlay_element};
+pub(super) use super::build::{compute_layout, compute_layout_with_ghost_bounds};
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::conditions::{ContainerMeasure, has_container_conditions};
 use super::interaction::{InteractionPaths, SceneEnv};
@@ -43,93 +43,74 @@ use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 /// `style` / `text` 是 Taffy 的输入：只有它们变化才需要重排该节点。
 /// `resolved` 是绘制输入，颜色变化只更新它，不弄脏几何。
 pub(super) struct NodeMeta {
-    /// 节点类别；元素携带公开 Node ID。
     pub(super) kind: Kind,
-    /// 元素 intrinsic；文本 leaf 为 `None`。intrinsic 变化走全量重建。
+    pub(super) snapshot_key: Option<PresentationKey>,
     pub(super) intrinsic: Option<Intrinsic>,
-    /// 元素交给 Taffy 的样式；文本 leaf 为 `None`。
     pub(super) style: Option<Style>,
-    /// 元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
     pub(super) order: i32,
-    /// 文本测量输入；文本 leaf 与 `text-input` 都有。
     pub(super) text: Option<TextContext>,
-    /// 元素的绘制样式；文本 leaf 沿用父元素的文本样式。
     pub(super) resolved: Option<ResolvedStyle>,
-    /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<crate::scene::motion::CascadeTransform>,
-    /// 稀疏 S03 扩展绘制属性块（常态全默认时为 `None`）。
     pub(super) paint_visuals: Option<Arc<super::PaintVisuals>>,
-    /// 快照逻辑父键（跨脱离 Taffy 流的 `<overlay>` 边界保留真实逻辑祖先链）。
+    /// 伪元素目标级联计算样式（元素直接读 `cascade.cached`）。
+    pub(super) target_computed: Option<Arc<ComputedStyle>>,
+    /// 动效叠加前的目标 Taffy 样式、排序、文本与绘制样式（供 S06 预布局遍与 L2 目标布局缓存使用）。
+    pub(super) target_style: Option<Style>,
+    pub(super) target_order: i32,
+    pub(super) target_text: Option<TextContext>,
+    pub(super) target_resolved: Option<ResolvedStyle>,
+    pub(super) target_cascade_transform: Option<crate::scene::motion::CascadeTransform>,
+    pub(super) target_paint_visuals: Option<Arc<super::PaintVisuals>>,
+    pub(super) written_explicit: WrittenProperties,
+    pub(super) intrinsic_aspect_ratio: Option<f32>,
+    pub(super) owner_logical_align: zenui_style::TextAlign,
     pub(super) logical_parent: Option<PresentationKey>,
-    /// 本节点在快照父节点子节点序列（或 `snapshot.roots()`）中的下标，支持 O(depth) 快照定位。
     pub(super) child_index: usize,
-    /// `icon` 已解析的字形；变化只影响绘制，不弄脏布局。
     pub(super) icon: Option<IconShape>,
-    /// `image` 已解析的内容；资产变化只影响绘制与纹理上传。
     pub(super) image: Option<ResolvedImage>,
-    /// 元素自身声明的光标或角色/固有默认；变化只影响宿主光标。
     pub(super) cursor: Option<Cursor>,
-    /// 元素是否是禁用时显示 `not-allowed` 的交互控件。
     pub(super) cursor_control: bool,
-    /// `slide-from` 的解析结果；只影响 overlay 进出场的绘制平移。
     pub(super) slide: Option<crate::scene::motion::SlideSide>,
-    /// 元素矩形不参与指针命中。
     pub(super) hit_transparent: bool,
-    /// 直接子节点的 key 顺序；元素节点使用。
     pub(super) child_keys: Vec<PresentationKey>,
-    /// 解析这条样式时使用的尺寸环境；container 条件是它的函数。
-    ///
-    /// 尺寸条件的缓存身份就是这份内容：视口尺寸不变时，只有最近容器的
-    /// 测量值变化才会重新解析该元素。
     pub(super) size_context: SizeContext,
 }
 
+/// L2 目标布局缓存条目：保存目标态几何与边框/内边距，供焦点显露、滚动与 `transform-box` 使用。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TargetLayoutBox {
+    pub(super) rect: Rect,
+    pub(super) border: taffy::Rect<f32>,
+    pub(super) padding: taffy::Rect<f32>,
+}
+
 impl NodeMeta {
-    fn element_skeleton(
-        id: NodeId,
-        intrinsic: Intrinsic,
+    fn empty(
+        kind: Kind,
         logical_parent: Option<PresentationKey>,
         child_index: usize,
-        child_keys: Vec<PresentationKey>,
         size_context: SizeContext,
     ) -> Self {
         Self {
-            kind: Kind::Element(id),
-            intrinsic: Some(intrinsic),
+            kind,
+            snapshot_key: None,
+            intrinsic: None,
             style: None,
             order: 0,
             text: None,
             resolved: None,
             cascade_transform: None,
             paint_visuals: None,
-            logical_parent,
-            child_index,
-            icon: None,
-            image: None,
-            cursor: None,
-            cursor_control: false,
-            slide: None,
-            hit_transparent: false,
-            child_keys,
-            size_context,
-        }
-    }
-
-    fn text_leaf(
-        context: TextContext,
-        logical_parent: Option<PresentationKey>,
-        child_index: usize,
-        size_context: SizeContext,
-    ) -> Self {
-        Self {
-            kind: Kind::Text,
-            intrinsic: None,
-            style: None,
-            order: 0,
-            text: Some(context),
-            resolved: None,
-            cascade_transform: None,
-            paint_visuals: None,
+            target_computed: None,
+            target_style: None,
+            target_order: 0,
+            target_text: None,
+            target_resolved: None,
+            target_cascade_transform: None,
+            target_paint_visuals: None,
+            written_explicit: WrittenProperties::EMPTY,
+            intrinsic_aspect_ratio: None,
+            owner_logical_align: zenui_style::TextAlign::Start,
             logical_parent,
             child_index,
             icon: None,
@@ -140,6 +121,36 @@ impl NodeMeta {
             hit_transparent: false,
             child_keys: Vec::new(),
             size_context,
+        }
+    }
+
+    fn element_skeleton(
+        id: NodeId,
+        snapshot_key: PresentationKey,
+        intrinsic: Intrinsic,
+        logical_parent: Option<PresentationKey>,
+        child_index: usize,
+        child_keys: Vec<PresentationKey>,
+        size_context: SizeContext,
+    ) -> Self {
+        Self {
+            snapshot_key: Some(snapshot_key),
+            intrinsic: Some(intrinsic),
+            child_keys,
+            ..Self::empty(Kind::Element(id), logical_parent, child_index, size_context)
+        }
+    }
+
+    pub(super) fn text_leaf(
+        context: TextContext,
+        logical_parent: Option<PresentationKey>,
+        child_index: usize,
+        size_context: SizeContext,
+    ) -> Self {
+        Self {
+            text: Some(context.clone()),
+            target_text: Some(context),
+            ..Self::empty(Kind::Text, logical_parent, child_index, size_context)
         }
     }
 }
@@ -195,8 +206,24 @@ pub(super) struct RetainedLayout {
     pub(super) overlays: Vec<OverlayRoot>,
     /// 挂接在源元素 Taffy 节点下的 `::before` / `::after` 合成节点记录。
     pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
-    /// 仅因运行中变换过渡（目标已切为 `none`）而临时维持 `position: fixed` 包含块的节点。
-    pub(super) motion_fixed_cbs: HashSet<TaffyNodeId>,
+    /// L2 目标布局缓存：仅在存在活动布局/文本动画时缓存一次目标态的几何、包含块映射与浮层放置矩形。
+    pub(super) target_layout_rects: HashMap<TaffyNodeId, TargetLayoutBox>,
+    pub(super) target_bases: HashMap<TaffyNodeId, TaffyNodeId>,
+    pub(super) target_hoisted: HashMap<TaffyNodeId, Vec<TaffyNodeId>>,
+    pub(super) target_overlay_rects: HashMap<
+        TaffyNodeId,
+        (
+            super::overlay::OverlayPlacementKey,
+            Option<super::overlay::AnchorGeometry>,
+            Rect,
+        ),
+    >,
+    pub(super) target_layout_dirty: bool,
+    pub(super) has_active_layout_animation: bool,
+    /// 非 overlay 退出幽灵合成根的父容器内容宽度；常规主场景与 overlay 幽灵为 `None`。
+    pub(super) ghost_root_width: Option<f32>,
+    /// 非 overlay 退出幽灵卸载前最近 `establishes_fixed_cb` 祖先快照；无此类祖先时为 `None`。
+    pub(super) ghost_fixed_cb: Option<GhostFixedCb>,
 }
 
 /// 快照的 key 索引；保留构建按 key 定位节点与父节点。
@@ -249,30 +276,38 @@ impl RetainedLayout {
         motion: &Motion,
         shaper: &mut TextShaper,
     ) -> Result<(Self, u64, u64), SceneError> {
+        Self::full_with_root_context(snapshot, viewport, env, paths, motion, shaper, None)
+    }
+
+    /// 同 [`Self::full`]，额外支持为独立退出幽灵微场景注入卸载前父级上下文与父容器尺寸。
+    pub(super) fn full_with_root_context(
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        motion: &Motion,
+        shaper: &mut TextShaper,
+        ghost_ctx: Option<super::build::GhostRootContext<'_>>,
+    ) -> Result<(Self, u64, u64), SceneError> {
         let registered_fonts = shaper.registered_fonts();
+        let ghost_root_width = ghost_ctx
+            .as_ref()
+            .and_then(|c| c.container_size.map(|(w, _)| w));
+        let ghost_fixed_cb = ghost_ctx.as_ref().and_then(|c| c.fixed_cb);
         let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone());
-        let root = builder.build_roots()?;
-        let mut motion_fixed_cbs = HashSet::new();
-        if motion.has_tracks() {
-            for (&tnode, meta) in &builder.meta {
-                if let (Kind::Element(id), Some(resolved)) = (meta.kind, meta.resolved)
-                    && !resolved.establishes_fixed_cb()
-                    && motion.has_active_transform_transition(
-                        id,
-                        resolved,
-                        meta.cascade_transform.as_ref(),
-                        env,
-                    )
-                {
-                    builder
-                        .tree
-                        .set_establishes_fixed_cb(tnode, true)
-                        .map_err(layout_error)?;
-                    motion_fixed_cbs.insert(tnode);
-                }
-            }
+        if let Some(ctx) = ghost_ctx {
+            builder = builder.with_ghost_root_context(ctx);
         }
-        compute_layout(&mut builder.tree, root, viewport, shaper)?;
+        let root = builder.build_roots()?;
+        let _ = motion;
+        compute_layout_with_ghost_bounds(
+            &mut builder.tree,
+            root,
+            viewport,
+            ghost_root_width,
+            ghost_fixed_cb,
+            shaper,
+        )?;
         // overlay 子树与页面根断开，不计入页面布局；它们每次场景构建都会
         // 重新测量，由发射阶段把节点数补进 LayoutStats。
         let overlay_nodes: u64 = builder
@@ -311,7 +346,14 @@ impl RetainedLayout {
             meta: builder.meta,
             overlays,
             pseudo_nodes: builder.pseudo_nodes,
-            motion_fixed_cbs,
+            target_layout_rects: HashMap::new(),
+            target_bases: HashMap::new(),
+            target_hoisted: HashMap::new(),
+            target_overlay_rects: HashMap::new(),
+            target_layout_dirty: true,
+            has_active_layout_animation: false,
+            ghost_root_width,
+            ghost_fixed_cb,
         };
         Ok((state, nodes_recomputed, styles_resolved))
     }
@@ -351,7 +393,6 @@ impl RetainedLayout {
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
         let styles_resolved =
             self.refresh_styles(snapshot, viewport, env, paths, motion, &mut invalidated)?;
-        self.sync_motion_fixed_cbs(motion, env, &mut invalidated)?;
         if !invalidated.is_empty() {
             compute_layout(&mut self.tree, self.root, viewport, shaper)?;
         }
@@ -629,9 +670,9 @@ impl RetainedLayout {
                 }
                 self.remove_pseudo_nodes_for(node, &mut removed_nodes)?;
                 removed_nodes.insert(node);
-                self.motion_fixed_cbs.remove(&node);
                 self.meta.remove(&node);
                 self.tree.remove(node).map_err(layout_error)?;
+                self.target_layout_dirty = true;
             }
         }
         invalidated.retain(|node| !removed_nodes.contains(node));
@@ -689,7 +730,6 @@ impl RetainedLayout {
             else {
                 return Ok(None);
             };
-            self.sync_motion_fixed_cbs(motion, env, &mut invalidated)?;
             if !invalidated.is_empty() {
                 compute_layout(&mut self.tree, self.root, viewport, shaper)?;
             }
@@ -848,11 +888,13 @@ impl RetainedLayout {
                 .unwrap_or(TextStyle::DEFAULT);
             let desired = TextContext::new(text, parent_style);
             let meta = self.meta.get_mut(&tnode).expect("a retained text node");
-            let changed = meta.text.as_ref().is_none_or(|current| {
+            let changed = meta.target_text.as_ref().is_none_or(|current| {
                 current.text != desired.text || current.style != desired.style
             });
             if changed {
-                meta.text = Some(desired);
+                meta.text = Some(desired.clone());
+                meta.target_text = Some(desired);
+                self.target_layout_dirty = true;
                 dirty.insert(key);
             }
         }
@@ -903,8 +945,8 @@ impl RetainedLayout {
                 &mut invalidated,
             )?;
         }
-        self.sync_motion_fixed_cbs(motion, env, &mut invalidated)?;
         if !invalidated.is_empty() || created > 0 {
+            self.target_layout_dirty = true;
             compute_layout(&mut self.tree, self.root, viewport, shaper)?;
         }
         self.size_conditions = has_container_conditions(snapshot);
@@ -953,14 +995,17 @@ impl RetainedLayout {
             None,
         )?;
         debug_assert!(!self.cascade.is_active());
-        let mut layout_changed = meta.style.as_ref() != Some(&fresh.style)
-            || meta.order != fresh.order
-            || meta.resolved.map(ResolvedStyle::establishes_fixed_cb)
+        let mut layout_changed = meta.target_style.as_ref() != Some(&fresh.style)
+            || meta.target_order != fresh.order
+            || meta
+                .target_resolved
+                .map(ResolvedStyle::establishes_fixed_cb)
                 != Some(fresh.resolved.establishes_fixed_cb());
-        if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {
+        if meta.target_resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style())
+        {
             layout_changed = true;
         }
-        let text_changed = match (&meta.text, &fresh.display_text) {
+        let text_changed = match (&meta.target_text, &fresh.display_text) {
             (Some(current), Some(desired)) => {
                 current.text != desired.text || current.style != desired.style
             }
@@ -970,12 +1015,23 @@ impl RetainedLayout {
         if text_changed {
             layout_changed = true;
         }
+        if layout_changed {
+            self.target_layout_dirty = true;
+        }
         let meta = self.meta.get_mut(&tnode).expect("a retained element node");
-        meta.style = Some(fresh.style);
+        meta.style = Some(fresh.style.clone());
         meta.order = fresh.order;
         meta.resolved = Some(fresh.resolved);
-        meta.cascade_transform = fresh.cascade_transform;
-        meta.paint_visuals = fresh.paint_visuals;
+        meta.cascade_transform = fresh.cascade_transform.clone();
+        meta.paint_visuals = fresh.paint_visuals.clone();
+        meta.target_style = Some(fresh.style);
+        meta.target_order = fresh.order;
+        meta.target_resolved = Some(fresh.resolved);
+        meta.target_cascade_transform = fresh.cascade_transform;
+        meta.target_paint_visuals = fresh.paint_visuals;
+        meta.written_explicit = fresh.written_explicit;
+        meta.intrinsic_aspect_ratio = fresh.intrinsic_aspect_ratio;
+        meta.owner_logical_align = fresh.owner_logical_align;
         meta.logical_parent = index.parent(key);
         meta.icon = fresh.icon;
         meta.image = fresh.image;
@@ -985,7 +1041,8 @@ impl RetainedLayout {
         meta.hit_transparent = fresh.hit_transparent;
         meta.size_context = size;
         if let Some(desired) = fresh.display_text {
-            meta.text = Some(desired);
+            meta.text = Some(desired.clone());
+            meta.target_text = Some(desired);
         }
         Ok(Some(layout_changed))
     }
@@ -1017,7 +1074,7 @@ impl RetainedLayout {
             let desired_order = meta.order;
             let desired_text = meta.text.clone();
             let resolved = meta.resolved.expect("an element has a resolved style");
-            let cascade_transform = meta.cascade_transform.clone();
+            let _ = motion;
             if self.tree.style(tnode).map_err(layout_error)? != &desired_style {
                 self.tree
                     .set_style(tnode, desired_style)
@@ -1032,15 +1089,13 @@ impl RetainedLayout {
             {
                 invalidate(&self.tree, self.root, parent, invalidated);
             }
-            self.sync_element_fixed_cb(
-                tnode,
-                element.id(),
-                resolved,
-                cascade_transform.as_ref(),
-                motion,
-                env,
-                invalidated,
-            )?;
+            if self
+                .tree
+                .set_establishes_fixed_cb(tnode, resolved.establishes_fixed_cb())
+                .map_err(layout_error)?
+            {
+                invalidate(&self.tree, self.root, tnode, invalidated);
+            }
             let current = self.tree.get_node_context(tnode);
             let context_changed = match (&current, &desired_text) {
                 (Some(current), Some(desired)) => {
@@ -1055,7 +1110,7 @@ impl RetainedLayout {
                     .map_err(layout_error)?;
                 invalidate(&self.tree, self.root, tnode, invalidated);
             }
-            self.refresh_text_children(element, resolved, invalidated)?;
+            self.refresh_text_children(element, resolved, true, invalidated)?;
             resolved.text_style()
         };
         let mut children = Vec::with_capacity(element.child_count() + 2);
@@ -1269,13 +1324,24 @@ impl RetainedLayout {
                         let text = layout.display_text;
                         NodeMeta {
                             kind: Kind::Element(element.id()),
+                            snapshot_key: Some(key),
                             intrinsic: Some(layout.intrinsic),
-                            style: Some(layout.style),
+                            style: Some(layout.style.clone()),
                             order: layout.order,
-                            text,
+                            text: text.clone(),
                             resolved: Some(layout.resolved),
-                            cascade_transform: layout.cascade_transform,
-                            paint_visuals: layout.paint_visuals,
+                            cascade_transform: layout.cascade_transform.clone(),
+                            paint_visuals: layout.paint_visuals.clone(),
+                            target_computed: None,
+                            target_style: Some(layout.style),
+                            target_order: layout.order,
+                            target_text: text,
+                            target_resolved: Some(layout.resolved),
+                            target_cascade_transform: layout.cascade_transform,
+                            target_paint_visuals: layout.paint_visuals,
+                            written_explicit: layout.written_explicit,
+                            intrinsic_aspect_ratio: layout.intrinsic_aspect_ratio,
+                            owner_logical_align: layout.owner_logical_align,
                             logical_parent: index.parent(key),
                             child_index,
                             icon: layout.icon,
@@ -1290,6 +1356,7 @@ impl RetainedLayout {
                     }
                     None => NodeMeta::element_skeleton(
                         element.id(),
+                        key,
                         intrinsic,
                         index.parent(key),
                         child_index,
@@ -1333,59 +1400,20 @@ impl RetainedLayout {
         self.nodes.get(&id.presentation_key()).copied()
     }
 
-    /// 检查给定 Taffy 节点是否声明了 `display: none`。
-    pub(super) fn is_node_display_none(&self, node: TaffyNodeId) -> bool {
-        self.meta.get(&node).is_some_and(|meta| {
-            meta.style
-                .as_ref()
-                .is_some_and(|s| s.display == taffy::prelude::Display::None)
-        })
+    /// 节点在目标态样式下是否建立 `position: fixed` 包含块。
+    pub(super) fn node_target_establishes_fixed_cb(&self, node: TaffyNodeId) -> bool {
+        self.meta
+            .get(&node)
+            .and_then(|meta| meta.target_resolved.or(meta.resolved))
+            .is_some_and(ResolvedStyle::establishes_fixed_cb)
     }
 
-    /// 检查给定 Taffy 节点自身或其任意逻辑祖先（跨越脱离 Taffy 流的 `<overlay>` 根）是否声明了 `display: none`。
-    pub(super) fn is_node_in_display_none_subtree(&self, mut node: TaffyNodeId) -> bool {
-        loop {
-            if node == self.root {
-                return false;
-            }
-            if self.is_node_display_none(node) {
-                return true;
-            }
-            let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) else {
-                return false;
-            };
-            let Some(&parent_node) = self.nodes.get(&parent_key) else {
-                return false;
-            };
-            node = parent_node;
-        }
-    }
-
-    /// 检查给定元素自身或其任意逻辑祖先是否声明了 `display: none`。
-    pub(super) fn is_in_display_none_subtree(&self, id: NodeId) -> bool {
-        self.element_node(id)
-            .is_some_and(|node| self.is_node_in_display_none_subtree(node))
-    }
-
-    /// 返回给定元素沿逻辑父链向上的全部祖先元素 ID（不含自身）。
-    pub(super) fn logical_ancestors(&self, id: NodeId) -> Vec<NodeId> {
-        let mut ancestors = Vec::new();
-        let Some(mut node) = self.element_node(id) else {
-            return ancestors;
-        };
-        while let Some(parent_key) = self.meta.get(&node).and_then(|meta| meta.logical_parent) {
-            let Some(&parent_node) = self.nodes.get(&parent_key) else {
-                break;
-            };
-            if parent_node == self.root {
-                break;
-            }
-            if let Some(Kind::Element(parent_id)) = self.meta.get(&parent_node).map(|m| m.kind) {
-                ancestors.push(parent_id);
-            }
-            node = parent_node;
-        }
-        ancestors
+    /// 清空全部 L2 目标布局缓存（页面与独立浮层）。
+    pub(super) fn clear_target_layout_cache(&mut self) {
+        self.target_layout_rects.clear();
+        self.target_bases.clear();
+        self.target_hoisted.clear();
+        self.target_overlay_rects.clear();
     }
 
     /// 判断保留布局树中的 `CalcArena` 是否已超出有界复用阈值，需要回退全量重建以清空历史槽位。
@@ -1441,29 +1469,4 @@ pub(super) fn invalidate(
         invalidated.insert(node);
         current = tree.parent(node);
     }
-}
-
-pub(super) fn compute_layout(
-    tree: &mut CalcTaffyTree<TextContext>,
-    root: TaffyNodeId,
-    viewport: Viewport,
-    shaper: &mut TextShaper,
-) -> Result<(), SceneError> {
-    let available = TaffySize {
-        width: AvailableSpace::Definite(viewport.width()),
-        height: AvailableSpace::MaxContent,
-    };
-    let fixed_icb = TaffySize {
-        width: viewport.width(),
-        height: viewport.height(),
-    };
-    let fixed_icb_direction = tree.style(root).map_err(layout_error)?.direction;
-    tree.compute_layout_with_viewport(
-        root,
-        available,
-        fixed_icb,
-        fixed_icb_direction,
-        |inputs, _node, context, style, calcs| measure_leaf(shaper, inputs, context, style, calcs),
-    )
-    .map_err(layout_error)
 }

@@ -89,6 +89,8 @@ pub struct Effects {
     pub animation_fill_mode: Option<Arc<str>>,
     /// `animation-play-state`
     pub animation_play_state: Option<Arc<str>>,
+    /// S06 多层过渡与关键帧动画的完整类型化配置（默认全初始态时折叠为 `None`）。
+    pub motion: Option<Arc<super::motion_ir::MotionStyle>>,
 }
 
 /// 直接父级已注册 `@property` 槽位（含 `inherits: false`）伴随元信息快照。

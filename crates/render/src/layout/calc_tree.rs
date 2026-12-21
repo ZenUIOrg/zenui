@@ -498,6 +498,12 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(&self.slot(node)?.hoisted_children)
     }
 
+    /// 读取当前托管 `node` 的包含块（与 [`Self::hoisted_children`] 互为双射）。
+    pub(crate) fn hoisted_by(&self, node: NodeId) -> Option<NodeId> {
+        let idx = self.slot_index(node)?;
+        self.slots[idx].hoisted_by
+    }
+
     /// 替换容器的子节点列表。
     pub(crate) fn set_children(&mut self, node: NodeId, children: &[NodeId]) -> TaffyResult<()> {
         let idx = self

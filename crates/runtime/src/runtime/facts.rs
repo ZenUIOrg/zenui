@@ -368,7 +368,8 @@ pub(super) fn missing_anchor_fact_slots(
 /// 挂载期的全部元素事实槽校验。
 ///
 /// 位置错误优先于漏接：非法位置报告 `FactSlot`，锚定 overlay 缺少必需槽
-/// 报告 `MissingFactSlots`，非 overlay 上的进出场完成槽报告 `FactSlot`。
+/// 报告 `MissingFactSlots`；`on:enterfinished` / `on:exitfinished` 允许挂接在任意
+/// Presence 或 `overlay` 元素上。
 pub(super) fn validate_fact_slots(
     plan: &zenui_view::ElementPlan,
     event_kinds: &[EventKind],
@@ -382,21 +383,6 @@ pub(super) fn validate_fact_slots(
     let has_lost = event_kinds.contains(&EventKind::AnchorLost);
     if let Some((slot, reason)) = missing_anchor_fact_slots(plan, has_visibility, has_lost) {
         return Err(MountError::MissingFactSlots { slot, reason });
-    }
-    if let Some(kind) = event_kinds
-        .iter()
-        .find(|kind| matches!(kind, EventKind::EnterFinished | EventKind::ExitFinished))
-        && plan.intrinsic != Some(Intrinsic::Overlay)
-    {
-        let slot = match kind {
-            EventKind::EnterFinished => "enterfinished",
-            EventKind::ExitFinished => "exitfinished",
-            _ => unreachable!("only overlay motion kinds are selected"),
-        };
-        return Err(MountError::FactSlot {
-            slot,
-            reason: "overlay motion facts require an `overlay` root",
-        });
     }
     Ok(())
 }

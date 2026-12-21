@@ -430,3 +430,448 @@ fn s02_tailwind_layout_vocabulary_and_space_utilities_lower_and_resolve() {
         LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::ZERO))
     );
 }
+
+#[test]
+fn builtin_tailwind_animate_utilities_attach_official_keyframes_on_demand() {
+    let mut ds = DesignSystem::zenui();
+    let spec_none = ds
+        .lower_candidates_static_spec(&["flex", "p-4"], CapabilityMatrix::CURRENT)
+        .expect("lower plain utilities");
+    assert!(spec_none.keyframes.is_empty());
+
+    let spec_current = ds
+        .lower_candidates_static_spec(
+            &["animate-spin", "animate-pulse"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("lower animate-spin and animate-pulse");
+    let names_current: Vec<&str> = spec_current
+        .keyframes
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert_eq!(names_current, vec!["spin", "pulse"]);
+
+    let lowered_all = ds
+        .lower_candidates_with_defaults(
+            &[
+                "animate-spin",
+                "animate-ping",
+                "animate-pulse",
+                "animate-bounce",
+            ],
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .expect("lower all 4 built-in tailwind animations");
+    let kf_names: Vec<&str> = lowered_all
+        .sheet
+        .keyframes()
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert_eq!(kf_names, vec!["spin", "ping", "pulse", "bounce"]);
+    // `bounce` 包含两个停点（0%/100% 与 50%）并保留段级缓动函数声明。
+    let bounce = &lowered_all.sheet.keyframes()[3];
+    assert_eq!(bounce.stops.len(), 2);
+    assert_eq!(bounce.stops[0].offsets_bp, vec![0, 1_000_000]);
+    assert_eq!(bounce.stops[1].offsets_bp, vec![500_000]);
+}
+
+#[test]
+fn explicit_keyframes_in_same_sheet_beat_builtin_and_check_rejects_unsupported_keyframe_decls() {
+    use crate::lower_at_rules::{FlattenedCssRule, LowerSink};
+    use crate::{OwnedLoweredKeyframeStop, OwnedLoweredKeyframes};
+    use zenui_style::cascade::{
+        LoweredSheetBuilder, LoweredSheetChecker, PropertyId, StandardProperty,
+    };
+
+    let custom_spin = OwnedLoweredKeyframes {
+        name: "spin".to_owned(),
+        stops: vec![
+            OwnedLoweredKeyframeStop {
+                offsets_bp: vec![0],
+                decls: vec![("opacity".to_owned(), "0.2".to_owned())],
+            },
+            OwnedLoweredKeyframeStop {
+                offsets_bp: vec![1_000_000],
+                decls: vec![("opacity".to_owned(), "0.8".to_owned())],
+            },
+        ],
+    };
+    let spin_rule = FlattenedCssRule {
+        selector: ".animate-spin".to_owned(),
+        selector_pattern: "&".to_owned(),
+        at_rules: Vec::new(),
+        decls: vec![(
+            "animation".to_owned(),
+            "var(--animate-spin)".to_owned(),
+            false,
+        )],
+    };
+
+    // 1. 同一份下沉样式表中先出现显式 `@keyframes spin` 且后续使用 `var(--animate-spin)` 时，
+    //    `emit_builtin_keyframes` 不得覆盖或重复追加内置 `spin`。
+    let mut build_sink = LowerSink::Build {
+        builder: Box::new(LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)),
+        conflict_rules: Vec::new(),
+        next_rule_order: 0,
+        recorded: None,
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    build_sink
+        .push_keyframes(custom_spin)
+        .expect("push explicit spin");
+    build_sink
+        .push_rule(0, "animate-spin", false, spin_rule)
+        .expect("push animate-spin rule");
+    build_sink
+        .emit_builtin_keyframes()
+        .expect("emit remaining builtins");
+    let sheet = match build_sink {
+        LowerSink::Build { builder, .. } => builder.finish().expect("finish"),
+        LowerSink::Check { .. } => unreachable!(),
+    };
+    let spins: Vec<_> = sheet
+        .keyframes()
+        .iter()
+        .filter(|k| k.name == "spin")
+        .collect();
+    assert_eq!(
+        spins.len(),
+        1,
+        "builtin `spin` must not duplicate or overwrite explicit `@keyframes spin`"
+    );
+    assert!(
+        spins[0].stops[0]
+            .decls
+            .iter()
+            .any(|d| d.property == PropertyId::Standard(StandardProperty::Opacity)),
+        "preserved `@keyframes spin` must be the explicit opacity definition"
+    );
+
+    // 2. `LowerSink::Check` 与 `LowerSink::Build` 在 `CURRENT` 下对 `@keyframes` 内未支持属性对称拒绝。
+    let bad_kf = OwnedLoweredKeyframes {
+        name: "bad-kf".to_owned(),
+        stops: vec![OwnedLoweredKeyframeStop {
+            offsets_bp: vec![0],
+            decls: vec![("backdrop-filter".to_owned(), "blur(4px)".to_owned())],
+        }],
+    };
+    let mut check_sink = LowerSink::Check {
+        checker: LoweredSheetChecker::new(CapabilityMatrix::CURRENT),
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    assert!(
+        check_sink.push_keyframes(bad_kf.clone()).is_err(),
+        "LowerSink::Check must reject unsupported `backdrop-filter` inside @keyframes under CURRENT"
+    );
+    let mut bad_build = LowerSink::Build {
+        builder: Box::new(LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)),
+        conflict_rules: Vec::new(),
+        next_rule_order: 0,
+        recorded: None,
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    assert!(
+        bad_build.push_keyframes(bad_kf).is_err(),
+        "LowerSink::Build must reject unsupported `backdrop-filter` inside @keyframes under CURRENT"
+    );
+}
+
+#[test]
+fn lowered_keyframes_ast_blocks_smuggling_enforces_parity_and_budget() {
+    use std::collections::HashMap;
+    use zenui_css::at_rule::MAX_PARSED_RULES_PER_SHEET;
+    use zenui_style::cascade::{
+        CapabilityMatrix, LoweredSheetBuilder, LoweredSheetChecker, PropertyId, StandardProperty,
+    };
+
+    use crate::compile_util::ThemeLookup;
+    use crate::lower::check_ordered_emissions;
+    use crate::lower_at_rules::{
+        FlattenedCssRule, LowerSink, OwnedLoweredKeyframeStop, OwnedLoweredKeyframes,
+        check_at_keyframes_ast_node, collect_hoisted_at_root_with_keyframes,
+    };
+    use crate::order::{AstNode, PropertySort, RuleSortKey, VariantMask, VariantRegistry};
+    use crate::utility::OrderedEmission;
+
+    let kf_rule =
+        |params: &str, selector: &str, prop: &str, val: &str, important: bool| AstNode::AtRule {
+            name: "@keyframes".to_owned(),
+            params: params.to_owned(),
+            nodes: vec![AstNode::Rule {
+                selector: selector.to_owned(),
+                nodes: vec![AstNode::Declaration {
+                    property: prop.to_owned(),
+                    value: Some(val.to_owned()),
+                    important,
+                }],
+            }],
+        };
+
+    // 1. Token 隔离拒绝所有 CSS 字符串走私与未加引号保留关键字名称。
+    let smuggling_cases = [
+        (
+            "a { from { opacity: 0 } } .evil { color: red } /*",
+            "from",
+            "opacity",
+            "0",
+        ),
+        (
+            "ok",
+            "from { opacity: 0 } } @keyframes evil { to",
+            "opacity",
+            "0",
+        ),
+        ("ok", "from", "opacity: 0; } } .evil { color", "red"),
+        ("ok", "from", "opacity", "0; color: red"),
+        ("none", "from", "opacity", "0"),
+    ];
+    for (params, sel, prop, val) in smuggling_cases {
+        let node = kf_rule(params, sel, prop, val, false);
+        let AstNode::AtRule { ref nodes, .. } = node else {
+            unreachable!()
+        };
+        assert!(
+            check_at_keyframes_ast_node("@keyframes", params, nodes, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "check_at_keyframes_ast_node must reject smuggling/reserved payload: {params:?} / {sel:?} / {prop:?} / {val:?}"
+        );
+        let at_root = AstNode::AtRoot { nodes: vec![node] };
+        let mut strict_props = Vec::new();
+        let mut strict_kfs = Vec::new();
+        let strict_res = collect_hoisted_at_root_with_keyframes(
+            &at_root,
+            &mut strict_props,
+            &mut strict_kfs,
+            0,
+            true,
+        )
+        .and_then(|()| {
+            let mut sink = LowerSink::Check {
+                checker: LoweredSheetChecker::new(CapabilityMatrix::CURRENT),
+                builtin_keyframes_mask: 0,
+                explicit_keyframes_mask: 0,
+            };
+            for kf in strict_kfs {
+                sink.push_keyframes(kf)?;
+            }
+            Ok(())
+        });
+        assert!(
+            strict_res.is_err(),
+            "strict hoisted @keyframes pipeline must surface Err for malformed/smuggled AST: {params:?} / {sel:?} / {prop:?} / {val:?}"
+        );
+        // `FULL_CASCADE` 容错下绝不能因字符串拼接走私出额外样式规则。
+        let mut full_props = Vec::new();
+        let mut full_kfs = Vec::new();
+        let _ = collect_hoisted_at_root_with_keyframes(
+            &at_root,
+            &mut full_props,
+            &mut full_kfs,
+            0,
+            false,
+        );
+        let mut full_builder = LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+        for kf in &full_kfs {
+            let stops: Vec<_> = kf
+                .stops
+                .iter()
+                .map(|s| zenui_style::cascade::LoweredKeyframeStop {
+                    offsets_bp: &s.offsets_bp,
+                    decls: &s.decls,
+                })
+                .collect();
+            let _ = full_builder.push_lowered_keyframes(&kf.name, &stops);
+        }
+        let built = full_builder.finish().expect("finish full");
+        assert_eq!(
+            built.rule_count(),
+            0,
+            "smuggled @keyframes AST must never emit style rules under FULL_CASCADE"
+        );
+    }
+
+    // 跨声明注释走私（`0 /*` + `*/ 1`）不得合并逃逸。
+    let comment_smuggle = vec![AstNode::Rule {
+        selector: "from".to_owned(),
+        nodes: vec![
+            AstNode::Declaration {
+                property: "opacity".to_owned(),
+                value: Some("0 /*".to_owned()),
+                important: false,
+            },
+            AstNode::Declaration {
+                property: "color".to_owned(),
+                value: Some("*/ red".to_owned()),
+                important: false,
+            },
+        ],
+    }];
+    assert!(
+        check_at_keyframes_ast_node(
+            "@keyframes",
+            "ok",
+            &comment_smuggle,
+            CapabilityMatrix::CURRENT
+        )
+        .is_err(),
+        "unterminated comment smuggling across AST declarations must be rejected"
+    );
+
+    // 加引号的 `"none"` 按 W3C CSS Animations 1 合法解析为名称 `none`。
+    let quoted_none = vec![AstNode::Rule {
+        selector: "from".to_owned(),
+        nodes: vec![AstNode::Declaration {
+            property: "opacity".to_owned(),
+            value: Some("0".to_owned()),
+            important: false,
+        }],
+    }];
+    assert!(
+        check_at_keyframes_ast_node(
+            "@keyframes",
+            "\"none\"",
+            &quoted_none,
+            CapabilityMatrix::CURRENT
+        )
+        .is_ok(),
+        "quoted `\"none\"` is a valid W3C @keyframes string name"
+    );
+
+    // 2. `FULL_CASCADE` 下单条 `!important` 声明仅丢弃该声明，保留同规则其余合法声明（不误删整条 `@keyframes`）。
+    let mixed_imp = AstNode::AtRoot {
+        nodes: vec![AstNode::AtRule {
+            name: "@keyframes".to_owned(),
+            params: "mixed".to_owned(),
+            nodes: vec![AstNode::Rule {
+                selector: "from".to_owned(),
+                nodes: vec![
+                    AstNode::Declaration {
+                        property: "opacity".to_owned(),
+                        value: Some("0".to_owned()),
+                        important: true,
+                    },
+                    AstNode::Declaration {
+                        property: "transform".to_owned(),
+                        value: Some("scale(2)".to_owned()),
+                        important: false,
+                    },
+                ],
+            }],
+        }],
+    };
+    let mut props = Vec::new();
+    let mut kfs = Vec::new();
+    collect_hoisted_at_root_with_keyframes(&mixed_imp, &mut props, &mut kfs, 0, false)
+        .expect("tolerant hoisted @keyframes succeeds");
+    assert_eq!(kfs.len(), 1);
+    assert_eq!(kfs[0].stops[0].decls.len(), 1);
+    assert_eq!(kfs[0].stops[0].decls[0].0, "transform");
+
+    // 3. `LowerSink::Check` 与 `LowerSink::Build` 在 `FULL_CASCADE` 仅对存活声明扫描内置 `var(--animate-*)` 掩码，
+    //    并在达到 `MAX_PARSED_RULES_PER_SHEET` `@keyframes` 预算上限时由 `emit_builtin_keyframes` 对称报错。
+    let dropped_spin_rule = FlattenedCssRule {
+        selector: ".bad-spin".to_owned(),
+        selector_pattern: "&".to_owned(),
+        at_rules: Vec::new(),
+        decls: vec![(
+            "animation".to_owned(),
+            "var(--animate-spin) /* unterminated".to_owned(),
+            false,
+        )],
+    };
+    let mut check_dropped = LowerSink::Check {
+        checker: LoweredSheetChecker::new(CapabilityMatrix::FULL_CASCADE),
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    check_dropped
+        .push_rule(0, "bad-spin", false, dropped_spin_rule.clone())
+        .expect("tolerant check drops malformed decl");
+    assert!(
+        !check_dropped.has_pending_builtin_keyframes(),
+        "LowerSink::Check must only scan surviving decls for builtin animate mask"
+    );
+    let mut build_dropped = LowerSink::Build {
+        builder: Box::new(LoweredSheetBuilder::new(CapabilityMatrix::FULL_CASCADE)),
+        conflict_rules: Vec::new(),
+        next_rule_order: 0,
+        recorded: None,
+        builtin_keyframes_mask: 0,
+        explicit_keyframes_mask: 0,
+    };
+    build_dropped
+        .push_rule(0, "bad-spin", false, dropped_spin_rule)
+        .expect("tolerant build drops malformed decl");
+    assert!(
+        !build_dropped.has_pending_builtin_keyframes(),
+        "LowerSink::Build must match LowerSink::Check surviving-decl mask"
+    );
+
+    // 预算边界：`MAX_PARSED_RULES_PER_SHEET` 条显式 `@keyframes` 后再追加 `animate-spin`，`check_ordered_emissions` 必须失败。
+    let mut emissions = Vec::with_capacity(MAX_PARSED_RULES_PER_SHEET + 1);
+    for i in 0..MAX_PARSED_RULES_PER_SHEET {
+        let raw = format!("kf-{i}");
+        emissions.push(OrderedEmission {
+            raw: raw.clone(),
+            variants: Vec::new(),
+            important: false,
+            root: raw.clone(),
+            sort_key: RuleSortKey {
+                variant_mask: VariantMask::default(),
+                properties: PropertySort::default(),
+                candidate: raw,
+            },
+            nodes: vec![AstNode::AtRoot {
+                nodes: vec![kf_rule(&format!("k{i}"), "from", "opacity", "0", false)],
+            }],
+        });
+    }
+    emissions.push(OrderedEmission {
+        raw: "animate-spin".to_owned(),
+        variants: Vec::new(),
+        important: false,
+        root: "animate".to_owned(),
+        sort_key: RuleSortKey {
+            variant_mask: VariantMask::default(),
+            properties: PropertySort::default(),
+            candidate: "animate-spin".to_owned(),
+        },
+        nodes: vec![AstNode::Rule {
+            selector: "&".to_owned(),
+            nodes: vec![AstNode::Declaration {
+                property: "animation".to_owned(),
+                value: Some("var(--animate-spin)".to_owned()),
+                important: false,
+            }],
+        }],
+    });
+    let injected = vec![false; emissions.len()];
+    let thresholds = HashMap::new();
+    let registry = VariantRegistry::new();
+    let theme = ThemeLookup::from_default_theme();
+    let err = check_ordered_emissions(
+        &emissions,
+        &injected,
+        &thresholds,
+        &registry,
+        &theme,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect_err("check_ordered_emissions must enforce emit_builtin_keyframes budget cap");
+    assert_eq!(err.0, "animate-spin");
+    let _ = (
+        OwnedLoweredKeyframes {
+            name: String::new(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![0],
+                decls: Vec::new(),
+            }],
+        },
+        PropertyId::Standard(StandardProperty::Opacity),
+    );
+}

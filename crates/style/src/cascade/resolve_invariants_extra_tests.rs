@@ -1102,7 +1102,7 @@ fn post_var_capability_matrix_current_enforces_iacvt_without_blocking_valid_s01(
     let root = Inherited::root(&env);
     let box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
 
-    // 1. 简写经 `var()` 偷渡非 CURRENT 能力 -> 全部分量原子 IACVT。
+    // 1. 简写经 `var()` 偷渡非 CURRENT 能力 -> 全部分量原子 IACVT；S06 已放行的合法动效简写正常通过。
     for (css, check_prop) in [
         (
             ".box { --bg: url(a.png); background: green; background: var(--bg); }",
@@ -1116,6 +1116,23 @@ fn post_var_capability_matrix_current_enforces_iacvt_without_blocking_valid_s01(
             ".box { --o: 2px hidden blue; outline: 1px solid red; outline: var(--o); }",
             "outline-style",
         ),
+        (
+            ".box { --bad-anim: 1s \"\"; animation: var(--bad-anim); }",
+            "animation-name",
+        ),
+        (
+            ".box { --bad-tr: default 150ms; transition: var(--bad-tr); }",
+            "transition-property",
+        ),
+    ] {
+        let tr = resolve_doc(css, &box_facts, &root, None, &env);
+        assert!(
+            tr.properties[check_prop].invalid_at_computed_value_time,
+            "CURRENT must mark smuggled shorthand `{css}` as IACVT on `{check_prop}` (got `{}`)",
+            tr.computed_value(check_prop)
+        );
+    }
+    for (css, check_prop) in [
         (
             ".box { --animate-spin: bounce 1s infinite; animation: var(--animate-spin); }",
             "animation-name",
@@ -1143,9 +1160,8 @@ fn post_var_capability_matrix_current_enforces_iacvt_without_blocking_valid_s01(
     ] {
         let tr = resolve_doc(css, &box_facts, &root, None, &env);
         assert!(
-            tr.properties[check_prop].invalid_at_computed_value_time,
-            "CURRENT must mark smuggled shorthand `{css}` as IACVT on `{check_prop}` (got `{}`)",
-            tr.computed_value(check_prop)
+            !tr.properties[check_prop].invalid_at_computed_value_time,
+            "S06 CURRENT must accept valid motion shorthand `{css}` on `{check_prop}`"
         );
     }
 

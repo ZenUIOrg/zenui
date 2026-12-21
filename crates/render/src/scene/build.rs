@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
 use taffy::ResolveOrZero;
-use taffy::prelude::{Style, length};
+use taffy::Size as TaffySize;
+use taffy::prelude::{AvailableSpace, Style, length};
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
     SnapshotNode, SnapshotOrientation, SnapshotState,
@@ -25,19 +26,19 @@ use crate::SceneError;
 use crate::icon::IconShape;
 use crate::image::ResolvedImage;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
-use crate::layout::geometry::Viewport;
+use crate::layout::geometry::{Point, Viewport};
 use crate::layout::{
     button_style, checkbox_style, container_style, icon_style, image_style, input_style,
-    layout_error, overlay_style, root_style, text_container_style, text_leaf_style,
+    layout_error, measure_leaf, overlay_style, root_style, text_container_style, text_leaf_style,
 };
-use crate::text::TextContext;
+use crate::text::{TextContext, TextShaper};
 
 use super::cascade_bridge::apply_cascade_overlay;
 use super::cascade_bridge_conv::overflow_to_taffy;
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
-use super::motion::{CascadeTransform, SlideSide};
+use super::motion::{CascadeTransform, PaintMatrix, SlideSide};
 use super::pseudo::{
     PseudoNodeEntry, PseudoSlot, ResolvedPseudoBox, create_pseudo_taffy_node,
     effective_input_text_style, merge_pseudo_paint_visuals, resolve_pseudo_elements,
@@ -123,6 +124,12 @@ pub(super) struct ElementLayout {
     pub(super) pseudo_before: Option<ResolvedPseudoBox>,
     /// 已解析的 `::after` 合成盒（未生成时为 `None`）。
     pub(super) pseudo_after: Option<ResolvedPseudoBox>,
+    /// 显式声明的标准物理属性掩码（供 S06 父级继承动画传播保护）。
+    pub(super) written_explicit: WrittenProperties,
+    /// `image` 固有宽高比（供 S06 预布局动效重投影复用）。
+    pub(super) intrinsic_aspect_ratio: Option<f32>,
+    /// 逻辑化物理对齐前的原始 `TextAlign`（供 S06 预布局动效重投影复用）。
+    pub(super) owner_logical_align: zenui_style::TextAlign,
 }
 
 /// 解析一个元素。
@@ -268,6 +275,7 @@ pub(super) fn element_layout(
     let (
         cascade_computed,
         cascade_written,
+        written_explicit,
         cascade_reverted,
         cascade_transform,
         mut paint_visuals,
@@ -276,6 +284,7 @@ pub(super) fn element_layout(
         Some(res) => (
             Some((res.primary, res.descendant, res.read_parent_non_inherited)),
             res.written,
+            res.written_explicit,
             res.reverted_utilities_or_above,
             res.cascade_transform,
             res.paint_visuals,
@@ -292,6 +301,7 @@ pub(super) fn element_layout(
                 });
             (
                 None,
+                WrittenProperties::EMPTY,
                 WrittenProperties::EMPTY,
                 WrittenProperties::EMPTY,
                 None,
@@ -416,6 +426,9 @@ pub(super) fn element_layout(
         order,
         pseudo_before,
         pseudo_after,
+        written_explicit,
+        intrinsic_aspect_ratio,
+        owner_logical_align,
     })
 }
 
@@ -526,6 +539,33 @@ fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, 
         })
 }
 
+/// 非 overlay 退出幽灵卸载前最近固定定位包含块祖先（`establishes_fixed_cb`）的 padding-box 几何快照。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GhostFixedCb {
+    /// 祖先 padding-box 到场景坐标的完整 2D 变换（含祖先变换、边框偏移与自身滚动偏移）。
+    pub(super) transform: PaintMatrix,
+    /// 离场根元素在祖先 padding-box 坐标系内的变换前局部原点（含中间滚动容器偏移，零逆矩阵求值）。
+    pub(super) local_origin: Point,
+    /// 离场根元素在祖先 padding-box 坐标系内的未滚动静态原点（排除中间滚动容器偏移，供提升的 `position: fixed` 后代对齐 Taffy 静态位置）。
+    pub(super) fixed_static_origin: Point,
+    /// 祖先 padding-box 尺寸 `(width, height)`，供 Taffy `fixed_icb` 求值 `%` 与 `right`/`bottom`。
+    pub(super) size: (f32, f32),
+    /// 祖先 Taffy 排版方向（供 `fixed_icb_direction`）。
+    pub(super) direction: taffy::style::Direction,
+}
+
+/// 独立退出幽灵微场景的根上下文：保留卸载前父级计算样式、祖先工具表、兄弟序号、父容器内容尺寸与最近固定包含块。
+pub(super) struct GhostRootContext<'a> {
+    pub(super) detached: bool,
+    pub(super) parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+    pub(super) ancestor_utilities: &'a [zenui_style::cascade::SheetRef],
+    pub(super) root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
+    /// 非 overlay 幽灵卸载前的父容器内容尺寸 `(pw, ph)`；仅约束合成根布局可用区，不替换真实视口。
+    pub(super) container_size: Option<(f32, f32)>,
+    /// 非 overlay 幽灵卸载前最近的 `establishes_fixed_cb` 祖先快照；无此类祖先时为 `None`。
+    pub(super) fixed_cb: Option<GhostFixedCb>,
+}
+
 /// 全量构建的 Taffy 树；结果交给 `RetainedLayout` 成为下一轮保留状态。
 pub(super) struct Builder<'a> {
     pub(super) snapshot: &'a PresentationSnapshot,
@@ -550,6 +590,10 @@ pub(super) struct Builder<'a> {
     pub(super) overlays: Vec<OverlayRoot>,
     /// 挂接在源元素 Taffy 节点下的 `::before` / `::after` 合成节点记录。
     pub(super) pseudo_nodes: HashMap<(TaffyNodeId, PseudoSlot), PseudoNodeEntry>,
+    /// 退出幽灵微场景根部继承的卸载前父节点计算样式（常规主场景为 `None`）。
+    root_parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+    /// 非 overlay 退出幽灵合成根的父容器内容尺寸（常规主场景与 overlay 幽灵为 `None`）。
+    ghost_container_size: Option<(f32, f32)>,
 }
 
 /// 元素是否是 overlay intrinsic；调用方据此把子树从页面流中摘出。
@@ -601,7 +645,22 @@ impl<'a> Builder<'a> {
             meta: HashMap::new(),
             overlays: Vec::new(),
             pseudo_nodes: HashMap::new(),
+            root_parent_computed: None,
+            ghost_container_size: None,
         }
+    }
+
+    /// 为独立退出幽灵微场景注入卸载前保留的父节点计算样式、祖先工具类表、兄弟序号与父容器尺寸。
+    pub(super) fn with_ghost_root_context(mut self, ctx: GhostRootContext<'_>) -> Self {
+        if ctx.detached || ctx.parent_computed.is_some() {
+            self.cascade
+                .mark_detached_subtree(ctx.root_sibling_position);
+        }
+        self.root_parent_computed = ctx.parent_computed;
+        self.cascade
+            .prepend_ancestor_utilities(ctx.ancestor_utilities);
+        self.ghost_container_size = ctx.container_size;
+        self
     }
 
     /// 构建合成根及其顶层元素，返回合成根节点。
@@ -623,8 +682,13 @@ impl<'a> Builder<'a> {
                 SnapshotNode::Text(_) => return Err(SceneError::BareRootText),
             }
         }
+        let mut style = root_style(viewport, self.env.direction());
+        if let Some((pw, ph)) = self.ghost_container_size {
+            style.size.width = taffy::style::Dimension::length(pw);
+            style.min_size.height = taffy::style::LengthPercentageAuto::length(ph);
+        }
         self.tree
-            .new_with_children(root_style(viewport, self.env.direction()), &roots)
+            .new_with_children(style, &roots)
             .map_err(layout_error)
     }
 
@@ -637,7 +701,9 @@ impl<'a> Builder<'a> {
         // 第一次布局只有视口尺寸；container 条件在测量后由场景的第二次
         // 布局解析，因此这里不激活任何容器条件。
         let size = SizeContext::viewport(self.viewport.width(), self.viewport.height());
-        let parent_computed = parent_key.and_then(|pk| self.cascade.computed(pk));
+        let parent_computed = parent_key
+            .and_then(|pk| self.cascade.computed(pk))
+            .or(self.root_parent_computed.as_deref());
         let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
         let layout = element_layout(
             self.snapshot,
@@ -703,13 +769,24 @@ impl<'a> Builder<'a> {
             node,
             NodeMeta {
                 kind: Kind::Element(element.id()),
+                snapshot_key: Some(key),
                 intrinsic: Some(layout.intrinsic),
-                style: Some(layout.style),
+                style: Some(layout.style.clone()),
                 order: layout.order,
-                text,
+                text: text.clone(),
                 resolved: Some(layout.resolved),
-                cascade_transform: layout.cascade_transform,
-                paint_visuals: layout.paint_visuals,
+                cascade_transform: layout.cascade_transform.clone(),
+                paint_visuals: layout.paint_visuals.clone(),
+                target_computed: None,
+                target_style: Some(layout.style),
+                target_order: layout.order,
+                target_text: text,
+                target_resolved: Some(layout.resolved),
+                target_cascade_transform: layout.cascade_transform,
+                target_paint_visuals: layout.paint_visuals,
+                written_explicit: layout.written_explicit,
+                intrinsic_aspect_ratio: layout.intrinsic_aspect_ratio,
+                owner_logical_align: layout.owner_logical_align,
                 logical_parent: parent_key,
                 child_index,
                 icon: layout.icon,
@@ -817,27 +894,58 @@ impl<'a> Builder<'a> {
         self.nodes.insert(key, node);
         self.meta.insert(
             node,
-            NodeMeta {
-                kind: Kind::Text,
-                intrinsic: None,
-                style: None,
-                order: 0,
-                text: Some(context),
-                resolved: None,
-                cascade_transform: None,
-                paint_visuals: None,
-                logical_parent: parent_key,
+            NodeMeta::text_leaf(
+                context,
+                parent_key,
                 child_index,
-                icon: None,
-                image: None,
-                cursor: None,
-                cursor_control: false,
-                slide: None,
-                hit_transparent: false,
-                child_keys: Vec::new(),
-                size_context: SizeContext::viewport(self.viewport.width(), self.viewport.height()),
-            },
+                SizeContext::viewport(self.viewport.width(), self.viewport.height()),
+            ),
         );
         Ok(node)
     }
+}
+
+pub(super) fn compute_layout(
+    tree: &mut CalcTaffyTree<TextContext>,
+    root: TaffyNodeId,
+    viewport: Viewport,
+    shaper: &mut TextShaper,
+) -> Result<(), SceneError> {
+    compute_layout_with_ghost_bounds(tree, root, viewport, None, None, shaper)
+}
+
+pub(super) fn compute_layout_with_ghost_bounds(
+    tree: &mut CalcTaffyTree<TextContext>,
+    root: TaffyNodeId,
+    viewport: Viewport,
+    root_width: Option<f32>,
+    fixed_cb: Option<GhostFixedCb>,
+    shaper: &mut TextShaper,
+) -> Result<(), SceneError> {
+    let available = TaffySize {
+        width: AvailableSpace::Definite(root_width.unwrap_or(viewport.width())),
+        height: AvailableSpace::MaxContent,
+    };
+    let fixed_icb = match fixed_cb {
+        Some(cb) => TaffySize {
+            width: cb.size.0,
+            height: cb.size.1,
+        },
+        None => TaffySize {
+            width: viewport.width(),
+            height: viewport.height(),
+        },
+    };
+    let fixed_icb_direction = match fixed_cb {
+        Some(cb) => cb.direction,
+        None => tree.style(root).map_err(layout_error)?.direction,
+    };
+    tree.compute_layout_with_viewport(
+        root,
+        available,
+        fixed_icb,
+        fixed_icb_direction,
+        |inputs, _node, context, style, calcs| measure_leaf(shaper, inputs, context, style, calcs),
+    )
+    .map_err(layout_error)
 }

@@ -55,6 +55,8 @@ pub(super) struct PendingOverlay {
     /// 提升前所在的变换帧（保留祖先变换/滚动，仅推迟发射层）。
     pub(super) transform_id: TransformId,
     pub(super) local_offset: Point,
+    /// 提升前在目标布局中的包含块父变换帧。
+    pub(super) target_parent: super::layout_overlay::TargetParentFrame,
     /// 提升前实际生效的祖先裁剪（环境标记的 overlay 根保持页面裁剪）。
     pub(super) clip_id: ClipId,
     /// 提升前对 `position: fixed` 后代仍生效的 `clip-path` 链。
@@ -163,6 +165,7 @@ impl Stacking {
         id: NodeId,
         transform_id: TransformId,
         local_offset: Point,
+        target_parent: super::layout_overlay::TargetParentFrame,
         clip_id: ClipId,
         clip_for_fixed: ClipId,
         active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
@@ -176,6 +179,7 @@ impl Stacking {
             parent: None,
             transform_id,
             local_offset,
+            target_parent,
             clip_id,
             clip_for_fixed,
             active_clip_paths,

@@ -14,7 +14,7 @@ use zenui_style::cascade::{CapabilityMatrix, CompiledSheet, PropertyId, ThemeVar
 use zenui_style::theme::{Theme, ZENUI_COLOR_TOKENS, color_token_from_css_var};
 
 use crate::lower::{ClassConflictWarning, LowerError, LoweredSheet};
-use crate::lower_at_rules::{OwnedLoweredProperty, OwnedLoweredRule};
+use crate::lower_at_rules::{OwnedLoweredKeyframes, OwnedLoweredProperty, OwnedLoweredRule};
 use crate::utility::DesignSystem;
 
 /// 编译期宏用于展开 `Sheet::interned_lowered_class` 的完整静态下沉规格。
@@ -24,6 +24,8 @@ pub struct LoweredStaticSpec {
     pub rules: Vec<OwnedLoweredRule>,
     /// 提升的 `@property` 自定义属性注册。
     pub properties: Vec<OwnedLoweredProperty>,
+    /// 本表引用到的 Tailwind 4.3.5 官方内置 `@keyframes`（按需附带 `spin`/`ping`/`pulse`/`bounce`）。
+    pub keyframes: Vec<OwnedLoweredKeyframes>,
     /// 本表引用到的最小 Tailwind 主题默认值列表。
     pub theme_defaults: Vec<(String, String)>,
     /// 同变体集合下的类冲突告警。
@@ -257,6 +259,7 @@ impl DesignSystem {
         Ok(Ok(LoweredStaticSpec {
             rules: recorded.rules,
             properties: recorded.properties,
+            keyframes: recorded.keyframes,
             theme_defaults,
             conflicts: lowered.conflicts,
             unknown: lowered.unknown,

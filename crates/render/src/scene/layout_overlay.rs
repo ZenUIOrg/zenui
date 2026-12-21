@@ -15,18 +15,208 @@ use crate::layout::geometry::{Point, Rect};
 use crate::layout::{layout_error, measure_leaf};
 use crate::text::TextShaper;
 
-use super::Scene;
+use super::interaction::{InteractionPaths, SceneEnv};
 use super::layout::{Emitter, intersect_rect};
-use super::motion::PaintMatrix;
+use super::motion::{Motion, PaintMatrix};
 use super::overlay::{
     AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
 };
-use super::property_tree::{ClipId, EffectId, TransformId};
-use super::retained::count_nodes;
-use super::stacking::{CollectedTree, LiftedRoot, PendingOverlay, SceneLayer};
+use super::property_tree::{ClipId, EffectId, PropertyTrees, TransformId};
+use super::retained::{RetainedLayout, count_nodes};
+use super::scroll::{ScrollOffset, band_viewport};
+use super::stacking::{
+    CollectedTree, LiftedRoot, PendingOverlay, SceneLayer, Stacking, assemble_display_list,
+};
 use super::style_interp::taffy_direction;
+use super::{DisplayList, LayoutStats, Scene, SceneKey, SceneRowBand, next_scene_id};
+use crate::layout::geometry::Viewport;
+use zenui_presentation::PresentationSnapshot;
+
+/// 目标帧发射时节点所挂接的父变换帧（`TransformId` + 父坐标系内偏移）。
+#[derive(Clone, Copy)]
+pub(super) struct TargetParentFrame {
+    pub(super) tid: TransformId,
+    pub(super) offset: Point,
+}
+
+/// 存活期 `<overlay>` 最终测量传递的宽高上限。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct OverlayMeasureCaps {
+    pub(super) width: Option<f32>,
+    pub(super) height: Option<f32>,
+}
+
+/// 退出幽灵在首个可见帧锁存的原点补偿（普通流/浮层与 `position: fixed` 逐轴静态补偿严格隔离，
+/// 避免 `@keyframes`/`allow-discrete` 在退出中途切换 `auto` 或 `position` 时产生跨轴或跨模式串扰）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GhostAnchorShift {
+    pub(super) flow: Option<Point>,
+    pub(super) fixed_static_x: Option<f32>,
+    pub(super) fixed_static_y: Option<f32>,
+}
+
+/// 存活期 `<overlay>` 根的框架、解析放置与最终测量上限快照，供退出幽灵复现存活态几何与变换原点。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OverlayGhostState {
+    pub(super) is_window_frame: bool,
+    pub(super) placement: ResolvedPlacement,
+    pub(super) measure_caps: OverlayMeasureCaps,
+}
+
+/// 一次 overlay 测量放置的结果。
+struct PlacedOverlay {
+    rect: Rect,
+    placement: ResolvedPlacement,
+    measure_caps: OverlayMeasureCaps,
+    nodes: u64,
+}
+
+impl TargetParentFrame {
+    pub(super) const fn new(tid: TransformId, offset: Point) -> Self {
+        Self { tid, offset }
+    }
+}
+
+/// 非 overlay 退场幽灵根在 `fixed_cb`/视口坐标系中的静态定位补偿（当前帧与 L2 目标帧独立）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GhostFixedStaticShift {
+    pub(super) root_node: TaffyNodeId,
+    pub(super) current: Point,
+    pub(super) target: Point,
+}
 
 impl Emitter<'_> {
+    /// 节点是否为以视口（合成根或独立测量 overlay 根）为包含块的 `position: fixed` 元素。
+    pub(super) fn is_viewport_fixed(&self, node: TaffyNodeId) -> bool {
+        self.bases
+            .get(&node)
+            .is_some_and(|base| self.viewport_icb_roots.contains(base))
+            && self
+                .layout
+                .meta
+                .get(&node)
+                .and_then(|meta| meta.style.as_ref())
+                .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
+    }
+
+    /// 节点在目标态下是否为以视口为包含块的 `position: fixed` 元素。
+    fn is_target_viewport_fixed(&self, node: TaffyNodeId) -> bool {
+        let base = self
+            .layout
+            .target_bases
+            .get(&node)
+            .copied()
+            .or_else(|| self.layout.tree.parent(node));
+        base.is_some_and(|b| self.target_viewport_icb_roots.contains(&b))
+            && self
+                .layout
+                .meta
+                .get(&node)
+                .and_then(|meta| meta.target_style.as_ref().or(meta.style.as_ref()))
+                .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
+    }
+
+    /// 判断布局样式在 X/Y 轴是否均为 `auto`（采用静态定位而非显式 inset）。
+    fn fixed_static_axes(style: &taffy::Style) -> (bool, bool) {
+        let static_x = matches!(
+            style.inset.left.expand(),
+            ExpandedLengthPercentageAuto::Auto
+        ) && matches!(
+            style.inset.right.expand(),
+            ExpandedLengthPercentageAuto::Auto
+        );
+        let static_y = matches!(style.inset.top.expand(), ExpandedLengthPercentageAuto::Auto)
+            && matches!(
+                style.inset.bottom.expand(),
+                ExpandedLengthPercentageAuto::Auto
+            );
+        (static_x, static_y)
+    }
+
+    /// 返回 `viewport_icb_roots` 下 `position: fixed` 节点的基准局部偏移（含静态轴链补偿）。
+    ///
+    /// 非 overlay 退场幽灵在微场景合成根 `(0, 0)` 处排布后再对齐到 live `fixed_cb`/视口帧；
+    /// 提升至合成根的 `position: fixed` 根或后代（含 `::before`/`::after` 伪元素），只要某轴的
+    /// 静态定位链直达幽灵根且未被中间显式 inset 的 `position: fixed` 祖先截断，就须补回该轴偏移。
+    pub(super) fn fixed_icb_offset_for(&self, child: TaffyNodeId, use_target: bool) -> Point {
+        let Some(ghost_shift) = self.ghost_fixed_static_shift else {
+            return self.fixed_icb_offset;
+        };
+        let shift = if use_target {
+            ghost_shift.target
+        } else {
+            ghost_shift.current
+        };
+        if shift.x == 0.0 && shift.y == 0.0 {
+            return self.fixed_icb_offset;
+        }
+        let style_of = |node: TaffyNodeId| -> Option<&taffy::Style> {
+            let meta = self.layout.meta.get(&node)?;
+            if use_target {
+                meta.target_style.as_ref().or(meta.style.as_ref())
+            } else {
+                meta.style.as_ref()
+            }
+        };
+        let Some(child_style) = style_of(child) else {
+            return self.fixed_icb_offset;
+        };
+        let (mut static_x, mut static_y) = Self::fixed_static_axes(child_style);
+        if !static_x && !static_y {
+            return self.fixed_icb_offset;
+        }
+        if child != ghost_shift.root_node {
+            let mut cur = self.layout.tree.parent(child);
+            while let Some(ancestor) = cur {
+                // `ghost_shift.root_node` 自身的显式轴已在构造 `ghost_shift` 时归零，非 `fixed` 根不截断静态链。
+                if ancestor == self.layout.root || ancestor == ghost_shift.root_node {
+                    break;
+                }
+                if let Some(ancestor_style) = style_of(ancestor)
+                    && ancestor_style.position == taffy::prelude::Position::Fixed
+                {
+                    let (ancestor_sx, ancestor_sy) = Self::fixed_static_axes(ancestor_style);
+                    static_x &= ancestor_sx;
+                    static_y &= ancestor_sy;
+                    if !static_x && !static_y {
+                        return self.fixed_icb_offset;
+                    }
+                }
+                cur = self.layout.tree.parent(ancestor);
+            }
+        }
+        Point::new(
+            self.fixed_icb_offset.x + if static_x { shift.x } else { 0.0 },
+            self.fixed_icb_offset.y + if static_y { shift.y } else { 0.0 },
+        )
+    }
+
+    /// 解析 `child` 在目标布局中的包含块父变换帧；若所在子树未启用 L2 缓存则沿用当前帧父变换。
+    pub(super) fn resolve_target_parent_frame(
+        &self,
+        child: TaffyNodeId,
+        dom_parent_tid: TransformId,
+        dom_parent_offset: Point,
+        cur_child_tid: TransformId,
+        cur_child_offset: Point,
+    ) -> TargetParentFrame {
+        if !self.layout.target_layout_rects.contains_key(&child) {
+            return TargetParentFrame::new(cur_child_tid, cur_child_offset);
+        }
+        if self.is_target_viewport_fixed(child) {
+            return TargetParentFrame::new(
+                self.fixed_icb_tid,
+                self.fixed_icb_offset_for(child, true),
+            );
+        }
+        if let Some(&t_base) = self.layout.target_bases.get(&child)
+            && let Some(frame) = self.cb_frames.get(&t_base).copied()
+        {
+            return TargetParentFrame::new(frame.tid, frame.offset);
+        }
+        TargetParentFrame::new(dom_parent_tid, dom_parent_offset)
+    }
+
     /// 发射一个 overlay 单元；嵌套单元在父单元之后递归发射。
     pub(super) fn emit_unit(
         &mut self,
@@ -47,8 +237,16 @@ impl Emitter<'_> {
                     })?;
             let spec = OverlaySpec::from_element(element)?;
             let anchor = self.resolve_anchor(&spec, scene)?;
-            let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
-            *overlay_nodes += nodes;
+            let target_overlay_rect =
+                self.ensure_overlay_target_layout(unit.node, &spec, anchor, shaper)?;
+            if !self.layout.node_target_establishes_fixed_cb(unit.node) {
+                self.target_viewport_icb_roots.insert(unit.node);
+            }
+            let placed = self.place_overlay(unit.node, &spec, anchor, shaper)?;
+            let rect = placed.rect;
+            let placement = placed.placement;
+            let measure_caps = placed.measure_caps;
+            *overlay_nodes += placed.nodes;
             if !self.layout.tree.establishes_fixed_cb(unit.node) {
                 self.viewport_icb_roots.insert(unit.node);
             }
@@ -61,6 +259,17 @@ impl Emitter<'_> {
                 .map_err(layout_error)?
                 .location;
             let origin = Point::new(rect.x - location.x, rect.y - location.y);
+            let target_origin = target_overlay_rect.map_or(origin, |t_rect| {
+                let t_loc =
+                    self.layout
+                        .target_layout_rects
+                        .get(&unit.node)
+                        .map_or(location, |tb| taffy::Point {
+                            x: tb.rect.x,
+                            y: tb.rect.y,
+                        });
+                Point::new(t_rect.x - t_loc.x, t_rect.y - t_loc.y)
+            });
             let scroll = scene.scroll_offset as f32;
             let content_origin = Point::new(origin.x + scroll, origin.y + scroll);
             let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
@@ -99,6 +308,7 @@ impl Emitter<'_> {
                 clip,
                 enter_tid,
                 origin,
+                TargetParentFrame::new(enter_tid, target_origin),
                 ClipId::ROOT,
                 ClipId::ROOT,
                 EffectId::ROOT,
@@ -127,7 +337,11 @@ impl Emitter<'_> {
                 .iter_mut()
                 .find(|element| element.id() == unit.id)
             {
-                element.set_placement(placement);
+                element.set_placement(OverlayGhostState {
+                    is_window_frame: spec.frame == OverlayFrame::Window,
+                    placement,
+                    measure_caps,
+                });
             }
         } else {
             let deferred = pending.get(&unit.id).ok_or_else(|| SceneError::Layout {
@@ -145,6 +359,7 @@ impl Emitter<'_> {
                 deferred.clip,
                 deferred.transform_id,
                 deferred.local_offset,
+                deferred.target_parent,
                 deferred.clip_id,
                 deferred.clip_for_fixed,
                 EffectId::ROOT,
@@ -217,24 +432,170 @@ impl Emitter<'_> {
         Ok(None)
     }
 
-    /// 独立测量并放置一个 overlay 根，返回最终矩形、解析结果与重算节点数。
+    /// 若独立测量 overlay 子树存在布局/固定包含块动画，则求解并缓存其 L2 目标布局与放置矩形；
+    /// 静止浮层则主动清理过期条目，避免受页面无关动画干扰。
+    fn ensure_overlay_target_layout(
+        &mut self,
+        root: TaffyNodeId,
+        spec: &OverlaySpec,
+        anchor: Option<AnchorGeometry>,
+        shaper: &mut TextShaper,
+    ) -> Result<Option<Rect>, SceneError> {
+        let subtree = super::motion_pass::collect_taffy_subtree(&self.layout.tree, root);
+        let any_animated = subtree.iter().any(|&tnode| {
+            self.layout.meta.get(&tnode).is_some_and(|meta| {
+                meta.target_style
+                    .as_ref()
+                    .is_some_and(|ts| meta.style.as_ref() != Some(ts))
+                    || meta.order != meta.target_order
+                    || meta
+                        .target_text
+                        .as_ref()
+                        .is_some_and(|tt| meta.text.as_ref() != Some(tt))
+                    || meta.target_resolved.is_some_and(|tr| {
+                        meta.resolved.is_some_and(|cr| {
+                            cr.establishes_fixed_cb() != tr.establishes_fixed_cb()
+                        })
+                    })
+            })
+        });
+        if !any_animated {
+            super::motion_pass::clear_target_subtree(self.layout, &subtree);
+            self.layout.target_overlay_rects.remove(&root);
+            return Ok(None);
+        }
+        let placement_key = spec.placement_key();
+        if let Some(&(cached_key, cached_anchor, cached_rect)) =
+            self.layout.target_overlay_rects.get(&root)
+            && cached_key == placement_key
+            && cached_anchor == anchor
+            && self.layout.target_layout_rects.contains_key(&root)
+        {
+            return Ok(Some(cached_rect));
+        }
+        let target_root_base = self
+            .layout
+            .meta
+            .get(&root)
+            .and_then(|meta| meta.target_style.clone().or_else(|| meta.style.clone()))
+            .ok_or_else(|| SceneError::Layout {
+                message: String::from("an overlay root has no declared layout style"),
+            })?;
+        let mut swapped: Vec<TaffyNodeId> = Vec::new();
+        for &tnode in &subtree {
+            let Some(meta) = self.layout.meta.get(&tnode) else {
+                continue;
+            };
+            let mut touched = false;
+            if let Some(ref ts) = meta.target_style
+                && meta.style.as_ref() != Some(ts)
+            {
+                self.layout
+                    .tree
+                    .set_style(tnode, ts.clone())
+                    .map_err(layout_error)?;
+                touched = true;
+            }
+            if meta.order != meta.target_order {
+                self.layout
+                    .tree
+                    .set_order(tnode, meta.target_order)
+                    .map_err(layout_error)?;
+                touched = true;
+            }
+            if let Some(ref tt) = meta.target_text
+                && meta.text.as_ref() != Some(tt)
+            {
+                self.layout
+                    .tree
+                    .set_node_context(tnode, Some(tt.clone()))
+                    .map_err(layout_error)?;
+                touched = true;
+            }
+            if let Some(tr) = meta.target_resolved
+                && self
+                    .layout
+                    .tree
+                    .set_establishes_fixed_cb(tnode, tr.establishes_fixed_cb())
+                    .map_err(layout_error)?
+            {
+                touched = true;
+            }
+            if touched {
+                swapped.push(tnode);
+            }
+        }
+        let placed = self.place_overlay_with_base(root, target_root_base, spec, anchor, shaper);
+        let snapped = match &placed {
+            Ok(_) => super::motion_pass::snapshot_target_subtree(self.layout, &subtree),
+            Err(_) => Ok(()),
+        };
+        for &tnode in &swapped {
+            let Some(meta) = self.layout.meta.get(&tnode) else {
+                continue;
+            };
+            if let Some(ref cur_style) = meta.style {
+                self.layout
+                    .tree
+                    .set_style(tnode, cur_style.clone())
+                    .map_err(layout_error)?;
+            }
+            self.layout
+                .tree
+                .set_order(tnode, meta.order)
+                .map_err(layout_error)?;
+            if let Some(ref cur_text) = meta.text {
+                self.layout
+                    .tree
+                    .set_node_context(tnode, Some(cur_text.clone()))
+                    .map_err(layout_error)?;
+            }
+            if let Some(cur_resolved) = meta.resolved {
+                self.layout
+                    .tree
+                    .set_establishes_fixed_cb(tnode, cur_resolved.establishes_fixed_cb())
+                    .map_err(layout_error)?;
+            }
+        }
+        let target_rect = placed?.rect;
+        snapped?;
+        self.layout
+            .target_overlay_rects
+            .insert(root, (placement_key, anchor, target_rect));
+        Ok(Some(target_rect))
+    }
+
+    /// 独立测量并放置一个 overlay 根，返回最终矩形、解析结果、最终测量上限与重算节点数。
     fn place_overlay(
         &mut self,
         root: TaffyNodeId,
         spec: &OverlaySpec,
         anchor: Option<AnchorGeometry>,
         shaper: &mut TextShaper,
-    ) -> Result<(Rect, ResolvedPlacement, u64), SceneError> {
-        let layout = &mut *self.layout;
-        let base = layout
+    ) -> Result<PlacedOverlay, SceneError> {
+        let base = self
+            .layout
             .meta
             .get(&root)
             .and_then(|meta| meta.style.clone())
             .ok_or_else(|| SceneError::Layout {
                 message: String::from("an overlay root has no declared layout style"),
             })?;
+        self.place_overlay_with_base(root, base, spec, anchor, shaper)
+    }
+
+    /// 按给定的根基准样式 `base` 测量并放置一个 overlay 根（当前态与 L2 目标态共用同一单源实现）。
+    fn place_overlay_with_base(
+        &mut self,
+        root: TaffyNodeId,
+        base: taffy::prelude::Style,
+        spec: &OverlaySpec,
+        anchor: Option<AnchorGeometry>,
+        shaper: &mut TextShaper,
+    ) -> Result<PlacedOverlay, SceneError> {
+        let layout = &mut *self.layout;
         let viewport = self.viewport;
-        let (rect, placement) = {
+        let (rect, placement, measure_caps) = {
             let tree = &mut layout.tree;
             if spec.frame == OverlayFrame::Window {
                 let mut style = base.clone();
@@ -263,15 +624,21 @@ impl Emitter<'_> {
                 (
                     Rect::new(0.0, 0.0, viewport.width(), viewport.height()),
                     ResolvedPlacement::window_frame(viewport),
+                    OverlayMeasureCaps::default(),
                 )
             } else {
                 let direction = self.env.direction();
-                place(
+                let mut final_caps = OverlayMeasureCaps::default();
+                let (rect, placement) = place(
                     spec,
                     anchor,
                     viewport,
                     direction,
                     |cap_width, cap_height| {
+                        final_caps = OverlayMeasureCaps {
+                            width: cap_width,
+                            height: cap_height,
+                        };
                         let mut style = base.clone();
                         if let Some(cap) = cap_width {
                             style.max_size.width = cap_max_size(style.max_size.width, cap);
@@ -302,12 +669,485 @@ impl Emitter<'_> {
                         let size = tree.layout(root).map_err(layout_error)?.size;
                         Ok((size.width, size.height))
                     },
-                )?
+                )?;
+                (rect, placement, final_caps)
             }
         };
         let nodes = count_nodes(&self.layout.tree, root);
-        Ok((rect, placement, nodes))
+        Ok(PlacedOverlay {
+            rect,
+            placement,
+            measure_caps,
+            nodes,
+        })
     }
+
+    /// 刷新一棵独立放置子树（intrinsic overlay）内全部节点的托管包含块映射。
+    pub(super) fn refresh_bases_subtree(&mut self, root: TaffyNodeId) -> Result<(), SceneError> {
+        let mut nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            nodes.push(node);
+            for child in self.layout.tree.children(node).map_err(layout_error)? {
+                stack.push(child);
+            }
+        }
+        for &node in &nodes {
+            self.bases.remove(&node);
+        }
+        for node in nodes {
+            for &hoisted in self
+                .layout
+                .tree
+                .hoisted_children(node)
+                .map_err(layout_error)?
+            {
+                self.bases.insert(hoisted, node);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 发射快照声明的窗口化行带视口信息。
+pub(super) fn emit_row_bands(
+    layout: &RetainedLayout,
+    snapshot: &PresentationSnapshot,
+    scene: &mut Scene,
+) -> Result<(), SceneError> {
+    if snapshot.row_bands().is_empty() {
+        return Ok(());
+    }
+    let mut element_index = HashMap::new();
+    for (index, element) in scene.elements.iter().enumerate() {
+        element_index.insert(element.id(), index);
+    }
+    for band in snapshot.row_bands() {
+        let Some(&index) = element_index.get(&band.top()) else {
+            if scene.hidden_overlay_nodes.contains(&band.top())
+                || layout.is_in_display_none_subtree(band.top())
+            {
+                continue;
+            }
+            return Err(SceneError::Layout {
+                message: String::from("a row band lost its top spacer"),
+            });
+        };
+        let element = &scene.elements[index];
+        let viewport = band_viewport(scene, &element_index, element);
+        let content_top = element.content_rect().y;
+        scene.row_bands.push(SceneRowBand {
+            key: band.key(),
+            container: viewport.container,
+            top: content_top,
+            local_top: content_top - viewport.top,
+            row_height: band.row_height().resolve(element.resolved.font_size()),
+            first_row: band.first_row(),
+            total_rows: band.total_rows(),
+            viewport_height: viewport.height,
+            offset: viewport.offset,
+        });
+    }
+    Ok(())
+}
+
+/// 为 S06 Presence `inert` 退出幽灵微场景发射独立的 `DisplayList` 与属性树。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_ghost_scene(
+    layout: &mut RetainedLayout,
+    motion: &mut Motion,
+    snapshot: &PresentationSnapshot,
+    viewport: Viewport,
+    env: &SceneEnv,
+    paths: &InteractionPaths,
+    shaper: &mut TextShaper,
+    palette: crate::gpu::RenderPalette,
+    root_id: NodeId,
+    overlay_state: Option<OverlayGhostState>,
+    fixed_cb: Option<super::build::GhostFixedCb>,
+    last_origin: Point,
+    last_fixed_static_origin: Point,
+    anchor_shift: &mut GhostAnchorShift,
+) -> Result<Scene, SceneError> {
+    let overlay_root = match overlay_state {
+        Some(_) => Some(
+            layout
+                .element_node(root_id)
+                .ok_or_else(|| SceneError::Layout {
+                    message: String::from("an exiting overlay ghost lost its layout root"),
+                })?,
+        ),
+        None => None,
+    };
+    if let (Some(ov_node), Some(ov_state)) = (overlay_root, overlay_state) {
+        let mut style = layout.tree.style(ov_node).map_err(layout_error)?.clone();
+        if ov_state.is_window_frame {
+            style.size.width = taffy::style::Dimension::length(viewport.width());
+            style.size.height = taffy::style::Dimension::length(viewport.height());
+        } else {
+            if let Some(cap) = ov_state.measure_caps.width {
+                style.max_size.width = cap_max_size(style.max_size.width, cap);
+            }
+            if let Some(cap) = ov_state.measure_caps.height {
+                style.max_size.height = cap_max_size(style.max_size.height, cap);
+            }
+        }
+        if layout.tree.style(ov_node).map_err(layout_error)? != &style {
+            layout
+                .tree
+                .set_style(ov_node, style)
+                .map_err(layout_error)?;
+        }
+        let fixed_icb_dir = taffy_direction(env.direction());
+        layout
+            .tree
+            .compute_layout_with_viewport(
+                ov_node,
+                TaffySize {
+                    width: AvailableSpace::MaxContent,
+                    height: AvailableSpace::MaxContent,
+                },
+                TaffySize {
+                    width: viewport.width(),
+                    height: viewport.height(),
+                },
+                fixed_icb_dir,
+                |inputs, _node, context, style, calcs| {
+                    measure_leaf(shaper, inputs, context, style, calcs)
+                },
+            )
+            .map_err(layout_error)?;
+    }
+    let bases = super::scroll::hoisted_bases(layout)?;
+    let plan = super::scroll::plan(layout, viewport, env, &bases, shaper);
+    let viewport_rect = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
+    let mut scene = Scene {
+        id: next_scene_id(),
+        key: SceneKey::new(
+            snapshot.revision(),
+            env.env_generation(),
+            paths.generation(),
+        ),
+        palette,
+        viewport,
+        direction: env.direction(),
+        content_extent: viewport_rect,
+        scroll_offset: 0,
+        max_scroll_offset: 0,
+        scroll_containers: Vec::new(),
+        scrollbars: Vec::new(),
+        elements: Vec::new(),
+        pseudo_elements: Vec::new(),
+        visible: Vec::new(),
+        property_trees: PropertyTrees::new(viewport),
+        display_list: DisplayList::default(),
+        live_display_item_count: 0,
+        row_bands: Vec::new(),
+        decorations: Vec::new(),
+        caret_visible: false,
+        layout_stats: LayoutStats::default(),
+        animating: false,
+        frame_delay: None,
+        exiting_overlay_roots: Vec::new(),
+        entered_overlay_roots: Vec::new(),
+        exited_overlay_roots: Vec::new(),
+        hidden_overlay_nodes: std::collections::HashSet::new(),
+    };
+    let mut collected = CollectedTree::default();
+    let emit_root = overlay_root.unwrap_or(layout.root);
+    let mut viewport_icb_roots = std::collections::HashSet::new();
+    let mut target_viewport_icb_roots = std::collections::HashSet::new();
+    if overlay_root.is_none_or(|ov| !layout.tree.establishes_fixed_cb(ov)) {
+        viewport_icb_roots.insert(emit_root);
+    }
+    if overlay_root.is_none_or(|ov| !layout.node_target_establishes_fixed_cb(ov)) {
+        target_viewport_icb_roots.insert(emit_root);
+    }
+    // 非 overlay 幽灵统一复用卸载前记录的最近 `establishes_fixed_cb` 祖先变换帧（无此类祖先时为
+    // 视口原点）：普通流/绝对定位根与 `position: fixed` 根/后代共用同一祖先 padding-box 坐标系，
+    // 既保持非恒等祖先变换（平移/缩放/旋转）连续不撕裂，又对 `position: fixed` 的 `auto` 轴按轴门控。
+    let (fixed_icb_tid, fixed_icb_offset) = match fixed_cb {
+        Some(cb) if overlay_root.is_none() => match cb.transform.pure_translation() {
+            Some(offset) => (TransformId::ROOT, offset),
+            None => {
+                let tid = scene.property_trees.transforms.push(
+                    TransformId::ROOT,
+                    None,
+                    cb.transform,
+                    cb.transform,
+                    true,
+                    false,
+                    false,
+                );
+                (tid, Point::ZERO)
+            }
+        },
+        _ => (TransformId::ROOT, Point::ZERO),
+    };
+    let mut ghost_fixed_static_shift: Option<GhostFixedStaticShift> = None;
+    let (non_overlay_tid, non_overlay_origin) = if overlay_root.is_none() {
+        let ghost_node = layout.element_node(root_id);
+        let flow_last = fixed_cb.map_or(last_origin, |cb| cb.local_origin);
+        let fixed_last = fixed_cb.map_or(last_fixed_static_origin, |cb| cb.fixed_static_origin);
+        match ghost_node {
+            Some(node) => {
+                let loc = layout.tree.layout(node).map_err(layout_error)?.location;
+                let style = layout.tree.style(node).map_err(layout_error)?;
+                let is_hidden = style.display == taffy::prelude::Display::None;
+                let (cur_shift, cur_origin) = if style.position == taffy::prelude::Position::Fixed {
+                    let (static_x, static_y) = Emitter::fixed_static_axes(style);
+                    let sx = if static_x {
+                        match anchor_shift.fixed_static_x {
+                            Some(v) => v,
+                            None => {
+                                let v = fixed_last.x - loc.x;
+                                if !is_hidden {
+                                    anchor_shift.fixed_static_x = Some(v);
+                                }
+                                v
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
+                    let sy = if static_y {
+                        match anchor_shift.fixed_static_y {
+                            Some(v) => v,
+                            None => {
+                                let v = fixed_last.y - loc.y;
+                                if !is_hidden {
+                                    anchor_shift.fixed_static_y = Some(v);
+                                }
+                                v
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
+                    (Point::new(sx, sy), fixed_icb_offset)
+                } else {
+                    let flow_shift = match anchor_shift.flow {
+                        Some(pt) => pt,
+                        None => {
+                            let pt = Point::new(flow_last.x - loc.x, flow_last.y - loc.y);
+                            if !is_hidden {
+                                anchor_shift.flow = Some(pt);
+                            }
+                            pt
+                        }
+                    };
+                    let sx = match anchor_shift.fixed_static_x {
+                        Some(v) => v,
+                        None => {
+                            let v = fixed_last.x - loc.x;
+                            if !is_hidden {
+                                anchor_shift.fixed_static_x = Some(v);
+                            }
+                            v
+                        }
+                    };
+                    let sy = match anchor_shift.fixed_static_y {
+                        Some(v) => v,
+                        None => {
+                            let v = fixed_last.y - loc.y;
+                            if !is_hidden {
+                                anchor_shift.fixed_static_y = Some(v);
+                            }
+                            v
+                        }
+                    };
+                    (
+                        Point::new(sx, sy),
+                        Point::new(
+                            fixed_icb_offset.x + flow_shift.x,
+                            fixed_icb_offset.y + flow_shift.y,
+                        ),
+                    )
+                };
+                let target_style = layout
+                    .meta
+                    .get(&node)
+                    .and_then(|m| m.target_style.as_ref())
+                    .unwrap_or(style);
+                let target_loc = layout
+                    .target_layout_rects
+                    .get(&node)
+                    .map_or(Point::new(loc.x, loc.y), |tb| {
+                        Point::new(tb.rect.x, tb.rect.y)
+                    });
+                let target_shift = if target_style.position == taffy::prelude::Position::Fixed {
+                    let (target_sx, target_sy) = Emitter::fixed_static_axes(target_style);
+                    let sx = if target_sx {
+                        anchor_shift
+                            .fixed_static_x
+                            .unwrap_or(fixed_last.x - target_loc.x)
+                    } else {
+                        0.0
+                    };
+                    let sy = if target_sy {
+                        anchor_shift
+                            .fixed_static_y
+                            .unwrap_or(fixed_last.y - target_loc.y)
+                    } else {
+                        0.0
+                    };
+                    Point::new(sx, sy)
+                } else {
+                    let sx = anchor_shift
+                        .fixed_static_x
+                        .unwrap_or(fixed_last.x - target_loc.x);
+                    let sy = anchor_shift
+                        .fixed_static_y
+                        .unwrap_or(fixed_last.y - target_loc.y);
+                    Point::new(sx, sy)
+                };
+                if cur_shift != Point::ZERO || target_shift != Point::ZERO {
+                    ghost_fixed_static_shift = Some(GhostFixedStaticShift {
+                        root_node: node,
+                        current: cur_shift,
+                        target: target_shift,
+                    });
+                }
+                (fixed_icb_tid, cur_origin)
+            }
+            None => (fixed_icb_tid, fixed_icb_offset),
+        }
+    } else {
+        (TransformId::ROOT, Point::ZERO)
+    };
+    let stacking = Stacking::new(snapshot, env, layout)?;
+    let mut emitter = Emitter {
+        layout,
+        motion,
+        plan,
+        snapshot,
+        env,
+        paths,
+        viewport,
+        elements: snapshot.elements().map(|e| (e.id(), e)).collect(),
+        bases,
+        viewport_icb_roots,
+        target_viewport_icb_roots,
+        fixed_icb_tid,
+        fixed_icb_offset,
+        ghost_fixed_static_shift,
+        origins: HashMap::new(),
+        cb_frames: HashMap::new(),
+        active_clip_paths: Vec::new(),
+        stacking,
+    };
+    if let (Some(ov_node), Some(ov_state)) = (overlay_root, overlay_state) {
+        emitter.refresh_bases_subtree(ov_node)?;
+        emitter.refresh_scroll_plan(ov_node, shaper);
+        let ov_layout = emitter.layout.tree.layout(ov_node).map_err(layout_error)?;
+        let is_hidden = emitter
+            .layout
+            .tree
+            .style(ov_node)
+            .map_err(layout_error)?
+            .display
+            == taffy::prelude::Display::None;
+        // `<overlay>` 幽灵直接在真实视口坐标 `origin` 处发射（外层嫁接不叠平移），
+        // 使视口裁剪与无变换浮层内的 `position: fixed` 子元素均与存活 `emit_unit` 保持一致。
+        let origin = match anchor_shift.flow {
+            Some(pt) => pt,
+            None => {
+                let pt = Point::new(
+                    last_origin.x - ov_layout.location.x,
+                    last_origin.y - ov_layout.location.y,
+                );
+                if !is_hidden {
+                    anchor_shift.flow = Some(pt);
+                }
+                pt
+            }
+        };
+        let rect = Rect::new(
+            origin.x + ov_layout.location.x,
+            origin.y + ov_layout.location.y,
+            ov_layout.size.width,
+            ov_layout.size.height,
+        );
+        let clip = intersect_rect(viewport_rect, rect);
+        let local_origin = if ov_state.is_window_frame {
+            ResolvedPlacement::window_frame(viewport).transform_origin()
+        } else {
+            super::overlay::transform_origin_for(
+                ov_state.placement.side(),
+                ov_state.placement.align(),
+                env.direction(),
+                ov_layout.size.width,
+                ov_layout.size.height,
+            )
+        };
+        if let Some(idx) = emitter.emit_node(
+            ov_node,
+            origin,
+            origin,
+            None,
+            clip,
+            TransformId::ROOT,
+            origin,
+            TargetParentFrame::new(TransformId::ROOT, origin),
+            ClipId::ROOT,
+            ClipId::ROOT,
+            EffectId::ROOT,
+            false,
+            true,
+            false,
+            Cursor::Default,
+            false,
+            1.0,
+            Some(local_origin),
+            &[],
+            shaper,
+            &mut scene,
+            &mut collected,
+            SceneLayer::Overlay,
+        )? {
+            if ov_state.is_window_frame
+                && let Some(pe) = collected.nodes[idx as usize].paint_element.as_mut()
+            {
+                Arc::make_mut(pe).window_frame_overlay = true;
+            }
+            collected.content_roots.push(idx);
+        }
+    } else {
+        emitter.emit_node(
+            emit_root,
+            non_overlay_origin,
+            non_overlay_origin,
+            None,
+            viewport_rect,
+            non_overlay_tid,
+            non_overlay_origin,
+            TargetParentFrame::new(non_overlay_tid, non_overlay_origin),
+            ClipId::ROOT,
+            ClipId::ROOT,
+            EffectId::ROOT,
+            false,
+            false,
+            false,
+            Cursor::Default,
+            false,
+            1.0,
+            None,
+            &[],
+            shaper,
+            &mut scene,
+            &mut collected,
+            SceneLayer::Content,
+        )?;
+    }
+    scene.display_list = assemble_display_list(
+        &collected,
+        &mut scene.property_trees,
+        &mut scene.elements,
+        &mut scene.visible,
+    );
+    scene.live_display_item_count = scene.display_list.items.len();
+    let _ = ScrollOffset::ZERO;
+    Ok(scene)
 }
 
 /// 把 Taffy 的最大尺寸限制到 `cap`；已有的更小长度上限保持不变。
